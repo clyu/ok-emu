@@ -1,0 +1,16 @@
+[package]
+name = "okfc-core"
+description = "OK-FC emulation core: cartridge, mappers, 6502 interpreter, PPU, APU, bus, fastmem arena"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+sha1_smol.workspace = true
+
+[lints]
+workspace = true
