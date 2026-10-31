@@ -10,7 +10,9 @@
 //! tables. CPU writes that the page protection rejects in the mapper's area (register writes
 //! into ROM, writes to disabled PRG-RAM) arrive at [`Mapper::cpu_write`].
 
+pub mod common;
 pub mod nrom;
+pub mod uxrom;
 
 use std::io;
 
@@ -21,6 +23,7 @@ use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
 pub use nrom::Nrom;
+pub use uxrom::Uxrom;
 
 /// Mapper construction / restore errors.
 #[derive(Debug, Error)]
@@ -39,18 +42,21 @@ pub enum MapperError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
+    Uxrom { bank: u32, chr_ram: Option<Vec<u8>> },
 }
 
 /// A supported cartridge board.
 #[derive(Debug, Clone)]
 pub enum Mapper {
     Nrom(Nrom),
+    Uxrom(Uxrom),
 }
 
 macro_rules! dispatch {
     ($self:expr, $m:ident => $body:expr) => {
         match $self {
             Mapper::Nrom($m) => $body,
+            Mapper::Uxrom($m) => $body,
         }
     };
 }
@@ -60,6 +66,7 @@ impl Mapper {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         match cart.header.mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
+            2 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
     }

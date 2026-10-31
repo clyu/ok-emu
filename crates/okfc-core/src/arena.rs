@@ -121,7 +121,13 @@ pub struct Arena {
     shift: u32,
     /// (base, length) of every region in guest bytes.
     regions: [(usize, usize); REGION_COUNT],
+    /// Mappings as requested by the system and the mapper.
+    logical: [PageMapping; GUEST_PAGES],
+    /// Mappings in effect: `logical` with `read_protect` applied.
     pages: [PageMapping; GUEST_PAGES],
+    /// Pages forced inaccessible while keeping their logical mapping (Game Genie patches:
+    /// every read must take the slow path). Survives bank switches.
+    read_protect: u32,
     attrs: Box<[u8; GUEST_PAGES]>,
     epochs: Box<[u32; GUEST_PAGES]>,
     remaps: u64,
@@ -168,7 +174,9 @@ impl Arena {
             window,
             shift,
             regions,
+            logical: [PageMapping::UNMAPPED; GUEST_PAGES],
             pages: [PageMapping::UNMAPPED; GUEST_PAGES],
+            read_protect: 0,
             attrs: Box::new([0; GUEST_PAGES]),
             epochs: Box::new([0; GUEST_PAGES]),
             remaps: 0,
@@ -186,9 +194,18 @@ impl Arena {
         self.shift
     }
 
-    /// Current mapping of a guest page.
+    /// Current (effective) mapping of a guest page.
     pub fn page(&self, page: usize) -> PageMapping {
         self.pages[page]
+    }
+
+    /// Make the backed pages in `mask` (bit n = guest page n) inaccessible, so every access
+    /// takes the slow path, without changing their logical mappings. Later (re)mappings of
+    /// these pages stay protected until the mask is changed.
+    pub fn set_read_protect(&mut self, mask: u32) -> io::Result<()> {
+        self.read_protect = mask;
+        let logical = self.logical;
+        self.apply(0, &logical)
     }
 
     /// Fast-path attribute bits of the page containing `addr`.
@@ -268,16 +285,23 @@ impl Arena {
     pub fn set_access(&mut self, first_page: usize, count: usize, access: Access) -> io::Result<()> {
         let mut desired = [PageMapping::UNMAPPED; GUEST_PAGES];
         for (i, d) in desired[..count].iter_mut().enumerate() {
-            let cur = self.pages[first_page + i];
+            let cur = self.logical[first_page + i];
             *d = PageMapping { target: cur.target, access: if cur.target.is_some() { access } else { Access::None } };
         }
         self.apply(first_page, &desired[..count])
     }
 
-    /// Apply a run of desired page mappings, coalescing contiguous changes into single
-    /// system calls and skipping pages that are already mapped as requested.
-    fn apply(&mut self, first_page: usize, desired: &[PageMapping]) -> io::Result<()> {
-        assert!(first_page + desired.len() <= GUEST_PAGES, "guest page range out of bounds");
+    /// Apply a run of desired (logical) page mappings, coalescing contiguous changes into
+    /// single system calls and skipping pages that are already mapped as requested.
+    fn apply(&mut self, first_page: usize, logical: &[PageMapping]) -> io::Result<()> {
+        assert!(first_page + logical.len() <= GUEST_PAGES, "guest page range out of bounds");
+        self.logical[first_page..first_page + logical.len()].copy_from_slice(logical);
+        let mut effective = [PageMapping::UNMAPPED; GUEST_PAGES];
+        for (i, (e, l)) in effective.iter_mut().zip(logical).enumerate() {
+            let protected = self.read_protect & (1 << (first_page + i)) != 0 && l.target.is_some();
+            *e = if protected { PageMapping { access: Access::None, ..*l } } else { *l };
+        }
+        let desired = &effective[..logical.len()];
         let host_page = GUEST_PAGE_SIZE << self.shift;
         let mut i = 0;
         while i < desired.len() {

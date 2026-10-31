@@ -23,7 +23,8 @@ SUITES=(
   sprdma_and_dmc_dma
 )
 # Suites without the $6000 result protocol. They are only used for equivalence tests
-# (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only NROM images are kept.
+# (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only images for supported
+# mappers (0 NROM, 2 UxROM) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -55,7 +56,8 @@ for suite in "${VISUAL[@]}"; do
   find "$SRC/$suite" -maxdepth 1 -iname '*.nes' -print0 | while IFS= read -r -d '' rom; do
     [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
-    if (( (b6 >> 4 | (b7 & 0xF0)) == 0 )); then
+    mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
+    if (( mapper == 0 || mapper == 2 )); then
       cp "$rom" "$DEST/visual/$suite/"
     fi
   done

@@ -3,3 +3,5 @@
 *.okst
 /scratch
 /tests/roms/external
+# Your own ROMs dropped into the repository root.
+/*.nes

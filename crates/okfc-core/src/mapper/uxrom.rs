@@ -1,0 +1,143 @@
+//! Mapper 2: UxROM (UNROM, UOROM and larger NES 2.0 variants).
+//!
+//! * $8000-$BFFF: switchable 16 KiB PRG-ROM bank, selected by writing anywhere in
+//!   $8000-$FFFF.
+//! * $C000-$FFFF: fixed to the last 16 KiB bank.
+//! * Pattern tables: 8 KiB CHR-RAM (CHR-ROM on a few boards), no CHR banking.
+//! * Fixed mirroring from the header.
+//!
+//! NES 2.0 submapper 2 boards have AND-type bus conflicts: the ROM drives the data bus
+//! during the register write, so the latched value is the written value ANDed with the ROM
+//! byte at that address. Games avoid surprises by writing to a table that holds the bank
+//! number itself. Submappers 0 (unspecified) and 1 are emulated without conflicts.
+
+use std::io;
+
+use super::common::{Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram, prg_ram_len};
+use super::{MapperError, MapperSnapshot};
+use crate::arena::{Access, Arena, Region};
+use crate::cart::{Cartridge, Mirroring};
+
+/// UxROM board state.
+#[derive(Debug, Clone)]
+pub struct Uxrom {
+    /// Number of 16 KiB PRG-ROM banks.
+    banks: usize,
+    /// Bank mapped at $8000.
+    bank: usize,
+    bus_conflicts: bool,
+    prg_ram_len: usize,
+    chr: Chr,
+    mirroring: Mirroring,
+}
+
+impl Uxrom {
+    pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
+        let h = &cart.header;
+        if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) {
+            return Err(MapperError::Invalid("UxROM PRG-ROM must be a multiple of 16 KiB"));
+        }
+        Ok(Self {
+            banks: h.prg_rom_size / 0x4000,
+            bank: 0,
+            bus_conflicts: h.submapper == 2,
+            prg_ram_len: prg_ram_len(cart)?,
+            chr: Chr::new(cart)?,
+            mirroring: h.mirroring,
+        })
+    }
+
+    pub fn number(&self) -> u16 {
+        2
+    }
+
+    pub fn name(&self) -> &'static str {
+        "UxROM"
+    }
+
+    /// Bank currently mapped at $8000-$BFFF.
+    pub fn bank(&self) -> usize {
+        self.bank
+    }
+
+    fn map_switchable(&self, arena: &mut Arena) -> io::Result<()> {
+        arena.map(PRG_ROM_PAGE, PAGES_PER_16K, Region::PrgRom, self.bank * 0x4000, Access::Read)
+    }
+
+    pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
+        map_prg_ram(arena, self.prg_ram_len)?;
+        self.map_switchable(arena)?;
+        let last = (self.banks - 1) * 0x4000;
+        arena.map(PRG_ROM_PAGE + PAGES_PER_16K, PAGES_PER_16K, Region::PrgRom, last, Access::Read)
+    }
+
+    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8) {
+        if addr < 0x8000 {
+            return;
+        }
+        let value = if self.bus_conflicts { value & arena.peek(addr).unwrap_or(0xFF) } else { value };
+        let bank = usize::from(value) % self.banks;
+        if bank == self.bank {
+            return;
+        }
+        self.bank = bank;
+        if let Err(e) = self.map_switchable(arena) {
+            // Only fails if the host refuses to mmap; nothing sensible to recover.
+            panic!("UxROM bank switch failed: {e}");
+        }
+    }
+
+    pub fn cpu_read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    pub fn cpu_peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    #[inline]
+    pub fn ppu_read(&mut self, addr: u16) -> u8 {
+        self.chr.read(addr)
+    }
+
+    #[inline]
+    pub fn ppu_peek(&self, addr: u16) -> u8 {
+        self.chr.read(addr)
+    }
+
+    #[inline]
+    pub fn ppu_write(&mut self, addr: u16, value: u8) {
+        self.chr.write(addr, value);
+    }
+
+    pub fn chr_poke(&mut self, addr: u16, value: u8) {
+        self.chr.poke(addr, value);
+    }
+
+    pub fn chr_len(&self) -> usize {
+        self.chr.len()
+    }
+
+    pub fn mirroring(&self) -> Mirroring {
+        self.mirroring
+    }
+
+    pub fn irq_line(&self) -> bool {
+        false
+    }
+
+    pub fn snapshot(&self) -> MapperSnapshot {
+        MapperSnapshot::Uxrom { bank: self.bank as u32, chr_ram: self.chr.snapshot() }
+    }
+
+    pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
+        let MapperSnapshot::Uxrom { bank, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
+        let bank = *bank as usize;
+        if bank >= self.banks {
+            return Err(MapperError::StateMismatch);
+        }
+        self.chr.restore(chr_ram.as_ref())?;
+        self.bank = bank;
+        Ok(())
+    }
+}

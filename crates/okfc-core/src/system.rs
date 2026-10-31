@@ -481,20 +481,16 @@ impl Nes {
         arena.unmap(4, 8)?;
         self.bus.mapper.apply_mappings(arena)?;
         // Game Genie: read-protect patched pages so every read (including opcode fetches and
-        // JIT fastmem accesses) takes the slow path, where the patch is applied.
-        for page in 0..32 {
-            if self.bus.patch_pages & (1 << page) != 0 && arena.page(page).target.is_some() {
-                arena.set_access(page, 1, Access::None)?;
-            }
-        }
-        Ok(())
+        // JIT fastmem accesses) takes the slow path, where the patch is applied. The arena
+        // keeps the protection across bank switches.
+        arena.set_read_protect(self.bus.patch_pages)
     }
 
     /// Replace the active Game Genie patches (addresses must be $8000–$FFFF).
     pub fn set_rom_patches(&mut self, patches: Vec<RomPatch>) -> io::Result<()> {
         self.bus.patch_pages = patches.iter().fold(0, |m, p| m | (1u32 << (p.addr >> GUEST_PAGE_SHIFT)));
         self.bus.patches = patches;
-        self.apply_mappings()
+        self.bus.arena.set_read_protect(self.bus.patch_pages)
     }
 
     /// Enable or disable memory watchpoints (all accesses go through the slow path while set).

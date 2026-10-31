@@ -283,7 +283,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (NROM/mapper 0) and power on. Saved cheats for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM or 2 UxROM) and power on. Saved cheats for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
@@ -292,6 +292,7 @@ impl OkfcServer {
             }
             let emu = s.load_rom(std::path::Path::new(&p.path)).msg()?;
             let info = json!({
+                "mapper": format!("{} ({})", emu.nes.bus.mapper.number(), emu.nes.bus.mapper.name()),
                 "prg_rom_bytes": MemSpace::PrgRom.size(&emu.nes),
                 "chr_bytes": MemSpace::Chr.size(&emu.nes),
                 "mirroring": format!("{:?}", emu.nes.bus.mapper.mirroring()),

@@ -178,6 +178,92 @@ fn cart_from_prg(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 UxROM (mapper 2) image with 8 KiB CHR-RAM.
+fn uxrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let banks = (prg.len() / 0x4000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, banks, 0, 0x21, 0x08, submapper << 4, 0, 0, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// Bank switching in awkward places: a routine in the switchable bank replaces its own bank
+/// through a fastmem store (`STA ($F0),Y`), and the NMI handler switches banks under
+/// whatever code it interrupted. Four banks, bus conflicts on.
+#[test]
+fn uxrom_bank_switching_matches_interpreter() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 4;
+    let mut prg = vec![0xEA; BANKS * 0x4000];
+    for b in 0..BANKS {
+        let next = ((b + 1) % BANKS) as u8;
+        let routine = [
+            b as u8, // $8000: bank marker
+            0xA9,
+            0x40 + b as u8, // LDA #$40+b
+            0x9D,
+            0x10,
+            0x03, // STA $0310,X
+            0xA0,
+            next, // LDY #next
+            0xB1,
+            0xF0, // LDA ($F0),Y
+            0x91,
+            0xF0, // STA ($F0),Y     ; switch our own bank
+            0xEE,
+            0x20,
+            0x03, // INC $0320 (fetched from the new bank)
+            0x60, // RTS
+        ];
+        prg[b * 0x4000..][..routine.len()].copy_from_slice(&routine);
+    }
+    let fixed = (BANKS - 1) * 0x4000;
+    let main = [
+        0xA9, 0x00, 0x85, 0xF0, // E000 LDA #$00 / STA $F0
+        0xA9, 0xFF, 0x85, 0xF1, // E004 LDA #$FF / STA $F1   ; ($F0) -> bank table at $FF00
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // E008 LDA #$80 / STA $2000 ; NMI on
+        0xA2, 0x00, // E00D LDX #$00
+        0x8A, // E00F TXA
+        0x29, 0x03, // E010 AND #$03
+        0xA8, // E012 TAY
+        0xB1, 0xF0, // E013 LDA ($F0),Y
+        0x91, 0xF0, // E015 STA ($F0),Y         ; select bank Y
+        0x20, 0x01, 0x80, // E017 JSR $8001
+        0xE8, // E01A INX
+        0x4C, 0x0F, 0xE0, // E01B JMP $E00F
+        0x48, // E01E NMI: PHA
+        0xEE, 0x00, 0x04, // E01F INC $0400
+        0xA9, 0x02, 0x8D, 0x02, 0xFF, // E022 LDA #$02 / STA $FF02 ; switch to bank 2
+        0x68, // E027 PLA
+        0x40, // E028 RTI
+    ];
+    prg[fixed + 0x2000..][..main.len()].copy_from_slice(&main);
+    for n in 0..=255u8 {
+        prg[fixed + 0x3F00 + usize::from(n)] = n;
+    }
+    prg[fixed + 0x3FFA..].copy_from_slice(&[0x1E, 0xE0, 0x00, 0xE0, 0x28, 0xE0]);
+    let cart = uxrom_cart(&prg, 2);
+    let s = lockstep(&cart, 120, |_| 0, "UxROM bank switching");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
+/// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
+/// `OKFC_LOCKSTEP_FRAMES` frames (default 3600) with pseudo-random input held 8 frames at a
+/// time. Skipped when the variable is unset.
+#[test]
+fn lockstep_user_rom() {
+    let Some(path) = std::env::var_os("OKFC_LOCKSTEP_ROM") else { return };
+    if !Jit::supported() {
+        return;
+    }
+    let frames = std::env::var("OKFC_LOCKSTEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
+    let cart = Cartridge::load(&path).unwrap();
+    let input = |f: u64| ((f / 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8;
+    let s = lockstep(&cart, frames, input, &Path::new(&path).display().to_string());
+    eprintln!("{frames} frames identical; {s:?}");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
 
@@ -201,6 +287,29 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = cart_from_prg(&prg);
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random program");
+    }
+
+    /// Random programs on a 64 KiB UxROM board: stray writes to $8000-$FFFF switch banks
+    /// under running code, with and without bus conflicts.
+    #[test]
+    fn random_uxrom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xC000u16..0xFFF0,
+        conflicts in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        let cart = uxrom_cart(&prg, if conflicts { 2 } else { 0 });
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random UxROM program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).
