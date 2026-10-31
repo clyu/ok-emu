@@ -1,6 +1,10 @@
 //! OK-FC (Overkill FC) executable.
 
+mod app;
+mod emu_thread;
 mod headless;
+mod input;
+mod sdl;
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +14,34 @@ use clap::{Parser, Subcommand};
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
 use okfc_jit::{Jit, JitConfig};
+
+/// Picture scaling (windowed mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ScaleArg {
+    /// Largest size that fits, keeping the aspect ratio.
+    Fit,
+    /// Largest integer multiple that fits.
+    Integer,
+    /// Fill the window.
+    Stretch,
+}
+
+/// Texture filter (windowed mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FilterArg {
+    /// Crisp pixels with anti-aliased edges at non-integer scales.
+    Sharp,
+    /// Plain nearest neighbour.
+    Nearest,
+}
+
+/// Presentation mode (windowed mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PresentArg {
+    Fifo,
+    Mailbox,
+    Immediate,
+}
 
 /// CPU execution engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -79,13 +111,31 @@ enum Command {
         #[arg(long, default_value_t = 100)]
         count: u64,
     },
-    /// Run a ROM.
+    /// Run a ROM (in a window unless --headless).
     Run {
         /// iNES / NES 2.0 ROM file.
         rom: PathBuf,
-        /// Run without a window (the windowed frontend is not available yet).
+        /// Run without a window.
         #[arg(long)]
         headless: bool,
+        /// Start in fullscreen.
+        #[arg(long)]
+        fullscreen: bool,
+        /// Picture scaling.
+        #[arg(long, value_enum, default_value_t = ScaleArg::Fit)]
+        scale: ScaleArg,
+        /// Texture filter.
+        #[arg(long, value_enum, default_value_t = FilterArg::Sharp)]
+        filter: FilterArg,
+        /// Use square pixels instead of the NTSC 8:7 pixel aspect ratio.
+        #[arg(long)]
+        square_pixels: bool,
+        /// Swapchain present mode.
+        #[arg(long, value_enum, default_value_t = PresentArg::Fifo)]
+        present: PresentArg,
+        /// Windowed mode: quit after this many frames (for smoke tests).
+        #[arg(long)]
+        exit_after_frames: Option<u64>,
         /// Number of frames to run in headless mode.
         #[arg(long, default_value_t = 600)]
         frames: u64,
@@ -165,9 +215,41 @@ fn main() -> anyhow::Result<()> {
             }
             out.flush()?;
         }
-        Command::Run { rom, headless, frames, screenshot, wav, presses, engine } => {
+        Command::Run {
+            rom,
+            headless,
+            fullscreen,
+            scale,
+            filter,
+            square_pixels,
+            present,
+            exit_after_frames,
+            frames,
+            screenshot,
+            wav,
+            presses,
+            engine,
+        } => {
             if !headless {
-                anyhow::bail!("the windowed frontend is not implemented yet; pass --headless");
+                let renderer = okfc_gfx::RendererConfig {
+                    present_mode: match present {
+                        PresentArg::Fifo => okfc_gfx::PresentMode::Fifo,
+                        PresentArg::Mailbox => okfc_gfx::PresentMode::Mailbox,
+                        PresentArg::Immediate => okfc_gfx::PresentMode::Immediate,
+                    },
+                    filter: match filter {
+                        FilterArg::Sharp => okfc_gfx::Filter::SharpBilinear,
+                        FilterArg::Nearest => okfc_gfx::Filter::Nearest,
+                    },
+                    scale: match scale {
+                        ScaleArg::Fit => okfc_gfx::Scale::Fit,
+                        ScaleArg::Integer => okfc_gfx::Scale::Integer,
+                        ScaleArg::Stretch => okfc_gfx::Scale::Stretch,
+                    },
+                    ntsc_aspect: !square_pixels,
+                    ..okfc_gfx::RendererConfig::default()
+                };
+                return app::run(app::GuiOptions { rom, engine, renderer, fullscreen, exit_after: exit_after_frames });
             }
             let cart = load_cart(&rom)?;
             let mut nes = Nes::new(&cart)?;
