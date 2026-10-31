@@ -105,6 +105,12 @@ enum Command {
         /// Use square pixels instead of the NTSC 8:7 pixel aspect ratio.
         #[arg(long)]
         square_pixels: bool,
+        /// Hide this many lines at the top and at the bottom of the window (0-32). NTSC TVs
+        /// did not show them and games leave scrolling garbage there; 0 shows all 240 lines.
+        /// Screenshots always contain the full picture.
+        #[arg(long, default_value_t = okfc_gfx::DEFAULT_OVERSCAN,
+              value_parser = clap::value_parser!(u32).range(0..=i64::from(okfc_gfx::MAX_OVERSCAN)))]
+        overscan: u32,
         /// Swapchain present mode.
         #[arg(long, value_enum, default_value_t = PresentArg::Fifo)]
         present: PresentArg,
@@ -224,6 +230,7 @@ fn main() -> anyhow::Result<()> {
             scale,
             filter,
             square_pixels,
+            overscan,
             present,
             exit_after_frames,
             cheats,
@@ -254,6 +261,7 @@ fn main() -> anyhow::Result<()> {
                         ScaleArg::Stretch => okfc_gfx::Scale::Stretch,
                     },
                     ntsc_aspect: !square_pixels,
+                    overscan,
                     ..okfc_gfx::RendererConfig::default()
                 };
                 return app::run(app::GuiOptions {

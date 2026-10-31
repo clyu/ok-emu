@@ -82,8 +82,9 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
 
     let sdl = Sdl::init()?;
     tracing::info!(driver = %sdl.video_driver(), "SDL video");
-    // Default size: 3x with the NTSC pixel aspect ratio.
-    let window = Window::new(&sdl, "OK-FC", 878, 720)?;
+    // Default size: 3x the visible picture.
+    let (w, h) = okfc_gfx::window_size(3, opts.renderer.ntsc_aspect, opts.renderer.overscan);
+    let window = Window::new(&sdl, "OK-FC", w, h)?;
     if opts.fullscreen {
         window.set_fullscreen(true);
     }

@@ -1,4 +1,4 @@
-// Scale the decoded 256x240 frame into the output viewport.
+// Scale the visible part of the decoded 256x240 frame into the output viewport.
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -22,6 +22,9 @@ struct Params {
     filter_mode: u32,
     // 1 if the target format is sRGB (values must be linearized before the store).
     srgb_target: u32,
+    // Visible source lines: first line and count (overscan crop).
+    first_line: f32,
+    line_count: f32,
 }
 
 var<immediate> params: Params;
@@ -39,19 +42,20 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let source_size = vec2<f32>(256.0, 240.0);
+    let visible_size = vec2<f32>(256.0, params.line_count);
+    let texel = vec2<f32>(0.0, params.first_line) + in.uv * visible_size;
     var color: vec4<f32>;
     if (params.filter_mode == 1u) {
         // Sharp bilinear: nearest-neighbour inside each texel, a short linear blend at the
         // texel edges whose width shrinks with the integer prescale.
-        let texel = in.uv * source_size;
-        let scale = max(floor(params.output_size / source_size), vec2<f32>(1.0));
+        let scale = max(floor(params.output_size / visible_size), vec2<f32>(1.0));
         let region = vec2<f32>(0.5) - vec2<f32>(0.5) / scale;
         let center_dist = fract(texel) - vec2<f32>(0.5);
         let f = (center_dist - clamp(center_dist, -region, region)) * scale + vec2<f32>(0.5);
         let uv = (floor(texel) + f) / source_size;
         color = textureSample(src, linear_sampler, uv);
     } else {
-        color = textureSample(src, nearest_sampler, in.uv);
+        color = textureSample(src, nearest_sampler, texel / source_size);
     }
     if (params.srgb_target == 1u) {
         color = vec4<f32>(srgb_to_linear(color.rgb), 1.0);

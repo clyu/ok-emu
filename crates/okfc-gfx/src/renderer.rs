@@ -17,10 +17,14 @@ use std::ffi::{CStr, c_char};
 use ash::vk;
 use thiserror::Error;
 
-use crate::layout::{Rect, SOURCE_HEIGHT, SOURCE_WIDTH, Scale, picture_rect};
+use crate::layout::{
+    DEFAULT_OVERSCAN, MAX_OVERSCAN, Rect, SOURCE_HEIGHT, SOURCE_WIDTH, Scale, picture_rect, visible_lines,
+};
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const FRAME_BYTES: u64 = (SOURCE_WIDTH * SOURCE_HEIGHT * 2) as u64;
+/// Size of the present shader's immediate parameters (`Params` in present.wgsl).
+const PUSH_BYTES: usize = 24;
 const PALETTE_ENTRIES: usize = 512;
 
 static DECODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/decode.spv"));
@@ -70,6 +74,8 @@ pub struct RendererConfig {
     pub scale: Scale,
     /// Apply the NTSC 8:7 pixel aspect ratio.
     pub ntsc_aspect: bool,
+    /// Lines hidden at the top and at the bottom of the picture (at most [`MAX_OVERSCAN`]).
+    pub overscan: u32,
     /// Enable `VK_LAYER_KHRONOS_validation` if it is installed.
     pub validation: bool,
 }
@@ -81,6 +87,7 @@ impl Default for RendererConfig {
             filter: Filter::SharpBilinear,
             scale: Scale::Fit,
             ntsc_aspect: true,
+            overscan: DEFAULT_OVERSCAN,
             validation: std::env::var_os("OKFC_VK_VALIDATION").is_some(),
         }
     }
@@ -571,7 +578,8 @@ impl Renderer {
             self.decode_pipeline = pipelines[0];
             d.destroy_shader_module(decode_module, None);
 
-            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).size(16)];
+            let push =
+                [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).size(PUSH_BYTES as u32)];
             self.present_pipeline_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(std::slice::from_ref(&self.present_layout))
@@ -807,7 +815,8 @@ impl Renderer {
                 FRAME_BYTES as usize,
             )
         };
-        let rect = picture_rect(extent.width, extent.height, self.config.scale, self.config.ntsc_aspect);
+        let rect =
+            picture_rect(extent.width, extent.height, self.config.scale, self.config.ntsc_aspect, self.config.overscan);
         let srgb_target = matches!(format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         self.record(cmd, f, image, view, extent, rect, srgb_target)?;
 
@@ -966,7 +975,7 @@ impl Renderer {
                 &[self.present_set],
                 &[],
             );
-            let mut push = [0u8; 16];
+            let mut push = [0u8; PUSH_BYTES];
             push[0..4].copy_from_slice(&rect.width.to_le_bytes());
             push[4..8].copy_from_slice(&rect.height.to_le_bytes());
             let filter = match self.config.filter {
@@ -975,6 +984,9 @@ impl Renderer {
             };
             push[8..12].copy_from_slice(&filter.to_le_bytes());
             push[12..16].copy_from_slice(&u32::from(srgb_target).to_le_bytes());
+            let overscan = self.config.overscan.min(MAX_OVERSCAN);
+            push[16..20].copy_from_slice(&(overscan as f32).to_le_bytes());
+            push[20..24].copy_from_slice(&(visible_lines(overscan) as f32).to_le_bytes());
             d.cmd_push_constants(cmd, self.present_pipeline_layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
             d.cmd_draw(cmd, 3, 1, 0, 0);
             d.cmd_end_rendering(cmd);

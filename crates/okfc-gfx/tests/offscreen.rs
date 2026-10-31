@@ -12,7 +12,10 @@ fn frame() -> Vec<u16> {
 }
 
 fn renderer(w: u32, h: u32, filter: Filter, scale: Scale, ntsc: bool) -> Option<Renderer> {
-    let config = RendererConfig { filter, scale, ntsc_aspect: ntsc, ..RendererConfig::default() };
+    renderer_with(w, h, RendererConfig { filter, scale, ntsc_aspect: ntsc, overscan: 0, ..RendererConfig::default() })
+}
+
+fn renderer_with(w: u32, h: u32, config: RendererConfig) -> Option<Renderer> {
     match Renderer::new_offscreen(w, h, config) {
         Ok(r) => Some(r),
         Err(e) => {
@@ -73,4 +76,29 @@ fn sharp_bilinear_with_ntsc_aspect_renders() {
     let p = palette()[0x30];
     assert_eq!(center, [p[0], p[1], p[2], 255]);
     assert_eq!(&rgba[(480 * 1280) * 4..(480 * 1280) * 4 + 4], [0, 0, 0, 255]);
+}
+
+#[test]
+fn overscan_hides_the_top_and_bottom_lines() {
+    assert_eq!(RendererConfig::default().overscan, 8, "overscan crop is on by default");
+    let config = RendererConfig {
+        filter: Filter::Nearest,
+        scale: Scale::Stretch,
+        ntsc_aspect: false,
+        ..RendererConfig::default()
+    };
+    let Some(mut r) = renderer_with(256, 224, config) else { return };
+    let pal = palette();
+    r.set_palette(&pal);
+    let frame = frame();
+    r.draw(&frame).unwrap();
+    let rgba = r.read_offscreen().unwrap();
+    // Output line y shows source line y + 8, pixel for pixel.
+    for y in 0..224usize {
+        for x in 0..256usize {
+            let [cr, cg, cb] = pal[usize::from(frame[(y + 8) * 256 + x])];
+            let i = (y * 256 + x) * 4;
+            assert_eq!(&rgba[i..i + 4], [cr, cg, cb, 0xFF], "output ({x}, {y})");
+        }
+    }
 }

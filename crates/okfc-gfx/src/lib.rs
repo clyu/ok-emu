@@ -8,5 +8,5 @@ pub mod layout;
 mod renderer;
 
 pub use ash;
-pub use layout::{Rect, Scale, picture_rect};
+pub use layout::{DEFAULT_OVERSCAN, MAX_OVERSCAN, Rect, Scale, picture_rect, visible_lines, window_size};
 pub use renderer::{Filter, GfxError, PresentMode, Renderer, RendererConfig};
