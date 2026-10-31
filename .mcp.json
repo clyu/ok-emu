@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "okfc": {
+      "type": "http",
+      "url": "http://127.0.0.1:6502/mcp"
+    },
+    "okfc-headless": {
+      "type": "stdio",
+      "command": "./target/release/okfc",
+      "args": ["run", "--headless", "--mcp", "stdio"]
+    }
+  }
+}
