@@ -33,6 +33,8 @@ struct BlockMeta {
     key: BlockKey,
     /// Offset of the block's entry in the code cache.
     entry: usize,
+    /// Size of the block's code (including its cold thunks).
+    len: usize,
     max_cycles: u32,
     /// Link slots currently pointing at this block.
     incoming: Vec<u32>,
@@ -110,6 +112,20 @@ impl X64Jit {
 
     pub fn stats(&self) -> JitStats {
         JitStats { fastmem_faults: self.faults.faults(), ..self.stats }
+    }
+
+    /// Host address and machine code of the block compiled for `pc` under the current
+    /// memory mapping, if any.
+    pub fn host_code(&self, nes: &Nes, pc: u16) -> Option<(u64, Vec<u8>)> {
+        let (region, offset) = nes.bus.arena.resolve(pc)?;
+        let key = BlockKey { pc, region, offset: offset as u32 };
+        let index = (*self.blocks.get(&key)?)?;
+        let m = &self.meta[index];
+        let addr = self.code.rx_base() + m.entry;
+        // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the mapped,
+        // readable RX view of the code cache.
+        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, m.len) }.to_vec();
+        Some((addr as u64, bytes))
     }
 
     /// Discard all compiled code.
@@ -266,7 +282,13 @@ impl X64Jit {
             self.links.push(LinkSlot { epoch_imm: start + epoch_imm, jmp: start + jmp, target });
         }
         let index = self.meta.len();
-        self.meta.push(BlockMeta { key: ir.key, entry: start, max_cycles: ir.max_cycles, incoming: Vec::new() });
+        self.meta.push(BlockMeta {
+            key: ir.key,
+            entry: start,
+            len: emitted.code.len(),
+            max_cycles: ir.max_cycles,
+            incoming: Vec::new(),
+        });
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
         if self.config.chaining {
@@ -312,4 +334,21 @@ impl X64Jit {
             *fast = FastEntry::default();
         }
     }
+}
+
+/// Intel-syntax listing of x86-64 machine code located at `addr`.
+pub fn disassemble(addr: u64, code: &[u8]) -> Vec<String> {
+    use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter};
+    let mut decoder = Decoder::with_ip(64, code, addr, DecoderOptions::NONE);
+    let mut formatter = IntelFormatter::new();
+    let mut insn = Instruction::default();
+    let mut out = Vec::new();
+    let mut text = String::new();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut insn);
+        text.clear();
+        formatter.format(&insn, &mut text);
+        out.push(format!("{:012X}  {text}", insn.ip()));
+    }
+    out
 }

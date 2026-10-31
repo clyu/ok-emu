@@ -59,6 +59,28 @@ pub struct JitStats {
     pub flushes: u64,
 }
 
+/// What the JIT knows about the code at one guest address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockInfo {
+    /// Guest instructions of the block, one listing line each.
+    pub guest: Vec<String>,
+    /// Worst-case cycle count.
+    pub max_cycles: u32,
+    /// The code lives in writable memory and is revalidated on entry.
+    pub self_check: bool,
+    /// Generated code, if the block is currently compiled.
+    pub host: Option<HostCode>,
+}
+
+/// Generated machine code of a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCode {
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+    /// Host disassembly, one instruction per line.
+    pub listing: Vec<String>,
+}
+
 /// The JIT execution engine.
 #[derive(Debug)]
 pub struct Jit {
@@ -112,6 +134,34 @@ impl Jit {
     pub fn flush(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.flush();
+    }
+
+    /// Describe the block starting at `pc`: the guest instructions the frontend would
+    /// compile and, when it is compiled, the generated host code. `None` if the code at `pc`
+    /// is not compilable (e.g. it is I/O or starts with an interpreted instruction).
+    pub fn block_info(&self, nes: &Nes, pc: u16) -> Option<BlockInfo> {
+        let ir = frontend::build_block(&nes.bus.arena, pc)?;
+        let guest = ir
+            .insns
+            .iter()
+            .map(|i| {
+                let bytes: Vec<String> =
+                    i.d.bytes[..usize::from(i.d.size())].iter().map(|b| format!("{b:02X}")).collect();
+                let mut line = format!("{:04X}  {:<9} {}", i.pc(), bytes.join(" "), i.d.text());
+                if i.mem != frontend::MemClass::None {
+                    line.push_str(&format!("  ; {:?}", i.mem));
+                }
+                line
+            })
+            .collect();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let host = self.inner.host_code(nes, pc).map(|(addr, bytes)| {
+            let listing = x64::disassemble(addr, &bytes);
+            HostCode { addr, bytes, listing }
+        });
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let host = None;
+        Some(BlockInfo { guest, max_cycles: ir.max_cycles, self_check: ir.self_check, host })
     }
 
     /// Counters.

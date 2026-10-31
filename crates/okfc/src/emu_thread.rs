@@ -1,27 +1,44 @@
-//! The emulation thread: owns the console and the CPU engine, runs frames at the console's
-//! frame rate, publishes finished frames and feeds the audio stream with dynamic rate control.
+//! The emulation thread: owns the session (console, engine, debugger), runs frames at the
+//! console's frame rate, executes MCP jobs, publishes finished frames and feeds the audio
+//! stream with dynamic rate control.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use okfc_core::ppu::{HEIGHT, WIDTH};
-use okfc_emu::Emulator;
+use okfc_emu::{RunOutcome, Session};
 
 use crate::sdl::AudioOut;
 
-/// Requests from the UI (and later the MCP server).
-#[derive(Debug)]
+/// Requests from the UI and the MCP server.
 pub enum Command {
     TogglePause,
     Reset,
     PowerCycle,
-    SaveState(PathBuf),
-    LoadState(PathBuf),
+    /// Save to / load from the ROM's state slot.
+    SaveState,
+    LoadState,
     FastForward(bool),
+    /// Run arbitrary work on the session (MCP tool calls).
+    Job(okfc_mcp::Job),
     Quit,
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::TogglePause => f.write_str("TogglePause"),
+            Command::Reset => f.write_str("Reset"),
+            Command::PowerCycle => f.write_str("PowerCycle"),
+            Command::SaveState => f.write_str("SaveState"),
+            Command::LoadState => f.write_str("LoadState"),
+            Command::FastForward(on) => write!(f, "FastForward({on})"),
+            Command::Job(_) => f.write_str("Job"),
+            Command::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// The most recent finished frame.
@@ -38,10 +55,12 @@ pub struct Shared {
     pub frame: Mutex<FrameSlot>,
     pub paused: AtomicBool,
     pub running: AtomicBool,
-    /// Emulated frames (for the FPS counter).
+    /// Frames emulated in real time (for the FPS counter).
     pub frames: AtomicU64,
     /// Status message for the window title (e.g. "state saved").
     pub message: Mutex<Option<(String, Instant)>>,
+    /// ROM name and engine for the window title.
+    pub title: Mutex<String>,
 }
 
 impl Shared {
@@ -53,6 +72,7 @@ impl Shared {
             running: AtomicBool::new(true),
             frames: AtomicU64::new(0),
             message: Mutex::new(None),
+            title: Mutex::new(String::new()),
         })
     }
 
@@ -67,9 +87,11 @@ impl Shared {
 const AUDIO_TARGET_SECS: f64 = 0.05;
 /// Maximum playback-rate adjustment for dynamic rate control.
 const MAX_RATE_ADJUST: f64 = 0.005;
+/// NTSC frame rate, used while no ROM is loaded.
+const NTSC_FRAME_RATE: f64 = 60.098_8;
 
 pub struct EmuThread {
-    pub emu: Emulator,
+    pub session: Session,
     pub audio: Option<AudioOut>,
     pub shared: Arc<Shared>,
     pub commands: Receiver<Command>,
@@ -77,16 +99,25 @@ pub struct EmuThread {
     pub exit_after: Option<u64>,
 }
 
+/// Loop state of the emulation thread.
+#[derive(Debug)]
+struct Pacing {
+    frame_time: Duration,
+    next: Instant,
+    fast_forward: bool,
+    generation: u64,
+}
+
 impl EmuThread {
     pub fn run(mut self) {
-        let frame_time = Duration::from_secs_f64(1.0 / self.emu.nes.bus.timing.frame_rate());
-        let mut next = Instant::now();
-        let mut fast_forward = false;
+        let mut pacing =
+            Pacing { frame_time: Duration::ZERO, next: Instant::now(), fast_forward: false, generation: u64::MAX };
+        self.sync(&mut pacing);
         let mut count = 0u64;
         while self.shared.running.load(Ordering::Relaxed) {
             // Commands.
-            let paused = self.shared.paused.load(Ordering::Relaxed);
-            let cmd = if paused {
+            let idle = self.session.paused || self.session.emu.is_none();
+            let cmd = if idle {
                 match self.commands.recv_timeout(Duration::from_millis(50)) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -96,70 +127,23 @@ impl EmuThread {
                 self.commands.try_recv().ok()
             };
             if let Some(cmd) = cmd {
-                match cmd {
-                    Command::TogglePause => {
-                        let now_paused = !self.shared.paused.load(Ordering::Relaxed);
-                        self.shared.paused.store(now_paused, Ordering::Relaxed);
-                        self.shared.notify(if now_paused { "paused" } else { "resumed" });
-                        next = Instant::now();
-                    }
-                    Command::Reset => {
-                        self.emu.reset();
-                        self.shared.notify("reset");
-                    }
-                    Command::PowerCycle => {
-                        self.emu.power_cycle();
-                        self.shared.notify("power cycle");
-                    }
-                    Command::SaveState(path) => {
-                        let result = path
-                            .parent()
-                            .map_or(Ok(()), std::fs::create_dir_all)
-                            .and_then(|()| std::fs::write(&path, self.emu.save_state()));
-                        match result {
-                            Ok(()) => self.shared.notify(format!("state saved to {}", path.display())),
-                            Err(e) => self.shared.notify(format!("save failed: {e}")),
-                        }
-                    }
-                    Command::LoadState(path) => {
-                        let result = std::fs::read(&path)
-                            .map_err(|e| e.to_string())
-                            .and_then(|data| self.emu.load_state(&data).map_err(|e| e.to_string()));
-                        match result {
-                            Ok(()) => {
-                                if let Some(a) = &self.audio {
-                                    a.clear();
-                                }
-                                self.shared.notify("state loaded");
-                            }
-                            Err(e) => self.shared.notify(format!("load failed: {e}")),
-                        }
-                    }
-                    Command::FastForward(on) => {
-                        fast_forward = on;
-                        next = Instant::now();
-                    }
-                    Command::Quit => break,
+                if !self.handle(cmd, &mut pacing) {
+                    break;
                 }
                 continue;
             }
-            if paused {
+            if idle {
                 continue;
             }
 
             // One frame.
-            self.emu.nes.set_buttons(0, self.shared.buttons[0].load(Ordering::Relaxed));
-            self.emu.nes.set_buttons(1, self.shared.buttons[1].load(Ordering::Relaxed));
-            self.emu.run_frame();
-            {
-                let mut slot = self.shared.frame.lock().unwrap();
-                slot.pixels.copy_from_slice(self.emu.nes.frame_buffer());
-                slot.seq += 1;
-            }
+            self.session.pads = [0, 1].map(|p| self.shared.buttons[p].load(Ordering::Relaxed));
+            let Ok(out) = self.session.run_frame() else { continue };
+            self.publish_frame();
             self.shared.frames.fetch_add(1, Ordering::Relaxed);
-            let samples = self.emu.nes.take_audio();
+            let samples = self.session.emu.as_mut().map(|e| e.nes.take_audio()).unwrap_or_default();
             if let Some(audio) = &self.audio
-                && !fast_forward
+                && !pacing.fast_forward
             {
                 audio.push(&samples);
                 // Dynamic rate control: nudge the playback rate to keep the queue near the
@@ -168,38 +152,141 @@ impl EmuThread {
                 let error = ((audio.queued() as f64 - target) / target).clamp(-1.0, 1.0);
                 audio.set_ratio((1.0 + error * MAX_RATE_ADJUST) as f32);
             }
+            match out {
+                RunOutcome::Break(b) => {
+                    self.shared.notify(format!("breakpoint #{} at ${:04X}", b.breakpoint, b.pc));
+                    self.sync(&mut pacing);
+                }
+                RunOutcome::Jammed => {
+                    self.shared.notify("CPU jammed");
+                    self.sync(&mut pacing);
+                }
+                _ => {}
+            }
             count += 1;
             if self.exit_after.is_some_and(|n| count >= n) {
                 break;
             }
 
             // Pacing.
-            if fast_forward {
-                next = Instant::now();
+            if pacing.fast_forward {
+                pacing.next = Instant::now();
                 continue;
             }
-            next += frame_time;
+            pacing.next += pacing.frame_time;
             let now = Instant::now();
-            if now > next + Duration::from_millis(100) {
-                next = now; // We fell behind (e.g. a stall); don't try to catch up.
-            } else if next > now {
-                let wait = next - now;
+            if now > pacing.next + Duration::from_millis(100) {
+                pacing.next = now; // We fell behind (e.g. a stall); don't try to catch up.
+            } else if pacing.next > now {
+                let wait = pacing.next - now;
                 if wait > Duration::from_millis(2) {
                     std::thread::sleep(wait - Duration::from_millis(1));
                 }
-                while Instant::now() < next {
+                while Instant::now() < pacing.next {
                     std::thread::yield_now();
                 }
             }
         }
         self.shared.running.store(false, Ordering::Relaxed);
     }
+
+    /// Execute one command; `false` means quit.
+    fn handle(&mut self, cmd: Command, pacing: &mut Pacing) -> bool {
+        let s = &mut self.session;
+        match cmd {
+            Command::TogglePause => {
+                s.paused = !s.paused;
+                if !s.paused {
+                    s.last_stop = None;
+                }
+                self.shared.notify(if s.paused { "paused" } else { "resumed" });
+                pacing.next = Instant::now();
+            }
+            Command::Reset => {
+                if let Some(emu) = &mut s.emu {
+                    emu.reset();
+                    self.shared.notify("reset");
+                }
+            }
+            Command::PowerCycle => {
+                if let Some(emu) = &mut s.emu {
+                    emu.power_cycle();
+                    self.shared.notify("power cycle");
+                }
+            }
+            Command::SaveState => {
+                let (Some(path), Some(emu)) = (s.state_path(), &s.emu) else { return true };
+                let result = path
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::write(&path, emu.save_state()));
+                match result {
+                    Ok(()) => self.shared.notify(format!("state saved to {}", path.display())),
+                    Err(e) => self.shared.notify(format!("save failed: {e}")),
+                }
+            }
+            Command::LoadState => {
+                let (Some(path), Some(emu)) = (s.state_path(), &mut s.emu) else { return true };
+                let result = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|data| emu.load_state(&data).map_err(|e| e.to_string()));
+                match result {
+                    Ok(()) => {
+                        if let Some(a) = &self.audio {
+                            a.clear();
+                        }
+                        self.publish_frame();
+                        self.shared.notify("state loaded");
+                    }
+                    Err(e) => self.shared.notify(format!("load failed: {e}")),
+                }
+            }
+            Command::FastForward(on) => {
+                pacing.fast_forward = on;
+                pacing.next = Instant::now();
+            }
+            Command::Job(job) => {
+                job(s);
+                // Audio produced while a job ran frames would arrive as a burst; drop it.
+                if let Some(emu) = &mut s.emu {
+                    emu.nes.take_audio();
+                }
+                self.publish_frame();
+                self.sync(pacing);
+                pacing.next = Instant::now();
+            }
+            Command::Quit => return false,
+        }
+        self.shared.paused.store(self.session.paused, Ordering::Relaxed);
+        true
+    }
+
+    /// Mirror session state into `Shared` and the pacing parameters.
+    fn sync(&mut self, pacing: &mut Pacing) {
+        self.shared.paused.store(self.session.paused, Ordering::Relaxed);
+        if pacing.generation != self.session.generation {
+            pacing.generation = self.session.generation;
+            let rate = self.session.emu.as_ref().map_or(NTSC_FRAME_RATE, |e| e.nes.bus.timing.frame_rate());
+            pacing.frame_time = Duration::from_secs_f64(1.0 / rate);
+            let engine = self.session.emu.as_ref().map_or("none", |e| e.engine().name());
+            let rom = self.session.rom_name();
+            *self.shared.title.lock().unwrap() =
+                if rom.is_empty() { "no ROM".into() } else { format!("{rom} [{engine}]") };
+        }
+    }
+
+    fn publish_frame(&self) {
+        if let Some(emu) = &self.session.emu {
+            let mut slot = self.shared.frame.lock().unwrap();
+            slot.pixels.copy_from_slice(emu.nes.frame_buffer());
+            slot.seq += 1;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use okfc_core::cart::Cartridge;
 
     fn wait_until(what: &str, f: impl Fn() -> bool) {
         let start = Instant::now();
@@ -210,32 +297,29 @@ mod tests {
     }
 
     #[test]
-    fn commands_save_load_pause_and_quit() {
+    fn commands_save_load_pause_jobs_and_quit() {
         let rom = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/roms/external/visual/other/nestest.nes");
         if !std::path::Path::new(rom).exists() {
             eprintln!("skipping: {rom} not found (run scripts/fetch-test-roms.sh)");
             return;
         }
-        let cart = Cartridge::load(rom).unwrap();
+        let data = std::env::temp_dir().join(format!("okfc-test-{}", std::process::id()));
+        let mut session = Session::new(okfc_emu::EngineKind::Jit, Some(data.clone()));
+        session.load_rom(std::path::Path::new(rom)).unwrap();
+        let state = session.state_path().unwrap();
         let shared = Shared::new();
         let (tx, rx) = std::sync::mpsc::channel();
-        let emu = EmuThread {
-            emu: Emulator::new(&cart, okfc_emu::EngineKind::Jit).unwrap(),
-            audio: None,
-            shared: shared.clone(),
-            commands: rx,
-            exit_after: None,
-        };
+        let emu = EmuThread { session, audio: None, shared: shared.clone(), commands: rx, exit_after: None };
         let handle = std::thread::spawn(move || emu.run());
 
         tx.send(Command::FastForward(true)).unwrap();
         wait_until("30 frames", || shared.frames.load(Ordering::Relaxed) >= 30);
         assert!(shared.frame.lock().unwrap().seq >= 30);
+        assert_eq!(*shared.title.lock().unwrap(), "nestest [jit]");
 
-        let path = std::env::temp_dir().join(format!("okfc-test-{}.okst", std::process::id()));
-        tx.send(Command::SaveState(path.clone())).unwrap();
-        wait_until("save", || path.exists());
-        tx.send(Command::LoadState(path.clone())).unwrap();
+        tx.send(Command::SaveState).unwrap();
+        wait_until("save", || state.exists());
+        tx.send(Command::LoadState).unwrap();
         wait_until("load", || shared.message.lock().unwrap().as_ref().is_some_and(|(m, _)| m == "state loaded"));
 
         tx.send(Command::TogglePause).unwrap();
@@ -244,12 +328,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(shared.frames.load(Ordering::Relaxed), frozen, "no frames while paused");
 
+        // Jobs run while paused and can resume execution.
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        tx.send(Command::Job(Box::new(move |s: &mut Session| {
+            let before = s.emu.as_ref().unwrap().nes.bus.ppu.frame;
+            s.run_frame().unwrap();
+            rtx.send(s.emu.as_ref().unwrap().nes.bus.ppu.frame - before).unwrap();
+            s.paused = false;
+        })))
+        .unwrap();
+        assert_eq!(rrx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+        wait_until("resume", || !shared.paused.load(Ordering::Relaxed));
+        wait_until("frames after resume", || shared.frames.load(Ordering::Relaxed) > frozen);
+
         tx.send(Command::Quit).unwrap();
         handle.join().unwrap();
         assert!(!shared.running.load(Ordering::Relaxed));
-
-        let mut fresh = okfc_core::Nes::new(&cart).unwrap();
-        fresh.load_state(&std::fs::read(&path).unwrap()).unwrap();
-        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&data).ok();
     }
 }

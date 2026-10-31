@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::expr::{Expr, ExprEnv, Reg};
 
 /// What a breakpoint reacts to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum BreakKind {
     /// Instruction fetch at the address.

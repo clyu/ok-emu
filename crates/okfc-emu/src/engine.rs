@@ -4,7 +4,7 @@ use okfc_core::Nes;
 use okfc_jit::{Jit, JitConfig, JitStats};
 
 /// Which engine to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
     /// Cycle-exact interpreter.

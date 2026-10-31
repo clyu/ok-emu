@@ -88,8 +88,8 @@ enum Command {
     },
     /// Run a ROM (in a window unless --headless).
     Run {
-        /// iNES / NES 2.0 ROM file.
-        rom: PathBuf,
+        /// iNES / NES 2.0 ROM file (optional with --mcp: load one with the load_rom tool).
+        rom: Option<PathBuf>,
         /// Run without a window.
         #[arg(long)]
         headless: bool,
@@ -130,6 +130,11 @@ enum Command {
         /// CPU execution engine.
         #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
         engine: EngineKind,
+        /// Serve MCP: `stdio` (headless: the client launches okfc and talks over
+        /// stdin/stdout; starts paused) or `http[:PORT]` (http://127.0.0.1:PORT/mcp, default
+        /// port 6502).
+        #[arg(long, value_name = "TRANSPORT")]
+        mcp: Option<okfc_mcp::Transport>,
     },
     /// Run frames headlessly as fast as possible and report emulation speed.
     Bench {
@@ -151,6 +156,24 @@ fn parse_hex16(s: &str) -> Result<u16, String> {
 
 fn load_cart(rom: &Path) -> anyhow::Result<Cartridge> {
     Cartridge::load(rom).with_context(|| format!("failed to load {}", rom.display()))
+}
+
+/// Headless MCP server: emulation thread plus the server on this thread. Starts paused so
+/// the client controls every frame.
+fn serve_headless(
+    rom: Option<&Path>,
+    engine: okfc_emu::EngineKind,
+    cheats: &[String],
+    transport: okfc_mcp::Transport,
+) -> anyhow::Result<()> {
+    let mut session = app::open_session(rom, engine, cheats)?;
+    session.paused = true;
+    let shared = emu_thread::Shared::new();
+    let (tx, emu) = app::spawn_emu(session, None, &shared, None)?;
+    let result = okfc_mcp::serve(app::mcp_handle(&tx), transport, okfc_mcp::ctrl_c());
+    let _ = tx.send(emu_thread::Command::Quit);
+    emu.join().map_err(|_| anyhow::anyhow!("emulation thread panicked"))?;
+    result
 }
 
 fn main() -> anyhow::Result<()> {
@@ -209,7 +232,11 @@ fn main() -> anyhow::Result<()> {
             wav,
             presses,
             engine,
+            mcp,
         } => {
+            if headless && let Some(transport) = mcp {
+                return serve_headless(rom.as_deref(), engine.into(), &cheats, transport);
+            }
             if !headless {
                 let renderer = okfc_gfx::RendererConfig {
                     present_mode: match present {
@@ -236,8 +263,10 @@ fn main() -> anyhow::Result<()> {
                     fullscreen,
                     exit_after: exit_after_frames,
                     cheats,
+                    mcp,
                 });
             }
+            let rom = rom.context("a ROM is required")?;
             let cart = load_cart(&rom)?;
             let mut emu = Emulator::new(&cart, engine.into())?;
             for code in &cheats {

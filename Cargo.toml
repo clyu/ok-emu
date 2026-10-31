@@ -40,6 +40,18 @@ proptest = "1"
 ash = "0.38"
 naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 sdl3-sys = { version = "0.5.12", features = ["use-pkg-config", "use-ash-v0-38"] }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel"] }
+rmcp = { version = "3.8", default-features = false, features = [
+    "server",
+    "macros",
+    "base64",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-std", "signal", "time"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
+schemars = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -3,12 +3,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use okfc_core::cart::Cartridge;
+use okfc_core::palette::{self, PaletteParams};
 use okfc_core::ppu::{HEIGHT, WIDTH};
+use okfc_core::system::DEFAULT_SAMPLE_RATE;
 use okfc_gfx::{Renderer, RendererConfig};
 use sdl3_sys::events::*;
 use sdl3_sys::gamepad::{SDL_GamepadAxis, SDL_GamepadButton};
@@ -18,12 +19,14 @@ use sdl3_sys::scancode::*;
 use crate::emu_thread::{Command, EmuThread, Shared};
 use crate::input::InputState;
 use crate::sdl::{AudioOut, Gamepad, Sdl, Window};
-use okfc_emu::{Cheat, Emulator, EngineKind};
+use okfc_emu::{EngineKind, Session};
+use okfc_mcp::{EmuHandle, Transport};
 
 /// Options for the windowed frontend.
 #[derive(Debug, Clone)]
 pub struct GuiOptions {
-    pub rom: PathBuf,
+    /// ROM to start with (required unless an MCP server can load one).
+    pub rom: Option<PathBuf>,
     pub engine: EngineKind,
     pub renderer: RendererConfig,
     pub fullscreen: bool,
@@ -31,56 +34,51 @@ pub struct GuiOptions {
     pub exit_after: Option<u64>,
     /// Cheat codes enabled for this session (in addition to the saved ones).
     pub cheats: Vec<String>,
+    /// Also serve MCP (on a background thread).
+    pub mcp: Option<Transport>,
 }
 
-/// `$XDG_DATA_HOME/okfc` (or `~/.local/share/okfc`).
-pub fn data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("okfc")
-}
-
-/// Where save states for a ROM live: `<data>/states/<sha1>.okst`.
-fn state_path(sha1_hex: &str) -> PathBuf {
-    data_dir().join("states").join(format!("{sha1_hex}.okst"))
-}
-
-/// Where the cheat list of a ROM lives: `<data>/cheats/<sha1>.json`.
-pub fn cheats_path(sha1_hex: &str) -> PathBuf {
-    data_dir().join("cheats").join(format!("{sha1_hex}.json"))
-}
-
-/// Load the saved cheat list of a ROM, if any.
-pub fn load_saved_cheats(emu: &mut Emulator, sha1_hex: &str) {
-    let path = cheats_path(sha1_hex);
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
-    match serde_json::from_str::<Vec<Cheat>>(&text) {
-        Ok(list) => {
-            let n = list.len();
-            match emu.set_cheats(list) {
-                Ok(()) => tracing::info!("loaded {n} cheats from {}", path.display()),
-                Err(e) => tracing::warn!("cannot apply cheats from {}: {e}", path.display()),
-            }
+/// A session with the ROM (and command-line cheats) loaded, if one was given.
+pub fn open_session(rom: Option<&Path>, engine: EngineKind, cheats: &[String]) -> anyhow::Result<Session> {
+    let mut session = Session::new(engine, Some(okfc_emu::paths::data_dir()));
+    if let Some(rom) = rom {
+        session.load_rom(rom)?;
+        for code in cheats {
+            session.emu()?.add_cheat(code, "").with_context(|| format!("bad cheat '{code}'"))?;
         }
-        Err(e) => tracing::warn!("ignoring {}: {e}", path.display()),
+    } else if !cheats.is_empty() {
+        anyhow::bail!("--cheat needs a ROM");
     }
+    Ok(session)
+}
+
+/// Start the emulation thread for `session`; returns the command sender and its handle.
+pub fn spawn_emu(
+    session: Session,
+    audio: Option<AudioOut>,
+    shared: &Arc<Shared>,
+    exit_after: Option<u64>,
+) -> anyhow::Result<(mpsc::Sender<Command>, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel();
+    let emu = EmuThread { session, audio, shared: shared.clone(), commands: rx, exit_after };
+    let handle = std::thread::Builder::new().name("emu".into()).spawn(move || emu.run())?;
+    Ok((tx, handle))
+}
+
+/// An MCP handle that delivers jobs to the emulation thread.
+pub fn mcp_handle(tx: &mpsc::Sender<Command>) -> EmuHandle {
+    let tx = tx.clone();
+    EmuHandle::new(move |job| tx.send(Command::Job(job)).is_ok())
 }
 
 const HELP: &str = "keys: arrows/Z/X/Enter/RShift = pad, P pause, Tab fast-forward, Ctrl+R reset, \
                     Ctrl+Shift+R power cycle, F5 save, F8 load, F11/Alt+Enter fullscreen, Esc quit";
 
 pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
-    let cart = Cartridge::load(&opts.rom).with_context(|| format!("failed to load {}", opts.rom.display()))?;
-    let mut emu = Emulator::new(&cart, opts.engine)?;
-    load_saved_cheats(&mut emu, &cart.sha1_hex());
-    for code in &opts.cheats {
-        emu.add_cheat(code, "").with_context(|| format!("bad cheat '{code}'"))?;
+    if opts.rom.is_none() && opts.mcp.is_none() {
+        anyhow::bail!("a ROM is required (or start an MCP server with --mcp to load one later)");
     }
-    let engine_name = emu.engine().name();
-    let rom_name = opts.rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let state_file = state_path(&cart.sha1_hex());
+    let session = open_session(opts.rom.as_deref(), opts.engine, &opts.cheats)?;
 
     let sdl = Sdl::init()?;
     tracing::info!(driver = %sdl.video_driver(), "SDL video");
@@ -94,9 +92,9 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     let mut renderer =
         Renderer::new_windowed(&extensions, |_, instance| window.create_vulkan_surface(instance), w, h, opts.renderer)?;
     tracing::info!(device = renderer.device_name(), "renderer ready");
-    renderer.set_palette(emu.palette());
+    renderer.set_palette(&palette::generate(&PaletteParams::default()));
 
-    let audio = match AudioOut::open(&sdl, emu.nes.bus.apu.sample_rate()) {
+    let audio = match AudioOut::open(&sdl, DEFAULT_SAMPLE_RATE) {
         Ok(a) => Some(a),
         Err(e) => {
             tracing::warn!("no audio: {e}");
@@ -105,9 +103,16 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     };
 
     let shared = Shared::new();
-    let (tx, rx) = mpsc::channel();
-    let emu = EmuThread { emu, audio, shared: shared.clone(), commands: rx, exit_after: opts.exit_after };
-    let emu_handle = std::thread::Builder::new().name("emu".into()).spawn(move || emu.run())?;
+    let (tx, emu_handle) = spawn_emu(session, audio, &shared, opts.exit_after)?;
+    if let Some(transport) = opts.mcp {
+        let handle = mcp_handle(&tx);
+        // The server lives as long as the process; it stops when the window closes.
+        std::thread::Builder::new().name("mcp".into()).spawn(move || {
+            if let Err(e) = okfc_mcp::serve(handle, transport, std::future::pending()) {
+                tracing::error!("MCP server failed: {e:#}");
+            }
+        })?;
+    }
     eprintln!("{HELP}");
 
     let mut input = InputState::default();
@@ -153,8 +158,8 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
                         SDL_SCANCODE_P | SDL_SCANCODE_PAUSE => send(Command::TogglePause),
                         SDL_SCANCODE_R if ctrl && shift => send(Command::PowerCycle),
                         SDL_SCANCODE_R if ctrl => send(Command::Reset),
-                        SDL_SCANCODE_F5 => send(Command::SaveState(state_file.clone())),
-                        SDL_SCANCODE_F8 => send(Command::LoadState(state_file.clone())),
+                        SDL_SCANCODE_F5 => send(Command::SaveState),
+                        SDL_SCANCODE_F8 => send(Command::LoadState),
                         SDL_SCANCODE_F11 => window.set_fullscreen(!window.is_fullscreen()),
                         SDL_SCANCODE_RETURN if alt => window.set_fullscreen(!window.is_fullscreen()),
                         _ => {}
@@ -213,7 +218,7 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
             let fps = (frames - frames_at_title) as f64 / title_at.elapsed().as_secs_f64();
             frames_at_title = frames;
             title_at = Instant::now();
-            let mut title = format!("OK-FC - {rom_name} - {fps:.1} fps [{engine_name}]");
+            let mut title = format!("OK-FC - {} - {fps:.1} fps", shared.title.lock().unwrap());
             if shared.paused.load(Ordering::Relaxed) {
                 title.push_str(" - paused");
             }

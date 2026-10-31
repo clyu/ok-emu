@@ -15,6 +15,7 @@ tracing.workspace = true
 [target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
 dynasmrt.workspace = true
 libc.workspace = true
+iced-x86.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

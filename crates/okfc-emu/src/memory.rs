@@ -5,11 +5,12 @@ use okfc_core::arena::Region;
 use serde::{Deserialize, Serialize};
 
 /// Address spaces the debugger can read and write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemSpace {
     /// CPU address space ($0000-$FFFF). Reads never have side effects; writes to RAM/ROM
     /// patch memory directly, writes to I/O registers are real bus writes.
+    #[default]
     Cpu,
     /// PPU address space ($0000-$3FFF).
     Ppu,
@@ -86,7 +87,7 @@ pub fn poke(nes: &mut Nes, space: MemSpace, addr: usize, value: u8) -> bool {
 }
 
 /// How a searched/watched value is stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ValueType {
     #[default]

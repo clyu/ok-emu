@@ -11,6 +11,9 @@ pub mod engine;
 pub mod expr;
 pub mod media;
 pub mod memory;
+pub mod paths;
+pub mod session;
+pub mod views;
 
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
@@ -24,6 +27,8 @@ pub use cheat::{Cheat, CheatEffect};
 pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger};
 pub use engine::{Engine, EngineKind};
 pub use memory::{Filter, MemSearch, MemSpace, ValueType, Watch};
+pub use okfc_jit::{BlockInfo, JitStats};
+pub use session::{Held, Session, Until};
 
 /// Facade errors.
 #[derive(Debug, Error)]
@@ -53,6 +58,8 @@ pub enum RunOutcome {
     Break(BreakInfo),
     /// The CPU executed a JAM opcode.
     Jammed,
+    /// The target of a run-until request was reached.
+    Reached,
 }
 
 /// One disassembled instruction.
@@ -93,6 +100,20 @@ impl Emulator {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Discard compiled code.
+    pub fn flush_code(&mut self) {
+        self.engine.flush();
+    }
+
+    /// What the JIT knows about the code at `pc` (`None` with the interpreter or for code
+    /// that is not compilable).
+    pub fn jit_block_info(&self, pc: u16) -> Option<BlockInfo> {
+        match &self.engine {
+            Engine::Jit(jit) => jit.block_info(&self.nes, pc),
+            Engine::Interp => None,
+        }
     }
 
     /// Switch engines (compiled code is discarded).
