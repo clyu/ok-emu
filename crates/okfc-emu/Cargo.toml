@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 okfc-core.workspace = true
+png.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

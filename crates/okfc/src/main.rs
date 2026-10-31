@@ -1,5 +1,7 @@
 //! OK-FC (Overkill FC) executable.
 
+mod headless;
+
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +34,26 @@ enum Command {
         /// Number of instructions to trace.
         #[arg(long, default_value_t = 100)]
         count: u64,
+    },
+    /// Run a ROM.
+    Run {
+        /// iNES / NES 2.0 ROM file.
+        rom: PathBuf,
+        /// Run without a window (the windowed frontend is not available yet).
+        #[arg(long)]
+        headless: bool,
+        /// Number of frames to run in headless mode.
+        #[arg(long, default_value_t = 600)]
+        frames: u64,
+        /// Save the last frame as a PNG file.
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        /// Record the audio as a 16-bit mono WAV file.
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        /// Hold controller-1 buttons, e.g. `start@60` or `a+right@100-160` (repeatable).
+        #[arg(long = "press", value_parser = headless::parse_press)]
+        presses: Vec<headless::Press>,
     },
     /// Run frames headlessly as fast as possible and report emulation speed.
     Bench {
@@ -92,6 +114,14 @@ fn main() -> anyhow::Result<()> {
                 nes.step();
             }
             out.flush()?;
+        }
+        Command::Run { rom, headless, frames, screenshot, wav, presses } => {
+            if !headless {
+                anyhow::bail!("the windowed frontend is not implemented yet; pass --headless");
+            }
+            let cart = load_cart(&rom)?;
+            let mut nes = Nes::new(&cart)?;
+            headless::run(&mut nes, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
         }
         Command::Bench { rom, frames } => {
             let cart = load_cart(&rom)?;

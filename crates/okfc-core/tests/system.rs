@@ -7,14 +7,18 @@ use okfc_core::savestate::SaveStateError;
 /// nestest.nes from the third-party test ROM set (see scripts/fetch-test-roms.sh).
 const NESTEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/roms/external/visual/other/nestest.nes");
 
-/// nestest in automation mode, or `None` (with a note) if the ROM is not available.
-fn nestest() -> Option<Nes> {
+/// The nestest cartridge, or `None` (with a note) if the ROM is not available.
+fn nestest_cart() -> Option<Cartridge> {
     if !std::path::Path::new(NESTEST).exists() {
         eprintln!("skipping: {NESTEST} not found (run scripts/fetch-test-roms.sh)");
         return None;
     }
-    let cart = Cartridge::load(NESTEST).unwrap();
-    let mut nes = Nes::new(&cart).unwrap();
+    Some(Cartridge::load(NESTEST).unwrap())
+}
+
+/// nestest in automation mode, or `None` if the ROM is not available.
+fn nestest() -> Option<Nes> {
+    let mut nes = Nes::new(&nestest_cart()?).unwrap();
     nes.cpu.pc = 0xC000;
     Some(nes)
 }
@@ -62,13 +66,15 @@ fn frames_have_ntsc_length() {
     // Align to a frame boundary first.
     nes.run_frame();
     let start = nes.cycles();
-    for _ in 0..10 {
+    // run_frame stops at an instruction boundary (up to ~7 cycles late), so average over
+    // many frames.
+    for _ in 0..100 {
         nes.run_frame();
     }
-    let per_frame = (nes.cycles() - start) as f64 / 10.0;
-    // 341 × 262 dots / 3 (the odd-frame dot skip arrives with the PPU).
-    assert!((per_frame - 29780.67).abs() < 1.0, "cycles per frame: {per_frame}");
-    assert_eq!(nes.bus.frame, 11);
+    let per_frame = (nes.cycles() - start) as f64 / 100.0;
+    // 341 × 262 dots / 3, minus half a dot on average when rendering skips odd-frame dots.
+    assert!((29780.3..29780.9).contains(&per_frame), "cycles per frame: {per_frame}");
+    assert_eq!(nes.frame_count(), 101);
 }
 
 #[test]
@@ -83,3 +89,25 @@ fn rom_is_write_protected_and_ram_is_mirrored() {
     // 16 KiB PRG-ROM is mirrored at $8000 and $C000.
     assert_eq!(nes.bus.peek(0x8123), nes.bus.peek(0xC123));
 }
+
+/// Run nestest's interactive menu, press Start to run all tests, and hash the final screen
+/// (which shows "OK" next to every test group).
+fn nestest_screen_hash() -> Option<String> {
+    use okfc_core::input::buttons;
+    let mut nes = Nes::new(&nestest_cart()?).unwrap();
+    for frame in 0..300u64 {
+        nes.set_buttons(0, if (60..=64).contains(&frame) { buttons::START } else { 0 });
+        nes.run_frame();
+    }
+    let bytes: Vec<u8> = nes.frame_buffer().iter().flat_map(|p| p.to_le_bytes()).collect();
+    Some(sha1_smol::Sha1::from(&bytes).digest().to_string())
+}
+
+#[test]
+fn nestest_screen_golden() {
+    let Some(hash) = nestest_screen_hash() else { return };
+    assert_eq!(hash, GOLDEN_NESTEST_SCREEN);
+}
+
+/// Hash of the "all tests OK" screen (verified visually against a PNG dump).
+const GOLDEN_NESTEST_SCREEN: &str = "b48815548a4aaa2e6c872c84948b9962c6c09a3a";

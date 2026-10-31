@@ -11,14 +11,16 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum EventKind {
-    /// End of the current video frame.
-    FrameEnd = 0,
+    /// PPU vblank start (NMI, end of frame) or vblank end.
+    Ppu = 0,
+    /// APU frame IRQ or DMC DMA.
+    Apu = 1,
 }
 
 impl EventKind {
     /// Number of event kinds.
-    pub const COUNT: usize = 1;
-    const ALL: [EventKind; Self::COUNT] = [EventKind::FrameEnd];
+    pub const COUNT: usize = 2;
+    const ALL: [EventKind; Self::COUNT] = [EventKind::Ppu, EventKind::Apu];
 }
 
 /// Time value meaning "not scheduled".
@@ -90,13 +92,15 @@ mod tests {
     fn schedule_and_pop() {
         let mut s = Scheduler::new();
         assert_eq!(s.next_time(), NEVER);
-        s.schedule(EventKind::FrameEnd, 100);
-        assert_eq!(s.next_time(), 100);
-        assert_eq!(s.pop_due(99), None);
-        assert_eq!(s.pop_due(100), Some((EventKind::FrameEnd, 100)));
+        s.schedule(EventKind::Ppu, 100);
+        s.schedule(EventKind::Apu, 50);
+        assert_eq!(s.next_time(), 50);
+        assert_eq!(s.pop_due(49), None);
+        assert_eq!(s.pop_due(100), Some((EventKind::Apu, 50)));
+        assert_eq!(s.pop_due(100), Some((EventKind::Ppu, 100)));
         assert_eq!(s.next_time(), NEVER);
-        s.schedule(EventKind::FrameEnd, 5);
-        s.cancel(EventKind::FrameEnd);
+        s.schedule(EventKind::Ppu, 5);
+        s.cancel(EventKind::Ppu);
         assert_eq!(s.pop_due(u64::MAX - 1), None);
     }
 }

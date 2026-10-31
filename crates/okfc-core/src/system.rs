@@ -1,19 +1,32 @@
-//! The whole console: CPU + system bus (fastmem arena, mapper, scheduler, I/O).
+//! The whole console: CPU + system bus (fastmem arena, mapper, PPU, APU, controllers,
+//! scheduler).
 
 use std::io;
 
 use thiserror::Error;
 
+use crate::apu::Apu;
 use crate::arena::{ATTR_READ, ATTR_WRITE, Access, Arena, ArenaLayout, Region};
 use crate::cart::Cartridge;
 use crate::clock::{Clock, ConsoleRegion, TimingParams};
 use crate::cpu::disasm::nestest_line;
 use crate::cpu::{Cpu, CpuBus};
+use crate::input::Controllers;
 use crate::mapper::{Mapper, MapperError};
-use crate::sched::{EventKind, Scheduler};
+use crate::ppu::Ppu;
+use crate::sched::{EventKind, NEVER, Scheduler};
 
 /// Size of the internal work RAM.
 pub const RAM_SIZE: usize = 0x800;
+/// Default audio sample rate.
+pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+/// CPU cycles stolen by a DMC sample fetch.
+const DMC_DMA_STALL: u64 = 4;
+/// Phase of the PPU clock relative to the CPU clock, in master ticks: the PPU sees time
+/// `master - PPU_OFFSET`. With 1 tick, the third PPU dot of a CPU cycle completes just after
+/// the CPU samples its NMI input, which reproduces the hardware's NMI timing and suppression
+/// windows.
+const PPU_OFFSET: u64 = 1;
 
 /// Errors creating a console.
 #[derive(Debug, Error)]
@@ -24,46 +37,78 @@ pub enum NesError {
     Arena(#[from] io::Error),
 }
 
+/// Console construction options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NesConfig {
+    pub sample_rate: u32,
+    /// Override the region from the cartridge header.
+    pub region: Option<ConsoleRegion>,
+}
+
+impl Default for NesConfig {
+    fn default() -> Self {
+        Self { sample_rate: DEFAULT_SAMPLE_RATE, region: None }
+    }
+}
+
 /// The system bus as seen by the CPU.
 ///
-/// Time is owned by the bus: every [`CpuBus::read`]/[`CpuBus::write`] advances the clock by
-/// one CPU cycle and services due events. The access itself is split out
+/// Time is owned by the bus: every [`CpuBus::read`]/[`CpuBus::write`] performs the access and
+/// then ends the CPU cycle ([`SysBus::end_cycle`]), which advances the clock and services due
+/// events before the CPU samples its interrupt lines. The access itself is split out
 /// ([`SysBus::read_access`], [`SysBus::write_access`]) so the JIT can call the slow paths
 /// after advancing the clock in bulk.
+///
+/// Within a CPU cycle, reads observe the PPU at master offset `cpu_divider/2 - 1` and writes
+/// land at `cpu_divider/2 + 1` (NTSC: +5 and +7 of 12), i.e. after the first PPU dot of the
+/// cycle.
 #[derive(Debug)]
 pub struct SysBus {
     pub arena: Arena,
     pub mapper: Mapper,
+    pub ppu: Ppu,
+    pub apu: Apu,
+    pub pads: Controllers,
     pub clock: Clock,
     pub sched: Scheduler,
     pub timing: TimingParams,
     pub region: ConsoleRegion,
     /// Last value driven on the CPU data bus.
     pub open_bus: u8,
-    /// Completed frames.
-    pub frame: u64,
-    /// Set when a frame ends; cleared by [`Nes::run_frame`].
+    /// Set when a frame completes; cleared by [`Nes::run_frame`].
     pub frame_done: bool,
     /// CPU cycle at which the next scheduled event is due (cached from the scheduler).
     next_event_cycle: u64,
+    /// OAM DMA requested by a $4014 write, run after the write cycle ends.
+    oam_dma_page: Option<u8>,
+    read_offset: u64,
+    write_offset: u64,
     /// SHA-1 of the loaded cartridge.
     pub cart_sha1: [u8; 20],
 }
 
 impl SysBus {
-    /// Advance the clock by one CPU cycle and service any events that became due.
+    // ------------------------------------------------------------------ time
+
+    /// End the current CPU cycle: advance the clock and service due events.
     #[inline(always)]
-    pub fn tick(&mut self) {
+    pub fn end_cycle(&mut self) {
         self.clock.cpu_cycles += 1;
         if self.clock.cpu_cycles >= self.next_event_cycle {
             self.service_events();
         }
     }
 
+    /// PPU time at which an access in the current (unfinished) CPU cycle happens.
+    #[inline]
+    fn access_time(&self, write: bool) -> u64 {
+        self.clock.master() + if write { self.write_offset } else { self.read_offset } - PPU_OFFSET
+    }
+
     /// Recompute the cached event deadline after the scheduler changed.
     pub fn refresh_deadline(&mut self) {
         let t = self.sched.next_time();
-        self.next_event_cycle = if t == crate::sched::NEVER { u64::MAX } else { self.clock.cycle_at_or_after(t) };
+        self.next_event_cycle = if t == NEVER { u64::MAX } else { self.clock.cycle_at_or_after(t) };
     }
 
     /// CPU cycle at which the next event is due.
@@ -71,19 +116,74 @@ impl SysBus {
         self.next_event_cycle
     }
 
-    fn service_events(&mut self) {
-        let now = self.clock.master();
-        while let Some((kind, at)) = self.sched.pop_due(now) {
+    fn schedule_ppu(&mut self) {
+        self.sched.schedule(EventKind::Ppu, self.ppu.next_event_time() + PPU_OFFSET);
+    }
+
+    fn schedule_apu(&mut self) {
+        match self.apu.next_event_cycle() {
+            Some(c) => self.sched.schedule(EventKind::Apu, c * self.clock.cpu_divider),
+            None => self.sched.cancel(EventKind::Apu),
+        }
+    }
+
+    /// Bring the PPU up to the current cycle boundary (used by tracing and reset; running the
+    /// PPU slightly ahead of `PPU_OFFSET` is harmless because no PPU access can precede it).
+    pub fn sync_ppu(&mut self) {
+        let t = self.clock.master();
+        self.ppu.run_until(t, &mut self.mapper);
+    }
+
+    /// Service every event due at the current time.
+    pub fn service_events(&mut self) {
+        loop {
+            let now = self.clock.master();
+            let Some((kind, _)) = self.sched.pop_due(now) else { break };
             match kind {
-                EventKind::FrameEnd => {
-                    self.frame += 1;
-                    self.frame_done = true;
-                    self.sched.schedule(EventKind::FrameEnd, at + self.timing.master_per_frame());
+                EventKind::Ppu => {
+                    self.ppu.run_until(now - PPU_OFFSET, &mut self.mapper);
+                    if self.ppu.frame_ready {
+                        self.ppu.frame_ready = false;
+                        self.frame_done = true;
+                        self.apu.run_until(self.clock.cpu_cycles);
+                        self.apu.end_audio_frame();
+                    }
+                    self.schedule_ppu();
+                }
+                EventKind::Apu => {
+                    self.apu.run_until(self.clock.cpu_cycles);
+                    if let Some(addr) = self.apu.dmc_dma_request() {
+                        // The DMC steals the bus: one fetch plus halt/alignment cycles.
+                        let byte = self.read_access(addr);
+                        self.apu.dmc_dma_complete(byte);
+                        self.clock.cpu_cycles += DMC_DMA_STALL;
+                    }
+                    self.schedule_apu();
                 }
             }
         }
         self.refresh_deadline();
     }
+
+    fn run_oam_dma(&mut self, page: u8) {
+        // One halt cycle, plus one alignment cycle when the DMA would start on an odd cycle.
+        self.end_cycle();
+        if self.clock.cpu_cycles & 1 == 1 {
+            self.end_cycle();
+        }
+        let base = u16::from(page) << 8;
+        for i in 0..256u16 {
+            let v = self.read_access(base | i);
+            self.open_bus = v;
+            self.end_cycle();
+            let t = self.access_time(true);
+            self.ppu.run_until(t, &mut self.mapper);
+            self.ppu.write_register(4, v, &mut self.mapper);
+            self.end_cycle();
+        }
+    }
+
+    // ------------------------------------------------------------------ accesses
 
     /// Bus read without advancing time.
     #[inline(always)]
@@ -111,8 +211,22 @@ impl SysBus {
     #[cold]
     pub fn read_slow(&mut self, addr: u16) -> u8 {
         match addr {
-            // PPU registers and APU/IO registers arrive with the PPU/APU milestone.
-            0x2000..=0x401F => self.open_bus,
+            0x2000..=0x3FFF => {
+                let t = self.access_time(false);
+                self.ppu.run_until(t, &mut self.mapper);
+                self.ppu.read_register(addr, &mut self.mapper)
+            }
+            0x4015 => {
+                // The APU is clocked at the start of each CPU cycle, so register accesses see
+                // the current cycle already processed.
+                self.apu.run_until(self.clock.cpu_cycles + 1);
+                let v = self.apu.read_status();
+                self.schedule_apu();
+                self.refresh_deadline();
+                v | (self.open_bus & 0x20)
+            }
+            0x4016 | 0x4017 => self.pads.read(usize::from(addr & 1)) | (self.open_bus & 0xE0),
+            0x4000..=0x401F => self.open_bus,
             _ => match self.mapper.cpu_read(addr) {
                 Some(v) => v,
                 // A backed page that is read-protected (e.g. cheat patching) still reads its
@@ -126,17 +240,45 @@ impl SysBus {
     #[cold]
     pub fn write_slow(&mut self, addr: u16, value: u8) {
         match addr {
-            0x2000..=0x401F => {}
+            0x2000..=0x3FFF => {
+                let t = self.access_time(true);
+                self.ppu.run_until(t, &mut self.mapper);
+                self.ppu.write_register(addr, value, &mut self.mapper);
+                self.schedule_ppu();
+                self.refresh_deadline();
+            }
+            0x4014 => self.oam_dma_page = Some(value),
+            0x4016 => self.pads.write(value),
+            0x4000..=0x4013 | 0x4015 | 0x4017 => {
+                self.apu.run_until(self.clock.cpu_cycles + 1);
+                self.apu.write(addr, value);
+                self.schedule_apu();
+                self.refresh_deadline();
+            }
+            0x4018..=0x401F => {}
             _ => self.mapper.cpu_write(&mut self.arena, addr, value),
         }
     }
 
-    /// Side-effect-free read for debuggers and tracers.
+    /// Run a pending OAM DMA (after a $4014 write). Returns true if one ran.
+    pub fn run_pending_dma(&mut self) -> bool {
+        match self.oam_dma_page.take() {
+            Some(page) => {
+                self.run_oam_dma(page);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Side-effect-free read for debuggers.
     pub fn peek(&self, addr: u16) -> u8 {
         match addr {
-            // Shown as $FF until the PPU/APU registers exist (matches the nestest log).
-            0x2000..=0x401F => 0xFF,
-            _ => self.arena.peek(addr).or_else(|| self.mapper.cpu_peek(addr)).unwrap_or(0xFF),
+            0x2000..=0x3FFF => self.ppu.peek_register(addr),
+            0x4015 => self.apu.peek_status(),
+            0x4016 | 0x4017 => self.pads.peek(usize::from(addr & 1)) | (self.open_bus & 0xE0),
+            0x4000..=0x401F => self.open_bus,
+            _ => self.arena.peek(addr).or_else(|| self.mapper.cpu_peek(addr)).unwrap_or(self.open_bus),
         }
     }
 }
@@ -144,21 +286,37 @@ impl SysBus {
 impl CpuBus for SysBus {
     #[inline(always)]
     fn read(&mut self, addr: u16) -> u8 {
-        self.tick();
         let v = self.read_access(addr);
-        self.open_bus = v;
+        // $4015 is internal to the 2A03 and does not drive the external data bus.
+        if addr != 0x4015 {
+            self.open_bus = v;
+        }
+        self.end_cycle();
         v
     }
 
     #[inline(always)]
     fn write(&mut self, addr: u16, value: u8) {
-        self.tick();
         self.open_bus = value;
         self.write_access(addr, value);
+        self.end_cycle();
+        if self.oam_dma_page.is_some() {
+            self.run_pending_dma();
+        }
     }
 
     fn peek(&self, addr: u16) -> u8 {
         SysBus::peek(self, addr)
+    }
+
+    #[inline(always)]
+    fn nmi_line(&self) -> bool {
+        self.ppu.nmi_output
+    }
+
+    #[inline(always)]
+    fn irq_line(&self) -> bool {
+        self.apu.irq() || self.mapper.irq_line()
     }
 }
 
@@ -170,8 +328,13 @@ pub struct Nes {
 }
 
 impl Nes {
-    /// Build a console around a cartridge and power it on.
+    /// Build a console around a cartridge with default options and power it on.
     pub fn new(cart: &Cartridge) -> Result<Self, NesError> {
+        Self::with_config(cart, NesConfig::default())
+    }
+
+    /// Build a console around a cartridge and power it on.
+    pub fn with_config(cart: &Cartridge, config: NesConfig) -> Result<Self, NesError> {
         let mapper = Mapper::new(cart)?;
         let mut arena = Arena::new(ArenaLayout {
             ram: RAM_SIZE,
@@ -179,21 +342,27 @@ impl Nes {
             prg_rom: cart.prg_rom.len(),
         })?;
         arena.region_load(Region::PrgRom, &cart.prg_rom);
-        let region = ConsoleRegion::from_timing(cart.header.timing);
+        let region = config.region.unwrap_or_else(|| ConsoleRegion::from_timing(cart.header.timing));
         let timing = region.params();
+        let half = timing.cpu_divider / 2;
         let mut nes = Self {
             cpu: Cpu::new(),
             bus: SysBus {
                 arena,
                 mapper,
+                ppu: Ppu::new(&timing),
+                apu: Apu::new(region, config.sample_rate),
+                pads: Controllers::default(),
                 clock: Clock::new(timing.cpu_divider),
                 sched: Scheduler::new(),
                 timing,
                 region,
                 open_bus: 0,
-                frame: 0,
                 frame_done: false,
                 next_event_cycle: u64::MAX,
+                oam_dma_page: None,
+                read_offset: half - 1,
+                write_offset: half + 1,
                 cart_sha1: cart.sha1,
             },
         };
@@ -212,42 +381,60 @@ impl Nes {
         self.bus.mapper.apply_mappings(arena)
     }
 
-    /// Cold boot: clear RAM, reset the clock and scheduler, run the CPU reset sequence.
+    /// Cold boot: clear RAM, reset all chips and the clock, run the CPU reset sequence.
     pub fn power_on(&mut self) {
-        self.bus.arena.region_fill(Region::Ram, 0);
-        self.bus.clock.cpu_cycles = 0;
-        self.bus.frame = 0;
-        self.bus.frame_done = false;
-        self.bus.open_bus = 0;
-        self.bus.sched = Scheduler::new();
-        self.bus.sched.schedule(EventKind::FrameEnd, self.bus.timing.master_per_frame());
-        self.bus.refresh_deadline();
+        let b = &mut self.bus;
+        b.arena.region_fill(Region::Ram, 0);
+        b.clock.cpu_cycles = 0;
+        b.frame_done = false;
+        b.open_bus = 0;
+        b.oam_dma_page = None;
+        b.ppu = Ppu::new(&b.timing);
+        b.apu = Apu::new(b.region, b.apu.sample_rate());
+        b.pads = Controllers::default();
+        b.sched = Scheduler::new();
+        b.schedule_ppu();
+        b.schedule_apu();
+        b.refresh_deadline();
         self.cpu = Cpu::new();
         self.cpu.reset(&mut self.bus);
     }
 
-    /// Warm reset (the reset button): only the CPU reset sequence runs.
+    /// Warm reset (the reset button).
     pub fn reset(&mut self) {
+        let b = &mut self.bus;
+        b.sync_ppu();
+        b.ppu.reset();
+        b.apu.run_until(b.clock.cpu_cycles);
+        b.apu.reset();
+        b.schedule_ppu();
+        b.schedule_apu();
+        b.refresh_deadline();
         self.cpu.reset(&mut self.bus);
     }
 
     /// Execute one instruction (and a following interrupt sequence, if any).
     #[inline]
     pub fn step(&mut self) {
-        self.cpu.step(&mut self.bus);
+        if self.cpu.jammed {
+            // A jammed CPU still lets time pass.
+            self.bus.end_cycle();
+        } else {
+            self.cpu.step(&mut self.bus);
+        }
     }
 
-    /// Run until the end of the current frame. Returns early if the CPU jams.
+    /// Run until the PPU completes the current frame.
     pub fn run_frame(&mut self) {
         self.bus.frame_done = false;
         while !self.bus.frame_done {
-            if self.cpu.jammed {
-                // Keep time moving so the frame still ends.
-                self.bus.tick();
-                continue;
-            }
             self.step();
         }
+    }
+
+    /// Completed frames.
+    pub fn frame_count(&self) -> u64 {
+        self.bus.ppu.frame
     }
 
     /// CPU cycles since power-on.
@@ -255,15 +442,30 @@ impl Nes {
         self.bus.clock.cpu_cycles
     }
 
-    /// PPU position `(scanline, dot)`, derived from the clock until the PPU exists.
-    pub fn ppu_position(&self) -> (u32, u32) {
-        let dots = self.bus.clock.master() / self.bus.timing.ppu_divider;
-        let per_line = TimingParams::DOTS_PER_SCANLINE;
-        (((dots / per_line) % u64::from(self.bus.timing.scanlines)) as u32, (dots % per_line) as u32)
+    /// Most recently completed frame (256×240 9-bit pixels).
+    pub fn frame_buffer(&self) -> &[u16] {
+        self.bus.ppu.frame_buffer()
+    }
+
+    /// Take the audio samples produced so far.
+    pub fn take_audio(&mut self) -> Vec<f32> {
+        self.bus.apu.take_samples()
+    }
+
+    /// Set the buttons held on a controller port (0 or 1).
+    pub fn set_buttons(&mut self, port: usize, buttons: u8) {
+        self.bus.pads.state[port] = buttons;
     }
 
     /// nestest-format trace line for the next instruction.
-    pub fn trace_line(&self) -> String {
-        nestest_line(&self.cpu, |a| self.bus.peek(a), self.ppu_position(), self.cycles())
+    ///
+    /// Register addresses are shown as `$FF`, as in Nintendulator's log: tracing must not
+    /// depend on (or disturb) I/O state.
+    pub fn trace_line(&mut self) -> String {
+        self.bus.sync_ppu();
+        let bus = &self.bus;
+        let peek = |a: u16| if (0x2000..0x4020).contains(&a) { 0xFF } else { bus.peek(a) };
+        let ppu = (u32::from(bus.ppu.scanline), u32::from(bus.ppu.dot));
+        nestest_line(&self.cpu, peek, ppu, bus.clock.cpu_cycles)
     }
 }

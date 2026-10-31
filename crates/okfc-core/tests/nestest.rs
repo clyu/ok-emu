@@ -78,7 +78,7 @@ fn nestest_on_system_bus() {
     }
     let nes = std::cell::RefCell::new(Nes::new(&cart()).expect("console"));
     nes.borrow_mut().cpu.pc = 0xC000;
-    check(|| nes.borrow().trace_line(), || nes.borrow_mut().step());
+    check(|| nes.borrow_mut().trace_line(), || nes.borrow_mut().step());
     let nes = nes.borrow();
     assert_eq!(nes.bus.peek(0x0002), 0x00);
     assert_eq!(nes.bus.peek(0x0003), 0x00);

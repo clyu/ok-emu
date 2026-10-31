@@ -1,0 +1,842 @@
+//! Ricoh 2C02 PPU, emulated dot by dot and advanced lazily ("catch-up").
+//!
+//! The PPU only runs when someone needs its state: a CPU access to $2000–$3FFF, or a
+//! scheduled event (vblank start/end). [`Ppu::run_until`] processes every dot whose whole
+//! duration lies before the requested master time, so the observable state is identical to
+//! stepping the PPU in lockstep with the CPU.
+//!
+//! Output is a 256×240 buffer of 9-bit pixels: 6-bit palette index plus the three colour
+//! emphasis bits (`index | emphasis << 6`). Converting to RGB is left to the renderer.
+//!
+//! Reference: <https://www.nesdev.org/wiki/PPU_rendering>, <https://www.nesdev.org/wiki/PPU_scrolling>
+
+use serde::{Deserialize, Serialize};
+
+use crate::cart::Mirroring;
+use crate::clock::TimingParams;
+use crate::mapper::Mapper;
+
+/// Visible width in pixels.
+pub const WIDTH: usize = 256;
+/// Visible height in pixels.
+pub const HEIGHT: usize = 240;
+/// Dots per scanline.
+pub const DOTS: u16 = 341;
+
+const STATUS_OVERFLOW: u8 = 0x20;
+const STATUS_SPRITE0: u8 = 0x40;
+const STATUS_VBLANK: u8 = 0x80;
+
+const CTRL_INC32: u8 = 0x04;
+const CTRL_SPRITE_TABLE: u8 = 0x08;
+const CTRL_BG_TABLE: u8 = 0x10;
+const CTRL_SPRITE_16: u8 = 0x20;
+const CTRL_NMI: u8 = 0x80;
+
+const MASK_GRAYSCALE: u8 = 0x01;
+const MASK_BG_LEFT: u8 = 0x02;
+const MASK_SPRITE_LEFT: u8 = 0x04;
+const MASK_BG: u8 = 0x08;
+const MASK_SPRITES: u8 = 0x10;
+
+/// A 256×240 frame of 9-bit pixels.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FrameBuffer(pub Box<[u16]>);
+
+impl Default for FrameBuffer {
+    fn default() -> Self {
+        Self(vec![0; WIDTH * HEIGHT].into_boxed_slice())
+    }
+}
+
+impl std::fmt::Debug for FrameBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FrameBuffer({}x{})", WIDTH, HEIGHT)
+    }
+}
+
+/// One sprite loaded for the scanline being drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SpriteSlot {
+    x: u8,
+    attr: u8,
+    lo: u8,
+    hi: u8,
+    /// Tile row fetched for this sprite (already flipped vertically, 0–15).
+    row: u8,
+    tile: u8,
+}
+
+/// PPU state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ppu {
+    // ---- timing
+    /// Scanline of the next dot to process (0–239 visible, 240 post-render,
+    /// 241.. vblank, last line = pre-render).
+    pub scanline: u16,
+    /// Next dot to process (0–340).
+    pub dot: u16,
+    pub odd_frame: bool,
+    /// Completed frames.
+    pub frame: u64,
+    /// Master time at which the next dot starts.
+    pub master: u64,
+    ppu_divider: u64,
+    scanlines: u16,
+    vblank_line: u16,
+    prerender_line: u16,
+    skip_odd_dot: bool,
+
+    // ---- registers
+    pub ctrl: u8,
+    pub mask: u8,
+    pub status: u8,
+    pub oam_addr: u8,
+    /// Current VRAM address (15 bits).
+    pub v: u16,
+    /// Temporary VRAM address (15 bits).
+    pub t: u16,
+    /// Fine X scroll.
+    pub fine_x: u8,
+    /// First/second write toggle.
+    pub w: bool,
+    read_buffer: u8,
+    /// PPU I/O data bus latch (open bus for reads of write-only registers).
+    io_latch: u8,
+    /// Frame at which each latch bit was last driven (bits decay to 0 when left floating).
+    latch_stamp: [u64; 8],
+    /// A $2002 read one dot before vblank suppresses the flag for this frame.
+    suppress_vblank: bool,
+    /// NMI output level (vblank flag AND NMI enable).
+    pub nmi_output: bool,
+    /// Set when a frame completes (vblank start); cleared by the consumer.
+    pub frame_ready: bool,
+
+    // ---- memory
+    /// Nametable RAM (2 KiB CIRAM + 2 KiB for four-screen boards).
+    vram: Box<[u8]>,
+    palette: [u8; 32],
+    pub oam: Box<[u8]>,
+
+    // ---- background pipeline
+    nt_latch: u8,
+    at_latch: u8,
+    pat_lo_latch: u8,
+    pat_hi_latch: u8,
+    bg_lo: u16,
+    bg_hi: u16,
+    at_lo: u16,
+    at_hi: u16,
+
+    // ---- sprites
+    line_sprites: [SpriteSlot; 8],
+    line_sprite_count: u8,
+    line_has_sprite0: bool,
+    next_sprites: [SpriteSlot; 8],
+    next_sprite_count: u8,
+    next_has_sprite0: bool,
+
+    // ---- output
+    #[serde(skip)]
+    back: FrameBuffer,
+    #[serde(skip)]
+    front: FrameBuffer,
+}
+
+impl Ppu {
+    /// Power-on state, positioned at scanline 0, dot 0.
+    pub fn new(timing: &TimingParams) -> Self {
+        let scanlines = timing.scanlines as u16;
+        Self {
+            scanline: 0,
+            dot: 0,
+            odd_frame: false,
+            frame: 0,
+            master: 0,
+            ppu_divider: timing.ppu_divider,
+            scanlines,
+            vblank_line: timing.vblank_scanline as u16,
+            prerender_line: scanlines - 1,
+            skip_odd_dot: scanlines == 262,
+            ctrl: 0,
+            mask: 0,
+            status: 0,
+            oam_addr: 0,
+            v: 0,
+            t: 0,
+            fine_x: 0,
+            w: false,
+            read_buffer: 0,
+            io_latch: 0,
+            latch_stamp: [0; 8],
+            suppress_vblank: false,
+            nmi_output: false,
+            frame_ready: false,
+            vram: vec![0; 0x1000].into_boxed_slice(),
+            palette: [0; 32],
+            oam: vec![0; 256].into_boxed_slice(),
+            nt_latch: 0,
+            at_latch: 0,
+            pat_lo_latch: 0,
+            pat_hi_latch: 0,
+            bg_lo: 0,
+            bg_hi: 0,
+            at_lo: 0,
+            at_hi: 0,
+            line_sprites: [SpriteSlot::default(); 8],
+            line_sprite_count: 0,
+            line_has_sprite0: false,
+            next_sprites: [SpriteSlot::default(); 8],
+            next_sprite_count: 0,
+            next_has_sprite0: false,
+            back: FrameBuffer::default(),
+            front: FrameBuffer::default(),
+        }
+    }
+
+    /// Warm reset: clears the registers the reset line clears.
+    pub fn reset(&mut self) {
+        self.ctrl = 0;
+        self.mask = 0;
+        self.w = false;
+        self.t = 0;
+        self.fine_x = 0;
+        self.read_buffer = 0;
+        self.odd_frame = false;
+        self.update_nmi();
+    }
+
+    /// The most recently completed frame.
+    pub fn frame_buffer(&self) -> &[u16] {
+        &self.front.0
+    }
+
+    /// Validate deserialized state (array lengths).
+    pub fn is_consistent(&self) -> bool {
+        self.vram.len() == 0x1000 && self.oam.len() == 256
+    }
+
+    #[inline]
+    fn rendering_enabled(&self) -> bool {
+        self.mask & (MASK_BG | MASK_SPRITES) != 0
+    }
+
+    #[inline]
+    fn update_nmi(&mut self) {
+        self.nmi_output = self.status & STATUS_VBLANK != 0 && self.ctrl & CTRL_NMI != 0;
+    }
+
+    // ------------------------------------------------------------------ scheduling
+
+    /// Process every dot that ends at or before master time `t`.
+    pub fn run_until(&mut self, t: u64, mapper: &mut Mapper) {
+        while self.master + self.ppu_divider <= t {
+            self.tick(mapper);
+            self.master += self.ppu_divider;
+        }
+    }
+
+    /// Number of dots from the next dot to process up to (and including) `(line, dot)`,
+    /// honouring the odd-frame skip with the current rendering state.
+    fn dots_until(&self, line: u16, dot: u16) -> u64 {
+        let per_frame = u64::from(self.scanlines) * u64::from(DOTS);
+        let cur = u64::from(self.scanline) * u64::from(DOTS) + u64::from(self.dot);
+        let target = u64::from(line) * u64::from(DOTS) + u64::from(dot);
+        let dist = (target + per_frame - cur) % per_frame;
+        let skip_pos = u64::from(self.prerender_line) * u64::from(DOTS) + 339;
+        let crosses_skip = (skip_pos + per_frame - cur) % per_frame < dist;
+        let skipped = crosses_skip && self.skip_odd_dot && self.odd_frame && self.rendering_enabled();
+        dist - u64::from(skipped) + 1
+    }
+
+    /// Master time of the next externally visible event (vblank set or cleared).
+    pub fn next_event_time(&self) -> u64 {
+        let a = self.dots_until(self.vblank_line, 1);
+        let b = self.dots_until(self.prerender_line, 1);
+        self.master + a.min(b) * self.ppu_divider
+    }
+
+    // ------------------------------------------------------------------ dot processing
+
+    fn tick(&mut self, mapper: &mut Mapper) {
+        let line = self.scanline;
+        let dot = self.dot;
+        let visible = line < HEIGHT as u16;
+        let prerender = line == self.prerender_line;
+
+        if visible || prerender {
+            if prerender && dot == 1 {
+                self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
+                self.update_nmi();
+            }
+            if self.rendering_enabled() {
+                self.render_dot(mapper, line, dot, visible, prerender);
+            }
+            if visible && (1..=256).contains(&dot) {
+                self.output_pixel(dot - 1, line);
+            }
+        } else if line == self.vblank_line && dot == 1 {
+            if !self.suppress_vblank {
+                self.status |= STATUS_VBLANK;
+                self.update_nmi();
+            }
+            self.suppress_vblank = false;
+            self.frame += 1;
+            self.frame_ready = true;
+            std::mem::swap(&mut self.back, &mut self.front);
+        }
+
+        // Advance. On odd frames with rendering enabled, pre-render dot 339 is skipped.
+        self.dot += 1;
+        if prerender && self.dot == 339 && self.skip_odd_dot && self.odd_frame && self.rendering_enabled() {
+            self.dot = 340;
+        }
+        if self.dot == DOTS {
+            self.dot = 0;
+            self.scanline += 1;
+            if self.scanline == self.scanlines {
+                self.scanline = 0;
+                self.odd_frame = !self.odd_frame;
+            }
+        }
+    }
+
+    fn render_dot(&mut self, mapper: &mut Mapper, line: u16, dot: u16, visible: bool, prerender: bool) {
+        let fetch_range = (1..=256).contains(&dot) || (321..=336).contains(&dot);
+        if (2..=257).contains(&dot) || (322..=337).contains(&dot) {
+            self.bg_lo <<= 1;
+            self.bg_hi <<= 1;
+            self.at_lo <<= 1;
+            self.at_hi <<= 1;
+        }
+        if fetch_range {
+            match (dot - 1) & 7 {
+                0 => {
+                    self.load_bg_shifters();
+                    self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+                }
+                2 => {
+                    let v = self.v;
+                    let addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+                    let shift = ((v >> 4) & 4) | (v & 2);
+                    self.at_latch = (self.read_vram(mapper, addr) >> shift) & 3;
+                }
+                4 => {
+                    let addr = self.bg_pattern_addr();
+                    self.pat_lo_latch = mapper.ppu_read(addr);
+                }
+                6 => {
+                    let addr = self.bg_pattern_addr() + 8;
+                    self.pat_hi_latch = mapper.ppu_read(addr);
+                }
+                7 => self.increment_coarse_x(),
+                _ => {}
+            }
+        }
+        match dot {
+            256 => self.increment_y(),
+            257 => {
+                self.load_bg_shifters();
+                self.v = (self.v & !0x041F) | (self.t & 0x041F);
+                self.oam_addr = 0;
+                if visible {
+                    self.evaluate_sprites(line);
+                } else {
+                    self.next_sprite_count = 0;
+                    self.next_has_sprite0 = false;
+                }
+            }
+            280..=304 if prerender => {
+                self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0);
+            }
+            338 | 340 => {
+                // Dummy nametable fetches (observable by some mappers).
+                self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+            }
+            _ => {}
+        }
+        // Sprite pattern fetches for the next line: 8 slots × 8 dots in 257–320.
+        if (257..=320).contains(&dot) {
+            let slot = usize::from((dot - 257) / 8);
+            match (dot - 257) & 7 {
+                4 => {
+                    let addr = self.sprite_pattern_addr(slot);
+                    let v = mapper.ppu_read(addr);
+                    if slot < usize::from(self.next_sprite_count) {
+                        self.next_sprites[slot].lo = v;
+                    }
+                }
+                6 => {
+                    let addr = self.sprite_pattern_addr(slot) + 8;
+                    let v = mapper.ppu_read(addr);
+                    if slot < usize::from(self.next_sprite_count) {
+                        self.next_sprites[slot].hi = v;
+                    }
+                }
+                _ => {}
+            }
+            if dot == 320 {
+                self.line_sprites = self.next_sprites;
+                self.line_sprite_count = self.next_sprite_count;
+                self.line_has_sprite0 = self.next_has_sprite0;
+            }
+        }
+    }
+
+    #[inline]
+    fn bg_pattern_addr(&self) -> u16 {
+        let table = if self.ctrl & CTRL_BG_TABLE != 0 { 0x1000 } else { 0 };
+        table + u16::from(self.nt_latch) * 16 + ((self.v >> 12) & 7)
+    }
+
+    fn sprite_pattern_addr(&self, slot: usize) -> u16 {
+        // Empty slots fetch tile $FF, like the hardware.
+        let (tile, row) = if slot < usize::from(self.next_sprite_count) {
+            (self.next_sprites[slot].tile, self.next_sprites[slot].row)
+        } else {
+            (0xFF, 0)
+        };
+        if self.ctrl & CTRL_SPRITE_16 != 0 {
+            let table = u16::from(tile & 1) * 0x1000;
+            let tile = u16::from(tile & 0xFE) + u16::from(row >= 8);
+            table + tile * 16 + u16::from(row & 7)
+        } else {
+            let table = if self.ctrl & CTRL_SPRITE_TABLE != 0 { 0x1000 } else { 0 };
+            table + u16::from(tile) * 16 + u16::from(row & 7)
+        }
+    }
+
+    #[inline]
+    fn load_bg_shifters(&mut self) {
+        self.bg_lo = (self.bg_lo & 0xFF00) | u16::from(self.pat_lo_latch);
+        self.bg_hi = (self.bg_hi & 0xFF00) | u16::from(self.pat_hi_latch);
+        self.at_lo = (self.at_lo & 0xFF00) | if self.at_latch & 1 != 0 { 0xFF } else { 0 };
+        self.at_hi = (self.at_hi & 0xFF00) | if self.at_latch & 2 != 0 { 0xFF } else { 0 };
+    }
+
+    #[inline]
+    fn increment_coarse_x(&mut self) {
+        if self.v & 0x001F == 31 {
+            self.v &= !0x001F;
+            self.v ^= 0x0400;
+        } else {
+            self.v += 1;
+        }
+    }
+
+    fn increment_y(&mut self) {
+        if self.v & 0x7000 != 0x7000 {
+            self.v += 0x1000;
+        } else {
+            self.v &= !0x7000;
+            let mut y = (self.v & 0x03E0) >> 5;
+            if y == 29 {
+                y = 0;
+                self.v ^= 0x0800;
+            } else if y == 31 {
+                y = 0;
+            } else {
+                y += 1;
+            }
+            self.v = (self.v & !0x03E0) | (y << 5);
+        }
+    }
+
+    /// Sprite evaluation for the next scanline, including the hardware overflow bug.
+    fn evaluate_sprites(&mut self, line: u16) {
+        let height: u16 = if self.ctrl & CTRL_SPRITE_16 != 0 { 16 } else { 8 };
+        let in_range = |y: u8| line.wrapping_sub(u16::from(y)) < height;
+        let mut count = 0usize;
+        let mut n = 0usize;
+        self.next_has_sprite0 = false;
+        while n < 64 && count < 8 {
+            let y = self.oam[n * 4];
+            if in_range(y) {
+                let attr = self.oam[n * 4 + 2];
+                let mut row = (line - u16::from(y)) as u8;
+                if attr & 0x80 != 0 {
+                    row = (height as u8 - 1) - row;
+                }
+                self.next_sprites[count] =
+                    SpriteSlot { x: self.oam[n * 4 + 3], attr, lo: 0, hi: 0, row, tile: self.oam[n * 4 + 1] };
+                if n == 0 {
+                    self.next_has_sprite0 = true;
+                }
+                count += 1;
+            }
+            n += 1;
+        }
+        // Overflow check: after 8 sprites the evaluator also increments the byte index.
+        let mut m = 0usize;
+        while n < 64 {
+            if in_range(self.oam[n * 4 + m]) {
+                self.status |= STATUS_OVERFLOW;
+                break;
+            }
+            n += 1;
+            m = (m + 1) & 3;
+        }
+        self.next_sprite_count = count as u8;
+    }
+
+    fn output_pixel(&mut self, x: u16, line: u16) {
+        let xi = x as u8;
+        let color = if self.rendering_enabled() {
+            // Background.
+            let mut bg = 0u8;
+            if self.mask & MASK_BG != 0 && (x >= 8 || self.mask & MASK_BG_LEFT != 0) {
+                let bit = 15 - u16::from(self.fine_x);
+                let p = (((self.bg_hi >> bit) & 1) << 1 | ((self.bg_lo >> bit) & 1)) as u8;
+                if p != 0 {
+                    let a = (((self.at_hi >> bit) & 1) << 1 | ((self.at_lo >> bit) & 1)) as u8;
+                    bg = (a << 2) | p;
+                }
+            }
+            // Sprites.
+            let mut sp = 0u8;
+            let mut sp_behind = false;
+            if self.mask & MASK_SPRITES != 0 && (x >= 8 || self.mask & MASK_SPRITE_LEFT != 0) {
+                for i in 0..usize::from(self.line_sprite_count) {
+                    let s = &self.line_sprites[i];
+                    let off = xi.wrapping_sub(s.x);
+                    if off >= 8 {
+                        continue;
+                    }
+                    let bit = if s.attr & 0x40 != 0 { off } else { 7 - off };
+                    let p = ((s.hi >> bit) & 1) << 1 | ((s.lo >> bit) & 1);
+                    if p == 0 {
+                        continue;
+                    }
+                    if i == 0 && self.line_has_sprite0 && bg != 0 && x != 255 {
+                        self.status |= STATUS_SPRITE0;
+                    }
+                    // The first opaque sprite pixel wins (lowest OAM index).
+                    sp = 0x10 | ((s.attr & 3) << 2) | p;
+                    sp_behind = s.attr & 0x20 != 0;
+                    break;
+                }
+            }
+            let index = match (bg & 3 != 0, sp & 3 != 0) {
+                (false, false) => 0,
+                (false, true) => sp,
+                (true, false) => bg,
+                (true, true) => {
+                    if sp_behind {
+                        bg
+                    } else {
+                        sp
+                    }
+                }
+            };
+            self.palette[palette_index(u16::from(index))]
+        } else if self.v & 0x3F00 == 0x3F00 {
+            // Rendering off with v pointing into palette RAM shows that colour.
+            self.palette[palette_index(self.v)]
+        } else {
+            self.palette[0]
+        };
+        let gray = if self.mask & MASK_GRAYSCALE != 0 { 0x30 } else { 0x3F };
+        let pixel = u16::from(color & gray) | (u16::from(self.mask >> 5) << 6);
+        self.back.0[usize::from(line) * WIDTH + usize::from(x)] = pixel;
+    }
+
+    // ------------------------------------------------------------------ PPU memory
+
+    fn nametable_offset(&self, addr: u16, mirroring: Mirroring) -> usize {
+        let table = (addr >> 10) & 3;
+        let bank = match mirroring {
+            Mirroring::Horizontal => table >> 1,
+            Mirroring::Vertical => table & 1,
+            Mirroring::SingleScreenLow => 0,
+            Mirroring::SingleScreenHigh => 1,
+            Mirroring::FourScreen => table,
+        };
+        usize::from(bank) * 0x400 + usize::from(addr & 0x03FF)
+    }
+
+    fn read_vram(&mut self, mapper: &mut Mapper, addr: u16) -> u8 {
+        let addr = addr & 0x3FFF;
+        match addr {
+            0x0000..=0x1FFF => mapper.ppu_read(addr),
+            0x2000..=0x3EFF => self.vram[self.nametable_offset(addr, mapper.mirroring())],
+            _ => self.palette[palette_index(addr)],
+        }
+    }
+
+    fn write_vram(&mut self, mapper: &mut Mapper, addr: u16, value: u8) {
+        let addr = addr & 0x3FFF;
+        match addr {
+            0x0000..=0x1FFF => mapper.ppu_write(addr, value),
+            0x2000..=0x3EFF => {
+                let off = self.nametable_offset(addr, mapper.mirroring());
+                self.vram[off] = value;
+            }
+            _ => self.palette[palette_index(addr)] = value & 0x3F,
+        }
+    }
+
+    /// Side-effect-free read of the PPU address space.
+    pub fn peek_vram(&self, mapper: &Mapper, addr: u16) -> u8 {
+        let addr = addr & 0x3FFF;
+        match addr {
+            0x0000..=0x1FFF => mapper.ppu_peek(addr),
+            0x2000..=0x3EFF => self.vram[self.nametable_offset(addr, mapper.mirroring())],
+            _ => self.palette[palette_index(addr)],
+        }
+    }
+
+    /// Debugger write to the PPU address space.
+    pub fn poke_vram(&mut self, mapper: &mut Mapper, addr: u16, value: u8) {
+        self.write_vram(mapper, addr, value);
+    }
+
+    /// Palette RAM (32 bytes).
+    pub fn palette_ram(&self) -> &[u8; 32] {
+        &self.palette
+    }
+
+    // ------------------------------------------------------------------ CPU interface
+
+    fn in_render_period(&self) -> bool {
+        self.rendering_enabled() && (self.scanline < HEIGHT as u16 || self.scanline == self.prerender_line)
+    }
+
+    fn increment_v_after_access(&mut self) {
+        if self.in_render_period() {
+            // $2007 access during rendering bumps coarse X and Y simultaneously.
+            self.increment_coarse_x();
+            self.increment_y();
+        } else {
+            self.v = (self.v + if self.ctrl & CTRL_INC32 != 0 { 32 } else { 1 }) & 0x7FFF;
+        }
+    }
+
+    /// CPU read of $2000–$2007 (the PPU must already be caught up).
+    pub fn read_register(&mut self, reg: u16, mapper: &mut Mapper) -> u8 {
+        let (value, driven) = match reg & 7 {
+            2 => {
+                let r = (self.status & 0xE0) | (self.latch() & 0x1F);
+                self.status &= !STATUS_VBLANK;
+                self.w = false;
+                if self.scanline == self.vblank_line && self.dot == 1 {
+                    // Read one dot before the flag would be set.
+                    self.suppress_vblank = true;
+                }
+                self.update_nmi();
+                (r, 0xE0)
+            }
+            4 => {
+                let v = self.oam[usize::from(self.oam_addr)];
+                (if self.oam_addr & 3 == 2 { v & 0xE3 } else { v }, 0xFF)
+            }
+            7 => {
+                let addr = self.v & 0x3FFF;
+                let r = if addr >= 0x3F00 {
+                    self.read_buffer = self.read_vram(mapper, addr - 0x1000);
+                    ((self.palette[palette_index(addr)] & 0x3F) | (self.latch() & 0xC0), 0x3F)
+                } else {
+                    let r = self.read_buffer;
+                    self.read_buffer = self.read_vram(mapper, addr);
+                    (r, 0xFF)
+                };
+                self.increment_v_after_access();
+                r
+            }
+            _ => (self.latch(), 0),
+        };
+        self.drive_latch(driven, value);
+        value
+    }
+
+    /// Current I/O latch value with undriven bits decayed.
+    fn latch(&mut self) -> u8 {
+        /// Frames a floating bit keeps its value (about 600 ms on hardware).
+        const DECAY_FRAMES: u64 = 36;
+        for bit in 0..8 {
+            if self.frame.saturating_sub(self.latch_stamp[bit]) > DECAY_FRAMES {
+                self.io_latch &= !(1 << bit);
+            }
+        }
+        self.io_latch
+    }
+
+    /// Drive the bits in `mask` of the I/O latch with `value`, refreshing their decay timers.
+    fn drive_latch(&mut self, mask: u8, value: u8) {
+        self.io_latch = (self.io_latch & !mask) | (value & mask);
+        for bit in 0..8 {
+            if mask & (1 << bit) != 0 {
+                self.latch_stamp[bit] = self.frame;
+            }
+        }
+    }
+
+    /// Side-effect-free view of a register.
+    pub fn peek_register(&self, reg: u16) -> u8 {
+        match reg & 7 {
+            2 => (self.status & 0xE0) | (self.io_latch & 0x1F),
+            4 => self.oam[usize::from(self.oam_addr)],
+            7 => self.read_buffer,
+            _ => self.io_latch,
+        }
+    }
+
+    /// CPU write of $2000–$2007 (the PPU must already be caught up).
+    pub fn write_register(&mut self, reg: u16, value: u8, mapper: &mut Mapper) {
+        self.drive_latch(0xFF, value);
+        match reg & 7 {
+            0 => {
+                self.ctrl = value;
+                self.t = (self.t & !0x0C00) | (u16::from(value & 3) << 10);
+                self.update_nmi();
+            }
+            1 => self.mask = value,
+            3 => self.oam_addr = value,
+            4 => {
+                if self.in_render_period() {
+                    // Writes during rendering only bump the high 6 bits of OAMADDR.
+                    self.oam_addr = self.oam_addr.wrapping_add(4);
+                } else {
+                    self.write_oam(value);
+                }
+            }
+            5 => {
+                if !self.w {
+                    self.t = (self.t & !0x001F) | u16::from(value >> 3);
+                    self.fine_x = value & 7;
+                } else {
+                    self.t = (self.t & !0x73E0) | (u16::from(value & 7) << 12) | (u16::from(value & 0xF8) << 2);
+                }
+                self.w = !self.w;
+            }
+            6 => {
+                if !self.w {
+                    self.t = (self.t & 0x00FF) | (u16::from(value & 0x3F) << 8);
+                } else {
+                    self.t = (self.t & 0x7F00) | u16::from(value);
+                    self.v = self.t;
+                }
+                self.w = !self.w;
+            }
+            7 => {
+                let addr = self.v & 0x3FFF;
+                self.write_vram(mapper, addr, value);
+                self.increment_v_after_access();
+            }
+            // $2002 is read-only; the write only lands on the I/O latch.
+            _ => {}
+        }
+    }
+
+    /// Store one byte at OAMADDR and advance it (also used by OAM DMA).
+    pub fn write_oam(&mut self, value: u8) {
+        let v = if self.oam_addr & 3 == 2 { value & 0xE3 } else { value };
+        self.oam[usize::from(self.oam_addr)] = v;
+        self.oam_addr = self.oam_addr.wrapping_add(1);
+    }
+}
+
+/// Palette RAM index with the $3F10/$3F14/$3F18/$3F1C mirrors folded down.
+#[inline]
+fn palette_index(addr: u16) -> usize {
+    let i = usize::from(addr & 0x1F);
+    if i & 0x13 == 0x10 { i & 0x0F } else { i }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cart::Cartridge;
+    use crate::clock::ConsoleRegion;
+
+    fn mapper() -> Mapper {
+        let mut img = b"NES\x1A\x01\x01\x00\x00".to_vec();
+        img.resize(16, 0);
+        img.resize(16 + 0x4000 + 0x2000, 0);
+        Mapper::new(&Cartridge::from_bytes(&img).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn palette_mirrors() {
+        assert_eq!(palette_index(0x3F10), 0x00);
+        assert_eq!(palette_index(0x3F14), 0x04);
+        assert_eq!(palette_index(0x3F11), 0x11);
+        assert_eq!(palette_index(0x3F2C), 0x0C);
+    }
+
+    #[test]
+    fn vblank_timing_and_frame_length() {
+        let timing = ConsoleRegion::Ntsc.params();
+        let mut ppu = Ppu::new(&timing);
+        let mut m = mapper();
+        let t = ppu.next_event_time();
+        // (241, 1) is the 241*341 + 2nd dot from power-on.
+        assert_eq!(t, (241 * 341 + 2) * 4);
+        ppu.run_until(t - 1, &mut m);
+        assert_eq!(ppu.status & STATUS_VBLANK, 0);
+        ppu.run_until(t, &mut m);
+        assert_ne!(ppu.status & STATUS_VBLANK, 0);
+        assert!(ppu.frame_ready);
+        // Next event: vblank end at the pre-render line, dot 1.
+        assert_eq!(ppu.next_event_time(), t + 20 * 341 * 4);
+    }
+
+    #[test]
+    fn odd_frames_are_shorter_with_rendering() {
+        let timing = ConsoleRegion::Ntsc.params();
+        let mut ppu = Ppu::new(&timing);
+        let mut m = mapper();
+        ppu.mask = MASK_BG;
+        let mut last = 0;
+        let mut lengths = Vec::new();
+        for _ in 0..4 {
+            // Run to the next vblank start.
+            loop {
+                let t = ppu.next_event_time();
+                ppu.run_until(t, &mut m);
+                if ppu.frame_ready {
+                    ppu.frame_ready = false;
+                    break;
+                }
+            }
+            lengths.push(ppu.master / 4 - last);
+            last = ppu.master / 4;
+        }
+        assert_eq!(&lengths[1..], &[89342, 89341, 89342]);
+    }
+
+    #[test]
+    fn scroll_registers() {
+        let timing = ConsoleRegion::Ntsc.params();
+        let mut ppu = Ppu::new(&timing);
+        let mut m = mapper();
+        // Example from the nesdev scrolling page.
+        ppu.write_register(0, 0x00, &mut m);
+        ppu.read_register(2, &mut m);
+        ppu.write_register(5, 0x7D, &mut m);
+        assert_eq!((ppu.t, ppu.fine_x), (0x000F, 5));
+        ppu.write_register(5, 0x5E, &mut m);
+        assert_eq!(ppu.t, 0x616F);
+        ppu.write_register(6, 0x3D, &mut m);
+        assert_eq!(ppu.t, 0x3D6F);
+        ppu.write_register(6, 0xF0, &mut m);
+        assert_eq!((ppu.t, ppu.v), (0x3DF0, 0x3DF0));
+    }
+
+    #[test]
+    fn ppudata_read_buffer() {
+        let timing = ConsoleRegion::Ntsc.params();
+        let mut ppu = Ppu::new(&timing);
+        let mut m = mapper();
+        ppu.write_register(6, 0x20, &mut m);
+        ppu.write_register(6, 0x00, &mut m);
+        ppu.write_register(7, 0xAB, &mut m);
+        ppu.write_register(7, 0xCD, &mut m);
+        ppu.write_register(6, 0x20, &mut m);
+        ppu.write_register(6, 0x00, &mut m);
+        let _stale = ppu.read_register(7, &mut m);
+        assert_eq!(ppu.read_register(7, &mut m), 0xAB);
+        assert_eq!(ppu.read_register(7, &mut m), 0xCD);
+        // Horizontal mirroring: $2400 mirrors $2000.
+        assert_eq!(ppu.peek_vram(&m, 0x2401), 0xCD);
+    }
+}
