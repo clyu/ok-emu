@@ -7,10 +7,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use okfc_core::Nes;
 use okfc_core::ppu::{HEIGHT, WIDTH};
+use okfc_emu::Emulator;
 
-use crate::Engine;
 use crate::sdl::AudioOut;
 
 /// Requests from the UI (and later the MCP server).
@@ -70,8 +69,7 @@ const AUDIO_TARGET_SECS: f64 = 0.05;
 const MAX_RATE_ADJUST: f64 = 0.005;
 
 pub struct EmuThread {
-    pub nes: Nes,
-    pub engine: Engine,
+    pub emu: Emulator,
     pub audio: Option<AudioOut>,
     pub shared: Arc<Shared>,
     pub commands: Receiver<Command>,
@@ -81,7 +79,7 @@ pub struct EmuThread {
 
 impl EmuThread {
     pub fn run(mut self) {
-        let frame_time = Duration::from_secs_f64(1.0 / self.nes.bus.timing.frame_rate());
+        let frame_time = Duration::from_secs_f64(1.0 / self.emu.nes.bus.timing.frame_rate());
         let mut next = Instant::now();
         let mut fast_forward = false;
         let mut count = 0u64;
@@ -106,18 +104,18 @@ impl EmuThread {
                         next = Instant::now();
                     }
                     Command::Reset => {
-                        self.nes.reset();
+                        self.emu.reset();
                         self.shared.notify("reset");
                     }
                     Command::PowerCycle => {
-                        self.nes.power_on();
+                        self.emu.power_cycle();
                         self.shared.notify("power cycle");
                     }
                     Command::SaveState(path) => {
                         let result = path
                             .parent()
                             .map_or(Ok(()), std::fs::create_dir_all)
-                            .and_then(|()| std::fs::write(&path, self.nes.save_state()));
+                            .and_then(|()| std::fs::write(&path, self.emu.save_state()));
                         match result {
                             Ok(()) => self.shared.notify(format!("state saved to {}", path.display())),
                             Err(e) => self.shared.notify(format!("save failed: {e}")),
@@ -126,7 +124,7 @@ impl EmuThread {
                     Command::LoadState(path) => {
                         let result = std::fs::read(&path)
                             .map_err(|e| e.to_string())
-                            .and_then(|data| self.nes.load_state(&data).map_err(|e| e.to_string()));
+                            .and_then(|data| self.emu.load_state(&data).map_err(|e| e.to_string()));
                         match result {
                             Ok(()) => {
                                 if let Some(a) = &self.audio {
@@ -150,16 +148,16 @@ impl EmuThread {
             }
 
             // One frame.
-            self.nes.set_buttons(0, self.shared.buttons[0].load(Ordering::Relaxed));
-            self.nes.set_buttons(1, self.shared.buttons[1].load(Ordering::Relaxed));
-            self.engine.run_frame(&mut self.nes);
+            self.emu.nes.set_buttons(0, self.shared.buttons[0].load(Ordering::Relaxed));
+            self.emu.nes.set_buttons(1, self.shared.buttons[1].load(Ordering::Relaxed));
+            self.emu.run_frame();
             {
                 let mut slot = self.shared.frame.lock().unwrap();
-                slot.pixels.copy_from_slice(self.nes.frame_buffer());
+                slot.pixels.copy_from_slice(self.emu.nes.frame_buffer());
                 slot.seq += 1;
             }
             self.shared.frames.fetch_add(1, Ordering::Relaxed);
-            let samples = self.nes.take_audio();
+            let samples = self.emu.nes.take_audio();
             if let Some(audio) = &self.audio
                 && !fast_forward
             {
@@ -201,7 +199,6 @@ impl EmuThread {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EngineKind;
     use okfc_core::cart::Cartridge;
 
     fn wait_until(what: &str, f: impl Fn() -> bool) {
@@ -223,8 +220,7 @@ mod tests {
         let shared = Shared::new();
         let (tx, rx) = std::sync::mpsc::channel();
         let emu = EmuThread {
-            nes: Nes::new(&cart).unwrap(),
-            engine: Engine::new(EngineKind::Jit).unwrap(),
+            emu: Emulator::new(&cart, okfc_emu::EngineKind::Jit).unwrap(),
             audio: None,
             shared: shared.clone(),
             commands: rx,
@@ -252,7 +248,7 @@ mod tests {
         handle.join().unwrap();
         assert!(!shared.running.load(Ordering::Relaxed));
 
-        let mut fresh = Nes::new(&cart).unwrap();
+        let mut fresh = okfc_core::Nes::new(&cart).unwrap();
         fresh.load_state(&std::fs::read(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).ok();
     }

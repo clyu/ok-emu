@@ -125,6 +125,8 @@ pub struct Arena {
     attrs: Box<[u8; GUEST_PAGES]>,
     epochs: Box<[u32; GUEST_PAGES]>,
     remaps: u64,
+    /// Debugging: route every access through the slow path (attributes all clear).
+    force_slow: bool,
 }
 
 // SAFETY: the arena exclusively owns its mappings; raw pointers are never shared outside it
@@ -170,6 +172,7 @@ impl Arena {
             attrs: Box::new([0; GUEST_PAGES]),
             epochs: Box::new([0; GUEST_PAGES]),
             remaps: 0,
+            force_slow: false,
         })
     }
 
@@ -207,6 +210,19 @@ impl Arena {
     /// Epoch table (32 entries); its address is stable for the arena's lifetime.
     pub fn epochs_ptr(&self) -> *const u32 {
         self.epochs.as_ptr()
+    }
+
+    /// Route every access through the slow path (memory watchpoints). Protection is unchanged.
+    pub fn set_force_slow(&mut self, on: bool) {
+        self.force_slow = on;
+        for (attr, page) in self.attrs.iter_mut().zip(self.pages.iter()) {
+            *attr = if on { 0 } else { page.access.attr() };
+        }
+    }
+
+    /// Access level of the page containing `addr` (independent of `force_slow`).
+    pub fn access(&self, addr: u16) -> Access {
+        self.pages[usize::from(addr >> GUEST_PAGE_SHIFT)].access
     }
 
     /// Number of mmap/mprotect calls performed so far (for statistics).
@@ -296,7 +312,7 @@ impl Arena {
                 let page = first_page + i + k;
                 self.epochs[page] = self.epochs[page].wrapping_add(1);
                 self.pages[page] = *d;
-                self.attrs[page] = d.access.attr();
+                self.attrs[page] = if self.force_slow { 0 } else { d.access.attr() };
             }
             i = j;
         }

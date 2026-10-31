@@ -6,7 +6,7 @@ use std::io;
 use thiserror::Error;
 
 use crate::apu::Apu;
-use crate::arena::{ATTR_READ, ATTR_WRITE, Access, Arena, ArenaLayout, Region};
+use crate::arena::{ATTR_READ, ATTR_WRITE, Access, Arena, ArenaLayout, GUEST_PAGE_SHIFT, Region};
 use crate::cart::Cartridge;
 use crate::clock::{Clock, ConsoleRegion, TimingParams};
 use crate::cpu::disasm::nestest_line;
@@ -35,6 +35,63 @@ pub enum NesError {
     Mapper(#[from] MapperError),
     #[error("fastmem arena: {0}")]
     Arena(#[from] io::Error),
+}
+
+/// A memory watchpoint hit recorded by the bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchHit {
+    pub addr: u16,
+    pub value: u8,
+    pub write: bool,
+}
+
+/// Addresses whose CPU reads/writes are reported (used with `Arena::set_force_slow`).
+#[derive(Debug, Clone)]
+pub struct BusWatch {
+    read: Box<[u64; 1024]>,
+    write: Box<[u64; 1024]>,
+    /// Most recent hit since the last time it was taken (the debugger takes it after every
+    /// instruction, so this is the instruction's last matching access, e.g. the final write of
+    /// a read-modify-write rather than its dummy write).
+    pub hit: Option<WatchHit>,
+}
+
+impl Default for BusWatch {
+    fn default() -> Self {
+        Self { read: Box::new([0; 1024]), write: Box::new([0; 1024]), hit: None }
+    }
+}
+
+impl BusWatch {
+    /// Watch `[first, last]` for reads and/or writes.
+    pub fn add(&mut self, first: u16, last: u16, read: bool, write: bool) {
+        for a in first..=last {
+            let (i, b) = (usize::from(a) / 64, 1u64 << (a % 64));
+            if read {
+                self.read[i] |= b;
+            }
+            if write {
+                self.write[i] |= b;
+            }
+        }
+    }
+
+    #[inline]
+    fn check(&mut self, addr: u16, value: u8, write: bool) {
+        let set = if write { &self.write } else { &self.read };
+        if set[usize::from(addr) / 64] & (1 << (addr % 64)) != 0 {
+            self.hit = Some(WatchHit { addr, value, write });
+        }
+    }
+}
+
+/// An active Game Genie patch: reads of `addr` return `value` (if the original byte equals
+/// `compare`, when given).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RomPatch {
+    pub addr: u16,
+    pub value: u8,
+    pub compare: Option<u8>,
 }
 
 /// Console construction options.
@@ -85,6 +142,11 @@ pub struct SysBus {
     write_offset: u64,
     /// SHA-1 of the loaded cartridge.
     pub cart_sha1: [u8; 20],
+    /// Memory watchpoints (debugger).
+    pub watch: Option<Box<BusWatch>>,
+    /// Game Genie patches and the guest pages they read-protect.
+    patches: Vec<RomPatch>,
+    patch_pages: u32,
 }
 
 impl SysBus {
@@ -210,7 +272,7 @@ impl SysBus {
     /// Slow-path read: MMIO, expansion area, unbacked or read-protected pages.
     #[cold]
     pub fn read_slow(&mut self, addr: u16) -> u8 {
-        match addr {
+        let value = match addr {
             0x2000..=0x3FFF => {
                 let t = self.access_time(false);
                 self.ppu.run_until(t, &mut self.mapper);
@@ -227,13 +289,31 @@ impl SysBus {
             }
             0x4016 | 0x4017 => self.pads.read(usize::from(addr & 1)) | (self.open_bus & 0xE0),
             0x4000..=0x401F => self.open_bus,
-            _ => match self.mapper.cpu_read(addr) {
-                Some(v) => v,
-                // A backed page that is read-protected (e.g. cheat patching) still reads its
-                // backing memory here.
-                None => self.arena.peek(addr).unwrap_or(self.open_bus),
-            },
+            _ => self.read_backed(addr),
+        };
+        if let Some(w) = self.watch.as_deref_mut() {
+            w.check(addr, value, false);
         }
+        value
+    }
+
+    /// Memory (RAM, PRG-RAM, PRG-ROM, mapper areas) reached through the slow path.
+    fn read_backed(&mut self, addr: u16) -> u8 {
+        if addr >= 0x4020
+            && let Some(v) = self.mapper.cpu_read(addr)
+        {
+            return v;
+        }
+        let patched_page = self.patch_pages & (1 << (addr >> GUEST_PAGE_SHIFT)) != 0;
+        if self.arena.access(addr) == Access::None && !patched_page {
+            return self.open_bus;
+        }
+        let Some(v) = self.arena.peek(addr) else { return self.open_bus };
+        if patched_page { self.apply_patches(addr, v) } else { v }
+    }
+
+    fn apply_patches(&self, addr: u16, v: u8) -> u8 {
+        self.patches.iter().find(|p| p.addr == addr && p.compare.is_none_or(|c| c == v)).map_or(v, |p| p.value)
     }
 
     /// Slow-path write: MMIO, mapper registers, write-protected pages.
@@ -256,7 +336,16 @@ impl SysBus {
                 self.refresh_deadline();
             }
             0x4018..=0x401F => {}
-            _ => self.mapper.cpu_write(&mut self.arena, addr, value),
+            _ => {
+                if self.arena.access(addr) == Access::ReadWrite {
+                    self.arena.poke(addr, value);
+                } else {
+                    self.mapper.cpu_write(&mut self.arena, addr, value);
+                }
+            }
+        }
+        if let Some(w) = self.watch.as_deref_mut() {
+            w.check(addr, value, true);
         }
     }
 
@@ -278,8 +367,17 @@ impl SysBus {
             0x4015 => self.apu.peek_status(),
             0x4016 | 0x4017 => self.pads.peek(usize::from(addr & 1)) | (self.open_bus & 0xE0),
             0x4000..=0x401F => self.open_bus,
-            _ => self.arena.peek(addr).or_else(|| self.mapper.cpu_peek(addr)).unwrap_or(self.open_bus),
+            _ => match self.arena.peek(addr) {
+                Some(v) if self.patch_pages & (1 << (addr >> GUEST_PAGE_SHIFT)) != 0 => self.apply_patches(addr, v),
+                Some(v) => v,
+                None => self.mapper.cpu_peek(addr).unwrap_or(self.open_bus),
+            },
         }
+    }
+
+    /// Active Game Genie patches.
+    pub fn rom_patches(&self) -> &[RomPatch] {
+        &self.patches
     }
 }
 
@@ -364,6 +462,9 @@ impl Nes {
                 read_offset: half - 1,
                 write_offset: half + 1,
                 cart_sha1: cart.sha1,
+                watch: None,
+                patches: Vec::new(),
+                patch_pages: 0,
             },
         };
         nes.apply_mappings()?;
@@ -378,7 +479,28 @@ impl Nes {
             arena.map(page, 1, Region::Ram, 0, Access::ReadWrite)?;
         }
         arena.unmap(4, 8)?;
-        self.bus.mapper.apply_mappings(arena)
+        self.bus.mapper.apply_mappings(arena)?;
+        // Game Genie: read-protect patched pages so every read (including opcode fetches and
+        // JIT fastmem accesses) takes the slow path, where the patch is applied.
+        for page in 0..32 {
+            if self.bus.patch_pages & (1 << page) != 0 && arena.page(page).target.is_some() {
+                arena.set_access(page, 1, Access::None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the active Game Genie patches (addresses must be $8000–$FFFF).
+    pub fn set_rom_patches(&mut self, patches: Vec<RomPatch>) -> io::Result<()> {
+        self.bus.patch_pages = patches.iter().fold(0, |m, p| m | (1u32 << (p.addr >> GUEST_PAGE_SHIFT)));
+        self.bus.patches = patches;
+        self.apply_mappings()
+    }
+
+    /// Enable or disable memory watchpoints (all accesses go through the slow path while set).
+    pub fn set_watch(&mut self, watch: Option<BusWatch>) {
+        self.bus.arena.set_force_slow(watch.is_some());
+        self.bus.watch = watch.map(Box::new);
     }
 
     /// Cold boot: clear RAM, reset all chips and the clock, run the CPU reset sequence.

@@ -6,12 +6,9 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use okfc_core::Nes;
 use okfc_core::input::buttons;
-use okfc_core::palette::{self, PaletteParams};
-use okfc_emu::media::{WavWriter, frame_to_png};
-
-use crate::Engine;
+use okfc_emu::Emulator;
+use okfc_emu::media::WavWriter;
 
 /// A button held on controller 1 for a range of frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,25 +59,25 @@ pub struct HeadlessOptions {
     pub presses: Vec<Press>,
 }
 
-/// Run `nes` for the requested number of frames.
-pub fn run(nes: &mut Nes, engine: &mut Engine, opts: &HeadlessOptions) -> anyhow::Result<()> {
+/// Run the emulator for the requested number of frames.
+pub fn run(emu: &mut Emulator, opts: &HeadlessOptions) -> anyhow::Result<()> {
     if opts.frames == 0 {
         bail!("--frames must be at least 1");
     }
     let mut wav = match &opts.wav {
         Some(path) => {
             let f = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
-            Some(WavWriter::new(BufWriter::new(f), nes.bus.apu.sample_rate())?)
+            Some(WavWriter::new(BufWriter::new(f), emu.nes.bus.apu.sample_rate())?)
         }
         None => None,
     };
-    nes.take_audio();
+    emu.nes.take_audio();
     let t0 = std::time::Instant::now();
     for frame in 0..opts.frames {
         let held = opts.presses.iter().filter(|p| (p.first..=p.last).contains(&frame)).fold(0, |m, p| m | p.buttons);
-        nes.set_buttons(0, held);
-        engine.run_frame(nes);
-        let audio = nes.take_audio();
+        emu.nes.set_buttons(0, held);
+        emu.run_frame();
+        let audio = emu.nes.take_audio();
         if let Some(w) = wav.as_mut() {
             w.write(&audio)?;
         }
@@ -92,8 +89,7 @@ pub fn run(nes: &mut Nes, engine: &mut Engine, opts: &HeadlessOptions) -> anyhow
         w.finish()?;
     }
     if let Some(path) = &opts.screenshot {
-        let pal = palette::generate(&PaletteParams::default());
-        let png = frame_to_png(nes.frame_buffer(), &pal)?;
+        let png = emu.screenshot_png()?;
         std::fs::write(path, png).with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(())

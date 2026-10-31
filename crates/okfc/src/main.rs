@@ -13,7 +13,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
-use okfc_jit::{Jit, JitConfig};
+use okfc_emu::Emulator;
 
 /// Picture scaling (windowed mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -52,36 +52,11 @@ pub enum EngineKind {
     Jit,
 }
 
-/// A CPU execution engine driving a console.
-#[derive(Debug)]
-pub enum Engine {
-    Interp,
-    Jit(Box<Jit>),
-}
-
-impl Engine {
-    pub fn new(kind: EngineKind) -> anyhow::Result<Self> {
-        Ok(match kind {
-            EngineKind::Interp => Engine::Interp,
-            EngineKind::Jit if Jit::supported() => Engine::Jit(Box::new(Jit::new(JitConfig::default())?)),
-            EngineKind::Jit => {
-                tracing::warn!("JIT not supported on this platform; using the interpreter");
-                Engine::Interp
-            }
-        })
-    }
-
-    pub fn run_frame(&mut self, nes: &mut Nes) {
-        match self {
-            Engine::Interp => nes.run_frame(),
-            Engine::Jit(jit) => jit.run_frame(nes),
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Engine::Interp => "interpreter",
-            Engine::Jit(_) => "jit",
+impl From<EngineKind> for okfc_emu::EngineKind {
+    fn from(k: EngineKind) -> Self {
+        match k {
+            EngineKind::Interp => okfc_emu::EngineKind::Interp,
+            EngineKind::Jit => okfc_emu::EngineKind::Jit,
         }
     }
 }
@@ -136,6 +111,10 @@ enum Command {
         /// Windowed mode: quit after this many frames (for smoke tests).
         #[arg(long)]
         exit_after_frames: Option<u64>,
+        /// Enable a cheat: Game Genie (`SXIOPO`), RAM freeze (`0075:09`) or conditional
+        /// freeze (`0075:03:09`). Repeatable.
+        #[arg(long = "cheat")]
+        cheats: Vec<String>,
         /// Number of frames to run in headless mode.
         #[arg(long, default_value_t = 600)]
         frames: u64,
@@ -224,6 +203,7 @@ fn main() -> anyhow::Result<()> {
             square_pixels,
             present,
             exit_after_frames,
+            cheats,
             frames,
             screenshot,
             wav,
@@ -249,17 +229,26 @@ fn main() -> anyhow::Result<()> {
                     ntsc_aspect: !square_pixels,
                     ..okfc_gfx::RendererConfig::default()
                 };
-                return app::run(app::GuiOptions { rom, engine, renderer, fullscreen, exit_after: exit_after_frames });
+                return app::run(app::GuiOptions {
+                    rom,
+                    engine: engine.into(),
+                    renderer,
+                    fullscreen,
+                    exit_after: exit_after_frames,
+                    cheats,
+                });
             }
             let cart = load_cart(&rom)?;
-            let mut nes = Nes::new(&cart)?;
-            let mut engine = Engine::new(engine)?;
-            headless::run(&mut nes, &mut engine, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
+            let mut emu = Emulator::new(&cart, engine.into())?;
+            for code in &cheats {
+                emu.add_cheat(code, "").with_context(|| format!("bad cheat '{code}'"))?;
+            }
+            headless::run(&mut emu, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
         }
         Command::Bench { rom, frames, engine } => {
             let cart = load_cart(&rom)?;
             let mut nes = Nes::new(&cart)?;
-            let mut engine = Engine::new(engine)?;
+            let mut engine = okfc_emu::Engine::new(engine.into())?;
             let start_cycles = nes.cycles();
             let t0 = std::time::Instant::now();
             for _ in 0..frames {
@@ -269,8 +258,8 @@ fn main() -> anyhow::Result<()> {
             let cycles = nes.cycles() - start_cycles;
             let timing = nes.bus.timing;
             println!("engine    : {}", engine.name());
-            if let Engine::Jit(jit) = &engine {
-                println!("jit stats : {:?}", jit.stats());
+            if let Some(stats) = engine.stats() {
+                println!("jit stats : {stats:?}");
             }
             println!("frames    : {frames} in {secs:.3} s ({:.1} fps)", frames as f64 / secs);
             println!(

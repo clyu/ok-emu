@@ -109,6 +109,16 @@ impl Mapper {
         dispatch!(self, m => m.ppu_write(addr, value))
     }
 
+    /// Debugger write to pattern memory, even if it is CHR-ROM.
+    pub fn chr_poke(&mut self, addr: u16, value: u8) {
+        dispatch!(self, m => m.chr_poke(addr, value))
+    }
+
+    /// Size of the pattern memory (CHR-ROM or CHR-RAM) in bytes.
+    pub fn chr_len(&self) -> usize {
+        dispatch!(self, m => m.chr_len())
+    }
+
     /// Current nametable mirroring.
     pub fn mirroring(&self) -> Mirroring {
         dispatch!(self, m => m.mirroring())

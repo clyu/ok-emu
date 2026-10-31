@@ -7,9 +7,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
-use okfc_core::palette::{self, PaletteParams};
 use okfc_core::ppu::{HEIGHT, WIDTH};
 use okfc_gfx::{Renderer, RendererConfig};
 use sdl3_sys::events::*;
@@ -20,7 +18,7 @@ use sdl3_sys::scancode::*;
 use crate::emu_thread::{Command, EmuThread, Shared};
 use crate::input::InputState;
 use crate::sdl::{AudioOut, Gamepad, Sdl, Window};
-use crate::{Engine, EngineKind};
+use okfc_emu::{Cheat, Emulator, EngineKind};
 
 /// Options for the windowed frontend.
 #[derive(Debug, Clone)]
@@ -31,15 +29,43 @@ pub struct GuiOptions {
     pub fullscreen: bool,
     /// Quit after this many emulated frames (smoke tests).
     pub exit_after: Option<u64>,
+    /// Cheat codes enabled for this session (in addition to the saved ones).
+    pub cheats: Vec<String>,
 }
 
-/// Where save states for a ROM live: `$XDG_DATA_HOME/okfc/states/<sha1>.okst`.
-fn state_path(sha1_hex: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
+/// `$XDG_DATA_HOME/okfc` (or `~/.local/share/okfc`).
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("okfc/states").join(format!("{sha1_hex}.okst"))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("okfc")
+}
+
+/// Where save states for a ROM live: `<data>/states/<sha1>.okst`.
+fn state_path(sha1_hex: &str) -> PathBuf {
+    data_dir().join("states").join(format!("{sha1_hex}.okst"))
+}
+
+/// Where the cheat list of a ROM lives: `<data>/cheats/<sha1>.json`.
+pub fn cheats_path(sha1_hex: &str) -> PathBuf {
+    data_dir().join("cheats").join(format!("{sha1_hex}.json"))
+}
+
+/// Load the saved cheat list of a ROM, if any.
+pub fn load_saved_cheats(emu: &mut Emulator, sha1_hex: &str) {
+    let path = cheats_path(sha1_hex);
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    match serde_json::from_str::<Vec<Cheat>>(&text) {
+        Ok(list) => {
+            let n = list.len();
+            match emu.set_cheats(list) {
+                Ok(()) => tracing::info!("loaded {n} cheats from {}", path.display()),
+                Err(e) => tracing::warn!("cannot apply cheats from {}: {e}", path.display()),
+            }
+        }
+        Err(e) => tracing::warn!("ignoring {}: {e}", path.display()),
+    }
 }
 
 const HELP: &str = "keys: arrows/Z/X/Enter/RShift = pad, P pause, Tab fast-forward, Ctrl+R reset, \
@@ -47,9 +73,12 @@ const HELP: &str = "keys: arrows/Z/X/Enter/RShift = pad, P pause, Tab fast-forwa
 
 pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     let cart = Cartridge::load(&opts.rom).with_context(|| format!("failed to load {}", opts.rom.display()))?;
-    let nes = Nes::new(&cart)?;
-    let engine = Engine::new(opts.engine)?;
-    let engine_name = engine.name();
+    let mut emu = Emulator::new(&cart, opts.engine)?;
+    load_saved_cheats(&mut emu, &cart.sha1_hex());
+    for code in &opts.cheats {
+        emu.add_cheat(code, "").with_context(|| format!("bad cheat '{code}'"))?;
+    }
+    let engine_name = emu.engine().name();
     let rom_name = opts.rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let state_file = state_path(&cart.sha1_hex());
 
@@ -65,9 +94,9 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     let mut renderer =
         Renderer::new_windowed(&extensions, |_, instance| window.create_vulkan_surface(instance), w, h, opts.renderer)?;
     tracing::info!(device = renderer.device_name(), "renderer ready");
-    renderer.set_palette(&palette::generate(&PaletteParams::default()));
+    renderer.set_palette(emu.palette());
 
-    let audio = match AudioOut::open(&sdl, nes.bus.apu.sample_rate()) {
+    let audio = match AudioOut::open(&sdl, emu.nes.bus.apu.sample_rate()) {
         Ok(a) => Some(a),
         Err(e) => {
             tracing::warn!("no audio: {e}");
@@ -77,7 +106,7 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
 
     let shared = Shared::new();
     let (tx, rx) = mpsc::channel();
-    let emu = EmuThread { nes, engine, audio, shared: shared.clone(), commands: rx, exit_after: opts.exit_after };
+    let emu = EmuThread { emu, audio, shared: shared.clone(), commands: rx, exit_after: opts.exit_after };
     let emu_handle = std::thread::Builder::new().name("emu".into()).spawn(move || emu.run())?;
     eprintln!("{HELP}");
 

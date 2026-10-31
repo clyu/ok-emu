@@ -99,6 +99,15 @@ impl Nrom {
         }
     }
 
+    pub fn chr_poke(&mut self, addr: u16, value: u8) {
+        let mask = self.chr.len() - 1;
+        self.chr[usize::from(addr) & mask] = value;
+    }
+
+    pub fn chr_len(&self) -> usize {
+        self.chr.len()
+    }
+
     pub fn mirroring(&self) -> Mirroring {
         self.mirroring
     }

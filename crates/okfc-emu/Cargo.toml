@@ -9,6 +9,10 @@ publish.workspace = true
 
 [dependencies]
 okfc-core.workspace = true
+okfc-jit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 png.workspace = true
 thiserror.workspace = true
 
