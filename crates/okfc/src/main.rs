@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use okfc_core::bus::SimpleBus;
+use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
-use okfc_core::cpu::disasm::nestest_line;
-use okfc_core::cpu::{Cpu, CpuBus};
 
 #[derive(Debug, Parser)]
 #[command(name = "okfc", version, about = "OK-FC (Overkill FC) NES/Famicom emulator")]
@@ -24,7 +22,7 @@ enum Command {
         /// iNES / NES 2.0 ROM file.
         rom: PathBuf,
     },
-    /// Run the CPU interpreter on a bare NROM bus and print a nestest-format trace.
+    /// Run the CPU interpreter and print a nestest-format trace.
     Trace {
         /// iNES / NES 2.0 ROM file.
         rom: PathBuf,
@@ -34,6 +32,14 @@ enum Command {
         /// Number of instructions to trace.
         #[arg(long, default_value_t = 100)]
         count: u64,
+    },
+    /// Run frames headlessly as fast as possible and report emulation speed.
+    Bench {
+        /// iNES / NES 2.0 ROM file.
+        rom: PathBuf,
+        /// Number of frames to run.
+        #[arg(long, default_value_t = 3000)]
+        frames: u64,
     },
 }
 
@@ -72,23 +78,39 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Trace { rom, pc, count } => {
             let cart = load_cart(&rom)?;
-            anyhow::ensure!(cart.header.mapper == 0, "trace only supports mapper 0 (NROM) for now");
-            let mut bus = SimpleBus::new(&cart);
-            let mut cpu = Cpu::new();
-            cpu.reset(&mut bus);
+            let mut nes = Nes::new(&cart)?;
             if let Some(pc) = pc {
-                cpu.pc = pc;
+                nes.cpu.pc = pc;
             }
             let mut out = BufWriter::new(std::io::stdout().lock());
             for _ in 0..count {
-                if cpu.jammed {
-                    tracing::warn!(pc = format_args!("{:04X}", cpu.pc), "CPU jammed");
+                if nes.cpu.jammed {
+                    tracing::warn!(pc = format_args!("{:04X}", nes.cpu.pc), "CPU jammed");
                     break;
                 }
-                writeln!(out, "{}", nestest_line(&cpu, |a| bus.peek(a), bus.ppu_position(), bus.cycles))?;
-                cpu.step(&mut bus);
+                writeln!(out, "{}", nes.trace_line())?;
+                nes.step();
             }
             out.flush()?;
+        }
+        Command::Bench { rom, frames } => {
+            let cart = load_cart(&rom)?;
+            let mut nes = Nes::new(&cart)?;
+            let start_cycles = nes.cycles();
+            let t0 = std::time::Instant::now();
+            for _ in 0..frames {
+                nes.run_frame();
+            }
+            let secs = t0.elapsed().as_secs_f64();
+            let cycles = nes.cycles() - start_cycles;
+            let timing = nes.bus.timing;
+            println!("engine    : interpreter");
+            println!("frames    : {frames} in {secs:.3} s ({:.1} fps)", frames as f64 / secs);
+            println!(
+                "CPU speed : {:.1} MHz ({:.1}x real time)",
+                cycles as f64 / secs / 1e6,
+                frames as f64 / secs / timing.frame_rate()
+            );
         }
     }
     Ok(())

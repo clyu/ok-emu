@@ -9,6 +9,8 @@ pub mod disasm;
 mod interp;
 pub mod opcodes;
 
+use serde::{Deserialize, Serialize};
+
 /// Carry flag.
 pub const FLAG_C: u8 = 0x01;
 /// Zero flag.
@@ -54,7 +56,7 @@ pub trait CpuBus {
 }
 
 /// Architectural registers plus the interrupt-pipeline latches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(C)]
 pub struct Cpu {
     pub pc: u16,

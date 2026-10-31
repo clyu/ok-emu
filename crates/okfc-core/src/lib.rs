@@ -3,6 +3,15 @@
 //! Cartridge parsing, mappers, the cycle-exact 6502 interpreter, PPU, APU, bus,
 //! scheduler, and the host-mapped fastmem arena shared with the JIT.
 
+pub mod arena;
 pub mod bus;
 pub mod cart;
+pub mod clock;
 pub mod cpu;
+pub mod host;
+pub mod mapper;
+pub mod savestate;
+pub mod sched;
+pub mod system;
+
+pub use system::{Nes, NesError};
