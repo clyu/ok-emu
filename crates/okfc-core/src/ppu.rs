@@ -132,9 +132,18 @@ pub struct Ppu {
     line_sprites: [SpriteSlot; 8],
     line_sprite_count: u8,
     line_has_sprite0: bool,
+    /// The current line's sprites rendered into a pixel row: 0 = transparent, otherwise
+    /// bits 0-4 palette index, bit 5 behind background, bit 6 sprite 0.
+    #[serde(skip, default = "empty_sprite_row")]
+    sprite_row: Box<[u8; 256]>,
     next_sprites: [SpriteSlot; 8],
     next_sprite_count: u8,
     next_has_sprite0: bool,
+
+    /// Process whole scanlines with the batched renderer when possible (results are
+    /// identical to dot-by-dot stepping; disabled only to test that equivalence).
+    #[serde(skip, default = "default_true")]
+    pub fast_path: bool,
 
     // ---- output
     #[serde(skip)]
@@ -186,9 +195,11 @@ impl Ppu {
             line_sprites: [SpriteSlot::default(); 8],
             line_sprite_count: 0,
             line_has_sprite0: false,
+            sprite_row: empty_sprite_row(),
             next_sprites: [SpriteSlot::default(); 8],
             next_sprite_count: 0,
             next_has_sprite0: false,
+            fast_path: true,
             back: FrameBuffer::default(),
             front: FrameBuffer::default(),
         }
@@ -231,9 +242,24 @@ impl Ppu {
     /// Process every dot that ends at or before master time `t`.
     pub fn run_until(&mut self, t: u64, mapper: &mut Mapper) {
         while self.master + self.ppu_divider <= t {
+            if self.dot == 0 && self.fast_path {
+                let len = self.line_dots();
+                if self.master + len * self.ppu_divider <= t {
+                    self.run_line(mapper);
+                    self.master += len * self.ppu_divider;
+                    continue;
+                }
+            }
             self.tick(mapper);
             self.master += self.ppu_divider;
         }
+    }
+
+    /// Dots in the current scanline (340 for the pre-render line of an odd rendered frame).
+    fn line_dots(&self) -> u64 {
+        let skip =
+            self.scanline == self.prerender_line && self.skip_odd_dot && self.odd_frame && self.rendering_enabled();
+        if skip { 340 } else { 341 }
     }
 
     /// Number of dots from the next dot to process up to (and including) `(line, dot)`,
@@ -276,14 +302,7 @@ impl Ppu {
                 self.output_pixel(dot - 1, line);
             }
         } else if line == self.vblank_line && dot == 1 {
-            if !self.suppress_vblank {
-                self.status |= STATUS_VBLANK;
-                self.update_nmi();
-            }
-            self.suppress_vblank = false;
-            self.frame += 1;
-            self.frame_ready = true;
-            std::mem::swap(&mut self.back, &mut self.front);
+            self.vblank_start();
         }
 
         // Advance. On odd frames with rendering enabled, pre-render dot 339 is skipped.
@@ -292,13 +311,150 @@ impl Ppu {
             self.dot = 340;
         }
         if self.dot == DOTS {
-            self.dot = 0;
-            self.scanline += 1;
-            if self.scanline == self.scanlines {
-                self.scanline = 0;
-                self.odd_frame = !self.odd_frame;
+            self.next_line();
+        }
+    }
+
+    fn next_line(&mut self) {
+        self.dot = 0;
+        self.scanline += 1;
+        if self.scanline == self.scanlines {
+            self.scanline = 0;
+            self.odd_frame = !self.odd_frame;
+        }
+    }
+
+    fn vblank_start(&mut self) {
+        if !self.suppress_vblank {
+            self.status |= STATUS_VBLANK;
+            self.update_nmi();
+        }
+        self.suppress_vblank = false;
+        self.frame += 1;
+        self.frame_ready = true;
+        std::mem::swap(&mut self.back, &mut self.front);
+    }
+
+    // ------------------------------------------------------------------ batched renderer
+
+    /// Process a complete scanline that starts at dot 0, exactly as `tick` would dot by dot.
+    /// Within one catch-up run the CPU cannot touch the PPU, so `ctrl` and `mask` are
+    /// constant and the per-dot dispatch can be replaced by straight-line code.
+    fn run_line(&mut self, mapper: &mut Mapper) {
+        let line = self.scanline;
+        let visible = line < HEIGHT as u16;
+        let prerender = line == self.prerender_line;
+        if visible || prerender {
+            if prerender {
+                self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
+                self.update_nmi();
+            }
+            if self.rendering_enabled() {
+                // Dots 1-256: 32 tile groups.
+                for g in 0..32u16 {
+                    self.tile_group(mapper, g > 0, visible.then_some((line, g * 8)));
+                }
+                self.increment_y(); // dot 256
+                // Dot 257.
+                self.shift_bg();
+                self.load_bg_shifters();
+                self.v = (self.v & !0x041F) | (self.t & 0x041F);
+                self.oam_addr = 0;
+                if visible {
+                    self.evaluate_sprites(line);
+                } else {
+                    self.next_sprite_count = 0;
+                    self.next_has_sprite0 = false;
+                }
+                // Dots 257-320: sprite pattern fetches.
+                for slot in 0..8 {
+                    let addr = self.sprite_pattern_addr(slot);
+                    let lo = mapper.ppu_read(addr);
+                    let hi = mapper.ppu_read(addr + 8);
+                    if slot < usize::from(self.next_sprite_count) {
+                        self.next_sprites[slot].lo = lo;
+                        self.next_sprites[slot].hi = hi;
+                    }
+                }
+                if prerender {
+                    self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0); // dots 280-304
+                }
+                self.line_sprites = self.next_sprites; // dot 320
+                self.line_sprite_count = self.next_sprite_count;
+                self.line_has_sprite0 = self.next_has_sprite0;
+                self.build_sprite_row();
+                // Dots 321-336: the first two tiles of the next line; dot 337 shifts.
+                self.tile_group(mapper, false, None);
+                self.tile_group(mapper, true, None);
+                self.shift_bg();
+                // Dots 338 and 340: dummy nametable fetches.
+                self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+                self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+            } else if visible {
+                let color =
+                    if self.v & 0x3F00 == 0x3F00 { self.palette[palette_index(self.v)] } else { self.palette[0] };
+                let pixel = self.finish_color(color);
+                let start = usize::from(line) * WIDTH;
+                self.back.0[start..start + WIDTH].fill(pixel);
+            }
+        } else if line == self.vblank_line {
+            self.vblank_start();
+        }
+        self.next_line();
+    }
+
+    #[inline(always)]
+    fn shift_bg(&mut self) {
+        self.bg_lo <<= 1;
+        self.bg_hi <<= 1;
+        self.at_lo <<= 1;
+        self.at_hi <<= 1;
+    }
+
+    /// One 8-dot fetch group (dots 8g+1..8g+8 or 321+8g..328+8g). `shift_first` says whether
+    /// the first dot shifts; `pixels` gives the scanline and first x if pixels are output.
+    #[inline(always)]
+    fn tile_group(&mut self, mapper: &mut Mapper, shift_first: bool, pixels: Option<(u16, u16)>) {
+        if shift_first {
+            self.shift_bg();
+        }
+        self.load_bg_shifters();
+        self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+        if let Some((line, x0)) = pixels {
+            // Pixel j of the group reads bit 15 - fine_x of the shifters after j more shifts.
+            let sh = 8 - u16::from(self.fine_x);
+            let lo = (self.bg_lo >> sh) as u8;
+            let hi = (self.bg_hi >> sh) as u8;
+            let alo = (self.at_lo >> sh) as u8;
+            let ahi = (self.at_hi >> sh) as u8;
+            let bg_on = self.mask & MASK_BG != 0;
+            let left = self.mask & MASK_BG_LEFT != 0;
+            for j in 0..8u16 {
+                let x = x0 + j;
+                let bit = 7 - j;
+                let mut bg = 0;
+                if bg_on && (x >= 8 || left) {
+                    let p = ((hi >> bit) & 1) << 1 | ((lo >> bit) & 1);
+                    if p != 0 {
+                        bg = (((ahi >> bit) & 1) << 3) | (((alo >> bit) & 1) << 2) | p;
+                    }
+                }
+                self.compose(x, line, bg);
             }
         }
+        // The other seven dots: attribute, pattern low/high fetches, coarse X increment.
+        let v = self.v;
+        let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
+        let at_shift = ((v >> 4) & 4) | (v & 2);
+        self.at_latch = (self.read_vram(mapper, at_addr) >> at_shift) & 3;
+        let addr = self.bg_pattern_addr();
+        self.pat_lo_latch = mapper.ppu_read(addr);
+        self.pat_hi_latch = mapper.ppu_read(addr + 8);
+        self.increment_coarse_x();
+        self.bg_lo <<= 7;
+        self.bg_hi <<= 7;
+        self.at_lo <<= 7;
+        self.at_hi <<= 7;
     }
 
     fn render_dot(&mut self, mapper: &mut Mapper, line: u16, dot: u16, visible: bool, prerender: bool) {
@@ -379,6 +535,7 @@ impl Ppu {
                 self.line_sprites = self.next_sprites;
                 self.line_sprite_count = self.next_sprite_count;
                 self.line_has_sprite0 = self.next_has_sprite0;
+                self.build_sprite_row();
             }
         }
     }
@@ -479,10 +636,31 @@ impl Ppu {
         self.next_sprite_count = count as u8;
     }
 
+    /// Render the loaded sprites into `sprite_row`. Lower OAM indices win, so draw from the
+    /// highest slot down.
+    fn build_sprite_row(&mut self) {
+        let row = &mut self.sprite_row;
+        row.fill(0);
+        for i in (0..usize::from(self.line_sprite_count)).rev() {
+            let s = self.line_sprites[i];
+            let tag =
+                0x10 | ((s.attr & 3) << 2) | ((s.attr & 0x20) | if i == 0 && self.line_has_sprite0 { 0x40 } else { 0 });
+            for off in 0..8u8 {
+                let x = usize::from(s.x) + usize::from(off);
+                if x >= 256 {
+                    break;
+                }
+                let bit = if s.attr & 0x40 != 0 { off } else { 7 - off };
+                let p = ((s.hi >> bit) & 1) << 1 | ((s.lo >> bit) & 1);
+                if p != 0 {
+                    row[x] = tag | p;
+                }
+            }
+        }
+    }
+
     fn output_pixel(&mut self, x: u16, line: u16) {
-        let xi = x as u8;
-        let color = if self.rendering_enabled() {
-            // Background.
+        if self.rendering_enabled() {
             let mut bg = 0u8;
             if self.mask & MASK_BG != 0 && (x >= 8 || self.mask & MASK_BG_LEFT != 0) {
                 let bit = 15 - u16::from(self.fine_x);
@@ -492,28 +670,42 @@ impl Ppu {
                     bg = (a << 2) | p;
                 }
             }
+            self.compose(x, line, bg);
+        } else {
+            // Rendering off with v pointing into palette RAM shows that colour.
+            let color = if self.v & 0x3F00 == 0x3F00 { self.palette[palette_index(self.v)] } else { self.palette[0] };
+            let pixel = self.finish_color(color);
+            self.back.0[usize::from(line) * WIDTH + usize::from(x)] = pixel;
+        }
+    }
+
+    /// Apply grayscale and emphasis to a palette RAM value.
+    #[inline(always)]
+    fn finish_color(&self, color: u8) -> u16 {
+        let gray = if self.mask & MASK_GRAYSCALE != 0 { 0x30 } else { 0x3F };
+        u16::from(color & gray) | (u16::from(self.mask >> 5) << 6)
+    }
+
+    /// Combine a background pixel (4-bit, 0 = transparent) with the sprite row and store the
+    /// final pixel. Rendering must be enabled.
+    #[inline(always)]
+    fn compose(&mut self, x: u16, line: u16, bg: u8) {
+        let xi = x as u8;
+        let color = {
             // Sprites.
             let mut sp = 0u8;
             let mut sp_behind = false;
-            if self.mask & MASK_SPRITES != 0 && (x >= 8 || self.mask & MASK_SPRITE_LEFT != 0) {
-                for i in 0..usize::from(self.line_sprite_count) {
-                    let s = &self.line_sprites[i];
-                    let off = xi.wrapping_sub(s.x);
-                    if off >= 8 {
-                        continue;
-                    }
-                    let bit = if s.attr & 0x40 != 0 { off } else { 7 - off };
-                    let p = ((s.hi >> bit) & 1) << 1 | ((s.lo >> bit) & 1);
-                    if p == 0 {
-                        continue;
-                    }
-                    if i == 0 && self.line_has_sprite0 && bg != 0 && x != 255 {
+            if self.line_sprite_count != 0
+                && self.mask & MASK_SPRITES != 0
+                && (x >= 8 || self.mask & MASK_SPRITE_LEFT != 0)
+            {
+                let tag = self.sprite_row[usize::from(xi)];
+                if tag != 0 {
+                    if tag & 0x40 != 0 && bg != 0 && x != 255 {
                         self.status |= STATUS_SPRITE0;
                     }
-                    // The first opaque sprite pixel wins (lowest OAM index).
-                    sp = 0x10 | ((s.attr & 3) << 2) | p;
-                    sp_behind = s.attr & 0x20 != 0;
-                    break;
+                    sp = tag & 0x1F;
+                    sp_behind = tag & 0x20 != 0;
                 }
             }
             let index = match (bg & 3 != 0, sp & 3 != 0) {
@@ -529,14 +721,8 @@ impl Ppu {
                 }
             };
             self.palette[palette_index(u16::from(index))]
-        } else if self.v & 0x3F00 == 0x3F00 {
-            // Rendering off with v pointing into palette RAM shows that colour.
-            self.palette[palette_index(self.v)]
-        } else {
-            self.palette[0]
         };
-        let gray = if self.mask & MASK_GRAYSCALE != 0 { 0x30 } else { 0x3F };
-        let pixel = u16::from(color & gray) | (u16::from(self.mask >> 5) << 6);
+        let pixel = self.finish_color(color);
         self.back.0[usize::from(line) * WIDTH + usize::from(x)] = pixel;
     }
 
@@ -733,6 +919,14 @@ impl Ppu {
         self.oam[usize::from(self.oam_addr)] = v;
         self.oam_addr = self.oam_addr.wrapping_add(1);
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn empty_sprite_row() -> Box<[u8; 256]> {
+    Box::new([0; 256])
 }
 
 /// Palette RAM index with the $3F10/$3F14/$3F18/$3F1C mirrors folded down.

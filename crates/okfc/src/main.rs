@@ -9,6 +9,50 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
+use okfc_jit::{Jit, JitConfig};
+
+/// CPU execution engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum EngineKind {
+    /// Cycle-exact interpreter.
+    Interp,
+    /// JIT compiler (falls back to the interpreter where unsupported).
+    Jit,
+}
+
+/// A CPU execution engine driving a console.
+#[derive(Debug)]
+pub enum Engine {
+    Interp,
+    Jit(Box<Jit>),
+}
+
+impl Engine {
+    pub fn new(kind: EngineKind) -> anyhow::Result<Self> {
+        Ok(match kind {
+            EngineKind::Interp => Engine::Interp,
+            EngineKind::Jit if Jit::supported() => Engine::Jit(Box::new(Jit::new(JitConfig::default())?)),
+            EngineKind::Jit => {
+                tracing::warn!("JIT not supported on this platform; using the interpreter");
+                Engine::Interp
+            }
+        })
+    }
+
+    pub fn run_frame(&mut self, nes: &mut Nes) {
+        match self {
+            Engine::Interp => nes.run_frame(),
+            Engine::Jit(jit) => jit.run_frame(nes),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Engine::Interp => "interpreter",
+            Engine::Jit(_) => "jit",
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "okfc", version, about = "OK-FC (Overkill FC) NES/Famicom emulator")]
@@ -54,6 +98,9 @@ enum Command {
         /// Hold controller-1 buttons, e.g. `start@60` or `a+right@100-160` (repeatable).
         #[arg(long = "press", value_parser = headless::parse_press)]
         presses: Vec<headless::Press>,
+        /// CPU execution engine.
+        #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
+        engine: EngineKind,
     },
     /// Run frames headlessly as fast as possible and report emulation speed.
     Bench {
@@ -62,6 +109,9 @@ enum Command {
         /// Number of frames to run.
         #[arg(long, default_value_t = 3000)]
         frames: u64,
+        /// CPU execution engine.
+        #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
+        engine: EngineKind,
     },
 }
 
@@ -115,26 +165,31 @@ fn main() -> anyhow::Result<()> {
             }
             out.flush()?;
         }
-        Command::Run { rom, headless, frames, screenshot, wav, presses } => {
+        Command::Run { rom, headless, frames, screenshot, wav, presses, engine } => {
             if !headless {
                 anyhow::bail!("the windowed frontend is not implemented yet; pass --headless");
             }
             let cart = load_cart(&rom)?;
             let mut nes = Nes::new(&cart)?;
-            headless::run(&mut nes, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
+            let mut engine = Engine::new(engine)?;
+            headless::run(&mut nes, &mut engine, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
         }
-        Command::Bench { rom, frames } => {
+        Command::Bench { rom, frames, engine } => {
             let cart = load_cart(&rom)?;
             let mut nes = Nes::new(&cart)?;
+            let mut engine = Engine::new(engine)?;
             let start_cycles = nes.cycles();
             let t0 = std::time::Instant::now();
             for _ in 0..frames {
-                nes.run_frame();
+                engine.run_frame(&mut nes);
             }
             let secs = t0.elapsed().as_secs_f64();
             let cycles = nes.cycles() - start_cycles;
             let timing = nes.bus.timing;
-            println!("engine    : interpreter");
+            println!("engine    : {}", engine.name());
+            if let Engine::Jit(jit) = &engine {
+                println!("jit stats : {:?}", jit.stats());
+            }
             println!("frames    : {frames} in {secs:.3} s ({:.1} fps)", frames as f64 / secs);
             println!(
                 "CPU speed : {:.1} MHz ({:.1}x real time)",

@@ -37,6 +37,9 @@ impl Nrom {
         } else {
             (cart.chr_rom.clone(), false)
         };
+        if !chr.len().is_power_of_two() {
+            return Err(MapperError::Invalid("CHR size must be a power of two"));
+        }
         Ok(Self { prg_rom_len: h.prg_rom_size, prg_ram_len, chr, chr_is_ram, mirroring: h.mirroring })
     }
 
@@ -85,14 +88,14 @@ impl Nrom {
 
     #[inline]
     pub fn ppu_peek(&self, addr: u16) -> u8 {
-        self.chr[usize::from(addr & 0x1FFF) % self.chr.len()]
+        self.chr[usize::from(addr & 0x1FFF) & (self.chr.len() - 1)]
     }
 
     #[inline]
     pub fn ppu_write(&mut self, addr: u16, value: u8) {
         if self.chr_is_ram {
-            let len = self.chr.len();
-            self.chr[usize::from(addr & 0x1FFF) % len] = value;
+            let mask = self.chr.len() - 1;
+            self.chr[usize::from(addr & 0x1FFF) & mask] = value;
         }
     }
 

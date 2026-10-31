@@ -1,0 +1,80 @@
+//! Executable memory: one memfd mapped twice (RW for writing and patching, RX for running),
+//! so code can be patched — even from a signal handler — without `mprotect` and without ever
+//! having a writable+executable mapping.
+
+use std::io;
+
+use okfc_core::host::vmem::{Mapping, Prot, SharedMemory, page_size};
+
+#[derive(Debug)]
+pub struct CodeMemory {
+    _mem: SharedMemory,
+    rw: Mapping,
+    rx: Mapping,
+    len: usize,
+    cursor: usize,
+}
+
+impl CodeMemory {
+    pub fn new(len: usize) -> io::Result<Self> {
+        let len = len.div_ceil(page_size()) * page_size();
+        let mem = SharedMemory::new("okfc-jit-code", len)?;
+        let rw = mem.map(0, len, Prot::ReadWrite)?;
+        let rx = mem.map(0, len, Prot::ReadExec)?;
+        Ok(Self { _mem: mem, rw, rx, len, cursor: 0 })
+    }
+
+    /// Executable address of offset 0.
+    pub fn rx_base(&self) -> usize {
+        self.rx.as_ptr() as usize
+    }
+
+    /// Writable address of offset 0.
+    pub fn rw_base(&self) -> usize {
+        self.rw.as_ptr() as usize
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Next free offset.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// Executable address of the next free byte.
+    pub fn next_rx(&self) -> usize {
+        self.rx_base() + self.cursor
+    }
+
+    /// Bytes left.
+    pub fn remaining(&self) -> usize {
+        self.len - self.cursor
+    }
+
+    /// Append code assembled for address [`CodeMemory::next_rx`]; returns its offset.
+    pub fn append(&mut self, code: &[u8]) -> Option<usize> {
+        if code.len() > self.remaining() {
+            return None;
+        }
+        let off = self.cursor;
+        // SAFETY: the range was bounds-checked against the RW mapping.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (self.rw_base() + off) as *mut u8, code.len()) };
+        self.cursor = (off + code.len()).next_multiple_of(16);
+        self.cursor = self.cursor.min(self.len);
+        Some(off)
+    }
+
+    /// Discard everything after `offset`.
+    pub fn truncate(&mut self, offset: usize) {
+        self.cursor = offset;
+    }
+
+    /// Overwrite bytes at an offset (code patching).
+    pub fn patch(&mut self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= self.len);
+        // SAFETY: bounds-checked; writes go through the RW view of the same memory.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.rw_base() + offset) as *mut u8, bytes.len()) };
+    }
+}

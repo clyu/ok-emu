@@ -202,6 +202,11 @@ impl Pulse {
         }
     }
 
+    /// Can the output change when the sequencer steps?
+    fn audible(&self) -> bool {
+        self.len.value > 0 && !self.muted() && self.env.output() > 0
+    }
+
     #[inline]
     fn output(&self) -> u8 {
         if self.len.value == 0 || self.muted() || DUTY_TABLE[usize::from(self.duty)][usize::from(self.step)] == 0 {
@@ -427,6 +432,11 @@ impl Dmc {
         }
     }
 
+    /// Does an output clock have any effect besides advancing the bit counter?
+    fn active(&self) -> bool {
+        !self.silence || !self.buffer_empty || self.bytes_remaining > 0
+    }
+
     /// The memory reader wants a byte (a DMA is due).
     #[inline]
     fn dma_pending(&self) -> bool {
@@ -454,6 +464,20 @@ impl Dmc {
             }
         }
     }
+}
+
+/// Advance a down-counter that reloads to `reload` after reaching 0 by `n` clocks; returns
+/// how many times it reloaded.
+fn advance_timer(timer: &mut u16, reload: u16, n: u64) -> u64 {
+    let t = u64::from(*timer);
+    if n <= t {
+        *timer = (t - n) as u16;
+        return 0;
+    }
+    let period = u64::from(reload) + 1;
+    let rest = n - t - 1;
+    *timer = (u64::from(reload) - rest % period) as u16;
+    1 + rest / period
 }
 
 // ---------------------------------------------------------------------- APU
@@ -603,10 +627,85 @@ impl Apu {
     // ------------------------------------------------------------------ time
 
     /// Step the APU until `target` CPU cycles have been processed.
+    ///
+    /// Cycles in which nothing observable can happen are skipped in bulk (see
+    /// `quiet_cycles`); the result is identical to stepping every cycle.
     pub fn run_until(&mut self, target: u64) {
+        while self.cycle < target {
+            // Always step once first: a register write since the last run may have changed
+            // the output, and the mixer only looks at it inside `step`.
+            self.step();
+            if self.cycle >= target {
+                break;
+            }
+            let quiet = self.quiet_cycles().min(target - self.cycle - 1);
+            if quiet > 0 {
+                self.fast_forward(quiet);
+            }
+        }
+    }
+
+    /// Reference implementation: step every cycle (used to test the fast path).
+    pub fn run_until_per_cycle(&mut self, target: u64) {
         while self.cycle < target {
             self.step();
         }
+    }
+
+    /// Number of upcoming cycles that cannot change any output, IRQ, DMA request or the
+    /// frame counter, so they can be skipped with [`Apu::fast_forward`].
+    fn quiet_cycles(&self) -> u64 {
+        // Each value is "steps until the event's step", minus one.
+        let mut q = u64::MAX;
+        if let Some((_, delay)) = self.pending_4017 {
+            q = q.min(u64::from(delay) - 1);
+        }
+        let mode = usize::from(self.five_step);
+        let step_at = self.frame_steps()[mode][self.frame_step];
+        q = q.min(u64::from(step_at.saturating_sub(self.frame_cycle)).saturating_sub(1));
+        q = q.min(150_000 - (self.cycle - self.audio_frame_start).min(149_999) - 1);
+        for p in &self.pulse {
+            if p.audible() {
+                q = q.min(u64::from(p.timer));
+            }
+        }
+        if self.triangle.len.value > 0 && self.triangle.linear > 0 {
+            q = q.min(u64::from(self.triangle.timer));
+        }
+        if self.noise.len.value > 0 && self.noise.env.output() > 0 {
+            q = q.min(u64::from(self.noise.timer));
+        }
+        if self.dmc.active() {
+            q = q.min(u64::from(self.dmc.timer));
+        }
+        q
+    }
+
+    /// Advance `n` cycles known to be quiet (see [`Apu::quiet_cycles`]).
+    fn fast_forward(&mut self, n: u64) {
+        if let Some((v, delay)) = self.pending_4017 {
+            self.pending_4017 = Some((v, delay - n as u8));
+        }
+        self.frame_cycle += n as u32;
+        for p in &mut self.pulse {
+            let reloads = advance_timer(&mut p.timer, p.period * 2 + 1, n);
+            p.step = ((u64::from(p.step) + 8 - reloads % 8) % 8) as u8;
+        }
+        advance_timer(&mut self.triangle.timer, self.triangle.period, n);
+        let noise_steps = advance_timer(&mut self.noise.timer, self.noise.period - 1, n);
+        let tap = if self.noise.mode { 6 } else { 1 };
+        for _ in 0..noise_steps {
+            let feedback = (self.noise.shift ^ (self.noise.shift >> tap)) & 1;
+            self.noise.shift = (self.noise.shift >> 1) | (feedback << 14);
+        }
+        let clocks = advance_timer(&mut self.dmc.timer, self.dmc.period - 1, n);
+        if clocks > 0 {
+            // Idle DMC: silent output units that keep reloading from an empty buffer.
+            self.dmc.shift = if clocks >= 8 { 0 } else { self.dmc.shift >> clocks };
+            let b = i64::from(self.dmc.bits_remaining) - 1 - clocks as i64;
+            self.dmc.bits_remaining = (b.rem_euclid(8) + 1) as u8;
+        }
+        self.cycle += n;
     }
 
     fn step(&mut self) {
@@ -849,6 +948,52 @@ mod tests {
         assert_eq!(apu.dmc_dma_request(), None);
         apu.run_until(due);
         assert_eq!(apu.dmc_dma_request(), Some(0xC001));
+    }
+
+    /// The bulk-skipping `run_until` must match stepping every cycle, including the audio.
+    #[test]
+    fn fast_forward_matches_per_cycle_stepping() {
+        let mut seed = 0x1234_5678u32;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..40 {
+            let mut fast = Apu::new(ConsoleRegion::Ntsc, 48_000);
+            let mut slow = Apu::new(ConsoleRegion::Ntsc, 48_000);
+            let mut t = 0u64;
+            for _ in 0..400 {
+                t += u64::from(rand() % 3000);
+                fast.run_until(t);
+                slow.run_until_per_cycle(t);
+                let reg = match rand() % 8 {
+                    0 => 0x4015,
+                    1 => 0x4017,
+                    _ => 0x4000 + u16::from((rand() % 0x14) as u8),
+                };
+                let v = rand() as u8;
+                fast.write(reg, v);
+                slow.write(reg, v);
+                if rand() % 50 == 0 {
+                    // Feed the DMC like the bus would.
+                    if fast.dmc_dma_request().is_some() {
+                        let b = rand() as u8;
+                        fast.dmc_dma_complete(b);
+                        slow.dmc_dma_complete(b);
+                    }
+                }
+                assert_eq!(
+                    postcard::to_allocvec(&fast).unwrap(),
+                    postcard::to_allocvec(&slow).unwrap(),
+                    "round {round}"
+                );
+            }
+            fast.end_audio_frame();
+            slow.end_audio_frame();
+            assert_eq!(fast.take_samples(), slow.take_samples(), "round {round}: audio differs");
+        }
     }
 
     #[test]

@@ -199,7 +199,7 @@ impl Arena {
         self.attrs.as_ptr()
     }
 
-    /// Per-page mapping epoch, bumped whenever a page's backing target changes.
+    /// Per-page mapping epoch, bumped whenever a page's mapping (target or access) changes.
     pub fn epoch(&self, page: usize) -> u32 {
         self.epochs[page]
     }
@@ -294,9 +294,7 @@ impl Arena {
             self.remaps += 1;
             for (k, d) in run.iter().enumerate() {
                 let page = first_page + i + k;
-                if self.pages[page].target != d.target {
-                    self.epochs[page] = self.epochs[page].wrapping_add(1);
-                }
+                self.epochs[page] = self.epochs[page].wrapping_add(1);
                 self.pages[page] = *d;
                 self.attrs[page] = d.access.attr();
             }
@@ -480,13 +478,13 @@ mod tests {
     }
 
     #[test]
-    fn access_change_keeps_epoch_and_peek_still_works() {
+    fn access_change_bumps_epoch_and_peek_still_works() {
         let mut a = arena(0x8000);
         a.map(12, 4, Region::PrgRam, 0, Access::ReadWrite).unwrap();
         assert!(a.write(0x6123, 0x77));
         let e = a.epoch(12);
         a.set_access(12, 4, Access::None).unwrap();
-        assert_eq!(a.epoch(12), e);
+        assert_eq!(a.epoch(12), e + 1);
         assert_eq!(a.read(0x6123), None);
         assert_eq!(a.peek(0x6123), Some(0x77));
         assert!(a.poke(0x6123, 0x78));

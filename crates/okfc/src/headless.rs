@@ -11,6 +11,8 @@ use okfc_core::input::buttons;
 use okfc_core::palette::{self, PaletteParams};
 use okfc_emu::media::{WavWriter, frame_to_png};
 
+use crate::Engine;
+
 /// A button held on controller 1 for a range of frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Press {
@@ -61,7 +63,7 @@ pub struct HeadlessOptions {
 }
 
 /// Run `nes` for the requested number of frames.
-pub fn run(nes: &mut Nes, opts: &HeadlessOptions) -> anyhow::Result<()> {
+pub fn run(nes: &mut Nes, engine: &mut Engine, opts: &HeadlessOptions) -> anyhow::Result<()> {
     if opts.frames == 0 {
         bail!("--frames must be at least 1");
     }
@@ -77,7 +79,7 @@ pub fn run(nes: &mut Nes, opts: &HeadlessOptions) -> anyhow::Result<()> {
     for frame in 0..opts.frames {
         let held = opts.presses.iter().filter(|p| (p.first..=p.last).contains(&frame)).fold(0, |m, p| m | p.buttons);
         nes.set_buttons(0, held);
-        nes.run_frame();
+        engine.run_frame(nes);
         let audio = nes.take_audio();
         if let Some(w) = wav.as_mut() {
             w.write(&audio)?;

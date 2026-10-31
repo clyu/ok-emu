@@ -34,6 +34,8 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1.1", features = ["use-std"] }
 png = "0.18"
+dynasmrt = "5.1"
+proptest = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

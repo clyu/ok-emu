@@ -1,0 +1,315 @@
+//! x86-64 backend: code cache, dispatcher, block linking.
+
+mod code;
+mod emit;
+mod fault;
+
+use std::collections::HashMap;
+
+use okfc_core::Nes;
+use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
+use okfc_core::cpu::CpuBus;
+
+use crate::ctx::{ExitReason, JitCtx};
+use crate::frontend::{BlockKey, build_block};
+use crate::{JitConfig, JitError, JitStats};
+use code::CodeMemory;
+use emit::{Env, LinkSite, emit_block, emit_globals};
+use fault::{FaultTable, Registration, Site};
+
+type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
+
+/// Entry of the indirect-jump table, read by generated code.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+struct FastEntry {
+    host: u64,
+    epoch: u32,
+    _pad: u32,
+}
+
+#[derive(Debug)]
+struct BlockMeta {
+    key: BlockKey,
+    /// Offset of the block's entry in the code cache.
+    entry: usize,
+    max_cycles: u32,
+    /// Link slots currently pointing at this block.
+    incoming: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LinkSlot {
+    /// Absolute cache offsets.
+    epoch_imm: usize,
+    jmp: usize,
+    target: u16,
+}
+
+/// Arena addresses the generated code was compiled against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    base: usize,
+    attrs: usize,
+    epochs: usize,
+}
+
+#[derive(Debug)]
+pub struct X64Jit {
+    config: JitConfig,
+    code: CodeMemory,
+    faults: Box<FaultTable>,
+    _registration: Registration,
+    enter: EnterFn,
+    exit: usize,
+    globals_end: usize,
+    /// `Some(index)` for compiled blocks, `None` for addresses that must be interpreted.
+    blocks: HashMap<BlockKey, Option<usize>>,
+    meta: Vec<BlockMeta>,
+    links: Vec<LinkSlot>,
+    fast_table: Box<[FastEntry]>,
+    binding: Option<Binding>,
+    ctx: Box<JitCtx>,
+    stats: JitStats,
+}
+
+impl X64Jit {
+    pub fn new(config: JitConfig) -> Result<Self, JitError> {
+        if okfc_core::arena::Arena::host_stride_shift()? != 1 {
+            // The code generator assumes 4 KiB pages (stride 2).
+            return Err(JitError::Unsupported);
+        }
+        let mut code = CodeMemory::new(config.cache_size)?;
+        let globals = emit_globals(code.next_rx());
+        let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
+        let rx = code.rx_base();
+        // SAFETY: `enter` points at the entry trampoline just written, which follows the
+        // System V calling convention declared by `EnterFn`.
+        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
+        let faults = Box::new(FaultTable::new(rx, code.rw_base()));
+        let registration = fault::register(rx, rx + code.len(), &*faults).ok_or(JitError::Memory(
+            std::io::Error::other("too many JIT instances registered with the fault handler"),
+        ))?;
+        Ok(Self {
+            config,
+            globals_end: code.cursor(),
+            exit: rx + base + globals.exit,
+            code,
+            faults,
+            _registration: registration,
+            enter,
+            blocks: HashMap::new(),
+            meta: Vec::new(),
+            links: Vec::new(),
+            fast_table: vec![FastEntry::default(); 0x10000].into_boxed_slice(),
+            binding: None,
+            ctx: Box::default(),
+            stats: JitStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> JitStats {
+        JitStats { fastmem_faults: self.faults.faults(), ..self.stats }
+    }
+
+    /// Discard all compiled code.
+    pub fn flush(&mut self) {
+        self.blocks.clear();
+        self.meta.clear();
+        self.links.clear();
+        self.fast_table.fill(FastEntry::default());
+        self.faults.truncate(self.globals_end as u32);
+        self.code.truncate(self.globals_end);
+        self.stats.flushes += 1;
+    }
+
+    fn bind(&mut self, nes: &Nes) {
+        let a = &nes.bus.arena;
+        let b = Binding { base: a.base() as usize, attrs: a.attrs_ptr() as usize, epochs: a.epochs_ptr() as usize };
+        if self.binding != Some(b) {
+            if self.binding.is_some() {
+                self.flush();
+            }
+            self.binding = Some(b);
+        }
+    }
+
+    fn env(&self) -> Env {
+        let b = self.binding.expect("bound");
+        Env {
+            attrs: b.attrs,
+            epochs: b.epochs,
+            fast_table: self.fast_table.as_ptr() as usize,
+            exit: self.exit,
+            chaining: self.config.chaining,
+        }
+    }
+
+    fn interpret(&mut self, nes: &mut Nes) {
+        nes.step();
+        self.stats.interpreted += 1;
+    }
+
+    /// One dispatcher slice.
+    pub fn step(&mut self, nes: &mut Nes) {
+        self.bind(nes);
+        let cpu = &nes.cpu;
+        // Interrupts are the interpreter's business: pending latches, but also inputs that will
+        // latch during the next instruction (an asserted IRQ with I clear, e.g. right after CLI,
+        // or a fresh NMI edge). Compiled code relies on the latches staying clear.
+        let irq_coming = nes.bus.irq_line() && cpu.p & okfc_core::cpu::FLAG_I == 0;
+        let nmi_coming = nes.bus.nmi_line() && !cpu.prev_nmi_line;
+        if cpu.jammed
+            || cpu.nmi_pending
+            || cpu.prev_nmi_pending
+            || cpu.irq_ready
+            || cpu.prev_irq_ready
+            || irq_coming
+            || nmi_coming
+        {
+            return self.interpret(nes);
+        }
+        let pc = cpu.pc;
+        // Code in a page that is not readable through the fastmem window (disabled PRG-RAM,
+        // read-protected ROM) is interpreted.
+        if nes.bus.arena.attr(pc) & okfc_core::arena::ATTR_READ == 0 {
+            return self.interpret(nes);
+        }
+        let Some(index) = self.block_at(nes, pc) else {
+            return self.interpret(nes);
+        };
+        let deadline = nes.bus.next_event_cycle();
+        let meta = &self.meta[index];
+        if nes.cycles().saturating_add(u64::from(meta.max_cycles)) >= deadline {
+            return self.interpret(nes);
+        }
+        let entry = self.code.rx_base() + meta.entry;
+
+        let ctx = &mut *self.ctx;
+        ctx.a = u32::from(cpu.a);
+        ctx.x = u32::from(cpu.x);
+        ctx.y = u32::from(cpu.y);
+        ctx.s = u32::from(cpu.s);
+        ctx.p = u32::from(cpu.p);
+        ctx.cycles = nes.cycles();
+        ctx.deadline = deadline;
+        ctx.fastmem = nes.bus.arena.base() as u64;
+        ctx.exit_insns = 0;
+        ctx.open_bus = u32::from(nes.bus.open_bus);
+        // SAFETY: `entry` is the start of a block compiled against the current arena binding;
+        // generated code only accesses the arena window, the context, and the JIT's own tables,
+        // all of which outlive this call.
+        let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
+        let reason = ExitReason::from_u32(reason);
+
+        let cpu = &mut nes.cpu;
+        cpu.a = ctx.a as u8;
+        cpu.x = ctx.x as u8;
+        cpu.y = ctx.y as u8;
+        cpu.s = ctx.s as u8;
+        cpu.p = ctx.p as u8;
+        cpu.pc = ctx.exit_pc as u16;
+        nes.bus.clock.cpu_cycles = ctx.cycles;
+        nes.bus.open_bus = ctx.open_bus as u8;
+        self.stats.dispatches += 1;
+        self.stats.compiled_insns += u64::from(ctx.exit_insns);
+
+        match reason {
+            ExitReason::Budget | ExitReason::Interpret => self.interpret(nes),
+            ExitReason::Link => {
+                if self.config.chaining {
+                    let id = self.ctx.exit_id;
+                    self.link(nes, id);
+                }
+            }
+            ExitReason::Lookup => {}
+            ExitReason::SelfModified => {
+                self.stats.self_modified += 1;
+                let pc = self.ctx.exit_pc as u16;
+                self.invalidate_at(nes, pc);
+            }
+        }
+    }
+
+    /// Find or compile the block for `pc` under the current memory mapping.
+    fn block_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
+        let (region, offset) = nes.bus.arena.resolve(pc)?;
+        let key = BlockKey { pc, region, offset: offset as u32 };
+        if let Some(&cached) = self.blocks.get(&key) {
+            return cached;
+        }
+        let compiled = self.compile(nes, pc);
+        // Writable memory can change; don't remember "uncompilable" for it.
+        if compiled.is_some() || region == Region::PrgRom {
+            self.blocks.insert(key, compiled);
+        }
+        compiled
+    }
+
+    fn compile(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
+        let ir = build_block(&nes.bus.arena, pc)?;
+        let env = self.env();
+        let mut emitted = emit_block(&ir, self.code.next_rx(), &env, self.links.len() as u32);
+        let start = match self.code.append(&emitted.code) {
+            Some(off) => off,
+            None => {
+                // Cache full: start over and assemble again at the new address.
+                self.flush();
+                emitted = emit_block(&ir, self.code.next_rx(), &env, 0);
+                self.code.append(&emitted.code)?
+            }
+        };
+        for &(site, thunk) in &emitted.sites {
+            self.faults.push(Site { site: (start + site) as u32, thunk: (start + thunk) as u32 });
+        }
+        for &LinkSite { epoch_imm, jmp, target } in &emitted.links {
+            self.links.push(LinkSlot { epoch_imm: start + epoch_imm, jmp: start + jmp, target });
+        }
+        let index = self.meta.len();
+        self.meta.push(BlockMeta { key: ir.key, entry: start, max_cycles: ir.max_cycles, incoming: Vec::new() });
+        self.stats.blocks_compiled += 1;
+        self.stats.code_bytes += emitted.code.len() as u64;
+        if self.config.chaining {
+            let epoch = nes.bus.arena.epoch(usize::from(pc >> GUEST_PAGE_SHIFT));
+            self.fast_table[usize::from(pc)] = FastEntry { host: (self.code.rx_base() + start) as u64, epoch, _pad: 0 };
+        }
+        Some(index)
+    }
+
+    /// Patch static exit `id` to jump straight to its target block.
+    fn link(&mut self, nes: &Nes, id: u32) {
+        let flushes = self.stats.flushes;
+        let Some(&slot) = self.links.get(id as usize) else { return };
+        if nes.bus.arena.attr(slot.target) & okfc_core::arena::ATTR_READ == 0 {
+            return;
+        }
+        let Some(target) = self.block_at(nes, slot.target) else { return };
+        if self.stats.flushes != flushes {
+            return; // The cache was flushed while compiling; the slot no longer exists.
+        }
+        let epoch = nes.bus.arena.epoch(usize::from(slot.target >> GUEST_PAGE_SHIFT));
+        let dest = self.meta[target].entry;
+        let rel = (dest as i64 - (slot.jmp as i64 + 5)) as i32;
+        self.code.patch(slot.epoch_imm, &epoch.to_le_bytes());
+        self.code.patch(slot.jmp + 1, &rel.to_le_bytes());
+        self.meta[target].incoming.push(id);
+        self.stats.links += 1;
+    }
+
+    /// Drop the block compiled for `pc` under the current mapping (its code changed).
+    fn invalidate_at(&mut self, nes: &Nes, pc: u16) {
+        let Some((region, offset)) = nes.bus.arena.resolve(pc) else { return };
+        let key = BlockKey { pc, region, offset: offset as u32 };
+        let Some(Some(index)) = self.blocks.remove(&key) else { return };
+        for id in std::mem::take(&mut self.meta[index].incoming) {
+            let slot = self.links[id as usize];
+            self.code.patch(slot.epoch_imm, &u32::MAX.to_le_bytes());
+            self.code.patch(slot.jmp + 1, &0i32.to_le_bytes());
+        }
+        let entry = self.code.rx_base() + self.meta[index].entry;
+        let fast = &mut self.fast_table[usize::from(self.meta[index].key.pc)];
+        if fast.host == entry as u64 {
+            *fast = FastEntry::default();
+        }
+    }
+}

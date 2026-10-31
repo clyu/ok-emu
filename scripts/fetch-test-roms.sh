@@ -22,6 +22,18 @@ SUITES=(
   apu_reset
   sprdma_and_dmc_dma
 )
+# Suites without the $6000 result protocol. They are only used for equivalence tests
+# (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only NROM images are kept.
+VISUAL=(
+  sprite_hit_tests_2005.10.05
+  sprite_overflow_tests
+  blargg_ppu_tests_2005.09.15b
+  spritecans-2011
+  scanline
+  nmi_sync
+  full_palette
+  other
+)
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -37,5 +49,15 @@ cp "$SRC/other/nestest.nes" "$SRC/other/nestest.log" "$DEST/visual/other/"
 for suite in "${SUITES[@]}"; do
   mkdir -p "$DEST/$suite"
   find "$SRC/$suite" -maxdepth 1 -iname '*.nes' -exec cp {} "$DEST/$suite/" \;
+done
+for suite in "${VISUAL[@]}"; do
+  mkdir -p "$DEST/visual/$suite"
+  find "$SRC/$suite" -maxdepth 1 -iname '*.nes' -print0 | while IFS= read -r -d '' rom; do
+    [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
+    read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
+    if (( (b6 >> 4 | (b7 & 0xF0)) == 0 )); then
+      cp "$rom" "$DEST/visual/$suite/"
+    fi
+  done
 done
 echo "Installed $(find "$DEST" -iname '*.nes' | wc -l) ROMs into $DEST"
