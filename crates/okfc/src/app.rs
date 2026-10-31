@@ -72,7 +72,7 @@ pub fn mcp_handle(tx: &mpsc::Sender<Command>) -> EmuHandle {
 }
 
 const HELP: &str = "keys: arrows/Z/X/Enter/RShift = pad, P pause, Tab fast-forward, Ctrl+R reset, \
-                    Ctrl+Shift+R power cycle, F5 save, F8 load, F11/Alt+Enter fullscreen, Esc quit";
+                    Ctrl+Shift+R power cycle, F5 save, F8 load, F11/Alt+Enter fullscreen; close the window to quit";
 
 pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     if opts.rom.is_none() && opts.mcp.is_none() {
@@ -155,7 +155,6 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
                         continue;
                     }
                     match k.scancode {
-                        SDL_SCANCODE_ESCAPE => break 'main,
                         SDL_SCANCODE_P | SDL_SCANCODE_PAUSE => send(Command::TogglePause),
                         SDL_SCANCODE_R if ctrl && shift => send(Command::PowerCycle),
                         SDL_SCANCODE_R if ctrl => send(Command::Reset),
