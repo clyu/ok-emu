@@ -189,11 +189,27 @@ impl Pulse {
     #[inline]
     fn clock_timer(&mut self) {
         if self.timer == 0 {
-            self.timer = self.period * 2 + 1;
-            self.step = (self.step + 7) & 7;
+            self.timer = self.reload();
         } else {
             self.timer -= 1;
         }
+    }
+
+    /// The timer reached 0: step the sequencer; returns the timer's new value.
+    #[inline]
+    fn reload(&mut self) -> u16 {
+        self.step = (self.step + 7) & 7;
+        self.reload_value()
+    }
+
+    #[inline]
+    fn reload_value(&self) -> u16 {
+        self.period * 2 + 1
+    }
+
+    /// The effect of `n` reloads.
+    fn skip_reloads(&mut self, n: u64) {
+        self.step = ((u64::from(self.step) + 8 - n % 8) % 8) as u8;
     }
 
     fn clock_sweep(&mut self) {
@@ -263,18 +279,42 @@ impl Triangle {
     /// last cycle or two of that countdown.
     #[inline]
     fn ultrasonic(&self) -> bool {
-        self.period < 2 && self.timer < 2 && self.active()
+        self.ultrasonic_at(u64::from(self.timer))
+    }
+
+    /// [`Triangle::ultrasonic`] with the timer at `timer`.
+    #[inline]
+    fn ultrasonic_at(&self, timer: u64) -> bool {
+        self.period < 2 && timer < 2 && self.active()
     }
 
     #[inline]
     fn clock_timer(&mut self) {
         if self.timer == 0 {
-            self.timer = self.period;
-            if self.active() {
-                self.step = (self.step + 1) & 31;
-            }
+            self.timer = self.reload();
         } else {
             self.timer -= 1;
+        }
+    }
+
+    /// The timer reached 0: step the sequencer if it runs; returns the timer's new value.
+    #[inline]
+    fn reload(&mut self) -> u16 {
+        if self.active() {
+            self.step = (self.step + 1) & 31;
+        }
+        self.reload_value()
+    }
+
+    #[inline]
+    fn reload_value(&self) -> u16 {
+        self.period
+    }
+
+    /// The effect of `n` reloads.
+    fn skip_reloads(&mut self, n: u64) {
+        if self.active() {
+            self.step = ((u64::from(self.step) + n) % 32) as u8;
         }
     }
 
@@ -341,13 +381,29 @@ impl Noise {
     #[inline]
     fn clock_timer(&mut self) {
         if self.timer == 0 {
-            self.timer = self.period - 1;
-            let tap = if self.mode { 6 } else { 1 };
-            let feedback = (self.shift ^ (self.shift >> tap)) & 1;
-            self.shift = (self.shift >> 1) | (feedback << 14);
+            self.timer = self.reload();
         } else {
             self.timer -= 1;
         }
+    }
+
+    /// The timer reached 0: step the shift register; returns the timer's new value.
+    #[inline]
+    fn reload(&mut self) -> u16 {
+        let tap = if self.mode { 6 } else { 1 };
+        let feedback = (self.shift ^ (self.shift >> tap)) & 1;
+        self.shift = (self.shift >> 1) | (feedback << 14);
+        self.reload_value()
+    }
+
+    #[inline]
+    fn reload_value(&self) -> u16 {
+        self.period - 1
+    }
+
+    /// Audible: the output follows the shift register.
+    fn audible(&self) -> bool {
+        self.len.value > 0 && self.env.output() > 0
     }
 
     #[inline]
@@ -356,9 +412,9 @@ impl Noise {
     }
 
     /// Step the shift register `n` times, as `n` timer reloads would. A silent channel's
-    /// timer keeps running (every 4 cycles at the shortest period), so this runs for most
-    /// fast-forwarded cycles and takes several steps at once.
-    fn advance_shift(&mut self, mut n: u64) {
+    /// timer keeps running (every 4 cycles at the shortest period), so this is how most of its
+    /// steps are taken, several at once.
+    fn skip_reloads(&mut self, mut n: u64) {
         let tap: u32 = if self.mode { 6 } else { 1 };
         // During the first 15 - tap steps, bits 0 and `tap` still hold original bits (the
         // bits shifted in have not reached them), so feedback i is bit i of s ^ (s >> tap) and
@@ -441,10 +497,32 @@ impl Dmc {
     #[inline]
     fn clock_timer(&mut self) {
         if self.timer == 0 {
-            self.timer = self.period - 1;
-            self.clock_output();
+            self.timer = self.reload();
         } else {
             self.timer -= 1;
+        }
+    }
+
+    /// The timer reached 0: clock the output unit; returns the timer's new value.
+    #[inline]
+    fn reload(&mut self) -> u16 {
+        self.clock_output();
+        self.reload_value()
+    }
+
+    #[inline]
+    fn reload_value(&self) -> u16 {
+        self.period - 1
+    }
+
+    /// The effect of `n` reloads while idle (not [`Dmc::active`]): silent output clocks that
+    /// keep reloading from an empty buffer.
+    fn skip_reloads(&mut self, n: u64) {
+        debug_assert!(!self.active());
+        if n > 0 {
+            self.shift = if n >= 8 { 0 } else { self.shift >> n };
+            let b = i64::from(self.bits_remaining) - 1 - n as i64;
+            self.bits_remaining = (b.rem_euclid(8) + 1) as u8;
         }
     }
 
@@ -506,29 +584,26 @@ impl Dmc {
     }
 }
 
-/// Advance a down-counter that reloads to `reload` after reaching 0 by `n` clocks; returns
-/// how many times it reloaded.
-fn advance_timer(timer: &mut u16, reload: u16, n: u64) -> u64 {
-    let t = u64::from(*timer);
-    if n <= t {
-        *timer = (t - n) as u16;
+/// Reloads of a timer that reloads in cycle `*next` and then every `period` cycles, in the
+/// cycles before `to`; moves `*next` to the first reload at or after `to`.
+fn reloads_before(next: &mut u64, period: u64, to: u64) -> u64 {
+    if *next >= to {
         return 0;
     }
-    let period = u64::from(reload) + 1;
-    let rest = n - t - 1;
-    if rest < period {
-        // A single reload, the usual case.
-        *timer = (u64::from(reload) - rest) as u16;
-        return 1;
-    }
-    // Quiet stretches end with each audio frame, so `rest` fits 32 bits, whose division is
-    // several times faster than a 64-bit one on many CPUs.
-    let (reloads, phase) = match u32::try_from(rest) {
-        Ok(r) => (u64::from(r / period as u32), u64::from(r % period as u32)),
-        Err(_) => (rest / period, rest % period),
+    let rest = to - 1 - *next;
+    let n = if rest < period {
+        1 // The usual case.
+    } else {
+        // Lagging channels catch up at every frame counter step, a few thousand cycles
+        // apart, so `rest` fits 32 bits, whose division is several times faster than a 64-bit
+        // one on many CPUs.
+        1 + match u32::try_from(rest) {
+            Ok(r) => u64::from(r / period as u32),
+            Err(_) => rest / period,
+        }
     };
-    *timer = (u64::from(reload) - phase) as u16;
-    1 + reloads
+    *next += n * period;
+    n
 }
 
 // ---------------------------------------------------------------------- APU
@@ -600,6 +675,15 @@ pub struct Apu {
 
 /// Maximum number of buffered samples kept when nobody drains them (2 seconds at 48 kHz).
 const MAX_BUFFERED_SAMPLES: usize = 96_000;
+
+/// CPU cycles after which the synthesized audio is flushed even if nobody asks for it.
+const AUDIO_FRAME_CLOCKS: u64 = 150_000;
+
+/// Channels with a timer, in the order used by [`Apu::run_until`]: pulse 1, pulse 2, then
+/// the indices below.
+const CHANNELS: usize = 5;
+const TRIANGLE: usize = 2;
+const NOISE: usize = 3;
 
 impl Apu {
     pub fn new(region: ConsoleRegion, sample_rate: u32) -> Self {
@@ -691,21 +775,62 @@ impl Apu {
 
     /// Step the APU until `target` CPU cycles have been processed.
     ///
-    /// Cycles in which nothing observable can happen are skipped in bulk (see
-    /// `quiet_cycles`); the result is identical to stepping every cycle.
+    /// Only the cycles in which something observable can happen are processed (see
+    /// [`Apu::due`]); the result is identical to stepping every cycle. While this runs, the
+    /// channel timers are held as the cycles of their next reloads: a cycle in which one
+    /// channel reloads leaves the others alone, and channels that cannot be heard fall behind
+    /// and catch up in bulk. Before returning, everything is brought up to `target` and the
+    /// countdowns are stored back, so the state seen from outside (and saved) is the same as
+    /// with per-cycle stepping.
     pub fn run_until(&mut self, target: u64) {
-        while self.cycle < target {
-            // Always step once first: a register write since the last run may have changed
-            // the output, and the mixer only looks at it inside `step`.
-            self.step();
-            if self.cycle >= target {
-                break;
-            }
-            let quiet = self.quiet_cycles().min(target - self.cycle - 1);
-            if quiet > 0 {
-                self.fast_forward(quiet);
-            }
+        if self.cycle >= target {
+            return;
         }
+        let mut next = self.timers().map(|t| self.cycle + u64::from(t));
+        let mut due: [u64; CHANNELS] = std::array::from_fn(|ch| self.due(ch, &next, self.cycle));
+        let mut frame_at = self.frame_counter_due();
+        // The first cycle is always processed: a register write since the last run may have
+        // changed the output, which is only looked at after a processed cycle.
+        let mut cycle = self.cycle;
+        while cycle < target {
+            self.skip_frame_counter(cycle - self.cycle);
+            self.cycle = cycle;
+            let frame_event = cycle == frame_at;
+            if frame_event {
+                // Frame counter clocks change what can be heard (and whether the triangle
+                // steps), so lagging channels catch up first and are sorted again below.
+                for (ch, next) in next.iter_mut().enumerate() {
+                    self.catch_up(ch, next, cycle);
+                }
+                self.clock_frame_counter();
+            } else {
+                self.skip_frame_counter(1);
+            }
+            for (ch, next) in next.iter_mut().enumerate() {
+                if *next == cycle {
+                    *next = cycle + 1 + u64::from(self.reload(ch));
+                }
+            }
+            self.cycle = cycle + 1;
+            let ultrasonic = self.triangle.ultrasonic_at(next[TRIANGLE].saturating_sub(self.cycle));
+            self.output(self.mix_level_with(ultrasonic));
+            if frame_event {
+                frame_at = self.frame_counter_due();
+            }
+            for (ch, d) in due.iter_mut().enumerate() {
+                if frame_event || *d == cycle {
+                    *d = self.due(ch, &next, self.cycle);
+                }
+            }
+            let audio_at = self.audio_frame_start + AUDIO_FRAME_CLOCKS - 1;
+            cycle = due.iter().fold(frame_at.min(audio_at).min(target), |m, &d| m.min(d));
+        }
+        self.skip_frame_counter(target - self.cycle);
+        self.cycle = target;
+        for (ch, next) in next.iter_mut().enumerate() {
+            self.catch_up(ch, next, target);
+        }
+        self.set_timers(next.map(|n| (n - target) as u16));
     }
 
     /// Reference implementation: step every cycle (used to test the fast path).
@@ -715,10 +840,86 @@ impl Apu {
         }
     }
 
-    /// Number of upcoming cycles that cannot change any output, IRQ, DMA request or the
-    /// frame counter, so they can be skipped with [`Apu::fast_forward`].
-    fn quiet_cycles(&self) -> u64 {
-        // Each value is "steps until the event's step", minus one.
+    /// One CPU cycle.
+    fn step(&mut self) {
+        self.clock_frame_counter();
+        self.pulse[0].clock_timer();
+        self.pulse[1].clock_timer();
+        self.triangle.clock_timer();
+        self.noise.clock_timer();
+        self.dmc.clock_timer();
+        self.cycle += 1;
+        self.output(self.mix_level());
+    }
+
+    /// The channel timers (countdowns), indexed like [`CHANNELS`].
+    fn timers(&self) -> [u16; CHANNELS] {
+        [self.pulse[0].timer, self.pulse[1].timer, self.triangle.timer, self.noise.timer, self.dmc.timer]
+    }
+
+    fn set_timers(&mut self, t: [u16; CHANNELS]) {
+        [self.pulse[0].timer, self.pulse[1].timer, self.triangle.timer, self.noise.timer, self.dmc.timer] = t;
+    }
+
+    /// Reload channel `ch`'s timer (see the channels' `reload`).
+    #[inline]
+    fn reload(&mut self, ch: usize) -> u16 {
+        match ch {
+            0 | 1 => self.pulse[ch].reload(),
+            TRIANGLE => self.triangle.reload(),
+            NOISE => self.noise.reload(),
+            _ => self.dmc.reload(),
+        }
+    }
+
+    /// Apply the reloads of channel `ch` in the cycles before `to` that it lags behind, its
+    /// next one being in cycle `*next`. Only for channels that cannot be heard (see
+    /// [`Apu::due`]): the bulk effects assume that.
+    fn catch_up(&mut self, ch: usize, next: &mut u64, to: u64) {
+        let reload = match ch {
+            0 | 1 => self.pulse[ch].reload_value(),
+            TRIANGLE => self.triangle.reload_value(),
+            NOISE => self.noise.reload_value(),
+            _ => self.dmc.reload_value(),
+        };
+        let n = reloads_before(next, u64::from(reload) + 1, to);
+        if n > 0 {
+            match ch {
+                0 | 1 => self.pulse[ch].skip_reloads(n),
+                TRIANGLE => self.triangle.skip_reloads(n),
+                NOISE => self.noise.skip_reloads(n),
+                _ => self.dmc.skip_reloads(n),
+            }
+        }
+    }
+
+    /// The next cycle in which channel `ch` must be processed by itself, or `u64::MAX` if
+    /// its reloads cannot change the output (nor anything else observable) until the frame
+    /// counter or a register write changes it. `next` holds the cycles of the channels' next
+    /// reloads, the state being that after cycle `now - 1`.
+    fn due(&self, ch: usize, next: &[u64; CHANNELS], now: u64) -> u64 {
+        let audible = match ch {
+            0 | 1 => self.pulse[ch].audible(),
+            TRIANGLE => {
+                // An ultrasonic triangle keeps stepping, but its mixer level does not change.
+                // After a write of period 0 or 1, the level changes when the old countdown
+                // drops below 2.
+                let t = &self.triangle;
+                let timer = next[TRIANGLE].saturating_sub(now);
+                if t.active() && !t.ultrasonic_at(timer) {
+                    return if t.period < 2 { next[TRIANGLE] - 2 } else { next[TRIANGLE] };
+                }
+                false
+            }
+            NOISE => self.noise.audible(),
+            _ => self.dmc.active(),
+        };
+        if audible { next[ch] } else { u64::MAX }
+    }
+
+    /// The cycle in which the frame counter next does more than count.
+    fn frame_counter_due(&self) -> u64 {
+        // Each value is "cycles until the event's cycle".
         let mut q = u64::MAX;
         if let Some((_, delay)) = self.pending_4017 {
             q = q.min(u64::from(delay) - 1);
@@ -726,56 +927,20 @@ impl Apu {
         let mode = usize::from(self.five_step);
         let step_at = self.frame_steps()[mode][self.frame_step];
         q = q.min(u64::from(step_at.saturating_sub(self.frame_cycle)).saturating_sub(1));
-        q = q.min(150_000 - (self.cycle - self.audio_frame_start).min(149_999) - 1);
-        for p in &self.pulse {
-            if p.audible() {
-                q = q.min(u64::from(p.timer));
-            }
-        }
-        // An ultrasonic triangle keeps stepping, but its mixer level does not change. After a
-        // write of period 0 or 1, the level changes when the old countdown drops below 2.
-        let t = &self.triangle;
-        if t.active() && !t.ultrasonic() {
-            let until = if t.period < 2 { t.timer - 2 } else { t.timer };
-            q = q.min(u64::from(until));
-        }
-        if self.noise.len.value > 0 && self.noise.env.output() > 0 {
-            q = q.min(u64::from(self.noise.timer));
-        }
-        if self.dmc.active() {
-            q = q.min(u64::from(self.dmc.timer));
-        }
-        q
+        self.cycle + q
     }
 
-    /// Advance `n` cycles known to be quiet (see [`Apu::quiet_cycles`]).
-    fn fast_forward(&mut self, n: u64) {
+    /// `n` cycles of the frame counter in which it only counts (see
+    /// [`Apu::frame_counter_due`]).
+    fn skip_frame_counter(&mut self, n: u64) {
         if let Some((v, delay)) = self.pending_4017 {
             self.pending_4017 = Some((v, delay - n as u8));
         }
         self.frame_cycle += n as u32;
-        for p in &mut self.pulse {
-            let reloads = advance_timer(&mut p.timer, p.period * 2 + 1, n);
-            p.step = ((u64::from(p.step) + 8 - reloads % 8) % 8) as u8;
-        }
-        // Only an ultrasonic triangle can reload in a quiet stretch; it still steps.
-        let reloads = advance_timer(&mut self.triangle.timer, self.triangle.period, n);
-        if self.triangle.active() {
-            self.triangle.step = ((u64::from(self.triangle.step) + reloads) % 32) as u8;
-        }
-        let noise_steps = advance_timer(&mut self.noise.timer, self.noise.period - 1, n);
-        self.noise.advance_shift(noise_steps);
-        let clocks = advance_timer(&mut self.dmc.timer, self.dmc.period - 1, n);
-        if clocks > 0 {
-            // Idle DMC: silent output units that keep reloading from an empty buffer.
-            self.dmc.shift = if clocks >= 8 { 0 } else { self.dmc.shift >> clocks };
-            let b = i64::from(self.dmc.bits_remaining) - 1 - clocks as i64;
-            self.dmc.bits_remaining = (b.rem_euclid(8) + 1) as u8;
-        }
-        self.cycle += n;
     }
 
-    fn step(&mut self) {
+    /// The frame counter's part of a CPU cycle.
+    fn clock_frame_counter(&mut self) {
         // The sequencer restarts on the cycle a delayed $4017 write takes effect; that cycle
         // counts as cycle 0 of the new sequence.
         let mut restarted = false;
@@ -818,15 +983,12 @@ impl Apu {
                 self.frame_step += 1;
             }
         }
+    }
 
-        self.pulse[0].clock_timer();
-        self.pulse[1].clock_timer();
-        self.triangle.clock_timer();
-        self.noise.clock_timer();
-        self.dmc.clock_timer();
-        self.cycle += 1;
-
-        let out = self.mix_level();
+    /// Feed the mixer level after a processed cycle to the synthesis, and close the audio
+    /// frame when it is full.
+    #[inline]
+    fn output(&mut self, out: f32) {
         if out != self.last_out {
             let delta = out - self.last_out;
             self.last_out = out;
@@ -835,7 +997,7 @@ impl Apu {
                 b.add_delta(clock, delta);
             }
         }
-        if self.cycle - self.audio_frame_start >= 150_000 {
+        if self.cycle - self.audio_frame_start >= AUDIO_FRAME_CLOCKS {
             self.end_audio_frame();
         }
     }
@@ -843,8 +1005,14 @@ impl Apu {
     /// Mixer output for the current channel outputs.
     #[inline]
     fn mix_level(&self) -> f32 {
+        self.mix_level_with(self.triangle.ultrasonic())
+    }
+
+    /// [`Apu::mix_level`], given whether the triangle is ultrasonic.
+    #[inline]
+    fn mix_level_with(&self, ultrasonic: bool) -> f32 {
         let noise_dmc = usize::from(2 * self.noise.output() + self.dmc.level);
-        let tnd = if self.triangle.ultrasonic() {
+        let tnd = if ultrasonic {
             self.mix.tnd_ultrasonic[noise_dmc]
         } else {
             self.mix.tnd[3 * usize::from(self.triangle.output()) + noise_dmc]
@@ -1028,9 +1196,9 @@ mod tests {
         assert_eq!(apu.dmc_dma_request(), Some(0xC001));
     }
 
-    /// The bulk-skipping `run_until` must match stepping every cycle, including the audio.
+    /// The event-driven `run_until` must match stepping every cycle, including the audio.
     #[test]
-    fn fast_forward_matches_per_cycle_stepping() {
+    fn event_loop_matches_per_cycle_stepping() {
         let mut seed = 0x1234_5678u32;
         let mut rand = move || {
             seed ^= seed << 13;
@@ -1082,6 +1250,12 @@ mod tests {
         }
     }
 
+    /// The cycle in which `run_until` would next process the triangle by itself.
+    fn triangle_due(apu: &Apu) -> u64 {
+        let next = apu.timers().map(|t| apu.cycle + u64::from(t));
+        apu.due(TRIANGLE, &next, apu.cycle)
+    }
+
     /// A running triangle with period `period` (0 or 1: ultrasonic) and nothing else audible.
     fn running_triangle(period: u8) -> Apu {
         let mut apu = Apu::new(ConsoleRegion::Ntsc, 48_000);
@@ -1104,8 +1278,8 @@ mod tests {
         assert_eq!(level, apu.mix.tnd_ultrasonic[0]);
         let (low, high) = (apu.mix.tnd[0], apu.mix.tnd[45]);
         assert!(low < level && level < high);
-        // Nothing audible changes until the next frame counter step, so it can be skipped.
-        assert!(apu.quiet_cycles() > 5000, "{}", apu.quiet_cycles());
+        // Its reloads change nothing audible, so they are not processed one by one.
+        assert_eq!(triangle_due(&apu), u64::MAX);
         apu.run_until(apu.cycle + 101);
         assert_eq!(apu.triangle.step, (step + 101) % 32, "period 0 steps every cycle");
         assert_eq!(apu.last_out, level);
@@ -1129,16 +1303,16 @@ mod tests {
         apu.run_until(apu.cycle + 1);
         assert_eq!(apu.last_out, apu.mix.tnd[3 * usize::from(apu.triangle.output())]);
         let mut slow = running_triangle(1);
-        assert!(slow.triangle.ultrasonic() && slow.quiet_cycles() > 5000);
+        assert!(slow.triangle.ultrasonic() && triangle_due(&slow) == u64::MAX);
         let step = slow.triangle.step;
         slow.run_until(slow.cycle + 100);
         assert_eq!(slow.triangle.step, (step + 50) % 32, "period 1 steps every other cycle");
     }
 
-    /// Skipping stretches with an ultrasonic triangle must match stepping every cycle,
-    /// including the audio, while the period, the other channels and the counters change.
+    /// Running with an ultrasonic triangle must match stepping every cycle, including the
+    /// audio, while the period, the other channels and the counters change.
     #[test]
-    fn ultrasonic_triangle_fast_forward_matches_per_cycle_stepping() {
+    fn ultrasonic_triangle_event_loop_matches_per_cycle_stepping() {
         let mut fast = running_triangle(0);
         let mut slow = fast.clone();
         let script: &[(u64, u16, u8)] = &[
@@ -1231,29 +1405,29 @@ mod tests {
                 let mut bulk = Noise { mode, shift: start, ..Noise::default() };
                 let mut single = bulk;
                 let n = u64::from(start % 61);
-                bulk.advance_shift(n);
+                bulk.skip_reloads(n);
                 for _ in 0..n {
-                    let tap = if mode { 6 } else { 1 };
-                    let feedback = (single.shift ^ (single.shift >> tap)) & 1;
-                    single.shift = (single.shift >> 1) | (feedback << 14);
+                    single.reload();
                 }
                 assert_eq!(bulk.shift, single.shift, "mode {mode} start {start:#06x} n {n}");
             }
         }
     }
 
-    /// Timer advances in bulk against counting down one clock at a time.
+    /// Reload counting against a timer counting down one clock at a time.
     #[test]
-    fn advance_timer_counts_reloads() {
+    fn reloads_before_counts_reloads() {
         for reload in [0u16, 1, 3, 7, 54, 428, 0x7FF * 2 + 1] {
             for timer in [0, 1, reload / 2, reload] {
                 // The reference counts down one clock at a time; compare after every clock.
+                // After `n` clocks it reloads next in clock n + its countdown.
                 let (mut single, mut count) = (timer, 0);
                 for n in 0..=150_000u64 {
                     if n <= 3 * u64::from(reload) + 8 || n == 150_000 {
-                        let mut bulk = timer;
-                        let reloads = advance_timer(&mut bulk, reload, n);
-                        assert_eq!((bulk, reloads), (single, count), "reload {reload} timer {timer} n {n}");
+                        let mut next = u64::from(timer);
+                        let reloads = reloads_before(&mut next, u64::from(reload) + 1, n);
+                        let want = n + u64::from(single);
+                        assert_eq!((next, reloads), (want, count), "reload {reload} timer {timer} n {n}");
                     }
                     if single == 0 {
                         single = reload;
