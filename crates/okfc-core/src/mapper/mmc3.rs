@@ -1,0 +1,405 @@
+//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...).
+//!
+//! * $8000-$9FFF: bank select (even) / bank data (odd). Bank registers R0-R1 select 2 KiB CHR
+//!   banks, R2-R5 1 KiB CHR banks, R6-R7 8 KiB PRG banks. Bank select bit 6 swaps the PRG
+//!   windows at $8000 and $C000, bit 7 swaps the two CHR halves.
+//! * $A000-$BFFF: mirroring (even), PRG-RAM enable and write protect (odd).
+//! * $C000-$DFFF: IRQ latch (even), IRQ reload (odd).
+//! * $E000-$FFFF: IRQ disable and acknowledge (even), IRQ enable (odd).
+//! * $E000-$FFFF always shows the last 8 KiB PRG bank, and one of $8000/$C000 the
+//!   second-to-last.
+//!
+//! # Scanline counter
+//!
+//! The IRQ counter is clocked by rising edges of PPU address line A12 that follow a long
+//! enough low period; the MMC3 filters out the short pulses of ordinary tile fetches. With
+//! the usual layout (background tiles from $0000, sprites from $1000) A12 rises once per
+//! rendered scanline, at the first sprite pattern fetch. The PPU reports every A12 change
+//! with [`Mmc3::ppu_a12`], including the ones caused by CPU accesses to $2006/$2007.
+//!
+//! The PPU runs lazily, so the console also asks the board how many more counted rises it
+//! takes to raise the IRQ ([`Mmc3::a12_forecast`]) and lets the PPU predict the dot at which
+//! that happens. It catches the PPU up exactly there, so the CPU sees the IRQ on the right
+//! cycle.
+//!
+//! Submapper 4 selects the IRQ behaviour of the MMC3A and NEC chips: an IRQ is raised only
+//! when the counter becomes 0 by decrementing or by a $C001 reload, so a latch of 0 gives one
+//! IRQ instead of one per scanline. Every other submapper behaves like the Sharp MMC3B/C.
+//! MMC6 (submapper 1) and the boards with MMC3 clones (submappers 3 and 5) are rejected.
+
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
+use super::{A12Forecast, MapperError, MapperSnapshot};
+use crate::arena::{Access, Arena, Region};
+use crate::cart::{Cartridge, Mirroring};
+
+/// A rise of A12 clocks the counter only if A12 was low for at least this many PPU dots.
+///
+/// The hardware counts M2 cycles while A12 is low (about three). What matters for emulation
+/// is which low periods of a rendered scanline pass: fetches from one pattern table leave A12
+/// low for at most 9 dots (between the last fetch of a scanline and the first fetch of the
+/// next one), while alternating between the tables (8x16 sprites) leaves it low for 12 dots
+/// or more. 10 dots tells the two apart on NTSC and PAL alike.
+pub const MIN_LOW_DOTS: u64 = 10;
+
+/// Registers and IRQ state: everything a save state needs besides CHR-RAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mmc3State {
+    /// $8000: target register (bits 0-2), PRG mode (bit 6), CHR A12 inversion (bit 7).
+    pub bank_select: u8,
+    /// Bank registers R0-R7.
+    pub banks: [u8; 8],
+    /// $A000 bit 0: horizontal mirroring.
+    pub horizontal: bool,
+    /// $A001: PRG-RAM enable (bit 7) and write protect (bit 6).
+    pub prg_ram_ctl: u8,
+    pub irq_latch: u8,
+    pub irq_counter: u8,
+    /// Set by a $C001 write: the next clock reloads the counter from the latch.
+    pub irq_reload: bool,
+    pub irq_enabled: bool,
+    /// IRQ output, held until $E000 is written.
+    pub irq_pending: bool,
+    /// A12 level last reported by the PPU, and the PPU dot at which it last went low.
+    pub a12_high: bool,
+    pub a12_fall: u64,
+}
+
+impl Mmc3State {
+    fn power_on(horizontal: bool) -> Self {
+        Self {
+            bank_select: 0,
+            // The power-on contents are undefined; these values (used by most emulators) give a
+            // linear CHR layout and PRG banks 0, 1 at $8000/$A000.
+            banks: [0, 2, 4, 5, 6, 7, 0, 1],
+            horizontal,
+            // Undefined as well; games that never write $A001 expect working RAM.
+            prg_ram_ctl: 0x80,
+            irq_latch: 0,
+            irq_counter: 0,
+            irq_reload: false,
+            irq_enabled: false,
+            irq_pending: false,
+            a12_high: false,
+            a12_fall: 0,
+        }
+    }
+}
+
+/// MMC3 board.
+#[derive(Debug, Clone)]
+pub struct Mmc3 {
+    /// Number of 8 KiB PRG-ROM banks.
+    prg_banks: usize,
+    /// Number of 1 KiB CHR banks.
+    chr_banks: usize,
+    prg_ram_len: usize,
+    chr: Chr,
+    four_screen: bool,
+    /// MMC3A / NEC IRQ behaviour (submapper 4).
+    alt_irq: bool,
+    /// Mirroring at power-on (from the header).
+    initial_horizontal: bool,
+    s: Mmc3State,
+    /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
+    chr_map: [usize; 8],
+}
+
+impl Mmc3 {
+    pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
+        let h = &cart.header;
+        match h.submapper {
+            1 => return Err(MapperError::Invalid("MMC6 (mapper 4, submapper 1) is not supported")),
+            3 => return Err(MapperError::Invalid("MC-ACC (mapper 4, submapper 3) is not supported")),
+            5 => return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported")),
+            _ => {}
+        }
+        if h.prg_rom_size < 0x4000 || !h.prg_rom_size.is_multiple_of(0x2000) {
+            return Err(MapperError::Invalid("MMC3 PRG-ROM must be a multiple of 8 KiB (at least 16 KiB)"));
+        }
+        let chr = Chr::new(cart)?;
+        if chr.len() < 0x400 {
+            return Err(MapperError::Invalid("MMC3 CHR memory must be at least 1 KiB"));
+        }
+        let initial_horizontal = h.mirroring == Mirroring::Horizontal;
+        let mut m = Self {
+            prg_banks: h.prg_rom_size / 0x2000,
+            chr_banks: chr.len() / 0x400,
+            prg_ram_len: prg_ram_len(cart)?,
+            chr,
+            four_screen: h.mirroring == Mirroring::FourScreen,
+            alt_irq: h.submapper == 4,
+            initial_horizontal,
+            s: Mmc3State::power_on(initial_horizontal),
+            chr_map: [0; 8],
+        };
+        m.update_chr();
+        Ok(m)
+    }
+
+    pub fn number(&self) -> u16 {
+        4
+    }
+
+    pub fn name(&self) -> &'static str {
+        "MMC3"
+    }
+
+    /// Registers and IRQ state.
+    pub fn state(&self) -> &Mmc3State {
+        &self.s
+    }
+
+    /// Power-on register state.
+    pub fn power_on(&mut self) {
+        self.s = Mmc3State::power_on(self.initial_horizontal);
+        self.update_chr();
+    }
+
+    // ------------------------------------------------------------------ banking
+
+    /// PRG bank (8 KiB units) shown in window `slot` (0 = $8000 ... 3 = $E000).
+    pub fn prg_bank(&self, slot: usize) -> usize {
+        let last = self.prg_banks - 1;
+        let swapped = self.s.bank_select & 0x40 != 0;
+        let r6 = usize::from(self.s.banks[6]);
+        let r7 = usize::from(self.s.banks[7]);
+        let bank = match (slot, swapped) {
+            (0, false) | (2, true) => r6,
+            (0, true) | (2, false) => last - 1,
+            (1, _) => r7,
+            _ => last,
+        };
+        bank % self.prg_banks
+    }
+
+    fn update_chr(&mut self) {
+        let r = &self.s.banks;
+        let banks = [r[0] & 0xFE, r[0] | 1, r[1] & 0xFE, r[1] | 1, r[2], r[3], r[4], r[5]];
+        // Inversion swaps the 2 KiB pair ($0000-$0FFF) with the 1 KiB banks ($1000-$1FFF).
+        let flip = if self.s.bank_select & 0x80 != 0 { 4 } else { 0 };
+        for (i, &b) in banks.iter().enumerate() {
+            self.chr_map[i ^ flip] = (usize::from(b) % self.chr_banks) * 0x400;
+        }
+    }
+
+    fn prg_ram_access(&self) -> Access {
+        match self.s.prg_ram_ctl & 0xC0 {
+            0x80 => Access::ReadWrite,
+            0xC0 => Access::Read,
+            _ => Access::None,
+        }
+    }
+
+    fn map_prg(&self, arena: &mut Arena) -> io::Result<()> {
+        for slot in 0..4 {
+            let page = PRG_ROM_PAGE + slot * PAGES_PER_8K;
+            arena.map(page, PAGES_PER_8K, Region::PrgRom, self.prg_bank(slot) * 0x2000, Access::Read)?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
+        map_prg_ram_with(arena, self.prg_ram_len, self.prg_ram_access())?;
+        self.map_prg(arena)
+    }
+
+    /// Re-apply the PRG-ROM windows (`ram` false) or the PRG-RAM mapping (`ram` true) after a
+    /// register write.
+    fn remap(&self, arena: &mut Arena, ram: bool) {
+        let result =
+            if ram { map_prg_ram_with(arena, self.prg_ram_len, self.prg_ram_access()) } else { self.map_prg(arena) };
+        if let Err(e) = result {
+            // Only fails if the host refuses to mmap; nothing sensible to recover.
+            panic!("MMC3 bank switch failed: {e}");
+        }
+    }
+
+    // ------------------------------------------------------------------ CPU side
+
+    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8) {
+        let s = &mut self.s;
+        match addr & 0xE001 {
+            0x8000 => {
+                let changed = s.bank_select ^ value;
+                s.bank_select = value;
+                if changed & 0x80 != 0 {
+                    self.update_chr();
+                }
+                if changed & 0x40 != 0 {
+                    self.remap(arena, false);
+                }
+            }
+            0x8001 => {
+                let r = usize::from(s.bank_select & 7);
+                s.banks[r] = value;
+                if r < 6 {
+                    self.update_chr();
+                } else {
+                    self.remap(arena, false);
+                }
+            }
+            0xA000 => s.horizontal = value & 1 != 0,
+            0xA001 => {
+                s.prg_ram_ctl = value;
+                self.remap(arena, true);
+            }
+            0xC000 => s.irq_latch = value,
+            0xC001 => {
+                s.irq_counter = 0;
+                s.irq_reload = true;
+            }
+            0xE000 => {
+                s.irq_enabled = false;
+                s.irq_pending = false;
+            }
+            0xE001 => s.irq_enabled = true,
+            // $6000-$7FFF writes that the page protection rejected (RAM disabled or
+            // write-protected).
+            _ => {}
+        }
+    }
+
+    /// See [`super::Mapper::write_reaches_ppu`].
+    pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
+        match addr & 0xE001 {
+            // CHR inversion changes; the PRG mode and the target register do not show.
+            0x8000 => (value ^ self.s.bank_select) & 0x80 != 0,
+            // R0-R5 are CHR banks, R6-R7 PRG banks.
+            0x8001 => self.s.bank_select & 7 < 6,
+            // PRG-RAM protection, and protected PRG-RAM writes ($6000-$7FFF).
+            0xA001 | 0x6000 | 0x6001 => false,
+            // Mirroring and the IRQ registers.
+            _ => true,
+        }
+    }
+
+    pub fn cpu_read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    pub fn cpu_peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    // ------------------------------------------------------------------ PPU side
+
+    #[inline]
+    fn chr_offset(&self, addr: u16) -> usize {
+        self.chr_map[usize::from(addr >> 10) & 7] + usize::from(addr & 0x3FF)
+    }
+
+    #[inline]
+    pub fn ppu_read(&mut self, addr: u16) -> u8 {
+        self.chr.peek(self.chr_offset(addr))
+    }
+
+    #[inline]
+    pub fn ppu_peek(&self, addr: u16) -> u8 {
+        self.chr.peek(self.chr_offset(addr))
+    }
+
+    #[inline]
+    pub fn ppu_write(&mut self, addr: u16, value: u8) {
+        let off = self.chr_offset(addr);
+        self.chr.write_at(off, value);
+    }
+
+    pub fn chr_peek(&self, offset: usize) -> u8 {
+        self.chr.peek(offset)
+    }
+
+    pub fn chr_poke(&mut self, offset: usize, value: u8) {
+        self.chr.poke(offset, value);
+    }
+
+    pub fn chr_len(&self) -> usize {
+        self.chr.len()
+    }
+
+    pub fn mirroring(&self) -> Mirroring {
+        if self.four_screen {
+            Mirroring::FourScreen
+        } else if self.s.horizontal {
+            Mirroring::Horizontal
+        } else {
+            Mirroring::Vertical
+        }
+    }
+
+    // ------------------------------------------------------------------ IRQ
+
+    pub fn irq_line(&self) -> bool {
+        self.s.irq_pending
+    }
+
+    /// PPU address line A12 is now `high` (PPU dot `dot` since power-on).
+    #[inline]
+    pub fn ppu_a12(&mut self, high: bool, dot: u64) {
+        if high == self.s.a12_high {
+            return;
+        }
+        self.s.a12_high = high;
+        if !high {
+            self.s.a12_fall = dot;
+        } else if dot.saturating_sub(self.s.a12_fall) >= MIN_LOW_DOTS {
+            self.clock_counter();
+        }
+    }
+
+    fn clock_counter(&mut self) {
+        let s = &mut self.s;
+        let before = s.irq_counter;
+        let reload = s.irq_reload;
+        if before == 0 || reload {
+            s.irq_counter = s.irq_latch;
+        } else {
+            s.irq_counter -= 1;
+        }
+        s.irq_reload = false;
+        if s.irq_counter == 0 && s.irq_enabled && (!self.alt_irq || before != 0 || reload) {
+            s.irq_pending = true;
+        }
+    }
+
+    /// Counted A12 rises until the IRQ asserts, if nothing else changes; `None` if no number
+    /// of rises can raise it (IRQ disabled or already asserted).
+    fn clocks_until_irq(&self) -> Option<u32> {
+        let s = &self.s;
+        if !s.irq_enabled || s.irq_pending {
+            return None;
+        }
+        if s.irq_counter != 0 && !s.irq_reload {
+            return Some(u32::from(s.irq_counter));
+        }
+        // The next clock reloads the counter from the latch.
+        match s.irq_latch {
+            // A reload from 0 to 0 raises no IRQ on the MMC3A, and nothing changes after it.
+            0 if self.alt_irq && !s.irq_reload => None,
+            0 => Some(1),
+            n => Some(1 + u32::from(n)),
+        }
+    }
+
+    pub fn a12_forecast(&self) -> Option<A12Forecast> {
+        let clocks = self.clocks_until_irq()?;
+        Some(A12Forecast { high: self.s.a12_high, fall: self.s.a12_fall, min_low: MIN_LOW_DOTS, clocks })
+    }
+
+    // ------------------------------------------------------------------ save states
+
+    pub fn snapshot(&self) -> MapperSnapshot {
+        MapperSnapshot::Mmc3 { state: self.s.clone(), chr_ram: self.chr.snapshot() }
+    }
+
+    pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
+        let MapperSnapshot::Mmc3 { state, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
+        self.chr.restore(chr_ram.as_ref())?;
+        self.s = state.clone();
+        self.update_chr();
+        Ok(())
+    }
+}

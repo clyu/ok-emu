@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use okfc_core::input::buttons;
+use okfc_core::mapper::Mapper;
 use okfc_emu::views::{self, Image};
 use okfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, Until};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -209,7 +210,42 @@ fn status_json(s: &Session) -> Value {
         "cheats": emu.cheats().len(),
         "search_candidates": emu.search.as_ref().map(|m| m.count()),
         "held_input": held,
+        "mapper": mapper_json(&emu.nes.bus.mapper),
     })
+}
+
+/// Board and its bank / IRQ registers.
+fn mapper_json(m: &Mapper) -> Value {
+    let mut v = json!({
+        "number": m.number(),
+        "name": m.name(),
+        "mirroring": format!("{:?}", m.mirroring()),
+        "irq_line": m.irq_line(),
+    });
+    match m {
+        Mapper::Nrom(_) => {}
+        Mapper::Uxrom(u) => v["prg_bank_8000"] = json!(u.bank()),
+        Mapper::Mmc3(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["bank_select"] = json!(hex8(s.bank_select));
+            v["bank_registers"] = json!(s.banks);
+            v["prg_ram"] = json!(match s.prg_ram_ctl & 0xC0 {
+                0x80 => "read/write",
+                0xC0 => "read-only",
+                _ => "disabled",
+            });
+            v["irq"] = json!({
+                "latch": s.irq_latch,
+                "counter": s.irq_counter,
+                "reload_pending": s.irq_reload,
+                "enabled": s.irq_enabled,
+                "asserted": s.irq_pending,
+            });
+        }
+    }
+    v
 }
 
 fn cheat_json(c: &okfc_emu::Cheat) -> Value {
@@ -283,7 +319,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM or 2 UxROM) and power on. Saved cheats for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 2 UxROM or 4 MMC3) and power on. Saved cheats for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
@@ -401,7 +437,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input."
+        description = "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input, mapper banks and IRQ counter."
     )]
     async fn get_status(&self) -> ToolResult {
         self.session(|s| Ok(status_json(s))).await

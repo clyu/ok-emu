@@ -9,8 +9,13 @@
 //! register areas ($2000–$5FFF) unmapped; the mapper owns $6000–$FFFF and the PPU pattern
 //! tables. CPU writes that the page protection rejects in the mapper's area (register writes
 //! into ROM, writes to disabled PRG-RAM) arrive at [`Mapper::cpu_write`].
+//!
+//! Boards with a scanline counter clocked by PPU address line A12 (MMC3) also see every A12
+//! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
+//! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 
 pub mod common;
+pub mod mmc3;
 pub mod nrom;
 pub mod uxrom;
 
@@ -22,6 +27,7 @@ use thiserror::Error;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
+pub use mmc3::Mmc3;
 pub use nrom::Nrom;
 pub use uxrom::Uxrom;
 
@@ -39,10 +45,26 @@ pub enum MapperError {
 }
 
 /// Serializable mapper state (everything not derivable from the ROM image).
+///
+/// New variants go at the end: save states store the variant index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
     Uxrom { bank: u32, chr_ram: Option<Vec<u8>> },
+    Mmc3 { state: mmc3::Mmc3State, chr_ram: Option<Vec<u8>> },
+}
+
+/// What the console needs to predict the IRQ of an A12-clocked scanline counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A12Forecast {
+    /// A12 level as the board last saw it.
+    pub high: bool,
+    /// PPU dot at which A12 last went low.
+    pub fall: u64,
+    /// A rise clocks the counter only if A12 was low for at least this many dots.
+    pub min_low: u64,
+    /// Counted rises until the IRQ asserts (at least 1).
+    pub clocks: u32,
 }
 
 /// A supported cartridge board.
@@ -50,6 +72,7 @@ pub enum MapperSnapshot {
 pub enum Mapper {
     Nrom(Nrom),
     Uxrom(Uxrom),
+    Mmc3(Mmc3),
 }
 
 macro_rules! dispatch {
@@ -57,6 +80,7 @@ macro_rules! dispatch {
         match $self {
             Mapper::Nrom($m) => $body,
             Mapper::Uxrom($m) => $body,
+            Mapper::Mmc3($m) => $body,
         }
     };
 }
@@ -67,6 +91,7 @@ impl Mapper {
         match cart.header.mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
             2 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
+            4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
     }
@@ -79,6 +104,11 @@ impl Mapper {
     /// Human-readable board name.
     pub fn name(&self) -> &'static str {
         dispatch!(self, m => m.name())
+    }
+
+    /// Reset the registers to their power-on state; the caller re-applies the mappings.
+    pub fn power_on(&mut self) {
+        dispatch!(self, m => m.power_on())
     }
 
     /// (Re)apply the CPU-side memory mappings for $6000–$FFFF to the arena.
@@ -116,9 +146,14 @@ impl Mapper {
         dispatch!(self, m => m.ppu_write(addr, value))
     }
 
-    /// Debugger write to pattern memory, even if it is CHR-ROM.
-    pub fn chr_poke(&mut self, addr: u16, value: u8) {
-        dispatch!(self, m => m.chr_poke(addr, value))
+    /// Byte of the pattern memory (CHR-ROM or CHR-RAM) at `offset`, regardless of banking.
+    pub fn chr_peek(&self, offset: usize) -> u8 {
+        dispatch!(self, m => m.chr_peek(offset))
+    }
+
+    /// Debugger write to the pattern memory at `offset`, even if it is CHR-ROM.
+    pub fn chr_poke(&mut self, offset: usize, value: u8) {
+        dispatch!(self, m => m.chr_poke(offset, value))
     }
 
     /// Size of the pattern memory (CHR-ROM or CHR-RAM) in bytes.
@@ -134,6 +169,41 @@ impl Mapper {
     /// Mapper IRQ output level.
     pub fn irq_line(&self) -> bool {
         dispatch!(self, m => m.irq_line())
+    }
+
+    /// Does a CPU write to `addr` in the board's area change what the PPU sees (CHR banks,
+    /// mirroring, an A12-clocked IRQ counter)? The PPU is caught up before such writes, so
+    /// the pixels and A12 clocks before the write still use the old values. Writes that only
+    /// switch PRG banks or protect PRG-RAM skip that.
+    #[inline]
+    pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
+        match self {
+            Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
+            _ => false,
+        }
+    }
+
+    /// Does the board watch PPU address line A12? The PPU only reports A12 changes to boards
+    /// that do.
+    #[inline(always)]
+    pub fn watches_a12(&self) -> bool {
+        matches!(self, Mapper::Mmc3(_))
+    }
+
+    /// PPU address line A12 is now `high`, at PPU dot `dot` (counted from power-on).
+    #[inline]
+    pub fn ppu_a12(&mut self, high: bool, dot: u64) {
+        if let Mapper::Mmc3(m) = self {
+            m.ppu_a12(high, dot);
+        }
+    }
+
+    /// How the board's IRQ depends on future A12 rises; `None` if no rise can raise it.
+    pub fn a12_forecast(&self) -> Option<A12Forecast> {
+        match self {
+            Mapper::Mmc3(m) => m.a12_forecast(),
+            _ => None,
+        }
     }
 
     /// Capture the mutable mapper state.

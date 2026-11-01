@@ -17,6 +17,9 @@ const KNOWN_FAILURES: &[&str] = &[
     // Exact cycle cost when OAM DMA and DMC DMA overlap (DMC DMA is a fixed 4-cycle stall).
     "sprdma_and_dmc_dma/sprdma_and_dmc_dma.nes",
     "sprdma_and_dmc_dma/sprdma_and_dmc_dma_512.nes",
+    // Expects the MMC3A/NEC IRQ behaviour, which an iNES 1.0 header cannot select (NES 2.0
+    // submapper 4 does; see `mmc3_alt_revision_via_submapper_4`).
+    "mmc3_test_2/rom_singles/6-MMC3_alt.nes",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,11 +43,14 @@ fn message(nes: &Nes) -> String {
 }
 
 fn run(path: &Path) -> Outcome {
-    let cart = match Cartridge::load(path) {
-        Ok(c) => c,
-        Err(e) => return Outcome::Unsupported(e.to_string()),
-    };
-    let mut nes = match Nes::new(&cart) {
+    match Cartridge::load(path) {
+        Ok(cart) => run_cart(&cart),
+        Err(e) => Outcome::Unsupported(e.to_string()),
+    }
+}
+
+fn run_cart(cart: &Cartridge) -> Outcome {
+    let mut nes = match Nes::new(cart) {
         Ok(n) => n,
         Err(e) => return Outcome::Unsupported(e.to_string()),
     };
@@ -131,4 +137,27 @@ fn blargg_suite() {
     }
     println!("{passed}/{} passed", all.len());
     assert!(failures.is_empty(), "regressions:\n{}", failures.join("\n"));
+}
+
+/// The MMC3 test ROMs with their iNES 1.0 header rewritten as NES 2.0 mapper 4, submapper 4
+/// (MMC3A/NEC IRQ behaviour), or `None` if they are not installed.
+fn mmc3_alt(name: &str) -> Option<Cartridge> {
+    let path = format!("{ROOT}/tests/roms/external/mmc3_test_2/rom_singles/{name}");
+    let Ok(mut img) = std::fs::read(&path) else {
+        eprintln!("skipping: {path} not found (run scripts/fetch-test-roms.sh)");
+        return None;
+    };
+    assert_eq!(img[6] >> 4 | (img[7] & 0xF0), 4, "{name} is not an MMC3 image");
+    // NES 2.0: mapper 4 / submapper 4, 8 KiB PRG-RAM, no CHR-RAM, NTSC.
+    img[7] = (img[7] & 0xF0) | 0x08;
+    img[8..16].copy_from_slice(&[0x40, 0, 0x07, 0, 0, 0, 0, 0]);
+    Some(Cartridge::from_bytes(&img).unwrap())
+}
+
+#[test]
+fn mmc3_alt_revision_via_submapper_4() {
+    let (Some(alt), Some(normal)) = (mmc3_alt("6-MMC3_alt.nes"), mmc3_alt("5-MMC3.nes")) else { return };
+    assert_eq!(run_cart(&alt), Outcome::Pass);
+    // The normal-revision test must notice the other behaviour.
+    assert!(matches!(run_cart(&normal), Outcome::Fail(..)));
 }

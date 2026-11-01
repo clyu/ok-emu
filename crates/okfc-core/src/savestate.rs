@@ -110,6 +110,7 @@ impl Nes {
         b.apu = state.apu;
         b.apu.rebuild_audio();
         b.pads = state.pads;
+        b.invalidate_irq_forecast();
         b.refresh_deadline();
         self.cpu = state.cpu;
         self.apply_mappings()?;

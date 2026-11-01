@@ -45,7 +45,7 @@ pub fn peek(nes: &Nes, space: MemSpace, addr: usize) -> u8 {
         MemSpace::Oam => nes.bus.ppu.oam[addr & 0xFF],
         MemSpace::Palette => nes.bus.ppu.palette_ram()[addr & 0x1F],
         MemSpace::PrgRom => nes.bus.arena.region_read(Region::PrgRom, addr),
-        MemSpace::Chr => nes.bus.mapper.ppu_peek(addr as u16),
+        MemSpace::Chr => nes.bus.mapper.chr_peek(addr),
     }
 }
 
@@ -68,7 +68,7 @@ pub fn poke(nes: &mut Nes, space: MemSpace, addr: usize, value: u8) -> bool {
             false
         }
         MemSpace::Oam => {
-            nes.bus.ppu.oam[addr & 0xFF] = value;
+            nes.bus.ppu.poke_oam(addr as u8, value);
             false
         }
         MemSpace::Palette => {
@@ -80,7 +80,7 @@ pub fn poke(nes: &mut Nes, space: MemSpace, addr: usize, value: u8) -> bool {
             true
         }
         MemSpace::Chr => {
-            nes.bus.mapper.chr_poke(addr as u16, value);
+            nes.bus.mapper.chr_poke(addr, value);
             false
         }
     }

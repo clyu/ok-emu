@@ -1,4 +1,4 @@
-//! Building blocks shared by the boards: unbanked pattern memory and PRG-RAM at $6000.
+//! Building blocks shared by the boards: pattern memory and PRG-RAM at $6000.
 
 use std::io;
 
@@ -12,9 +12,13 @@ pub const PRG_RAM_PAGE: usize = 0x6000 / GUEST_PAGE_SIZE;
 pub const PRG_ROM_PAGE: usize = 0x8000 / GUEST_PAGE_SIZE;
 /// Guest pages per 16 KiB PRG bank.
 pub const PAGES_PER_16K: usize = 0x4000 / GUEST_PAGE_SIZE;
+/// Guest pages per 8 KiB PRG bank.
+pub const PAGES_PER_8K: usize = 0x2000 / GUEST_PAGE_SIZE;
 
-/// Pattern memory without CHR banking: CHR-ROM, or CHR-RAM (8 KiB unless the header asks
-/// for more).
+/// Pattern memory: CHR-ROM, or CHR-RAM (8 KiB unless the header asks for more).
+///
+/// Unbanked boards read it with [`Chr::read`]; banked boards translate the PPU address
+/// themselves and use the offset-based accessors.
 #[derive(Debug, Clone)]
 pub struct Chr {
     data: Box<[u8]>,
@@ -34,23 +38,36 @@ impl Chr {
         Ok(Self { data, ram })
     }
 
+    /// Unbanked PPU read: pattern address $0000-$1FFF, mirrored if the memory is smaller.
     #[inline]
     pub fn read(&self, addr: u16) -> u8 {
-        self.data[usize::from(addr & 0x1FFF) & (self.data.len() - 1)]
+        self.peek(usize::from(addr & 0x1FFF))
     }
 
-    /// PPU write: stored for CHR-RAM, ignored for CHR-ROM.
+    /// Unbanked PPU write: stored for CHR-RAM, ignored for CHR-ROM.
     #[inline]
     pub fn write(&mut self, addr: u16, value: u8) {
+        self.write_at(usize::from(addr & 0x1FFF), value);
+    }
+
+    /// Byte at `offset` (wrapped to the memory size).
+    #[inline]
+    pub fn peek(&self, offset: usize) -> u8 {
+        self.data[offset & (self.data.len() - 1)]
+    }
+
+    /// PPU write at `offset`: stored for CHR-RAM, ignored for CHR-ROM.
+    #[inline]
+    pub fn write_at(&mut self, offset: usize, value: u8) {
         if self.ram {
-            self.poke(addr, value);
+            self.poke(offset, value);
         }
     }
 
-    /// Debugger write, even to CHR-ROM.
-    pub fn poke(&mut self, addr: u16, value: u8) {
+    /// Debugger write at `offset`, even to CHR-ROM.
+    pub fn poke(&mut self, offset: usize, value: u8) {
         let mask = self.data.len() - 1;
-        self.data[usize::from(addr) & mask] = value;
+        self.data[offset & mask] = value;
     }
 
     pub fn len(&self) -> usize {
@@ -89,12 +106,19 @@ pub fn prg_ram_len(cart: &Cartridge) -> Result<usize, MapperError> {
 
 /// Map $6000-$7FFF to PRG-RAM (mirrored if smaller than 8 KiB), or leave it open bus.
 pub fn map_prg_ram(arena: &mut Arena, len: usize) -> io::Result<()> {
+    map_prg_ram_with(arena, len, Access::ReadWrite)
+}
+
+/// [`map_prg_ram`] for boards that can disable or write-protect the RAM. Disabled RAM
+/// (`Access::None`) stays mapped, so debugger peeks still see its contents, while CPU reads
+/// take the slow path and return open bus.
+pub fn map_prg_ram_with(arena: &mut Arena, len: usize, access: Access) -> io::Result<()> {
     if len == 0 {
         return arena.unmap(PRG_RAM_PAGE, 4);
     }
     for i in 0..4 {
         let off = (i * GUEST_PAGE_SIZE) % len;
-        arena.map(PRG_RAM_PAGE + i, 1, Region::PrgRam, off, Access::ReadWrite)?;
+        arena.map(PRG_RAM_PAGE + i, 1, Region::PrgRam, off, access)?;
     }
     Ok(())
 }

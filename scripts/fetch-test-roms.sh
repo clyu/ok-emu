@@ -21,10 +21,11 @@ SUITES=(
   apu_test/rom_singles
   apu_reset
   sprdma_and_dmc_dma
+  mmc3_test_2/rom_singles
 )
 # Suites without the $6000 result protocol. They are only used for equivalence tests
 # (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only images for supported
-# mappers (0 NROM, 2 UxROM) are kept.
+# mappers (0 NROM, 2 UxROM, 4 MMC3) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -57,7 +58,7 @@ for suite in "${VISUAL[@]}"; do
     [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
-    if (( mapper == 0 || mapper == 2 )); then
+    if (( mapper == 0 || mapper == 2 || mapper == 4 )); then
       cp "$rom" "$DEST/visual/$suite/"
     fi
   done

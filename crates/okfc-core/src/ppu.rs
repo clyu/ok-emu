@@ -8,13 +8,18 @@
 //! Output is a 256×240 buffer of 9-bit pixels: 6-bit palette index plus the three colour
 //! emphasis bits (`index | emphasis << 6`). Converting to RGB is left to the renderer.
 //!
+//! Boards that watch PPU address line A12 (the MMC3 scanline counter) are told about every
+//! A12 change: tile fetches while rendering, and `v` otherwise (it drives the address bus
+//! after $2006/$2007 accesses). Because the PPU runs lazily, it can also predict when such a
+//! board's IRQ will fire ([`Ppu::a12_irq_time`]), so the console catches it up in time.
+//!
 //! Reference: <https://www.nesdev.org/wiki/PPU_rendering>, <https://www.nesdev.org/wiki/PPU_scrolling>
 
 use serde::{Deserialize, Serialize};
 
 use crate::cart::Mirroring;
 use crate::clock::TimingParams;
-use crate::mapper::Mapper;
+use crate::mapper::{A12Forecast, Mapper};
 
 /// Visible width in pixels.
 pub const WIDTH: usize = 256;
@@ -38,6 +43,102 @@ const MASK_BG_LEFT: u8 = 0x02;
 const MASK_SPRITE_LEFT: u8 = 0x04;
 const MASK_BG: u8 = 0x08;
 const MASK_SPRITES: u8 = 0x10;
+
+/// What a fetch of a rendered scanline puts on the PPU address bus, as far as address line
+/// A12 is concerned.
+#[derive(Debug, Clone, Copy)]
+enum BusFetch {
+    /// No new address at this dot.
+    Idle,
+    /// Nametable or attribute fetch ($2xxx: A12 low), including the garbage fetches of the
+    /// sprite phase.
+    Name,
+    /// Background pattern fetch (A12 = background table).
+    Background,
+    /// Pattern fetch for sprite slot n (A12 = that sprite's table).
+    Sprite(u8),
+}
+
+impl BusFetch {
+    /// The fetch that starts at `dot` (the address phase of each two-dot memory access).
+    const fn at(dot: u16) -> Self {
+        match dot {
+            1..=256 | 321..=336 => match (dot - 1) & 7 {
+                0 | 2 => BusFetch::Name,
+                4 | 6 => BusFetch::Background,
+                _ => BusFetch::Idle,
+            },
+            257..=320 => match (dot - 257) & 7 {
+                0 | 2 => BusFetch::Name,
+                4 | 6 => BusFetch::Sprite(((dot - 257) / 8) as u8),
+                _ => BusFetch::Idle,
+            },
+            337 | 339 => BusFetch::Name,
+            _ => BusFetch::Idle,
+        }
+    }
+
+    const fn same_source(self, other: Self) -> bool {
+        match (self, other) {
+            (BusFetch::Name, BusFetch::Name) | (BusFetch::Background, BusFetch::Background) => true,
+            (BusFetch::Sprite(a), BusFetch::Sprite(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// A12 level of this fetch: `bg` is the background table, bit n of `sprites` the table of
+    /// sprite slot n.
+    #[inline(always)]
+    fn a12(self, bg: bool, sprites: u8) -> Option<bool> {
+        match self {
+            BusFetch::Idle => None,
+            BusFetch::Name => Some(false),
+            BusFetch::Background => Some(bg),
+            BusFetch::Sprite(slot) => Some(sprites >> slot & 1 != 0),
+        }
+    }
+}
+
+/// [`BusFetch`] of every dot of a rendered scanline.
+const BUS_FETCH: [BusFetch; DOTS as usize] = {
+    let mut table = [BusFetch::Idle; DOTS as usize];
+    let mut dot = 0;
+    while dot < DOTS {
+        table[dot as usize] = BusFetch::at(dot);
+        dot += 1;
+    }
+    table
+};
+
+/// The fetches of a rendered scanline whose source differs from the previous fetch: the only
+/// ones that can change A12 when rendering stays on for the whole line. Dot 339 repeats the
+/// nametable fetch of dot 337 and is not listed, so the list also fits the pre-render line
+/// that skips it.
+const BUS_CHANGES: [(u16, BusFetch); 85] = {
+    let mut list = [(0u16, BusFetch::Idle); 85];
+    let mut n = 0;
+    let mut last = BusFetch::Idle;
+    let mut dot = 0;
+    while dot < DOTS {
+        let f = BusFetch::at(dot);
+        if !matches!(f, BusFetch::Idle) && !f.same_source(last) {
+            list[n] = (dot, f);
+            n += 1;
+            last = f;
+        }
+        dot += 1;
+    }
+    assert!(n == list.len());
+    list
+};
+
+/// Inputs of an A12 forecast on the PPU side (see [`Ppu::a12_forecast_inputs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A12Inputs {
+    ctrl: u8,
+    rendering: bool,
+    oam_gen: u32,
+}
 
 /// A 256×240 frame of 9-bit pixels.
 #[derive(Clone, PartialEq, Eq)]
@@ -144,6 +245,9 @@ pub struct Ppu {
     /// identical to dot-by-dot stepping; disabled only to test that equivalence).
     #[serde(skip, default = "default_true")]
     pub fast_path: bool,
+    /// Bumped on every OAM write (cache key for A12 forecasts with 8x16 sprites).
+    #[serde(skip)]
+    oam_gen: u32,
 
     // ---- output
     #[serde(skip)]
@@ -200,6 +304,7 @@ impl Ppu {
             next_sprite_count: 0,
             next_has_sprite0: false,
             fast_path: true,
+            oam_gen: 0,
             back: FrameBuffer::default(),
             front: FrameBuffer::default(),
         }
@@ -280,6 +385,132 @@ impl Ppu {
         let a = self.dots_until(self.vblank_line, 1);
         let b = self.dots_until(self.prerender_line, 1);
         self.master + a.min(b) * self.ppu_divider
+    }
+
+    // ------------------------------------------------------------------ A12 forecast
+
+    /// Master time at which the dot ends that brings the `f.clocks`-th rise of A12 passing
+    /// the board's filter, if that happens before `horizon`. Assumes the CPU leaves the PPU
+    /// and the board alone until then; the console asks again whenever it does not.
+    ///
+    /// This replays the fetch schedule ([`BUS_CHANGES`]) from the current dot, scanline by
+    /// scanline, through the same filter as the board.
+    pub fn a12_irq_time(&self, f: &A12Forecast, horizon: u64) -> Option<u64> {
+        if !self.rendering_enabled() {
+            // Without rendering only CPU accesses move A12, and they ask again.
+            return None;
+        }
+        let div = self.ppu_divider;
+        let bg = self.ctrl & CTRL_BG_TABLE != 0;
+        let (mut high, mut fall, mut left) = (f.high, f.fall, f.clocks);
+        let (mut line, mut first, mut odd) = (self.scanline, self.dot, self.odd_frame);
+        // Dot counter (master / divider) of dot 0 of `line`. Past the skipped dot of a short
+        // pre-render line, dot 340 is the 340th dot.
+        let skipped = u64::from(self.dot == DOTS - 1 && self.line_dots() == u64::from(DOTS) - 1);
+        let mut line_start = self.master / div - u64::from(self.dot) + skipped;
+        loop {
+            if line < HEIGHT as u16 || line == self.prerender_line {
+                let sprites = if first <= 320 { self.sprite_fetch_a12(line) } else { 0 };
+                for &(dot, fetch) in BUS_CHANGES.iter().skip_while(|&&(d, _)| d < first) {
+                    let Some(level) = fetch.a12(bg, sprites) else { continue };
+                    if level == high {
+                        continue;
+                    }
+                    let t = line_start + u64::from(dot);
+                    if (t + 1) * div > horizon {
+                        return None;
+                    }
+                    high = level;
+                    if !level {
+                        fall = t;
+                    } else if t.saturating_sub(fall) >= f.min_low {
+                        left -= 1;
+                        if left == 0 {
+                            return Some((t + 1) * div);
+                        }
+                    }
+                }
+            }
+            let short = line == self.prerender_line && self.skip_odd_dot && odd;
+            line_start += if short { u64::from(DOTS) - 1 } else { u64::from(DOTS) };
+            if line_start * div >= horizon {
+                return None;
+            }
+            line += 1;
+            if line == self.scanlines {
+                line = 0;
+                odd = !odd;
+            }
+            first = 0;
+        }
+    }
+
+    /// Everything on the PPU side besides time that [`Ppu::a12_irq_time`] depends on:
+    /// rendering on/off, pattern table selection, sprite size and, for 8x16 sprites, OAM.
+    pub fn a12_forecast_inputs(&self) -> A12Inputs {
+        let ctrl = self.ctrl & (CTRL_BG_TABLE | CTRL_SPRITE_TABLE | CTRL_SPRITE_16);
+        let oam_gen = if ctrl & CTRL_SPRITE_16 != 0 { self.oam_gen } else { 0 };
+        A12Inputs { ctrl, rendering: self.rendering_enabled(), oam_gen }
+    }
+
+    /// A12 level of each sprite slot's pattern fetches during `line` (bit n = slot n).
+    fn sprite_fetch_a12(&self, line: u16) -> u8 {
+        if line == self.scanline && self.dot > 257 {
+            // The sprites fetched on this line are already evaluated.
+            return (0..8).fold(0, |m, slot| m | u8::from(self.sprite_pattern_addr(slot) & 0x1000 != 0) << slot);
+        }
+        if self.ctrl & CTRL_SPRITE_16 == 0 {
+            return if self.ctrl & CTRL_SPRITE_TABLE != 0 { 0xFF } else { 0 };
+        }
+        // 8x16: a sprite's table is bit 0 of its tile number; empty slots fetch tile $FF. The
+        // first eight sprites in range are fetched, as in `evaluate_sprites`.
+        let mut mask = 0xFF;
+        if line < HEIGHT as u16 {
+            let mut slot = 0;
+            for s in self.oam.chunks_exact(4) {
+                if line.wrapping_sub(u16::from(s[0])) < 16 {
+                    if s[1] & 1 == 0 {
+                        mask &= !(1 << slot);
+                    }
+                    slot += 1;
+                    if slot == 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// Tell an A12-watching board about the fetch at `dot` (dot-by-dot path).
+    fn drive_a12(&self, mapper: &mut Mapper, dot: u16) {
+        let high = match BUS_FETCH[usize::from(dot)] {
+            BusFetch::Idle => return,
+            BusFetch::Name => false,
+            BusFetch::Background => self.ctrl & CTRL_BG_TABLE != 0,
+            BusFetch::Sprite(slot) => self.sprite_pattern_addr(usize::from(slot)) & 0x1000 != 0,
+        };
+        mapper.ppu_a12(high, self.master / self.ppu_divider);
+    }
+
+    /// The A12 changes of a whole rendered scanline starting now (batched path); `sprites`
+    /// holds the A12 level of each sprite slot's fetches.
+    fn drive_a12_line(&self, mapper: &mut Mapper, sprites: u8) {
+        let start = self.master / self.ppu_divider;
+        let bg = self.ctrl & CTRL_BG_TABLE != 0;
+        for &(dot, fetch) in &BUS_CHANGES {
+            if let Some(high) = fetch.a12(bg, sprites) {
+                mapper.ppu_a12(high, start + u64::from(dot));
+            }
+        }
+    }
+
+    /// Outside the rendering period the address bus holds `v`: report its A12 after a CPU
+    /// access moved it.
+    fn bus_follows_v(&self, mapper: &mut Mapper) {
+        if mapper.watches_a12() && !self.in_render_period() {
+            mapper.ppu_a12(self.v & 0x1000 != 0, self.master / self.ppu_divider);
+        }
     }
 
     // ------------------------------------------------------------------ dot processing
@@ -367,8 +598,10 @@ impl Ppu {
                     self.next_has_sprite0 = false;
                 }
                 // Dots 257-320: sprite pattern fetches.
+                let mut sprite_a12 = 0u8;
                 for slot in 0..8 {
                     let addr = self.sprite_pattern_addr(slot);
+                    sprite_a12 |= u8::from(addr & 0x1000 != 0) << slot;
                     let lo = mapper.ppu_read(addr);
                     let hi = mapper.ppu_read(addr + 8);
                     if slot < usize::from(self.next_sprite_count) {
@@ -390,6 +623,10 @@ impl Ppu {
                 // Dots 338 and 340: dummy nametable fetches.
                 self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
                 self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+                if mapper.watches_a12() {
+                    // Nothing else in the line depends on the board's IRQ state.
+                    self.drive_a12_line(mapper, sprite_a12);
+                }
             } else if visible {
                 let color =
                     if self.v & 0x3F00 == 0x3F00 { self.palette[palette_index(self.v)] } else { self.palette[0] };
@@ -458,6 +695,9 @@ impl Ppu {
     }
 
     fn render_dot(&mut self, mapper: &mut Mapper, line: u16, dot: u16, visible: bool, prerender: bool) {
+        if mapper.watches_a12() {
+            self.drive_a12(mapper, dot);
+        }
         let fetch_range = (1..=256).contains(&dot) || (321..=336).contains(&dot);
         if (2..=257).contains(&dot) || (322..=337).contains(&dot) {
             self.bg_lo <<= 1;
@@ -817,6 +1057,7 @@ impl Ppu {
             }
             7 => {
                 let addr = self.v & 0x3FFF;
+                self.bus_follows_v(mapper);
                 let r = if addr >= 0x3F00 {
                     self.read_buffer = self.read_vram(mapper, addr - 0x1000);
                     ((self.palette[palette_index(addr)] & 0x3F) | (self.latch() & 0xC0), 0x3F)
@@ -826,6 +1067,7 @@ impl Ppu {
                     (r, 0xFF)
                 };
                 self.increment_v_after_access();
+                self.bus_follows_v(mapper);
                 r
             }
             _ => (self.latch(), 0),
@@ -900,13 +1142,16 @@ impl Ppu {
                 } else {
                     self.t = (self.t & 0x7F00) | u16::from(value);
                     self.v = self.t;
+                    self.bus_follows_v(mapper);
                 }
                 self.w = !self.w;
             }
             7 => {
                 let addr = self.v & 0x3FFF;
+                self.bus_follows_v(mapper);
                 self.write_vram(mapper, addr, value);
                 self.increment_v_after_access();
+                self.bus_follows_v(mapper);
             }
             // $2002 is read-only; the write only lands on the I/O latch.
             _ => {}
@@ -918,6 +1163,13 @@ impl Ppu {
         let v = if self.oam_addr & 3 == 2 { value & 0xE3 } else { value };
         self.oam[usize::from(self.oam_addr)] = v;
         self.oam_addr = self.oam_addr.wrapping_add(1);
+        self.oam_gen = self.oam_gen.wrapping_add(1);
+    }
+
+    /// Debugger write to OAM (no attribute masking, OAMADDR unchanged).
+    pub fn poke_oam(&mut self, index: u8, value: u8) {
+        self.oam[usize::from(index)] = value;
+        self.oam_gen = self.oam_gen.wrapping_add(1);
     }
 }
 

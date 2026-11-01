@@ -12,8 +12,8 @@ use crate::clock::{Clock, ConsoleRegion, TimingParams};
 use crate::cpu::disasm::nestest_line;
 use crate::cpu::{Cpu, CpuBus};
 use crate::input::Controllers;
-use crate::mapper::{Mapper, MapperError};
-use crate::ppu::Ppu;
+use crate::mapper::{A12Forecast, Mapper, MapperError};
+use crate::ppu::{A12Inputs, Ppu};
 use crate::sched::{EventKind, NEVER, Scheduler};
 
 /// Size of the internal work RAM.
@@ -94,6 +94,14 @@ pub struct RomPatch {
     pub compare: Option<u8>,
 }
 
+/// Everything a cached mapper IRQ forecast depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IrqForecastKey {
+    board: A12Forecast,
+    ppu: A12Inputs,
+    horizon: u64,
+}
+
 /// Console construction options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NesConfig {
@@ -147,6 +155,11 @@ pub struct SysBus {
     /// Game Genie patches and the guest pages they read-protect.
     patches: Vec<RomPatch>,
     patch_pages: u32,
+    /// Last mapper IRQ forecast: its inputs and the PPU time it gave.
+    irq_forecast: Option<(IrqForecastKey, Option<u64>)>,
+    /// Debugging: catch the PPU up at every dot instead of relying on its event forecasts
+    /// (tests use it to check the forecasts).
+    ppu_lockstep: bool,
 }
 
 impl SysBus {
@@ -178,8 +191,60 @@ impl SysBus {
         self.next_event_cycle
     }
 
+    /// Schedule the next PPU event: vblank start/end, or the dot at which the mapper's
+    /// A12-clocked IRQ will fire if that comes first.
     fn schedule_ppu(&mut self) {
-        self.sched.schedule(EventKind::Ppu, self.ppu.next_event_time() + PPU_OFFSET);
+        // A catch-up for a CPU access in this cycle may have passed vblank start before its
+        // event was serviced: keep an event due now, so the frame still completes at the end
+        // of this cycle instead of at the next PPU event.
+        let mut t = if self.ppu.frame_ready { self.ppu.master } else { self.ppu.next_event_time() };
+        if let Some(irq) = self.mapper_irq_time(t) {
+            t = t.min(irq);
+        }
+        if self.ppu_lockstep {
+            t = t.min(self.ppu.master + self.timing.ppu_divider);
+        }
+        self.sched.schedule(EventKind::Ppu, t + PPU_OFFSET);
+    }
+
+    /// PPU time at which the mapper's A12-clocked IRQ will fire, if before `horizon`.
+    ///
+    /// Forecasting replays up to a frame of fetches, while schedule requests are frequent
+    /// (every PPU register write), so the result is cached. It is an absolute time, so it
+    /// stays valid as long as the board's counter and A12 state, the relevant PPU registers
+    /// and the horizon are unchanged.
+    fn mapper_irq_time(&mut self, horizon: u64) -> Option<u64> {
+        let board = self.mapper.a12_forecast()?;
+        let key = IrqForecastKey { board, ppu: self.ppu.a12_forecast_inputs(), horizon };
+        if let Some((cached, t)) = self.irq_forecast
+            && cached == key
+        {
+            return t;
+        }
+        let t = self.ppu.a12_irq_time(&board, horizon);
+        self.irq_forecast = Some((key, t));
+        t
+    }
+
+    /// Recompute the PPU event after something changed that a mapper IRQ forecast depends on.
+    fn reschedule_for_mapper(&mut self) {
+        if self.mapper.watches_a12() {
+            self.schedule_ppu();
+            self.refresh_deadline();
+        }
+    }
+
+    /// Debugging: catch the PPU up at every dot instead of relying on its event forecasts.
+    /// Much slower; the CPU-visible behaviour must not change.
+    pub fn set_ppu_lockstep(&mut self, on: bool) {
+        self.ppu_lockstep = on;
+        self.schedule_ppu();
+        self.refresh_deadline();
+    }
+
+    /// Forget the cached mapper IRQ forecast (the PPU or the mapper state was replaced).
+    pub(crate) fn invalidate_irq_forecast(&mut self) {
+        self.irq_forecast = None;
     }
 
     fn schedule_apu(&mut self) {
@@ -243,6 +308,8 @@ impl SysBus {
             self.ppu.write_register(4, v, &mut self.mapper);
             self.end_cycle();
         }
+        // New sprites can move A12 rises (8x16 sprites).
+        self.reschedule_for_mapper();
     }
 
     // ------------------------------------------------------------------ accesses
@@ -276,7 +343,12 @@ impl SysBus {
             0x2000..=0x3FFF => {
                 let t = self.access_time(false);
                 self.ppu.run_until(t, &mut self.mapper);
-                self.ppu.read_register(addr, &mut self.mapper)
+                let v = self.ppu.read_register(addr, &mut self.mapper);
+                if addr & 7 == 7 {
+                    // $2007 moves the PPU address bus.
+                    self.reschedule_for_mapper();
+                }
+                v
             }
             0x4015 => {
                 // The APU is clocked at the start of each CPU cycle, so register accesses see
@@ -339,6 +411,19 @@ impl SysBus {
             _ => {
                 if self.arena.access(addr) == Access::ReadWrite {
                     self.arena.poke(addr, value);
+                } else if self.mapper.write_reaches_ppu(addr, value) {
+                    // CHR banks, mirroring and the IRQ counter act on the PPU side: bring the
+                    // PPU up to this write under the old register values first.
+                    let t = self.access_time(true);
+                    self.ppu.run_until(t, &mut self.mapper);
+                    let before = self.mapper.a12_forecast();
+                    self.mapper.cpu_write(&mut self.arena, addr, value);
+                    // The scheduled IRQ forecast stays valid unless the write changed its
+                    // inputs (bank and mirroring writes do not).
+                    if self.mapper.a12_forecast() != before {
+                        self.schedule_ppu();
+                        self.refresh_deadline();
+                    }
                 } else {
                     self.mapper.cpu_write(&mut self.arena, addr, value);
                 }
@@ -465,6 +550,8 @@ impl Nes {
                 watch: None,
                 patches: Vec::new(),
                 patch_pages: 0,
+                irq_forecast: None,
+                ppu_lockstep: false,
             },
         };
         nes.apply_mappings()?;
@@ -502,6 +589,10 @@ impl Nes {
     /// Cold boot: clear RAM, reset all chips and the clock, run the CPU reset sequence.
     pub fn power_on(&mut self) {
         let b = &mut self.bus;
+        b.mapper.power_on();
+        // Only fails if the host refuses to mmap; nothing sensible to recover.
+        b.mapper.apply_mappings(&mut b.arena).expect("remapping the cartridge at power-on failed");
+        b.invalidate_irq_forecast();
         b.arena.region_fill(Region::Ram, 0);
         b.clock.cpu_cycles = 0;
         b.frame_done = false;

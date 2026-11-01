@@ -64,6 +64,11 @@ impl Uxrom {
         arena.map(PRG_ROM_PAGE, PAGES_PER_16K, Region::PrgRom, self.bank * 0x4000, Access::Read)
     }
 
+    /// Power-on register state: bank 0 at $8000.
+    pub fn power_on(&mut self) {
+        self.bank = 0;
+    }
+
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
         map_prg_ram(arena, self.prg_ram_len)?;
         self.map_switchable(arena)?;
@@ -110,8 +115,12 @@ impl Uxrom {
         self.chr.write(addr, value);
     }
 
-    pub fn chr_poke(&mut self, addr: u16, value: u8) {
-        self.chr.poke(addr, value);
+    pub fn chr_peek(&self, offset: usize) -> u8 {
+        self.chr.peek(offset)
+    }
+
+    pub fn chr_poke(&mut self, offset: usize, value: u8) {
+        self.chr.poke(offset, value);
     }
 
     pub fn chr_len(&self) -> usize {

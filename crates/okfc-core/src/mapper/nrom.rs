@@ -38,6 +38,8 @@ impl Nrom {
         "NROM"
     }
 
+    pub fn power_on(&mut self) {}
+
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
         map_prg_ram(arena, self.prg_ram_len)?;
         // $8000-$FFFF: 32 KiB linear, or 16 KiB mirrored twice.
@@ -75,8 +77,12 @@ impl Nrom {
         self.chr.write(addr, value);
     }
 
-    pub fn chr_poke(&mut self, addr: u16, value: u8) {
-        self.chr.poke(addr, value);
+    pub fn chr_peek(&self, offset: usize) -> u8 {
+        self.chr.peek(offset)
+    }
+
+    pub fn chr_poke(&mut self, offset: usize, value: u8) {
+        self.chr.poke(offset, value);
     }
 
     pub fn chr_len(&self) -> usize {

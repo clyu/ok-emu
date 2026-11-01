@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum EventKind {
-    /// PPU vblank start (NMI, end of frame) or vblank end.
+    /// PPU vblank start (NMI, end of frame), vblank end, or the dot at which a mapper's
+    /// A12-clocked IRQ fires.
     Ppu = 0,
     /// APU frame IRQ or DMC DMA.
     Apu = 1,
