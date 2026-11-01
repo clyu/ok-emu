@@ -617,7 +617,11 @@ impl Apu {
         self.mix = MixTables::new();
         self.blip = Some(Blip::new(params.cpu_hz(), self.sample_rate, 200_000));
         self.audio_frame_start = self.cycle;
-        self.last_out = 0.0;
+        // The synthesis only sees changes of the mixer output, so it must start from the
+        // current level. Starting from 0 would turn the steady level of the channels (a stopped
+        // triangle holds its step, 15 at power-on) into a step that the high-pass filters make
+        // an audible pop.
+        self.last_out = self.mix_level();
     }
 
     /// Output sample rate in Hz.
@@ -796,13 +800,7 @@ impl Apu {
         self.dmc.clock_timer();
         self.cycle += 1;
 
-        let noise_dmc = usize::from(2 * self.noise.output() + self.dmc.level);
-        let tnd = if self.triangle.ultrasonic() {
-            self.mix.tnd_ultrasonic[noise_dmc]
-        } else {
-            self.mix.tnd[3 * usize::from(self.triangle.output()) + noise_dmc]
-        };
-        let out = self.mix.pulse[usize::from(self.pulse[0].output() + self.pulse[1].output())] + tnd;
+        let out = self.mix_level();
         if out != self.last_out {
             let delta = out - self.last_out;
             self.last_out = out;
@@ -814,6 +812,18 @@ impl Apu {
         if self.cycle - self.audio_frame_start >= 150_000 {
             self.end_audio_frame();
         }
+    }
+
+    /// Mixer output for the current channel outputs.
+    #[inline]
+    fn mix_level(&self) -> f32 {
+        let noise_dmc = usize::from(2 * self.noise.output() + self.dmc.level);
+        let tnd = if self.triangle.ultrasonic() {
+            self.mix.tnd_ultrasonic[noise_dmc]
+        } else {
+            self.mix.tnd[3 * usize::from(self.triangle.output()) + noise_dmc]
+        };
+        self.mix.pulse[usize::from(self.pulse[0].output() + self.pulse[1].output())] + tnd
     }
 
     fn clock_quarter(&mut self) {
@@ -1137,6 +1147,40 @@ mod tests {
         fast.end_audio_frame();
         slow.end_audio_frame();
         assert_eq!(fast.take_samples(), slow.take_samples(), "audio differs");
+    }
+
+    /// Largest sample magnitude produced by running `apu` for `cycles` more cycles.
+    fn peak_after(apu: &mut Apu, cycles: u64) -> f32 {
+        apu.end_audio_frame();
+        apu.take_samples();
+        apu.run_until(apu.cycle + cycles);
+        apu.end_audio_frame();
+        apu.take_samples().iter().fold(0f32, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn power_on_is_silent() {
+        // The stopped triangle holds step 0 (level 15): a steady level, not a change.
+        let mut apu = Apu::new(ConsoleRegion::Ntsc, 48_000);
+        assert!(apu.mix_level() > 0.2);
+        let peak = peak_after(&mut apu, 30_000);
+        assert!(peak < 1e-4, "pop at power-on: {peak}");
+    }
+
+    #[test]
+    fn restoring_a_state_is_silent() {
+        let mut apu = Apu::new(ConsoleRegion::Ntsc, 48_000);
+        apu.write(0x4011, 0x7F); // DMC level 127: a large steady level
+        apu.run_until(100_000);
+        assert!(peak_after(&mut apu, 30_000) < 1e-4, "settled");
+        // What a save state load does: deserialize, then rebuild the audio pipeline.
+        let mut restored: Apu = postcard::from_bytes(&postcard::to_allocvec(&apu).unwrap()).unwrap();
+        restored.rebuild_audio();
+        let peak = peak_after(&mut restored, 30_000);
+        assert!(peak < 1e-4, "pop after restoring: {peak}");
+        // Changes after the restore are still heard.
+        restored.write(0x4011, 0x00);
+        assert!(peak_after(&mut restored, 30_000) > 0.1);
     }
 
     #[test]
