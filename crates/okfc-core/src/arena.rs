@@ -91,6 +91,17 @@ impl PageMapping {
     /// An unbacked, inaccessible page.
     pub const UNMAPPED: Self = Self { target: None, access: Access::None };
 
+    /// A value that identifies this mapping: equal tags mean the same target and access.
+    /// Never `u32::MAX`, which the JIT uses for "matches no page".
+    fn tag(&self) -> u32 {
+        let access = self.access as u32;
+        match self.target {
+            None => access,
+            // Offsets are page multiples below 4 GiB, so this stays below 2^26.
+            Some((region, off)) => (((off >> GUEST_PAGE_SHIFT) + 1) << 4) | ((region as u32) << 2) | access,
+        }
+    }
+
     /// Is `next` the physical continuation of `self` with the same access?
     fn continues_with(&self, next: &Self) -> bool {
         self.access == next.access
@@ -129,7 +140,7 @@ pub struct Arena {
     /// every read must take the slow path). Survives bank switches.
     read_protect: u32,
     attrs: Box<[u8; GUEST_PAGES]>,
-    epochs: Box<[u32; GUEST_PAGES]>,
+    tags: Box<[u32; GUEST_PAGES]>,
     remaps: u64,
     /// Debugging: route every access through the slow path (attributes all clear).
     force_slow: bool,
@@ -178,7 +189,7 @@ impl Arena {
             pages: [PageMapping::UNMAPPED; GUEST_PAGES],
             read_protect: 0,
             attrs: Box::new([0; GUEST_PAGES]),
-            epochs: Box::new([0; GUEST_PAGES]),
+            tags: Box::new([PageMapping::UNMAPPED.tag(); GUEST_PAGES]),
             remaps: 0,
             force_slow: false,
         })
@@ -219,14 +230,16 @@ impl Arena {
         self.attrs.as_ptr()
     }
 
-    /// Per-page mapping epoch, bumped whenever a page's mapping (target or access) changes.
-    pub fn epoch(&self, page: usize) -> u32 {
-        self.epochs[page]
+    /// Tag of a page's current mapping (target and access level). Pages mapped the same way
+    /// have equal tags, also over time: switching a bank away and back restores the tag, so
+    /// code compiled for the page stays usable without being looked up again.
+    pub fn tag(&self, page: usize) -> u32 {
+        self.tags[page]
     }
 
-    /// Epoch table (32 entries); its address is stable for the arena's lifetime.
-    pub fn epochs_ptr(&self) -> *const u32 {
-        self.epochs.as_ptr()
+    /// Tag table (32 entries); its address is stable for the arena's lifetime.
+    pub fn tags_ptr(&self) -> *const u32 {
+        self.tags.as_ptr()
     }
 
     /// Route every access through the slow path (memory watchpoints). Protection is unchanged.
@@ -334,7 +347,7 @@ impl Arena {
             self.remaps += 1;
             for (k, d) in run.iter().enumerate() {
                 let page = first_page + i + k;
-                self.epochs[page] = self.epochs[page].wrapping_add(1);
+                self.tags[page] = d.tag();
                 self.pages[page] = *d;
                 self.attrs[page] = if self.force_slow { 0 } else { d.access.attr() };
             }
@@ -498,15 +511,17 @@ mod tests {
     }
 
     #[test]
-    fn bank_switch_remaps_and_bumps_epoch() {
+    fn bank_switch_remaps_and_changes_the_tag() {
         let mut a = arena(0x8000);
         a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
-        let e0 = a.epoch(16);
+        let t0 = a.tag(16);
         let before = a.read(0x8000).unwrap();
         a.map(16, 8, Region::PrgRom, 0x4000, Access::Read).unwrap();
         assert_eq!(a.read(0x8000), Some(a.region_read(Region::PrgRom, 0x4000)));
         assert_ne!(a.read(0x8000), Some(before));
-        assert_eq!(a.epoch(16), e0 + 1);
+        let t1 = a.tag(16);
+        assert_ne!(t1, t0);
+        assert_ne!(a.tag(17), t1, "each page of a bank has its own tag");
 
         // Re-applying the same mapping is a no-op.
         let calls = a.remap_count();
@@ -515,16 +530,42 @@ mod tests {
         // Contiguous pages are coalesced into one call.
         a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
         assert_eq!(a.remap_count(), calls + 1);
+        // Switching back restores the tag the page had with this mapping.
+        assert_eq!(a.tag(16), t0);
     }
 
     #[test]
-    fn access_change_bumps_epoch_and_peek_still_works() {
+    fn tags_tell_every_mapping_apart() {
+        let mut a = arena(0x10000);
+        let mut seen = std::collections::HashMap::new();
+        let mut check = |a: &Arena, page: usize| {
+            let tag = a.tag(page);
+            assert_ne!(tag, u32::MAX);
+            let mapping = a.page(page);
+            assert_eq!(*seen.entry(tag).or_insert(mapping), mapping, "tag {tag:#x} reused");
+        };
+        check(&a, 31);
+        for access in [Access::None, Access::Read, Access::ReadWrite] {
+            for (region, len) in [(Region::Ram, 0x800), (Region::PrgRam, 0x2000), (Region::PrgRom, 0x10000)] {
+                for off in (0..len).step_by(GUEST_PAGE_SIZE) {
+                    a.map(31, 1, region, off, access).unwrap();
+                    check(&a, 31);
+                }
+            }
+            a.unmap(31, 1).unwrap();
+            a.set_access(31, 1, access).unwrap();
+            check(&a, 31);
+        }
+    }
+
+    #[test]
+    fn access_change_changes_the_tag_and_peek_still_works() {
         let mut a = arena(0x8000);
         a.map(12, 4, Region::PrgRam, 0, Access::ReadWrite).unwrap();
         assert!(a.write(0x6123, 0x77));
-        let e = a.epoch(12);
+        let t = a.tag(12);
         a.set_access(12, 4, Access::None).unwrap();
-        assert_eq!(a.epoch(12), e + 1);
+        assert_ne!(a.tag(12), t);
         assert_eq!(a.read(0x6123), None);
         assert_eq!(a.peek(0x6123), Some(0x77));
         assert!(a.poke(0x6123, 0x78));

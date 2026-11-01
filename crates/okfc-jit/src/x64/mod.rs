@@ -19,13 +19,21 @@ use fault::{FaultTable, Registration, Site};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
-/// Entry of the indirect-jump table, read by generated code.
-#[derive(Debug, Clone, Copy, Default)]
+/// Entry of the PC → block table. Generated code reads `host` and `tag` to follow indirect
+/// jumps without leaving; the dispatcher reads it to find blocks without hashing a key.
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 struct FastEntry {
+    /// Block entry point, or 0 if the code is known to be uncompilable.
     host: u64,
-    epoch: u32,
-    _pad: u32,
+    /// Mapping tag of the PC's page when the entry was made (`u32::MAX` matches no page).
+    tag: u32,
+    /// Index of the block in `meta` (when `host` is not 0).
+    index: u32,
+}
+
+impl FastEntry {
+    const EMPTY: Self = Self { host: 0, tag: u32::MAX, index: 0 };
 }
 
 #[derive(Debug)]
@@ -43,7 +51,7 @@ struct BlockMeta {
 #[derive(Debug, Clone, Copy)]
 struct LinkSlot {
     /// Absolute cache offsets.
-    epoch_imm: usize,
+    tag_imm: usize,
     jmp: usize,
     target: u16,
 }
@@ -53,7 +61,7 @@ struct LinkSlot {
 struct Binding {
     base: usize,
     attrs: usize,
-    epochs: usize,
+    tags: usize,
 }
 
 #[derive(Debug)]
@@ -103,7 +111,7 @@ impl X64Jit {
             blocks: HashMap::new(),
             meta: Vec::new(),
             links: Vec::new(),
-            fast_table: vec![FastEntry::default(); 0x10000].into_boxed_slice(),
+            fast_table: vec![FastEntry::EMPTY; 0x10000].into_boxed_slice(),
             binding: None,
             ctx: Box::default(),
             stats: JitStats::default(),
@@ -133,7 +141,7 @@ impl X64Jit {
         self.blocks.clear();
         self.meta.clear();
         self.links.clear();
-        self.fast_table.fill(FastEntry::default());
+        self.fast_table.fill(FastEntry::EMPTY);
         self.faults.truncate(self.globals_end as u32);
         self.code.truncate(self.globals_end);
         self.stats.flushes += 1;
@@ -141,7 +149,7 @@ impl X64Jit {
 
     fn bind(&mut self, nes: &Nes) {
         let a = &nes.bus.arena;
-        let b = Binding { base: a.base() as usize, attrs: a.attrs_ptr() as usize, epochs: a.epochs_ptr() as usize };
+        let b = Binding { base: a.base() as usize, attrs: a.attrs_ptr() as usize, tags: a.tags_ptr() as usize };
         if self.binding != Some(b) {
             if self.binding.is_some() {
                 self.flush();
@@ -154,7 +162,7 @@ impl X64Jit {
         let b = self.binding.expect("bound");
         Env {
             attrs: b.attrs,
-            epochs: b.epochs,
+            tags: b.tags,
             fast_table: self.fast_table.as_ptr() as usize,
             exit: self.exit,
             chaining: self.config.chaining,
@@ -249,17 +257,39 @@ impl X64Jit {
 
     /// Find or compile the block for `pc` under the current memory mapping.
     fn block_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
+        // A block lies inside one guest page, so (pc, tag of its page) identifies the same
+        // code as the full key: the fast table answers most lookups without hashing.
+        let tag = nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT));
+        let fast = self.fast_table[usize::from(pc)];
+        if fast.tag == tag {
+            return (fast.host != 0).then_some(fast.index as usize);
+        }
         let (region, offset) = nes.bus.arena.resolve(pc)?;
         let key = BlockKey { pc, region, offset: offset as u32 };
-        if let Some(&cached) = self.blocks.get(&key) {
-            return cached;
+        let found = match self.blocks.get(&key) {
+            Some(&cached) => cached,
+            None => {
+                let compiled = self.compile(nes, pc);
+                // Writable memory can change; don't remember "uncompilable" for it.
+                if compiled.is_some() || region == Region::PrgRom {
+                    self.blocks.insert(key, compiled);
+                }
+                compiled
+            }
+        };
+        // Remember the answer for this mapping. Another bank at the same address takes the
+        // entry over while it is mapped; switching back refills it from the map above.
+        match found {
+            Some(index) => {
+                let host = (self.code.rx_base() + self.meta[index].entry) as u64;
+                self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
+            }
+            None if region == Region::PrgRom => {
+                self.fast_table[usize::from(pc)] = FastEntry { host: 0, tag, index: 0 };
+            }
+            None => {}
         }
-        let compiled = self.compile(nes, pc);
-        // Writable memory can change; don't remember "uncompilable" for it.
-        if compiled.is_some() || region == Region::PrgRom {
-            self.blocks.insert(key, compiled);
-        }
-        compiled
+        found
     }
 
     fn compile(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
@@ -278,8 +308,8 @@ impl X64Jit {
         for &(site, thunk) in &emitted.sites {
             self.faults.push(Site { site: (start + site) as u32, thunk: (start + thunk) as u32 });
         }
-        for &LinkSite { epoch_imm, jmp, target } in &emitted.links {
-            self.links.push(LinkSlot { epoch_imm: start + epoch_imm, jmp: start + jmp, target });
+        for &LinkSite { tag_imm, jmp, target } in &emitted.links {
+            self.links.push(LinkSlot { tag_imm: start + tag_imm, jmp: start + jmp, target });
         }
         let index = self.meta.len();
         self.meta.push(BlockMeta {
@@ -291,10 +321,6 @@ impl X64Jit {
         });
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
-        if self.config.chaining {
-            let epoch = nes.bus.arena.epoch(usize::from(pc >> GUEST_PAGE_SHIFT));
-            self.fast_table[usize::from(pc)] = FastEntry { host: (self.code.rx_base() + start) as u64, epoch, _pad: 0 };
-        }
         Some(index)
     }
 
@@ -309,10 +335,10 @@ impl X64Jit {
         if self.stats.flushes != flushes {
             return; // The cache was flushed while compiling; the slot no longer exists.
         }
-        let epoch = nes.bus.arena.epoch(usize::from(slot.target >> GUEST_PAGE_SHIFT));
+        let tag = nes.bus.arena.tag(usize::from(slot.target >> GUEST_PAGE_SHIFT));
         let dest = self.meta[target].entry;
         let rel = (dest as i64 - (slot.jmp as i64 + 5)) as i32;
-        self.code.patch(slot.epoch_imm, &epoch.to_le_bytes());
+        self.code.patch(slot.tag_imm, &tag.to_le_bytes());
         self.code.patch(slot.jmp + 1, &rel.to_le_bytes());
         self.meta[target].incoming.push(id);
         self.stats.links += 1;
@@ -325,13 +351,13 @@ impl X64Jit {
         let Some(Some(index)) = self.blocks.remove(&key) else { return };
         for id in std::mem::take(&mut self.meta[index].incoming) {
             let slot = self.links[id as usize];
-            self.code.patch(slot.epoch_imm, &u32::MAX.to_le_bytes());
+            self.code.patch(slot.tag_imm, &u32::MAX.to_le_bytes());
             self.code.patch(slot.jmp + 1, &0i32.to_le_bytes());
         }
         let entry = self.code.rx_base() + self.meta[index].entry;
         let fast = &mut self.fast_table[usize::from(self.meta[index].key.pc)];
         if fast.host == entry as u64 {
-            *fast = FastEntry::default();
+            *fast = FastEntry::EMPTY;
         }
     }
 }

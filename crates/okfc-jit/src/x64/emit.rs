@@ -43,8 +43,8 @@ macro_rules! asm {
 pub struct Env {
     /// Arena page attribute table (32 bytes).
     pub attrs: usize,
-    /// Arena page epoch table (32 × u32).
-    pub epochs: usize,
+    /// Arena page mapping tags (32 × u32).
+    pub tags: usize,
     /// PC → entry table for indirect jumps (65536 × 16 bytes).
     pub fast_table: usize,
     /// Global exit routine.
@@ -55,8 +55,8 @@ pub struct Env {
 /// A patchable static exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinkSite {
-    /// Offset (within the block) of the expected-epoch imm32.
-    pub epoch_imm: usize,
+    /// Offset (within the block) of the expected-tag imm32.
+    pub tag_imm: usize,
     /// Offset (within the block) of the `jmp rel32` to patch.
     pub jmp: usize,
     pub target: u16,
@@ -675,16 +675,16 @@ impl Emitter<'_> {
         self.jump_to_exit(reason);
     }
 
-    /// Static exit with a patchable, epoch-guarded link.
+    /// Static exit with a patchable link, guarded by the target page's mapping tag.
     fn exit_static(&mut self, target: u16, insns: u32, cycles: u32) {
         self.add_cycles(cycles);
         let id = self.first_link_id + self.links.len() as u32;
         if self.env.chaining {
             let page = u32::from(target >> GUEST_PAGE_SHIFT);
-            // mov r11, imm64 (epoch table)
+            // mov r11, imm64 (tag table)
             self.ops.extend([0x49, 0xBB]);
-            self.ops.extend((self.env.epochs as u64).to_le_bytes());
-            // cmp dword [r11 + page*4], imm32 (expected epoch, patched when linking)
+            self.ops.extend((self.env.tags as u64).to_le_bytes());
+            // cmp dword [r11 + page*4], imm32 (expected tag, patched when linking)
             let cmp = self.ops.offset().0;
             self.ops.extend([0x41, 0x81, 0xBB]);
             self.ops.extend((page * 4).to_le_bytes());
@@ -694,7 +694,7 @@ impl Emitter<'_> {
             // jmp rel32 → target block (initially +0: fall into the unlinked exit)
             let jmp = self.ops.offset().0;
             self.ops.extend([0xE9, 0x00, 0x00, 0x00, 0x00]);
-            self.links.push(LinkSite { epoch_imm: cmp + 7, jmp, target });
+            self.links.push(LinkSite { tag_imm: cmp + 7, jmp, target });
         }
         asm!(self.ops
             ; mov DWORD [r14 + off::EXIT_PC], i32::from(target)
@@ -709,7 +709,7 @@ impl Emitter<'_> {
         self.add_cycles(cycles);
         if self.env.chaining {
             let table = self.env.fast_table as i64;
-            let epochs = self.env.epochs as i64;
+            let tags = self.env.tags as i64;
             asm!(self.ops
                 ; mov r11, QWORD table
                 ; mov eax, ecx
@@ -720,7 +720,7 @@ impl Emitter<'_> {
                 ; jz >miss
                 ; mov eax, ecx
                 ; shr eax, GUEST_PAGE_SHIFT as i8
-                ; mov r11, QWORD epochs
+                ; mov r11, QWORD tags
                 ; cmp r10d, DWORD [r11 + rax * 4]
                 ; jne >miss
                 ; jmp rdx

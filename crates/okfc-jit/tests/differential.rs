@@ -267,6 +267,57 @@ fn uxrom_bank_switching_matches_interpreter() {
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
+/// Two banks with different code at the same addresses, switched back and forth thousands of
+/// times: entered through a static call per bank and through one indirect jump shared by both.
+/// The right bank's code must run every time, and the static links must survive the switches
+/// (a link stays valid whenever its target page maps the same bank again).
+#[test]
+fn bank_switches_back_and_forth_keep_their_links() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 4 * 0x4000];
+    // Bank 0: $8000 INC $0300 / JMP $8100; $8100 INC $0301 / RTS.
+    prg[..6].copy_from_slice(&[0xEE, 0x00, 0x03, 0x4C, 0x00, 0x81]);
+    prg[0x100..0x104].copy_from_slice(&[0xEE, 0x01, 0x03, 0x60]);
+    // Bank 1: $8000 INC $0302 / INC $0302 / JMP $8100; $8100 DEC $0303 / RTS.
+    prg[0x4000..0x4009].copy_from_slice(&[0xEE, 0x02, 0x03, 0xEE, 0x02, 0x03, 0x4C, 0x00, 0x81]);
+    prg[0x4100..0x4104].copy_from_slice(&[0xCE, 0x03, 0x03, 0x60]);
+    let fixed = 3 * 0x4000;
+    let main = [
+        0xA9, 0x00, 0x85, 0x10, // E000 LDA #$00 / STA $10
+        0xA9, 0x80, 0x85, 0x11, // E004 LDA #$80 / STA $11    ; ($0010) = $8000
+        0xA9, 0x00, 0x8D, 0x00, 0xFF, // E008 LDA #$00 / STA $FF00 ; bank 0
+        0x20, 0x00, 0x80, // E00D JSR $8000
+        0xA9, 0x01, 0x8D, 0x01, 0xFF, // E010 LDA #$01 / STA $FF01 ; bank 1
+        0x20, 0x00, 0x80, // E015 JSR $8000
+        0xA9, 0x00, 0x8D, 0x00, 0xFF, // E018 bank 0
+        0x20, 0x40, 0xE0, // E01D JSR $E040
+        0xA9, 0x01, 0x8D, 0x01, 0xFF, // E020 bank 1
+        0x20, 0x40, 0xE0, // E025 JSR $E040
+        0xEE, 0x10, 0x03, // E028 INC $0310
+        0x4C, 0x08, 0xE0, // E02B JMP $E008
+    ];
+    prg[fixed + 0x2000..][..main.len()].copy_from_slice(&main);
+    prg[fixed + 0x2040..][..3].copy_from_slice(&[0x6C, 0x10, 0x00]); // E040 JMP ($0010)
+    prg[fixed + 0x2050] = 0x40; // E050 RTI
+    for n in 0..0xFAu8 {
+        prg[fixed + 0x3F00 + usize::from(n)] = n; // bus conflicts: $FF00+n holds n
+    }
+    prg[fixed + 0x3FFA..].copy_from_slice(&[0x50, 0xE0, 0x00, 0xE0, 0x50, 0xE0]);
+    let cart = uxrom_cart(&prg, 2);
+    // The program does what it says: after three rounds each routine ran twice per round.
+    let mut nes = Nes::new(&cart).unwrap();
+    while nes.bus.peek(0x0310) != 3 {
+        nes.step();
+    }
+    let counters: Vec<u8> = (0x0300..0x0304).map(|a| nes.bus.peek(a)).collect();
+    assert_eq!(counters, [6, 6, 12, 250]);
+
+    let s = lockstep(&cart, 60, |_| 0, "bank switches back and forth");
+    assert!(s.links < 64, "links redone after bank switches: {s:?}");
+}
+
 /// Code in RAM that rewrites an instruction further down its own block, with a store and
 /// with a push into the stack page. Compiled code must not run the old instruction.
 #[test]
