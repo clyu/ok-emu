@@ -236,6 +236,25 @@ impl LineInputs<'_> {
     }
 }
 
+/// The sprites sprite evaluation selects for each visible line: the first eight in range, in
+/// OAM order. Derived from OAM and the sprite height, so it is only rebuilt after one of them
+/// changes instead of scanning all 64 sprites for every line (see [`Ppu::evaluate_sprites`]).
+#[derive(Debug, Clone)]
+struct SpriteLines {
+    /// The lists match the current OAM.
+    valid: bool,
+    /// Built for 8x16 sprites.
+    tall: bool,
+    count: [u8; HEIGHT],
+    index: [[u8; 8]; HEIGHT],
+}
+
+impl Default for SpriteLines {
+    fn default() -> Self {
+        Self { valid: false, tall: false, count: [0; HEIGHT], index: [[0; 8]; HEIGHT] }
+    }
+}
+
 /// One sprite loaded for the scanline being drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct SpriteSlot {
@@ -297,7 +316,9 @@ pub struct Ppu {
     /// Nametable RAM (2 KiB CIRAM + 2 KiB for four-screen boards).
     vram: Box<[u8]>,
     palette: [u8; 32],
-    pub oam: Box<[u8]>,
+    /// Only written through [`Ppu::write_oam`] and [`Ppu::poke_oam`], which keep the derived
+    /// `sprite_lines` and `oam_gen` up to date.
+    oam: Box<[u8]>,
 
     // ---- background pipeline
     nt_latch: u8,
@@ -328,6 +349,9 @@ pub struct Ppu {
     /// Bumped on every OAM write (cache key for A12 forecasts with 8x16 sprites).
     #[serde(skip)]
     oam_gen: u32,
+    /// Per-line sprite lists derived from OAM.
+    #[serde(skip)]
+    sprite_lines: Box<SpriteLines>,
 
     // ---- output
     #[serde(skip)]
@@ -385,6 +409,7 @@ impl Ppu {
             next_has_sprite0: false,
             fast_path: true,
             oam_gen: 0,
+            sprite_lines: Box::default(),
             back: FrameBuffer::default(),
             front: FrameBuffer::default(),
         }
@@ -979,29 +1004,29 @@ impl Ppu {
 
     /// Sprite evaluation for the next scanline, including the hardware overflow bug.
     fn evaluate_sprites(&mut self, line: u16) {
-        let height: u16 = if self.ctrl & CTRL_SPRITE_16 != 0 { 16 } else { 8 };
-        let in_range = |y: u8| line.wrapping_sub(u16::from(y)) < height;
-        let mut count = 0usize;
-        let mut n = 0usize;
-        self.next_has_sprite0 = false;
-        while n < 64 && count < 8 {
-            let y = self.oam[n * 4];
-            if in_range(y) {
-                let attr = self.oam[n * 4 + 2];
-                let mut row = (line - u16::from(y)) as u8;
-                if attr & 0x80 != 0 {
-                    row = (height as u8 - 1) - row;
-                }
-                self.next_sprites[count] =
-                    SpriteSlot { x: self.oam[n * 4 + 3], attr, lo: 0, hi: 0, row, tile: self.oam[n * 4 + 1] };
-                if n == 0 {
-                    self.next_has_sprite0 = true;
-                }
-                count += 1;
+        let tall = self.ctrl & CTRL_SPRITE_16 != 0;
+        if !self.sprite_lines.valid || self.sprite_lines.tall != tall {
+            self.build_sprite_lines(tall);
+        }
+        let height: u16 = if tall { 16 } else { 8 };
+        let count = usize::from(self.sprite_lines.count[usize::from(line)]);
+        let index = self.sprite_lines.index[usize::from(line)];
+        for (slot, &n) in index[..count].iter().enumerate() {
+            let s = &self.oam[usize::from(n) * 4..][..4];
+            let mut row = (line - u16::from(s[0])) as u8;
+            if s[2] & 0x80 != 0 {
+                row = (height as u8 - 1) - row;
             }
-            n += 1;
+            self.next_sprites[slot] = SpriteSlot { x: s[3], attr: s[2], lo: 0, hi: 0, row, tile: s[1] };
+        }
+        self.next_has_sprite0 = count > 0 && index[0] == 0;
+        self.next_sprite_count = count as u8;
+        if count < 8 {
+            return;
         }
         // Overflow check: after 8 sprites the evaluator also increments the byte index.
+        let in_range = |y: u8| line.wrapping_sub(u16::from(y)) < height;
+        let mut n = usize::from(index[7]) + 1;
         let mut m = 0usize;
         while n < 64 {
             if in_range(self.oam[n * 4 + m]) {
@@ -1011,7 +1036,25 @@ impl Ppu {
             n += 1;
             m = (m + 1) & 3;
         }
-        self.next_sprite_count = count as u8;
+    }
+
+    /// Sort the sprites into the visible lines they cover, keeping the first eight per line.
+    fn build_sprite_lines(&mut self, tall: bool) {
+        let height = if tall { 16 } else { 8 };
+        let lines = &mut *self.sprite_lines;
+        lines.count = [0; HEIGHT];
+        for (n, sprite) in self.oam.chunks_exact(4).enumerate() {
+            let y = usize::from(sprite[0]);
+            for line in y..(y + height).min(HEIGHT) {
+                let c = &mut lines.count[line];
+                if *c < 8 {
+                    lines.index[line][usize::from(*c)] = n as u8;
+                    *c += 1;
+                }
+            }
+        }
+        lines.valid = true;
+        lines.tall = tall;
     }
 
     /// Render the loaded sprites into `sprite_row`. Lower OAM indices win, so draw from the
@@ -1303,13 +1346,23 @@ impl Ppu {
         let v = if self.oam_addr & 3 == 2 { value & 0xE3 } else { value };
         self.oam[usize::from(self.oam_addr)] = v;
         self.oam_addr = self.oam_addr.wrapping_add(1);
-        self.oam_gen = self.oam_gen.wrapping_add(1);
+        self.oam_changed();
     }
 
     /// Debugger write to OAM (no attribute masking, OAMADDR unchanged).
     pub fn poke_oam(&mut self, index: u8, value: u8) {
         self.oam[usize::from(index)] = value;
+        self.oam_changed();
+    }
+
+    fn oam_changed(&mut self) {
         self.oam_gen = self.oam_gen.wrapping_add(1);
+        self.sprite_lines.valid = false;
+    }
+
+    /// Object attribute memory (64 sprites × 4 bytes).
+    pub fn oam(&self) -> &[u8] {
+        &self.oam
     }
 }
 
@@ -1333,6 +1386,87 @@ mod tests {
     use super::*;
     use crate::cart::Cartridge;
     use crate::clock::ConsoleRegion;
+
+    /// Sprite evaluation as it was before the per-line lists: scan all 64 sprites. Returns the
+    /// selected sprites, sprite 0 and the overflow flag.
+    fn evaluate_by_scan(ppu: &Ppu, line: u16) -> (Vec<SpriteSlot>, bool, bool) {
+        let height: u16 = if ppu.ctrl & CTRL_SPRITE_16 != 0 { 16 } else { 8 };
+        let in_range = |y: u8| line.wrapping_sub(u16::from(y)) < height;
+        let (mut sprites, mut sprite0, mut overflow) = (Vec::new(), false, false);
+        let mut n = 0usize;
+        while n < 64 && sprites.len() < 8 {
+            let y = ppu.oam[n * 4];
+            if in_range(y) {
+                let attr = ppu.oam[n * 4 + 2];
+                let mut row = (line - u16::from(y)) as u8;
+                if attr & 0x80 != 0 {
+                    row = (height as u8 - 1) - row;
+                }
+                sprites.push(SpriteSlot { x: ppu.oam[n * 4 + 3], attr, lo: 0, hi: 0, row, tile: ppu.oam[n * 4 + 1] });
+                sprite0 |= n == 0;
+            }
+            n += 1;
+        }
+        let mut m = 0usize;
+        while n < 64 {
+            if in_range(ppu.oam[n * 4 + m]) {
+                overflow = true;
+                break;
+            }
+            n += 1;
+            m = (m + 1) & 3;
+        }
+        (sprites, sprite0, overflow)
+    }
+
+    /// The per-line sprite lists must select what scanning OAM for every line selects,
+    /// including the overflow bug, and follow OAM writes and sprite height changes.
+    #[test]
+    fn sprite_lists_match_scanning_oam() {
+        let mut seed = 0x2545_F491u32;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut ppu = Ppu::new(&ConsoleRegion::Ntsc.params());
+        let (mut full, mut overflows) = (0, 0);
+        for round in 0..200 {
+            // Crowd the sprites into a few lines now and then to reach eight per line.
+            let spread = [256, 64, 24][round % 3];
+            for i in 0..256u16 {
+                ppu.oam_addr = i as u8;
+                let v = if i % 4 == 0 { (rand() % spread) as u8 } else { rand() as u8 };
+                ppu.write_oam(v);
+            }
+            // Alternate the order so that each round starts with the height the previous one
+            // ended with: the new OAM alone must invalidate the lists.
+            let heights = if round % 2 == 0 { [false, true, true] } else { [true, false, false] };
+            for (pass, tall) in heights.into_iter().enumerate() {
+                ppu.ctrl = if tall { CTRL_SPRITE_16 } else { 0 };
+                if pass == 2 {
+                    // A few single writes (moving sprites) without a height change.
+                    for _ in 0..4 {
+                        ppu.oam_addr = (rand() % 64 * 4) as u8;
+                        ppu.write_oam((rand() % spread) as u8);
+                    }
+                }
+                for line in 0..HEIGHT as u16 {
+                    let (sprites, sprite0, overflow) = evaluate_by_scan(&ppu, line);
+                    ppu.status = 0;
+                    ppu.evaluate_sprites(line);
+                    let count = usize::from(ppu.next_sprite_count);
+                    assert_eq!(ppu.next_sprites[..count], sprites[..], "round {round}, tall {tall}, line {line}");
+                    assert_eq!(ppu.next_has_sprite0, sprite0, "round {round}, line {line}");
+                    assert_eq!(ppu.status & STATUS_OVERFLOW != 0, overflow, "round {round}, line {line}");
+                    full += usize::from(count == 8);
+                    overflows += usize::from(overflow);
+                }
+            }
+        }
+        assert!(full > 1000 && overflows > 1000, "{full} full lines, {overflows} overflows");
+    }
 
     /// The table-driven expansion against the per-bit formula, for every pattern byte pair.
     #[test]

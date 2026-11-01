@@ -42,7 +42,7 @@ pub fn peek(nes: &Nes, space: MemSpace, addr: usize) -> u8 {
     match space {
         MemSpace::Cpu => nes.bus.peek(addr as u16),
         MemSpace::Ppu => nes.bus.ppu.peek_vram(&nes.bus.mapper, addr as u16),
-        MemSpace::Oam => nes.bus.ppu.oam[addr & 0xFF],
+        MemSpace::Oam => nes.bus.ppu.oam()[addr & 0xFF],
         MemSpace::Palette => nes.bus.ppu.palette_ram()[addr & 0x1F],
         MemSpace::PrgRom => nes.bus.arena.region_read(Region::PrgRom, addr),
         MemSpace::Chr => nes.bus.mapper.chr_peek(addr),
