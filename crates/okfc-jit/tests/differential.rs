@@ -256,6 +256,37 @@ fn uxrom_bank_switching_matches_interpreter() {
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
+/// Code in RAM that rewrites an instruction further down its own block, with a store and
+/// with a push into the stack page. Compiled code must not run the old instruction.
+#[test]
+fn stores_into_later_code_of_the_same_block() {
+    if !Jit::supported() {
+        return;
+    }
+    // Copy `routine` to `at`, set S to `s`, run it with X = 0; it ends with JMP $9000, where
+    // X is stored to $0300.
+    let program = |at: u16, s: u8, routine: &[u8]| {
+        let mut code = vec![0x78, 0xD8, 0xA2, s, 0x9A]; // SEI CLD LDX #s TXS
+        for (i, &b) in routine.iter().chain(&[0x4C, 0x00, 0x90]).enumerate() {
+            let [lo, hi] = (at + i as u16).to_le_bytes();
+            code.extend_from_slice(&[0xA9, b, 0x8D, lo, hi]); // LDA #b STA at+i
+        }
+        let [lo, hi] = at.to_le_bytes();
+        code.extend_from_slice(&[0xA2, 0x00, 0x4C, lo, hi]); // LDX #0 JMP at
+        let mut prg = vec![0xEA; 0x8000];
+        prg[..code.len()].copy_from_slice(&code);
+        prg[0x1000..0x1006].copy_from_slice(&[0x8E, 0x00, 0x03, 0x4C, 0x00, 0x90]); // STX $0300 JMP $9000
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        cart_from_prg(&prg)
+    };
+    // LDA #$34; STA $0286: the INX at $0285 survives, the NOP at $0286 becomes NOP $4C,X.
+    let store = program(0x0280, 0xFF, &[0xA9, 0x34, 0x8D, 0x86, 0x02, 0xE8, 0xEA]);
+    lockstep(&store, 3, |_| 0, "store into later code");
+    // PHP with S = $81 writes P ($36) over the NOP at $0181: ROL $E8,X eats the INX.
+    let push = program(0x0180, 0x81, &[0x08, 0xEA, 0xE8]);
+    lockstep(&push, 3, |_| 0, "push into later code");
+}
+
 /// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
 /// `OKFC_LOCKSTEP_FRAMES` frames (default 3600) with pseudo-random input held 8 frames at a
 /// time. Skipped when the variable is unset.

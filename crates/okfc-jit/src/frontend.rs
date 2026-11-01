@@ -179,7 +179,7 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     let mut insns: Vec<Insn> = Vec::new();
     let mut max_cycles = 0u32;
     let mut cur = pc;
-    let end = loop {
+    let mut end = loop {
         let d = Decoded::decode(cur, peek);
         let last_byte = cur.wrapping_add(u16::from(d.size()) - 1);
         // Instructions must lie entirely inside the block's guest page (one mapping).
@@ -200,7 +200,6 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
         max_cycles += worst_cycles(&insn.d);
         let m = insn.mnemonic();
         let mode = insn.mode();
-        let self_store = self_check && stores_into(&insn, pc, next);
 
         let end = if m.is_branch() {
             let taken = insn.d.branch_target();
@@ -212,7 +211,7 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
             Some(BlockEnd::Static(insn.d.op16()))
         } else if m == Mnemonic::RTS || m == Mnemonic::JMP {
             Some(BlockEnd::Indirect)
-        } else if next >> GUEST_PAGE_SHIFT != page || next < cur || self_store || insns.len() + 1 >= MAX_BLOCK_INSNS {
+        } else if next >> GUEST_PAGE_SHIFT != page || next < cur || insns.len() + 1 >= MAX_BLOCK_INSNS {
             Some(BlockEnd::Static(next))
         } else {
             None
@@ -226,6 +225,20 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     if insns.is_empty() {
         return None;
     }
+    // Self-modifying code: compiled code keeps running the bytes it was compiled from, so a
+    // store that may hit the block's own code ends the block. The code after it is then
+    // validated again on entry. Stores into instructions already executed matter as well:
+    // the block may branch back to itself.
+    if self_check {
+        let block_end = insns.last().map_or(pc, Insn::next_pc);
+        if let Some(i) = insns.iter().position(|insn| stores_into(insn, pc, block_end))
+            && i + 1 < insns.len()
+        {
+            insns.truncate(i + 1);
+            end = BlockEnd::Static(insns[i].next_pc());
+            max_cycles = insns.iter().map(|insn| worst_cycles(&insn.d)).sum();
+        }
+    }
     let first = pc;
     let last = insns.last().map(|i| i.next_pc()).unwrap_or(pc);
     let len = last.wrapping_sub(first) as usize;
@@ -233,8 +246,15 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
 }
 
-/// Does this (static-address) store write into the block's own code range?
+/// May this instruction write into the code range `[start, end)` (one guest page)?
 fn stores_into(insn: &Insn, start: u16, end: u16) -> bool {
+    // RAM mirrors: compare within the 2 KiB RAM.
+    let norm = |a: u16| if a < 0x2000 { a & 0x07FF } else { a };
+    let (first, last) = (norm(start), norm(end.wrapping_sub(1)));
+    if matches!(insn.mnemonic(), Mnemonic::PHA | Mnemonic::PHP) {
+        // Pushes write somewhere in the stack page.
+        return start < 0x2000 && first <= 0x01FF && last >= 0x0100;
+    }
     if !matches!(insn.d.info.access, Access::Write | Access::Rmw) {
         return false;
     }
@@ -245,10 +265,7 @@ fn stores_into(insn: &Insn, start: u16, end: u16) -> bool {
         AddrMode::Acc => return false,
         _ => return true,
     };
-    // RAM mirrors: compare within the 2 KiB RAM.
-    let norm = |a: u16| if a < 0x2000 { a & 0x07FF } else { a };
-    let (t, s, e) = (norm(target), norm(start), norm(end));
-    s <= t && t < e.max(s + 1)
+    (first..=last).contains(&norm(target))
 }
 
 #[cfg(test)]
@@ -320,5 +337,30 @@ mod tests {
         assert_eq!(b.insns.len(), 2);
         assert_eq!(b.end, BlockEnd::Static(0x0205));
         assert_eq!(b.bytes, vec![0xA9, 0x00, 0x8D, 0x03, 0x02]);
+    }
+
+    #[test]
+    fn ram_blocks_stop_after_stores_into_later_code() {
+        // $0200: STA $0204 (the INX after the NOP); NOP; INX; NOP
+        let a = arena_with(0x0200, &[0x8D, 0x04, 0x02, 0xEA, 0xE8, 0xEA]);
+        let b = build_block(&a, 0x0200).unwrap();
+        assert_eq!(b.insns.len(), 1);
+        assert_eq!(b.end, BlockEnd::Static(0x0203));
+        assert_eq!(b.max_cycles, 4);
+        // Stores elsewhere in RAM do not split the block.
+        let a = arena_with(0x0200, &[0x8D, 0x00, 0x03, 0xEA, 0xE8, 0xEA, 0x4C, 0x00, 0x02]);
+        assert_eq!(build_block(&a, 0x0200).unwrap().insns.len(), 5);
+    }
+
+    #[test]
+    fn pushes_end_blocks_in_the_stack_page() {
+        // PHP; NOP; NOP; JMP: in the stack page the push may overwrite the NOPs.
+        let code = [0x08, 0xEA, 0xEA, 0x4C, 0x00, 0x02];
+        let b = build_block(&arena_with(0x0180, &code), 0x0180).unwrap();
+        assert_eq!((b.insns.len(), b.end), (1, BlockEnd::Static(0x0181)));
+        let b = build_block(&arena_with(0x0980, &code), 0x0980).unwrap();
+        assert_eq!(b.insns.len(), 1, "stack page mirror");
+        let b = build_block(&arena_with(0x0280, &code), 0x0280).unwrap();
+        assert_eq!(b.insns.len(), 4);
     }
 }
