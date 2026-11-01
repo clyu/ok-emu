@@ -132,6 +132,35 @@ const BUS_CHANGES: [(u16, BusFetch); 85] = {
     list
 };
 
+/// Byte j of `BIT_SPREAD[b]` is bit 7 - j of `b`: shifter bytes hold the leftmost pixel in
+/// bit 7, the batched renderer wants pixel j in byte j.
+const BIT_SPREAD: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut j = 0;
+        while j < 8 {
+            table[b] |= ((b as u64 >> (7 - j)) & 1) << (8 * j);
+            j += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Eight background pixels (palette index 0-15, 0 for transparent) in the bytes of the
+/// result, leftmost first, from the pattern (`lo`, `hi`) and attribute (`alo`, `ahi`) bytes
+/// of the shifters.
+#[inline(always)]
+fn bg_pixels(lo: u8, hi: u8, alo: u8, ahi: u8) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let pattern = BIT_SPREAD[usize::from(lo)] | BIT_SPREAD[usize::from(hi)] << 1;
+    let attribute = BIT_SPREAD[usize::from(alo)] << 2 | BIT_SPREAD[usize::from(ahi)] << 3;
+    // Transparent pixels (pattern 0) drop the attribute: 0xFF in the bytes of opaque ones.
+    let opaque = ((pattern | pattern >> 1) & ONES) * 0xFF;
+    (pattern | attribute) & opaque
+}
+
 /// What one fully rendered scanline does to an A12 filter (see [`line_a12`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LineA12 {
@@ -748,29 +777,42 @@ impl Ppu {
         self.load_bg_shifters();
         self.nt_latch = inputs.nametable(&self.vram, 0x2000 | (self.v & 0x0FFF));
         if let Some((line, x0)) = pixels {
-            // Pixel j of the group reads bit 15 - fine_x of the shifters after j more shifts.
+            // Pixel j of the group reads bit 15 - fine_x of the shifters after j more shifts,
+            // so the eight pixels are the bytes below that bit. `x0` is a multiple of 8, so
+            // the left-column masks apply to the whole group or not at all.
             let sh = 8 - u16::from(self.fine_x);
-            let lo = (self.bg_lo >> sh) as u8;
-            let hi = (self.bg_hi >> sh) as u8;
-            let alo = (self.at_lo >> sh) as u8;
-            let ahi = (self.at_hi >> sh) as u8;
-            let bg_on = self.mask & MASK_BG != 0;
-            let left = self.mask & MASK_BG_LEFT != 0;
+            let bg_shown = self.mask & MASK_BG != 0 && (x0 >= 8 || self.mask & MASK_BG_LEFT != 0);
+            let bg = if bg_shown {
+                bg_pixels(
+                    (self.bg_lo >> sh) as u8,
+                    (self.bg_hi >> sh) as u8,
+                    (self.at_lo >> sh) as u8,
+                    (self.at_hi >> sh) as u8,
+                )
+            } else {
+                0
+            }
+            .to_le_bytes();
             // Build the eight pixels locally and store them at once: a store into the frame
             // buffer per pixel makes the compiler reload the buffer pointer and length after
             // each one.
             let mut out = [0u16; 8];
-            for j in 0..8u16 {
-                let x = x0 + j;
-                let bit = 7 - j;
-                let mut bg = 0;
-                if bg_on && (x >= 8 || left) {
-                    let p = ((hi >> bit) & 1) << 1 | ((lo >> bit) & 1);
-                    if p != 0 {
-                        bg = (((ahi >> bit) & 1) << 3) | (((alo >> bit) & 1) << 2) | p;
-                    }
+            let tags = if self.sprites_shown(x0) {
+                let x = usize::from(x0);
+                u64::from_le_bytes(self.sprite_row[x..x + 8].try_into().expect("8 bytes"))
+            } else {
+                0
+            };
+            if tags == 0 {
+                // No sprite pixel here (the usual case): the background alone.
+                for (o, &b) in out.iter_mut().zip(&bg) {
+                    *o = inputs.colors[usize::from(b)];
                 }
-                out[usize::from(j)] = inputs.colors[usize::from(self.pixel_index(x, bg))];
+            } else {
+                for (j, (o, tag)) in out.iter_mut().zip(tags.to_le_bytes()).enumerate() {
+                    let index = self.mix_sprite(x0 + j as u16, bg[j], tag);
+                    *o = inputs.colors[usize::from(index)];
+                }
             }
             let start = usize::from(line) * WIDTH + usize::from(x0);
             self.back.0[start..start + 8].copy_from_slice(&out);
@@ -1028,34 +1070,37 @@ impl Ppu {
     /// sprite 0 hits: the palette index (0-31) of the final pixel. Rendering must be enabled.
     #[inline(always)]
     fn pixel_index(&mut self, x: u16, bg: u8) -> u8 {
-        let xi = x as u8;
-        {
-            // Sprites.
-            let mut sp = 0u8;
-            let mut sp_behind = false;
-            if self.line_sprite_count != 0
-                && self.mask & MASK_SPRITES != 0
-                && (x >= 8 || self.mask & MASK_SPRITE_LEFT != 0)
-            {
-                let tag = self.sprite_row[usize::from(xi)];
-                if tag != 0 {
-                    if tag & 0x40 != 0 && bg != 0 && x != 255 {
-                        self.status |= STATUS_SPRITE0;
-                    }
-                    sp = tag & 0x1F;
-                    sp_behind = tag & 0x20 != 0;
-                }
+        let tag = if self.sprites_shown(x) { self.sprite_row[usize::from(x as u8)] } else { 0 };
+        self.mix_sprite(x, bg, tag)
+    }
+
+    /// Are sprites drawn at `x` on this line?
+    #[inline(always)]
+    fn sprites_shown(&self, x: u16) -> bool {
+        self.line_sprite_count != 0 && self.mask & MASK_SPRITES != 0 && (x >= 8 || self.mask & MASK_SPRITE_LEFT != 0)
+    }
+
+    /// Priority between background pixel `bg` and the sprite row `tag` at `x` (0: no sprite
+    /// pixel), detecting sprite 0 hits: the palette index of the final pixel.
+    #[inline(always)]
+    fn mix_sprite(&mut self, x: u16, bg: u8, tag: u8) -> u8 {
+        let (sp, sp_behind) = if tag != 0 {
+            if tag & 0x40 != 0 && bg != 0 && x != 255 {
+                self.status |= STATUS_SPRITE0;
             }
-            match (bg & 3 != 0, sp & 3 != 0) {
-                (false, false) => 0,
-                (false, true) => sp,
-                (true, false) => bg,
-                (true, true) => {
-                    if sp_behind {
-                        bg
-                    } else {
-                        sp
-                    }
+            (tag & 0x1F, tag & 0x20 != 0)
+        } else {
+            (0, false)
+        };
+        match (bg & 3 != 0, sp & 3 != 0) {
+            (false, false) => 0,
+            (false, true) => sp,
+            (true, false) => bg,
+            (true, true) => {
+                if sp_behind {
+                    bg
+                } else {
+                    sp
                 }
             }
         }
@@ -1288,6 +1333,23 @@ mod tests {
     use super::*;
     use crate::cart::Cartridge;
     use crate::clock::ConsoleRegion;
+
+    /// The table-driven expansion against the per-bit formula, for every pattern byte pair.
+    #[test]
+    fn bg_pixels_match_the_per_bit_formula() {
+        for lo in 0..=255u8 {
+            for hi in 0..=255u8 {
+                let (alo, ahi) = (lo.rotate_left(3) ^ hi, hi.wrapping_mul(29) ^ 0x5A);
+                let got = bg_pixels(lo, hi, alo, ahi).to_le_bytes();
+                for (j, &g) in got.iter().enumerate() {
+                    let bit = 7 - j;
+                    let p = ((hi >> bit) & 1) << 1 | ((lo >> bit) & 1);
+                    let want = if p == 0 { 0 } else { ((ahi >> bit) & 1) << 3 | ((alo >> bit) & 1) << 2 | p };
+                    assert_eq!(g, want, "lo {lo:02X} hi {hi:02X} alo {alo:02X} ahi {ahi:02X} pixel {j}");
+                }
+            }
+        }
+    }
 
     /// The A12 forecast as it was before whole lines were skipped: every fetch of every line
     /// through the filter.
