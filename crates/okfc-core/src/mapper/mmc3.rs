@@ -220,7 +220,7 @@ impl Mmc3 {
 
     // ------------------------------------------------------------------ CPU side
 
-    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8) {
+    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
         let s = &mut self.s;
         match addr & 0xE001 {
             0x8000 => {

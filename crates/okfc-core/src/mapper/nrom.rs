@@ -50,7 +50,7 @@ impl Nrom {
         Ok(())
     }
 
-    pub fn cpu_write(&mut self, _arena: &mut Arena, _addr: u16, _value: u8) {
+    pub fn cpu_write(&mut self, _arena: &mut Arena, _addr: u16, _value: u8, _follows_write: bool) {
         // NROM has no registers; writes to ROM are ignored.
     }
 

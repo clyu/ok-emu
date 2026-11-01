@@ -113,11 +113,16 @@ pub fn map_prg_ram(arena: &mut Arena, len: usize) -> io::Result<()> {
 /// (`Access::None`) stays mapped, so debugger peeks still see its contents, while CPU reads
 /// take the slow path and return open bus.
 pub fn map_prg_ram_with(arena: &mut Arena, len: usize, access: Access) -> io::Result<()> {
+    map_prg_ram_at(arena, len, 0, access)
+}
+
+/// [`map_prg_ram_with`] for banked PRG-RAM: $6000 shows the 8 KiB starting at byte `base`.
+pub fn map_prg_ram_at(arena: &mut Arena, len: usize, base: usize, access: Access) -> io::Result<()> {
     if len == 0 {
         return arena.unmap(PRG_RAM_PAGE, 4);
     }
     for i in 0..4 {
-        let off = (i * GUEST_PAGE_SIZE) % len;
+        let off = (base + i * GUEST_PAGE_SIZE) % len;
         arena.map(PRG_RAM_PAGE + i, 1, Region::PrgRam, off, access)?;
     }
     Ok(())

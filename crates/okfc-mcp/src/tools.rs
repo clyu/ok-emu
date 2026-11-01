@@ -224,6 +224,17 @@ fn mapper_json(m: &Mapper) -> Value {
     });
     match m {
         Mapper::Nrom(_) => {}
+        Mapper::Mmc1(x) => {
+            let s = x.state();
+            // 16 KiB banks shown at $8000 and $C000.
+            v["prg_banks"] = json!([x.prg_bank(0), x.prg_bank(1)]);
+            v["control"] = json!(hex8(s.control));
+            v["chr_registers"] = json!(s.chr);
+            v["prg_register"] = json!(hex8(s.prg));
+            v["shift_register"] = json!({ "bits": s.shift_count, "value": s.shift });
+            v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
+            v["prg_ram_bank"] = json!(x.prg_ram_bank());
+        }
         Mapper::Uxrom(u) => v["prg_bank_8000"] = json!(u.bank()),
         Mapper::Mmc3(x) => {
             let s = x.state();
@@ -319,7 +330,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 2 UxROM or 4 MMC3) and power on. Saved cheats for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM or 4 MMC3) and power on. Saved cheats for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

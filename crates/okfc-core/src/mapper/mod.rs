@@ -10,11 +10,16 @@
 //! tables. CPU writes that the page protection rejects in the mapper's area (register writes
 //! into ROM, writes to disabled PRG-RAM) arrive at [`Mapper::cpu_write`].
 //!
+//! Some boards care about the CPU write timing: the MMC1 ignores serial writes on the cycle
+//! after another write, so [`Mapper::cpu_write`] says whether the previous CPU bus cycle was a
+//! write.
+//!
 //! Boards with a scanline counter clocked by PPU address line A12 (MMC3) also see every A12
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 
 pub mod common;
+pub mod mmc1;
 pub mod mmc3;
 pub mod nrom;
 pub mod uxrom;
@@ -27,6 +32,7 @@ use thiserror::Error;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
+pub use mmc1::Mmc1;
 pub use mmc3::Mmc3;
 pub use nrom::Nrom;
 pub use uxrom::Uxrom;
@@ -52,6 +58,7 @@ pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
     Uxrom { bank: u32, chr_ram: Option<Vec<u8>> },
     Mmc3 { state: mmc3::Mmc3State, chr_ram: Option<Vec<u8>> },
+    Mmc1 { state: mmc1::Mmc1State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -71,6 +78,7 @@ pub struct A12Forecast {
 #[derive(Debug, Clone)]
 pub enum Mapper {
     Nrom(Nrom),
+    Mmc1(Mmc1),
     Uxrom(Uxrom),
     Mmc3(Mmc3),
 }
@@ -79,6 +87,7 @@ macro_rules! dispatch {
     ($self:expr, $m:ident => $body:expr) => {
         match $self {
             Mapper::Nrom($m) => $body,
+            Mapper::Mmc1($m) => $body,
             Mapper::Uxrom($m) => $body,
             Mapper::Mmc3($m) => $body,
         }
@@ -90,6 +99,7 @@ impl Mapper {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         match cart.header.mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
+            1 => Ok(Mapper::Mmc1(Mmc1::new(cart)?)),
             2 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
@@ -116,9 +126,11 @@ impl Mapper {
         dispatch!(self, m => m.apply_mappings(arena))
     }
 
-    /// CPU write to $4020–$FFFF that the fast path rejected.
-    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8) {
-        dispatch!(self, m => m.cpu_write(arena, addr, value))
+    /// CPU write to $4020–$FFFF that the fast path rejected. `follows_write`: the CPU's
+    /// previous bus cycle was also a write (the second write of a read-modify-write
+    /// instruction).
+    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, follows_write: bool) {
+        dispatch!(self, m => m.cpu_write(arena, addr, value, follows_write))
     }
 
     /// CPU read from an unbacked address in $4020–$FFFF (expansion area). `None` = open bus.
@@ -178,6 +190,7 @@ impl Mapper {
     #[inline]
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
         match self {
+            Mapper::Mmc1(m) => m.write_reaches_ppu(addr, value),
             Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
             _ => false,
         }

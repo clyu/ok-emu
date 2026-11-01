@@ -22,10 +22,18 @@ SUITES=(
   apu_reset
   sprdma_and_dmc_dma
   mmc3_test_2/rom_singles
+  # The combined multi-test ROMs of the suites above run every test in one MMC1 image, which
+  # switches PRG banks between the tests.
+  instr_test-v5
+  instr_misc
+  instr_timing
+  cpu_interrupts_v2
+  ppu_vbl_nmi
+  apu_test
 )
 # Suites without the $6000 result protocol. They are only used for equivalence tests
 # (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only images for supported
-# mappers (0 NROM, 2 UxROM, 4 MMC3) are kept.
+# mappers (0 NROM, 1 MMC1, 2 UxROM, 4 MMC3) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -35,6 +43,8 @@ VISUAL=(
   nmi_sync
   full_palette
   other
+  MMC1_A12
+  scrolltest
 )
 
 TMP="$(mktemp -d)"
@@ -58,7 +68,7 @@ for suite in "${VISUAL[@]}"; do
     [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
-    if (( mapper == 0 || mapper == 2 || mapper == 4 )); then
+    if (( mapper <= 2 || mapper == 4 )); then
       cp "$rom" "$DEST/visual/$suite/"
     fi
   done

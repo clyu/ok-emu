@@ -140,6 +140,13 @@ pub struct SysBus {
     pub region: ConsoleRegion,
     /// Last value driven on the CPU data bus.
     pub open_bus: u8,
+    /// The CPU's previous bus cycle was a write (set by [`CpuBus::write`], cleared by
+    /// [`CpuBus::read`]). The MMC1 ignores serial writes that directly follow another write.
+    ///
+    /// DMA cycles leave it alone: on hardware, DMA only halts the CPU on read cycles, so it
+    /// cannot separate the two writes of a read-modify-write instruction. Every instruction
+    /// starts with a read, so a stale value never reaches the mapper.
+    cpu_wrote: bool,
     /// Set when a frame completes; cleared by [`Nes::run_frame`].
     pub frame_done: bool,
     /// CPU cycle at which the next scheduled event is due (cached from the scheduler).
@@ -417,7 +424,7 @@ impl SysBus {
                     let t = self.access_time(true);
                     self.ppu.run_until(t, &mut self.mapper);
                     let before = self.mapper.a12_forecast();
-                    self.mapper.cpu_write(&mut self.arena, addr, value);
+                    self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
                     // The scheduled IRQ forecast stays valid unless the write changed its
                     // inputs (bank and mirroring writes do not).
                     if self.mapper.a12_forecast() != before {
@@ -425,7 +432,7 @@ impl SysBus {
                         self.refresh_deadline();
                     }
                 } else {
-                    self.mapper.cpu_write(&mut self.arena, addr, value);
+                    self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
                 }
             }
         }
@@ -474,6 +481,7 @@ impl CpuBus for SysBus {
         if addr != 0x4015 {
             self.open_bus = v;
         }
+        self.cpu_wrote = false;
         self.end_cycle();
         v
     }
@@ -482,6 +490,7 @@ impl CpuBus for SysBus {
     fn write(&mut self, addr: u16, value: u8) {
         self.open_bus = value;
         self.write_access(addr, value);
+        self.cpu_wrote = true;
         self.end_cycle();
         if self.oam_dma_page.is_some() {
             self.run_pending_dma();
@@ -541,6 +550,7 @@ impl Nes {
                 timing,
                 region,
                 open_bus: 0,
+                cpu_wrote: false,
                 frame_done: false,
                 next_event_cycle: u64::MAX,
                 oam_dma_page: None,
@@ -597,6 +607,7 @@ impl Nes {
         b.clock.cpu_cycles = 0;
         b.frame_done = false;
         b.open_bus = 0;
+        b.cpu_wrote = false;
         b.oam_dma_page = None;
         b.ppu = Ppu::new(&b.timing);
         b.apu = Apu::new(b.region, b.apu.sample_rate());

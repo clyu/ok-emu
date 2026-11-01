@@ -194,6 +194,17 @@ fn mmc3_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
+/// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
+fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
+    let (chr, prg_ram, chr_ram) = if sorom { (0, 0x08, 0x07) } else { (4, 0x07, 0) };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, chr, 0x10, 0x08, 0, 0, prg_ram, chr_ram];
+    img.extend_from_slice(&[0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..usize::from(chr) * 0x2000).map(|i| (i as u32 * 7 + (i as u32 >> 4)) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// Bank switching in awkward places: a routine in the switchable bank replaces its own bank
 /// through a fastmem store (`STA ($F0),Y`), and the NMI handler switches banks under
 /// whatever code it interrupted. Four banks, bus conflicts on.
@@ -370,6 +381,29 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&mmc3_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC3 program");
+    }
+
+    /// Random programs on a 64 KiB MMC1 board: stray writes feed the serial port (read-modify-
+    /// write instructions included) and switch PRG/CHR banks, mirroring and PRG-RAM under
+    /// running code.
+    #[test]
+    fn random_mmc1_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xC000u16..0xFFF0,
+        sorom in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        lockstep(&mmc1_cart(&prg, sorom), 4, |f| (f as u8).wrapping_mul(37), "random MMC1 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).

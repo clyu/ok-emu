@@ -76,7 +76,7 @@ impl Uxrom {
         arena.map(PRG_ROM_PAGE + PAGES_PER_16K, PAGES_PER_16K, Region::PrgRom, last, Access::Read)
     }
 
-    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8) {
+    pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
         if addr < 0x8000 {
             return;
         }
