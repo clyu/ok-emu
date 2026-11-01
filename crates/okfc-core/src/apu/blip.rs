@@ -87,14 +87,18 @@ impl Blip {
     /// Add an amplitude change of `delta` at input clock `clock` (relative to frame start).
     #[inline]
     pub fn add_delta(&mut self, clock: u64, delta: f32) {
-        let pos = self.frac + clock as f64 * self.ratio;
-        let i = pos as usize;
+        // The conversions go through i64, whose conversions to and from f64 are single
+        // instructions on x86-64 (the unsigned ones are not); the values are the same, as
+        // clocks and positions are far below 2^53.
+        let pos = self.frac + clock as i64 as f64 * self.ratio;
+        let i = pos as i64 as usize;
         if i + TAPS > self.buf.len() {
             return; // Frame overran the buffer; drop rather than corrupt.
         }
-        let phase = (((pos - i as f64) * PHASES as f64) as usize).min(PHASES - 1);
-        let k = &self.kernel[phase];
-        for (b, &w) in self.buf[i..i + TAPS].iter_mut().zip(k.iter()) {
+        let phase = (((pos - i as i64 as f64) * PHASES as f64) as i64 as usize).min(PHASES - 1);
+        // A local copy of the kernel row cannot alias the buffer, so the loop is vectorized.
+        let k = self.kernel[phase];
+        for (b, w) in self.buf[i..i + TAPS].iter_mut().zip(k) {
             *b += delta * w;
         }
     }
@@ -103,17 +107,21 @@ impl Blip {
     pub fn end_frame(&mut self, clocks: u64, out: &mut Vec<f32>) {
         let end = self.frac + clocks as f64 * self.ratio;
         let n = (end as usize).min(self.buf.len() - TAPS);
-        out.reserve(n);
-        for i in 0..n {
-            self.level += self.buf[i];
-            let x = self.level;
-            let y1 = self.a90 * (self.hp90.prev_out + x - self.hp90.prev_in);
-            self.hp90 = OnePole { prev_in: x, prev_out: y1 };
-            let y2 = self.a440 * (self.hp440.prev_out + y1 - self.hp440.prev_in);
-            self.hp440 = OnePole { prev_in: y1, prev_out: y2 };
-            self.lp14k += (y2 - self.lp14k) * self.b14k;
-            out.push(self.lp14k);
-        }
+        // Run the filters on locals: kept in `self`, their state would be stored and reloaded
+        // for every sample, as the writes into `out` might alias it for all the compiler knows.
+        let (mut level, mut hp90, mut hp440, mut lp14k) = (self.level, self.hp90, self.hp440, self.lp14k);
+        let (a90, a440, b14k) = (self.a90, self.a440, self.b14k);
+        out.extend(self.buf[..n].iter().map(|&delta| {
+            level += delta;
+            let x = level;
+            let y1 = a90 * (hp90.prev_out + x - hp90.prev_in);
+            hp90 = OnePole { prev_in: x, prev_out: y1 };
+            let y2 = a440 * (hp440.prev_out + y1 - hp440.prev_in);
+            hp440 = OnePole { prev_in: y1, prev_out: y2 };
+            lp14k += (y2 - lp14k) * b14k;
+            lp14k
+        }));
+        (self.level, self.hp90, self.hp440, self.lp14k) = (level, hp90, hp440, lp14k);
         self.buf.copy_within(n.., 0);
         let len = self.buf.len();
         self.buf[len - n..].fill(0.0);

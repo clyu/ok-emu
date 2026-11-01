@@ -354,6 +354,25 @@ impl Noise {
     fn output(&self) -> u8 {
         if self.shift & 1 != 0 || self.len.value == 0 { 0 } else { self.env.output() }
     }
+
+    /// Step the shift register `n` times, as `n` timer reloads would. A silent channel's
+    /// timer keeps running (every 4 cycles at the shortest period), so this runs for most
+    /// fast-forwarded cycles and takes several steps at once.
+    fn advance_shift(&mut self, mut n: u64) {
+        let tap: u32 = if self.mode { 6 } else { 1 };
+        // During the first 15 - tap steps, bits 0 and `tap` still hold original bits (the
+        // bits shifted in have not reached them), so feedback i is bit i of s ^ (s >> tap) and
+        // ends up at bit 15 - k + i after k steps.
+        let chunk = 15 - tap;
+        let mut s = u32::from(self.shift);
+        while n > 0 {
+            let k = n.min(u64::from(chunk)) as u32;
+            let feedback = (s ^ (s >> tap)) & ((1 << k) - 1);
+            s = (s >> k) | feedback << (15 - k);
+            n -= u64::from(k);
+        }
+        self.shift = s as u16;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -497,8 +516,19 @@ fn advance_timer(timer: &mut u16, reload: u16, n: u64) -> u64 {
     }
     let period = u64::from(reload) + 1;
     let rest = n - t - 1;
-    *timer = (u64::from(reload) - rest % period) as u16;
-    1 + rest / period
+    if rest < period {
+        // A single reload, the usual case.
+        *timer = (u64::from(reload) - rest) as u16;
+        return 1;
+    }
+    // Quiet stretches end with each audio frame, so `rest` fits 32 bits, whose division is
+    // several times faster than a 64-bit one on many CPUs.
+    let (reloads, phase) = match u32::try_from(rest) {
+        Ok(r) => (u64::from(r / period as u32), u64::from(r % period as u32)),
+        Err(_) => (rest / period, rest % period),
+    };
+    *timer = (u64::from(reload) - phase) as u16;
+    1 + reloads
 }
 
 // ---------------------------------------------------------------------- APU
@@ -734,11 +764,7 @@ impl Apu {
             self.triangle.step = ((u64::from(self.triangle.step) + reloads) % 32) as u8;
         }
         let noise_steps = advance_timer(&mut self.noise.timer, self.noise.period - 1, n);
-        let tap = if self.noise.mode { 6 } else { 1 };
-        for _ in 0..noise_steps {
-            let feedback = (self.noise.shift ^ (self.noise.shift >> tap)) & 1;
-            self.noise.shift = (self.noise.shift >> 1) | (feedback << 14);
-        }
+        self.noise.advance_shift(noise_steps);
         let clocks = advance_timer(&mut self.dmc.timer, self.dmc.period - 1, n);
         if clocks > 0 {
             // Idle DMC: silent output units that keep reloading from an empty buffer.
@@ -1195,5 +1221,48 @@ mod tests {
         let s = apu.take_samples();
         assert!((790..=810).contains(&s.len()), "{} samples", s.len());
         assert!(s.iter().any(|v| v.abs() > 0.05));
+    }
+
+    /// Multi-step noise advances against single steps, in both modes, from every state.
+    #[test]
+    fn noise_shift_advances_like_single_steps() {
+        for mode in [false, true] {
+            for start in 1..0x8000u16 {
+                let mut bulk = Noise { mode, shift: start, ..Noise::default() };
+                let mut single = bulk;
+                let n = u64::from(start % 61);
+                bulk.advance_shift(n);
+                for _ in 0..n {
+                    let tap = if mode { 6 } else { 1 };
+                    let feedback = (single.shift ^ (single.shift >> tap)) & 1;
+                    single.shift = (single.shift >> 1) | (feedback << 14);
+                }
+                assert_eq!(bulk.shift, single.shift, "mode {mode} start {start:#06x} n {n}");
+            }
+        }
+    }
+
+    /// Timer advances in bulk against counting down one clock at a time.
+    #[test]
+    fn advance_timer_counts_reloads() {
+        for reload in [0u16, 1, 3, 7, 54, 428, 0x7FF * 2 + 1] {
+            for timer in [0, 1, reload / 2, reload] {
+                // The reference counts down one clock at a time; compare after every clock.
+                let (mut single, mut count) = (timer, 0);
+                for n in 0..=150_000u64 {
+                    if n <= 3 * u64::from(reload) + 8 || n == 150_000 {
+                        let mut bulk = timer;
+                        let reloads = advance_timer(&mut bulk, reload, n);
+                        assert_eq!((bulk, reloads), (single, count), "reload {reload} timer {timer} n {n}");
+                    }
+                    if single == 0 {
+                        single = reload;
+                        count += 1;
+                    } else {
+                        single -= 1;
+                    }
+                }
+            }
+        }
     }
 }
