@@ -7,6 +7,12 @@
 //!
 //! Audio is produced with band-limited step synthesis ([`blip::Blip`]).
 //!
+//! Stretches in which no output, IRQ or DMA request can change are skipped in bulk. Games
+//! often silence the triangle by setting its period to 0 or 1 while it keeps running: it then
+//! steps every cycle or two, a 28-56 kHz tone that the console's filters reduce to its average
+//! level. The mixer outputs that average directly, which is also what band-limited synthesis
+//! at the output rate would leave of the tone, so such stretches can still be skipped.
+//!
 //! Reference: <https://www.nesdev.org/wiki/APU>
 
 pub mod blip;
@@ -245,11 +251,26 @@ impl Triangle {
         }
     }
 
+    /// The sequencer advances (both counters nonzero).
+    #[inline]
+    fn active(&self) -> bool {
+        self.len.value > 0 && self.linear > 0
+    }
+
+    /// Running at an ultrasonic rate (period 0 or 1): the mixer uses the average level. A new
+    /// period only takes effect when the timer reloads, so while the timer counts down an
+    /// older, longer period the triangle still holds its step; the average takes over in the
+    /// last cycle or two of that countdown.
+    #[inline]
+    fn ultrasonic(&self) -> bool {
+        self.period < 2 && self.timer < 2 && self.active()
+    }
+
     #[inline]
     fn clock_timer(&mut self) {
         if self.timer == 0 {
             self.timer = self.period;
-            if self.len.value > 0 && self.linear > 0 {
+            if self.active() {
                 self.step = (self.step + 1) & 31;
             }
         } else {
@@ -486,7 +507,11 @@ fn advance_timer(timer: &mut u16, reload: u16, n: u64) -> u64 {
 #[derive(Debug, Clone)]
 struct MixTables {
     pulse: [f32; 31],
+    /// Indexed by `3 * triangle + 2 * noise + dmc`.
     tnd: [f32; 203],
+    /// Indexed by `2 * noise + dmc`: `tnd` averaged over the triangle sequence, for an
+    /// ultrasonic triangle.
+    tnd_ultrasonic: [f32; 158],
 }
 
 impl MixTables {
@@ -499,7 +524,11 @@ impl MixTables {
         for (n, v) in tnd.iter_mut().enumerate().skip(1) {
             *v = 163.67 / (24329.0 / n as f32 + 100.0);
         }
-        Self { pulse, tnd }
+        let mut tnd_ultrasonic = [0f32; 158];
+        for (n, v) in tnd_ultrasonic.iter_mut().enumerate() {
+            *v = TRIANGLE_SEQ.iter().map(|&t| tnd[3 * usize::from(t) + n]).sum::<f32>() / 32.0;
+        }
+        Self { pulse, tnd, tnd_ultrasonic }
     }
 }
 
@@ -669,8 +698,12 @@ impl Apu {
                 q = q.min(u64::from(p.timer));
             }
         }
-        if self.triangle.len.value > 0 && self.triangle.linear > 0 {
-            q = q.min(u64::from(self.triangle.timer));
+        // An ultrasonic triangle keeps stepping, but its mixer level does not change. After a
+        // write of period 0 or 1, the level changes when the old countdown drops below 2.
+        let t = &self.triangle;
+        if t.active() && !t.ultrasonic() {
+            let until = if t.period < 2 { t.timer - 2 } else { t.timer };
+            q = q.min(u64::from(until));
         }
         if self.noise.len.value > 0 && self.noise.env.output() > 0 {
             q = q.min(u64::from(self.noise.timer));
@@ -691,7 +724,11 @@ impl Apu {
             let reloads = advance_timer(&mut p.timer, p.period * 2 + 1, n);
             p.step = ((u64::from(p.step) + 8 - reloads % 8) % 8) as u8;
         }
-        advance_timer(&mut self.triangle.timer, self.triangle.period, n);
+        // Only an ultrasonic triangle can reload in a quiet stretch; it still steps.
+        let reloads = advance_timer(&mut self.triangle.timer, self.triangle.period, n);
+        if self.triangle.active() {
+            self.triangle.step = ((u64::from(self.triangle.step) + reloads) % 32) as u8;
+        }
         let noise_steps = advance_timer(&mut self.noise.timer, self.noise.period - 1, n);
         let tap = if self.noise.mode { 6 } else { 1 };
         for _ in 0..noise_steps {
@@ -759,8 +796,13 @@ impl Apu {
         self.dmc.clock_timer();
         self.cycle += 1;
 
-        let out = self.mix.pulse[usize::from(self.pulse[0].output() + self.pulse[1].output())]
-            + self.mix.tnd[usize::from(3 * self.triangle.output() + 2 * self.noise.output() + self.dmc.level)];
+        let noise_dmc = usize::from(2 * self.noise.output() + self.dmc.level);
+        let tnd = if self.triangle.ultrasonic() {
+            self.mix.tnd_ultrasonic[noise_dmc]
+        } else {
+            self.mix.tnd[3 * usize::from(self.triangle.output()) + noise_dmc]
+        };
+        let out = self.mix.pulse[usize::from(self.pulse[0].output() + self.pulse[1].output())] + tnd;
         if out != self.last_out {
             let delta = out - self.last_out;
             self.last_out = out;
@@ -973,7 +1015,15 @@ mod tests {
                     1 => 0x4017,
                     _ => 0x4000 + u16::from((rand() % 0x14) as u8),
                 };
-                let v = rand() as u8;
+                let mut v = rand() as u8;
+                // Often select an ultrasonic triangle period (0 or 1).
+                if rand() % 2 == 0 {
+                    match reg {
+                        0x400A => v &= 1,
+                        0x400B => v &= 0xF8,
+                        _ => {}
+                    }
+                }
                 fast.write(reg, v);
                 slow.write(reg, v);
                 if rand() % 50 == 0 {
@@ -994,6 +1044,99 @@ mod tests {
             slow.end_audio_frame();
             assert_eq!(fast.take_samples(), slow.take_samples(), "round {round}: audio differs");
         }
+    }
+
+    /// A running triangle with period `period` (0 or 1: ultrasonic) and nothing else audible.
+    fn running_triangle(period: u8) -> Apu {
+        let mut apu = Apu::new(ConsoleRegion::Ntsc, 48_000);
+        apu.write(0x4017, 0x40);
+        apu.write(0x4015, 0x04);
+        apu.write(0x4008, 0xFF); // linear counter 127, kept reloaded
+        apu.write(0x400A, period);
+        apu.write(0x400B, 0x08); // length counter loaded, period high bits 0
+        // The linear counter is loaded at the first quarter-frame clock.
+        apu.run_until(8000);
+        assert!(apu.triangle.active());
+        apu
+    }
+
+    #[test]
+    fn ultrasonic_triangle_keeps_stepping_at_its_average_level() {
+        let mut apu = running_triangle(0);
+        assert!(apu.triangle.ultrasonic());
+        let (step, level) = (apu.triangle.step, apu.last_out);
+        assert_eq!(level, apu.mix.tnd_ultrasonic[0]);
+        let (low, high) = (apu.mix.tnd[0], apu.mix.tnd[45]);
+        assert!(low < level && level < high);
+        // Nothing audible changes until the next frame counter step, so it can be skipped.
+        assert!(apu.quiet_cycles() > 5000, "{}", apu.quiet_cycles());
+        apu.run_until(apu.cycle + 101);
+        assert_eq!(apu.triangle.step, (step + 101) % 32, "period 0 steps every cycle");
+        assert_eq!(apu.last_out, level);
+        // A period 0 written while the timer counts down a long period only takes over at the
+        // end of that countdown; until then the triangle holds its step.
+        apu.write(0x400A, 0x80);
+        apu.run_until(apu.cycle + 10);
+        let held = apu.triangle.output();
+        apu.write(0x400A, 0x00);
+        let left = u64::from(apu.triangle.timer);
+        assert!(left > 50, "{left}");
+        apu.run_until(apu.cycle + left - 2);
+        assert!(!apu.triangle.ultrasonic());
+        assert_eq!(apu.last_out, apu.mix.tnd[3 * usize::from(held)]);
+        apu.run_until(apu.cycle + 1);
+        assert!(apu.triangle.ultrasonic());
+        assert_eq!(apu.last_out, level);
+        // An audible period uses the sequence again.
+        apu.write(0x400A, 0x80);
+        assert!(!apu.triangle.ultrasonic());
+        apu.run_until(apu.cycle + 1);
+        assert_eq!(apu.last_out, apu.mix.tnd[3 * usize::from(apu.triangle.output())]);
+        let mut slow = running_triangle(1);
+        assert!(slow.triangle.ultrasonic() && slow.quiet_cycles() > 5000);
+        let step = slow.triangle.step;
+        slow.run_until(slow.cycle + 100);
+        assert_eq!(slow.triangle.step, (step + 50) % 32, "period 1 steps every other cycle");
+    }
+
+    /// Skipping stretches with an ultrasonic triangle must match stepping every cycle,
+    /// including the audio, while the period, the other channels and the counters change.
+    #[test]
+    fn ultrasonic_triangle_fast_forward_matches_per_cycle_stepping() {
+        let mut fast = running_triangle(0);
+        let mut slow = fast.clone();
+        let script: &[(u64, u16, u8)] = &[
+            (3000, 0x400A, 0x01),  // period 1
+            (5000, 0x400C, 0x3F),  // noise: constant volume 15
+            (10, 0x400E, 0x00),    // shortest noise period
+            (10, 0x4015, 0x0C),    // triangle + noise
+            (10, 0x400F, 0x08),    // noise length
+            (7000, 0x400A, 0x00),  // period 0
+            (9000, 0x4000, 0xBF),  // pulse 1: duty 2, constant volume 15
+            (10, 0x4002, 0x40),    // pulse 1 period
+            (10, 0x4015, 0x0D),    // + pulse 1
+            (10, 0x4003, 0x08),    // pulse 1 length
+            (10, 0x4011, 0x7F),    // DMC level 127 (largest mixer index)
+            (20000, 0x400A, 0x40), // audible period
+            (5000, 0x400A, 0x00),  // ultrasonic again
+            (5000, 0x4008, 0x10),  // linear counter 16, counting down: the triangle stops
+            (40000, 0x400B, 0x08), // restarts it
+            (30000, 0x4015, 0x00), // everything off
+            (10000, 0x4011, 0x00),
+        ];
+        let mut t = fast.cycle;
+        for (i, &(delay, reg, v)) in script.iter().enumerate() {
+            t += delay;
+            fast.run_until(t);
+            slow.run_until_per_cycle(t);
+            fast.write(reg, v);
+            slow.write(reg, v);
+            let state = |apu: &Apu| postcard::to_allocvec(apu).unwrap();
+            assert_eq!(state(&fast), state(&slow), "after step {i}");
+        }
+        fast.end_audio_frame();
+        slow.end_audio_frame();
+        assert_eq!(fast.take_samples(), slow.take_samples(), "audio differs");
     }
 
     #[test]
