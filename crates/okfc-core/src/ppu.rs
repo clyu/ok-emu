@@ -132,6 +132,38 @@ const BUS_CHANGES: [(u16, BusFetch); 85] = {
     list
 };
 
+/// What one fully rendered scanline does to an A12 filter (see [`line_a12`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineA12 {
+    /// Rises that pass the filter.
+    counted: u32,
+    /// A12 level at the end of the line.
+    high: bool,
+    /// Dot of the last fall in the line, if any.
+    fall: Option<u16>,
+}
+
+/// The A12 changes of a whole rendered scanline through a filter that counts rises after at
+/// least `min_low` low dots. The line starts with A12 at `high`, `since_fall` dots after its
+/// last fall (only compared against `min_low`, so it can be capped there).
+fn line_a12(bg: bool, sprites: u8, mut high: bool, since_fall: u64, min_low: u64) -> LineA12 {
+    let mut fall = None;
+    let mut counted = 0;
+    for &(dot, fetch) in &BUS_CHANGES {
+        let Some(level) = fetch.a12(bg, sprites) else { continue };
+        if level == high {
+            continue;
+        }
+        high = level;
+        if !level {
+            fall = Some(dot);
+        } else if fall.map_or(since_fall + u64::from(dot), |f| u64::from(dot - f)) >= min_low {
+            counted += 1;
+        }
+    }
+    LineA12 { counted, high, fall }
+}
+
 /// Inputs of an A12 forecast on the PPU side (see [`Ppu::a12_forecast_inputs`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct A12Inputs {
@@ -413,7 +445,11 @@ impl Ppu {
     /// and the board alone until then; the console asks again whenever it does not.
     ///
     /// This replays the fetch schedule ([`BUS_CHANGES`]) from the current dot, scanline by
-    /// scanline, through the same filter as the board.
+    /// scanline, through the same filter as the board. A game typically arms the IRQ in
+    /// vblank for a line far down the next frame, so most of the replay is whole lines that
+    /// count fewer rises than are left; those only need their total effect ([`line_a12`]).
+    /// With 8x8 sprites every rendered line has the same fetches and enters in the same
+    /// state, so that effect is computed once and reused.
     pub fn a12_irq_time(&self, f: &A12Forecast, horizon: u64) -> Option<u64> {
         if !self.rendering_enabled() {
             // Without rendering only CPU accesses move A12, and they ask again.
@@ -427,10 +463,35 @@ impl Ppu {
         // pre-render line, dot 340 is the 340th dot.
         let skipped = u64::from(self.dot == DOTS - 1 && self.line_dots() == u64::from(DOTS) - 1);
         let mut line_start = self.master / div - u64::from(self.dot) + skipped;
+        // The effect of the last whole line and what it depended on.
+        let mut last: Option<((u8, bool, u64), LineA12)> = None;
         loop {
             if line < HEIGHT as u16 || line == self.prerender_line {
                 let sprites = if first <= 320 { self.sprite_fetch_a12(line) } else { 0 };
-                for &(dot, fetch) in BUS_CHANGES.iter().skip_while(|&&(d, _)| d < first) {
+                let mut line_done = false;
+                if first == 0 {
+                    let key = (sprites, high, line_start.saturating_sub(fall).min(f.min_low));
+                    let effect = match last {
+                        Some((k, e)) if k == key => e,
+                        _ => {
+                            let e = line_a12(bg, sprites, high, key.2, f.min_low);
+                            last = Some((key, e));
+                            e
+                        }
+                    };
+                    // Edges past the horizon do not matter here: the IRQ is not in this line,
+                    // and the check after it ends the forecast.
+                    if effect.counted < left {
+                        left -= effect.counted;
+                        high = effect.high;
+                        if let Some(dot) = effect.fall {
+                            fall = line_start + u64::from(dot);
+                        }
+                        line_done = true;
+                    }
+                }
+                let replay = if line_done { &[][..] } else { &BUS_CHANGES[..] };
+                for &(dot, fetch) in replay.iter().skip_while(|&&(d, _)| d < first) {
                     let Some(level) = fetch.a12(bg, sprites) else { continue };
                     if level == high {
                         continue;
@@ -1227,6 +1288,96 @@ mod tests {
     use super::*;
     use crate::cart::Cartridge;
     use crate::clock::ConsoleRegion;
+
+    /// The A12 forecast as it was before whole lines were skipped: every fetch of every line
+    /// through the filter.
+    fn a12_irq_time_per_fetch(ppu: &Ppu, f: &A12Forecast, horizon: u64) -> Option<u64> {
+        if !ppu.rendering_enabled() {
+            return None;
+        }
+        let div = ppu.ppu_divider;
+        let bg = ppu.ctrl & CTRL_BG_TABLE != 0;
+        let (mut high, mut fall, mut left) = (f.high, f.fall, f.clocks);
+        let (mut line, mut first, mut odd) = (ppu.scanline, ppu.dot, ppu.odd_frame);
+        let skipped = u64::from(ppu.dot == DOTS - 1 && ppu.line_dots() == u64::from(DOTS) - 1);
+        let mut line_start = ppu.master / div - u64::from(ppu.dot) + skipped;
+        loop {
+            if line < HEIGHT as u16 || line == ppu.prerender_line {
+                let sprites = if first <= 320 { ppu.sprite_fetch_a12(line) } else { 0 };
+                for &(dot, fetch) in BUS_CHANGES.iter().skip_while(|&&(d, _)| d < first) {
+                    let Some(level) = fetch.a12(bg, sprites) else { continue };
+                    if level == high {
+                        continue;
+                    }
+                    let t = line_start + u64::from(dot);
+                    if (t + 1) * div > horizon {
+                        return None;
+                    }
+                    high = level;
+                    if !level {
+                        fall = t;
+                    } else if t.saturating_sub(fall) >= f.min_low {
+                        left -= 1;
+                        if left == 0 {
+                            return Some((t + 1) * div);
+                        }
+                    }
+                }
+            }
+            let short = line == ppu.prerender_line && ppu.skip_odd_dot && odd;
+            line_start += if short { u64::from(DOTS) - 1 } else { u64::from(DOTS) };
+            if line_start * div >= horizon {
+                return None;
+            }
+            line += 1;
+            if line == ppu.scanlines {
+                line = 0;
+                odd = !odd;
+            }
+            first = 0;
+        }
+    }
+
+    /// Skipping whole lines must not change any forecast: random PPU states (position, pattern
+    /// tables, sprite size, OAM, NTSC/PAL) and filter states, against the per-fetch replay.
+    #[test]
+    fn a12_forecast_matches_the_per_fetch_replay() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut found = 0;
+        for case in 0..20_000 {
+            let region = if case % 4 == 3 { ConsoleRegion::Pal } else { ConsoleRegion::Ntsc };
+            let mut ppu = Ppu::new(&region.params());
+            ppu.ctrl = rand() as u8 & (CTRL_BG_TABLE | CTRL_SPRITE_TABLE | CTRL_SPRITE_16);
+            ppu.mask = [MASK_BG | MASK_SPRITES, MASK_BG, MASK_SPRITES][case % 3];
+            for b in ppu.oam.iter_mut() {
+                *b = rand() as u8;
+            }
+            ppu.evaluate_sprites(rand() as u16 % HEIGHT as u16);
+            ppu.scanline = (rand() % u32::from(ppu.scanlines)) as u16;
+            ppu.dot = (rand() % u32::from(DOTS)) as u16;
+            ppu.odd_frame = rand() & 1 != 0;
+            ppu.master = ppu.ppu_divider * (1_000_000 + u64::from(rand() % 1_000_000));
+            let now = ppu.master / ppu.ppu_divider;
+            let f = A12Forecast {
+                high: rand() & 1 != 0,
+                fall: now - u64::from(rand() % 400),
+                min_low: [10, 3, 16][(rand() % 3) as usize],
+                clocks: 1 + rand() % 300,
+            };
+            let horizon = ppu.master + ppu.ppu_divider * u64::from(rand() % 200_000);
+            let want = a12_irq_time_per_fetch(&ppu, &f, horizon);
+            assert_eq!(ppu.a12_irq_time(&f, horizon), want, "case {case}: {f:?}, horizon {horizon}");
+            found += usize::from(want.is_some());
+        }
+        // Most cases must actually find the IRQ, or the comparison proves little.
+        assert!(found > 10_000, "{found}");
+    }
 
     fn mapper() -> Mapper {
         let mut img = b"NES\x1A\x01\x01\x00\x00".to_vec();
