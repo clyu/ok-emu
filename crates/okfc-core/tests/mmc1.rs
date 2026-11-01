@@ -143,6 +143,31 @@ fn chr_modes() {
     assert_eq!(ram.bus.mapper.chr_peek(0x1010), 0xAB);
 }
 
+/// The view used by the batched renderer reads the same bytes as `ppu_read`.
+fn assert_chr_view_matches(nes: &Nes, what: &str) {
+    let view = nes.bus.mapper.chr_view();
+    for addr in 0..0x2000u16 {
+        assert_eq!(view.read(addr), nes.bus.mapper.ppu_peek(addr), "{what}: ${addr:04X}");
+    }
+}
+
+#[test]
+fn chr_view_follows_the_banks() {
+    let mut nes = skrom();
+    for control in [0x0C, 0x1C] {
+        load(&mut nes, 0x8000, control);
+        for (a, c) in [(0, 0), (5, 9), (31, 2), (12, 31)] {
+            load(&mut nes, 0xA000, a);
+            load(&mut nes, 0xC000, c);
+            assert_chr_view_matches(&nes, &format!("control {control:02X}, banks {a}/{c}"));
+        }
+    }
+    let mut ram = Nes::new(&cart(8, 0, 0x2000, 0)).unwrap();
+    load(&mut ram, 0x8000, 0x1C);
+    load(&mut ram, 0xA000, 1);
+    assert_chr_view_matches(&ram, "CHR-RAM, 4 KiB mode");
+}
+
 #[test]
 fn mirroring() {
     let mut nes = skrom();

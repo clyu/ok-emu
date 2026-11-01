@@ -74,6 +74,22 @@ pub struct A12Forecast {
     pub clocks: u32,
 }
 
+/// The pattern tables as the PPU currently sees them: the CHR memory and the offset of each
+/// 1 KiB window of $0000-$1FFF in it. See [`Mapper::chr_view`].
+#[derive(Debug, Clone, Copy)]
+pub struct ChrView<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) windows: [usize; 8],
+}
+
+impl ChrView<'_> {
+    /// Pattern-table read ($0000-$1FFF), the same as [`Mapper::ppu_read`].
+    #[inline(always)]
+    pub fn read(&self, addr: u16) -> u8 {
+        self.data[self.windows[usize::from(addr >> 10) & 7] + usize::from(addr & 0x3FF)]
+    }
+}
+
 /// A supported cartridge board.
 #[derive(Debug, Clone)]
 pub enum Mapper {
@@ -146,6 +162,18 @@ impl Mapper {
     /// PPU pattern-table read ($0000–$1FFF).
     pub fn ppu_read(&mut self, addr: u16) -> u8 {
         dispatch!(self, m => m.ppu_read(addr))
+    }
+
+    /// The pattern tables as currently banked, for reading without a dispatch per fetch.
+    ///
+    /// It stays valid until the CPU next writes to the board: pattern reads of the supported
+    /// boards have no side effects, and their CHR banks only change on CPU writes (A12 only
+    /// clocks the MMC3's IRQ counter). The batched scanline renderer, during which the CPU
+    /// does not run, relies on this. A board whose reads switch banks (MMC2's latches) would
+    /// need the renderer to handle it.
+    #[inline]
+    pub fn chr_view(&self) -> ChrView<'_> {
+        dispatch!(self, m => m.chr_view())
     }
 
     /// Side-effect-free pattern-table read.

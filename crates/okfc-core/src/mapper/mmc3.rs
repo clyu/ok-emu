@@ -32,7 +32,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
-use super::{A12Forecast, MapperError, MapperSnapshot};
+use super::{A12Forecast, ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -314,6 +314,11 @@ impl Mmc3 {
 
     pub fn chr_poke(&mut self, offset: usize, value: u8) {
         self.chr.poke(offset, value);
+    }
+
+    #[inline]
+    pub fn chr_view(&self) -> ChrView<'_> {
+        self.chr.view(self.chr_map)
     }
 
     pub fn chr_len(&self) -> usize {

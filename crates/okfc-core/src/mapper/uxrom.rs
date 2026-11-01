@@ -13,8 +13,8 @@
 
 use std::io;
 
-use super::common::{Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram, prg_ram_len};
-use super::{MapperError, MapperSnapshot};
+use super::common::{CHR_UNBANKED, Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram, prg_ram_len};
+use super::{ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -121,6 +121,11 @@ impl Uxrom {
 
     pub fn chr_poke(&mut self, offset: usize, value: u8) {
         self.chr.poke(offset, value);
+    }
+
+    #[inline]
+    pub fn chr_view(&self) -> ChrView<'_> {
+        self.chr.view(CHR_UNBANKED)
     }
 
     pub fn chr_len(&self) -> usize {

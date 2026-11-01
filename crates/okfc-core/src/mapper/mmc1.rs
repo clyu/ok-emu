@@ -40,7 +40,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram_at};
-use super::{MapperError, MapperSnapshot};
+use super::{ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, GUEST_PAGE_SIZE, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -287,6 +287,12 @@ impl Mmc1 {
 
     pub fn chr_poke(&mut self, offset: usize, value: u8) {
         self.chr.poke(offset, value);
+    }
+
+    #[inline]
+    pub fn chr_view(&self) -> ChrView<'_> {
+        let [lo, hi] = self.chr_map;
+        self.chr.view([lo, lo + 0x400, lo + 0x800, lo + 0xC00, hi, hi + 0x400, hi + 0x800, hi + 0xC00])
     }
 
     pub fn chr_len(&self) -> usize {

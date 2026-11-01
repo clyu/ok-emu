@@ -102,6 +102,21 @@ fn chr_banking_and_inversion() {
 }
 
 #[test]
+fn chr_view_follows_the_banks() {
+    let mut nes = Nes::new(&cart(&idle_prg(), 0, 0)).unwrap();
+    for (select, banks) in [(0x00, [0u8, 2, 4, 5, 6, 7]), (0x80, [6, 30, 1, 9, 17, 31]), (0x00, [33, 7, 40, 3, 2, 1])] {
+        for (r, &b) in banks.iter().enumerate() {
+            write(&mut nes, 0x8000, select | r as u8);
+            write(&mut nes, 0x8001, b);
+        }
+        let view = nes.bus.mapper.chr_view();
+        for addr in 0..0x2000u16 {
+            assert_eq!(view.read(addr), nes.bus.mapper.ppu_peek(addr), "select {select:02X}, ${addr:04X}");
+        }
+    }
+}
+
+#[test]
 fn mirroring_register_and_four_screen() {
     let mut nes = Nes::new(&cart(&idle_prg(), 0, 0x01)).unwrap();
     assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Vertical);

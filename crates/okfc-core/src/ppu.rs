@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cart::Mirroring;
 use crate::clock::TimingParams;
-use crate::mapper::{A12Forecast, Mapper};
+use crate::mapper::{A12Forecast, ChrView, Mapper};
 
 /// Visible width in pixels.
 pub const WIDTH: usize = 256;
@@ -153,6 +153,25 @@ impl Default for FrameBuffer {
 impl std::fmt::Debug for FrameBuffer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "FrameBuffer({}x{})", WIDTH, HEIGHT)
+    }
+}
+
+/// What a batched scanline reads that cannot change while it is rendered: the CPU does not run
+/// during [`Ppu::run_line`], so CHR banks, mirroring, palette and mask stay put. Resolving them
+/// once per line spares a mapper dispatch per fetch and the colour lookups per pixel.
+struct LineInputs<'a> {
+    chr: ChrView<'a>,
+    /// Offset into `vram` of each of the four nametables.
+    nametables: [usize; 4],
+    /// Final pixel (grayscale and emphasis applied) of each palette index.
+    colors: [u16; 32],
+}
+
+impl LineInputs<'_> {
+    /// Nametable or attribute byte at `addr` ($2000-$2FFF).
+    #[inline(always)]
+    fn nametable(&self, vram: &[u8], addr: u16) -> u8 {
+        vram[self.nametables[usize::from(addr >> 10) & 3] + usize::from(addr & 0x03FF)]
     }
 }
 
@@ -494,13 +513,18 @@ impl Ppu {
     }
 
     /// The A12 changes of a whole rendered scanline starting now (batched path); `sprites`
-    /// holds the A12 level of each sprite slot's fetches.
+    /// holds the A12 level of each sprite slot's fetches. Boards only act on level changes,
+    /// so fetches that keep the level of the previous one are not reported.
     fn drive_a12_line(&self, mapper: &mut Mapper, sprites: u8) {
         let start = self.master / self.ppu_divider;
         let bg = self.ctrl & CTRL_BG_TABLE != 0;
+        let mut last = None;
         for &(dot, fetch) in &BUS_CHANGES {
-            if let Some(high) = fetch.a12(bg, sprites) {
+            if let Some(high) = fetch.a12(bg, sprites)
+                && last != Some(high)
+            {
                 mapper.ppu_a12(high, start + u64::from(dot));
+                last = Some(high);
             }
         }
     }
@@ -581,9 +605,15 @@ impl Ppu {
                 self.update_nmi();
             }
             if self.rendering_enabled() {
+                let mirroring = mapper.mirroring();
+                let inputs = LineInputs {
+                    chr: mapper.chr_view(),
+                    nametables: std::array::from_fn(|n| self.nametable_offset(0x2000 | (n as u16) << 10, mirroring)),
+                    colors: std::array::from_fn(|i| self.finish_color(self.palette[palette_index(i as u16)])),
+                };
                 // Dots 1-256: 32 tile groups.
                 for g in 0..32u16 {
-                    self.tile_group(mapper, g > 0, visible.then_some((line, g * 8)));
+                    self.tile_group(&inputs, g > 0, visible.then_some((line, g * 8)));
                 }
                 self.increment_y(); // dot 256
                 // Dot 257.
@@ -602,8 +632,8 @@ impl Ppu {
                 for slot in 0..8 {
                     let addr = self.sprite_pattern_addr(slot);
                     sprite_a12 |= u8::from(addr & 0x1000 != 0) << slot;
-                    let lo = mapper.ppu_read(addr);
-                    let hi = mapper.ppu_read(addr + 8);
+                    let lo = inputs.chr.read(addr);
+                    let hi = inputs.chr.read(addr + 8);
                     if slot < usize::from(self.next_sprite_count) {
                         self.next_sprites[slot].lo = lo;
                         self.next_sprites[slot].hi = hi;
@@ -617,12 +647,11 @@ impl Ppu {
                 self.line_has_sprite0 = self.next_has_sprite0;
                 self.build_sprite_row();
                 // Dots 321-336: the first two tiles of the next line; dot 337 shifts.
-                self.tile_group(mapper, false, None);
-                self.tile_group(mapper, true, None);
+                self.tile_group(&inputs, false, None);
+                self.tile_group(&inputs, true, None);
                 self.shift_bg();
-                // Dots 338 and 340: dummy nametable fetches.
-                self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
-                self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+                // Dots 338 and 340: dummy nametable fetches of the same byte; one read sets the latch.
+                self.nt_latch = inputs.nametable(&self.vram, 0x2000 | (self.v & 0x0FFF));
                 if mapper.watches_a12() {
                     // Nothing else in the line depends on the board's IRQ state.
                     self.drive_a12_line(mapper, sprite_a12);
@@ -651,12 +680,12 @@ impl Ppu {
     /// One 8-dot fetch group (dots 8g+1..8g+8 or 321+8g..328+8g). `shift_first` says whether
     /// the first dot shifts; `pixels` gives the scanline and first x if pixels are output.
     #[inline(always)]
-    fn tile_group(&mut self, mapper: &mut Mapper, shift_first: bool, pixels: Option<(u16, u16)>) {
+    fn tile_group(&mut self, inputs: &LineInputs, shift_first: bool, pixels: Option<(u16, u16)>) {
         if shift_first {
             self.shift_bg();
         }
         self.load_bg_shifters();
-        self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+        self.nt_latch = inputs.nametable(&self.vram, 0x2000 | (self.v & 0x0FFF));
         if let Some((line, x0)) = pixels {
             // Pixel j of the group reads bit 15 - fine_x of the shifters after j more shifts.
             let sh = 8 - u16::from(self.fine_x);
@@ -666,6 +695,10 @@ impl Ppu {
             let ahi = (self.at_hi >> sh) as u8;
             let bg_on = self.mask & MASK_BG != 0;
             let left = self.mask & MASK_BG_LEFT != 0;
+            // Build the eight pixels locally and store them at once: a store into the frame
+            // buffer per pixel makes the compiler reload the buffer pointer and length after
+            // each one.
+            let mut out = [0u16; 8];
             for j in 0..8u16 {
                 let x = x0 + j;
                 let bit = 7 - j;
@@ -676,17 +709,19 @@ impl Ppu {
                         bg = (((ahi >> bit) & 1) << 3) | (((alo >> bit) & 1) << 2) | p;
                     }
                 }
-                self.compose(x, line, bg);
+                out[usize::from(j)] = inputs.colors[usize::from(self.pixel_index(x, bg))];
             }
+            let start = usize::from(line) * WIDTH + usize::from(x0);
+            self.back.0[start..start + 8].copy_from_slice(&out);
         }
         // The other seven dots: attribute, pattern low/high fetches, coarse X increment.
         let v = self.v;
         let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
         let at_shift = ((v >> 4) & 4) | (v & 2);
-        self.at_latch = (self.read_vram(mapper, at_addr) >> at_shift) & 3;
+        self.at_latch = (inputs.nametable(&self.vram, at_addr) >> at_shift) & 3;
         let addr = self.bg_pattern_addr();
-        self.pat_lo_latch = mapper.ppu_read(addr);
-        self.pat_hi_latch = mapper.ppu_read(addr + 8);
+        self.pat_lo_latch = inputs.chr.read(addr);
+        self.pat_hi_latch = inputs.chr.read(addr + 8);
         self.increment_coarse_x();
         self.bg_lo <<= 7;
         self.bg_hi <<= 7;
@@ -910,7 +945,9 @@ impl Ppu {
                     bg = (a << 2) | p;
                 }
             }
-            self.compose(x, line, bg);
+            let index = self.pixel_index(x, bg);
+            let pixel = self.finish_color(self.palette[palette_index(u16::from(index))]);
+            self.back.0[usize::from(line) * WIDTH + usize::from(x)] = pixel;
         } else {
             // Rendering off with v pointing into palette RAM shows that colour.
             let color = if self.v & 0x3F00 == 0x3F00 { self.palette[palette_index(self.v)] } else { self.palette[0] };
@@ -926,12 +963,12 @@ impl Ppu {
         u16::from(color & gray) | (u16::from(self.mask >> 5) << 6)
     }
 
-    /// Combine a background pixel (4-bit, 0 = transparent) with the sprite row and store the
-    /// final pixel. Rendering must be enabled.
+    /// Combine a background pixel (4-bit, 0 = transparent) with the sprite row, detecting
+    /// sprite 0 hits: the palette index (0-31) of the final pixel. Rendering must be enabled.
     #[inline(always)]
-    fn compose(&mut self, x: u16, line: u16, bg: u8) {
+    fn pixel_index(&mut self, x: u16, bg: u8) -> u8 {
         let xi = x as u8;
-        let color = {
+        {
             // Sprites.
             let mut sp = 0u8;
             let mut sp_behind = false;
@@ -948,7 +985,7 @@ impl Ppu {
                     sp_behind = tag & 0x20 != 0;
                 }
             }
-            let index = match (bg & 3 != 0, sp & 3 != 0) {
+            match (bg & 3 != 0, sp & 3 != 0) {
                 (false, false) => 0,
                 (false, true) => sp,
                 (true, false) => bg,
@@ -959,11 +996,8 @@ impl Ppu {
                         sp
                     }
                 }
-            };
-            self.palette[palette_index(u16::from(index))]
-        };
-        let pixel = self.finish_color(color);
-        self.back.0[usize::from(line) * WIDTH + usize::from(x)] = pixel;
+            }
+        }
     }
 
     // ------------------------------------------------------------------ PPU memory

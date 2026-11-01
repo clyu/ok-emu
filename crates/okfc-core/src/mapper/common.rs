@@ -2,7 +2,7 @@
 
 use std::io;
 
-use super::MapperError;
+use super::{ChrView, MapperError};
 use crate::arena::{Access, Arena, GUEST_PAGE_SIZE, Region};
 use crate::cart::Cartridge;
 
@@ -14,6 +14,9 @@ pub const PRG_ROM_PAGE: usize = 0x8000 / GUEST_PAGE_SIZE;
 pub const PAGES_PER_16K: usize = 0x4000 / GUEST_PAGE_SIZE;
 /// Guest pages per 8 KiB PRG bank.
 pub const PAGES_PER_8K: usize = 0x2000 / GUEST_PAGE_SIZE;
+
+/// 1 KiB windows of an unbanked 8 KiB pattern memory (see [`Chr::view`]).
+pub const CHR_UNBANKED: [usize; 8] = [0, 0x400, 0x800, 0xC00, 0x1000, 0x1400, 0x1800, 0x1C00];
 
 /// Pattern memory: CHR-ROM, or CHR-RAM (8 KiB unless the header asks for more).
 ///
@@ -72,6 +75,14 @@ impl Chr {
 
     pub fn len(&self) -> usize {
         self.data.len()
+    }
+
+    /// The pattern tables as the PPU sees them when the 1 KiB windows of $0000-$1FFF start at
+    /// the given offsets (multiples of 1 KiB inside the memory).
+    #[inline]
+    pub fn view(&self, windows: [usize; 8]) -> ChrView<'_> {
+        debug_assert!(windows.iter().all(|&w| w % 0x400 == 0 && w + 0x400 <= self.data.len()));
+        ChrView { data: &self.data, windows }
     }
 
     pub fn is_empty(&self) -> bool {
