@@ -148,17 +148,42 @@ const BIT_SPREAD: [u64; 256] = {
     table
 };
 
-/// Eight background pixels (palette index 0-15, 0 for transparent) in the bytes of the
-/// result, leftmost first, from the pattern (`lo`, `hi`) and attribute (`alo`, `ahi`) bytes
-/// of the shifters.
+/// Eight background pixels in the bytes of the result, leftmost first, from the pattern
+/// (`lo`, `hi`) and attribute (`alo`, `ahi`) bytes of the shifters: attribute in bits 2-3,
+/// pattern in bits 0-1. Pixels with pattern 0 are transparent whatever their attribute
+/// (see [`opaque_pixels`]).
 #[inline(always)]
 fn bg_pixels(lo: u8, hi: u8, alo: u8, ahi: u8) -> u64 {
-    const ONES: u64 = 0x0101_0101_0101_0101;
     let pattern = BIT_SPREAD[usize::from(lo)] | BIT_SPREAD[usize::from(hi)] << 1;
     let attribute = BIT_SPREAD[usize::from(alo)] << 2 | BIT_SPREAD[usize::from(ahi)] << 3;
-    // Transparent pixels (pattern 0) drop the attribute: 0xFF in the bytes of opaque ones.
-    let opaque = ((pattern | pattern >> 1) & ONES) * 0xFF;
-    (pattern | attribute) & opaque
+    pattern | attribute
+}
+
+/// [`bg_pixels`] with transparent pixels cleared: the palette index (0-15, 0 transparent)
+/// that sprite priority and sprite 0 hits look at.
+#[inline(always)]
+fn opaque_pixels(pixels: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    // 0xFF in the bytes whose pattern bits are not both 0.
+    let opaque = ((pixels | pixels >> 1) & ONES) * 0xFF;
+    pixels & opaque
+}
+
+/// Colours of two adjacent background pixels at once: entry `n0 | n1 << 4` holds the colour of
+/// pixel value `n0` (as in [`bg_pixels`]) in its low half and that of `n1` in its high half,
+/// transparent values giving the backdrop colour. It depends only on the line's 16
+/// background colours, so it is kept until they change, which is rare between lines.
+#[derive(Debug, Clone)]
+struct BgPairs {
+    colors: [u16; 16],
+    pairs: [u32; 256],
+}
+
+impl BgPairs {
+    fn new(colors: [u16; 16]) -> Self {
+        let color = |n: usize| u32::from(if n & 3 == 0 { colors[0] } else { colors[n] });
+        Self { colors, pairs: std::array::from_fn(|i| color(i & 15) | color(i >> 4) << 16) }
+    }
 }
 
 /// What one fully rendered scanline does to an A12 filter (see [`line_a12`]).
@@ -226,6 +251,8 @@ struct LineInputs<'a> {
     nametables: [usize; 4],
     /// Final pixel (grayscale and emphasis applied) of each palette index.
     colors: [u16; 32],
+    /// The background part of `colors` by pixel pairs.
+    pairs: &'a [u32; 256],
 }
 
 impl LineInputs<'_> {
@@ -253,6 +280,56 @@ impl Default for SpriteLines {
     fn default() -> Self {
         Self { valid: false, tall: false, count: [0; HEIGHT], index: [[0; 8]; HEIGHT] }
     }
+}
+
+/// Background fetch latches and shift registers.
+///
+/// The batched renderer works on a copy in a local for a whole line. Kept in `self`, they
+/// would be stored back after every tile, because the compiler cannot rule out that the
+/// frame buffer stores change them, and the next tile would read the latches as one word
+/// right after they were stored byte by byte, which store forwarding cannot serve.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct BgPipeline {
+    nt_latch: u8,
+    at_latch: u8,
+    pat_lo_latch: u8,
+    pat_hi_latch: u8,
+    bg_lo: u16,
+    bg_hi: u16,
+    at_lo: u16,
+    at_hi: u16,
+}
+
+impl BgPipeline {
+    #[inline(always)]
+    fn shift(&mut self) {
+        self.bg_lo <<= 1;
+        self.bg_hi <<= 1;
+        self.at_lo <<= 1;
+        self.at_hi <<= 1;
+    }
+
+    /// Move the latched tile into the low bytes of the shift registers.
+    #[inline(always)]
+    fn load_shifters(&mut self) {
+        self.bg_lo = (self.bg_lo & 0xFF00) | u16::from(self.pat_lo_latch);
+        self.bg_hi = (self.bg_hi & 0xFF00) | u16::from(self.pat_hi_latch);
+        self.at_lo = (self.at_lo & 0xFF00) | if self.at_latch & 1 != 0 { 0xFF } else { 0 };
+        self.at_hi = (self.at_hi & 0xFF00) | if self.at_latch & 2 != 0 { 0xFF } else { 0 };
+    }
+
+    /// Pattern address of the latched tile's row selected by fine Y in `v`.
+    #[inline(always)]
+    fn pattern_addr(&self, ctrl: u8, v: u16) -> u16 {
+        let table = if ctrl & CTRL_BG_TABLE != 0 { 0x1000 } else { 0 };
+        table + u16::from(self.nt_latch) * 16 + ((v >> 12) & 7)
+    }
+}
+
+/// `v` after a coarse X increment (wrapping into the horizontally adjacent nametable).
+#[inline(always)]
+fn coarse_x_incremented(v: u16) -> u16 {
+    if v & 0x001F == 31 { (v & !0x001F) ^ 0x0400 } else { v + 1 }
 }
 
 /// One sprite loaded for the scanline being drawn.
@@ -321,14 +398,7 @@ pub struct Ppu {
     oam: Box<[u8]>,
 
     // ---- background pipeline
-    nt_latch: u8,
-    at_latch: u8,
-    pat_lo_latch: u8,
-    pat_hi_latch: u8,
-    bg_lo: u16,
-    bg_hi: u16,
-    at_lo: u16,
-    at_hi: u16,
+    bg: BgPipeline,
 
     // ---- sprites
     line_sprites: [SpriteSlot; 8],
@@ -352,6 +422,9 @@ pub struct Ppu {
     /// Per-line sprite lists derived from OAM.
     #[serde(skip)]
     sprite_lines: Box<SpriteLines>,
+    /// Pixel pair colours of the last batched line (`None` until one is drawn).
+    #[serde(skip)]
+    bg_pairs: Option<Box<BgPairs>>,
 
     // ---- output
     #[serde(skip)]
@@ -392,14 +465,7 @@ impl Ppu {
             vram: vec![0; 0x1000].into_boxed_slice(),
             palette: [0; 32],
             oam: vec![0; 256].into_boxed_slice(),
-            nt_latch: 0,
-            at_latch: 0,
-            pat_lo_latch: 0,
-            pat_hi_latch: 0,
-            bg_lo: 0,
-            bg_hi: 0,
-            at_lo: 0,
-            at_hi: 0,
+            bg: BgPipeline::default(),
             line_sprites: [SpriteSlot::default(); 8],
             line_sprite_count: 0,
             line_has_sprite0: false,
@@ -410,6 +476,7 @@ impl Ppu {
             fast_path: true,
             oam_gen: 0,
             sprite_lines: Box::default(),
+            bg_pairs: None,
             back: FrameBuffer::default(),
             front: FrameBuffer::default(),
         }
@@ -721,19 +788,34 @@ impl Ppu {
             }
             if self.rendering_enabled() {
                 let mirroring = mapper.mirroring();
+                let colors: [u16; 32] =
+                    std::array::from_fn(|i| self.finish_color(self.palette[palette_index(i as u16)]));
+                let bg_colors: [u16; 16] = std::array::from_fn(|i| colors[i]);
+                let pairs = match self.bg_pairs.take() {
+                    Some(p) if p.colors == bg_colors => p,
+                    Some(mut p) => {
+                        *p = BgPairs::new(bg_colors);
+                        p
+                    }
+                    None => Box::new(BgPairs::new(bg_colors)),
+                };
                 let inputs = LineInputs {
                     chr: mapper.chr_view(),
                     nametables: std::array::from_fn(|n| self.nametable_offset(0x2000 | (n as u16) << 10, mirroring)),
-                    colors: std::array::from_fn(|i| self.finish_color(self.palette[palette_index(i as u16)])),
+                    colors,
+                    pairs: &pairs.pairs,
                 };
                 // Dots 1-256: 32 tile groups.
+                let mut bg = self.bg;
+                let mut v = self.v;
                 for g in 0..32u16 {
-                    self.tile_group(&inputs, g > 0, visible.then_some((line, g * 8)));
+                    self.tile_group(&inputs, &mut bg, &mut v, g > 0, visible.then_some((line, g * 8)));
                 }
+                self.v = v;
                 self.increment_y(); // dot 256
                 // Dot 257.
-                self.shift_bg();
-                self.load_bg_shifters();
+                bg.shift();
+                bg.load_shifters();
                 self.v = (self.v & !0x041F) | (self.t & 0x041F);
                 self.oam_addr = 0;
                 if visible {
@@ -762,11 +844,15 @@ impl Ppu {
                 self.line_has_sprite0 = self.next_has_sprite0;
                 self.build_sprite_row();
                 // Dots 321-336: the first two tiles of the next line; dot 337 shifts.
-                self.tile_group(&inputs, false, None);
-                self.tile_group(&inputs, true, None);
-                self.shift_bg();
+                let mut v = self.v;
+                self.tile_group(&inputs, &mut bg, &mut v, false, None);
+                self.tile_group(&inputs, &mut bg, &mut v, true, None);
+                bg.shift();
                 // Dots 338 and 340: dummy nametable fetches of the same byte; one read sets the latch.
-                self.nt_latch = inputs.nametable(&self.vram, 0x2000 | (self.v & 0x0FFF));
+                bg.nt_latch = inputs.nametable(&self.vram, 0x2000 | (v & 0x0FFF));
+                self.v = v;
+                self.bg = bg;
+                self.bg_pairs = Some(pairs);
                 if mapper.watches_a12() {
                     // Nothing else in the line depends on the board's IRQ state.
                     self.drive_a12_line(mapper, sprite_a12);
@@ -784,23 +870,23 @@ impl Ppu {
         self.next_line();
     }
 
+    /// One 8-dot fetch group (dots 8g+1..8g+8 or 321+8g..328+8g) on the line's copies of the
+    /// background pipeline and `v`. `shift_first` says whether the first dot shifts; `pixels`
+    /// gives the scanline and first x if pixels are output.
     #[inline(always)]
-    fn shift_bg(&mut self) {
-        self.bg_lo <<= 1;
-        self.bg_hi <<= 1;
-        self.at_lo <<= 1;
-        self.at_hi <<= 1;
-    }
-
-    /// One 8-dot fetch group (dots 8g+1..8g+8 or 321+8g..328+8g). `shift_first` says whether
-    /// the first dot shifts; `pixels` gives the scanline and first x if pixels are output.
-    #[inline(always)]
-    fn tile_group(&mut self, inputs: &LineInputs, shift_first: bool, pixels: Option<(u16, u16)>) {
+    fn tile_group(
+        &mut self,
+        inputs: &LineInputs,
+        pipe: &mut BgPipeline,
+        v: &mut u16,
+        shift_first: bool,
+        pixels: Option<(u16, u16)>,
+    ) {
         if shift_first {
-            self.shift_bg();
+            pipe.shift();
         }
-        self.load_bg_shifters();
-        self.nt_latch = inputs.nametable(&self.vram, 0x2000 | (self.v & 0x0FFF));
+        pipe.load_shifters();
+        pipe.nt_latch = inputs.nametable(&self.vram, 0x2000 | (*v & 0x0FFF));
         if let Some((line, x0)) = pixels {
             // Pixel j of the group reads bit 15 - fine_x of the shifters after j more shifts,
             // so the eight pixels are the bytes below that bit. `x0` is a multiple of 8, so
@@ -809,15 +895,14 @@ impl Ppu {
             let bg_shown = self.mask & MASK_BG != 0 && (x0 >= 8 || self.mask & MASK_BG_LEFT != 0);
             let bg = if bg_shown {
                 bg_pixels(
-                    (self.bg_lo >> sh) as u8,
-                    (self.bg_hi >> sh) as u8,
-                    (self.at_lo >> sh) as u8,
-                    (self.at_hi >> sh) as u8,
+                    (pipe.bg_lo >> sh) as u8,
+                    (pipe.bg_hi >> sh) as u8,
+                    (pipe.at_lo >> sh) as u8,
+                    (pipe.at_hi >> sh) as u8,
                 )
             } else {
                 0
-            }
-            .to_le_bytes();
+            };
             // Build the eight pixels locally and store them at once: a store into the frame
             // buffer per pixel makes the compiler reload the buffer pointer and length after
             // each one.
@@ -829,32 +914,37 @@ impl Ppu {
                 0
             };
             if tags == 0 {
-                // No sprite pixel here (the usual case): the background alone.
-                for (o, &b) in out.iter_mut().zip(&bg) {
-                    *o = inputs.colors[usize::from(b)];
+                // No sprite pixel here (the usual case): the background alone, two pixels per
+                // lookup. Byte 2k of `pair_keys` is pixel 2k | pixel 2k+1 << 4 (pixels < 16).
+                let pair_keys = (bg | bg >> 4).to_le_bytes();
+                for (o, &key) in out.chunks_exact_mut(2).zip(pair_keys.iter().step_by(2)) {
+                    let colors = inputs.pairs[usize::from(key)];
+                    o[0] = colors as u16;
+                    o[1] = (colors >> 16) as u16;
                 }
             } else {
+                let bg = opaque_pixels(bg).to_le_bytes();
                 for (j, (o, tag)) in out.iter_mut().zip(tags.to_le_bytes()).enumerate() {
                     let index = self.mix_sprite(x0 + j as u16, bg[j], tag);
-                    *o = inputs.colors[usize::from(index)];
+                    *o = inputs.colors[usize::from(index & 0x1F)];
                 }
             }
             let start = usize::from(line) * WIDTH + usize::from(x0);
             self.back.0[start..start + 8].copy_from_slice(&out);
         }
         // The other seven dots: attribute, pattern low/high fetches, coarse X increment.
-        let v = self.v;
-        let at_addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
-        let at_shift = ((v >> 4) & 4) | (v & 2);
-        self.at_latch = (inputs.nametable(&self.vram, at_addr) >> at_shift) & 3;
-        let addr = self.bg_pattern_addr();
-        self.pat_lo_latch = inputs.chr.read(addr);
-        self.pat_hi_latch = inputs.chr.read(addr + 8);
-        self.increment_coarse_x();
-        self.bg_lo <<= 7;
-        self.bg_hi <<= 7;
-        self.at_lo <<= 7;
-        self.at_hi <<= 7;
+        let v0 = *v;
+        let at_addr = 0x23C0 | (v0 & 0x0C00) | ((v0 >> 4) & 0x38) | ((v0 >> 2) & 0x07);
+        let at_shift = ((v0 >> 4) & 4) | (v0 & 2);
+        pipe.at_latch = (inputs.nametable(&self.vram, at_addr) >> at_shift) & 3;
+        let addr = pipe.pattern_addr(self.ctrl, v0);
+        pipe.pat_lo_latch = inputs.chr.read(addr);
+        pipe.pat_hi_latch = inputs.chr.read(addr + 8);
+        *v = coarse_x_incremented(v0);
+        pipe.bg_lo <<= 7;
+        pipe.bg_hi <<= 7;
+        pipe.at_lo <<= 7;
+        pipe.at_hi <<= 7;
     }
 
     fn render_dot(&mut self, mapper: &mut Mapper, line: u16, dot: u16, visible: bool, prerender: bool) {
@@ -863,30 +953,27 @@ impl Ppu {
         }
         let fetch_range = (1..=256).contains(&dot) || (321..=336).contains(&dot);
         if (2..=257).contains(&dot) || (322..=337).contains(&dot) {
-            self.bg_lo <<= 1;
-            self.bg_hi <<= 1;
-            self.at_lo <<= 1;
-            self.at_hi <<= 1;
+            self.bg.shift();
         }
         if fetch_range {
             match (dot - 1) & 7 {
                 0 => {
-                    self.load_bg_shifters();
-                    self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+                    self.bg.load_shifters();
+                    self.bg.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
                 }
                 2 => {
                     let v = self.v;
                     let addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
                     let shift = ((v >> 4) & 4) | (v & 2);
-                    self.at_latch = (self.read_vram(mapper, addr) >> shift) & 3;
+                    self.bg.at_latch = (self.read_vram(mapper, addr) >> shift) & 3;
                 }
                 4 => {
-                    let addr = self.bg_pattern_addr();
-                    self.pat_lo_latch = mapper.ppu_read(addr);
+                    let addr = self.bg.pattern_addr(self.ctrl, self.v);
+                    self.bg.pat_lo_latch = mapper.ppu_read(addr);
                 }
                 6 => {
-                    let addr = self.bg_pattern_addr() + 8;
-                    self.pat_hi_latch = mapper.ppu_read(addr);
+                    let addr = self.bg.pattern_addr(self.ctrl, self.v) + 8;
+                    self.bg.pat_hi_latch = mapper.ppu_read(addr);
                 }
                 7 => self.increment_coarse_x(),
                 _ => {}
@@ -895,7 +982,7 @@ impl Ppu {
         match dot {
             256 => self.increment_y(),
             257 => {
-                self.load_bg_shifters();
+                self.bg.load_shifters();
                 self.v = (self.v & !0x041F) | (self.t & 0x041F);
                 self.oam_addr = 0;
                 if visible {
@@ -910,7 +997,7 @@ impl Ppu {
             }
             338 | 340 => {
                 // Dummy nametable fetches (observable by some mappers).
-                self.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
+                self.bg.nt_latch = self.read_vram(mapper, 0x2000 | (self.v & 0x0FFF));
             }
             _ => {}
         }
@@ -943,12 +1030,6 @@ impl Ppu {
         }
     }
 
-    #[inline]
-    fn bg_pattern_addr(&self) -> u16 {
-        let table = if self.ctrl & CTRL_BG_TABLE != 0 { 0x1000 } else { 0 };
-        table + u16::from(self.nt_latch) * 16 + ((self.v >> 12) & 7)
-    }
-
     fn sprite_pattern_addr(&self, slot: usize) -> u16 {
         // Empty slots fetch tile $FF, like the hardware.
         let (tile, row) = if slot < usize::from(self.next_sprite_count) {
@@ -967,21 +1048,8 @@ impl Ppu {
     }
 
     #[inline]
-    fn load_bg_shifters(&mut self) {
-        self.bg_lo = (self.bg_lo & 0xFF00) | u16::from(self.pat_lo_latch);
-        self.bg_hi = (self.bg_hi & 0xFF00) | u16::from(self.pat_hi_latch);
-        self.at_lo = (self.at_lo & 0xFF00) | if self.at_latch & 1 != 0 { 0xFF } else { 0 };
-        self.at_hi = (self.at_hi & 0xFF00) | if self.at_latch & 2 != 0 { 0xFF } else { 0 };
-    }
-
-    #[inline]
     fn increment_coarse_x(&mut self) {
-        if self.v & 0x001F == 31 {
-            self.v &= !0x001F;
-            self.v ^= 0x0400;
-        } else {
-            self.v += 1;
-        }
+        self.v = coarse_x_incremented(self.v);
     }
 
     fn increment_y(&mut self) {
@@ -1085,9 +1153,10 @@ impl Ppu {
             let mut bg = 0u8;
             if self.mask & MASK_BG != 0 && (x >= 8 || self.mask & MASK_BG_LEFT != 0) {
                 let bit = 15 - u16::from(self.fine_x);
-                let p = (((self.bg_hi >> bit) & 1) << 1 | ((self.bg_lo >> bit) & 1)) as u8;
+                let b = &self.bg;
+                let p = (((b.bg_hi >> bit) & 1) << 1 | ((b.bg_lo >> bit) & 1)) as u8;
                 if p != 0 {
-                    let a = (((self.at_hi >> bit) & 1) << 1 | ((self.at_lo >> bit) & 1)) as u8;
+                    let a = (((b.at_hi >> bit) & 1) << 1 | ((b.at_lo >> bit) & 1)) as u8;
                     bg = (a << 2) | p;
                 }
             }
@@ -1468,18 +1537,26 @@ mod tests {
         assert!(full > 1000 && overflows > 1000, "{full} full lines, {overflows} overflows");
     }
 
-    /// The table-driven expansion against the per-bit formula, for every pattern byte pair.
+    /// The table-driven expansion against the per-bit formula, for every pattern byte pair,
+    /// and the colours the pair table gives those pixels.
     #[test]
     fn bg_pixels_match_the_per_bit_formula() {
+        let colors: [u16; 16] = std::array::from_fn(|i| 0x100 + i as u16 * 7);
+        let table = BgPairs::new(colors);
         for lo in 0..=255u8 {
             for hi in 0..=255u8 {
                 let (alo, ahi) = (lo.rotate_left(3) ^ hi, hi.wrapping_mul(29) ^ 0x5A);
-                let got = bg_pixels(lo, hi, alo, ahi).to_le_bytes();
+                let pixels = bg_pixels(lo, hi, alo, ahi);
+                let got = opaque_pixels(pixels).to_le_bytes();
+                let raw = pixels.to_le_bytes();
                 for (j, &g) in got.iter().enumerate() {
                     let bit = 7 - j;
                     let p = ((hi >> bit) & 1) << 1 | ((lo >> bit) & 1);
                     let want = if p == 0 { 0 } else { ((ahi >> bit) & 1) << 3 | ((alo >> bit) & 1) << 2 | p };
                     assert_eq!(g, want, "lo {lo:02X} hi {hi:02X} alo {alo:02X} ahi {ahi:02X} pixel {j}");
+                    let pair = table.pairs[usize::from(raw[j & !1] | raw[j | 1] << 4)];
+                    let color = if j & 1 == 0 { pair as u16 } else { (pair >> 16) as u16 };
+                    assert_eq!(color, colors[usize::from(want)], "colour of pixel {j}");
                 }
             }
         }
