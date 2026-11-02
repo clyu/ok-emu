@@ -216,6 +216,7 @@ impl Nes {
             (shown.clone(), shown)
         });
         b.ppu = state.ppu;
+        b.ppu.rebuild_after_load();
         b.ppu.set_frames(front, back);
         b.apu = state.apu;
         b.apu.rebuild_audio();

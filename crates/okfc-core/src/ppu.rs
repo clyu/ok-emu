@@ -624,6 +624,13 @@ impl Ppu {
         self.scanline < self.vblank_line || (self.scanline == self.vblank_line && self.dot < 2)
     }
 
+    /// Rebuild what deserialization skips but cannot recompute on its own: the current line's
+    /// sprite row, which is only drawn at dot 320. Without it, a state saved in the middle of
+    /// a line would lose that line's remaining sprites.
+    pub(crate) fn rebuild_after_load(&mut self) {
+        self.build_sprite_row();
+    }
+
     /// Validate deserialized state (array lengths).
     pub fn is_consistent(&self) -> bool {
         self.vram.len() == 0x1000 && self.oam.len() == 256
@@ -2021,5 +2028,18 @@ mod tests {
         assert_eq!(ppu.read_register(7, &mut m), 0xCD);
         // Horizontal mirroring: $2400 mirrors $2000.
         assert_eq!(ppu.peek_vram(&m, 0x2401), 0xCD);
+    }
+
+    #[test]
+    fn sprite_row_is_rebuilt_after_deserializing() {
+        let mut ppu = Ppu::new(&ConsoleRegion::Ntsc.params());
+        ppu.line_sprites[0] = SpriteSlot { x: 100, attr: 0x41, lo: 0xF0, hi: 0x0F, row: 0, tile: 0 };
+        ppu.line_sprite_count = 1;
+        ppu.line_has_sprite0 = true;
+        ppu.build_sprite_row();
+        let mut loaded: Ppu = postcard::from_bytes(&postcard::to_allocvec(&ppu).unwrap()).unwrap();
+        loaded.rebuild_after_load();
+        assert!(ppu.sprite_row.iter().any(|&p| p != 0));
+        assert_eq!(loaded.sprite_row, ppu.sprite_row);
     }
 }
