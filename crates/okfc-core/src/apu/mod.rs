@@ -16,6 +16,7 @@
 //! Reference: <https://www.nesdev.org/wiki/APU>
 
 pub mod blip;
+pub mod mmc5;
 
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +61,7 @@ const FRAME_CLOCKS: [[FrameClock; 6]; 2] = [
 
 // ---------------------------------------------------------------------- shared units
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Envelope {
     start: bool,
     looping: bool,
@@ -99,7 +100,7 @@ impl Envelope {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct LengthCounter {
     enabled: bool,
     halt: bool,
@@ -1046,6 +1047,16 @@ impl Apu {
         if self.samples.len() > MAX_BUFFERED_SAMPLES {
             let excess = self.samples.len() - MAX_BUFFERED_SAMPLES;
             self.samples.drain(..excess);
+        }
+    }
+
+    /// Add a change of the cartridge's audio output ([`mmc5::Mmc5Audio`]) at CPU cycle
+    /// `cycle`, which must not precede the start of the current audio frame: expansion audio
+    /// is run up to a cycle before the APU closes a frame there.
+    pub(crate) fn add_expansion_delta(&mut self, cycle: u64, delta: f32) {
+        let clock = cycle.saturating_sub(self.audio_frame_start);
+        if let Some(b) = self.blip.as_mut() {
+            b.add_delta(clock, delta);
         }
     }
 

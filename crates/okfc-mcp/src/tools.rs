@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use okfc_core::input::buttons;
-use okfc_core::mapper::Mapper;
+use okfc_core::mapper::mmc5::PrgWindow;
+use okfc_core::mapper::{Mapper, Mmc5, Nametable};
 use okfc_emu::views::{self, Image};
 use okfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, Until};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -141,7 +142,7 @@ fn ppu_json(emu: &Emulator) -> Value {
         "grayscale": p.mask & 0x01 != 0,
         "emphasis": p.mask >> 5,
         "scroll": { "x": scroll_x, "y": scroll_y },
-        "mirroring": format!("{:?}", emu.nes.bus.mapper.mirroring()),
+        "mirroring": mirroring_text(&emu.nes.bus.mapper),
     })
 }
 
@@ -227,12 +228,32 @@ fn status_json(s: &Session) -> Value {
     })
 }
 
+/// Where nametable `n` (0-3) of an MMC5 comes from.
+fn mmc5_nametable(m: &Mmc5, n: u16) -> String {
+    match m.nametable(n) {
+        Nametable::Ciram(page) => format!("ciram {page}"),
+        Nametable::Board if m.state().nametables >> (2 * n) & 3 == 2 => "exram".to_string(),
+        Nametable::Board => "fill".to_string(),
+    }
+}
+
+/// The nametable arrangement. The MMC5 maps each nametable to a CIRAM page, ExRAM or fill
+/// mode; arrangements that no standard mirroring describes list the four sources.
+fn mirroring_text(m: &Mapper) -> String {
+    if let Mapper::Mmc5(x) = m
+        && !matches!(x.state().nametables, 0x00 | 0x44 | 0x50 | 0x55)
+    {
+        return (0..4).map(|n| mmc5_nametable(x, n)).collect::<Vec<_>>().join(", ");
+    }
+    format!("{:?}", m.mirroring())
+}
+
 /// Board and its bank / IRQ registers.
 fn mapper_json(m: &Mapper) -> Value {
     let mut v = json!({
         "number": m.number(),
         "name": m.name(),
-        "mirroring": format!("{:?}", m.mirroring()),
+        "mirroring": mirroring_text(m),
         "irq_line": m.irq_line(),
     });
     match m {
@@ -268,6 +289,43 @@ fn mapper_json(m: &Mapper) -> Value {
                 "reload_pending": s.irq_reload,
                 "enabled": s.irq_enabled,
                 "asserted": s.irq_pending,
+            });
+        }
+        Mapper::Mmc5(x) => {
+            let s = x.state();
+            // 8 KiB windows at $6000, $8000, $A000, $C000 and $E000.
+            v["prg_windows"] = json!(
+                (0..5)
+                    .map(|slot| match x.prg_window(slot) {
+                        PrgWindow::Rom(bank) => format!("rom bank {bank}"),
+                        PrgWindow::Ram(Some(off)) => format!("ram {}", hex16(off as u16)),
+                        PrgWindow::Ram(None) => "open bus".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            );
+            v["prg_mode"] = json!(s.prg_mode);
+            v["prg_registers"] = json!(s.prg_banks.map(hex8));
+            v["prg_ram"] = json!(if s.prg_ram_protect == [2, 1] { "read/write" } else { "read-only" });
+            v["chr_mode"] = json!(s.chr_mode);
+            // $5120-$512B, with the $5130 bits latched at the write in bits 8-9.
+            v["chr_registers"] = json!(s.chr_banks);
+            v["chr_upper"] = json!(s.chr_upper);
+            v["exram_mode"] = json!(s.exram_mode);
+            v["nametables"] = json!((0..4).map(|n| mmc5_nametable(x, n)).collect::<Vec<_>>());
+            v["fill"] = json!({ "tile": hex8(s.fill_tile), "palette": s.fill_color });
+            v["split"] = json!({
+                "enabled": s.split_control & 0x80 != 0,
+                "side": if s.split_control & 0x40 != 0 { "right" } else { "left" },
+                "threshold": s.split_control & 0x1F,
+                "scroll": s.split_scroll,
+                "chr_bank": s.split_bank,
+            });
+            v["irq"] = json!({
+                "target": s.irq_target,
+                "enabled": s.irq_enabled,
+                "pending": s.irq_pending,
+                "in_frame": s.in_frame,
+                "scanline": s.scanline,
             });
         }
     }
@@ -345,7 +403,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM or 4 MMC3) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or 5 MMC5) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
@@ -357,7 +415,7 @@ impl OkfcServer {
                 "mapper": format!("{} ({})", emu.nes.bus.mapper.number(), emu.nes.bus.mapper.name()),
                 "prg_rom_bytes": MemSpace::PrgRom.size(&emu.nes),
                 "chr_bytes": MemSpace::Chr.size(&emu.nes),
-                "mirroring": format!("{:?}", emu.nes.bus.mapper.mirroring()),
+                "mirroring": mirroring_text(&emu.nes.bus.mapper),
                 "cheats_loaded": emu.cheats().len(),
             });
             let mut status = status_json(s);

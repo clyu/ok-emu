@@ -203,6 +203,14 @@ fn mmc3_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// An iNES MMC5 (mapper 5) image (so 64 KiB of PRG-RAM) with 128 KiB of patterned CHR-ROM.
+fn mmc5_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
 /// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
 fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
@@ -325,6 +333,53 @@ fn bank_switches_back_and_forth_keep_their_links() {
 
     let s = lockstep(&cart, 60, |_| 0, "bank switches back and forth");
     assert!(s.links < 64, "links redone after bank switches: {s:?}");
+}
+
+/// MMC5 code in PRG-RAM mapped at $8000: routines in two RAM banks are called alternately
+/// while the bank at $8000 switches under them, and rewritten through the other window onto
+/// the same RAM ($6000) between calls. Compiled code must follow both.
+#[test]
+fn mmc5_code_in_banked_prg_ram() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x10000];
+    #[rustfmt::skip]
+    let main = [
+        0xA9, 0x02, 0x8D, 0x02, 0x51, // E000 LDA #$02 / STA $5102
+        0xA9, 0x01, 0x8D, 0x03, 0x51, // E005 LDA #$01 / STA $5103   ; PRG-RAM writable
+        0xA2, 0x01,                   // E00A LDX #$01
+        0x8E, 0x13, 0x51,             // E00C STX $5113             ; copy routine X to RAM bank X
+        0xA0, 0x08,                   // E00F LDY #$08
+        0xB9, 0x00, 0xF0,             // E011 LDA $F000,Y
+        0x99, 0x00, 0x60,             // E014 STA $6000,Y
+        0x88, 0x10, 0xF7,             // E017 DEY / BPL $E011
+        0x8E, 0x01, 0x60,             // E01A STX $6001             ; INC $0300+X
+        0xCA, 0x10, 0xEC,             // E01D DEX / BPL $E00C
+        0xA2, 0x00,                   // E020 LDX #$00
+        0x8E, 0x14, 0x51,             // E022 STX $5114             ; RAM bank X at $8000
+        0x8E, 0x13, 0x51,             // E025 STX $5113             ; and at $6000
+        0x20, 0x00, 0x80,             // E028 JSR $8000
+        0xEE, 0x04, 0x60,             // E02B INC $6004             ; rewrite the LDA #n
+        0x8A, 0x49, 0x01, 0xAA,       // E02E TXA / EOR #$01 / TAX
+        0x4C, 0x22, 0xE0,             // E032 JMP $E022
+    ];
+    let last = 0xE000;
+    prg[last..last + main.len()].copy_from_slice(&main);
+    // $F000: INC $0300 / LDA #$00 / STA $0310,X / RTS (the copy patches the INC's address).
+    prg[last + 0x1000..last + 0x1009].copy_from_slice(&[0xEE, 0x00, 0x03, 0xA9, 0x00, 0x9D, 0x10, 0x03, 0x60]);
+    prg[0xFFFA..].copy_from_slice(&[0x00, 0xE0, 0x00, 0xE0, 0x00, 0xE0]);
+    let cart = mmc5_cart(&prg);
+    // The program does what it says: the routines take turns, each storing its constant,
+    // which goes up by one after every call. Stop at bank 0's third INC.
+    let mut nes = Nes::new(&cart).unwrap();
+    while nes.bus.peek(0x0300) < 3 {
+        nes.step();
+    }
+    assert_eq!(nes.bus.peek(0x0301), 2);
+    assert_eq!([nes.bus.peek(0x0310), nes.bus.peek(0x0311)], [1, 1], "constants after one rewrite");
+    let s = lockstep(&cart, 30, |_| 0, "MMC5 code in banked PRG-RAM");
+    assert!(s.self_modified > 0, "{s:?}");
 }
 
 /// Code in RAM that rewrites an instruction further down its own block, with a store and
@@ -487,6 +542,27 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&mmc1_cart(&prg, sorom), 4, |f| (f as u8).wrapping_mul(37), "random MMC1 program");
+    }
+
+    /// Random programs on a 64 KiB MMC5 board: stray writes reach its registers (PRG modes
+    /// with RAM at $8000-$DFFF, CHR banks, ExRAM, the split, the scanline IRQ, audio).
+    #[test]
+    fn random_mmc5_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xE000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        lockstep(&mmc5_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC5 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).

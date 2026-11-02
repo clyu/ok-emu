@@ -17,11 +17,17 @@
 //! Boards with a scanline counter clocked by PPU address line A12 (MMC3) also see every A12
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
+//!
+//! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
+//! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
+//! has audio channels. The PPU renders through its fetch functions directly (see
+//! [`mmc5::Mmc5`]); the console forwards the CPU accesses it listens to and runs its audio.
 
 pub mod cnrom;
 pub mod common;
 pub mod mmc1;
 pub mod mmc3;
+pub mod mmc5;
 pub mod nrom;
 pub mod uxrom;
 
@@ -31,12 +37,14 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::apu::mmc5::Mmc5Audio;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
 pub use cnrom::Cnrom;
 pub use mmc1::Mmc1;
 pub use mmc3::Mmc3;
+pub use mmc5::Mmc5;
 pub use nrom::Nrom;
 pub use uxrom::Uxrom;
 
@@ -63,6 +71,7 @@ pub enum MapperSnapshot {
     Mmc3 { state: mmc3::Mmc3State, chr_ram: Option<Vec<u8>> },
     Mmc1 { state: mmc1::Mmc1State, chr_ram: Option<Vec<u8>> },
     Cnrom { bank: u32, chr_ram: Option<Vec<u8>> },
+    Mmc5 { state: Box<mmc5::Mmc5State>, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -76,6 +85,40 @@ pub struct A12Forecast {
     pub min_low: u64,
     /// Counted rises until the IRQ asserts (at least 1).
     pub clocks: u32,
+}
+
+/// What the PPU needs to predict the IRQ of a board that counts rendered lines (MMC5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanlineForecast {
+    /// The board's "in frame" flag, valid only if the PPU has not been idle since `last_read`.
+    pub in_frame: bool,
+    /// PPU dot of the board's last PPU read.
+    pub last_read: u64,
+    /// A gap of this many dots without reads leaves the frame.
+    pub idle_dots: u64,
+    /// Lines counted in this frame.
+    pub count: u8,
+    /// The IRQ is raised when the count reaches this value (never 0).
+    pub target: u8,
+}
+
+/// How a board's IRQ depends on the PPU, for the console to predict it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqForecast {
+    /// Counter clocked by PPU address line A12 (MMC3).
+    A12(A12Forecast),
+    /// Counter of rendered lines (MMC5).
+    Scanline(ScanlineForecast),
+}
+
+/// Where one of the four nametables ($2000, $2400, $2800, $2C00) lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nametable {
+    /// A 1 KiB page of the PPU's nametable RAM: CIRAM page 0 or 1, or pages 2-3 that
+    /// four-screen boards add.
+    Ciram(u8),
+    /// Memory of the board ([`Mapper::nt_read`], [`Mapper::nt_write`]).
+    Board,
 }
 
 /// The pattern tables as the PPU currently sees them: the CHR memory and the offset of each
@@ -102,6 +145,8 @@ pub enum Mapper {
     Uxrom(Uxrom),
     Cnrom(Cnrom),
     Mmc3(Mmc3),
+    /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
+    Mmc5(Box<Mmc5>),
 }
 
 macro_rules! dispatch {
@@ -112,6 +157,7 @@ macro_rules! dispatch {
             Mapper::Uxrom($m) => $body,
             Mapper::Cnrom($m) => $body,
             Mapper::Mmc3($m) => $body,
+            Mapper::Mmc5($m) => $body,
         }
     };
 }
@@ -125,6 +171,7 @@ impl Mapper {
             2 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
             3 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
+            5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             n => Err(MapperError::Unsupported(n)),
         }
     }
@@ -142,6 +189,23 @@ impl Mapper {
     /// Reset the registers to their power-on state; the caller re-applies the mappings.
     pub fn power_on(&mut self) {
         dispatch!(self, m => m.power_on())
+    }
+
+    /// The console's reset button. Only boards that notice it (MMC5) reset registers; the
+    /// caller re-applies the mappings.
+    pub fn reset(&mut self) {
+        if let Mapper::Mmc5(m) = self {
+            m.reset();
+        }
+    }
+
+    /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
+    /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own.
+    pub fn prg_ram_size(&self, header_total: usize) -> usize {
+        match self {
+            Mapper::Mmc5(m) => m.prg_ram_size(),
+            _ => header_total,
+        }
     }
 
     /// (Re)apply the CPU-side memory mappings for $6000–$FFFF to the arena.
@@ -173,11 +237,11 @@ impl Mapper {
 
     /// The pattern tables as currently banked, for reading without a dispatch per fetch.
     ///
-    /// It stays valid until the CPU next writes to the board: pattern reads of the supported
-    /// boards have no side effects, and their CHR banks only change on CPU writes (A12 only
-    /// clocks the MMC3's IRQ counter). The batched scanline renderer, during which the CPU
-    /// does not run, relies on this. A board whose reads switch banks (MMC2's latches) would
-    /// need the renderer to handle it.
+    /// It stays valid until the CPU next writes to the board: pattern reads of these boards
+    /// have no side effects, and their CHR banks only change on CPU writes (A12 only clocks
+    /// the MMC3's IRQ counter). The batched scanline renderer, during which the CPU does not
+    /// run, relies on this. The MMC5, whose banks depend on what is fetched, renders through
+    /// its own fetch functions instead; for it this is the view of $2007 accesses.
     #[inline]
     pub fn chr_view(&self) -> ChrView<'_> {
         dispatch!(self, m => m.chr_view())
@@ -208,9 +272,41 @@ impl Mapper {
         dispatch!(self, m => m.chr_len())
     }
 
-    /// Current nametable mirroring.
+    /// Current nametable mirroring (for the MMC5, the closest standard arrangement; see
+    /// [`Mapper::nametable`]).
     pub fn mirroring(&self) -> Mirroring {
         dispatch!(self, m => m.mirroring())
+    }
+
+    /// Where nametable `table` (0-3) lives.
+    #[inline]
+    pub fn nametable(&self, table: u16) -> Nametable {
+        if let Mapper::Mmc5(m) = self {
+            return m.nametable(table);
+        }
+        let table = table & 3;
+        Nametable::Ciram(match self.mirroring() {
+            Mirroring::Horizontal => (table >> 1) as u8,
+            Mirroring::Vertical => (table & 1) as u8,
+            Mirroring::SingleScreenLow => 0,
+            Mirroring::SingleScreenHigh => 1,
+            Mirroring::FourScreen => table as u8,
+        })
+    }
+
+    /// Read of a nametable byte ($2000-$2FFF) that [`Mapper::nametable`] says the board holds.
+    pub fn nt_read(&self, addr: u16) -> u8 {
+        match self {
+            Mapper::Mmc5(m) => m.nt_read(addr),
+            _ => 0,
+        }
+    }
+
+    /// PPU write to a nametable that [`Mapper::nametable`] says the board holds.
+    pub fn nt_write(&mut self, addr: u16, value: u8) {
+        if let Mapper::Mmc5(m) = self {
+            m.nt_write(addr, value);
+        }
     }
 
     /// Mapper IRQ output level.
@@ -228,7 +324,64 @@ impl Mapper {
             Mapper::Mmc1(m) => m.write_reaches_ppu(addr, value),
             Mapper::Cnrom(m) => m.write_reaches_ppu(addr),
             Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
+            Mapper::Mmc5(m) => m.write_reaches_ppu(addr),
             _ => false,
+        }
+    }
+
+    /// Does a CPU read of `addr` in the board's area depend on the PPU's progress (the MMC5's
+    /// IRQ status)? The PPU is caught up before such reads.
+    #[inline]
+    pub fn read_reaches_ppu(&self, addr: u16) -> bool {
+        match self {
+            Mapper::Mmc5(m) => m.read_reaches_ppu(addr),
+            _ => false,
+        }
+    }
+
+    /// The PPU has been caught up to dot `dot` for a CPU access to the board.
+    pub fn sync_ppu_bus(&mut self, dot: u64) {
+        if let Mapper::Mmc5(m) = self {
+            m.sync_ppu_bus(dot);
+        }
+    }
+
+    /// A CPU write to a PPU register, which boards that listen on the CPU bus hear (the PPU
+    /// has been caught up to it).
+    #[inline]
+    pub fn ppu_register_write(&mut self, addr: u16, value: u8) {
+        if let Mapper::Mmc5(m) = self {
+            m.ppu_register_write(addr, value);
+        }
+    }
+
+    /// Does the board want to know when the CPU fetches the NMI vector?
+    #[inline(always)]
+    pub fn watches_nmi_vector(&self) -> bool {
+        matches!(self, Mapper::Mmc5(_))
+    }
+
+    /// The CPU fetches the NMI vector (the PPU has been caught up to it).
+    pub fn nmi_vector_read(&mut self) {
+        if let Mapper::Mmc5(m) = self {
+            m.nmi_vector_read();
+        }
+    }
+
+    /// The board's audio channels, if it has any.
+    #[inline]
+    pub fn audio(&mut self) -> Option<&mut Mmc5Audio> {
+        match self {
+            Mapper::Mmc5(m) => Some(m.audio()),
+            _ => None,
+        }
+    }
+
+    /// The board's audio channels, read-only.
+    pub fn audio_ref(&self) -> Option<&Mmc5Audio> {
+        match self {
+            Mapper::Mmc5(m) => Some(m.audio_ref()),
+            _ => None,
         }
     }
 
@@ -255,12 +408,28 @@ impl Mapper {
         }
     }
 
+    /// Does the board have an IRQ that the PPU's progress raises?
+    #[inline(always)]
+    pub fn forecasts_irq(&self) -> bool {
+        matches!(self, Mapper::Mmc3(_) | Mapper::Mmc5(_))
+    }
+
+    /// How the board's IRQ depends on the PPU; `None` if the PPU cannot raise it now.
+    pub fn irq_forecast(&self) -> Option<IrqForecast> {
+        match self {
+            Mapper::Mmc3(m) => m.a12_forecast().map(IrqForecast::A12),
+            Mapper::Mmc5(m) => m.scanline_forecast().map(IrqForecast::Scanline),
+            _ => None,
+        }
+    }
+
     /// Bytes of the PRG-RAM region that the cartridge battery keeps while the console is off,
     /// given the header's PRG-NVRAM size. NES 2.0 only gives the sizes; which RAM the battery
     /// backs on boards with both is a property of the board.
     pub fn battery_prg_ram(&self, nvram: usize) -> Range<usize> {
         match self {
             Mapper::Mmc1(m) => m.battery_prg_ram(nvram),
+            Mapper::Mmc5(m) => m.battery_prg_ram(),
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,
         }

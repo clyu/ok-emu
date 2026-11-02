@@ -71,8 +71,8 @@ impl Cpu {
         self.push(bus, p);
         self.p |= FLAG_I;
         let vector = if nmi { VECTOR_NMI } else { VECTOR_IRQ };
-        let lo = self.read(bus, vector);
-        let hi = self.read(bus, vector + 1);
+        let lo = self.read_vector(bus, vector);
+        let hi = self.read_vector(bus, vector + 1);
         self.pc = u16::from_le_bytes([lo, hi]);
     }
 
@@ -522,8 +522,8 @@ impl Cpu {
                 self.push(bus, p);
                 self.p |= FLAG_I;
                 let vector = if nmi { VECTOR_NMI } else { VECTOR_IRQ };
-                let lo = self.read(bus, vector);
-                let hi = self.read(bus, vector + 1);
+                let lo = self.read_vector(bus, vector);
+                let hi = self.read_vector(bus, vector + 1);
                 self.pc = u16::from_le_bytes([lo, hi]);
                 // The first handler instruction always runs before another NMI is taken.
                 self.prev_nmi_pending = false;

@@ -7,13 +7,14 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::apu::Apu;
+use crate::apu::mmc5::Mmc5Audio;
 use crate::arena::{ATTR_READ, ATTR_WRITE, Access, Arena, ArenaLayout, GUEST_PAGE_SHIFT, Region};
 use crate::cart::Cartridge;
 use crate::clock::{Clock, ConsoleRegion, TimingParams};
 use crate::cpu::disasm::nestest_line;
-use crate::cpu::{Cpu, CpuBus};
+use crate::cpu::{Cpu, CpuBus, VECTOR_NMI};
 use crate::input::Controllers;
-use crate::mapper::{A12Forecast, Mapper, MapperError};
+use crate::mapper::{A12Forecast, IrqForecast, Mapper, MapperError};
 use crate::ppu::{A12Inputs, Ppu};
 use crate::sched::{EventKind, NEVER, Scheduler};
 
@@ -202,7 +203,7 @@ impl SysBus {
     }
 
     /// Schedule the next PPU event: vblank start/end, or the dot at which the mapper's
-    /// A12-clocked IRQ will fire if that comes first.
+    /// PPU-clocked IRQ will fire if that comes first.
     fn schedule_ppu(&mut self) {
         // A catch-up for a CPU access in this cycle may have passed vblank start before its
         // event was serviced: keep an event due now, so the frame still completes at the end
@@ -217,14 +218,18 @@ impl SysBus {
         self.sched.schedule(EventKind::Ppu, t + PPU_OFFSET);
     }
 
-    /// PPU time at which the mapper's A12-clocked IRQ will fire, if before `horizon`.
+    /// PPU time at which the mapper's PPU-clocked IRQ will fire, if before `horizon`.
     ///
-    /// Forecasting replays up to a frame of fetches, while schedule requests are frequent
-    /// (every PPU register write), so the result is cached. It is an absolute time, so it
-    /// stays valid as long as the board's counter and A12 state, the relevant PPU registers
-    /// and the horizon are unchanged.
+    /// Forecasting an A12-clocked counter replays up to a frame of fetches, while schedule
+    /// requests are frequent (every PPU register write), so the result is cached. It is an
+    /// absolute time, so it stays valid as long as the board's counter and A12 state, the
+    /// relevant PPU registers and the horizon are unchanged. A line counter's forecast is a
+    /// few comparisons.
     fn mapper_irq_time(&mut self, horizon: u64) -> Option<u64> {
-        let board = self.mapper.a12_forecast()?;
+        let board = match self.mapper.irq_forecast()? {
+            IrqForecast::A12(board) => board,
+            IrqForecast::Scanline(f) => return self.ppu.scanline_irq_time(&f, horizon),
+        };
         let key = IrqForecastKey { board, ppu: self.ppu.a12_forecast_inputs(), horizon };
         if let Some((cached, t)) = self.irq_forecast
             && cached == key
@@ -238,7 +243,7 @@ impl SysBus {
 
     /// Recompute the PPU event after something changed that a mapper IRQ forecast depends on.
     fn reschedule_for_mapper(&mut self) {
-        if self.mapper.watches_a12() {
+        if self.mapper.forecasts_irq() {
             self.schedule_ppu();
             self.refresh_deadline();
         }
@@ -255,6 +260,16 @@ impl SysBus {
     /// Forget the cached mapper IRQ forecast (the PPU or the mapper state was replaced).
     pub(crate) fn invalidate_irq_forecast(&mut self) {
         self.irq_forecast = None;
+    }
+
+    /// Run the APU and the cartridge's audio channels up to `target` CPU cycles. The
+    /// cartridge goes first: the APU may close an audio frame on the way, and the cartridge's
+    /// changes before that point belong in it.
+    fn run_audio(&mut self, target: u64) {
+        if let Some(audio) = self.mapper.audio() {
+            audio.run_until(target, &mut self.apu);
+        }
+        self.apu.run_until(target);
     }
 
     fn schedule_apu(&mut self) {
@@ -282,7 +297,7 @@ impl SysBus {
                     if self.ppu.frame_ready {
                         self.ppu.frame_ready = false;
                         self.frame_done = true;
-                        self.apu.run_until(self.clock.cpu_cycles);
+                        self.run_audio(self.clock.cpu_cycles);
                         self.apu.end_audio_frame();
                     }
                     self.schedule_ppu();
@@ -382,7 +397,7 @@ impl SysBus {
     /// Memory (RAM, PRG-RAM, PRG-ROM, mapper areas) reached through the slow path.
     fn read_backed(&mut self, addr: u16) -> u8 {
         if addr >= 0x4020
-            && let Some(v) = self.mapper.cpu_read(addr)
+            && let Some(v) = self.mapper_read(addr)
         {
             return v;
         }
@@ -392,6 +407,31 @@ impl SysBus {
         }
         let Some(v) = self.arena.peek(addr) else { return self.open_bus };
         if patched_page { self.apply_patches(addr, v) } else { v }
+    }
+
+    /// CPU read of the board's registers or memory ($4020-$FFFF) that fastmem did not serve;
+    /// `None` for open bus or memory behind the arena.
+    fn mapper_read(&mut self, addr: u16) -> Option<u8> {
+        if let Some(audio) = self.mapper.audio()
+            && Mmc5Audio::is_register(addr)
+        {
+            // Like the APU's: the current cycle is processed before the access.
+            audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
+            return audio.read(addr);
+        }
+        if !self.mapper.read_reaches_ppu(addr) {
+            return self.mapper.cpu_read(addr);
+        }
+        let t = self.access_time(false);
+        self.ppu.run_until(t, &mut self.mapper);
+        self.mapper.sync_ppu_bus(self.ppu.dot_clock());
+        let before = self.mapper.irq_forecast();
+        let v = self.mapper.cpu_read(addr);
+        if self.mapper.irq_forecast() != before {
+            self.schedule_ppu();
+            self.refresh_deadline();
+        }
+        v
     }
 
     fn apply_patches(&self, addr: u16, v: u8) -> u8 {
@@ -406,6 +446,10 @@ impl SysBus {
                 let t = self.access_time(true);
                 self.ppu.run_until(t, &mut self.mapper);
                 self.ppu.write_register(addr, value, &mut self.mapper);
+                if addr <= 0x2001 {
+                    // The MMC5 listens to $2000 and $2001 (not their mirrors) on the CPU bus.
+                    self.mapper.ppu_register_write(addr, value);
+                }
                 self.schedule_ppu();
                 self.refresh_deadline();
             }
@@ -421,16 +465,22 @@ impl SysBus {
             _ => {
                 if self.arena.access(addr) == Access::ReadWrite {
                     self.arena.poke(addr, value);
+                } else if let Some(audio) = self.mapper.audio()
+                    && Mmc5Audio::is_register(addr)
+                {
+                    audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
+                    audio.write(addr, value, &mut self.apu);
                 } else if self.mapper.write_reaches_ppu(addr, value) {
                     // CHR banks, mirroring and the IRQ counter act on the PPU side: bring the
                     // PPU up to this write under the old register values first.
                     let t = self.access_time(true);
                     self.ppu.run_until(t, &mut self.mapper);
-                    let before = self.mapper.a12_forecast();
+                    self.mapper.sync_ppu_bus(self.ppu.dot_clock());
+                    let before = self.mapper.irq_forecast();
                     self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
                     // The scheduled IRQ forecast stays valid unless the write changed its
                     // inputs (bank and mirroring writes do not).
-                    if self.mapper.a12_forecast() != before {
+                    if self.mapper.irq_forecast() != before {
                         self.schedule_ppu();
                         self.refresh_deadline();
                     }
@@ -465,7 +515,11 @@ impl SysBus {
             _ => match self.arena.peek(addr) {
                 Some(v) if self.patch_pages & (1 << (addr >> GUEST_PAGE_SHIFT)) != 0 => self.apply_patches(addr, v),
                 Some(v) => v,
-                None => self.mapper.cpu_peek(addr).unwrap_or(self.open_bus),
+                None => match self.mapper.audio_ref() {
+                    Some(audio) if Mmc5Audio::is_register(addr) => audio.peek(addr),
+                    _ => self.mapper.cpu_peek(addr),
+                }
+                .unwrap_or(self.open_bus),
             },
         }
     }
@@ -498,6 +552,18 @@ impl CpuBus for SysBus {
         if self.oam_dma_page.is_some() {
             self.run_pending_dma();
         }
+    }
+
+    fn read_vector(&mut self, addr: u16) -> u8 {
+        if addr & !1 == VECTOR_NMI && self.mapper.watches_nmi_vector() {
+            // The board resets its frame state; its reads before this belong to the old one.
+            let t = self.access_time(false);
+            self.ppu.run_until(t, &mut self.mapper);
+            self.mapper.nmi_vector_read();
+            self.schedule_ppu();
+            self.refresh_deadline();
+        }
+        self.read(addr)
     }
 
     fn peek(&self, addr: u16) -> u8 {
@@ -534,7 +600,7 @@ impl Nes {
         let battery_ram = mapper.battery_prg_ram(cart.header.prg_nvram_size);
         let mut arena = Arena::new(ArenaLayout {
             ram: RAM_SIZE,
-            prg_ram: cart.header.total_prg_ram(),
+            prg_ram: mapper.prg_ram_size(cart.header.total_prg_ram()),
             prg_rom: cart.prg_rom.len(),
         })?;
         arena.region_load(Region::PrgRom, &cart.prg_rom);
@@ -645,6 +711,9 @@ impl Nes {
     pub fn reset(&mut self) {
         let b = &mut self.bus;
         b.sync_ppu();
+        b.mapper.reset();
+        // Only fails if the host refuses to mmap; nothing sensible to recover.
+        b.mapper.apply_mappings(&mut b.arena).expect("remapping the cartridge at reset failed");
         b.ppu.reset();
         b.apu.run_until(b.clock.cpu_cycles);
         b.apu.reset();

@@ -45,6 +45,11 @@ pub trait CpuBus {
     fn write(&mut self, addr: u16, value: u8);
     /// Side-effect-free read used by debuggers and tracers.
     fn peek(&self, addr: u16) -> u8;
+    /// Read cycle of an interrupt vector byte, in an interrupt sequence or BRK. Boards that
+    /// watch for the NMI vector fetch (MMC5) hear it here.
+    fn read_vector(&mut self, addr: u16) -> u8 {
+        self.read(addr)
+    }
     /// Level of the NMI input (true = asserted). Sampled at the end of every cycle.
     fn nmi_line(&self) -> bool {
         false
@@ -161,6 +166,14 @@ impl Cpu {
     #[inline(always)]
     pub(crate) fn read<B: CpuBus>(&mut self, bus: &mut B, addr: u16) -> u8 {
         let v = bus.read(addr);
+        self.end_cycle(bus);
+        v
+    }
+
+    /// [`Cpu::read`] of an interrupt vector byte ([`CpuBus::read_vector`]).
+    #[inline(always)]
+    pub(crate) fn read_vector<B: CpuBus>(&mut self, bus: &mut B, addr: u16) -> u8 {
+        let v = bus.read_vector(addr);
         self.end_cycle(bus);
         v
     }

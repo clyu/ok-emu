@@ -35,7 +35,7 @@ SUITES=(
 )
 # Suites without the $6000 result protocol. They are only used for equivalence tests
 # (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only images for supported
-# mappers (0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3) are kept.
+# mappers (0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -47,6 +47,10 @@ VISUAL=(
   other
   MMC1_A12
   scrolltest
+  # MMC5: code running from ExRAM, and CHR banking (8x16 sprites, $2007 reads, ExRAM modes).
+  exram
+  mmc5test
+  mmc5test_v2
 )
 
 TMP="$(mktemp -d)"
@@ -70,7 +74,7 @@ for suite in "${VISUAL[@]}"; do
     [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
-    if (( mapper <= 4 )); then
+    if (( mapper <= 5 )); then
       cp "$rom" "$DEST/visual/$suite/"
     fi
   done
