@@ -18,6 +18,7 @@
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 
+pub mod cnrom;
 pub mod common;
 pub mod mmc1;
 pub mod mmc3;
@@ -33,6 +34,7 @@ use thiserror::Error;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
+pub use cnrom::Cnrom;
 pub use mmc1::Mmc1;
 pub use mmc3::Mmc3;
 pub use nrom::Nrom;
@@ -60,6 +62,7 @@ pub enum MapperSnapshot {
     Uxrom { bank: u32, chr_ram: Option<Vec<u8>> },
     Mmc3 { state: mmc3::Mmc3State, chr_ram: Option<Vec<u8>> },
     Mmc1 { state: mmc1::Mmc1State, chr_ram: Option<Vec<u8>> },
+    Cnrom { bank: u32, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -97,6 +100,7 @@ pub enum Mapper {
     Nrom(Nrom),
     Mmc1(Mmc1),
     Uxrom(Uxrom),
+    Cnrom(Cnrom),
     Mmc3(Mmc3),
 }
 
@@ -106,6 +110,7 @@ macro_rules! dispatch {
             Mapper::Nrom($m) => $body,
             Mapper::Mmc1($m) => $body,
             Mapper::Uxrom($m) => $body,
+            Mapper::Cnrom($m) => $body,
             Mapper::Mmc3($m) => $body,
         }
     };
@@ -118,6 +123,7 @@ impl Mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
             1 => Ok(Mapper::Mmc1(Mmc1::new(cart)?)),
             2 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
+            3 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
@@ -220,6 +226,7 @@ impl Mapper {
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
         match self {
             Mapper::Mmc1(m) => m.write_reaches_ppu(addr, value),
+            Mapper::Cnrom(m) => m.write_reaches_ppu(addr),
             Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
             _ => false,
         }

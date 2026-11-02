@@ -186,6 +186,15 @@ fn uxrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 CNROM (mapper 3) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks).
+fn cnrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x31, 0x08, submapper << 4, 0, 0, 0];
+    img.extend_from_slice(&[0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 13) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// An iNES MMC3 (mapper 4) image with 8 KiB PRG-RAM and 32 KiB of patterned CHR-ROM.
 fn mmc3_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -411,6 +420,29 @@ proptest! {
         prg[0xFFFD] = (reset >> 8) as u8;
         let cart = uxrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random UxROM program");
+    }
+
+    /// Random programs on a 32 KiB CNROM board: stray writes to $8000-$FFFF switch CHR banks
+    /// while the PPU renders, with and without bus conflicts.
+    #[test]
+    fn random_cnrom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x8000),
+        reset in 0x8000u16..0xFFF0,
+        conflicts in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = cnrom_cart(&prg, if conflicts { 2 } else { 0 });
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random CNROM program");
     }
 
     /// Random programs on a 64 KiB MMC3 board: stray writes switch PRG/CHR banks under

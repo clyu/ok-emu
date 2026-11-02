@@ -22,6 +22,8 @@ SUITES=(
   apu_reset
   sprdma_and_dmc_dma
   mmc3_test_2/rom_singles
+  # CNROM: reads CHR through $2007 across CHR bank switches.
+  ppu_read_buffer
   # The combined multi-test ROMs of the suites above run every test in one MMC1 image, which
   # switches PRG banks between the tests.
   instr_test-v5
@@ -33,7 +35,7 @@ SUITES=(
 )
 # Suites without the $6000 result protocol. They are only used for equivalence tests
 # (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only images for supported
-# mappers (0 NROM, 1 MMC1, 2 UxROM, 4 MMC3) are kept.
+# mappers (0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -68,7 +70,7 @@ for suite in "${VISUAL[@]}"; do
     [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
-    if (( mapper <= 2 || mapper == 4 )); then
+    if (( mapper <= 4 )); then
       cp "$rom" "$DEST/visual/$suite/"
     fi
   done
