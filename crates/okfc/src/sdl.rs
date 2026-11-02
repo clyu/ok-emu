@@ -9,10 +9,16 @@ use okfc_gfx::ash::{self, vk};
 use sdl3_sys::audio::*;
 use sdl3_sys::error::SDL_GetError;
 use sdl3_sys::events::{SDL_Event, SDL_PollEvent};
-use sdl3_sys::gamepad::{SDL_CloseGamepad, SDL_Gamepad, SDL_GetGamepadName, SDL_OpenGamepad};
-use sdl3_sys::hints::SDL_SetHint;
+use sdl3_sys::gamepad::{
+    SDL_AddGamepadMapping, SDL_CloseGamepad, SDL_Gamepad, SDL_GetGamepadMappingForGUID, SDL_GetGamepadMappingForID,
+    SDL_GetGamepadName, SDL_OpenGamepad,
+};
+use sdl3_sys::guid::SDL_GUID;
+use sdl3_sys::hints::{SDL_GetHint, SDL_SetHint};
 use sdl3_sys::init::*;
-use sdl3_sys::joystick::SDL_JoystickID;
+use sdl3_sys::joystick::{SDL_GetJoystickGUIDForID, SDL_GetJoystickNameForID, SDL_JoystickID};
+use sdl3_sys::platform::SDL_GetPlatform;
+use sdl3_sys::stdinc::SDL_free;
 use sdl3_sys::video::*;
 use sdl3_sys::vulkan::{SDL_Vulkan_CreateSurface, SDL_Vulkan_GetInstanceExtensions};
 
@@ -152,6 +158,62 @@ impl Drop for Window {
         // SAFETY: the window is owned by self.
         unsafe { SDL_DestroyWindow(self.raw) };
     }
+}
+
+/// Value of an SDL hint; unset hints fall back to the environment variable of the same name.
+pub fn hint(name: &CStr) -> Option<String> {
+    // SAFETY: valid C string; the result is copied before the hint can change.
+    let p = unsafe { SDL_GetHint(name.as_ptr()) };
+    Some(c_string_or(p, "")).filter(|s| !s.is_empty())
+}
+
+/// Platform name as used by `platform:` fields of gamepad mappings (e.g. "Linux").
+pub fn platform() -> String {
+    // SAFETY: returns a static string.
+    c_string_or(unsafe { SDL_GetPlatform() }, "")
+}
+
+/// Name of a connected joystick (gamepad or not).
+pub fn joystick_name(id: SDL_JoystickID) -> String {
+    // SAFETY: SDL validates the id; the name may be NULL.
+    c_string_or(unsafe { SDL_GetJoystickNameForID(id) }, "joystick")
+}
+
+/// GUID of a connected joystick (all zero for an invalid id).
+pub fn joystick_guid(id: SDL_JoystickID) -> [u8; 16] {
+    // SAFETY: SDL validates the id.
+    unsafe { SDL_GetJoystickGUIDForID(id) }.data
+}
+
+/// Copy and free a string SDL allocated for us.
+fn take_sdl_string(p: *mut c_char) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    let s = c_string_or(p, "");
+    // SAFETY: allocated by SDL and no longer used.
+    unsafe { SDL_free(p.cast()) };
+    Some(s)
+}
+
+/// The mapping SDL uses for a joystick, as `GUID,name,mapping`.
+pub fn gamepad_mapping(id: SDL_JoystickID) -> Option<String> {
+    // SAFETY: SDL validates the id; the result is NULL or a string we must free.
+    take_sdl_string(unsafe { SDL_GetGamepadMappingForID(id) })
+}
+
+/// The mapping SDL has for joysticks with this GUID, as `GUID,name,mapping`.
+pub fn gamepad_mapping_for_guid(guid: [u8; 16]) -> Option<String> {
+    // SAFETY: plain value argument; the result is NULL or a string we must free.
+    take_sdl_string(unsafe { SDL_GetGamepadMappingForGUID(SDL_GUID { data: guid }) })
+}
+
+/// Add one gamepad mapping (`GUID,name,mapping`). SDL sends `SDL_EVENT_GAMEPAD_ADDED` for
+/// connected joysticks that become gamepads through it.
+pub fn add_gamepad_mapping(mapping: &str) -> Result<(), String> {
+    let c = CString::new(mapping).map_err(|_| "mapping contains a NUL byte".to_owned())?;
+    // SAFETY: valid C string.
+    if unsafe { SDL_AddGamepadMapping(c.as_ptr()) } < 0 { Err(error()) } else { Ok(()) }
 }
 
 /// An open gamepad.

@@ -2,6 +2,7 @@
 
 mod app;
 mod emu_thread;
+mod gamepad_db;
 mod headless;
 mod input;
 mod sdl;
@@ -87,6 +88,12 @@ enum Command {
         count: u64,
     },
     /// Run a ROM (in a window unless --headless).
+    ///
+    /// Gamepads use the mapping from SDL_GAMECONTROLLERCONFIG or SDL_GAMECONTROLLERCONFIG_FILE,
+    /// else SDL's built-in one. Controllers SDL does not know (or only guesses a mapping for)
+    /// are looked up in $XDG_CONFIG_HOME/okfc/gamecontrollerdb.txt (from
+    /// https://github.com/mdqinc/SDL_GameControllerDB). RUST_LOG=info logs the mapping each
+    /// gamepad uses.
     Run {
         /// iNES / NES 2.0 ROM file (optional with --mcp: load one with the load_rom tool).
         rom: Option<PathBuf>,
@@ -184,7 +191,13 @@ fn serve_headless(
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            // Warnings are shown by default: they explain problems the user can fix (e.g. a
+            // gamepad without a mapping).
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing_subscriber::filter::LevelFilter::WARN.into())
+                .from_env_lossy(),
+        )
         .with_writer(std::io::stderr)
         .init();
 

@@ -17,6 +17,7 @@ use sdl3_sys::keycode::{SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT};
 use sdl3_sys::scancode::*;
 
 use crate::emu_thread::{Command, EmuThread, Shared};
+use crate::gamepad_db::GamepadDb;
 use crate::input::InputState;
 use crate::sdl::{AudioOut, Gamepad, Sdl, Window};
 use okfc_emu::{EngineKind, Session};
@@ -118,6 +119,7 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
 
     let mut input = InputState::default();
     let mut pads: Vec<Gamepad> = Vec::new();
+    let mut gamepad_db = GamepadDb::new();
     let mut frame = vec![0u16; WIDTH * HEIGHT];
     let mut seq = 0u64;
     let mut redraw = true;
@@ -165,12 +167,27 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
                         _ => {}
                     }
                 }
+                SDL_EVENT_JOYSTICK_ADDED => {
+                    // SAFETY: joystick device events carry a device event.
+                    let id = unsafe { ev.jdevice.which };
+                    gamepad_db.check(id);
+                }
                 SDL_EVENT_GAMEPAD_ADDED => {
                     // SAFETY: gamepad device events carry a device event.
                     let id = unsafe { ev.gdevice.which };
+                    gamepad_db.check(id);
+                    // SDL sends this twice for a hotplugged device whose mapping it guesses.
+                    if pads.iter().any(|p| p.id == id) {
+                        continue;
+                    }
                     if let Some(pad) = Gamepad::open(id) {
                         let port = input.pad_added(id);
-                        tracing::info!("gamepad \"{}\" → controller {}", pad.name(), port + 1);
+                        tracing::info!(
+                            "gamepad \"{}\" → controller {} (mapping: {})",
+                            pad.name(),
+                            port + 1,
+                            gamepad_db.source(id)
+                        );
                         pads.push(pad);
                     }
                 }
