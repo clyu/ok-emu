@@ -30,7 +30,7 @@ pub use engine::{Engine, EngineKind};
 pub use memory::{Filter, MemSearch, MemSpace, ValueType, Watch};
 pub use movie::{MovieMode, MovieStatus};
 pub use okfc_jit::{BlockInfo, JitStats};
-pub use session::{Held, Playback, Session, Until};
+pub use session::{DisplayInfo, Held, Playback, Session, Until};
 
 /// Facade errors.
 #[derive(Debug, Error)]

@@ -40,6 +40,18 @@ pub struct Playback {
     pub cheats_match: bool,
 }
 
+/// How the window frontend shows the picture, so that remote tools can report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DisplayInfo {
+    /// Name of the Vulkan device.
+    pub device: String,
+    /// Present mode of the current swapchain (`fifo`, `mailbox` or `immediate`); `None`
+    /// while there is none, e.g. while the window has been minimized since it opened.
+    pub present_mode: Option<String>,
+    /// Present mode asked for. The swapchain uses FIFO when the surface lacks it.
+    pub requested_present_mode: String,
+}
+
 /// Cycles below which `run_until(Cycle)` switches from whole frames to single instructions.
 const FINE_STEP_CYCLES: u64 = 40_000;
 
@@ -66,6 +78,8 @@ pub struct Session {
     pub generation: u64,
     /// The movie last recorded or played with the loaded ROM.
     pub last_movie: Option<PathBuf>,
+    /// Set by the window frontend; `None` when headless.
+    pub display: Option<DisplayInfo>,
     /// Battery-backed RAM as last read from or written to the save file; empty if the
     /// cartridge has none.
     battery_saved: Vec<u8>,
@@ -87,6 +101,7 @@ impl Session {
             data_dir,
             generation: 0,
             last_movie: None,
+            display: None,
             battery_saved: Vec::new(),
             movie: None,
         }

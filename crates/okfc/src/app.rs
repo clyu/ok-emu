@@ -20,7 +20,7 @@ use crate::emu_thread::{Command, EmuThread, Shared};
 use crate::gamepad_db::GamepadDb;
 use crate::input::InputState;
 use crate::sdl::{AudioOut, Gamepad, Sdl, Window};
-use okfc_emu::{EngineKind, MovieMode, Session};
+use okfc_emu::{DisplayInfo, EngineKind, MovieMode, Session};
 use okfc_mcp::{EmuHandle, Transport};
 
 /// Options for the windowed frontend.
@@ -89,6 +89,15 @@ pub fn start_movie(session: &mut Session, movie: Option<&MovieStart>) -> anyhow:
     Ok(())
 }
 
+/// What `get_status` reports about the renderer.
+fn display_info(renderer: &Renderer) -> DisplayInfo {
+    DisplayInfo {
+        device: renderer.device_name().to_owned(),
+        present_mode: renderer.present_mode().map(|m| m.name().to_owned()),
+        requested_present_mode: renderer.config().present_mode.name().to_owned(),
+    }
+}
+
 /// Start the emulation thread for `session`; returns the command sender and its handle.
 pub fn spawn_emu(
     session: Session,
@@ -116,7 +125,7 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     if opts.rom.is_none() && opts.mcp.is_none() {
         anyhow::bail!("a ROM is required (or start an MCP server with --mcp to load one later)");
     }
-    let session = open_session(opts.rom.as_deref(), opts.engine, &opts.cheats, opts.movie.as_ref())?;
+    let mut session = open_session(opts.rom.as_deref(), opts.engine, &opts.cheats, opts.movie.as_ref())?;
 
     let sdl = Sdl::init()?;
     tracing::info!(driver = %sdl.video_driver(), "SDL video");
@@ -133,6 +142,9 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
         Renderer::new_windowed(&extensions, |_, instance| window.create_vulkan_surface(instance), w, h, opts.renderer)?;
     tracing::info!(device = renderer.device_name(), "renderer ready");
     renderer.set_palette(&palette::generate(&PaletteParams::default()));
+    session.display = Some(display_info(&renderer));
+    // The swapchain is recreated on resize and can only then appear or change mode.
+    let mut present_mode = renderer.present_mode();
 
     let audio = match AudioOut::open(&sdl, DEFAULT_SAMPLE_RATE) {
         Ok(a) => Some(a),
@@ -265,6 +277,10 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
         if redraw {
             renderer.draw(&frame).context("rendering failed")?;
             redraw = false;
+            if renderer.present_mode() != present_mode {
+                present_mode = renderer.present_mode();
+                send(Command::Display(display_info(&renderer)));
+            }
         } else {
             std::thread::sleep(Duration::from_millis(1));
         }

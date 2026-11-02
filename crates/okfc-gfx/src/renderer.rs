@@ -67,6 +67,17 @@ pub enum PresentMode {
     Immediate,
 }
 
+impl PresentMode {
+    /// Lower-case name, as the `--present` option spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            PresentMode::Fifo => "fifo",
+            PresentMode::Mailbox => "mailbox",
+            PresentMode::Immediate => "immediate",
+        }
+    }
+}
+
 /// Renderer options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RendererConfig {
@@ -174,6 +185,8 @@ pub struct Renderer {
     target: Target,
     window_size: (u32, u32),
     swapchain_dirty: bool,
+    /// Present mode of the current swapchain.
+    present_mode: Option<PresentMode>,
 }
 
 impl std::fmt::Debug for Renderer {
@@ -325,6 +338,7 @@ impl Renderer {
             target,
             window_size,
             swapchain_dirty: false,
+            present_mode: None,
         };
         r.create_resources()?;
         Ok(r)
@@ -333,6 +347,13 @@ impl Renderer {
     /// Name of the Vulkan device in use.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// Present mode of the current swapchain: the configured one, or FIFO if the surface does
+    /// not support it. `None` without a swapchain (offscreen, or a window minimized since
+    /// creation).
+    pub fn present_mode(&self) -> Option<PresentMode> {
+        self.present_mode
     }
 
     /// Upload a 512-entry RGB palette (index = colour | emphasis << 6).
@@ -685,7 +706,11 @@ impl Renderer {
             PresentMode::Mailbox => vk::PresentModeKHR::MAILBOX,
             PresentMode::Immediate => vk::PresentModeKHR::IMMEDIATE,
         };
-        let mode = if modes.contains(&wanted) { wanted } else { vk::PresentModeKHR::FIFO };
+        let (mode, present_mode) = if modes.contains(&wanted) {
+            (wanted, self.config.present_mode)
+        } else {
+            (vk::PresentModeKHR::FIFO, PresentMode::Fifo)
+        };
         let extent = if caps.current_extent.width != u32::MAX {
             caps.current_extent
         } else {
@@ -759,6 +784,7 @@ impl Renderer {
             *swapchain =
                 Some(Swapchain { loader, swapchain: new_sc, images, views, rendered, format: format.format, extent });
         }
+        self.present_mode = Some(present_mode);
         self.ensure_present_pipeline(format.format)?;
         self.swapchain_dirty = false;
         Ok(())

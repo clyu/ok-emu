@@ -37,6 +37,7 @@ fn renderer_with(w: u32, h: u32, config: RendererConfig) -> Option<Renderer> {
 fn identity_scale_is_pixel_exact() {
     let Some(mut r) = renderer(256, 240, Filter::Nearest, Scale::Stretch, false) else { return };
     eprintln!("device: {}", r.device_name());
+    assert_eq!(r.present_mode(), None, "offscreen rendering has no swapchain");
     let pal = palette();
     r.set_palette(&pal);
     let frame = frame();

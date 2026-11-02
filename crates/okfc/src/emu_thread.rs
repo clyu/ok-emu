@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use okfc_core::ppu::{HEIGHT, WIDTH};
-use okfc_emu::{MovieMode, MovieStatus, RunOutcome, Session};
+use okfc_emu::{DisplayInfo, MovieMode, MovieStatus, RunOutcome, Session};
 
 use crate::sdl::AudioOut;
 
@@ -25,6 +25,8 @@ pub enum Command {
     /// Play the last movie (else the ROM's slot), or stop playing.
     TogglePlay,
     FastForward(bool),
+    /// The renderer's device or present mode changed (reported by `get_status`).
+    Display(DisplayInfo),
     /// Run arbitrary work on the session (MCP tool calls).
     Job(okfc_mcp::Job),
     Quit,
@@ -41,6 +43,7 @@ impl std::fmt::Debug for Command {
             Command::ToggleRecord => f.write_str("ToggleRecord"),
             Command::TogglePlay => f.write_str("TogglePlay"),
             Command::FastForward(on) => write!(f, "FastForward({on})"),
+            Command::Display(d) => write!(f, "Display({d:?})"),
             Command::Job(_) => f.write_str("Job"),
             Command::Quit => f.write_str("Quit"),
         }
@@ -337,6 +340,7 @@ impl EmuThread {
                 pacing.fast_forward = on;
                 pacing.next = Instant::now();
             }
+            Command::Display(d) => s.display = Some(d),
             Command::Job(job) => {
                 job(s);
                 // Audio produced while a job ran frames would arrive as a burst; drop it.
@@ -442,6 +446,26 @@ mod tests {
         handle.join().unwrap();
         assert!(!shared.running.load(Ordering::Relaxed));
         std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn jobs_see_the_display_reported_by_the_window() {
+        let shared = Shared::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Session::new(okfc_emu::EngineKind::Jit, None);
+        let emu = EmuThread { session, audio: None, shared: shared.clone(), commands: rx, exit_after: None };
+        let handle = std::thread::spawn(move || emu.run());
+        let info = DisplayInfo {
+            device: "Test GPU".into(),
+            present_mode: Some("fifo".into()),
+            requested_present_mode: "mailbox".into(),
+        };
+        tx.send(Command::Display(info.clone())).unwrap();
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        tx.send(Command::Job(Box::new(move |s: &mut Session| rtx.send(s.display.clone()).unwrap()))).unwrap();
+        assert_eq!(rrx.recv_timeout(Duration::from_secs(10)).unwrap(), Some(info));
+        tx.send(Command::Quit).unwrap();
+        handle.join().unwrap();
     }
 
     #[test]

@@ -189,6 +189,7 @@ fn stdio_session() {
     assert_eq!(status["paused"], true);
     assert_eq!(status["frame"], 0);
     assert_eq!(status["engine"], "jit");
+    assert!(status["display"].is_null(), "no window, no display: {status}");
 
     // Single instruction step.
     let step = c.json("step_instruction", json!({}));

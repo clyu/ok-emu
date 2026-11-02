@@ -194,7 +194,7 @@ fn status_json(s: &Session) -> Value {
         .map(|(i, h)| json!({ "port": i + 1, "buttons": button_names(h.buttons), "frames_left": h.frames }))
         .collect();
     let Some(emu) = &s.emu else {
-        return json!({ "rom": null, "engine": s.engine, "paused": s.paused });
+        return json!({ "rom": null, "engine": s.engine, "paused": s.paused, "display": s.display });
     };
     json!({
         "rom": s.rom,
@@ -222,6 +222,8 @@ fn status_json(s: &Session) -> Value {
             "frames": m.frames,
         })),
         "mapper": mapper_json(&emu.nes.bus.mapper),
+        // Vulkan device and present mode of the window; null when headless.
+        "display": s.display,
     })
 }
 
@@ -458,7 +460,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input, input movie being recorded or played, mapper banks and IRQ counter."
+        description = "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input, input movie being recorded or played, mapper banks and IRQ counter, and the window's Vulkan device and present mode (display; null when headless)."
     )]
     async fn get_status(&self) -> ToolResult {
         self.session(|s| Ok(status_json(s))).await
