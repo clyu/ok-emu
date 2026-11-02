@@ -20,16 +20,41 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
 
 ## MCP server
 
-`.mcp.json` defines two servers:
+`okfc run [<rom>] --mcp stdio|http[:PORT]` serves the debugging tools; HTTP listens on
+`http://127.0.0.1:PORT/mcp` (default port 6502). With `--headless` there is no window and
+emulation starts paused (load a ROM with `load_rom` if none was given). Two ways to call them:
 
-- `okfc` (HTTP, `http://127.0.0.1:6502/mcp`): attaches to a windowed instance the user started
-  with `okfc run <rom> --mcp http`. The game runs in real time and the user may be playing.
-- `okfc-headless` (stdio): Claude Code starts `./target/release/okfc run --headless --mcp stdio`
-  (needs `cargo build --release` first). It starts paused with no ROM; use `load_rom`.
+- `scripts/okfc_mcp.py` (stdlib Python, run through Bash) connects only while a call runs, so
+  use it whenever you need the emulator; nothing has to be enabled first. One Python script
+  can also batch many calls, such as a whole memsearch loop, in a single step.
+  - `scripts/okfc_mcp.py [--port N] tools [NAME...]` lists tool signatures; with names, it
+    prints their full schemas.
+  - `scripts/okfc_mcp.py [--port N] call TOOL key=value ...`: values are parsed as JSON when
+    they can be and passed as strings otherwise, so `length=16` is decimal, `address=C000` and
+    `address='$10'` are hex, and `'buttons=["A","Right"]'` is a list. Images (`screenshot`,
+    `render_*`) are saved under `target/okfc-mcp/` and their paths printed; view them with Read.
+  - From Python: `sys.path.insert(0, "scripts")`, `from okfc_mcp import Client`, then
+    `with Client(port=N) as c: c.text("get_status")`. `c.call` returns the content blocks and
+    raises `ToolError`; `save_images` writes the images of a result.
+  - Prefer it to hand-written curl or JSON-RPC: it already handles MCP sessions, SSE replies
+    and images.
+- Native tools from `.mcp.json` (`okfc` on port 6502, `okfc-headless` over stdio). Claude Code
+  connects enabled servers at startup, so they are usually turned off. When `mcp__okfc*` tools
+  are present, use them (screenshots come back inline); otherwise use the script rather than
+  asking the user to enable them.
 
-If the okfc tools are not available, ask the user to enable or reconnect the server with `/mcp`
-(and, for `okfc`, to start the window with `--mcp http`). Do not work around it with curl or hand-written
-JSON-RPC.
+Which instance to use:
+
+- Port 6502 is normally the user's window (`okfc run <rom> --mcp http`): the game runs in real
+  time and the user may be playing it (see below). If nothing listens there, ask the user to
+  start it rather than opening a window on their desktop yourself.
+- For experiments and anything that does not need the user's game, start your own headless
+  instance in the background (after `cargo build --release`):
+  `./target/release/okfc run --headless --mcp http:6503 [<rom>]`, then pass `--port 6503`. It
+  keeps its state between calls and leaves the user's game alone; stop it when done. It still
+  shares the per-ROM cheat lists and `.sav` files with the window (see below), so start it with
+  `XDG_DATA_HOME=target/okfc-mcp/xdg` to keep cheats apart, and load a copy of a battery-backed
+  ROM if you will write its PRG-RAM.
 
 ### Working with a live session
 

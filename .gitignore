@@ -8,3 +8,5 @@
 # Personal Claude Code settings and notes.
 /.claude/settings.local.json
 /CLAUDE.local.md
+# Bytecode from importing scripts/okfc_mcp.py.
+__pycache__/
