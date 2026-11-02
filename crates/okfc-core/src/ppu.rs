@@ -245,28 +245,30 @@ impl std::fmt::Debug for FrameBuffer {
     }
 }
 
-/// The memory reads of a rendered scanline, which the batched renderer makes in the order
-/// and at the dots of dot-by-dot rendering. `dot` is the PPU dot counter of the read
-/// ([`Ppu::dot_clock`]); `tile` numbers the background tiles as they are fetched: 0-1 at
-/// dots 321-336 of the line before, 2-33 at dots 1-256.
+/// The memory reads of a rendered scanline, which the batched renderer makes in the order of
+/// dot-by-dot rendering. `tile` numbers the background tiles as they are fetched: 0-1 at
+/// dots 321-336 of the line before, 2-33 at dots 1-256. A board that watches the reads hears
+/// about the line as a whole instead (see [`Ppu::render_exrom_line`]).
 trait LineFetch {
     /// Background nametable fetch.
-    fn nt(&mut self, vram: &[u8], addr: u16, tile: u8, dot: u64) -> u8;
+    fn nt(&mut self, vram: &[u8], addr: u16, tile: u8) -> u8;
     /// Background attribute fetch.
-    fn at(&mut self, vram: &[u8], addr: u16, dot: u64) -> u8;
+    fn at(&mut self, vram: &[u8], addr: u16) -> u8;
     /// Background pattern fetch.
-    fn bg(&mut self, addr: u16, dot: u64) -> u8;
+    fn bg(&mut self, addr: u16) -> u8;
     /// Sprite pattern fetch.
-    fn sprite(&mut self, addr: u16, dot: u64) -> u8;
+    fn sprite(&mut self, addr: u16) -> u8;
     /// The dummy nametable fetches at the end of the line.
-    fn dummy_nt(&mut self, vram: &[u8], addr: u16, dot: u64) -> u8;
+    fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8;
 }
 
-/// Reads for boards whose reads have no side effects: the CPU does not run during
-/// [`Ppu::run_line`], so their CHR banks and nametables stay put, and resolving them once per
-/// line spares a mapper dispatch per fetch.
+/// Reads that the board does not substitute: the CPU does not run during [`Ppu::run_line`],
+/// so CHR banks and nametables stay put, and resolving them once per line spares a mapper
+/// dispatch per fetch.
 struct PlainFetch<'a> {
-    chr: ChrView<'a>,
+    background: ChrView<'a>,
+    /// The same as `background` except on the MMC5 with 8x16 sprites.
+    sprites: ChrView<'a>,
     /// Offset into `vram` of each of the four nametables.
     nametables: [usize; 4],
 }
@@ -281,58 +283,58 @@ impl PlainFetch<'_> {
 
 impl LineFetch for PlainFetch<'_> {
     #[inline(always)]
-    fn nt(&mut self, vram: &[u8], addr: u16, _tile: u8, _dot: u64) -> u8 {
+    fn nt(&mut self, vram: &[u8], addr: u16, _tile: u8) -> u8 {
         self.nametable(vram, addr)
     }
 
     #[inline(always)]
-    fn at(&mut self, vram: &[u8], addr: u16, _dot: u64) -> u8 {
+    fn at(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.nametable(vram, addr)
     }
 
     #[inline(always)]
-    fn bg(&mut self, addr: u16, _dot: u64) -> u8 {
-        self.chr.read(addr)
+    fn bg(&mut self, addr: u16) -> u8 {
+        self.background.read(addr)
     }
 
     #[inline(always)]
-    fn sprite(&mut self, addr: u16, _dot: u64) -> u8 {
-        self.chr.read(addr)
+    fn sprite(&mut self, addr: u16) -> u8 {
+        self.sprites.read(addr)
     }
 
     #[inline(always)]
-    fn dummy_nt(&mut self, vram: &[u8], addr: u16, _dot: u64) -> u8 {
+    fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.nametable(vram, addr)
     }
 }
 
-/// Reads through the MMC5, which watches and substitutes them.
+/// Reads through the MMC5, which substitutes them.
 struct ExromFetch<'a>(&'a mut Mmc5);
 
 impl LineFetch for ExromFetch<'_> {
     #[inline(always)]
-    fn nt(&mut self, vram: &[u8], addr: u16, tile: u8, dot: u64) -> u8 {
-        self.0.fetch_nt(addr, tile, dot, vram)
+    fn nt(&mut self, vram: &[u8], addr: u16, tile: u8) -> u8 {
+        self.0.read_nt(addr, tile, vram)
     }
 
     #[inline(always)]
-    fn at(&mut self, vram: &[u8], addr: u16, dot: u64) -> u8 {
-        self.0.fetch_at(addr, dot, vram)
+    fn at(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.0.read_at(addr, vram)
     }
 
     #[inline(always)]
-    fn bg(&mut self, addr: u16, dot: u64) -> u8 {
-        self.0.fetch_bg(addr, dot)
+    fn bg(&mut self, addr: u16) -> u8 {
+        self.0.read_bg(addr)
     }
 
     #[inline(always)]
-    fn sprite(&mut self, addr: u16, dot: u64) -> u8 {
-        self.0.fetch_sprite(addr, dot)
+    fn sprite(&mut self, addr: u16) -> u8 {
+        self.0.read_sprite(addr)
     }
 
     #[inline(always)]
-    fn dummy_nt(&mut self, vram: &[u8], addr: u16, dot: u64) -> u8 {
-        self.0.fetch_dummy_nt(addr, dot, vram)
+    fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.0.read_dummy_nt(addr, vram)
     }
 }
 
@@ -341,12 +343,22 @@ impl LineFetch for ExromFetch<'_> {
 /// colours are resolved once per line instead of per pixel.
 struct Line<'a, F> {
     fetch: F,
-    /// PPU dot counter of the line's dot 0.
-    start: u64,
     /// Final pixel (grayscale and emphasis applied) of each palette index.
     colors: [u16; 32],
     /// The background part of `colors` by pixel pairs.
     pairs: &'a [u32; 256],
+}
+
+/// Nametable byte address of the tile at `v`.
+#[inline(always)]
+const fn nt_addr(v: u16) -> u16 {
+    0x2000 | (v & 0x0FFF)
+}
+
+/// Attribute byte address of the tile at `v`.
+#[inline(always)]
+const fn at_addr(v: u16) -> u16 {
+    0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)
 }
 
 /// The background tile fetched by the 8-dot group starting at `dot` (see [`LineFetch`]).
@@ -504,8 +516,9 @@ pub struct Ppu {
     next_sprite_count: u8,
     next_has_sprite0: bool,
 
-    /// Process whole scanlines with the batched renderer when possible (results are
-    /// identical to dot-by-dot stepping; disabled only to test that equivalence).
+    /// Process whole scanlines with the batched renderer, and runs of idle dots at once, when
+    /// possible (results are identical to dot-by-dot stepping; disabled only to test that
+    /// equivalence).
     #[serde(skip, default = "default_true")]
     pub fast_path: bool,
     /// Bumped on every OAM write (cache key for A12 forecasts with 8x16 sprites).
@@ -631,16 +644,59 @@ impl Ppu {
     /// Process every dot that ends at or before master time `t`.
     pub fn run_until(&mut self, t: u64, mapper: &mut Mapper) {
         while self.master + self.ppu_divider <= t {
-            if self.dot == 0 && self.fast_path {
-                let len = self.line_dots();
-                if self.master + len * self.ppu_divider <= t {
-                    self.run_line(mapper);
-                    self.master += len * self.ppu_divider;
+            if self.fast_path {
+                if self.dot == 0 {
+                    let len = self.line_dots();
+                    if self.master + len * self.ppu_divider <= t {
+                        self.run_line(mapper);
+                        self.master += len * self.ppu_divider;
+                        continue;
+                    }
+                }
+                if let Some(n) = self.idle_run(t) {
+                    self.skip_idle(n);
                     continue;
                 }
             }
             self.tick(mapper);
             self.master += self.ppu_divider;
+        }
+    }
+
+    /// How many dots from the current one, up to master time `t` and the end of the line, the
+    /// PPU neither fetches nor changes a flag in: anywhere outside the rendered lines but dot 1
+    /// of the vblank line, and anywhere in them with rendering off but dot 1 of the pre-render
+    /// line. A visible line then only outputs the backdrop (or the palette entry at `v`). The
+    /// CPU stops on PPU writes in the middle of such lines, which games make while rendering
+    /// is off for a few lines to update VRAM (Metal Slader Glory, below its picture), and in
+    /// vblank; stepping each dot to the next stop would cost far more.
+    fn idle_run(&self, t: u64) -> Option<u16> {
+        let line = self.scanline;
+        let rendered = line < HEIGHT as u16 || line == self.prerender_line;
+        if rendered && self.rendering_enabled() {
+            return None;
+        }
+        if self.dot <= 1 && (line == self.prerender_line || line == self.vblank_line) {
+            return None;
+        }
+        let fit = (t - self.master) / self.ppu_divider;
+        Some(u64::from(DOTS - self.dot).min(fit) as u16)
+    }
+
+    /// Process the `n` dots that [`Ppu::idle_run`] found, as [`Ppu::tick`] would one by one.
+    fn skip_idle(&mut self, n: u16) {
+        let line = self.scanline;
+        let (first, end) = (self.dot.max(1), (self.dot + n).min(257));
+        if line < HEIGHT as u16 && first < end {
+            let color = if self.v & 0x3F00 == 0x3F00 { self.palette[palette_index(self.v)] } else { self.palette[0] };
+            let pixel = self.finish_color(color);
+            let row = usize::from(line) * WIDTH;
+            self.back.0[row + usize::from(first - 1)..row + usize::from(end - 1)].fill(pixel);
+        }
+        self.dot += n;
+        self.master += u64::from(n) * self.ppu_divider;
+        if self.dot == DOTS {
+            self.next_line();
         }
     }
 
@@ -944,13 +1000,14 @@ impl Ppu {
             }
             if self.rendering_enabled() {
                 if let Mapper::Mmc5(board) = mapper {
-                    self.render_line(ExromFetch(board), line, visible, prerender);
+                    self.render_exrom_line(board, line, visible, prerender);
                 } else {
                     let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
                         Nametable::Ciram(page) => usize::from(page) * 0x400,
                         Nametable::Board => unreachable!("boards with their own nametables render through ExromFetch"),
                     });
-                    let fetch = PlainFetch { chr: mapper.chr_view(), nametables };
+                    let chr = mapper.chr_view();
+                    let fetch = PlainFetch { background: chr, sprites: chr, nametables };
                     let sprite_a12 = self.render_line(fetch, line, visible, prerender);
                     if mapper.watches_a12() {
                         // Nothing else in the line depends on the board's IRQ state.
@@ -968,6 +1025,24 @@ impl Ppu {
             self.vblank_start();
         }
         self.next_line();
+    }
+
+    /// [`Ppu::render_line`] on the MMC5, which watches the line's reads ([`Mmc5::watch_line_start`])
+    /// and may substitute them. Lines on which it substitutes nothing read CHR and CIRAM
+    /// directly, like other boards.
+    fn render_exrom_line(&mut self, board: &mut Mmc5, line: u16, visible: bool, prerender: bool) {
+        let start = self.dot_clock();
+        board.watch_line_start(start, nt_addr(self.v), at_addr(self.v));
+        if let Some(plain) = board.plain_line() {
+            let nametables = plain.pages.map(|page| usize::from(page) * 0x400);
+            let fetch = PlainFetch { background: plain.background, sprites: plain.sprites, nametables };
+            self.render_line(fetch, line, visible, prerender);
+            board.plain_line_done();
+        } else {
+            self.render_line(ExromFetch(board), line, visible, prerender);
+        }
+        // The dummy fetches read the tile after the two fetched for the next line.
+        board.watch_line_end(start, nt_addr(self.v), start + self.line_dots() - 1);
     }
 
     /// The rendering part of [`Ppu::run_line`] for a pre-render or visible line with rendering
@@ -988,8 +1063,7 @@ impl Ppu {
             }
             None => Box::new(BgPairs::new(bg_colors)),
         };
-        let start = self.dot_clock();
-        let mut cx = Line { fetch, start, colors, pairs: &pairs.pairs };
+        let mut cx = Line { fetch, colors, pairs: &pairs.pairs };
         // Dots 1-256: 32 tile groups.
         let mut bg = self.bg;
         let mut v = self.v;
@@ -1014,9 +1088,8 @@ impl Ppu {
         for slot in 0..8 {
             let addr = self.sprite_pattern_addr(slot);
             sprite_a12 |= u8::from(addr & 0x1000 != 0) << slot;
-            let dot = start + 261 + 8 * slot as u64;
-            let lo = cx.fetch.sprite(addr, dot);
-            let hi = cx.fetch.sprite(addr + 8, dot + 2);
+            let lo = cx.fetch.sprite(addr);
+            let hi = cx.fetch.sprite(addr + 8);
             if slot < usize::from(self.next_sprite_count) {
                 self.next_sprites[slot].lo = lo;
                 self.next_sprites[slot].hi = hi;
@@ -1034,11 +1107,9 @@ impl Ppu {
         self.tile_group(&mut cx, &mut bg, &mut v, 321, false, None);
         self.tile_group(&mut cx, &mut bg, &mut v, 329, true, None);
         bg.shift();
-        // Dots 338 and 340: dummy nametable fetches of the same byte. Dot 340 of a short
-        // pre-render line is its 340th dot.
-        let nt = 0x2000 | (v & 0x0FFF);
-        cx.fetch.dummy_nt(&self.vram, nt, start + 338);
-        bg.nt_latch = cx.fetch.dummy_nt(&self.vram, nt, start + self.line_dots() - 1);
+        // Dots 338 and 340: dummy nametable fetches of the same byte.
+        cx.fetch.dummy_nt(&self.vram, nt_addr(v));
+        bg.nt_latch = cx.fetch.dummy_nt(&self.vram, nt_addr(v));
         self.v = v;
         self.bg = bg;
         self.bg_pairs = Some(pairs);
@@ -1058,12 +1129,11 @@ impl Ppu {
         shift_first: bool,
         pixels: Option<(u16, u16)>,
     ) {
-        let at = cx.start + u64::from(dot);
         if shift_first {
             pipe.shift();
         }
         pipe.load_shifters();
-        pipe.nt_latch = cx.fetch.nt(&self.vram, 0x2000 | (*v & 0x0FFF), tile_at(dot), at);
+        pipe.nt_latch = cx.fetch.nt(&self.vram, nt_addr(*v), tile_at(dot));
         if let Some((line, x0)) = pixels {
             // Pixel j of the group reads bit 15 - fine_x of the shifters after j more shifts,
             // so the eight pixels are the bytes below that bit. `x0` is a multiple of 8, so
@@ -1111,12 +1181,11 @@ impl Ppu {
         }
         // The other seven dots: attribute, pattern low/high fetches, coarse X increment.
         let v0 = *v;
-        let at_addr = 0x23C0 | (v0 & 0x0C00) | ((v0 >> 4) & 0x38) | ((v0 >> 2) & 0x07);
         let at_shift = ((v0 >> 4) & 4) | (v0 & 2);
-        pipe.at_latch = (cx.fetch.at(&self.vram, at_addr, at + 2) >> at_shift) & 3;
+        pipe.at_latch = (cx.fetch.at(&self.vram, at_addr(v0)) >> at_shift) & 3;
         let addr = pipe.pattern_addr(self.ctrl, v0);
-        pipe.pat_lo_latch = cx.fetch.bg(addr, at + 4);
-        pipe.pat_hi_latch = cx.fetch.bg(addr + 8, at + 6);
+        pipe.pat_lo_latch = cx.fetch.bg(addr);
+        pipe.pat_hi_latch = cx.fetch.bg(addr + 8);
         *v = coarse_x_incremented(v0);
         pipe.bg_lo <<= 7;
         pipe.bg_hi <<= 7;
@@ -1136,13 +1205,12 @@ impl Ppu {
             match (dot - 1) & 7 {
                 0 => {
                     self.bg.load_shifters();
-                    self.bg.nt_latch = self.fetch_nt(mapper, 0x2000 | (self.v & 0x0FFF), tile_at(dot));
+                    self.bg.nt_latch = self.fetch_nt(mapper, nt_addr(self.v), tile_at(dot));
                 }
                 2 => {
                     let v = self.v;
-                    let addr = 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07);
                     let shift = ((v >> 4) & 4) | (v & 2);
-                    self.bg.at_latch = (self.fetch_at(mapper, addr) >> shift) & 3;
+                    self.bg.at_latch = (self.fetch_at(mapper, at_addr(v)) >> shift) & 3;
                 }
                 4 => {
                     let addr = self.bg.pattern_addr(self.ctrl, self.v);
@@ -1174,7 +1242,7 @@ impl Ppu {
             }
             338 | 340 => {
                 // Dummy nametable fetches (the MMC5 counts them).
-                self.bg.nt_latch = self.fetch_dummy_nt(mapper, 0x2000 | (self.v & 0x0FFF));
+                self.bg.nt_latch = self.fetch_dummy_nt(mapper, nt_addr(self.v));
             }
             _ => {}
         }

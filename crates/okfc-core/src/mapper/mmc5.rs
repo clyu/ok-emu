@@ -45,9 +45,11 @@
 //! emulated PPU need not perform the garbage fetches that the count includes. The board
 //! hears CPU writes to $2000 (sprite size) and $2001 (rendering off) on the bus.
 //!
-//! Every read carries its PPU dot ([`crate::ppu::Ppu::dot_clock`]), which is how the board
-//! notices that the PPU went idle. The batched renderer and dot-by-dot stepping make the same
-//! reads at the same dots, so they leave the board in the same state.
+//! Every read of dot-by-dot rendering carries its PPU dot ([`crate::ppu::Ppu::dot_clock`]),
+//! which is how the board notices that the PPU went idle. The batched renderer draws whole
+//! lines, in which only the reads at either end can change what the board sees: it reports
+//! those ([`Mmc5::watch_line_start`]) and leaves the board in the same state. On lines where
+//! the board substitutes nothing, it reads CHR and CIRAM directly ([`Mmc5::plain_line`]).
 //!
 //! The scanline IRQ is predictable from the PPU position, like the MMC3's: the console asks
 //! [`Mmc5::scanline_forecast`] and lets the PPU compute the dot ([`crate::ppu::Ppu::scanline_irq_time`]).
@@ -72,6 +74,17 @@ use crate::cart::{Cartridge, HeaderFormat, Mirroring};
 /// A gap of this many PPU dots between two reads means the PPU stopped rendering: three CPU
 /// cycles (M2 rises) without a read. Rendering never leaves gaps longer than 6 dots.
 pub const IDLE_DOTS: u64 = 9;
+
+/// See [`Mmc5::plain_line`].
+#[derive(Debug, Clone, Copy)]
+pub struct PlainLine<'a> {
+    /// Background pattern tables (with 8x16 sprites, the banks of $5128-$512B).
+    pub background: ChrView<'a>,
+    /// Sprite pattern tables.
+    pub sprites: ChrView<'a>,
+    /// CIRAM page of each nametable.
+    pub pages: [u8; 4],
+}
 
 /// What the background fetches of the current tile read, decided at its nametable fetch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,8 +442,19 @@ impl Mmc5 {
 
     /// See [`super::Mapper::write_reaches_ppu`]. PRG banking, RAM protection, the multiplier
     /// and audio do not show on the PPU side; everything else does or feeds the IRQ.
+    ///
+    /// ExRAM is PPU-side only in modes 0 and 1, where the PPU may read it and a write stores
+    /// 0 outside a frame. In modes 2 and 3 the PPU never sees it (nametables mapped to it read
+    /// as zeros, no split or extended attributes), and a later switch back to 0 or 1 is itself
+    /// a synchronised write. Games that keep data there in mode 2 (Metal Slader Glory) write
+    /// it often during rendering, and catching the PPU up for each would cost a scanline of
+    /// dot-by-dot rendering each time.
     pub fn write_reaches_ppu(&self, addr: u16) -> bool {
-        matches!(addr, 0x5101 | 0x5104..=0x5107 | 0x5120..=0x5130 | 0x5200..=0x5204 | 0x5C00..=0x5FFF)
+        match addr {
+            0x5101 | 0x5104..=0x5107 | 0x5120..=0x5130 | 0x5200..=0x5204 => true,
+            0x5C00..=0x5FFF => self.s.exram_mode <= 1,
+            _ => false,
+        }
     }
 
     /// See [`super::Mapper::read_reaches_ppu`]: the IRQ status depends on the PPU's reads.
@@ -575,22 +599,26 @@ impl Mmc5 {
         self.s.split_control & 0x80 != 0 && self.s.exram_mode <= 1
     }
 
+    // Each rendering read comes in two forms: `fetch_*` for dot-by-dot rendering, which also
+    // watches the read, and `read_*` for the batched renderer, which has the board watch a
+    // whole line at once instead (`watch_line_start`, `watch_line_end`).
+
     /// Background nametable fetch of `tile`: tiles 0-1 are fetched at dots 321-336 of the line
     /// before, tiles 2-33 at dots 1-256.
     #[inline]
     pub fn fetch_nt(&mut self, addr: u16, tile: u8, dot: u64, ciram: &[u8]) -> u8 {
         self.observe(addr, dot);
+        self.read_nt(addr, tile, ciram)
+    }
+
+    /// [`Mmc5::fetch_nt`] without watching the read.
+    #[inline]
+    pub fn read_nt(&mut self, addr: u16, tile: u8, ciram: &[u8]) -> u8 {
+        if tile == 0 {
+            self.advance_split_y();
+        }
         let split = self.split_active();
         let s = &mut self.s;
-        if tile == 0 {
-            // The split region scrolls like the PPU, one line per line from $5201 at the top
-            // of the frame, wrapping at 240 (and from 255, past the attribute rows).
-            s.split_y = match (s.in_frame, s.split_y) {
-                (false, _) => s.split_scroll,
-                (true, 239) => 0,
-                (true, y) => y.wrapping_add(1),
-            };
-        }
         let threshold = s.split_control & 0x1F;
         let right = s.split_control & 0x40 != 0;
         if split && (tile >= threshold) == right {
@@ -606,11 +634,29 @@ impl Mmc5 {
         self.nt_byte(addr, ciram)
     }
 
+    /// The split region scrolls like the PPU, one line per line from $5201 at the top of the
+    /// frame, wrapping at 240 (and from 255, past the attribute rows). It moves on at the
+    /// fetch of the first tile for the next line.
+    fn advance_split_y(&mut self) {
+        let s = &mut self.s;
+        s.split_y = match (s.in_frame, s.split_y) {
+            (false, _) => s.split_scroll,
+            (true, 239) => 0,
+            (true, y) => y.wrapping_add(1),
+        };
+    }
+
     /// Background attribute fetch. Substituted palettes come back in all four fields of the
     /// byte, so the PPU picks the right one whatever quadrant it selects.
     #[inline]
     pub fn fetch_at(&mut self, addr: u16, dot: u64, ciram: &[u8]) -> u8 {
         self.observe(addr, dot);
+        self.read_at(addr, ciram)
+    }
+
+    /// [`Mmc5::fetch_at`] without watching the read.
+    #[inline]
+    pub fn read_at(&self, addr: u16, ciram: &[u8]) -> u8 {
         match self.s.tile {
             TileSource::Split { index } => {
                 let (row, col) = (index >> 5, index & 0x1F);
@@ -627,6 +673,12 @@ impl Mmc5 {
     #[inline]
     pub fn fetch_bg(&mut self, addr: u16, dot: u64) -> u8 {
         self.observe(addr, dot);
+        self.read_bg(addr)
+    }
+
+    /// [`Mmc5::fetch_bg`] without watching the read.
+    #[inline]
+    pub fn read_bg(&self, addr: u16) -> u8 {
         let s = &self.s;
         let in_4k = usize::from(addr & 0xFFF);
         let off = match s.tile {
@@ -644,6 +696,12 @@ impl Mmc5 {
     #[inline]
     pub fn fetch_sprite(&mut self, addr: u16, dot: u64) -> u8 {
         self.observe(addr, dot);
+        self.read_sprite(addr)
+    }
+
+    /// [`Mmc5::fetch_sprite`] without watching the read.
+    #[inline]
+    pub fn read_sprite(&self, addr: u16) -> u8 {
         self.chr.peek(self.chr_a[usize::from(addr >> 10) & 7] + usize::from(addr & 0x3FF))
     }
 
@@ -651,7 +709,73 @@ impl Mmc5 {
     #[inline]
     pub fn fetch_dummy_nt(&mut self, addr: u16, dot: u64, ciram: &[u8]) -> u8 {
         self.observe(addr, dot);
+        self.read_dummy_nt(addr, ciram)
+    }
+
+    /// [`Mmc5::fetch_dummy_nt`] without watching the read.
+    #[inline]
+    pub fn read_dummy_nt(&self, addr: u16, ciram: &[u8]) -> u8 {
         self.nt_byte(addr, ciram)
+    }
+
+    /// Watch the start of a line that the batched renderer draws whole: a pre-render or
+    /// visible line with rendering on throughout, which starts at dot counter `start` and
+    /// whose first reads are the nametable byte at `nt` and the attribute byte at `at`. Call
+    /// it before the line's `read_*` calls and [`Mmc5::watch_line_end`] after them.
+    ///
+    /// Only the reads at the two ends of such a line can change the board's state. The first
+    /// ones may find the PPU back from an idle gap (leaving the frame) or start a line: the
+    /// read after three equal nametable reads, normally the attribute fetch at dot 3, after
+    /// the previous line's two dummy fetches and this line's first nametable fetch. From the
+    /// pattern fetch at dot 5 on, each nametable or attribute read comes right after a
+    /// pattern read, so no three equal ones come in a row until the dummy fetches, and no
+    /// two reads are more than six dots apart. Watching every read of the line, as stepping
+    /// it dot by dot does, gives the same result at a few times the cost.
+    pub fn watch_line_start(&mut self, start: u64, nt: u16, at: u16) {
+        self.observe(nt, start + 1);
+        self.observe(at, start + 3);
+        // The pattern fetch: any address outside the nametables has the same effect.
+        self.observe(0, start + 5);
+    }
+
+    /// Watch the end of a batched line (see [`Mmc5::watch_line_start`]): the reads in between
+    /// ended with a pattern fetch at dot 335, then come the dummy fetches of `nt` at dot 338
+    /// and at dot counter `last` (dot 340, or 339 on a short pre-render line).
+    pub fn watch_line_end(&mut self, start: u64, nt: u16, last: u64) {
+        let s = &mut self.s;
+        s.last_read = start + 335;
+        s.last_addr = 0;
+        s.matches = 0;
+        self.observe(nt, start + 338);
+        self.observe(nt, last);
+    }
+
+    /// The pattern tables and nametables of a batched line in which the board substitutes no
+    /// read: no split region, no extended attributes and every nametable in CIRAM, as in
+    /// most games most of the time. The renderer can then read like it does on other boards,
+    /// which is much faster than asking the board about each read, and calls
+    /// [`Mmc5::plain_line_done`] instead.
+    pub fn plain_line(&self) -> Option<PlainLine<'_>> {
+        if self.split_active() || self.s.exram_mode == 1 {
+            return None;
+        }
+        let mut pages = [0; 4];
+        for (table, page) in (0..).zip(&mut pages) {
+            match self.nametable(table) {
+                Nametable::Ciram(p) => *page = p,
+                Nametable::Board => return None,
+            }
+        }
+        let background = if self.s.sprite16 { self.chr_b } else { self.chr_a };
+        Some(PlainLine { background: self.chr.view(background), sprites: self.chr.view(self.chr_a), pages })
+    }
+
+    /// What the `read_*` calls of a line read through [`Mmc5::plain_line`] would have done:
+    /// move the split scroll on at the first tile fetch for the next line, and leave no
+    /// substitution behind.
+    pub fn plain_line_done(&mut self) {
+        self.advance_split_y();
+        self.s.tile = TileSource::Normal;
     }
 
     #[inline]

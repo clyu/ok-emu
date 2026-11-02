@@ -917,6 +917,7 @@ fn variants() -> Vec<Variant> {
         v("8x16 sprites with rendering blips", 0x20, 0x1E, 7, 1, IRQ | STEP | BLIP | CHR, &[]),
         v("polling $5204", 0x00, 0x1E, 77, 2, POLL, &[]),
         v("ExRAM writes while rendering", 0x00, 0x1E, 50, 1, EXRAM | IRQ | STEP, &[]),
+        v("ExRAM writes in CPU RAM mode", 0x00, 0x1E, 50, 2, EXRAM | IRQ | STEP | CHR, &[]),
         v("audio and PCM IRQs", 0x00, 0x1E, 200, 2, AUDIO | IRQ | CHR, &[]),
         v("background only", 0x00, 0x0A, 120, 1, IRQ | STEP | CHR | SPLIT, &[(0x5200, 0x90)]),
     ]
