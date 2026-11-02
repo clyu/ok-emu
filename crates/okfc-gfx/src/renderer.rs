@@ -56,12 +56,18 @@ pub enum Filter {
 }
 
 /// Presentation pacing.
+///
+/// The emulation thread keeps its own frame rate (NTSC 60.0988 Hz), slightly faster than a
+/// 60 Hz display, so FIFO's queue fills up and every frame waits behind the ones queued
+/// before it. Mailbox shows the newest frame at each vblank instead, which is why it is the
+/// default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PresentMode {
-    /// Wait for vblank (always available).
-    #[default]
+    /// Queue frames and show one per vblank (always available).
     Fifo,
-    /// Low latency without tearing, if supported (falls back to FIFO).
+    /// Show the newest frame at each vblank: no tearing, lowest latency without it. Falls
+    /// back to FIFO where unsupported.
+    #[default]
     Mailbox,
     /// No waiting, may tear (falls back to FIFO).
     Immediate,
@@ -97,7 +103,7 @@ pub struct RendererConfig {
 impl Default for RendererConfig {
     fn default() -> Self {
         Self {
-            present_mode: PresentMode::Fifo,
+            present_mode: PresentMode::Mailbox,
             filter: Filter::SharpBilinear,
             scale: Scale::Fit,
             ntsc_aspect: true,

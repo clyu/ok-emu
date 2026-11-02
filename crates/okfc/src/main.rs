@@ -38,8 +38,11 @@ pub enum FilterArg {
 /// Presentation mode (windowed mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PresentArg {
+    /// Queue frames and show one per refresh (adds latency on a 60 Hz display).
     Fifo,
+    /// Show the newest frame at each refresh, without tearing.
     Mailbox,
+    /// Show frames at once; may tear.
     Immediate,
 }
 
@@ -123,8 +126,8 @@ enum Command {
         /// contain the full picture.
         #[arg(long)]
         full_width: bool,
-        /// Swapchain present mode.
-        #[arg(long, value_enum, default_value_t = PresentArg::Fifo)]
+        /// Swapchain present mode. Falls back to fifo if the display does not support it.
+        #[arg(long, value_enum, default_value_t = PresentArg::Mailbox)]
         present: PresentArg,
         /// Windowed mode: quit after this many frames (for smoke tests).
         #[arg(long)]
