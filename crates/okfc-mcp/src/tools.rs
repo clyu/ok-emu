@@ -210,7 +210,8 @@ fn status_json(s: &Session) -> Value {
         "tracing": emu.debugger.tracing(),
         "watches": emu.watches().len(),
         "cheats": emu.cheats().len(),
-        // Battery-backed PRG-RAM is written here about a second after the game changes it.
+        // Battery-backed PRG-RAM (or a board's EEPROM) is written here about a second after
+        // the game changes it.
         "save_file": s.battery_path(),
         "search_candidates": emu.search.as_ref().map(|m| m.count()),
         "held_input": held,
@@ -222,7 +223,7 @@ fn status_json(s: &Session) -> Value {
             "frame": m.frame,
             "frames": m.frames,
         })),
-        "mapper": mapper_json(&emu.nes.bus.mapper),
+        "mapper": mapper_json(&emu.nes.bus.mapper, emu.nes.cycles()),
         // Vulkan device and present mode of the window; null when headless.
         "display": s.display,
     })
@@ -248,8 +249,9 @@ fn mirroring_text(m: &Mapper) -> String {
     format!("{:?}", m.mirroring())
 }
 
-/// Board and its bank / IRQ registers.
-fn mapper_json(m: &Mapper) -> Value {
+/// Board and its bank / IRQ registers (`cycles`: the CPU cycle count, for counters that the
+/// board clocks lazily).
+fn mapper_json(m: &Mapper, cycles: u64) -> Value {
     let mut v = json!({
         "number": m.number(),
         "name": m.name(),
@@ -328,6 +330,23 @@ fn mapper_json(m: &Mapper) -> Value {
                 "scanline": s.scanline,
             });
         }
+        Mapper::Bandai(x) => {
+            let s = x.state();
+            // 16 KiB banks shown at $8000 and $C000.
+            v["prg_banks"] = json!([x.prg_bank(0), x.prg_bank(1)]);
+            v["chr_registers"] = json!(s.chr_banks);
+            v["irq"] = json!({
+                "counter": x.irq_counter_at(cycles),
+                "latch": s.irq_latch,
+                "enabled": s.irq_enabled,
+                "asserted": s.irq_pending,
+            });
+            v["eeprom"] = json!(x.eeprom().map(|e| json!({
+                "size": e.memory().len(),
+                "bus": format!("{:?}", e.phase).to_lowercase(),
+                "address": hex8(e.address),
+            })));
+        }
     }
     v
 }
@@ -403,7 +422,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or 5 MMC5) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5 or 16 Bandai FCG) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

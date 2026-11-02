@@ -249,11 +249,13 @@ impl SysBus {
         }
     }
 
-    /// Debugging: catch the PPU up at every dot instead of relying on its event forecasts.
-    /// Much slower; the CPU-visible behaviour must not change.
+    /// Debugging: catch the PPU up at every dot, and clock a board's CPU-cycle counter in
+    /// every cycle, instead of relying on their event forecasts. Much slower; the CPU-visible
+    /// behaviour must not change.
     pub fn set_ppu_lockstep(&mut self, on: bool) {
         self.ppu_lockstep = on;
         self.schedule_ppu();
+        self.schedule_mapper();
         self.refresh_deadline();
     }
 
@@ -276,6 +278,19 @@ impl SysBus {
         match self.apu.next_event_cycle() {
             Some(c) => self.sched.schedule(EventKind::Apu, c * self.clock.cpu_divider),
             None => self.sched.cancel(EventKind::Apu),
+        }
+    }
+
+    /// Schedule the IRQ of the board's CPU-cycle counter (in lockstep mode, every cycle).
+    pub(crate) fn schedule_mapper(&mut self) {
+        let mut at = self.mapper.cpu_irq_cycle();
+        if self.ppu_lockstep && self.mapper.counts_cpu_cycles() {
+            let next = self.clock.cpu_cycles + 1;
+            at = Some(at.map_or(next, |c| c.min(next)));
+        }
+        match at {
+            Some(c) => self.sched.schedule(EventKind::Mapper, c * self.clock.cpu_divider),
+            None => self.sched.cancel(EventKind::Mapper),
         }
     }
 
@@ -311,6 +326,10 @@ impl SysBus {
                         self.clock.cpu_cycles += DMC_DMA_STALL;
                     }
                     self.schedule_apu();
+                }
+                EventKind::Mapper => {
+                    self.mapper.run_cpu(self.clock.cpu_cycles);
+                    self.schedule_mapper();
                 }
             }
         }
@@ -420,13 +439,13 @@ impl SysBus {
             return audio.read(addr);
         }
         if !self.mapper.read_reaches_ppu(addr) {
-            return self.mapper.cpu_read(addr);
+            return self.mapper.cpu_read(addr, self.open_bus);
         }
         let t = self.access_time(false);
         self.ppu.run_until(t, &mut self.mapper);
         self.mapper.sync_ppu_bus(self.ppu.dot_clock());
         let before = self.mapper.irq_forecast();
-        let v = self.mapper.cpu_read(addr);
+        let v = self.mapper.cpu_read(addr, self.open_bus);
         if self.mapper.irq_forecast() != before {
             self.schedule_ppu();
             self.refresh_deadline();
@@ -470,27 +489,45 @@ impl SysBus {
                 {
                     audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
                     audio.write(addr, value, &mut self.apu);
-                } else if self.mapper.write_reaches_ppu(addr, value) {
-                    // CHR banks, mirroring and the IRQ counter act on the PPU side: bring the
-                    // PPU up to this write under the old register values first.
-                    let t = self.access_time(true);
-                    self.ppu.run_until(t, &mut self.mapper);
-                    self.mapper.sync_ppu_bus(self.ppu.dot_clock());
-                    let before = self.mapper.irq_forecast();
-                    self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
-                    // The scheduled IRQ forecast stays valid unless the write changed its
-                    // inputs (bank and mirroring writes do not).
-                    if self.mapper.irq_forecast() != before {
-                        self.schedule_ppu();
-                        self.refresh_deadline();
-                    }
                 } else {
-                    self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
+                    self.mapper_write(addr, value);
                 }
             }
         }
         if let Some(w) = self.watch.as_deref_mut() {
             w.check(addr, value, true);
+        }
+    }
+
+    /// CPU write to the board's registers (or to its protected memory).
+    fn mapper_write(&mut self, addr: u16, value: u8) {
+        // A CPU-cycle counter has been clocked by this cycle when the write lands.
+        let timer = self.mapper.counts_cpu_cycles().then(|| {
+            self.mapper.run_cpu(self.clock.cpu_cycles + 1);
+            self.mapper.cpu_irq_cycle()
+        });
+        if self.mapper.write_reaches_ppu(addr, value) {
+            // CHR banks, mirroring and the IRQ counter act on the PPU side: bring the PPU up
+            // to this write under the old register values first.
+            let t = self.access_time(true);
+            self.ppu.run_until(t, &mut self.mapper);
+            self.mapper.sync_ppu_bus(self.ppu.dot_clock());
+            let before = self.mapper.irq_forecast();
+            self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
+            // The scheduled IRQ forecast stays valid unless the write changed its inputs (bank
+            // and mirroring writes do not).
+            if self.mapper.irq_forecast() != before {
+                self.schedule_ppu();
+                self.refresh_deadline();
+            }
+        } else {
+            self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
+        }
+        if let Some(before) = timer
+            && self.mapper.cpu_irq_cycle() != before
+        {
+            self.schedule_mapper();
+            self.refresh_deadline();
         }
     }
 
@@ -517,7 +554,7 @@ impl SysBus {
                 Some(v) => v,
                 None => match self.mapper.audio_ref() {
                     Some(audio) if Mmc5Audio::is_register(addr) => audio.peek(addr),
-                    _ => self.mapper.cpu_peek(addr),
+                    _ => self.mapper.cpu_peek(addr, self.open_bus),
                 }
                 .unwrap_or(self.open_bus),
             },
@@ -654,19 +691,25 @@ impl Nes {
         arena.set_read_protect(self.bus.patch_pages)
     }
 
-    /// Battery-backed PRG-RAM: what the cartridge keeps while switched off, i.e. the game's
-    /// saves (empty if it has none).
+    /// Battery-backed PRG-RAM, followed by the board's EEPROM: what the cartridge keeps while
+    /// switched off, i.e. the game's saves (empty if it has none).
     pub fn battery_ram(&self) -> Vec<u8> {
         let b = &self.bus;
-        b.battery_ram.clone().map(|i| b.arena.region_read(Region::PrgRam, i)).collect()
+        let mut data: Vec<u8> = b.battery_ram.clone().map(|i| b.arena.region_read(Region::PrgRam, i)).collect();
+        data.extend_from_slice(b.mapper.eeprom());
+        data
     }
 
-    /// Restore battery-backed PRG-RAM, e.g. from a save file, before running the game. Bytes
-    /// beyond its size are ignored; a shorter `data` leaves the rest as it was.
+    /// Restore the battery data of [`Nes::battery_ram`], e.g. from a save file, before running
+    /// the game. Bytes beyond its size are ignored; a shorter `data` leaves the rest as it was.
     pub fn load_battery_ram(&mut self, data: &[u8]) {
         let b = &mut self.bus;
         for (i, &v) in b.battery_ram.clone().zip(data) {
             b.arena.region_write(Region::PrgRam, i, v);
+        }
+        let rest = data.get(b.battery_ram.len()..).unwrap_or_default();
+        for (dst, &v) in b.mapper.eeprom_mut().iter_mut().zip(rest) {
+            *dst = v;
         }
     }
 
@@ -702,6 +745,7 @@ impl Nes {
         b.sched = Scheduler::new();
         b.schedule_ppu();
         b.schedule_apu();
+        b.schedule_mapper();
         b.refresh_deadline();
         self.cpu = Cpu::new();
         self.cpu.reset(&mut self.bus);
@@ -719,6 +763,7 @@ impl Nes {
         b.apu.reset();
         b.schedule_ppu();
         b.schedule_apu();
+        b.schedule_mapper();
         b.refresh_deadline();
         self.cpu.reset(&mut self.bus);
     }

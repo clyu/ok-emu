@@ -211,6 +211,22 @@ fn mmc5_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A Bandai FCG (mapper 16) image with 32 KiB of patterned CHR-ROM: NES 2.0 with `submapper`
+/// (4 FCG-1/2, 5 LZ93D50 with a 24C02), or iNES 1.0 for 0 (registers in both ranges and the
+/// EEPROM).
+fn bandai_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let (flags7, nvram) = match submapper {
+        0 => (0x10, 0),
+        5 => (0x18, 0x20),
+        _ => (0x18, 0),
+    };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x02, flags7, submapper << 4, 0, nvram];
+    img.resize(16, 0);
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
 /// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
 fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
@@ -380,6 +396,61 @@ fn mmc5_code_in_banked_prg_ram() {
     assert_eq!([nes.bus.peek(0x0310), nes.bus.peek(0x0311)], [1, 1], "constants after one rewrite");
     let s = lockstep(&cart, 30, |_| 0, "MMC5 code in banked PRG-RAM");
     assert!(s.self_modified > 0, "{s:?}");
+}
+
+/// The CPU-cycle IRQ of the Bandai boards interrupts compiled code: the handler logs where
+/// each IRQ came in and restarts the counter with a latch that grows by one, so the IRQs sweep
+/// over every cycle of the main loop. It also switches PRG and CHR banks under the loop.
+#[test]
+fn bandai_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    for (submapper, regs) in [(5u8, 0x8000u16), (4, 0x6000)] {
+        let r = |n: u16| (regs + n).to_le_bytes();
+        let mut prg = vec![0xEA; 0x20000];
+        let [b, c, a, chr, prg_bank] = [r(0xB), r(0xC), r(0xA), r(0x4), r(0x8)];
+        #[rustfmt::skip]
+        let code = [
+            0x78, 0xA2, 0xFF, 0x9A,           // C000 SEI LDX #$FF TXS
+            0xA9, 0x40, 0x8D, 0x17, 0x40,     // C004 LDA #$40 STA $4017   ; no frame IRQ
+            0xA9, 0x00, 0x8D, c[0], c[1],     // C009 LDA #0 STA r+C
+            0xA9, 0x40, 0x8D, b[0], b[1],     // C00E LDA #$40 STA r+B
+            0xA9, 0x01, 0x8D, a[0], a[1],     // C013 LDA #1 STA r+A
+            0xA0, 0x00, 0x58,                 // C018 LDY #0 CLI
+            0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // C01B INC $10 LDA $10 ADC $11
+            0x85, 0x11, 0x45, 0x10, 0x0A,     // C021 STA $11 EOR $10 ASL A
+            0x85, 0x12, 0xAD, 0x00, 0x80,     // C026 STA $12 LDA $8000
+            0x85, 0x13, 0x4C, 0x1B, 0xC0,     // C02B STA $13 JMP $C01B
+            // C030: IRQ handler
+            0x48, 0x8A, 0x48,                 // PHA TXA PHA
+            0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X           ; return address low
+            0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+            0x98, 0x29, 0x3F, 0x09, 0x30,     // TYA AND #$3F ORA #$30
+            0x8D, chr[0], chr[1],             // STA r+4
+            0x8D, prg_bank[0], prg_bank[1],   // STA r+8
+            0xA9, 0x00, 0x8D, a[0], a[1],     // LDA #0 STA r+A            ; ack and stop
+            0x8D, c[0], c[1],                 // STA r+C
+            0x98, 0x29, 0x3F, 0x09, 0x30,     // TYA AND #$3F ORA #$30
+            0x8D, b[0], b[1],                 // STA r+B                   ; next latch/counter
+            0xA9, 0x01, 0x8D, a[0], a[1],     // LDA #1 STA r+A            ; restart
+            0x68, 0xAA, 0x68, 0x40,           // PLA TAX PLA RTI
+        ];
+        let last = prg.len() - 0x4000;
+        prg[last..last + code.len()].copy_from_slice(&code);
+        let end = prg.len();
+        prg[end - 6..].copy_from_slice(&[0x1B, 0xC0, 0x00, 0xC0, 0x30, 0xC0]);
+        let cart = bandai_cart(&prg, submapper);
+        let s = lockstep(&cart, 6, |_| 0, &format!("Bandai IRQ, submapper {submapper}"));
+        assert!(s.dispatches > 1000, "{s:?}");
+        // The log saw every instruction boundary of the loop.
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..6 {
+            nes.run_frame();
+        }
+        let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+        assert!(entries.len() >= 9, "submapper {submapper}: {entries:02X?}");
+    }
 }
 
 /// Code in RAM that rewrites an instruction further down its own block, with a store and
@@ -563,6 +634,28 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&mmc5_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC5 program");
+    }
+
+    /// Random programs on a 64 KiB Bandai FCG board: stray writes switch banks and the
+    /// mirroring, drive the EEPROM and program the CPU-cycle IRQ.
+    #[test]
+    fn random_bandai_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xC000u16..0xFFF0,
+        submapper in prop_oneof![Just(0u8), Just(4), Just(5)],
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        lockstep(&bandai_cart(&prg, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).

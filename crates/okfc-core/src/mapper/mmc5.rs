@@ -462,15 +462,15 @@ impl Mmc5 {
         addr == 0x5204
     }
 
-    pub fn cpu_read(&mut self, addr: u16) -> Option<u8> {
-        let v = self.cpu_peek(addr);
+    pub fn cpu_read(&mut self, addr: u16, open_bus: u8) -> Option<u8> {
+        let v = self.cpu_peek(addr, open_bus);
         if addr == 0x5204 {
             self.s.irq_pending = false;
         }
         v
     }
 
-    pub fn cpu_peek(&self, addr: u16) -> Option<u8> {
+    pub fn cpu_peek(&self, addr: u16, _open_bus: u8) -> Option<u8> {
         let s = &self.s;
         let product = u16::from(s.multiplicand) * u16::from(s.multiplier);
         match addr {

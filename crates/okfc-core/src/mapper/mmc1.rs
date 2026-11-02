@@ -260,11 +260,11 @@ impl Mmc1 {
         (0x8000..0xE000).contains(&addr) && value & 0x80 == 0 && self.s.shift_count == 4
     }
 
-    pub fn cpu_read(&mut self, _addr: u16) -> Option<u8> {
+    pub fn cpu_read(&mut self, _addr: u16, _open_bus: u8) -> Option<u8> {
         None
     }
 
-    pub fn cpu_peek(&self, _addr: u16) -> Option<u8> {
+    pub fn cpu_peek(&self, _addr: u16, _open_bus: u8) -> Option<u8> {
         None
     }
 

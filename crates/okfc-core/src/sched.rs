@@ -16,22 +16,55 @@ pub enum EventKind {
     Ppu = 0,
     /// APU frame IRQ or DMC DMA.
     Apu = 1,
+    /// The IRQ of a cartridge counter clocked by the CPU (Bandai FCG).
+    Mapper = 2,
 }
 
 impl EventKind {
     /// Number of event kinds.
-    pub const COUNT: usize = 2;
-    const ALL: [EventKind; Self::COUNT] = [EventKind::Ppu, EventKind::Apu];
+    pub const COUNT: usize = 3;
+    const ALL: [EventKind; Self::COUNT] = [EventKind::Ppu, EventKind::Apu, EventKind::Mapper];
 }
 
 /// Time value meaning "not scheduled".
 pub const NEVER: u64 = u64::MAX;
 
 /// A tiny fixed-size priority queue keyed by event kind.
+///
+/// Save states store the PPU and APU events only, in the layout they had before the mapper
+/// event existed: its time follows from the board's state, so the console reschedules it
+/// after a load, and older states still load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredScheduler", into = "StoredScheduler")]
 pub struct Scheduler {
     times: [u64; EventKind::COUNT],
     next_time: u64,
+}
+
+/// The stored part of a [`Scheduler`].
+#[derive(Serialize, Deserialize)]
+struct StoredScheduler {
+    /// PPU and APU event times.
+    times: [u64; 2],
+    /// The earlier of the two (kept for the layout; recomputed on load).
+    next_time: u64,
+}
+
+impl From<Scheduler> for StoredScheduler {
+    fn from(s: Scheduler) -> Self {
+        let times = [s.times[EventKind::Ppu as usize], s.times[EventKind::Apu as usize]];
+        Self { times, next_time: times[0].min(times[1]) }
+    }
+}
+
+impl From<StoredScheduler> for Scheduler {
+    fn from(s: StoredScheduler) -> Self {
+        let mut sched = Scheduler::new();
+        sched.times[EventKind::Ppu as usize] = s.times[0];
+        sched.times[EventKind::Apu as usize] = s.times[1];
+        sched.recompute();
+        sched
+    }
 }
 
 impl Default for Scheduler {
@@ -103,5 +136,19 @@ mod tests {
         s.schedule(EventKind::Ppu, 5);
         s.cancel(EventKind::Ppu);
         assert_eq!(s.pop_due(u64::MAX - 1), None);
+    }
+
+    #[test]
+    fn stored_layout_leaves_out_the_mapper_event() {
+        let mut s = Scheduler::new();
+        s.schedule(EventKind::Ppu, 300);
+        s.schedule(EventKind::Apu, 200);
+        s.schedule(EventKind::Mapper, 100);
+        // Two event times and the earlier of them, as before the mapper event existed.
+        let bytes = postcard::to_allocvec(&s).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(&(300u64, 200u64, 200u64)).unwrap());
+        let loaded: Scheduler = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!((loaded.time_of(EventKind::Mapper), loaded.next_time()), (None, 200));
+        assert_eq!(loaded.time_of(EventKind::Ppu), Some(300));
     }
 }

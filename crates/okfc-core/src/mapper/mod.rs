@@ -18,13 +18,18 @@
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 //!
+//! The Bandai FCG boards count CPU cycles instead: the console clocks their counter lazily
+//! ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]).
+//!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
 //! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
 //! has audio channels. The PPU renders through its fetch functions directly (see
 //! [`mmc5::Mmc5`]); the console forwards the CPU accesses it listens to and runs its audio.
 
+pub mod bandai;
 pub mod cnrom;
 pub mod common;
+pub mod eeprom;
 pub mod mmc1;
 pub mod mmc3;
 pub mod mmc5;
@@ -41,6 +46,7 @@ use crate::apu::mmc5::Mmc5Audio;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
+pub use bandai::Bandai;
 pub use cnrom::Cnrom;
 pub use mmc1::Mmc1;
 pub use mmc3::Mmc3;
@@ -72,6 +78,7 @@ pub enum MapperSnapshot {
     Mmc1 { state: mmc1::Mmc1State, chr_ram: Option<Vec<u8>> },
     Cnrom { bank: u32, chr_ram: Option<Vec<u8>> },
     Mmc5 { state: Box<mmc5::Mmc5State>, chr_ram: Option<Vec<u8>> },
+    Bandai { state: bandai::BandaiState, eeprom: Option<eeprom::Eeprom24C02>, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -147,6 +154,7 @@ pub enum Mapper {
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
+    Bandai(Bandai),
 }
 
 macro_rules! dispatch {
@@ -158,6 +166,7 @@ macro_rules! dispatch {
             Mapper::Cnrom($m) => $body,
             Mapper::Mmc3($m) => $body,
             Mapper::Mmc5($m) => $body,
+            Mapper::Bandai($m) => $body,
         }
     };
 }
@@ -172,6 +181,7 @@ impl Mapper {
             3 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
+            16 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
     }
@@ -200,10 +210,12 @@ impl Mapper {
     }
 
     /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
-    /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own.
+    /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
+    /// boards the header's PRG-NVRAM is the EEPROM, and there is no PRG-RAM.
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
             Mapper::Mmc5(m) => m.prg_ram_size(),
+            Mapper::Bandai(_) => 0,
             _ => header_total,
         }
     }
@@ -220,14 +232,16 @@ impl Mapper {
         dispatch!(self, m => m.cpu_write(arena, addr, value, follows_write))
     }
 
-    /// CPU read from an unbacked address in $4020–$FFFF (expansion area). `None` = open bus.
-    pub fn cpu_read(&mut self, addr: u16) -> Option<u8> {
-        dispatch!(self, m => m.cpu_read(addr))
+    /// CPU read from an unbacked address in $4020–$FFFF (expansion area). `None` = open bus;
+    /// boards that drive only some data lines take the others from `open_bus`, the value
+    /// left on the bus.
+    pub fn cpu_read(&mut self, addr: u16, open_bus: u8) -> Option<u8> {
+        dispatch!(self, m => m.cpu_read(addr, open_bus))
     }
 
     /// Side-effect-free variant of [`Mapper::cpu_read`].
-    pub fn cpu_peek(&self, addr: u16) -> Option<u8> {
-        dispatch!(self, m => m.cpu_peek(addr))
+    pub fn cpu_peek(&self, addr: u16, open_bus: u8) -> Option<u8> {
+        dispatch!(self, m => m.cpu_peek(addr, open_bus))
     }
 
     /// PPU pattern-table read ($0000–$1FFF).
@@ -325,6 +339,7 @@ impl Mapper {
             Mapper::Cnrom(m) => m.write_reaches_ppu(addr),
             Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
             Mapper::Mmc5(m) => m.write_reaches_ppu(addr),
+            Mapper::Bandai(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -423,6 +438,47 @@ impl Mapper {
         }
     }
 
+    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG)?
+    #[inline(always)]
+    pub fn counts_cpu_cycles(&self) -> bool {
+        matches!(self, Mapper::Bandai(_))
+    }
+
+    /// Clock the board's CPU-cycle counter for every CPU cycle before `cycles`. The console
+    /// does it lazily: before register writes, and when the IRQ is due.
+    #[inline]
+    pub fn run_cpu(&mut self, cycles: u64) {
+        if let Mapper::Bandai(m) = self {
+            m.run_cpu(cycles);
+        }
+    }
+
+    /// CPU cycle count at which the CPU sees the IRQ of the board's CPU-cycle counter, i.e.
+    /// the count after the cycle in which it asserts; `None` if it cannot assert now.
+    pub fn cpu_irq_cycle(&self) -> Option<u64> {
+        match self {
+            Mapper::Bandai(m) => m.irq_cycle(),
+            _ => None,
+        }
+    }
+
+    /// Non-volatile memory of the board outside the PRG-RAM region (the serial EEPROM of
+    /// Bandai FCG boards): battery data like battery-backed PRG-RAM.
+    pub fn eeprom(&self) -> &[u8] {
+        match self {
+            Mapper::Bandai(m) => m.eeprom().map_or(&[], |e| e.memory()),
+            _ => &[],
+        }
+    }
+
+    /// Mutable [`Mapper::eeprom`].
+    pub fn eeprom_mut(&mut self) -> &mut [u8] {
+        match self {
+            Mapper::Bandai(m) => m.eeprom_mut().map_or(&mut [], |e| e.memory_mut()),
+            _ => &mut [],
+        }
+    }
+
     /// Bytes of the PRG-RAM region that the cartridge battery keeps while the console is off,
     /// given the header's PRG-NVRAM size. NES 2.0 only gives the sizes; which RAM the battery
     /// backs on boards with both is a property of the board.
@@ -430,6 +486,8 @@ impl Mapper {
         match self {
             Mapper::Mmc1(m) => m.battery_prg_ram(nvram),
             Mapper::Mmc5(m) => m.battery_prg_ram(),
+            // The header's PRG-NVRAM is the EEPROM ([`Mapper::eeprom`]).
+            Mapper::Bandai(_) => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,
         }

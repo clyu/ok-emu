@@ -277,11 +277,11 @@ impl Mmc3 {
         }
     }
 
-    pub fn cpu_read(&mut self, _addr: u16) -> Option<u8> {
+    pub fn cpu_read(&mut self, _addr: u16, _open_bus: u8) -> Option<u8> {
         None
     }
 
-    pub fn cpu_peek(&self, _addr: u16) -> Option<u8> {
+    pub fn cpu_peek(&self, _addr: u16, _open_bus: u8) -> Option<u8> {
         None
     }
 

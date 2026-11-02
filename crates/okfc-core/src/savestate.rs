@@ -222,6 +222,8 @@ impl Nes {
         b.apu.rebuild_audio();
         b.pads = state.pads;
         b.invalidate_irq_forecast();
+        // States do not store the mapper event (see `Scheduler`).
+        b.schedule_mapper();
         b.refresh_deadline();
         self.cpu = state.cpu;
         self.apply_mappings()?;
