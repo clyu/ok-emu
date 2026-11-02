@@ -19,6 +19,9 @@
 //! boards take these bits from whichever CHR register PPU A12 currently selects; games keep
 //! both registers equal (or use 8 KiB CHR mode), so this emulation always uses $A000.
 //!
+//! SOROM and SZROM have two 8 KiB RAM chips but connect the battery only to the second one
+//! (bank 1), so with both volatile RAM and NVRAM in the header the NVRAM is the upper part.
+//!
 //! SNROM also uses bit 4 as an extra PRG-RAM disable. It only protects the save RAM from
 //! stray writes and is not emulated (the `mmc1_a12` test ROM, which uses it to watch PPU A12,
 //! waits forever).
@@ -36,6 +39,7 @@
 //! shift in the $00 that follows. Resets (bit 7) are never ignored.
 
 use std::io;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +184,12 @@ impl Mmc1 {
     pub fn prg_ram_bank(&self) -> usize {
         let (shift, mask) = self.ram_bank_bits;
         usize::from((self.s.chr[0] >> shift) & mask)
+    }
+
+    /// Bytes of PRG-RAM kept by the battery, given the header's PRG-NVRAM size: the end of
+    /// the RAM (see the module docs on SOROM and SZROM).
+    pub fn battery_prg_ram(&self, nvram: usize) -> Range<usize> {
+        self.prg_ram_len - nvram.min(self.prg_ram_len)..self.prg_ram_len
     }
 
     fn update_chr(&mut self) {

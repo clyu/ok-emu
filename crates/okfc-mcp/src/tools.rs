@@ -208,6 +208,8 @@ fn status_json(s: &Session) -> Value {
         "tracing": emu.debugger.tracing(),
         "watches": emu.watches().len(),
         "cheats": emu.cheats().len(),
+        // Battery-backed PRG-RAM is written here about a second after the game changes it.
+        "save_file": s.battery_path(),
         "search_candidates": emu.search.as_ref().map(|m| m.count()),
         "held_input": held,
         "mapper": mapper_json(&emu.nes.bus.mapper),
@@ -330,7 +332,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM or 4 MMC3) and power on. Saved cheats for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM or 4 MMC3) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

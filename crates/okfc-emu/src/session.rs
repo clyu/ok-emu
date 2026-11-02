@@ -48,10 +48,14 @@ pub struct Session {
     pub pads: [u8; 2],
     /// Buttons held by remote control; combined with `pads`.
     pub held: [Held; 2],
-    /// Persist cheats and save states under this directory.
+    /// Persist cheats and save states under this directory. `None` turns off all
+    /// persistence, including the battery saves kept next to the ROM.
     pub data_dir: Option<PathBuf>,
     /// Incremented whenever a ROM is loaded.
     pub generation: u64,
+    /// Battery-backed RAM as last read from or written to the save file; empty if the
+    /// cartridge has none.
+    battery_saved: Vec<u8>,
 }
 
 impl Session {
@@ -67,18 +71,26 @@ impl Session {
             held: [Held::default(); 2],
             data_dir,
             generation: 0,
+            battery_saved: Vec::new(),
         }
     }
 
-    /// Load a ROM and its saved cheats, replacing the current one.
+    /// Load a ROM with its saved cheats and battery-backed RAM, replacing the current one.
+    ///
+    /// The current cartridge's battery RAM is written first; if that fails it stays loaded,
+    /// since replacing it would lose the game's saves.
     pub fn load_rom(&mut self, path: &Path) -> Result<&mut Emulator, EmuError> {
         let cart =
             Cartridge::load(path).map_err(|e| EmuError::Invalid(format!("cannot load {}: {e}", path.display())))?;
         let mut emu = Emulator::new(&cart, self.engine)?;
+        self.save_battery()
+            .map_err(|e| EmuError::Invalid(format!("cannot write the save file of the loaded ROM, keeping it: {e}")))?;
         let sha1 = cart.sha1_hex();
         if let Some(dir) = &self.data_dir {
             load_cheats(&mut emu, &paths::cheats_path(dir, &sha1));
+            load_battery(&mut emu, &battery_path_of(path));
         }
+        self.battery_saved = emu.nes.battery_ram();
         self.rom = Some(path.to_owned());
         self.sha1 = sha1;
         self.last_stop = None;
@@ -216,6 +228,29 @@ impl Session {
         self.emu.as_ref().map(|_| paths::state_path(dir, &self.sha1))
     }
 
+    /// Save file of the loaded ROM's battery-backed RAM (`None` if it has none).
+    pub fn battery_path(&self) -> Option<PathBuf> {
+        let rom = self.rom.as_ref().filter(|_| self.data_dir.is_some())?;
+        (!self.battery_saved.is_empty()).then(|| battery_path_of(rom))
+    }
+
+    /// Write the battery-backed RAM to the save file if it changed since it was last read or
+    /// written. Returns whether the file was written.
+    ///
+    /// Frontends call this regularly and before quitting: a real cartridge keeps its saves
+    /// the moment the game writes them, so they should survive a crash too.
+    pub fn save_battery(&mut self) -> Result<bool, EmuError> {
+        let (Some(path), Some(emu)) = (self.battery_path(), &self.emu) else { return Ok(false) };
+        let ram = emu.nes.battery_ram();
+        if ram == self.battery_saved {
+            return Ok(false);
+        }
+        write_replacing(&path, &ram)?;
+        tracing::debug!("battery RAM saved to {}", path.display());
+        self.battery_saved = ram;
+        Ok(true)
+    }
+
     /// Write the cheat list of the loaded ROM to the data directory.
     pub fn save_cheats(&self) -> Result<(), EmuError> {
         let (Some(dir), Some(emu)) = (&self.data_dir, &self.emu) else { return Ok(()) };
@@ -233,6 +268,52 @@ fn no_rom() -> EmuError {
     EmuError::Invalid("no ROM loaded".into())
 }
 
+/// Save file of a ROM's battery-backed RAM: the ROM's path with the extension `.sav`, the
+/// raw bytes as other emulators keep them. A ROM that is itself named `.sav` gets `.sav.sav`
+/// rather than being overwritten.
+fn battery_path_of(rom: &Path) -> PathBuf {
+    let sav = rom.with_extension("sav");
+    if sav == rom {
+        let mut name = rom.as_os_str().to_owned();
+        name.push(".sav");
+        return name.into();
+    }
+    sav
+}
+
+/// Write `data` to `path` through a temporary file, so a crash while writing leaves either
+/// the old or the new contents, never a mix.
+fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Restore the battery-backed RAM from a save file, if the cartridge has some and the file
+/// exists. A file of another size (e.g. from an emulator that sizes the RAM differently) is
+/// loaded as far as it fits.
+pub fn load_battery(emu: &mut Emulator, path: &Path) {
+    let len = emu.nes.battery_ram().len();
+    if len == 0 {
+        return;
+    }
+    match std::fs::read(path) {
+        Ok(data) => {
+            if data.len() != len {
+                tracing::warn!("{} has {} bytes, the cartridge's battery RAM {len}", path.display(), data.len());
+            }
+            emu.nes.load_battery_ram(&data);
+            tracing::info!("loaded battery RAM from {}", path.display());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("cannot read {}: {e}", path.display()),
+    }
+}
+
 /// Apply a saved cheat list, if the file exists.
 pub fn load_cheats(emu: &mut Emulator, path: &Path) {
     let Ok(text) = std::fs::read_to_string(path) else { return };
@@ -245,5 +326,18 @@ pub fn load_cheats(emu: &mut Emulator, path: &Path) {
             }
         }
         Err(e) => tracing::warn!("ignoring {}: {e}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_save_is_named_after_the_rom() {
+        let sav = |rom: &str| battery_path_of(Path::new(rom));
+        assert_eq!(sav("roms/Zelda no Densetsu (Japan).nes"), Path::new("roms/Zelda no Densetsu (Japan).sav"));
+        assert_eq!(sav("v1.0/game"), Path::new("v1.0/game.sav"));
+        assert_eq!(sav("game.sav"), Path::new("game.sav.sav"), "never the ROM itself");
     }
 }

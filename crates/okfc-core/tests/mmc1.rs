@@ -244,6 +244,64 @@ fn prg_ram_banking_on_large_boards() {
     assert_eq!(mmc1(&sk).prg_ram_bank(), 0);
 }
 
+/// An MMC1 console with `ram` bytes of volatile PRG-RAM and `nvram` bytes of battery-backed
+/// PRG-RAM (NES 2.0 header).
+fn battery_board(prg_banks: usize, chr_banks: usize, ram: usize, nvram: usize) -> Nes {
+    let nibble = |len: usize| if len == 0 { 0 } else { (len / 64).trailing_zeros() as u8 };
+    let mut img = image(prg_banks, chr_banks, 0, 0, &[]);
+    img[6] |= 0x02;
+    img[10] = (nibble(nvram) << 4) | nibble(ram);
+    Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap()
+}
+
+#[test]
+fn battery_ram_is_the_battery_backed_chip() {
+    // SKROM with a battery: all 8 KiB.
+    let mut sk = battery_board(8, 32, 0, 0x2000);
+    sk.bus.write_access(0x6000, 0x11);
+    sk.bus.write_access(0x7FFF, 0x22);
+    let ram = sk.battery_ram();
+    assert_eq!((ram.len(), ram[0], ram[0x1FFF]), (0x2000, 0x11, 0x22));
+    // A cold boot keeps it (that is what the battery is for).
+    sk.power_on();
+    assert_eq!(sk.battery_ram(), ram);
+
+    // SOROM (bit 3) and SZROM (bit 4): the battery backs only the second chip, bank 1.
+    for (mut nes, shift) in [(battery_board(16, 0, 0x2000, 0x2000), 3), (battery_board(16, 16, 0x2000, 0x2000), 4)] {
+        for bank in 0..2 {
+            load(&mut nes, 0xA000, bank << shift);
+            nes.bus.write_access(0x6000, 0xA0 + bank);
+        }
+        let ram = nes.battery_ram();
+        assert_eq!((ram.len(), ram[0]), (0x2000, 0xA1), "bank select bit {shift}");
+    }
+
+    // SXROM: all 32 KiB.
+    let mut sx = battery_board(32, 0, 0, 0x8000);
+    load(&mut sx, 0xA000, 3 << 2);
+    sx.bus.write_access(0x7FFF, 0x33);
+    let ram = sx.battery_ram();
+    assert_eq!((ram.len(), ram[0x7FFF]), (0x8000, 0x33));
+
+    // No battery, nothing to keep.
+    assert!(skrom().battery_ram().is_empty());
+}
+
+#[test]
+fn load_battery_ram() {
+    let mut nes = battery_board(16, 0, 0x2000, 0x2000);
+    nes.load_battery_ram(&[1, 2, 3]);
+    load(&mut nes, 0xA000, 0x08);
+    let got: Vec<u8> = (0..4).map(|i| nes.bus.read_access(0x6000 + i)).collect();
+    assert_eq!(got, [1, 2, 3, 0], "a short file fills the start of the RAM");
+    load(&mut nes, 0xA000, 0);
+    assert_eq!(nes.bus.read_access(0x6000), 0, "the volatile chip is left alone");
+    // Bytes past the battery RAM are ignored.
+    nes.load_battery_ram(&vec![0x44; 0x3000]);
+    assert_eq!(nes.battery_ram(), vec![0x44; 0x2000]);
+    assert_eq!(nes.bus.peek(0x6000), 0);
+}
+
 #[test]
 fn submapper_5_has_unbanked_prg() {
     let mut nes = Nes::new(&cart(2, 32, 0, 5)).unwrap();

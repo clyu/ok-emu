@@ -89,6 +89,9 @@ const AUDIO_TARGET_SECS: f64 = 0.05;
 const MAX_RATE_ADJUST: f64 = 0.005;
 /// NTSC frame rate, used while no ROM is loaded.
 const NTSC_FRAME_RATE: f64 = 60.098_8;
+/// How often changed battery-backed RAM is written to the save file. Games save the moment
+/// they write it, so this bounds what a crash or a killed process can lose.
+const BATTERY_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct EmuThread {
     pub session: Session,
@@ -114,7 +117,13 @@ impl EmuThread {
             Pacing { frame_time: Duration::ZERO, next: Instant::now(), fast_forward: false, generation: u64::MAX };
         self.sync(&mut pacing);
         let mut count = 0u64;
+        let mut battery_at = Instant::now();
         while self.shared.running.load(Ordering::Relaxed) {
+            if battery_at.elapsed() >= BATTERY_SAVE_INTERVAL {
+                battery_at = Instant::now();
+                self.save_battery();
+            }
+
             // Commands.
             let idle = self.session.paused || self.session.emu.is_none();
             let cmd = if idle {
@@ -187,7 +196,15 @@ impl EmuThread {
                 }
             }
         }
+        self.save_battery();
         self.shared.running.store(false, Ordering::Relaxed);
+    }
+
+    /// Write changed battery-backed RAM to the save file; failures show in the window title.
+    fn save_battery(&mut self) {
+        if let Err(e) = self.session.save_battery() {
+            self.shared.notify(format!("battery save failed: {e}"));
+        }
     }
 
     /// Execute one command; `false` means quit.
@@ -345,5 +362,33 @@ mod tests {
         handle.join().unwrap();
         assert!(!shared.running.load(Ordering::Relaxed));
         std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn quitting_writes_the_battery_save() {
+        let dir = std::env::temp_dir().join(format!("okfc-test-battery-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // MMC1 with 8 KiB of battery-backed PRG-RAM; $C000: LDA #$5A; STA $6000; JMP $C005.
+        let mut img = vec![b'N', b'E', b'S', 0x1A, 2, 0, 0x12, 0x08, 0, 0, 0x70, 0x07, 0, 0, 0, 0];
+        let mut prg = vec![0xEA; 0x8000];
+        prg[0x4000..0x4008].copy_from_slice(&[0xA9, 0x5A, 0x8D, 0x00, 0x60, 0x4C, 0x05, 0xC0]);
+        prg[0x7FFA..].copy_from_slice(&[0x05, 0xC0, 0x00, 0xC0, 0x05, 0xC0]);
+        img.extend(prg);
+        let rom = dir.join("battery.nes");
+        std::fs::write(&rom, img).unwrap();
+
+        let mut session = Session::new(okfc_emu::EngineKind::Jit, Some(dir.join("data")));
+        session.load_rom(&rom).unwrap();
+        let sav = session.battery_path().unwrap();
+        let shared = Shared::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emu = EmuThread { session, audio: None, shared: shared.clone(), commands: rx, exit_after: None };
+        let handle = std::thread::spawn(move || emu.run());
+        tx.send(Command::FastForward(true)).unwrap();
+        wait_until("2 frames", || shared.frames.load(Ordering::Relaxed) >= 2);
+        tx.send(Command::Quit).unwrap();
+        handle.join().unwrap();
+        assert_eq!(std::fs::read(&sav).unwrap()[0], 0x5A);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

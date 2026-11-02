@@ -56,5 +56,9 @@ JSON-RPC.
 - Cheats added with `cheat_add` are saved per ROM (`$XDG_DATA_HOME/okfc/cheats/<sha1>.json`,
   default `~/.local/share/okfc/cheats/`) and come back on the next start; for one-off changes
   use `write_memory` instead.
+- Battery-backed PRG-RAM (in-game saves, e.g. Zelda) is written to a `.sav` file next to the
+  ROM, named after it, about a second after it changes and on quit (`save_file` in
+  `get_status`). Writes to $6000-$7FFF on such cartridges, and loading a state,
+  therefore reach the user's save file: restore your state before leaving the session.
 - Breakpoints and tracing make execution use the interpreter instruction by instruction, which
   is slower; remove them when done.

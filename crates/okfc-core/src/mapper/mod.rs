@@ -25,6 +25,7 @@ pub mod nrom;
 pub mod uxrom;
 
 use std::io;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -244,6 +245,17 @@ impl Mapper {
         match self {
             Mapper::Mmc3(m) => m.a12_forecast(),
             _ => None,
+        }
+    }
+
+    /// Bytes of the PRG-RAM region that the cartridge battery keeps while the console is off,
+    /// given the header's PRG-NVRAM size. NES 2.0 only gives the sizes; which RAM the battery
+    /// backs on boards with both is a property of the board.
+    pub fn battery_prg_ram(&self, nvram: usize) -> Range<usize> {
+        match self {
+            Mapper::Mmc1(m) => m.battery_prg_ram(nvram),
+            // These boards have a single RAM chip (at most 8 KiB).
+            _ => 0..nvram,
         }
     }
 

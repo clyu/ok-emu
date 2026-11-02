@@ -2,6 +2,7 @@
 //! scheduler).
 
 use std::io;
+use std::ops::Range;
 
 use thiserror::Error;
 
@@ -157,6 +158,8 @@ pub struct SysBus {
     write_offset: u64,
     /// SHA-1 of the loaded cartridge.
     pub cart_sha1: [u8; 20],
+    /// Bytes of the PRG-RAM region backed by the cartridge battery.
+    battery_ram: Range<usize>,
     /// Memory watchpoints (debugger).
     pub watch: Option<Box<BusWatch>>,
     /// Game Genie patches and the guest pages they read-protect.
@@ -528,6 +531,7 @@ impl Nes {
     /// Build a console around a cartridge and power it on.
     pub fn with_config(cart: &Cartridge, config: NesConfig) -> Result<Self, NesError> {
         let mapper = Mapper::new(cart)?;
+        let battery_ram = mapper.battery_prg_ram(cart.header.prg_nvram_size);
         let mut arena = Arena::new(ArenaLayout {
             ram: RAM_SIZE,
             prg_ram: cart.header.total_prg_ram(),
@@ -557,6 +561,7 @@ impl Nes {
                 read_offset: half - 1,
                 write_offset: half + 1,
                 cart_sha1: cart.sha1,
+                battery_ram,
                 watch: None,
                 patches: Vec::new(),
                 patch_pages: 0,
@@ -581,6 +586,22 @@ impl Nes {
         // JIT fastmem accesses) takes the slow path, where the patch is applied. The arena
         // keeps the protection across bank switches.
         arena.set_read_protect(self.bus.patch_pages)
+    }
+
+    /// Battery-backed PRG-RAM: what the cartridge keeps while switched off, i.e. the game's
+    /// saves (empty if it has none).
+    pub fn battery_ram(&self) -> Vec<u8> {
+        let b = &self.bus;
+        b.battery_ram.clone().map(|i| b.arena.region_read(Region::PrgRam, i)).collect()
+    }
+
+    /// Restore battery-backed PRG-RAM, e.g. from a save file, before running the game. Bytes
+    /// beyond its size are ignored; a shorter `data` leaves the rest as it was.
+    pub fn load_battery_ram(&mut self, data: &[u8]) {
+        let b = &mut self.bus;
+        for (i, &v) in b.battery_ram.clone().zip(data) {
+            b.arena.region_write(Region::PrgRam, i, v);
+        }
     }
 
     /// Replace the active Game Genie patches (addresses must be $8000–$FFFF).
