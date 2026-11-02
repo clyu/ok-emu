@@ -499,6 +499,26 @@ impl Ppu {
         &self.front.0
     }
 
+    /// The most recently completed frame and the one being drawn. They are output, not
+    /// machine state, so the PPU's own serialization skips them; save states store them
+    /// separately so that a state loaded while paused shows its picture.
+    pub(crate) fn frames(&self) -> (&FrameBuffer, &FrameBuffer) {
+        (&self.front, &self.back)
+    }
+
+    /// Replace both frames (see [`Ppu::frames`]).
+    pub(crate) fn set_frames(&mut self, front: FrameBuffer, back: FrameBuffer) {
+        self.front = front;
+        self.back = back;
+    }
+
+    /// Whether the back buffer holds pixels of the frame being drawn: from the first visible
+    /// line until the buffers swap at dot 1 of the vblank line. Otherwise it holds an older
+    /// frame that the next one overwrites completely (every visible dot outputs a pixel).
+    pub(crate) fn drawing(&self) -> bool {
+        self.scanline < self.vblank_line || (self.scanline == self.vblank_line && self.dot < 2)
+    }
+
     /// Validate deserialized state (array lengths).
     pub fn is_consistent(&self) -> bool {
         self.vram.len() == 0x1000 && self.oam.len() == 256
