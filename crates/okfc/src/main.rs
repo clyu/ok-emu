@@ -118,6 +118,12 @@ enum Command {
         #[arg(long, default_value_t = okfc_gfx::DEFAULT_OVERSCAN,
               value_parser = clap::value_parser!(u32).range(0..=i64::from(okfc_gfx::MAX_OVERSCAN)))]
         overscan: u32,
+        /// Show all 256 columns. By default the window hides 8 at the left and at the right,
+        /// as TVs did: games that scroll horizontally with horizontal mirroring (e.g. Super
+        /// Mario Bros. 3) leave tiles from the left edge at the right one. Screenshots always
+        /// contain the full picture.
+        #[arg(long)]
+        full_width: bool,
         /// Swapchain present mode.
         #[arg(long, value_enum, default_value_t = PresentArg::Fifo)]
         present: PresentArg,
@@ -244,6 +250,7 @@ fn main() -> anyhow::Result<()> {
             filter,
             square_pixels,
             overscan,
+            full_width,
             present,
             exit_after_frames,
             cheats,
@@ -275,6 +282,7 @@ fn main() -> anyhow::Result<()> {
                     },
                     ntsc_aspect: !square_pixels,
                     overscan,
+                    crop_sides: !full_width,
                     ..okfc_gfx::RendererConfig::default()
                 };
                 return app::run(app::GuiOptions {

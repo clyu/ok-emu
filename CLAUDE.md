@@ -42,9 +42,11 @@ JSON-RPC.
   Claude's shell.
 - Numbers in tool arguments: JSON integers are decimal, strings are hex (`"C000"`, `"$C000"`,
   `"0xC000"`). Addresses in results are `$XXXX` strings.
-- `screenshot` returns the raw 256x240 PPU output (no overscan crop); use `scale: 2` to read
-  small text. Garbage in the top and bottom 8 lines while scrolling vertically is normal game
-  behaviour that TVs hid; the window crops it (`--overscan`, default 8).
+- `screenshot` returns the raw 256x240 PPU output (no overscan or side crop); use `scale: 2`
+  to read small text. Garbage in the top and bottom 8 lines while scrolling vertically, and in
+  the right 8 columns while scrolling horizontally with horizontal mirroring (e.g. Super Mario
+  Bros. 3), is normal game behaviour that TVs hid; the window crops both (`--overscan`,
+  default 8 lines; side crop of 8 columns unless `--full-width`).
 
 ### Finding and changing game variables
 

@@ -18,13 +18,14 @@ use ash::vk;
 use thiserror::Error;
 
 use crate::layout::{
-    DEFAULT_OVERSCAN, MAX_OVERSCAN, Rect, SOURCE_HEIGHT, SOURCE_WIDTH, Scale, picture_rect, visible_lines,
+    DEFAULT_OVERSCAN, MAX_OVERSCAN, Rect, SIDE_CROP, SOURCE_HEIGHT, SOURCE_WIDTH, Scale, picture_rect, visible_columns,
+    visible_lines,
 };
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const FRAME_BYTES: u64 = (SOURCE_WIDTH * SOURCE_HEIGHT * 2) as u64;
 /// Size of the present shader's immediate parameters (`Params` in present.wgsl).
-const PUSH_BYTES: usize = 24;
+const PUSH_BYTES: usize = 32;
 const PALETTE_ENTRIES: usize = 512;
 
 static DECODE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/decode.spv"));
@@ -76,6 +77,8 @@ pub struct RendererConfig {
     pub ntsc_aspect: bool,
     /// Lines hidden at the top and at the bottom of the picture (at most [`MAX_OVERSCAN`]).
     pub overscan: u32,
+    /// Hide [`SIDE_CROP`] columns at the left and at the right of the picture.
+    pub crop_sides: bool,
     /// Enable `VK_LAYER_KHRONOS_validation` if it is installed.
     pub validation: bool,
 }
@@ -88,6 +91,7 @@ impl Default for RendererConfig {
             scale: Scale::Fit,
             ntsc_aspect: true,
             overscan: DEFAULT_OVERSCAN,
+            crop_sides: true,
             validation: std::env::var_os("OKFC_VK_VALIDATION").is_some(),
         }
     }
@@ -815,8 +819,8 @@ impl Renderer {
                 FRAME_BYTES as usize,
             )
         };
-        let rect =
-            picture_rect(extent.width, extent.height, self.config.scale, self.config.ntsc_aspect, self.config.overscan);
+        let c = &self.config;
+        let rect = picture_rect(extent.width, extent.height, c.scale, c.ntsc_aspect, c.overscan, c.crop_sides);
         let srgb_target = matches!(format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         self.record(cmd, f, image, view, extent, rect, srgb_target)?;
 
@@ -984,9 +988,14 @@ impl Renderer {
             };
             push[8..12].copy_from_slice(&filter.to_le_bytes());
             push[12..16].copy_from_slice(&u32::from(srgb_target).to_le_bytes());
+            // Visible part of the source: first column and line, then column and line counts.
             let overscan = self.config.overscan.min(MAX_OVERSCAN);
-            push[16..20].copy_from_slice(&(overscan as f32).to_le_bytes());
-            push[20..24].copy_from_slice(&(visible_lines(overscan) as f32).to_le_bytes());
+            let crop_sides = self.config.crop_sides;
+            let first_column = if crop_sides { SIDE_CROP } else { 0 };
+            let visible = [first_column, overscan, visible_columns(crop_sides), visible_lines(overscan)];
+            for (chunk, v) in push[16..32].chunks_exact_mut(4).zip(visible) {
+                chunk.copy_from_slice(&(v as f32).to_le_bytes());
+            }
             d.cmd_push_constants(cmd, self.present_pipeline_layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
             d.cmd_draw(cmd, 3, 1, 0, 0);
             d.cmd_end_rendering(cmd);

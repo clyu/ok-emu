@@ -12,7 +12,15 @@ fn frame() -> Vec<u16> {
 }
 
 fn renderer(w: u32, h: u32, filter: Filter, scale: Scale, ntsc: bool) -> Option<Renderer> {
-    renderer_with(w, h, RendererConfig { filter, scale, ntsc_aspect: ntsc, overscan: 0, ..RendererConfig::default() })
+    let config = RendererConfig {
+        filter,
+        scale,
+        ntsc_aspect: ntsc,
+        overscan: 0,
+        crop_sides: false,
+        ..RendererConfig::default()
+    };
+    renderer_with(w, h, config)
 }
 
 fn renderer_with(w: u32, h: u32, config: RendererConfig) -> Option<Renderer> {
@@ -78,27 +86,34 @@ fn sharp_bilinear_with_ntsc_aspect_renders() {
     assert_eq!(&rgba[(480 * 1280) * 4..(480 * 1280) * 4 + 4], [0, 0, 0, 255]);
 }
 
-#[test]
-fn overscan_hides_the_top_and_bottom_lines() {
-    assert_eq!(RendererConfig::default().overscan, 8, "overscan crop is on by default");
-    let config = RendererConfig {
-        filter: Filter::Nearest,
-        scale: Scale::Stretch,
-        ntsc_aspect: false,
-        ..RendererConfig::default()
-    };
-    let Some(mut r) = renderer_with(256, 224, config) else { return };
+/// Render the test frame at 1x with nearest filtering into a `w`×`h` output and check that
+/// output pixel (x, y) shows source pixel (x + `dx`, y + `dy`).
+fn assert_cropped(config: RendererConfig, w: usize, h: usize, dx: usize, dy: usize) {
+    let config = RendererConfig { filter: Filter::Nearest, scale: Scale::Stretch, ntsc_aspect: false, ..config };
+    let Some(mut r) = renderer_with(w as u32, h as u32, config) else { return };
     let pal = palette();
     r.set_palette(&pal);
     let frame = frame();
     r.draw(&frame).unwrap();
     let rgba = r.read_offscreen().unwrap();
-    // Output line y shows source line y + 8, pixel for pixel.
-    for y in 0..224usize {
-        for x in 0..256usize {
-            let [cr, cg, cb] = pal[usize::from(frame[(y + 8) * 256 + x])];
-            let i = (y * 256 + x) * 4;
+    for y in 0..h {
+        for x in 0..w {
+            let [cr, cg, cb] = pal[usize::from(frame[(y + dy) * 256 + x + dx])];
+            let i = (y * w + x) * 4;
             assert_eq!(&rgba[i..i + 4], [cr, cg, cb, 0xFF], "output ({x}, {y})");
         }
     }
+}
+
+#[test]
+fn overscan_hides_the_top_and_bottom_lines() {
+    assert_eq!(RendererConfig::default().overscan, 8, "overscan crop is on by default");
+    assert_cropped(RendererConfig { crop_sides: false, ..RendererConfig::default() }, 256, 224, 0, 8);
+}
+
+#[test]
+fn side_crop_hides_the_left_and_right_columns() {
+    assert!(RendererConfig::default().crop_sides, "side crop is on by default");
+    assert_cropped(RendererConfig { overscan: 0, ..RendererConfig::default() }, 240, 240, 8, 0);
+    assert_cropped(RendererConfig::default(), 240, 224, 8, 8);
 }

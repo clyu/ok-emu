@@ -22,9 +22,10 @@ struct Params {
     filter_mode: u32,
     // 1 if the target format is sRGB (values must be linearized before the store).
     srgb_target: u32,
-    // Visible source lines: first line and count (overscan crop).
-    first_line: f32,
-    line_count: f32,
+    // Visible part of the source (overscan and side crop): first column and line, then
+    // column and line counts.
+    visible_origin: vec2<f32>,
+    visible_size: vec2<f32>,
 }
 
 var<immediate> params: Params;
@@ -42,8 +43,8 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let source_size = vec2<f32>(256.0, 240.0);
-    let visible_size = vec2<f32>(256.0, params.line_count);
-    let texel = vec2<f32>(0.0, params.first_line) + in.uv * visible_size;
+    let visible_size = params.visible_size;
+    let texel = params.visible_origin + in.uv * visible_size;
     var color: vec4<f32>;
     if (params.filter_mode == 1u) {
         // Sharp bilinear: nearest-neighbour inside each texel, a short linear blend at the
