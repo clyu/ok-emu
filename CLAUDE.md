@@ -55,6 +55,11 @@ Which instance to use:
   shares the per-ROM cheat lists and `.sav` files with the window (see below), so start it with
   `XDG_DATA_HOME=target/okfc-mcp/xdg` to keep cheats apart, and load a copy of a battery-backed
   ROM if you will write its PRG-RAM.
+- To examine something the user saw in their game, ask them to record it (F6 starts and stops;
+  the movie goes to `$XDG_DATA_HOME/okfc/movies/<sha1>.okmv`, default `~/.local/share/okfc/`)
+  and start your instance with `--play <file>`. Emulation is deterministic, so it loads the
+  movie's start state and replays the input to the same moment; `get_status` shows the movie
+  frame, and `outcome.stop` is `movie_end` when it runs out (then the input is yours).
 
 ### Working with a live session
 

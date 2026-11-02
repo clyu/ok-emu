@@ -14,7 +14,6 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
-use okfc_emu::Emulator;
 
 /// Picture scaling (windowed mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -134,9 +133,10 @@ enum Command {
         /// freeze (`0075:03:09`). Repeatable.
         #[arg(long = "cheat")]
         cheats: Vec<String>,
-        /// Number of frames to run in headless mode.
-        #[arg(long, default_value_t = 600)]
-        frames: u64,
+        /// Number of frames to run in headless mode [default: 600, or the length of the
+        /// movie given with --play].
+        #[arg(long)]
+        frames: Option<u64>,
         /// Save the last frame as a PNG file.
         #[arg(long)]
         screenshot: Option<PathBuf>,
@@ -146,6 +146,17 @@ enum Command {
         /// Hold controller-1 buttons, e.g. `start@60` or `a+right@100-160` (repeatable).
         #[arg(long = "press", value_parser = headless::parse_press)]
         presses: Vec<headless::Press>,
+        /// Record the controller input of every frame, from power-on, into an input movie
+        /// file (replaced). In the window, F6 starts and stops recording into the ROM's movie
+        /// slot instead.
+        #[arg(long, value_name = "FILE", conflicts_with = "play")]
+        record: Option<PathBuf>,
+        /// Play an input movie: load the state it was recorded from and feed its input frame
+        /// by frame; local input is ignored until it ends. The window then pauses (P continues
+        /// with your input); headless runs stop, and run the whole movie unless --frames is
+        /// given. In the window, F7 plays the last movie (or the ROM's slot) and stops.
+        #[arg(long, value_name = "FILE")]
+        play: Option<PathBuf>,
         /// CPU execution engine.
         #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
         engine: EngineKind,
@@ -183,9 +194,10 @@ fn serve_headless(
     rom: Option<&Path>,
     engine: okfc_emu::EngineKind,
     cheats: &[String],
+    movie: Option<&app::MovieStart>,
     transport: okfc_mcp::Transport,
 ) -> anyhow::Result<()> {
-    let mut session = app::open_session(rom, engine, cheats)?;
+    let mut session = app::open_session(rom, engine, cheats, movie)?;
     session.paused = true;
     let shared = emu_thread::Shared::new();
     let (tx, emu) = app::spawn_emu(session, None, &shared, None)?;
@@ -258,11 +270,18 @@ fn main() -> anyhow::Result<()> {
             screenshot,
             wav,
             presses,
+            record,
+            play,
             engine,
             mcp,
         } => {
+            let movie = match (record, play) {
+                (Some(path), _) => Some(app::MovieStart::Record(path)),
+                (None, Some(path)) => Some(app::MovieStart::Play(path)),
+                (None, None) => None,
+            };
             if headless && let Some(transport) = mcp {
-                return serve_headless(rom.as_deref(), engine.into(), &cheats, transport);
+                return serve_headless(rom.as_deref(), engine.into(), &cheats, movie.as_ref(), transport);
             }
             if !headless {
                 let renderer = okfc_gfx::RendererConfig {
@@ -292,16 +311,25 @@ fn main() -> anyhow::Result<()> {
                     fullscreen,
                     exit_after: exit_after_frames,
                     cheats,
+                    movie,
                     mcp,
                 });
             }
             let rom = rom.context("a ROM is required")?;
-            let cart = load_cart(&rom)?;
-            let mut emu = Emulator::new(&cart, engine.into())?;
+            // No data directory: headless runs neither use nor change saved cheats, states
+            // and battery saves.
+            let mut session = okfc_emu::Session::new(engine.into(), None);
+            session.load_rom(&rom)?;
             for code in &cheats {
-                emu.add_cheat(code, "").with_context(|| format!("bad cheat '{code}'"))?;
+                session.emu()?.add_cheat(code, "").with_context(|| format!("bad cheat '{code}'"))?;
             }
-            headless::run(&mut emu, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
+            let frames = match (frames, &movie) {
+                (Some(n), _) => n,
+                (None, Some(app::MovieStart::Play(_))) => u64::MAX,
+                (None, _) => 600,
+            };
+            app::start_movie(&mut session, movie.as_ref())?;
+            headless::run(&mut session, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
         }
         Command::Bench { rom, frames, engine } => {
             let cart = load_cart(&rom)?;

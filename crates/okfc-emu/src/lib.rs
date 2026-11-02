@@ -11,6 +11,7 @@ pub mod engine;
 pub mod expr;
 pub mod media;
 pub mod memory;
+pub mod movie;
 pub mod paths;
 pub mod session;
 pub mod views;
@@ -27,8 +28,9 @@ pub use cheat::{Cheat, CheatEffect};
 pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger};
 pub use engine::{Engine, EngineKind};
 pub use memory::{Filter, MemSearch, MemSpace, ValueType, Watch};
+pub use movie::{MovieMode, MovieStatus};
 pub use okfc_jit::{BlockInfo, JitStats};
-pub use session::{Held, Session, Until};
+pub use session::{Held, Playback, Session, Until};
 
 /// Facade errors.
 #[derive(Debug, Error)]
@@ -60,6 +62,9 @@ pub enum RunOutcome {
     Jammed,
     /// The target of a run-until request was reached.
     Reached,
+    /// The movie being played has no more frames; nothing ran and execution paused. Input
+    /// comes from the controllers again.
+    MovieEnd,
 }
 
 /// One disassembled instruction.

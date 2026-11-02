@@ -1,5 +1,5 @@
 //! Headless runner: run a ROM for a number of frames without a window, optionally scripting
-//! controller input and dumping a screenshot and the audio.
+//! controller input (or playing an input movie) and dumping a screenshot and the audio.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use okfc_core::input::buttons;
-use okfc_emu::Emulator;
 use okfc_emu::media::WavWriter;
+use okfc_emu::{MovieMode, RunOutcome, Session};
 
 /// A button held on controller 1 for a range of frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,37 +59,47 @@ pub struct HeadlessOptions {
     pub presses: Vec<Press>,
 }
 
-/// Run the emulator for the requested number of frames.
-pub fn run(emu: &mut Emulator, opts: &HeadlessOptions) -> anyhow::Result<()> {
+/// Run the session's ROM for the requested number of frames, or until the movie being
+/// played ends. A movie being recorded is completed.
+pub fn run(session: &mut Session, opts: &HeadlessOptions) -> anyhow::Result<()> {
     if opts.frames == 0 {
         bail!("--frames must be at least 1");
     }
     let mut wav = match &opts.wav {
         Some(path) => {
             let f = File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
-            Some(WavWriter::new(BufWriter::new(f), emu.nes.bus.apu.sample_rate())?)
+            Some(WavWriter::new(BufWriter::new(f), session.emu()?.nes.bus.apu.sample_rate())?)
         }
         None => None,
     };
-    emu.nes.take_audio();
+    session.emu()?.nes.take_audio();
     let t0 = std::time::Instant::now();
-    for frame in 0..opts.frames {
-        let held = opts.presses.iter().filter(|p| (p.first..=p.last).contains(&frame)).fold(0, |m, p| m | p.buttons);
-        emu.nes.set_buttons(0, held);
-        emu.run_frame();
-        let audio = emu.nes.take_audio();
+    let mut frames = 0;
+    while frames < opts.frames {
+        let held = opts.presses.iter().filter(|p| (p.first..=p.last).contains(&frames)).fold(0, |m, p| m | p.buttons);
+        session.pads[0] = held;
+        if session.run_frame()? == RunOutcome::MovieEnd {
+            break;
+        }
+        frames += 1;
+        let audio = session.emu()?.nes.take_audio();
         if let Some(w) = wav.as_mut() {
             w.write(&audio)?;
         }
     }
     let secs = t0.elapsed().as_secs_f64();
-    tracing::info!(frames = opts.frames, secs = format_args!("{secs:.3}"), "headless run finished");
+    tracing::info!(frames, secs = format_args!("{secs:.3}"), "headless run finished");
+    if let Some(m) = session.stop_movie()?
+        && m.mode == MovieMode::Recording
+    {
+        tracing::info!(frames = m.frames, "input movie recorded");
+    }
 
     if let Some(w) = wav {
         w.finish()?;
     }
     if let Some(path) = &opts.screenshot {
-        let png = emu.screenshot_png()?;
+        let png = session.emu()?.screenshot_png()?;
         std::fs::write(path, png).with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(())

@@ -20,7 +20,7 @@ use crate::emu_thread::{Command, EmuThread, Shared};
 use crate::gamepad_db::GamepadDb;
 use crate::input::InputState;
 use crate::sdl::{AudioOut, Gamepad, Sdl, Window};
-use okfc_emu::{EngineKind, Session};
+use okfc_emu::{EngineKind, MovieMode, Session};
 use okfc_mcp::{EmuHandle, Transport};
 
 /// Options for the windowed frontend.
@@ -35,12 +35,27 @@ pub struct GuiOptions {
     pub exit_after: Option<u64>,
     /// Cheat codes enabled for this session (in addition to the saved ones).
     pub cheats: Vec<String>,
+    /// Record or play an input movie from the start.
+    pub movie: Option<MovieStart>,
     /// Also serve MCP (on a background thread).
     pub mcp: Option<Transport>,
 }
 
-/// A session with the ROM (and command-line cheats) loaded, if one was given.
-pub fn open_session(rom: Option<&Path>, engine: EngineKind, cheats: &[String]) -> anyhow::Result<Session> {
+/// An input movie to record or play from the start (`--record` / `--play`).
+#[derive(Debug, Clone)]
+pub enum MovieStart {
+    Record(PathBuf),
+    Play(PathBuf),
+}
+
+/// A session with the ROM (and command-line cheats) loaded, if one was given, recording or
+/// playing `movie`.
+pub fn open_session(
+    rom: Option<&Path>,
+    engine: EngineKind,
+    cheats: &[String],
+    movie: Option<&MovieStart>,
+) -> anyhow::Result<Session> {
     let mut session = Session::new(engine, Some(okfc_emu::paths::data_dir()));
     if let Some(rom) = rom {
         session.load_rom(rom)?;
@@ -50,7 +65,28 @@ pub fn open_session(rom: Option<&Path>, engine: EngineKind, cheats: &[String]) -
     } else if !cheats.is_empty() {
         anyhow::bail!("--cheat needs a ROM");
     }
+    start_movie(&mut session, movie)?;
     Ok(session)
+}
+
+/// Start recording or playing a movie given on the command line.
+pub fn start_movie(session: &mut Session, movie: Option<&MovieStart>) -> anyhow::Result<()> {
+    match movie {
+        None => {}
+        Some(_) if session.emu.is_none() => anyhow::bail!("--record and --play need a ROM"),
+        Some(MovieStart::Record(path)) => session.start_recording(path)?,
+        Some(MovieStart::Play(path)) => {
+            let p = session.start_playback(path)?;
+            if !p.cheats_match {
+                tracing::warn!(
+                    "{} was recorded with the cheats {:?}; other cheats can make it play differently",
+                    path.display(),
+                    p.header.cheats
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Start the emulation thread for `session`; returns the command sender and its handle.
@@ -73,13 +109,14 @@ pub fn mcp_handle(tx: &mpsc::Sender<Command>) -> EmuHandle {
 }
 
 const HELP: &str = "keys: arrows/Z/X/Enter/RShift = pad, P pause, Tab fast-forward, Ctrl+R reset, \
-                    Ctrl+Shift+R power cycle, F5 save, F8 load, F11/Alt+Enter fullscreen; close the window to quit";
+                    Ctrl+Shift+R power cycle, F5 save, F8 load, F6 record input/stop, F7 replay/stop, \
+                    F11/Alt+Enter fullscreen; close the window to quit";
 
 pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     if opts.rom.is_none() && opts.mcp.is_none() {
         anyhow::bail!("a ROM is required (or start an MCP server with --mcp to load one later)");
     }
-    let session = open_session(opts.rom.as_deref(), opts.engine, &opts.cheats)?;
+    let session = open_session(opts.rom.as_deref(), opts.engine, &opts.cheats, opts.movie.as_ref())?;
 
     let sdl = Sdl::init()?;
     tracing::info!(driver = %sdl.video_driver(), "SDL video");
@@ -162,6 +199,8 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
                         SDL_SCANCODE_R if ctrl && shift => send(Command::PowerCycle),
                         SDL_SCANCODE_R if ctrl => send(Command::Reset),
                         SDL_SCANCODE_F5 => send(Command::SaveState),
+                        SDL_SCANCODE_F6 => send(Command::ToggleRecord),
+                        SDL_SCANCODE_F7 => send(Command::TogglePlay),
                         SDL_SCANCODE_F8 => send(Command::LoadState),
                         SDL_SCANCODE_F11 => window.set_fullscreen(!window.is_fullscreen()),
                         SDL_SCANCODE_RETURN if alt => window.set_fullscreen(!window.is_fullscreen()),
@@ -237,6 +276,11 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
             frames_at_title = frames;
             title_at = Instant::now();
             let mut title = format!("OK-FC - {} - {fps:.1} fps", shared.title.lock().unwrap());
+            match *shared.movie.lock().unwrap() {
+                Some(m) if m.mode == MovieMode::Recording => title.push_str(&format!(" - REC {}", m.frames)),
+                Some(m) => title.push_str(&format!(" - REPLAY {}/{}", m.frame, m.frames)),
+                None => {}
+            }
             if shared.paused.load(Ordering::Relaxed) {
                 title.push_str(" - paused");
             }

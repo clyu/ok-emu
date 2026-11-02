@@ -77,6 +77,7 @@ fn outcome_json(out: &RunOutcome) -> Value {
         RunOutcome::Stepped => json!({ "stop": "stepped" }),
         RunOutcome::Reached => json!({ "stop": "reached" }),
         RunOutcome::Jammed => json!({ "stop": "jammed" }),
+        RunOutcome::MovieEnd => json!({ "stop": "movie_end" }),
         RunOutcome::Break(b) => json!({
             "stop": "breakpoint",
             "breakpoint": b.breakpoint,
@@ -212,6 +213,14 @@ fn status_json(s: &Session) -> Value {
         "save_file": s.battery_path(),
         "search_candidates": emu.search.as_ref().map(|m| m.count()),
         "held_input": held,
+        // A movie being recorded or played sets the input frame by frame (held input and
+        // the user's controllers are ignored during playback).
+        "movie": s.movie_status().map(|m| json!({
+            "mode": m.mode,
+            "path": s.movie_path(),
+            "frame": m.frame,
+            "frames": m.frames,
+        })),
         "mapper": mapper_json(&emu.nes.bus.mapper),
     })
 }
@@ -354,16 +363,12 @@ impl OkfcServer {
         .await
     }
 
-    #[tool(description = "Press the reset button, or power cycle with hard=true.")]
+    #[tool(
+        description = "Press the reset button, or power cycle with hard=true. A movie being recorded stores it; one being played stops."
+    )]
     async fn reset(&self, Parameters(p): Parameters<Reset>) -> ToolResult {
         self.session(move |s| {
-            let emu = s.emu().msg()?;
-            if p.hard {
-                emu.power_cycle()
-            } else {
-                emu.reset()
-            }
-            s.last_stop = None;
+            s.reset(p.hard).msg()?;
             Ok(status_json(s))
         })
         .await
@@ -403,7 +408,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Pause and run whole frames (default 1, at most 36000), stopping early on breakpoints. Held input (set_input) counts down per frame."
+        description = "Pause and run whole frames (default 1, at most 36000), stopping early on breakpoints or at the end of a movie being played. Held input (set_input) counts down per frame."
     )]
     async fn step_frame(&self, Parameters(p): Parameters<Count>) -> ToolResult {
         self.session(move |s| {
@@ -413,6 +418,9 @@ impl OkfcServer {
             let mut out = RunOutcome::Frame;
             while ran < n {
                 out = s.run_frame().msg()?;
+                if out == RunOutcome::MovieEnd {
+                    break; // Nothing ran.
+                }
                 ran += 1;
                 if out != RunOutcome::Frame {
                     break;
@@ -430,7 +438,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Pause and run until the PC reaches `pc`, the cycle counter reaches `cycle` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass. outcome.stop is \"reached\", \"breakpoint\", \"jammed\" or \"frame\" (gave up)."
+        description = "Pause and run until the PC reaches `pc`, the cycle counter reaches `cycle` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass. outcome.stop is \"reached\", \"breakpoint\", \"jammed\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up)."
     )]
     async fn run_until(&self, Parameters(p): Parameters<RunUntil>) -> ToolResult {
         self.session(move |s| {
@@ -450,7 +458,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input, mapper banks and IRQ counter."
+        description = "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input, input movie being recorded or played, mapper banks and IRQ counter."
     )]
     async fn get_status(&self) -> ToolResult {
         self.session(|s| Ok(status_json(s))).await
@@ -689,7 +697,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ input & video
 
     #[tool(
-        description = "Hold controller buttons (combined with the local keyboard/gamepad) for a number of frames, or until changed. Then use step_frame or resume to let the game see them."
+        description = "Hold controller buttons (combined with the local keyboard/gamepad) for a number of frames, or until changed. Then use step_frame or resume to let the game see them. A movie being recorded records them; one being played ignores them."
     )]
     async fn set_input(&self, Parameters(p): Parameters<SetInput>) -> ToolResult {
         self.session(move |s| {
@@ -760,13 +768,14 @@ impl OkfcServer {
         .await
     }
 
-    #[tool(description = "Load a machine state saved by save_state (or the F5 hotkey) for the same ROM.")]
+    #[tool(
+        description = "Load a machine state saved by save_state (or the F5 hotkey) for the same ROM. A movie being recorded or played stops."
+    )]
     async fn load_state(&self, Parameters(p): Parameters<StateFile>) -> ToolResult {
         self.session(move |s| {
             let path = p.path.map(std::path::PathBuf::from).or_else(|| s.state_path()).ok_or("no path given")?;
             let data = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            s.emu().msg()?.load_state(&data).msg()?;
-            s.last_stop = None;
+            s.load_state(&data).msg()?;
             Ok(status_json(s))
         })
         .await

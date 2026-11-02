@@ -29,3 +29,8 @@ pub fn state_path(data_dir: &Path, sha1_hex: &str) -> PathBuf {
 pub fn cheats_path(data_dir: &Path, sha1_hex: &str) -> PathBuf {
     data_dir.join("cheats").join(format!("{sha1_hex}.json"))
 }
+
+/// Default input movie of a ROM: `<data>/movies/<sha1>.okmv`.
+pub fn movie_path(data_dir: &Path, sha1_hex: &str) -> PathBuf {
+    data_dir.join("movies").join(format!("{sha1_hex}.okmv"))
+}
