@@ -66,10 +66,16 @@ fn find_divergence(cart: &Cartridge, frames: u64, input: &impl Fn(u64) -> u8) ->
             }
             done = now;
             let ram_diff = (0..0x800u16).find(|&a| reference.bus.peek(a) != nes.bus.peek(a));
-            if reference.cpu != nes.cpu || reference.cycles() != nes.cycles() || ram_diff.is_some() {
+            let (board_ref, board_jit) = (reference.bus.mapper.snapshot(), nes.bus.mapper.snapshot());
+            if reference.cpu != nes.cpu
+                || reference.cycles() != nes.cycles()
+                || ram_diff.is_some()
+                || board_ref != board_jit
+            {
                 return format!(
                     "first divergence after a slice starting at {before_cpu:?}\ninterpreter trace:\n{}\n\
-                     jit cpu: {:?} cycles={}\nRAM diff at {ram_diff:04X?}\n{:?}",
+                     jit cpu: {:?} cycles={}\nRAM diff at {ram_diff:04X?}\n{:?}\n\
+                     board (interpreter): {board_ref:?}\nboard (jit): {board_jit:?}",
                     trace.join("\n"),
                     nes.cpu,
                     nes.cycles(),
@@ -79,7 +85,9 @@ fn find_divergence(cart: &Cartridge, frames: u64, input: &impl Fn(u64) -> u8) ->
         }
         reference.bus.frame_done = false;
     }
-    "no divergence found without chaining (chaining-specific bug)".to_string()
+    "no divergence of the CPU, RAM or board without chaining: the bug is chaining-specific, \
+     or in state compared only at frame ends (PPU, APU, PRG-RAM)"
+        .to_string()
 }
 
 /// nestest.nes from the third-party test ROM set, or `None` (with a note) if it is missing.
@@ -531,6 +539,48 @@ fn bandai_irq_interrupts_compiled_code() {
         }
         let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
         assert!(entries.len() >= 9, "submapper {submapper}: {entries:02X?}");
+    }
+}
+
+/// Indexed reads from ROM that cross a page dummy-read $7Fxx, which the Bandai boards answer
+/// (EEPROM or open bus). Compiled code skips such reads, so they must not clock the board's
+/// CPU-cycle counter: the engines would then hold the counter at different sync points. The
+/// counter runs, expires and keeps running with its IRQ pending (masked by SEI). The reads
+/// sit in a short block followed by a long one, so that events nearly always fall in the long
+/// block and the instructions the JIT interprets before them are not the reads.
+#[test]
+fn bandai_dummy_reads_leave_the_cycle_counter_alone() {
+    if !Jit::supported() {
+        return;
+    }
+    for (submapper, regs) in [(5u8, 0x8000u16), (4, 0x6000)] {
+        let r = |n: u16| (regs + n).to_le_bytes();
+        let [b, c, a] = [r(0xB), r(0xC), r(0xA)];
+        let mut prg = vec![0xEA; 0x20000];
+        #[rustfmt::skip]
+        let code = [
+            0x78, 0xA2, 0x63,                 // C000 SEI LDX #$63
+            0xA9, 0x00, 0x8D, b[0], b[1],     // C003 LDA #0 STA r+B
+            0xA9, 0x80, 0x8D, c[0], c[1],     // C008 LDA #$80 STA r+C     ; 32 Ki cycles
+            0xA9, 0x01, 0x8D, a[0], a[1],     // C00D LDA #1 STA r+A
+            0xBD, 0xAC, 0x7F,                 // C012 LDA $7FAC,X          ; dummy read $7F0F
+            0x3C, 0xAC, 0x7F,                 // C015 NOP $7FAC,X          ; again
+            0x4C, 0x00, 0xC1,                 // C018 JMP $C100
+        ];
+        let last = prg.len() - 0x4000;
+        prg[last..last + code.len()].copy_from_slice(&code);
+        // C100: 40 x INC $10 (200 cycles), JMP $C012.
+        let long = last + 0x100;
+        for i in 0..40 {
+            prg[long + 2 * i..long + 2 * i + 2].copy_from_slice(&[0xE6, 0x10]);
+        }
+        prg[long + 80..long + 83].copy_from_slice(&[0x4C, 0x12, 0xC0]);
+        let end = prg.len();
+        prg[end - 6..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0]);
+        let s =
+            lockstep(&bandai_cart(&prg, submapper), 6, |_| 0, &format!("Bandai dummy reads, submapper {submapper}"));
+        // About 10 000 instructions in all: the loop must have run compiled.
+        assert!(s.interpreted < 500, "{s:?}");
     }
 }
 

@@ -443,9 +443,9 @@ impl SysBus {
             audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
             return audio.read(addr);
         }
-        if self.mapper.counts_cpu_cycles() {
-            // As for writes, the counter has been clocked by this cycle (the Namco 163 reads
-            // it back). Any IRQ this raises is the one already scheduled for the end of it.
+        if self.mapper.read_sees_cpu_counter(addr) {
+            // As for writes, the counter has been clocked by this cycle. Any IRQ this raises
+            // is the one already scheduled for the end of it.
             self.mapper.run_cpu(self.clock.cpu_cycles + 1);
         }
         if !self.mapper.read_reaches_ppu(addr) {

@@ -501,8 +501,24 @@ impl Mapper {
         matches!(self, Mapper::Bandai(_) | Mapper::Namco163(_))
     }
 
+    /// Does a CPU read of `addr` return the board's CPU-cycle counter (the Namco 163's IRQ
+    /// counter registers)? The counter is clocked up to the read's cycle first.
+    ///
+    /// Other reads must leave the counter alone, even though clocking it early changes no
+    /// result: compiled code skips dummy reads outside $2000-$5FFF, such as the $7Fxx read of
+    /// an indexed read from ROM that crosses a page. If those clocked the counter, the JIT and
+    /// the interpreter would hold it at different sync points and save different states.
+    #[inline]
+    pub fn read_sees_cpu_counter(&self, addr: u16) -> bool {
+        match self {
+            Mapper::Namco163(_) => Namco163::reads_counter(addr),
+            _ => false,
+        }
+    }
+
     /// Clock the board's CPU-cycle counter for every CPU cycle before `cycles`. The console
-    /// does it lazily: before register accesses, and when the IRQ is due.
+    /// does it lazily: before register writes and reads of the counter, and when the IRQ is
+    /// due.
     #[inline]
     pub fn run_cpu(&mut self, cycles: u64) {
         match self {

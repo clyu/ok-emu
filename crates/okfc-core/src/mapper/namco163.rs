@@ -307,6 +307,12 @@ impl Namco163 {
         matches!(addr, 0x8000..=0xDFFF | 0xE800..=0xEFFF)
     }
 
+    /// Is `addr` one of the IRQ counter registers (see [`super::Mapper::read_sees_cpu_counter`])?
+    #[inline]
+    pub fn reads_counter(addr: u16) -> bool {
+        matches!(addr, 0x5000..=0x5FFF)
+    }
+
     /// Reads of the IRQ counter. The console has clocked it up to this cycle.
     pub fn cpu_read(&mut self, addr: u16, open_bus: u8) -> Option<u8> {
         self.cpu_peek(addr, open_bus)
