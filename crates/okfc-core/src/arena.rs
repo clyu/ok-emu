@@ -260,7 +260,7 @@ impl Arena {
     pub fn set_read_protect(&mut self, mask: u32) -> io::Result<()> {
         self.read_protect = mask;
         let logical = self.logical;
-        self.apply(0, &logical)
+        self.apply(0, GUEST_PAGES, |page| logical[page])
     }
 
     /// Fast-path attribute bits of the page containing `addr`.
@@ -330,42 +330,51 @@ impl Arena {
         if !offset.is_multiple_of(GUEST_PAGE_SIZE) || offset + count * GUEST_PAGE_SIZE > len {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "region range out of bounds or misaligned"));
         }
-        let mut desired = [PageMapping::UNMAPPED; GUEST_PAGES];
-        for (i, d) in desired[..count].iter_mut().enumerate() {
-            *d = PageMapping { target: Some((region, (offset + i * GUEST_PAGE_SIZE) as u32)), access };
-        }
-        self.apply(first_page, &desired[..count])
+        self.apply(first_page, count, |i| PageMapping {
+            target: Some((region, (offset + i * GUEST_PAGE_SIZE) as u32)),
+            access,
+        })
     }
 
     /// Unmap `count` guest pages (they become MMIO / open bus).
     pub fn unmap(&mut self, first_page: usize, count: usize) -> io::Result<()> {
-        let desired = [PageMapping::UNMAPPED; GUEST_PAGES];
-        self.apply(first_page, &desired[..count])
+        self.apply(first_page, count, |_| PageMapping::UNMAPPED)
     }
 
     /// Change the access level of mapped pages without changing their targets.
     pub fn set_access(&mut self, first_page: usize, count: usize, access: Access) -> io::Result<()> {
-        let mut desired = [PageMapping::UNMAPPED; GUEST_PAGES];
-        for (i, d) in desired[..count].iter_mut().enumerate() {
-            let cur = self.logical[first_page + i];
-            *d = PageMapping { target: cur.target, access: if cur.target.is_some() { access } else { Access::None } };
-        }
-        self.apply(first_page, &desired[..count])
+        let current = self.logical;
+        self.apply(first_page, count, |i| {
+            let target = current[first_page + i].target;
+            PageMapping { target, access: if target.is_some() { access } else { Access::None } }
+        })
     }
 
-    /// Apply a run of desired (logical) page mappings: switch to a window that holds the
-    /// resulting layout, or rebuild one to hold it.
-    fn apply(&mut self, first_page: usize, logical: &[PageMapping]) -> io::Result<()> {
-        assert!(first_page + logical.len() <= GUEST_PAGES, "guest page range out of bounds");
-        self.logical[first_page..first_page + logical.len()].copy_from_slice(logical);
-        let mut desired = self.pages;
-        for (i, l) in logical.iter().enumerate() {
-            let page = first_page + i;
-            let protected = self.read_protect & (1 << page) != 0 && l.target.is_some();
-            desired[page] = if protected { PageMapping { access: Access::None, ..*l } } else { *l };
+    /// Apply desired (logical) mappings to `count` pages from `first_page` (`logical(i)` for
+    /// page `first_page + i`): switch to a window that holds the resulting layout, or rebuild
+    /// one to hold it.
+    fn apply(&mut self, first_page: usize, count: usize, logical: impl Fn(usize) -> PageMapping) -> io::Result<()> {
+        let range = first_page..first_page + count;
+        assert!(range.end <= GUEST_PAGES, "guest page range out of bounds");
+        for (i, l) in self.logical[range.clone()].iter_mut().enumerate() {
+            *l = logical(i);
         }
-        if desired == self.pages {
+        let protect = self.read_protect;
+        let effective = |page: usize, l: &PageMapping| {
+            let protected = protect & (1 << page) != 0 && l.target.is_some();
+            if protected { PageMapping { access: Access::None, ..*l } } else { *l }
+        };
+        // Usually nothing changes: boards map all their windows again when one bank register
+        // is written, often with the bank it already holds. Only the pages in the range can
+        // differ; comparing just those, without building a whole layout first, cut the cost
+        // of bank switches to about a quarter in games that switch many times a frame (Metal
+        // Slader Glory).
+        if range.clone().all(|page| effective(page, &self.logical[page]) == self.pages[page]) {
             return Ok(());
+        }
+        let mut desired = self.pages;
+        for page in range {
+            desired[page] = effective(page, &self.logical[page]);
         }
         let tags = desired.map(|d| d.tag());
         let index = match self.windows.iter().position(|w| w.tags == tags) {
