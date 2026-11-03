@@ -95,7 +95,10 @@ impl Blip {
         if i + TAPS > self.buf.len() {
             return; // Frame overran the buffer; drop rather than corrupt.
         }
-        let phase = (((pos - i as i64 as f64) * PHASES as f64) as i64 as usize).min(PHASES - 1);
+        // The sub-sample phase floor((pos - i) * PHASES). PHASES is a power of two, so
+        // pos * PHASES is exact and the phase is floor(pos * PHASES) - i * PHASES, which waits
+        // for one conversion instead of three in a row.
+        let phase = ((pos * PHASES as f64) as i64 as usize - i * PHASES).min(PHASES - 1);
         // A local copy of the kernel row cannot alias the buffer, so the loop is vectorized.
         let k = self.kernel[phase];
         for (b, w) in self.buf[i..i + TAPS].iter_mut().zip(k) {
