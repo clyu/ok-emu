@@ -58,7 +58,7 @@ fn find_divergence(cart: &Cartridge, frames: u64, input: &impl Fn(u64) -> u8) ->
             let before = reference.trace_line();
             jit.step(&mut nes);
             let s = jit.stats();
-            let now = s.interpreted + s.compiled_insns;
+            let now = s.interpreted + s.compiled_insns + s.skipped_insns;
             let mut trace = vec![before.clone()];
             for _ in done..now {
                 reference.step();
@@ -680,6 +680,60 @@ fn stores_into_later_code_of_the_same_block() {
 /// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
 /// `OKFC_LOCKSTEP_FRAMES` frames (default 3600) with pseudo-random input held 8 frames at a
 /// time. Skipped when the variable is unset.
+/// Loops that poll $2002 for vblank and for sprite 0, which the JIT skips while they change
+/// nothing but the time: with NMIs off and on (an NMI may then come in during a poll), through
+/// a mirror, from a state where the first read clears the vblank flag, and one that counts
+/// in Y and so never settles.
+#[test]
+fn polling_loops_are_skipped_exactly() {
+    if !Jit::supported() {
+        return;
+    }
+    for ctrl in [0x00, 0x80] {
+        let mut prg = vec![0xEA; 0x8000];
+        #[rustfmt::skip]
+        let code = [
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,     // 8000 SEI CLD LDX #$FF TXS
+            0x2C, 0x02, 0x20,                 // 8005 BIT $2002
+            0x2C, 0x02, 0x20, 0x10, 0xFB,     // 8008 BIT $2002 BPL 8008
+            0x2C, 0x02, 0x20, 0x10, 0xFB,     // 800D BIT $2002 BPL 800D
+            0xA9, 0x00, 0x8D, 0x03, 0x20,     // 8012 LDA #0 STA $2003
+            0xA9, 0x40, 0x8D, 0x04, 0x20,     // 8017 sprite 0: Y $40
+            0xA9, 0x01, 0x8D, 0x04, 0x20,     // 801C tile 1
+            0xA9, 0x00, 0x8D, 0x04, 0x20,     // 8021 attributes 0
+            0xA9, 0x80, 0x8D, 0x04, 0x20,     // 8026 X $80
+            0xA9, 0x1E, 0x8D, 0x01, 0x20,     // 802B LDA #$1E STA $2001
+            0xA9, ctrl, 0x8D, 0x00, 0x20,     // 8030 LDA #ctrl STA $2000
+            0xAD, 0x02, 0x20, 0x29, 0x40,     // 8035 LDA $2002 AND #$40
+            0xD0, 0xF9,                       // 803A BNE 8035      ; until sprite 0 clears
+            0xAD, 0x02, 0x20, 0x29, 0x40,     // 803C LDA $2002 AND #$40
+            0xF0, 0xF9,                       // 8041 BEQ 803C      ; until it hits
+            0xE6, 0x10, 0xA5, 0x10,           // 8043 INC $10 LDA $10
+            0x29, 0x03, 0xD0, 0x08,           // 8047 AND #3 BNE 8053
+            0xAE, 0xFA, 0x3F, 0x10, 0xFB,     // 804B LDX $3FFA BPL 804B
+            0x4C, 0x35, 0x80,                 // 8050 JMP 8035
+            0xAD, 0x02, 0x20, 0xC8,           // 8053 LDA $2002 INY
+            0x10, 0xFA,                       // 8057 BPL 8053
+            0x4C, 0x35, 0x80,                 // 8059 JMP 8035
+            0xEA, 0xEA, 0xEA, 0xEA,           // 805C
+            0xE6, 0x11, 0x40,                 // 8060 NMI: INC $11 RTI
+        ];
+        prg[..code.len()].copy_from_slice(&code);
+        prg[0x7FFA..].copy_from_slice(&[0x60, 0x80, 0x00, 0x80, 0x60, 0x80]);
+        let cart = cart_from_prg(&prg);
+        let what = format!("polling loops, $2000 = {ctrl:02X}");
+        let s = lockstep(&cart, 20, |_| 0, &what);
+        // Most of the time goes to polling.
+        assert!(s.skipped_insns > 10 * (s.interpreted + s.compiled_insns), "{what}: {s:?}");
+        let mut nes = Nes::new(&cart).unwrap();
+        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        for _ in 0..20 {
+            jit.run_frame(&mut nes);
+        }
+        assert!(nes.bus.peek(0x10) > 10, "{what}: sprite 0 should hit every frame");
+    }
+}
+
 #[test]
 fn lockstep_user_rom() {
     let Some(path) = std::env::var_os("OKFC_LOCKSTEP_ROM") else { return };

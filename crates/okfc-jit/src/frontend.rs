@@ -17,6 +17,10 @@
 //! re-executed by the interpreter. Because compiled code never performs I/O and no scheduled
 //! event can fall inside a block (see [`BlockIr::max_cycles`]), interrupt lines are constant
 //! while compiled code runs, which keeps the interrupt timing exact.
+//!
+//! Loops that wait for a $2002 flag start with an instruction the interpreter must run, but
+//! once they settle, their iterations change nothing but the time: the dispatcher skips those
+//! up to the next possible flag change instead (see [`poll_loop`]).
 
 use okfc_core::arena::{Arena, GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::disasm::Decoded;
@@ -246,6 +250,78 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
 }
 
+/// A loop that does nothing but poll $2002 (see [`poll_loop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollLoop {
+    /// Instructions in one iteration, the read of $2002 first.
+    pub insns: u8,
+    /// Worst-case cycles of one iteration.
+    pub max_cycles: u8,
+}
+
+/// Longest polling loop recognised, in instructions.
+const MAX_POLL_INSNS: u8 = 6;
+
+/// CPU cycle of an iteration of a [`PollLoop`] (counted from 0) in which it reads $2002: the
+/// last cycle of the absolute-mode read that starts it.
+pub const POLL_READ_CYCLE: u64 = 3;
+
+/// Recognise a loop at `pc` in PRG-ROM that does nothing but poll $2002: an absolute-mode
+/// read of a $2002 mirror, then instructions that only use registers, immediate operands and
+/// zero-page or absolute reads of internal RAM, and a conditional branch back to `pc`, all in
+/// one guest page. Games wait for vblank or a sprite 0 hit this way, often for thousands of
+/// cycles.
+///
+/// Once an iteration leaves the registers as they were and its read of $2002 changes
+/// nothing, the following iterations do exactly the same until the flags may change, so the
+/// dispatcher skips them. That only needs the loop to read nothing else with side effects and
+/// to write nothing; the dispatcher checks the rest.
+pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
+    use Mnemonic::*;
+    if arena.resolve(pc)?.0 != Region::PrgRom {
+        return None;
+    }
+    let page = pc >> GUEST_PAGE_SHIFT;
+    let peek = |a: u16| arena.peek(a).unwrap_or(0xFF);
+    let mut cur = pc;
+    let mut max_cycles = 0;
+    for n in 0..MAX_POLL_INSNS {
+        let d = Decoded::decode(cur, peek);
+        let next = cur.wrapping_add(u16::from(d.size()));
+        // Branches dummy-read the byte after them, which must be in the page too.
+        if next >> GUEST_PAGE_SHIFT != page || next <= cur {
+            return None;
+        }
+        max_cycles += worst_cycles(&d);
+        let m = d.info.mnemonic;
+        let reads = d.info.access == Access::Read;
+        let ok = match d.info.mode {
+            AddrMode::Abs if n == 0 => {
+                reads && !matches!(m, JMP | JSR) && (0x2000..0x4000).contains(&d.op16()) && d.op16() & 7 == 2
+            }
+            _ if n == 0 => false,
+            AddrMode::Rel => {
+                return (d.branch_target() == pc)
+                    .then(|| PollLoop { insns: n + 1, max_cycles: (max_cycles + 2) as u8 });
+            }
+            AddrMode::Imp => matches!(
+                m,
+                TAX | TXA | TAY | TYA | TSX | TXS | INX | INY | DEX | DEY | CLC | SEC | CLD | SED | CLV | NOP
+            ),
+            AddrMode::Acc => true,
+            AddrMode::Imm => reads && classify(&d).is_some(),
+            AddrMode::Zp => reads,
+            AddrMode::Abs => reads && d.op16() < 0x2000,
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+        cur = next;
+    }
+    None
+}
+
 /// May this instruction write into the code range `[start, end)` (one guest page)?
 fn stores_into(insn: &Insn, start: u16, end: u16) -> bool {
     // RAM mirrors: compare within the 2 KiB RAM.
@@ -326,6 +402,29 @@ mod tests {
             let d = Decoded::decode(0, |a| code.get(usize::from(a)).copied().unwrap_or(0));
             assert_eq!(classify(&d), *want, "{:02X?}", code);
         }
+    }
+
+    #[test]
+    fn recognises_polling_loops() {
+        let cases: &[(&[u8], Option<u8>)] = &[
+            (&[0xAD, 0x02, 0x20, 0x29, 0x40, 0xF0, 0xF9], Some(3)), // LDA $2002; AND #$40; BEQ
+            (&[0x2C, 0x02, 0x20, 0x10, 0xFB], Some(2)),             // BIT $2002; BPL
+            (&[0xAE, 0xFA, 0x3F, 0x10, 0xFB], Some(2)),             // LDX $3FFA (a mirror); BPL
+            (&[0xAD, 0x02, 0x20, 0xC5, 0x10, 0xC8, 0xD0, 0xF8], Some(4)), // ... CMP $10; INY; BNE
+            (&[0xAD, 0x00, 0x20, 0x10, 0xFB], None),                // $2000
+            (&[0xBD, 0x02, 0x20, 0x10, 0xFB], None),                // LDA $2002,X
+            (&[0xAD, 0x02, 0x20, 0xE6, 0x10, 0x10, 0xF9], None),    // INC $10 writes
+            (&[0xAD, 0x02, 0x20, 0x48, 0x10, 0xFA], None),          // PHA writes
+            (&[0xAD, 0x02, 0x20, 0x0D, 0x16, 0x40, 0x10, 0xF8], None), // ORA $4016 reads I/O
+            (&[0xAD, 0x02, 0x20, 0x10, 0xFC], None),                // branches past the read
+            (&[0xA5, 0x10, 0xAD, 0x02, 0x20, 0x10, 0xF9], None),    // the read is not first
+        ];
+        for (code, want) in cases {
+            let a = arena_with(0x8100, code);
+            assert_eq!(poll_loop(&a, 0x8100).map(|l| l.insns), *want, "{code:02X?}");
+        }
+        // Code in RAM may change under the loop.
+        assert_eq!(poll_loop(&arena_with(0x0200, cases[0].0), 0x0200), None);
     }
 
     #[test]

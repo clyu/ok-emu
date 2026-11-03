@@ -14,7 +14,7 @@ use crate::cpu::disasm::nestest_line;
 use crate::cpu::{Cpu, CpuBus, VECTOR_NMI};
 use crate::input::Controllers;
 use crate::mapper::{A12Forecast, IrqForecast, Mapper, MapperError};
-use crate::ppu::{A12Inputs, Ppu};
+use crate::ppu::{A12Inputs, Ppu, StatusReadState};
 use crate::sched::{EventKind, NEVER, Scheduler};
 
 /// Size of the internal work RAM.
@@ -36,6 +36,14 @@ pub enum NesError {
     Mapper(#[from] MapperError),
     #[error("fastmem arena: {0}")]
     Arena(#[from] io::Error),
+}
+
+/// The bus state that a loop polling $2002 can change (see [`SysBus::poll_mark`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollMark {
+    ppu: StatusReadState,
+    open_bus: u8,
+    cpu_wrote: bool,
 }
 
 /// A memory watchpoint hit recorded by the bus.
@@ -199,6 +207,22 @@ impl SysBus {
     /// CPU cycle at which the next event is due.
     pub fn next_event_cycle(&self) -> u64 {
         self.next_event_cycle
+    }
+
+    /// What reads of $2002 and of side-effect-free memory can change on the bus. An
+    /// iteration of a polling loop that leaves it (and the CPU) as it was changed nothing but
+    /// the time, and so do the iterations after it until [`SysBus::status_steady_until`]:
+    /// the JIT skips those.
+    pub fn poll_mark(&self) -> PollMark {
+        PollMark { ppu: self.ppu.status_read_state(), open_bus: self.open_bus, cpu_wrote: self.cpu_wrote }
+    }
+
+    /// The first CPU cycle in which a $2002 read may see other flags than a read now, if only
+    /// such reads touch the PPU until then; `None` if the PPU keeps no forecast for it.
+    pub fn status_steady_until(&self) -> Option<u64> {
+        let until = self.ppu.kept_status_forecast()?;
+        // A read in cycle q happens at master time q * divider + read_offset - PPU_OFFSET.
+        Some((until + PPU_OFFSET).saturating_sub(self.read_offset).div_ceil(self.clock.cpu_divider))
     }
 
     /// Schedule the next PPU event: vblank start/end, or the dot at which the mapper's

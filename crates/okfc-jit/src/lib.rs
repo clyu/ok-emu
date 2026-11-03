@@ -53,6 +53,9 @@ pub struct JitStats {
     pub interpreted: u64,
     /// Instructions completed by generated code (exact only without chaining).
     pub compiled_insns: u64,
+    /// Instructions of $2002 polling loops skipped because they would change nothing but
+    /// the time (see [`frontend::poll_loop`]).
+    pub skipped_insns: u64,
     pub links: u64,
     pub fastmem_faults: u64,
     pub self_modified: u64,
@@ -115,14 +118,16 @@ impl Jit {
         }
     }
 
-    /// Run until at least `cycles` CPU cycles have elapsed in total.
+    /// Run until at least `cycles` CPU cycles have elapsed in total. Slices may end well past
+    /// it: a skipped polling loop runs up to the next event.
     pub fn run_until_cycle(&mut self, nes: &mut Nes, cycles: u64) {
         while nes.cycles() < cycles {
             self.step(nes);
         }
     }
 
-    /// Execute one dispatcher slice: a chain of compiled blocks or one interpreted instruction.
+    /// Execute one dispatcher slice: a chain of compiled blocks, one interpreted instruction,
+    /// or an iteration of a $2002 polling loop and the identical iterations after it.
     pub fn step(&mut self, nes: &mut Nes) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.step(nes);

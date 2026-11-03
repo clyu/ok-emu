@@ -251,6 +251,18 @@ pub struct A12Inputs {
     oam_gen: u32,
 }
 
+/// What a $2002 read can change in the PPU (see [`Ppu::status_read_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusReadState {
+    master: u64,
+    status: u8,
+    w: bool,
+    suppress_vblank: bool,
+    nmi_output: bool,
+    io_latch: u8,
+    latch_stamp: [u64; 8],
+}
+
 /// A 256×240 frame of 9-bit pixels.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FrameBuffer(pub Box<[u16]>);
@@ -855,6 +867,26 @@ impl Ppu {
         if t >= until {
             self.run_until(t, mapper);
             self.status_until = None;
+        }
+    }
+
+    /// The forecast that [`Ppu::run_for_status_read`] keeps, while it still holds: reads
+    /// before it see the flags the PPU holds now, without a catch-up.
+    pub fn kept_status_forecast(&self) -> Option<u64> {
+        self.status_until.filter(|&until| until > self.master)
+    }
+
+    /// Everything that a $2002 read can change, its catch-up included (through `master`).
+    /// When a read leaves it as it was, reads until the kept forecast all do the same.
+    pub fn status_read_state(&self) -> StatusReadState {
+        StatusReadState {
+            master: self.master,
+            status: self.status,
+            w: self.w,
+            suppress_vblank: self.suppress_vblank,
+            nmi_output: self.nmi_output,
+            io_latch: self.io_latch,
+            latch_stamp: self.latch_stamp,
         }
     }
 

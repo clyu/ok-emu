@@ -11,7 +11,7 @@ use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::CpuBus;
 
 use crate::ctx::{ExitReason, JitCtx};
-use crate::frontend::{BlockKey, build_block};
+use crate::frontend::{BlockKey, POLL_READ_CYCLE, PollLoop, build_block, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
 use code::CodeMemory;
 use emit::{Env, LinkSite, emit_block, emit_globals};
@@ -28,7 +28,8 @@ struct FastEntry {
     host: u64,
     /// Mapping tag of the PC's page when the entry was made (`u32::MAX` matches no page).
     tag: u32,
-    /// Index of the block in `meta` (when `host` is not 0).
+    /// Index of the block in `meta` when `host` is not 0. Otherwise the $2002 polling loop
+    /// at the PC, if any ([`PollLoop::insns`] in bits 0-7, `max_cycles` in bits 8-15).
     index: u32,
 }
 
@@ -200,6 +201,12 @@ impl X64Jit {
             return self.interpret(nes);
         }
         let Some(index) = self.block_at(nes, pc) else {
+            // `block_at` has just filled the entry if the PC is in PRG-ROM.
+            let fast = self.fast_table[usize::from(pc)];
+            if fast.host == 0 && fast.index != 0 && fast.tag == nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT)) {
+                let l = PollLoop { insns: fast.index as u8, max_cycles: (fast.index >> 8) as u8 };
+                return self.poll(nes, l);
+            }
             return self.interpret(nes);
         };
         let deadline = nes.bus.next_event_cycle();
@@ -255,6 +262,39 @@ impl X64Jit {
         }
     }
 
+    /// Run an iteration of the $2002 polling loop `l` at the PC through the interpreter. If it
+    /// changed nothing but the time (registers, the PPU state a read can change and the open
+    /// bus are as before), skip the iterations that do the same: those whose read comes
+    /// before the flags may change, and that end before the next event.
+    ///
+    /// The interrupt checks in [`X64Jit::step`] have passed, and the iteration ends before
+    /// the next event, so no interrupt can be taken during it: only an event could raise an
+    /// interrupt line, and the read of $2002 can only lower NMI. Skipped iterations meet no
+    /// event either, so they leave every line as it is.
+    fn poll(&mut self, nes: &mut Nes, l: PollLoop) {
+        let start = nes.cycles();
+        if start + u64::from(l.max_cycles) >= nes.bus.next_event_cycle() || nes.bus.watch.is_some() {
+            return self.interpret(nes);
+        }
+        let (cpu, mark) = (nes.cpu, nes.bus.poll_mark());
+        for _ in 0..l.insns {
+            self.interpret(nes);
+        }
+        if nes.cpu != cpu || nes.bus.poll_mark() != mark {
+            return;
+        }
+        let Some(steady) = nes.bus.status_steady_until() else { return };
+        let now = nes.cycles();
+        let period = now - start;
+        // Iteration i (from 0) reads $2002 in cycle now + i * period + POLL_READ_CYCLE, and
+        // the event comes at the end of cycle `deadline - 1`.
+        let before_flags = steady.saturating_sub(now + POLL_READ_CYCLE).div_ceil(period);
+        let before_event = (nes.bus.next_event_cycle() - 1 - now) / period;
+        let skip = before_flags.min(before_event);
+        nes.bus.clock.cpu_cycles += skip * period;
+        self.stats.skipped_insns += skip * u64::from(l.insns);
+    }
+
     /// Find or compile the block for `pc` under the current memory mapping.
     fn block_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
         // A block lies inside one guest page, so (pc, tag of its page) identifies the same
@@ -285,7 +325,9 @@ impl X64Jit {
                 self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
             }
             None if region == Region::PrgRom => {
-                self.fast_table[usize::from(pc)] = FastEntry { host: 0, tag, index: 0 };
+                let index =
+                    poll_loop(&nes.bus.arena, pc).map_or(0, |l| u32::from(l.insns) | u32::from(l.max_cycles) << 8);
+                self.fast_table[usize::from(pc)] = FastEntry { host: 0, tag, index };
             }
             None => {}
         }
