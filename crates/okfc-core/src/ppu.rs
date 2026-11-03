@@ -573,9 +573,9 @@ pub struct Ppu {
     next_sprite_count: u8,
     next_has_sprite0: bool,
 
-    /// Process whole scanlines with the batched renderer, and runs of idle dots at once, when
-    /// possible (results are identical to dot-by-dot stepping; disabled only to test that
-    /// equivalence).
+    /// Process scanlines with the batched renderer (whole lines, or the parts of a line before
+    /// and after a mid-line catch-up), and runs of idle dots at once, when possible (results
+    /// are identical to dot-by-dot stepping; disabled only to test that equivalence).
     #[serde(skip, default = "default_true")]
     pub fast_path: bool,
     /// Bumped on every OAM write (cache key for A12 forecasts with 8x16 sprites).
@@ -719,6 +719,12 @@ impl Ppu {
                 }
                 if let Some(n) = self.idle_run(t) {
                     self.skip_idle(n);
+                    continue;
+                }
+                let fit = (t - self.master) / self.ppu_divider;
+                if let Some(end) = self.span_end(mapper, fit) {
+                    let n = self.run_span(mapper, end);
+                    self.master += n * self.ppu_divider;
                     continue;
                 }
             }
@@ -1251,16 +1257,7 @@ impl Ppu {
     /// common one ran a few percent slower.
     #[inline(never)]
     fn render_line<F: LineFetch>(&mut self, fetch: F, line: u16, visible: bool, prerender: bool) -> u8 {
-        let colors: [u16; 32] = std::array::from_fn(|i| self.finish_color(self.palette[palette_index(i as u16)]));
-        let bg_colors: [u16; 16] = std::array::from_fn(|i| colors[i]);
-        let pairs = match self.bg_pairs.take() {
-            Some(p) if p.colors == bg_colors => p,
-            Some(mut p) => {
-                *p = BgPairs::new(bg_colors);
-                p
-            }
-            None => Box::new(BgPairs::new(bg_colors)),
-        };
+        let (colors, pairs) = self.line_colors();
         let mut cx = Line { fetch, colors, pairs: &pairs.pairs };
         // Dots 1-256: 32 tile groups.
         let mut bg = self.bg;
@@ -1312,6 +1309,196 @@ impl Ppu {
         self.bg = bg;
         self.bg_pairs = Some(pairs);
         sprite_a12
+    }
+
+    /// Final colours of the 32 palette entries for batched rendering, and the background pixel
+    /// pairs (kept from the last batched line while the palette is the same; give them back
+    /// through `bg_pairs`).
+    fn line_colors(&mut self) -> ([u16; 32], Box<BgPairs>) {
+        let colors: [u16; 32] = std::array::from_fn(|i| self.finish_color(self.palette[palette_index(i as u16)]));
+        let bg_colors: [u16; 16] = std::array::from_fn(|i| colors[i]);
+        let pairs = match self.bg_pairs.take() {
+            Some(p) if p.colors == bg_colors => p,
+            Some(mut p) => {
+                *p = BgPairs::new(bg_colors);
+                p
+            }
+            None => Box::new(BgPairs::new(bg_colors)),
+        };
+        (colors, pairs)
+    }
+
+    // ------------------------------------------------------------------ batched line spans
+
+    /// Where a batched run of the current line from the current dot can end, when `fit` dots
+    /// fit before the catch-up target; `None` if the dots have to be ticked one by one.
+    ///
+    /// A catch-up that ends in the middle of a line (a CPU access to the PPU, or to a board
+    /// register that changes what it shows) leaves a partial line before and after it. Those
+    /// are run in steps that the batched renderer can do: dot 0 (nothing happens), whole tile
+    /// groups (dots 8g+1..8g+8, and 321-328 and 329-336 for the next line), and the sprite
+    /// phase (dots 257-320), which only does something at a few dots and can stop anywhere.
+    /// Only the dots of a tile group cut by the catch-up and dots 337-340 (with the skipped dot
+    /// of odd frames) are ticked. The MMC5 watches whole lines of reads, so its partial lines
+    /// are ticked.
+    fn span_end(&self, mapper: &Mapper, fit: u64) -> Option<u16> {
+        let line = self.scanline;
+        if !(line < HEIGHT as u16 || line == self.prerender_line)
+            || !self.rendering_enabled()
+            || matches!(mapper, Mapper::Mmc5(_))
+        {
+            return None;
+        }
+        let dot = self.dot;
+        let step_start = match dot {
+            0 | 257..=321 | 329 => true,
+            1..=256 => (dot - 1).is_multiple_of(8),
+            _ => false,
+        };
+        if !step_start {
+            return None;
+        }
+        // The last step boundary that fits.
+        let end = match (u64::from(dot) + fit).min(337) as u16 {
+            0 => 0,
+            reach @ 1..=256 => 1 + (reach - 1) / 8 * 8,
+            reach @ 257..=321 => reach,
+            322..=328 => 321,
+            329..=336 => 329,
+            _ => 337,
+        };
+        (end > dot).then_some(end)
+    }
+
+    /// Process dots from the current one up to `end` of a pre-render or visible line with
+    /// rendering enabled (a step boundary from [`Ppu::span_end`]), exactly as `tick` would one
+    /// by one. Returns the number of dots.
+    fn run_span(&mut self, mapper: &mut Mapper, end: u16) -> u64 {
+        let (line, start) = (self.scanline, self.dot);
+        let visible = line < HEIGHT as u16;
+        let prerender = line == self.prerender_line;
+        if prerender && start <= 1 && end > 1 {
+            self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
+            self.update_nmi();
+        }
+        if let Mapper::Namco163(board) = mapper
+            && !board.is_plain()
+        {
+            self.render_span(PagedFetch(board.paged_view()), line, visible, prerender, end);
+        } else {
+            let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
+                Nametable::Ciram(page) => usize::from(page) * 0x400,
+                Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
+            });
+            let chr = mapper.chr_view();
+            self.render_span(PlainFetch { background: chr, sprites: chr, nametables }, line, visible, prerender, end);
+        }
+        if mapper.watches_a12() {
+            self.drive_a12_span(mapper, start, end);
+        }
+        self.dot = end;
+        u64::from(end - start)
+    }
+
+    /// The rendering part of [`Ppu::run_span`]: [`Ppu::render_line`] from the current dot to
+    /// `end`. Leaves `dot` alone.
+    #[inline(never)]
+    fn render_span<F: LineFetch>(&mut self, fetch: F, line: u16, visible: bool, prerender: bool, end: u16) {
+        let (colors, pairs) = self.line_colors();
+        let mut cx = Line { fetch, colors, pairs: &pairs.pairs };
+        let mut bg = self.bg;
+        let mut v = self.v;
+        // Dot 0 does nothing.
+        let mut dot = self.dot.max(1);
+        // Dots 1-256: tile groups, then the Y increment at dot 256.
+        while dot < end.min(257) {
+            let g = (dot - 1) / 8;
+            self.tile_group(&mut cx, &mut bg, &mut v, dot, g > 0, visible.then_some((line, g * 8)));
+            dot += 8;
+            if dot == 257 {
+                self.v = v;
+                self.increment_y();
+                v = self.v;
+            }
+        }
+        // Dots 257-320, as far as the span goes.
+        if dot < end && dot <= 320 {
+            let stop = end.min(321);
+            if dot == 257 {
+                bg.shift();
+                bg.load_shifters();
+                v = (v & !0x041F) | (self.t & 0x041F);
+                self.oam_addr = 0;
+                if visible {
+                    self.evaluate_sprites(line);
+                } else {
+                    self.next_sprite_count = 0;
+                    self.next_has_sprite0 = false;
+                }
+            }
+            // Sprite pattern fetches: the low plane at dot 261 + 8n, the high one at 263 + 8n.
+            for slot in 0..8 {
+                let first = 261 + 8 * slot as u16;
+                for (fetch_dot, plane) in [(first, 0), (first + 2, 8)] {
+                    if !(dot..stop).contains(&fetch_dot) {
+                        continue;
+                    }
+                    let value = cx.fetch.sprite(&self.vram, self.sprite_pattern_addr(slot) + plane);
+                    if slot < usize::from(self.next_sprite_count) {
+                        let s = &mut self.next_sprites[slot];
+                        if plane == 0 {
+                            s.lo = value;
+                        } else {
+                            s.hi = value;
+                        }
+                    }
+                }
+            }
+            if prerender && dot <= 304 && stop > 280 {
+                v = (v & !0x7BE0) | (self.t & 0x7BE0); // dots 280-304
+            }
+            if (dot..stop).contains(&320) {
+                self.line_sprites = self.next_sprites;
+                self.line_sprite_count = self.next_sprite_count;
+                self.line_has_sprite0 = self.next_has_sprite0;
+                self.build_sprite_row();
+            }
+            dot = stop;
+        }
+        // Dots 321-336: the next line's first two tiles.
+        if dot == 321 && end >= 329 {
+            self.tile_group(&mut cx, &mut bg, &mut v, 321, false, None);
+            dot = 329;
+        }
+        if dot == 329 && end >= 337 {
+            self.tile_group(&mut cx, &mut bg, &mut v, 329, true, None);
+            dot = 337;
+        }
+        debug_assert_eq!(dot, end.max(1), "span ends at a step boundary");
+        self.v = v;
+        self.bg = bg;
+        self.bg_pairs = Some(pairs);
+    }
+
+    /// The A12 changes of the dots from `start` to `end` of a rendered scanline, run by
+    /// [`Ppu::run_span`] (whose sprites are evaluated by then): the first fetch, and then those
+    /// that change the source. The registers stay put during the span, so the others repeat
+    /// the level of the last fetch from their source. The first one may not: a write since the
+    /// previous fetch may have switched pattern tables or the sprite size, and a span in the
+    /// sprite phase can start between two fetches for the same slot.
+    fn drive_a12_span(&self, mapper: &mut Mapper, start: u16, end: u16) {
+        let Some(first) = (start..end).find(|&dot| !matches!(BUS_FETCH[usize::from(dot)], BusFetch::Idle)) else {
+            return;
+        };
+        let line_start = self.master / self.ppu_divider - u64::from(start);
+        let bg = self.ctrl & CTRL_BG_TABLE != 0;
+        let sprites = (0..8).fold(0, |m, slot| m | u8::from(self.sprite_pattern_addr(slot) & 0x1000 != 0) << slot);
+        let changes = BUS_CHANGES.iter().filter(|&&(dot, _)| dot > first && dot < end);
+        for &(dot, fetch) in std::iter::once(&(first, BUS_FETCH[usize::from(first)])).chain(changes) {
+            if let Some(high) = fetch.a12(bg, sprites) {
+                mapper.ppu_a12(high, line_start + u64::from(dot));
+            }
+        }
     }
 
     /// One 8-dot fetch group (dots 8g+1..8g+8 or 321+8g..328+8g, starting at `dot`) on the
