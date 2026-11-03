@@ -16,6 +16,16 @@
 //! them coherent in hardware. The odd host bytes are unused. JIT code accesses guest memory
 //! with a single scaled-index instruction (`movzx eax, byte [base + addr*2]`).
 //!
+//! # Windows
+//!
+//! An `mmap` is expensive: the system call, the TLB flush and a page fault for every page
+//! touched afterwards cost microseconds, and games switch banks dozens of times per frame.
+//! The arena therefore keeps [`WINDOWS`] complete copies of the address space and remembers
+//! which page mappings each one holds. When a bank switch asks for a layout that one of them
+//! already has, the arena only moves [`Arena::base`] to that window. Otherwise it rebuilds
+//! the least recently used other window, which costs the same calls as remapping in place.
+//! All windows map the same memfd, so a write through one is seen through every other.
+//!
 //! # Page attributes
 //!
 //! Each of the 32 guest pages has a mapping target (a region of the backing store, or none
@@ -38,6 +48,10 @@ pub const GUEST_PAGES: usize = 0x10000 >> GUEST_PAGE_SHIFT;
 pub const ATTR_READ: u8 = 1;
 /// Attribute bit: the page can be written through the fast path.
 pub const ATTR_WRITE: u8 = 2;
+
+/// Number of address-space windows (see the module documentation). Games cycle through a
+/// handful of bank layouts; each window costs 256 KiB of address space and nothing else.
+pub const WINDOWS: usize = 16;
 
 /// Regions of the backing store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,20 +135,37 @@ pub struct ArenaLayout {
     pub prg_rom: usize,
 }
 
+/// One copy of the guest address space and the mappings it holds.
+#[derive(Debug, Clone)]
+struct Window {
+    pages: [PageMapping; GUEST_PAGES],
+    tags: [u32; GUEST_PAGES],
+    /// When the window was last made current (for least-recently-used replacement).
+    used: u64,
+}
+
 /// The fastmem arena. See the module documentation.
 #[derive(Debug)]
 pub struct Arena {
     mem: SharedMemory,
     /// RW view of the whole backing store (host-side access that bypasses guest protection).
     backing: Mapping,
-    /// Guest address-space window (64 KiB × stride, followed by an equally sized guard).
-    window: Reservation,
+    /// [`WINDOWS`] guest address-space windows, each 64 KiB × stride followed by an equally
+    /// sized guard.
+    reservation: Reservation,
+    windows: Box<[Window; WINDOWS]>,
+    /// The window in use and its host address.
+    current: usize,
+    base: *mut u8,
+    /// Counts window changes, for `Window::used`.
+    clock: u64,
     shift: u32,
     /// (base, length) of every region in guest bytes.
     regions: [(usize, usize); REGION_COUNT],
     /// Mappings as requested by the system and the mapper.
     logical: [PageMapping; GUEST_PAGES],
-    /// Mappings in effect: `logical` with `read_protect` applied.
+    /// Mappings in effect (those of the current window): `logical` with `read_protect`
+    /// applied.
     pages: [PageMapping; GUEST_PAGES],
     /// Pages forced inaccessible while keeping their logical mapping (Game Genie patches:
     /// every read must take the slow path). Survives bank switches.
@@ -178,11 +209,17 @@ impl Arena {
         let total_guest = cursor.max(GUEST_PAGE_SIZE);
         let mem = SharedMemory::new("okfc-fastmem", total_guest << shift)?;
         let backing = mem.map(0, total_guest << shift, Prot::ReadWrite)?;
-        let window = Reservation::new(2 * (0x10000 << shift))?;
+        let reservation = Reservation::new(WINDOWS * Self::window_span(shift))?;
+        let unmapped = PageMapping::UNMAPPED;
+        let window = Window { pages: [unmapped; GUEST_PAGES], tags: [unmapped.tag(); GUEST_PAGES], used: 0 };
         Ok(Self {
             mem,
             backing,
-            window,
+            base: reservation.as_ptr(),
+            reservation,
+            windows: Box::new(std::array::from_fn(|_| window.clone())),
+            current: 0,
+            clock: 0,
             shift,
             regions,
             logical: [PageMapping::UNMAPPED; GUEST_PAGES],
@@ -195,9 +232,16 @@ impl Arena {
         })
     }
 
-    /// Host address of guest address 0. Valid for the lifetime of the arena.
+    /// Host bytes from one window to the next: the window and its guard.
+    fn window_span(shift: u32) -> usize {
+        2 * (0x10000 << shift)
+    }
+
+    /// Host address of guest address 0 in the current window. It changes when the mappings
+    /// change; every window stays valid for the lifetime of the arena.
+    #[inline(always)]
     pub fn base(&self) -> *mut u8 {
-        self.window.as_ptr()
+        self.base
     }
 
     /// log2(stride): host offset = guest address << shift.
@@ -260,6 +304,11 @@ impl Arena {
         self.remaps
     }
 
+    /// Index of the window in use (for tests and statistics).
+    pub fn window(&self) -> usize {
+        self.current
+    }
+
     /// Length of a region in bytes (padded to the guest page size).
     pub fn region_len(&self, region: Region) -> usize {
         self.regions[region as usize].1
@@ -304,52 +353,80 @@ impl Arena {
         self.apply(first_page, &desired[..count])
     }
 
-    /// Apply a run of desired (logical) page mappings, coalescing contiguous changes into
-    /// single system calls and skipping pages that are already mapped as requested.
+    /// Apply a run of desired (logical) page mappings: switch to a window that holds the
+    /// resulting layout, or rebuild one to hold it.
     fn apply(&mut self, first_page: usize, logical: &[PageMapping]) -> io::Result<()> {
         assert!(first_page + logical.len() <= GUEST_PAGES, "guest page range out of bounds");
         self.logical[first_page..first_page + logical.len()].copy_from_slice(logical);
-        let mut effective = [PageMapping::UNMAPPED; GUEST_PAGES];
-        for (i, (e, l)) in effective.iter_mut().zip(logical).enumerate() {
-            let protected = self.read_protect & (1 << (first_page + i)) != 0 && l.target.is_some();
-            *e = if protected { PageMapping { access: Access::None, ..*l } } else { *l };
+        let mut desired = self.pages;
+        for (i, l) in logical.iter().enumerate() {
+            let page = first_page + i;
+            let protected = self.read_protect & (1 << page) != 0 && l.target.is_some();
+            desired[page] = if protected { PageMapping { access: Access::None, ..*l } } else { *l };
         }
-        let desired = &effective[..logical.len()];
+        if desired == self.pages {
+            return Ok(());
+        }
+        let tags = desired.map(|d| d.tag());
+        let index = match self.windows.iter().position(|w| w.tags == tags) {
+            Some(index) => index,
+            None => {
+                let victim = (0..WINDOWS)
+                    .filter(|&w| w != self.current)
+                    .min_by_key(|&w| self.windows[w].used)
+                    .unwrap_or(self.current);
+                self.rebuild(victim, &desired)?;
+                victim
+            }
+        };
+        self.clock += 1;
+        self.windows[index].used = self.clock;
+        self.current = index;
+        // SAFETY: the window lies inside the reservation.
+        self.base = unsafe { self.reservation.as_ptr().add(index * Self::window_span(self.shift)) };
+        self.pages = desired;
+        *self.tags = tags;
+        for (attr, page) in self.attrs.iter_mut().zip(&desired) {
+            *attr = if self.force_slow { 0 } else { page.access.attr() };
+        }
+        Ok(())
+    }
+
+    /// Map the pages of window `index` that differ from `desired`, coalescing contiguous
+    /// changes into single system calls.
+    fn rebuild(&mut self, index: usize, desired: &[PageMapping; GUEST_PAGES]) -> io::Result<()> {
         let host_page = GUEST_PAGE_SIZE << self.shift;
+        let window = index * Self::window_span(self.shift);
+        let held = &mut self.windows[index];
         let mut i = 0;
-        while i < desired.len() {
-            if desired[i] == self.pages[first_page + i] {
+        while i < GUEST_PAGES {
+            if desired[i] == held.pages[i] {
                 i += 1;
                 continue;
             }
             let mut j = i + 1;
-            while j < desired.len()
-                && desired[j] != self.pages[first_page + j]
-                && desired[j - 1].continues_with(&desired[j])
-            {
+            while j < GUEST_PAGES && desired[j] != held.pages[j] && desired[j - 1].continues_with(&desired[j]) {
                 j += 1;
             }
             let run = &desired[i..j];
-            let window_off = (first_page + i) * host_page;
+            let offset = window + i * host_page;
             let len = run.len() * host_page;
-            let same_targets = run.iter().enumerate().all(|(k, d)| d.target == self.pages[first_page + i + k].target);
+            let same_targets = run.iter().zip(&held.pages[i..j]).all(|(d, h)| d.target == h.target);
             if same_targets && run[0].target.is_some() {
-                self.window.protect(window_off, len, run[0].access.prot())?;
+                self.reservation.protect(offset, len, run[0].access.prot())?;
             } else {
                 match run[0].target {
                     Some((region, off)) => {
                         let mem_off = (self.regions[region as usize].0 + off as usize) << self.shift;
-                        self.window.map_shared(window_off, &self.mem, mem_off, len, run[0].access.prot())?;
+                        self.reservation.map_shared(offset, &self.mem, mem_off, len, run[0].access.prot())?;
                     }
-                    None => self.window.map_inaccessible(window_off, len)?,
+                    None => self.reservation.map_inaccessible(offset, len)?,
                 }
             }
             self.remaps += 1;
-            for (k, d) in run.iter().enumerate() {
-                let page = first_page + i + k;
-                self.tags[page] = d.tag();
-                self.pages[page] = *d;
-                self.attrs[page] = if self.force_slow { 0 } else { d.access.attr() };
+            held.pages[i..j].copy_from_slice(run);
+            for (tag, d) in held.tags[i..j].iter_mut().zip(run) {
+                *tag = d.tag();
             }
             i = j;
         }
@@ -366,7 +443,7 @@ impl Arena {
     pub unsafe fn read_unchecked(&self, addr: u16) -> u8 {
         // SAFETY: the caller guarantees the page is mapped readable; the offset is inside the
         // 64 KiB × stride window.
-        unsafe { self.window.as_ptr().add(usize::from(addr) << self.shift).read() }
+        unsafe { self.base.add(usize::from(addr) << self.shift).read() }
     }
 
     /// Write through the guest window without checking the page attributes.
@@ -376,7 +453,7 @@ impl Arena {
     #[inline(always)]
     pub unsafe fn write_unchecked(&mut self, addr: u16, value: u8) {
         // SAFETY: the caller guarantees the page is mapped writable.
-        unsafe { self.window.as_ptr().add(usize::from(addr) << self.shift).write(value) }
+        unsafe { self.base.add(usize::from(addr) << self.shift).write(value) }
     }
 
     /// Fast-path read; `None` if the page is not readable.
@@ -491,8 +568,6 @@ mod tests {
             assert_eq!(a.read(mirror | 0x07FF), Some(0x22));
         }
         assert_eq!(a.region_read(Region::Ram, 0x7FF), 0x22);
-        // Every mirror maps the same backing page, so each one is a separate mmap call.
-        assert_eq!(a.remap_count(), 4);
     }
 
     #[test]
@@ -527,11 +602,65 @@ mod tests {
         let calls = a.remap_count();
         a.map(16, 8, Region::PrgRom, 0x4000, Access::Read).unwrap();
         assert_eq!(a.remap_count(), calls);
-        // Contiguous pages are coalesced into one call.
-        a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
-        assert_eq!(a.remap_count(), calls + 1);
         // Switching back restores the tag the page had with this mapping.
+        a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
         assert_eq!(a.tag(16), t0);
+        assert_eq!(a.read(0x8000), Some(before));
+    }
+
+    #[test]
+    fn returning_to_a_layout_a_window_holds_is_free() {
+        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0, prg_rom: 0x8000 }).unwrap();
+        let rom: Vec<u8> = (0..0x8000).map(|i| (i >> 8) as u8).collect();
+        a.region_load(Region::PrgRom, &rom);
+        // A new layout is built with one call: contiguous pages are coalesced.
+        a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
+        assert_eq!(a.remap_count(), 1);
+        let (first, base) = (a.window(), a.base());
+        a.map(16, 8, Region::PrgRom, 0x4000, Access::Read).unwrap();
+        assert_eq!(a.remap_count(), 2);
+        assert_ne!(a.window(), first, "the layout in use is kept");
+        assert_eq!(a.read(0x8000), Some(0x40));
+        a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
+        assert_eq!(a.remap_count(), 2);
+        assert_eq!((a.window(), a.base()), (first, base));
+        assert_eq!(a.read(0x8000), Some(0x00));
+        assert_eq!(a.read(0xBFFF), Some(0x3F));
+    }
+
+    #[test]
+    fn layouts_beyond_the_window_count_stay_coherent() {
+        let banks = WINDOWS + 3;
+        let mut a = arena(banks * 0x4000);
+        let expect = |bank: usize, addr: u16| {
+            let off = bank * 0x4000 + usize::from(addr & 0x3FFF);
+            (off >> 8) as u8 ^ off as u8
+        };
+        // Up to WINDOWS layouts in a cycle: the second round needs no calls.
+        for round in 0..2 {
+            let calls = a.remap_count();
+            for bank in 0..WINDOWS {
+                a.map(16, 8, Region::PrgRom, bank * 0x4000, Access::Read).unwrap();
+                assert_eq!(a.read(0x8123), Some(expect(bank, 0x8123)));
+            }
+            if round == 1 {
+                assert_eq!(a.remap_count(), calls);
+            }
+        }
+        // More layouts than windows evict old ones; RAM written through any window is seen
+        // through every other, and every bank reads back right.
+        let mut tags = std::collections::HashMap::new();
+        for step in 0..4 * banks {
+            let bank = (step * 7) % banks;
+            a.map(16, 8, Region::PrgRom, bank * 0x4000, Access::Read).unwrap();
+            assert_eq!(a.read(0x8000), Some(expect(bank, 0x8000)));
+            assert_eq!(a.read(0xBFFE), Some(expect(bank, 0xBFFE)));
+            assert_eq!(*tags.entry(bank).or_insert(a.tag(16)), a.tag(16));
+            if step > 0 {
+                assert_eq!(a.read(0x1001), Some(step as u8 - 1), "RAM written in the previous window");
+            }
+            assert!(a.write(0x0001, step as u8));
+        }
     }
 
     #[test]

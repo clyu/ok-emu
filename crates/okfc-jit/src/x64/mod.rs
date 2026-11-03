@@ -56,10 +56,10 @@ struct LinkSlot {
     target: u16,
 }
 
-/// Arena addresses the generated code was compiled against.
+/// Arena tables the generated code was compiled against. The window base is not among
+/// them: it changes with bank switches, and generated code loads it from the context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Binding {
-    base: usize,
     attrs: usize,
     tags: usize,
 }
@@ -149,7 +149,7 @@ impl X64Jit {
 
     fn bind(&mut self, nes: &Nes) {
         let a = &nes.bus.arena;
-        let b = Binding { base: a.base() as usize, attrs: a.attrs_ptr() as usize, tags: a.tags_ptr() as usize };
+        let b = Binding { attrs: a.attrs_ptr() as usize, tags: a.tags_ptr() as usize };
         if self.binding != Some(b) {
             if self.binding.is_some() {
                 self.flush();
