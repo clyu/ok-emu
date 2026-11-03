@@ -47,9 +47,10 @@
 //!
 //! Every read of dot-by-dot rendering carries its PPU dot ([`crate::ppu::Ppu::dot_clock`]),
 //! which is how the board notices that the PPU went idle. The batched renderer draws whole
-//! lines, in which only the reads at either end can change what the board sees: it reports
-//! those ([`Mmc5::watch_line_start`]) and leaves the board in the same state. On lines where
-//! the board substitutes nothing, or only extended attributes, it reads CHR, CIRAM and ExRAM
+//! lines, and the parts of lines between two CPU accesses, in which only the reads at either
+//! end of a line can change what the board sees: it reports those ([`Mmc5::watch_line_start`],
+//! [`Mmc5::watch_span_end`]) and leaves the board in the same state. On whole lines where the
+//! board substitutes nothing, or only extended attributes, it reads CHR, CIRAM and ExRAM
 //! directly ([`Mmc5::plain_line`], [`Mmc5::ext_attr_line`]).
 //!
 //! The scanline IRQ is predictable from the PPU position, like the MMC3's: the console asks
@@ -735,10 +736,11 @@ impl Mmc5 {
         self.nt_byte(addr, ciram)
     }
 
-    /// Watch the start of a line that the batched renderer draws whole: a pre-render or
-    /// visible line with rendering on throughout, which starts at dot counter `start` and
-    /// whose first reads are the nametable byte at `nt` and the attribute byte at `at`. Call
-    /// it before the line's `read_*` calls and [`Mmc5::watch_line_end`] after them.
+    /// Watch the start of a line that the batched renderer draws whole, or in parts from its
+    /// start: a pre-render or visible line with rendering on, which starts at dot counter
+    /// `start` and whose first reads are the nametable byte at `nt` and the attribute byte at
+    /// `at`. Call it before the line's `read_*` calls and [`Mmc5::watch_line_end`] (or
+    /// [`Mmc5::watch_span_end`] for a part) after them.
     ///
     /// Only the reads at the two ends of such a line can change the board's state. The first
     /// ones may find the PPU back from an idle gap (leaving the frame) or start a line: the
@@ -765,6 +767,19 @@ impl Mmc5 {
         s.matches = 0;
         self.observe(nt, start + 338);
         self.observe(nt, last);
+    }
+
+    /// Watch the end of a batched part of a line, which the renderer runs between two CPU
+    /// accesses: its last read, a pattern fetch, was of `addr` at dot counter `dot`. The
+    /// reads of a line from the pattern fetch at dot 5 to the one at dot 335 change nothing
+    /// but where the bus was last seen (see [`Mmc5::watch_line_start`]), so the board can
+    /// skip them and still be in the state that watching each one would leave it in. A part
+    /// that starts the line also watches its first reads with [`Mmc5::watch_line_start`].
+    pub fn watch_span_end(&mut self, dot: u64, addr: u16) {
+        let s = &mut self.s;
+        s.last_read = dot;
+        s.last_addr = addr;
+        s.matches = 0;
     }
 
     /// CIRAM page of each nametable, if all four are in CIRAM.

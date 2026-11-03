@@ -282,7 +282,8 @@ impl std::fmt::Debug for FrameBuffer {
 /// The memory reads of a rendered scanline, which the batched renderer makes in the order of
 /// dot-by-dot rendering. `tile` numbers the background tiles as they are fetched: 0-1 at
 /// dots 321-336 of the line before, 2-33 at dots 1-256. A board that watches the reads hears
-/// about the line as a whole instead (see [`Ppu::render_exrom_line`]).
+/// about the line as a whole instead (see [`Ppu::render_exrom_line`] and
+/// [`Ppu::render_exrom_span`]).
 trait LineFetch {
     /// Background nametable fetch.
     fn nt(&mut self, vram: &[u8], addr: u16, tile: u8) -> u8;
@@ -344,32 +345,42 @@ impl LineFetch for PlainFetch<'_> {
 }
 
 /// Reads through the MMC5, which substitutes them.
-struct ExromFetch<'a>(&'a mut Mmc5);
+struct ExromFetch<'a> {
+    board: &'a mut Mmc5,
+    /// Address of the last read, where a batched part of a line leaves the board's bus
+    /// watching (see [`Mmc5::watch_span_end`]).
+    last: u16,
+}
 
 impl LineFetch for ExromFetch<'_> {
     #[inline(always)]
     fn nt(&mut self, vram: &[u8], addr: u16, tile: u8) -> u8 {
-        self.0.read_nt(addr, tile, vram)
+        self.last = addr;
+        self.board.read_nt(addr, tile, vram)
     }
 
     #[inline(always)]
     fn at(&mut self, vram: &[u8], addr: u16) -> u8 {
-        self.0.read_at(addr, vram)
+        self.last = addr;
+        self.board.read_at(addr, vram)
     }
 
     #[inline(always)]
     fn bg(&mut self, _vram: &[u8], addr: u16) -> u8 {
-        self.0.read_bg(addr)
+        self.last = addr;
+        self.board.read_bg(addr)
     }
 
     #[inline(always)]
     fn sprite(&mut self, _vram: &[u8], addr: u16) -> u8 {
-        self.0.read_sprite(addr)
+        self.last = addr;
+        self.board.read_sprite(addr)
     }
 
     #[inline(always)]
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
-        self.0.read_dummy_nt(addr, vram)
+        self.last = addr;
+        self.board.read_dummy_nt(addr, vram)
     }
 }
 
@@ -814,7 +825,7 @@ impl Ppu {
                     continue;
                 }
                 let fit = (t - self.master) / self.ppu_divider;
-                if let Some(end) = self.span_end(mapper, fit) {
+                if let Some(end) = self.span_end(fit) {
                     let n = self.run_span(mapper, end);
                     self.master += n * self.ppu_divider;
                     continue;
@@ -1374,7 +1385,7 @@ impl Ppu {
             let last = fetch.byte;
             board.ext_attr_line_done(last);
         } else {
-            self.render_line(ExromFetch(board), line, visible, prerender);
+            self.render_line(ExromFetch { board: &mut *board, last: 0 }, line, visible, prerender);
         }
         // The dummy fetches read the tile after the two fetched for the next line.
         board.watch_line_end(start, nt_addr(self.v), start + self.line_dots() - 1);
@@ -1471,14 +1482,11 @@ impl Ppu {
     /// groups (dots 8g+1..8g+8, and 321-328 and 329-336 for the next line), and the sprite
     /// phase (dots 257-320), which only does something at a few dots and can stop anywhere.
     /// Only the dots of a tile group cut by the catch-up and dots 337-340 (with the skipped dot
-    /// of odd frames) are ticked. The MMC5 watches whole lines of reads, so its partial lines
-    /// are ticked.
-    fn span_end(&self, mapper: &Mapper, fit: u64) -> Option<u16> {
+    /// of odd frames) are ticked. The MMC5, which watches the reads, hears about a span as a
+    /// whole (see [`Ppu::render_exrom_span`]).
+    fn span_end(&self, fit: u64) -> Option<u16> {
         let line = self.scanline;
-        if !(line < HEIGHT as u16 || line == self.prerender_line)
-            || !self.rendering_enabled()
-            || matches!(mapper, Mapper::Mmc5(_))
-        {
+        if !(line < HEIGHT as u16 || line == self.prerender_line) || !self.rendering_enabled() {
             return None;
         }
         let dot = self.dot;
@@ -1513,7 +1521,9 @@ impl Ppu {
             self.status &= !(STATUS_VBLANK | STATUS_SPRITE0 | STATUS_OVERFLOW);
             self.update_nmi();
         }
-        if let Mapper::Namco163(board) = mapper
+        if let Mapper::Mmc5(board) = mapper {
+            self.render_exrom_span(board, line, visible, prerender, end);
+        } else if let Mapper::Namco163(board) = mapper
             && !board.is_plain()
         {
             self.render_span(PagedFetch(board.paged_view()), line, visible, prerender, end);
@@ -1532,10 +1542,35 @@ impl Ppu {
         u64::from(end - start)
     }
 
+    /// [`Ppu::render_span`] on the MMC5. The reads go through the board, which keeps track of
+    /// the substitutions itself; it watches the first reads of the line if the span starts it
+    /// ([`Mmc5::watch_line_start`]) and hears where the span left the bus
+    /// ([`Mmc5::watch_span_end`]).
+    fn render_exrom_span(&mut self, board: &mut Mmc5, line: u16, visible: bool, prerender: bool, end: u16) {
+        let start = self.dot;
+        let line_start = self.dot_clock() - u64::from(start);
+        // A span that starts the line covers its first tile group.
+        if start <= 1 && end > 1 {
+            board.watch_line_start(line_start, nt_addr(self.v), at_addr(self.v));
+        }
+        let fetch = self.render_span(ExromFetch { board, last: 0 }, line, visible, prerender, end);
+        // The dot-by-dot path reads at odd dots of the tile groups and at 261 + 8n and 263 + 8n
+        // for the sprites (see `render_dot`); a span ends after a whole group or anywhere in
+        // the sprite phase.
+        let read = (start..end).rev().find(|&dot| match dot {
+            1..=256 | 321..=336 => dot & 1 == 1,
+            257..=320 => matches!((dot - 257) & 7, 4 | 6),
+            _ => false,
+        });
+        if let Some(dot) = read {
+            fetch.board.watch_span_end(line_start + u64::from(dot), fetch.last);
+        }
+    }
+
     /// The rendering part of [`Ppu::run_span`]: [`Ppu::render_line`] from the current dot to
-    /// `end`. Leaves `dot` alone.
+    /// `end`. Leaves `dot` alone, and returns `fetch` for what it noted.
     #[inline(never)]
-    fn render_span<F: LineFetch>(&mut self, fetch: F, line: u16, visible: bool, prerender: bool, end: u16) {
+    fn render_span<F: LineFetch>(&mut self, fetch: F, line: u16, visible: bool, prerender: bool, end: u16) -> F {
         let (colors, pairs) = self.line_colors();
         let mut cx = Line { fetch, colors, pairs: &pairs.pairs };
         let mut bg = self.bg;
@@ -1607,9 +1642,11 @@ impl Ppu {
             dot = 337;
         }
         debug_assert_eq!(dot, end.max(1), "span ends at a step boundary");
+        let fetch = cx.fetch;
         self.v = v;
         self.bg = bg;
         self.bg_pairs = Some(pairs);
+        fetch
     }
 
     /// The A12 changes of the dots from `start` to `end` of a rendered scanline, run by

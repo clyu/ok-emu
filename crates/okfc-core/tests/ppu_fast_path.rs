@@ -91,13 +91,15 @@ impl Rng {
 
 /// Boards whose partial lines render differently in batches: plain CHR-RAM, the MMC3 (A12
 /// edges for its IRQ counter), the Namco 163 (CIRAM in the pattern tables, CHR in the
-/// nametables) and AxROM (nametable page switches).
+/// nametables), AxROM (nametable page switches) and the MMC5 (it watches the reads for its
+/// scanline counter and substitutes them).
 #[derive(Debug, Clone, Copy)]
 enum Board {
     Nrom,
     Mmc3,
     Namco163,
     Axrom,
+    Mmc5,
 }
 
 impl Board {
@@ -108,6 +110,7 @@ impl Board {
             Board::Mmc3 => (0x40, 0x00, 2, 8),
             Board::Namco163 => (0x30, 0x10, 2, 8),
             Board::Axrom => (0x70, 0x00, 2, 0),
+            Board::Mmc5 => (0x50, 0x00, 2, 8),
         };
         let mut img = vec![b'N', b'E', b'S', 0x1A, prg, chr, flags6, flags7, 0, 0, 0, 0, 0, 0, 0, 0];
         img.extend(std::iter::repeat_n(0xEA, usize::from(prg) * 0x4000));
@@ -129,6 +132,19 @@ impl Board {
                 Some((reg, v))
             }
             Board::Axrom => Some((0x8000, v)),
+            Board::Mmc5 => Some(match rng.below(12) {
+                // Mostly ExRAM mode 1 (extended attributes), all nametables in CIRAM and no
+                // split, the board's own batched case; then the others.
+                0 | 1 => (0x5104, if rng.below(2) == 0 { 1 } else { v }),
+                2 | 3 => (0x5105, [0x44, 0x50, 0x00, v][rng.below(4) as usize]),
+                4 => (0x5200, if rng.below(3) == 0 { v } else { v & 0x7F }),
+                5 => ([0x5201, 0x5202, 0x5203, 0x5106, 0x5107][rng.below(5) as usize], v),
+                6 => (0x5101, v),
+                7 => (0x5130, v),
+                8 | 9 => (0x5120 + rng.below(12) as u16, v),
+                // Written as is during the frame, as 0 outside it.
+                _ => (0x5C00 + rng.below(0x400) as u16, v),
+            }),
         }
     }
 }
@@ -140,8 +156,8 @@ impl Board {
 #[test]
 fn catch_ups_ending_anywhere_match_dot_by_dot() {
     let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
-    for case in 0..48 {
-        let board = [Board::Nrom, Board::Mmc3, Board::Namco163, Board::Axrom][case % 4];
+    for case in 0..60 {
+        let board = [Board::Nrom, Board::Mmc3, Board::Namco163, Board::Axrom, Board::Mmc5][case % 5];
         let cart = board.cart(&mut rng);
         let mut fast = Nes::new(&cart).unwrap();
         let mut slow = Nes::new(&cart).unwrap();
@@ -158,6 +174,7 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
             setup.push((addr, rng.byte()));
         }
         let oam: Vec<u8> = (0..256).map(|_| rng.byte()).collect();
+        let exram: Vec<u8> = (0..0x400).map(|_| rng.byte()).collect();
         for nes in [&mut fast, &mut slow] {
             let b = &mut nes.bus;
             for &(addr, v) in &setup {
@@ -169,6 +186,16 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
             if let Board::Mmc3 = board {
                 // IRQ every few lines, so that it fires during the run.
                 for (addr, v) in [(0xC000, 3), (0xC001, 0), (0xE001, 0)] {
+                    b.mapper.cpu_write(&mut b.arena, addr, v, false);
+                }
+            }
+            if let Board::Mmc5 = board {
+                // ExRAM written in mode 2, then extended attributes; IRQ at line 3.
+                b.mapper.cpu_write(&mut b.arena, 0x5104, 2, false);
+                for (i, &v) in exram.iter().enumerate() {
+                    b.mapper.cpu_write(&mut b.arena, 0x5C00 + i as u16, v, false);
+                }
+                for (addr, v) in [(0x5104, 1), (0x5203, 3), (0x5204, 0x80)] {
                     b.mapper.cpu_write(&mut b.arena, addr, v, false);
                 }
             }
@@ -194,10 +221,15 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
                 let b = &mut nes.bus;
                 let t = b.ppu.master + dots * div;
                 b.ppu.run_until(t, &mut b.mapper);
+                // As the console makes them (the MMC5 hears $2000 and $2001 on the CPU bus).
                 if let Some((reg, v)) = ppu_write {
                     b.ppu.write_register(0x2000 + reg, v, &mut b.mapper);
+                    if reg <= 1 {
+                        b.mapper.ppu_register_write(0x2000 + reg, v);
+                    }
                 }
                 if let Some((addr, v)) = board_write {
+                    b.mapper.sync_ppu_bus(b.ppu.dot_clock());
                     b.mapper.cpu_write(&mut b.arena, addr, v, false);
                 }
             }
