@@ -186,6 +186,14 @@ fn uxrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 AxROM (mapper 7) image with 8 KiB CHR-RAM.
+fn axrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let units = (prg.len() / 0x4000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, units, 0, 0x70, 0x08, submapper << 4, 0, 0, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 CNROM (mapper 3) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks).
 fn cnrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x31, 0x08, submapper << 4, 0, 0, 0];
@@ -360,6 +368,68 @@ fn bank_switches_back_and_forth_keep_their_links() {
 
     let s = lockstep(&cart, 60, |_| 0, "bank switches back and forth");
     assert!(s.links < 64, "links redone after bank switches: {s:?}");
+}
+
+/// AxROM switches all of $8000-$FFFF, so every switch replaces the code doing it. Each bank
+/// has its own code at $C000 (counting where it runs) that switches banks and the nametable
+/// page through a fastmem store (`STA ($F0),Y`) and then through a static store, which the
+/// frontend hands to the interpreter; the NMI handler switches under whatever code it
+/// interrupted. Bus conflicts on.
+#[test]
+fn axrom_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 4;
+    let mut prg = vec![0xEA; BANKS * 0x8000];
+    for (b, bank) in prg.chunks_mut(0x8000).enumerate() {
+        let b = b as u8;
+        let mut own = [
+            0xEE, 0x00, 0x03, // C000 INC $0300+b
+            0x98, 0x18, 0x69, 0x0D, 0x29, 0x13, 0xA8, // C003 TYA CLC ADC #$0D AND #$13 TAY
+            0xB1, 0xF0, // C00A LDA ($F0),Y
+            0x91, 0xF0, // C00C STA ($F0),Y        ; bank Y & 3, page Y >> 4
+            0xEE, 0x10, 0x03, // C00E INC $0310+b (in the new bank)
+            0xA9, 0x01, 0x8D, 0x01, 0xFF, // C011 LDA #$01 / STA $FF01 ; bank 1, page 0
+            0xEE, 0x20, 0x03, // C016 INC $0320+b (bank 1's code)
+            0x4C, 0x00, 0xC0, // C019 JMP $C000
+        ];
+        for operand in [1, 15, 23] {
+            own[operand] += b;
+        }
+        bank[0x4000..][..own.len()].copy_from_slice(&own);
+        let common = [
+            0xA9, 0x00, 0x85, 0xF0, // E000 LDA #$00 / STA $F0
+            0xA9, 0xFF, 0x85, 0xF1, // E004 LDA #$FF / STA $F1   ; ($F0) -> table at $FF00
+            0xA9, 0x80, 0x8D, 0x00, 0x20, // E008 LDA #$80 / STA $2000 ; NMI on
+            0xA0, 0x00, // E00D LDY #$00
+            0x4C, 0x00, 0xC0, // E00F JMP $C000
+            0x48, // E012 NMI: PHA
+            0xEE, 0x00, 0x04, // E013 INC $0400
+            0xA9, 0x12, 0x8D, 0x12, 0xFF, // E016 LDA #$12 / STA $FF12 ; bank 2, page 1
+            0x68, // E01B PLA
+            0x40, // E01C RTI
+        ];
+        bank[0x6000..][..common.len()].copy_from_slice(&common);
+        for n in 0..0xFAu8 {
+            bank[0x7F00 + usize::from(n)] = n;
+        }
+        bank[0x7FFA..].copy_from_slice(&[0x12, 0xE0, 0x00, 0xE0, 0x1C, 0xE0]);
+    }
+    let cart = axrom_cart(&prg, 2);
+    // The program does what it says: after the first round, the loop starts in bank 1 or
+    // (after an NMI) bank 2, and every bank was switched to.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..3 {
+        nes.run_frame();
+    }
+    let counts: Vec<u8> = (0..4).map(|b| nes.bus.peek(0x0300 + b)).collect();
+    assert_eq!((counts[0], counts[3]), (1, 0), "loop starts: {counts:?}");
+    assert!((0..4).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
+    assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
+
+    let s = lockstep(&cart, 120, |_| 0, "AxROM switches under running code");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
 /// MMC5 code in PRG-RAM mapped at $8000: routines in two RAM banks are called alternately
@@ -619,6 +689,30 @@ proptest! {
         prg[0xFFFD] = (reset >> 8) as u8;
         let cart = uxrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random UxROM program");
+    }
+
+    /// Random programs on a 128 KiB AxROM board: stray writes to $8000-$FFFF replace all of the
+    /// running code and switch the nametable page while the PPU renders, with and without bus
+    /// conflicts.
+    #[test]
+    fn random_axrom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0x8000u16..0xFFF0,
+        conflicts in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = axrom_cart(&prg, if conflicts { 2 } else { 0 });
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random AxROM program");
     }
 
     /// Random programs on a 32 KiB CNROM board: stray writes to $8000-$FFFF switch CHR banks

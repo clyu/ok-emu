@@ -30,6 +30,7 @@
 //! can show up in the pattern tables and CHR in the nametables ([`PagedView`]). It also has
 //! audio channels.
 
+pub mod axrom;
 pub mod bandai;
 pub mod cnrom;
 pub mod common;
@@ -51,6 +52,7 @@ use crate::apu::ExpansionAudio;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
+pub use axrom::Axrom;
 pub use bandai::Bandai;
 pub use cnrom::Cnrom;
 pub use mmc1::Mmc1;
@@ -86,6 +88,7 @@ pub enum MapperSnapshot {
     Mmc5 { state: Box<mmc5::Mmc5State>, chr_ram: Option<Vec<u8>> },
     Bandai { state: bandai::BandaiState, eeprom: Option<eeprom::Eeprom24C02>, chr_ram: Option<Vec<u8>> },
     Namco163 { state: Box<namco163::Namco163State>, chr_ram: Option<Vec<u8>> },
+    Axrom { bank: u32, nametable: u8, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -187,6 +190,7 @@ pub enum Mapper {
     Mmc1(Mmc1),
     Uxrom(Uxrom),
     Cnrom(Cnrom),
+    Axrom(Axrom),
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
@@ -201,6 +205,7 @@ macro_rules! dispatch {
             Mapper::Mmc1($m) => $body,
             Mapper::Uxrom($m) => $body,
             Mapper::Cnrom($m) => $body,
+            Mapper::Axrom($m) => $body,
             Mapper::Mmc3($m) => $body,
             Mapper::Mmc5($m) => $body,
             Mapper::Bandai($m) => $body,
@@ -219,6 +224,7 @@ impl Mapper {
             3 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
+            7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
             16 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
@@ -383,6 +389,7 @@ impl Mapper {
         match self {
             Mapper::Mmc1(m) => m.write_reaches_ppu(addr, value),
             Mapper::Cnrom(m) => m.write_reaches_ppu(addr),
+            Mapper::Axrom(m) => m.write_reaches_ppu(addr, value),
             Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
             Mapper::Mmc5(m) => m.write_reaches_ppu(addr),
             Mapper::Bandai(m) => m.write_reaches_ppu(addr),
