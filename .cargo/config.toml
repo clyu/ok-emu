@@ -1,0 +1,10 @@
+# Keep branches from crossing or ending on 32-byte boundaries. Intel CPUs with the JCC
+# erratum fix (Skylake through Comet Lake) cannot keep such branches in the uop cache, so
+# the speed of hot loops depended on where the linker happened to place them: moving the
+# code by 16 bytes changed the speed of whole games by up to 5%. With this flag code moves
+# change it by about 1%, and the padding it adds costs less than the misses it avoids.
+#
+# Cargo has no stable per-profile rustflags, so this applies to every profile and crate.
+# Setting RUSTFLAGS in the environment replaces it.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "llvm-args=-x86-branches-within-32B-boundaries"]
