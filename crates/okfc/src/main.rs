@@ -342,6 +342,9 @@ fn main() -> anyhow::Result<()> {
             let t0 = std::time::Instant::now();
             for _ in 0..frames {
                 engine.run_frame(&mut nes);
+                // Discard the audio as the window takes it every frame. Left alone, the
+                // buffer fills up and each frame then pays for shifting it.
+                drop(nes.take_audio());
             }
             let secs = t0.elapsed().as_secs_f64();
             let cycles = nes.cycles() - start_cycles;
