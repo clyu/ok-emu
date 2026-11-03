@@ -2,7 +2,7 @@
 
 use std::io;
 
-use super::{ChrView, MapperError};
+use super::{ChrView, MapperError, PagedView, PpuPage};
 use crate::arena::{Access, Arena, GUEST_PAGE_SIZE, Region};
 use crate::cart::Cartridge;
 
@@ -83,6 +83,17 @@ impl Chr {
     pub fn view(&self, windows: [usize; 8]) -> ChrView<'_> {
         debug_assert!(windows.iter().all(|&w| w % 0x400 == 0 && w + 0x400 <= self.data.len()));
         ChrView { data: &self.data, windows }
+    }
+
+    /// PPU $0000-$2FFF when its 1 KiB pages live where `pages` says (CHR offsets are multiples
+    /// of 1 KiB inside the memory).
+    #[inline]
+    pub fn paged_view<'a>(&'a self, pages: &'a [PpuPage; 12]) -> PagedView<'a> {
+        debug_assert!(pages.iter().all(|p| match *p {
+            PpuPage::Chr(base) => base % 0x400 == 0 && base as usize + 0x400 <= self.data.len(),
+            PpuPage::Ciram(page) => page < 2,
+        }));
+        PagedView { chr: &self.data, pages }
     }
 
     pub fn is_empty(&self) -> bool {

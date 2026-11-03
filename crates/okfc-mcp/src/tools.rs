@@ -4,9 +4,11 @@ use std::fmt::Display;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
+use okfc_core::apu::namco163::Mixing;
+use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
 use okfc_core::mapper::mmc5::PrgWindow;
-use okfc_core::mapper::{Mapper, Mmc5, Nametable};
+use okfc_core::mapper::{Mapper, Mmc5, Nametable, PpuPage};
 use okfc_emu::views::{self, Image};
 use okfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, Until};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -238,15 +240,27 @@ fn mmc5_nametable(m: &Mmc5, n: u16) -> String {
     }
 }
 
-/// The nametable arrangement. The MMC5 maps each nametable to a CIRAM page, ExRAM or fill
-/// mode; arrangements that no standard mirroring describes list the four sources.
-fn mirroring_text(m: &Mapper) -> String {
-    if let Mapper::Mmc5(x) = m
-        && !matches!(x.state().nametables, 0x00 | 0x44 | 0x50 | 0x55)
-    {
-        return (0..4).map(|n| mmc5_nametable(x, n)).collect::<Vec<_>>().join(", ");
+/// Where a 1 KiB page of PPU memory on a Namco 163 comes from.
+fn ppu_page_text(page: PpuPage) -> String {
+    match page {
+        PpuPage::Chr(base) => format!("chr {}", base / 0x400),
+        PpuPage::Ciram(page) => format!("ciram {page}"),
     }
-    format!("{:?}", m.mirroring())
+}
+
+/// The nametable arrangement. The MMC5 maps each nametable to a CIRAM page, ExRAM or fill
+/// mode, the Namco 163 to a CIRAM or CHR page; arrangements that no standard mirroring
+/// describes list the four sources.
+fn mirroring_text(m: &Mapper) -> String {
+    match m {
+        Mapper::Mmc5(x) if !matches!(x.state().nametables, 0x00 | 0x44 | 0x50 | 0x55) => {
+            (0..4).map(|n| mmc5_nametable(x, n)).collect::<Vec<_>>().join(", ")
+        }
+        Mapper::Namco163(x) if m.mirroring() == Mirroring::FourScreen => {
+            (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
+        }
+        _ => format!("{:?}", m.mirroring()),
+    }
 }
 
 /// Board and its bank / IRQ registers (`cycles`: the CPU cycle count, for counters that the
@@ -347,6 +361,56 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "address": hex8(e.address),
             })));
         }
+        Mapper::Namco163(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            // $E000, $E800, $F000.
+            v["prg_registers"] = json!(s.prg_registers.map(hex8));
+            v["chr_registers"] = json!(s.chr_banks.map(hex8));
+            v["nametable_registers"] = json!(s.nametables.map(hex8));
+            // Where each 1 KiB window of $0000-$1FFF and each nametable comes from.
+            v["pattern_tables"] = json!((0..8).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>());
+            v["nametables"] = json!((8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>());
+            // $F800, and whether each 2 KiB window of $6000-$7FFF takes writes.
+            v["prg_ram_protect"] = json!(hex8(s.protect));
+            v["prg_ram_writable"] = json!((0..4).map(|w| x.prg_ram_writable(w)).collect::<Vec<_>>());
+            v["irq"] = json!({
+                "counter": x.irq_counter_at(cycles),
+                "enabled": s.irq_enabled,
+                "asserted": s.irq_pending,
+            });
+            let a = &s.audio;
+            // The enabled channels' registers in the chip RAM (channel 8 first).
+            let channels: Vec<Value> = (8 - usize::from(a.channels())..8)
+                .rev()
+                .map(|ch| {
+                    let r = &a.ram[0x40 + 8 * ch..0x48 + 8 * ch];
+                    let freq = u32::from(r[0]) | u32::from(r[2]) << 8 | u32::from(r[4] & 3) << 16;
+                    let phase = u32::from(r[1]) | u32::from(r[3]) << 8 | u32::from(r[5]) << 16;
+                    json!({
+                        "channel": ch + 1,
+                        "frequency": freq,
+                        "phase": phase,
+                        "length": 256 - u32::from(r[4] & 0xFC),
+                        "wave_address": r[6],
+                        "volume": r[7] & 0x0F,
+                    })
+                })
+                .collect();
+            v["audio"] = json!({
+                "enabled": !a.disabled,
+                "channels": a.channels(),
+                "channel_registers": channels,
+                "ram_address": hex8(a.address),
+                "auto_increment": a.auto_increment,
+                // How loud the board mixes the channels against the APU (from the submapper).
+                "mixing": match x.mixing() {
+                    Mixing::Silent => "silent".to_string(),
+                    Mixing::Louder(tenths) => format!("+{}.{} dB", tenths / 10, tenths % 10),
+                },
+            });
+        }
     }
     v
 }
@@ -422,7 +486,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5 or 16 Bandai FCG) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 16 Bandai FCG or 19 Namco 163) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

@@ -16,7 +16,7 @@ pub enum EventKind {
     Ppu = 0,
     /// APU frame IRQ or DMC DMA.
     Apu = 1,
-    /// The IRQ of a cartridge counter clocked by the CPU (Bandai FCG).
+    /// The IRQ of a cartridge counter clocked by the CPU (Bandai FCG, Namco 163).
     Mapper = 2,
 }
 

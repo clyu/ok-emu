@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Apu, DUTY_TABLE, Envelope, LengthCounter};
+use super::{Apu, DUTY_TABLE, Envelope, ExpansionAudio, LengthCounter};
 
 /// CPU cycles between two envelope / length counter clocks.
 const FRAME_PERIOD: u64 = 7424;
@@ -258,6 +258,28 @@ impl Mmc5Audio {
             0x5015 => Some(u8::from(self.pulse[0].len.value > 0) | u8::from(self.pulse[1].len.value > 0) << 1),
             _ => None,
         }
+    }
+}
+
+impl ExpansionAudio for Mmc5Audio {
+    fn decodes(&self, addr: u16, _write: bool) -> bool {
+        Self::is_register(addr)
+    }
+
+    fn run_until(&mut self, target: u64, apu: &mut Apu) {
+        Mmc5Audio::run_until(self, target, apu);
+    }
+
+    fn read(&mut self, addr: u16) -> Option<u8> {
+        Mmc5Audio::read(self, addr)
+    }
+
+    fn peek(&self, addr: u16) -> Option<u8> {
+        Mmc5Audio::peek(self, addr)
+    }
+
+    fn write(&mut self, addr: u16, value: u8, apu: &mut Apu) {
+        Mmc5Audio::write(self, addr, value, apu);
     }
 }
 

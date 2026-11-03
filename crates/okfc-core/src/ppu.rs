@@ -15,14 +15,16 @@
 //!
 //! The MMC5 sees every rendering read and substitutes nametable, attribute and pattern data;
 //! the PPU makes those reads through its fetch functions (`LineFetch` in the batched
-//! renderer), and predicts its line-counting IRQ as well ([`Ppu::scanline_irq_time`]).
+//! renderer), and predicts its line-counting IRQ as well ([`Ppu::scanline_irq_time`]). The
+//! Namco 163 can show the PPU's own nametable RAM in the pattern tables, so the PPU reads its
+//! pattern tables with that RAM at hand.
 //!
 //! Reference: <https://www.nesdev.org/wiki/PPU_rendering>, <https://www.nesdev.org/wiki/PPU_scrolling>
 
 use serde::{Deserialize, Serialize};
 
 use crate::clock::TimingParams;
-use crate::mapper::{A12Forecast, ChrView, Mapper, Mmc5, Nametable, ScanlineForecast};
+use crate::mapper::{A12Forecast, ChrView, Mapper, Mmc5, Nametable, PagedView, ScanlineForecast};
 
 /// Visible width in pixels.
 pub const WIDTH: usize = 256;
@@ -254,10 +256,11 @@ trait LineFetch {
     fn nt(&mut self, vram: &[u8], addr: u16, tile: u8) -> u8;
     /// Background attribute fetch.
     fn at(&mut self, vram: &[u8], addr: u16) -> u8;
-    /// Background pattern fetch.
-    fn bg(&mut self, addr: u16) -> u8;
+    /// Background pattern fetch (`vram`: the PPU's nametable RAM, which some boards show in
+    /// the pattern tables).
+    fn bg(&mut self, vram: &[u8], addr: u16) -> u8;
     /// Sprite pattern fetch.
-    fn sprite(&mut self, addr: u16) -> u8;
+    fn sprite(&mut self, vram: &[u8], addr: u16) -> u8;
     /// The dummy nametable fetches at the end of the line.
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8;
 }
@@ -293,12 +296,12 @@ impl LineFetch for PlainFetch<'_> {
     }
 
     #[inline(always)]
-    fn bg(&mut self, addr: u16) -> u8 {
+    fn bg(&mut self, _vram: &[u8], addr: u16) -> u8 {
         self.background.read(addr)
     }
 
     #[inline(always)]
-    fn sprite(&mut self, addr: u16) -> u8 {
+    fn sprite(&mut self, _vram: &[u8], addr: u16) -> u8 {
         self.sprites.read(addr)
     }
 
@@ -323,18 +326,49 @@ impl LineFetch for ExromFetch<'_> {
     }
 
     #[inline(always)]
-    fn bg(&mut self, addr: u16) -> u8 {
+    fn bg(&mut self, _vram: &[u8], addr: u16) -> u8 {
         self.0.read_bg(addr)
     }
 
     #[inline(always)]
-    fn sprite(&mut self, addr: u16) -> u8 {
+    fn sprite(&mut self, _vram: &[u8], addr: u16) -> u8 {
         self.0.read_sprite(addr)
     }
 
     #[inline(always)]
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.0.read_dummy_nt(addr, vram)
+    }
+}
+
+/// Reads on a board that maps each 1 KiB page to CHR or CIRAM on its own (the Namco 163 while
+/// CIRAM shows in its pattern tables or CHR in its nametables).
+struct PagedFetch<'a>(PagedView<'a>);
+
+impl LineFetch for PagedFetch<'_> {
+    #[inline(always)]
+    fn nt(&mut self, vram: &[u8], addr: u16, _tile: u8) -> u8 {
+        self.0.read(vram, addr)
+    }
+
+    #[inline(always)]
+    fn at(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.0.read(vram, addr)
+    }
+
+    #[inline(always)]
+    fn bg(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.0.read(vram, addr)
+    }
+
+    #[inline(always)]
+    fn sprite(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.0.read(vram, addr)
+    }
+
+    #[inline(always)]
+    fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.0.read(vram, addr)
     }
 }
 
@@ -1008,10 +1042,14 @@ impl Ppu {
             if self.rendering_enabled() {
                 if let Mapper::Mmc5(board) = mapper {
                     self.render_exrom_line(board, line, visible, prerender);
+                } else if let Mapper::Namco163(board) = mapper
+                    && !board.is_plain()
+                {
+                    self.render_line(PagedFetch(board.paged_view()), line, visible, prerender);
                 } else {
                     let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
                         Nametable::Ciram(page) => usize::from(page) * 0x400,
-                        Nametable::Board => unreachable!("boards with their own nametables render through ExromFetch"),
+                        Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
                     });
                     let chr = mapper.chr_view();
                     let fetch = PlainFetch { background: chr, sprites: chr, nametables };
@@ -1095,8 +1133,8 @@ impl Ppu {
         for slot in 0..8 {
             let addr = self.sprite_pattern_addr(slot);
             sprite_a12 |= u8::from(addr & 0x1000 != 0) << slot;
-            let lo = cx.fetch.sprite(addr);
-            let hi = cx.fetch.sprite(addr + 8);
+            let lo = cx.fetch.sprite(&self.vram, addr);
+            let hi = cx.fetch.sprite(&self.vram, addr + 8);
             if slot < usize::from(self.next_sprite_count) {
                 self.next_sprites[slot].lo = lo;
                 self.next_sprites[slot].hi = hi;
@@ -1191,8 +1229,8 @@ impl Ppu {
         let at_shift = ((v0 >> 4) & 4) | (v0 & 2);
         pipe.at_latch = (cx.fetch.at(&self.vram, at_addr(v0)) >> at_shift) & 3;
         let addr = pipe.pattern_addr(self.ctrl, v0);
-        pipe.pat_lo_latch = cx.fetch.bg(addr);
-        pipe.pat_hi_latch = cx.fetch.bg(addr + 8);
+        pipe.pat_lo_latch = cx.fetch.bg(&self.vram, addr);
+        pipe.pat_hi_latch = cx.fetch.bg(&self.vram, addr + 8);
         *v = coarse_x_incremented(v0);
         pipe.bg_lo <<= 7;
         pipe.bg_hi <<= 7;
@@ -1283,7 +1321,7 @@ impl Ppu {
     }
 
     // Rendering reads of the dot-by-dot path. The MMC5 sees and substitutes them (see
-    // `LineFetch`); other boards only supply pattern data.
+    // `LineFetch`); other boards only supply pattern data (and the Namco 163 nametables).
 
     fn fetch_nt(&mut self, mapper: &mut Mapper, addr: u16, tile: u8) -> u8 {
         match mapper {
@@ -1302,14 +1340,14 @@ impl Ppu {
     fn fetch_bg(&mut self, mapper: &mut Mapper, addr: u16) -> u8 {
         match mapper {
             Mapper::Mmc5(m) => m.fetch_bg(addr, self.dot_clock()),
-            _ => mapper.ppu_read(addr),
+            _ => self.pattern_read(mapper, addr),
         }
     }
 
     fn fetch_sprite(&mut self, mapper: &mut Mapper, addr: u16) -> u8 {
         match mapper {
             Mapper::Mmc5(m) => m.fetch_sprite(addr, self.dot_clock()),
-            _ => mapper.ppu_read(addr),
+            _ => self.pattern_read(mapper, addr),
         }
     }
 
@@ -1510,6 +1548,15 @@ impl Ppu {
 
     // ------------------------------------------------------------------ PPU memory
 
+    /// Pattern-table byte at `addr` ($0000-$1FFF), wherever the board maps it.
+    #[inline]
+    fn pattern_read(&self, mapper: &mut Mapper, addr: u16) -> u8 {
+        match mapper {
+            Mapper::Namco163(m) => m.pattern_read(addr, &self.vram),
+            _ => mapper.ppu_read(addr),
+        }
+    }
+
     /// Nametable byte at `addr` ($2000-$3EFF), wherever the board maps it.
     fn nt_read(&self, mapper: &Mapper, addr: u16) -> u8 {
         match mapper.nametable(addr >> 10) {
@@ -1521,7 +1568,7 @@ impl Ppu {
     fn read_vram(&mut self, mapper: &mut Mapper, addr: u16) -> u8 {
         let addr = addr & 0x3FFF;
         match addr {
-            0x0000..=0x1FFF => mapper.ppu_read(addr),
+            0x0000..=0x1FFF => self.pattern_read(mapper, addr),
             0x2000..=0x3EFF => self.nt_read(mapper, addr),
             _ => self.palette[palette_index(addr)],
         }
@@ -1530,7 +1577,10 @@ impl Ppu {
     fn write_vram(&mut self, mapper: &mut Mapper, addr: u16, value: u8) {
         let addr = addr & 0x3FFF;
         match addr {
-            0x0000..=0x1FFF => mapper.ppu_write(addr, value),
+            0x0000..=0x1FFF => match mapper {
+                Mapper::Namco163(m) => m.pattern_write(addr, value, &mut self.vram),
+                _ => mapper.ppu_write(addr, value),
+            },
             0x2000..=0x3EFF => match mapper.nametable(addr >> 10) {
                 Nametable::Ciram(page) => self.vram[usize::from(page) * 0x400 + usize::from(addr & 0x03FF)] = value,
                 Nametable::Board => mapper.nt_write(addr, value),
@@ -1543,7 +1593,10 @@ impl Ppu {
     pub fn peek_vram(&self, mapper: &Mapper, addr: u16) -> u8 {
         let addr = addr & 0x3FFF;
         match addr {
-            0x0000..=0x1FFF => mapper.ppu_peek(addr),
+            0x0000..=0x1FFF => match mapper {
+                Mapper::Namco163(m) => m.pattern_read(addr, &self.vram),
+                _ => mapper.ppu_peek(addr),
+            },
             0x2000..=0x3EFF => self.nt_read(mapper, addr),
             _ => self.palette[palette_index(addr)],
         }

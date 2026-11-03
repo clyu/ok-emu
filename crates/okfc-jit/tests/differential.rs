@@ -227,6 +227,17 @@ fn bandai_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A Namco 163 (mapper 19) image with 64 KiB of patterned CHR-ROM and battery-backed 8 KiB
+/// PRG-RAM: NES 2.0 with `submapper` (2 without expansion sound, 5 loud), or iNES 1.0 for 0.
+fn namco163_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let (flags7, nvram) = if submapper == 0 { (0x10, 0) } else { (0x18, 0x70) };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 8, 0x32, flags7, submapper << 4, 0, nvram];
+    img.resize(16, 0);
+    img.extend_from_slice(prg);
+    img.extend((0..0x10000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
 /// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
 fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
@@ -453,6 +464,68 @@ fn bandai_irq_interrupts_compiled_code() {
     }
 }
 
+/// The CPU-cycle IRQ of the Namco 163 interrupts compiled code: the handler logs where each
+/// IRQ came in and restarts the counter one cycle closer to $7FFF each time, so the IRQs sweep
+/// over every cycle of the main loop. The loop reads the running counter, the chip RAM (whose
+/// channels run) and a switched PRG bank, and writes PRG-RAM that the handler protects and
+/// unprotects in 2 KiB windows.
+#[test]
+fn namco163_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x20000];
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0xA2, 0xFF, 0x9A,           // E000 SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40,     // E004 LDA #$40 STA $4017   ; no frame IRQ
+        0x8D, 0x00, 0xF8,                 // E009 STA $F800            ; PRG-RAM writable
+        0xA9, 0x00, 0x8D, 0x00, 0xE0,     // E00C LDA #0 STA $E000     ; sound on
+        0xA9, 0xFF, 0x8D, 0x00, 0xF8,     // E011 LDA #$FF STA $F800   ; chip RAM $7F, auto-increment
+        0xA9, 0x70, 0x8D, 0x00, 0x48,     // E016 LDA #$70 STA $4800   ; 8 channels
+        0xA9, 0xF8, 0x8D, 0x00, 0xF8,     // E01B LDA #$F8 STA $F800
+        0x8D, 0x00, 0x48,                 // E020 STA $4800            ; channel 8 frequency
+        0xA9, 0x00, 0x8D, 0x00, 0x50,     // E023 LDA #0 STA $5000
+        0xA9, 0xFE, 0x8D, 0x00, 0x58,     // E028 LDA #$FE STA $5800   ; counter $7E00, enabled
+        0xA0, 0x00, 0x58,                 // E02D LDY #0 CLI
+        0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // E030 INC $10 LDA $10 ADC $11
+        0x85, 0x11, 0x45, 0x10, 0x0A,     // E036 STA $11 EOR $10 ASL A
+        0x85, 0x12, 0xAD, 0x00, 0x80,     // E03B STA $12 LDA $8000
+        0x85, 0x13, 0xAD, 0x00, 0x50,     // E040 STA $13 LDA $5000
+        0x85, 0x14, 0xAD, 0x00, 0x48,     // E045 STA $14 LDA $4800
+        0x85, 0x15, 0x8D, 0x10, 0x68,     // E04A STA $15 STA $6810
+        0x4C, 0x30, 0xE0,                 // E04F JMP $E030
+        // E052: IRQ handler
+        0x48, 0x8A, 0x48,                 // PHA TXA PHA
+        0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X           ; return address low
+        0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+        0x98, 0x29, 0x3F,                 // TYA AND #$3F
+        0x8D, 0x00, 0x50,                 // STA $5000                 ; acknowledge
+        0xA9, 0xFE, 0x8D, 0x00, 0x58,     // LDA #$FE STA $5800        ; $7E00 + Y & $3F
+        0x98, 0x29, 0x07,                 // TYA AND #7
+        0x8D, 0x00, 0xE0, 0x8D, 0x00, 0x80, // STA $E000 STA $8000     ; PRG bank, CHR window 0
+        0x98, 0x29, 0x4F,                 // TYA AND #$4F
+        0x8D, 0x00, 0xF8,                 // STA $F800                 ; protection, chip RAM address
+        0x68, 0xAA, 0x68, 0x40,           // PLA TAX PLA RTI
+    ];
+    let last = prg.len() - 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    let end = prg.len();
+    prg[end - 6..].copy_from_slice(&[0x7A, 0xE0, 0x00, 0xE0, 0x52, 0xE0]);
+    for submapper in [5u8, 0] {
+        let cart = namco163_cart(&prg, submapper);
+        let s = lockstep(&cart, 6, |_| 0, &format!("Namco 163 IRQ, submapper {submapper}"));
+        assert!(s.dispatches > 1000, "{s:?}");
+        // The log saw every instruction boundary of the loop.
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..6 {
+            nes.run_frame();
+        }
+        let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+        assert!(entries.len() >= 14, "submapper {submapper}: {entries:02X?}");
+    }
+}
+
 /// Code in RAM that rewrites an instruction further down its own block, with a store and
 /// with a push into the stack page. Compiled code must not run the old instruction.
 #[test]
@@ -656,6 +729,28 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&bandai_cart(&prg, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
+    }
+
+    /// Random programs on a 64 KiB Namco 163 board: stray writes switch PRG and CHR banks and
+    /// nametables, protect PRG-RAM, drive the chip RAM and the sound, and program the IRQ.
+    #[test]
+    fn random_namco163_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xE000u16..0xFFF0,
+        submapper in prop_oneof![Just(0u8), Just(2), Just(5)],
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        lockstep(&namco163_cart(&prg, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Namco 163 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).

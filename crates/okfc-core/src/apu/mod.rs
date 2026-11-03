@@ -5,7 +5,8 @@
 //! DMC IRQ, DMC DMA) has a predictable time, reported through [`Apu::next_event_cycle`] so the
 //! system scheduler can wake up exactly then.
 //!
-//! Audio is produced with band-limited step synthesis ([`blip::Blip`]).
+//! Audio is produced with band-limited step synthesis ([`blip::Blip`]). Cartridges with sound
+//! channels of their own ([`ExpansionAudio`]) add their output changes to it.
 //!
 //! Stretches in which no output, IRQ or DMA request can change are skipped in bulk. Games
 //! often silence the triangle by setting its period to 0 or 1 while it keeps running: it then
@@ -17,11 +18,33 @@
 
 pub mod blip;
 pub mod mmc5;
+pub mod namco163;
 
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{ConsoleRegion, TimingParams};
 use blip::Blip;
+
+/// Sound channels on a cartridge ([`mmc5::Mmc5Audio`], and the Namco 163's through
+/// [`crate::mapper::Namco163`]).
+///
+/// Their state belongs to the mapper and its save state snapshot. The console runs them along
+/// with the APU, before the APU closes an audio frame, and they report their output changes to
+/// it ([`Apu::add_expansion_delta`]). CPU accesses to their registers are made in the cycle
+/// that the console has run them up to.
+pub trait ExpansionAudio {
+    /// Does a CPU read (`write` false) or write of `addr` reach the channels? Writes also go
+    /// to the board, which may share the register.
+    fn decodes(&self, addr: u16, write: bool) -> bool;
+    /// Process the CPU cycles before `target`.
+    fn run_until(&mut self, target: u64, apu: &mut Apu);
+    /// CPU read of a register that [`ExpansionAudio::decodes`]; `None` for open bus.
+    fn read(&mut self, addr: u16) -> Option<u8>;
+    /// Side-effect-free [`ExpansionAudio::read`].
+    fn peek(&self, addr: u16) -> Option<u8>;
+    /// CPU write to a register that [`ExpansionAudio::decodes`].
+    fn write(&mut self, addr: u16, value: u8, apu: &mut Apu);
+}
 
 const LENGTH_TABLE: [u8; 32] = [
     10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14, 12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16,
@@ -1050,7 +1073,7 @@ impl Apu {
         }
     }
 
-    /// Add a change of the cartridge's audio output ([`mmc5::Mmc5Audio`]) at CPU cycle
+    /// Add a change of the cartridge's audio output ([`ExpansionAudio`]) at CPU cycle
     /// `cycle`, which must not precede the start of the current audio frame: expansion audio
     /// is run up to a cycle before the APU closes a frame there.
     pub(crate) fn add_expansion_delta(&mut self, cycle: u64, delta: f32) {

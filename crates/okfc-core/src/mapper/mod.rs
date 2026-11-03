@@ -18,13 +18,17 @@
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 //!
-//! The Bandai FCG boards count CPU cycles instead: the console clocks their counter lazily
-//! ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]).
+//! The Bandai FCG and Namco 163 boards count CPU cycles instead: the console clocks their
+//! counter lazily ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]).
 //!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
 //! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
 //! has audio channels. The PPU renders through its fetch functions directly (see
 //! [`mmc5::Mmc5`]); the console forwards the CPU accesses it listens to and runs its audio.
+//!
+//! The Namco 163 maps each 1 KiB page of PPU $0000-$2FFF to CHR or CIRAM on its own, so CIRAM
+//! can show up in the pattern tables and CHR in the nametables ([`PagedView`]). It also has
+//! audio channels.
 
 pub mod bandai;
 pub mod cnrom;
@@ -33,6 +37,7 @@ pub mod eeprom;
 pub mod mmc1;
 pub mod mmc3;
 pub mod mmc5;
+pub mod namco163;
 pub mod nrom;
 pub mod uxrom;
 
@@ -42,7 +47,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::apu::mmc5::Mmc5Audio;
+use crate::apu::ExpansionAudio;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
 
@@ -51,6 +56,7 @@ pub use cnrom::Cnrom;
 pub use mmc1::Mmc1;
 pub use mmc3::Mmc3;
 pub use mmc5::Mmc5;
+pub use namco163::Namco163;
 pub use nrom::Nrom;
 pub use uxrom::Uxrom;
 
@@ -79,6 +85,7 @@ pub enum MapperSnapshot {
     Cnrom { bank: u32, chr_ram: Option<Vec<u8>> },
     Mmc5 { state: Box<mmc5::Mmc5State>, chr_ram: Option<Vec<u8>> },
     Bandai { state: bandai::BandaiState, eeprom: Option<eeprom::Eeprom24C02>, chr_ram: Option<Vec<u8>> },
+    Namco163 { state: Box<namco163::Namco163State>, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -144,6 +151,35 @@ impl ChrView<'_> {
     }
 }
 
+/// Where a 1 KiB page of PPU $0000-$2FFF lives on a board that maps them freely (Namco 163).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PpuPage {
+    /// Byte offset of the page in the board's CHR memory.
+    Chr(u32),
+    /// CIRAM page 0 or 1 (the PPU's nametable RAM).
+    Ciram(u8),
+}
+
+/// PPU $0000-$2FFF on a board that maps each 1 KiB page to CHR or CIRAM on its own: the
+/// counterpart of [`ChrView`] and [`Mapper::nametable`] together, for the Namco 163.
+#[derive(Debug, Clone, Copy)]
+pub struct PagedView<'a> {
+    pub(crate) chr: &'a [u8],
+    pub(crate) pages: &'a [PpuPage; 12],
+}
+
+impl PagedView<'_> {
+    /// Read of PPU `addr` ($0000-$2FFF); `ciram` is the PPU's nametable RAM.
+    #[inline(always)]
+    pub fn read(&self, ciram: &[u8], addr: u16) -> u8 {
+        let off = usize::from(addr & 0x3FF);
+        match self.pages[usize::from(addr >> 10)] {
+            PpuPage::Chr(base) => self.chr[base as usize + off],
+            PpuPage::Ciram(page) => ciram[usize::from(page) * 0x400 + off],
+        }
+    }
+}
+
 /// A supported cartridge board.
 #[derive(Debug, Clone)]
 pub enum Mapper {
@@ -155,6 +191,7 @@ pub enum Mapper {
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
     Bandai(Bandai),
+    Namco163(Namco163),
 }
 
 macro_rules! dispatch {
@@ -167,6 +204,7 @@ macro_rules! dispatch {
             Mapper::Mmc3($m) => $body,
             Mapper::Mmc5($m) => $body,
             Mapper::Bandai($m) => $body,
+            Mapper::Namco163($m) => $body,
         }
     };
 }
@@ -182,6 +220,7 @@ impl Mapper {
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             16 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
+            19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
     }
@@ -244,7 +283,8 @@ impl Mapper {
         dispatch!(self, m => m.cpu_peek(addr, open_bus))
     }
 
-    /// PPU pattern-table read ($0000–$1FFF).
+    /// PPU pattern-table read ($0000–$1FFF). The Namco 163 can show CIRAM there, which only
+    /// the PPU can read ([`Namco163::pattern_read`]); these read CHR.
     pub fn ppu_read(&mut self, addr: u16) -> u8 {
         dispatch!(self, m => m.ppu_read(addr))
     }
@@ -255,7 +295,8 @@ impl Mapper {
     /// have no side effects, and their CHR banks only change on CPU writes (A12 only clocks
     /// the MMC3's IRQ counter). The batched scanline renderer, during which the CPU does not
     /// run, relies on this. The MMC5, whose banks depend on what is fetched, renders through
-    /// its own fetch functions instead; for it this is the view of $2007 accesses.
+    /// its own fetch functions instead; for it this is the view of $2007 accesses. The Namco
+    /// 163 renders through [`Namco163::paged_view`] while CIRAM shows in its pattern tables.
     #[inline]
     pub fn chr_view(&self) -> ChrView<'_> {
         dispatch!(self, m => m.chr_view())
@@ -295,8 +336,10 @@ impl Mapper {
     /// Where nametable `table` (0-3) lives.
     #[inline]
     pub fn nametable(&self, table: u16) -> Nametable {
-        if let Mapper::Mmc5(m) = self {
-            return m.nametable(table);
+        match self {
+            Mapper::Mmc5(m) => return m.nametable(table),
+            Mapper::Namco163(m) => return m.nametable(table),
+            _ => {}
         }
         let table = table & 3;
         Nametable::Ciram(match self.mirroring() {
@@ -312,14 +355,17 @@ impl Mapper {
     pub fn nt_read(&self, addr: u16) -> u8 {
         match self {
             Mapper::Mmc5(m) => m.nt_read(addr),
+            Mapper::Namco163(m) => m.nt_read(addr),
             _ => 0,
         }
     }
 
     /// PPU write to a nametable that [`Mapper::nametable`] says the board holds.
     pub fn nt_write(&mut self, addr: u16, value: u8) {
-        if let Mapper::Mmc5(m) = self {
-            m.nt_write(addr, value);
+        match self {
+            Mapper::Mmc5(m) => m.nt_write(addr, value),
+            Mapper::Namco163(m) => m.nt_write(addr, value),
+            _ => {}
         }
     }
 
@@ -340,6 +386,7 @@ impl Mapper {
             Mapper::Mmc3(m) => m.write_reaches_ppu(addr, value),
             Mapper::Mmc5(m) => m.write_reaches_ppu(addr),
             Mapper::Bandai(m) => m.write_reaches_ppu(addr),
+            Mapper::Namco163(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -383,19 +430,22 @@ impl Mapper {
         }
     }
 
-    /// The board's audio channels, if it has any.
+    /// The board's audio channels, if it has any. The Namco 163 has them even where the board
+    /// does not mix them into the sound: games see them run.
     #[inline]
-    pub fn audio(&mut self) -> Option<&mut Mmc5Audio> {
+    pub fn audio(&mut self) -> Option<&mut dyn ExpansionAudio> {
         match self {
             Mapper::Mmc5(m) => Some(m.audio()),
+            Mapper::Namco163(m) => Some(m),
             _ => None,
         }
     }
 
     /// The board's audio channels, read-only.
-    pub fn audio_ref(&self) -> Option<&Mmc5Audio> {
+    pub fn audio_ref(&self) -> Option<&dyn ExpansionAudio> {
         match self {
             Mapper::Mmc5(m) => Some(m.audio_ref()),
+            Mapper::Namco163(m) => Some(m),
             _ => None,
         }
     }
@@ -438,18 +488,20 @@ impl Mapper {
         }
     }
 
-    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG)?
+    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, Namco 163)?
     #[inline(always)]
     pub fn counts_cpu_cycles(&self) -> bool {
-        matches!(self, Mapper::Bandai(_))
+        matches!(self, Mapper::Bandai(_) | Mapper::Namco163(_))
     }
 
     /// Clock the board's CPU-cycle counter for every CPU cycle before `cycles`. The console
-    /// does it lazily: before register writes, and when the IRQ is due.
+    /// does it lazily: before register accesses, and when the IRQ is due.
     #[inline]
     pub fn run_cpu(&mut self, cycles: u64) {
-        if let Mapper::Bandai(m) = self {
-            m.run_cpu(cycles);
+        match self {
+            Mapper::Bandai(m) => m.run_cpu(cycles),
+            Mapper::Namco163(m) => m.run_cpu(cycles),
+            _ => {}
         }
     }
 
@@ -458,23 +510,27 @@ impl Mapper {
     pub fn cpu_irq_cycle(&self) -> Option<u64> {
         match self {
             Mapper::Bandai(m) => m.irq_cycle(),
+            Mapper::Namco163(m) => m.irq_cycle(),
             _ => None,
         }
     }
 
     /// Non-volatile memory of the board outside the PRG-RAM region (the serial EEPROM of
-    /// Bandai FCG boards): battery data like battery-backed PRG-RAM.
-    pub fn eeprom(&self) -> &[u8] {
+    /// Bandai FCG boards, the battery-backed chip RAM of the Namco 163): battery data like
+    /// battery-backed PRG-RAM.
+    pub fn board_nvram(&self) -> &[u8] {
         match self {
             Mapper::Bandai(m) => m.eeprom().map_or(&[], |e| e.memory()),
+            Mapper::Namco163(m) => m.nvram(),
             _ => &[],
         }
     }
 
-    /// Mutable [`Mapper::eeprom`].
-    pub fn eeprom_mut(&mut self) -> &mut [u8] {
+    /// Mutable [`Mapper::board_nvram`].
+    pub fn board_nvram_mut(&mut self) -> &mut [u8] {
         match self {
             Mapper::Bandai(m) => m.eeprom_mut().map_or(&mut [], |e| e.memory_mut()),
+            Mapper::Namco163(m) => m.nvram_mut(),
             _ => &mut [],
         }
     }
@@ -486,7 +542,7 @@ impl Mapper {
         match self {
             Mapper::Mmc1(m) => m.battery_prg_ram(nvram),
             Mapper::Mmc5(m) => m.battery_prg_ram(),
-            // The header's PRG-NVRAM is the EEPROM ([`Mapper::eeprom`]).
+            // The header's PRG-NVRAM is the EEPROM ([`Mapper::board_nvram`]).
             Mapper::Bandai(_) => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,

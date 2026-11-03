@@ -7,7 +7,6 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::apu::Apu;
-use crate::apu::mmc5::Mmc5Audio;
 use crate::arena::{ATTR_READ, ATTR_WRITE, Access, Arena, ArenaLayout, GUEST_PAGE_SHIFT, Region};
 use crate::cart::Cartridge;
 use crate::clock::{Clock, ConsoleRegion, TimingParams};
@@ -432,11 +431,16 @@ impl SysBus {
     /// `None` for open bus or memory behind the arena.
     fn mapper_read(&mut self, addr: u16) -> Option<u8> {
         if let Some(audio) = self.mapper.audio()
-            && Mmc5Audio::is_register(addr)
+            && audio.decodes(addr, false)
         {
             // Like the APU's: the current cycle is processed before the access.
             audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
             return audio.read(addr);
+        }
+        if self.mapper.counts_cpu_cycles() {
+            // As for writes, the counter has been clocked by this cycle (the Namco 163 reads
+            // it back). Any IRQ this raises is the one already scheduled for the end of it.
+            self.mapper.run_cpu(self.clock.cpu_cycles + 1);
         }
         if !self.mapper.read_reaches_ppu(addr) {
             return self.mapper.cpu_read(addr, self.open_bus);
@@ -484,12 +488,15 @@ impl SysBus {
             _ => {
                 if self.arena.access(addr) == Access::ReadWrite {
                     self.arena.poke(addr, value);
-                } else if let Some(audio) = self.mapper.audio()
-                    && Mmc5Audio::is_register(addr)
-                {
-                    audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
-                    audio.write(addr, value, &mut self.apu);
                 } else {
+                    if let Some(audio) = self.mapper.audio()
+                        && audio.decodes(addr, true)
+                    {
+                        audio.run_until(self.clock.cpu_cycles + 1, &mut self.apu);
+                        audio.write(addr, value, &mut self.apu);
+                    }
+                    // The board too: the Namco 163 shares registers between its audio and its
+                    // banking. Boards ignore writes to audio-only registers.
                     self.mapper_write(addr, value);
                 }
             }
@@ -553,7 +560,7 @@ impl SysBus {
                 Some(v) if self.patch_pages & (1 << (addr >> GUEST_PAGE_SHIFT)) != 0 => self.apply_patches(addr, v),
                 Some(v) => v,
                 None => match self.mapper.audio_ref() {
-                    Some(audio) if Mmc5Audio::is_register(addr) => audio.peek(addr),
+                    Some(audio) if audio.decodes(addr, false) => audio.peek(addr),
                     _ => self.mapper.cpu_peek(addr, self.open_bus),
                 }
                 .unwrap_or(self.open_bus),
@@ -696,7 +703,7 @@ impl Nes {
     pub fn battery_ram(&self) -> Vec<u8> {
         let b = &self.bus;
         let mut data: Vec<u8> = b.battery_ram.clone().map(|i| b.arena.region_read(Region::PrgRam, i)).collect();
-        data.extend_from_slice(b.mapper.eeprom());
+        data.extend_from_slice(b.mapper.board_nvram());
         data
     }
 
@@ -708,7 +715,7 @@ impl Nes {
             b.arena.region_write(Region::PrgRam, i, v);
         }
         let rest = data.get(b.battery_ram.len()..).unwrap_or_default();
-        for (dst, &v) in b.mapper.eeprom_mut().iter_mut().zip(rest) {
+        for (dst, &v) in b.mapper.board_nvram_mut().iter_mut().zip(rest) {
             *dst = v;
         }
     }
