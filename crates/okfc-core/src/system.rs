@@ -385,7 +385,13 @@ impl SysBus {
         let value = match addr {
             0x2000..=0x3FFF => {
                 let t = self.access_time(false);
-                self.ppu.run_until(t, &mut self.mapper);
+                if addr & 7 == 2 {
+                    // Polling loops read it over and over: the PPU only catches up when the
+                    // flags may have changed.
+                    self.ppu.run_for_status_read(t, &mut self.mapper);
+                } else {
+                    self.ppu.run_until(t, &mut self.mapper);
+                }
                 let v = self.ppu.read_register(addr, &mut self.mapper);
                 if addr & 7 == 7 {
                     // $2007 moves the PPU address bus.

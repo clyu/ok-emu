@@ -3,7 +3,8 @@
 //! The PPU only runs when someone needs its state: a CPU access to $2000–$3FFF, or a
 //! scheduled event (vblank start/end). [`Ppu::run_until`] processes every dot whose whole
 //! duration lies before the requested master time, so the observable state is identical to
-//! stepping the PPU in lockstep with the CPU.
+//! stepping the PPU in lockstep with the CPU. A $2002 read does not even need that while its
+//! flags cannot change ([`Ppu::status_forecast`]).
 //!
 //! Output is a 256×240 buffer of 9-bit pixels: 6-bit palette index plus the three colour
 //! emphasis bits (`index | emphasis << 6`). Converting to RGB is left to the renderer.
@@ -402,8 +403,9 @@ const fn tile_at(dot: u16) -> u8 {
 }
 
 /// The sprites sprite evaluation selects for each visible line: the first eight in range, in
-/// OAM order. Derived from OAM and the sprite height, so it is only rebuilt after one of them
-/// changes instead of scanning all 64 sprites for every line (see [`Ppu::evaluate_sprites`]).
+/// OAM order, and whether it sets the overflow flag. Derived from OAM and the sprite height,
+/// so it is only rebuilt after one of them changes instead of scanning all 64 sprites for
+/// every line (see [`Ppu::evaluate_sprites`]).
 #[derive(Debug, Clone)]
 struct SpriteLines {
     /// The lists match the current OAM.
@@ -412,11 +414,32 @@ struct SpriteLines {
     tall: bool,
     count: [u8; HEIGHT],
     index: [[u8; 8]; HEIGHT],
+    /// Bit n of word n / 64: evaluating line n sets the overflow flag.
+    overflow: [u64; 4],
+}
+
+impl SpriteLines {
+    fn overflows(&self, line: u16) -> bool {
+        self.overflow[usize::from(line / 64)] & (1 << (line % 64)) != 0
+    }
+
+    /// The first line, from `line` on, whose evaluation sets the overflow flag.
+    fn next_overflow(&self, line: u16) -> Option<u16> {
+        let mut word = usize::from(line / 64);
+        let mut bits = self.overflow[word] & (!0u64 << (line % 64));
+        loop {
+            if bits != 0 {
+                return Some(word as u16 * 64 + bits.trailing_zeros() as u16);
+            }
+            word += 1;
+            bits = *self.overflow.get(word)?;
+        }
+    }
 }
 
 impl Default for SpriteLines {
     fn default() -> Self {
-        Self { valid: false, tall: false, count: [0; HEIGHT], index: [[0; 8]; HEIGHT] }
+        Self { valid: false, tall: false, count: [0; HEIGHT], index: [[0; 8]; HEIGHT], overflow: [0; 4] }
     }
 }
 
@@ -773,6 +796,136 @@ impl Ppu {
     #[inline]
     pub fn dot_clock(&self) -> u64 {
         self.master / self.ppu_divider
+    }
+
+    // ------------------------------------------------------------------ status forecast
+
+    /// Bring the PPU up to master time `t` for a $2002 read, unless the read sees the same
+    /// flags without that (see [`Ppu::status_forecast`]).
+    pub fn run_for_status_read(&mut self, t: u64, mapper: &mut Mapper) {
+        if self.master + self.ppu_divider <= t && t >= self.status_forecast(mapper) {
+            self.run_until(t, mapper);
+        }
+    }
+
+    /// Master time from which a $2002 read may see other flags than the PPU holds now, if the
+    /// CPU leaves the PPU alone until then: the end of the dot before the next change of the
+    /// vblank flag (a read in that dot suppresses it), or of the first dot that may set the
+    /// sprite 0 hit or the overflow flag. A read before then needs no catch-up, so loops that
+    /// poll $2002 (for sprite 0 hit, or for vblank with NMIs off) leave the PPU behind and it
+    /// later renders those lines in batches instead of a few dots per read.
+    ///
+    /// The answer may be early, which only costs a catch-up, but never late. Sprite evaluation
+    /// and sprite 0's pixels are known; the background is assumed opaque wherever it is shown,
+    /// so a hit is predicted at the first opaque sprite 0 pixel that is not clipped. Games put
+    /// sprite 0 over solid background, so that is usually where the hit happens.
+    ///
+    /// Always 0 (catch up for every read) on the dot-by-dot path, which serves as the
+    /// reference for the forecast too.
+    pub fn status_forecast(&mut self, mapper: &Mapper) -> u64 {
+        if !self.fast_path {
+            return 0;
+        }
+        let div = self.ppu_divider;
+        let mut horizon = self.next_event_time() - div;
+        if !self.rendering_enabled() {
+            return horizon;
+        }
+        let visible = HEIGHT as u16;
+        // The first line whose sprite evaluation (at dot 257) is still to come. The sprites it
+        // selects show on the line after it.
+        let evaluated_from = if self.scanline < visible {
+            Some(if self.dot <= 257 { self.scanline } else { self.scanline + 1 })
+        } else if self.scanline == self.prerender_line {
+            Some(0)
+        } else {
+            None
+        };
+        if self.status & STATUS_OVERFLOW == 0
+            && let Some(first) = evaluated_from.filter(|&l| l < visible)
+        {
+            let tall = self.ctrl & CTRL_SPRITE_16 != 0;
+            if !self.sprite_lines.valid || self.sprite_lines.tall != tall {
+                self.build_sprite_lines(tall);
+            }
+            if let Some(line) = self.sprite_lines.next_overflow(first) {
+                horizon = horizon.min(self.master + self.dots_until(line, 257) * div);
+            }
+        }
+        if self.status & STATUS_SPRITE0 == 0
+            && let Some((line, x)) = self.sprite0_candidate(mapper, evaluated_from)
+        {
+            // The pixel at x is output at dot x + 1.
+            horizon = horizon.min(self.master + self.dots_until(line, x + 1) * div);
+        }
+        horizon
+    }
+
+    /// The first line and x from the next dot on where an opaque pixel of sprite 0 is shown
+    /// together with the background, so that a hit may happen there.
+    fn sprite0_candidate(&self, mapper: &Mapper, evaluated_from: Option<u16>) -> Option<(u16, u16)> {
+        let both = MASK_BG | MASK_SPRITES;
+        if self.mask & both != both {
+            return None;
+        }
+        let left = MASK_BG_LEFT | MASK_SPRITE_LEFT;
+        let left = self.mask & left == left;
+        let shown = |x: u16| x != 255 && (x >= 8 || left);
+        let (line, dot) = (self.scanline, self.dot);
+        let visible = HEIGHT as u16;
+        // A line whose sprites are in `sprite_row` already, and the first of its pixels still
+        // to come: this line until its last pixel is out, the next one from dot 321 on.
+        let built = if line < visible && dot <= 256 {
+            Some((line, dot.saturating_sub(1)))
+        } else if dot > 320 && line == self.prerender_line {
+            Some((0, 0))
+        } else if dot > 320 && line + 1 < visible {
+            Some((line + 1, 0))
+        } else {
+            None
+        };
+        if let Some((l, from)) = built
+            && self.line_has_sprite0
+            && let Some(x) = (from..256).find(|&x| self.sprite_row[usize::from(x)] & 0x40 != 0 && shown(x))
+        {
+            return Some((l, x));
+        }
+        // The next line's sprites are evaluated, and their patterns fetched from dot 261 on.
+        if line + 1 < visible && (258..=320).contains(&dot) && self.next_has_sprite0 {
+            let s = self.next_sprites[0];
+            let addr = self.sprite_tile_addr(s.tile, s.row);
+            let lo = if dot > 261 { s.lo } else { self.sprite_pattern_peek(mapper, addr) };
+            let hi = if dot > 263 { s.hi } else { self.sprite_pattern_peek(mapper, addr + 8) };
+            if let Some(x) = first_opaque_pixel(s.x, s.attr, lo | hi, shown) {
+                return Some((line + 1, x));
+            }
+        }
+        // Later lines: sprite 0 is always selected while it is in range.
+        let first = evaluated_from?;
+        let height: u16 = if self.ctrl & CTRL_SPRITE_16 != 0 { 16 } else { 8 };
+        let &[y, tile, attr, x] = &self.oam[..4] else { unreachable!("OAM holds 64 sprites") };
+        let y = u16::from(y);
+        for e in first.max(y)..(y + height).min(visible - 1) {
+            let mut row = (e - y) as u8;
+            if attr & 0x80 != 0 {
+                row = height as u8 - 1 - row;
+            }
+            let addr = self.sprite_tile_addr(tile, row);
+            let pixels = self.sprite_pattern_peek(mapper, addr) | self.sprite_pattern_peek(mapper, addr + 8);
+            if let Some(x) = first_opaque_pixel(x, attr, pixels, shown) {
+                return Some((e + 1, x));
+            }
+        }
+        None
+    }
+
+    /// A sprite pattern byte as the sprite fetch will read it. The MMC5 fetches sprites from
+    /// banks of their own, so all its pixels count as opaque.
+    fn sprite_pattern_peek(&self, mapper: &Mapper, addr: u16) -> u8 {
+        match mapper {
+            Mapper::Mmc5(_) => 0xFF,
+            _ => self.peek_vram(mapper, addr),
+        }
     }
 
     // ------------------------------------------------------------------ line IRQ forecast
@@ -1365,6 +1518,11 @@ impl Ppu {
         } else {
             (0xFF, 0)
         };
+        self.sprite_tile_addr(tile, row)
+    }
+
+    /// Pattern address of row `row` (already flipped vertically, 0-15) of sprite tile `tile`.
+    fn sprite_tile_addr(&self, tile: u8, row: u8) -> u16 {
         if self.ctrl & CTRL_SPRITE_16 != 0 {
             let table = u16::from(tile & 1) * 0x1000;
             let tile = u16::from(tile & 0xFE) + u16::from(row >= 8);
@@ -1417,28 +1575,18 @@ impl Ppu {
         }
         self.next_has_sprite0 = count > 0 && index[0] == 0;
         self.next_sprite_count = count as u8;
-        if count < 8 {
-            return;
-        }
-        // Overflow check: after 8 sprites the evaluator also increments the byte index.
-        let in_range = |y: u8| line.wrapping_sub(u16::from(y)) < height;
-        let mut n = usize::from(index[7]) + 1;
-        let mut m = 0usize;
-        while n < 64 {
-            if in_range(self.oam[n * 4 + m]) {
-                self.status |= STATUS_OVERFLOW;
-                break;
-            }
-            n += 1;
-            m = (m + 1) & 3;
+        if self.sprite_lines.overflows(line) {
+            self.status |= STATUS_OVERFLOW;
         }
     }
 
-    /// Sort the sprites into the visible lines they cover, keeping the first eight per line.
+    /// Sort the sprites into the visible lines they cover, keeping the first eight per line,
+    /// and find the lines whose evaluation sets the overflow flag.
     fn build_sprite_lines(&mut self, tall: bool) {
         let height = if tall { 16 } else { 8 };
         let lines = &mut *self.sprite_lines;
         lines.count = [0; HEIGHT];
+        lines.overflow = [0; 4];
         for (n, sprite) in self.oam.chunks_exact(4).enumerate() {
             let y = usize::from(sprite[0]);
             for line in y..(y + height).min(HEIGHT) {
@@ -1447,6 +1595,23 @@ impl Ppu {
                     lines.index[line][usize::from(*c)] = n as u8;
                     *c += 1;
                 }
+            }
+        }
+        for line in 0..HEIGHT {
+            if lines.count[line] < 8 {
+                continue;
+            }
+            // After 8 sprites the evaluator also increments the byte index (the hardware bug).
+            let in_range = |y: u8| line.wrapping_sub(usize::from(y)) < height;
+            let mut n = usize::from(lines.index[line][7]) + 1;
+            let mut m = 0usize;
+            while n < 64 {
+                if in_range(self.oam[n * 4 + m]) {
+                    lines.overflow[line / 64] |= 1 << (line % 64);
+                    break;
+                }
+                n += 1;
+                m = (m + 1) & 3;
             }
         }
         lines.valid = true;
@@ -1780,6 +1945,15 @@ fn default_true() -> bool {
 
 fn empty_sprite_row() -> Box<[u8; 256]> {
     Box::new([0; 256])
+}
+
+/// The first x of a sprite at `sx` with attributes `attr` whose pixel is opaque in the row
+/// `pixels` (pattern planes ORed) and `shown`.
+fn first_opaque_pixel(sx: u8, attr: u8, pixels: u8, shown: impl Fn(u16) -> bool) -> Option<u16> {
+    (0..8u16).map(|off| (off, u16::from(sx) + off)).take_while(|&(_, x)| x < 256).find_map(|(off, x)| {
+        let bit = if attr & 0x40 != 0 { off } else { 7 - off };
+        (pixels >> bit & 1 != 0 && shown(x)).then_some(x)
+    })
 }
 
 /// Palette RAM index with the $3F10/$3F14/$3F18/$3F1C mirrors folded down.

@@ -19,6 +19,9 @@ fn compare(cart: &Cartridge, frames: u64, input: impl Fn(u64) -> u8, what: &str)
         slow.set_buttons(0, input(frame));
         fast.run_frame();
         slow.run_frame();
+        // $2002 reads may leave the batched PPU behind (it catches up when that matters).
+        fast.bus.sync_ppu();
+        slow.bus.sync_ppu();
         assert!(fast.frame_buffer() == slow.frame_buffer(), "{what}: frame {frame} pixels differ");
         assert!(fast.save_state() == slow.save_state(), "{what}: frame {frame} state differs");
     }

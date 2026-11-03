@@ -720,6 +720,9 @@ fn batched_rendering_matches_dot_by_dot() {
         for frame in 0..8 {
             fast.run_frame();
             slow.run_frame();
+            // $2002 reads may leave the batched PPU behind (it catches up when that matters).
+            fast.bus.sync_ppu();
+            slow.bus.sync_ppu();
             assert!(fast.frame_buffer() == slow.frame_buffer(), "{what}: frame {frame}: pixels differ");
             assert!(fast.save_state() == slow.save_state(), "{what}: frame {frame}: state differs");
         }

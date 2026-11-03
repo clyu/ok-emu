@@ -296,6 +296,9 @@ fn mid_frame_page_switches_render_like_dot_by_dot() {
             fast.run_frame();
             dots.run_frame();
             lockstep.run_frame();
+            // $2002 reads may leave the batched PPU behind (it catches up when that matters).
+            fast.bus.sync_ppu();
+            dots.bus.sync_ppu();
             assert!(fast.frame_buffer() == dots.frame_buffer(), "{what}: frame {frame}: pixels differ (dots)");
             assert!(fast.frame_buffer() == lockstep.frame_buffer(), "{what}: frame {frame}: pixels differ (lockstep)");
             assert!(fast.save_state() == dots.save_state(), "{what}: frame {frame}: state differs");
