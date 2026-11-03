@@ -108,6 +108,35 @@ pub struct Namco163Audio {
     last: (i16, u8),
 }
 
+/// The registers of a channel that its updates read.
+#[derive(Debug, Clone, Copy)]
+struct Channel {
+    /// 18 bits.
+    freq: u32,
+    /// 24 bits.
+    phase: u32,
+    /// Wave length in samples, << 16.
+    length: u32,
+    /// Wave address in samples.
+    wave: u32,
+    volume: i8,
+}
+
+impl Channel {
+    /// The registers of channel `ch` + 1.
+    #[inline]
+    fn load(ram: &[u8; RAM_SIZE], ch: usize) -> Self {
+        let regs = &ram[0x40 + 8 * ch..0x48 + 8 * ch];
+        Self {
+            freq: u32::from(regs[0]) | u32::from(regs[2]) << 8 | u32::from(regs[4] & 3) << 16,
+            phase: u32::from(regs[1]) | u32::from(regs[3]) << 8 | u32::from(regs[5]) << 16,
+            length: (256 - u32::from(regs[4] & 0xFC)) << 16,
+            wave: u32::from(regs[6]),
+            volume: (regs[7] & 0x0F) as i8,
+        }
+    }
+}
+
 impl Default for Namco163Audio {
     fn default() -> Self {
         Self::new()
@@ -189,62 +218,87 @@ impl Namco163Audio {
         self.last = self.mix();
     }
 
-    /// Update the next channel. Returns whether that changed anything.
-    fn update(&mut self) -> bool {
-        let lowest = 8 - self.channels();
-        if self.channel < lowest {
-            // Fewer channels enabled since the last update.
-            self.channel = 7;
-        }
-        let ch = usize::from(self.channel);
-        let regs: &mut [u8; 8] = (&mut self.ram[0x40 + 8 * ch..0x48 + 8 * ch]).try_into().expect("8 registers");
-        let freq = u32::from(regs[0]) | u32::from(regs[2]) << 8 | u32::from(regs[4] & 3) << 16;
-        let phase = u32::from(regs[1]) | u32::from(regs[3]) << 8 | u32::from(regs[5]) << 16;
-        let length = (256 - u32::from(regs[4] & 0xFC)) << 16;
-        let (wave, volume) = (u32::from(regs[6]), (regs[7] & 0x0F) as i8);
-        // (phase + freq) mod length. The sum wraps at most once unless the game wrote a phase
-        // beyond the wave, so the division is rarely needed.
-        let mut new_phase = phase + freq;
-        if new_phase >= length {
-            new_phase = if new_phase < 2 * length { new_phase - length } else { new_phase % length };
-        }
-        let pos = ((new_phase >> 16) + wave) & 0xFF;
-        let byte = self.ram[(pos >> 1) as usize];
-        let sample = if pos & 1 != 0 { byte >> 4 } else { byte & 0x0F };
-        let out = (sample as i8 - 8) * volume;
-        // The sample is fetched before the phase is stored, which matters when a waveform
-        // overlaps the phase bytes.
-        let r = 0x40 + 8 * ch;
-        self.ram[r + 1] = new_phase as u8;
-        self.ram[r + 3] = (new_phase >> 8) as u8;
-        self.ram[r + 5] = (new_phase >> 16) as u8;
-        let changed = new_phase != phase || out != self.outputs[ch];
-        self.outputs[ch] = out;
-        self.channel = if self.channel > lowest { self.channel - 1 } else { 7 };
-        changed
-    }
-
     /// Process the cycles before `target`, reporting the mix to `apu` with `gain` mixer units
     /// per unit of channel output.
     pub fn run_until(&mut self, target: u64, apu: &mut Apu, gain: f32) {
-        while !self.disabled && self.next < target {
+        if !self.disabled && self.next < target {
             let count = self.channels();
-            if self.quiet >= count {
+            if self.quiet < count {
+                self.run_updates(target, count, apu, gain);
+            }
+            if self.quiet >= count && self.next < target {
                 // Every update until the next write repeats one that changed nothing.
                 let n = (target - 1 - self.next) / UPDATE_CYCLES + 1;
                 self.next += n * UPDATE_CYCLES;
                 let done = u64::from(7 - self.channel);
                 self.channel = 7 - ((done + n) % u64::from(count)) as u8;
                 self.quiet = (u64::from(self.quiet) + n).min(8) as u8;
-                break;
             }
-            let at = self.next;
-            self.quiet = if self.update() { 0 } else { (self.quiet + 1).min(8) };
-            self.next += UPDATE_CYCLES;
-            self.cycle = at + 1;
-            self.emit(apu, gain);
         }
         self.cycle = self.cycle.max(target);
+    }
+
+    /// Run the updates before `target` (at least one) with `count` channels enabled, stopping
+    /// early once every enabled channel has had an update that changed nothing.
+    ///
+    /// While music plays, this runs about 2000 updates a frame. They write nothing but the
+    /// phases, and no register access comes between them, so the other registers are read
+    /// once, and the mix is kept as a running sum.
+    fn run_updates(&mut self, target: u64, count: u8, apu: &mut Apu, gain: f32) {
+        let lowest = 8 - count;
+        let ram: &mut [u8; RAM_SIZE] = self.ram.as_mut_slice().try_into().expect("chip RAM");
+        let mut channels: [Channel; 8] = std::array::from_fn(|ch| Channel::load(ram, ch));
+        // Fewer channels enabled since the last update.
+        let mut ch = if self.channel < lowest { 7 } else { self.channel };
+        let mut outputs = self.outputs;
+        let mut sum: i16 = outputs[usize::from(lowest)..].iter().map(|&o| i16::from(o)).sum();
+        let mut level = Self::level(self.last, gain);
+        let (mut last, mut quiet, mut at) = (self.last, self.quiet, self.next);
+        while at < target {
+            // `ch` is below 8; the mask lets the compiler see that.
+            let c = usize::from(ch & 7);
+            let channel = &mut channels[c];
+            // (phase + freq) mod length. The sum wraps at most once unless the game wrote a
+            // phase beyond the wave, so the division is rarely needed.
+            let (phase, length) = (channel.phase, channel.length);
+            let mut new_phase = phase + channel.freq;
+            if new_phase >= length {
+                new_phase = if new_phase < 2 * length { new_phase - length } else { new_phase % length };
+            }
+            let pos = ((new_phase >> 16) + channel.wave) & 0xFF;
+            let byte = ram[(pos >> 1) as usize];
+            let sample = i32::from(byte >> (4 * (pos & 1)) & 0x0F);
+            let out = ((sample - 8) * i32::from(channel.volume)) as i8;
+            // The sample is fetched before the phase is stored, which matters when a waveform
+            // overlaps the phase bytes. Storing each phase as it changes keeps such waveforms
+            // right.
+            let r = 0x40 + 8 * c;
+            ram[r + 1] = new_phase as u8;
+            ram[r + 3] = (new_phase >> 8) as u8;
+            ram[r + 5] = (new_phase >> 16) as u8;
+            channel.phase = new_phase;
+            let changed = (new_phase != phase) | (out != outputs[c]);
+            sum += i16::from(out) - i16::from(outputs[c]);
+            outputs[c] = out;
+            ch = if ch > lowest { ch - 1 } else { 7 };
+            quiet = if changed { 0 } else { (quiet + 1).min(8) };
+            // The new output is heard from the cycle after the update.
+            let mix = (sum, count);
+            if mix != last {
+                let new_level = Self::level(mix, gain);
+                if gain != 0.0 {
+                    apu.add_expansion_delta(at + 1, new_level - level);
+                }
+                (last, level) = (mix, new_level);
+            }
+            at += UPDATE_CYCLES;
+            if quiet >= count {
+                break;
+            }
+        }
+        self.channel = ch;
+        self.outputs = outputs;
+        (self.last, self.quiet, self.next) = (last, quiet, at);
     }
 
     /// Advance the address after a data port access.
@@ -303,12 +357,48 @@ mod tests {
 
     const GAIN: f32 = 0.004;
 
+    /// Update the next channel, the way the chip does it, one at a time. Returns whether that
+    /// changed anything.
+    fn update(a: &mut Namco163Audio) -> bool {
+        let lowest = 8 - a.channels();
+        if a.channel < lowest {
+            // Fewer channels enabled since the last update.
+            a.channel = 7;
+        }
+        let ch = usize::from(a.channel);
+        let regs: &mut [u8; 8] = (&mut a.ram[0x40 + 8 * ch..0x48 + 8 * ch]).try_into().expect("8 registers");
+        let freq = u32::from(regs[0]) | u32::from(regs[2]) << 8 | u32::from(regs[4] & 3) << 16;
+        let phase = u32::from(regs[1]) | u32::from(regs[3]) << 8 | u32::from(regs[5]) << 16;
+        let length = (256 - u32::from(regs[4] & 0xFC)) << 16;
+        let (wave, volume) = (u32::from(regs[6]), (regs[7] & 0x0F) as i8);
+        // (phase + freq) mod length. The sum wraps at most once unless the game wrote a phase
+        // beyond the wave, so the division is rarely needed.
+        let mut new_phase = phase + freq;
+        if new_phase >= length {
+            new_phase = if new_phase < 2 * length { new_phase - length } else { new_phase % length };
+        }
+        let pos = ((new_phase >> 16) + wave) & 0xFF;
+        let byte = a.ram[(pos >> 1) as usize];
+        let sample = if pos & 1 != 0 { byte >> 4 } else { byte & 0x0F };
+        let out = (sample as i8 - 8) * volume;
+        // The sample is fetched before the phase is stored, which matters when a waveform
+        // overlaps the phase bytes.
+        let r = 0x40 + 8 * ch;
+        a.ram[r + 1] = new_phase as u8;
+        a.ram[r + 3] = (new_phase >> 8) as u8;
+        a.ram[r + 5] = (new_phase >> 16) as u8;
+        let changed = new_phase != phase || out != a.outputs[ch];
+        a.outputs[ch] = out;
+        a.channel = if a.channel > lowest { a.channel - 1 } else { 7 };
+        changed
+    }
+
     /// Stepping cycle by cycle without skipping, as a reference for the event loop.
     fn run_per_cycle(a: &mut Namco163Audio, target: u64, apu: &mut Apu) {
         while a.cycle < target {
             let c = a.cycle;
             if !a.disabled && a.next == c {
-                a.quiet = if a.update() { 0 } else { (a.quiet + 1).min(8) };
+                a.quiet = if update(a) { 0 } else { (a.quiet + 1).min(8) };
                 a.next += UPDATE_CYCLES;
                 a.cycle = c + 1;
                 a.emit(apu, GAIN);
@@ -393,6 +483,7 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
+        let mut heard = 0;
         for round in 0..30 {
             let (mut fast, mut slow) = (Namco163Audio::new(), Namco163Audio::new());
             let mut apu_fast = Apu::new(ConsoleRegion::Ntsc, 48_000);
@@ -400,8 +491,12 @@ mod tests {
             let mut t = 0u64;
             for _ in 0..400 {
                 t += u64::from(rand() % 3000);
+                // The APUs run too, as the console runs them after the cartridge, so that they
+                // turn the changes into samples.
                 fast.run_until(t, &mut apu_fast, GAIN);
+                apu_fast.run_until(t);
                 run_per_cycle(&mut slow, t, &mut apu_slow);
+                apu_slow.run_until(t);
                 let (addr, mut v) = match rand() % 8 {
                     0 => (0xE000, (rand() as u8) & 0x40),
                     1 | 2 => (0xF800, rand() as u8),
@@ -417,8 +512,12 @@ mod tests {
             }
             apu_fast.end_audio_frame();
             apu_slow.end_audio_frame();
-            assert_eq!(apu_fast.take_samples(), apu_slow.take_samples(), "round {round}: audio differs");
+            let samples = apu_fast.take_samples();
+            assert_eq!(samples, apu_slow.take_samples(), "round {round}: audio differs");
+            heard += usize::from(samples.iter().any(|&s| s.abs() > 1e-3));
         }
+        // Silent rounds would compare nothing; most rounds enable some channels.
+        assert!(heard >= 15, "only {heard} of 30 rounds made a sound");
     }
 
     #[test]
