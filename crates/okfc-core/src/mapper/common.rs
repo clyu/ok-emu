@@ -77,6 +77,12 @@ impl Chr {
         self.data.len()
     }
 
+    /// The whole memory (a power of two in size).
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// The pattern tables as the PPU sees them when the 1 KiB windows of $0000-$1FFF start at
     /// the given offsets (multiples of 1 KiB inside the memory).
     #[inline]

@@ -373,6 +373,61 @@ impl LineFetch for ExromFetch<'_> {
     }
 }
 
+/// Reads on an MMC5 line whose only substitution is extended attributes
+/// ([`Mmc5::ext_attr_line`]): each nametable fetch picks up the tile's ExRAM byte, which the
+/// attribute and pattern fetches after it use, as the board does through
+/// [`Mmc5::read_nt`] and friends. Asking the board, which checks the split and the ExRAM
+/// mode at each read and keeps the tile's source in memory, took a quarter of Just Breed's
+/// emulation time; here the byte stays in a register.
+struct ExtAttrFetch<'a> {
+    exram: &'a [u8],
+    chr: &'a [u8],
+    upper: usize,
+    sprites: ChrView<'a>,
+    /// Offset into `vram` of each of the four nametables.
+    nametables: [usize; 4],
+    /// ExRAM byte of the tile being fetched.
+    byte: u8,
+}
+
+impl ExtAttrFetch<'_> {
+    #[inline(always)]
+    fn nametable(&self, vram: &[u8], addr: u16) -> u8 {
+        vram[self.nametables[usize::from(addr >> 10) & 3] + usize::from(addr & 0x03FF)]
+    }
+}
+
+impl LineFetch for ExtAttrFetch<'_> {
+    #[inline(always)]
+    fn nt(&mut self, vram: &[u8], addr: u16, _tile: u8) -> u8 {
+        self.byte = self.exram[usize::from(addr & 0x03FF)];
+        self.nametable(vram, addr)
+    }
+
+    /// The palette, in all four fields of the byte.
+    #[inline(always)]
+    fn at(&mut self, _vram: &[u8], _addr: u16) -> u8 {
+        (self.byte >> 6) * 0x55
+    }
+
+    /// From the 4 KiB bank of the byte, whichever pattern table the PPU selects.
+    #[inline(always)]
+    fn bg(&mut self, _vram: &[u8], addr: u16) -> u8 {
+        let bank = self.upper | usize::from(self.byte & 0x3F);
+        self.chr[(bank << 12 | usize::from(addr & 0x0FFF)) & (self.chr.len() - 1)]
+    }
+
+    #[inline(always)]
+    fn sprite(&mut self, _vram: &[u8], addr: u16) -> u8 {
+        self.sprites.read(addr)
+    }
+
+    #[inline(always)]
+    fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.nametable(vram, addr)
+    }
+}
+
 /// Reads on a board that maps each 1 KiB page to CHR or CIRAM on its own (the Namco 163 while
 /// CIRAM shows in its pattern tables or CHR in its nametables).
 struct PagedFetch<'a>(PagedView<'a>);
@@ -1275,7 +1330,7 @@ impl Ppu {
                     });
                     let chr = mapper.chr_view();
                     let fetch = PlainFetch { background: chr, sprites: chr, nametables };
-                    let sprite_a12 = self.render_line(fetch, line, visible, prerender);
+                    let (sprite_a12, _) = self.render_line(fetch, line, visible, prerender);
                     if mapper.watches_a12() {
                         // Nothing else in the line depends on the board's IRQ state.
                         self.drive_a12_line(mapper, sprite_a12);
@@ -1295,8 +1350,8 @@ impl Ppu {
     }
 
     /// [`Ppu::render_line`] on the MMC5, which watches the line's reads ([`Mmc5::watch_line_start`])
-    /// and may substitute them. Lines on which it substitutes nothing read CHR and CIRAM
-    /// directly, like other boards.
+    /// and may substitute them. Lines on which it substitutes nothing, or only extended
+    /// attributes, read CHR, CIRAM and ExRAM directly.
     fn render_exrom_line(&mut self, board: &mut Mmc5, line: u16, visible: bool, prerender: bool) {
         let start = self.dot_clock();
         board.watch_line_start(start, nt_addr(self.v), at_addr(self.v));
@@ -1305,6 +1360,19 @@ impl Ppu {
             let fetch = PlainFetch { background: plain.background, sprites: plain.sprites, nametables };
             self.render_line(fetch, line, visible, prerender);
             board.plain_line_done();
+        } else if let Some(ext) = board.ext_attr_line() {
+            let nametables = ext.pages.map(|page| usize::from(page) * 0x400);
+            let fetch = ExtAttrFetch {
+                exram: ext.exram,
+                chr: ext.chr,
+                upper: ext.upper,
+                sprites: ext.sprites,
+                nametables,
+                byte: 0,
+            };
+            let (_, fetch) = self.render_line(fetch, line, visible, prerender);
+            let last = fetch.byte;
+            board.ext_attr_line_done(last);
         } else {
             self.render_line(ExromFetch(board), line, visible, prerender);
         }
@@ -1314,12 +1382,12 @@ impl Ppu {
 
     /// The rendering part of [`Ppu::run_line`] for a pre-render or visible line with rendering
     /// enabled, reading through `fetch`. Returns the A12 level of each sprite slot's pattern
-    /// fetches (bit n = slot n).
+    /// fetches (bit n = slot n), and `fetch` for what it noted.
     ///
     /// Each kind of fetch gets a function of its own: with both inlined into `run_line`, the
     /// common one ran a few percent slower.
     #[inline(never)]
-    fn render_line<F: LineFetch>(&mut self, fetch: F, line: u16, visible: bool, prerender: bool) -> u8 {
+    fn render_line<F: LineFetch>(&mut self, fetch: F, line: u16, visible: bool, prerender: bool) -> (u8, F) {
         let (colors, pairs) = self.line_colors();
         let mut cx = Line { fetch, colors, pairs: &pairs.pairs };
         // Dots 1-256: 32 tile groups.
@@ -1368,10 +1436,11 @@ impl Ppu {
         // Dots 338 and 340: dummy nametable fetches of the same byte.
         cx.fetch.dummy_nt(&self.vram, nt_addr(v));
         bg.nt_latch = cx.fetch.dummy_nt(&self.vram, nt_addr(v));
+        let fetch = cx.fetch;
         self.v = v;
         self.bg = bg;
         self.bg_pairs = Some(pairs);
-        sprite_a12
+        (sprite_a12, fetch)
     }
 
     /// Final colours of the 32 palette entries for batched rendering, and the background pixel

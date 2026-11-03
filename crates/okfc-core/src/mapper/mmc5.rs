@@ -49,7 +49,8 @@
 //! which is how the board notices that the PPU went idle. The batched renderer draws whole
 //! lines, in which only the reads at either end can change what the board sees: it reports
 //! those ([`Mmc5::watch_line_start`]) and leaves the board in the same state. On lines where
-//! the board substitutes nothing, it reads CHR and CIRAM directly ([`Mmc5::plain_line`]).
+//! the board substitutes nothing, or only extended attributes, it reads CHR, CIRAM and ExRAM
+//! directly ([`Mmc5::plain_line`], [`Mmc5::ext_attr_line`]).
 //!
 //! The scanline IRQ is predictable from the PPU position, like the MMC3's: the console asks
 //! [`Mmc5::scanline_forecast`] and lets the PPU compute the dot ([`crate::ppu::Ppu::scanline_irq_time`]).
@@ -80,6 +81,22 @@ pub const IDLE_DOTS: u64 = 9;
 pub struct PlainLine<'a> {
     /// Background pattern tables (with 8x16 sprites, the banks of $5128-$512B).
     pub background: ChrView<'a>,
+    /// Sprite pattern tables.
+    pub sprites: ChrView<'a>,
+    /// CIRAM page of each nametable.
+    pub pages: [u8; 4],
+}
+
+/// See [`Mmc5::ext_attr_line`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExtAttrLine<'a> {
+    /// ExRAM: the byte at a tile's nametable offset gives its palette (bits 6-7) and 4 KiB
+    /// CHR bank (bits 0-5).
+    pub exram: &'a [u8],
+    /// All of CHR memory (a power of two in size), which those banks index.
+    pub chr: &'a [u8],
+    /// $5130 as the bank bits above the six from ExRAM (bits 6-7 of a 4 KiB bank number).
+    pub upper: usize,
     /// Sprite pattern tables.
     pub sprites: ChrView<'a>,
     /// CIRAM page of each nametable.
@@ -750,6 +767,18 @@ impl Mmc5 {
         self.observe(nt, last);
     }
 
+    /// CIRAM page of each nametable, if all four are in CIRAM.
+    fn ciram_pages(&self) -> Option<[u8; 4]> {
+        let mut pages = [0; 4];
+        for (table, page) in (0..).zip(&mut pages) {
+            match self.nametable(table) {
+                Nametable::Ciram(p) => *page = p,
+                Nametable::Board => return None,
+            }
+        }
+        Some(pages)
+    }
+
     /// The pattern tables and nametables of a batched line in which the board substitutes no
     /// read: no split region, no extended attributes and every nametable in CIRAM, as in
     /// most games most of the time. The renderer can then read like it does on other boards,
@@ -759,13 +788,7 @@ impl Mmc5 {
         if self.split_active() || self.s.exram_mode == 1 {
             return None;
         }
-        let mut pages = [0; 4];
-        for (table, page) in (0..).zip(&mut pages) {
-            match self.nametable(table) {
-                Nametable::Ciram(p) => *page = p,
-                Nametable::Board => return None,
-            }
-        }
+        let pages = self.ciram_pages()?;
         let background = if self.s.sprite16 { self.chr_b } else { self.chr_a };
         Some(PlainLine { background: self.chr.view(background), sprites: self.chr.view(self.chr_a), pages })
     }
@@ -776,6 +799,31 @@ impl Mmc5 {
     pub fn plain_line_done(&mut self) {
         self.advance_split_y();
         self.s.tile = TileSource::Normal;
+    }
+
+    /// What a batched line in which extended attributes are the only substitution reads:
+    /// ExRAM mode 1, no split region and every nametable in CIRAM (Just Breed throughout).
+    /// Like [`Mmc5::plain_line`], the renderer reads that memory itself, and calls
+    /// [`Mmc5::ext_attr_line_done`] instead of the `read_*` functions.
+    pub fn ext_attr_line(&self) -> Option<ExtAttrLine<'_>> {
+        if self.split_active() || self.s.exram_mode != 1 {
+            return None;
+        }
+        Some(ExtAttrLine {
+            exram: &self.s.exram,
+            chr: self.chr.bytes(),
+            upper: usize::from(self.s.chr_upper) << 6,
+            sprites: self.chr.view(self.chr_a),
+            pages: self.ciram_pages()?,
+        })
+    }
+
+    /// What the `read_*` calls of a line read through [`Mmc5::ext_attr_line`] would have done:
+    /// move the split scroll on, and leave the attributes of the last tile fetched (ExRAM byte
+    /// `last`) behind.
+    pub fn ext_attr_line_done(&mut self, last: u8) {
+        self.advance_split_y();
+        self.s.tile = TileSource::ExtAttr { byte: last };
     }
 
     #[inline]
