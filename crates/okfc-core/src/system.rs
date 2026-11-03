@@ -527,6 +527,8 @@ impl SysBus {
             self.mapper.sync_ppu_bus(self.ppu.dot_clock());
             let before = self.mapper.irq_forecast();
             self.mapper.cpu_write(&mut self.arena, addr, value, self.cpu_wrote);
+            // A $2002 forecast may have looked at sprite 0's pattern in the old CHR banks.
+            self.ppu.forget_status_forecast();
             // The scheduled IRQ forecast stays valid unless the write changed its inputs (bank
             // and mirroring writes do not).
             if self.mapper.irq_forecast() != before {

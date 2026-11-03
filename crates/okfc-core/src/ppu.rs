@@ -606,6 +606,10 @@ pub struct Ppu {
     /// Pixel pair colours of the last batched line (`None` until one is drawn).
     #[serde(skip)]
     bg_pairs: Option<Box<BgPairs>>,
+    /// The last [`Ppu::status_forecast`] of [`Ppu::run_for_status_read`], until it is
+    /// reached or [`Ppu::forget_status_forecast`] drops it.
+    #[serde(skip)]
+    status_until: Option<u64>,
 
     // ---- output
     #[serde(skip)]
@@ -658,6 +662,7 @@ impl Ppu {
             oam_gen: 0,
             sprite_lines: Box::default(),
             bg_pairs: None,
+            status_until: None,
             back: FrameBuffer::default(),
             front: FrameBuffer::default(),
         }
@@ -673,6 +678,7 @@ impl Ppu {
         self.read_buffer = 0;
         self.odd_frame = false;
         self.update_nmi();
+        self.forget_status_forecast();
     }
 
     /// The most recently completed frame.
@@ -832,9 +838,31 @@ impl Ppu {
     /// Bring the PPU up to master time `t` for a $2002 read, unless the read sees the same
     /// flags without that (see [`Ppu::status_forecast`]).
     pub fn run_for_status_read(&mut self, t: u64, mapper: &mut Mapper) {
-        if self.master + self.ppu_divider <= t && t >= self.status_forecast(mapper) {
-            self.run_until(t, mapper);
+        if self.master + self.ppu_divider > t {
+            return;
         }
+        // Polling loops read $2002 many times with nothing in between that the forecast
+        // depends on, and computing it took up to a tenth of the time of such games. It is
+        // an absolute time, so it holds while the PPU runs on by itself, until it is reached.
+        let until = match self.status_until {
+            Some(until) if until > self.master => until,
+            _ => {
+                let until = self.status_forecast(mapper);
+                self.status_until = Some(until);
+                until
+            }
+        };
+        if t >= until {
+            self.run_until(t, mapper);
+            self.status_until = None;
+        }
+    }
+
+    /// Drop the kept [`Ppu::status_forecast`] after a change to something it depends on
+    /// besides the PPU's own progress: PPU registers, OAM, or pattern memory and its banks.
+    /// The PPU's own writes call it; others (board registers, debugger writes to CHR) must.
+    pub fn forget_status_forecast(&mut self) {
+        self.status_until = None;
     }
 
     /// Master time from which a $2002 read may see other flags than the PPU holds now, if the
@@ -1960,6 +1988,7 @@ impl Ppu {
     /// Debugger write to the PPU address space.
     pub fn poke_vram(&mut self, mapper: &mut Mapper, addr: u16, value: u8) {
         self.write_vram(mapper, addr, value);
+        self.forget_status_forecast();
     }
 
     /// Palette RAM (32 bytes).
@@ -2057,6 +2086,7 @@ impl Ppu {
     /// CPU write of $2000–$2007 (the PPU must already be caught up).
     pub fn write_register(&mut self, reg: u16, value: u8, mapper: &mut Mapper) {
         self.drive_latch(0xFF, value);
+        self.forget_status_forecast();
         match reg & 7 {
             0 => {
                 self.ctrl = value;
@@ -2121,6 +2151,7 @@ impl Ppu {
     fn oam_changed(&mut self) {
         self.oam_gen = self.oam_gen.wrapping_add(1);
         self.sprite_lines.valid = false;
+        self.forget_status_forecast();
     }
 
     /// Object attribute memory (64 sprites × 4 bytes).

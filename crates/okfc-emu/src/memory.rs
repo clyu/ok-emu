@@ -81,6 +81,7 @@ pub fn poke(nes: &mut Nes, space: MemSpace, addr: usize, value: u8) -> bool {
         }
         MemSpace::Chr => {
             nes.bus.mapper.chr_poke(addr, value);
+            nes.bus.ppu.forget_status_forecast();
             false
         }
     }

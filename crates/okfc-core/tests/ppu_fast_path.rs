@@ -210,3 +210,60 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
         assert!(fast.frame_buffer() == slow.frame_buffer(), "{board:?} case {case}: pixels differ");
     }
 }
+
+/// A $2002 read keeps its forecast for the reads after it, but a CHR bank switch in between
+/// can make sprite 0 hit where it could not before. A CNROM program reads $2002 with sprite 0
+/// transparent in bank 0, switches to bank 1 where it is solid, polls for the hit and turns
+/// rendering off when it sees it, so a late hit shows in the picture.
+#[test]
+fn chr_switch_after_a_status_read_brings_the_hit_forward() {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, 1, 2, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut prg = vec![0xEA; 0x4000];
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A,           // C000 SEI CLD LDX #$FF TXS
+        0x2C, 0x02, 0x20,                       // C005 BIT $2002
+        0x2C, 0x02, 0x20, 0x10, 0xFB,           // C008 BIT $2002 BPL C008
+        0x2C, 0x02, 0x20, 0x10, 0xFB,           // C00D BIT $2002 BPL C00D
+        0xA9, 0x00, 0x8D, 0x03, 0x20,           // C012 LDA #0 STA $2003
+        0xA9, 0xF0, 0xA2, 0x00,                 // C017 LDA #$F0 LDX #0
+        0x8D, 0x04, 0x20, 0xCA, 0xD0, 0xFA,     // C01B STA $2004 DEX BNE C01B ; all sprites off
+        0xA9, 0x00, 0x8D, 0x03, 0x20,           // C021 LDA #0 STA $2003       ; (no overflow)
+        0xA9, 0x60, 0x8D, 0x04, 0x20,           // C026 sprite 0: Y $60
+        0xA9, 0x01, 0x8D, 0x04, 0x20,           // C02B tile 1
+        0xA9, 0x00, 0x8D, 0x04, 0x20,           // C030 attributes 0
+        0xA9, 0x40, 0x8D, 0x04, 0x20,           // C035 X $40
+        0xA9, 0x1E, 0x8D, 0x01, 0x20,           // C03A LDA #$1E STA $2001
+        0x2C, 0x02, 0x20, 0x10, 0xFB,           // C03F BIT $2002 BPL C03F ; vblank
+        0xA9, 0x1E, 0x8D, 0x01, 0x20,           // C044 LDA #$1E STA $2001
+        0xA9, 0x00, 0x8D, 0x00, 0x80,           // C049 LDA #0 STA $8000    ; CHR bank 0
+        0xA2, 0x00,                             // C04E LDX #0
+        0xAD, 0x02, 0x20, 0xCA, 0xD0, 0xFA,     // C050 LDA $2002 DEX BNE C050
+        0xA0, 0x00, 0x88, 0xD0, 0xFD,           // C056 LDY #0 DEY BNE C058 ; to line ~10
+        0xAD, 0x02, 0x20,                       // C05B LDA $2002           ; no hit possible
+        0xA9, 0x01, 0x8D, 0x00, 0x80,           // C05E LDA #1 STA $8000    ; CHR bank 1
+        0xAD, 0x02, 0x20, 0x29, 0x40, 0xF0, 0xF9, // C063 LDA $2002 AND #$40 BEQ C063
+        0xA9, 0x00, 0x8D, 0x01, 0x20,           // C06A LDA #0 STA $2001    ; the picture shows
+        0xE6, 0x10,                             // C06F INC $10             ; when the hit was seen
+        0x4C, 0x3F, 0xC0,                       // C071 JMP C03F
+    ];
+    prg[..code.len()].copy_from_slice(&code);
+    prg[0x3FFA..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0]);
+    img.extend_from_slice(&prg);
+    // Background tile 0 is solid in both banks; sprite tile 1 only in bank 1.
+    let mut chr = vec![0u8; 0x4000];
+    for table in [0x0000, 0x1000, 0x2000, 0x3000] {
+        chr[table..table + 16].fill(0xFF);
+    }
+    for table in [0x2000, 0x3000] {
+        chr[table + 16..table + 32].fill(0xFF);
+    }
+    img.extend_from_slice(&chr);
+    let cart = Cartridge::from_bytes(&img).unwrap();
+    compare(&cart, 12, |_| 0, "CHR switch between $2002 reads");
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..12 {
+        nes.run_frame();
+    }
+    assert!(nes.bus.peek(0x10) >= 8, "sprite 0 should hit every frame");
+}
