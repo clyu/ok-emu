@@ -192,36 +192,55 @@ impl BgPairs {
     }
 }
 
-/// What one fully rendered scanline does to an A12 filter (see [`line_a12`]).
+/// The A12 levels of a fully rendered scanline, for boards to apply in one step rather than
+/// one change at a time (see [`A12Line::effect`]).
+///
+/// The fetches of such a line come in 42 units of 8 dots, unit i starting at dot 1 + 8i: a
+/// nametable or attribute fetch (A12 low) at dot 1 + 8i, then a pattern fetch at 5 + 8i
+/// (units 0-31 and 40-41 background, 32-39 sprite slots 0-7), and a last nametable fetch at
+/// dot 337. So A12 can only rise at dot 5 + 8i, in units whose pattern fetch is high, and
+/// falls 4 dots later; bit i holds that level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LineA12 {
+pub struct A12Line(u64);
+
+/// What a fully rendered scanline does to an A12 filter. A12 is low when the line ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct A12Effect {
     /// Rises that pass the filter.
-    counted: u32,
-    /// A12 level at the end of the line.
-    high: bool,
+    pub counted: u32,
     /// Dot of the last fall in the line, if any.
-    fall: Option<u16>,
+    pub fall: Option<u16>,
 }
 
-/// The A12 changes of a whole rendered scanline through a filter that counts rises after at
-/// least `min_low` low dots. The line starts with A12 at `high`, `since_fall` dots after its
-/// last fall (only compared against `min_low`, so it can be capped there).
-fn line_a12(bg: bool, sprites: u8, mut high: bool, since_fall: u64, min_low: u64) -> LineA12 {
-    let mut fall = None;
-    let mut counted = 0;
-    for &(dot, fetch) in &BUS_CHANGES {
-        let Some(level) = fetch.a12(bg, sprites) else { continue };
-        if level == high {
-            continue;
-        }
-        high = level;
-        if !level {
-            fall = Some(dot);
-        } else if fall.map_or(since_fall + u64::from(dot), |f| u64::from(dot - f)) >= min_low {
-            counted += 1;
-        }
+impl A12Line {
+    /// The line with background table `bg` and sprite slot n's table in bit n of `sprites`.
+    #[inline]
+    fn new(bg: bool, sprites: u8) -> Self {
+        const BACKGROUND: u64 = 0xFFFF_FFFF | 0b11 << 40;
+        Self(if bg { BACKGROUND } else { 0 } | u64::from(sprites) << 32)
     }
-    LineA12 { counted, high, fall }
+
+    /// The A12 changes of the line through a filter that counts rises after at least
+    /// `min_low` low dots. The line starts with A12 at `high`, `since_fall` dots after its
+    /// last fall (only compared against `min_low`, so it can be capped there).
+    #[inline]
+    pub fn effect(self, high: bool, since_fall: u64, min_low: u64) -> A12Effect {
+        let units = self.0;
+        if units == 0 {
+            // Only the nametable fetch at dot 1 can change A12.
+            return A12Effect { counted: 0, fall: high.then_some(1) };
+        }
+        let first = u64::from(units.trailing_zeros());
+        let last = 63 - units.leading_zeros() as u16;
+        // A12 was low before the first rise since dot 1, or since before the line.
+        let low = if high { 8 * first + 4 } else { since_fall + 8 * first + 5 };
+        // A later rise comes 8g - 4 dots after the fall that ended the previous high unit,
+        // g units back, so it counts if none of the `min_gap - 1` units before it is high.
+        let min_gap = (min_low + 4).div_ceil(8).min(64);
+        let near = (1..min_gap).fold(0, |m, shift| m | units << shift);
+        let later = units & (units - 1) & !near;
+        A12Effect { counted: u32::from(low >= min_low) + later.count_ones(), fall: Some(9 + 8 * last) }
+    }
 }
 
 /// Inputs of an A12 forecast on the PPU side (see [`Ppu::a12_forecast_inputs`]).
@@ -980,9 +999,8 @@ impl Ppu {
     /// This replays the fetch schedule ([`BUS_CHANGES`]) from the current dot, scanline by
     /// scanline, through the same filter as the board. A game typically arms the IRQ in
     /// vblank for a line far down the next frame, so most of the replay is whole lines that
-    /// count fewer rises than are left; those only need their total effect ([`line_a12`]).
-    /// With 8x8 sprites every rendered line has the same fetches and enters in the same
-    /// state, so that effect is computed once and reused.
+    /// count fewer rises than are left; those only need their total effect
+    /// ([`A12Line::effect`]).
     pub fn a12_irq_time(&self, f: &A12Forecast, horizon: u64) -> Option<u64> {
         if !self.rendering_enabled() {
             // Without rendering only CPU accesses move A12, and they ask again.
@@ -996,27 +1014,17 @@ impl Ppu {
         // pre-render line, dot 340 is the 340th dot.
         let skipped = u64::from(self.dot == DOTS - 1 && self.line_dots() == u64::from(DOTS) - 1);
         let mut line_start = self.master / div - u64::from(self.dot) + skipped;
-        // The effect of the last whole line and what it depended on.
-        let mut last: Option<((u8, bool, u64), LineA12)> = None;
         loop {
             if line < HEIGHT as u16 || line == self.prerender_line {
                 let sprites = if first <= 320 { self.sprite_fetch_a12(line) } else { 0 };
                 let mut line_done = false;
                 if first == 0 {
-                    let key = (sprites, high, line_start.saturating_sub(fall).min(f.min_low));
-                    let effect = match last {
-                        Some((k, e)) if k == key => e,
-                        _ => {
-                            let e = line_a12(bg, sprites, high, key.2, f.min_low);
-                            last = Some((key, e));
-                            e
-                        }
-                    };
+                    let effect = A12Line::new(bg, sprites).effect(high, line_start.saturating_sub(fall), f.min_low);
                     // Edges past the horizon do not matter here: the IRQ is not in this line,
                     // and the check after it ends the forecast.
                     if effect.counted < left {
                         left -= effect.counted;
-                        high = effect.high;
+                        high = false;
                         if let Some(dot) = effect.fall {
                             fall = line_start + u64::from(dot);
                         }
@@ -1107,20 +1115,11 @@ impl Ppu {
     }
 
     /// The A12 changes of a whole rendered scanline starting now (batched path); `sprites`
-    /// holds the A12 level of each sprite slot's fetches. Boards only act on level changes,
-    /// so fetches that keep the level of the previous one are not reported.
+    /// holds the A12 level of each sprite slot's fetches. Reporting them one by one took a
+    /// fifth of the time of games like Super Mario Bros. 3, so the board gets the whole line.
     fn drive_a12_line(&self, mapper: &mut Mapper, sprites: u8) {
-        let start = self.master / self.ppu_divider;
         let bg = self.ctrl & CTRL_BG_TABLE != 0;
-        let mut last = None;
-        for &(dot, fetch) in &BUS_CHANGES {
-            if let Some(high) = fetch.a12(bg, sprites)
-                && last != Some(high)
-            {
-                mapper.ppu_a12(high, start + u64::from(dot));
-                last = Some(high);
-            }
-        }
+        mapper.ppu_a12_line(A12Line::new(bg, sprites), self.master / self.ppu_divider);
     }
 
     /// Outside the rendering period the address bus holds `v`: report its A12 after a CPU
@@ -2257,6 +2256,43 @@ mod tests {
                     let pair = table.pairs[usize::from(raw[j & !1] | raw[j | 1] << 4)];
                     let color = if j & 1 == 0 { pair as u16 } else { (pair >> 16) as u16 };
                     assert_eq!(color, colors[usize::from(want)], "colour of pixel {j}");
+                }
+            }
+        }
+    }
+
+    /// The effect of a line from its masks against every fetch of [`BUS_FETCH`] through the
+    /// filter (dot by dot, so it does not rely on [`BUS_CHANGES`] either), for every pattern
+    /// table choice and a range of filter states.
+    #[test]
+    fn a12_line_effect_matches_the_fetches() {
+        for min_low in [0, 1, 3, 4, 5, 6, 10, 12, 13, 16, 20, 21, 30, 100, 400] {
+            for bg in [false, true] {
+                for sprites in 0..=255u8 {
+                    for start_high in [false, true] {
+                        for since_fall in [0, 1, 2, 4, 5, 9, 10, 11, 15, 16, 30, 1000] {
+                            let (mut high, mut fall, mut counted) = (start_high, None, 0);
+                            for dot in 0..DOTS {
+                                let Some(level) = BUS_FETCH[usize::from(dot)].a12(bg, sprites) else { continue };
+                                if level == high {
+                                    continue;
+                                }
+                                high = level;
+                                if !level {
+                                    fall = Some(dot);
+                                } else if fall.map_or(since_fall + u64::from(dot), |f| u64::from(dot - f)) >= min_low {
+                                    counted += 1;
+                                }
+                            }
+                            assert!(!high, "lines end low");
+                            assert_eq!(
+                                A12Line::new(bg, sprites).effect(start_high, since_fall, min_low),
+                                A12Effect { counted, fall },
+                                "min_low {min_low}, bg {bg}, sprites {sprites:08b}, high {start_high}, \
+                                 since_fall {since_fall}"
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -51,6 +51,7 @@ use thiserror::Error;
 use crate::apu::ExpansionAudio;
 use crate::arena::Arena;
 use crate::cart::{Cartridge, Mirroring};
+use crate::ppu::A12Line;
 
 pub use axrom::Axrom;
 pub use bandai::Bandai;
@@ -469,6 +470,15 @@ impl Mapper {
     pub fn ppu_a12(&mut self, high: bool, dot: u64) {
         if let Mapper::Mmc3(m) = self {
             m.ppu_a12(high, dot);
+        }
+    }
+
+    /// A fully rendered scanline that starts at PPU dot `start` drives A12 as `line` says:
+    /// the same as reporting each of its changes to [`Mapper::ppu_a12`].
+    #[inline]
+    pub fn ppu_a12_line(&mut self, line: A12Line, start: u64) {
+        if let Mapper::Mmc3(m) = self {
+            m.ppu_a12_line(line, start);
         }
     }
 

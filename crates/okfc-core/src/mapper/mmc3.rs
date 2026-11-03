@@ -35,6 +35,7 @@ use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_l
 use super::{A12Forecast, ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
+use crate::ppu::A12Line;
 
 /// A rise of A12 clocks the counter only if A12 was low for at least this many PPU dots.
 ///
@@ -352,6 +353,20 @@ impl Mmc3 {
             self.s.a12_fall = dot;
         } else if dot.saturating_sub(self.s.a12_fall) >= MIN_LOW_DOTS {
             self.clock_counter();
+        }
+    }
+
+    /// A fully rendered scanline that starts at PPU dot `start` drives A12 as `line` says:
+    /// the same as reporting each of its changes to [`Mmc3::ppu_a12`].
+    #[inline]
+    pub fn ppu_a12_line(&mut self, line: A12Line, start: u64) {
+        let effect = line.effect(self.s.a12_high, start.saturating_sub(self.s.a12_fall), MIN_LOW_DOTS);
+        for _ in 0..effect.counted {
+            self.clock_counter();
+        }
+        self.s.a12_high = false;
+        if let Some(dot) = effect.fall {
+            self.s.a12_fall = start + u64::from(dot);
         }
     }
 
