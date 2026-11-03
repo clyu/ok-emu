@@ -9,7 +9,9 @@
 //!   or that write to PRG-ROM (mapper registers),
 //! * indexed instructions whose dummy read could land in $2000–$5FFF,
 //! * instructions that change the I flag or take interrupts (CLI, SEI, PLP, RTI, BRK),
-//!   JAM, and the unstable unofficial opcodes.
+//!   JAM, and the unstable unofficial opcodes,
+//! * JSR whose target's high byte lies in the stack page (or a RAM mirror of it), where the
+//!   return address that JSR pushes may replace that byte before JSR reads it.
 //!
 //! Dynamic addresses (indexed / indirect) are compiled as host-mapped fastmem accesses. If one
 //! of them turns out to hit a protected page (MMIO, ROM write, read-protected cheat page), the
@@ -126,6 +128,13 @@ fn classify(d: &Decoded) -> Option<MemClass> {
         AddrMode::Zp | AddrMode::Zpx | AddrMode::Zpy => Some(MemClass::Ram),
         AddrMode::Abs => {
             if matches!(m, JMP | JSR) {
+                // JSR reads the high byte of its target last, after pushing the return
+                // address, whereas compiled code jumps to the target decoded beforehand. In
+                // the stack page (of any RAM mirror) the push may have replaced that byte.
+                let high = d.pc.wrapping_add(2);
+                if m == JSR && high < 0x2000 && high & 0x0700 == 0x0100 {
+                    return None;
+                }
                 return Some(MemClass::None);
             }
             let a = d.op16();

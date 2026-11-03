@@ -646,6 +646,23 @@ fn namco163_irq_interrupts_compiled_code() {
     }
 }
 
+/// A program that copies `routine` to RAM at `at`, sets S to `s` and runs the routine with
+/// X = 0. The routine ends with JMP $9000, where X is stored to $0300.
+fn ram_routine_cart(at: u16, s: u8, routine: &[u8]) -> Cartridge {
+    let mut code = vec![0x78, 0xD8, 0xA2, s, 0x9A]; // SEI CLD LDX #s TXS
+    for (i, &b) in routine.iter().chain(&[0x4C, 0x00, 0x90]).enumerate() {
+        let [lo, hi] = (at + i as u16).to_le_bytes();
+        code.extend_from_slice(&[0xA9, b, 0x8D, lo, hi]); // LDA #b STA at+i
+    }
+    let [lo, hi] = at.to_le_bytes();
+    code.extend_from_slice(&[0xA2, 0x00, 0x4C, lo, hi]); // LDX #0 JMP at
+    let mut prg = vec![0xEA; 0x8000];
+    prg[..code.len()].copy_from_slice(&code);
+    prg[0x1000..0x1006].copy_from_slice(&[0x8E, 0x00, 0x03, 0x4C, 0x00, 0x90]); // STX $0300 JMP $9000
+    prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+    cart_from_prg(&prg)
+}
+
 /// Code in RAM that rewrites an instruction further down its own block, with a store and
 /// with a push into the stack page. Compiled code must not run the old instruction.
 #[test]
@@ -653,28 +670,30 @@ fn stores_into_later_code_of_the_same_block() {
     if !Jit::supported() {
         return;
     }
-    // Copy `routine` to `at`, set S to `s`, run it with X = 0; it ends with JMP $9000, where
-    // X is stored to $0300.
-    let program = |at: u16, s: u8, routine: &[u8]| {
-        let mut code = vec![0x78, 0xD8, 0xA2, s, 0x9A]; // SEI CLD LDX #s TXS
-        for (i, &b) in routine.iter().chain(&[0x4C, 0x00, 0x90]).enumerate() {
-            let [lo, hi] = (at + i as u16).to_le_bytes();
-            code.extend_from_slice(&[0xA9, b, 0x8D, lo, hi]); // LDA #b STA at+i
-        }
-        let [lo, hi] = at.to_le_bytes();
-        code.extend_from_slice(&[0xA2, 0x00, 0x4C, lo, hi]); // LDX #0 JMP at
-        let mut prg = vec![0xEA; 0x8000];
-        prg[..code.len()].copy_from_slice(&code);
-        prg[0x1000..0x1006].copy_from_slice(&[0x8E, 0x00, 0x03, 0x4C, 0x00, 0x90]); // STX $0300 JMP $9000
-        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
-        cart_from_prg(&prg)
-    };
     // LDA #$34; STA $0286: the INX at $0285 survives, the NOP at $0286 becomes NOP $4C,X.
-    let store = program(0x0280, 0xFF, &[0xA9, 0x34, 0x8D, 0x86, 0x02, 0xE8, 0xEA]);
+    let store = ram_routine_cart(0x0280, 0xFF, &[0xA9, 0x34, 0x8D, 0x86, 0x02, 0xE8, 0xEA]);
     lockstep(&store, 3, |_| 0, "store into later code");
     // PHP with S = $81 writes P ($36) over the NOP at $0181: ROL $E8,X eats the INX.
-    let push = program(0x0180, 0x81, &[0x08, 0xEA, 0xE8]);
+    let push = ram_routine_cart(0x0180, 0x81, &[0x08, 0xEA, 0xE8]);
     lockstep(&push, 3, |_| 0, "push into later code");
+}
+
+/// JSR reads the high byte of its target after pushing the return address, so in the stack
+/// page the push can replace it. Here JSR $9083 at $0180 with S = $82 pushes $01 over its
+/// own $90 and goes to $0183, the INX after it, instead.
+#[test]
+fn jsr_whose_push_replaces_its_target() {
+    if !Jit::supported() {
+        return;
+    }
+    let cart = ram_routine_cart(0x0180, 0x82, &[0x20, 0x83, 0x90, 0xE8]);
+    lockstep(&cart, 3, |_| 0, "JSR pushing over its target");
+    let mut nes = Nes::new(&cart).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for _ in 0..3 {
+        jit.run_frame(&mut nes);
+    }
+    assert_eq!(nes.bus.peek(0x0300), 1, "the INX ran");
 }
 
 /// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
