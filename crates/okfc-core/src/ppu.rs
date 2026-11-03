@@ -801,10 +801,14 @@ impl Ppu {
     fn dots_until(&self, line: u16, dot: u16) -> u64 {
         let per_frame = u64::from(self.scanlines) * u64::from(DOTS);
         let cur = u64::from(self.scanline) * u64::from(DOTS) + u64::from(self.dot);
-        let target = u64::from(line) * u64::from(DOTS) + u64::from(dot);
-        let dist = (target + per_frame - cur) % per_frame;
-        let skip_pos = u64::from(self.prerender_line) * u64::from(DOTS) + 339;
-        let crosses_skip = (skip_pos + per_frame - cur) % per_frame < dist;
+        // Positions lie within a frame, so distances from `cur` lie within two: a compare
+        // wraps them, where a 64-bit `%` cost several percent of games that poll $2002.
+        let ahead = |pos: u64| {
+            let d = pos + per_frame - cur;
+            if d >= per_frame { d - per_frame } else { d }
+        };
+        let dist = ahead(u64::from(line) * u64::from(DOTS) + u64::from(dot));
+        let crosses_skip = ahead(u64::from(self.prerender_line) * u64::from(DOTS) + 339) < dist;
         let skipped = crosses_skip && self.skip_odd_dot && self.odd_frame && self.rendering_enabled();
         dist - u64::from(skipped) + 1
     }
