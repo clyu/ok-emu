@@ -847,7 +847,15 @@ impl Apu {
                 }
             }
             let audio_at = self.audio_frame_start + AUDIO_FRAME_CLOCKS - 1;
-            cycle = due.iter().fold(frame_at.min(audio_at).min(target), |m, &d| m.min(d));
+            let others = (due.iter().enumerate())
+                .filter(|&(ch, _)| ch != NOISE)
+                .fold(frame_at.min(audio_at).min(target), |m, (_, &d)| m.min(d));
+            // Noise at a short period is often the only channel due for many reloads in a row.
+            if due[NOISE] < others {
+                self.run_noise_alone(&mut next, others);
+                due[NOISE] = next[NOISE];
+            }
+            cycle = others.min(due[NOISE]);
         }
         self.skip_frame_counter(target - self.cycle);
         self.cycle = target;
@@ -855,6 +863,58 @@ impl Apu {
             self.catch_up(ch, next, target);
         }
         self.set_timers(next.map(|n| (n - target) as u16));
+    }
+
+    /// Process the reloads of the noise channel, which is due in cycle `next[NOISE]`, in the
+    /// cycles before `until`, when nothing else is due before then (see [`Apu::run_until`]).
+    ///
+    /// Drums and hi-hats run the noise at short periods, a reload every 4 to 100 or so cycles,
+    /// and those reloads are most of the processed cycles while they play. With the other
+    /// outputs fixed until `until`, the mixer has one level for each value of the noise output
+    /// bit, so a reload takes just the shift register step and, if the bit changed, the
+    /// band-limited step, instead of a whole pass of the event loop. The result is the same:
+    /// the other channels' reloads that the event loop would make in these cycles are those
+    /// of channels that cannot be heard, which catch up later anyway.
+    fn run_noise_alone(&mut self, next: &mut [u64; CHANNELS], until: u64) {
+        let first = next[NOISE];
+        // The triangle only turns ultrasonic in a cycle in which it is due (see `Apu::due`),
+        // so it stays as it is from the first reload until `until`.
+        let ultrasonic = self.triangle.ultrasonic_at(next[TRIANGLE].saturating_sub(first + 1));
+        // Noise that is due is audible, so its output is the envelope while bit 0 is clear.
+        let levels = [self.mix_level_noise(ultrasonic, self.noise.env.output()), self.mix_level_noise(ultrasonic, 0)];
+        let period = u64::from(self.noise.reload_value()) + 1;
+        let start = self.audio_frame_start;
+        // The level for the current bit 0: the event loop set it in the last processed cycle,
+        // and nothing that can be heard has changed since.
+        let mut last = self.last_out;
+        let mut blip = self.blip.as_mut();
+        let reloads = (until - 1 - first) / period + 1;
+        let mut done = 0;
+        while done < reloads {
+            // After its j-th reload, for j up to 14, the output bit is bit j of the register
+            // as it is now (the feedback enters at bit 14), whatever the tap. So the reloads
+            // that change the output are found in one go, which spares an unpredictable branch
+            // on every reload. Bit i of `changes` stands for reload i + 1.
+            let k = (reloads - done).min(14) as u32;
+            let s = u32::from(self.noise.shift);
+            let mut changes = (s ^ (s >> 1)) & ((1 << k) - 1);
+            let at = first + done * period;
+            while changes != 0 {
+                let i = changes.trailing_zeros();
+                changes &= changes - 1;
+                let level = levels[((s >> (i + 1)) & 1) as usize];
+                if level != last {
+                    if let Some(b) = blip.as_mut() {
+                        b.add_delta(at + u64::from(i) * period + 1 - start, level - last);
+                    }
+                    last = level;
+                }
+            }
+            self.noise.skip_reloads(u64::from(k));
+            done += u64::from(k);
+        }
+        self.last_out = last;
+        next[NOISE] = first + reloads * period;
     }
 
     /// Reference implementation: step every cycle (used to test the fast path).
@@ -1035,7 +1095,13 @@ impl Apu {
     /// [`Apu::mix_level`], given whether the triangle is ultrasonic.
     #[inline]
     fn mix_level_with(&self, ultrasonic: bool) -> f32 {
-        let noise_dmc = usize::from(2 * self.noise.output() + self.dmc.level);
+        self.mix_level_noise(ultrasonic, self.noise.output())
+    }
+
+    /// [`Apu::mix_level_with`], with `noise` as the noise output.
+    #[inline]
+    fn mix_level_noise(&self, ultrasonic: bool, noise: u8) -> f32 {
+        let noise_dmc = usize::from(2 * noise + self.dmc.level);
         let tnd = if ultrasonic {
             self.mix.tnd_ultrasonic[noise_dmc]
         } else {
@@ -1366,6 +1432,52 @@ mod tests {
             (5000, 0x4008, 0x10),  // linear counter 16, counting down: the triangle stops
             (40000, 0x400B, 0x08), // restarts it
             (30000, 0x4015, 0x00), // everything off
+            (10000, 0x4011, 0x00),
+        ];
+        let mut t = fast.cycle;
+        for (i, &(delay, reg, v)) in script.iter().enumerate() {
+            t += delay;
+            fast.run_until(t);
+            slow.run_until_per_cycle(t);
+            fast.write(reg, v);
+            slow.write(reg, v);
+            let state = |apu: &Apu| postcard::to_allocvec(apu).unwrap();
+            assert_eq!(state(&fast), state(&slow), "after step {i}");
+        }
+        fast.end_audio_frame();
+        slow.end_audio_frame();
+        assert_eq!(fast.take_samples(), slow.take_samples(), "audio differs");
+    }
+
+    /// Noise at short periods, which runs alone between the events of the other channels,
+    /// must match stepping every cycle, including the audio, in both modes and while its
+    /// envelope, its length counter and the other channels change.
+    #[test]
+    fn noise_alone_matches_per_cycle_stepping() {
+        let mut fast = Apu::new(ConsoleRegion::Ntsc, 48_000);
+        let mut slow = fast.clone();
+        let script: &[(u64, u16, u8)] = &[
+            (10, 0x4015, 0x0F),    // pulses, triangle and noise
+            (10, 0x400C, 0x3F),    // noise: constant volume 15, length halted
+            (10, 0x400E, 0x00),    // shortest period
+            (10, 0x400F, 0x08),    // length
+            (9000, 0x4000, 0xBF),  // pulse 1: duty 2, constant volume 15
+            (10, 0x4002, 0xFF),    // long period
+            (10, 0x4003, 0x09),    // length
+            (9000, 0x400E, 0x83),  // short mode
+            (9000, 0x4011, 0x50),  // DMC level
+            (9000, 0x400C, 0x02),  // decaying envelope, length counting
+            (10, 0x400E, 0x02),    // long mode again
+            (10, 0x400F, 0x18),    // restarts the envelope
+            (40000, 0x4008, 0xFF), // triangle: linear counter 127, kept reloaded
+            (10, 0x400A, 0xC0),    // long period
+            (10, 0x400B, 0x08),    // length
+            (20000, 0x400C, 0x3A), // constant volume 10, length halted
+            (10, 0x400F, 0x00),    // restarts the envelope
+            (10, 0x400A, 0x00),    // ultrasonic triangle
+            (20000, 0x4017, 0x80), // 5-step frame counter
+            (20000, 0x400E, 0x81), // short mode
+            (20000, 0x4015, 0x00), // everything off
             (10000, 0x4011, 0x00),
         ];
         let mut t = fast.cycle;
