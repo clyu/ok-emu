@@ -110,6 +110,33 @@ impl Movie {
             .collect::<Result<_, EmuError>>()?;
         Ok(Self { header, state: state.to_vec(), frames })
     }
+
+    /// Write the movie to `path`, replacing the file.
+    pub fn write(&self, path: &Path) -> Result<(), EmuError> {
+        let write = || -> std::io::Result<()> {
+            let mut out = create(path, &self.header, &self.state)?;
+            for input in &self.frames {
+                write_record(&mut out, input)?;
+            }
+            out.flush()
+        };
+        write().map_err(|e| EmuError::Invalid(format!("cannot write {}: {e}", path.display())))
+    }
+}
+
+/// Create `path` and write the header and start state of a movie.
+fn create(path: &Path, header: &MovieHeader, state: &[u8]) -> std::io::Result<BufWriter<File>> {
+    let json = serde_json::to_vec(header)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut out = BufWriter::new(File::create(path)?);
+    out.write_all(MAGIC)?;
+    out.write_all(&VERSION.to_le_bytes())?;
+    put_block(&mut out, &json)?;
+    put_block(&mut out, state)?;
+    out.flush()?;
+    Ok(out)
 }
 
 fn take_u32(data: &[u8]) -> Option<(u32, &[u8])> {
@@ -189,20 +216,8 @@ impl MovieRun {
     /// Create `path` and write the header and start state; `frame_count` is the console's
     /// PPU frame counter at the start state.
     pub fn record(path: &Path, header: &MovieHeader, state: &[u8], frame_count: u64) -> Result<Self, EmuError> {
-        let json = serde_json::to_vec(header).map_err(|e| EmuError::Invalid(e.to_string()))?;
-        let create = || -> std::io::Result<BufWriter<File>> {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut out = BufWriter::new(File::create(path)?);
-            out.write_all(MAGIC)?;
-            out.write_all(&VERSION.to_le_bytes())?;
-            put_block(&mut out, &json)?;
-            put_block(&mut out, state)?;
-            out.flush()?;
-            Ok(out)
-        };
-        let out = create().map_err(|e| EmuError::Invalid(format!("cannot write {}: {e}", path.display())))?;
+        let out = create(path, header, state)
+            .map_err(|e| EmuError::Invalid(format!("cannot write {}: {e}", path.display())))?;
         Ok(Self {
             tape: Tape::Recording { out, len: 0, last: FrameInput::default(), pending: FrameCommand::None },
             path: path.to_owned(),
@@ -324,6 +339,22 @@ mod tests {
 
     fn header() -> MovieHeader {
         MovieHeader { rom: "game".into(), rom_sha1: "00".repeat(20), cheats: vec![], emulator: "okfc test".into() }
+    }
+
+    /// A written movie reads back as it was.
+    #[test]
+    fn written_movie_reads_back() {
+        let dir = std::env::temp_dir().join(format!("okfc-movie-write-{}", std::process::id()));
+        let path = dir.join("m.okmv");
+        let frames = vec![
+            FrameInput { pads: [1, 2], command: FrameCommand::None },
+            FrameInput { pads: [0, 0], command: FrameCommand::Reset },
+            FrameInput { pads: [0x80, 0], command: FrameCommand::PowerCycle },
+        ];
+        Movie { header: header(), state: b"STATE".to_vec(), frames: frames.clone() }.write(&path).unwrap();
+        let movie = Movie::read(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((movie.header, movie.state, movie.frames), (header(), b"STATE".to_vec(), frames));
     }
 
     #[test]

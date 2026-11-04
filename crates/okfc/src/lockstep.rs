@@ -13,7 +13,7 @@ use anyhow::bail;
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
 use okfc_core::ppu::WIDTH;
-use okfc_emu::movie::{FrameCommand, FrameInput, Movie};
+use okfc_emu::movie::{FrameCommand, FrameInput, Movie, MovieHeader};
 use okfc_jit::{Jit, JitConfig, lockstep};
 use serde_json::Value;
 
@@ -24,6 +24,8 @@ pub struct LockstepOptions {
     pub play: Option<PathBuf>,
     /// Frames to run (`None`: 3600, or the whole movie).
     pub frames: Option<u64>,
+    /// Where to write a movie of the run from the frame in which the consoles differ.
+    pub save_movie: Option<PathBuf>,
 }
 
 /// Differences listed per pair of consoles; the rest are only counted.
@@ -128,6 +130,15 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
         let ppu_differs = synced[1].load_synced(&plain.nes.save_state())? != batched;
         if jit_differs || ppu_differs {
             println!("frame {frame} (counted from 0) differs; values are the interpreter's, then the other's");
+            // Written first, as finding the instruction can take long.
+            match &opts.save_movie {
+                Some(path) => {
+                    let rest = (frame..frames).map_while(|f| input.get(f)).collect();
+                    save_movie(path, &opts.rom, &cart, frame_start.clone(), rest)?;
+                    println!("movie of the run from this frame on written to {}", path.display());
+                }
+                None => println!("(--save-movie <file> writes a movie of the run from this frame on)"),
+            }
             if ppu_differs {
                 println!("plain differs from interpreter (both with the PPU caught up):");
                 print_differences(&synced[0].nes, &synced[1].nes)?;
@@ -173,6 +184,25 @@ fn movie_start(cart: &Cartridge, path: &Path) -> anyhow::Result<(Vec<u8>, Input)
         );
     }
     Ok((movie.state, Input::Movie(movie.frames)))
+}
+
+/// Write a movie that starts from `state` and plays `frames`. The consoles ran without cheats,
+/// so it lists none.
+fn save_movie(
+    path: &Path,
+    rom: &Path,
+    cart: &Cartridge,
+    state: Vec<u8>,
+    frames: Vec<FrameInput>,
+) -> anyhow::Result<()> {
+    let header = MovieHeader {
+        rom: rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        rom_sha1: cart.sha1_hex(),
+        cheats: Vec::new(),
+        emulator: format!("okfc {}", env!("CARGO_PKG_VERSION")),
+    };
+    Movie { header, state, frames }.write(path)?;
+    Ok(())
 }
 
 /// Print the fields of the machine state and the pixels in which `b` differs from `a`.

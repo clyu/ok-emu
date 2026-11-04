@@ -209,6 +209,10 @@ enum Command {
         /// state and feed its input, as `run --play` does, to check a stretch of play.
         #[arg(long, value_name = "FILE")]
         play: Option<PathBuf>,
+        /// When the consoles differ, write a movie of the run from that frame on, to check it
+        /// again quickly or to examine it with `run --play`.
+        #[arg(long, value_name = "FILE")]
+        save_movie: Option<PathBuf>,
     },
 }
 
@@ -368,8 +372,8 @@ fn main() -> anyhow::Result<()> {
         Command::Bench { rom, frames, play, repeat, engine } => {
             bench::run(&bench::BenchOptions { rom, engine: engine.into(), frames, play, repeat })?;
         }
-        Command::Lockstep { rom, frames, play } => {
-            lockstep::run(&lockstep::LockstepOptions { rom, play, frames })?;
+        Command::Lockstep { rom, frames, play, save_movie } => {
+            lockstep::run(&lockstep::LockstepOptions { rom, play, frames, save_movie })?;
         }
     }
     Ok(())
