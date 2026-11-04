@@ -17,6 +17,17 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
 - Full check: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --release`
 - JIT vs interpreter on any ROM, frame by frame:
   `OKFC_LOCKSTEP_ROM=<rom> cargo test --release -p okfc-jit --test differential -- lockstep_user_rom`
+- Speed of builds: `okfc bench <rom> [--play <movie>] [--repeat N]`. It measures how fast
+  okfc can emulate, so it runs frames as the window does and nothing more: checks that would
+  slow it, such as hashing every frame, belong in other commands. Use it rather than a
+  temporary benchmark program, which easily differs from what the window does (one that never
+  took the audio paid for shifting the full buffer every frame).
+  - It runs from power-on without input, which mostly measures title and demo screens; to
+    measure play, record a movie (F6, or `okfc run <rom> --headless --record <file> --press
+    ...`) and pass it with `--play`.
+  - It reports wall, user and system time. Single runs vary by a few percent, so compare the
+    fastest of several (`--repeat`), or `perf stat -e cycles:u`, and copy each build's binary
+    aside, as the next build replaces `target/release/okfc`.
 - Code comments, logs and messages are written in English.
 
 ## MCP server

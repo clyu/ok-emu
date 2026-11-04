@@ -1,6 +1,7 @@
 //! OK-FC (Overkill FC) executable.
 
 mod app;
+mod bench;
 mod emu_thread;
 mod gamepad_db;
 mod headless;
@@ -173,9 +174,18 @@ enum Command {
     Bench {
         /// iNES / NES 2.0 ROM file.
         rom: PathBuf,
-        /// Number of frames to run.
-        #[arg(long, default_value_t = 3000)]
-        frames: u64,
+        /// Number of frames to run [default: 3000, or the length of the movie given with
+        /// --play].
+        #[arg(long)]
+        frames: Option<u64>,
+        /// Play an input movie instead of running from power-on without input: start from its
+        /// state and feed its input, as `run --play` does, to measure a stretch of play. Runs
+        /// end with the movie.
+        #[arg(long, value_name = "FILE")]
+        play: Option<PathBuf>,
+        /// Run this many times, each from the start, and report the fastest run.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        repeat: u32,
         /// CPU execution engine.
         #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
         engine: EngineKind,
@@ -334,31 +344,8 @@ fn main() -> anyhow::Result<()> {
             app::start_movie(&mut session, movie.as_ref())?;
             headless::run(&mut session, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
         }
-        Command::Bench { rom, frames, engine } => {
-            let cart = load_cart(&rom)?;
-            let mut nes = Nes::new(&cart)?;
-            let mut engine = okfc_emu::Engine::new(engine.into())?;
-            let start_cycles = nes.cycles();
-            let t0 = std::time::Instant::now();
-            for _ in 0..frames {
-                engine.run_frame(&mut nes);
-                // Discard the audio as the window takes it every frame. Left alone, the
-                // buffer fills up and each frame then pays for shifting it.
-                drop(nes.take_audio());
-            }
-            let secs = t0.elapsed().as_secs_f64();
-            let cycles = nes.cycles() - start_cycles;
-            let timing = nes.bus.timing;
-            println!("engine    : {}", engine.name());
-            if let Some(stats) = engine.stats() {
-                println!("jit stats : {stats:?}");
-            }
-            println!("frames    : {frames} in {secs:.3} s ({:.1} fps)", frames as f64 / secs);
-            println!(
-                "CPU speed : {:.1} MHz ({:.1}x real time)",
-                cycles as f64 / secs / 1e6,
-                frames as f64 / secs / timing.frame_rate()
-            );
+        Command::Bench { rom, frames, play, repeat, engine } => {
+            bench::run(&bench::BenchOptions { rom, engine: engine.into(), frames, play, repeat })?;
         }
     }
     Ok(())
