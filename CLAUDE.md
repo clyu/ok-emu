@@ -3,8 +3,8 @@
 NES/Famicom emulator in Rust: cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped
 fastmem, dot-accurate PPU, Vulkan renderer, SDL3 frontend, and an MCP server for debugging.
 Supported mappers: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3; not MMC6), 5 (MMC5),
-7 (AxROM), 16 (Bandai FCG-1/2 and LZ93D50 with 24C02 EEPROM), 19 (Namco 129/163 with audio) and
-66 (GxROM).
+7 (AxROM), 16 (Bandai FCG-1/2 and LZ93D50 with 24C02 EEPROM), 19 (Namco 129/163 with audio),
+24 and 26 (VRC6a/b) and 66 (GxROM).
 
 Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okfc-emu`
 (emulator facade, debugger, memory search, cheats, session), `okfc-gfx` (Vulkan),

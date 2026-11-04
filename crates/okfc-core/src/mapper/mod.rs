@@ -18,8 +18,9 @@
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 //!
-//! The Bandai FCG and Namco 163 boards count CPU cycles instead: the console clocks their
-//! counter lazily ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]).
+//! The Bandai FCG, Namco 163 and VRC6 boards count CPU cycles instead: the console clocks
+//! their counter lazily ([`Mapper::run_cpu`]) and schedules their IRQ
+//! ([`Mapper::cpu_irq_cycle`]).
 //!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
 //! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
@@ -28,7 +29,7 @@
 //!
 //! The Namco 163 maps each 1 KiB page of PPU $0000-$2FFF to CHR or CIRAM on its own, so CIRAM
 //! can show up in the pattern tables and CHR in the nametables ([`PagedView`]). It also has
-//! audio channels.
+//! audio channels. The VRC6 can show CHR in the nametables too.
 
 pub mod axrom;
 pub mod bandai;
@@ -42,6 +43,8 @@ pub mod mmc5;
 pub mod namco163;
 pub mod nrom;
 pub mod uxrom;
+pub mod vrc6;
+pub mod vrc_irq;
 
 use std::io;
 use std::ops::Range;
@@ -64,6 +67,7 @@ pub use mmc5::Mmc5;
 pub use namco163::Namco163;
 pub use nrom::Nrom;
 pub use uxrom::Uxrom;
+pub use vrc6::Vrc6;
 
 /// Mapper construction / restore errors.
 #[derive(Debug, Error)]
@@ -93,6 +97,7 @@ pub enum MapperSnapshot {
     Namco163 { state: Box<namco163::Namco163State>, chr_ram: Option<Vec<u8>> },
     Axrom { bank: u32, nametable: u8, chr_ram: Option<Vec<u8>> },
     Gxrom { prg_bank: u32, chr_bank: u32, chr_ram: Option<Vec<u8>> },
+    Vrc6 { state: Box<vrc6::Vrc6State>, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -158,7 +163,8 @@ impl ChrView<'_> {
     }
 }
 
-/// Where a 1 KiB page of PPU $0000-$2FFF lives on a board that maps them freely (Namco 163).
+/// Where a 1 KiB page of PPU $0000-$2FFF lives on a board that maps them freely (Namco 163,
+/// VRC6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PpuPage {
     /// Byte offset of the page in the board's CHR memory.
@@ -168,7 +174,8 @@ pub enum PpuPage {
 }
 
 /// PPU $0000-$2FFF on a board that maps each 1 KiB page to CHR or CIRAM on its own: the
-/// counterpart of [`ChrView`] and [`Mapper::nametable`] together, for the Namco 163.
+/// counterpart of [`ChrView`] and [`Mapper::nametable`] together, for the Namco 163 and the
+/// VRC6.
 #[derive(Debug, Clone, Copy)]
 pub struct PagedView<'a> {
     pub(crate) chr: &'a [u8],
@@ -201,6 +208,7 @@ pub enum Mapper {
     Mmc5(Box<Mmc5>),
     Bandai(Bandai),
     Namco163(Namco163),
+    Vrc6(Vrc6),
 }
 
 macro_rules! dispatch {
@@ -216,6 +224,7 @@ macro_rules! dispatch {
             Mapper::Mmc5($m) => $body,
             Mapper::Bandai($m) => $body,
             Mapper::Namco163($m) => $body,
+            Mapper::Vrc6($m) => $body,
         }
     };
 }
@@ -233,6 +242,7 @@ impl Mapper {
             7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
             16 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
+            24 | 26 => Ok(Mapper::Vrc6(Vrc6::new(cart)?)),
             66 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
@@ -316,14 +326,16 @@ impl Mapper {
     }
 
     /// PPU $0000-$2FFF as currently mapped, while the board shows CIRAM in its pattern tables
-    /// or CHR in its nametables (the Namco 163); `None` while they hold CHR and CIRAM as on
-    /// other boards, which [`Mapper::chr_view`] and [`Mapper::nametable`] then describe. The
-    /// batched scanline renderer reads such lines through this view; it stays valid as long
-    /// as [`Mapper::chr_view`] does. The MMC5 renders through fetch functions of its own.
+    /// or CHR in its nametables (the Namco 163 and the VRC6); `None` while they hold CHR and
+    /// CIRAM as on other boards, which [`Mapper::chr_view`] and [`Mapper::nametable`] then
+    /// describe. The batched scanline renderer reads such lines through this view; it stays
+    /// valid as long as [`Mapper::chr_view`] does. The MMC5 renders through fetch functions of
+    /// its own.
     #[inline]
     pub fn paged_view(&self) -> Option<PagedView<'_>> {
         match self {
             Mapper::Namco163(m) if !m.is_plain() => Some(m.paged_view()),
+            Mapper::Vrc6(m) if !m.is_plain() => Some(m.paged_view()),
             _ => None,
         }
     }
@@ -365,6 +377,7 @@ impl Mapper {
         match self {
             Mapper::Mmc5(m) => return m.nametable(table),
             Mapper::Namco163(m) => return m.nametable(table),
+            Mapper::Vrc6(m) => return m.nametable(table),
             _ => {}
         }
         let table = table & 3;
@@ -382,6 +395,7 @@ impl Mapper {
         match self {
             Mapper::Mmc5(m) => m.nt_read(addr),
             Mapper::Namco163(m) => m.nt_read(addr),
+            Mapper::Vrc6(m) => m.nt_read(addr),
             _ => 0,
         }
     }
@@ -391,6 +405,7 @@ impl Mapper {
         match self {
             Mapper::Mmc5(m) => m.nt_write(addr, value),
             Mapper::Namco163(m) => m.nt_write(addr, value),
+            Mapper::Vrc6(m) => m.nt_write(addr, value),
             _ => {}
         }
     }
@@ -415,6 +430,7 @@ impl Mapper {
             Mapper::Mmc5(m) => m.write_reaches_ppu(addr),
             Mapper::Bandai(m) => m.write_reaches_ppu(addr),
             Mapper::Namco163(m) => m.write_reaches_ppu(addr),
+            Mapper::Vrc6(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -525,10 +541,10 @@ impl Mapper {
         }
     }
 
-    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, Namco 163)?
+    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, Namco 163, VRC6)?
     #[inline(always)]
     pub fn counts_cpu_cycles(&self) -> bool {
-        matches!(self, Mapper::Bandai(_) | Mapper::Namco163(_))
+        matches!(self, Mapper::Bandai(_) | Mapper::Namco163(_) | Mapper::Vrc6(_))
     }
 
     /// Does a CPU read of `addr` return the board's CPU-cycle counter (the Namco 163's IRQ
@@ -554,6 +570,7 @@ impl Mapper {
         match self {
             Mapper::Bandai(m) => m.run_cpu(cycles),
             Mapper::Namco163(m) => m.run_cpu(cycles),
+            Mapper::Vrc6(m) => m.run_cpu(cycles),
             _ => {}
         }
     }
@@ -564,6 +581,7 @@ impl Mapper {
         match self {
             Mapper::Bandai(m) => m.irq_cycle(),
             Mapper::Namco163(m) => m.irq_cycle(),
+            Mapper::Vrc6(m) => m.irq_cycle(),
             _ => None,
         }
     }

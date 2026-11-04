@@ -91,8 +91,8 @@ impl Rng {
 
 /// Boards whose partial lines render differently in batches: plain CHR-RAM, the MMC3 (A12
 /// edges for its IRQ counter), the Namco 163 (CIRAM in the pattern tables, CHR in the
-/// nametables), AxROM (nametable page switches) and the MMC5 (it watches the reads for its
-/// scanline counter and substitutes them).
+/// nametables), AxROM (nametable page switches), the MMC5 (it watches the reads for its
+/// scanline counter and substitutes them) and the VRC6 (CHR in the nametables).
 #[derive(Debug, Clone, Copy)]
 enum Board {
     Nrom,
@@ -100,6 +100,7 @@ enum Board {
     Namco163,
     Axrom,
     Mmc5,
+    Vrc6,
 }
 
 impl Board {
@@ -111,6 +112,7 @@ impl Board {
             Board::Namco163 => (0x30, 0x10, 2, 8),
             Board::Axrom => (0x70, 0x00, 2, 0),
             Board::Mmc5 => (0x50, 0x00, 2, 8),
+            Board::Vrc6 => (0x80, 0x10, 2, 8),
         };
         let mut img = vec![b'N', b'E', b'S', 0x1A, prg, chr, flags6, flags7, 0, 0, 0, 0, 0, 0, 0, 0];
         img.extend(std::iter::repeat_n(0xEA, usize::from(prg) * 0x4000));
@@ -145,6 +147,11 @@ impl Board {
                 // Written as is during the frame, as 0 outside it.
                 _ => (0x5C00 + rng.below(0x400) as u16, v),
             }),
+            // The PPU banking style, half the time with CHR in the nametables, and R0-R7.
+            Board::Vrc6 => Some(match rng.below(3) {
+                0 => (0xB003, v),
+                _ => ([0xD000, 0xD001, 0xD002, 0xD003, 0xE000, 0xE001, 0xE002, 0xE003][rng.below(8) as usize], v),
+            }),
         }
     }
 }
@@ -156,8 +163,8 @@ impl Board {
 #[test]
 fn catch_ups_ending_anywhere_match_dot_by_dot() {
     let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
-    for case in 0..60 {
-        let board = [Board::Nrom, Board::Mmc3, Board::Namco163, Board::Axrom, Board::Mmc5][case % 5];
+    for case in 0..72 {
+        let board = [Board::Nrom, Board::Mmc3, Board::Namco163, Board::Axrom, Board::Mmc5, Board::Vrc6][case % 6];
         let cart = board.cart(&mut rng);
         let mut fast = Nes::new(&cart).unwrap();
         let mut slow = Nes::new(&cart).unwrap();

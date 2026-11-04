@@ -240,7 +240,7 @@ fn mmc5_nametable(m: &Mmc5, n: u16) -> String {
     }
 }
 
-/// Where a 1 KiB page of PPU memory on a Namco 163 comes from.
+/// Where a 1 KiB page of PPU memory on a Namco 163 or a VRC6 comes from.
 fn ppu_page_text(page: PpuPage) -> String {
     match page {
         PpuPage::Chr(base) => format!("chr {}", base / 0x400),
@@ -249,14 +249,17 @@ fn ppu_page_text(page: PpuPage) -> String {
 }
 
 /// The nametable arrangement. The MMC5 maps each nametable to a CIRAM page, ExRAM or fill
-/// mode, the Namco 163 to a CIRAM or CHR page; arrangements that no standard mirroring
-/// describes list the four sources.
+/// mode, the Namco 163 and the VRC6 to a CIRAM or CHR page; arrangements that no standard
+/// mirroring describes list the four sources.
 fn mirroring_text(m: &Mapper) -> String {
     match m {
         Mapper::Mmc5(x) if !matches!(x.state().nametables, 0x00 | 0x44 | 0x50 | 0x55) => {
             (0..4).map(|n| mmc5_nametable(x, n)).collect::<Vec<_>>().join(", ")
         }
         Mapper::Namco163(x) if m.mirroring() == Mirroring::FourScreen => {
+            (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
+        }
+        Mapper::Vrc6(x) if m.mirroring() == Mirroring::FourScreen => {
             (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
         }
         _ => format!("{:?}", m.mirroring()),
@@ -418,6 +421,28 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 },
             });
         }
+        Mapper::Vrc6(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
+            // $B003, and R0-R7 ($D000-$E003).
+            v["ppu_mode"] = json!(hex8(s.ppu_mode));
+            v["chr_registers"] = json!(s.chr_banks.map(hex8));
+            // Where each 1 KiB window of $0000-$1FFF and each nametable comes from.
+            v["pattern_tables"] = json!((0..8).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>());
+            v["nametables"] = json!((8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>());
+            let irq = s.irq.at(cycles);
+            v["irq"] = json!({
+                "latch": irq.latch,
+                "counter": irq.counter,
+                "prescaler": irq.prescaler,
+                "mode": if irq.cycle_mode { "cycle" } else { "scanline" },
+                "enabled": irq.enabled,
+                "enabled_after_ack": irq.enable_after_ack,
+                "asserted": irq.pending,
+            });
+        }
     }
     v
 }
@@ -493,7 +518,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco 163 or 66 GxROM) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco 163, 24/26 VRC6 or 66 GxROM) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
