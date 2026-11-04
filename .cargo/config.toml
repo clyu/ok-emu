@@ -5,8 +5,10 @@
 # change it by about 1%, and the padding it adds costs less than the misses it avoids.
 #
 # Build for x86-64-v3 (AVX2, BMI2, FMA: Intel Haswell, AMD Excavator and later), whose
-# binaries stop with an illegal instruction on older CPUs. The wider instruction set makes
-# games 3-7% faster. Setting RUSTFLAGS without the target CPU gives a portable build.
+# binaries stop with an illegal instruction on older CPUs. The wider instruction set alone
+# makes games 3-7% faster, and the PPU composes its lines with AVX2 when the build enables
+# it (see okfc-core's ppu/compose.rs). Setting RUSTFLAGS without the target CPU gives a
+# portable build, in which that code is scalar.
 #
 # Cargo has no stable per-profile rustflags, so this applies to every profile and crate.
 # Setting RUSTFLAGS in the environment replaces it.
