@@ -301,6 +301,21 @@ impl Operator {
         Self { phase: 0, level: EG_MUTE, envelope: Envelope::Release, output: [0; 2] }
     }
 
+    /// Is the operator silent, with nothing but its phase to change until a register write:
+    /// fully attenuated, in an envelope that cannot lower the attenuation, and with no output
+    /// to feed back?
+    fn is_idle(&self, s: &OperatorSetup) -> bool {
+        self.level == EG_MUTE
+            && self.output == [0, 0]
+            && match self.envelope {
+                Envelope::Damp => false,
+                Envelope::Attack => s.rates[Envelope::Attack as usize].high == 0,
+                // At this level, only sustain level 15 ends the decay (in the next sample).
+                Envelope::Decay => s.sustain_level != 15,
+                Envelope::Sustain | Envelope::Release => true,
+            }
+    }
+
     /// Advance the phase by `inc`; returns the 10-bit phase that the sample looks up.
     #[inline]
     fn step_phase(&mut self, inc: u32, test: u8) -> u32 {
@@ -721,6 +736,48 @@ impl Vrc7Audio {
         sum
     }
 
+    /// Is every operator idle ([`Operator::is_idle`]), with the test bits clear? Then the
+    /// chip stays silent until a register write, and samples only advance the counters and the
+    /// phases.
+    fn is_idle(&self) -> bool {
+        self.test == 0
+            && self.output == 0
+            && self
+                .channels
+                .iter()
+                .zip(&self.setup.0)
+                .all(|(c, s)| c.modulator.is_idle(&s.modulator) && c.carrier.is_idle(&s.carrier))
+    }
+
+    /// What `n` samples of an idle chip do.
+    fn skip_idle(&mut self, n: u64) {
+        // How many of the samples see each step of the vibrato, which lasts 1024 samples.
+        let period = u64::from(PM_PERIOD);
+        let mut at_step = [n / period * 1024; 8];
+        let (mut pm, mut left) = (u64::from(self.pm_phase), n % period);
+        while left > 0 {
+            // The next sample advances the vibrato first.
+            let next = (pm + 1) % period;
+            let run = left.min(1024 - (next & 1023));
+            at_step[(next >> 10) as usize] += run;
+            pm = (pm + run) % period;
+            left -= run;
+        }
+        self.pm_phase = pm as u16;
+        self.am_phase = ((u64::from(self.am_phase) + n) % u64::from(AM_PERIOD)) as u16;
+        // The counter and the phases wrap at powers of two that divide 2^32.
+        self.counter = self.counter.wrapping_add(n as u32);
+        for (c, s) in self.channels.iter_mut().zip(&self.setup.0) {
+            for (o, setup) in [(&mut c.modulator, &s.modulator), (&mut c.carrier, &s.carrier)] {
+                let advance = at_step
+                    .iter()
+                    .zip(setup.inc)
+                    .fold(0u32, |sum, (&k, inc)| sum.wrapping_add((k as u32).wrapping_mul(inc)));
+                o.phase = o.phase.wrapping_add(advance) & PHASE_MASK;
+            }
+        }
+    }
+
     /// Process the CPU cycles before `target`.
     pub fn run_until(&mut self, target: u64, apu: &mut Apu) {
         if self.next_sample >= target {
@@ -728,12 +785,23 @@ impl Vrc7Audio {
         }
         let period = sample_period(apu.region());
         while self.next_sample < target {
-            if !self.reset {
+            let silent = self.reset || self.output == 0 && self.is_idle();
+            if !silent {
                 self.output = self.sample();
             }
             // The DAC holds its value until the next sample, also when a reset silenced it.
             self.emit(self.next_sample, apu);
-            let next = u64::from(self.next_fraction) + period;
+            let mut samples = 1;
+            if silent {
+                // Nothing to hear before the next register write: the samples before `target`
+                // at once.
+                let span = (target - self.next_sample) << 16;
+                samples = (span - u64::from(self.next_fraction)).div_ceil(period);
+                if !self.reset {
+                    self.skip_idle(samples);
+                }
+            }
+            let next = u64::from(self.next_fraction) + samples * period;
             self.next_sample += next >> 16;
             self.next_fraction = next as u16;
         }
@@ -1181,5 +1249,87 @@ mod tests {
             }
         }
         assert!(heard > 100_000, "{heard}");
+    }
+
+    /// [`Vrc7Audio::run_until`] without skipping the silence.
+    fn run_sample_by_sample(a: &mut Vrc7Audio, target: u64, apu: &mut Apu) {
+        let period = sample_period(apu.region());
+        while a.next_sample < target {
+            if !a.reset {
+                a.output = a.sample();
+            }
+            a.emit(a.next_sample, apu);
+            let next = u64::from(a.next_fraction) + period;
+            a.next_sample += next >> 16;
+            a.next_fraction = next as u16;
+        }
+    }
+
+    #[test]
+    fn skipping_the_silence_changes_nothing() {
+        let mut rand = rng(0x51_1E_7C_E5);
+        let mut idle = 0;
+        for round in 0..16 {
+            let region = [ConsoleRegion::Ntsc, ConsoleRegion::Pal][round % 2];
+            let (mut fast, mut slow) = (Vrc7Audio::new(), Vrc7Audio::new());
+            let mut apu_fast = Apu::new(region, 48_000);
+            let mut apu_slow = Apu::new(region, 48_000);
+            // A custom instrument with vibrato on both operators, which fall silent after
+            // key-off: the modulator ignores it, so it must not be sustained and release
+            // quickly. (Most ROM instruments sustain the modulator, which then never falls
+            // silent.)
+            let r = rand();
+            let patch = [
+                0x40 | r as u8 & 0x9F,
+                0x40 | (r >> 8) as u8 & 0xBF,
+                (r >> 16) as u8,
+                (r >> 24) as u8 & 0xDF,
+                0x91 | (r >> 3) as u8 & 0x6E,
+                0x91 | (r >> 11) as u8 & 0x6E,
+                0x0F | (r >> 19) as u8 & 0xF0,
+                0x0C | (r >> 21) as u8 & 0xF3,
+            ];
+            for (reg, v) in patch.into_iter().enumerate() {
+                poke(&mut fast, reg as u8, v);
+                poke(&mut slow, reg as u8, v);
+            }
+            let mut t = 0u64;
+            for _ in 0..60 {
+                // Notes, then all keys off, then a long wait: silent after the release.
+                let r = rand();
+                let ch = (r % 6) as u8;
+                let writes = [
+                    (0x30 + ch, (r >> 8) as u8 & 3),
+                    (0x10 + ch, (r >> 12) as u8),
+                    (0x20 + ch, 0x10 | (r >> 20) as u8 & 0x0F),
+                ];
+                for (reg, v) in writes {
+                    poke(&mut fast, reg, v);
+                    poke(&mut slow, reg, v);
+                }
+                t += u64::from(rand() % 20_000);
+                fast.run_until(t, &mut apu_fast);
+                apu_fast.run_until(t);
+                run_sample_by_sample(&mut slow, t, &mut apu_slow);
+                apu_slow.run_until(t);
+                if rand().is_multiple_of(3) {
+                    for ch in 0..6 {
+                        poke(&mut fast, 0x20 + ch, 0);
+                        poke(&mut slow, 0x20 + ch, 0);
+                    }
+                    t += u64::from(rand() % 1_000_000);
+                    fast.run_until(t, &mut apu_fast);
+                    apu_fast.run_until(t);
+                    run_sample_by_sample(&mut slow, t, &mut apu_slow);
+                    apu_slow.run_until(t);
+                    idle += usize::from(fast.is_idle());
+                }
+                assert_eq!(fast, slow, "round {round}");
+            }
+            apu_fast.end_audio_frame();
+            apu_slow.end_audio_frame();
+            assert_eq!(apu_fast.take_samples(), apu_slow.take_samples(), "round {round}: audio differs");
+        }
+        assert!(idle > 100, "only {idle} silences");
     }
 }
