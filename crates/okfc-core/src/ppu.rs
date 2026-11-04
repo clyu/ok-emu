@@ -498,7 +498,8 @@ impl LineFetch for PagedFetch<'_> {
 /// colours are resolved once per line instead of per pixel.
 struct Line<'a, F> {
     fetch: F,
-    /// Final pixel (grayscale and emphasis applied) of each palette index.
+    /// Final pixel (grayscale and emphasis applied) of each palette index that a pixel can
+    /// have (see [`Ppu::line_colors`]).
     colors: [u16; 32],
     /// The background part of `colors` by pixel pairs.
     pairs: &'a [u32; 256],
@@ -1492,8 +1493,13 @@ impl Ppu {
     /// Final colours of the 32 palette entries for batched rendering, and the background pixel
     /// pairs (kept from the last batched line while the palette is the same; give them back
     /// through `bg_pairs`).
+    ///
+    /// Entries $10, $14, $18 and $1C, which mirror $00, $04, $08 and $0C, are left as they are
+    /// in palette RAM: they are those of transparent sprite pixels, which no pixel shows. So
+    /// the entries need no mapping, and the compiler converts them with a few vector
+    /// instructions; mapping each one through [`palette_index`] took a loop.
     fn line_colors(&mut self) -> ([u16; 32], Box<BgPairs>) {
-        let colors: [u16; 32] = std::array::from_fn(|i| self.finish_color(self.palette[palette_index(i as u16)]));
+        let colors: [u16; 32] = std::array::from_fn(|i| self.finish_color(self.palette[i]));
         let bg_colors: [u16; 16] = std::array::from_fn(|i| colors[i]);
         let pairs = match self.bg_pairs.take() {
             Some(p) if p.colors == bg_colors => p,
@@ -2521,6 +2527,18 @@ mod tests {
                     let color = if j & 1 == 0 { pair as u16 } else { (pair >> 16) as u16 };
                     assert_eq!(color, colors[usize::from(want)], "colour of pixel {j}");
                 }
+            }
+        }
+    }
+
+    /// [`Ppu::line_colors`] does not map the palette entries that mirror others, as pixels
+    /// never take them: any background pixel against any sprite row entry.
+    #[test]
+    fn no_pixel_takes_a_mirrored_palette_entry() {
+        for bg in 0..16u8 {
+            for tag in 0..=255u8 {
+                let index = sprite_priority(bg, tag) & 0x1F;
+                assert_eq!(usize::from(index), palette_index(u16::from(index)), "bg {bg:X} tag {tag:02X}");
             }
         }
     }
