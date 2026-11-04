@@ -28,6 +28,10 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
   - It reports wall, user and system time. Single runs vary by a few percent, so compare the
     fastest of several (`--repeat`), or `perf stat -e cycles:u`, and copy each build's binary
     aside, as the next build replaces `target/release/okfc`.
+- Equivalence of builds: `okfc run <rom> --headless --hash [--play <movie>] [--frames N]`
+  prints hashes of every frame's picture and audio. A change that must not alter emulation,
+  such as an optimization, has to leave them unchanged on several ROMs and movies; the JIT
+  and the interpreter give the same ones.
 - Code comments, logs and messages are written in English.
 
 ## MCP server

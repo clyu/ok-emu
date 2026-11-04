@@ -3,6 +3,7 @@
 mod app;
 mod bench;
 mod emu_thread;
+mod frame_hash;
 mod gamepad_db;
 mod headless;
 mod input;
@@ -147,6 +148,10 @@ enum Command {
         /// Record the audio as a 16-bit mono WAV file.
         #[arg(long)]
         wav: Option<PathBuf>,
+        /// Print hashes of the picture and audio of every frame: builds that print the same
+        /// ones emulated the run alike, as the JIT and the interpreter must.
+        #[arg(long, requires = "headless", conflicts_with = "mcp")]
+        hash: bool,
         /// Hold controller-1 buttons, e.g. `start@60` or `a+right@100-160` (repeatable).
         #[arg(long = "press", value_parser = headless::parse_press)]
         presses: Vec<headless::Press>,
@@ -282,6 +287,7 @@ fn main() -> anyhow::Result<()> {
             frames,
             screenshot,
             wav,
+            hash,
             presses,
             record,
             play,
@@ -342,7 +348,7 @@ fn main() -> anyhow::Result<()> {
                 (None, _) => 600,
             };
             app::start_movie(&mut session, movie.as_ref())?;
-            headless::run(&mut session, &headless::HeadlessOptions { frames, screenshot, wav, presses })?;
+            headless::run(&mut session, &headless::HeadlessOptions { frames, screenshot, wav, presses, hash })?;
         }
         Command::Bench { rom, frames, play, repeat, engine } => {
             bench::run(&bench::BenchOptions { rom, engine: engine.into(), frames, play, repeat })?;

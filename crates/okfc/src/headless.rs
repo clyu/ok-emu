@@ -1,5 +1,6 @@
 //! Headless runner: run a ROM for a number of frames without a window, optionally scripting
-//! controller input (or playing an input movie) and dumping a screenshot and the audio.
+//! controller input (or playing an input movie) and dumping a screenshot, the audio and hashes
+//! of every frame.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -9,6 +10,8 @@ use anyhow::{Context, bail};
 use okfc_core::input::buttons;
 use okfc_emu::media::WavWriter;
 use okfc_emu::{MovieMode, RunOutcome, Session};
+
+use crate::frame_hash::FrameHashes;
 
 /// A button held on controller 1 for a range of frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,8 @@ pub struct HeadlessOptions {
     pub screenshot: Option<PathBuf>,
     pub wav: Option<PathBuf>,
     pub presses: Vec<Press>,
+    /// Print hashes of the picture and audio of every frame.
+    pub hash: bool,
 }
 
 /// Run the session's ROM for the requested number of frames, or until the movie being
@@ -72,6 +77,7 @@ pub fn run(session: &mut Session, opts: &HeadlessOptions) -> anyhow::Result<()> 
         }
         None => None,
     };
+    let mut hashes = opts.hash.then(FrameHashes::new);
     session.emu()?.nes.take_audio();
     let t0 = std::time::Instant::now();
     let mut frames = 0;
@@ -85,6 +91,9 @@ pub fn run(session: &mut Session, opts: &HeadlessOptions) -> anyhow::Result<()> 
         let audio = session.emu()?.nes.take_audio();
         if let Some(w) = wav.as_mut() {
             w.write(&audio)?;
+        }
+        if let Some(h) = hashes.as_mut() {
+            h.add_frame(session.emu()?.nes.frame_buffer(), &audio);
         }
     }
     let secs = t0.elapsed().as_secs_f64();
@@ -101,6 +110,12 @@ pub fn run(session: &mut Session, opts: &HeadlessOptions) -> anyhow::Result<()> 
     if let Some(path) = &opts.screenshot {
         let png = session.emu()?.screenshot_png()?;
         std::fs::write(path, png).with_context(|| format!("cannot write {}", path.display()))?;
+    }
+    if let Some(h) = hashes {
+        let (video, audio) = h.finish();
+        println!("frames    : {frames}");
+        println!("video hash: {video:016x}");
+        println!("audio hash: {audio:016x}");
     }
     Ok(())
 }
