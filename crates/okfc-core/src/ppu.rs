@@ -165,6 +165,29 @@ fn bg_pixels(lo: u8, hi: u8, alo: u8, ahi: u8) -> u64 {
     pattern | attribute
 }
 
+/// [`bg_pixels`] of a tile as the shift registers load it: pattern bytes `lo` and `hi`, and
+/// the attribute bits `at` (0-3) for all eight pixels.
+#[inline(always)]
+fn tile_pixels(lo: u8, hi: u8, at: u8) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let pattern = BIT_SPREAD[usize::from(lo)] | BIT_SPREAD[usize::from(hi)] << 1;
+    pattern | (u64::from(at & 3) * ONES) << 2
+}
+
+/// Priority between background pixel `bg` (as in [`opaque_pixels`]) and the sprite row `tag`
+/// (0: no sprite pixel): the palette index (0-31) of the final pixel.
+#[inline(always)]
+fn sprite_priority(bg: u8, tag: u8) -> u8 {
+    let sp = tag & 0x1F;
+    match (bg & 3 != 0, sp & 3 != 0) {
+        (false, false) => 0,
+        (false, true) => sp,
+        (true, false) => bg,
+        (true, true) if tag & 0x20 != 0 => bg,
+        (true, true) => sp,
+    }
+}
+
 /// [`bg_pixels`] with transparent pixels cleared: the palette index (0-15, 0 transparent)
 /// that sprite priority and sprite 0 hits look at.
 #[inline(always)]
@@ -1404,8 +1427,20 @@ impl Ppu {
         // Dots 1-256: 32 tile groups.
         let mut bg = self.bg;
         let mut v = self.v;
-        for g in 0..32u16 {
-            self.tile_group(&mut cx, &mut bg, &mut v, g * 8 + 1, g > 0, visible.then_some((line, g * 8)));
+        if visible {
+            let mut pixels = [0u32; WIDTH / 2];
+            if self.visible_tiles(&mut cx, &mut bg, &mut v, &mut pixels) {
+                self.status |= STATUS_SPRITE0;
+            }
+            let start = usize::from(line) * WIDTH;
+            for (out, &pair) in self.back.0[start..start + WIDTH].chunks_exact_mut(2).zip(&pixels) {
+                out[0] = pair as u16;
+                out[1] = (pair >> 16) as u16;
+            }
+        } else {
+            for g in 0..32u16 {
+                self.tile_group(&mut cx, &mut bg, &mut v, g * 8 + 1, g > 0, None);
+            }
         }
         self.v = v;
         self.increment_y(); // dot 256
@@ -1733,18 +1768,86 @@ impl Ppu {
             let start = usize::from(line) * WIDTH + usize::from(x0);
             self.back.0[start..start + 8].copy_from_slice(&out);
         }
-        // The other seven dots: attribute, pattern low/high fetches, coarse X increment.
-        let v0 = *v;
-        let at_shift = ((v0 >> 4) & 4) | (v0 & 2);
-        pipe.at_latch = (cx.fetch.at(&self.vram, at_addr(v0)) >> at_shift) & 3;
-        let addr = pipe.pattern_addr(self.ctrl, v0);
-        pipe.pat_lo_latch = cx.fetch.bg(&self.vram, addr);
-        pipe.pat_hi_latch = cx.fetch.bg(&self.vram, addr + 8);
-        *v = coarse_x_incremented(v0);
+        self.group_fetches(&mut cx.fetch, pipe, v);
         pipe.bg_lo <<= 7;
         pipe.bg_hi <<= 7;
         pipe.at_lo <<= 7;
         pipe.at_hi <<= 7;
+    }
+
+    /// The other seven dots of an 8-dot fetch group after its nametable fetch: the attribute
+    /// and pattern fetches into the latches, and the coarse X increment of `v`.
+    #[inline(always)]
+    fn group_fetches<F: LineFetch>(&self, fetch: &mut F, pipe: &mut BgPipeline, v: &mut u16) {
+        let v0 = *v;
+        let at_shift = ((v0 >> 4) & 4) | (v0 & 2);
+        pipe.at_latch = (fetch.at(&self.vram, at_addr(v0)) >> at_shift) & 3;
+        let addr = pipe.pattern_addr(self.ctrl, v0);
+        pipe.pat_lo_latch = fetch.bg(&self.vram, addr);
+        pipe.pat_hi_latch = fetch.bg(&self.vram, addr + 8);
+        *v = coarse_x_incremented(v0);
+    }
+
+    /// Dots 1-256 of a visible line: the 32 fetch groups of [`Ppu::tile_group`], with the
+    /// line's pixels put into `pixels` (two per entry, the left one in the low half) rather
+    /// than into the frame buffer. Returns whether sprite 0 hit.
+    ///
+    /// It works on whole tiles instead of the shift registers: the eight pixels of a group are
+    /// the last `fine_x` pixels of the tile loaded by the group before and the first
+    /// 8 - `fine_x` pixels of the one it loads. The shift registers are left as they are: the
+    /// load at dot 329 and the eight shifts after it replace all their bits, and nothing reads
+    /// them before. And it takes `&self` and writes only the caller's locals, so the compiler
+    /// can keep the fields it reads in registers; with the stores into the frame buffer, which
+    /// it cannot tell apart from `self`, it reloaded them for every group.
+    #[inline(always)]
+    fn visible_tiles<F: LineFetch>(
+        &self,
+        cx: &mut Line<'_, F>,
+        pipe: &mut BgPipeline,
+        v: &mut u16,
+        pixels: &mut [u32; WIDTH / 2],
+    ) -> bool {
+        // Masks of what is shown in the leftmost group and in the others.
+        let shown = |on: bool, left: bool| (if on && left { !0u64 } else { 0 }, if on { !0u64 } else { 0 });
+        let (bg_left, bg_rest) = shown(self.mask & MASK_BG != 0, self.mask & MASK_BG_LEFT != 0);
+        let sprites_on = self.line_sprite_count != 0 && self.mask & MASK_SPRITES != 0;
+        let (sprites_left, sprites_rest) = shown(sprites_on, self.mask & MASK_SPRITE_LEFT != 0);
+        // Fine X in bits of the two tiles' pixels, which are bytes.
+        let fine = u32::from(self.fine_x & 7) * 8;
+        // The tile in the high bytes of the shift registers, the first one shown on the line.
+        let pre = |r: u16| (r >> 8) as u8;
+        let mut prev = bg_pixels(pre(pipe.bg_lo), pre(pipe.bg_hi), pre(pipe.at_lo), pre(pipe.at_hi));
+        let mut hit = false;
+        for g in 0..32 {
+            let x0 = g * 8;
+            let tile = tile_pixels(pipe.pat_lo_latch, pipe.pat_hi_latch, pipe.at_latch);
+            pipe.nt_latch = cx.fetch.nt(&self.vram, nt_addr(*v), tile_at(x0 as u16 + 1));
+            let bg = ((u128::from(tile) << 64 | u128::from(prev)) >> fine) as u64;
+            let bg = bg & if g == 0 { bg_left } else { bg_rest };
+            prev = tile;
+            let row = u64::from_le_bytes(self.sprite_row[x0..x0 + 8].try_into().expect("8 bytes"));
+            let tags = row & if g == 0 { sprites_left } else { sprites_rest };
+            let out = &mut pixels[x0 / 2..x0 / 2 + 4];
+            if tags == 0 {
+                // No sprite pixel here (the usual case): the background alone, two pixels per
+                // lookup. Byte 2k of `keys` is pixel 2k | pixel 2k+1 << 4 (pixels < 16).
+                let keys = (bg | bg >> 4).to_le_bytes();
+                for (o, &key) in out.iter_mut().zip(keys.iter().step_by(2)) {
+                    *o = cx.pairs[usize::from(key)];
+                }
+            } else {
+                let (bg, tags) = (opaque_pixels(bg).to_le_bytes(), tags.to_le_bytes());
+                let mut color = |j: usize| {
+                    hit |= tags[j] & 0x40 != 0 && bg[j] != 0 && x0 + j != 255;
+                    u32::from(cx.colors[usize::from(sprite_priority(bg[j], tags[j]) & 0x1F)])
+                };
+                for (k, o) in out.iter_mut().enumerate() {
+                    *o = color(2 * k) | color(2 * k + 1) << 16;
+                }
+            }
+            self.group_fetches(&mut cx.fetch, pipe, v);
+        }
+        hit
     }
 
     fn render_dot(&mut self, mapper: &mut Mapper, line: u16, dot: u16, visible: bool, prerender: bool) {
@@ -2045,26 +2148,10 @@ impl Ppu {
     /// pixel), detecting sprite 0 hits: the palette index of the final pixel.
     #[inline(always)]
     fn mix_sprite(&mut self, x: u16, bg: u8, tag: u8) -> u8 {
-        let (sp, sp_behind) = if tag != 0 {
-            if tag & 0x40 != 0 && bg != 0 && x != 255 {
-                self.status |= STATUS_SPRITE0;
-            }
-            (tag & 0x1F, tag & 0x20 != 0)
-        } else {
-            (0, false)
-        };
-        match (bg & 3 != 0, sp & 3 != 0) {
-            (false, false) => 0,
-            (false, true) => sp,
-            (true, false) => bg,
-            (true, true) => {
-                if sp_behind {
-                    bg
-                } else {
-                    sp
-                }
-            }
+        if tag & 0x40 != 0 && bg != 0 && x != 255 {
+            self.status |= STATUS_SPRITE0;
         }
+        sprite_priority(bg, tag)
     }
 
     // ------------------------------------------------------------------ PPU memory
@@ -2410,7 +2497,7 @@ mod tests {
     }
 
     /// The table-driven expansion against the per-bit formula, for every pattern byte pair,
-    /// and the colours the pair table gives those pixels.
+    /// that of a loaded tile against it, and the colours the pair table gives those pixels.
     #[test]
     fn bg_pixels_match_the_per_bit_formula() {
         let colors: [u16; 16] = std::array::from_fn(|i| 0x100 + i as u16 * 7);
@@ -2418,6 +2505,10 @@ mod tests {
         for lo in 0..=255u8 {
             for hi in 0..=255u8 {
                 let (alo, ahi) = (lo.rotate_left(3) ^ hi, hi.wrapping_mul(29) ^ 0x5A);
+                for at in 0..4u8 {
+                    let fill = |bit: u8| if at & bit != 0 { 0xFF } else { 0 };
+                    assert_eq!(tile_pixels(lo, hi, at), bg_pixels(lo, hi, fill(1), fill(2)), "loaded tile, at {at}");
+                }
                 let pixels = bg_pixels(lo, hi, alo, ahi);
                 let got = opaque_pixels(pixels).to_le_bytes();
                 let raw = pixels.to_le_bytes();
