@@ -15,8 +15,12 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
   including `nestest.nes` and `nestest.log`, into `tests/roms/external/` (gitignored); tests
   that need them print "skipping" without them.
 - Full check: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --release`
-- JIT vs interpreter on any ROM, frame by frame:
-  `OKFC_LOCKSTEP_ROM=<rom> cargo test --release -p okfc-jit --test differential -- lockstep_user_rom`
+- Exactness of the fast paths: `okfc lockstep <rom> [--play <movie>] [--frames N]` runs the
+  JIT, the interpreter and a PPU stepped dot by dot side by side, and stops at the first frame
+  in which they differ, naming the fields that do and, for the JIT, the instruction. Changes to
+  the JIT or the batched PPU must keep them alike, and the tests only cover small programs. It
+  feeds pseudo-random input from power-on; to check a stretch of play, such as one where a
+  game goes wrong, record it (F6) and pass it with `--play`.
 - Speed of builds: `okfc bench <rom> [--play <movie>] [--repeat N]`. It measures how fast
   okfc can emulate, so it runs frames as the window does and nothing more: checks that would
   slow it, such as hashing every frame, belong in other commands. Use it rather than a

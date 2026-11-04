@@ -718,22 +718,6 @@ fn polling_loops_are_skipped_exactly() {
     }
 }
 
-/// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
-/// `OKFC_LOCKSTEP_FRAMES` frames (default 3600) with pseudo-random input held 8 frames at a
-/// time. Skipped when the variable is unset.
-#[test]
-fn lockstep_user_rom() {
-    let Some(path) = std::env::var_os("OKFC_LOCKSTEP_ROM") else { return };
-    if !Jit::supported() {
-        return;
-    }
-    let frames = std::env::var("OKFC_LOCKSTEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(3600);
-    let cart = Cartridge::load(&path).unwrap();
-    let input = |f: u64| ((f / 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8;
-    let s = lockstep(&cart, frames, input, &Path::new(&path).display().to_string());
-    eprintln!("{frames} frames identical; {s:?}");
-}
-
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
 

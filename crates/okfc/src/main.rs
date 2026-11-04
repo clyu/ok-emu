@@ -7,6 +7,7 @@ mod frame_hash;
 mod gamepad_db;
 mod headless;
 mod input;
+mod lockstep;
 mod sdl;
 
 use std::io::{BufWriter, Write};
@@ -195,6 +196,20 @@ enum Command {
         #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
         engine: EngineKind,
     },
+    /// Run the JIT, the interpreter and a PPU stepped dot by dot side by side and stop at the
+    /// first frame in which they differ, telling which of them and in what.
+    Lockstep {
+        /// iNES / NES 2.0 ROM file.
+        rom: PathBuf,
+        /// Number of frames to run [default: 3600, or the length of the movie given with
+        /// --play].
+        #[arg(long)]
+        frames: Option<u64>,
+        /// Play an input movie instead of pseudo-random input from power-on: start from its
+        /// state and feed its input, as `run --play` does, to check a stretch of play.
+        #[arg(long, value_name = "FILE")]
+        play: Option<PathBuf>,
+    },
 }
 
 fn parse_hex16(s: &str) -> Result<u16, String> {
@@ -352,6 +367,9 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Bench { rom, frames, play, repeat, engine } => {
             bench::run(&bench::BenchOptions { rom, engine: engine.into(), frames, play, repeat })?;
+        }
+        Command::Lockstep { rom, frames, play } => {
+            lockstep::run(&lockstep::LockstepOptions { rom, play, frames })?;
         }
     }
     Ok(())

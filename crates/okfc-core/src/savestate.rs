@@ -154,6 +154,13 @@ impl Nes {
         postcard::to_extend(&state, out).expect("serializing into a Vec cannot fail")
     }
 
+    /// The machine state that [`Nes::save_state`] stores, without the pictures. Serialized in
+    /// a self-describing format such as JSON, it names the fields in which two consoles differ,
+    /// where the save states only show that they do.
+    pub fn state_contents(&self) -> impl Serialize + use<> {
+        self.machine_state()
+    }
+
     fn machine_state(&self) -> StateV2 {
         let b = &self.bus;
         StateV2 {
