@@ -442,6 +442,31 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled_after_ack": irq.enable_after_ack,
                 "asserted": irq.pending,
             });
+            // The channels as of the last time the console ran them (register writes, frame
+            // ends).
+            let a = &s.audio;
+            v["audio"] = json!({
+                "pulses": a.pulse.map(|p| json!({
+                    "enabled": p.enabled,
+                    "volume": p.volume,
+                    "duty": p.duty,
+                    "ignore_duty": p.constant,
+                    "period": p.period,
+                    "step": p.step,
+                    "output": p.output(),
+                })),
+                "saw": json!({
+                    "enabled": a.saw.enabled,
+                    "rate": a.saw.rate,
+                    "period": a.saw.period,
+                    "step": a.saw.step,
+                    "accumulator": a.saw.accumulator,
+                    "output": a.saw.output(),
+                }),
+                // $9003.
+                "halted": a.halted(),
+                "period_shift": a.period_shift(),
+            });
         }
     }
     v

@@ -5,7 +5,7 @@
 //! way round. The addresses here are mapper 24's.
 //!
 //! * $8000: 16 KiB PRG-ROM bank at $8000 (bits 0-3).
-//! * $9000-$9003, $A000-$A002, $B000-$B002: the audio channels.
+//! * $9000-$9003, $A000-$A002, $B000-$B002: the audio channels ([`Vrc6Audio`]).
 //! * $B003: PPU banking style: bits 0-1 the banking mode, bits 2-3 the mirroring, bit 4 puts
 //!   CHR in the nametables instead of CIRAM, bit 5 how CHR / CIRAM A10 is driven (below), bit
 //!   7 enables PRG-RAM.
@@ -45,6 +45,8 @@ use serde::{Deserialize, Serialize};
 use super::common::{Chr, PAGES_PER_8K, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
 use super::vrc_irq::VrcIrq;
 use super::{ChrView, MapperError, MapperSnapshot, Nametable, PagedView, PpuPage};
+use crate::apu::vrc6::Vrc6Audio;
+use crate::apu::{Apu, ExpansionAudio};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -87,7 +89,7 @@ pub fn nametable_a10(mode: u8) -> NametableA10 {
     }
 }
 
-/// Registers and IRQ counter: everything a save state needs besides CHR-RAM.
+/// Registers, IRQ counter and audio channels: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vrc6State {
     /// $8000: 16 KiB PRG-ROM bank at $8000.
@@ -99,6 +101,7 @@ pub struct Vrc6State {
     /// $B003.
     pub ppu_mode: u8,
     pub irq: VrcIrq,
+    pub audio: Vrc6Audio,
 }
 
 impl Vrc6State {
@@ -110,6 +113,7 @@ impl Vrc6State {
             chr_banks: [0, 1, 2, 3, 4, 5, 6, 7],
             ppu_mode: 0,
             irq: VrcIrq::new(),
+            audio: Vrc6Audio::new(),
         }
     }
 }
@@ -165,7 +169,7 @@ impl Vrc6 {
         if self.swapped { "VRC6b" } else { "VRC6a" }
     }
 
-    /// Registers and IRQ counter.
+    /// Registers, IRQ counter and audio channels.
     pub fn state(&self) -> &Vrc6State {
         &self.s
     }
@@ -261,7 +265,7 @@ impl Vrc6 {
     // ------------------------------------------------------------------ CPU side
 
     /// Register write. The console has clocked the IRQ counter up to this cycle
-    /// ([`Vrc6::run_cpu`]).
+    /// ([`Vrc6::run_cpu`]) and has passed the audio its registers ([`ExpansionAudio`]).
     pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
         if addr < 0x8000 {
             // PRG-RAM while it is disabled.
@@ -450,12 +454,37 @@ impl Vrc6 {
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
         let MapperSnapshot::Vrc6 { state, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
-        if !state.irq.is_consistent() {
+        if !state.irq.is_consistent() || !state.audio.is_consistent() {
             return Err(MapperError::StateMismatch);
         }
         self.chr.restore(chr_ram.as_ref())?;
         self.s.clone_from(state);
+        self.s.audio.resync();
         self.update_pages();
         Ok(())
+    }
+}
+
+/// The chip's audio part, at mapper 24's register addresses.
+impl ExpansionAudio for Vrc6 {
+    fn decodes(&self, addr: u16, write: bool) -> bool {
+        write && addr >= 0x8000 && Vrc6Audio::is_register(self.register(addr))
+    }
+
+    fn run_until(&mut self, target: u64, apu: &mut Apu) {
+        self.s.audio.run_until(target, apu);
+    }
+
+    fn read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    fn peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    fn write(&mut self, addr: u16, value: u8, apu: &mut Apu) {
+        let reg = self.register(addr);
+        self.s.audio.write(reg, value, apu);
     }
 }

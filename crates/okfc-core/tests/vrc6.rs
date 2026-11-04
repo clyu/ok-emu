@@ -1,9 +1,9 @@
 //! Mappers 24 and 26 (VRC6a, VRC6b): PRG and CHR banking, the register lines that mapper 26
 //! swaps, every $B003 layout of the pattern tables and the nametables (CIRAM and CHR) against
 //! the nesdev wiki's tables, PRG-RAM enable, the IRQ counter (its timing in both modes, the
-//! acknowledgement, and the lazy counting against a counter clocked in every cycle), and save
-//! states. A program that changes the PPU banking from its IRQ handler checks the batched
-//! renderer against dot-by-dot rendering.
+//! acknowledgement, and the lazy counting against a counter clocked in every cycle), the audio
+//! channels as the speaker hears them, and save states. A program that changes the PPU banking
+//! from its IRQ handler checks the batched renderer against dot-by-dot rendering.
 
 use std::collections::HashMap;
 
@@ -417,6 +417,44 @@ fn acknowledgement_copies_a_into_e() {
     assert!(!nes.bus.mapper.irq_line());
 }
 
+// ---------------------------------------------------------------------- audio
+
+fn energy(samples: &[f32]) -> f32 {
+    samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32
+}
+
+/// Run a frame to let the console's filters settle, and the energy of the next one.
+fn energy_of_next_frames(nes: &mut Nes, settle: usize) -> f32 {
+    for _ in 0..settle {
+        nes.run_frame();
+    }
+    nes.take_audio();
+    nes.run_frame();
+    energy(&nes.take_audio())
+}
+
+#[test]
+fn channels_are_heard() {
+    for h in [VRC6A, VRC6B] {
+        let mut nes = console(h);
+        assert!(energy_of_next_frames(&mut nes, 1) < 1e-9, "mapper {}: silent at power-on", h.mapper);
+        let mut loudness = Vec::new();
+        // Pulse 1 at volume 15 and half duty, pulse 2 at volume 10 and a quarter, the
+        // sawtooth at its loudest rate.
+        for (base, v) in [(0x9000u16, 0x7F), (0xA000, 0x3A), (0xB000, 0x2A)] {
+            write(&mut nes, reg(h, base), v);
+            write(&mut nes, reg(h, base + 1), 0xFF);
+            write(&mut nes, reg(h, base + 2), 0x81);
+            loudness.push(energy_of_next_frames(&mut nes, 3));
+            write(&mut nes, reg(h, base + 2), 0x01);
+            let rest = energy_of_next_frames(&mut nes, 30);
+            assert!(rest < 1e-7, "mapper {}: ${base:04X} silent once disabled ({rest})", h.mapper);
+        }
+        assert!(loudness.iter().all(|&e| e > 1e-4), "mapper {}: {loudness:?}", h.mapper);
+        assert!(loudness[0] > loudness[1], "mapper {}: {loudness:?}", h.mapper);
+    }
+}
+
 // ---------------------------------------------------------------------- IRQ program
 
 /// Tiny 6502 assembler: raw opcodes plus labels for branches and jumps.
@@ -495,7 +533,7 @@ mod flag {
     /// The IRQ handler changes the PPU banking style (CHR in the nametables among them) and
     /// R0, R6 and R7, so the picture depends on the IRQ timing.
     pub const BANKS: u8 = 0x01;
-    /// The main loop switches PRG banks and writes PRG-RAM.
+    /// The main loop switches PRG banks, writes PRG-RAM and changes a pulse's period.
     pub const PORTS: u8 = 0x02;
 }
 
@@ -522,6 +560,13 @@ fn irq_program(h: Header, latch: u8, control: u8, flags: u8) -> Cartridge {
         a.op(&[LDA_IMM, 8 + i as u8]).abs(STA_ABS, reg(addr));
     }
     a.op(&[LDA_IMM, 0xA0]).abs(STA_ABS, reg(0xB003));
+    // All three audio channels on.
+    for (addr, v) in [(0x9000u16, 0x7F), (0x9002, 0x81), (0xA000, 0x3A), (0xA001, 0x40), (0xA002, 0x80)] {
+        a.op(&[LDA_IMM, v]).abs(STA_ABS, reg(addr));
+    }
+    for (addr, v) in [(0xB000u16, 0x0F), (0xB001, 0x80), (0xB002, 0x81), (0x9003, 0x00)] {
+        a.op(&[LDA_IMM, v]).abs(STA_ABS, reg(addr));
+    }
     a.op(&[0xA2, 0x00]); // LDX #0
     a.label("oam").abs(LDA_ABS_X, 0xFE00).abs(STA_ABS_X, 0x0200).op(&[0xE8]).branch(BNE, "oam");
     // A palette of distinct colours, so that the picture shows which tiles were fetched.
@@ -542,6 +587,7 @@ fn irq_program(h: Header, latch: u8, control: u8, flags: u8) -> Cartridge {
     a.op(&[LDA_ZP, 0x10, AND_IMM, 0x07]).abs(STA_ABS, reg(0x8000)).abs(LDA_ABS, 0x8000).abs(STA_ABS, 0x0300);
     a.op(&[LDA_ZP, 0x10, AND_IMM, 0x1F]).abs(STA_ABS, reg(0xC003)).abs(LDA_ABS, 0xC000).abs(STA_ABS, 0x0301);
     a.op(&[LDA_ZP, 0x10]).abs(STA_ABS, 0x6010).abs(LDA_ABS, 0x6010).abs(STA_ABS, 0x0302);
+    a.abs(STA_ABS, reg(0x9001));
     a.jump("main");
 
     a.label("nmi").op(&[0x48, INC_ZP, 0x11]); // PHA INC $11

@@ -19,14 +19,15 @@
 pub mod blip;
 pub mod mmc5;
 pub mod namco163;
+pub mod vrc6;
 
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{ConsoleRegion, TimingParams};
 use blip::Blip;
 
-/// Sound channels on a cartridge ([`mmc5::Mmc5Audio`], and the Namco 163's through
-/// [`crate::mapper::Namco163`]).
+/// Sound channels on a cartridge ([`mmc5::Mmc5Audio`], and the Namco 163's and the VRC6's
+/// through [`crate::mapper::Namco163`] and [`crate::mapper::Vrc6`]).
 ///
 /// Their state belongs to the mapper and its save state snapshot. The console runs them along
 /// with the APU, before the APU closes an audio frame, and they report their output changes to
