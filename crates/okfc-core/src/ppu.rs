@@ -381,6 +381,51 @@ impl LineFetch for PlainFetch<'_> {
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.nametable(vram, addr)
     }
+
+    /// The fetches read memory and do nothing else, so they are made along the row of
+    /// nametable bytes at `v`, in one run for each nametable that the line crosses (`v` comes
+    /// back to the same coarse X after 32 increments, in the other one). The row, its
+    /// attribute bytes and the pattern table are found once per run or line instead of from
+    /// `v` for each fetch, which took most of the work of the line.
+    #[inline(always)]
+    fn visible_tiles(&mut self, vram: &[u8], ctrl: u8, pipe: &mut BgPipeline, v: &mut u16, tiles: &mut [u8; WIDTH]) {
+        let v0 = *v;
+        let coarse_y = usize::from(v0 >> 5) & 31;
+        let fine_y = usize::from(v0 >> 12) & 7;
+        // The four 1 KiB windows of the background pattern table, whose bounds are then known.
+        let table = if ctrl & CTRL_BG_TABLE != 0 { 4 } else { 0 };
+        let chr = &self.background;
+        let windows: [&[u8; 0x400]; 4] =
+            std::array::from_fn(|i| chr.data[chr.windows[table + i]..][..0x400].try_into().expect("1 KiB window"));
+        let mut latch = (pipe.pat_lo_latch, pipe.pat_hi_latch, pipe.at_latch, pipe.nt_latch);
+        let mut outs = tiles.chunks_exact_mut(8);
+        let (mut x0, mut nametable, mut left) = (usize::from(v0) & 31, usize::from(v0 >> 10) & 3, 32);
+        while left > 0 {
+            let base = self.nametables[nametable];
+            let page: &[u8; 0x400] = vram[base..base + 0x400].try_into().expect("1 KiB nametable");
+            let names = &page[coarse_y * 32..coarse_y * 32 + 32];
+            // The attribute fields of the row, tile x's at bit x & !1: byte k covers tiles
+            // 4k-4k+3, with coarse Y bit 1 selecting its upper or lower half, in which the
+            // field of tiles 4k+2 and 4k+3 comes second. So the halves of the 8 bytes, packed
+            // into 32 bits, give each pair of tiles 2 bits.
+            let bytes = u64::from_le_bytes(page[0x3C0 + (coarse_y >> 2) * 8..][..8].try_into().expect("8 bytes"));
+            let halves = (bytes >> ((v0 >> 4) & 4)) & 0x0F0F_0F0F_0F0F_0F0F;
+            let halves = (halves | halves >> 4) & 0x00FF_00FF_00FF_00FF;
+            let halves = (halves | halves >> 8) & 0x0000_FFFF_0000_FFFF;
+            let fields = (halves | halves >> 16) as u32;
+            let n = (32 - x0).min(left);
+            for ((x, &name), out) in (x0..).zip(&names[x0..x0 + n]).zip(&mut outs) {
+                out.copy_from_slice(&tile_pixels(latch.0, latch.1, latch.2).to_le_bytes());
+                let at = (fields >> (x & 30)) as u8 & 3;
+                let row = usize::from(name & 0x3F) * 16 + fine_y;
+                let window = windows[usize::from(name >> 6)];
+                latch = (window[row], window[row + 8], at, name);
+            }
+            (x0, nametable, left) = (0, nametable ^ 1, left - n);
+        }
+        (pipe.pat_lo_latch, pipe.pat_hi_latch, pipe.at_latch, pipe.nt_latch) = latch;
+        *v = v0 ^ 0x0400;
+    }
 }
 
 /// Reads through the MMC5, which substitutes them.
