@@ -309,10 +309,23 @@ impl Mapper {
     /// the MMC3's IRQ counter). The batched scanline renderer, during which the CPU does not
     /// run, relies on this. The MMC5, whose banks depend on what is fetched, renders through
     /// its own fetch functions instead; for it this is the view of $2007 accesses. The Namco
-    /// 163 renders through [`Namco163::paged_view`] while CIRAM shows in its pattern tables.
+    /// 163 renders through [`Mapper::paged_view`] while CIRAM shows in its pattern tables.
     #[inline]
     pub fn chr_view(&self) -> ChrView<'_> {
         dispatch!(self, m => m.chr_view())
+    }
+
+    /// PPU $0000-$2FFF as currently mapped, while the board shows CIRAM in its pattern tables
+    /// or CHR in its nametables (the Namco 163); `None` while they hold CHR and CIRAM as on
+    /// other boards, which [`Mapper::chr_view`] and [`Mapper::nametable`] then describe. The
+    /// batched scanline renderer reads such lines through this view; it stays valid as long
+    /// as [`Mapper::chr_view`] does. The MMC5 renders through fetch functions of its own.
+    #[inline]
+    pub fn paged_view(&self) -> Option<PagedView<'_>> {
+        match self {
+            Mapper::Namco163(m) if !m.is_plain() => Some(m.paged_view()),
+            _ => None,
+        }
     }
 
     /// Side-effect-free pattern-table read.

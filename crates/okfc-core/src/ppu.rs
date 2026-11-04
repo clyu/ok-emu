@@ -523,8 +523,8 @@ impl LineFetch for ExtAttrFetch<'_> {
     }
 }
 
-/// Reads on a board that maps each 1 KiB page to CHR or CIRAM on its own (the Namco 163 while
-/// CIRAM shows in its pattern tables or CHR in its nametables).
+/// Reads on a board that maps each 1 KiB page to CHR or CIRAM on its own, while its pages are
+/// not where other boards keep them ([`Mapper::paged_view`]).
 struct PagedFetch<'a>(PagedView<'a>);
 
 impl LineFetch for PagedFetch<'_> {
@@ -1428,10 +1428,8 @@ impl Ppu {
             if self.rendering_enabled() {
                 if let Mapper::Mmc5(board) = mapper {
                     self.render_exrom_line(board, line, visible, prerender);
-                } else if let Mapper::Namco163(board) = mapper
-                    && !board.is_plain()
-                {
-                    self.render_line(PagedFetch(board.paged_view()), line, visible, prerender);
+                } else if let Some(view) = mapper.paged_view() {
+                    self.render_line(PagedFetch(view), line, visible, prerender);
                 } else {
                     let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
                         Nametable::Ciram(page) => usize::from(page) * 0x400,
@@ -1637,10 +1635,8 @@ impl Ppu {
         }
         if let Mapper::Mmc5(board) = mapper {
             self.render_exrom_span(board, line, visible, prerender, end);
-        } else if let Mapper::Namco163(board) = mapper
-            && !board.is_plain()
-        {
-            self.render_span(PagedFetch(board.paged_view()), line, visible, prerender, end);
+        } else if let Some(view) = mapper.paged_view() {
+            self.render_span(PagedFetch(view), line, visible, prerender, end);
         } else {
             let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
                 Nametable::Ciram(page) => usize::from(page) * 0x400,
