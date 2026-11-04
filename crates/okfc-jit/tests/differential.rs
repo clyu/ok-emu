@@ -179,6 +179,14 @@ fn cnrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 GxROM (mapper 66) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks).
+fn gxrom_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x21, 0x48, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 13) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// An iNES MMC3 (mapper 4) image with 8 KiB PRG-RAM and 32 KiB of patterned CHR-ROM.
 fn mmc3_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -405,6 +413,85 @@ fn axrom_switches_replace_the_running_code() {
     assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
 
     let s = lockstep(&cart, 120, |_| 0, "AxROM switches under running code");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
+/// GxROM switches all of $8000-$FFFF together with the CHR bank, like AxROM with its
+/// nametable page: each bank has its own code at $C000 (counting where it runs) that switches
+/// through a fastmem store (`STA ($F0),Y`) and then through a static store, and the NMI
+/// handler switches under whatever code it interrupted. The background is on, so the CHR
+/// switches show. The board always has bus conflicts.
+#[test]
+fn gxrom_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 4;
+    let mut prg = vec![0xEA; BANKS * 0x8000];
+    #[rustfmt::skip]
+    let mut common = vec![
+        0xA9, 0x00, 0x85, 0xF0, // LDA #$00 / STA $F0
+        0xA9, 0xFF, 0x85, 0xF1, // LDA #$FF / STA $F1   ; ($F0) -> table at $FF00
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // E008 BIT $2002 / BPL $E008
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // E00D BIT $2002 / BPL $E00D
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        common.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    #[rustfmt::skip]
+    common.extend([
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // LDA #$80 / STA $2000 ; NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0xA0, 0x00, // LDY #$00
+        0x4C, 0x00, 0xC0, // JMP $C000
+    ]);
+    let nmi = 0xE000 + common.len() as u16;
+    #[rustfmt::skip]
+    common.extend([
+        0x48, // PHA
+        0xEE, 0x00, 0x04, // INC $0400
+        0xA9, 0x22, 0x8D, 0x22, 0xFF, // LDA #$22 / STA $FF22 ; PRG bank 2, CHR bank 2
+        0x68, // PLA
+    ]);
+    let rti = 0xE000 + common.len() as u16;
+    common.push(0x40);
+    for (b, bank) in prg.chunks_mut(0x8000).enumerate() {
+        let b = b as u8;
+        let mut own = [
+            0xEE, 0x00, 0x03, // C000 INC $0300+b
+            0x98, 0x18, 0x69, 0x0D, 0x29, 0x33, 0xA8, // C003 TYA CLC ADC #$0D AND #$33 TAY
+            0xB1, 0xF0, // C00A LDA ($F0),Y
+            0x91, 0xF0, // C00C STA ($F0),Y        ; PRG bank Y >> 4, CHR bank Y & 3
+            0xEE, 0x10, 0x03, // C00E INC $0310+b (in the new bank)
+            0xA9, 0x10, 0x8D, 0x10, 0xFF, // C011 LDA #$10 / STA $FF10 ; PRG bank 1, CHR bank 0
+            0xEE, 0x20, 0x03, // C016 INC $0320+b (bank 1's code)
+            0x4C, 0x00, 0xC0, // C019 JMP $C000
+        ];
+        for operand in [1, 15, 23] {
+            own[operand] += b;
+        }
+        bank[0x4000..][..own.len()].copy_from_slice(&own);
+        bank[0x6000..][..common.len()].copy_from_slice(&common);
+        for n in 0..0xFAu8 {
+            bank[0x7F00 + usize::from(n)] = n;
+        }
+        let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+        bank[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE0, rti_lo, rti_hi]);
+    }
+    let cart = gxrom_cart(&prg);
+    // The program does what it says: after the first round, the loop starts in bank 1 or
+    // (after an NMI) bank 2, and every bank was switched to.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    let counts: Vec<u8> = (0..4).map(|b| nes.bus.peek(0x0300 + b)).collect();
+    assert_eq!((counts[0], counts[3]), (1, 0), "loop starts: {counts:?}");
+    assert!((0..4).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
+    assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
+
+    let s = lockstep(&cart, 120, |_| 0, "GxROM switches under running code");
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
@@ -788,6 +875,29 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = axrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random AxROM program");
+    }
+
+    /// Random programs on a 128 KiB GxROM board with 32 KiB of CHR-ROM: stray writes to
+    /// $8000-$FFFF, ANDed with the ROM byte, replace all of the running code and switch CHR
+    /// banks while the PPU renders.
+    #[test]
+    fn random_gxrom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = gxrom_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random GxROM program");
     }
 
     /// Random programs on a 32 KiB CNROM board: stray writes to $8000-$FFFF switch CHR banks

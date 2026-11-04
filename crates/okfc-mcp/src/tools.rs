@@ -290,6 +290,11 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
         Mapper::Cnrom(c) => v["chr_bank"] = json!(c.bank()),
         // 32 KiB bank shown at $8000-$FFFF; the nametable page is in "mirroring".
         Mapper::Axrom(a) => v["prg_bank"] = json!(a.bank()),
+        // 32 KiB bank shown at $8000-$FFFF and 8 KiB bank at PPU $0000-$1FFF.
+        Mapper::Gxrom(g) => {
+            v["prg_bank"] = json!(g.prg_bank());
+            v["chr_bank"] = json!(g.chr_bank());
+        }
         Mapper::Mmc3(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
@@ -488,7 +493,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG or 19 Namco 163) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco 163 or 66 GxROM) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
