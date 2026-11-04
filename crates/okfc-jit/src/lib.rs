@@ -10,6 +10,7 @@
 
 pub mod ctx;
 pub mod frontend;
+pub mod lockstep;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod x64;

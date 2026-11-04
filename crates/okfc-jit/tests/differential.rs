@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
 use okfc_core::input::buttons;
-use okfc_jit::{Jit, JitConfig};
+use okfc_jit::{Jit, JitConfig, lockstep};
 use proptest::prelude::*;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -48,46 +48,14 @@ fn find_divergence(cart: &Cartridge, frames: u64, input: &impl Fn(u64) -> u8) ->
     let mut reference = Nes::new(cart).unwrap();
     let mut nes = Nes::new(cart).unwrap();
     let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
-    let mut done = 0u64;
     for frame in 0..frames {
         reference.set_buttons(0, input(frame));
         nes.set_buttons(0, input(frame));
-        nes.bus.frame_done = false;
-        while !nes.bus.frame_done {
-            let before_cpu = nes.cpu;
-            let before = reference.trace_line();
-            jit.step(&mut nes);
-            let s = jit.stats();
-            let now = s.interpreted + s.compiled_insns + s.skipped_insns;
-            let mut trace = vec![before.clone()];
-            for _ in done..now {
-                reference.step();
-                trace.push(reference.trace_line());
-            }
-            done = now;
-            let ram_diff = (0..0x800u16).find(|&a| reference.bus.peek(a) != nes.bus.peek(a));
-            let (board_ref, board_jit) = (reference.bus.mapper.snapshot(), nes.bus.mapper.snapshot());
-            if reference.cpu != nes.cpu
-                || reference.cycles() != nes.cycles()
-                || ram_diff.is_some()
-                || board_ref != board_jit
-            {
-                return format!(
-                    "first divergence after a slice starting at {before_cpu:?}\ninterpreter trace:\n{}\n\
-                     jit cpu: {:?} cycles={}\nRAM diff at {ram_diff:04X?}\n{:?}\n\
-                     board (interpreter): {board_ref:?}\nboard (jit): {board_jit:?}",
-                    trace.join("\n"),
-                    nes.cpu,
-                    nes.cycles(),
-                    jit.stats()
-                );
-            }
+        if let Err(detail) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
+            return detail;
         }
-        reference.bus.frame_done = false;
     }
-    "no divergence of the CPU, RAM or board without chaining: the bug is chaining-specific, \
-     or in state compared only at frame ends (PPU, APU, PRG-RAM)"
-        .to_string()
+    lockstep::NOT_FOUND.to_string()
 }
 
 /// nestest.nes from the third-party test ROM set, or `None` (with a note) if it is missing.
@@ -696,9 +664,6 @@ fn jsr_whose_push_replaces_its_target() {
     assert_eq!(nes.bus.peek(0x0300), 1, "the INX ran");
 }
 
-/// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
-/// `OKFC_LOCKSTEP_FRAMES` frames (default 3600) with pseudo-random input held 8 frames at a
-/// time. Skipped when the variable is unset.
 /// Loops that poll $2002 for vblank and for sprite 0, which the JIT skips while they change
 /// nothing but the time: with NMIs off and on (an NMI may then come in during a poll), through
 /// a mirror, from a state where the first read clears the vblank flag, and one that counts
@@ -753,6 +718,9 @@ fn polling_loops_are_skipped_exactly() {
     }
 }
 
+/// Lockstep any ROM named by `OKFC_LOCKSTEP_ROM` (e.g. a game you own) for
+/// `OKFC_LOCKSTEP_FRAMES` frames (default 3600) with pseudo-random input held 8 frames at a
+/// time. Skipped when the variable is unset.
 #[test]
 fn lockstep_user_rom() {
     let Some(path) = std::env::var_os("OKFC_LOCKSTEP_ROM") else { return };
