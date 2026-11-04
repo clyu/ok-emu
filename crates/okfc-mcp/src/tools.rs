@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 use okfc_core::apu::namco163::Mixing;
+use okfc_core::apu::vrc7::Operator;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
 use okfc_core::mapper::mmc5::PrgWindow;
@@ -485,6 +486,29 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled": irq.enabled,
                 "enabled_after_ack": irq.enable_after_ack,
                 "asserted": irq.pending,
+            });
+            // The chip as of the last time the console ran it (register writes, frame ends).
+            let a = &s.audio;
+            let operator =
+                |o: &Operator| json!({ "envelope": format!("{:?}", o.envelope).to_lowercase(), "level": o.level });
+            v["audio"] = json!({
+                "reset": a.reset,
+                "address": hex8(a.address),
+                "custom_instrument": a.custom.map(hex8),
+                "test": hex8(a.test),
+                // The sum of the channels on the DAC (each -255 to 255).
+                "output": a.output(),
+                "channels": a.channels.iter().map(|c| json!({
+                    "instrument": c.instrument,
+                    "volume": c.volume,
+                    "fnum": c.fnum,
+                    "block": c.block,
+                    "frequency_hz": (c.frequency() * 10.0).round() / 10.0,
+                    "key": c.key,
+                    "sustain": c.sustain,
+                    "modulator": operator(&c.modulator),
+                    "carrier": operator(&c.carrier),
+                })).collect::<Vec<_>>(),
             });
         }
     }

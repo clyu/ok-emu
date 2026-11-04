@@ -7,7 +7,8 @@
 //!
 //! * $8000, $8010: 8 KiB PRG-ROM banks at $8000 and $A000 (bits 0-5).
 //! * $9000: 8 KiB PRG-ROM bank at $C000. $E000-$FFFF shows the last bank.
-//! * $9010, $9030: the audio's register select and data ports, which A5 tells apart.
+//! * $9010, $9030: the audio's register select and data ports, which A5 tells apart
+//!   ([`Vrc7Audio`]).
 //! * $A000, $A010, $B000, ..., $D010: the eight CHR registers, 1 KiB banks at $0000, $0400,
 //!   $0800, ..., $1C00. They bank CHR-RAM too.
 //! * $E000: bits 0-1 the mirroring (vertical, horizontal, single-screen low and high), bit 6
@@ -25,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
 use super::vrc_irq::VrcIrq;
 use super::{ChrView, MapperError, MapperSnapshot};
+use crate::apu::vrc7::Vrc7Audio;
+use crate::apu::{Apu, ExpansionAudio};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -38,7 +41,7 @@ const SECOND: u16 = 0x10;
 /// A5, which tells the audio ports apart.
 const A5: u16 = 0x20;
 
-/// Registers and IRQ counter: everything a save state needs besides CHR-RAM.
+/// Registers, IRQ counter and audio: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vrc7State {
     /// $8000, $8010, $9000: 8 KiB PRG-ROM banks at $8000, $A000 and $C000.
@@ -48,6 +51,7 @@ pub struct Vrc7State {
     /// $E000.
     pub control: u8,
     pub irq: VrcIrq,
+    pub audio: Vrc7Audio,
 }
 
 impl Vrc7State {
@@ -58,6 +62,7 @@ impl Vrc7State {
             chr_banks: [0, 1, 2, 3, 4, 5, 6, 7],
             control: 0,
             irq: VrcIrq::new(),
+            audio: Vrc7Audio::new(),
         }
     }
 }
@@ -114,7 +119,7 @@ impl Vrc7 {
         }
     }
 
-    /// Registers and IRQ counter.
+    /// Registers, IRQ counter and audio.
     pub fn state(&self) -> &Vrc7State {
         &self.s
     }
@@ -178,7 +183,7 @@ impl Vrc7 {
     // ------------------------------------------------------------------ CPU side
 
     /// Register write. The console has clocked the IRQ counter up to this cycle
-    /// ([`Vrc7::run_cpu`]).
+    /// ([`Vrc7::run_cpu`]) and has passed the audio its ports and $E000 ([`ExpansionAudio`]).
     pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
         if addr < 0x8000 {
             // PRG-RAM while it is disabled.
@@ -309,11 +314,41 @@ impl Vrc7 {
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
         let MapperSnapshot::Vrc7 { state, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
-        if !state.irq.is_consistent() {
+        if !state.irq.is_consistent() || !state.audio.is_consistent() {
             return Err(MapperError::StateMismatch);
         }
         self.chr.restore(chr_ram.as_ref())?;
         self.s.clone_from(state);
+        self.s.audio.resync();
         Ok(())
+    }
+}
+
+/// The chip's audio part: its ports, and the reset bit of $E000.
+impl ExpansionAudio for Vrc7 {
+    fn decodes(&self, addr: u16, write: bool) -> bool {
+        write && addr >= 0x8000 && matches!(self.register(addr), 0x9010 | 0x9030 | 0xE000)
+    }
+
+    fn run_until(&mut self, target: u64, apu: &mut Apu) {
+        self.s.audio.run_until(target, apu);
+    }
+
+    fn read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    fn peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    fn write(&mut self, addr: u16, value: u8, _apu: &mut Apu) {
+        let register = self.register(addr);
+        let audio = &mut self.s.audio;
+        match register {
+            0x9010 => audio.select(value),
+            0x9030 => audio.write(value),
+            _ => audio.set_reset(value & CONTROL_AUDIO_RESET != 0),
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Mapper 85 (VRC7a, VRC7b): PRG and CHR banking, the address line that selects the second
 //! register of a pair on each board, mirroring, PRG-RAM enable, the IRQ registers (and the lazy
-//! counting against a counter clocked in every cycle), and save states.
+//! counting against a counter clocked in every cycle), the audio as the speaker hears it (its
+//! level against the APU among it), and save states.
 
 use okfc_core::Nes;
 use okfc_core::arena::Region;
@@ -372,4 +373,149 @@ fn save_state_keeps_the_counter_and_the_banks() {
     assert_eq!(prg_windows(&nes)[..3], [0, 0, 0]);
     assert_eq!(board(&nes).state().control, 0);
     assert!(!board(&nes).state().irq.enabled);
+}
+
+// ---------------------------------------------------------------------- audio
+
+/// Root mean square of the samples.
+fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+/// The audio of the next `frames` frames.
+fn audio_of_frames(nes: &mut Nes, frames: usize) -> Vec<f32> {
+    nes.take_audio();
+    for _ in 0..frames {
+        nes.run_frame();
+    }
+    nes.take_audio()
+}
+
+/// Write the chip's register `r` through the ports of board `h`.
+fn opll(nes: &mut Nes, h: Header, r: u8, value: u8) {
+    write(nes, reg(h, 0x9010), r);
+    write(nes, reg(h, 0x9030), value);
+}
+
+/// bbbradsmith's db_vrc7 (nes-audio-tests): an APU pulse at volume 15 and a VRC7 pseudo-square
+/// at full volume, both at 440 Hz. Measured on Lagrange Point: 11.3 and 10.9 dB louder,
+/// comparing the RMS of the two tones without the start of the note.
+#[test]
+fn pseudo_square_against_an_apu_pulse() {
+    let h = VRC7A;
+    let mut nes = console(h);
+    write(&mut nes, 0x4015, 0x0F);
+    write(&mut nes, 0x4017, 0x40);
+    write(&mut nes, 0x4000, 0xBF);
+    write(&mut nes, 0x4002, 253);
+    write(&mut nes, 0x4003, 0xF0);
+    audio_of_frames(&mut nes, 20);
+    let apu = rms(&audio_of_frames(&mut nes, 100));
+    write(&mut nes, 0x4000, 0x30);
+    write(&mut nes, 0xE000, 0x40);
+    write(&mut nes, 0xE000, 0x00);
+    // Modulator x2 at 50%, full feedback; carrier x1; both sustained, fast attack, no decay.
+    for (reg, v) in [0x22u8, 0x21, 0x20, 0x07, 0xF0, 0xF0, 0x0F, 0x0F].into_iter().enumerate() {
+        opll(&mut nes, h, reg as u8, v);
+    }
+    opll(&mut nes, h, 0x30, 0x00);
+    opll(&mut nes, h, 0x10, (290 & 0xFF) as u8);
+    opll(&mut nes, h, 0x20, (290 >> 8) as u8 | 4 << 1 | 0x10);
+    audio_of_frames(&mut nes, 20);
+    let vrc7 = rms(&audio_of_frames(&mut nes, 100));
+    let db = 20.0 * (vrc7 / apu).log10();
+    assert!((db - 11.1).abs() < 0.3, "{db} dB");
+}
+
+/// Key a note on channel `ch` with instrument `instrument` at full volume.
+fn note(nes: &mut Nes, h: Header, ch: u8, instrument: u8, fnum: u16, block: u8) {
+    opll(nes, h, 0x30 + ch, instrument << 4);
+    opll(nes, h, 0x10 + ch, fnum as u8);
+    opll(nes, h, 0x20 + ch, 0x10 | block << 1 | (fnum >> 8) as u8);
+}
+
+#[test]
+fn channels_are_heard_through_either_board() {
+    for h in [VRC7A, VRC7B, VRC7] {
+        let mut nes = console(h);
+        assert!(rms(&audio_of_frames(&mut nes, 2)) < 1e-6, "{h:?}: silent at power-on");
+        // The flute at about 440 Hz on channel 2.
+        note(&mut nes, h, 2, 4, 290, 4);
+        let on = rms(&audio_of_frames(&mut nes, 10));
+        assert!(on > 0.02, "{h:?}: {on}");
+        // Key-off: the release fades it out.
+        opll(&mut nes, h, 0x22, 0x09);
+        audio_of_frames(&mut nes, 60);
+        let off = rms(&audio_of_frames(&mut nes, 5));
+        assert!(off < on / 100.0, "{h:?}: {off}");
+    }
+}
+
+#[test]
+fn each_board_has_its_own_ports() {
+    // VRC7a: A3 is not connected, so $9008 is the PRG register at $9000.
+    let mut a = console(VRC7A);
+    write(&mut a, 0x9008, 5);
+    assert_eq!(prg_windows(&a)[2], 5);
+    write(&mut a, 0x9010, 0x30);
+    write(&mut a, 0x9030, 0x7F);
+    assert_eq!(board(&a).state().audio.channels[0].instrument, 7);
+    // VRC7b: the other way round.
+    let mut b = console(VRC7B);
+    write(&mut b, 0x9010, 6);
+    assert_eq!(prg_windows(&b)[2], 6);
+    write(&mut b, 0x9008, 0x31);
+    write(&mut b, 0x9028, 0x7F);
+    assert_eq!(board(&b).state().audio.channels[1].instrument, 7);
+    assert_eq!(prg_windows(&b)[2], 6);
+}
+
+#[test]
+fn e000_bit_6_holds_the_audio_in_reset() {
+    let h = VRC7A;
+    let mut nes = console(h);
+    note(&mut nes, h, 0, 4, 290, 4);
+    assert!(rms(&audio_of_frames(&mut nes, 5)) > 0.02);
+    // The other bits of $E000 work as before.
+    write(&mut nes, 0xE000, 0x41);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+    // Silent, with the registers cleared and the ports ignored.
+    note(&mut nes, h, 1, 4, 290, 4);
+    audio_of_frames(&mut nes, 30);
+    assert!(rms(&audio_of_frames(&mut nes, 5)) < 1e-4);
+    let audio = &board(&nes).state().audio;
+    assert!(audio.reset && !audio.channels[0].key && !audio.channels[1].key);
+    write(&mut nes, 0xE000, 0x01);
+    note(&mut nes, h, 1, 4, 290, 4);
+    assert!(rms(&audio_of_frames(&mut nes, 5)) > 0.02);
+}
+
+#[test]
+fn save_state_keeps_the_audio() {
+    let h = VRC7B;
+    let mut nes = console(h);
+    // The custom instrument on one channel, vibrato and tremolo on others.
+    for (reg, v) in [0x61u8, 0x21, 0x1A, 0x07, 0xF2, 0xF4, 0x14, 0x16].into_iter().enumerate() {
+        opll(&mut nes, h, reg as u8, v);
+    }
+    note(&mut nes, h, 0, 0, 0x150, 3);
+    note(&mut nes, h, 3, 10, 0x1C0, 5);
+    note(&mut nes, h, 5, 15, 0x0A0, 2);
+    for _ in 0..3 {
+        nes.run_frame();
+    }
+    for _ in 0..3000 {
+        nes.step();
+    }
+    let state = nes.save_state();
+    let mut loaded = console(h);
+    loaded.load_state(&state).unwrap();
+    assert_eq!(loaded.save_state(), state);
+    loaded.take_audio();
+    for frame in 0..4 {
+        nes.run_frame();
+        loaded.run_frame();
+        assert!(nes.save_state() == loaded.save_state(), "frame {frame}");
+    }
+    assert!(rms(&loaded.take_audio()) > 0.02);
 }

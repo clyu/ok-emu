@@ -29,7 +29,8 @@
 //!
 //! The Namco 163 maps each 1 KiB page of PPU $0000-$2FFF to CHR or CIRAM on its own, so CIRAM
 //! can show up in the pattern tables and CHR in the nametables ([`PagedView`]). It also has
-//! audio channels. The VRC6 can show CHR in the nametables too, and has audio channels.
+//! audio channels. The VRC6 can show CHR in the nametables too, and has audio channels, as
+//! does the VRC7.
 
 pub mod axrom;
 pub mod bandai;
@@ -489,6 +490,7 @@ impl Mapper {
             Mapper::Mmc5(m) => Some(m.audio()),
             Mapper::Namco163(m) => Some(m),
             Mapper::Vrc6(m) => Some(m),
+            Mapper::Vrc7(m) => Some(m),
             _ => None,
         }
     }
@@ -499,6 +501,7 @@ impl Mapper {
             Mapper::Mmc5(m) => Some(m.audio_ref()),
             Mapper::Namco163(m) => Some(m),
             Mapper::Vrc6(m) => Some(m),
+            Mapper::Vrc7(m) => Some(m),
             _ => None,
         }
     }
