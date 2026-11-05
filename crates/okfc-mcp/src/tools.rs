@@ -8,6 +8,7 @@ use okfc_core::apu::namco163::Mixing;
 use okfc_core::apu::vrc7::Operator;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
+use okfc_core::mapper::fme7::{self, LowWindow};
 use okfc_core::mapper::mmc5::PrgWindow;
 use okfc_core::mapper::vrc4::SerialInput;
 use okfc_core::mapper::{Mapper, Mmc5, Nametable, PpuPage};
@@ -383,6 +384,24 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "address": hex8(e.address),
             })));
         }
+        Mapper::Fme7(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000, and what $6000-$7FFF shows.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["prg_6000"] = json!(match x.low_window() {
+                LowWindow::Rom(bank) => format!("rom {bank}"),
+                LowWindow::Ram => "ram".to_string(),
+                LowWindow::Disabled => "ram (disabled)".to_string(),
+            });
+            v["command"] = json!(hex8(s.command));
+            v["chr_registers"] = json!(s.chr_banks);
+            v["irq"] = json!({
+                "counter": x.irq_counter_at(cycles),
+                "counting": s.irq_control & fme7::IRQ_COUNT != 0,
+                "enabled": s.irq_control & fme7::IRQ_ENABLE != 0,
+                "asserted": s.irq_pending,
+            });
+        }
         Mapper::Namco163(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
@@ -627,7 +646,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM, 69 Sunsoft FME-7/5A/5B or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

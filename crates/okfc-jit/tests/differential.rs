@@ -288,6 +288,17 @@ fn mmc2_cart(prg: &[u8], mapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Sunsoft FME-7 (mapper 69) image with 64 KiB of patterned CHR-ROM, and
+/// battery-backed 8 KiB PRG-RAM (like Honoo no Toukyuuji - Dodge Danpei 2) if `ram`.
+fn fme7_cart(prg: &[u8], ram: bool) -> Cartridge {
+    let flags6 = 0x50 | u8::from(ram) << 1;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 8, flags6, 0x48, 0, 0];
+    img.extend_from_slice(&[if ram { 0x70 } else { 0 }, 0, 0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x10000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
 /// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
 fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
@@ -1061,6 +1072,88 @@ fn vrc7_irq_interrupts_compiled_code() {
     }
 }
 
+/// The FME-7's IRQ counter interrupts compiled code running from a ROM bank at $6000: the
+/// handler logs where each IRQ came in and restarts the counter one cycle sooner each time, so
+/// the IRQs sweep over every cycle of the main loop. The handler also switches the CHR bank,
+/// the PRG bank at $8000 and the one at $6000, between two banks with the same code but
+/// different data, which the loop reads.
+#[test]
+fn fme7_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xA2, 0xFF, 0x9A,           // SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40,     // LDA #$40 STA $4017     ; no frame IRQ
+        0xA9, 0x08, 0x8D, 0x00, 0x80,     // LDA #8 STA $8000
+        0xA9, 0x02, 0x8D, 0x00, 0xA0,     // LDA #2 STA $A000       ; ROM bank 2 at $6000
+        0xA9, 0x0F, 0x8D, 0x00, 0x80,     // LDA #$F STA $8000
+        0xA9, 0x00, 0x8D, 0x00, 0xA0,     // LDA #0 STA $A000       ; counter high byte
+        0xA9, 0x0D, 0x8D, 0x00, 0x80,     // LDA #$D STA $8000
+        0xA9, 0x81, 0x8D, 0x00, 0xA0,     // LDA #$81 STA $A000     ; count, IRQ enabled
+        0xA0, 0x00, 0x58,                 // LDY #0 CLI
+        0x4C, 0x00, 0x60,                 // JMP $6000
+    ];
+    #[rustfmt::skip]
+    let main = [
+        0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // INC $10 LDA $10 ADC $11
+        0x85, 0x11, 0x45, 0x10, 0x0A,     // STA $11 EOR $10 ASL A
+        0x85, 0x12, 0xAD, 0x00, 0x80,     // STA $12 LDA $8000
+        0x85, 0x13, 0xAD, 0x00, 0x61,     // STA $13 LDA $6100
+        0x85, 0x14, 0xAD, 0x00, 0xC0,     // STA $14 LDA $C000
+        0x85, 0x15, 0x4C, 0x00, 0x60,     // STA $15 JMP $6000
+    ];
+    let irq = 0xE000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, 0x8A, 0x48,                 // PHA TXA PHA
+        0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X        ; return address low
+        0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+        0xA9, 0x0E, 0x8D, 0x00, 0x80,     // LDA #$E STA $8000
+        0x98, 0x29, 0x3F, 0x49, 0xFF,     // TYA AND #$3F EOR #$FF
+        0x8D, 0x00, 0xA0,                 // STA $A000              ; 256 - Y & $3F cycles
+        0xA9, 0x0F, 0x8D, 0x00, 0x80,     // LDA #$F STA $8000
+        0xA9, 0x00, 0x8D, 0x00, 0xA0,     // LDA #0 STA $A000
+        0xA9, 0x0D, 0x8D, 0x00, 0x80,     // LDA #$D STA $8000
+        0xA9, 0x81, 0x8D, 0x00, 0xA0,     // LDA #$81 STA $A000     ; acknowledge
+        0xA9, 0x09, 0x8D, 0x00, 0x80,     // LDA #9 STA $8000
+        0x98, 0x29, 0x07, 0x8D, 0x00, 0xA0, // TYA AND #7 STA $A000 ; PRG bank at $8000
+        0xA9, 0x08, 0x8D, 0x00, 0x80,     // LDA #8 STA $8000
+        0x98, 0x29, 0x01, 0x09, 0x02,     // TYA AND #1 ORA #2
+        0x8D, 0x00, 0xA0,                 // STA $A000              ; bank 2 or 3 at $6000
+        0xA9, 0x00, 0x8D, 0x00, 0x80,     // LDA #0 STA $8000
+        0x98, 0x8D, 0x00, 0xA0,           // TYA STA $A000          ; CHR bank
+        0x68, 0xAA, 0x68,                 // PLA TAX PLA
+    ]);
+    let rti = 0xE000 + code.len() as u16;
+    code.push(0x40);
+    let mut prg = vec![0xEA; 0x10000];
+    for bank in 0..8 {
+        prg[bank * 0x2000] = bank as u8;
+    }
+    for bank in [2, 3] {
+        prg[bank * 0x2000..][..main.len()].copy_from_slice(&main);
+        prg[bank * 0x2000 + 0x100] = 0xB0 + bank as u8;
+    }
+    let last = prg.len() - 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    let ([rti_lo, rti_hi], [irq_lo, irq_hi]) = (rti.to_le_bytes(), irq.to_le_bytes());
+    let end = prg.len();
+    prg[end - 6..].copy_from_slice(&[rti_lo, rti_hi, 0x00, 0xE0, irq_lo, irq_hi]);
+    let cart = fme7_cart(&prg, false);
+    let s = lockstep(&cart, 6, |_| 0, "FME-7 IRQ");
+    assert!(s.dispatches > 1000, "{s:?}");
+    // The log saw every instruction boundary of the loop, and the loop ran from both banks.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+    assert!(entries.len() >= 10, "{entries:02X?}");
+    assert!(entries.iter().all(|&e| e < main.len() as u8), "{entries:02X?}");
+}
+
 /// A program that copies `routine` to RAM at `at`, sets S to `s` and runs the routine with
 /// X = 0. The routine ends with JMP $9000, where X is stored to $0300.
 fn ram_routine_cart(at: u16, s: u8, routine: &[u8]) -> Cartridge {
@@ -1544,6 +1637,29 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&vrc7_cart(&prg, submapper), 4, |f| (f as u8).wrapping_mul(37), "random VRC7 program");
+    }
+
+    /// Random programs on a 64 KiB FME-7 board: stray writes select commands and run them,
+    /// which switch PRG and CHR banks, the mirroring and what $6000 shows (ROM, PRG-RAM or open
+    /// bus), and program the IRQ.
+    #[test]
+    fn random_fme7_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xE000u16..0xFFF0,
+        ram in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        lockstep(&fme7_cart(&prg, ram), 4, |f| (f as u8).wrapping_mul(37), "random FME-7 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).
