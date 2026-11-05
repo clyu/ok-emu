@@ -49,9 +49,12 @@ pub const ATTR_READ: u8 = 1;
 /// Attribute bit: the page can be written through the fast path.
 pub const ATTR_WRITE: u8 = 2;
 
-/// Number of address-space windows (see the module documentation). Games cycle through a
-/// handful of bank layouts; each window costs 256 KiB of address space and nothing else.
-pub const WINDOWS: usize = 16;
+/// Number of address-space windows (see the module documentation); each costs 256 KiB of
+/// address space and nothing else. Games that switch 16 KiB as two 8 KiB banks pass through a
+/// layout between the two writes, which depends on the bank they leave: Teenage Mutant Ninja
+/// Turtles and Wai Wai World 2 (VRC4) cycle through some 60 and 90 layouts. With 16 windows,
+/// they remapped about 20 times a frame, which cost them 30% of their run time.
+pub const WINDOWS: usize = 64;
 
 /// Regions of the backing store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -154,6 +157,9 @@ pub struct Arena {
     /// sized guard.
     reservation: Reservation,
     windows: Box<[Window; WINDOWS]>,
+    /// [`layout_key`] of each window's tags, to find a layout without comparing the tags of
+    /// every window.
+    keys: Box<[u64; WINDOWS]>,
     /// The window in use and its host address.
     current: usize,
     base: *mut u8,
@@ -180,6 +186,12 @@ pub struct Arena {
 // SAFETY: the arena exclusively owns its mappings; raw pointers are never shared outside it
 // except as addresses handed to code running on the thread that owns the arena.
 unsafe impl Send for Arena {}
+
+/// A hash of a window's page tags: windows with different keys hold different layouts (equal
+/// keys still need the tags compared).
+fn layout_key(tags: &[u32; GUEST_PAGES]) -> u64 {
+    tags.iter().fold(0, |h, &t| (h.rotate_left(5) ^ u64::from(t)).wrapping_mul(0x517C_C1B7_2722_0A95))
+}
 
 fn pad_to_page(len: usize) -> usize {
     len.div_ceil(GUEST_PAGE_SIZE) * GUEST_PAGE_SIZE
@@ -217,6 +229,7 @@ impl Arena {
             backing,
             base: reservation.as_ptr(),
             reservation,
+            keys: Box::new([layout_key(&window.tags); WINDOWS]),
             windows: Box::new(std::array::from_fn(|_| window.clone())),
             current: 0,
             clock: 0,
@@ -377,7 +390,8 @@ impl Arena {
             desired[page] = effective(page, &self.logical[page]);
         }
         let tags = desired.map(|d| d.tag());
-        let index = match self.windows.iter().position(|w| w.tags == tags) {
+        let key = layout_key(&tags);
+        let index = match (0..WINDOWS).find(|&w| self.keys[w] == key && self.windows[w].tags == tags) {
             Some(index) => index,
             None => {
                 let victim = (0..WINDOWS)
@@ -439,6 +453,7 @@ impl Arena {
             }
             i = j;
         }
+        self.keys[index] = layout_key(&held.tags);
         Ok(())
     }
 
