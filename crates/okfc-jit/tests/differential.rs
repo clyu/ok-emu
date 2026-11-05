@@ -230,6 +230,32 @@ fn namco163_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 VRC2 or VRC4 image (mapper 21, 22, 23 or 25, and its submapper) with 64 KiB of
+/// patterned CHR-ROM; `ram` is header byte 10 (PRG-RAM and PRG-NVRAM sizes).
+fn vrc4_cart(prg: &[u8], mapper: u8, submapper: u8, ram: u8) -> Cartridge {
+    let (flags6, flags7) = ((mapper & 0x0F) << 4 | u8::from(ram >= 0x10) << 1, mapper & 0xF0 | 0x08);
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 8, flags6, flags7, submapper << 4, 0, ram];
+    img.resize(16, 0);
+    img.extend_from_slice(prg);
+    img.extend((0..0x10000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// Where a VRC2 or VRC4 board has the chip's register `addr` ($x000-$x003): the CPU address
+/// lines that drive the chip's A0 and A1 (the lower ones without a submapper).
+fn vrc4_reg(mapper: u8, submapper: u8, addr: u16) -> [u8; 2] {
+    let higher = submapper == 2 || submapper == 4;
+    let (a0, a1) = match (mapper, higher) {
+        (21, false) => (1, 2),
+        (21, true) => (6, 7),
+        (23, false) => (0, 1),
+        (23, true) => (2, 3),
+        (22 | 25, false) => (1, 0),
+        _ => (3, 2),
+    };
+    (addr & 0xF000 | (addr & 1) << a0 | (addr >> 1 & 1) << a1).to_le_bytes()
+}
+
 /// A NES 2.0 VRC6 image (mapper 24, or 26 with A0 and A1 swapped) with 64 KiB of patterned
 /// CHR-ROM and battery-backed 8 KiB PRG-RAM.
 fn vrc6_cart(prg: &[u8], mapper: u8) -> Cartridge {
@@ -722,6 +748,83 @@ fn namco163_irq_interrupts_compiled_code() {
     }
 }
 
+/// The VRC4's IRQ counter in cycle mode interrupts compiled code: the handler logs where each
+/// IRQ came in and restarts the counter one cycle sooner each time, so the IRQs sweep over
+/// every cycle of the main loop. The handler also switches PRG and CHR banks, swap mode and
+/// PRG-RAM, which the loop reads and writes.
+#[test]
+fn vrc4_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    // Wai Wai World 2, Crisis Force and Gradius II, and an image without a submapper.
+    for (mapper, submapper, ram) in [(21u8, 1u8, 0x00u8), (23, 2, 0x05), (25, 1, 0x05), (25, 0, 0x70)] {
+        let reg = |addr: u16| vrc4_reg(mapper, submapper, addr);
+        let ([r9002_lo, r9002_hi], [f000_lo, f000_hi], [f001_lo, f001_hi]) = (reg(0x9002), reg(0xF000), reg(0xF001));
+        let ([f002_lo, f002_hi], [f003_lo, f003_hi], [b001_lo, b001_hi]) = (reg(0xF002), reg(0xF003), reg(0xB001));
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x78, 0xA2, 0xFF, 0x9A,           // SEI LDX #$FF TXS
+            0xA9, 0x40, 0x8D, 0x17, 0x40,     // LDA #$40 STA $4017     ; no frame IRQ
+            0xA9, 0x01, 0x8D, r9002_lo, r9002_hi, // LDA #1 STA $9002   ; PRG-RAM on
+            0xA9, 0x00, 0x8D, f000_lo, f000_hi, // LDA #0 STA $F000    ; latch
+            0x8D, f001_lo, f001_hi,           // STA $F001
+            0xA9, 0x07, 0x8D, f002_lo, f002_hi, // LDA #7 STA $F002    ; cycle mode, enabled
+            0xA0, 0x00, 0x58,                 // LDY #0 CLI
+        ];
+        let main = 0xE000 + code.len() as u16;
+        let [main_lo, main_hi] = main.to_le_bytes();
+        #[rustfmt::skip]
+        code.extend([
+            0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // INC $10 LDA $10 ADC $11
+            0x85, 0x11, 0x45, 0x10, 0x0A,     // STA $11 EOR $10 ASL A
+            0x85, 0x12, 0xAD, 0x00, 0xA0,     // STA $12 LDA $A000
+            0x85, 0x13, 0xAD, 0x10, 0x68,     // STA $13 LDA $6810
+            0x85, 0x14, 0x8D, 0x10, 0x68,     // STA $14 STA $6810
+            0xAD, 0x00, 0xC0, 0x85, 0x15,     // LDA $C000 STA $15
+            0x4C, main_lo, main_hi,           // JMP main
+        ]);
+        let irq = 0xE000 + code.len() as u16;
+        #[rustfmt::skip]
+        code.extend([
+            0x48, 0x8A, 0x48,                 // PHA TXA PHA
+            0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X        ; return address low
+            0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+            0x98, 0x29, 0x3F,                 // TYA AND #$3F
+            0x8D, f000_lo, f000_hi,           // STA $F000              ; 256 - Y & $3F cycles
+            0x4A, 0x4A, 0x4A, 0x4A,           // LSR LSR LSR LSR
+            0x8D, f001_lo, f001_hi,           // STA $F001
+            0xA9, 0x07, 0x8D, f002_lo, f002_hi, // LDA #7 STA $F002    ; reload, acknowledge
+            0x8D, f003_lo, f003_hi,           // STA $F003              ; acknowledge again
+            0x98, 0x29, 0x07, 0x8D, 0x00, 0xA0, // TYA AND #7 STA $A000 ; PRG bank at $A000
+            0x98, 0x8D, 0x00, 0xB0,           // TYA STA $B000          ; CHR bank
+            0x8D, b001_lo, b001_hi,           // STA $B001
+            0x29, 0x03,                       // AND #3
+            0x8D, r9002_lo, r9002_hi,         // STA $9002              ; PRG-RAM, swap mode
+            0x68, 0xAA, 0x68,                 // PLA TAX PLA
+        ]);
+        let rti = 0xE000 + code.len() as u16;
+        code.push(0x40);
+        let mut prg = vec![0xEA; 0x10000];
+        let last = prg.len() - 0x2000;
+        prg[last..last + code.len()].copy_from_slice(&code);
+        let ([rti_lo, rti_hi], [irq_lo, irq_hi]) = (rti.to_le_bytes(), irq.to_le_bytes());
+        let end = prg.len();
+        prg[end - 6..].copy_from_slice(&[rti_lo, rti_hi, 0x00, 0xE0, irq_lo, irq_hi]);
+        let cart = vrc4_cart(&prg, mapper, submapper, ram);
+        let what = format!("VRC4 IRQ, mapper {mapper}.{submapper}");
+        let s = lockstep(&cart, 6, |_| 0, &what);
+        assert!(s.dispatches > 1000, "{s:?}");
+        // The log saw every instruction boundary of the loop.
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..6 {
+            nes.run_frame();
+        }
+        let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+        assert!(entries.len() >= 10, "{what}: {entries:02X?}");
+    }
+}
+
 /// The VRC6's IRQ counter in cycle mode interrupts compiled code: the handler logs where each
 /// IRQ came in and restarts the counter one cycle sooner each time, so the IRQs sweep over
 /// every cycle of the main loop. The handler also switches PRG and CHR banks and turns PRG-RAM
@@ -1197,6 +1300,34 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&namco163_cart(&prg, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Namco 163 program");
+    }
+
+    /// Random programs on a 64 KiB VRC2 or VRC4 board: stray writes switch PRG and CHR banks,
+    /// the mirroring, swap mode and PRG-RAM, program the IRQ and toggle the VRC2's latch, which
+    /// stray reads see.
+    #[test]
+    fn random_vrc4_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xE000u16..0xFFF0,
+        mapper in prop_oneof![Just(21u8), Just(22), Just(23), Just(25)],
+        submapper in 0u8..5,
+        ram in prop_oneof![Just(0u8), Just(0x05), Just(0x70)],
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        // Mapper 22 has no submappers.
+        let submapper = if mapper == 22 { 0 } else { submapper };
+        let cart = vrc4_cart(&prg, mapper, submapper, ram);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random VRC2/VRC4 program");
     }
 
     /// Random programs on a 64 KiB VRC6 board: stray writes switch PRG and CHR banks, the PPU

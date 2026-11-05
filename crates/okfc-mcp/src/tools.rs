@@ -9,6 +9,7 @@ use okfc_core::apu::vrc7::Operator;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
 use okfc_core::mapper::mmc5::PrgWindow;
+use okfc_core::mapper::vrc4::SerialInput;
 use okfc_core::mapper::{Mapper, Mmc5, Nametable, PpuPage};
 use okfc_emu::views::{self, Image};
 use okfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, Until};
@@ -422,6 +423,36 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 },
             });
         }
+        Mapper::Vrc4(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
+            // The CHR registers ($B000-$E003), and the 1 KiB bank each window shows (VRC2a
+            // halves the register).
+            v["chr_registers"] = json!(s.chr_registers.map(hex16));
+            v["chr_banks"] = json!((0..8).map(|w| x.chr_bank(w)).collect::<Vec<_>>());
+            // Bit 0 of reads at $6000-$6FFF: the latch, or 0 where the board grounds it (VRC2a).
+            match x.serial_input() {
+                SerialInput::None => {}
+                SerialInput::Latch => v["bit0_at_6000"] = json!(s.latch),
+                SerialInput::Ground => v["bit0_at_6000"] = json!(0),
+            }
+            if !x.is_vrc2() {
+                // $9002: bit 0 PRG-RAM enabled, bit 1 swap mode.
+                v["prg_mode"] = json!(hex8(s.prg_mode));
+                let irq = s.irq.at(cycles);
+                v["irq"] = json!({
+                    "latch": irq.latch,
+                    "counter": irq.counter,
+                    "prescaler": irq.prescaler,
+                    "mode": if irq.cycle_mode { "cycle" } else { "scanline" },
+                    "enabled": irq.enabled,
+                    "enabled_after_ack": irq.enable_after_ack,
+                    "asserted": irq.pending,
+                });
+            }
+        }
         Mapper::Vrc6(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
@@ -586,7 +617,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco 163, 24/26 VRC6, 66 GxROM or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

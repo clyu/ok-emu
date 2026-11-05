@@ -36,7 +36,7 @@ SUITES=(
 # Suites without the $6000 result protocol. They are only used for equivalence tests
 # (JIT vs interpreter, fast vs dot-by-dot PPU) and land in visual/. Only images for supported
 # mappers (0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco
-# 163, 24/26 VRC6, 66 GxROM, 85 VRC7) are kept.
+# 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM, 85 VRC7) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -76,7 +76,7 @@ for suite in "${VISUAL[@]}"; do
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
     case $mapper in
-      0 | 1 | 2 | 3 | 4 | 5 | 7 | 16 | 19 | 24 | 26 | 66 | 85) cp "$rom" "$DEST/visual/$suite/" ;;
+      0 | 1 | 2 | 3 | 4 | 5 | 7 | 16 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 66 | 85) cp "$rom" "$DEST/visual/$suite/" ;;
     esac
   done
 done
