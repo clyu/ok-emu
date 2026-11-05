@@ -18,7 +18,8 @@
 //! the PPU makes those reads through its fetch functions (`LineFetch` in the batched
 //! renderer), and predicts its line-counting IRQ as well ([`Ppu::scanline_irq_time`]). The
 //! Namco 163 can show the PPU's own nametable RAM in the pattern tables, so the PPU reads its
-//! pattern tables with that RAM at hand.
+//! pattern tables with that RAM at hand. The MMC2 and MMC4 switch CHR banks when the PPU
+//! fetches certain tiles, so their pattern reads go through the board one by one.
 //!
 //! Reference: <https://www.nesdev.org/wiki/PPU_rendering>, <https://www.nesdev.org/wiki/PPU_scrolling>
 
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use self::compose::{LINE_TILE_BYTES, LineTiles, Shown, compose_line};
 use crate::clock::TimingParams;
-use crate::mapper::{A12Forecast, ChrView, Mapper, Mmc5, Nametable, PagedView, ScanlineForecast};
+use crate::mapper::{A12Forecast, ChrView, Mapper, Mmc2, Mmc5, Nametable, PagedView, ScanlineForecast};
 
 /// Visible width in pixels.
 pub const WIDTH: usize = 256;
@@ -578,6 +579,49 @@ impl LineFetch for PagedFetch<'_> {
     #[inline(always)]
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.0.read(vram, addr)
+    }
+}
+
+/// Reads on the MMC2 and MMC4, whose pattern reads switch CHR banks ([`Mmc2::ppu_read`]): they
+/// go through the board one by one, in the order of dot-by-dot rendering, so that each sees
+/// the latches as the reads before it left them. Nametables stay put during the line.
+struct LatchFetch<'a> {
+    board: &'a mut Mmc2,
+    /// Offset into `vram` of each of the four nametables.
+    nametables: [usize; 4],
+}
+
+impl LatchFetch<'_> {
+    #[inline(always)]
+    fn nametable(&self, vram: &[u8], addr: u16) -> u8 {
+        vram[self.nametables[usize::from(addr >> 10) & 3] + usize::from(addr & 0x03FF)]
+    }
+}
+
+impl LineFetch for LatchFetch<'_> {
+    #[inline(always)]
+    fn nt(&mut self, vram: &[u8], addr: u16, _tile: u8) -> u8 {
+        self.nametable(vram, addr)
+    }
+
+    #[inline(always)]
+    fn at(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.nametable(vram, addr)
+    }
+
+    #[inline(always)]
+    fn bg(&mut self, _vram: &[u8], addr: u16) -> u8 {
+        self.board.ppu_read(addr)
+    }
+
+    #[inline(always)]
+    fn sprite(&mut self, _vram: &[u8], addr: u16) -> u8 {
+        self.board.ppu_read(addr)
+    }
+
+    #[inline(always)]
+    fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
+        self.nametable(vram, addr)
     }
 }
 
@@ -1200,10 +1244,11 @@ impl Ppu {
     }
 
     /// A sprite pattern byte as the sprite fetch will read it. The MMC5 fetches sprites from
-    /// banks of their own, so all its pixels count as opaque.
+    /// banks of their own, and the latches of the MMC2 and MMC4 may switch banks before the
+    /// fetch, so all their pixels count as opaque.
     fn sprite_pattern_peek(&self, mapper: &Mapper, addr: u16) -> u8 {
         match mapper {
-            Mapper::Mmc5(_) => 0xFF,
+            Mapper::Mmc5(_) | Mapper::Mmc2(_) => 0xFF,
             _ => self.peek_vram(mapper, addr),
         }
     }
@@ -1462,12 +1507,16 @@ impl Ppu {
                         Nametable::Ciram(page) => usize::from(page) * 0x400,
                         Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
                     });
-                    let chr = mapper.chr_view();
-                    let fetch = PlainFetch { background: chr, sprites: chr, nametables };
-                    let (sprite_a12, _) = self.render_line(fetch, line, visible, prerender);
-                    if mapper.watches_a12() {
-                        // Nothing else in the line depends on the board's IRQ state.
-                        self.drive_a12_line(mapper, sprite_a12);
+                    if let Mapper::Mmc2(board) = mapper {
+                        self.render_line(LatchFetch { board, nametables }, line, visible, prerender);
+                    } else {
+                        let chr = mapper.chr_view();
+                        let fetch = PlainFetch { background: chr, sprites: chr, nametables };
+                        let (sprite_a12, _) = self.render_line(fetch, line, visible, prerender);
+                        if mapper.watches_a12() {
+                            // Nothing else in the line depends on the board's IRQ state.
+                            self.drive_a12_line(mapper, sprite_a12);
+                        }
                     }
                 }
             } else if visible {
@@ -1676,8 +1725,18 @@ impl Ppu {
                 Nametable::Ciram(page) => usize::from(page) * 0x400,
                 Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
             });
-            let chr = mapper.chr_view();
-            self.render_span(PlainFetch { background: chr, sprites: chr, nametables }, line, visible, prerender, end);
+            if let Mapper::Mmc2(board) = mapper {
+                self.render_span(LatchFetch { board, nametables }, line, visible, prerender, end);
+            } else {
+                let chr = mapper.chr_view();
+                self.render_span(
+                    PlainFetch { background: chr, sprites: chr, nametables },
+                    line,
+                    visible,
+                    prerender,
+                    end,
+                );
+            }
         }
         if mapper.watches_a12() {
             self.drive_a12_span(mapper, start, end);

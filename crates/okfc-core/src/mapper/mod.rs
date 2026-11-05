@@ -31,6 +31,9 @@
 //! can show up in the pattern tables and CHR in the nametables ([`PagedView`]). It also has
 //! audio channels. The VRC6 can show CHR in the nametables too, and has audio channels, as
 //! does the VRC7.
+//!
+//! The MMC2 and MMC4 switch CHR banks on pattern reads themselves ([`Mmc2::ppu_read`]), so the
+//! PPU reads their pattern tables through the board, fetch by fetch.
 
 pub mod axrom;
 pub mod bandai;
@@ -39,6 +42,7 @@ pub mod common;
 pub mod eeprom;
 pub mod gxrom;
 pub mod mmc1;
+pub mod mmc2;
 pub mod mmc3;
 pub mod mmc5;
 pub mod namco163;
@@ -65,6 +69,7 @@ pub use bandai::Bandai;
 pub use cnrom::Cnrom;
 pub use gxrom::Gxrom;
 pub use mmc1::Mmc1;
+pub use mmc2::Mmc2;
 pub use mmc3::Mmc3;
 pub use mmc5::Mmc5;
 pub use namco163::Namco163;
@@ -105,6 +110,7 @@ pub enum MapperSnapshot {
     Vrc6 { state: Box<vrc6::Vrc6State>, chr_ram: Option<Vec<u8>> },
     Vrc7 { state: Box<vrc7::Vrc7State>, chr_ram: Option<Vec<u8>> },
     Vrc4 { state: vrc4::Vrc4State, chr_ram: Option<Vec<u8>> },
+    Mmc2 { state: mmc2::Mmc2State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -206,6 +212,8 @@ impl PagedView<'_> {
 pub enum Mapper {
     Nrom(Nrom),
     Mmc1(Mmc1),
+    /// The MMC4 too.
+    Mmc2(Mmc2),
     Uxrom(Uxrom),
     Cnrom(Cnrom),
     Axrom(Axrom),
@@ -226,6 +234,7 @@ macro_rules! dispatch {
         match $self {
             Mapper::Nrom($m) => $body,
             Mapper::Mmc1($m) => $body,
+            Mapper::Mmc2($m) => $body,
             Mapper::Uxrom($m) => $body,
             Mapper::Cnrom($m) => $body,
             Mapper::Axrom($m) => $body,
@@ -252,6 +261,7 @@ impl Mapper {
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
+            9 | 10 => Ok(Mapper::Mmc2(Mmc2::new(cart)?)),
             16 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             21 | 22 | 23 | 25 => Ok(Mapper::Vrc4(Vrc4::new(cart)?)),
@@ -321,7 +331,8 @@ impl Mapper {
     }
 
     /// PPU pattern-table read ($0000–$1FFF). The Namco 163 can show CIRAM there, which only
-    /// the PPU can read ([`Namco163::pattern_read`]); these read CHR.
+    /// the PPU can read ([`Namco163::pattern_read`]); these read CHR. On the MMC2 and MMC4 the
+    /// read switches CHR banks ([`Mmc2::ppu_read`]).
     pub fn ppu_read(&mut self, addr: u16) -> u8 {
         dispatch!(self, m => m.ppu_read(addr))
     }
@@ -332,8 +343,10 @@ impl Mapper {
     /// have no side effects, and their CHR banks only change on CPU writes (A12 only clocks
     /// the MMC3's IRQ counter). The batched scanline renderer, during which the CPU does not
     /// run, relies on this. The MMC5, whose banks depend on what is fetched, renders through
-    /// its own fetch functions instead; for it this is the view of $2007 accesses. The Namco
-    /// 163 renders through [`Mapper::paged_view`] while CIRAM shows in its pattern tables.
+    /// its own fetch functions instead; for it this is the view of $2007 accesses. So do the
+    /// MMC2 and MMC4, whose pattern reads switch banks; for them it is only valid until the
+    /// next one. The Namco 163 renders through [`Mapper::paged_view`] while CIRAM shows in its
+    /// pattern tables.
     #[inline]
     pub fn chr_view(&self) -> ChrView<'_> {
         dispatch!(self, m => m.chr_view())
@@ -437,6 +450,7 @@ impl Mapper {
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
         match self {
             Mapper::Mmc1(m) => m.write_reaches_ppu(addr, value),
+            Mapper::Mmc2(m) => m.write_reaches_ppu(addr),
             Mapper::Cnrom(m) => m.write_reaches_ppu(addr),
             Mapper::Axrom(m) => m.write_reaches_ppu(addr, value),
             Mapper::Gxrom(m) => m.write_reaches_ppu(addr),

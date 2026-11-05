@@ -290,6 +290,16 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
             v["prg_ram_bank"] = json!(x.prg_ram_bank());
         }
+        Mapper::Mmc2(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            // The 4 KiB CHR banks of each pattern table for latch $FD and $FE ($B000-$E000),
+            // the latches, and the banks they now select.
+            v["chr_registers"] = json!({ "0000": s.chr_banks[0], "1000": s.chr_banks[1] });
+            v["latches"] = json!(s.latches.map(hex8));
+            v["chr_banks"] = json!([x.chr_bank(0), x.chr_bank(1)]);
+        }
         Mapper::Uxrom(u) => v["prg_bank_8000"] = json!(u.bank()),
         // 8 KiB bank shown at PPU $0000-$1FFF.
         Mapper::Cnrom(c) => v["chr_bank"] = json!(c.bank()),
@@ -617,7 +627,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
