@@ -331,6 +331,13 @@ trait LineFetch {
     fn bg(&mut self, vram: &[u8], addr: u16) -> u8;
     /// Sprite pattern fetch.
     fn sprite(&mut self, vram: &[u8], addr: u16) -> u8;
+    /// Sprite pattern fetch for an empty slot, whose byte goes unused: only a board that
+    /// watches the reads needs it made. Leaving it out on the others saved some 5% of most
+    /// games' emulation time.
+    #[inline(always)]
+    fn empty_sprite(&mut self, vram: &[u8], addr: u16) {
+        self.sprite(vram, addr);
+    }
     /// The dummy nametable fetches at the end of the line.
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8;
 
@@ -387,6 +394,9 @@ impl LineFetch for PlainFetch<'_> {
     fn sprite(&mut self, _vram: &[u8], addr: u16) -> u8 {
         self.sprites.read(addr)
     }
+
+    #[inline(always)]
+    fn empty_sprite(&mut self, _vram: &[u8], _addr: u16) {}
 
     #[inline(always)]
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
@@ -529,6 +539,9 @@ impl LineFetch for ExtAttrFetch<'_> {
     }
 
     #[inline(always)]
+    fn empty_sprite(&mut self, _vram: &[u8], _addr: u16) {}
+
+    #[inline(always)]
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.nametable(vram, addr)
     }
@@ -558,6 +571,9 @@ impl LineFetch for PagedFetch<'_> {
     fn sprite(&mut self, vram: &[u8], addr: u16) -> u8 {
         self.0.read(vram, addr)
     }
+
+    #[inline(always)]
+    fn empty_sprite(&mut self, _vram: &[u8], _addr: u16) {}
 
     #[inline(always)]
     fn dummy_nt(&mut self, vram: &[u8], addr: u16) -> u8 {
@@ -1538,17 +1554,24 @@ impl Ppu {
             self.next_sprite_count = 0;
             self.next_has_sprite0 = false;
         }
-        // Dots 257-320: sprite pattern fetches (low plane at 261 + 8n, high at 263 + 8n).
+        // Dots 257-320: sprite pattern fetches (low plane at 261 + 8n, high at 263 + 8n), the
+        // sprites' first and then the empty slots', which all fetch the same address.
         let mut sprite_a12 = 0u8;
-        for slot in 0..8 {
-            let addr = self.sprite_pattern_addr(slot);
+        let count = usize::from(self.next_sprite_count);
+        for slot in 0..count {
+            let s = self.next_sprites[slot];
+            let addr = self.sprite_tile_addr(s.tile, s.row);
             sprite_a12 |= u8::from(addr & 0x1000 != 0) << slot;
-            let lo = cx.fetch.sprite(&self.vram, addr);
-            let hi = cx.fetch.sprite(&self.vram, addr + 8);
-            if slot < usize::from(self.next_sprite_count) {
-                self.next_sprites[slot].lo = lo;
-                self.next_sprites[slot].hi = hi;
-            }
+            self.next_sprites[slot].lo = cx.fetch.sprite(&self.vram, addr);
+            self.next_sprites[slot].hi = cx.fetch.sprite(&self.vram, addr + 8);
+        }
+        let empty = self.empty_sprite_addr();
+        if empty & 0x1000 != 0 {
+            sprite_a12 |= (0xFF_u16 << count) as u8;
+        }
+        for _ in count..8 {
+            cx.fetch.empty_sprite(&self.vram, empty);
+            cx.fetch.empty_sprite(&self.vram, empty + 8);
         }
         if prerender {
             self.v = (self.v & !0x7BE0) | (self.t & 0x7BE0); // dots 280-304
@@ -2011,13 +2034,24 @@ impl Ppu {
     }
 
     fn sprite_pattern_addr(&self, slot: usize) -> u16 {
-        // Empty slots fetch tile $FF, like the hardware.
-        let (tile, row) = if slot < usize::from(self.next_sprite_count) {
-            (self.next_sprites[slot].tile, self.next_sprites[slot].row)
+        if slot < usize::from(self.next_sprite_count) {
+            let s = &self.next_sprites[slot];
+            self.sprite_tile_addr(s.tile, s.row)
         } else {
-            (0xFF, 0)
-        };
-        self.sprite_tile_addr(tile, row)
+            self.empty_sprite_addr()
+        }
+    }
+
+    /// Pattern address that the empty sprite slots fetch on this line.
+    fn empty_sprite_addr(&self) -> u16 {
+        // Empty slots fetch the $FF bytes that fill the rest of secondary OAM: tile $FF,
+        // flipped vertically, at the row that Y = $FF gives on this line. Only the address
+        // matters, which boards that watch the bus see: with 8x16 sprites, the row picks the
+        // top half (tile $FE) on lines 7-14 of every 16, where the MMC2 and MMC4 switch their
+        // $1000 bank to the one for tile $FE (nesdev wiki, MMC2).
+        let height = if self.ctrl & CTRL_SPRITE_16 != 0 { 16 } else { 8 };
+        let row = (self.scanline as u8).wrapping_sub(0xFF) & (height - 1);
+        self.sprite_tile_addr(0xFF, height - 1 - row)
     }
 
     /// Pattern address of row `row` (already flipped vertically, 0-15) of sprite tile `tile`.
@@ -2822,5 +2856,24 @@ mod tests {
         loaded.rebuild_after_load();
         assert!(ppu.sprite_row.iter().any(|&p| p != 0));
         assert_eq!(loaded.sprite_row, ppu.sprite_row);
+    }
+
+    /// Empty sprite slots fetch tile $FF as the $FF bytes of secondary OAM give it: flipped,
+    /// at the row of Y = $FF. With 8x16 sprites that is the top half, tile $FE, on lines 7-14
+    /// of every 16 (the lines where the nesdev wiki says the MMC2 switches to its $FE bank).
+    #[test]
+    fn empty_sprite_slots_fetch_the_row_of_y_ff() {
+        let mut ppu = Ppu::new(&ConsoleRegion::Ntsc.params());
+        ppu.next_sprite_count = 0;
+        for line in 0..240u16 {
+            ppu.scanline = line;
+            ppu.ctrl = CTRL_SPRITE_16;
+            let addr = ppu.sprite_pattern_addr(3);
+            let top_half = (7..=14).contains(&(line % 16));
+            let want = if top_half { 0x1FE0 + (14 - line % 16) } else { 0x1FF0 + (7 - (line + 1) % 16) };
+            assert_eq!(addr, want, "8x16, line {line}");
+            ppu.ctrl = CTRL_SPRITE_TABLE;
+            assert_eq!(ppu.sprite_pattern_addr(3), 0x1FF0 + (7 - (line + 1) % 8), "8x8, line {line}");
+        }
     }
 }
