@@ -6,7 +6,8 @@
 //! PRG-ROM. Everything else is handed to the cycle-exact interpreter:
 //!
 //! * instructions whose static operand address is in $2000–$5FFF (PPU/APU/IO/expansion),
-//!   or that write to PRG-ROM (mapper registers),
+//!   or that write to PRG-ROM (mapper registers), except absolute-mode reads of $2002 (see
+//!   below),
 //! * indexed instructions whose dummy read could land in $2000–$5FFF,
 //! * instructions that change the I flag or take interrupts (CLI, SEI, PLP, RTI, BRK),
 //!   JAM, and the unstable unofficial opcodes,
@@ -23,6 +24,12 @@
 //! Loops that wait for a $2002 flag start with an instruction the interpreter must run, but
 //! once they settle, their iterations change nothing but the time: the dispatcher skips those
 //! up to the next possible flag change instead (see [`poll_loop`]).
+//!
+//! Loops that do more while they wait, such as counting down a timeout in RAM, cannot be
+//! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
+//! after it see the same value and change nothing either, until the flags may change. Compiled
+//! code then takes that value from the context ([`MemClass::Status`]) instead of leaving every
+//! read to the interpreter.
 
 use okfc_core::arena::{Arena, GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::disasm::Decoded;
@@ -50,6 +57,10 @@ pub enum MemClass {
     Ram,
     /// May hit a protected page: emitted as a backpatchable fastmem site.
     Fastmem,
+    /// An absolute-mode read of a $2002 mirror. Compiled code takes its value from the
+    /// context, where the dispatcher puts it after a read that changed nothing, if it comes
+    /// before the flags may change; otherwise it leaves the read to the interpreter.
+    Status,
 }
 
 /// One decoded instruction.
@@ -103,6 +114,10 @@ pub struct BlockIr {
 }
 
 /// Static address classes.
+fn is_status(addr: u16) -> bool {
+    (0x2000..0x4000).contains(&addr) && addr & 7 == 2
+}
+
 fn is_io(addr: u16) -> bool {
     (0x2000..0x6000).contains(&addr)
 }
@@ -140,6 +155,8 @@ fn classify(d: &Decoded) -> Option<MemClass> {
             let a = d.op16();
             if a < 0x2000 {
                 Some(MemClass::Ram)
+            } else if is_status(a) && d.info.access == Access::Read {
+                Some(MemClass::Status)
             } else if is_io(a) || (write && a >= 0x8000) {
                 None
             } else {
@@ -271,9 +288,9 @@ pub struct PollLoop {
 /// Longest polling loop recognised, in instructions.
 const MAX_POLL_INSNS: u8 = 6;
 
-/// CPU cycle of an iteration of a [`PollLoop`] (counted from 0) in which it reads $2002: the
-/// last cycle of the absolute-mode read that starts it.
-pub const POLL_READ_CYCLE: u64 = 3;
+/// CPU cycle of an absolute-mode read instruction (counted from 0) in which it reads its
+/// operand: the last. A [`PollLoop`] starts with one, and so do [`MemClass::Status`] reads.
+pub const STATUS_READ_CYCLE: u64 = 3;
 
 /// Recognise a loop at `pc` in PRG-ROM that does nothing but poll $2002: an absolute-mode
 /// read of a $2002 mirror, then instructions that only use registers, immediate operands and
@@ -284,7 +301,8 @@ pub const POLL_READ_CYCLE: u64 = 3;
 /// Once an iteration leaves the registers as they were and its read of $2002 changes
 /// nothing, the following iterations do exactly the same until the flags may change, so the
 /// dispatcher skips them. That only needs the loop to read nothing else with side effects and
-/// to write nothing; the dispatcher checks the rest.
+/// to write nothing; the dispatcher checks the rest. Such a loop is not compiled: compiled
+/// code would run every iteration.
 pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
     use Mnemonic::*;
     if arena.resolve(pc)?.0 != Region::PrgRom {
@@ -305,9 +323,7 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
         let m = d.info.mnemonic;
         let reads = d.info.access == Access::Read;
         let ok = match d.info.mode {
-            AddrMode::Abs if n == 0 => {
-                reads && !matches!(m, JMP | JSR) && (0x2000..0x4000).contains(&d.op16()) && d.op16() & 7 == 2
-            }
+            AddrMode::Abs if n == 0 => classify(&d) == Some(MemClass::Status),
             _ if n == 0 => false,
             AddrMode::Rel => {
                 return (d.branch_target() == pc)
@@ -396,7 +412,10 @@ mod tests {
         let cases: &[(&[u8], Option<MemClass>)] = &[
             (&[0xA5, 0x10], Some(MemClass::Ram)),           // LDA zp
             (&[0xAD, 0x00, 0x03], Some(MemClass::Ram)),     // LDA $0300
-            (&[0xAD, 0x02, 0x20], None),                    // LDA $2002
+            (&[0xAD, 0x02, 0x20], Some(MemClass::Status)),  // LDA $2002
+            (&[0x2C, 0x0A, 0x3F], Some(MemClass::Status)),  // BIT $3F0A (a mirror)
+            (&[0xAD, 0x07, 0x20], None),                    // LDA $2007
+            (&[0xEE, 0x02, 0x20], None),                    // INC $2002 writes
             (&[0xAD, 0x00, 0x80], Some(MemClass::Fastmem)), // LDA $8000
             (&[0x8D, 0x00, 0x80], None),                    // STA $8000 (mapper)
             (&[0x8D, 0x00, 0x60], Some(MemClass::Fastmem)), // STA $6000

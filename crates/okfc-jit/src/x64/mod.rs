@@ -11,7 +11,7 @@ use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::CpuBus;
 
 use crate::ctx::{ExitReason, JitCtx};
-use crate::frontend::{BlockKey, POLL_READ_CYCLE, PollLoop, build_block, poll_loop};
+use crate::frontend::{BlockKey, PollLoop, STATUS_READ_CYCLE, build_block, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
 use code::CodeMemory;
 use emit::{Env, LinkSite, emit_block, emit_globals};
@@ -81,6 +81,9 @@ pub struct X64Jit {
     fast_table: Box<[FastEntry]>,
     binding: Option<Binding>,
     ctx: Box<JitCtx>,
+    /// The read of $2002 that compiled code left to the interpreter last, if nothing has been
+    /// interpreted since (see [`X64Jit::interpret_status`]).
+    status_pc: Option<u16>,
     stats: JitStats,
 }
 
@@ -115,6 +118,7 @@ impl X64Jit {
             fast_table: vec![FastEntry::EMPTY; 0x10000].into_boxed_slice(),
             binding: None,
             ctx: Box::default(),
+            status_pc: None,
             stats: JitStats::default(),
         })
     }
@@ -173,6 +177,22 @@ impl X64Jit {
     fn interpret(&mut self, nes: &mut Nes) {
         nes.step();
         self.stats.interpreted += 1;
+        // Anything but a read of $2002 that changes nothing may change what reads see.
+        self.ctx.status_until = 0;
+        self.status_pc = None;
+    }
+
+    /// Forget the value of reads of $2002 that compiled code may take from the context (see
+    /// [`X64Jit::interpret_status`]): the console may have changed since the last slice.
+    /// Every run of slices starts with this, and nothing else may touch the console until the
+    /// run ends.
+    pub fn forget_status(&mut self) {
+        self.ctx.status_until = 0;
+    }
+
+    /// Does compiled code take the value of reads of $2002 from the context?
+    pub fn status_known(&self) -> bool {
+        self.ctx.status_until != 0
     }
 
     /// One dispatcher slice.
@@ -247,6 +267,7 @@ impl X64Jit {
 
         match reason {
             ExitReason::Budget | ExitReason::Interpret => self.interpret(nes),
+            ExitReason::Status => self.interpret_status(nes),
             ExitReason::Link => {
                 if self.config.chaining {
                     let id = self.ctx.exit_id;
@@ -260,6 +281,39 @@ impl X64Jit {
                 self.invalidate_at(nes, pc);
             }
         }
+    }
+
+    /// Interpret the read of $2002 at the PC, which compiled code left to the interpreter. If it
+    /// changed nothing, the reads after it see the same value and change nothing either until
+    /// the flags may change, provided that nothing else touches the PPU in between (see
+    /// [`okfc_core::system::SysBus::status_steady_until`]). Compiled code then takes the value
+    /// from the context instead of exiting for each of them, until something is interpreted.
+    ///
+    /// Loops that wait for a flag while counting down a timeout run in compiled code this way,
+    /// where they would otherwise exit to the interpreter in every iteration. Most reads of
+    /// $2002, though, come before writes to $2005 or $2006, which make the next read find
+    /// nothing again: only a read that comes round again with nothing interpreted since, as in
+    /// such loops, is checked.
+    #[inline(never)]
+    fn interpret_status(&mut self, nes: &mut Nes) {
+        let (pc, before) = (nes.cpu.pc, nes.bus.ppu.status_read_state());
+        if self.status_pc != Some(pc) {
+            self.interpret(nes);
+            self.status_pc = Some(pc);
+            return;
+        }
+        self.interpret(nes);
+        // The read is an absolute-mode instruction; anything else (an interrupt) ran instead.
+        if nes.cpu.pc != pc.wrapping_add(3)
+            || nes.bus.watch.is_some()
+            || nes.bus.frame_done
+            || nes.bus.ppu.status_read_state() != before
+        {
+            return;
+        }
+        let Some(until) = nes.bus.status_steady_until() else { return };
+        self.ctx.status_until = until;
+        self.ctx.status_value = u32::from(nes.bus.ppu.peek_register(2));
     }
 
     /// Run an iteration of the $2002 polling loop `l` at the PC through the interpreter. If it
@@ -286,9 +340,9 @@ impl X64Jit {
         let Some(steady) = nes.bus.status_steady_until() else { return };
         let now = nes.cycles();
         let period = now - start;
-        // Iteration i (from 0) reads $2002 in cycle now + i * period + POLL_READ_CYCLE, and
+        // Iteration i (from 0) reads $2002 in cycle now + i * period + STATUS_READ_CYCLE, and
         // the event comes at the end of cycle `deadline - 1`.
-        let before_flags = steady.saturating_sub(now + POLL_READ_CYCLE).div_ceil(period);
+        let before_flags = steady.saturating_sub(now + STATUS_READ_CYCLE).div_ceil(period);
         let before_event = (nes.bus.next_event_cycle() - 1 - now) / period;
         let skip = before_flags.min(before_event);
         nes.bus.clock.cpu_cycles += skip * period;
@@ -309,7 +363,9 @@ impl X64Jit {
         let found = match self.blocks.get(&key) {
             Some(&cached) => cached,
             None => {
-                let compiled = self.compile(nes, pc);
+                // Polling loops are skipped rather than compiled (see `poll`).
+                let polls = region == Region::PrgRom && poll_loop(&nes.bus.arena, pc).is_some();
+                let compiled = if polls { None } else { self.compile(nes, pc) };
                 // Writable memory can change; don't remember "uncompilable" for it.
                 if compiled.is_some() || region == Region::PrgRom {
                     self.blocks.insert(key, compiled);

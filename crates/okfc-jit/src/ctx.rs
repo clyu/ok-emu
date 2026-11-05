@@ -16,6 +16,9 @@ pub enum ExitReason {
     Lookup = 3,
     /// A self-checking block found its code modified.
     SelfModified = 4,
+    /// The read of $2002 at `exit_pc` must be executed by the interpreter: no read is known to
+    /// change nothing, or this one may see other flags (see [`JitCtx::status_until`]).
+    Status = 5,
 }
 
 impl ExitReason {
@@ -25,7 +28,8 @@ impl ExitReason {
             1 => ExitReason::Interpret,
             2 => ExitReason::Link,
             3 => ExitReason::Lookup,
-            _ => ExitReason::SelfModified,
+            4 => ExitReason::SelfModified,
+            _ => ExitReason::Status,
         }
     }
 }
@@ -55,7 +59,11 @@ pub struct JitCtx {
     pub reason: u32,
     /// Value of the last CPU bus cycle (the open-bus value seen by the next fetch).
     pub open_bus: u32,
-    pub _pad2: u32,
+    /// What reads of $2002 before [`JitCtx::status_until`] return.
+    pub status_value: u32,
+    /// Reads of $2002 in a CPU cycle before this one return [`JitCtx::status_value`] and
+    /// change nothing (0: no read is known to); later ones are left to the interpreter.
+    pub status_until: u64,
 }
 
 /// Field offsets for the code generator.
@@ -74,4 +82,6 @@ pub mod off {
     pub const EXIT_ID: i32 = offset_of!(JitCtx, exit_id) as i32;
     pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
     pub const OPEN_BUS: i32 = offset_of!(JitCtx, open_bus) as i32;
+    pub const STATUS_UNTIL: i32 = offset_of!(JitCtx, status_until) as i32;
+    pub const STATUS_VALUE: i32 = offset_of!(JitCtx, status_value) as i32;
 }

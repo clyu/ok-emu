@@ -31,7 +31,7 @@ use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT};
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
 use crate::ctx::{ExitReason, off};
-use crate::frontend::{BlockEnd, BlockIr, Insn, MemClass};
+use crate::frontend::{BlockEnd, BlockIr, Insn, MemClass, STATUS_READ_CYCLE};
 
 type Asm = VecAssembler<X64Relocation>;
 
@@ -422,6 +422,21 @@ impl Emitter<'_> {
         self.cold.push(Cold::Thunk { label, end, site: start, store, pc: insn.pc(), insns, cycles });
     }
 
+    /// Load the value of a read of $2002 into eax: the one the dispatcher put in the context,
+    /// if the read comes before the flags may change. Otherwise exit to have the interpreter
+    /// read it.
+    fn status_read(&mut self, insn: &Insn, insns: u32, cycles: u32) {
+        let late = self.new_cold_exit(ExitReason::Status, insn.pc(), insns, cycles);
+        let read_cycle = (u64::from(cycles) + STATUS_READ_CYCLE) as i32;
+        asm!(self.ops ; lea rax, [r13 + read_cycle]);
+        self.align_jump(13);
+        asm!(self.ops
+            ; cmp rax, QWORD [r14 + off::STATUS_UNTIL]
+            ; jae =>late
+            ; mov eax, DWORD [r14 + off::STATUS_VALUE]
+        );
+    }
+
     /// Load the operand into eax.
     fn load(&mut self, loc: Loc, insn: &Insn, insns: u32, cycles: u32) {
         match (loc, insn.mem) {
@@ -454,6 +469,8 @@ impl Emitter<'_> {
             Access::Read => {
                 if d.info.mode == AddrMode::Imm {
                     asm!(self.ops ; mov eax, i32::from(d.op8()));
+                } else if insn.mem == MemClass::Status {
+                    self.status_read(insn, index, cycles);
                 } else {
                     let (loc, pen) = self.address(insn, d.info.page_penalty);
                     self.load(loc, insn, index, cycles);
@@ -927,6 +944,7 @@ mod tests {
             (0x8030, &[0x60]),                                           // RTS
             (0x8040, &[0x6C, 0x00, 0x03]),                               // JMP ($0300)
             (0x8050, &[0x91, 0x10, 0x4C, 0x50, 0x80]),                   // STA ($10),Y JMP
+            (0x8060, &[0xE8, 0xAD, 0x02, 0x20, 0x10, 0xFA]),             // INX LDA $2002 BPL
         ];
         for &(pc, code) in programs {
             for (i, &b) in code.iter().enumerate() {

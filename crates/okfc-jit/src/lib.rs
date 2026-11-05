@@ -114,26 +114,57 @@ impl Jit {
     /// Run until the current frame completes.
     pub fn run_frame(&mut self, nes: &mut Nes) {
         nes.bus.frame_done = false;
+        self.begin();
         while !nes.bus.frame_done {
-            self.step(nes);
+            self.slice(nes);
         }
     }
 
     /// Run until at least `cycles` CPU cycles have elapsed in total. Slices may end well past
     /// it: a skipped polling loop runs up to the next event.
     pub fn run_until_cycle(&mut self, nes: &mut Nes, cycles: u64) {
+        self.begin();
         while nes.cycles() < cycles {
-            self.step(nes);
+            self.slice(nes);
         }
     }
 
     /// Execute one dispatcher slice: a chain of compiled blocks, one interpreted instruction,
-    /// or an iteration of a $2002 polling loop and the identical iterations after it.
+    /// or an iteration of a $2002 polling loop and the identical iterations after it. After a
+    /// read of $2002 that changed nothing, slices go on until something else is interpreted:
+    /// compiled code may repeat the read until then (see [`frontend::MemClass::Status`]).
     pub fn step(&mut self, nes: &mut Nes) {
+        self.begin();
+        self.slice(nes);
+        while self.status_known() {
+            self.slice(nes);
+        }
+    }
+
+    /// Start a run of slices. Compiled code may repeat a read of $2002 that the slice before
+    /// found to change nothing, which only holds while nothing else changes the console: the
+    /// run ends before the caller gets it back.
+    fn begin(&mut self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        self.inner.forget_status();
+    }
+
+    fn slice(&mut self, nes: &mut Nes) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.step(nes);
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
         nes.step();
+    }
+
+    fn status_known(&self) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            self.inner.status_known()
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            false
+        }
     }
 
     /// Drop all compiled code.

@@ -1075,6 +1075,65 @@ fn polling_loops_are_skipped_exactly() {
     }
 }
 
+/// A loop that waits for sprite 0 while it counts down a 16-bit timeout in RAM, which the JIT
+/// cannot skip: once a read of $2002 has changed nothing, compiled code repeats it until the
+/// flag may change. Through a mirror, with NMIs off and on, and with timeouts that run out
+/// before the hit in some frames.
+#[test]
+fn polling_loops_that_count_run_compiled() {
+    if !Jit::supported() {
+        return;
+    }
+    for ctrl in [0x00, 0x80] {
+        let mut prg = vec![0xEA; 0x8000];
+        #[rustfmt::skip]
+        let code = [
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,     // 8000 SEI CLD LDX #$FF TXS
+            0x2C, 0x02, 0x20,                 // 8005 BIT $2002
+            0x2C, 0x02, 0x20, 0x10, 0xFB,     // 8008 BIT $2002 BPL 8008
+            0x2C, 0x02, 0x20, 0x10, 0xFB,     // 800D BIT $2002 BPL 800D
+            0xA9, 0x00, 0x8D, 0x03, 0x20,     // 8012 LDA #0 STA $2003
+            0xA9, 0x40, 0x8D, 0x04, 0x20,     // 8017 sprite 0: Y $40
+            0xA9, 0x01, 0x8D, 0x04, 0x20,     // 801C tile 1
+            0xA9, 0x00, 0x8D, 0x04, 0x20,     // 8021 attributes 0
+            0xA9, 0x80, 0x8D, 0x04, 0x20,     // 8026 X $80
+            0xA9, 0x1E, 0x8D, 0x01, 0x20,     // 802B LDA #$1E STA $2001
+            0xA9, ctrl, 0x8D, 0x00, 0x20,     // 8030 LDA #ctrl STA $2000
+            0xAD, 0x02, 0x20, 0x29, 0x40,     // 8035 LDA $2002 AND #$40
+            0xD0, 0xF9,                       // 803A BNE 8035      ; until sprite 0 clears
+            0xA5, 0x10, 0x29, 0x03, 0x85, 0x13, // 803C LDA $10 AND #3 STA $13
+            0xA9, 0x00, 0x85, 0x12,           // 8042 LDA #0 STA $12 ; timeout $13 * 256
+            0xC6, 0x12, 0xD0, 0x04,           // 8046 DEC $12 BNE 804E
+            0xC6, 0x13, 0xF0, 0x0A,           // 804A DEC $13 BEQ 8058
+            0x2C, 0xFA, 0x3F, 0x50, 0xF3,     // 804E BIT $3FFA BVC 8046 ; until it hits
+            0xE6, 0x10, 0x4C, 0x35, 0x80,     // 8053 INC $10 JMP 8035
+            0xE6, 0x14, 0xE6, 0x10,           // 8058 INC $14 INC $10 ; timed out
+            0x4C, 0x35, 0x80,                 // 805C JMP 8035
+            0xEA,                             // 805F
+            0xE6, 0x11, 0x40,                 // 8060 NMI: INC $11 RTI
+        ];
+        prg[..code.len()].copy_from_slice(&code);
+        prg[0x7FFA..].copy_from_slice(&[0x60, 0x80, 0x00, 0x80, 0x60, 0x80]);
+        let cart = cart_from_prg(&prg);
+        let what = format!("counting polling loop, $2000 = {ctrl:02X}");
+        let s = lockstep(&cart, 20, |_| 0, &what);
+        // Each wait takes hundreds of reads, and compiled code does nearly all of them.
+        assert!(s.interpreted < 2000, "{what}: {s:?}");
+        // Compared after every step, as `okfc lockstep` does to find where the engines part:
+        // steps go on through the reads that compiled code repeats.
+        let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
+        let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+        for frame in 0..20 {
+            if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
+                panic!("{what}, step by step: frame {frame}: {e}");
+            }
+        }
+        assert!(jit.stats().interpreted < 2000, "{what}, step by step: {:?}", jit.stats());
+        let (loops, timeouts) = (nes.bus.peek(0x10), nes.bus.peek(0x14));
+        assert!(timeouts > 0 && loops - timeouts > 10, "{what}: {loops} waits, {timeouts} timed out");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
 
