@@ -33,8 +33,25 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
     measure play, record a movie (F6, or `okfc run <rom> --headless --record <file> --press
     ...`) and pass it with `--play`.
   - It reports wall, user and system time. Single runs vary by a few percent, so compare the
-    fastest of several (`--repeat`), or `perf stat -e cycles:u`, and copy each build's binary
-    aside, as the next build replaces `target/release/okfc`.
+    fastest of several (`--repeat`), or `perf stat -e cycles:u,cycles:k`, and copy each
+    build's binary aside, as the next build replaces `target/release/okfc`. Cycles leave out
+    the time okfc waits for the CPU. Count the kernel's too: bank switches that rebuild a
+    fastmem window call `mmap`, and fastmem accesses fault into a signal handler, so a change
+    can show mostly there (keeping 64 fastmem windows cut one game's cycles by 36%, 29 points
+    of it in the kernel).
+  - `scripts/bench-compare.py --old <okfc> --new <okfc> --rom-path <dir>` compares two builds
+    over every `.nes` in a directory. It counts `okfc bench` under `perf stat` with the builds
+    taking turns, keeps each build's fewest cycles of `--repeat` runs, and reports the change
+    in cycles, split into user space and kernel, and in user-space instructions, marking ROMs
+    that take more than `--threshold` (3%) more cycles; its docstring explains why. It needs
+    `kernel.perf_event_paranoid` at most 1, runs from power-on only, and leaves save files
+    alone, so the user's ROM directory will do.
+    - Cycles still double while another program runs on the other hardware thread of okfc's
+      core, and the fewest of several runs only gets past load that comes and goes: run
+      nothing heavy alongside, such as a build.
+    - Its results vary by a percent or two, so measure a marked ROM again before believing
+      it. Instructions barely vary: a change in user cycles without one in instructions comes
+      from caches, branch prediction or code alignment, or from noise.
 - Equivalence of builds: `okfc run <rom> --headless --hash [--play <movie>] [--frames N]`
   prints hashes of every frame's picture and audio. A change that must not alter emulation,
   such as an optimization, has to leave them unchanged on several ROMs and movies; the JIT

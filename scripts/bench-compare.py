@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Compare the emulation speed of two okfc builds over every ROM in a directory.
+
+Usage:
+    bench-compare.py --old OLD_OKFC --new NEW_OKFC --rom-path DIR
+                     [--repeat N] [--threshold PERCENT]
+
+Each ROM (*.nes directly in DIR) is benchmarked with `okfc bench ROM` under `perf stat`, which
+counts the CPU cycles that okfc spends in user space and in the kernel, and its instructions
+in user space. The builds take turns, one run at a time and N runs each, and each keeps its
+run with the fewest cycles. The report lists those cycle counts, their change, split into
+the parts from user space and from the kernel (in percent of the old build's cycles, so that
+the parts add up), and the change in instructions. It marks the ROMs whose new build takes
+more cycles by more than the threshold as possible regressions, and its last row gives the
+geometric mean of the changes in cycles and instructions and the plain mean of the parts.
+
+Why it runs this way:
+  * Wall time grows whenever another program takes okfc's CPU for a while and when a laptop
+    lowers its clock as it heats up. Cycles leave out the time okfc waits for the CPU, and as
+    cycles rather than seconds they hardly depend on the clock, so the runs need no pause in
+    between to let the CPU cool down.
+  * The kernel does part of okfc's work: bank switches that rebuild a fastmem window call
+    mmap, and the JIT's fastmem accesses fault into a signal handler. Counting user space
+    alone would miss a change that moves work there.
+  * Cycles still grow while another program runs on the other hardware thread of the same
+    core, which shares the core with okfc: a busy loop there doubled them, while one on okfc's
+    own CPU or on another core changed them by 1% at most. Such load comes and goes, so each
+    build keeps its run with the fewest cycles, which the load disturbed least, and the builds
+    take turns so that lasting load falls on both alike.
+  * Instructions in user space do not change with load at all (those in the kernel do), but
+    leave out what makes the same instructions slower or faster, such as cache misses, branch
+    mispredictions and code alignment. A change in user cycles without one in instructions
+    comes from those, or from noise.
+  * Each run is a process of its own, so the counts include starting okfc and loading the ROM,
+    some 25M cycles, half of them in the kernel: 1-3% of what a game's 3000 frames take, by
+    which a change in emulation shows smaller than it is.
+
+Even so, cycle counts vary by a percent or two, so treat a marked ROM as a candidate and
+measure it again. perf has to be installed and allowed to count the user-space and kernel
+events of one's own processes (kernel.perf_event_paranoid at most 1). `okfc bench` neither
+reads nor writes save files, cheats or states, so DIR can be the directory the ROMs are
+played from.
+
+Copy each build's binary aside before building the next one, as every build replaces
+target/release/okfc.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+# The line `okfc bench` ends its report with, e.g.
+# "frames    : 3000 in 0.384 s (7805.2 fps)": without it, the run did not finish.
+FRAMES_LINE = re.compile(r"^frames\s*:\s*\d+ in ", re.MULTILINE)
+EVENTS = ("cycles:u", "cycles:k", "instructions:u")
+
+
+@dataclass
+class Counts:
+    user: int  # cycles in user space
+    kernel: int  # cycles in the kernel
+    instructions: int  # in user space
+
+    @property
+    def cycles(self) -> int:
+        return self.user + self.kernel
+
+
+def perf_stat(cmd: list[str], log: Path) -> tuple[subprocess.CompletedProcess[str], Counts | None]:
+    """Run cmd under `perf stat`; return it and its counts, if perf wrote them."""
+    perf = ["perf", "stat", "--field-separator=,", f"--event={','.join(EVENTS)}"]
+    # The counts of an earlier run must not pass for those of one that perf did not count.
+    log.unlink(missing_ok=True)
+    proc = subprocess.run(
+        perf + [f"--output={log}", "--", *cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    counts: dict[str, int] = {}
+    text = log.read_text() if log.exists() else ""
+    for line in text.splitlines():
+        # value,unit,event,...; the value is "<not counted>" or "<not supported>" when perf has
+        # none. On CPUs with two kinds of cores, the event comes once per kind of core, as
+        # e.g. "cpu_core/cycles:u/".
+        fields = line.split(",")
+        if line.startswith("#") or len(fields) < 3 or not fields[0].isdigit():
+            continue
+        for event in EVENTS:
+            if event in fields[2]:
+                counts[event] = counts.get(event, 0) + int(fields[0])
+    if not all(event in counts for event in EVENTS):
+        return proc, None
+    return proc, Counts(counts["cycles:u"], counts["cycles:k"], counts["instructions:u"])
+
+
+def bench(okfc: Path, rom: Path, log: Path) -> Counts | str:
+    """Count one run of `okfc bench`; return the counts, or why there are none."""
+    try:
+        proc, counts = perf_stat([str(okfc), "bench", str(rom)], log)
+    except OSError as e:
+        return str(e)
+    if proc.returncode != 0 or FRAMES_LINE.search(proc.stdout) is None:
+        lines = proc.stdout.strip().splitlines()
+        return lines[-1] if lines else f"exit status {proc.returncode}"
+    if counts is None:
+        return f"perf counted no {' or '.join(EVENTS)}"
+    return counts
+
+
+@dataclass
+class Result:
+    """The run of one build on one ROM with the fewest cycles, or why a run failed."""
+
+    best: Counts | None = None
+    error: str | None = None
+
+    def add(self, run: Counts | str) -> None:
+        if isinstance(run, str):
+            self.error = run
+        elif self.best is None or run.cycles < self.best.cycles:
+            self.best = run
+
+    def text(self) -> str:
+        return f"{self.best.cycles / 1e6:.1f}" if self.best and not self.error else "error"
+
+
+@dataclass
+class Change:
+    """How the new build's counts differ from the old one's, as fractions."""
+
+    cycles: float  # new / old - 1
+    user: float  # the part of `cycles` from user space: change in user cycles / old cycles
+    kernel: float  # the part from the kernel, so that user + kernel == cycles
+    instructions: float  # new / old - 1
+
+    def columns(self) -> tuple[float, float, float, float]:
+        return (self.cycles, self.user, self.kernel, self.instructions)
+
+
+COLUMNS = ("cycles", "user", "kernel", "insns")
+
+
+def change(old: Result, new: Result) -> Change | None:
+    if old.error or new.error or old.best is None or new.best is None:
+        return None
+    o, n = old.best, new.best
+    return Change(
+        cycles=n.cycles / o.cycles - 1,
+        user=(n.user - o.user) / o.cycles,
+        kernel=(n.kernel - o.kernel) / o.cycles,
+        instructions=n.instructions / o.instructions - 1,
+    )
+
+
+def percent(fraction: float) -> str:
+    return f"{fraction * 100:>+7.2f}%"
+
+
+def report(rows: list[tuple[str, Result, Result]], threshold: float) -> None:
+    color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+    red, green, reset = ("\033[1;31m", "\033[32m", "\033[0m") if color else ("", "", "")
+    width = max([len("ROM")] + [len(name) for name, _, _ in rows])
+    head = f"{'ROM':<{width}}  {'old Mcycles':>11}  {'new Mcycles':>11}"
+    print(head + "".join(f"  {name:>8}" for name in COLUMNS))
+    changes = []
+    regressions = 0
+    for name, old, new in rows:
+        line = f"{name:<{width}}  {old.text():>11}  {new.text():>11}"
+        c = change(old, new)
+        if c is None:
+            sides = (("old", old), ("new", new))
+            errors = "; ".join(f"{which}: {r.error}" for which, r in sides if r.error)
+            print(f"{red}{line}  {errors}{reset}")
+            continue
+        changes.append(c)
+        line += "".join(f"  {percent(x)}" for x in c.columns())
+        if c.cycles > threshold / 100:
+            regressions += 1
+            print(f"{red}{line}  <- regression?{reset}")
+        elif c.cycles < -threshold / 100:
+            print(f"{green}{line}{reset}")
+        else:
+            print(line)
+    if changes:
+
+        def geometric(xs: list[float]) -> float:
+            return math.exp(sum(math.log1p(x) for x in xs) / len(xs)) - 1
+
+        means = (
+            geometric([c.cycles for c in changes]),
+            sum(c.user for c in changes) / len(changes),
+            sum(c.kernel for c in changes) / len(changes),
+            geometric([c.instructions for c in changes]),
+        )
+        label = f"{'mean':<{width}}  {'':>11}  {'':>11}"
+        print(label + "".join(f"  {percent(x)}" for x in means))
+    print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Compare the emulation speed of two okfc builds over the ROMs in a directory."
+    )
+    parser.add_argument("--old", type=Path, required=True, help="okfc binary to compare against")
+    parser.add_argument("--new", type=Path, required=True, help="okfc binary under test")
+    parser.add_argument("--rom-path", type=Path, required=True, help="directory of .nes files")
+    parser.add_argument(
+        "--repeat", type=int, default=5, help="runs per build and ROM, one at a time (default 5)"
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=3.0,
+        help="mark ROMs that take more cycles by more than this many percent (default 3)",
+    )
+    args = parser.parse_args()
+
+    for which in ("old", "new"):
+        path = getattr(args, which)
+        if not (path.is_file() and os.access(path, os.X_OK)):
+            parser.error(f"--{which}: {path} is not an executable file")
+    if not args.rom_path.is_dir():
+        parser.error(f"--rom-path: {args.rom_path} is not a directory")
+    if args.repeat < 1:
+        parser.error("--repeat must be at least 1")
+    roms = [p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() == ".nes"]
+    roms.sort(key=lambda p: p.name.lower())
+    if not roms:
+        parser.error(f"--rom-path: no .nes files in {args.rom_path}")
+
+    with tempfile.TemporaryDirectory(prefix="bench-compare-") as tmp:
+        log = Path(tmp) / "perf.csv"
+        # Find out now rather than once for every ROM when perf cannot count here.
+        try:
+            proc, counts = perf_stat(["true"], log)
+        except OSError as e:
+            parser.error(f"cannot run perf: {e}")
+        if counts is None:
+            lines = proc.stdout.strip().splitlines()
+            why = lines[-1] if lines else f"no {' or '.join(EVENTS)}"
+            parser.error(
+                "perf stat cannot count cycles in user space and the kernel"
+                f" (kernel.perf_event_paranoid must be at most 1): {why}"
+            )
+
+        print(f"old: {args.old}")
+        print(f"new: {args.new}")
+        print(f"{len(roms)} ROMs, fewest cycles of {args.repeat} runs per build")
+        print(flush=True)
+
+        rows: list[tuple[str, Result, Result]] = []
+        try:
+            for i, rom in enumerate(roms, 1):
+                old, new = Result(), Result()
+                for turn in range(args.repeat):
+                    # Alternate which build goes first: the second run of a turn took about
+                    # 0.2% more cycles even when both were the same build.
+                    builds = [(args.old, old), (args.new, new)]
+                    for okfc, result in builds if turn % 2 == 0 else reversed(builds):
+                        # A build that failed on this ROM fails again: emulation is
+                        # deterministic.
+                        if result.error is None:
+                            result.add(bench(okfc, rom, log))
+                c = change(old, new)
+                shown = f" Mcycles ({percent(c.cycles).strip()} cycles)" if c else ""
+                progress = f"[{i}/{len(roms)}] {rom.name}: old {old.text()}, new {new.text()}"
+                print(f"{progress}{shown}", file=sys.stderr)
+                rows.append((rom.name, old, new))
+        except KeyboardInterrupt:
+            print("interrupted; ROMs measured so far:", file=sys.stderr)
+            if rows:
+                print()
+                report(rows, args.threshold)
+            return 130
+    print()
+    report(rows, args.threshold)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
