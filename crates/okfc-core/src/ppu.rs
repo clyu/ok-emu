@@ -53,6 +53,17 @@ const MASK_SPRITE_LEFT: u8 = 0x04;
 const MASK_BG: u8 = 0x08;
 const MASK_SPRITES: u8 = 0x10;
 
+/// Palette RAM at power-on. Real PPUs come up with arbitrary contents, which games see while
+/// rendering is off: the screen then shows the colour at $3F00. Zeroes made that colour $00,
+/// a light grey, for as long as a game runs before writing its palette (Lagrange Point tests
+/// its PRG-RAM for over a second first). These values were read from a console by blargg's
+/// power-up palette test, which makes $3F00 a dark green; the mirrored entries $10, $14, $18
+/// and $1C equal $00, $04, $08 and $0C, as the shared RAM requires.
+const POWER_UP_PALETTE: [u8; 32] = [
+    0x09, 0x01, 0x00, 0x01, 0x00, 0x02, 0x02, 0x0D, 0x08, 0x10, 0x08, 0x24, 0x00, 0x00, 0x04, 0x2C, //
+    0x09, 0x01, 0x34, 0x03, 0x00, 0x04, 0x00, 0x14, 0x08, 0x3A, 0x00, 0x02, 0x00, 0x20, 0x2C, 0x08,
+];
+
 /// What a fetch of a rendered scanline puts on the PPU address bus, as far as address line
 /// A12 is concerned.
 #[derive(Debug, Clone, Copy)]
@@ -824,7 +835,7 @@ impl Ppu {
             nmi_output: false,
             frame_ready: false,
             vram: vec![0; 0x1000].into_boxed_slice(),
-            palette: [0; 32],
+            palette: POWER_UP_PALETTE,
             oam: vec![0; 256].into_boxed_slice(),
             bg: BgPipeline::default(),
             line_sprites: [SpriteSlot::default(); 8],
@@ -2706,6 +2717,21 @@ mod tests {
         assert_eq!(palette_index(0x3F14), 0x04);
         assert_eq!(palette_index(0x3F11), 0x11);
         assert_eq!(palette_index(0x3F2C), 0x0C);
+    }
+
+    /// With rendering off from power-on, the first frame shows the power-up colour at $3F00.
+    #[test]
+    fn power_up_frame_shows_the_power_up_backdrop() {
+        let timing = ConsoleRegion::Ntsc.params();
+        let mut ppu = Ppu::new(&timing);
+        let mut m = mapper();
+        while !ppu.frame_ready {
+            let t = ppu.next_event_time();
+            ppu.run_until(t, &mut m);
+        }
+        let backdrop = ppu.finish_color(POWER_UP_PALETTE[0]);
+        assert_eq!(backdrop, 0x09);
+        assert!(ppu.frame_buffer().iter().all(|&p| p == backdrop));
     }
 
     #[test]
