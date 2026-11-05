@@ -21,6 +21,9 @@
 //!
 //! Generated code never calls back into Rust. Anything with side effects is left to the
 //! interpreter, so the only ways out of a block are its exits and the global exit routine.
+//!
+//! No jump (with the compare or test fused with it) crosses or ends at a 32-byte boundary,
+//! except jumps to the exit routine (see [`align_jump`]).
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
@@ -128,7 +131,7 @@ pub fn emit_globals(base: usize) -> Globals {
         ; mov DWORD [r14 + off::Y], ebp
         ; mov DWORD [r14 + off::S], esi
     );
-    emit_materialize_p(&mut ops, false);
+    emit_materialize_p(&mut ops, base, false);
     asm!(ops
         ; mov DWORD [r14 + off::P], ecx
         ; mov QWORD [r14 + off::CYCLES], r13
@@ -144,8 +147,9 @@ pub fn emit_globals(base: usize) -> Globals {
     Globals { code: ops.finalize().expect("global routines assemble"), enter, exit }
 }
 
-/// Rebuild the 6502 status byte into ecx (clobbers edx). I and D come from `ctx.p`.
-fn emit_materialize_p(ops: &mut Asm, brk: bool) {
+/// Rebuild the 6502 status byte into ecx (clobbers edx). I and D come from `ctx.p`. `base` is
+/// the host address of `ops`.
+fn emit_materialize_p(ops: &mut Asm, base: usize, brk: bool) {
     let fixed = if brk { 0x30 } else { 0x20 };
     asm!(ops
         ; mov ecx, DWORD [r14 + off::P]
@@ -155,15 +159,61 @@ fn emit_materialize_p(ops: &mut Asm, brk: bool) {
         ; mov edx, r9d
         ; shl edx, 6
         ; or ecx, edx
+    );
+    align_jump(ops, base, 9);
+    asm!(ops
         ; test dil, dil
         ; jnz >nonzero
         ; or ecx, 0x02
         ; nonzero:
+    );
+    align_jump(ops, base, 12);
+    asm!(ops
         ; test edi, 0x180
         ; jz >positive
         ; or ecx, 0x80
         ; positive:
     );
+}
+
+/// Pad with NOPs, if needed, so that the next `len` bytes, which end with a jump (and start
+/// with the compare or test fused with it, if any), neither cross nor end at a 32-byte
+/// boundary. `base` is the host address of `ops`.
+///
+/// The microcode fix for Intel's jump erratum (Skylake to Comet Lake) keeps the 32-byte chunks
+/// with such jumps out of the decoded-instruction cache. Tight guest loops ran up to twice as
+/// slow when one of their jumps fell on a boundary, so how fast a game ran changed by several
+/// percent with where its blocks happened to land in the code cache.
+///
+/// The build asks LLVM to do the same for okfc's own code (see `.cargo/config.toml`), but
+/// that cannot reach code generated at run time: this is its counterpart for compiled blocks.
+fn align_jump(ops: &mut Asm, base: usize, len: usize) {
+    debug_assert!(len < 32);
+    let at = base + ops.offset().0;
+    let end = at + len;
+    if at / 32 != (end - 1) / 32 || end.is_multiple_of(32) {
+        nops(ops, 32 - at % 32);
+    }
+}
+
+/// `n` bytes of the recommended multi-byte NOPs.
+fn nops(ops: &mut Asm, mut n: usize) {
+    const NOPS: [&[u8]; 9] = [
+        &[0x90],
+        &[0x66, 0x90],
+        &[0x0F, 0x1F, 0x00],
+        &[0x0F, 0x1F, 0x40, 0x00],
+        &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    while n > 0 {
+        let k = n.min(NOPS.len());
+        ops.extend(NOPS[k - 1].iter().copied());
+        n -= k;
+    }
 }
 
 /// Where an operand lives after address computation.
@@ -194,6 +244,8 @@ enum Cold {
 
 struct Emitter<'a> {
     ops: Asm,
+    /// Host address of the block.
+    base: usize,
     env: &'a Env,
     cold: Vec<Cold>,
     sites: Vec<(usize, usize)>,
@@ -212,6 +264,7 @@ struct Emitter<'a> {
 pub fn emit_block(ir: &BlockIr, base: usize, env: &Env, first_link_id: u32) -> Emitted {
     let mut e = Emitter {
         ops: Asm::new(base),
+        base,
         env,
         cold: Vec::new(),
         sites: Vec::new(),
@@ -248,14 +301,16 @@ impl Emitter<'_> {
                 if chunk.len() == 4 {
                     // Guest bytes sit at even host offsets; the odd bytes are always zero.
                     let expected = chunk.iter().enumerate().fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << (16 * i)));
+                    asm!(self.ops ; mov r11, QWORD expected as i64);
+                    self.align_jump(13);
                     asm!(self.ops
-                        ; mov r11, QWORD expected as i64
                         ; cmp QWORD [r15 + addr * 2], r11
                         ; jne =>smc
                     );
                 } else {
                     for (i, &b) in chunk.iter().enumerate() {
                         let a = addr + i as i32;
+                        self.align_jump(14);
                         asm!(self.ops
                             ; cmp BYTE [r15 + a * 2], b as i8
                             ; jne =>smc
@@ -265,11 +320,17 @@ impl Emitter<'_> {
             }
         }
         let budget = self.new_cold_exit(ExitReason::Budget, pc, 0, 0);
+        asm!(self.ops ; lea rax, [r13 + ir.max_cycles as i32]);
+        self.align_jump(13);
         asm!(self.ops
-            ; lea rax, [r13 + ir.max_cycles as i32]
             ; cmp rax, QWORD [r14 + off::DEADLINE]
             ; jae =>budget
         );
+    }
+
+    /// See [`align_jump`].
+    fn align_jump(&mut self, len: usize) {
+        align_jump(&mut self.ops, self.base, len);
     }
 
     // ------------------------------------------------------------------ memory access
@@ -563,7 +624,7 @@ impl Emitter<'_> {
                 self.bus = BusVal::Eax;
             }
             PHP => {
-                emit_materialize_p(&mut self.ops, true);
+                emit_materialize_p(&mut self.ops, self.base, true);
                 self.push_reg8_cl();
                 asm!(self.ops ; mov eax, ecx);
                 self.bus = BusVal::Eax;
@@ -604,6 +665,9 @@ impl Emitter<'_> {
                     ; mov edx, ecx
                     ; shr edx, GUEST_PAGE_SHIFT as i8
                     ; mov r11, QWORD attrs
+                );
+                self.align_jump(11);
+                asm!(self.ops
                     ; test BYTE [r11 + rdx], ATTR_READ as i8
                     ; jz =>interp
                     ; movzx eax, BYTE [r15 + rcx * 2]
@@ -684,6 +748,8 @@ impl Emitter<'_> {
             // mov r11, imm64 (tag table)
             self.ops.extend([0x49, 0xBB]);
             self.ops.extend((self.env.tags as u64).to_le_bytes());
+            // The compare and both jumps in one chunk.
+            self.align_jump(22);
             // cmp dword [r11 + page*4], imm32 (expected tag, patched when linking)
             let cmp = self.ops.offset().0;
             self.ops.extend([0x41, 0x81, 0xBB]);
@@ -716,11 +782,18 @@ impl Emitter<'_> {
                 ; shl eax, 4
                 ; mov rdx, QWORD [r11 + rax]
                 ; mov r10d, DWORD [r11 + rax + 8]
+            );
+            self.align_jump(9);
+            asm!(self.ops
                 ; test rdx, rdx
                 ; jz >miss
                 ; mov eax, ecx
                 ; shr eax, GUEST_PAGE_SHIFT as i8
                 ; mov r11, QWORD tags
+            );
+            // The compare and both jumps in one chunk.
+            self.align_jump(12);
+            asm!(self.ops
                 ; cmp r10d, DWORD [r11 + rax * 4]
                 ; jne >miss
                 ; jmp rdx
@@ -761,6 +834,7 @@ impl Emitter<'_> {
                 } else {
                     BusVal::Mem((not_taken & 0xFF00) | (taken & 0x00FF))
                 };
+                self.align_jump(if matches!(branch, Mnemonic::BMI | Mnemonic::BPL) { 12 } else { 9 });
                 match branch {
                     Mnemonic::BEQ => asm!(self.ops ; test dil, dil ; jz =>taken_label),
                     Mnemonic::BNE => asm!(self.ops ; test dil, dil ; jnz =>taken_label),
@@ -799,6 +873,9 @@ impl Emitter<'_> {
                         ; mov edx, ecx
                         ; shr edx, GUEST_PAGE_SHIFT as i8
                         ; mov r11, QWORD attrs
+                    );
+                    self.align_jump(11);
+                    asm!(self.ops
                         ; test BYTE [r11 + rdx], attr
                         ; jz >slow
                         ; pop r11
@@ -809,6 +886,7 @@ impl Emitter<'_> {
                     } else {
                         asm!(self.ops ; movzx eax, BYTE [r15 + rcx * 2]);
                     }
+                    self.align_jump(5);
                     asm!(self.ops
                         ; jmp =>end
                         ; slow:
@@ -817,6 +895,72 @@ impl Emitter<'_> {
                     );
                     // Re-execute the whole instruction in the interpreter.
                     self.exit(ExitReason::Interpret, pc, insns, cycles);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::build_block;
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic as Host};
+    use okfc_core::arena::{Access as PageAccess, Arena, ArenaLayout, Region};
+
+    /// Blocks with every kind of jump the emitter makes, compiled at every alignment: no jump
+    /// but those to the exit routine may cross or end at a 32-byte boundary.
+    #[test]
+    fn jumps_stay_inside_32_byte_chunks() {
+        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom: 0x8000 }).unwrap();
+        for p in 0..4 {
+            a.map(p, 1, Region::Ram, 0, PageAccess::ReadWrite).unwrap();
+        }
+        a.map(16, 16, Region::PrgRom, 0, PageAccess::Read).unwrap();
+        #[rustfmt::skip]
+        let programs: &[(u16, &[u8])] = &[
+            (0x0200, &[0xA9, 0x01, 0x85, 0x10, 0xA6, 0x11, 0xF0, 0xF6]), // RAM: LDA STA LDX BEQ
+            (0x0280, &[0xA9, 0x01, 0x85, 0x10, 0xE8, 0xD0, 0xF9]),       // RAM: LDA STA INX BNE
+            (0x8000, &[0xB1, 0x10, 0x30, 0xFC]),                         // LDA ($10),Y BMI
+            (0x8010, &[0x08, 0x18, 0x90, 0xFC]),                         // PHP CLC BCC
+            (0x8020, &[0x24, 0x10, 0x70, 0xFC]),                         // BIT $10 BVS
+            (0x8030, &[0x60]),                                           // RTS
+            (0x8040, &[0x6C, 0x00, 0x03]),                               // JMP ($0300)
+            (0x8050, &[0x91, 0x10, 0x4C, 0x50, 0x80]),                   // STA ($10),Y JMP
+        ];
+        for &(pc, code) in programs {
+            for (i, &b) in code.iter().enumerate() {
+                assert!(a.poke(pc + i as u16, b));
+            }
+        }
+        let exit = 0x3F00_0000;
+        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, chaining: true };
+        for &(pc, _) in programs {
+            let ir = build_block(&a, pc).unwrap();
+            for misalign in 0..32 {
+                let base = 0x4000_0000 + misalign;
+                let code = emit_block(&ir, base, &env, 0).code;
+                let mut prev: Option<iced_x86::Instruction> = None;
+                for insn in Decoder::with_ip(64, &code, base as u64, DecoderOptions::NONE) {
+                    let jcc = matches!(
+                        insn.mnemonic(),
+                        Host::Je | Host::Jne | Host::Jae | Host::Jb | Host::Js | Host::Jns | Host::Ja | Host::Jbe
+                    );
+                    let jmp = insn.mnemonic() == Host::Jmp && insn.near_branch_target() != exit as u64;
+                    let start = match prev {
+                        _ if !jcc && !jmp => {
+                            prev = Some(insn);
+                            continue;
+                        }
+                        Some(p) if jcc && matches!(p.mnemonic(), Host::Cmp | Host::Test) => p.ip(),
+                        _ => insn.ip(),
+                    };
+                    let end = insn.next_ip();
+                    assert!(
+                        start / 32 == (end - 1) / 32 && !end.is_multiple_of(32),
+                        "${pc:04X} at +{misalign}: {insn} spans {start:X}..{end:X}"
+                    );
+                    prev = Some(insn);
                 }
             }
         }
