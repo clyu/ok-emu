@@ -401,6 +401,29 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled": s.irq_control & fme7::IRQ_ENABLE != 0,
                 "asserted": s.irq_pending,
             });
+            // The 5B's channels as of the last time the console ran them (register writes,
+            // frame ends).
+            let a = &s.audio;
+            let e = &a.envelope;
+            v["audio"] = json!({
+                // $C000: the selected register; writes reach it only while bits 4-7 are 0.
+                "select": hex8(a.select),
+                "registers": a.regs.map(hex8),
+                "channels": (0..3).map(|ch| json!({
+                    "period": a.tone_period(ch),
+                    "tone": a.tone_on(ch),
+                    "noise": a.noise_on(ch),
+                    "volume": if a.uses_envelope(ch) { json!("envelope") } else { json!(a.regs[8 + ch] & 0x0F) },
+                    "output_level": a.output_level(ch),
+                })).collect::<Vec<_>>(),
+                "noise": json!({ "period": a.noise_period(), "lfsr": format!("{:05X}", a.noise.lfsr) }),
+                "envelope": json!({
+                    "period": a.envelope_period(),
+                    "shape": hex8(a.envelope_shape()),
+                    "level": e.level(),
+                    "holding": e.holding,
+                }),
+            });
         }
         Mapper::Namco163(x) => {
             let s = x.state();

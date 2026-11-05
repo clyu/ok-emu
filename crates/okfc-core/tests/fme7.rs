@@ -2,7 +2,7 @@
 //! bank bits), what $6000-$7FFF shows (a ROM bank, PRG-RAM, or open bus while the RAM is
 //! disabled), CHR banking, mirroring, the CPU-cycle IRQ counter (its exact timing, the
 //! separate counting and IRQ enables, and the lazy counting against a counter clocked in every
-//! cycle), battery RAM and save states.
+//! cycle), the 5B's audio as the speaker hears it, battery RAM and save states.
 
 use std::collections::HashMap;
 
@@ -445,6 +445,8 @@ mod flag {
     /// The main loop turns the IRQ enable on and off while the counter runs (which also
     /// acknowledges).
     pub const TOGGLE: u8 = 0x10;
+    /// The 5B's channels play, tone, noise and envelope, and the main loop changes a period.
+    pub const AUDIO: u8 = 0x20;
 }
 
 /// A program that renders, starts the IRQ counter at `start` in every NMI and counts IRQs at
@@ -473,7 +475,15 @@ fn irq_program(h: Header, start: u16, reload: u8, flags: u8) -> Cartridge {
     a.op(&[0xA0, 0x08, 0xA2, 0x00]); // LDY #8 LDX #0: 8 x 256 bytes
     a.label("nt").op(&[0x8A, 0xC0, 0x05, 0x6A]).abs(STA_ABS, 0x2007); // TXA CPY #5 ROR A
     a.op(&[0xE8]).branch(BNE, "nt").op(&[0x88]).branch(BNE, "nt"); // INX, DEY
-    a.op(&[LDA_IMM, 0x88]).abs(STA_ABS, 0x2000); // NMI on, sprites at $1000
+    a.abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::AUDIO]).branch(BEQ, "no_audio");
+    // Tone and noise on A, tone on B at the envelope's level, tone on C at volume 8.
+    for (reg, v) in [(7u8, 0x30u8), (0, 0x40), (2, 0x55), (3, 1), (4, 0x99), (6, 3)] {
+        a.op(&[LDA_IMM, reg]).abs(STA_ABS, 0xC000).op(&[LDA_IMM, v]).abs(STA_ABS, 0xE000);
+    }
+    for (reg, v) in [(8u8, 0x0Fu8), (9, 0x10), (0xA, 0x08), (0xB, 0x20), (0xD, 0x0E)] {
+        a.op(&[LDA_IMM, reg]).abs(STA_ABS, 0xC000).op(&[LDA_IMM, v]).abs(STA_ABS, 0xE000);
+    }
+    a.label("no_audio").op(&[LDA_IMM, 0x88]).abs(STA_ABS, 0x2000); // NMI on, sprites at $1000
     a.op(&[LDA_IMM, 0x1E]).abs(STA_ABS, 0x2001);
     a.op(&[0x58]); // CLI
     a.label("main").op(&[INC_ZP, 0x10]);
@@ -483,8 +493,10 @@ fn irq_program(h: Header, start: u16, reload: u8, flags: u8) -> Cartridge {
     // $6000: bits 6-7 of the loop count select ROM, disabled RAM or RAM.
     a.op(&[LDA_ZP, 0x10, AND_IMM, 0xC3]).command(8);
     a.abs(LDA_ABS, 0x6123).abs(STA_ABS, 0x0301).op(&[LDA_ZP, 0x10]).abs(STA_ABS, 0x6123);
-    a.label("no_prg").abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::TOGGLE]).branch(BEQ, "main");
+    a.label("no_prg").abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::TOGGLE]).branch(BEQ, "no_toggle");
     a.op(&[LDA_ZP, 0x10, AND_IMM, 0x01, ORA_IMM, 0x80]).command(0xD);
+    a.label("no_toggle").abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::AUDIO]).branch(BEQ, "main");
+    a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0xC000).op(&[LDA_ZP, 0x10]).abs(STA_ABS, 0xE000); // tone A
     a.jump("main");
 
     a.label("nmi").op(&[0x48, INC_ZP, 0x11]); // PHA INC $11
@@ -554,6 +566,7 @@ fn compare_with_lockstep(cart: &Cartridge, frames: u64, what: &str) -> bool {
         assert!(ram(&lazy) == ram(&slow), "{what}: frame {frame}: RAM differs");
         assert_eq!(board_view(&lazy), board_view(&slow), "{what}: frame {frame}: board differs");
         assert!(lazy.frame_buffer() == slow.frame_buffer(), "{what}: frame {frame}: pixels differ");
+        assert!(lazy.take_audio() == slow.take_audio(), "{what}: frame {frame}: audio differs");
         irqs |= lazy.bus.peek(0x12) != 0;
     }
     irqs
@@ -569,6 +582,7 @@ fn lazy_counter_matches_one_clocked_every_cycle() {
         ("runs on", BATTERY, 900, 0, RUN_ON | CHR | PRG),
         ("toggled", PLAIN, 3000, 255, REARM | CHR | TOGGLE),
         ("runs on, toggled", BATTERY, 700, 0, RUN_ON | CHR | PRG | TOGGLE),
+        ("with audio", BATTERY, 1500, 90, REARM | CHR | PRG | AUDIO),
     ];
     for &(what, h, start, reload, flags) in variants {
         assert!(compare_with_lockstep(&irq_program(h, start, reload, flags), 8, what), "{what}: no IRQs");
@@ -588,7 +602,7 @@ fn irq_program_takes_one_irq_per_frame() {
 
 #[test]
 fn save_state_keeps_the_running_counter() {
-    let cart = irq_program(BATTERY, 2500, 120, flag::REARM | flag::CHR | flag::PRG);
+    let cart = irq_program(BATTERY, 2500, 120, flag::REARM | flag::CHR | flag::PRG | flag::AUDIO);
     let mut nes = Nes::new(&cart).unwrap();
     for _ in 0..3 {
         nes.run_frame();
@@ -601,9 +615,104 @@ fn save_state_keeps_the_running_counter() {
     let mut loaded = Nes::new(&cart).unwrap();
     loaded.load_state(&state).unwrap();
     assert_eq!(loaded.save_state(), state);
+    loaded.take_audio();
     for frame in 0..4 {
         nes.run_frame();
         loaded.run_frame();
         assert!(nes.save_state() == loaded.save_state(), "frame {frame}");
     }
+    // The loaded console goes on playing.
+    assert!(energy(&loaded.take_audio()) > 1e-4);
+}
+
+// ---------------------------------------------------------------------- audio
+
+/// Write `v` to the 5B's internal register `reg`.
+fn audio(nes: &mut Nes, reg: u8, v: u8) {
+    write(nes, 0xC000, reg);
+    write(nes, 0xE000, v);
+}
+
+fn energy(samples: &[f32]) -> f32 {
+    samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32
+}
+
+/// Run `settle` frames to let the console's filters settle, and the samples of the next
+/// `frames`.
+fn samples_of_next_frames(nes: &mut Nes, settle: usize, frames: usize) -> Vec<f32> {
+    for _ in 0..settle {
+        nes.run_frame();
+    }
+    nes.take_audio();
+    for _ in 0..frames {
+        nes.run_frame();
+    }
+    nes.take_audio()
+}
+
+#[test]
+fn channels_are_heard() {
+    let mut nes = console(PLAIN);
+    assert!(energy(&samples_of_next_frames(&mut nes, 1, 1)) < 1e-9, "silent at power-on");
+    // Only tones; each channel in turn at volume 15, then 8.
+    audio(&mut nes, 7, 0x38);
+    let mut loudness = Vec::new();
+    for ch in 0..3u8 {
+        audio(&mut nes, 2 * ch, 0xFF);
+        for volume in [0x0F, 0x08] {
+            audio(&mut nes, 8 + ch, volume);
+            loudness.push(energy(&samples_of_next_frames(&mut nes, 3, 1)));
+        }
+        audio(&mut nes, 8 + ch, 0);
+        let rest = energy(&samples_of_next_frames(&mut nes, 30, 1));
+        assert!(rest < 1e-7, "channel {ch} silent at volume 0 ({rest})");
+    }
+    assert!(loudness.iter().all(|&e| e > 1e-5), "{loudness:?}");
+    // 7 volume steps of 3 dB: 21 dB, some 126 times the energy.
+    for pair in loudness.chunks(2) {
+        let db = 10.0 * (pair[0] / pair[1]).log10();
+        assert!((db - 21.0).abs() < 1.0, "{loudness:?}");
+    }
+    // The banking did not notice.
+    assert_eq!(prg_windows(&nes), [0, 0, 1, 2, 63]);
+    assert_eq!(board(&nes).state().command, 0);
+}
+
+#[test]
+fn tone_frequency_is_the_cpu_clock_over_32_periods() {
+    let mut nes = console(PLAIN);
+    audio(&mut nes, 7, 0x3E);
+    audio(&mut nes, 8, 0x0F);
+    audio(&mut nes, 0, 0x00);
+    audio(&mut nes, 1, 0x01); // 256: 1789773 / 8192 = 218.5 Hz
+    let samples = samples_of_next_frames(&mut nes, 5, 60);
+    // The console's high-pass filters turn the square into spikes at its edges; count the
+    // rising ones, with some hysteresis.
+    let threshold = 0.3 * samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    let (mut rises, mut low) = (0.0, false);
+    for &s in &samples {
+        if s < -threshold {
+            low = true;
+        } else if s > threshold && low {
+            rises += 1.0;
+            low = false;
+        }
+    }
+    let seconds = samples.len() as f64 / f64::from(okfc_core::system::DEFAULT_SAMPLE_RATE);
+    let hz = rises / seconds;
+    assert!((hz - 1_789_773.0 / 8192.0).abs() < 2.0, "{hz} Hz");
+}
+
+#[test]
+fn select_with_high_bits_keeps_writes_from_the_chip() {
+    let mut nes = console(PLAIN);
+    audio(&mut nes, 7, 0x3E);
+    audio(&mut nes, 0, 0x80);
+    audio(&mut nes, 0x18, 0x0F); // like $08 = 15, but bit 4 of the select is set
+    assert!(energy(&samples_of_next_frames(&mut nes, 1, 2)) < 1e-9);
+    // The selection stays for further writes.
+    audio(&mut nes, 0x08, 0x0F);
+    write(&mut nes, 0xFFFF, 0x0E);
+    assert_eq!(board(&nes).state().audio.regs[8], 0x0E);
+    assert!(energy(&samples_of_next_frames(&mut nes, 1, 2)) > 1e-4);
 }

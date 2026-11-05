@@ -16,9 +16,14 @@
 //! * $E, $F: the low and high byte of the IRQ counter, written directly (there is no reload
 //!   value).
 //!
+//! The 5B adds audio channels at $C000-$FFFF ([`Sunsoft5bAudio`]), where the FME-7 and the 5A
+//! decode nothing.
+//!
 //! The FME-7 has six PRG bank bits (512 KiB); the 5A and 5B have five (256 KiB), whose
 //! images are too small for bit 5 to matter, so the bank numbers keep as many bits as the
 //! image needs. The header cannot tell the chips apart: NES 2.0 defines no submappers here.
+//! So every image gets the 5B's audio, which games for the other chips do not write to: Batman
+//! and Honoo no Toukyuuji - Dodge Danpei 2 write nothing to $C000-$FFFF as they play.
 //!
 //! The FME-7 also puts the bank number on the PRG address lines during PRG-RAM accesses,
 //! which a board could use to bank more than 8 KiB of RAM. Sunsoft's boards have at most 8
@@ -45,6 +50,8 @@ use serde::{Deserialize, Serialize};
 
 use super::common::{Chr, PAGES_PER_8K, PRG_RAM_PAGE, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
 use super::{ChrView, MapperError, MapperSnapshot};
+use crate::apu::sunsoft5b::Sunsoft5bAudio;
+use crate::apu::{Apu, ExpansionAudio};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -70,7 +77,7 @@ pub enum LowWindow {
     Disabled,
 }
 
-/// Registers and IRQ state: everything a save state needs besides CHR-RAM.
+/// Registers, IRQ counter and audio channels: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fme7State {
     /// $8000: the command that writes to $A000-$BFFF run (0-15).
@@ -91,6 +98,8 @@ pub struct Fme7State {
     pub irq_pending: bool,
     /// CPU cycle up to which the counter is clocked.
     pub irq_synced: u64,
+    /// The 5B's audio channels.
+    pub audio: Sunsoft5bAudio,
 }
 
 impl Fme7State {
@@ -106,6 +115,7 @@ impl Fme7State {
             irq_counter: 0,
             irq_pending: false,
             irq_synced: 0,
+            audio: Sunsoft5bAudio::new(),
         }
     }
 }
@@ -151,7 +161,7 @@ impl Fme7 {
         "Sunsoft FME-7/5A/5B"
     }
 
-    /// Registers and IRQ state.
+    /// Registers, IRQ counter and audio channels.
     pub fn state(&self) -> &Fme7State {
         &self.s
     }
@@ -215,7 +225,8 @@ impl Fme7 {
     // ------------------------------------------------------------------ CPU side
 
     /// Register write, or a write to $6000-$7FFF that ROM or disabled RAM rejected. The console
-    /// has clocked the IRQ counter up to this cycle ([`Fme7::run_cpu`]).
+    /// has clocked the IRQ counter up to this cycle ([`Fme7::run_cpu`]), and has passed the
+    /// audio its registers ([`ExpansionAudio`]).
     pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
         match addr {
             0x8000..=0x9FFF => self.s.command = value & 0x0F,
@@ -375,7 +386,8 @@ impl Fme7 {
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
         let MapperSnapshot::Fme7 { state, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
-        let consistent = state.command <= 0x0F
+        let consistent = state.audio.is_consistent()
+            && state.command <= 0x0F
             && state.mirroring <= 3
             && state.irq_control & !(IRQ_COUNT | IRQ_ENABLE) == 0
             && state.prg_banks.iter().all(|&b| b <= PRG_BANK_BITS);
@@ -384,6 +396,30 @@ impl Fme7 {
         }
         self.chr.restore(chr_ram.as_ref())?;
         self.s.clone_from(state);
+        self.s.audio.resync();
         Ok(())
+    }
+}
+
+/// The 5B's audio part.
+impl ExpansionAudio for Fme7 {
+    fn decodes(&self, addr: u16, write: bool) -> bool {
+        write && addr >= 0xC000
+    }
+
+    fn run_until(&mut self, target: u64, apu: &mut Apu) {
+        self.s.audio.run_until(target, apu);
+    }
+
+    fn read(&mut self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    fn peek(&self, _addr: u16) -> Option<u8> {
+        None
+    }
+
+    fn write(&mut self, addr: u16, value: u8, apu: &mut Apu) {
+        self.s.audio.write(addr, value, apu);
     }
 }

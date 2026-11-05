@@ -30,7 +30,7 @@
 //! The Namco 163 maps each 1 KiB page of PPU $0000-$2FFF to CHR or CIRAM on its own, so CIRAM
 //! can show up in the pattern tables and CHR in the nametables ([`PagedView`]). It also has
 //! audio channels. The VRC6 can show CHR in the nametables too, and has audio channels, as
-//! does the VRC7.
+//! do the VRC7 and the Sunsoft 5B.
 //!
 //! The MMC2 and MMC4 switch CHR banks on pattern reads themselves ([`Mmc2::ppu_read`]), so the
 //! PPU reads their pattern tables through the board, fetch by fetch.
@@ -518,6 +518,7 @@ impl Mapper {
     pub fn audio(&mut self) -> Option<&mut dyn ExpansionAudio> {
         match self {
             Mapper::Mmc5(m) => Some(m.audio()),
+            Mapper::Fme7(m) => Some(m),
             Mapper::Namco163(m) => Some(m),
             Mapper::Vrc6(m) => Some(m),
             Mapper::Vrc7(m) => Some(m),
@@ -529,6 +530,7 @@ impl Mapper {
     pub fn audio_ref(&self) -> Option<&dyn ExpansionAudio> {
         match self {
             Mapper::Mmc5(m) => Some(m.audio_ref()),
+            Mapper::Fme7(m) => Some(m),
             Mapper::Namco163(m) => Some(m),
             Mapper::Vrc6(m) => Some(m),
             Mapper::Vrc7(m) => Some(m),
