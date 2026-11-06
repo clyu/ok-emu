@@ -1,4 +1,7 @@
 //! Tool parameters.
+//!
+//! The structs reject unknown fields: a misspelt optional argument, such as `frames` for
+//! step_frame's `count`, would otherwise be dropped and the tool run with its default.
 
 use std::borrow::Cow;
 
@@ -114,6 +117,7 @@ impl JsonSchema for Bytes {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LoadRom {
     /// Path of an iNES / NES 2.0 ROM file.
     pub path: String,
@@ -122,6 +126,7 @@ pub struct LoadRom {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Reset {
     /// Power cycle instead of pressing the reset button.
     #[serde(default)]
@@ -129,12 +134,14 @@ pub struct Reset {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Count {
     /// How many (default 1).
     pub count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunUntil {
     /// Stop when the PC reaches this address (before the instruction executes).
     pub pc: Option<Num>,
@@ -147,6 +154,7 @@ pub struct RunUntil {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetCpu {
     pub pc: Option<Num>,
     pub a: Option<Num>,
@@ -159,6 +167,7 @@ pub struct SetCpu {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReadMemory {
     /// Address space (default cpu).
     #[serde(default)]
@@ -169,6 +178,7 @@ pub struct ReadMemory {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WriteMemory {
     /// Address space (default cpu).
     #[serde(default)]
@@ -178,6 +188,7 @@ pub struct WriteMemory {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Disassemble {
     /// Start address (default: the PC).
     pub address: Option<Num>,
@@ -186,6 +197,7 @@ pub struct Disassemble {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchStart {
     /// Address space (default cpu).
     #[serde(default)]
@@ -226,6 +238,7 @@ pub enum FilterOp {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchFilter {
     pub op: FilterOp,
     /// Operand for eq/ne/lt/gt/increased_by/decreased_by.
@@ -235,12 +248,14 @@ pub struct SearchFilter {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Limit {
     /// Maximum number of entries (default 100).
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WatchAdd {
     pub address: Num,
     /// Address space (default cpu).
@@ -256,11 +271,13 @@ pub struct WatchAdd {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Id {
     pub id: u32,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BreakpointAdd {
     /// exec: instruction fetch; read/write/access: CPU data accesses.
     pub kind: BreakKind,
@@ -274,6 +291,7 @@ pub struct BreakpointAdd {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Trace {
     /// Number of recent lines to return (default 64).
     pub count: Option<usize>,
@@ -283,6 +301,7 @@ pub struct Trace {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetInput {
     /// Buttons to hold: a, b, select, start, up, down, left, right. Empty releases all.
     pub buttons: Vec<String>,
@@ -293,12 +312,14 @@ pub struct SetInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Scale {
     /// Integer upscale factor 1-4 (default 1).
     pub scale: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PatternTables {
     /// Palette 0-7 to draw with (0-3 background, 4-7 sprites; default 0).
     pub palette: Option<u8>,
@@ -307,12 +328,14 @@ pub struct PatternTables {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StateFile {
     /// File path (default: the per-ROM slot also used by the F5/F8 hotkeys).
     pub path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CheatAdd {
     /// Game Genie code (`SXIOPO`, `AAEAULPA`), RAM freeze `AAAA:VV` or conditional
     /// freeze `AAAA:CC:VV` (hex).
@@ -322,12 +345,14 @@ pub struct CheatAdd {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CheatToggle {
     pub id: u32,
     pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct JitBlock {
     /// Guest address of the block (default: the PC).
     pub address: Option<Num>,
@@ -353,5 +378,16 @@ mod tests {
         let b: Bytes = serde_json::from_str("[1, 2]").unwrap();
         assert_eq!(b, Bytes(vec![1, 2]));
         assert!(serde_json::from_str::<Bytes>("\"ABC\"").is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let c: Count = serde_json::from_str(r#"{"count": 3}"#).unwrap();
+        assert_eq!(c.count, Some(3));
+        let err = serde_json::from_str::<Count>(r#"{"frames": 60}"#).unwrap_err().to_string();
+        assert!(err.contains("unknown field `frames`, expected `count`"), "{err}");
+        // Renamed fields go by their JSON name.
+        assert!(serde_json::from_str::<WatchAdd>(r#"{"address": 16, "type": "u16"}"#).is_ok());
+        assert!(serde_json::from_str::<WatchAdd>(r#"{"address": 16, "ty": "u16"}"#).is_err());
     }
 }
