@@ -68,6 +68,16 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
   built before the change is made, an unchanged base is not built again, and the pitfalls of
   building it elsewhere are handled (its docstring explains them). A change meant to alter
   emulation still lists its ROMs as differing: check that they are the ones expected.
+- Looking at games: the `game-check` agent (`.claude/agents/game-check.md`, a small model)
+  plays a ROM headless, reports what its screens show and records the play as a movie for
+  `lockstep` and `--hash`. Use it after a change that can alter pictures, such as a new
+  mapper, rather than playing in this conversation: getting past title screens and menus
+  takes dozens of turns, each rereading the whole conversation. Tell it what changed and
+  which scenes use it, and give it a movie that reaches them if there is one, as it may not
+  find its way in a game. It reports doubtful screens as faults on purpose, so look at the
+  screenshots it names before believing either verdict; on King Kong 2 it caught a wrong CHR
+  bank and a wrong mirroring, and called a correct build doubtful because its field never
+  scrolled.
 - Code comments, logs and messages are written in English.
 
 ## MCP server
