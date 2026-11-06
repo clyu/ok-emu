@@ -48,8 +48,8 @@
 //!   the MMC5, the Namco 163 and expansion audio.
 //! * `okfc-mcp`: the board's registers in `mapper_json` (`get_status`), `mirroring_text` if its
 //!   nametables can leave the standard arrangements, and the `load_rom` description.
-//! * The lists of supported mappers in `CLAUDE.md` and `scripts/fetch-test-roms.sh` (which
-//!   keeps the test ROMs of those mappers only).
+//! * The list of supported mappers in `scripts/fetch-test-roms.sh`, which keeps the test ROMs
+//!   of those mappers only.
 //! * `okfc-core/tests/<board>.rs`: the registers on synthetic cartridges, and register writes
 //!   while the PPU renders, with the pictures of the batched PPU, the PPU stepped dot by dot
 //!   and one caught up at every dot (`set_ppu_lockstep`) compared: a missing
