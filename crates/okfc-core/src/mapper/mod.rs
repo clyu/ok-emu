@@ -77,6 +77,7 @@ pub mod eeprom;
 pub mod fme7;
 pub mod gxrom;
 pub mod h3001;
+pub mod irem74161;
 pub mod mmc1;
 pub mod mmc2;
 pub mod mmc3;
@@ -108,6 +109,7 @@ pub use cnrom::Cnrom;
 pub use fme7::Fme7;
 pub use gxrom::Gxrom;
 pub use h3001::H3001;
+pub use irem74161::Irem74161;
 pub use mmc1::Mmc1;
 pub use mmc2::Mmc2;
 pub use mmc3::Mmc3;
@@ -157,6 +159,7 @@ pub enum MapperSnapshot {
     Vrc3 { state: vrc3::Vrc3State, chr_ram: Option<Vec<u8>> },
     Vrc1 { state: vrc1::Vrc1State, chr_ram: Option<Vec<u8>> },
     H3001 { state: h3001::H3001State, chr_ram: Option<Vec<u8>> },
+    Irem74161 { state: irem74161::Irem74161State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -282,6 +285,8 @@ pub enum Mapper {
     Vrc3(Vrc3),
     Vrc1(Vrc1),
     H3001(H3001),
+    /// The Jaleco JF-16 too.
+    Irem74161(Irem74161),
 }
 
 macro_rules! dispatch {
@@ -305,6 +310,7 @@ macro_rules! dispatch {
             Mapper::Vrc3($m) => $body,
             Mapper::Vrc1($m) => $body,
             Mapper::H3001($m) => $body,
+            Mapper::Irem74161($m) => $body,
         }
     };
 }
@@ -330,6 +336,7 @@ impl Mapper {
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
             73 => Ok(Mapper::Vrc3(Vrc3::new(cart)?)),
             75 => Ok(Mapper::Vrc1(Vrc1::new(cart)?)),
+            78 => Ok(Mapper::Irem74161(Irem74161::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
@@ -527,6 +534,7 @@ impl Mapper {
             Mapper::Vrc7(m) => m.write_reaches_ppu(addr),
             Mapper::Vrc1(m) => m.write_reaches_ppu(addr),
             Mapper::H3001(m) => m.write_reaches_ppu(addr),
+            Mapper::Irem74161(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }

@@ -314,6 +314,13 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             v["prg_bank"] = json!(g.prg_bank());
             v["chr_bank"] = json!(g.chr_bank());
         }
+        // 16 KiB bank shown at $8000-$BFFF ($C000 holds the last one) and 8 KiB bank at PPU
+        // $0000-$1FFF; the latch's bit 3 is in "mirroring".
+        Mapper::Irem74161(x) => {
+            v["prg_bank_8000"] = json!(x.prg_bank());
+            v["chr_bank"] = json!(x.chr_bank());
+            v["latch"] = json!(hex8(x.state().latch));
+        }
         Mapper::Mmc3(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
@@ -705,7 +712,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 65 Irem H3001, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 65 Irem H3001, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
