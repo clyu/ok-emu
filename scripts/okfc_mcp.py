@@ -18,6 +18,10 @@ From Python:
     with Client(port=6503) as c:
         print(c.text("get_status"))
         print(save_images(c.call("screenshot"), "title"))
+
+`Client.call` writes the images of a result to files under target/okfc-mcp/ and returns
+their paths in place of the base64 data, so that a printed result stays short (one
+screenshot is tens of KB of base64); `save_images` renames them after a chosen stem.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import shutil
 import sys
 import time
 import urllib.error
@@ -48,9 +53,16 @@ class ToolError(Exception):
 class Client:
     """One MCP session with an okfc HTTP server; closes the session on exit."""
 
-    def __init__(self, url: str | None = None, port: int = DEFAULT_PORT, timeout: float = 600):
+    def __init__(
+        self,
+        url: str | None = None,
+        port: int = DEFAULT_PORT,
+        timeout: float = 600,
+        image_dir: Path = IMAGE_DIR,
+    ):
         self.url = url or f"http://127.0.0.1:{port}/mcp"
         self.timeout = timeout
+        self.image_dir = image_dir
         self.session_id: str | None = None
         self.protocol = PROTOCOL_VERSION
         self._next_id = 0
@@ -96,12 +108,16 @@ class Client:
                 return out
 
     def call(self, tool: str, **args) -> list[dict]:
-        """Call `tool` and return its content blocks; raises ToolError on isError."""
+        """Call `tool` and return its content blocks; raises ToolError on isError.
+
+        Image blocks come back with the `path` of a file in `image_dir`, named after the tool,
+        in place of their base64 `data`.
+        """
         res = self._request("tools/call", {"name": tool, "arguments": args})
         content = res.get("content", [])
         if res.get("isError"):
             raise ToolError(f"{tool}: {_joined_text(content)}")
-        return content
+        return _write_images(content, tool, self.image_dir)
 
     def text(self, tool: str, **args) -> str:
         """Call `tool` and return its text blocks joined by newlines."""
@@ -171,20 +187,50 @@ def _joined_text(content: list[dict]) -> str:
     return "\n".join(b["text"] for b in content if b.get("type") == "text")
 
 
-def save_images(content: list[dict], stem: str, directory: Path = IMAGE_DIR) -> list[Path]:
-    """Write the image blocks of a tool result to `directory`; returns the file paths."""
-    images = [b for b in content if b.get("type") == "image"]
-    if not images:
-        return []
+def _image_paths(images: list[dict], stem: str, directory: Path) -> list[Path]:
+    """New file names in `directory` for the image blocks of one result, after `stem`."""
     directory.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 10**6:06d}"
     paths = []
     for i, block in enumerate(images):
         ext = block.get("mimeType", "image/png").split("/")[-1]
         suffix = f"-{i}" if len(images) > 1 else ""
-        path = directory / f"{stem}-{stamp}-{time.time_ns() % 10**6:06d}{suffix}.{ext}"
-        path.write_bytes(base64.b64decode(block["data"]))
-        paths.append(path)
+        paths.append(directory / f"{stem}-{stamp}{suffix}.{ext}")
+    return paths
+
+
+def _write_images(content: list[dict], stem: str, directory: Path) -> list[dict]:
+    """`content` with each image's base64 `data` written to a file and replaced by its `path`."""
+    images = [b for b in content if b.get("type") == "image" and "data" in b]
+    if not images:
+        return content
+    paths = iter(_image_paths(images, stem, directory))
+    out = []
+    for block in content:
+        if block.get("type") == "image" and "data" in block:
+            path = next(paths)
+            path.write_bytes(base64.b64decode(block["data"]))
+            block = {k: v for k, v in block.items() if k != "data"} | {"path": str(path)}
+        out.append(block)
+    return out
+
+
+def save_images(content: list[dict], stem: str, directory: Path = IMAGE_DIR) -> list[Path]:
+    """Name the images of a tool result after `stem`, in `directory`; returns the file paths.
+
+    Images that `Client.call` wrote (with a `path`) are moved, and their blocks updated to the
+    new path; blocks with base64 `data` are written.
+    """
+    images = [b for b in content if b.get("type") == "image"]
+    if not images:
+        return []
+    paths = _image_paths(images, stem, directory)
+    for block, path in zip(images, paths):
+        if "path" in block:
+            shutil.move(block["path"], path)
+        else:
+            path.write_bytes(base64.b64decode(block["data"]))
+        block["path"] = str(path)
     return paths
 
 
@@ -263,7 +309,9 @@ def main() -> int:
     opts = ap.parse_args()
 
     try:
-        with Client(url=opts.url, port=opts.port, timeout=opts.timeout) as client:
+        with Client(
+            url=opts.url, port=opts.port, timeout=opts.timeout, image_dir=opts.image_dir
+        ) as client:
             if opts.cmd == "tools":
                 tools = client.tools()
                 if opts.names:
@@ -284,8 +332,9 @@ def main() -> int:
             text = _joined_text(content).rstrip("\n")
             if text:
                 print(text)
-            for path in save_images(content, opts.tool, opts.image_dir):
-                print(f"image: {path}")
+            for block in content:
+                if block.get("type") == "image":
+                    print(f"image: {block['path']}")
             return 0
     except McpError as e:
         print(e, file=sys.stderr)

@@ -76,8 +76,10 @@ emulation starts paused (load a ROM with `load_rom` if none was given). Two ways
     `render_*`) are saved under `target/okfc-mcp/` and their paths printed; view them with Read.
   - From Python: `sys.path.insert(0, "scripts")`, `from okfc_mcp import Client, save_images`,
     then `with Client(port=N) as c: c.text("get_status")`. `c.call` returns the content blocks
-    and raises `ToolError`. `save_images(blocks, stem)` writes the images of a result and
-    returns their paths; it is a function of the module, not a method of the client.
+    and raises `ToolError`. It writes images to files under `target/okfc-mcp/` and gives their
+    `path` in place of the base64 data, which would flood the context when a result is printed.
+    `save_images(blocks, stem)` renames them after `stem` and returns their paths; it is a
+    function of the module, not a method of the client.
   - Prefer it to hand-written curl or JSON-RPC: it already handles MCP sessions, SSE replies
     and images.
 - Native tools from `.mcp.json` (`okfc` on port 6502, `okfc-headless` over stdio). Claude Code
