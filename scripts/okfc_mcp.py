@@ -7,6 +7,12 @@ registering it as an MCP server in the MCP client (which would connect at startu
 Command line (the options may also follow the command):
     okfc_mcp.py [--port N | --url URL] tools [NAME ...]
     okfc_mcp.py [--port N | --url URL] call TOOL [key=value ... | '{"key": ...}']
+    okfc_mcp.py [--port N] start [ROM] [--play MOVIE] [--engine E] [--okfc PATH]
+    okfc_mcp.py [--port N] stop
+
+`start` runs a headless okfc of your own (port 6503 by default, as 6502 is normally the
+user's window) and `stop` ends it. While one runs, a call without a port is refused rather
+than sent to 6502, where it would reach the game the user may be playing.
 
 Values are read by the type of their parameter (see `parse_args`): addresses and register
 values are hex (`address=6000` is $6000), lists take names joined by `+` or `,`
@@ -31,9 +37,12 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import shutil
 import signal
+import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -43,8 +52,14 @@ from pathlib import Path
 DEFAULT_PORT = 6502
 PROTOCOL_VERSION = "2025-06-18"
 INVALID_PARAMS = -32602  # JSON-RPC error code
+REPO = Path(__file__).resolve().parent.parent
 # Under target/ so it is ignored by git and not on a RAM-backed /tmp.
-IMAGE_DIR = Path(__file__).resolve().parent.parent / "target" / "okfc-mcp"
+IMAGE_DIR = REPO / "target" / "okfc-mcp"
+# `start`: the PID and log of each instance, by port, and its data directory (cheats, saved
+# states), apart from the window's, whose per-ROM cheat lists it would otherwise change.
+RUN_DIR = IMAGE_DIR
+OWN_PORT = 6503
+OKFC = REPO / "target" / "release" / "okfc"
 
 
 class McpError(Exception):
@@ -65,12 +80,15 @@ class Client:
     def __init__(
         self,
         url: str | int | None = None,
-        port: int = DEFAULT_PORT,
+        port: int | None = None,
         timeout: float = 600,
         image_dir: Path = IMAGE_DIR,
     ):
+        """Connects to `url`, or to `port` on this machine (6502 if neither is given)."""
         if isinstance(url, int):  # Client(6503)
             url, port = None, url
+        if url is None and port is None:
+            port = _default_port()
         self.url = url or f"http://127.0.0.1:{port}/mcp"
         self.timeout = timeout
         self.image_dir = image_dir
@@ -199,15 +217,147 @@ class Client:
         except (urllib.error.URLError, OSError) as e:
             reason = getattr(e, "reason", e)
             raise McpError(
-                f"cannot reach an okfc MCP server at {self.url} ({reason}). Start one with "
-                "`okfc run <rom> --mcp http` (window) or "
-                "`okfc run --headless --mcp http:PORT` (headless)."
+                f"cannot reach an okfc MCP server at {self.url} ({reason}). The user's window"
+                " serves port 6502 when started with `okfc run <rom> --mcp http`; start one of"
+                " your own with `okfc_mcp.py start [<rom>]` (port 6503)."
             ) from None
         if rid is None or not body.strip():
             return None
         messages = _sse_messages(body) if "text/event-stream" in ctype else [json.loads(body)]
         # Skip server-initiated notifications/requests; keep the response to this request.
         return next((m for m in messages if m.get("id") == rid), None)
+
+
+def _default_port() -> int:
+    """6502, unless instances of our own run: then the caller has to say which it means."""
+    own = own_instances()
+    if not own:
+        return DEFAULT_PORT
+    ports = ", ".join(f"{port} (pid {pid})" for port, pid in sorted(own.items()))
+    raise McpError(
+        f"no port given, and okfc_mcp.py started instances on {ports}: pass --port (port= from"
+        f" Python) with one of them, or {DEFAULT_PORT} for the user's window, where a call"
+        " reaches the game the user may be playing"
+    )
+
+
+# --- instances of our own ---
+
+
+def _pid_file(port: int) -> Path:
+    return RUN_DIR / f"{port}.pid"
+
+
+def _serves(pid: int, port: int) -> bool:
+    """Whether process `pid` runs and serves MCP on `port`: once a process ends, its PID can
+    go to another one."""
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except FileNotFoundError:
+        if Path("/proc/self").exists():
+            return False
+        try:  # no /proc: the PID alone
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    except OSError:
+        return False
+    return b"--mcp" in args and f"http:{port}".encode() in args
+
+
+def own_instances() -> dict[int, int]:
+    """The ports and PIDs of the instances `start` started that still run; forgets the rest."""
+    out = {}
+    for f in RUN_DIR.glob("*.pid"):
+        try:
+            port, pid = int(f.stem), int(f.read_text())
+        except ValueError:
+            continue
+        if _serves(pid, port):
+            out[port] = pid
+        else:
+            f.unlink(missing_ok=True)
+    return out
+
+
+def start_instance(
+    port: int = OWN_PORT,
+    rom: str | None = None,
+    play: str | None = None,
+    engine: str | None = None,
+    okfc: Path = OKFC,
+    wait: float = 10,
+) -> tuple[int, int | None]:
+    """Start a headless okfc serving MCP on `port` and wait until it answers.
+
+    An instance started here before on `port` is stopped first, so that starting again after a
+    build runs the new binary. Returns the new PID and the PID it replaced, if any. Paths are
+    relative to the current directory, which the instance keeps, also for the paths given to
+    its tools later.
+    """
+    if not os.access(okfc, os.X_OK):
+        raise McpError(f"{okfc} is not an executable; build it with `cargo build --release`")
+    replaced = stop_instance(port)
+    try:
+        socket.create_connection(("127.0.0.1", port), 1).close()
+        raise McpError(
+            f"port {port} is in use by a program okfc_mcp.py did not start, perhaps the user's"
+            f" window; choose another --port, or find it with: ss -ltnp 'sport = :{port}'"
+        )
+    except OSError:
+        pass
+    cmd = [str(okfc), "run", "--headless", "--mcp", f"http:{port}"]
+    cmd += ["--play", play] if play else []
+    cmd += ["--engine", engine] if engine else []
+    cmd += [rom] if rom else []
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    log = RUN_DIR / f"{port}.log"
+    env = {**os.environ, "XDG_DATA_HOME": str(RUN_DIR / "xdg")}
+    with open(log, "wb") as out:
+        # A session of its own: it outlives this process and the shell that ran it.
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
+            start_new_session=True,
+        )
+    _pid_file(port).write_text(f"{proc.pid}\n")
+    deadline = time.monotonic() + wait
+    while True:
+        if proc.poll() is not None:
+            _pid_file(port).unlink(missing_ok=True)
+            tail = log.read_text(errors="replace")[-2000:].strip()
+            raise McpError(f"okfc exited with status {proc.returncode}: {tail}")
+        try:
+            Client(port=port, timeout=2).close()
+            return proc.pid, replaced
+        except McpError:
+            if time.monotonic() > deadline:
+                stop_instance(port)
+                raise McpError(f"okfc did not answer on port {port} within {wait} s; see {log}")
+            time.sleep(0.05)
+
+
+def stop_instance(port: int = OWN_PORT) -> int | None:
+    """Stop the instance `start` started on `port`; returns its PID, or None if none ran.
+
+    It goes by the PID that `start` saved, as a pattern for `pkill -f` would also match the
+    shell running pkill, whose own command line contains the pattern.
+    """
+    pid = own_instances().get(port)
+    if pid is None:
+        return None
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 5
+        while _serves(pid, port) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not _serves(pid, port):
+            _pid_file(port).unlink(missing_ok=True)
+            return pid
+    raise McpError(f"okfc (pid {pid}) on port {port} did not stop")
 
 
 def _sse_messages(body: str) -> list[dict]:
@@ -408,7 +558,10 @@ def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
     where = common.add_mutually_exclusive_group()
     where.add_argument(
-        "--port", type=int, default=argparse.SUPPRESS, help=f"default {DEFAULT_PORT}"
+        "--port",
+        type=int,
+        default=argparse.SUPPRESS,
+        help=f"default {DEFAULT_PORT}, or {OWN_PORT} for start and stop",
     )
     where.add_argument(
         "--url", default=argparse.SUPPRESS, help="full endpoint, e.g. http://127.0.0.1:6502/mcp"
@@ -435,12 +588,43 @@ def main() -> int:
     c = sub.add_parser("call", parents=[common], help="call a tool")
     c.add_argument("tool")
     c.add_argument("args", nargs="*", metavar="key=value")
+    s = sub.add_parser(
+        "start",
+        parents=[common],
+        help="start a headless okfc of your own, replacing the one started before on its port",
+    )
+    s.add_argument("rom", nargs="?", help="ROM to load (else load one with load_rom)")
+    s.add_argument("--play", metavar="MOVIE", help="input movie to play from its start state")
+    s.add_argument("--engine", choices=["interp", "jit"])
+    s.add_argument("--okfc", type=Path, default=OKFC, help="binary (default %(default)s)")
+    sub.add_parser("stop", parents=[common], help="stop the okfc that start started")
     opts = vars(ap.parse_args())
 
     try:
+        if opts["cmd"] in ("start", "stop"):
+            if "url" in opts:
+                ap.error(f"{opts['cmd']} takes --port, not --url")
+            port = opts.get("port", OWN_PORT)
+            if opts["cmd"] == "stop":
+                pid = stop_instance(port)
+                if pid:
+                    print(f"stopped okfc (pid {pid}) on port {port}")
+                else:
+                    others = ", ".join(map(str, sorted(own_instances())))
+                    print(f"no okfc started by okfc_mcp.py runs on port {port}"
+                          + (f"; some run on {others}" if others else ""))
+                return 0
+            pid, replaced = start_instance(
+                port, opts["rom"], opts["play"], opts["engine"], opts["okfc"]
+            )
+            if replaced:
+                print(f"stopped okfc (pid {replaced}), which ran on port {port}")
+            print(f"started okfc (pid {pid}) on port {port}, log in {RUN_DIR / f'{port}.log'};"
+                  f" pass --port {port}, and stop it with: okfc_mcp.py --port {port} stop")
+            return 0
         with Client(
             url=opts.get("url"),
-            port=opts.get("port", DEFAULT_PORT),
+            port=opts.get("port"),
             timeout=opts.get("timeout", 600),
             image_dir=opts.get("image_dir", IMAGE_DIR),
         ) as client:

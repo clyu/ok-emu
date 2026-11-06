@@ -117,17 +117,20 @@ Which instance to use:
   time and the user may be playing it (see below). If nothing listens there, ask the user to
   start it rather than opening a window on their desktop yourself.
 - For experiments and anything that does not need the user's game, start your own headless
-  instance in the background (after `cargo build --release`):
-  `./target/release/okfc run --headless --mcp http:6503 [<rom>]`, then pass `--port 6503`. It
-  keeps its state between calls and leaves the user's game alone; stop it when done. It still
-  shares the per-ROM cheat lists and `.sav` files with the window (see below), so start it with
-  `XDG_DATA_HOME=target/okfc-mcp/xdg` to keep cheats apart, and load a copy of a battery-backed
-  ROM if you will write its PRG-RAM.
+  instance (after `cargo build --release`) with `scripts/okfc_mcp.py start [<rom>]`, then pass
+  `--port 6503`. It keeps its state between calls and leaves the user's game alone. `start`
+  waits until it answers, runs it apart from the window's cheat lists and saved states, and
+  replaces the one it started before, as after a build; `okfc_mcp.py stop` ends it when done,
+  by the PID `start` saved (a `pkill -f` pattern would also match the Bash tool's own shell,
+  whose command line contains it). While it runs, calls without a port are refused rather
+  than sent to the window. It still shares the `.sav` files next to the ROM with the window
+  (see below), so load a copy of a battery-backed ROM if you will write its PRG-RAM.
 - To examine something the user saw in their game, ask them to record it (F6 starts and stops;
   the movie goes to `$XDG_DATA_HOME/okfc/movies/<sha1>.okmv`, default `~/.local/share/okfc/`)
-  and start your instance with `--play <file>`. Emulation is deterministic, so it loads the
-  movie's start state and replays the input to the same moment; `get_status` shows the movie
-  frame, and `outcome.stop` is `movie_end` when it runs out (then the input is yours).
+  and start your instance with `okfc_mcp.py start <rom> --play <file>`. Emulation is
+  deterministic, so it loads the movie's start state and replays the input to the same moment;
+  `get_status` shows the movie frame, and `outcome.stop` is `movie_end` when it runs out (then
+  the input is yours).
 
 ### Working with a live session
 
