@@ -13,9 +13,11 @@
 //! after another write, so [`Mapper::cpu_write`] says whether the previous CPU bus cycle was a
 //! write.
 //!
-//! Boards with a scanline counter clocked by PPU address line A12 (MMC3) also see every A12
-//! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
-//! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
+//! Boards with a scanline counter clocked by PPU address line A12 (MMC3, Taito TC0690) also
+//! see every A12 change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it
+//! takes to raise their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught
+//! up in time. The TC0690 asserts its IRQ some dots after the rise that raises it: it learns
+//! that the PPU has got there from [`Mapper::ppu_caught_up`].
 //!
 //! The Bandai FCG, FME-7, Irem H3001, Namco 163, VRC3, VRC4, VRC6 and VRC7 boards count CPU
 //! cycles instead: the console clocks their counter lazily ([`Mapper::run_cpu`]) and schedules their
@@ -164,6 +166,7 @@ pub enum MapperSnapshot {
     H3001 { state: h3001::H3001State, chr_ram: Option<Vec<u8>> },
     Irem74161 { state: irem74161::Irem74161State, chr_ram: Option<Vec<u8>> },
     Tc0190 { state: tc0190::Tc0190State, chr_ram: Option<Vec<u8>> },
+    Tc0690 { state: tc0190::Tc0190State, irq: tc0190::Tc0690Irq, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -175,7 +178,8 @@ pub struct A12Forecast {
     pub fall: u64,
     /// A rise clocks the counter only if A12 was low for at least this many dots.
     pub min_low: u64,
-    /// Counted rises until the IRQ asserts (at least 1).
+    /// Counted rises until the IRQ is raised (at least 1). The MMC3 asserts it at once, the
+    /// TC0690 some dots later ([`IrqForecast::Due`]).
     pub clocks: u32,
 }
 
@@ -197,10 +201,13 @@ pub struct ScanlineForecast {
 /// How a board's IRQ depends on the PPU, for the console to predict it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrqForecast {
-    /// Counter clocked by PPU address line A12 (MMC3).
+    /// Counter clocked by PPU address line A12 (MMC3, TC0690).
     A12(A12Forecast),
     /// Counter of rendered lines (MMC5).
     Scanline(ScanlineForecast),
+    /// Raised IRQ that asserts once the PPU has run up to this dot, counted from power-on
+    /// (TC0690; see [`Mapper::ppu_caught_up`]).
+    Due(u64),
 }
 
 /// Where one of the four nametables ($2000, $2400, $2800, $2C00) lives.
@@ -291,7 +298,7 @@ pub enum Mapper {
     H3001(H3001),
     /// The Jaleco JF-16 too.
     Irem74161(Irem74161),
-    /// The TC0350 too.
+    /// The TC0350 and TC0690 too.
     Tc0190(Tc0190),
 }
 
@@ -338,7 +345,7 @@ impl Mapper {
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             21 | 22 | 23 | 25 => Ok(Mapper::Vrc4(Vrc4::new(cart)?)),
             24 | 26 => Ok(Mapper::Vrc6(Vrc6::new(cart)?)),
-            33 => Ok(Mapper::Tc0190(Tc0190::new(cart)?)),
+            33 | 48 => Ok(Mapper::Tc0190(Tc0190::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
             66 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
@@ -617,14 +624,20 @@ impl Mapper {
     /// that do.
     #[inline(always)]
     pub fn watches_a12(&self) -> bool {
-        matches!(self, Mapper::Mmc3(_))
+        match self {
+            Mapper::Mmc3(_) => true,
+            Mapper::Tc0190(m) => m.is_tc0690(),
+            _ => false,
+        }
     }
 
     /// PPU address line A12 is now `high`, at PPU dot `dot` (counted from power-on).
     #[inline]
     pub fn ppu_a12(&mut self, high: bool, dot: u64) {
-        if let Mapper::Mmc3(m) = self {
-            m.ppu_a12(high, dot);
+        match self {
+            Mapper::Mmc3(m) => m.ppu_a12(high, dot),
+            Mapper::Tc0190(m) => m.ppu_a12(high, dot),
+            _ => {}
         }
     }
 
@@ -632,8 +645,21 @@ impl Mapper {
     /// the same as reporting each of its changes to [`Mapper::ppu_a12`].
     #[inline]
     pub fn ppu_a12_line(&mut self, line: A12Line, start: u64) {
-        if let Mapper::Mmc3(m) = self {
-            m.ppu_a12_line(line, start);
+        match self {
+            Mapper::Mmc3(m) => m.ppu_a12_line(line, start),
+            Mapper::Tc0190(m) => m.ppu_a12_line(line, start),
+            _ => {}
+        }
+    }
+
+    /// The PPU has run up to the start of dot `dot` (counted from power-on). A raised IRQ
+    /// that is due by then asserts (TC0690). The console says so at its PPU events, one of
+    /// which it schedules at the time of an [`IrqForecast::Due`]; catching the PPU up for a
+    /// CPU access can pass that time only in the cycle at whose end the event comes.
+    #[inline]
+    pub fn ppu_caught_up(&mut self, dot: u64) {
+        if let Mapper::Tc0190(m) = self {
+            m.ppu_caught_up(dot);
         }
     }
 
@@ -641,6 +667,7 @@ impl Mapper {
     pub fn a12_forecast(&self) -> Option<A12Forecast> {
         match self {
             Mapper::Mmc3(m) => m.a12_forecast(),
+            Mapper::Tc0190(m) => m.a12_forecast(),
             _ => None,
         }
     }
@@ -648,7 +675,11 @@ impl Mapper {
     /// Does the board have an IRQ that the PPU's progress raises?
     #[inline(always)]
     pub fn forecasts_irq(&self) -> bool {
-        matches!(self, Mapper::Mmc3(_) | Mapper::Mmc5(_))
+        match self {
+            Mapper::Mmc3(_) | Mapper::Mmc5(_) => true,
+            Mapper::Tc0190(m) => m.is_tc0690(),
+            _ => false,
+        }
     }
 
     /// How the board's IRQ depends on the PPU; `None` if the PPU cannot raise it now.
@@ -656,6 +687,7 @@ impl Mapper {
         match self {
             Mapper::Mmc3(m) => m.a12_forecast().map(IrqForecast::A12),
             Mapper::Mmc5(m) => m.scanline_forecast().map(IrqForecast::Scanline),
+            Mapper::Tc0190(m) => m.irq_forecast(),
             _ => None,
         }
     }

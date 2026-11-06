@@ -246,8 +246,19 @@ pub struct A12Line(u64);
 pub struct A12Effect {
     /// Rises that pass the filter.
     pub counted: u32,
+    /// The units whose rise passes the filter (bit i: the rise at dot 5 + 8i).
+    pub counted_units: u64,
     /// Dot of the last fall in the line, if any.
     pub fall: Option<u16>,
+}
+
+impl A12Effect {
+    /// Dot of counted rise `n` of the line (from 0, below [`A12Effect::counted`]).
+    #[inline]
+    pub fn counted_rise(&self, n: u32) -> u16 {
+        let units = (0..n).fold(self.counted_units, |units, _| units & (units - 1));
+        5 + 8 * units.trailing_zeros() as u16
+    }
 }
 
 impl A12Line {
@@ -266,7 +277,7 @@ impl A12Line {
         let units = self.0;
         if units == 0 {
             // Only the nametable fetch at dot 1 can change A12.
-            return A12Effect { counted: 0, fall: high.then_some(1) };
+            return A12Effect { counted: 0, counted_units: 0, fall: high.then_some(1) };
         }
         let first = u64::from(units.trailing_zeros());
         let last = 63 - units.leading_zeros() as u16;
@@ -277,7 +288,9 @@ impl A12Line {
         let min_gap = (min_low + 4).div_ceil(8).min(64);
         let near = (1..min_gap).fold(0, |m, shift| m | units << shift);
         let later = units & (units - 1) & !near;
-        A12Effect { counted: u32::from(low >= min_low) + later.count_ones(), fall: Some(9 + 8 * last) }
+        let first_unit = if low >= min_low { units & units.wrapping_neg() } else { 0 };
+        let counted_units = first_unit | later;
+        A12Effect { counted: counted_units.count_ones(), counted_units, fall: Some(9 + 8 * last) }
     }
 }
 
@@ -2680,7 +2693,7 @@ mod tests {
                 for sprites in 0..=255u8 {
                     for start_high in [false, true] {
                         for since_fall in [0, 1, 2, 4, 5, 9, 10, 11, 15, 16, 30, 1000] {
-                            let (mut high, mut fall, mut counted) = (start_high, None, 0);
+                            let (mut high, mut fall, mut rises) = (start_high, None, Vec::new());
                             for dot in 0..DOTS {
                                 let Some(level) = BUS_FETCH[usize::from(dot)].a12(bg, sprites) else { continue };
                                 if level == high {
@@ -2690,16 +2703,18 @@ mod tests {
                                 if !level {
                                     fall = Some(dot);
                                 } else if fall.map_or(since_fall + u64::from(dot), |f| u64::from(dot - f)) >= min_low {
-                                    counted += 1;
+                                    rises.push(dot);
                                 }
                             }
                             assert!(!high, "lines end low");
-                            assert_eq!(
-                                A12Line::new(bg, sprites).effect(start_high, since_fall, min_low),
-                                A12Effect { counted, fall },
+                            let effect = A12Line::new(bg, sprites).effect(start_high, since_fall, min_low);
+                            let what = format!(
                                 "min_low {min_low}, bg {bg}, sprites {sprites:08b}, high {start_high}, \
                                  since_fall {since_fall}"
                             );
+                            assert_eq!((effect.counted, effect.fall), (rises.len() as u32, fall), "{what}");
+                            let dots: Vec<u16> = (0..effect.counted).map(|n| effect.counted_rise(n)).collect();
+                            assert_eq!(dots, rises, "{what}");
                         }
                     }
                 }

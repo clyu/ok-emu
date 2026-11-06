@@ -241,7 +241,9 @@ impl SysBus {
         self.sched.schedule(EventKind::Ppu, t + PPU_OFFSET);
     }
 
-    /// PPU time at which the mapper's PPU-clocked IRQ will fire, if before `horizon`.
+    /// PPU time at which the mapper's PPU-clocked IRQ will fire, if before `horizon`. A board
+    /// that asserts it some dots after the A12 rise that raises it (TC0690) gives the time of
+    /// the rise first, and the dot of the IRQ once the PPU has got there.
     ///
     /// Forecasting an A12-clocked counter replays up to a frame of fetches, while schedule
     /// requests are frequent (every PPU register write), so the result is cached. It is an
@@ -252,6 +254,10 @@ impl SysBus {
         let board = match self.mapper.irq_forecast()? {
             IrqForecast::A12(board) => board,
             IrqForecast::Scanline(f) => return self.ppu.scanline_irq_time(&f, horizon),
+            IrqForecast::Due(dot) => {
+                let t = dot * self.timing.ppu_divider;
+                return (t <= horizon).then_some(t);
+            }
         };
         let key = IrqForecastKey { board, ppu: self.ppu.a12_forecast_inputs(), horizon };
         if let Some((cached, t)) = self.irq_forecast
@@ -332,6 +338,7 @@ impl SysBus {
             match kind {
                 EventKind::Ppu => {
                     self.ppu.run_until(now - PPU_OFFSET, &mut self.mapper);
+                    self.mapper.ppu_caught_up(self.ppu.dot_clock());
                     if self.ppu.frame_ready {
                         self.ppu.frame_ready = false;
                         self.frame_done = true;

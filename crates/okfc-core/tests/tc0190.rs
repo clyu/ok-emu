@@ -1,11 +1,18 @@
-//! Mapper 33 (Taito TC0190): PRG and CHR bank switching, the fixed banks, the register
-//! mirrors, the mirroring bit, header checks, CHR-RAM, save states, and mid-frame switches of
-//! the CHR banks and the mirroring rendered in batches like dot by dot, using synthetic
-//! cartridges.
+//! Mappers 33 and 48 (Taito TC0190 and TC0690): PRG and CHR bank switching, the fixed banks,
+//! the register mirrors, the mirroring bit of each chip, header checks, CHR-RAM, save states,
+//! mid-frame switches of the CHR banks and the mirroring rendered in batches like dot by dot,
+//! and the TC0690's scanline IRQ: its inverted latch, its delay after an MMC3's, and its
+//! forecasts against a PPU caught up at every dot, using synthetic cartridges.
+
+use std::collections::HashMap;
 
 use okfc_core::Nes;
+use okfc_core::arena::Region;
 use okfc_core::cart::{Cartridge, Mirroring};
+use okfc_core::clock::ConsoleRegion;
+use okfc_core::mapper::tc0190::IRQ_DELAY_DOTS;
 use okfc_core::mapper::{Mapper, Nametable};
+use okfc_core::system::NesConfig;
 
 const BPL: u8 = 0x10;
 const BNE: u8 = 0xD0;
@@ -230,6 +237,12 @@ fn unsupported_headers_are_rejected() {
     // CHR: up to 512 KiB.
     let err = Mapper::new(&cart(&prg(8, &[]), &chr(1024))).unwrap_err();
     assert!(err.to_string().contains("mapper 33 CHR"), "1 MiB: {err}");
+    // The same for mapper 48.
+    assert!(Mapper::new(&cart48(&prg(64, &[]), &chr(512))).is_ok(), "512 KiB");
+    let err = Mapper::new(&cart48(&vec![0; 3 * 0x4000], &chr(8))).unwrap_err();
+    assert!(err.to_string().contains("mapper 48 PRG-ROM"), "48 KiB: {err}");
+    let err = Mapper::new(&cart48(&prg(8, &[]), &chr(1024))).unwrap_err();
+    assert!(err.to_string().contains("mapper 48 CHR"), "1 MiB: {err}");
 }
 
 #[test]
@@ -386,16 +399,382 @@ fn render_like_dot_by_dot(cart: &Cartridge, what: &str) -> Nes {
 
 #[test]
 fn mid_frame_switches_render_like_dot_by_dot() {
-    let nes = render_like_dot_by_dot(&cart(&render_program(0x8000), &chr(32)), "mapper 33");
-    for b in 0..4 {
-        assert!(nes.bus.peek(0x0300 + b) != 0, "the loop ran in bank {b}");
+    for (mapper, mirroring_reg) in [(33, 0x8000), (48, 0xE000)] {
+        let what = format!("mapper {mapper}");
+        let cart = Cartridge::from_bytes(&image(mapper, &render_program(mirroring_reg), &chr(32))).unwrap();
+        let nes = render_like_dot_by_dot(&cart, &what);
+        for b in 0..4 {
+            assert!(nes.bus.peek(0x0300 + b) != 0, "{what}: the loop ran in bank {b}");
+        }
+        // Lines in page 0 only (horizontal) and lines showing page 1 (vertical).
+        let lines: Vec<(bool, bool)> = nes
+            .frame_buffer()
+            .chunks(256)
+            .map(|line| (line.iter().any(|&p| p as u8 & 0x3F == RED), line.iter().any(|&p| p as u8 & 0x3F == GREEN)))
+            .collect();
+        assert!(lines.iter().any(|&(red, green)| red && !green), "{what}: no page 0 line");
+        assert!(lines.iter().filter(|&&(_, green)| green).count() > 50, "{what}: few page 1 lines");
     }
-    // Lines in page 0 only (horizontal) and lines showing page 1 (vertical).
-    let lines: Vec<(bool, bool)> = nes
-        .frame_buffer()
-        .chunks(256)
-        .map(|line| (line.iter().any(|&p| p as u8 & 0x3F == RED), line.iter().any(|&p| p as u8 & 0x3F == GREEN)))
-        .collect();
-    assert!(lines.iter().any(|&(red, green)| red && !green), "no page 0 line");
-    assert!(lines.iter().filter(|&&(_, green)| green).count() > 50, "few page 1 lines");
+}
+
+// ---------------------------------------------------------------------- mapper 48
+
+fn cart48(prg: &[u8], chr: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&image(48, prg, chr)).unwrap()
+}
+
+#[test]
+fn tc0690_moves_the_mirroring_bit_to_e000() {
+    let mut nes = Nes::new(&cart48(&prg(16, &[]), &chr(256))).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (48, "Taito TC0690"));
+    assert_eq!((prg_windows(&nes), nes.bus.mapper.mirroring()), ([0, 1, 14], Mirroring::Vertical));
+    write(&mut nes, 0x8000, 0x45);
+    assert_eq!((prg_windows(&nes), nes.bus.mapper.mirroring()), ([5, 1, 14], Mirroring::Vertical));
+    write(&mut nes, 0xE000, 0x40);
+    assert_eq!((nes.bus.mapper.mirroring(), nametables(&nes.bus.mapper)), (Mirroring::Horizontal, [0, 0, 1, 1]));
+    // $E001-$E003 are not the mirroring register; $FFFC is.
+    for addr in [0xE001, 0xE002, 0xE003, 0xFFFD] {
+        write(&mut nes, addr, 0x00);
+    }
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+    write(&mut nes, 0xFFFC, 0xBF);
+    assert_eq!((nes.bus.mapper.mirroring(), nametables(&nes.bus.mapper)), (Mirroring::Vertical, [0, 1, 0, 1]));
+    // The banking registers are the TC0190's.
+    write(&mut nes, 0x9FFD, 9);
+    write(&mut nes, 0x8002, 3);
+    write(&mut nes, 0x8007, 0x7F);
+    for (i, b) in [0x21, 0x42, 0x63, 0xFF].into_iter().enumerate() {
+        write(&mut nes, 0xB000 + i as u16, b);
+    }
+    assert_eq!(prg_windows(&nes), [5, 9, 14]);
+    assert_eq!(chr_windows(&nes), [6, 7, 0xFE, 0xFF, 0x21, 0x42, 0x63, 0xFF]);
+    assert!(!nes.bus.mapper.irq_line());
+}
+
+#[test]
+fn latch_is_written_inverted() {
+    let mut nes = Nes::new(&cart48(&prg(8, &[]), &chr(32))).unwrap();
+    let latch = |nes: &Nes| match &nes.bus.mapper {
+        Mapper::Tc0190(m) => m.irq().latch,
+        _ => unreachable!(),
+    };
+    write(&mut nes, 0xC000, 0xFA);
+    assert_eq!(latch(&nes), 5);
+    write(&mut nes, 0xDFFC, 0x00);
+    assert_eq!(latch(&nes), 0xFF, "$DFFC is $C000");
+    // Mapper 33 has no IRQ registers.
+    let mut nes = Nes::new(&cart(&prg(8, &[]), &chr(32))).unwrap();
+    write(&mut nes, 0xC000, 0xFA);
+    assert_eq!(latch(&nes), 0);
+}
+
+// ---------------------------------------------------------------------- IRQ program
+
+/// Tiny 6502 assembler: raw opcodes plus labels for branches and jumps.
+struct Asm {
+    base: u16,
+    code: Vec<u8>,
+    labels: HashMap<&'static str, u16>,
+    fixups: Vec<(usize, &'static str, bool)>,
+}
+
+impl Asm {
+    fn new(base: u16) -> Self {
+        Self { base, code: Vec::new(), labels: HashMap::new(), fixups: Vec::new() }
+    }
+
+    fn label(&mut self, name: &'static str) -> &mut Self {
+        self.labels.insert(name, self.base + self.code.len() as u16);
+        self
+    }
+
+    fn op(&mut self, bytes: &[u8]) -> &mut Self {
+        self.code.extend_from_slice(bytes);
+        self
+    }
+
+    fn abs(&mut self, opcode: u8, addr: u16) -> &mut Self {
+        self.op(&[opcode, addr as u8, (addr >> 8) as u8])
+    }
+
+    /// Relative branch to `label`.
+    fn branch(&mut self, opcode: u8, label: &'static str) -> &mut Self {
+        self.fixups.push((self.code.len() + 1, label, true));
+        self.op(&[opcode, 0])
+    }
+
+    /// JMP to `label`.
+    fn jump(&mut self, label: &'static str) -> &mut Self {
+        self.fixups.push((self.code.len() + 1, label, false));
+        self.op(&[0x4C, 0, 0])
+    }
+
+    fn finish(mut self) -> (Vec<u8>, HashMap<&'static str, u16>) {
+        for &(at, label, relative) in &self.fixups {
+            let target = self.labels[label];
+            if relative {
+                let next = self.base + at as u16 + 1;
+                let delta = target.wrapping_sub(next) as i16;
+                assert!((-128..=127).contains(&delta), "branch to {label} out of range");
+                self.code[at] = delta as u8;
+            } else {
+                self.code[at..at + 2].copy_from_slice(&target.to_le_bytes());
+            }
+        }
+        (self.code, self.labels)
+    }
+}
+
+const LDA_IMM: u8 = 0xA9;
+const LDA_ABS: u8 = 0xAD;
+const STA_ABS: u8 = 0x8D;
+const BIT_ABS: u8 = 0x2C;
+const AND_IMM: u8 = 0x29;
+const BEQ: u8 = 0xF0;
+
+/// What the IRQ program does besides counting IRQs.
+mod flag {
+    /// The IRQ handler turns rendering off for a few dozen dots.
+    pub const RENDER_BLIP: u8 = 0x01;
+    /// The NMI handler writes a palette entry through $2006/$2007 (moves A12 in vblank).
+    pub const PALETTE: u8 = 0x02;
+    /// The IRQ handler switches the CHR bank at $1000 (makes the picture depend on the IRQ
+    /// timing).
+    pub const CHR: u8 = 0x04;
+    /// The main loop switches the PRG bank at $8000 and reads from it.
+    pub const PRG: u8 = 0x08;
+}
+
+/// A mapper 48 program that renders with `ctrl`/`mask`, reloads the IRQ counter in vblank so
+/// that it counts like an MMC3 reloaded with `latch` (it writes `latch` inverted), and
+/// acknowledges and re-enables the IRQ in its handler (counting IRQs at $12). Returns the
+/// cartridge and the IRQ handler address.
+fn irq_program(ctrl: u8, mask: u8, latch: u8, flags: u8) -> (Cartridge, u16) {
+    const CFG: u16 = 0xFFF0; // ctrl, mask, latch as written, flags
+    let mut a = Asm::new(0xE000);
+    a.label("reset").op(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A]); // SEI CLD LDX #$FF TXS
+    a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2000).abs(STA_ABS, 0x2001);
+    a.op(&[LDA_IMM, 0x40]).abs(STA_ABS, 0x4017); // no APU frame IRQ
+    a.label("vbl1").abs(BIT_ABS, 0x2002).branch(BPL, "vbl1");
+    a.label("vbl2").abs(BIT_ABS, 0x2002).branch(BPL, "vbl2");
+    a.op(&[0xA2, 0x00]); // LDX #0
+    a.label("copy").abs(0xBD, 0xFE00).abs(0x9D, 0x0200).op(&[0xE8]).branch(BNE, "copy"); // OAM table
+    a.abs(LDA_ABS, CFG + 2).abs(STA_ABS, 0xC000).abs(STA_ABS, 0xC001).abs(STA_ABS, 0xC002);
+    a.abs(LDA_ABS, CFG).op(&[0x09, 0x80]).abs(STA_ABS, 0x2000); // ORA #$80: NMI on
+    a.abs(LDA_ABS, CFG + 1).abs(STA_ABS, 0x2001);
+    a.op(&[0x58]); // CLI
+    a.label("main").op(&[0xE6, 0x10]); // INC $10
+    a.abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::PRG]).branch(BEQ, "main");
+    a.op(&[0xA5, 0x10, AND_IMM, 3]).abs(STA_ABS, 0x8000); // LDA $10 AND #3
+    a.abs(LDA_ABS, 0x8000).abs(STA_ABS, 0x0300);
+    a.jump("main");
+
+    a.label("nmi").op(&[0x48, 0xE6, 0x11]); // PHA INC $11
+    a.op(&[LDA_IMM, 0x02]).abs(STA_ABS, 0x4014);
+    a.abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::PALETTE]).branch(BEQ, "no_palette");
+    a.op(&[LDA_IMM, 0x3F]).abs(STA_ABS, 0x2006).op(&[LDA_IMM, 0x00]).abs(STA_ABS, 0x2006);
+    a.op(&[0xA5, 0x11]).abs(STA_ABS, 0x2007); // LDA $11
+    a.op(&[LDA_IMM, 0x20]).abs(STA_ABS, 0x2006).op(&[LDA_IMM, 0x00]).abs(STA_ABS, 0x2006);
+    a.label("no_palette").op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2005).abs(STA_ABS, 0x2005);
+    a.abs(LDA_ABS, CFG).op(&[0x09, 0x80]).abs(STA_ABS, 0x2000);
+    a.abs(LDA_ABS, CFG + 1).abs(STA_ABS, 0x2001);
+    a.abs(LDA_ABS, CFG + 2).abs(STA_ABS, 0xC000).abs(STA_ABS, 0xC001).abs(STA_ABS, 0xC002);
+    a.op(&[0x68, 0x40]); // PLA RTI
+
+    a.label("irq").op(&[0x48]).abs(STA_ABS, 0xC003).abs(STA_ABS, 0xC002).op(&[0xE6, 0x12]);
+    a.abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::CHR]).branch(BEQ, "no_chr");
+    a.op(&[0xA5, 0x12]).abs(STA_ABS, 0xA000); // LDA $12
+    a.label("no_chr").abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::RENDER_BLIP]).branch(BEQ, "done");
+    a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2001).op(&[0xEA; 6]);
+    a.abs(LDA_ABS, CFG + 1).abs(STA_ABS, 0x2001);
+    a.label("done").op(&[0x68, 0x40]);
+    let (code, labels) = a.finish();
+
+    let mut prg = prg(8, &[]);
+    let last = 7 * 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    // Sprites at $FE00: tiles of both parities (8x16 sprites mix the pattern tables).
+    for i in 0..64usize {
+        let s = [(i * 7 % 232) as u8, (i * 3) as u8, (i & 3) as u8 | if i & 4 != 0 { 0x40 } else { 0 }, (i * 13) as u8];
+        prg[last + 0x1E00 + i * 4..][..4].copy_from_slice(&s);
+    }
+    prg[last + 0x1FF0..][..4].copy_from_slice(&[ctrl, mask, !latch, flags]);
+    let vectors = [labels["nmi"], labels["reset"], labels["irq"]];
+    for (i, v) in vectors.iter().enumerate() {
+        prg[last + 0x1FFA + 2 * i..][..2].copy_from_slice(&v.to_le_bytes());
+    }
+    (cart48(&prg, &chr(32)), labels["irq"])
+}
+
+fn board(nes: &Nes) -> &okfc_core::mapper::Tc0190 {
+    match &nes.bus.mapper {
+        Mapper::Tc0190(m) => m,
+        _ => unreachable!(),
+    }
+}
+
+/// Run until the IRQ handler is entered in frame `frame` or later; returns (scanline, dot) of
+/// the PPU at that moment.
+fn first_irq_after(nes: &mut Nes, irq: u16, frame: u64) -> (u16, u16) {
+    while nes.frame_count() < frame {
+        nes.step();
+    }
+    for _ in 0..200_000 {
+        nes.step();
+        if nes.cpu.pc == irq {
+            nes.bus.sync_ppu();
+            return (nes.bus.ppu.scanline, nes.bus.ppu.dot);
+        }
+    }
+    panic!("no IRQ");
+}
+
+#[test]
+fn irq_comes_12_dots_after_an_mmc3s() {
+    // Background from $0000, sprites from $1000: the counter is clocked at dot 261 of every
+    // rendered line, the pre-render line included. Reloaded with N in vblank, an MMC3 raises
+    // the IRQ at the end of dot 261 of line N-1, and the CPU enters the handler 7+ cycles
+    // later; the TC0690's IRQ asserts 12 dots later.
+    let (cart, irq) = irq_program(0x08, 0x1E, 20, 0);
+    let mut nes = Nes::new(&cart).unwrap();
+    let (line, dot) = first_irq_after(&mut nes, irq, 3);
+    assert_eq!(line, 19);
+    let asserted = 261 + 12;
+    assert!((asserted + 21..asserted + 21 + 3 * 8).contains(&dot), "dot {dot}");
+
+    // The board's own account, with the PPU caught up at every dot: raised at the rise, then
+    // asserted once the PPU has finished the 12th dot after it.
+    let mut nes = Nes::new(&cart).unwrap();
+    nes.bus.set_ppu_lockstep(true);
+    while nes.frame_count() < 3 {
+        nes.step();
+    }
+    while board(&nes).irq().due.is_none() {
+        assert!(!nes.bus.mapper.irq_line());
+        nes.step();
+    }
+    let due = board(&nes).irq().due.unwrap();
+    let ppu = &nes.bus.ppu;
+    assert_eq!(ppu.scanline, 19);
+    assert_eq!(due, ppu.dot_clock() - u64::from(ppu.dot) + 262 + IRQ_DELAY_DOTS, "dot {}", ppu.dot);
+    while !nes.bus.mapper.irq_line() {
+        assert!(nes.bus.ppu.dot_clock() < due, "late");
+        nes.step();
+    }
+    assert!(nes.bus.ppu.dot_clock() >= due && board(&nes).irq().due.is_none());
+
+    // Latch 0 (written as $FF): an IRQ on every line.
+    let (cart, _) = irq_program(0x08, 0x1E, 0, 0);
+    let mut nes = Nes::new(&cart).unwrap();
+    while nes.frame_count() < 4 {
+        nes.step();
+    }
+    let before = nes.bus.peek(0x12);
+    nes.run_frame();
+    assert_eq!(nes.bus.peek(0x12).wrapping_sub(before), 241);
+}
+
+#[test]
+fn c003_cancels_a_raised_irq_and_save_states_keep_one() {
+    let (cart, _) = irq_program(0x08, 0x1E, 20, 0);
+    // Otherwise the PPU would only be caught up when the IRQ asserts.
+    let mut nes = Nes::new(&cart).unwrap();
+    nes.bus.set_ppu_lockstep(true);
+    while nes.frame_count() < 3 {
+        nes.step();
+    }
+    while board(&nes).irq().due.is_none() {
+        nes.step();
+    }
+    // A save state taken between the rise and the IRQ, run on in another console that
+    // forecasts the IRQ.
+    let state = nes.save_state();
+    let mut other = Nes::new(&cart).unwrap();
+    other.load_state(&state).unwrap();
+    for frame in 0..3 {
+        nes.run_frame();
+        other.run_frame();
+        // Not the whole states: their scheduled PPU events differ.
+        assert!(observable(&nes) == observable(&other), "frame {frame}: the restored console runs alike");
+    }
+
+    // Acknowledged before it asserts, the IRQ does not come.
+    let mut nes = Nes::new(&cart).unwrap();
+    nes.load_state(&state).unwrap();
+    nes.bus.write_access(0xC003, 0);
+    assert_eq!(board(&nes).irq().due, None);
+    let count = nes.bus.peek(0x12);
+    for _ in 0..30 {
+        nes.step();
+    }
+    nes.bus.sync_ppu();
+    assert!(!nes.bus.mapper.irq_line());
+    assert_eq!(nes.bus.peek(0x12), count);
+}
+
+/// Everything the program can observe, plus the picture.
+fn observable(nes: &Nes) -> (Vec<u8>, Vec<u8>, Vec<u16>, String, u64) {
+    let c = &nes.cpu;
+    let regs = vec![c.a, c.x, c.y, c.s, c.p, c.pc as u8, (c.pc >> 8) as u8];
+    let ram = nes.bus.arena.region_dump(Region::Ram);
+    (regs, ram, nes.frame_buffer().to_vec(), format!("{:?}", nes.bus.mapper.snapshot()), nes.cycles())
+}
+
+/// Run `cart` with the PPU forecasting mapper IRQs and with the PPU caught up at every dot;
+/// both must behave identically.
+fn compare_with_lockstep(cart: &Cartridge, region: Option<ConsoleRegion>, frames: u64, what: &str) {
+    let config = NesConfig { region, ..NesConfig::default() };
+    let mut fast = Nes::with_config(cart, config).unwrap();
+    let mut slow = Nes::with_config(cart, config).unwrap();
+    slow.bus.set_ppu_lockstep(true);
+    for frame in 0..frames {
+        fast.run_frame();
+        slow.run_frame();
+        let (a, b) = (observable(&fast), observable(&slow));
+        assert!(a.4 == b.4 && a.0 == b.0, "{what}: frame {frame}: CPU differs");
+        assert!(a.1 == b.1, "{what}: frame {frame}: RAM differs");
+        assert!(a.3 == b.3, "{what}: frame {frame}: mapper differs\n{}\n{}", a.3, b.3);
+        assert!(a.2 == b.2, "{what}: frame {frame}: pixels differ");
+    }
+}
+
+#[test]
+fn irq_forecasts_match_a_lockstep_ppu() {
+    use flag::*;
+    let variants: &[(&str, u8, u8, u8, u8)] = &[
+        ("bg $0000, sprites $1000", 0x08, 0x1E, 20, CHR | PALETTE),
+        ("bg $1000, sprites $0000", 0x10, 0x1E, 20, CHR | PALETTE),
+        ("8x16 sprites, bg $0000", 0x20, 0x1E, 10, CHR | PALETTE),
+        ("8x16 sprites, bg $1000", 0x30, 0x1E, 7, CHR),
+        ("IRQ every line", 0x08, 0x1E, 0, CHR),
+        ("rendering blips", 0x08, 0x1E, 30, RENDER_BLIP | CHR | PALETTE),
+        ("8x16 with rendering blips", 0x20, 0x1E, 3, RENDER_BLIP | CHR),
+        ("both tables at $1000", 0x18, 0x1E, 5, CHR),
+        ("clocked by palette writes only", 0x00, 0x1E, 3, PALETTE | PRG),
+        ("background only", 0x08, 0x0A, 50, CHR | PRG),
+    ];
+    let mut irqs = 0;
+    for &(what, ctrl, mask, latch, flags) in variants {
+        let (cart, _) = irq_program(ctrl, mask, latch, flags);
+        compare_with_lockstep(&cart, None, 12, what);
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..12 {
+            nes.run_frame();
+        }
+        irqs += u32::from(nes.bus.peek(0x12));
+    }
+    assert!(irqs > 1000, "the programs should take IRQs ({irqs})");
+    let (cart, _) = irq_program(0x08, 0x1E, 20, flag::CHR | flag::PALETTE);
+    compare_with_lockstep(&cart, Some(ConsoleRegion::Pal), 12, "PAL");
+}
+
+#[test]
+fn snapshots_tell_the_chips_apart() {
+    let mut m33 = Mapper::new(&cart(&prg(8, &[]), &chr(32))).unwrap();
+    let mut m48 = Mapper::new(&cart48(&prg(8, &[]), &chr(32))).unwrap();
+    let (s33, s48) = (m33.snapshot(), m48.snapshot());
+    // Mapper 33 states hold no IRQ state.
+    assert!(matches!(s33, okfc_core::mapper::MapperSnapshot::Tc0190 { .. }), "{s33:?}");
+    assert!(m33.restore(&s48).is_err() && m48.restore(&s33).is_err());
+    assert!(m33.restore(&s33).is_ok() && m48.restore(&s48).is_ok());
 }
