@@ -46,11 +46,6 @@ belong in their `--help` and docstrings, read when they are used.
   prints a summary. Prefer it to doing so by hand, whose pitfalls its docstring explains. A
   change meant to alter emulation still lists its ROMs as differing: check that they are the
   ones expected.
-- Looking at games: the `game-check` agent, rather than playing in this conversation, where
-  getting past title screens and menus takes dozens of turns that each reread the whole
-  conversation. Look at the screenshots it names before believing its verdict either way: it
-  reports doubtful screens as faults on purpose, and on King Kong 2 it caught a wrong CHR bank
-  and a wrong mirroring, but called a correct build doubtful because its field never scrolled.
 - Code comments, logs and messages are written in English.
 
 ## MCP server
