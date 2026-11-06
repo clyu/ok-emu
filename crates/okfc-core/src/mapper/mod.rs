@@ -2,8 +2,7 @@
 //!
 //! Mappers use enum dispatch: [`Mapper`] has one variant per supported board and forwards
 //! every call with a `match`, which keeps calls static (and inlinable) and makes save states
-//! trivial to serialize. Adding a board means adding a module, a variant, and one line per
-//! forwarding method.
+//! trivial to serialize. What adding a board takes is listed at the end.
 //!
 //! Division of labour with the arena: the system maps RAM ($0000–$1FFF) and leaves the
 //! register areas ($2000–$5FFF) unmapped; the mapper owns $6000–$FFFF and the PPU pattern
@@ -34,6 +33,36 @@
 //!
 //! The MMC2 and MMC4 switch CHR banks on pattern reads themselves ([`Mmc2::ppu_read`]), so the
 //! PPU reads their pattern tables through the board, fetch by fetch.
+//!
+//! # Adding a board
+//!
+//! Besides its module, and a variant at the end of [`Mapper`] and of [`MapperSnapshot`] (see
+//! their documentation), a board takes:
+//!
+//! * In this module: [`Mapper::new`], `dispatch!`, and the arms of the hooks above that the
+//!   board needs. The compiler points out a missing arm of `dispatch!`, but not one of the
+//!   hooks whose `match` ends in `_`, which silently give a board without an arm their default:
+//!   without one in [`Mapper::write_reaches_ppu`], writes that switch CHR banks or the
+//!   mirroring reach the PPU before it has drawn the dots preceding them.
+//! * The PPU, the console or the APU, for what no hook covers yet, as for the MMC2's latches,
+//!   the MMC5, the Namco 163 and expansion audio.
+//! * `okfc-mcp`: the board's registers in `mapper_json` (`get_status`), `mirroring_text` if its
+//!   nametables can leave the standard arrangements, and the `load_rom` description.
+//! * The lists of supported mappers in `CLAUDE.md` and `scripts/fetch-test-roms.sh` (which
+//!   keeps the test ROMs of those mappers only).
+//! * `okfc-core/tests/<board>.rs`: the registers on synthetic cartridges, and register writes
+//!   while the PPU renders, with the pictures of the batched PPU, the PPU stepped dot by dot
+//!   and one caught up at every dot (`set_ppu_lockstep`) compared: a missing
+//!   `write_reaches_ppu` shows there.
+//! * `okfc-jit/tests/differential.rs`: a cartridge builder, bank switches under the running
+//!   code (or an IRQ that interrupts compiled code), and random programs, each compared with
+//!   the interpreter, as compiled code holds on to the banks it was compiled from.
+//!
+//! Synthetic cartridges only test what their author expected, so a game on the board checks
+//! the rest: its pictures, and `okfc lockstep` from power-on and with a recorded movie of
+//! play. A new variant can also change how the compiler lays out the hot `match`es of the
+//! other boards (see [`Mapper`]): their games must keep their `--hash` output, and
+//! `scripts/bench-compare.py` shows whether they got slower.
 
 pub mod axrom;
 pub mod bandai;
