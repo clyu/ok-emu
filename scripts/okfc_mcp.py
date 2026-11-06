@@ -4,13 +4,14 @@
 It connects only for the duration of a call, so an emulator can be driven without
 registering it as an MCP server in the MCP client (which would connect at startup).
 
-Command line:
+Command line (the options may also follow the command):
     okfc_mcp.py [--port N | --url URL] tools [NAME ...]
     okfc_mcp.py [--port N | --url URL] call TOOL [key=value ... | '{"key": ...}']
 
-Argument values are parsed as JSON when possible and passed as strings otherwise, so
-`length=16` is the number 16 while `address=C000` and `address='$10'` are the hex strings
-the server expects. Image results are written as PNG files and their paths printed.
+Values are read by the type of their parameter (see `parse_args`): addresses and register
+values are hex (`address=6000` is $6000), lists take names joined by `+` or `,`
+(`buttons=a+right`), and other values are JSON when they parse (`count=16`). Image results
+are written as PNG files and their paths printed.
 
 From Python:
     sys.path.insert(0, "scripts")
@@ -30,7 +31,9 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import shutil
+import signal
 import sys
 import time
 import urllib.error
@@ -74,6 +77,7 @@ class Client:
         self.session_id: str | None = None
         self.protocol = PROTOCOL_VERSION
         self._next_id = 0
+        self._tools: list[dict] | None = None
         init = self._request(
             "initialize",
             {
@@ -113,7 +117,17 @@ class Client:
             out += res.get("tools", [])
             cursor = res.get("nextCursor")
             if not cursor:
+                self._tools = out
                 return out
+
+    def tool(self, name: str) -> dict:
+        """The tool called `name`, with its input schema; raises ToolError if there is none."""
+        tools = self.tools() if self._tools is None else self._tools
+        for t in tools:
+            if t["name"] == name:
+                return t
+        names = ", ".join(sorted(t["name"] for t in tools))
+        raise ToolError(f"{name}: no such tool; okfc has {names}")
 
     def call(self, tool: str, args: dict | None = None, /, **kwargs) -> list[dict]:
         """Call `tool` and return its content blocks.
@@ -129,9 +143,8 @@ class Client:
             res = self._request("tools/call", {"name": tool, "arguments": arguments})
         except McpError as e:
             # The server reports an unknown tool as invalid parameters, without its name.
-            names = sorted(t["name"] for t in self.tools()) if e.code == INVALID_PARAMS else []
-            if names and tool not in names:
-                raise ToolError(f"{tool}: no such tool; okfc has {', '.join(names)}") from None
+            if e.code == INVALID_PARAMS:
+                self.tool(tool)
             raise
         content = res.get("content", [])
         if res.get("isError"):
@@ -270,24 +283,87 @@ def save_images(
 # --- command line ---
 
 
-def parse_args(items: list[str]) -> dict:
-    """`key=value` pairs (value as JSON, else a string) or a single JSON object."""
+def parse_args(items: list[str], schema: dict | None = None) -> dict:
+    """`key=value` pairs, read by the tool's input schema, or a single JSON object.
+
+    On a command line every value is text, so its type comes from its parameter:
+    - addresses and register values (an integer or a hex string): hex, with or without `$` or
+      `0x`, as NES addresses are written. Read as JSON, digits alone would be decimal, and
+      `address=6000` would be $1770 while `address=600A` is $600A.
+    - lists of strings: a JSON list, or names joined by `+` or `,` (`buttons=a+right`;
+      `buttons=` holds none).
+    - strings: the text as given, so that `path=1.sav` or `label=10` stays a string.
+    - anything else, and parameters the schema lacks: JSON when it parses (`count=16`,
+      `hard=true`, `data=[169,0]`), else the text, which the server may take (`data=A900`);
+      integers also take `$` or `0x` hex.
+    A JSON object passes as it is, so its integers are decimal.
+    """
     if len(items) == 1 and items[0].lstrip().startswith("{"):
         return json.loads(items[0])
+    schema = schema or {}
+    props, defs = schema.get("properties", {}), schema.get("$defs", {})
     args = {}
     for item in items:
-        key, sep, value = item.partition("=")
+        key, sep, text = item.partition("=")
         if not sep:
             raise SystemExit(f"argument '{item}' is not key=value")
-        try:
-            args[key] = json.loads(value)
-        except json.JSONDecodeError:
-            args[key] = value
+        types, item_types = _json_types(props[key], defs) if key in props else (set(), set())
+        args[key] = _value(key, text, types, item_types)
     return args
 
 
+def _value(key: str, text: str, types: set[str], item_types: set[str]):
+    """The value of `key=text` for a parameter of JSON `types` (empty if unknown), whose lists
+    hold `item_types`."""
+    if not text and "array" not in types:
+        # Unquoted, `address=$C000` reaches us as `address=`: the shell expands $C000.
+        raise SystemExit(
+            f"{key}= has no value; if it was written with a $, the shell took it for a"
+            f" variable: leave the $ out ({key}=C000) or quote the argument ('{key}=$C000')"
+        )
+    as_json = _json_or_none(text)
+    if {"integer", "string"} <= types:
+        return as_json if isinstance(as_json, str) else text  # the server reads it as hex
+    if "array" in types and item_types <= {"string"} and not isinstance(as_json, list):
+        return [b for b in re.split(r"[+,\s]+", text) if b]
+    if types == {"string"}:
+        return as_json if isinstance(as_json, str) else text
+    kinds = {bool: "boolean", int: "integer", float: "number", list: "array", dict: "object"}
+    if as_json is not None and kinds.get(type(as_json)) not in types and "string" in types:
+        return text  # data=10 is the byte $10, not the number 10
+    if "integer" in types and re.fullmatch(r"(\$|0[xX])[0-9a-fA-F]+", text):
+        return int(re.sub(r"^(\$|0[xX])", "", text), 16)
+    return text if as_json is None else as_json
+
+
+def _json_or_none(text: str):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _json_types(prop: dict, defs: dict) -> tuple[set[str], set[str]]:
+    """The JSON types a schema property allows (null aside), and those of its list items."""
+    types, items = set(), set()
+    subs = [defs.get(prop["$ref"].rsplit("/", 1)[-1], {})] if "$ref" in prop else []
+    subs += prop.get("anyOf", []) + prop.get("oneOf", []) + prop.get("allOf", [])
+    for s in subs:
+        t, i = _json_types(s, defs)
+        types |= t
+        items |= i
+    typ = prop.get("type", [])
+    types |= set(typ if isinstance(typ, list) else [typ])
+    if "items" in prop:
+        items |= _json_types(prop["items"], defs)[0]
+    for v in prop.get("enum", []) + ([prop["const"]] if "const" in prop else []):
+        types.add("string" if isinstance(v, str) else "integer")
+    types.discard("null")
+    return types, items
+
+
 def _type_name(prop: dict, defs: dict) -> str:
-    """Short type of a JSON schema property: `integer|string`, `[string]`, `cpu|ppu|...`."""
+    """Short type of a JSON schema property: `hex`, `integer`, `[string]`, `cpu|ppu|...`."""
     ref = prop.get("$ref")
     if ref is None:
         # Optional enums come out as anyOf/allOf [{"$ref": ...}, {"type": "null"}].
@@ -305,6 +381,8 @@ def _type_name(prop: dict, defs: dict) -> str:
     typ = prop.get("type", "any")
     if isinstance(typ, list):
         typ = "|".join(t for t in typ if t != "null")
+    if typ == "integer|string":
+        return "hex"  # an address or register value, which parse_args reads as hex
     if typ == "array":
         return f"[{_type_name(prop.get('items', {}), defs)}]"
     return typ
@@ -323,33 +401,54 @@ def describe(tool: dict) -> str:
 
 
 def main() -> int:
+    # `okfc_mcp.py call ... | head` closes the pipe early; that is not an error.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    # The options go before or after the command, so they are given to both parsers, without
+    # defaults: a default from the command's parser would override a value given before it.
+    common = argparse.ArgumentParser(add_help=False)
+    where = common.add_mutually_exclusive_group()
+    where.add_argument(
+        "--port", type=int, default=argparse.SUPPRESS, help=f"default {DEFAULT_PORT}"
+    )
+    where.add_argument(
+        "--url", default=argparse.SUPPRESS, help="full endpoint, e.g. http://127.0.0.1:6502/mcp"
+    )
+    common.add_argument(
+        "--timeout", type=float, default=argparse.SUPPRESS, help="seconds per call (default 600)"
+    )
+    common.add_argument(
+        "--image-dir", type=Path, default=argparse.SUPPRESS, help=f"default {IMAGE_DIR}"
+    )
     ap = argparse.ArgumentParser(
         description="Call tools on an okfc MCP HTTP server.",
-        epilog="Values are JSON when they parse (16, true, [\"A\"]) and strings otherwise "
-        "(C000, $10); the server reads JSON integers as decimal and strings as hex.",
+        parents=[common],
+        epilog="Values are read by the type of their parameter: addresses and register values "
+        "are hex (address=6000 is $6000), lists take names joined by + or , (buttons=a+right), "
+        "strings stay strings, and other values are JSON when they parse (count=16, hard=true). "
+        "A single JSON object argument passes as it is, its integers decimal.",
     )
-    where = ap.add_mutually_exclusive_group()
-    where.add_argument("--port", type=int, default=DEFAULT_PORT, help="default %(default)s")
-    where.add_argument("--url", help="full endpoint, e.g. http://127.0.0.1:6502/mcp")
-    ap.add_argument("--timeout", type=float, default=600, help="seconds per call")
-    ap.add_argument("--image-dir", type=Path, default=IMAGE_DIR, help="default %(default)s")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    t = sub.add_parser("tools", help="list tools; with names, print their full schemas")
+    t = sub.add_parser(
+        "tools", parents=[common], help="list tools; with names, print their schemas"
+    )
     t.add_argument("names", nargs="*")
-    c = sub.add_parser("call", help="call a tool")
+    c = sub.add_parser("call", parents=[common], help="call a tool")
     c.add_argument("tool")
     c.add_argument("args", nargs="*", metavar="key=value")
-    opts = ap.parse_args()
+    opts = vars(ap.parse_args())
 
     try:
         with Client(
-            url=opts.url, port=opts.port, timeout=opts.timeout, image_dir=opts.image_dir
+            url=opts.get("url"),
+            port=opts.get("port", DEFAULT_PORT),
+            timeout=opts.get("timeout", 600),
+            image_dir=opts.get("image_dir", IMAGE_DIR),
         ) as client:
-            if opts.cmd == "tools":
+            if opts["cmd"] == "tools":
                 tools = client.tools()
-                if opts.names:
-                    wanted = [x for x in tools if x["name"] in opts.names]
-                    missing = set(opts.names) - {x["name"] for x in wanted}
+                if opts["names"]:
+                    wanted = [x for x in tools if x["name"] in opts["names"]]
+                    missing = set(opts["names"]) - {x["name"] for x in wanted}
                     if missing:
                         print(f"unknown tools: {', '.join(sorted(missing))}", file=sys.stderr)
                         return 1
@@ -358,7 +457,8 @@ def main() -> int:
                     print("\n".join(describe(x) for x in tools))
                 return 0
             try:
-                content = client.call(opts.tool, **parse_args(opts.args))
+                schema = client.tool(opts["tool"]).get("inputSchema")
+                content = client.call(opts["tool"], parse_args(opts["args"], schema))
             except ToolError as e:
                 print(e, file=sys.stderr)
                 return 1
@@ -372,7 +472,6 @@ def main() -> int:
     except McpError as e:
         print(e, file=sys.stderr)
         return 2
-
 
 if __name__ == "__main__":
     sys.exit(main())

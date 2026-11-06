@@ -11,7 +11,8 @@ use serde::{Deserialize, Deserializer};
 
 /// A number given as a JSON integer (decimal) or a hex string (`C000`, `$C000`, `0xC000`),
 /// for addresses and register values, which are written in hex. Counts and frame and cycle
-/// numbers take plain integers, as results give them in decimal.
+/// numbers take plain integers, as results give them in decimal. `scripts/okfc_mcp.py` relies
+/// on it: on its command line, digits given to a `Num` parameter are hex (`address=6000`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Num(pub u64);
 

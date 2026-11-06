@@ -91,9 +91,11 @@ emulation starts paused (load a ROM with `load_rom` if none was given). Two ways
   can also batch many calls, such as a whole memsearch loop, in a single step.
   - `scripts/okfc_mcp.py [--port N] tools [NAME...]` lists tool signatures; with names, it
     prints their full schemas.
-  - `scripts/okfc_mcp.py [--port N] call TOOL key=value ...`: values are parsed as JSON when
-    they can be and passed as strings otherwise, so `length=16` is decimal, `address=C000` and
-    `address='$10'` are hex, and `'buttons=["A","Right"]'` is a list. Images (`screenshot`,
+  - `scripts/okfc_mcp.py [--port N] call TOOL key=value ...` reads each value by the type of
+    its parameter: addresses and register values (`hex` in the list of tools) are hex, so
+    `address=6000` is $6000 (leave out the `$`, which the shell takes for a variable unless
+    quoted); lists take names joined by `+` or `,` (`buttons=a+right`); other values are JSON
+    when they parse (`count=16`, `hard=true`) and strings otherwise. Images (`screenshot`,
     `render_*`) are saved under `target/okfc-mcp/` and their paths printed; view them with Read.
   - From Python: `sys.path.insert(0, "scripts")`, `from okfc_mcp import Client`, then
     `with Client(port=N) as c: c.text("get_status")`. `c.call("step_frame", count=2)` (or with
