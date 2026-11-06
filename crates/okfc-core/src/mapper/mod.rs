@@ -58,6 +58,11 @@
 //!   code (or an IRQ that interrupts compiled code), and random programs, each compared with
 //!   the interpreter, as compiled code holds on to the banks it was compiled from.
 //!
+//! Where the documentation of a board leaves a choice open (the power-on state, a corner of
+//! its IRQ counter), the board's games show which choices matter: `okfc disasm` lists their
+//! code from the ROM before the board runs, such as their writes to the registers
+//! (`--writes`) and the IRQ handler (`--start irq`).
+//!
 //! Synthetic cartridges only test what their author expected, so a game on the board checks
 //! the rest: its pictures, and `okfc lockstep` from power-on and with a recorded movie of
 //! play. A new variant can also change how the compiler lays out the hot `match`es of the

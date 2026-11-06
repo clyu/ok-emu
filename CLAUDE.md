@@ -161,9 +161,15 @@ Which instance to use:
 
 - Narrow addresses down with `memsearch_start` / `memsearch_filter` while changing the value in
   game (`set_input` + `step_frame`), then confirm with `read_memory`.
-- Prefer confirming an address from the game's own code instead of memory: read the
-  `prg_rom` space, search for the store instruction and `disassemble` around it. Example (Super
-  Mario Bros., star power): `LDA #$23; STA $079F; LDA #$40; STA $FB`.
+- Prefer confirming an address from the game's own code instead of memory: `okfc disasm <rom>
+  --writes 079F` lists the instructions in all of PRG-ROM that write it, with the two before
+  each. Example (Super Mario Bros., star power): `LDA #$23; STA $079F; LDA #$40; STA $FB`.
+- `disassemble` shows what the CPU sees in the running game. For banks the game has not
+  mapped in, and for a ROM okfc cannot run yet (one of a board being added), `okfc disasm
+  <rom>` reads PRG-ROM from the file: `--offset` and `--origin` place a bank, `--start irq`
+  starts at a vector, and `--writes 8000-FFFF` shows how the game writes the board's
+  registers. Which bytes are code is not known, so a wide range also lists some writes that
+  are data.
 - Cheats added with `cheat_add` are saved per ROM (`$XDG_DATA_HOME/okfc/cheats/<sha1>.json`,
   default `~/.local/share/okfc/cheats/`) and come back on the next start; for one-off changes
   use `write_memory` instead.

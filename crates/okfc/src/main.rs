@@ -2,6 +2,7 @@
 
 mod app;
 mod bench;
+mod disasm;
 mod emu_thread;
 mod frame_hash;
 mod gamepad_db;
@@ -91,6 +92,41 @@ enum Command {
         /// Number of instructions to trace.
         #[arg(long, default_value_t = 100)]
         count: u64,
+    },
+    /// Disassemble PRG-ROM from the file, without running it.
+    ///
+    /// No mapper is involved, so this also reads ROMs whose board okfc does not support yet,
+    /// and banks a game has not mapped in. Only the board knows where each bank appears, so
+    /// one window of PRG-ROM is placed in the address space: by default its last 32 KiB (or
+    /// all of it, if less) end at $FFFF, where boards that fix a bank fix the last one, with
+    /// the vectors. Each line gives the CPU address, the PRG-ROM offset in brackets, the
+    /// bytes and the instruction, with '*' before unofficial opcodes.
+    Disasm {
+        /// iNES / NES 2.0 ROM file.
+        rom: PathBuf,
+        /// CPU address (hex) of the window's first byte [default: 8000 with --offset, else
+        /// the one that puts the end of PRG-ROM at FFFF].
+        #[arg(long, value_parser = parse_hex16)]
+        origin: Option<u16>,
+        /// PRG-ROM offset (hex) of the byte at --origin, e.g. 4000 for the third 8 KiB bank
+        /// [default: the one that puts the end of PRG-ROM at FFFF].
+        #[arg(long, value_parser = disasm::parse_offset)]
+        offset: Option<usize>,
+        /// Where to start: an address (hex) in the window, or `reset`, `nmi` or `irq` for the
+        /// address in that vector at the end of PRG-ROM [default: `reset` if the window puts
+        /// the end of PRG-ROM at FFFF, else --origin].
+        #[arg(long, value_parser = disasm::parse_start)]
+        start: Option<disasm::Start>,
+        /// Number of instructions.
+        #[arg(long, default_value_t = 32)]
+        count: usize,
+        /// Instead, find the instructions in all of PRG-ROM that write an address in this range
+        /// (hex: 8000-FFFF, or one address such as 079F), by the address they name before
+        /// indexing (writes through pointers are not found), with the two instructions before
+        /// each. Data decoded as code can add false ones, the more the wider the range.
+        #[arg(long, value_name = "RANGE", value_parser = disasm::parse_range,
+              conflicts_with_all = ["origin", "offset", "start", "count"])]
+        writes: Option<disasm::Range>,
     },
     /// Run a ROM (in a window unless --headless).
     ///
@@ -290,6 +326,9 @@ fn main() -> anyhow::Result<()> {
                 nes.step();
             }
             out.flush()?;
+        }
+        Command::Disasm { rom, origin, offset, start, count, writes } => {
+            disasm::run(&disasm::DisasmOptions { rom, origin, offset, start, count, writes })?;
         }
         Command::Run {
             rom,
