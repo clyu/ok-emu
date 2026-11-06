@@ -60,6 +60,14 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
   prints hashes of every frame's picture and audio. A change that must not alter emulation,
   such as an optimization, has to leave them unchanged on several ROMs and movies; the JIT
   and the interpreter give the same ones.
+- Checking a change for both: `scripts/check-regression.py --rom-path <dir> [--base <rev>]
+  [--apply <patch>...] [--movie <file or dir>...] [--no-bench]` builds the base (HEAD by
+  default, with the patches of a series' earlier changes applied) in a worktree of its own,
+  and the working tree, then compares their `--hash` output on every ROM and movie and runs
+  bench-compare, printing only a summary. Prefer it to doing so by hand: the base need not be
+  built before the change is made, an unchanged base is not built again, and the pitfalls of
+  building it elsewhere are handled (its docstring explains them). A change meant to alter
+  emulation still lists its ROMs as differing: check that they are the ones expected.
 - Code comments, logs and messages are written in English.
 
 ## MCP server

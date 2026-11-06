@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Check a change for regressions: compare okfc built from the working tree with a base.
+
+Usage:
+    check-regression.py --rom-path DIR [--base REV] [--apply PATCH ...] [--movie PATH ...]
+                        [--frames N] [--no-bench] [--repeat N] [--threshold PERCENT]
+
+It builds the base, REV (HEAD by default) with the given patches applied, and the working
+tree as it is, then compares the two builds on the ROMs in DIR:
+  * emulation: the picture and audio hashes of `okfc run --headless --hash`, from power-on
+    for --frames frames (3000, as many as `okfc bench` runs), and to their end for the
+    movies given (files, or directories of .okmv files), each on the ROM in DIR whose SHA-1
+    the movie names;
+  * speed: scripts/bench-compare.py, unless --no-bench.
+It prints a summary and exits with status 1 if the builds emulate a ROM or a movie
+differently, if the new build fails where the base ran, or if bench-compare marks ROMs as
+slower, and with status 2 if a build or another step fails. A ROM that only the new build
+runs, such as one of a newly supported mapper, is listed apart.
+
+Why it runs this way:
+  * The base is built in a git worktree and a cargo target directory of its own, so the
+    working tree keeps the change while the base builds, and neither build replaces the
+    other's binary: the base need not be built before the change is made. Both stay between
+    runs, and the worktree is only checked out again when the base changes, which keeps an
+    unchanged base from being rebuilt.
+  * The worktree lies outside the repository, in the cache directory
+    ($XDG_CACHE_HOME/okfc/check-regression/): cargo reads the .cargo/config.toml of every
+    directory above the one it builds in and joins their rustflags, so a worktree inside the
+    repository would build with the flags of the working tree as well as its own. The target
+    directory is target/check-regression/, which `cargo clean` removes.
+  * rustc writes the paths of some sources into the binary (panic locations), and the
+    worktree's longer path made .rodata longer (by 256 bytes in one case), which moved all
+    the code after it. The base is built with its paths remapped to the repository's: from
+    the same sources, both builds then have the same .rodata and every function at the same
+    address.
+  * --apply gives the base of a change in a series that is not committed yet: the changes
+    before it, saved as patches.
+  * The hashes do not depend on a quiet machine and run in parallel; the speed is measured
+    after them, alone, as bench-compare needs.
+  * The two binaries are copied to target/check-regression/okfc-old and okfc-new, for a
+    closer look at what the summary reports.
+
+Headless runs and `okfc bench` neither read nor write save files, so DIR can be the
+directory the ROMs are played from.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BENCH_COMPARE = ROOT / "scripts" / "bench-compare.py"
+WORK = ROOT / "target" / "check-regression"
+BASE_TARGET = WORK / "base-target"
+# The last line of bench-compare's report.
+MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
+HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
+SHA1 = re.compile(r"^SHA-1\s*:\s*(\w+)$", re.MULTILINE)
+
+
+class Failure(Exception):
+    """A step the comparison cannot go on without failed."""
+
+
+def run(cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None):
+    return subprocess.run(
+        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+
+
+def git(*args: str, cwd: Path = ROOT) -> str:
+    p = run(["git", *args], cwd)
+    if p.returncode:
+        raise Failure(f"git {' '.join(args)}: {p.stdout.strip()}")
+    return p.stdout.strip()
+
+
+def stage(text: str) -> None:
+    print(text, file=sys.stderr, flush=True)
+
+
+# --- builds ---
+
+
+def base_worktree() -> Path:
+    """The worktree of this repository's base, in the cache directory."""
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    repo = hashlib.sha1(str(ROOT).encode()).hexdigest()[:12]
+    return cache / "okfc" / "check-regression" / repo / "base-src"
+
+
+def prepare_base(rev: str, patches: list[Path]) -> tuple[Path, str]:
+    """Check the base out in its worktree, unless it holds it already; returns the worktree
+    and what the base is."""
+    commit = git("rev-parse", "--verify", f"{rev}^{{commit}}")
+    short = git("rev-parse", "--short", commit)
+    what = f"{rev} ({short})" if rev != short else short
+    if patches:
+        what += f" + {len(patches)} patch{'es' if len(patches) > 1 else ''}"
+    key = "\n".join([commit] + [hashlib.sha256(p.read_bytes()).hexdigest() for p in patches])
+    src = base_worktree()
+    key_file = src.parent / "base-key"
+    git("worktree", "prune")
+    listed = git("worktree", "list", "--porcelain").splitlines()
+    if f"worktree {src}" not in listed:
+        shutil.rmtree(src, ignore_errors=True)
+        key_file.unlink(missing_ok=True)
+        src.parent.mkdir(parents=True, exist_ok=True)
+        git("worktree", "add", "--detach", str(src), commit)
+    if key_file.exists() and key_file.read_text() == key:
+        return src, what
+    # Rewriting files that did not change would give them new times and rebuild their crates.
+    key_file.unlink(missing_ok=True)
+    stage(f"checking out the base: {what}")
+    git("checkout", "--detach", "--force", commit, cwd=src)
+    git("clean", "-fdx", cwd=src)
+    for patch in patches:
+        git("apply", str(patch), cwd=src)
+    key_file.write_text(key)
+    return src, what
+
+
+def remap_to_root(src: Path) -> dict[str, str]:
+    """Environment that has rustc write ROOT for `src` in the paths it puts into binaries."""
+    flag = f"--remap-path-prefix={src}={ROOT}"
+    # RUSTFLAGS replaces the rustflags of the configuration; the target's variable joins them.
+    if "RUSTFLAGS" in os.environ:
+        return {"RUSTFLAGS": f"{os.environ['RUSTFLAGS']} {flag}"}
+    host = re.search(r"^host: (\S+)$", run(["rustc", "-vV"]).stdout, re.MULTILINE)
+    if host is None:
+        raise Failure("rustc -vV names no host")
+    var = f"CARGO_TARGET_{host[1].upper().replace('-', '_')}_RUSTFLAGS"
+    return {var: f"{os.environ.get(var, '')} {flag}".strip()}
+
+
+def build(src: Path, target: Path, what: str, env: dict[str, str] | None = None) -> Path:
+    """Build okfc as `cargo build --release` does in `src`; returns the binary."""
+    stage(f"building {what}")
+    env = dict(os.environ, **(env or {}), CARGO_TARGET_DIR=str(target))
+    p = run(["cargo", "build", "--release"], src, env)
+    if p.returncode:
+        tail = "\n".join(p.stdout.rstrip().splitlines()[-30:])
+        raise Failure(f"building {what} failed:\n{tail}")
+    return target / "release" / "okfc"
+
+
+def keep(binary: Path, name: str) -> Path:
+    """Copy a binary aside, where the next build cannot replace it."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    kept = WORK / name
+    shutil.copy2(binary, kept)
+    return kept
+
+
+# --- emulation ---
+
+
+@dataclass
+class Run:
+    """One ROM from power-on, or one movie: what the summary calls it and okfc's arguments."""
+
+    name: str
+    args: list[str]
+    old: tuple[str, str] | str = ""  # (video, audio) hashes, or why there are none
+    new: tuple[str, str] | str = ""
+
+
+def hashes(okfc: Path, args: list[str]) -> tuple[str, str] | str:
+    p = run([str(okfc), *args])
+    found = dict(HASH.findall(p.stdout))
+    if p.returncode or set(found) != {"video", "audio"}:
+        lines = p.stdout.strip().splitlines()
+        return lines[-1] if lines else f"exit status {p.returncode}"
+    return found["video"], found["audio"]
+
+
+def movie_files(paths: list[Path]) -> list[Path]:
+    files = []
+    for path in paths:
+        if path.is_dir():
+            files += sorted(p for p in path.iterdir() if p.suffix == ".okmv")
+        else:
+            files.append(path)
+    return files
+
+
+def movie_rom_sha1(path: Path) -> str:
+    """The SHA-1 of the ROM a movie was recorded on, from its header (see okfc-emu's
+    movie.rs: magic, version, then the length and JSON of the header)."""
+    data = path.read_bytes()
+    if data[:8] != b"OKFCMOVI" or len(data) < 16:
+        raise Failure(f"{path}: not an okfc movie")
+    (length,) = struct.unpack_from("<I", data, 12)
+    return json.loads(data[16 : 16 + length])["rom_sha1"].lower()
+
+
+def rom_sha1(okfc: Path, rom: Path) -> str | None:
+    match = SHA1.search(run([str(okfc), "info", str(rom)]).stdout)
+    return match[1].lower() if match else None
+
+
+@dataclass
+class Emulation:
+    alike: list[Run] = field(default_factory=list)
+    differ: list[tuple[Run, list[str]]] = field(default_factory=list)
+    new_only: list[Run] = field(default_factory=list)
+    new_fails: list[Run] = field(default_factory=list)
+    both_fail: list[Run] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+    def regressed(self) -> bool:
+        return bool(self.differ or self.new_fails)
+
+
+def compare_emulation(
+    old: Path, new: Path, roms: list[Path], movies: list[Path], frames: int
+) -> Emulation:
+    result = Emulation()
+    hash_args = ["--headless", "--hash"]
+    runs = [Run(r.name, ["run", str(r), *hash_args, "--frames", str(frames)]) for r in roms]
+    if movies:
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            by_sha1 = dict(zip(pool.map(lambda rom: rom_sha1(new, rom), roms), roms))
+        for movie in movies:
+            rom = by_sha1.get(movie_rom_sha1(movie))
+            if rom is None:
+                result.skipped.append(f"{movie.name} (its ROM is not in the directory)")
+                continue
+            args = ["run", str(rom), *hash_args, "--play", str(movie.resolve())]
+            runs.append(Run(f"{movie.name} on {rom.name}", args))
+    stage(f"hashing {len(runs)} runs with each build")
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        olds = pool.map(lambda r: hashes(old, r.args), runs)
+        news = pool.map(lambda r: hashes(new, r.args), runs)
+        for r, o, n in zip(runs, olds, news):
+            r.old, r.new = o, n
+    for r in runs:
+        if isinstance(r.old, str) and isinstance(r.new, str):
+            result.both_fail.append(r)
+        elif isinstance(r.old, str):
+            result.new_only.append(r)
+        elif isinstance(r.new, str):
+            result.new_fails.append(r)
+        elif r.old != r.new:
+            which = [k for k, o, n in zip(("video", "audio"), r.old, r.new) if o != n]
+            result.differ.append((r, which))
+        else:
+            result.alike.append(r)
+    return result
+
+
+def print_emulation(e: Emulation, roms: int, movies: int, frames: int) -> None:
+    what = f"{roms} ROMs for {frames} frames from power-on"
+    if movies:
+        what += f" and {movies} movie{'s' if movies > 1 else ''} to their end"
+    print(f"Emulation (okfc run --hash), {what}:")
+    print(f"  {len(e.alike)} alike")
+    for r, which in e.differ:
+        print(f"  DIFFER ({' and '.join(which)}): {r.name}")
+    for r in e.new_fails:
+        print(f"  NEW BUILD FAILS: {r.name}: {r.new}")
+    for r in e.new_only:
+        print(f"  only the new build runs: {r.name} (base: {r.old})")
+    for r in e.both_fail:
+        print(f"  both builds fail: {r.name}: {r.new}")
+    for s in e.skipped:
+        print(f"  skipped movie: {s}")
+
+
+# --- speed ---
+
+
+def compare_speed(old: Path, new: Path, rom_path: Path, repeat: int, threshold: float) -> int:
+    """Print bench-compare's report; returns how many ROMs it marks."""
+    stage(f"measuring the speed (bench-compare.py, {repeat} runs per build and ROM)")
+    cmd = [sys.executable, str(BENCH_COMPARE), "--old", str(old), "--new", str(new)]
+    cmd += ["--rom-path", str(rom_path), "--repeat", str(repeat), "--threshold", str(threshold)]
+    p = run(cmd + ["--quiet"])
+    marked = MARKED.search(p.stdout)
+    if p.returncode or marked is None:
+        raise Failure(f"bench-compare.py failed:\n{p.stdout.rstrip()}")
+    print(f"Speed (bench-compare.py, fewest cycles of {repeat} runs per build):")
+    print(p.stdout.rstrip())
+    return int(marked[1])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Compare okfc built from the working tree with a base build: emulation "
+        "(hashes) and speed (bench-compare.py) over the ROMs in a directory."
+    )
+    parser.add_argument("--rom-path", type=Path, required=True, help="directory of .nes files")
+    parser.add_argument("--base", default="HEAD", help="revision to compare with (default HEAD)")
+    parser.add_argument(
+        "--apply",
+        type=Path,
+        nargs="+",
+        default=[],
+        metavar="PATCH",
+        help="patches to apply to the base, in order: the earlier changes of a series",
+    )
+    parser.add_argument(
+        "--movie",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="input movie, or directory of .okmv files, to compare to its end (repeatable)",
+    )
+    parser.add_argument(
+        "--frames", type=int, default=3000, help="frames from power-on to hash (default 3000)"
+    )
+    parser.add_argument("--no-bench", action="store_true", help="compare the emulation only")
+    parser.add_argument(
+        "--repeat", type=int, default=5, help="bench-compare runs per build and ROM (default 5)"
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=3.0,
+        help="bench-compare marks ROMs slower by more than this many percent (default 3)",
+    )
+    args = parser.parse_args()
+
+    if not args.rom_path.is_dir():
+        parser.error(f"--rom-path: {args.rom_path} is not a directory")
+    roms = [p.resolve() for p in args.rom_path.iterdir() if p.suffix.lower() == ".nes"]
+    roms = [p for p in roms if p.is_file()]
+    roms.sort(key=lambda p: p.name.lower())
+    if not roms:
+        parser.error(f"--rom-path: no .nes files in {args.rom_path}")
+    patches = [p.resolve() for p in args.apply]
+    for p in patches:
+        if not p.is_file():
+            parser.error(f"--apply: {p} is not a file")
+    movies = movie_files(args.movie)
+    for m in movies:
+        if not m.is_file():
+            parser.error(f"--movie: {m} is not a file")
+    if args.frames < 1 or args.repeat < 1:
+        parser.error("--frames and --repeat must be at least 1")
+
+    try:
+        # The change first: it is the one more likely not to build.
+        target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+        new = keep(build(ROOT, target, "the working tree"), "okfc-new")
+        src, base = prepare_base(args.base, patches)
+        base_env = remap_to_root(src)
+        old = keep(build(src, BASE_TARGET, f"the base, {base}", base_env), "okfc-old")
+        emulation = compare_emulation(old, new, roms, movies, args.frames)
+        print(f"base: {base}: {old.relative_to(ROOT)}")
+        print(f"new:  the working tree: {new.relative_to(ROOT)}")
+        print()
+        print_emulation(emulation, len(roms), len(movies), args.frames)
+        marked = 0
+        if not args.no_bench:
+            print(flush=True)
+            marked = compare_speed(old, new, args.rom_path, args.repeat, args.threshold)
+    except Failure as e:
+        print(f"check-regression: {e}", file=sys.stderr)
+        return 2
+    return 1 if emulation.regressed() or marked else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
