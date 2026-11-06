@@ -9,7 +9,9 @@ use okfc_emu::{BreakKind, EngineKind, MemSpace, ValueType};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer};
 
-/// A number given as a JSON integer (decimal) or a hex string (`C000`, `$C000`, `0xC000`).
+/// A number given as a JSON integer (decimal) or a hex string (`C000`, `$C000`, `0xC000`),
+/// for addresses and register values, which are written in hex. Counts and frame and cycle
+/// numbers take plain integers, as results give them in decimal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Num(pub u64);
 
@@ -146,9 +148,9 @@ pub struct RunUntil {
     /// Stop when the PC reaches this address (before the instruction executes).
     pub pc: Option<Num>,
     /// Stop when the CPU cycle counter reaches this value.
-    pub cycle: Option<Num>,
+    pub cycle: Option<u64>,
     /// Stop when the PPU frame counter reaches this value.
-    pub frame: Option<Num>,
+    pub frame: Option<u64>,
     /// Give up after this many frames (default 600, at most 36000).
     pub max_frames: Option<u64>,
 }
@@ -378,6 +380,10 @@ mod tests {
         let b: Bytes = serde_json::from_str("[1, 2]").unwrap();
         assert_eq!(b, Bytes(vec![1, 2]));
         assert!(serde_json::from_str::<Bytes>("\"ABC\"").is_err());
+        // Counters are integers only, as a string would be read as hex ("600" as $600).
+        let r: RunUntil = serde_json::from_str(r#"{"frame": 600, "cycle": 30000}"#).unwrap();
+        assert_eq!((r.frame, r.cycle), (Some(600), Some(30000)));
+        assert!(serde_json::from_str::<RunUntil>(r#"{"frame": "600"}"#).is_err());
     }
 
     #[test]

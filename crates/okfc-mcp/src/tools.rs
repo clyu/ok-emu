@@ -27,12 +27,13 @@ use crate::{EmuHandle, Stopped};
 type ToolResult = Result<CallToolResult, McpError>;
 
 const INSTRUCTIONS: &str = "\
-OK-FC NES emulator. Numbers in arguments are JSON integers (decimal) or hex strings \
-(\"C000\", \"$C000\", \"0xC000\"); addresses in results are hex strings. Memory spaces: cpu \
-($0000-$FFFF, side-effect-free reads), ppu ($0000-$3FFF), oam, palette, prg_rom, chr. \
-Stepping tools (step_instruction, step_frame, run_until) pause the emulator first; resume \
-lets it run in real time. Typical cheat hunt: memsearch_start, change the value in game \
-(set_input + step_frame), memsearch_filter, repeat, then watch_add or cheat_add \"AAAA:VV\".";
+OK-FC NES emulator. Addresses and register values in arguments are JSON integers (decimal) \
+or hex strings (\"C000\", \"$C000\", \"0xC000\"); counts and frame and cycle numbers are \
+integers. Addresses in results are hex strings. Memory spaces: cpu ($0000-$FFFF, \
+side-effect-free reads), ppu ($0000-$3FFF), oam, palette, prg_rom, chr. Stepping tools \
+(step_instruction, step_frame, run_until) pause the emulator first; resume lets it run in \
+real time. Typical cheat hunt: memsearch_start, change the value in game (set_input + \
+step_frame), memsearch_filter, repeat, then watch_add or cheat_add \"AAAA:VV\".";
 
 /// The tool set; one instance per client connection.
 #[derive(Clone)]
@@ -792,8 +793,8 @@ impl OkfcServer {
         self.session(move |s| {
             let until = match (p.pc, p.cycle, p.frame) {
                 (Some(pc), None, None) => Until::Pc(pc.u16()?),
-                (None, Some(c), None) => Until::Cycle(c.0),
-                (None, None, Some(f)) => Until::Frame(f.0),
+                (None, Some(c), None) => Until::Cycle(c),
+                (None, None, Some(f)) => Until::Frame(f),
                 (None, None, None) => Until::Break,
                 _ => return Err("give at most one of pc, cycle, frame".into()),
             };

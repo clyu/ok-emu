@@ -135,8 +135,9 @@ Which instance to use:
 - Paths given to `save_state`, `load_state` and `load_rom` are resolved by the okfc process
   (relative to the directory the user started it in, usually the repository root), not by
   Claude's shell.
-- Numbers in tool arguments: JSON integers are decimal, strings are hex (`"C000"`, `"$C000"`,
-  `"0xC000"`). Addresses in results are `$XXXX` strings.
+- Addresses and register values in tool arguments: JSON integers are decimal, strings are hex
+  (`"C000"`, `"$C000"`, `"0xC000"`). Counts and frame and cycle numbers are plain integers.
+  Addresses in results are `$XXXX` strings.
 - `screenshot` returns the raw 256x240 PPU output (no overscan or side crop); use `scale: 2`
   to read small text. Garbage in the top and bottom 8 lines while scrolling vertically, and in
   the right 8 columns while scrolling horizontally with horizontal mirroring (e.g. Super Mario
