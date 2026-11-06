@@ -14,14 +14,15 @@ the server expects. Image results are written as PNG files and their paths print
 
 From Python:
     sys.path.insert(0, "scripts")
-    from okfc_mcp import Client, save_images
+    from okfc_mcp import Client
     with Client(port=6503) as c:
         print(c.text("get_status"))
-        print(save_images(c.call("screenshot"), "title"))
+        print(c.save_images(c.call("screenshot", scale=2), "title"))
 
 `Client.call` writes the images of a result to files under target/okfc-mcp/ and returns
 their paths in place of the base64 data, so that a printed result stays short (one
-screenshot is tens of KB of base64); `save_images` renames them after a chosen stem.
+screenshot is tens of KB of base64); `save_images`, a method and a function of the module,
+renames them after a chosen stem.
 """
 
 from __future__ import annotations
@@ -38,12 +39,17 @@ from pathlib import Path
 
 DEFAULT_PORT = 6502
 PROTOCOL_VERSION = "2025-06-18"
+INVALID_PARAMS = -32602  # JSON-RPC error code
 # Under target/ so it is ignored by git and not on a RAM-backed /tmp.
 IMAGE_DIR = Path(__file__).resolve().parent.parent / "target" / "okfc-mcp"
 
 
 class McpError(Exception):
     """Transport or protocol failure (server not running, bad response, ...)."""
+
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.code = code  # the JSON-RPC error code, if the server sent one
 
 
 class ToolError(Exception):
@@ -55,11 +61,13 @@ class Client:
 
     def __init__(
         self,
-        url: str | None = None,
+        url: str | int | None = None,
         port: int = DEFAULT_PORT,
         timeout: float = 600,
         image_dir: Path = IMAGE_DIR,
     ):
+        if isinstance(url, int):  # Client(6503)
+            url, port = None, url
         self.url = url or f"http://127.0.0.1:{port}/mcp"
         self.timeout = timeout
         self.image_dir = image_dir
@@ -107,21 +115,38 @@ class Client:
             if not cursor:
                 return out
 
-    def call(self, tool: str, **args) -> list[dict]:
-        """Call `tool` and return its content blocks; raises ToolError on isError.
+    def call(self, tool: str, args: dict | None = None, /, **kwargs) -> list[dict]:
+        """Call `tool` and return its content blocks.
 
-        Image blocks come back with the `path` of a file in `image_dir`, named after the tool,
-        in place of their base64 `data`.
+        Arguments go as keywords, as a dict, or both: `call("step_frame", count=2)` and
+        `call("step_frame", {"count": 2})`. Raises ToolError when the tool reports an error,
+        such as an argument it does not take, or does not exist. Image blocks come back with
+        the `path` of a file in `image_dir`, named after the tool, in place of their base64
+        `data`.
         """
-        res = self._request("tools/call", {"name": tool, "arguments": args})
+        arguments = {**(args or {}), **kwargs}
+        try:
+            res = self._request("tools/call", {"name": tool, "arguments": arguments})
+        except McpError as e:
+            # The server reports an unknown tool as invalid parameters, without its name.
+            names = sorted(t["name"] for t in self.tools()) if e.code == INVALID_PARAMS else []
+            if names and tool not in names:
+                raise ToolError(f"{tool}: no such tool; okfc has {', '.join(names)}") from None
+            raise
         content = res.get("content", [])
         if res.get("isError"):
             raise ToolError(f"{tool}: {_joined_text(content)}")
         return _write_images(content, tool, self.image_dir)
 
-    def text(self, tool: str, **args) -> str:
-        """Call `tool` and return its text blocks joined by newlines."""
-        return _joined_text(self.call(tool, **args))
+    def text(self, tool: str, args: dict | None = None, /, **kwargs) -> str:
+        """Call `tool` like `call` and return its text blocks joined by newlines."""
+        return _joined_text(self.call(tool, args, **kwargs))
+
+    def save_images(
+        self, content: list[dict], stem: str | None = None, directory: Path | None = None
+    ) -> list[Path]:
+        """The module's `save_images`, in this client's `image_dir` by default."""
+        return save_images(content, stem, self.image_dir if directory is None else directory)
 
     # --- transport ---
 
@@ -143,7 +168,7 @@ class Client:
             raise McpError(f"{method}: no response from {self.url}")
         if "error" in msg:
             err = msg["error"]
-            raise McpError(f"{method}: {err.get('message')} ({err.get('code')})")
+            raise McpError(f"{method}: {err.get('message')} ({err.get('code')})", err.get("code"))
         return msg.get("result", {})
 
     def _post(self, msg: dict, rid: int | None = None) -> dict | None:
@@ -215,23 +240,31 @@ def _write_images(content: list[dict], stem: str, directory: Path) -> list[dict]
     return out
 
 
-def save_images(content: list[dict], stem: str, directory: Path = IMAGE_DIR) -> list[Path]:
+def save_images(
+    content: list[dict], stem: str | None = None, directory: Path = IMAGE_DIR
+) -> list[Path]:
     """Name the images of a tool result after `stem`, in `directory`; returns the file paths.
 
-    Images that `Client.call` wrote (with a `path`) are moved, and their blocks updated to the
-    new path; blocks with base64 `data` are written.
+    A `stem` with a directory part, such as target/shots/title, is a path like any other,
+    relative to the current directory rather than to `directory`. Images that `Client.call`
+    wrote (with a `path`) are moved, and their blocks updated to the new path; blocks with
+    base64 `data` are written. Without a `stem`, images already written stay where they are.
     """
     images = [b for b in content if b.get("type") == "image"]
-    if not images:
-        return []
-    paths = _image_paths(images, stem, directory)
+    if stem is None:
+        images = [b for b in images if "path" not in b]
+        stem = "image"
+    elif Path(stem).parent != Path("."):
+        directory, stem = Path(stem).parent, Path(stem).name
+    paths = _image_paths(images, stem, Path(directory)) if images else []
     for block, path in zip(images, paths):
         if "path" in block:
             shutil.move(block["path"], path)
         else:
             path.write_bytes(base64.b64decode(block["data"]))
+            del block["data"]
         block["path"] = str(path)
-    return paths
+    return [Path(b["path"]) for b in content if b.get("type") == "image"]
 
 
 # --- command line ---
