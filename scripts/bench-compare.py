@@ -3,7 +3,7 @@
 
 Usage:
     bench-compare.py --old OLD_OKFC --new NEW_OKFC --rom-path DIR
-                     [--repeat N] [--threshold PERCENT]
+                     [--repeat N] [--threshold PERCENT] [--quiet]
 
 Each ROM (*.nes directly in DIR) is benchmarked with `okfc bench ROM` under `perf stat`, which
 counts the CPU cycles that okfc spends in user space and in the kernel, and its instructions
@@ -13,6 +13,8 @@ the parts from user space and from the kernel (in percent of the old build's cyc
 the parts add up), and the change in instructions. It marks the ROMs whose new build takes
 more cycles by more than the threshold as possible regressions, and its last row gives the
 geometric mean of the changes in cycles and instructions and the plain mean of the parts.
+With --quiet it prints the report alone, without the builds, the number of ROMs and a line
+of progress per ROM, which repeat what the report says.
 
 Why it runs this way:
   * Wall time grows whenever another program takes okfc's CPU for a while and when a laptop
@@ -222,6 +224,9 @@ def main() -> int:
         default=3.0,
         help="mark ROMs that take more cycles by more than this many percent (default 3)",
     )
+    parser.add_argument(
+        "--quiet", action="store_true", help="print the report only, without header and progress"
+    )
     args = parser.parse_args()
 
     for which in ("old", "new"):
@@ -252,10 +257,11 @@ def main() -> int:
                 f" (kernel.perf_event_paranoid must be at most 1): {why}"
             )
 
-        print(f"old: {args.old}")
-        print(f"new: {args.new}")
-        print(f"{len(roms)} ROMs, fewest cycles of {args.repeat} runs per build")
-        print(flush=True)
+        if not args.quiet:
+            print(f"old: {args.old}")
+            print(f"new: {args.new}")
+            print(f"{len(roms)} ROMs, fewest cycles of {args.repeat} runs per build")
+            print(flush=True)
 
         rows: list[tuple[str, Result, Result]] = []
         try:
@@ -273,15 +279,18 @@ def main() -> int:
                 c = change(old, new)
                 shown = f" Mcycles ({percent(c.cycles).strip()} cycles)" if c else ""
                 progress = f"[{i}/{len(roms)}] {rom.name}: old {old.text()}, new {new.text()}"
-                print(f"{progress}{shown}", file=sys.stderr)
+                if not args.quiet:
+                    print(f"{progress}{shown}", file=sys.stderr)
                 rows.append((rom.name, old, new))
         except KeyboardInterrupt:
             print("interrupted; ROMs measured so far:", file=sys.stderr)
             if rows:
-                print()
+                if not args.quiet:
+                    print()
                 report(rows, args.threshold)
             return 130
-    print()
+    if not args.quiet:
+        print()
     report(rows, args.threshold)
     return 0
 
