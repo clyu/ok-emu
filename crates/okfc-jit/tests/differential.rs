@@ -298,6 +298,17 @@ fn vrc3_cart(prg: &[u8], ram: bool) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Konami VRC1 (mapper 75) image with 128 KiB of patterned CHR-ROM, like King Kong
+/// 2, or a four-screen one, like the Vs. System boards.
+fn vrc1_cart(prg: &[u8], four_screen: bool) -> Cartridge {
+    let flags6 = 0xB0 | if four_screen { 0x08 } else { 0 };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, flags6, 0x48, 0, 0, 0, 0];
+    img.extend_from_slice(&[0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 12) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 Sunsoft FME-7 (mapper 69) image with 64 KiB of patterned CHR-ROM, and
 /// battery-backed 8 KiB PRG-RAM (like Honoo no Toukyuuji - Dodge Danpei 2) if `ram`.
 fn fme7_cart(prg: &[u8], ram: bool) -> Cartridge {
@@ -650,6 +661,94 @@ fn mmc2_switches_replace_the_running_code() {
 
         let s = lockstep(&cart, 120, |_| 0, "MMC2/MMC4 switches under running code");
         assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "mapper {mapper}: {s:?}");
+    }
+}
+
+/// The VRC1 switches the bank at $8000 under the code running there: each bank has its own
+/// code at $8000 (counting where it runs) that switches through a fastmem store
+/// (`STA ($F0),Y`) and then through a static store, and the NMI handler switches all three PRG
+/// windows, reading from those at $A000 and $C000, and the CHR banks and the mirroring, under
+/// whatever code it interrupted.
+#[test]
+fn vrc1_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let mut common = vec![
+        0xA9, 0x00, 0x85, 0xF0, // LDA #$00 / STA $F0
+        0xA9, 0x80, 0x85, 0xF1, // LDA #$80 / STA $F1   ; ($F0) -> $8000
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // E008 BIT $2002 / BPL $E008
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // E00D BIT $2002 / BPL $E00D
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        common.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    #[rustfmt::skip]
+    common.extend([
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+        0xA0, 0x08, 0xA2, 0x00, // LDY #$08 / LDX #$00
+        0x8A, 0x8D, 0x07, 0x20, 0xE8, 0xD0, 0xF9, // TXA / STA $2007 / INX / BNE: tiles 0-255
+        0x88, 0xD0, 0xF6, // DEY / BNE
+        0xA9, 0x90, 0x8D, 0x00, 0x20, // LDA #$90 / STA $2000 ; NMI on, background from $1000
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0xA0, 0x00, // LDY #$00
+        0x4C, 0x00, 0x80, // JMP $8000
+    ]);
+    let nmi = 0xE000 + common.len() as u16;
+    #[rustfmt::skip]
+    common.extend([
+        0x48, // PHA
+        0xEE, 0x00, 0x04, // INC $0400
+        0xAD, 0x00, 0x04, 0x8D, 0x00, 0xE0, // LDA $0400 / STA $E000
+        0x49, 0x03, 0x8D, 0x00, 0xF0, // EOR #$03 / STA $F000
+        0x8D, 0x00, 0x90, // STA $9000 ; mirroring, CHR bits 4
+        0x8D, 0x00, 0xA0, 0x8D, 0x00, 0xC0, // STA $A000 / STA $C000
+        0xAD, 0x00, 0xA1, 0x8D, 0x01, 0x04, // LDA $A100 / STA $0401
+        0xAD, 0x00, 0xC1, 0x8D, 0x02, 0x04, // LDA $C100 / STA $0402
+        0xA9, 0x02, 0x8D, 0x00, 0x80, // LDA #$02 / STA $8000 ; PRG bank 2
+        0x68, // PLA
+    ]);
+    let rti = 0xE000 + common.len() as u16;
+    common.push(0x40);
+    let mut prg = vec![0xEA; 0x20000];
+    for b in 0..16u8 {
+        prg[usize::from(b) * 0x2000 + 0x100] = b;
+    }
+    for b in 0..4u8 {
+        let mut own = [
+            0xEE, 0x00, 0x03, // 8000 INC $0300+b
+            0x98, 0x18, 0x69, 0x01, 0x29, 0x03, 0xA8, // 8003 TYA CLC ADC #$01 AND #$03 TAY
+            0x98, 0x91, 0xF0, // 800A TYA / STA ($F0),Y ; PRG bank Y
+            0xEE, 0x10, 0x03, // 800D INC $0310+b (in the new bank)
+            0xA9, 0x01, 0x8D, 0x00, 0x80, // 8010 LDA #$01 / STA $8000 ; PRG bank 1
+            0xEE, 0x20, 0x03, // 8015 INC $0320+b (bank 1's code)
+            0x4C, 0x00, 0x80, // 8018 JMP $8000
+        ];
+        for operand in [1, 14, 22] {
+            own[operand] += b;
+        }
+        prg[usize::from(b) * 0x2000..][..own.len()].copy_from_slice(&own);
+    }
+    prg[0x1E000..][..common.len()].copy_from_slice(&common);
+    let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+    prg[0x1FFFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE0, rti_lo, rti_hi]);
+    for four_screen in [false, true] {
+        let cart = vrc1_cart(&prg, four_screen);
+        // The program does what it says: every bank was switched to, and NMIs came and read
+        // the banks they switched to.
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..6 {
+            nes.run_frame();
+        }
+        assert!((0..4).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
+        let nmis = nes.bus.peek(0x0400);
+        assert!(nmis >= 2, "NMIs");
+        assert_eq!([0x0401, 0x0402].map(|a| nes.bus.peek(a)), [(nmis ^ 3) & 0x0F; 2], "banks read");
+
+        let s = lockstep(&cart, 120, |_| 0, "VRC1 switches under running code");
+        assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
     }
 }
 
@@ -1519,6 +1618,28 @@ proptest! {
         prg[0x1FFFC] = reset as u8;
         prg[0x1FFFD] = (reset >> 8) as u8;
         lockstep(&mmc2_cart(&prg, mapper), 4, |f| (f as u8).wrapping_mul(37), "random MMC2/MMC4 program");
+    }
+
+    /// Random programs on a 128 KiB VRC1 board: stray writes switch the PRG banks under running
+    /// code, the CHR banks and the mirroring (or not, with four nametables).
+    #[test]
+    fn random_vrc1_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0xE000u16..0xFFF0,
+        four_screen in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x1FFFC] = reset as u8;
+        prg[0x1FFFD] = (reset >> 8) as u8;
+        lockstep(&vrc1_cart(&prg, four_screen), 4, |f| (f as u8).wrapping_mul(37), "random VRC1 program");
     }
 
     /// Random programs on a 32 KiB CNROM board: stray writes to $8000-$FFFF switch CHR banks

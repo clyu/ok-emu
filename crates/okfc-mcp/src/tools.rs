@@ -489,6 +489,12 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "asserted": s.irq_pending,
             });
         }
+        Mapper::Vrc1(x) => {
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000, and 4 KiB banks at PPU
+            // $0000 and $1000 (with their high bits from $9000).
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["chr_banks"] = json!([x.chr_bank(0), x.chr_bank(1)]);
+        }
         Mapper::Vrc4(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
@@ -683,7 +689,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
