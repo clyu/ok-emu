@@ -14,9 +14,10 @@ the server expects. Image results are written as PNG files and their paths print
 
 From Python:
     sys.path.insert(0, "scripts")
-    from okfc_mcp import Client
+    from okfc_mcp import Client, save_images
     with Client(port=6503) as c:
         print(c.text("get_status"))
+        print(save_images(c.call("screenshot"), "title"))
 """
 
 from __future__ import annotations

@@ -74,9 +74,10 @@ emulation starts paused (load a ROM with `load_rom` if none was given). Two ways
     they can be and passed as strings otherwise, so `length=16` is decimal, `address=C000` and
     `address='$10'` are hex, and `'buttons=["A","Right"]'` is a list. Images (`screenshot`,
     `render_*`) are saved under `target/okfc-mcp/` and their paths printed; view them with Read.
-  - From Python: `sys.path.insert(0, "scripts")`, `from okfc_mcp import Client`, then
-    `with Client(port=N) as c: c.text("get_status")`. `c.call` returns the content blocks and
-    raises `ToolError`; `save_images` writes the images of a result.
+  - From Python: `sys.path.insert(0, "scripts")`, `from okfc_mcp import Client, save_images`,
+    then `with Client(port=N) as c: c.text("get_status")`. `c.call` returns the content blocks
+    and raises `ToolError`. `save_images(blocks, stem)` writes the images of a result and
+    returns their paths; it is a function of the module, not a method of the client.
   - Prefer it to hand-written curl or JSON-RPC: it already handles MCP sessions, SSE replies
     and images.
 - Native tools from `.mcp.json` (`okfc` on port 6502, `okfc-headless` over stdio). Claude Code
