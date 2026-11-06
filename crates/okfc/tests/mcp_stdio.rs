@@ -207,9 +207,11 @@ fn stdio_session() {
     let (err, content) = c.call("read_memory", json!({ "address": "0xFFFF", "length": 2 }));
     assert!(err, "out-of-range read must fail: {content:?}");
 
-    // Disassembly marks the PC.
+    // Disassembly marks the PC, and unofficial opcodes ($EF at $0303 above).
     let dis = c.text("disassemble", json!({ "count": 3 }));
     assert!(dis.starts_with('>'), "{dis}");
+    let dis = c.text("disassemble", json!({ "address": "$0300", "count": 2 }));
+    assert!(dis.contains(" DEC $BEAD,X") && dis.contains("*ISB "), "{dis}");
 
     // Screenshot: one PNG image block.
     let (err, content) = c.call("screenshot", json!({}));

@@ -913,7 +913,8 @@ impl OkfcServer {
             for l in emu.disassemble(addr, count) {
                 let bytes: Vec<String> = l.bytes.iter().map(|b| format!("{b:02X}")).collect();
                 let mark = if l.addr == pc { '>' } else { ' ' };
-                let _ = writeln!(out, "{mark}{:04X}  {:<9} {}", l.addr, bytes.join(" "), l.text);
+                let star = if l.official { ' ' } else { '*' };
+                let _ = writeln!(out, "{mark}{:04X}  {:<8} {star}{}", l.addr, bytes.join(" "), l.text);
             }
             Ok(Value::String(out))
         })
