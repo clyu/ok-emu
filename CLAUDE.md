@@ -4,10 +4,10 @@ NES/Famicom emulator in Rust: cycle-exact 6502 interpreter plus an x86-64 JIT wi
 fastmem, dot-accurate PPU, Vulkan renderer, SDL3 frontend, and an MCP server for debugging.
 Supported mappers: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3; not MMC6), 5 (MMC5),
 7 (AxROM), 9 (MMC2), 10 (MMC4), 16 (Bandai FCG-1/2 and LZ93D50 with 24C02 EEPROM), 19 (Namco
-129/163 with audio), 21, 22, 23 and 25 (VRC2a-c and VRC4a-f), 24 and 26 (VRC6a/b), 66 (GxROM),
-69 (Sunsoft FME-7, 5A and 5B), 73 (VRC3), 75 (VRC1) and 85 (VRC7a/b). What adding a mapper
-touches besides its module (hooks that silently default for boards they leave out, the lists
-of supported mappers, tests) is listed at the end of the documentation of
+129/163 with audio), 21, 22, 23 and 25 (VRC2a-c and VRC4a-f), 24 and 26 (VRC6a/b), 65 (Irem
+H3001), 66 (GxROM), 69 (Sunsoft FME-7, 5A and 5B), 73 (VRC3), 75 (VRC1) and 85 (VRC7a/b). What
+adding a mapper touches besides its module (hooks that silently default for boards they leave
+out, the lists of supported mappers, tests) is listed at the end of the documentation of
 `crates/okfc-core/src/mapper/mod.rs`.
 
 Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okfc-emu`

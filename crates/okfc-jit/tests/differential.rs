@@ -320,6 +320,17 @@ fn fme7_cart(prg: &[u8], ram: bool) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Irem H3001 (mapper 65) image with 128 KiB of patterned CHR-ROM, like Spartan X
+/// 2, and battery-backed 8 KiB PRG-RAM, which no game has, if `ram`.
+fn h3001_cart(prg: &[u8], ram: bool) -> Cartridge {
+    let flags6 = 0x10 | u8::from(ram) << 1;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, flags6, 0x48, 0, 0];
+    img.extend_from_slice(&[if ram { 0x70 } else { 0 }, 0, 0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
 /// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
 fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
@@ -1339,6 +1350,91 @@ fn vrc3_irq_interrupts_compiled_code() {
     assert!(entries.iter().all(|&e| e < main.len() as u8), "{entries:02X?}");
 }
 
+/// The H3001's IRQ counter interrupts compiled code running at $8000: the handler logs where
+/// each IRQ came in and copies a reload value one cycle shorter each time into the running
+/// counter, so the IRQs sweep over every cycle of the main loop. It also switches the bank of
+/// register $8000 between two banks with the same code but different data, and the layout,
+/// which puts the second-to-last bank (the same code again) under the loop and the switched
+/// bank at $C000, which the loop reads.
+#[test]
+fn h3001_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xA2, 0xFF, 0x9A,           // SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40,     // LDA #$40 STA $4017     ; no frame IRQ
+        0xA9, 0x02, 0x8D, 0x00, 0x80,     // LDA #2 STA $8000       ; bank 2 at $8000
+        0xA9, 0x00, 0x8D, 0x06, 0x90,     // LDA #0 STA $9006
+        0xA9, 0x01, 0x8D, 0x05, 0x90,     // LDA #1 STA $9005       ; reload $0100
+        0x8D, 0x04, 0x90,                 // STA $9004              ; counter = reload
+        0xA9, 0x80, 0x8D, 0x03, 0x90,     // LDA #$80 STA $9003     ; count
+        0xA0, 0x00, 0x58,                 // LDY #0 CLI
+        0x4C, 0x00, 0x80,                 // JMP $8000
+    ];
+    #[rustfmt::skip]
+    let main = [
+        0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // INC $10 LDA $10 ADC $11
+        0x85, 0x11, 0x45, 0x10, 0x0A,     // STA $11 EOR $10 ASL A
+        0x85, 0x12, 0xAD, 0x00, 0x81,     // STA $12 LDA $8100
+        0x85, 0x13, 0xAD, 0x00, 0xC1,     // STA $13 LDA $C100
+        0x85, 0x14, 0xAD, 0x00, 0xA0,     // STA $14 LDA $A000
+        0x85, 0x15, 0x4C, 0x00, 0x80,     // STA $15 JMP $8000
+    ];
+    let irq = 0xE000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, 0x8A, 0x48,                 // PHA TXA PHA
+        0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X        ; return address low
+        0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+        0x98, 0x29, 0x3F, 0x49, 0xFF,     // TYA AND #$3F EOR #$FF
+        0x8D, 0x06, 0x90,                 // STA $9006              ; 256 - Y & $3F cycles
+        0xA9, 0x00, 0x8D, 0x05, 0x90,     // LDA #0 STA $9005
+        0x8D, 0x04, 0x90,                 // STA $9004              ; acknowledge, reload
+        0x98, 0x29, 0x01, 0x09, 0x02,     // TYA AND #1 ORA #2
+        0x8D, 0x00, 0x80,                 // STA $8000              ; bank 2 or 3
+        0x98, 0x0A, 0x0A, 0x0A,           // TYA ASL ASL ASL
+        0x0A, 0x0A, 0x0A,                 // ASL ASL ASL
+        0x8D, 0x00, 0x90,                 // STA $9000              ; layout from Y bit 1
+        0x98, 0x8D, 0x00, 0xB0,           // TYA STA $B000          ; CHR bank
+        0x68, 0xAA, 0x68,                 // PLA TAX PLA
+    ]);
+    let rti = 0xE000 + code.len() as u16;
+    code.push(0x40);
+    let mut prg = vec![0xEA; 0x20000];
+    for bank in 0..16 {
+        prg[bank * 0x2000] = bank as u8;
+    }
+    for bank in [2, 3, 14] {
+        prg[bank * 0x2000..][..main.len()].copy_from_slice(&main);
+        prg[bank * 0x2000 + 0x100] = 0xB0 + bank as u8;
+    }
+    let last = prg.len() - 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    let ([rti_lo, rti_hi], [irq_lo, irq_hi]) = (rti.to_le_bytes(), irq.to_le_bytes());
+    let end = prg.len();
+    prg[end - 6..].copy_from_slice(&[rti_lo, rti_hi, 0x00, 0xE0, irq_lo, irq_hi]);
+    let cart = h3001_cart(&prg, false);
+    let s = lockstep(&cart, 6, |_| 0, "H3001 IRQ");
+    assert!(s.dispatches > 1000, "{s:?}");
+    // The log saw every instruction boundary of the loop, and only those; the loop read both
+    // switched banks at $C000 in the swapped layout.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+    assert!(entries.len() >= 10, "{entries:02X?}");
+    assert!(entries.iter().all(|&e| e < main.len() as u8), "{entries:02X?}");
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..30 {
+        nes.run_frame();
+        seen.insert((nes.bus.peek(0x13), nes.bus.peek(0x14)));
+    }
+    assert!(seen.contains(&(0xBE, 0xB2)) && seen.contains(&(0xBE, 0xB3)), "{seen:02X?}");
+}
+
 /// A program that copies `routine` to RAM at `at`, sets S to `s` and runs the routine with
 /// X = 0. The routine ends with JMP $9000, where X is stored to $0300.
 fn ram_routine_cart(at: u16, s: u8, routine: &[u8]) -> Cartridge {
@@ -1889,6 +1985,28 @@ proptest! {
         prg[0x1FFFC] = reset as u8;
         prg[0x1FFFD] = (reset >> 8) as u8;
         lockstep(&vrc3_cart(&prg, ram), 4, |f| (f as u8).wrapping_mul(37), "random VRC3 program");
+    }
+
+    /// Random programs on a 128 KiB H3001 board: stray writes switch PRG and CHR banks, the
+    /// PRG layout and the mirroring, and program the IRQ counter.
+    #[test]
+    fn random_h3001_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0xE000u16..0xFFF0,
+        ram in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x1FFFC] = reset as u8;
+        prg[0x1FFFD] = (reset >> 8) as u8;
+        lockstep(&h3001_cart(&prg, ram), 4, |f| (f as u8).wrapping_mul(37), "random H3001 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).

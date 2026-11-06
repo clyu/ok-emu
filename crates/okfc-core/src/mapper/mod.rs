@@ -17,8 +17,8 @@
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 //!
-//! The Bandai FCG, FME-7, Namco 163, VRC3, VRC4, VRC6 and VRC7 boards count CPU cycles
-//! instead: the console clocks their counter lazily ([`Mapper::run_cpu`]) and schedules their
+//! The Bandai FCG, FME-7, Irem H3001, Namco 163, VRC3, VRC4, VRC6 and VRC7 boards count CPU
+//! cycles instead: the console clocks their counter lazily ([`Mapper::run_cpu`]) and schedules their
 //! IRQ ([`Mapper::cpu_irq_cycle`]).
 //!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
@@ -71,6 +71,7 @@ pub mod common;
 pub mod eeprom;
 pub mod fme7;
 pub mod gxrom;
+pub mod h3001;
 pub mod mmc1;
 pub mod mmc2;
 pub mod mmc3;
@@ -101,6 +102,7 @@ pub use bandai::Bandai;
 pub use cnrom::Cnrom;
 pub use fme7::Fme7;
 pub use gxrom::Gxrom;
+pub use h3001::H3001;
 pub use mmc1::Mmc1;
 pub use mmc2::Mmc2;
 pub use mmc3::Mmc3;
@@ -149,6 +151,7 @@ pub enum MapperSnapshot {
     Fme7 { state: fme7::Fme7State, chr_ram: Option<Vec<u8>> },
     Vrc3 { state: vrc3::Vrc3State, chr_ram: Option<Vec<u8>> },
     Vrc1 { state: vrc1::Vrc1State, chr_ram: Option<Vec<u8>> },
+    H3001 { state: h3001::H3001State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -273,6 +276,7 @@ pub enum Mapper {
     Vrc7(Vrc7),
     Vrc3(Vrc3),
     Vrc1(Vrc1),
+    H3001(H3001),
 }
 
 macro_rules! dispatch {
@@ -295,6 +299,7 @@ macro_rules! dispatch {
             Mapper::Vrc7($m) => $body,
             Mapper::Vrc3($m) => $body,
             Mapper::Vrc1($m) => $body,
+            Mapper::H3001($m) => $body,
         }
     };
 }
@@ -315,6 +320,7 @@ impl Mapper {
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             21 | 22 | 23 | 25 => Ok(Mapper::Vrc4(Vrc4::new(cart)?)),
             24 | 26 => Ok(Mapper::Vrc6(Vrc6::new(cart)?)),
+            65 => Ok(Mapper::H3001(H3001::new(cart)?)),
             66 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
             73 => Ok(Mapper::Vrc3(Vrc3::new(cart)?)),
@@ -515,6 +521,7 @@ impl Mapper {
             Mapper::Vrc6(m) => m.write_reaches_ppu(addr),
             Mapper::Vrc7(m) => m.write_reaches_ppu(addr),
             Mapper::Vrc1(m) => m.write_reaches_ppu(addr),
+            Mapper::H3001(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -631,8 +638,8 @@ impl Mapper {
         }
     }
 
-    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, FME-7, Namco 163,
-    /// VRC3, VRC4, VRC6, VRC7)?
+    /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, FME-7, Irem H3001,
+    /// Namco 163, VRC3, VRC4, VRC6, VRC7)?
     #[inline(always)]
     pub fn counts_cpu_cycles(&self) -> bool {
         match self {
@@ -641,7 +648,8 @@ impl Mapper {
             | Mapper::Namco163(_)
             | Mapper::Vrc3(_)
             | Mapper::Vrc6(_)
-            | Mapper::Vrc7(_) => true,
+            | Mapper::Vrc7(_)
+            | Mapper::H3001(_) => true,
             Mapper::Vrc4(m) => !m.is_vrc2(),
             _ => false,
         }
@@ -675,6 +683,7 @@ impl Mapper {
             Mapper::Vrc4(m) => m.run_cpu(cycles),
             Mapper::Vrc6(m) => m.run_cpu(cycles),
             Mapper::Vrc7(m) => m.run_cpu(cycles),
+            Mapper::H3001(m) => m.run_cpu(cycles),
             _ => {}
         }
     }
@@ -690,6 +699,7 @@ impl Mapper {
             Mapper::Vrc4(m) => m.irq_cycle(),
             Mapper::Vrc6(m) => m.irq_cycle(),
             Mapper::Vrc7(m) => m.irq_cycle(),
+            Mapper::H3001(m) => m.irq_cycle(),
             _ => None,
         }
     }

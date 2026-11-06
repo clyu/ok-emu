@@ -9,6 +9,7 @@ use okfc_core::apu::vrc7::Operator;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
 use okfc_core::mapper::fme7::{self, LowWindow};
+use okfc_core::mapper::h3001;
 use okfc_core::mapper::mmc5::PrgWindow;
 use okfc_core::mapper::vrc3;
 use okfc_core::mapper::vrc4::SerialInput;
@@ -496,6 +497,20 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
             v["chr_banks"] = json!([x.chr_bank(0), x.chr_bank(1)]);
         }
+        Mapper::H3001(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000; $9000 bit 7 says whether
+            // register $8000 switches $C000 rather than $8000.
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["prg_swapped"] = json!(s.prg_layout & h3001::PRG_SWAP != 0);
+            v["chr_registers"] = json!(s.chr_banks);
+            v["irq"] = json!({
+                "reload": hex16(s.irq_reload),
+                "counter": hex16(x.irq_counter_at(cycles)),
+                "enabled": s.irq_enabled,
+                "asserted": s.irq_pending,
+            });
+        }
         Mapper::Vrc4(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000.
@@ -690,7 +705,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 65 Irem H3001, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
