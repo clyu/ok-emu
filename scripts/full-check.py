@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Run the full check once, keep each step's whole output and print a summary.
+
+Usage:
+    full-check.py [--steps fmt,clippy,test] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
+
+The steps, all of them by default:
+  fmt     cargo fmt --all --check
+  clippy  cargo clippy --workspace --all-targets -- -D warnings
+  test    cargo test --release --no-fail-fast --workspace -- --show-output
+Arguments after `--` take the place of --workspace in the test step, to run some of the
+tests the same way: `full-check.py --steps test -- -p okfc-jit --test differential h3001`.
+
+Each step's output goes whole to DIR/<step>.log (target/full-check/ by default, overwritten
+by the next run). The summary gives every step's result and time, the compiler's errors and
+warnings, the files rustfmt would change, each failed test with its output (the panic
+message, a proptest's minimal input), test binaries that crashed, and the tests that printed
+"skipping". It exits with status 1 if a step failed.
+
+Why it runs this way:
+  * The tests take minutes. Run by hand through grep, tail or head, they showed too little
+    (only counts, or a line that matched without the message under it), and were run again,
+    in the same command or in the next turn, to see what the filter had left out. With the
+    logs on disk, search them instead: running the check again only helps after a change.
+  * Every step runs even when one before it fails. A formatting diff used to stop the chain
+    after a second, and the whole check then ran again; `cargo fmt --all` changes no
+    behaviour, so the results of the other steps still hold after it.
+  * libtest captures what passing tests print, so a test that returns early because its ROMs
+    or a Vulkan device are missing ("skipping: ...") looks like one that checked something.
+    --show-output keeps that output in the log, from which the summary lists them.
+"""
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+COMMANDS = {
+    "fmt": ["cargo", "fmt", "--all", "--check"],
+    "clippy": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+    "test": ["cargo", "test", "--release", "--no-fail-fast"],
+}
+
+# Limits that keep one bad change (a broken macro, a proptest's long input) from flooding the
+# summary; the logs have everything.
+MAX_DIAGNOSTICS = 8
+MAX_FAILURES = 10
+MAX_LINES = 25
+MAX_LINE_LEN = 300
+
+DIAGNOSTIC = re.compile(r"^(error|warning)(\[\w+\])?: ")
+# Lines cargo adds after the diagnostics themselves, which say nothing new.
+CARGO_NOISE = re.compile(
+    r"^(warning: `[^`]+` \(.*\) generated \d+ warnings?|error: could not compile|"
+    r"warning: build failed|error: test failed, to rerun pass|error: \d+ targets? failed)"
+)
+RUNNING = re.compile(r"^\s+(Running (\S+) \(([^)]*)\)|Doc-tests (\S+))")
+RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored")
+FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$")
+SECTION = re.compile(r"^---- (\S+) stdout ----$")
+FMT_DIFF = re.compile(r"^Diff in (\S+?)(?::| at line )(\d+):?$")
+
+
+def count(n, what):
+    return f"{n} {what}{'' if n == 1 else 's'}"
+
+
+def clip(line):
+    return line if len(line) <= MAX_LINE_LEN else line[:MAX_LINE_LEN] + " ..."
+
+
+def block(lines, indent="    "):
+    out = [indent + clip(line) for line in lines[:MAX_LINES]]
+    if len(lines) > MAX_LINES:
+        out.append(f"{indent}({len(lines) - MAX_LINES} more lines in the log)")
+    return out
+
+
+def relative(path):
+    try:
+        return str(Path(path).relative_to(ROOT))
+    except ValueError:
+        return path
+
+
+def diagnostics(lines):
+    """The compiler's errors and warnings, each with the lines under it, without repeats."""
+    found, current = [], None
+    for line in lines:
+        if DIAGNOSTIC.match(line) and not CARGO_NOISE.match(line):
+            current = [line]
+            found.append(current)
+        elif current is not None:
+            if line.strip():
+                current.append(line)
+            else:
+                current = None
+    unique = []
+    for d in found:
+        if d not in unique:
+            unique.append(d)
+    return unique
+
+
+def fmt_report(lines):
+    files = {}
+    for line in lines:
+        m = FMT_DIFF.match(line)
+        if m:
+            files.setdefault(relative(m.group(1)), []).append(m.group(2))
+    if not files:
+        return block(lines[1:], "  ") if len(lines) > 1 else []
+    out = [f"  {f}: {count(len(n), 'diff')}, from line {n[0]}" for f, n in files.items()]
+    return out + ["  `cargo fmt --all` makes these changes"]
+
+
+def test_report(lines):
+    """Counts, failures with their output, crashes and skips from cargo test's output."""
+    binary = "?"
+    binaries = passed = failed = ignored = 0
+    failed_tests = []  # (name, binary)
+    outputs = {}  # (binary, name) -> lines a test printed
+    region, section = None, None
+    crashes, rerun = [], []
+    for i, line in enumerate(lines):
+        m = RUNNING.match(line)
+        if m:
+            binary = m.group(2) or f"doc-tests {m.group(4)}"
+            if m.group(3):
+                deps = Path(m.group(3)).name.rsplit("-", 1)[0]
+                if m.group(2).startswith("unittests"):
+                    binary = f"{deps} {m.group(2).split()[-1]}"
+            region = section = None
+            continue
+        m = RESULT.match(line)
+        if m:
+            binaries += 1
+            passed += int(m.group(1))
+            failed += int(m.group(2))
+            ignored += int(m.group(3))
+            region = section = None
+            continue
+        m = FAILED_TEST.match(line)
+        if m:
+            failed_tests.append((m.group(1), binary))
+            continue
+        if line in ("failures:", "successes:"):
+            region, section = line[:-1], None
+            continue
+        m = SECTION.match(line)
+        if m and region:
+            section = outputs.setdefault((binary, m.group(1)), [])
+            continue
+        if "process didn't exit successfully" in line:
+            crashes.append(f"{binary}: {line.rsplit('` ', 1)[-1].strip('()')}")
+        elif line.startswith("error: test failed, to rerun pass"):
+            rerun.append(line)
+        if section is not None and not line.startswith("note: run with `RUST_BACKTRACE"):
+            section.append(line)
+
+    def trimmed(out):
+        while out and not out[-1].strip():
+            out = out[:-1]
+        while out and not out[0].strip():
+            out = out[1:]
+        return out
+
+    tests = "test binary" if binaries == 1 else "test binaries"
+    summary = f"{passed} passed, {failed} failed, {ignored} ignored in {binaries} {tests}"
+    if not binaries:
+        summary = "no tests ran"
+    details = []
+    if failed_tests:
+        details.append("failed tests:")
+        for name, where in failed_tests[:MAX_FAILURES]:
+            details.append(f"  {name} ({where})")
+            details += block(trimmed(outputs.get((where, name), [])))
+        if len(failed_tests) > MAX_FAILURES:
+            details.append(f"  ({len(failed_tests) - MAX_FAILURES} more failed tests in the log)")
+    if crashes:
+        details.append("test binaries that did not finish:")
+        details += [f"  {c}" for c in crashes]
+    if rerun:
+        details += rerun
+    skipped = [
+        f"  {name} ({where}): {next(l for l in out if 'skipping' in l).strip()}"
+        for (where, name), out in outputs.items()
+        if (name, where) not in failed_tests and any("skipping" in l for l in out)
+    ]
+    if skipped:
+        details.append('tests that printed "skipping" (they passed without checking):')
+        details += skipped
+    return summary, details
+
+
+def main():
+    argv = sys.argv[1:]
+    test_args = None
+    if "--" in argv:
+        split = argv.index("--")
+        argv, test_args = argv[:split], argv[split + 1 :]
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--steps", default=",".join(COMMANDS), help="default: %(default)s")
+    parser.add_argument("--log-dir", type=Path, default=ROOT / "target" / "full-check")
+    opts = parser.parse_args(argv)
+    steps, log_dir = opts.steps.split(","), opts.log_dir
+    if any(s not in COMMANDS for s in steps):
+        parser.error(f"--steps takes some of {','.join(COMMANDS)}")
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "CARGO_TERM_COLOR": "never"}
+    ok, sections = True, []
+    for step in steps:
+        cmd = list(COMMANDS[step])
+        if step == "test":
+            args = ["--workspace"] if test_args is None else list(test_args)
+            if "--" in args:
+                args.insert(args.index("--") + 1, "--show-output")
+            else:
+                args += ["--", "--show-output"]
+            cmd += args
+        log = log_dir / f"{step}.log"
+        start = time.monotonic()
+        with open(log, "w") as f:
+            f.write(f"$ {shlex.join(cmd)}\n")
+            f.flush()
+            code = subprocess.run(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+        seconds = time.monotonic() - start
+        lines = log.read_text(errors="replace").splitlines()
+        if step == "test":
+            # The build's output ends where the first test binary starts; what tests print
+            # after it can look like a diagnostic.
+            built = next((i for i, l in enumerate(lines) if RUNNING.match(l)), len(lines))
+            found = diagnostics(lines[:built])
+        else:
+            found = diagnostics(lines) if step != "fmt" else []
+        warnings = sum(d[0].startswith("warning") for d in found)
+        if step == "test":
+            # clippy shows the same warnings, with its own on top; only errors stop the tests.
+            found = [d for d in found if d[0].startswith("error")]
+        summary, details = "", []
+        if step == "fmt" and code:
+            details = fmt_report(lines)
+        elif step == "test":
+            summary, details = test_report(lines)
+        errors = sum(d[0].startswith("error") for d in found)
+        if errors or warnings:
+            summary = f"{summary}; " if summary else ""
+            summary += f"{count(errors, 'error')}, {count(warnings, 'warning')}"
+        if found:
+            shown = [l for d in found[:MAX_DIAGNOSTICS] for l in block(d, "  ")]
+            if len(found) > MAX_DIAGNOSTICS:
+                shown.append(f"  ({len(found) - MAX_DIAGNOSTICS} more in the log)")
+            details = shown + details
+        if code and not details:
+            details = ["  (no summary: read the log)"] + block(lines[-15:], "  ")
+        ok &= code == 0
+        status = "ok" if code == 0 else f"FAILED (exit {code})"
+        print(f"{step:7} {status:16} {seconds:5.0f}s  {summary}".rstrip(), flush=True)
+        if details:
+            sections.append((step, details))
+
+    names = steps[0] if len(steps) == 1 else f"{{{','.join(steps)}}}"
+    print(f"logs: {relative(str(log_dir))}/{names}.log (search these rather than running the"
+          " check again)")
+    for step, details in sections:
+        print(f"\n{step}:")
+        print("\n".join(details))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

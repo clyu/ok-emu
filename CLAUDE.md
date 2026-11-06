@@ -19,7 +19,14 @@ Crates: `okfc-core` (cartridge, CPU, PPU, APU, mappers, arena), `okfc-jit`, `okf
 - Run `scripts/fetch-test-roms.sh` once after cloning. It puts third-party test ROMs,
   including `nestest.nes` and `nestest.log`, into `tests/roms/external/` (gitignored); tests
   that need them print "skipping" without them.
-- Full check: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --release`
+- Full check: `scripts/full-check.py` runs `cargo fmt --all --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings` and `cargo test --workspace --release`, keeps each one's whole
+  output in `target/full-check/` and prints a summary: failed tests with their messages,
+  compiler diagnostics, the tests that printed "skipping". The tests take minutes (more than
+  Bash's default timeout), and runs filtered through grep or tail kept being run again, even
+  twice in one command, to see what the filter had dropped: search the logs instead, and run
+  the check again only after a change. Arguments after `--` take the place of `--workspace`
+  (`scripts/full-check.py --steps test -- -p okfc-jit --test differential h3001`).
 - Exactness of the fast paths: `okfc lockstep <rom> [--play <movie>] [--frames N]` runs the
   JIT, the interpreter and a PPU stepped dot by dot side by side, and stops at the first frame
   in which they differ, naming the fields that do and, for the JIT, the instruction. Changes to
