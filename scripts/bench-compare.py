@@ -14,16 +14,14 @@ the parts add up), and the change in instructions. It marks the ROMs whose new b
 more cycles by more than the threshold as possible regressions, and its last row gives the
 geometric mean of the changes in cycles and instructions and the plain mean of the parts.
 With --quiet it prints the report alone, without the builds, the number of ROMs and a line
-of progress per ROM, which repeat what the report says.
+of progress per ROM.
 
 Why it runs this way:
   * Wall time grows whenever another program takes okfc's CPU for a while and when a laptop
     lowers its clock as it heats up. Cycles leave out the time okfc waits for the CPU, and as
-    cycles rather than seconds they hardly depend on the clock, so the runs need no pause in
-    between to let the CPU cool down.
+    cycles rather than seconds they hardly depend on the clock.
   * The kernel does part of okfc's work: bank switches that rebuild a fastmem window call
-    mmap, and the JIT's fastmem accesses fault into a signal handler. Counting user space
-    alone would miss a change that moves work there.
+    mmap, and the JIT's fastmem accesses fault into a signal handler.
   * Cycles still grow while another program runs on the other hardware thread of the same
     core, which shares the core with okfc: a busy loop there doubled them, while one on okfc's
     own CPU or on another core changed them by 1% at most. Such load comes and goes, so each
@@ -31,20 +29,15 @@ Why it runs this way:
     take turns so that lasting load falls on both alike.
   * Instructions in user space do not change with load at all (those in the kernel do), but
     leave out what makes the same instructions slower or faster, such as cache misses, branch
-    mispredictions and code alignment. A change in user cycles without one in instructions
-    comes from those, or from noise.
+    mispredictions and code alignment.
   * Each run is a process of its own, so the counts include starting okfc and loading the ROM,
-    some 25M cycles, half of them in the kernel: 1-3% of what a game's 3000 frames take, by
-    which a change in emulation shows smaller than it is.
+    some 25M cycles, half of them in the kernel: 1-3% of what a game's 3000 frames take.
 
-Even so, cycle counts vary by a percent or two, so treat a marked ROM as a candidate and
-measure it again. perf has to be installed and allowed to count the user-space and kernel
-events of one's own processes (kernel.perf_event_paranoid at most 1). `okfc bench` neither
-reads nor writes save files, cheats or states, so DIR can be the directory the ROMs are
-played from.
+Even so, cycle counts vary by a percent or two. perf has to be installed and allowed to count
+the user-space and kernel events of one's own processes (kernel.perf_event_paranoid at most
+1). `okfc bench` neither reads nor writes save files, cheats or states.
 
-Copy each build's binary aside before building the next one, as every build replaces
-target/release/okfc.
+Every build replaces target/release/okfc.
 """
 
 from __future__ import annotations
@@ -205,7 +198,9 @@ def report(rows: list[tuple[str, Result, Result]], threshold: float) -> None:
         )
         label = f"{'mean':<{width}}  {'':>11}  {'':>11}"
         print(label + "".join(f"  {percent(x)}" for x in means))
-    print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%")
+    variance = "; cycle counts vary by a percent or two" if regressions else ""
+    print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%"
+          f"{variance}")
 
 
 def main() -> int:

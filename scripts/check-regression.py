@@ -18,11 +18,9 @@ slower, and with status 2 if a build or another step fails. A ROM that only the 
 runs, such as one of a newly supported mapper, is listed apart.
 
 Why it runs this way:
-  * The base is built in a git worktree and a cargo target directory of its own, so the
-    working tree keeps the change while the base builds, and neither build replaces the
-    other's binary: the base need not be built before the change is made. Both stay between
-    runs, and the worktree is only checked out again when the base changes, which keeps an
-    unchanged base from being rebuilt.
+  * The base is built in a git worktree and a cargo target directory of its own. Both stay
+    between runs, and the worktree is checked out again only when the base changes:
+    rewritten files get new times, which cargo takes for changes.
   * The worktree lies outside the repository, in the cache directory
     ($XDG_CACHE_HOME/okfc/check-regression/): cargo reads the .cargo/config.toml of every
     directory above the one it builds in and joins their rustflags, so a worktree inside the
@@ -33,15 +31,12 @@ Why it runs this way:
     the code after it. The base is built with its paths remapped to the repository's: from
     the same sources, both builds then have the same .rodata and every function at the same
     address.
-  * --apply gives the base of a change in a series that is not committed yet: the changes
-    before it, saved as patches.
   * The hashes do not depend on a quiet machine and run in parallel; the speed is measured
     after them, alone, as bench-compare needs.
-  * The two binaries are copied to target/check-regression/okfc-old and okfc-new, for a
-    closer look at what the summary reports.
+  * The two binaries are copied to target/check-regression/okfc-old and okfc-new, where no
+    later build replaces them.
 
-Headless runs and `okfc bench` neither read nor write save files, so DIR can be the
-directory the ROMs are played from.
+Headless runs and `okfc bench` neither read nor write save files.
 """
 
 from __future__ import annotations

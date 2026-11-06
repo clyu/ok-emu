@@ -12,12 +12,14 @@ Command line (the options may also follow the command):
 
 `start` runs a headless okfc of your own (port 6503 by default, as 6502 is normally the
 user's window) and `stop` ends it. While one runs, a call without a port is refused rather
-than sent to 6502, where it would reach the game the user may be playing.
+than sent to 6502.
 
 Values are read by the type of their parameter (see `parse_args`): addresses and register
-values are hex (`address=6000` is $6000), lists take names joined by `+` or `,`
-(`buttons=a+right`), and other values are JSON when they parse (`count=16`). Image results
-are written as PNG files and their paths printed.
+values are hex (`address=6000` is $6000; the shell expands a `$` outside single quotes, so
+`address=$6000` arrives as `address=000`, which is $0000), lists take names joined by `+` or
+`,` (`buttons=a+right`), strings stay as given (`path=1.sav`), and other values are JSON
+when they parse (`count=16`, `hard=true`). A single JSON object passes as it is, its
+integers decimal. Image results are written as PNG files and their paths printed.
 
 From Python:
     sys.path.insert(0, "scripts")
@@ -27,9 +29,8 @@ From Python:
         print(c.save_images(c.call("screenshot", scale=2), "title"))
 
 `Client.call` writes the images of a result to files under target/okfc-mcp/ and returns
-their paths in place of the base64 data, so that a printed result stays short (one
-screenshot is tens of KB of base64); `save_images`, a method and a function of the module,
-renames them after a chosen stem.
+their paths in place of the base64 data; `save_images`, a method and a function of the
+module, renames them after a chosen stem.
 """
 
 from __future__ import annotations
@@ -236,8 +237,7 @@ def _default_port() -> int:
     ports = ", ".join(f"{port} (pid {pid})" for port, pid in sorted(own.items()))
     raise McpError(
         f"no port given, and okfc_mcp.py started instances on {ports}: pass --port (port= from"
-        f" Python) with one of them, or {DEFAULT_PORT} for the user's window, where a call"
-        " reaches the game the user may be playing"
+        f" Python) with one of them, or {DEFAULT_PORT} for the user's window"
     )
 
 
@@ -291,8 +291,8 @@ def start_instance(
 ) -> tuple[int, int | None]:
     """Start a headless okfc serving MCP on `port` and wait until it answers.
 
-    An instance started here before on `port` is stopped first, so that starting again after a
-    build runs the new binary. Returns the new PID and the PID it replaced, if any. Paths are
+    An instance started here before on `port` is stopped first. Returns the new PID and the
+    PID it replaced, if any. Paths are
     relative to the current directory, which the instance keeps, also for the paths given to
     its tools later.
     """
@@ -573,12 +573,9 @@ def main() -> int:
         "--image-dir", type=Path, default=argparse.SUPPRESS, help=f"default {IMAGE_DIR}"
     )
     ap = argparse.ArgumentParser(
-        description="Call tools on an okfc MCP HTTP server.",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[common],
-        epilog="Values are read by the type of their parameter: addresses and register values "
-        "are hex (address=6000 is $6000), lists take names joined by + or , (buttons=a+right), "
-        "strings stay strings, and other values are JSON when they parse (count=16, hard=true). "
-        "A single JSON object argument passes as it is, its integers decimal.",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser(

@@ -20,11 +20,10 @@ message, a proptest's minimal input), test binaries that crashed, and the tests 
 Why it runs this way:
   * The tests take minutes. Run by hand through grep, tail or head, they showed too little
     (only counts, or a line that matched without the message under it), and were run again,
-    in the same command or in the next turn, to see what the filter had left out. With the
-    logs on disk, search them instead: running the check again only helps after a change.
+    in the same command or in the next turn, to see what the filter had left out.
   * Every step runs even when one before it fails. A formatting diff used to stop the chain
-    after a second, and the whole check then ran again; `cargo fmt --all` changes no
-    behaviour, so the results of the other steps still hold after it.
+    after a second, and the whole check then ran again, although `cargo fmt --all` changes
+    no behaviour.
   * libtest captures what passing tests print, so a test that returns early because its ROMs
     or a Vulkan device are missing ("skipping: ...") looks like one that checked something.
     --show-output keeps that output in the log, from which the summary lists them.
@@ -117,7 +116,10 @@ def fmt_report(lines):
     if not files:
         return block(lines[1:], "  ") if len(lines) > 1 else []
     out = [f"  {f}: {count(len(n), 'diff')}, from line {n[0]}" for f, n in files.items()]
-    return out + ["  `cargo fmt --all` makes these changes"]
+    return out + [
+        "  `cargo fmt --all` makes these changes, which alter no behaviour; edits made by hand can",
+        "  alter anything",
+    ]
 
 
 def test_report(lines):
@@ -269,8 +271,8 @@ def main():
             sections.append((step, details))
 
     names = steps[0] if len(steps) == 1 else f"{{{','.join(steps)}}}"
-    print(f"logs: {relative(str(log_dir))}/{names}.log (search these rather than running the"
-          " check again)")
+    print(f"logs: {relative(str(log_dir))}/{names}.log (each step's whole output; running the"
+          " check again without a change gives the same)")
     for step, details in sections:
         print(f"\n{step}:")
         print("\n".join(details))

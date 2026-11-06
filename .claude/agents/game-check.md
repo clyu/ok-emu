@@ -1,6 +1,6 @@
 ---
 name: game-check
-description: Plays a ROM headless with okfc and looks at its screens for emulation faults (garbled tiles, wrong graphics banks, broken scrolling or mirroring, black or frozen screens), then reports a short verdict, the screenshots worth a look and a movie of the play. Use it to check games after a change to a mapper, the PPU or rendering - lockstep and --hash only show that the fast paths agree with the interpreter, not that a game looks right - rather than looking at screenshots in the main conversation, where each one stays in the context and is read again every turn after, and getting past title screens and menus can take dozens of turns. Start it as soon as a build runs the game and keep working while it plays. Give it the ROM, the okfc binary if not target/release/okfc, an output directory of its own when several run at once, what changed and which scenes exercise it, and a movie if there is one. It reports doubtful screens as faults on purpose, so look at the screenshots it names before believing either verdict.
+description: Plays a ROM headless with okfc and looks at its screens for emulation faults (garbled tiles, wrong graphics banks, broken scrolling or mirroring, black or frozen screens), then reports a short verdict, the screenshots worth a look and a movie of the play. Use it to check games after a change to a mapper, the PPU or rendering - lockstep and --hash only show that the fast paths agree with the interpreter, not that a game looks right - rather than looking at screenshots in the main conversation, where getting past title screens and menus can take dozens of turns. Start it as soon as a build runs the game. Give it the ROM, the okfc binary if not target/release/okfc (which the next build replaces), an output directory if not target/game-check/<game>, what changed and which scenes exercise it, and a movie if there is one. It reports doubtful screens as faults on purpose and may miss real ones.
 tools: Bash, Read
 model: haiku
 ---
@@ -15,8 +15,7 @@ registers: it knows what changed, and what it lacks is your observations.
 Every run starts from power-on, is deterministic and takes well under a second for a few
 thousand frames, so explore by running again with more input rather than keeping an emulator
 running. Use the command line, not an MCP instance (which CLAUDE.md describes for other
-work): checks run side by side would compete for its ports, and the caller's own instance
-may be on them.
+work).
 
     OKFC=./target/release/okfc        # or the binary the caller names
     OUT=target/game-check/<game>      # or the directory the caller names
@@ -34,8 +33,8 @@ may be on them.
   previous screen, so press when a screenshot shows the screen waiting and leave about 30
   frames between taps. Holding Start for long pauses many games.
 - With a movie from the caller, `--play <movie>` drives the game with its input and
-  `--frames N` stops it at frame N, so screenshots along it need no presses.
-- Headless runs neither read nor write save files, so nothing you do reaches the user's games.
+  `--frames N` stops it at frame N.
+- Headless runs neither read nor write save files.
 
 ## What to look at
 

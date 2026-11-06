@@ -63,11 +63,12 @@
 //! code from the ROM before the board runs, such as their writes to the registers
 //! (`--writes`) and the IRQ handler (`--start irq`).
 //!
-//! Synthetic cartridges only test what their author expected, so a game on the board checks
-//! the rest: its pictures, and `okfc lockstep` from power-on and with a recorded movie of
-//! play. A new variant can also change how the compiler lays out the hot `match`es of the
-//! other boards (see [`Mapper`]): their games must keep their `--hash` output, and
-//! `scripts/bench-compare.py` shows whether they got slower.
+//! Synthetic cartridges only test what their author expected, and catch a wrong bank or
+//! mirroring only where the banks or CIRAM pages they choose between hold different data; a
+//! game on the board checks the rest: its pictures, and `okfc lockstep` from power-on and
+//! with a recorded movie of play. A new variant can also change how the compiler lays out
+//! the hot `match`es of the other boards (see [`Mapper`]): `scripts/check-regression.py`
+//! compares their `--hash` output and speed with the base.
 
 pub mod axrom;
 pub mod bandai;
@@ -138,7 +139,7 @@ pub enum MapperError {
 
 /// Serializable mapper state (everything not derivable from the ROM image).
 ///
-/// New variants go at the end: save states store the variant index.
+/// Save states store the variant index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
@@ -258,9 +259,9 @@ impl PagedView<'_> {
 
 /// A supported cartridge board.
 ///
-/// New boards go at the end. Inserting one before others renumbers them, which changes how
-/// the compiler lays out the matches on hot paths for those boards: the VRC3 inserted before
-/// the VRC4 cost VRC2 and VRC4 games 0.25% more instructions.
+/// Inserting a board before others renumbers them, which changes how the compiler lays out
+/// the matches on hot paths for those boards: the VRC3 inserted before the VRC4 cost VRC2
+/// and VRC4 games 0.25% more instructions.
 #[derive(Debug, Clone)]
 pub enum Mapper {
     Nrom(Nrom),
