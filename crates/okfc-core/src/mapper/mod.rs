@@ -18,9 +18,9 @@
 //! change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it takes to raise
 //! their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught up in time.
 //!
-//! The Bandai FCG, FME-7, Namco 163, VRC4, VRC6 and VRC7 boards count CPU cycles instead: the
-//! console clocks their counter lazily ([`Mapper::run_cpu`]) and schedules their IRQ
-//! ([`Mapper::cpu_irq_cycle`]).
+//! The Bandai FCG, FME-7, Namco 163, VRC3, VRC4, VRC6 and VRC7 boards count CPU cycles
+//! instead: the console clocks their counter lazily ([`Mapper::run_cpu`]) and schedules their
+//! IRQ ([`Mapper::cpu_irq_cycle`]).
 //!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
 //! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
@@ -49,6 +49,7 @@ pub mod mmc5;
 pub mod namco163;
 pub mod nrom;
 pub mod uxrom;
+pub mod vrc3;
 pub mod vrc4;
 pub mod vrc6;
 pub mod vrc7;
@@ -77,6 +78,7 @@ pub use mmc5::Mmc5;
 pub use namco163::Namco163;
 pub use nrom::Nrom;
 pub use uxrom::Uxrom;
+pub use vrc3::Vrc3;
 pub use vrc4::Vrc4;
 pub use vrc6::Vrc6;
 pub use vrc7::Vrc7;
@@ -114,6 +116,7 @@ pub enum MapperSnapshot {
     Vrc4 { state: vrc4::Vrc4State, chr_ram: Option<Vec<u8>> },
     Mmc2 { state: mmc2::Mmc2State, chr_ram: Option<Vec<u8>> },
     Fme7 { state: fme7::Fme7State, chr_ram: Option<Vec<u8>> },
+    Vrc3 { state: vrc3::Vrc3State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -211,6 +214,10 @@ impl PagedView<'_> {
 }
 
 /// A supported cartridge board.
+///
+/// New boards go at the end. Inserting one before others renumbers them, which changes how
+/// the compiler lays out the matches on hot paths for those boards: the VRC3 inserted before
+/// the VRC4 cost VRC2 and VRC4 games 0.25% more instructions.
 #[derive(Debug, Clone)]
 pub enum Mapper {
     Nrom(Nrom),
@@ -232,6 +239,7 @@ pub enum Mapper {
     Vrc4(Vrc4),
     Vrc6(Vrc6),
     Vrc7(Vrc7),
+    Vrc3(Vrc3),
 }
 
 macro_rules! dispatch {
@@ -252,6 +260,7 @@ macro_rules! dispatch {
             Mapper::Vrc4($m) => $body,
             Mapper::Vrc6($m) => $body,
             Mapper::Vrc7($m) => $body,
+            Mapper::Vrc3($m) => $body,
         }
     };
 }
@@ -274,6 +283,7 @@ impl Mapper {
             24 | 26 => Ok(Mapper::Vrc6(Vrc6::new(cart)?)),
             66 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
+            73 => Ok(Mapper::Vrc3(Vrc3::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
@@ -586,11 +596,16 @@ impl Mapper {
     }
 
     /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, FME-7, Namco 163,
-    /// VRC4, VRC6, VRC7)?
+    /// VRC3, VRC4, VRC6, VRC7)?
     #[inline(always)]
     pub fn counts_cpu_cycles(&self) -> bool {
         match self {
-            Mapper::Bandai(_) | Mapper::Fme7(_) | Mapper::Namco163(_) | Mapper::Vrc6(_) | Mapper::Vrc7(_) => true,
+            Mapper::Bandai(_)
+            | Mapper::Fme7(_)
+            | Mapper::Namco163(_)
+            | Mapper::Vrc3(_)
+            | Mapper::Vrc6(_)
+            | Mapper::Vrc7(_) => true,
             Mapper::Vrc4(m) => !m.is_vrc2(),
             _ => false,
         }
@@ -620,6 +635,7 @@ impl Mapper {
             Mapper::Bandai(m) => m.run_cpu(cycles),
             Mapper::Fme7(m) => m.run_cpu(cycles),
             Mapper::Namco163(m) => m.run_cpu(cycles),
+            Mapper::Vrc3(m) => m.run_cpu(cycles),
             Mapper::Vrc4(m) => m.run_cpu(cycles),
             Mapper::Vrc6(m) => m.run_cpu(cycles),
             Mapper::Vrc7(m) => m.run_cpu(cycles),
@@ -634,6 +650,7 @@ impl Mapper {
             Mapper::Bandai(m) => m.irq_cycle(),
             Mapper::Fme7(m) => m.irq_cycle(),
             Mapper::Namco163(m) => m.irq_cycle(),
+            Mapper::Vrc3(m) => m.irq_cycle(),
             Mapper::Vrc4(m) => m.irq_cycle(),
             Mapper::Vrc6(m) => m.irq_cycle(),
             Mapper::Vrc7(m) => m.irq_cycle(),
