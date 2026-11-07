@@ -886,10 +886,15 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "PPU state: position (scanline, dot, frame), registers, decoded PPUCTRL/PPUMASK, scroll and mirroring."
+        description = "PPU state as of the CPU's current cycle, where the next instruction starts: position (scanline, dot, frame), registers, decoded PPUCTRL/PPUMASK, scroll and mirroring. At a read or write breakpoint that is after the instruction that made the access."
     )]
     async fn get_ppu_state(&self) -> ToolResult {
-        self.emu(|emu| Ok(ppu_json(emu))).await
+        self.emu(|emu| {
+            // The PPU runs lazily: left alone, it is as of the last time something needed it.
+            emu.nes.bus.sync_ppu();
+            Ok(ppu_json(emu))
+        })
+        .await
     }
 
     #[tool(description = "APU state: $4015 status and every channel's internal registers.")]

@@ -261,6 +261,31 @@ fn stdio_session() {
 }
 
 #[test]
+fn ppu_state_is_as_of_the_cpu_cycle() {
+    if !rom_available() {
+        return;
+    }
+    let data = TempDir::new("mcp-ppu");
+    let mut c = Client::spawn(&data);
+    initialize(&mut c);
+    // A loop that does not touch the PPU, which runs lazily and so would stay where it was.
+    c.text("write_memory", json!({ "address": "$0400", "data": "4C 00 04" })); // JMP $0400
+    c.json("set_cpu_registers", json!({ "pc": "0400" }));
+    // Dots since power-on, and CPU cycles. Rendering is off, so every frame has 262 lines.
+    let now = |c: &mut Client| {
+        let ppu = c.json("get_ppu_state", json!({}));
+        let cpu = c.json("get_cpu_state", json!({}));
+        let n = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("not a number: {ppu} {cpu}"));
+        ((n(&ppu["frame"]) * 262 + n(&ppu["scanline"])) * 341 + n(&ppu["dot"]), n(&cpu["cycles"]))
+    };
+    let (dot, cycle) = now(&mut c);
+    c.json("step_instruction", json!({ "count": 1000 }));
+    let (dot2, cycle2) = now(&mut c);
+    assert_eq!(dot2 - dot, 3 * (cycle2 - cycle), "get_ppu_state is not as of the CPU's cycle (3 dots each)");
+    c.finish();
+}
+
+#[test]
 fn http_session() {
     if !rom_available() {
         return;
