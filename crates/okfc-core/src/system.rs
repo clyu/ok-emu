@@ -280,7 +280,8 @@ impl SysBus {
 
     /// Debugging: catch the PPU up at every dot, and clock a board's CPU-cycle counter in
     /// every cycle, instead of relying on their event forecasts. Much slower; the CPU-visible
-    /// behaviour must not change.
+    /// behaviour must not change. Tests also use it to see that state between steps (see
+    /// [`Nes::step`]).
     pub fn set_ppu_lockstep(&mut self, on: bool) {
         self.ppu_lockstep = on;
         self.schedule_ppu();
@@ -815,6 +816,18 @@ impl Nes {
     }
 
     /// Execute one instruction (and a following interrupt sequence, if any).
+    ///
+    /// The PPU runs lazily, and with it what it drives on the board (A12 and line counters, the
+    /// MMC2's latches): between steps they are as of the last moment something needed them, a
+    /// CPU access to the PPU or to a board register that acts on it, or a scheduled event
+    /// (vblank, a mapper IRQ), not as of the CPU's cycle. The CPU-cycle counters of boards are
+    /// clocked lazily too, at their IRQ and at accesses to their registers. A loop that steps
+    /// until such a state has some value can thus wait forever: in a program that does not
+    /// touch the PPU, `bus.ppu.scanline` reads 0, 241 or 261 between steps.
+    /// [`SysBus::sync_ppu`] after each step catches the PPU up to it, and
+    /// [`SysBus::set_ppu_lockstep`] catches the PPU and the counters up at every dot and cycle.
+    /// Either way a step runs a whole instruction, so a state shorter than one (the 12 dots
+    /// between a TC0690 raising its IRQ and asserting it) can begin and end within a step.
     #[inline]
     pub fn step(&mut self) {
         if self.cpu.jammed {

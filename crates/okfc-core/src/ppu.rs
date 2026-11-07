@@ -2,9 +2,10 @@
 //!
 //! The PPU only runs when someone needs its state: a CPU access to $2000–$3FFF, or a
 //! scheduled event (vblank start/end). [`Ppu::run_until`] processes every dot whose whole
-//! duration lies before the requested master time, so the observable state is identical to
-//! stepping the PPU in lockstep with the CPU. A $2002 read does not even need that while its
-//! flags cannot change ([`Ppu::status_forecast`]).
+//! duration lies before the requested master time, so what the CPU sees is identical to
+//! stepping the PPU in lockstep with the CPU; read from outside between those moments, its
+//! state lags behind (see [`Nes::step`](crate::Nes::step)). A $2002 read does not even need
+//! that while its flags cannot change ([`Ppu::status_forecast`]).
 //!
 //! Output is a 256×240 buffer of 9-bit pixels: 6-bit palette index plus the three colour
 //! emphasis bits (`index | emphasis << 6`). Converting to RGB is left to the renderer.
