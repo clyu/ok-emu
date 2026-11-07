@@ -56,6 +56,8 @@
 //!   while the PPU renders, with the pictures of the batched PPU, the PPU stepped dot by dot
 //!   and one caught up at every dot (`set_ppu_lockstep`) compared: a missing
 //!   `write_reaches_ppu` shows there.
+//! * `okfc-core/tests/savestate_format.rs`: the encoding of the board's state, which that
+//!   test prints.
 //! * `okfc-jit/tests/differential.rs`: a cartridge builder, bank switches under the running
 //!   code (or an IRQ that interrupts compiled code), and random programs, each compared with
 //!   the interpreter, as compiled code holds on to the banks it was compiled from.
@@ -143,7 +145,8 @@ pub enum MapperError {
 
 /// Serializable mapper state (everything not derivable from the ROM image).
 ///
-/// Save states store the variant index.
+/// Save states store the variant index, then the fields of its state in order without their
+/// names; `tests/savestate_format.rs` pins that encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
