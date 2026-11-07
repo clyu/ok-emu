@@ -613,6 +613,11 @@ fn board(nes: &Nes) -> &okfc_core::mapper::Tc0190 {
     }
 }
 
+/// Why a loop stepping until the TC0690 has raised the IRQ of line 19 of frame 3 can get to
+/// the next frame first.
+const NOT_RAISED: &str = "no IRQ raised in frame 3, or raised and asserted within one step: a step runs a whole \
+    instruction or interrupt sequence, which can take longer than the 12 dots between the two";
+
 /// Run until the IRQ handler is entered in frame `frame` or later; returns (scanline, dot) of
 /// the PPU at that moment.
 fn first_irq_after(nes: &mut Nes, irq: u16, frame: u64) -> (u16, u16) {
@@ -650,6 +655,7 @@ fn irq_comes_12_dots_after_an_mmc3s() {
         nes.step();
     }
     while board(&nes).irq().due.is_none() {
+        assert!(nes.frame_count() < 4, "{NOT_RAISED}");
         assert!(!nes.bus.mapper.irq_line());
         nes.step();
     }
@@ -677,13 +683,15 @@ fn irq_comes_12_dots_after_an_mmc3s() {
 #[test]
 fn c003_cancels_a_raised_irq_and_save_states_keep_one() {
     let (cart, _) = irq_program(0x08, 0x1E, 20, 0);
-    // Otherwise the PPU would only be caught up when the IRQ asserts.
+    // Caught up at every dot, this console is the reference for the one restored below,
+    // which forecasts the IRQ.
     let mut nes = Nes::new(&cart).unwrap();
     nes.bus.set_ppu_lockstep(true);
     while nes.frame_count() < 3 {
         nes.step();
     }
     while board(&nes).irq().due.is_none() {
+        assert!(nes.frame_count() < 4, "{NOT_RAISED}");
         nes.step();
     }
     // A save state taken between the rise and the IRQ, run on in another console that
