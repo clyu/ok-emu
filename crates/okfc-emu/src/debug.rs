@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use okfc_core::Nes;
-use okfc_core::system::{BusWatch, WatchHit};
+use okfc_core::system::{BusWatch, PpuPosition, WatchHit};
 use serde::{Deserialize, Serialize};
 
 use crate::expr::{Expr, ExprEnv, Reg};
@@ -57,6 +57,8 @@ pub struct BreakInfo {
     /// Address and value of the access that triggered a read/write breakpoint.
     pub addr: Option<u16>,
     pub value: Option<u8>,
+    /// Where the PPU was at that access. The CPU stops after the instruction that made it.
+    pub ppu: Option<PpuPosition>,
 }
 
 /// Registers and memory for condition evaluation.
@@ -151,7 +153,7 @@ impl Debugger {
         })?;
         b.hits += 1;
         self.resume_pc = Some(pc);
-        Some(BreakInfo { breakpoint: b.id, kind: b.kind, pc, addr: None, value: None })
+        Some(BreakInfo { breakpoint: b.id, kind: b.kind, pc, addr: None, value: None, ppu: None })
     }
 
     /// Match a bus watch hit against read/write breakpoints and their conditions.
@@ -167,7 +169,14 @@ impl Debugger {
             kind_ok && b.covers(hit.addr) && b.condition.as_ref().is_none_or(|c| c.is_true(&env))
         })?;
         b.hits += 1;
-        Some(BreakInfo { breakpoint: b.id, kind: b.kind, pc: nes.cpu.pc, addr: Some(hit.addr), value: Some(hit.value) })
+        Some(BreakInfo {
+            breakpoint: b.id,
+            kind: b.kind,
+            pc: nes.cpu.pc,
+            addr: Some(hit.addr),
+            value: Some(hit.value),
+            ppu: Some(hit.ppu),
+        })
     }
 
     /// Enable tracing of the last `capacity` instructions (0 disables).

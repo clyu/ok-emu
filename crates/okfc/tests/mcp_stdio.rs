@@ -243,6 +243,7 @@ fn stdio_session() {
     assert_eq!(hit["outcome"]["stop"], "breakpoint", "{hit}");
     assert_eq!(hit["outcome"]["breakpoint"], bp["id"]);
     assert_eq!(hit["outcome"]["addr"], "$0300");
+    assert!(hit["outcome"]["ppu"]["dot"].is_u64(), "no PPU position of the write: {hit}");
     c.json("breakpoint_remove", json!({ "id": bp["id"] }));
 
     // run_until a PC.

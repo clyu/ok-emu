@@ -57,6 +57,23 @@ fn conditional_write_breakpoint_and_trace() {
 }
 
 #[test]
+fn access_breakpoints_give_where_the_ppu_was_at_the_access() {
+    // LDX #0 ; loop: DEX ; BNE loop ; STA addr: the write comes some 1280 cycles in.
+    let stop = |addr: u16| {
+        let [lo, hi] = addr.to_le_bytes();
+        let code = [0xA2, 0x00, 0xCA, 0xD0, 0xFD, 0x8D, lo, hi];
+        let mut emu = Emulator::new(&cart(&code, &[]), EngineKind::Interp).unwrap();
+        emu.add_breakpoint(BreakKind::Write, addr, addr, None).unwrap();
+        let RunOutcome::Break(info) = emu.run_frame() else { panic!("no break at ${addr:04X}") };
+        info.ppu.unwrap()
+    };
+    // A write to a PPU register catches the PPU up to it anyway; one to RAM does not.
+    let ppu = stop(0x2005);
+    assert!((ppu.frame, ppu.scanline) == (0, 11), "{ppu:?}");
+    assert_eq!(stop(0x0300), ppu);
+}
+
+#[test]
 fn search_finds_the_counter() {
     let mut emu = Emulator::new(&cart(&COUNTER, &[0x42]), EngineKind::Jit).unwrap();
     emu.run_frame();

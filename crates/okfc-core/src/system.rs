@@ -52,6 +52,17 @@ pub struct WatchHit {
     pub addr: u16,
     pub value: u8,
     pub write: bool,
+    /// Where the PPU was at the access.
+    pub ppu: PpuPosition,
+}
+
+/// A position of the PPU: the next dot it processes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PpuPosition {
+    /// Frames completed since power-on.
+    pub frame: u64,
+    pub scanline: u16,
+    pub dot: u16,
 }
 
 /// Addresses whose CPU reads/writes are reported (used with `Arena::set_force_slow`).
@@ -85,12 +96,11 @@ impl BusWatch {
         }
     }
 
+    /// Whether reads of `addr`, or writes if `write`, are watched.
     #[inline]
-    fn check(&mut self, addr: u16, value: u8, write: bool) {
+    fn watches(&self, addr: u16, write: bool) -> bool {
         let set = if write { &self.write } else { &self.read };
-        if set[usize::from(addr) / 64] & (1 << (addr % 64)) != 0 {
-            self.hit = Some(WatchHit { addr, value, write });
-        }
+        set[usize::from(addr) / 64] & (1 << (addr % 64)) != 0
     }
 }
 
@@ -444,9 +454,7 @@ impl SysBus {
             0x4000..=0x401F => self.open_bus,
             _ => self.read_backed(addr),
         };
-        if let Some(w) = self.watch.as_deref_mut() {
-            w.check(addr, value, false);
-        }
+        self.note_watched(addr, value, false);
         value
     }
 
@@ -539,8 +547,22 @@ impl SysBus {
                 }
             }
         }
+        self.note_watched(addr, value, true);
+    }
+
+    /// Record an access if it is watched, with where the PPU is at it.
+    #[inline]
+    fn note_watched(&mut self, addr: u16, value: u8, write: bool) {
+        if !self.watch.as_deref().is_some_and(|w| w.watches(addr, write)) {
+            return;
+        }
+        // The PPU runs lazily: unless the access reached it, it is as of the last time
+        // something needed it.
+        self.ppu.run_until(self.access_time(write), &mut self.mapper);
+        let p = &self.ppu;
+        let ppu = PpuPosition { frame: p.frame, scanline: p.scanline, dot: p.dot };
         if let Some(w) = self.watch.as_deref_mut() {
-            w.check(addr, value, true);
+            w.hit = Some(WatchHit { addr, value, write, ppu });
         }
     }
 

@@ -94,6 +94,7 @@ fn outcome_json(out: &RunOutcome) -> Value {
             "pc": hex16(b.pc),
             "addr": b.addr.map(hex16),
             "value": b.value.map(hex8),
+            "ppu": b.ppu,
         }),
     }
 }
@@ -886,7 +887,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "PPU state as of the CPU's current cycle, where the next instruction starts: position (scanline, dot, frame), registers, decoded PPUCTRL/PPUMASK, scroll and mirroring. At a read or write breakpoint that is after the instruction that made the access."
+        description = "PPU state as of the CPU's current cycle, where the next instruction starts: position (scanline, dot, frame), registers, decoded PPUCTRL/PPUMASK, scroll and mirroring. At a read or write breakpoint that is after the instruction that made the access; the stop's `ppu` is where the PPU was at the access."
     )]
     async fn get_ppu_state(&self) -> ToolResult {
         self.emu(|emu| {
@@ -1038,7 +1039,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ debugger
 
     #[tool(
-        description = "Add a breakpoint on a CPU address range. While any breakpoint is enabled, execution uses the instruction-by-instruction interpreter."
+        description = "Add a breakpoint on a CPU address range. While any breakpoint is enabled, execution uses the instruction-by-instruction interpreter. A read or write breakpoint stops after the instruction that made the access, and the stop's `ppu` is where the PPU was at the access (frame, scanline, dot)."
     )]
     async fn breakpoint_add(&self, Parameters(p): Parameters<BreakpointAdd>) -> ToolResult {
         self.emu(move |emu| {
