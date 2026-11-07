@@ -35,14 +35,28 @@ pub enum SaveStateError {
     Version { found: u32, expected: u32 },
     #[error("save state belongs to a different ROM")]
     RomMismatch,
-    #[error("corrupt save state: {0}")]
-    Decode(#[from] postcard::Error),
+    /// The fields of a state are stored in order without their names, so a state saved by a
+    /// build whose state has other fields fails here too, not only a damaged one.
+    #[error(
+        "cannot decode the save state ({0}): it holds the state's fields in order without their \
+         names, so a state saved by a build whose state has other fields fails like this, as \
+         does a damaged file"
+    )]
+    Decode(postcard::Error),
     #[error("save state does not fit this console: {0}")]
     Layout(&'static str),
     #[error(transparent)]
     Mapper(#[from] MapperError),
     #[error("failed to rebuild memory mappings: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Not `#[from]`, which would also make the postcard error the source: printers of the error
+/// chain end with the last source, whose bare message names no cause.
+impl From<postcard::Error> for SaveStateError {
+    fn from(e: postcard::Error) -> Self {
+        Self::Decode(e)
+    }
 }
 
 /// The machine state: the whole record of version 2, the start of version 3.
@@ -306,6 +320,18 @@ mod tests {
         other.load_state(&state).unwrap();
         assert!(frames(&other) == (frame(7), frame(7)), "the shown picture must stay");
         assert_eq!(other.cycles(), nes.cycles());
+    }
+
+    #[test]
+    fn a_state_that_does_not_decode_names_the_likely_cause() {
+        let mut state = nes().save_state();
+        state.truncate(20);
+        let e = nes().load_state(&state).unwrap_err();
+        assert!(matches!(e, SaveStateError::Decode(_)), "{e:?}");
+        assert!(e.to_string().contains("saved by a build whose state has other fields"), "{e}");
+        // Printers of the error chain end with its last error (`okfc run` with anyhow,
+        // check-regression.py keeping the last line of that): this one, not postcard's.
+        assert!(std::error::Error::source(&e).is_none());
     }
 
     #[test]
