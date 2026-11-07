@@ -89,6 +89,7 @@ pub mod mmc1;
 pub mod mmc2;
 pub mod mmc3;
 pub mod mmc5;
+pub mod namco108;
 pub mod namco163;
 pub mod nrom;
 pub mod sunsoft4;
@@ -123,6 +124,7 @@ pub use mmc1::Mmc1;
 pub use mmc2::Mmc2;
 pub use mmc3::Mmc3;
 pub use mmc5::Mmc5;
+pub use namco108::Namco108;
 pub use namco163::Namco163;
 pub use nrom::Nrom;
 pub use sunsoft4::Sunsoft4;
@@ -175,6 +177,7 @@ pub enum MapperSnapshot {
     Tc0190 { state: tc0190::Tc0190State, chr_ram: Option<Vec<u8>> },
     Tc0690 { state: tc0190::Tc0190State, irq: tc0190::Tc0690Irq, chr_ram: Option<Vec<u8>> },
     Sunsoft4 { state: sunsoft4::Sunsoft4State, chr_ram: Option<Vec<u8>> },
+    Namco108 { state: namco108::Namco108State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -322,6 +325,8 @@ pub enum Mapper {
     /// The TC0350 and TC0690 too.
     Tc0190(Tc0190),
     Sunsoft4(Sunsoft4),
+    /// Mapper 88 too.
+    Namco108(Namco108),
 }
 
 macro_rules! dispatch {
@@ -348,6 +353,7 @@ macro_rules! dispatch {
             Mapper::Irem74161($m) => $body,
             Mapper::Tc0190($m) => $body,
             Mapper::Sunsoft4($m) => $body,
+            Mapper::Namco108($m) => $body,
         }
     };
 }
@@ -377,6 +383,7 @@ impl Mapper {
             75 => Ok(Mapper::Vrc1(Vrc1::new(cart)?)),
             78 => Ok(Mapper::Irem74161(Irem74161::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
+            88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
         }
     }
@@ -598,6 +605,7 @@ impl Mapper {
             Mapper::Irem74161(m) => m.write_reaches_ppu(addr),
             Mapper::Tc0190(m) => m.write_reaches_ppu(addr, value),
             Mapper::Sunsoft4(m) => m.write_reaches_ppu(addr),
+            Mapper::Namco108(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }

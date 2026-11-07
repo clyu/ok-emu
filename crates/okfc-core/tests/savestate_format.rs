@@ -44,6 +44,8 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (75, 8, 0x987468c2d70edbd5),   // Vrc1
     (78, 3, 0x7537b818c45f17bd),   // Irem74161
     (85, 136, 0xcb6bb55913a82e43), // Vrc7
+    (88, 11, 0x8ab6aae5f6f6703e),  // Namco108
+    (206, 11, 0x8ab6aae5f6f6703e), // Namco108
 ];
 
 /// The same for the machine state of an NROM console at power-on ([`Nes::state_contents`]):

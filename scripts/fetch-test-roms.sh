@@ -38,7 +38,7 @@ SUITES=(
 # mappers (0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16
 # Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690,
 # 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 FME-7, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85
-# VRC7) are kept.
+# VRC7, 88/206 Namco 108) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -78,7 +78,7 @@ for suite in "${VISUAL[@]}"; do
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
     case $mapper in
-      0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 16 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 33 | 48 | 65 | 66 | 68 | 69 | 73 | 75 | 78 | 85) cp "$rom" "$DEST/visual/$suite/" ;;
+      0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 16 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 33 | 48 | 65 | 66 | 68 | 69 | 73 | 75 | 78 | 85 | 88 | 206) cp "$rom" "$DEST/visual/$suite/" ;;
     esac
   done
 done
