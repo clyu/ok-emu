@@ -294,7 +294,8 @@ def start_instance(
     An instance started here before on `port` is stopped first. Returns the new PID and the
     PID it replaced, if any. Paths are
     relative to the current directory, which the instance keeps, also for the paths given to
-    its tools later.
+    its tools later. The instance writes the battery save of `rom` next to it, as the window
+    does (`save_file`).
     """
     if not os.access(okfc, os.X_OK):
         raise McpError(f"{okfc} is not an executable; build it with `cargo build --release`")
@@ -335,6 +336,13 @@ def start_instance(
                 stop_instance(port)
                 raise McpError(f"okfc did not answer on port {port} within {wait} s; see {log}")
             time.sleep(0.05)
+
+
+def save_file(port: int) -> str | None:
+    """The file the instance on `port` writes the cartridge's battery-backed RAM to, if the
+    loaded cartridge has some: the ROM's path with `.sav`."""
+    with Client(port=port, timeout=10) as c:
+        return json.loads(c.text("get_status")).get("save_file")
 
 
 def stop_instance(port: int = OWN_PORT) -> int | None:
@@ -618,6 +626,12 @@ def main() -> int:
                 print(f"stopped okfc (pid {replaced}), which ran on port {port}")
             print(f"started okfc (pid {pid}) on port {port}, log in {RUN_DIR / f'{port}.log'};"
                   f" pass --port {port}, and stop it with: okfc_mcp.py --port {port} stop")
+            sav = save_file(port) if opts["rom"] else None
+            if sav:
+                print(f"the cartridge keeps RAM on a battery: this instance writes it to {sav}"
+                      " about a second after the game changes it (not while a movie plays),"
+                      " and the user's window reads and writes the same file when it runs"
+                      " this ROM file")
             return 0
         with Client(
             url=opts.get("url"),

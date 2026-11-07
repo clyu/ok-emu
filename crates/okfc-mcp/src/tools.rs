@@ -774,6 +774,15 @@ impl OkfcServer {
             });
             let mut status = status_json(s);
             status["cartridge"] = info;
+            if s.battery_path().is_some() {
+                // Said here rather than in every status: right after loading is when a
+                // caller picks the ROM file it experiments on.
+                status["save_file_shared"] = json!(
+                    "save_file is the cartridge's battery save: every okfc that runs this ROM file, \
+                     the user's window included, reads it at power-on and writes it about a second \
+                     after the game changes the battery RAM (not while a movie plays) and on quit"
+                );
+            }
             Ok(status)
         })
         .await
