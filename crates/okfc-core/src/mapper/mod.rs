@@ -275,6 +275,19 @@ impl PagedView<'_> {
     }
 }
 
+/// Where nametable `table` (0-3) lives in CIRAM under a standard arrangement.
+#[inline]
+fn ciram_nametable(mirroring: Mirroring, table: u16) -> Nametable {
+    let table = table & 3;
+    Nametable::Ciram(match mirroring {
+        Mirroring::Horizontal => (table >> 1) as u8,
+        Mirroring::Vertical => (table & 1) as u8,
+        Mirroring::SingleScreenLow => 0,
+        Mirroring::SingleScreenHigh => 1,
+        Mirroring::FourScreen => table as u8,
+    })
+}
+
 /// A supported cartridge board.
 ///
 /// Inserting a board before others renumbers them, which changes how the compiler lays out
@@ -499,20 +512,38 @@ impl Mapper {
     #[inline]
     pub fn nametable(&self, table: u16) -> Nametable {
         match self {
-            Mapper::Mmc5(m) => return m.nametable(table),
-            Mapper::Namco163(m) => return m.nametable(table),
-            Mapper::Vrc6(m) => return m.nametable(table),
-            Mapper::Sunsoft4(m) => return m.nametable(table),
-            _ => {}
+            Mapper::Mmc5(m) => m.nametable(table),
+            Mapper::Namco163(m) => m.nametable(table),
+            Mapper::Vrc6(m) => m.nametable(table),
+            Mapper::Sunsoft4(m) => m.nametable(table),
+            _ => ciram_nametable(self.mirroring(), table),
         }
-        let table = table & 3;
-        Nametable::Ciram(match self.mirroring() {
-            Mirroring::Horizontal => (table >> 1) as u8,
-            Mirroring::Vertical => (table & 1) as u8,
-            Mirroring::SingleScreenLow => 0,
-            Mirroring::SingleScreenHigh => 1,
-            Mirroring::FourScreen => table as u8,
-        })
+    }
+
+    /// Where each of the four nametables starts in CIRAM, as [`Mapper::nametable`] says, for the
+    /// batched renderer, which needs them for every line. It asks the board for its mirroring
+    /// once: four calls of [`Mapper::nametable`] each ask, and the compiler does not always merge
+    /// those calls. Called out of line, or returning [`Nametable`]s for the renderer to convert,
+    /// it cost games up to 2% more instructions.
+    ///
+    /// Panics if the board holds one of them: boards that can (MMC5, Namco 163, VRC6, Sunsoft-4)
+    /// then render through fetch functions of their own or [`Mapper::paged_view`].
+    #[inline(always)]
+    pub fn ciram_offsets(&self) -> [usize; 4] {
+        let offset = |nametable| match nametable {
+            Nametable::Ciram(page) => usize::from(page) * 0x400,
+            Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
+        };
+        match self {
+            Mapper::Mmc5(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
+            Mapper::Namco163(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
+            Mapper::Vrc6(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
+            Mapper::Sunsoft4(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
+            _ => {
+                let mirroring = self.mirroring();
+                std::array::from_fn(|t| offset(ciram_nametable(mirroring, t as u16)))
+            }
+        }
     }
 
     /// Read of a nametable byte ($2000-$2FFF) that [`Mapper::nametable`] says the board holds.

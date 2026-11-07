@@ -1517,10 +1517,7 @@ impl Ppu {
                 } else if let Some(view) = mapper.paged_view() {
                     self.render_line(PagedFetch(view), line, visible, prerender);
                 } else {
-                    let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
-                        Nametable::Ciram(page) => usize::from(page) * 0x400,
-                        Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
-                    });
+                    let nametables = mapper.ciram_offsets();
                     if let Mapper::Mmc2(board) = mapper {
                         self.render_line(LatchFetch { board, nametables }, line, visible, prerender);
                     } else {
@@ -1735,10 +1732,7 @@ impl Ppu {
         } else if let Some(view) = mapper.paged_view() {
             self.render_span(PagedFetch(view), line, visible, prerender, end);
         } else {
-            let nametables = std::array::from_fn(|n| match mapper.nametable(n as u16) {
-                Nametable::Ciram(page) => usize::from(page) * 0x400,
-                Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
-            });
+            let nametables = mapper.ciram_offsets();
             if let Mapper::Mmc2(board) = mapper {
                 self.render_span(LatchFetch { board, nametables }, line, visible, prerender, end);
             } else {
