@@ -38,6 +38,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (48, 19, 0xb243aeb474de6c1f),  // Tc0690
     (65, 19, 0xe10531303b668e5f),  // H3001
     (66, 4, 0xad002ab9f9463bec),   // Gxrom
+    (68, 11, 0xe07d02857069e310),  // Sunsoft4
     (69, 51, 0x9ce6b7f30192bbbe),  // Fme7
     (73, 8, 0x43addb5f5ec6ac6a),   // Vrc3
     (75, 8, 0x987468c2d70edbd5),   // Vrc1

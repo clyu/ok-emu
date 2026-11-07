@@ -247,7 +247,7 @@ fn mmc5_nametable(m: &Mmc5, n: u16) -> String {
     }
 }
 
-/// Where a 1 KiB page of PPU memory on a Namco 163 or a VRC6 comes from.
+/// Where a 1 KiB page of PPU memory on a Namco 163, a VRC6 or a Sunsoft-4 comes from.
 fn ppu_page_text(page: PpuPage) -> String {
     match page {
         PpuPage::Chr(base) => format!("chr {}", base / 0x400),
@@ -257,7 +257,7 @@ fn ppu_page_text(page: PpuPage) -> String {
 
 /// The nametable arrangement. The MMC5 maps each nametable to a CIRAM page, ExRAM or fill
 /// mode, the Namco 163 and the VRC6 to a CIRAM or CHR page; arrangements that no standard
-/// mirroring describes list the four sources.
+/// mirroring describes, and the Sunsoft-4's CHR-ROM nametables, list the four sources.
 fn mirroring_text(m: &Mapper) -> String {
     match m {
         Mapper::Mmc5(x) if !matches!(x.state().nametables, 0x00 | 0x44 | 0x50 | 0x55) => {
@@ -267,6 +267,9 @@ fn mirroring_text(m: &Mapper) -> String {
             (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
         }
         Mapper::Vrc6(x) if m.mirroring() == Mirroring::FourScreen => {
+            (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
+        }
+        Mapper::Sunsoft4(x) if x.chr_nametables() => {
             (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
         }
         _ => format!("{:?}", m.mirroring()),
@@ -341,6 +344,26 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                     "due": irq.due,
                     "asserted": irq.pending,
                 });
+            }
+        }
+        Mapper::Sunsoft4(x) => {
+            let s = x.state();
+            // 16 KiB banks shown at $8000 and $C000, counted from the start of PRG-ROM (on
+            // submapper 1 the option ROM follows the internal ROM's 128 KiB); null for the open
+            // bus of an option ROM that the image does not have.
+            v["prg_banks"] = json!([x.prg_bank(0), x.prg_bank(1)]);
+            v["prg_register"] = json!(hex8(s.prg));
+            v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
+            // $8000-$B000, $C000-$D000 and $E000.
+            v["chr_registers"] = json!(s.chr_banks.map(hex8));
+            v["nametable_registers"] = json!(s.nt_banks.map(hex8));
+            v["control"] = json!(hex8(s.control));
+            // Where each 1 KiB window of $0000-$1FFF and each nametable comes from.
+            v["pattern_tables"] = json!((0..8).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>());
+            v["nametables"] = json!((8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>());
+            if x.has_option_rom() {
+                // CPU cycles until the option ROM stops answering reads (0: open bus).
+                v["license_timer"] = json!(s.license_until.saturating_sub(cycles));
             }
         }
         Mapper::Mmc3(x) => {
@@ -734,7 +757,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32 or 85 VRC7) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

@@ -351,6 +351,16 @@ fn tc0190_cart(prg: &[u8], mapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Sunsoft-4 (mapper 68) image with 256 KiB of patterned CHR-ROM and 8 KiB of
+/// PRG-RAM; on submapper 1, `prg` is 128 KiB of internal ROM followed by the option ROM.
+fn sunsoft4_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 32, 0x40, 0x48, submapper << 4, 0];
+    img.extend_from_slice(&[0x07, 0, 0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x40000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 MMC1 (mapper 1) image: SKROM-like (8 KiB PRG-RAM, 32 KiB of patterned CHR-ROM)
 /// or SOROM-like (16 KiB of banked PRG-RAM, 8 KiB CHR-RAM).
 fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
@@ -1712,6 +1722,85 @@ fn tc0690_irq_interrupts_compiled_code() {
     assert!(seen.contains(&0xB2) && seen.contains(&0xB3), "{seen:02X?}");
 }
 
+/// The Sunsoft-4 of Nantettatte!! Baseball under compiled code. The main loop, in the fixed
+/// bank, switches the internal bank at $8000 through a fastmem store (`STA ($F0),Y`) and
+/// calls the bank's routine (which counts where it runs), then shows the option ROM and reads
+/// it through a fastmem read (`LDA ($F2),Y`), a static read of its signature (counting hits
+/// and misses), and an indexed read whose dummy read lands in it, and writes PRG-RAM. The NMI
+/// handler restarts the licensing timer every 8th frame, so that the option ROM answers in
+/// about half of them, and switches the CHR banks, the nametable banks and the nametable mode
+/// (CHR-ROM or CIRAM, every mirroring) while the background is on.
+#[test]
+fn sunsoft4_switches_and_the_option_rom_under_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x20000];
+    for b in 0..8 {
+        // $8000: the bank number; $8001: INC $0300+b, RTS.
+        prg[b * 0x4000..][..5].copy_from_slice(&[b as u8, 0xEE, b as u8, 0x03, 0x60]);
+    }
+    #[rustfmt::skip]
+    let main = [
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // E000 SEI CLD LDX #$FF TXS
+        0xA9, 0x00, 0x85, 0xF0, 0x85, 0xF2, 0x85, 0x10, // LDA #0 STA $F0 STA $F2 STA $10
+        0xA9, 0xF0, 0x85, 0xF1, 0xA9, 0x80, 0x85, 0xF3, // ($F0) -> $F000, ($F2) -> $8000
+        0x2C, 0x02, 0x20, 0x10, 0xFB, 0x2C, 0x02, 0x20, 0x10, 0xFB, // two vblanks
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+        0xA9, 0x16, 0x8D, 0x07, 0x20, 0xA9, 0x2A, 0x8D, 0x07, 0x20, // two colors
+        0xA9, 0x80, 0x8D, 0x00, 0x20, 0xA9, 0x0A, 0x8D, 0x01, 0x20, // NMI on, background on
+        0xA0, 0x00, // LDY #0
+        // E03F: main loop.
+        0xA5, 0x10, 0x18, 0x69, 0x03, 0x29, 0x07, 0x09, 0x18, 0x85, 0x10, // next internal bank, RAM on
+        0x91, 0xF0, // STA ($F0),Y         ; switch $8000
+        0x20, 0x01, 0x80, // JSR $8001
+        0xA9, 0x03, 0x8D, 0x00, 0xF0, // LDA #$03 STA $F000 ; option ROM, RAM off
+        0xB1, 0xF2, 0x85, 0x20, // LDA ($F2),Y STA $20
+        0xAD, 0xF8, 0xBF, 0xC9, 0x53, 0xD0, 0x04, // LDA $BFF8 CMP #'S' BNE miss
+        0xE6, 0x30, 0xD0, 0x02, // INC $30 BNE over (hits)
+        0xE6, 0x31, // miss: INC $31
+        0xA2, 0x20, 0xBD, 0xF0, 0xBF, 0x85, 0x22, // LDX #$20 LDA $BFF0,X STA $22 ; dummy $BF10
+        0xC8, // INY
+        0xA9, 0x18, 0x8D, 0x00, 0xF0, 0xEE, 0x00, 0x60, // RAM on, INC $6000
+        0x4C, 0x3F, 0xE0, // JMP $E03F
+    ];
+    assert_eq!(main[0x3F..0x41], [0xA5, 0x10]);
+    let nmi = 0xE000 + main.len() as u16;
+    #[rustfmt::skip]
+    let handler = [
+        0x48, 0x8A, 0x48, // PHA TXA PHA
+        0xEE, 0x00, 0x04, 0xAD, 0x00, 0x04, 0x29, 0x07, 0xD0, 0x08, // INC $0400, every 8th:
+        0xA9, 0x03, 0x8D, 0x00, 0xF0, 0x8D, 0x00, 0x60, // option ROM, RAM off, STA $6000
+        0xAD, 0x00, 0x04, 0x8D, 0x00, 0x80, 0x8D, 0x00, 0xC0, // CHR bank 0, nametable bank 0
+        0x49, 0x55, 0x8D, 0x00, 0xD0, 0x8D, 0x00, 0x90, // nametable bank 1, CHR bank 1
+        0x29, 0x13, 0x8D, 0x00, 0xE0, // nametable mode and mirroring
+        0xA5, 0x10, 0x8D, 0x00, 0xF0, // the main loop's bank back
+        0x68, 0xAA, 0x68, 0x40, // PLA TAX PLA RTI
+    ];
+    let fixed = 7 * 0x4000 + 0x2000;
+    prg[fixed..][..main.len()].copy_from_slice(&main);
+    prg[fixed + main.len()..][..handler.len()].copy_from_slice(&handler);
+    let [lo, hi] = nmi.to_le_bytes();
+    prg[0x1FFFA..].copy_from_slice(&[lo, hi, 0x00, 0xE0, lo, hi]);
+    let mut option: Vec<u8> = (0..0x4000u32).map(|i| (i * 13 + (i >> 3)) as u8 | 0x80).collect();
+    option[0x3FF8] = b'S';
+    prg.extend(option);
+    let cart = sunsoft4_cart(&prg, 1);
+
+    // The program does what it says: every bank ran, and the signature read both hit and
+    // missed.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..30 {
+        nes.run_frame();
+    }
+    assert!((0..8).all(|b| nes.bus.peek(0x0300 + b) != 0), "banks");
+    let (hits, misses) = (nes.bus.peek(0x30), nes.bus.peek(0x31));
+    assert!(hits != 0 && misses != 0, "signature hits {hits}, misses {misses}");
+
+    let s = lockstep(&cart, 30, |_| 0, "mapper 68 switches and option ROM under running code");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
 /// A program that copies `routine` to RAM at `at`, sets S to `s` and runs the routine with
 /// X = 0. The routine ends with JMP $9000, where X is stored to $0300.
 fn ram_routine_cart(at: u16, s: u8, routine: &[u8]) -> Cartridge {
@@ -2351,6 +2440,29 @@ proptest! {
         prg[0x1FFFC] = reset as u8;
         prg[0x1FFFD] = (reset >> 8) as u8;
         lockstep(&tc0190_cart(&prg, 48), 4, |f| (f as u8).wrapping_mul(37), "random mapper 48 program");
+    }
+
+    /// Random programs on Nantettatte!! Baseball's board with an option ROM: stray writes
+    /// switch the bank at $8000 between the internal ROM and the option ROM under running
+    /// code, restart the licensing timer, and switch the CHR banks, the nametable banks and the
+    /// nametable mode while the PPU renders.
+    #[test]
+    fn random_sunsoft4_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x24000),
+        reset in 0xC000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x1FFFC] = reset as u8;
+        prg[0x1FFFD] = (reset >> 8) as u8;
+        lockstep(&sunsoft4_cart(&prg, 1), 4, |f| (f as u8).wrapping_mul(37), "random mapper 68 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).
