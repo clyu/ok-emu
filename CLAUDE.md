@@ -39,7 +39,9 @@ and output are in their `--help` and docstrings.
 - Checking a change for both: `scripts/check-regression.py --rom-path <dir>` builds the base
   (HEAD, plus a series' earlier patches with `--apply`) in a worktree of its own and the
   working tree, compares their `--hash` output on every ROM and movie, runs bench-compare and
-  prints a summary. Doing so by hand has pitfalls, which its docstring explains.
+  prints a summary. What it turns up (pictures or sound that differ, a slower build, movies
+  that no longer load) means changing the code, after which a full check made before it has
+  to run again. Doing so by hand has pitfalls, which its docstring explains.
 - Code comments, logs and messages are written in English.
 
 ## MCP server
