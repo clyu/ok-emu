@@ -10,7 +10,6 @@ use okfc_core::Nes;
 use okfc_core::arena::Region;
 use okfc_core::cart::{Cartridge, Mirroring};
 use okfc_core::clock::ConsoleRegion;
-use okfc_core::mapper::tc0190::IRQ_DELAY_DOTS;
 use okfc_core::mapper::{Mapper, Nametable};
 use okfc_core::system::NesConfig;
 
@@ -662,7 +661,7 @@ fn irq_comes_12_dots_after_an_mmc3s() {
     let due = board(&nes).irq().due.unwrap();
     let ppu = &nes.bus.ppu;
     assert_eq!(ppu.scanline, 19);
-    assert_eq!(due, ppu.dot_clock() - u64::from(ppu.dot) + 262 + IRQ_DELAY_DOTS, "dot {}", ppu.dot);
+    assert_eq!(due, ppu.dot_clock() - u64::from(ppu.dot) + 262 + 12, "dot {}", ppu.dot);
     while !nes.bus.mapper.irq_line() {
         assert!(nes.bus.ppu.dot_clock() < due, "late");
         nes.step();
