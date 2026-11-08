@@ -10,7 +10,8 @@ tree as it is, then compares the two builds on the ROMs in DIR:
   * emulation: the picture and audio hashes of `okfc run --headless --hash`, from power-on
     for --frames frames (3000, as many as `okfc bench` runs), and to their end for the
     movies given (files, or directories of .okmv files), each on the ROM in DIR whose SHA-1
-    the movie names;
+    the movie names; the new build also runs each with --engine interp, and hashes that
+    differ from its JIT's are a regression like those that differ from the base's;
   * speed: scripts/bench-compare.py, unless --no-bench.
 It prints a summary and exits with status 1 if the builds emulate a ROM or a movie
 differently, if the new build fails where the base ran (in either comparison), or if
@@ -34,6 +35,12 @@ Why it runs this way:
     address.
   * The hashes do not depend on a quiet machine and run in parallel; the speed is measured
     after them, alone, as bench-compare needs.
+  * Only the new build runs the interpreter: its JIT is compared with the base's already,
+    so one run more per ROM and movie shows whether all three agree. A run with the
+    interpreter takes about three times as long as one with the JIT: the hashes of 44 games
+    for 3000 frames took 25 s instead of 8. `okfc lockstep` compares more (whole states every
+    frame, and the PPU stepped dot by dot) but takes some 25 times as long as the JIT, and
+    from power-on it feeds pseudo-random input, so it checks other runs than these.
   * The two binaries are copied to target/check-regression/okfc-old and okfc-new, where no
     later build replaces them.
 
@@ -170,6 +177,7 @@ class Run:
     args: list[str]
     old: tuple[str, str] | str = ""  # (video, audio) hashes, or why there are none
     new: tuple[str, str] | str = ""
+    interp: tuple[str, str] | str = ""  # the new build's with --engine interp
 
 
 def hashes(okfc: Path, args: list[str]) -> tuple[str, str] | str:
@@ -214,9 +222,20 @@ class Emulation:
     new_fails: list[Run] = field(default_factory=list)
     both_fail: list[Run] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    engines_differ: list[tuple[Run, str]] = field(default_factory=list)
 
     def regressed(self) -> bool:
-        return bool(self.differ or self.new_fails)
+        return bool(self.differ or self.new_fails or self.engines_differ)
+
+
+def engine_difference(r: Run) -> str:
+    """How the new build's interpreter differs from its JIT, or "" if it does not or the JIT
+    failed (which the comparison with the base reports)."""
+    if isinstance(r.new, str) or r.interp == r.new:
+        return ""
+    if isinstance(r.interp, str):
+        return f"the interpreter fails: {r.interp}"
+    return " and ".join(k for k, j, i in zip(("video", "audio"), r.new, r.interp) if j != i)
 
 
 def compare_emulation(
@@ -235,13 +254,18 @@ def compare_emulation(
                 continue
             args = ["run", str(rom), *hash_args, "--play", str(movie.resolve())]
             runs.append(Run(f"{movie.name} on {rom.name}", args))
-    stage(f"hashing {len(runs)} runs with each build")
+    stage(f"hashing {len(runs)} runs with each build and with the new build's interpreter")
     with ThreadPoolExecutor(os.cpu_count()) as pool:
+        # The longest runs first, so that the pool does not end with them alone.
+        interps = pool.map(lambda r: hashes(new, [*r.args, "--engine", "interp"]), runs)
         olds = pool.map(lambda r: hashes(old, r.args), runs)
         news = pool.map(lambda r: hashes(new, r.args), runs)
-        for r, o, n in zip(runs, olds, news):
-            r.old, r.new = o, n
+        for r, o, n, i in zip(runs, olds, news, interps):
+            r.old, r.new, r.interp = o, n, i
     for r in runs:
+        engines = engine_difference(r)
+        if engines:
+            result.engines_differ.append((r, engines))
         if isinstance(r.old, str) and isinstance(r.new, str):
             result.both_fail.append(r)
         elif isinstance(r.old, str):
@@ -251,7 +275,7 @@ def compare_emulation(
         elif r.old != r.new:
             which = [k for k, o, n in zip(("video", "audio"), r.old, r.new) if o != n]
             result.differ.append((r, which))
-        else:
+        elif not engines:
             result.alike.append(r)
     return result
 
@@ -260,10 +284,17 @@ def print_emulation(e: Emulation, roms: int, movies: int, frames: int) -> None:
     what = f"{roms} ROMs for {frames} frames from power-on"
     if movies:
         what += f" and {movies} movie{'s' if movies > 1 else ''} to their end"
-    print(f"Emulation (okfc run --hash), {what}:")
+    print(f"Emulation (okfc run --hash; the new build also with --engine interp), {what}:")
     print(f"  {len(e.alike)} alike")
     for r, which in e.differ:
         print(f"  DIFFER ({' and '.join(which)}): {r.name}")
+    for r, which in e.engines_differ:
+        print(f"  NEW BUILD'S JIT AND INTERPRETER DIFFER ({which}): {r.name}")
+    if e.engines_differ:
+        print(f"  (`okfc lockstep ROM --play MOVIE` tells the frame and the instruction; record a"
+              f" run from power-on with `okfc run ROM --headless --frames {frames} --record"
+              " MOVIE` first: lockstep's own input from power-on is pseudo-random, these had"
+              " none)")
     for r in e.new_fails:
         print(f"  NEW BUILD FAILS: {r.name}: {r.new}")
     for r in e.new_only:
