@@ -17,9 +17,10 @@ and output are in their `--help` and docstrings.
 
 - Run `scripts/fetch-test-roms.sh` once after cloning; tests whose third-party ROMs are
   missing print "skipping" and pass.
-- Full check: `scripts/full-check.py` (fmt, clippy, `cargo test --workspace --release`). It
-  takes minutes, summarizes failures, diagnostics and skipped tests, and keeps every step's
-  whole output in `target/full-check/`.
+- Full check: `scripts/full-check.py` (fmt, clippy, `cargo test --workspace` in release, then
+  in dev for its overflow checks and debug assertions). It takes minutes, summarizes
+  failures, diagnostics and skipped tests, and keeps every step's whole output in
+  `target/full-check/`.
 - `cargo build --profile quick` builds `target/quick/okfc`, and `cargo test` takes the same
   profile: after a change to okfc-core it rebuilds in seconds where release takes about two
   minutes. Its `--hash` output is the same; it runs games about 10% slower, and its speed

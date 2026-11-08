@@ -2,13 +2,14 @@
 """Run the full check once, keep each step's whole output and print a summary.
 
 Usage:
-    full-check.py [--steps fmt,clippy,test] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
+    full-check.py [--steps fmt,clippy,test,test-dev] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
 
 The steps, all of them by default:
-  fmt     cargo fmt --all --check
-  clippy  cargo clippy --workspace --all-targets -- -D warnings
-  test    cargo test --release --no-fail-fast --workspace -- --show-output
-Arguments after `--` take the place of --workspace in the test step, to run some of the
+  fmt       cargo fmt --all --check
+  clippy    cargo clippy --workspace --all-targets -- -D warnings
+  test      cargo test --release --no-fail-fast --workspace -- --show-output
+  test-dev  cargo test --no-fail-fast --workspace -- --show-output
+Arguments after `--` take the place of --workspace in both test steps, to run some of the
 tests the same way: `full-check.py --steps test -- -p okfc-jit --test differential h3001`.
 
 Each step's output goes whole to DIR/<step>.log (target/full-check/ by default, overwritten
@@ -27,6 +28,10 @@ Why it runs this way:
   * libtest captures what passing tests print, so a test that returns early because its ROMs
     or a Vulkan device are missing ("skipping: ...") looks like one that checked something.
     --show-output keeps that output in the log, from which the summary lists them.
+  * The release profile turns off overflow checks and debug assertions: an integer overflow
+    that panics in the dev profile wraps there, and a test can pass in release that fails in
+    dev (two of okfc-core's did). test-dev runs the tests in the dev profile; test runs them
+    as okfc is built to be played, with thin LTO and one codegen unit.
 """
 
 import argparse
@@ -44,7 +49,10 @@ COMMANDS = {
     "fmt": ["cargo", "fmt", "--all", "--check"],
     "clippy": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
     "test": ["cargo", "test", "--release", "--no-fail-fast"],
+    "test-dev": ["cargo", "test", "--no-fail-fast"],
 }
+# The steps that run cargo test, which take the arguments after `--`.
+TESTS = ("test", "test-dev")
 
 # Limits that keep one bad change (a broken macro, a proptest's long input) from flooding the
 # summary; the logs have everything.
@@ -224,7 +232,7 @@ def main():
     ok, sections = True, []
     for step in steps:
         cmd = list(COMMANDS[step])
-        if step == "test":
+        if step in TESTS:
             args = ["--workspace"] if test_args is None else list(test_args)
             if "--" in args:
                 args.insert(args.index("--") + 1, "--show-output")
@@ -239,7 +247,7 @@ def main():
             code = subprocess.run(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
         seconds = time.monotonic() - start
         lines = log.read_text(errors="replace").splitlines()
-        if step == "test":
+        if step in TESTS:
             # The build's output ends where the first test binary starts; what tests print
             # after it can look like a diagnostic.
             built = next((i for i, l in enumerate(lines) if RUNNING.match(l)), len(lines))
@@ -247,13 +255,13 @@ def main():
         else:
             found = diagnostics(lines) if step != "fmt" else []
         warnings = sum(d[0].startswith("warning") for d in found)
-        if step == "test":
+        if step in TESTS:
             # clippy shows the same warnings, with its own on top; only errors stop the tests.
             found = [d for d in found if d[0].startswith("error")]
         summary, details = "", []
         if step == "fmt" and code:
             details = fmt_report(lines)
-        elif step == "test":
+        elif step in TESTS:
             summary, details = test_report(lines)
         errors = sum(d[0].startswith("error") for d in found)
         if errors or warnings:
@@ -268,7 +276,7 @@ def main():
             details = ["  (no summary: read the log)"] + block(lines[-15:], "  ")
         ok &= code == 0
         status = "ok" if code == 0 else f"FAILED (exit {code})"
-        print(f"{step:7} {status:16} {seconds:5.0f}s  {summary}".rstrip(), flush=True)
+        print(f"{step:8} {status:16} {seconds:5.0f}s  {summary}".rstrip(), flush=True)
         if details:
             sections.append((step, details))
 
