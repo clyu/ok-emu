@@ -16,6 +16,11 @@ geometric mean of the changes in cycles and instructions and the plain mean of t
 With --quiet it prints the report alone, without the builds, the number of ROMs and a line
 of progress per ROM.
 
+It exits with status 1 if the new build fails on a ROM that the old one runs (the ROM's row
+gives the error), and with status 2 if no ROM ran with both builds or an argument is wrong.
+ROMs marked as slower leave the status at 0; the report's last line counts them, "N of M ROMs
+take more cycles by more than T%", M being the ROMs that ran with both builds.
+
 Why it runs this way:
   * Wall time grows whenever another program takes okfc's CPU for a while and when a laptop
     lowers its clock as it heats up. Cycles leave out the time okfc waits for the CPU, and as
@@ -160,7 +165,9 @@ def percent(fraction: float) -> str:
     return f"{fraction * 100:>+7.2f}%"
 
 
-def report(rows: list[tuple[str, Result, Result]], threshold: float) -> None:
+def report(rows: list[tuple[str, Result, Result]], threshold: float) -> tuple[int, int]:
+    """Print the report; returns how many ROMs the new build failed on where the old one ran,
+    and how many ROMs it compared."""
     color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
     red, green, reset = ("\033[1;31m", "\033[32m", "\033[0m") if color else ("", "", "")
     width = max([len("ROM")] + [len(name) for name, _, _ in rows])
@@ -198,9 +205,18 @@ def report(rows: list[tuple[str, Result, Result]], threshold: float) -> None:
         )
         label = f"{'mean':<{width}}  {'':>11}  {'':>11}"
         print(label + "".join(f"  {percent(x)}" for x in means))
+    # A ROM that only the new build runs, such as one of a newly supported mapper, and one
+    # that neither runs are no failures of the new build.
+    new_fails = sum(1 for _, old, new in rows if new.error and not old.error)
+    if new_fails:
+        roms = f"{new_fails} ROM{'s' if new_fails > 1 else ''}"
+        print(f"{red}NEW BUILD FAILS on {roms} that the old build runs{reset}")
+    elif not changes:
+        print(f"{red}no ROM ran with both builds, so their speed was not compared{reset}")
     variance = "; cycle counts vary by a percent or two" if regressions else ""
     print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%"
           f"{variance}")
+    return new_fails, len(changes)
 
 
 def main() -> int:
@@ -286,8 +302,10 @@ def main() -> int:
             return 130
     if not args.quiet:
         print()
-    report(rows, args.threshold)
-    return 0
+    new_fails, compared = report(rows, args.threshold)
+    if new_fails:
+        return 1
+    return 0 if compared else 2
 
 
 if __name__ == "__main__":

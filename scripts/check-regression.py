@@ -13,9 +13,10 @@ tree as it is, then compares the two builds on the ROMs in DIR:
     the movie names;
   * speed: scripts/bench-compare.py, unless --no-bench.
 It prints a summary and exits with status 1 if the builds emulate a ROM or a movie
-differently, if the new build fails where the base ran, or if bench-compare marks ROMs as
-slower, and with status 2 if a build or another step fails. A ROM that only the new build
-runs, such as one of a newly supported mapper, is listed apart.
+differently, if the new build fails where the base ran (in either comparison), or if
+bench-compare marks ROMs as slower, and with status 2 if a build or another step fails, such
+as bench-compare when no ROM ran with both builds. A ROM that only the new build runs, such
+as one of a newly supported mapper, is listed apart.
 
 Why it runs this way:
   * The base is built in a git worktree and a cargo target directory of its own. Both stay
@@ -276,18 +277,20 @@ def print_emulation(e: Emulation, roms: int, movies: int, frames: int) -> None:
 # --- speed ---
 
 
-def compare_speed(old: Path, new: Path, rom_path: Path, repeat: int, threshold: float) -> int:
-    """Print bench-compare's report; returns how many ROMs it marks."""
+def compare_speed(old: Path, new: Path, rom_path: Path, repeat: int, threshold: float) -> bool:
+    """Print bench-compare's report; returns whether it marks ROMs as slower or the new build
+    fails on ROMs that the base runs."""
     stage(f"measuring the speed (bench-compare.py, {repeat} runs per build and ROM)")
     cmd = [sys.executable, str(BENCH_COMPARE), "--old", str(old), "--new", str(new)]
     cmd += ["--rom-path", str(rom_path), "--repeat", str(repeat), "--threshold", str(threshold)]
     p = run(cmd + ["--quiet"])
     marked = MARKED.search(p.stdout)
-    if p.returncode or marked is None:
+    # Status 1: the new build fails where the base runs. 2: no ROM ran with both builds.
+    if p.returncode not in (0, 1) or marked is None:
         raise Failure(f"bench-compare.py failed:\n{p.stdout.rstrip()}")
     print(f"Speed (bench-compare.py, fewest cycles of {repeat} runs per build):")
     print(p.stdout.rstrip())
-    return int(marked[1])
+    return p.returncode == 1 or int(marked[1]) > 0
 
 
 def main() -> int:
@@ -358,14 +361,14 @@ def main() -> int:
         print(f"new:  the working tree: {new.relative_to(ROOT)}")
         print()
         print_emulation(emulation, len(roms), len(movies), args.frames)
-        marked = 0
+        speed_regressed = False
         if not args.no_bench:
             print(flush=True)
-            marked = compare_speed(old, new, args.rom_path, args.repeat, args.threshold)
+            speed_regressed = compare_speed(old, new, args.rom_path, args.repeat, args.threshold)
     except Failure as e:
         print(f"check-regression: {e}", file=sys.stderr)
         return 2
-    return 1 if emulation.regressed() or marked else 0
+    return 1 if emulation.regressed() or speed_regressed else 0
 
 
 if __name__ == "__main__":
