@@ -46,6 +46,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (85, 136, 0xcb6bb55913a82e43), // Vrc7
     (88, 11, 0x8ab6aae5f6f6703e),  // Namco108
     (206, 11, 0x8ab6aae5f6f6703e), // Namco108
+    (210, 14, 0x5def53b532a6fe8a), // Namco175
 ];
 
 /// The same for the submappers whose board saves another variant than submapper 0 does, on
