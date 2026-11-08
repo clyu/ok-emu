@@ -59,7 +59,9 @@ CARGO_NOISE = re.compile(
     r"^(warning: `[^`]+` \(.*\) generated \d+ warnings?|error: could not compile|"
     r"warning: build failed|error: test failed, to rerun pass|error: \d+ targets? failed)"
 )
-RUNNING = re.compile(r"^\s+(Running (\S+) \(([^)]*)\)|Doc-tests (\S+))")
+# A crate's own tests run as `Running unittests src/lib.rs (target/...)`, two words before the
+# path; integration tests as `Running tests/vrc7.rs (target/...)`.
+RUNNING = re.compile(r"^\s+(Running (.+?) \(([^)]*)\)|Doc-tests (\S+))")
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored")
 FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$")
 SECTION = re.compile(r"^---- (\S+) stdout ----$")
