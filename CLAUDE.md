@@ -21,10 +21,11 @@ and output are in their `--help` and docstrings.
   in dev for its overflow checks and debug assertions). It takes minutes, summarizes
   failures, diagnostics and skipped tests, and keeps every step's whole output in
   `target/full-check/`.
-- `cargo build --profile quick` builds `target/quick/okfc`, and `cargo test` takes the same
-  profile: after a change to okfc-core it rebuilds in seconds where release takes about two
-  minutes. Its `--hash` output is the same; it runs games about 10% slower, and its speed
-  does not tell release's.
+- `cargo build --profile quick` builds `target/quick/okfc`, and `cargo test --profile quick`
+  runs the tests with it: after a change to okfc-core it rebuilds in seconds where release takes about two
+  minutes. Like release, it has no overflow checks or debug assertions; plain `cargo test`
+  uses dev, which does. Its `--hash` output is the same; it runs games about 10% slower, and
+  its speed does not tell release's.
 - Exactness of the fast paths: `okfc lockstep <rom>` runs the JIT, the interpreter and a PPU
   stepped dot by dot side by side and stops at the first frame in which they differ. The
   tests of the JIT and the batched PPU only cover small programs. From power-on it feeds
