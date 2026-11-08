@@ -129,7 +129,7 @@ fn prg_banks() {
 fn chr_banks() {
     for h in [VRC7B, VRC7] {
         let mut nes = console(h);
-        let values: [u8; 8] = std::array::from_fn(|i| 0x80u8.wrapping_add(i as u8 * 37));
+        let values: [u8; 8] = std::array::from_fn(|i| (0x80 + i * 37) as u8);
         for (addr, v) in CHR_REGISTERS.into_iter().zip(values) {
             write(&mut nes, reg(h, addr), v);
         }

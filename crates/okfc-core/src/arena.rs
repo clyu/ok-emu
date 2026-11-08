@@ -681,7 +681,7 @@ mod tests {
             assert_eq!(a.read(0xBFFE), Some(expect(bank, 0xBFFE)));
             assert_eq!(*tags.entry(bank).or_insert(a.tag(16)), a.tag(16));
             if step > 0 {
-                assert_eq!(a.read(0x1001), Some(step as u8 - 1), "RAM written in the previous window");
+                assert_eq!(a.read(0x1001), Some((step - 1) as u8), "RAM written in the previous window");
             }
             assert!(a.write(0x0001, step as u8));
         }
