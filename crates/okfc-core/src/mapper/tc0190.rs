@@ -409,7 +409,13 @@ impl Tc0190 {
 
     pub fn a12_forecast(&self) -> Option<A12Forecast> {
         let clocks = self.clocks_until_irq()?;
-        Some(A12Forecast { high: self.irq.a12_high, fall: self.irq.a12_fall, min_low: MIN_LOW_DOTS, clocks })
+        Some(A12Forecast {
+            high: self.irq.a12_high,
+            fall: self.irq.a12_fall,
+            min_low: MIN_LOW_DOTS,
+            falls: false,
+            clocks,
+        })
     }
 
     /// When the IRQ asserts: at a dot already known, or some dots after a number of A12 rises.

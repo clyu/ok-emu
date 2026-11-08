@@ -48,6 +48,12 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (206, 11, 0x8ab6aae5f6f6703e), // Namco108
 ];
 
+/// The same for the submappers whose board saves another variant than submapper 0 does, on
+/// [`cart`] with a NES 2.0 header: mapper number, submapper, length and hash.
+const SUBMAPPERS: &[(u16, u8, usize, u64)] = &[
+    (4, 3, 21, 0x90c7def7513a439a), // McAcc
+];
+
 /// The same for the machine state of an NROM console at power-on ([`Nes::state_contents`]):
 /// CPU, PPU, APU, RAM and the rest.
 const MACHINE: (usize, u64) = (14923, 0xc4bc75de936c503e);
@@ -65,13 +71,22 @@ version 3 loads version 2).
 To change the format anyway, or if only a power-on state changed, replace these lines in \
 crates/okfc-core/tests/savestate_format.rs:";
 
-/// A cartridge for mapper `n` in an iNES header: 32 KiB of PRG-ROM and 8 KiB of CHR-ROM,
-/// which NROM takes too.
-fn cart(n: u16) -> Cartridge {
+/// A cartridge for mapper `n` in an iNES header, or in a NES 2.0 header with submapper `sub`
+/// if that is not 0: 32 KiB of PRG-ROM and 8 KiB of CHR-ROM, which NROM takes too.
+fn cart(n: u16, sub: u8) -> Cartridge {
     let [lo, _] = n.to_le_bytes();
     let mut img = vec![b'N', b'E', b'S', 0x1A, 2, 1, lo << 4, lo & 0xF0];
+    if sub != 0 {
+        img[7] |= 0x08;
+        img.push(sub << 4);
+    }
     img.resize(16 + 2 * 0x4000 + 0x2000, 0);
     Cartridge::from_bytes(&img).unwrap()
+}
+
+/// Name of the [`MapperSnapshot`](okfc_core::mapper::MapperSnapshot) variant of `snapshot`.
+fn variant(snapshot: &impl std::fmt::Debug) -> String {
+    format!("{snapshot:?}").chars().take_while(char::is_ascii_alphanumeric).collect()
 }
 
 /// Length and FNV-1a hash of the postcard encoding of `value`.
@@ -83,9 +98,10 @@ fn encoding(value: &impl Serialize) -> (usize, u64) {
 
 #[test]
 fn save_state_encoding_is_unchanged() {
-    let (mut supported, mut changed, mut added) = (Vec::new(), String::new(), String::new());
+    let (mut supported, mut submappers, mut changed, mut added) =
+        (Vec::new(), Vec::new(), String::new(), String::new());
     for n in 0..=255 {
-        let mapper = match Mapper::new(&cart(n)) {
+        let mapper = match Mapper::new(&cart(n, 0)) {
             Ok(m) => m,
             Err(MapperError::Unsupported(_)) => continue,
             Err(e) => panic!("mapper {n} rejects the test cartridge: {e}"),
@@ -93,19 +109,35 @@ fn save_state_encoding_is_unchanged() {
         supported.push(n);
         let snapshot = mapper.snapshot();
         let (len, hash) = encoding(&snapshot);
-        let variant: String = format!("{snapshot:?}").chars().take_while(char::is_ascii_alphanumeric).collect();
-        let line = format!("    ({n}, {len}, {hash:#018x}), // {variant}\n");
+        let line = format!("    ({n}, {len}, {hash:#018x}), // {}\n", variant(&snapshot));
         match BOARDS.iter().find(|b| b.0 == n) {
             Some(&(_, l, h)) if (l, h) == (len, hash) => {}
             Some(_) => changed += &line,
             None => added += &line,
         }
+        for sub in 1..16 {
+            let Ok(board) = Mapper::new(&cart(n, sub)) else { continue };
+            let other = board.snapshot();
+            if variant(&other) == variant(&snapshot) {
+                continue;
+            }
+            submappers.push((n, sub));
+            let (len, hash) = encoding(&other);
+            let line = format!("    ({n}, {sub}, {len}, {hash:#018x}), // {}\n", variant(&other));
+            match SUBMAPPERS.iter().find(|b| (b.0, b.1) == (n, sub)) {
+                Some(&(_, _, l, h)) if (l, h) == (len, hash) => {}
+                Some(_) => changed += &line,
+                None => added += &line,
+            }
+        }
     }
-    let machine = encoding(&Nes::new(&cart(0)).unwrap().state_contents());
+    let machine = encoding(&Nes::new(&cart(0, 0)).unwrap().state_contents());
     if machine != MACHINE {
         changed = format!("const MACHINE: (usize, u64) = ({}, {:#018x});\n{changed}", machine.0, machine.1);
     }
     let gone: Vec<u16> = BOARDS.iter().map(|b| b.0).filter(|n| !supported.contains(n)).collect();
+    let gone_sub: Vec<(u16, u8)> =
+        SUBMAPPERS.iter().map(|b| (b.0, b.1)).filter(|ns| !submappers.contains(ns)).collect();
 
     let mut report = String::new();
     if !changed.is_empty() {
@@ -113,12 +145,18 @@ fn save_state_encoding_is_unchanged() {
     }
     if !added.is_empty() {
         report += &format!(
-            "These boards are new, so no state of theirs was saved before: add their lines to BOARDS in \
-             crates/okfc-core/tests/savestate_format.rs:\n{added}"
+            "These boards are new, so no state of theirs was saved before: add their lines to BOARDS \
+             (SUBMAPPERS for those with a submapper) in crates/okfc-core/tests/savestate_format.rs:\n{added}"
         );
     }
     if !gone.is_empty() {
         report += &format!("These mappers are no longer supported: remove their lines from BOARDS: {gone:?}\n");
+    }
+    if !gone_sub.is_empty() {
+        report += &format!(
+            "These submappers are no longer supported or save the variant of submapper 0: remove their \
+             lines from SUBMAPPERS: {gone_sub:?}\n"
+        );
     }
     assert!(report.is_empty(), "\n{report}");
 }

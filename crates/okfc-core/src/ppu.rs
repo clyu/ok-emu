@@ -251,6 +251,8 @@ pub struct A12Effect {
     pub counted_units: u64,
     /// Dot of the last fall in the line, if any.
     pub fall: Option<u16>,
+    /// Falls in the line, which no filter holds back.
+    pub falls: u32,
 }
 
 impl A12Effect {
@@ -276,9 +278,11 @@ impl A12Line {
     #[inline]
     pub fn effect(self, high: bool, since_fall: u64, min_low: u64) -> A12Effect {
         let units = self.0;
+        // A12 falls at dot 1 if it was high, and 4 dots after each rise.
+        let falls = u32::from(high) + units.count_ones();
         if units == 0 {
             // Only the nametable fetch at dot 1 can change A12.
-            return A12Effect { counted: 0, counted_units: 0, fall: high.then_some(1) };
+            return A12Effect { counted: 0, counted_units: 0, fall: high.then_some(1), falls };
         }
         let first = u64::from(units.trailing_zeros());
         let last = 63 - units.leading_zeros() as u16;
@@ -291,7 +295,7 @@ impl A12Line {
         let later = units & (units - 1) & !near;
         let first_unit = if low >= min_low { units & units.wrapping_neg() } else { 0 };
         let counted_units = first_unit | later;
-        A12Effect { counted: counted_units.count_ones(), counted_units, fall: Some(9 + 8 * last) }
+        A12Effect { counted: counted_units.count_ones(), counted_units, fall: Some(9 + 8 * last), falls }
     }
 }
 
@@ -1307,8 +1311,9 @@ impl Ppu {
     // ------------------------------------------------------------------ A12 forecast
 
     /// Master time at which the dot ends that brings the `f.clocks`-th rise of A12 passing
-    /// the board's filter, if that happens before `horizon`. Assumes the CPU leaves the PPU
-    /// and the board alone until then; the console asks again whenever it does not.
+    /// the board's filter (or the `f.clocks`-th fall, with `f.falls`), if that happens before
+    /// `horizon`. Assumes the CPU leaves the PPU and the board alone until then; the console
+    /// asks again whenever it does not.
     ///
     /// This replays the fetch schedule ([`BUS_CHANGES`]) from the current dot, scanline by
     /// scanline, through the same filter as the board. A game typically arms the IRQ in
@@ -1334,10 +1339,11 @@ impl Ppu {
                 let mut line_done = false;
                 if first == 0 {
                     let effect = A12Line::new(bg, sprites).effect(high, line_start.saturating_sub(fall), f.min_low);
+                    let counted = if f.falls { effect.falls } else { effect.counted };
                     // Edges past the horizon do not matter here: the IRQ is not in this line,
                     // and the check after it ends the forecast.
-                    if effect.counted < left {
-                        left -= effect.counted;
+                    if counted < left {
+                        left -= counted;
                         high = false;
                         if let Some(dot) = effect.fall {
                             fall = line_start + u64::from(dot);
@@ -1356,9 +1362,13 @@ impl Ppu {
                         return None;
                     }
                     high = level;
-                    if !level {
+                    let counted = if level {
+                        !f.falls && t.saturating_sub(fall) >= f.min_low
+                    } else {
                         fall = t;
-                    } else if t.saturating_sub(fall) >= f.min_low {
+                        f.falls
+                    };
+                    if counted {
                         left -= 1;
                         if left == 0 {
                             return Some((t + 1) * div);
@@ -2688,7 +2698,7 @@ mod tests {
                 for sprites in 0..=255u8 {
                     for start_high in [false, true] {
                         for since_fall in [0, 1, 2, 4, 5, 9, 10, 11, 15, 16, 30, 1000] {
-                            let (mut high, mut fall, mut rises) = (start_high, None, Vec::new());
+                            let (mut high, mut fall, mut rises, mut falls) = (start_high, None, Vec::new(), 0);
                             for dot in 0..DOTS {
                                 let Some(level) = BUS_FETCH[usize::from(dot)].a12(bg, sprites) else { continue };
                                 if level == high {
@@ -2697,6 +2707,7 @@ mod tests {
                                 high = level;
                                 if !level {
                                     fall = Some(dot);
+                                    falls += 1;
                                 } else if fall.map_or(since_fall + u64::from(dot), |f| u64::from(dot - f)) >= min_low {
                                     rises.push(dot);
                                 }
@@ -2708,6 +2719,7 @@ mod tests {
                                  since_fall {since_fall}"
                             );
                             assert_eq!((effect.counted, effect.fall), (rises.len() as u32, fall), "{what}");
+                            assert_eq!(effect.falls, falls, "{what}");
                             let dots: Vec<u16> = (0..effect.counted).map(|n| effect.counted_rise(n)).collect();
                             assert_eq!(dots, rises, "{what}");
                         }
@@ -2744,7 +2756,9 @@ mod tests {
                     high = level;
                     if !level {
                         fall = t;
-                    } else if t.saturating_sub(fall) >= f.min_low {
+                    }
+                    let counted = if f.falls { !level } else { level && t.saturating_sub(fall) >= f.min_low };
+                    if counted {
                         left -= 1;
                         if left == 0 {
                             return Some((t + 1) * div);
@@ -2796,6 +2810,7 @@ mod tests {
                 high: rand() & 1 != 0,
                 fall: now - u64::from(rand() % 400),
                 min_low: [10, 3, 16][(rand() % 3) as usize],
+                falls: case % 5 == 4,
                 clocks: 1 + rand() % 300,
             };
             let horizon = ppu.master + ppu.ppu_divider * u64::from(rand() % 200_000);

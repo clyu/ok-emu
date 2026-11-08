@@ -394,6 +394,11 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled": s.irq_enabled,
                 "asserted": s.irq_pending,
             });
+            // MC-ACC: A12 falls since the counter was last clocked (it is clocked again when a
+            // fall finds 0).
+            if let Some(prescaler) = x.prescaler() {
+                v["irq"]["prescaler"] = json!(prescaler);
+            }
         }
         Mapper::Mmc5(x) => {
             let s = x.state();
@@ -767,7 +772,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 88 or 206 Namco 108) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 88 or 206 Namco 108) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

@@ -24,8 +24,30 @@
 //!
 //! Submapper 4 selects the IRQ behaviour of the MMC3A and NEC chips: an IRQ is raised only
 //! when the counter becomes 0 by decrementing or by a $C001 reload, so a latch of 0 gives one
-//! IRQ instead of one per scanline. Every other submapper behaves like the Sharp MMC3B/C.
-//! MMC6 (submapper 1) and the boards with MMC3 clones (submappers 3 and 5) are rejected.
+//! IRQ instead of one per scanline. Submapper 3 selects Acclaim's MC-ACC (below). Every other
+//! submapper behaves like the Sharp MMC3B/C. MMC6 (submapper 1) and the T9552 boards
+//! (submapper 5) are rejected.
+//!
+//! # MC-ACC
+//!
+//! Acclaim's MC-ACC has the MMC3's registers, but its counter is clocked through a prescaler
+//! instead of the A12 filter. The prescaler counts every fall of A12, short pulses included,
+//! and clocks the counter with the first of every eight; a $C001 write restarts it, so the
+//! next fall clocks the counter (KRIKzz's measurements of MC-ACC cartridges, nesdev forums,
+//! 2019; the NESdev wiki's MMC3 page). With the usual layout, background tiles from $0000 and
+//! sprites from $1000, a rendered line has eight falls, one after each sprite pattern fetch,
+//! so the counter is clocked once per line. After a $C001 write outside the sprite fetches it
+//! is clocked at the first fall, 4 dots after the rise that clocks the MMC3 (James's
+//! measurement of the IRQ on a cartridge, nesdev forums, 2013). The IRQ follows the Sharp
+//! MMC3B/C: a test that took over Alien 3's IRQ handler counted 241 IRQs per frame on an
+//! MC-ACC cartridge with a latch of 0, and 120 with a latch of 1 (lidnariq, run by BootGod).
+//! The prescaler's power-on state is unknown; it starts at 0 here.
+//!
+//! Falls caused by CPU accesses count too. In Alien 3's intro the NMI handler writes $C001
+//! while A12 is high (its palette writes leave $3F20 on the bus), then lowers A12 through
+//! $2006: that fall reloads the counter, and from then on the eighth sprite fall of each line
+//! clocks it, 56 dots after the first, so the IRQ comes one line earlier than an MMC3's would.
+//! The measurements above do not cover this case.
 
 use std::io;
 
@@ -102,6 +124,11 @@ pub struct Mmc3 {
     four_screen: bool,
     /// MMC3A / NEC IRQ behaviour (submapper 4).
     alt_irq: bool,
+    /// MC-ACC (submapper 3): A12 falls through a prescaler clock the counter.
+    acc: bool,
+    /// MC-ACC: A12 falls since the counter was last clocked, modulo 8; the fall that finds it
+    /// at 0 clocks the counter. Saved besides `s`, whose encoding the MMC3's save states pin.
+    prescaler: u8,
     /// Mirroring at power-on (from the header).
     initial_horizontal: bool,
     s: Mmc3State,
@@ -114,7 +141,6 @@ impl Mmc3 {
         let h = &cart.header;
         match h.submapper {
             1 => return Err(MapperError::Invalid("MMC6 (mapper 4, submapper 1) is not supported")),
-            3 => return Err(MapperError::Invalid("MC-ACC (mapper 4, submapper 3) is not supported")),
             5 => return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported")),
             _ => {}
         }
@@ -133,6 +159,8 @@ impl Mmc3 {
             chr,
             four_screen: h.mirroring == Mirroring::FourScreen,
             alt_irq: h.submapper == 4,
+            acc: h.submapper == 3,
+            prescaler: 0,
             initial_horizontal,
             s: Mmc3State::power_on(initial_horizontal),
             chr_map: [0; 8],
@@ -146,7 +174,7 @@ impl Mmc3 {
     }
 
     pub fn name(&self) -> &'static str {
-        "MMC3"
+        if self.acc { "MC-ACC" } else { "MMC3" }
     }
 
     /// Registers and IRQ state.
@@ -154,9 +182,16 @@ impl Mmc3 {
         &self.s
     }
 
+    /// The MC-ACC's prescaler: A12 falls since the counter was last clocked, modulo 8 (`None`
+    /// on the other chips).
+    pub fn prescaler(&self) -> Option<u8> {
+        self.acc.then_some(self.prescaler)
+    }
+
     /// Power-on register state.
     pub fn power_on(&mut self) {
         self.s = Mmc3State::power_on(self.initial_horizontal);
+        self.prescaler = 0;
         self.update_chr();
     }
 
@@ -252,6 +287,8 @@ impl Mmc3 {
             0xC001 => {
                 s.irq_counter = 0;
                 s.irq_reload = true;
+                // Restarts the MC-ACC's prescaler (unused on the other chips).
+                self.prescaler = 0;
             }
             0xE000 => {
                 s.irq_enabled = false;
@@ -351,7 +388,10 @@ impl Mmc3 {
         self.s.a12_high = high;
         if !high {
             self.s.a12_fall = dot;
-        } else if dot.saturating_sub(self.s.a12_fall) >= MIN_LOW_DOTS {
+            if self.acc && self.prescale(1) != 0 {
+                self.clock_counter();
+            }
+        } else if dot.saturating_sub(self.s.a12_fall) >= MIN_LOW_DOTS && !self.acc {
             self.clock_counter();
         }
     }
@@ -361,13 +401,23 @@ impl Mmc3 {
     #[inline]
     pub fn ppu_a12_line(&mut self, line: A12Line, start: u64) {
         let effect = line.effect(self.s.a12_high, start.saturating_sub(self.s.a12_fall), MIN_LOW_DOTS);
-        for _ in 0..effect.counted {
+        let clocks = if self.acc { self.prescale(effect.falls) } else { effect.counted };
+        for _ in 0..clocks {
             self.clock_counter();
         }
         self.s.a12_high = false;
         if let Some(dot) = effect.fall {
             self.s.a12_fall = start + u64::from(dot);
         }
+    }
+
+    /// MC-ACC: `falls` falls of A12 through the prescaler; returns how many of them clock the
+    /// counter.
+    fn prescale(&mut self, falls: u32) -> u32 {
+        // The first of them that clocks it.
+        let first = u32::from(8 - self.prescaler) & 7;
+        self.prescaler = ((u32::from(self.prescaler) + falls) & 7) as u8;
+        if falls > first { (falls - first - 1) / 8 + 1 } else { 0 }
     }
 
     fn clock_counter(&mut self) {
@@ -405,20 +455,40 @@ impl Mmc3 {
     }
 
     pub fn a12_forecast(&self) -> Option<A12Forecast> {
-        let clocks = self.clocks_until_irq()?;
-        Some(A12Forecast { high: self.s.a12_high, fall: self.s.a12_fall, min_low: MIN_LOW_DOTS, clocks })
+        let mut clocks = self.clocks_until_irq()?;
+        if self.acc {
+            // Falls up to the one that next clocks the counter, then eight per clock.
+            clocks = (u32::from(8 - self.prescaler) & 7) + 1 + 8 * (clocks - 1);
+        }
+        Some(A12Forecast {
+            high: self.s.a12_high,
+            fall: self.s.a12_fall,
+            min_low: MIN_LOW_DOTS,
+            falls: self.acc,
+            clocks,
+        })
     }
 
     // ------------------------------------------------------------------ save states
 
     pub fn snapshot(&self) -> MapperSnapshot {
-        MapperSnapshot::Mmc3 { state: self.s.clone(), chr_ram: self.chr.snapshot() }
+        let (state, chr_ram) = (self.s.clone(), self.chr.snapshot());
+        if self.acc {
+            MapperSnapshot::McAcc { state, prescaler: self.prescaler, chr_ram }
+        } else {
+            MapperSnapshot::Mmc3 { state, chr_ram }
+        }
     }
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
-        let MapperSnapshot::Mmc3 { state, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
+        let (state, prescaler, chr_ram) = match (snap, self.acc) {
+            (MapperSnapshot::Mmc3 { state, chr_ram }, false) => (state, 0, chr_ram),
+            (MapperSnapshot::McAcc { state, prescaler, chr_ram }, true) => (state, *prescaler, chr_ram),
+            _ => return Err(MapperError::StateMismatch),
+        };
         self.chr.restore(chr_ram.as_ref())?;
         self.s = state.clone();
+        self.prescaler = prescaler & 7;
         self.update_chr();
         Ok(())
     }

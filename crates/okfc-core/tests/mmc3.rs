@@ -1,6 +1,6 @@
 //! Mapper 4 (MMC3): banking, mirroring, PRG-RAM protection, save states, Game Genie patches,
-//! and the A12 scanline IRQ. The IRQ forecasts that let the PPU run lazily are checked
-//! against a PPU caught up at every dot.
+//! and the A12 scanline IRQ, also as the MC-ACC (submapper 3) counts it. The IRQ forecasts
+//! that let the PPU run lazily are checked against a PPU caught up at every dot.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use okfc_core::Nes;
 use okfc_core::arena::{Access, Region};
 use okfc_core::cart::{Cartridge, Mirroring};
 use okfc_core::clock::ConsoleRegion;
-use okfc_core::mapper::Mapper;
+use okfc_core::mapper::{Mapper, MapperSnapshot};
 use okfc_core::system::{NesConfig, RomPatch};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -154,32 +154,49 @@ fn prg_ram_enable_and_write_protect() {
 
 #[test]
 fn unsupported_submappers_are_rejected() {
-    for sub in [1, 3, 5] {
+    for sub in [1, 5] {
         assert!(Mapper::new(&cart(&idle_prg(), sub, 0)).is_err(), "submapper {sub}");
     }
-    assert!(Mapper::new(&cart(&idle_prg(), 4, 0)).is_ok());
+    for (sub, name) in [(3, "MC-ACC"), (4, "MMC3")] {
+        assert_eq!(Mapper::new(&cart(&idle_prg(), sub, 0)).unwrap().name(), name, "submapper {sub}");
+    }
 }
 
 #[test]
 fn save_state_restores_banks_and_irq_state() {
-    let mut nes = Nes::new(&cart(&idle_prg(), 0, 0)).unwrap();
-    for (addr, v) in [(0x8000, 0x46), (0x8001, 3), (0x8000, 0xC2), (0x8001, 25), (0xA000, 1), (0xC000, 9)] {
-        write(&mut nes, addr, v);
+    for sub in [0, 3] {
+        let mut nes = Nes::new(&cart(&idle_prg(), sub, 0)).unwrap();
+        for (addr, v) in [(0x8000, 0x46), (0x8001, 3), (0x8000, 0xC2), (0x8001, 25), (0xA000, 1), (0xC000, 9)] {
+            write(&mut nes, addr, v);
+        }
+        write(&mut nes, 0xC001, 0);
+        write(&mut nes, 0xE001, 0);
+        // Three A12 pulses: the MC-ACC's prescaler holds 3.
+        for dot in 0..3 {
+            nes.bus.mapper.ppu_a12(true, 100 + 2 * dot);
+            nes.bus.mapper.ppu_a12(false, 101 + 2 * dot);
+        }
+        let state = nes.save_state();
+        let snap = nes.bus.mapper.snapshot();
+        let (prg, chr) = (prg_windows(&nes), chr_windows(&nes));
+        for (addr, v) in [(0x8000, 0x06), (0x8001, 5), (0x8000, 0x02), (0x8001, 1), (0xA000, 0), (0xC001, 0)] {
+            write(&mut nes, addr, v);
+        }
+        assert_ne!(prg_windows(&nes), prg);
+        nes.load_state(&state).unwrap();
+        assert_eq!(nes.bus.mapper.snapshot(), snap, "submapper {sub}");
+        let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+        assert_eq!(board.prescaler(), (sub == 3).then_some(3), "submapper {sub}");
+        assert_eq!((prg_windows(&nes), chr_windows(&nes)), (prg, chr));
+        assert_eq!(nes.bus.read_access(0xC000), 3, "fastmem view rebuilt");
+        assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
     }
-    write(&mut nes, 0xC001, 0);
-    write(&mut nes, 0xE001, 0);
-    let state = nes.save_state();
-    let snap = nes.bus.mapper.snapshot();
-    let (prg, chr) = (prg_windows(&nes), chr_windows(&nes));
-    for (addr, v) in [(0x8000, 0x06), (0x8001, 5), (0x8000, 0x02), (0x8001, 1), (0xA000, 0), (0xE000, 0)] {
-        write(&mut nes, addr, v);
-    }
-    assert_ne!(prg_windows(&nes), prg);
-    nes.load_state(&state).unwrap();
-    assert_eq!(nes.bus.mapper.snapshot(), snap);
-    assert_eq!((prg_windows(&nes), chr_windows(&nes)), (prg, chr));
-    assert_eq!(nes.bus.read_access(0xC000), 3, "fastmem view rebuilt");
-    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+    // The MMC3 and the MC-ACC do not take each other's states.
+    let mut mmc3 = Mapper::new(&cart(&idle_prg(), 0, 0)).unwrap();
+    let mut acc = Mapper::new(&cart(&idle_prg(), 3, 0)).unwrap();
+    let (mmc3_snap, acc_snap) = (mmc3.snapshot(), acc.snapshot());
+    assert!(matches!(acc_snap, MapperSnapshot::McAcc { .. }), "{acc_snap:?}");
+    assert!(mmc3.restore(&acc_snap).is_err() && acc.restore(&mmc3_snap).is_err());
 }
 
 #[test]
@@ -283,12 +300,15 @@ mod flag {
     pub const CHR: u8 = 0x04;
     /// The main loop switches PRG banks and reads from them.
     pub const PRG: u8 = 0x08;
+    /// The main loop writes $C001 (requests reloads, and restarts the MC-ACC's prescaler at
+    /// any dot of a line).
+    pub const RELOAD: u8 = 0x10;
 }
 
-/// A program that renders with `ctrl`/`mask`, reloads the IRQ counter with `latch` every
-/// vblank, and acknowledges and re-enables the IRQ in its handler (counting IRQs at $12).
-/// Returns the image and the IRQ handler address.
-fn irq_program(ctrl: u8, mask: u8, latch: u8, flags: u8) -> (Vec<u8>, u16) {
+/// A program for `submapper` that renders with `ctrl`/`mask`, reloads the IRQ counter with
+/// `latch` every vblank, and acknowledges and re-enables the IRQ in its handler (counting IRQs
+/// at $12). Returns the image and the IRQ handler address.
+fn irq_program(submapper: u8, ctrl: u8, mask: u8, latch: u8, flags: u8) -> (Vec<u8>, u16) {
     const CFG: u16 = 0xFFF0; // ctrl, mask, latch, flags
     let mut a = Asm::new(0xE000);
     a.label("reset").op(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A]); // SEI CLD LDX #$FF TXS
@@ -304,7 +324,9 @@ fn irq_program(ctrl: u8, mask: u8, latch: u8, flags: u8) -> (Vec<u8>, u16) {
     a.abs(LDA_ABS, CFG + 1).abs(STA_ABS, 0x2001);
     a.op(&[0x58]); // CLI
     a.label("main").op(&[0xE6, 0x10]); // INC $10
-    a.abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::PRG]).branch(BEQ, "main");
+    a.abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::RELOAD]).branch(BEQ, "no_reload");
+    a.abs(STA_ABS, 0xC001);
+    a.label("no_reload").abs(LDA_ABS, CFG + 3).op(&[AND_IMM, flag::PRG]).branch(BEQ, "main");
     a.op(&[LDA_IMM, 6]).abs(STA_ABS, 0x8000);
     a.op(&[0xA5, 0x10, AND_IMM, 3]).abs(STA_ABS, 0x8001); // LDA $10 AND #3
     a.abs(LDA_ABS, 0x8000).abs(STA_ABS, 0x6000);
@@ -344,7 +366,7 @@ fn irq_program(ctrl: u8, mask: u8, latch: u8, flags: u8) -> (Vec<u8>, u16) {
     for (i, v) in vectors.iter().enumerate() {
         prg[last + 0x1FFA + 2 * i..][..2].copy_from_slice(&v.to_le_bytes());
     }
-    (image(&prg, 0, 0), labels["irq"])
+    (image(&prg, submapper, 0), labels["irq"])
 }
 
 /// Run until the IRQ handler is entered in frame `frame` or later; returns (scanline, dot) of
@@ -368,7 +390,7 @@ fn irq_fires_on_the_expected_scanline() {
     // Background from $0000, sprites from $1000: the counter is clocked at dot 261 of every
     // rendered line, the pre-render line included. Reloaded with N in vblank, the IRQ comes at
     // dot 261 of line N-1 and the CPU enters the handler 7+ cycles later.
-    let (img, irq) = irq_program(0x08, 0x1E, 20, 0);
+    let (img, irq) = irq_program(0, 0x08, 0x1E, 20, 0);
     let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
     let (line, dot) = first_irq_after(&mut nes, irq, 3);
     assert_eq!(line, 19);
@@ -376,21 +398,138 @@ fn irq_fires_on_the_expected_scanline() {
 
     // Background from $1000, sprites from $0000: clocked at dot 325, plus once more at dot 5 of
     // the pre-render line (A12 was low through vblank), so the IRQ comes one line earlier.
-    let (img, irq) = irq_program(0x10, 0x1E, 20, 0);
+    let (img, irq) = irq_program(0, 0x10, 0x1E, 20, 0);
     let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
     let (line, dot) = first_irq_after(&mut nes, irq, 3);
     let since = (u32::from(line) * 341 + u32::from(dot)) - (18 * 341 + 325);
     assert!((21..21 + 3 * 8).contains(&since), "line {line} dot {dot}");
 
-    // Latch 0: an IRQ on every line.
-    let (img, _) = irq_program(0x08, 0x1E, 0, 0);
-    let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
-    while nes.frame_count() < 4 {
-        nes.step();
+    // Latch 0: an IRQ on every line, on the MC-ACC too; latch 1: on every other line. These are
+    // the counts that a test on an MC-ACC cartridge found (241 and about 120).
+    for (sub, latch, irqs) in [(0, 0, 241), (3, 0, 241), (0, 1, 120), (3, 1, 120)] {
+        let (img, _) = irq_program(sub, 0x08, 0x1E, latch, 0);
+        let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
+        while nes.frame_count() < 4 {
+            nes.step();
+        }
+        let before = nes.bus.peek(0x12);
+        nes.run_frame();
+        let counted = nes.bus.peek(0x12).wrapping_sub(before);
+        assert!((irqs..=irqs + 1).contains(&counted), "submapper {sub}, latch {latch}: {counted} IRQs");
     }
-    let before = nes.bus.peek(0x12);
-    nes.run_frame();
-    assert_eq!(nes.bus.peek(0x12).wrapping_sub(before), 241);
+}
+
+/// The PPU dot at which the board raises its IRQ, for a counter reloaded with `latch` at the
+/// start of a frame that renders with background tiles from $0000 and sprites from $1000;
+/// checked against the forecast the console schedules the IRQ by.
+fn irq_dot(submapper: u8, latch: u8) -> (u16, u16) {
+    let mut nes = Nes::new(&cart(&idle_prg(), submapper, 0)).unwrap();
+    let mut ppu = okfc_core::ppu::Ppu::new(&ConsoleRegion::Ntsc.params());
+    let div = ConsoleRegion::Ntsc.params().ppu_divider;
+    // Two frames with rendering off, then the IRQ armed at the start of the pre-render line.
+    while ppu.frame < 2 || ppu.scanline != 261 {
+        ppu.run_until(ppu.master + div, &mut nes.bus.mapper);
+    }
+    (ppu.ctrl, ppu.mask) = (0x08, 0x1E);
+    for (addr, value) in [(0xC000, latch), (0xC001, 0), (0xE001, 0)] {
+        write(&mut nes, addr, value);
+    }
+    let forecast = nes.bus.mapper.a12_forecast().unwrap();
+    let due = ppu.a12_irq_time(&forecast, u64::MAX).unwrap();
+    while !nes.bus.mapper.irq_line() {
+        assert!(ppu.master < due, "submapper {submapper}: no IRQ by the forecast");
+        ppu.run_until(ppu.master + div, &mut nes.bus.mapper);
+    }
+    assert_eq!(ppu.master, due, "submapper {submapper}: forecast");
+    (ppu.scanline, ppu.dot)
+}
+
+/// The MMC3 clocks the counter at the rise of A12 for the first sprite pattern fetch, the
+/// MC-ACC at its fall, 4 dots later (it counts every fall, and a $C001 write makes the next
+/// fall clock the counter); both on the pre-render line and every rendered line.
+#[test]
+fn mc_acc_irq_comes_four_dots_after_the_mmc3s() {
+    for latch in [0, 1, 20, 200] {
+        let mmc3 = irq_dot(0, latch);
+        let line = if latch == 0 { 261 } else { u16::from(latch) - 1 };
+        assert_eq!(mmc3, (line, 262), "latch {latch}");
+        assert_eq!(irq_dot(3, latch), (line, 266), "latch {latch}");
+    }
+}
+
+/// A12 changes reported to the board one by one.
+fn pulse(nes: &mut Nes, dot: &mut u64, low_dots: u64) {
+    *dot += low_dots;
+    nes.bus.mapper.ppu_a12(true, *dot);
+    *dot += 4;
+    nes.bus.mapper.ppu_a12(false, *dot);
+}
+
+/// The MC-ACC counts every pulse of A12, however short the low time before it, and clocks
+/// the counter at the first fall after a $C001 write and then at every eighth; the MMC3's
+/// filter ignores pulses after short low times.
+#[test]
+fn mc_acc_prescaler_counts_every_fall() {
+    let mut nes = Nes::new(&cart(&idle_prg(), 3, 0)).unwrap();
+    let mut dot = 1000;
+    for (addr, value) in [(0xC000, 2), (0xC001, 0), (0xE001, 0)] {
+        write(&mut nes, addr, value);
+    }
+    let counter = |nes: &Nes| {
+        let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+        (board.state().irq_counter, board.prescaler().unwrap())
+    };
+    // The rise does nothing, the fall reloads the counter.
+    nes.bus.mapper.ppu_a12(true, dot);
+    assert_eq!(counter(&nes), (0, 0));
+    nes.bus.mapper.ppu_a12(false, dot + 4);
+    assert_eq!(counter(&nes), (2, 1));
+    dot += 4;
+    // Pulses one dot apart: seven do nothing, the eighth decrements.
+    for n in 1..8 {
+        pulse(&mut nes, &mut dot, 1);
+        assert_eq!(counter(&nes), (2, (n + 1) & 7), "pulse {n}");
+    }
+    pulse(&mut nes, &mut dot, 1);
+    assert_eq!(counter(&nes), (1, 1));
+    for _ in 0..7 {
+        pulse(&mut nes, &mut dot, 1);
+    }
+    assert!(!nes.bus.mapper.irq_line());
+    // The forecast counts falls: the next one clocks the counter to 0, and the IRQ asserts at
+    // the fall, not at the rise before it.
+    assert_eq!(nes.bus.mapper.a12_forecast().map(|f| (f.falls, f.clocks)), Some((true, 1)));
+    nes.bus.mapper.ppu_a12(true, dot + 1);
+    assert!(!nes.bus.mapper.irq_line());
+    nes.bus.mapper.ppu_a12(false, dot + 5);
+    assert!(nes.bus.mapper.irq_line());
+    dot += 5;
+    // $C001 restarts the prescaler: three pulses in, the next fall reloads the counter.
+    write(&mut nes, 0xE000, 0);
+    for _ in 0..3 {
+        pulse(&mut nes, &mut dot, 20);
+    }
+    assert_eq!(counter(&nes), (0, 4));
+    assert_eq!(nes.bus.mapper.a12_forecast(), None, "IRQ disabled");
+    // Falls until the IRQ: the fifth reloads the counter with 2, and two clocks later 0.
+    write(&mut nes, 0xE001, 0);
+    assert_eq!(nes.bus.mapper.a12_forecast().map(|f| f.clocks), Some(5 + 8 * 2));
+    write(&mut nes, 0xC001, 0);
+    assert_eq!(nes.bus.mapper.a12_forecast().map(|f| f.clocks), Some(1 + 8 * 2));
+    pulse(&mut nes, &mut dot, 20);
+    assert_eq!(counter(&nes), (2, 1));
+
+    // The same pulses one dot apart clock the MMC3 once: only the first follows a long low.
+    let mut nes = Nes::new(&cart(&idle_prg(), 0, 0)).unwrap();
+    for (addr, value) in [(0xC000, 2), (0xC001, 0), (0xE001, 0)] {
+        write(&mut nes, addr, value);
+    }
+    let mut dot = 1000;
+    for _ in 0..24 {
+        pulse(&mut nes, &mut dot, 1);
+    }
+    let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+    assert_eq!((board.state().irq_counter, board.prescaler()), (2, None));
 }
 
 /// Everything the program can observe, plus the picture.
@@ -434,21 +573,28 @@ fn irq_forecasts_match_a_lockstep_ppu() {
         ("both tables at $1000", 0x18, 0x1E, 5, CHR),
         ("clocked by palette writes only", 0x00, 0x1E, 3, PALETTE | PRG),
         ("background only", 0x08, 0x0A, 50, CHR | PRG),
+        ("reloads from the main loop", 0x08, 0x1E, 0, RELOAD | CHR),
+        ("reloads with rendering blips", 0x08, 0x1E, 1, RELOAD | RENDER_BLIP | CHR | PALETTE),
+        ("8x16 sprites, reloads", 0x20, 0x1E, 0, RELOAD | CHR),
     ];
-    let mut irqs = 0;
-    for &(what, ctrl, mask, latch, flags) in variants {
-        let (img, _) = irq_program(ctrl, mask, latch, flags);
-        let cart = Cartridge::from_bytes(&img).unwrap();
-        compare_with_lockstep(&cart, None, 12, what);
-        let mut nes = Nes::new(&cart).unwrap();
-        for _ in 0..12 {
-            nes.run_frame();
+    // Submapper 3: the MC-ACC.
+    for sub in [0, 3] {
+        let mut irqs = 0;
+        for &(what, ctrl, mask, latch, flags) in variants {
+            let (img, _) = irq_program(sub, ctrl, mask, latch, flags);
+            let cart = Cartridge::from_bytes(&img).unwrap();
+            compare_with_lockstep(&cart, None, 12, &format!("submapper {sub}, {what}"));
+            let mut nes = Nes::new(&cart).unwrap();
+            for _ in 0..12 {
+                nes.run_frame();
+            }
+            irqs += u32::from(nes.bus.peek(0x12));
         }
-        irqs += u32::from(nes.bus.peek(0x12));
+        assert!(irqs > 1000, "submapper {sub}: the programs should take IRQs ({irqs})");
+        let (img, _) = irq_program(sub, 0x08, 0x1E, 20, flag::CHR | flag::PALETTE);
+        let what = format!("submapper {sub}, PAL");
+        compare_with_lockstep(&Cartridge::from_bytes(&img).unwrap(), Some(ConsoleRegion::Pal), 12, &what);
     }
-    assert!(irqs > 1000, "the programs should take IRQs ({irqs})");
-    let (img, _) = irq_program(0x08, 0x1E, 20, flag::CHR | flag::PALETTE);
-    compare_with_lockstep(&Cartridge::from_bytes(&img).unwrap(), Some(ConsoleRegion::Pal), 12, "PAL");
 }
 
 fn external_mmc3_roms() -> Vec<PathBuf> {

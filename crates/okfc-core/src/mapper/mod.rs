@@ -16,8 +16,9 @@
 //! Boards with a scanline counter clocked by PPU address line A12 (MMC3, Taito TC0690) also
 //! see every A12 change ([`Mapper::ppu_a12`]) and tell the console how many counted rises it
 //! takes to raise their IRQ ([`Mapper::a12_forecast`]), so the lazily run PPU can be caught
-//! up in time. The TC0690 asserts its IRQ some dots after the rise that raises it: it learns
-//! that the PPU has got there from [`Mapper::ppu_caught_up`].
+//! up in time; the MC-ACC variant of the MMC3 counts falls instead. The TC0690 asserts its
+//! IRQ some dots after the rise that raises it: it learns that the PPU has got there from
+//! [`Mapper::ppu_caught_up`].
 //!
 //! The Bandai FCG, FME-7, Irem H3001, Namco 163, VRC3, VRC4, VRC6 and VRC7 boards count CPU
 //! cycles instead: the console clocks their counter lazily ([`Mapper::run_cpu`]) and schedules their
@@ -178,6 +179,7 @@ pub enum MapperSnapshot {
     Tc0690 { state: tc0190::Tc0190State, irq: tc0190::Tc0690Irq, chr_ram: Option<Vec<u8>> },
     Sunsoft4 { state: sunsoft4::Sunsoft4State, chr_ram: Option<Vec<u8>> },
     Namco108 { state: namco108::Namco108State, chr_ram: Option<Vec<u8>> },
+    McAcc { state: mmc3::Mmc3State, prescaler: u8, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -189,7 +191,9 @@ pub struct A12Forecast {
     pub fall: u64,
     /// A rise clocks the counter only if A12 was low for at least this many dots.
     pub min_low: u64,
-    /// Counted rises until the IRQ is raised (at least 1). The MMC3 asserts it at once, the
+    /// Every fall of A12 is counted instead, and no rise (MC-ACC); `min_low` does not matter.
+    pub falls: bool,
+    /// Counted edges until the IRQ is raised (at least 1). The MMC3 asserts it at once, the
     /// TC0690 some dots later ([`IrqForecast::Due`]).
     pub clocks: u32,
 }
@@ -306,6 +310,7 @@ pub enum Mapper {
     Cnrom(Cnrom),
     Axrom(Axrom),
     Gxrom(Gxrom),
+    /// The MC-ACC too.
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
