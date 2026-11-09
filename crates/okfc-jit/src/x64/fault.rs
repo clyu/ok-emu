@@ -104,7 +104,8 @@ impl Drop for Registration {
 
 /// Register the executable range `[start, end)` whose faults `table` resolves.
 ///
-/// The table must stay at the same address and outlive the registration.
+/// The range must stay mapped, and the table at the same address, until the registration is
+/// dropped: the handler takes every fault in the range for the table's.
 pub fn register(start: usize, end: usize, table: *const FaultTable) -> Option<Registration> {
     install();
     for (i, s) in REGISTRY.iter().enumerate() {

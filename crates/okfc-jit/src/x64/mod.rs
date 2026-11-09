@@ -67,10 +67,14 @@ struct Binding {
 
 #[derive(Debug)]
 pub struct X64Jit {
+    /// First, as fields drop in order: the fault handler must stop matching the cache's range
+    /// before `code` unmaps it and `faults` is freed. In between, another thread's new cache
+    /// can be mapped over that range and fault, and the handler would take the fault for this
+    /// cache's (find no site in the freed table, and pass it on as a crash).
+    _registration: Registration,
     config: JitConfig,
     code: CodeMemory,
     faults: Box<FaultTable>,
-    _registration: Registration,
     enter: EnterFn,
     exit: usize,
     globals_end: usize,
