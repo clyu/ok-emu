@@ -17,9 +17,13 @@ With --quiet it prints the report alone, without the builds, the number of ROMs 
 of progress per ROM.
 
 It exits with status 1 if the new build fails on a ROM that the old one runs (the ROM's row
-gives the error), and with status 2 if no ROM ran with both builds or an argument is wrong.
+gives the error), with status 2 if no ROM ran with both builds or an argument is wrong, and
+with status 130 if it is interrupted (the report then holds the ROMs measured so far).
 ROMs marked as slower leave the status at 0; the report's last line counts them, "N of M ROMs
-take more cycles by more than T%", M being the ROMs that ran with both builds.
+take more cycles by more than T%", M being the ROMs that ran with both builds. It ends with
+the exit status, and the reason when that is not 0, for a reader that keeps only the end of
+the output or pipes it: without it a run in which the new build failed would end like one
+without a regression, and a pipeline's status is its last command's.
 
 Why it runs this way:
   * Wall time grows whenever another program takes okfc's CPU for a while and when a laptop
@@ -165,9 +169,12 @@ def percent(fraction: float) -> str:
     return f"{fraction * 100:>+7.2f}%"
 
 
-def report(rows: list[tuple[str, Result, Result]], threshold: float) -> tuple[int, int]:
-    """Print the report; returns how many ROMs the new build failed on where the old one ran,
-    and how many ROMs it compared."""
+def report(
+    rows: list[tuple[str, Result, Result]], threshold: float, interrupted: bool = False
+) -> int:
+    """Print the report and return the exit status, which its last line gives too: 1 if the
+    new build failed on ROMs where the old one ran, 2 if no ROM ran with both builds, 130 if
+    the run was interrupted (the rows are then the ROMs measured so far), else 0."""
     color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
     red, green, reset = ("\033[1;31m", "\033[32m", "\033[0m") if color else ("", "", "")
     width = max([len("ROM")] + [len(name) for name, _, _ in rows])
@@ -210,13 +217,21 @@ def report(rows: list[tuple[str, Result, Result]], threshold: float) -> tuple[in
     new_fails = sum(1 for _, old, new in rows if new.error and not old.error)
     if new_fails:
         roms = f"{new_fails} ROM{'s' if new_fails > 1 else ''}"
-        print(f"{red}NEW BUILD FAILS on {roms} that the old build runs{reset}")
+        failure = f"NEW BUILD FAILS on {roms} that the old build runs"
     elif not changes:
-        print(f"{red}no ROM ran with both builds, so their speed was not compared{reset}")
+        failure = "no ROM ran with both builds, so their speed was not compared"
+    else:
+        failure = ""
+    if failure:
+        print(f"{red}{failure}{reset}")
+    status = 1 if new_fails else 0 if changes else 2
+    if interrupted:
+        status, failure = 130, "interrupted: only the ROMs measured so far"
     variance = "; cycle counts vary by a percent or two" if regressions else ""
+    why = f"; {failure}" if failure else ""
     print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%"
-          f"{variance}")
-    return new_fails, len(changes)
+          f"{variance}{why}; exit status {status}")
+    return status
 
 
 def main() -> int:
@@ -298,14 +313,11 @@ def main() -> int:
             if rows:
                 if not args.quiet:
                     print()
-                report(rows, args.threshold)
+                report(rows, args.threshold, interrupted=True)
             return 130
     if not args.quiet:
         print()
-    new_fails, compared = report(rows, args.threshold)
-    if new_fails:
-        return 1
-    return 0 if compared else 2
+    return report(rows, args.threshold)
 
 
 if __name__ == "__main__":
