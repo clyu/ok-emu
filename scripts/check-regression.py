@@ -18,6 +18,9 @@ differently, if the new build fails where the base ran (in either comparison), o
 bench-compare marks ROMs as slower, and with status 2 if a build or another step fails, such
 as bench-compare when no ROM ran with both builds. A ROM that only the new build runs, such
 as one of a newly supported mapper, is listed apart.
+The last line gives the findings and the exit status again, for a reader that keeps only
+the end of the output or pipes it: the emulation summary comes before bench-compare's table,
+which has a line for every ROM, and a pipeline's status is its last command's.
 
 Why it runs this way:
   * The base is built in a git worktree and a cargo target directory of its own. Both stay
@@ -324,6 +327,25 @@ def compare_speed(old: Path, new: Path, rom_path: Path, repeat: int, threshold: 
     return p.returncode == 1 or int(marked[1]) > 0
 
 
+def verdict(e: Emulation, benched: bool, speed_regressed: bool, status: int) -> str:
+    """The last line of the output: the findings and the exit status, which a reader that
+    keeps only the end of the output (or pipes it) would otherwise lose."""
+    if e.regressed():
+        found = (
+            f"emulation: {len(e.differ)} differ from the base, {len(e.engines_differ)} where"
+            f" the new build's JIT and interpreter differ, {len(e.new_fails)} fail in the new build"
+        )
+    else:
+        found = f"emulation: {len(e.alike)} alike"
+    if not benched:
+        speed = "speed: not measured"
+    elif speed_regressed:
+        speed = "speed: slower or failing"
+    else:
+        speed = "speed: no ROM slower"
+    return f"check-regression: {found}; {speed}; exit status {status}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Compare okfc built from the working tree with a base build: emulation "
@@ -398,8 +420,12 @@ def main() -> int:
             speed_regressed = compare_speed(old, new, args.rom_path, args.repeat, args.threshold)
     except Failure as e:
         print(f"check-regression: {e}", file=sys.stderr)
+        print("check-regression: failed; exit status 2", file=sys.stderr)
         return 2
-    return 1 if emulation.regressed() or speed_regressed else 0
+    status = 1 if emulation.regressed() or speed_regressed else 0
+    print()
+    print(verdict(emulation, not args.no_bench, speed_regressed, status))
+    return status
 
 
 if __name__ == "__main__":
