@@ -86,6 +86,7 @@ pub mod fme7;
 pub mod gxrom;
 pub mod h3001;
 pub mod irem74161;
+pub mod j87;
 pub mod mmc1;
 pub mod mmc2;
 pub mod mmc3;
@@ -122,6 +123,7 @@ pub use fme7::Fme7;
 pub use gxrom::Gxrom;
 pub use h3001::H3001;
 pub use irem74161::Irem74161;
+pub use j87::J87;
 pub use mmc1::Mmc1;
 pub use mmc2::Mmc2;
 pub use mmc3::Mmc3;
@@ -183,6 +185,7 @@ pub enum MapperSnapshot {
     Namco108 { state: namco108::Namco108State, chr_ram: Option<Vec<u8>> },
     McAcc { state: mmc3::Mmc3State, prescaler: u8, chr_ram: Option<Vec<u8>> },
     Namco175 { state: namco175::Namco175State, chr_ram: Option<Vec<u8>> },
+    J87 { bank: u32, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -337,6 +340,7 @@ pub enum Mapper {
     Namco108(Namco108),
     /// The Namco 340 too.
     Namco175(Namco175),
+    J87(J87),
 }
 
 macro_rules! dispatch {
@@ -365,6 +369,7 @@ macro_rules! dispatch {
             Mapper::Sunsoft4($m) => $body,
             Mapper::Namco108($m) => $body,
             Mapper::Namco175($m) => $body,
+            Mapper::J87($m) => $body,
         }
     };
 }
@@ -394,6 +399,7 @@ impl Mapper {
             75 => Ok(Mapper::Vrc1(Vrc1::new(cart)?)),
             78 => Ok(Mapper::Irem74161(Irem74161::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
+            87 => Ok(Mapper::J87(J87::new(cart)?)),
             88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             210 => Ok(Mapper::Namco175(Namco175::new(cart)?)),
             n => Err(MapperError::Unsupported(n)),
@@ -425,13 +431,14 @@ impl Mapper {
 
     /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
     /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
-    /// boards the header's PRG-NVRAM is the EEPROM, and there is no PRG-RAM. The Namco 340 has
-    /// none either, whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// boards the header's PRG-NVRAM is the EEPROM, and there is no PRG-RAM. The Namco 340 and
+    /// mapper 87 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
             Mapper::Mmc5(m) => m.prg_ram_size(),
             Mapper::Bandai(_) => 0,
             Mapper::Namco175(m) => m.prg_ram_size(),
+            Mapper::J87(m) => m.prg_ram_size(),
             _ => header_total,
         }
     }
@@ -621,6 +628,7 @@ impl Mapper {
             Mapper::Sunsoft4(m) => m.write_reaches_ppu(addr),
             Mapper::Namco108(m) => m.write_reaches_ppu(addr),
             Mapper::Namco175(m) => m.write_reaches_ppu(addr, value),
+            Mapper::J87(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -863,8 +871,9 @@ impl Mapper {
             Mapper::Mmc5(m) => m.battery_prg_ram(),
             // The header's PRG-NVRAM is the EEPROM ([`Mapper::board_nvram`]).
             Mapper::Bandai(_) => 0..0,
-            // The 340 has no PRG-RAM ([`Mapper::prg_ram_size`]).
+            // These have no PRG-RAM ([`Mapper::prg_ram_size`]).
             Mapper::Namco175(m) if m.is_340() => 0..0,
+            Mapper::J87(_) => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,
         }

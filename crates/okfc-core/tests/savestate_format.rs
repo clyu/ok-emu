@@ -44,6 +44,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (75, 8, 0x987468c2d70edbd5),   // Vrc1
     (78, 3, 0x7537b818c45f17bd),   // Irem74161
     (85, 136, 0xcb6bb55913a82e43), // Vrc7
+    (87, 3, 0xa0871f18dce71114),   // J87
     (88, 11, 0x8ab6aae5f6f6703e),  // Namco108
     (206, 11, 0x8ab6aae5f6f6703e), // Namco108
     (210, 14, 0x5def53b532a6fe8a), // Namco175

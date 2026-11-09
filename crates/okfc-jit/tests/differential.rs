@@ -187,6 +187,15 @@ fn gxrom_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 87 (J87) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks), the
+/// latch at $6000-$7FFF and no PRG-RAM.
+fn j87_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x71, 0x58, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 13) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// An iNES MMC3 (mapper 4) image with 8 KiB PRG-RAM and 32 KiB of patterned CHR-ROM.
 fn mmc3_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -2109,6 +2118,73 @@ fn namco175_switches_replace_the_running_code() {
     }
 }
 
+/// Mapper 87 latch writes from compiled code, while the background renders: a static store to
+/// $6000, a read-modify-write of $7FFF (open bus, then two writes), a fastmem store through a
+/// pointer into $6000-$601F (`STA ($F0),Y`), and stores from the NMI handler under whatever
+/// code it interrupted. None of them may be lost or reach the PPU early.
+#[test]
+fn j87_latch_writes_from_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x8000];
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA9, 0x00, 0x85, 0xF0, // LDA #$00 / STA $F0
+        0xA9, 0x60, 0x85, 0xF1, // LDA #$60 / STA $F1   ; ($F0) -> $6000
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        code.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+        0xA0, 0x04, 0xA2, 0x00, // LDY #4 LDX #0
+        0x8A, 0x8D, 0x07, 0x20, // TXA STA $2007       ; tiles and attributes
+        0xE8, 0xD0, 0xF9, // INX BNE
+        0x88, 0xD0, 0xF6, // DEY BNE
+        0xA9, 0x00, 0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20, // scroll 0, 0
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // LDA #$80 / STA $2000 ; NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+    ]);
+    let main = 0x8000 + code.len() as u16;
+    let [main_lo, main_hi] = main.to_le_bytes();
+    #[rustfmt::skip]
+    code.extend([
+        0xEE, 0x00, 0x03, // INC $0300            ; rounds of the loop
+        0x8A, 0x8D, 0x00, 0x60, // TXA / STA $6000    ; static store
+        0xEE, 0xFF, 0x7F, // INC $7FFF            ; read-modify-write
+        0x29, 0x1F, 0xA8, 0x4A, // AND #$1F TAY LSR A
+        0x91, 0xF0, // STA ($F0),Y         ; fastmem store
+        0xE8, // INX
+        0x4C, main_lo, main_hi, // JMP main
+    ]);
+    let nmi = 0x8000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, // PHA
+        0xEE, 0x00, 0x04, // INC $0400
+        0xAD, 0x00, 0x04, 0x8D, 0x23, 0x71, // LDA $0400 / STA $7123
+        0x68, // PLA
+        0x40, // RTI
+    ]);
+    prg[..code.len()].copy_from_slice(&code);
+    let [nmi_lo, nmi_hi] = nmi.to_le_bytes();
+    prg[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0x80, nmi_lo, nmi_hi]);
+    let cart = j87_cart(&prg);
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    assert!(nes.bus.peek(0x0300) != 0 && nes.bus.peek(0x0400) >= 2, "the loop and the NMI ran");
+    let s = lockstep(&cart, 120, |_| 0, "mapper 87 latch writes");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
 /// A program that copies `routine` to RAM at `at`, sets S to `s` and runs the routine with
 /// X = 0. The routine ends with JMP $9000, where X is stored to $0300.
 fn ram_routine_cart(at: u16, s: u8, routine: &[u8]) -> Cartridge {
@@ -2433,6 +2509,27 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = cnrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random CNROM program");
+    }
+
+    /// Random programs on a 32 KiB mapper 87 board: stray writes to $6000-$7FFF switch CHR banks
+    /// while the PPU renders, and reads there are open bus.
+    #[test]
+    fn random_j87_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x8000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        lockstep(&j87_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random mapper 87 program");
     }
 
     /// Random programs on a 64 KiB MMC3 board: stray writes switch PRG/CHR banks under
