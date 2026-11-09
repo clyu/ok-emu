@@ -910,7 +910,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Pause and run until the PC reaches `pc`, the cycle counter reaches `cycle` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass. outcome.stop is \"reached\", \"breakpoint\", \"jammed\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up)."
+        description = "Pause and run until the PC reaches `pc`, the cycle counter reaches `cycle` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass (default 600, at most 36000; larger values are capped). outcome.stop is \"reached\", \"breakpoint\", \"jammed\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up after `max_frames` frames without reaching the target)."
     )]
     async fn run_until(&self, Parameters(p): Parameters<RunUntil>) -> ToolResult {
         self.session(move |s| {
