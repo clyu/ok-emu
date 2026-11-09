@@ -10,6 +10,7 @@ use crate::apu::Apu;
 use crate::arena::{ATTR_READ, ATTR_WRITE, Access, Arena, ArenaLayout, GUEST_PAGE_SHIFT, Region};
 use crate::cart::Cartridge;
 use crate::clock::{Clock, ConsoleRegion, TimingParams};
+use crate::counters::{BusCounters, Counters};
 use crate::cpu::disasm::nestest_line;
 use crate::cpu::{Cpu, CpuBus, VECTOR_NMI};
 use crate::input::Controllers;
@@ -185,6 +186,10 @@ pub struct SysBus {
     patch_pages: u32,
     /// Last A12 IRQ forecast: its inputs and the PPU time it gave.
     irq_forecast: Option<(IrqForecastKey, Option<u64>)>,
+    /// What the bus did since the console was built, in builds that keep counters (see
+    /// [`Nes::counters`]).
+    #[cfg(any(feature = "counters", debug_assertions))]
+    counters: BusCounters,
     /// Debugging: catch the PPU up at every dot instead of relying on its event forecasts
     /// (tests use it to check the forecasts).
     ppu_lockstep: bool,
@@ -238,6 +243,7 @@ impl SysBus {
     /// Schedule the next PPU event: vblank start/end, or the dot at which the mapper's
     /// PPU-clocked IRQ will fire if that comes first.
     fn schedule_ppu(&mut self) {
+        crate::count!(self.counters.ppu_schedules += 1);
         // A catch-up for a CPU access in this cycle may have passed vblank start before its
         // event was serviced: keep an event due now, so the frame still completes at the end
         // of this cycle instead of at the next PPU event.
@@ -285,10 +291,16 @@ impl SysBus {
             && cached == key
             && t.is_none_or(|t| t > self.ppu.master)
         {
+            crate::count!(self.counters.a12_forecasts_kept += 1);
             return t;
         }
         let t = self.ppu.a12_irq_time(&board, horizon);
         self.irq_forecast = Some((key, t));
+        crate::count!(self.counters.a12_forecasts += 1);
+        crate::count!(if key.ppu.rendering {
+            let replayed = t.unwrap_or(horizon).saturating_sub(self.ppu.master);
+            self.counters.a12_forecast_dots += replayed / self.timing.ppu_divider;
+        });
         t
     }
 
@@ -371,6 +383,7 @@ impl SysBus {
             let Some((kind, _)) = self.sched.pop_due(now) else { break };
             match kind {
                 EventKind::Ppu => {
+                    crate::count!(self.counters.ppu_events += 1);
                     self.ppu.run_until(now - PPU_OFFSET, &mut self.mapper);
                     self.mapper.ppu_caught_up(self.ppu.dot_clock());
                     if self.ppu.frame_ready {
@@ -449,6 +462,7 @@ impl SysBus {
     pub fn read_slow(&mut self, addr: u16) -> u8 {
         let value = match addr {
             0x2000..=0x3FFF => {
+                crate::count!(self.counters.ppu_reads += 1);
                 let t = self.access_time(false);
                 if addr & 7 == 2 {
                     // Polling loops read it over and over: the PPU only catches up when the
@@ -541,6 +555,7 @@ impl SysBus {
     pub fn write_slow(&mut self, addr: u16, value: u8) {
         match addr {
             0x2000..=0x3FFF => {
+                crate::count!(self.counters.ppu_writes += 1);
                 let t = self.access_time(true);
                 self.ppu.run_until(t, &mut self.mapper);
                 let before = self.mapper.irq_forecast();
@@ -601,6 +616,7 @@ impl SysBus {
 
     /// CPU write to the board's registers (or to its protected memory).
     fn mapper_write(&mut self, addr: u16, value: u8) {
+        crate::count!(self.counters.board_writes += 1);
         // A CPU-cycle counter has been clocked by this cycle when the write lands.
         let timer = self.mapper.counts_cpu_cycles().then(|| {
             self.mapper.run_cpu(self.clock.cpu_cycles + 1);
@@ -771,6 +787,8 @@ impl Nes {
                 patches: Vec::new(),
                 patch_pages: 0,
                 irq_forecast: None,
+                #[cfg(any(feature = "counters", debug_assertions))]
+                counters: BusCounters::default(),
                 ppu_lockstep: false,
             },
         };
@@ -905,6 +923,17 @@ impl Nes {
     /// Completed frames.
     pub fn frame_count(&self) -> u64 {
         self.bus.ppu.frame
+    }
+
+    /// Counts of the PPU's and the bus's work since the console was built: only the fastmem
+    /// remaps in builds that keep no counters ([`crate::counters::ENABLED`]).
+    pub fn counters(&self) -> Counters {
+        #[cfg(any(feature = "counters", debug_assertions))]
+        let counters = Counters { ppu: self.bus.ppu.counters, bus: self.bus.counters };
+        #[cfg(not(any(feature = "counters", debug_assertions)))]
+        let counters = Counters::default();
+        let bus = BusCounters { remaps: self.bus.arena.remap_count(), ..counters.bus };
+        Counters { bus, ..counters }
     }
 
     /// CPU cycles since power-on.

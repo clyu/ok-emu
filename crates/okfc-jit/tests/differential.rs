@@ -29,6 +29,7 @@ fn lockstep_with(
     let mut reference = Nes::new(cart).unwrap();
     let mut nes = Nes::new(cart).unwrap();
     let mut jit = Jit::new(config).unwrap();
+    let dots = nes.bus.ppu.dot_clock();
     for frame in 0..frames {
         reference.set_buttons(0, input(frame));
         nes.set_buttons(0, input(frame));
@@ -37,6 +38,14 @@ fn lockstep_with(
         if reference.save_state() != nes.save_state() || reference.frame_buffer() != nes.frame_buffer() {
             let detail = find_divergence(cart, frame + 1, &input);
             panic!("{what}: diverged in frame {frame}\n{detail}");
+        }
+    }
+    // `okfc bench` reports the dots of each path as shares of the whole.
+    if okfc_core::counters::ENABLED {
+        for console in [&reference, &nes] {
+            let p = console.counters().ppu;
+            let counted = p.line_dots + p.span_dots + p.idle_dots + p.ticked_dots;
+            assert_eq!(counted, console.bus.ppu.dot_clock() - dots, "{what}: PPU dots counted by path: {p:?}");
         }
     }
     jit.stats()

@@ -43,24 +43,38 @@ impl Default for JitConfig {
     }
 }
 
-/// Counters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct JitStats {
-    pub blocks_compiled: u64,
-    pub code_bytes: u64,
-    /// Entries into generated code from the dispatcher.
-    pub dispatches: u64,
-    /// Instructions executed by the interpreter on the JIT's behalf.
-    pub interpreted: u64,
-    /// Instructions completed by generated code (exact only without chaining).
-    pub compiled_insns: u64,
-    /// Instructions of $2002 polling loops skipped because they would change nothing but
-    /// the time (see [`frontend::poll_loop`]).
-    pub skipped_insns: u64,
-    pub links: u64,
-    pub fastmem_faults: u64,
-    pub self_modified: u64,
-    pub flushes: u64,
+okfc_core::counters! {
+    /// Counters.
+    pub struct JitStats {
+        pub blocks_compiled,
+        pub code_bytes,
+        /// Entries into generated code from the dispatcher.
+        pub dispatches,
+        /// Instructions executed by the interpreter on the JIT's behalf.
+        pub interpreted,
+        /// Instructions completed by generated code (exact only without chaining).
+        pub compiled_insns,
+        /// Instructions of $2002 polling loops skipped because they would change nothing but
+        /// the time (see [`frontend::poll_loop`]).
+        pub skipped_insns,
+        /// CPU cycles that passed in generated code and in skipped polling loops, if the build
+        /// keeps counters ([`okfc_core::counters::ENABLED`]); the other cycles the JIT ran
+        /// passed in the interpreter.
+        pub compiled_cycles,
+        pub skipped_cycles,
+        pub links,
+        pub fastmem_faults,
+        pub self_modified,
+        pub flushes,
+    }
+}
+
+impl JitStats {
+    /// Each counter that the build keeps, with its name: all but the cycles, which stay 0
+    /// in builds that keep no counters ([`okfc_core::counters::ENABLED`]).
+    pub fn kept(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        self.fields().filter(|&(name, _)| okfc_core::counters::ENABLED || !name.ends_with("_cycles"))
+    }
 }
 
 /// What the JIT knows about the code at one guest address.

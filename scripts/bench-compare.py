@@ -61,8 +61,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-# The line `okfc bench` ends its report with, e.g.
-# "frames    : 3000 in 0.384 s (7805.2 fps)": without it, the run did not finish.
+# The line `okfc bench` prints once its runs have finished, e.g.
+# "frames    : 3000 in 0.384 s (7805.2 fps)": without it, they did not finish.
 FRAMES_LINE = re.compile(r"^frames\s*:\s*\d+ in ", re.MULTILINE)
 EVENTS = ("cycles:u", "cycles:k", "instructions:u")
 

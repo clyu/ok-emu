@@ -236,7 +236,9 @@ impl Nes {
             let shown = b.ppu.frames().0.clone();
             (shown.clone(), shown)
         });
+        crate::count!(let counters = b.ppu.counters);
         b.ppu = state.ppu;
+        crate::count!(b.ppu.counters = counters);
         b.ppu.rebuild_after_load();
         b.ppu.set_frames(front, back);
         b.apu = state.apu;

@@ -212,7 +212,9 @@ enum Command {
         #[arg(long, value_name = "TRANSPORT")]
         mcp: Option<okfc_mcp::Transport>,
     },
-    /// Run frames headlessly as fast as possible and report emulation speed.
+    /// Run frames headlessly as fast as possible and report emulation speed, the work done per
+    /// frame (where the CPU cycles went, how the PPU caught up, forecasts, bus accesses) and
+    /// the slowest frames.
     Bench {
         /// iNES / NES 2.0 ROM file.
         rom: PathBuf,
@@ -225,12 +227,18 @@ enum Command {
         /// end with the movie.
         #[arg(long, value_name = "FILE")]
         play: Option<PathBuf>,
-        /// Run this many times, each from the start, and report the fastest run.
+        /// Run this many times, each from the start, and report the fastest run. Each frame's
+        /// time is then its fastest of the runs.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         repeat: u32,
         /// CPU execution engine.
         #[arg(long, value_enum, default_value_t = EngineKind::Jit)]
         engine: EngineKind,
+        /// Write every frame's wall time and counts of work (those the report sums up, under
+        /// the names of their fields in okfc-core's `counters` and okfc-jit's `JitStats`) to
+        /// this CSV file, one line per frame.
+        #[arg(long, value_name = "FILE")]
+        frame_log: Option<PathBuf>,
     },
     /// Run the JIT, the interpreter and a PPU stepped dot by dot side by side and stop at the
     /// first frame in which they differ, telling which of them and in what.
@@ -408,8 +416,8 @@ fn main() -> anyhow::Result<()> {
             app::start_movie(&mut session, movie.as_ref())?;
             headless::run(&mut session, &headless::HeadlessOptions { frames, screenshot, wav, presses, hash })?;
         }
-        Command::Bench { rom, frames, play, repeat, engine } => {
-            bench::run(&bench::BenchOptions { rom, engine: engine.into(), frames, play, repeat })?;
+        Command::Bench { rom, frames, play, repeat, engine, frame_log } => {
+            bench::run(&bench::BenchOptions { rom, engine: engine.into(), frames, play, repeat, frame_log })?;
         }
         Command::Lockstep { rom, frames, play, save_movie } => {
             lockstep::run(&lockstep::LockstepOptions { rom, play, frames, save_movie })?;

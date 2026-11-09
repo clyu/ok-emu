@@ -49,8 +49,15 @@ base:
 
 - `okfc bench <rom>` runs 3000 frames from power-on without input, as the window does and
   nothing more: mostly title and demo screens. `--frames N` runs fewer or more, `--play
-  <movie>` a stretch of play. `okfc run <rom> --headless --frames N --screenshot $OUT/fN.png`
-  shows a frame, to name the scene where the time goes.
+  <movie>` a stretch of play. After the time it reports the work done per frame: where the
+  CPU cycles went (compiled code, interpreter, skipped polling loops), how the PPU caught up
+  and by which path it processed its dots, the `$2002` and A12 IRQ forecasts computed and
+  reused, PPU register and board accesses, fastmem remaps; then the slowest frames with their
+  counts. `--frame-log FILE` writes every frame's to CSV. Most of these counters are only kept
+  by builds with `--features okfc-core/counters` (and dev builds), which emulate the same but
+  run some 0.5% more instructions: count with such a build, time with one without. They are
+  documented in `crates/okfc-core/src/counters.rs` and `JitStats`. `okfc run <rom> --headless
+  --frames N --screenshot $OUT/fN.png` shows a frame, to name the scene where the time goes.
 - The CPU is a laptop's (Intel i5-10210U, 4 cores of 2 hardware threads) whose clock follows
   load and heat, so seconds mislead: a change that took 33% fewer cycles showed 14% fewer
   seconds while tests ran on other cores. Count instead: `perf stat -e
@@ -74,17 +81,18 @@ base:
 
 A profile tells where the time goes, not why. A hot function does more work per call than it
 needs, or is called more often than it needs, and perf does not tell the two apart. Counters
-do: add temporary ones to your copy (atomic statics, printed with `eprintln!` every so many
-calls or at a given frame), build with `--profile quick`, and count the calls per frame, the
-work each call does (lines, iterations), the frames in which they come (which scene), and for a
-cache, how often it misses and which part of its key changed.
+do: bench's tell it for the paths they count. For other code, add temporary ones to your copy
+(atomic statics, printed with `eprintln!` every so many calls or at a given frame), build with
+`--profile quick`, and count the calls per frame, the work each call does (lines,
+iterations), the frames in which they come (which scene), and for a cache, how often it misses
+and which part of its key changed.
 
 For instance, in High Speed (USA) `Ppu::a12_irq_time` took 35% of the time, spread evenly over
 its instructions. Counters showed some 220 calls a frame in the attract screen, each replaying
-about 110 lines: the forecast was cached, but keyed on the board's state, which changes on
-every line as the PPU catches up. The forecast is an absolute time that stays valid while the
-PPU runs on by itself, as the `$2002` status forecast already relied on; dropping the board's
-state from the key took a third of the game's cycles.
+about 110 lines (bench's A12 forecasts now count these): the forecast was cached, but keyed on
+the board's state, which changes on every line as the PPU catches up. The forecast is an
+absolute time that stays valid while the PPU runs on by itself, as the `$2002` status forecast
+already relied on; dropping the board's state from the key took a third of the game's cycles.
 
 The documentation of the code concerned states what each cache and fast path rests on, and
 code doing something alike shows what okfc already relies on.

@@ -159,7 +159,8 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
     let secs = t0.elapsed().as_secs_f64();
     println!("frames    : {frame} alike in {secs:.3} s ({:.1} fps)", frame as f64 / secs);
     if let Some(jit) = &jit.jit {
-        println!("jit stats : {:?}", jit.stats());
+        let stats: Vec<_> = jit.stats().kept().map(|(name, count)| format!("{name}: {count}")).collect();
+        println!("jit stats : {}", stats.join(", "));
     }
     Ok(())
 }

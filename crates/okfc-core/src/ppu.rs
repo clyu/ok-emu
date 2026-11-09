@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 
 use self::compose::{LINE_TILE_BYTES, LineTiles, Shown, compose_line};
 use crate::clock::TimingParams;
+#[cfg(any(feature = "counters", debug_assertions))]
+use crate::counters::PpuCounters;
 use crate::mapper::{A12Forecast, ChrView, Mapper, Mmc2, Mmc5, Nametable, PagedView, ScanlineForecast};
 
 /// Visible width in pixels.
@@ -303,7 +305,7 @@ impl A12Line {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct A12Inputs {
     ctrl: u8,
-    rendering: bool,
+    pub(crate) rendering: bool,
     oam_gen: u32,
 }
 
@@ -875,6 +877,11 @@ pub struct Ppu {
     /// reached or [`Ppu::forget_status_forecast`] drops it.
     #[serde(skip)]
     status_until: Option<u64>,
+    /// What the PPU did since the console was built, in builds that keep counters (kept
+    /// across state loads).
+    #[cfg(any(feature = "counters", debug_assertions))]
+    #[serde(skip)]
+    pub counters: PpuCounters,
 
     // ---- output
     #[serde(skip)]
@@ -928,6 +935,8 @@ impl Ppu {
             sprite_lines: Box::default(),
             bg_pairs: None,
             status_until: None,
+            #[cfg(any(feature = "counters", debug_assertions))]
+            counters: PpuCounters::default(),
             back: FrameBuffer::default(),
             front: FrameBuffer::default(),
         }
@@ -997,6 +1006,7 @@ impl Ppu {
 
     /// Process every dot that ends at or before master time `t`.
     pub fn run_until(&mut self, t: u64, mapper: &mut Mapper) {
+        crate::count!(self.counters.catch_ups += u64::from(self.master + self.ppu_divider <= t));
         while self.master + self.ppu_divider <= t {
             if self.fast_path {
                 if self.dot == 0 {
@@ -1004,22 +1014,26 @@ impl Ppu {
                     if self.master + len * self.ppu_divider <= t {
                         self.run_line(mapper);
                         self.master += len * self.ppu_divider;
+                        crate::count!(self.counters.line_dots += len);
                         continue;
                     }
                 }
                 if let Some(n) = self.idle_run(t) {
                     self.skip_idle(n);
+                    crate::count!(self.counters.idle_dots += u64::from(n));
                     continue;
                 }
                 let fit = (t - self.master) / self.ppu_divider;
                 if let Some(end) = self.span_end(fit) {
                     let n = self.run_span(mapper, end);
                     self.master += n * self.ppu_divider;
+                    crate::count!(self.counters.span_dots += n);
                     continue;
                 }
             }
             self.tick(mapper);
             self.master += self.ppu_divider;
+            crate::count!(self.counters.ticked_dots += 1);
         }
     }
 
@@ -1103,6 +1117,7 @@ impl Ppu {
     /// Bring the PPU up to master time `t` for a $2002 read, unless the read sees the same
     /// flags without that (see [`Ppu::status_forecast`]).
     pub fn run_for_status_read(&mut self, t: u64, mapper: &mut Mapper) {
+        crate::count!(self.counters.status_reads += 1);
         if self.master + self.ppu_divider > t {
             return;
         }
@@ -1114,10 +1129,12 @@ impl Ppu {
             _ => {
                 let until = self.status_forecast(mapper);
                 self.status_until = Some(until);
+                crate::count!(self.counters.status_forecasts += 1);
                 until
             }
         };
         if t >= until {
+            crate::count!(self.counters.status_catch_ups += 1);
             self.run_until(t, mapper);
             self.status_until = None;
         }

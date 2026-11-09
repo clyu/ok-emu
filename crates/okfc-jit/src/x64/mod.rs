@@ -257,6 +257,7 @@ impl X64Jit {
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
         let reason = ExitReason::from_u32(reason);
 
+        okfc_core::count!(self.stats.compiled_cycles += ctx.cycles - nes.cycles());
         let cpu = &mut nes.cpu;
         cpu.a = ctx.a as u8;
         cpu.x = ctx.x as u8;
@@ -351,6 +352,7 @@ impl X64Jit {
         let skip = before_flags.min(before_event);
         nes.bus.clock.cpu_cycles += skip * period;
         self.stats.skipped_insns += skip * u64::from(l.insns);
+        okfc_core::count!(self.stats.skipped_cycles += skip * period);
     }
 
     /// Find or compile the block for `pc` under the current memory mapping.
