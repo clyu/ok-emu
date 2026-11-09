@@ -19,7 +19,7 @@
 //! tell, so they get registers in both ranges, the latch and a 24C02, which runs the games of
 //! either chip: FCG games stop the counter before changing it and start it again with a $xA
 //! write, which copies the latch they have just written. The deprecated submappers 1-3 are
-//! other boards (mappers 159, 157 and 153) and are rejected.
+//! other boards (mappers 159, 157 and 153) and are refused.
 //!
 //! There is no PRG-RAM: games that save keep their data in the EEPROM, which is the board's
 //! battery data ([`super::Mapper::eeprom`]).
@@ -123,9 +123,9 @@ impl Bandai {
             (5, 0) => (Chip::Lz93d50, false),
             (5, EEPROM_24C02_SIZE) => (Chip::Lz93d50, true),
             (5, _) => return invalid("LZ93D50: PRG-NVRAM must be none or a 256-byte EEPROM"),
-            (1, _) => return invalid("mapper 16 submapper 1 is mapper 159 (24C01), which is not supported"),
-            (2, _) => return invalid("mapper 16 submapper 2 is mapper 157 (Datach), which is not supported"),
-            (3, _) => return invalid("mapper 16 submapper 3 is mapper 153 (PRG-RAM), which is not supported"),
+            (1, _) => return invalid("mapper 16 submapper 1 is deprecated; the 24C01 board is mapper 159"),
+            (2, _) => return invalid("mapper 16 submapper 2 is deprecated; the Datach is mapper 157"),
+            (3, _) => return invalid("mapper 16 submapper 3 is deprecated; the PRG-RAM board is mapper 153"),
             _ => return invalid("unknown mapper 16 submapper"),
         };
         if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) || h.prg_rom_size > 0x40000 {

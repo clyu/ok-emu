@@ -27,9 +27,9 @@
 //! waits forever).
 //!
 //! NES 2.0 submapper 5 (SEROM, SHROM, SH1ROM) wires PRG A14 directly to the CPU: 32 KiB are
-//! mapped unbanked. Submappers 1, 2 and 4 are deprecated names for size-detected boards.
-//! The MMC1A (submapper 3; mapper 155), the Famicom Network System's 2ME (6) and the
-//! KS-7058 clone (7) are rejected.
+//! mapped unbanked. The deprecated submappers are refused: 1, 2 and 4, names for boards that
+//! submapper 0 tells apart by their sizes, and 3, a name for the MMC1A (mapper 155). So are
+//! the Famicom Network System's 2ME (6) and the KS-7058 clone (7).
 //!
 //! # Consecutive writes
 //!
@@ -102,11 +102,17 @@ pub struct Mmc1 {
 impl Mmc1 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
-        match h.submapper {
-            3 => return Err(MapperError::Invalid("MMC1A (mapper 1, submapper 3) is not supported")),
-            6 => return Err(MapperError::Invalid("2ME (mapper 1, submapper 6) is not supported")),
-            7 => return Err(MapperError::Invalid("KS-7058 (mapper 1, submapper 7) is not supported")),
-            _ => {}
+        let refused = match h.submapper {
+            1 => Some("mapper 1 submapper 1 is deprecated; SUROM is submapper 0, told apart by its sizes"),
+            2 => Some("mapper 1 submapper 2 is deprecated; SOROM is submapper 0, told apart by its sizes"),
+            3 => Some("mapper 1 submapper 3 is deprecated; the MMC1A is mapper 155"),
+            4 => Some("mapper 1 submapper 4 is deprecated; SXROM is submapper 0, told apart by its sizes"),
+            6 => Some("2ME (mapper 1, submapper 6) is not supported"),
+            7 => Some("KS-7058 (mapper 1, submapper 7) is not supported"),
+            _ => None,
+        };
+        if let Some(why) = refused {
+            return Err(MapperError::Invalid(why));
         }
         if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) || h.prg_rom_size > 0x80000 {
             return Err(MapperError::Invalid("MMC1 PRG-ROM must be a multiple of 16 KiB, at most 512 KiB"));

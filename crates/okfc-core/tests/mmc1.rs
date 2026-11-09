@@ -316,11 +316,9 @@ fn submapper_5_has_unbanked_prg() {
 
 #[test]
 fn unsupported_boards_are_rejected() {
-    for sub in [3, 6, 7] {
+    // The deprecated 1-4, and boards okfc lacks.
+    for sub in [1, 2, 3, 4, 6, 7] {
         assert!(Mapper::new(&cart(8, 32, 0x2000, sub)).is_err(), "submapper {sub}");
-    }
-    for sub in [1, 2, 4] {
-        assert!(Mapper::new(&cart(8, 32, 0x2000, sub)).is_ok(), "submapper {sub}");
     }
     assert!(Mapper::new(&cart(64, 0, 0x2000, 0)).is_err(), "1 MiB PRG");
     assert!(Mapper::new(&cart(4, 0, 0x2000, 5)).is_err(), "submapper 5 with 64 KiB PRG");

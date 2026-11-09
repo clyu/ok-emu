@@ -47,7 +47,7 @@ const SQUARE_PEAK: f32 = 225.0;
 /// against the APU, as measured on the cartridges (nesdev wiki).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mixing {
-    /// No expansion sound (submappers 1 and 2): the channels run but are not heard.
+    /// No expansion sound (submapper 2): the channels run but are not heard.
     Silent,
     /// A full-volume square of one channel is this many tenths of a dB louder than the
     /// loudest APU pulse.
@@ -60,7 +60,7 @@ impl Mixing {
     /// than about 4 dB.
     pub fn from_submapper(submapper: u8) -> Self {
         match submapper {
-            1 | 2 => Mixing::Silent,
+            2 => Mixing::Silent,
             3 => Mixing::Louder(120),
             5 => Mixing::Louder(188),
             _ => Mixing::Louder(165),

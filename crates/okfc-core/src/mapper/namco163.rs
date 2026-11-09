@@ -21,7 +21,8 @@
 //! as any PRG-RAM: NES 2.0 images give no PRG-NVRAM when the game saves in the chip RAM, 8 KiB
 //! when it has both. The chip RAM follows the PRG-RAM in the battery data
 //! ([`super::Mapper::board_nvram`]). The NES 2.0 submapper gives the mixing resistor
-//! ([`Mixing`]); the deprecated submapper 1 means no sound and a battery for the chip RAM.
+//! ([`Mixing`]). The deprecated submapper 1 is refused: it meant no sound and a battery for the
+//! chip RAM, which submapper 2 with the battery flag and no PRG-NVRAM says.
 //!
 //! # PPU side
 //!
@@ -123,8 +124,10 @@ pub struct Namco163 {
 impl Namco163 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
-        if h.submapper > 5 {
-            return Err(MapperError::Invalid("unknown mapper 19 submapper"));
+        match h.submapper {
+            1 => return Err(MapperError::Invalid("mapper 19 submapper 1 is deprecated; it is 2 with a battery")),
+            6.. => return Err(MapperError::Invalid("unknown mapper 19 submapper")),
+            _ => {}
         }
         if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x2000) || h.prg_rom_size > 0x80000 {
             return Err(MapperError::Invalid("Namco 163 PRG-ROM must be 8-512 KiB in 8 KiB banks"));
@@ -143,7 +146,7 @@ impl Namco163 {
             prg_banks: h.prg_rom_size / 0x2000,
             chr,
             prg_ram_len,
-            battery: h.battery || h.submapper == 1,
+            battery: h.battery,
             mixing,
             gain: mixing.gain(),
             initial_nametables,

@@ -204,11 +204,9 @@ fn the_header_selects_the_mirroring_wiring() {
         (3, 0x00, false),
         (1, 0x00, true),
         (1, 0x08, true),
-        // Submapper 0 (and the deprecated 2) follow the four-screen bit, as iNES images do.
+        // Submapper 0 follows the four-screen bit, as iNES images do.
         (0, 0x08, false),
         (0, 0x01, true),
-        (2, 0x09, false),
-        (2, 0x00, true),
     ] {
         let what = format!("submapper {submapper}, flags 6 ${flags6:02X}");
         let mut nes = Nes::new(&Cartridge::from_bytes(&image_with(&p, &c, submapper, flags6)).unwrap()).unwrap();

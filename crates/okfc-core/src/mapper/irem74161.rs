@@ -22,7 +22,7 @@
 //! iNES 1.0 headers cannot say which, but Holy Diver images historically set the four-screen
 //! bit and Cosmo Carrier images clear it, so submapper 0 follows that bit. Submapper 2, a
 //! deprecated variant with fixed vertical mirroring and PRG-RAM of which no image is known, is
-//! treated like 0.
+//! refused.
 //!
 //! The ROM drives the data bus during the latch write (AND-type bus conflicts: the latch gets
 //! the written value ANDed with the ROM byte at that address). Holy Diver writes to a table
@@ -77,6 +77,9 @@ pub struct Irem74161 {
 impl Irem74161 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
+        if h.submapper == 2 {
+            return Err(MapperError::Invalid("mapper 78 submapper 2 is deprecated; no image of it is known"));
+        }
         let len = h.prg_rom_size;
         if !(len.is_power_of_two() && (PRG_BANK..=0x20000).contains(&len)) {
             return Err(MapperError::Invalid("mapper 78 PRG-ROM must be a power of two from 16 to 128 KiB"));

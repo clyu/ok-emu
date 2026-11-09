@@ -276,9 +276,11 @@ fn unsupported_headers_are_rejected() {
         Mapper::new(&Cartridge::from_bytes(&img).unwrap()).is_err()
     };
     assert!(!rejected(&|_| {}));
-    for sub in 0..=5u8 {
+    for sub in [0, 2, 3, 4, 5u8] {
         assert!(!rejected(&|img| img[8] = sub << 4), "submapper {sub}");
     }
+    // The deprecated 1, and one past the last.
+    assert!(rejected(&|img| img[8] = 1 << 4), "submapper 1");
     assert!(rejected(&|img| img[8] = 6 << 4), "submapper 6");
     // 16 KiB of PRG-RAM.
     assert!(rejected(&|img| img[10] = 0x80));
@@ -483,8 +485,6 @@ fn battery_keeps_the_chip_ram_and_the_prg_ram() {
     assert_eq!((data.len(), data[0], data[0x2005]), (0x2000 + 128, 0x99, 0x77));
     // iNES 1.0 with the battery flag: 8 KiB of PRG-NVRAM, and the chip RAM.
     assert_eq!(console(Header { battery: true, ..INES }).battery_ram().len(), 0x2000 + 128);
-    // The deprecated submapper 1 has a battery for the chip RAM whatever the flag says.
-    assert_eq!(console(Header { nes2: true, submapper: 1, ..INES }).battery_ram().len(), 128);
 
     // Without a battery there is no battery data, and the chip RAM is cleared at power-on.
     let mut plain = console(INES);
