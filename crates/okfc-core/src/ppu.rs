@@ -2367,7 +2367,10 @@ impl Ppu {
         self.forget_status_forecast();
     }
 
-    /// Palette RAM (32 bytes).
+    /// Palette RAM (32 bytes) as stored. The slots at $10, $14, $18 and $1C are never written
+    /// (the entries of those addresses are in the slots at $00, $04, $08 and $0C), and no
+    /// pixel shows them, so they keep the power-up values. For the entry an address shows,
+    /// use [`Ppu::peek_vram`] at $3F00 plus the offset.
     pub fn palette_ram(&self) -> &[u8; 32] {
         &self.palette
     }

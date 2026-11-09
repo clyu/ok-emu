@@ -989,7 +989,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ memory
 
     #[tool(
-        description = "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00."
+        description = "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00; as at $3F10 and the like, $10, $14, $18 and $1C are $00, $04, $08 and $0C."
     )]
     async fn read_memory(&self, Parameters(p): Parameters<ReadMemory>) -> ToolResult {
         self.emu(move |emu| {
