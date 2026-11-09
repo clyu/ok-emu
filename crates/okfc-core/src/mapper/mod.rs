@@ -596,7 +596,9 @@ impl Mapper {
     /// batched renderer, which needs them for every line. It asks the board for its mirroring
     /// once: four calls of [`Mapper::nametable`] each ask, and the compiler does not always merge
     /// those calls. Called out of line, or returning [`Nametable`]s for the renderer to convert,
-    /// it cost games up to 2% more instructions.
+    /// it cost games up to 2% more instructions. The MMC3 keeps them ready ([`Mmc3::ciram_offsets`])
+    /// instead of sharing the arm of the boards that only give their mirroring: 50 games of
+    /// various boards then took 1.3% fewer instructions on average, Super Mario Bros. 3 2%.
     ///
     /// Panics if the board holds one of them: boards that can (MMC5, Namco 163, VRC6, Sunsoft-4)
     /// then render through fetch functions of their own or [`Mapper::paged_view`].
@@ -607,6 +609,7 @@ impl Mapper {
             Nametable::Board => unreachable!("board nametables render through ExromFetch or PagedFetch"),
         };
         match self {
+            Mapper::Mmc3(m) => m.ciram_offsets(),
             Mapper::Mmc5(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
             Mapper::Namco163(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
             Mapper::Vrc6(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),

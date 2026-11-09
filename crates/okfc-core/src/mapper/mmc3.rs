@@ -54,7 +54,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
-use super::{A12Forecast, ChrView, MapperError, MapperSnapshot};
+use super::{A12Forecast, ChrView, MapperError, MapperSnapshot, Nametable, ciram_nametable};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 use crate::ppu::A12Line;
@@ -134,6 +134,8 @@ pub struct Mmc3 {
     s: Mmc3State,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],
+    /// Where each of the four nametables starts in CIRAM (derived from `s`).
+    nt_offsets: [usize; 4],
 }
 
 impl Mmc3 {
@@ -164,6 +166,7 @@ impl Mmc3 {
             initial_horizontal,
             s: Mmc3State::power_on(initial_horizontal),
             chr_map: [0; 8],
+            nt_offsets: [0; 4],
         };
         m.update_chr();
         Ok(m)
@@ -212,6 +215,7 @@ impl Mmc3 {
         bank % self.prg_banks
     }
 
+    /// Derive the CHR windows and the nametables from the registers.
     fn update_chr(&mut self) {
         let r = &self.s.banks;
         let banks = [r[0] & 0xFE, r[0] | 1, r[1] & 0xFE, r[1] | 1, r[2], r[3], r[4], r[5]];
@@ -220,6 +224,15 @@ impl Mmc3 {
         for (i, &b) in banks.iter().enumerate() {
             self.chr_map[i ^ flip] = (usize::from(b) % self.chr_banks) * 0x400;
         }
+        self.update_nametables();
+    }
+
+    fn update_nametables(&mut self) {
+        let mirroring = self.mirroring();
+        self.nt_offsets = std::array::from_fn(|t| match ciram_nametable(mirroring, t as u16) {
+            Nametable::Ciram(page) => usize::from(page) * 0x400,
+            Nametable::Board => unreachable!("MMC3 nametables are in CIRAM"),
+        });
     }
 
     fn prg_ram_access(&self) -> Access {
@@ -278,7 +291,10 @@ impl Mmc3 {
                     self.remap(arena, false);
                 }
             }
-            0xA000 => s.horizontal = value & 1 != 0,
+            0xA000 => {
+                s.horizontal = value & 1 != 0;
+                self.update_nametables();
+            }
             0xA001 => {
                 s.prg_ram_ctl = value;
                 self.remap(arena, true);
@@ -371,6 +387,13 @@ impl Mmc3 {
         } else {
             Mirroring::Vertical
         }
+    }
+
+    /// Where each of the four nametables starts in CIRAM (see
+    /// [`super::Mapper::ciram_offsets`]).
+    #[inline(always)]
+    pub fn ciram_offsets(&self) -> [usize; 4] {
+        self.nt_offsets
     }
 
     // ------------------------------------------------------------------ IRQ
