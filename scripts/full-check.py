@@ -16,7 +16,10 @@ Each step's output goes whole to DIR/<step>.log (target/full-check/ by default, 
 by the next run). The summary gives every step's result and time, the compiler's errors and
 warnings, the files rustfmt would change, each failed test with its output (the panic
 message, a proptest's minimal input), test binaries that crashed, and the tests that printed
-"skipping". It exits with status 1 if a step failed.
+"skipping". It exits with status 1 if a step failed. The last line gives the steps that
+failed and the exit status again, for a reader that keeps only the end of the output or pipes
+it: the failures' details come after the steps' results, and a pipeline's status is its last
+command's.
 
 Why it runs this way:
   * The tests take minutes. Run by hand through grep, tail or head, they showed too little
@@ -229,7 +232,7 @@ def main():
 
     log_dir.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "CARGO_TERM_COLOR": "never"}
-    ok, sections = True, []
+    failed, sections = [], []
     for step in steps:
         cmd = list(COMMANDS[step])
         if step in TESTS:
@@ -274,7 +277,8 @@ def main():
             details = shown + details
         if code and not details:
             details = ["  (no summary: read the log)"] + block(lines[-15:], "  ")
-        ok &= code == 0
+        if code:
+            failed.append(step)
         status = "ok" if code == 0 else f"FAILED (exit {code})"
         print(f"{step:8} {status:16} {seconds:5.0f}s  {summary}".rstrip(), flush=True)
         if details:
@@ -286,7 +290,10 @@ def main():
     for step, details in sections:
         print(f"\n{step}:")
         print("\n".join(details))
-    return 0 if ok else 1
+    exit_status = 1 if failed else 0
+    outcome = f"FAILED: {', '.join(failed)}" if failed else "all steps ok"
+    print(f"\nfull-check: {outcome}; exit status {exit_status}")
+    return exit_status
 
 
 if __name__ == "__main__":
