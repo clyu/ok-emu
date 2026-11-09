@@ -10,8 +10,8 @@
 //! * No PRG-RAM: the latch takes $6000-$7FFF, and reads there are open bus. No ROM answers
 //!   there either, so there are no bus conflicts.
 //!
-//! Mapper 101 is the same board for an image that put the CHR banks in the order of the latch
-//! bits; it is not handled here.
+//! Mapper 101 is the same board for a misdump that put the CHR banks in the order of the latch
+//! bits; [`super::Mapper::new`] refuses it as deprecated.
 
 use std::io;
 

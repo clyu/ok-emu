@@ -146,12 +146,56 @@ pub use vrc7::Vrc7;
 pub enum MapperError {
     #[error("mapper {0} is not supported")]
     Unsupported(u16),
+    /// A number the NESdev wiki lists as bad (see [`deprecation`]); the text says why and
+    /// what the image should use instead.
+    #[error("mapper {0} is deprecated: {1}")]
+    Deprecated(u16, &'static str),
     #[error("invalid cartridge for this mapper: {0}")]
     Invalid(&'static str),
     #[error("save state does not match this mapper")]
     StateMismatch,
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// Why a mapper number names no board to emulate, for the numbers the NESdev wiki marks as
+/// bad in its list of mappers and on their own pages: duplicates given by mistake to boards
+/// that have another number, numbers given to misdumps, and numbers emulators and tools kept
+/// for their own use. [`Mapper::new`] refuses them with the reason, which tells an image with a
+/// wrong header from one whose board okfc lacks.
+///
+/// Not here: 122, 146 and 224, still marked bad in the list, whose pages now describe real
+/// boards, and 98, reserved for a board in development.
+fn deprecation(mapper: u16) -> Option<&'static str> {
+    Some(match mapper {
+        20 => "reserved for the Famicom Disk System, whose disks are .fds images",
+        39 => "a duplicate of mapper 241 (oversize BNROM)",
+        84 => "allocated twice, to an emulator's own use and to an undocumented pirate board",
+        100 => "used by emulators for mapper hacks and their own purposes, not by a board",
+        101 => "a misdump of the JF-10 board with its CHR banks in latch-bit order; a good dump is mapper 87",
+        102 => "an alternative number for the Drip board, which is NES 2.0 mapper 284",
+        109 => "a duplicate of mapper 137 (Sachen 8259D)",
+        110 => "a duplicate of mapper 243 (Sachen 020A)",
+        129 => "a duplicate of mapper 58",
+        130 => "an alternative number for NES 2.0 mapper 331",
+        131 => "an alternative number for mapper 205",
+        135 => "an early number for the Sachen 8259A with CHR-ROM, which is mapper 141",
+        151 => "the VRC1 on the Vs. System, which is mapper 75 with the header's Vs. System flag set",
+        160 => "a variant of mapper 90, which covers it",
+        161 => "given to Hanjuku Hero before the MMC1 was understood; it is mapper 1",
+        179 => "a duplicate of mapper 176",
+        181 => "a number from a list of checksums, for Seicross v2, a board of mapper 185",
+        182 => "a duplicate of mapper 114",
+        186 => "given to the BIOS of the Fukutake Study Box, which is used without a header",
+        213 => "a duplicate of mapper 58",
+        220 => "an emulator's debugging number; images that carry it are other boards (NES 2.0 302, 263)",
+        223 => "a duplicate of mapper 199",
+        248 => "given by mistake to games of mapper 115",
+        251 => "a duplicate of mapper 45",
+        311 => "a bad dump of the Super Mario Bros. 2 pirate cartridge of mapper 43",
+        431 => "a duplicate of NES 2.0 mapper 396",
+        _ => return None,
+    })
 }
 
 /// Serializable mapper state (everything not derivable from the ROM image).
@@ -402,7 +446,7 @@ impl Mapper {
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             210 => Ok(Mapper::Namco175(Namco175::new(cart)?)),
-            n => Err(MapperError::Unsupported(n)),
+            n => Err(deprecation(n).map_or(MapperError::Unsupported(n), |why| MapperError::Deprecated(n, why))),
         }
     }
 

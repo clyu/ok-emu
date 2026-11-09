@@ -105,7 +105,7 @@ fn save_state_encoding_is_unchanged() {
     for n in 0..=255 {
         let mapper = match Mapper::new(&cart(n, 0)) {
             Ok(m) => m,
-            Err(MapperError::Unsupported(_)) => continue,
+            Err(MapperError::Unsupported(_) | MapperError::Deprecated(..)) => continue,
             Err(e) => panic!("mapper {n} rejects the test cartridge: {e}"),
         };
         supported.push(n);
