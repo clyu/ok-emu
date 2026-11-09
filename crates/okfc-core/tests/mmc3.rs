@@ -1,6 +1,7 @@
 //! Mapper 4 (MMC3): banking, mirroring, PRG-RAM protection, save states, Game Genie patches,
 //! and the A12 scanline IRQ, also as the MC-ACC (submapper 3) counts it. The IRQ forecasts
-//! that let the PPU run lazily are checked against a PPU caught up at every dot.
+//! that let the PPU run lazily are checked against a PPU caught up at every dot. Mapper 118
+//! (TxSROM): the nametables that the CHR banks select, also switched while the PPU renders.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use okfc_core::Nes;
 use okfc_core::arena::{Access, Region};
 use okfc_core::cart::{Cartridge, Mirroring};
 use okfc_core::clock::ConsoleRegion;
-use okfc_core::mapper::{Mapper, MapperSnapshot};
+use okfc_core::mapper::{Mapper, MapperSnapshot, Nametable};
 use okfc_core::system::{NesConfig, RomPatch};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -626,5 +627,189 @@ fn external_roms_match_a_lockstep_ppu() {
     for p in &roms {
         let name = p.strip_prefix(Path::new(ROOT)).unwrap_or(p).display().to_string();
         compare_with_lockstep(&Cartridge::load(p).unwrap(), None, 90, &name);
+    }
+}
+
+// ---------------------------------------------------------------------- TxSROM
+
+/// [`cart`] as mapper 118 (TxSROM), with the same images.
+fn txsrom_cart(prg: &[u8], flags6: u8) -> Cartridge {
+    let mut img = image(prg, 0, flags6);
+    (img[6], img[7]) = (img[6] & 0x0F | 0x60, img[7] & 0x0F | 0x70);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// CIRAM page of each 1 KiB of $2000-$3FFF, as the PPU addresses them.
+fn nametables(m: &Mapper) -> [u8; 8] {
+    std::array::from_fn(|i| match m.nametable((0x2000 + 0x400 * i as u16) >> 10) {
+        Nametable::Ciram(page) => page,
+        Nametable::Board => panic!("nametable {i} on the board"),
+    })
+}
+
+/// Write bank register `r` (with the bank select's other bits from `select`).
+fn set_bank(nes: &mut Nes, select: u8, r: u8, value: u8) {
+    write(nes, 0x8000, select | r);
+    write(nes, 0x8001, value);
+}
+
+#[test]
+fn txsrom_chr_banks_select_the_nametables() {
+    // Vertical mirroring in the header, which the board ignores.
+    let mut nes = Nes::new(&txsrom_cart(&idle_prg(), 0x01)).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (118, "TxSROM"));
+    // Power-on banks have bit 7 clear: everything shows CIRAM page 0.
+    assert_eq!(nametables(&nes.bus.mapper), [0; 8]);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenLow);
+    // 2 KiB banks at $0000: R0 holds the page of $2000 and $2400, R1 that of $2800 and $2C00,
+    // and R2-R5 those of $3000-$3FFF (PPU A12 high).
+    set_bank(&mut nes, 0, 0, 0x81);
+    assert_eq!(nametables(&nes.bus.mapper), [1, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::FourScreen, "no standard arrangement");
+    set_bank(&mut nes, 0, 1, 0x80);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenHigh);
+    set_bank(&mut nes, 0, 0, 0x00);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+    for (r, v) in [(2, 0x00), (3, 0x80), (4, 0x7F), (5, 0xFF)] {
+        set_bank(&mut nes, 0, r, v);
+    }
+    assert_eq!(nametables(&nes.bus.mapper), [0, 0, 1, 1, 0, 1, 0, 1]);
+    // Bit 7 is not a CHR bank bit.
+    assert_eq!(chr_windows(&nes), [0, 1, 0, 1, 0, 0, 31, 31]);
+    // Inverted, the 1 KiB banks R2-R5 map $0000-$0FFF and so select one nametable each.
+    write(&mut nes, 0x8000, 0x80);
+    assert_eq!(nametables(&nes.bus.mapper), [0, 1, 0, 1, 0, 0, 1, 1]);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Vertical);
+    // The mirroring register is not connected.
+    for v in [0, 1] {
+        assert!(!nes.bus.mapper.write_reaches_ppu(0xA000, v));
+        write(&mut nes, 0xA000, v);
+        assert_eq!(nametables(&nes.bus.mapper), [0, 1, 0, 1, 0, 0, 1, 1]);
+    }
+
+    // Neither is four-screen mirroring in the header; submappers mean nothing.
+    let four = Mapper::new(&txsrom_cart(&idle_prg(), 0x08)).unwrap();
+    assert_eq!(four.mirroring(), Mirroring::SingleScreenLow);
+    let mut img = image(&idle_prg(), 1, 0);
+    (img[6], img[7]) = (img[6] & 0x0F | 0x60, img[7] & 0x0F | 0x70);
+    assert_eq!(Mapper::new(&Cartridge::from_bytes(&img).unwrap()).unwrap().name(), "TxSROM", "submapper 1");
+}
+
+#[test]
+fn txsrom_ppudata_reaches_the_selected_page() {
+    let mut nes = Nes::new(&txsrom_cart(&idle_prg(), 0)).unwrap();
+    let poke = |nes: &mut Nes, addr: u16, value: u8| {
+        write(nes, 0x2006, (addr >> 8) as u8);
+        write(nes, 0x2006, addr as u8);
+        write(nes, 0x2007, value);
+    };
+    // $2C10 through R1 (page 1), $2010 through R0 (page 0), $3010 through R2 (page 1).
+    set_bank(&mut nes, 0, 1, 0x80);
+    set_bank(&mut nes, 0, 2, 0x80);
+    poke(&mut nes, 0x2C10, 0x11);
+    poke(&mut nes, 0x2010, 0x22);
+    poke(&mut nes, 0x3020, 0x33);
+    let ppu = &nes.bus.ppu;
+    let peek = |addr| ppu.peek_vram(&nes.bus.mapper, addr);
+    assert_eq!((peek(0x2410), peek(0x2810), peek(0x2420), peek(0x2820)), (0x22, 0x11, 0x00, 0x33));
+    assert_eq!(peek(0x3010), 0x11, "$3000 shows page 1 like $2800");
+}
+
+#[test]
+fn txsrom_save_state_restores_the_nametables() {
+    let mut nes = Nes::new(&txsrom_cart(&idle_prg(), 0)).unwrap();
+    for (r, v) in [(2, 0x80), (3, 0x01), (4, 0x82), (5, 0x83)] {
+        set_bank(&mut nes, 0x80, r, v);
+    }
+    let state = nes.save_state();
+    let pages = nametables(&nes.bus.mapper);
+    assert_eq!(pages[..4], [1, 0, 1, 1]);
+    assert!(matches!(nes.bus.mapper.snapshot(), MapperSnapshot::Mmc3 { .. }));
+    write(&mut nes, 0x8000, 0x00);
+    assert_ne!(nametables(&nes.bus.mapper), pages);
+    nes.load_state(&state).unwrap();
+    assert_eq!(nametables(&nes.bus.mapper), pages);
+    nes.power_on();
+    assert_eq!(nametables(&nes.bus.mapper), [0; 8]);
+}
+
+const RED: u8 = 0x16;
+const GREEN: u8 = 0x2A;
+
+/// A TxSROM program that fills CIRAM page 1 with tile $FF in palette 3 (green) through R0 and
+/// page 0 with tile $00 in palette 0 (red), scrolls so that the screen shows a quarter of
+/// each nametable, turns the background on (from the pattern table that `ctrl` selects), and
+/// then in a loop of varying length writes the bank registers R0-R5 from a table, with and
+/// without the CHR inversion and with bit 7 set or clear, and $A000, which must do nothing.
+fn txsrom_render_program(ctrl: u8) -> Vec<u8> {
+    let mut a = Asm::new(0xE000);
+    a.label("reset").op(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A]); // SEI CLD LDX #$FF TXS
+    a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2000).abs(STA_ABS, 0x2001);
+    a.label("vbl1").abs(BIT_ABS, 0x2002).branch(BPL, "vbl1");
+    a.label("vbl2").abs(BIT_ABS, 0x2002).branch(BPL, "vbl2");
+    a.op(&[LDA_IMM, 0x3F]).abs(STA_ABS, 0x2006).op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2006);
+    a.op(&[0xA2, 0x00]); // LDX #0
+    a.label("pal").abs(0xBD, 0xFC00).abs(STA_ABS, 0x2007).op(&[0xE8, 0xE0, 0x20]).branch(BNE, "pal");
+    // R0 = $80: $2000 is page 1; then R0 = 0: page 0.
+    for (r0, fill) in [(0x80u8, 0xFFu8), (0x00, 0x00)] {
+        a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x8000).op(&[LDA_IMM, r0]).abs(STA_ABS, 0x8001);
+        a.op(&[LDA_IMM, 0x20]).abs(STA_ABS, 0x2006).op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2006);
+        a.op(&[LDA_IMM, fill, 0xA2, 0x00, 0xA0, 0x04]); // LDX #0 LDY #4
+        let label = if fill == 0 { "fill0" } else { "fill1" };
+        a.label(label).abs(STA_ABS, 0x2007).op(&[0xE8]).branch(BNE, label).op(&[0x88]).branch(BNE, label);
+    }
+    a.op(&[LDA_IMM, 0x80]).abs(STA_ABS, 0x2005).op(&[LDA_IMM, 0x78]).abs(STA_ABS, 0x2005);
+    a.op(&[LDA_IMM, ctrl]).abs(STA_ABS, 0x2000).op(&[LDA_IMM, 0x0A]).abs(STA_ABS, 0x2001);
+    // INX TXA AND #$1F ASL TAY: the next pair of the table at $FD00 (select, bank).
+    a.label("main").op(&[0xE8, 0x8A, AND_IMM, 0x1F, 0x0A, 0xA8]);
+    a.abs(0xB9, 0xFD00).abs(STA_ABS, 0x8000).abs(0xB9, 0xFD01).abs(STA_ABS, 0x8001);
+    a.op(&[0x8A]).abs(STA_ABS, 0xA000); // TXA STA $A000
+    a.op(&[0x8A, AND_IMM, 0x1F, 0xA8, 0xC8]); // TXA AND #$1F TAY INY: wait 1-32 rounds
+    a.label("delay").op(&[0x88]).branch(BNE, "delay");
+    a.jump(JMP, "main");
+    let (code, labels) = a.finish();
+
+    let mut prg = idle_prg();
+    let last = (PRG_BANKS - 1) * 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    for p in 0..8 {
+        let color = if p % 4 == 3 { GREEN } else { RED };
+        prg[last + 0x1C00 + 4 * p..][..4].copy_from_slice(&[0x0F, color, color, color]);
+    }
+    for k in 0..32u8 {
+        let select = (k % 6) | if k / 6 % 2 == 1 { 0x80 } else { 0 };
+        let bank = k.wrapping_mul(0x5B) ^ k >> 2;
+        prg[last + 0x1D00 + 2 * usize::from(k)..][..2].copy_from_slice(&[select, bank]);
+    }
+    for (i, v) in [labels["reset"]; 3].iter().enumerate() {
+        prg[last + 0x1FFA + 2 * i..][..2].copy_from_slice(&v.to_le_bytes());
+    }
+    prg
+}
+
+#[test]
+fn txsrom_mid_frame_switches_render_like_dot_by_dot() {
+    for ctrl in [0x00, 0x10] {
+        let what = format!("TxSROM, $2000 = {ctrl:#04x}");
+        let cart = txsrom_cart(&txsrom_render_program(ctrl), 0);
+        let mut fast = Nes::new(&cart).unwrap();
+        let mut dots = Nes::new(&cart).unwrap();
+        dots.bus.ppu.fast_path = false;
+        // Caught up at every dot: a write that switches the nametables without catching the
+        // PPU up first would show here.
+        let mut lockstep = Nes::new(&cart).unwrap();
+        lockstep.bus.set_ppu_lockstep(true);
+        for frame in 0..8 {
+            fast.run_frame();
+            dots.run_frame();
+            lockstep.run_frame();
+            fast.bus.sync_ppu();
+            dots.bus.sync_ppu();
+            assert!(fast.frame_buffer() == dots.frame_buffer(), "{what}: frame {frame}: pixels differ (dots)");
+            assert!(fast.frame_buffer() == lockstep.frame_buffer(), "{what}: frame {frame}: pixels differ (lockstep)");
+            assert!(fast.save_state() == dots.save_state(), "{what}: frame {frame}: state differs");
+        }
+        let colors = |c: u8| fast.frame_buffer().iter().filter(|&&p| p as u8 & 0x3F == c).count();
+        assert!(colors(RED) > 1000 && colors(GREEN) > 1000, "{what}: both pages show");
     }
 }

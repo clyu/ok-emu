@@ -1,4 +1,5 @@
-//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...).
+//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...), and mapper 118:
+//! the TxSROM boards (TLSROM, TKSROM), which take the mirroring from the CHR banks (below).
 //!
 //! * $8000-$9FFF: bank select (even) / bank data (odd). Bank registers R0-R1 select 2 KiB CHR
 //!   banks, R2-R5 1 KiB CHR banks, R6-R7 8 KiB PRG banks. Bank select bit 6 swaps the PRG
@@ -48,6 +49,17 @@
 //! $2006: that fall reloads the counter, and from then on the eighth sprite fall of each line
 //! clocks it, 56 dots after the first, so the IRQ comes one line earlier than an MMC3's would.
 //! The measurements above do not cover this case.
+//!
+//! # TxSROM
+//!
+//! The TLSROM and TKSROM boards (mapper 118) connect the MMC3's CHR A17 output to CIRAM A10
+//! instead of to the CHR-ROM, and leave its mirroring output unconnected: bit 7 of the bank
+//! register that maps a 1 KiB window of the pattern tables selects the CIRAM page of the
+//! nametable at the same place in $2000-$2FFF, and $A000 does nothing. The MMC3 computes its
+//! CHR outputs from PPU A10-A12 whatever A13 says, so with the 2 KiB banks at $0000 R0 holds
+//! the page of $2000 and $2400 and R1 that of $2800 and $2C00, and with them inverted R2-R5
+//! each hold one nametable's. $3000-$3EFF, where A12 is high, takes its pages from the banks
+//! of $1000-$1FFF. CHR-ROM ends at 128 KiB (NESdev wiki, TxSROM and mapper 118).
 
 use std::io;
 
@@ -129,11 +141,16 @@ pub struct Mmc3 {
     /// MC-ACC: A12 falls since the counter was last clocked, modulo 8; the fall that finds it
     /// at 0 clocks the counter. Saved besides `s`, whose encoding the MMC3's save states pin.
     prescaler: u8,
+    /// TxSROM (mapper 118): CHR A17 selects the CIRAM page of the nametables.
+    txsrom: bool,
     /// Mirroring at power-on (from the header).
     initial_horizontal: bool,
     s: Mmc3State,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],
+    /// TxSROM: CHR A17 of each 1 KiB window of $0000-$1FFF, bit `w` for window `w`: the
+    /// CIRAM page of PPU addresses whose A10-A12 select that window (derived from `s`).
+    ciram_a10: u8,
     /// Where each of the four nametables starts in CIRAM (derived from `s`).
     nt_offsets: [usize; 4],
 }
@@ -141,7 +158,10 @@ pub struct Mmc3 {
 impl Mmc3 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
-        match h.submapper {
+        let txsrom = h.mapper == 118;
+        // Mapper 118 has no submappers; these belong to mapper 4.
+        let submapper = if txsrom { 0 } else { h.submapper };
+        match submapper {
             1 => return Err(MapperError::Invalid("MMC6 (mapper 4, submapper 1) is not supported")),
             5 => return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported")),
             _ => {}
@@ -159,13 +179,15 @@ impl Mmc3 {
             chr_banks: chr.len() / 0x400,
             prg_ram_len: prg_ram_len(cart)?,
             chr,
-            four_screen: h.mirroring == Mirroring::FourScreen,
-            alt_irq: h.submapper == 4,
-            acc: h.submapper == 3,
+            four_screen: h.mirroring == Mirroring::FourScreen && !txsrom,
+            alt_irq: submapper == 4,
+            acc: submapper == 3,
             prescaler: 0,
+            txsrom,
             initial_horizontal,
             s: Mmc3State::power_on(initial_horizontal),
             chr_map: [0; 8],
+            ciram_a10: 0,
             nt_offsets: [0; 4],
         };
         m.update_chr();
@@ -173,11 +195,23 @@ impl Mmc3 {
     }
 
     pub fn number(&self) -> u16 {
-        4
+        if self.txsrom { 118 } else { 4 }
     }
 
     pub fn name(&self) -> &'static str {
-        if self.acc { "MC-ACC" } else { "MMC3" }
+        if self.acc {
+            "MC-ACC"
+        } else if self.txsrom {
+            "TxSROM"
+        } else {
+            "MMC3"
+        }
+    }
+
+    /// Is this a TxSROM board (mapper 118), whose CHR banks select the nametables?
+    #[inline(always)]
+    pub fn is_txsrom(&self) -> bool {
+        self.txsrom
     }
 
     /// Registers and IRQ state.
@@ -221,15 +255,16 @@ impl Mmc3 {
         let banks = [r[0] & 0xFE, r[0] | 1, r[1] & 0xFE, r[1] | 1, r[2], r[3], r[4], r[5]];
         // Inversion swaps the 2 KiB pair ($0000-$0FFF) with the 1 KiB banks ($1000-$1FFF).
         let flip = if self.s.bank_select & 0x80 != 0 { 4 } else { 0 };
+        self.ciram_a10 = 0;
         for (i, &b) in banks.iter().enumerate() {
             self.chr_map[i ^ flip] = (usize::from(b) % self.chr_banks) * 0x400;
+            self.ciram_a10 |= (b >> 7) << (i ^ flip);
         }
         self.update_nametables();
     }
 
     fn update_nametables(&mut self) {
-        let mirroring = self.mirroring();
-        self.nt_offsets = std::array::from_fn(|t| match ciram_nametable(mirroring, t as u16) {
+        self.nt_offsets = std::array::from_fn(|t| match self.nametable(t as u16) {
             Nametable::Ciram(page) => usize::from(page) * 0x400,
             Nametable::Board => unreachable!("MMC3 nametables are in CIRAM"),
         });
@@ -326,6 +361,8 @@ impl Mmc3 {
             0x8001 => self.s.bank_select & 7 < 6,
             // PRG-RAM protection, and protected PRG-RAM writes ($6000-$7FFF).
             0xA001 | 0x6000 | 0x6001 => false,
+            // The mirroring output, which TxSROM boards leave unconnected.
+            0xA000 if self.txsrom => false,
             // Mirroring and the IRQ registers.
             _ => true,
         }
@@ -379,13 +416,35 @@ impl Mmc3 {
         self.chr.len()
     }
 
+    /// The arrangement of the nametables; on TxSROM the closest standard one, and FourScreen
+    /// for any other ([`Mmc3::nametable`] gives them).
     pub fn mirroring(&self) -> Mirroring {
+        if self.txsrom {
+            return match self.ciram_a10 & 0x0F {
+                0b0000 => Mirroring::SingleScreenLow,
+                0b1111 => Mirroring::SingleScreenHigh,
+                0b1100 => Mirroring::Horizontal,
+                0b1010 => Mirroring::Vertical,
+                _ => Mirroring::FourScreen,
+            };
+        }
         if self.four_screen {
             Mirroring::FourScreen
         } else if self.s.horizontal {
             Mirroring::Horizontal
         } else {
             Mirroring::Vertical
+        }
+    }
+
+    /// Where nametable `table` lives (see [`super::Mapper::nametable`]). TxSROM boards decode
+    /// PPU A10-A12 (`table & 7`) as for a pattern-table address.
+    #[inline]
+    pub fn nametable(&self, table: u16) -> Nametable {
+        if self.txsrom {
+            Nametable::Ciram(self.ciram_a10 >> (table & 7) & 1)
+        } else {
+            ciram_nametable(self.mirroring(), table)
         }
     }
 

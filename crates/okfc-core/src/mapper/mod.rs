@@ -360,7 +360,7 @@ pub enum Mapper {
     Cnrom(Cnrom),
     Axrom(Axrom),
     Gxrom(Gxrom),
-    /// The MC-ACC too.
+    /// The MC-ACC and the TxSROM boards too.
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
@@ -445,6 +445,7 @@ impl Mapper {
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
+            118 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             210 => Ok(Mapper::Namco175(Namco175::new(cart)?)),
             n => Err(deprecation(n).map_or(MapperError::Unsupported(n), |why| MapperError::Deprecated(n, why))),
         }
@@ -580,10 +581,13 @@ impl Mapper {
         dispatch!(self, m => m.mirroring())
     }
 
-    /// Where nametable `table` (0-3) lives.
+    /// Where nametable `table` lives: `table` is 0-3, or the PPU address shifted right by 10,
+    /// of which most boards decode only bits 0-1. TxSROM boards (mapper 118) also decode bit 2,
+    /// PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF.
     #[inline]
     pub fn nametable(&self, table: u16) -> Nametable {
         match self {
+            Mapper::Mmc3(m) => m.nametable(table),
             Mapper::Mmc5(m) => m.nametable(table),
             Mapper::Namco163(m) => m.nametable(table),
             Mapper::Vrc6(m) => m.nametable(table),

@@ -255,9 +255,18 @@ fn ppu_page_text(page: PpuPage) -> String {
     }
 }
 
+/// A CIRAM page of a TxSROM board's nametable.
+fn ppu_nametable_text(nametable: Nametable) -> String {
+    match nametable {
+        Nametable::Ciram(page) => format!("ciram {page}"),
+        Nametable::Board => "board".to_string(),
+    }
+}
+
 /// The nametable arrangement. The MMC5 maps each nametable to a CIRAM page, ExRAM or fill
-/// mode, the Namco 163 and the VRC6 to a CIRAM or CHR page; arrangements that no standard
-/// mirroring describes, and the Sunsoft-4's CHR-ROM nametables, list the four sources.
+/// mode, the Namco 163 and the VRC6 to a CIRAM or CHR page, the TxSROM boards to a CIRAM page;
+/// arrangements that no standard mirroring describes, and the Sunsoft-4's CHR-ROM nametables,
+/// list the four sources.
 fn mirroring_text(m: &Mapper) -> String {
     match m {
         Mapper::Mmc5(x) if !matches!(x.state().nametables, 0x00 | 0x44 | 0x50 | 0x55) => {
@@ -271,6 +280,9 @@ fn mirroring_text(m: &Mapper) -> String {
         }
         Mapper::Sunsoft4(x) if x.chr_nametables() => {
             (8..12).map(|p| ppu_page_text(x.ppu_page(p))).collect::<Vec<_>>().join(", ")
+        }
+        Mapper::Mmc3(x) if x.is_txsrom() && m.mirroring() == Mirroring::FourScreen => {
+            (0..4).map(|n| ppu_nametable_text(x.nametable(n))).collect::<Vec<_>>().join(", ")
         }
         _ => format!("{:?}", m.mirroring()),
     }
@@ -792,7 +804,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
