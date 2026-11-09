@@ -266,6 +266,15 @@ def _serves(pid: int, port: int) -> bool:
     return b"--mcp" in args and f"http:{port}".encode() in args
 
 
+def _accepts(port: int) -> bool:
+    """Whether something accepts connections on `port` of this machine."""
+    try:
+        socket.create_connection(("127.0.0.1", port), 1).close()
+        return True
+    except OSError:
+        return False
+
+
 def own_instances() -> dict[int, int]:
     """The ports and PIDs of the instances `start` started that still run; forgets the rest."""
     out = {}
@@ -300,14 +309,11 @@ def start_instance(
     if not os.access(okfc, os.X_OK):
         raise McpError(f"{okfc} is not an executable; build it with `cargo build --release`")
     replaced = stop_instance(port)
-    try:
-        socket.create_connection(("127.0.0.1", port), 1).close()
+    if _accepts(port):
         raise McpError(
             f"port {port} is in use by a program okfc_mcp.py did not start, perhaps the user's"
             f" window; choose another --port, or find it with: ss -ltnp 'sport = :{port}'"
         )
-    except OSError:
-        pass
     cmd = [str(okfc), "run", "--headless", "--mcp", f"http:{port}"]
     cmd += ["--play", play] if play else []
     cmd += ["--engine", engine] if engine else []
@@ -346,7 +352,8 @@ def save_file(port: int) -> str | None:
 
 
 def stop_instance(port: int = OWN_PORT) -> int | None:
-    """Stop the instance `start` started on `port`; returns its PID, or None if none ran.
+    """Stop the instance `start` started on `port`; returns its PID once the port is free
+    again, or None if none ran.
 
     It goes by the PID that `start` saved, as a pattern for `pkill -f` would also match the
     shell running pkill, whose own command line contains the pattern.
@@ -364,6 +371,11 @@ def stop_instance(port: int = OWN_PORT) -> int | None:
             time.sleep(0.02)
         if not _serves(pid, port):
             _pid_file(port).unlink(missing_ok=True)
+            # A dying process stops being `_serves` as soon as its address space is released,
+            # while its other threads still hold the listening socket for a moment.
+            deadline = time.monotonic() + 5
+            while _accepts(port) and time.monotonic() < deadline:
+                time.sleep(0.02)
             return pid
     raise McpError(f"okfc (pid {pid}) on port {port} did not stop")
 
