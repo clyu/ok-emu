@@ -13,7 +13,7 @@ use crate::clock::{Clock, ConsoleRegion, TimingParams};
 use crate::cpu::disasm::nestest_line;
 use crate::cpu::{Cpu, CpuBus, VECTOR_NMI};
 use crate::input::Controllers;
-use crate::mapper::{A12Forecast, IrqForecast, Mapper, MapperError};
+use crate::mapper::{IrqForecast, Mapper, MapperError};
 use crate::ppu::{A12Inputs, Ppu, StatusReadState};
 use crate::sched::{EventKind, NEVER, Scheduler};
 
@@ -113,10 +113,10 @@ pub struct RomPatch {
     pub compare: Option<u8>,
 }
 
-/// Everything a cached mapper IRQ forecast depends on.
+/// What a cached A12 IRQ forecast depends on besides the board, whose state follows it as
+/// the PPU runs (see [`SysBus::mapper_irq_time`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IrqForecastKey {
-    board: A12Forecast,
     ppu: A12Inputs,
     horizon: u64,
 }
@@ -183,7 +183,7 @@ pub struct SysBus {
     /// Game Genie patches and the guest pages they read-protect.
     patches: Vec<RomPatch>,
     patch_pages: u32,
-    /// Last mapper IRQ forecast: its inputs and the PPU time it gave.
+    /// Last A12 IRQ forecast: its inputs and the PPU time it gave.
     irq_forecast: Option<(IrqForecastKey, Option<u64>)>,
     /// Debugging: catch the PPU up at every dot instead of relying on its event forecasts
     /// (tests use it to check the forecasts).
@@ -256,28 +256,51 @@ impl SysBus {
     /// the rise first, and the dot of the IRQ once the PPU has got there.
     ///
     /// Forecasting an A12-clocked counter replays up to a frame of fetches, while schedule
-    /// requests are frequent (every PPU register write), so the result is cached. It is an
-    /// absolute time, so it stays valid as long as the board's counter and A12 state, the
-    /// relevant PPU registers and the horizon are unchanged. A line counter's forecast is a
-    /// few comparisons.
+    /// requests are frequent (every PPU register write, which some games make on every line),
+    /// so the result is cached. It is an absolute time, and as the PPU runs, the board's
+    /// counter and A12 state go through the very changes the replay counted: so it stays
+    /// valid until the PPU reaches it, as long as the board keeps forecasting, the relevant
+    /// PPU registers and the horizon are unchanged, and no CPU access changes the board's
+    /// forecast ([`SysBus::board_irq_changed`]). Keyed on the board's state as well, it was
+    /// replayed again after every line in games that write a PPU register on every line,
+    /// which took a third of the time of High Speed. A line counter's forecast is a few
+    /// comparisons.
     fn mapper_irq_time(&mut self, horizon: u64) -> Option<u64> {
-        let board = match self.mapper.irq_forecast()? {
-            IrqForecast::A12(board) => board,
-            IrqForecast::Scanline(f) => return self.ppu.scanline_irq_time(&f, horizon),
-            IrqForecast::Due(dot) => {
-                let t = dot * self.timing.ppu_divider;
-                return (t <= horizon).then_some(t);
+        let board = match self.mapper.irq_forecast() {
+            Some(IrqForecast::A12(board)) => board,
+            other => {
+                self.irq_forecast = None;
+                return match other {
+                    Some(IrqForecast::Scanline(f)) => self.ppu.scanline_irq_time(&f, horizon),
+                    Some(IrqForecast::Due(dot)) => {
+                        let t = dot * self.timing.ppu_divider;
+                        (t <= horizon).then_some(t)
+                    }
+                    _ => None,
+                };
             }
         };
-        let key = IrqForecastKey { board, ppu: self.ppu.a12_forecast_inputs(), horizon };
+        let key = IrqForecastKey { ppu: self.ppu.a12_forecast_inputs(), horizon };
         if let Some((cached, t)) = self.irq_forecast
             && cached == key
+            && t.is_none_or(|t| t > self.ppu.master)
         {
             return t;
         }
         let t = self.ppu.a12_irq_time(&board, horizon);
         self.irq_forecast = Some((key, t));
         t
+    }
+
+    /// Whether a CPU access changed the board's IRQ forecast from `before` (taken with the PPU
+    /// caught up to the access). The board then no longer follows the fetches a cached A12
+    /// forecast counted, so that is forgotten; the caller schedules the PPU event again.
+    fn board_irq_changed(&mut self, before: Option<IrqForecast>) -> bool {
+        let changed = self.mapper.irq_forecast() != before;
+        if changed {
+            self.irq_forecast = None;
+        }
+        changed
     }
 
     /// Recompute the PPU event after something changed that a mapper IRQ forecast depends on.
@@ -434,12 +457,18 @@ impl SysBus {
                 } else {
                     self.ppu.run_until(t, &mut self.mapper);
                 }
-                let v = self.ppu.read_register(addr, &mut self.mapper);
-                if addr & 7 == 7 {
+                if addr & 7 != 7 {
+                    self.ppu.read_register(addr, &mut self.mapper)
+                } else {
                     // $2007 moves the PPU address bus.
-                    self.reschedule_for_mapper();
+                    let before = self.mapper.irq_forecast();
+                    let v = self.ppu.read_register(addr, &mut self.mapper);
+                    if self.board_irq_changed(before) {
+                        self.schedule_ppu();
+                        self.refresh_deadline();
+                    }
+                    v
                 }
-                v
             }
             0x4015 => {
                 // The APU is clocked at the start of each CPU cycle, so register accesses see
@@ -496,7 +525,7 @@ impl SysBus {
         self.mapper.sync_ppu_bus(self.ppu.dot_clock());
         let before = self.mapper.irq_forecast();
         let v = self.mapper.cpu_read(addr, self.open_bus);
-        if self.mapper.irq_forecast() != before {
+        if self.board_irq_changed(before) {
             self.schedule_ppu();
             self.refresh_deadline();
         }
@@ -514,11 +543,15 @@ impl SysBus {
             0x2000..=0x3FFF => {
                 let t = self.access_time(true);
                 self.ppu.run_until(t, &mut self.mapper);
+                let before = self.mapper.irq_forecast();
                 self.ppu.write_register(addr, value, &mut self.mapper);
                 if addr <= 0x2001 {
                     // The MMC5 listens to $2000 and $2001 (not their mirrors) on the CPU bus.
                     self.mapper.ppu_register_write(addr, value);
                 }
+                // $2006 and $2007 move the PPU address bus; other registers change what the
+                // forecast depends on in the PPU.
+                self.board_irq_changed(before);
                 self.schedule_ppu();
                 self.refresh_deadline();
             }
@@ -585,7 +618,7 @@ impl SysBus {
             self.ppu.forget_status_forecast();
             // The scheduled IRQ forecast stays valid unless the write changed its inputs (bank
             // and mirroring writes do not).
-            if self.mapper.irq_forecast() != before {
+            if self.board_irq_changed(before) {
                 self.schedule_ppu();
                 self.refresh_deadline();
             }
@@ -827,6 +860,7 @@ impl Nes {
         b.mapper.reset();
         // Only fails if the host refuses to mmap; nothing sensible to recover.
         b.mapper.apply_mappings(&mut b.arena).expect("remapping the cartridge at reset failed");
+        b.invalidate_irq_forecast();
         b.ppu.reset();
         b.apu.run_until(b.clock.cpu_cycles);
         b.apu.reset();
