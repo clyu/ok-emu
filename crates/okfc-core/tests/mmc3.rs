@@ -2,6 +2,7 @@
 //! and the A12 scanline IRQ, also as the MC-ACC (submapper 3) counts it. The IRQ forecasts
 //! that let the PPU run lazily are checked against a PPU caught up at every dot. Mapper 118
 //! (TxSROM): the nametables that the CHR banks select, also switched while the PPU renders.
+//! Mapper 119 (TQROM): the CHR-RAM or CHR-ROM that each CHR bank selects, likewise.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -811,5 +812,197 @@ fn txsrom_mid_frame_switches_render_like_dot_by_dot() {
         }
         let colors = |c: u8| fast.frame_buffer().iter().filter(|&&p| p as u8 & 0x3F == c).count();
         assert!(colors(RED) > 1000 && colors(GREEN) > 1000, "{what}: both pages show");
+    }
+}
+
+// ---------------------------------------------------------------------- TQROM
+
+/// [`image`] as mapper 119 (TQROM): its 32 KiB of CHR-ROM, and the CHR-RAM that byte 11 of
+/// the NES 2.0 header gives as `chr_ram`, or an iNES 1.0 header for `None`.
+fn tqrom_image(prg: &[u8], chr_ram: Option<u8>) -> Vec<u8> {
+    let mut img = image(prg, 0, 0);
+    (img[6], img[7]) = (img[6] & 0x0F | 0x70, img[7] & 0x0F | 0x70);
+    match chr_ram {
+        Some(size) => img[11] = size,
+        None => {
+            img[7] &= 0xF0;
+            img[8..16].fill(0);
+        }
+    }
+    img
+}
+
+/// [`tqrom_image`] with the board's 8 KiB of CHR-RAM.
+fn tqrom_cart(prg: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&tqrom_image(prg, Some(0x07))).unwrap()
+}
+
+/// Write `value` to PPU `addr` through $2006/$2007.
+fn ppu_poke(nes: &mut Nes, addr: u16, value: u8) {
+    write(nes, 0x2006, (addr >> 8) as u8);
+    write(nes, 0x2006, addr as u8);
+    write(nes, 0x2007, value);
+}
+
+#[test]
+fn tqrom_bank_bit_6_selects_chr_ram() {
+    let mut nes = Nes::new(&tqrom_cart(&idle_prg())).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (119, "TQROM"));
+    // The pattern memory is the 32 KiB of CHR-ROM, then the 8 KiB of CHR-RAM.
+    assert_eq!(nes.bus.mapper.chr_len(), 0xA000);
+    assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 4, 5, 6, 7]);
+    // Mark each 1 KiB bank of the RAM, which banks $40-$47 select, through R2 ($1000).
+    let ram = |bank: u8| 0xA0 | bank;
+    for bank in 0..8 {
+        set_bank(&mut nes, 0, 2, 0x40 | bank);
+        ppu_poke(&mut nes, 0x1000, ram(bank));
+    }
+    // Bits 3-5 do not address the RAM, and bit 7 addresses neither memory.
+    for (r, v) in [(2, 0x43), (3, 0x7D), (4, 0xC6), (5, 0x81)] {
+        set_bank(&mut nes, 0, r, v);
+    }
+    assert_eq!(chr_windows(&nes)[4..], [ram(3), ram(5), ram(6), 1]);
+    // The 2 KiB banks too, with the low bit ignored.
+    set_bank(&mut nes, 0, 0, 0x45);
+    set_bank(&mut nes, 0, 1, 0x1F);
+    assert_eq!(chr_windows(&nes)[..4], [ram(4), ram(5), 30, 31]);
+    write(&mut nes, 0x8000, 0x80);
+    assert_eq!(chr_windows(&nes), [ram(3), ram(5), ram(6), 1, ram(4), ram(5), 30, 31]);
+    let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+    assert_eq!((board.chr_window(0), board.chr_window(3)), ((true, 3), (false, 1)));
+    // Writes reach the RAM; the ROM ignores them.
+    let rom = nes.bus.mapper.chr_peek(0x410);
+    ppu_poke(&mut nes, 0x0010, 0x66);
+    ppu_poke(&mut nes, 0x0C10, !rom);
+    let chr = |offset| nes.bus.mapper.chr_peek(offset);
+    assert_eq!((chr(0x8000 + 0xC10), chr(0x410)), (0x66, rom));
+    assert_eq!(nes.bus.mapper.ppu_peek(0x0010), 0x66);
+    // The view of the batched renderer follows.
+    let view = nes.bus.mapper.chr_view();
+    for addr in 0..0x2000u16 {
+        assert_eq!(view.read(addr), nes.bus.mapper.ppu_peek(addr), "${addr:04X}");
+    }
+}
+
+#[test]
+fn tqrom_chr_ram_size() {
+    let chr_len = |img: Vec<u8>| Mapper::new(&Cartridge::from_bytes(&img).unwrap()).map(|m| m.chr_len());
+    // iNES 1.0 gives no size: the board's 8 KiB.
+    assert_eq!(chr_len(tqrom_image(&idle_prg(), None)).unwrap(), 0xA000);
+    assert_eq!(chr_len(tqrom_image(&idle_prg(), Some(0x00))).unwrap(), 0xA000);
+    assert_eq!(chr_len(tqrom_image(&idle_prg(), Some(0x08))).unwrap(), 0xC000, "16 KiB");
+    // Without CHR-ROM the board makes no sense.
+    let mut img = tqrom_image(&idle_prg(), Some(0x07));
+    img[5] = 0;
+    img.truncate(16 + PRG_BANKS * 0x2000);
+    assert!(chr_len(img).is_err());
+}
+
+#[test]
+fn tqrom_save_state_keeps_the_chr_ram() {
+    let mut nes = Nes::new(&tqrom_cart(&idle_prg())).unwrap();
+    set_bank(&mut nes, 0, 0, 0x42);
+    ppu_poke(&mut nes, 0x0123, 0x5A);
+    // Only the RAM is saved.
+    match nes.bus.mapper.snapshot() {
+        MapperSnapshot::Mmc3 { chr_ram: Some(ram), .. } => assert_eq!((ram.len(), ram[0x923]), (0x2000, 0x5A)),
+        snap => panic!("{snap:?}"),
+    }
+    let state = nes.save_state();
+    ppu_poke(&mut nes, 0x0123, 0x00);
+    set_bank(&mut nes, 0, 0, 0x02);
+    nes.load_state(&state).unwrap();
+    assert_eq!(nes.bus.mapper.ppu_peek(0x0123), 0x5A);
+    // States of an MMC3 board, without CHR-RAM, do not fit.
+    let mmc3 = Mapper::new(&cart(&idle_prg(), 0, 0)).unwrap().snapshot();
+    assert!(nes.bus.mapper.restore(&mmc3).is_err());
+}
+
+const BLUE: u8 = 0x12;
+
+/// A TQROM program that fills the CHR-RAM with tiles of color 2 (green) through R0-R5, the
+/// nametable at $2000 with tiles $00-$FF, turns the background on (from the pattern table
+/// that `ctrl` selects), and then in a loop of varying length writes the bank registers R0-R5
+/// from a table, with and without the CHR inversion, selecting the RAM or the ROM (whose
+/// tiles mix red, green and blue).
+fn tqrom_render_program(ctrl: u8) -> Vec<u8> {
+    let mut a = Asm::new(0xE000);
+    a.label("reset").op(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A]); // SEI CLD LDX #$FF TXS
+    a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2000).abs(STA_ABS, 0x2001);
+    a.label("vbl1").abs(BIT_ABS, 0x2002).branch(BPL, "vbl1");
+    a.label("vbl2").abs(BIT_ABS, 0x2002).branch(BPL, "vbl2");
+    a.op(&[LDA_IMM, 0x3F]).abs(STA_ABS, 0x2006).op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2006);
+    a.op(&[0xA2, 0x00]); // LDX #0
+    a.label("pal").abs(0xBD, 0xFC00).abs(STA_ABS, 0x2007).op(&[0xE8, 0xE0, 0x20]).branch(BNE, "pal");
+    // R0-R5 = $40, $42, $44-$47: the 8 KiB of RAM at $0000-$1FFF.
+    for (r, bank) in [0x40u8, 0x42, 0x44, 0x45, 0x46, 0x47].into_iter().enumerate() {
+        a.op(&[LDA_IMM, r as u8]).abs(STA_ABS, 0x8000).op(&[LDA_IMM, bank]).abs(STA_ABS, 0x8001);
+    }
+    // Tiles of plane 0 clear and plane 1 set: TXA AND #8 BEQ +2 LDA #$FF STA $2007.
+    a.op(&[LDA_IMM, 0x00]).abs(STA_ABS, 0x2006).abs(STA_ABS, 0x2006);
+    a.op(&[0xA2, 0x00, 0xA0, 0x20]); // LDX #0 LDY #32
+    a.label("chr").op(&[0x8A, AND_IMM, 0x08]).branch(BEQ, "plane0").op(&[LDA_IMM, 0xFF]);
+    a.label("plane0").abs(STA_ABS, 0x2007).op(&[0xE8]).branch(BNE, "chr").op(&[0x88]).branch(BNE, "chr");
+    // Tile numbers $00-$FF, four times, in the nametable at $2000 and its attributes.
+    a.op(&[LDA_IMM, 0x20]).abs(STA_ABS, 0x2006).op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2006);
+    a.op(&[0xA0, 0x04]); // LDY #4
+    a.label("nt").op(&[0x8A]).abs(STA_ABS, 0x2007).op(&[0xE8]).branch(BNE, "nt").op(&[0x88]).branch(BNE, "nt");
+    a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2005).abs(STA_ABS, 0x2005);
+    a.op(&[LDA_IMM, ctrl]).abs(STA_ABS, 0x2000).op(&[LDA_IMM, 0x0A]).abs(STA_ABS, 0x2001);
+    // INX TXA AND #$1F ASL TAY: the next pair of the table at $FD00 (select, bank).
+    a.label("main").op(&[0xE8, 0x8A, AND_IMM, 0x1F, 0x0A, 0xA8]);
+    a.abs(0xB9, 0xFD00).abs(STA_ABS, 0x8000).abs(0xB9, 0xFD01).abs(STA_ABS, 0x8001);
+    a.op(&[0x8A, AND_IMM, 0x1F, 0xA8, 0xC8]); // TXA AND #$1F TAY INY: wait 1-32 rounds
+    a.label("delay").op(&[0x88]).branch(BNE, "delay");
+    a.jump(JMP, "main");
+    let (code, labels) = a.finish();
+
+    let mut prg = idle_prg();
+    let last = (PRG_BANKS - 1) * 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    for p in 0..8 {
+        prg[last + 0x1C00 + 4 * p..][..4].copy_from_slice(&[0x0F, RED, GREEN, BLUE]);
+    }
+    for k in 0..32u8 {
+        let select = (k % 6) | if k / 6 % 2 == 1 { 0x80 } else { 0 };
+        // Two banks of three from the RAM; bit 7 varies, which selects nothing.
+        let ram = if k % 3 == 2 { 0 } else { 0x40 };
+        let bank = (k.wrapping_mul(0x5B) ^ k >> 2) & 0xBF | ram;
+        prg[last + 0x1D00 + 2 * usize::from(k)..][..2].copy_from_slice(&[select, bank]);
+    }
+    for (i, v) in [labels["reset"]; 3].iter().enumerate() {
+        prg[last + 0x1FFA + 2 * i..][..2].copy_from_slice(&v.to_le_bytes());
+    }
+    prg
+}
+
+#[test]
+fn tqrom_mid_frame_switches_render_like_dot_by_dot() {
+    for ctrl in [0x00, 0x10] {
+        let what = format!("TQROM, $2000 = {ctrl:#04x}");
+        let cart = tqrom_cart(&tqrom_render_program(ctrl));
+        let mut fast = Nes::new(&cart).unwrap();
+        let mut dots = Nes::new(&cart).unwrap();
+        dots.bus.ppu.fast_path = false;
+        // Caught up at every dot: a write that switches the banks without catching the PPU up
+        // first would show here.
+        let mut lockstep = Nes::new(&cart).unwrap();
+        lockstep.bus.set_ppu_lockstep(true);
+        let mut runs = 0;
+        for frame in 0..8 {
+            fast.run_frame();
+            dots.run_frame();
+            lockstep.run_frame();
+            fast.bus.sync_ppu();
+            dots.bus.sync_ppu();
+            assert!(fast.frame_buffer() == dots.frame_buffer(), "{what}: frame {frame}: pixels differ (dots)");
+            assert!(fast.frame_buffer() == lockstep.frame_buffer(), "{what}: frame {frame}: pixels differ (lockstep)");
+            assert!(fast.save_state() == dots.save_state(), "{what}: frame {frame}: state differs");
+            // Tiles of the RAM: 64 green pixels in a row, which the ROM's tiles do not give.
+            runs += fast.frame_buffer().chunks(64).filter(|run| run.iter().all(|&p| p as u8 & 0x3F == GREEN)).count();
+        }
+        let colors = |c: u8| fast.frame_buffer().iter().filter(|&&p| p as u8 & 0x3F == c).count();
+        assert!(colors(RED) > 1000 && colors(BLUE) > 1000, "{what}: the ROM shows");
+        assert!(runs > 100, "{what}: the RAM shows ({runs} runs)");
     }
 }

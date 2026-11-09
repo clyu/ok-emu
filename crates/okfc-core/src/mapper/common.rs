@@ -1,6 +1,7 @@
 //! Building blocks shared by the boards: pattern memory and PRG-RAM at $6000.
 
 use std::io;
+use std::ops::Range;
 
 use super::{ChrView, MapperError, PagedView, PpuPage};
 use crate::arena::{Access, Arena, GUEST_PAGE_SIZE, Region};
@@ -18,27 +19,70 @@ pub const PAGES_PER_8K: usize = 0x2000 / GUEST_PAGE_SIZE;
 /// 1 KiB windows of an unbanked 8 KiB pattern memory (see [`Chr::view`]).
 pub const CHR_UNBANKED: [usize; 8] = [0, 0x400, 0x800, 0xC00, 0x1000, 0x1400, 0x1800, 0x1C00];
 
-/// Pattern memory: CHR-ROM, or CHR-RAM (8 KiB unless the header asks for more).
+/// Pattern memory: CHR-ROM, or CHR-RAM (8 KiB unless the header asks for more), or both
+/// ([`Chr::rom_and_ram`]).
 ///
 /// Unbanked boards read it with [`Chr::read`]; banked boards translate the PPU address
 /// themselves and use the offset-based accessors.
 #[derive(Debug, Clone)]
 pub struct Chr {
+    /// CHR-ROM, then CHR-RAM. With both, zeros follow up to a power of two, so that offsets
+    /// wrap with a mask.
     data: Box<[u8]>,
-    ram: bool,
+    /// The CHR-RAM is `data[ram_start..len]`: none for CHR-ROM, where `ram_start` is `len`.
+    /// `len` is the size of the memory. As two `u32`s, they keep the struct at the 24 bytes of
+    /// a slice and a flag: 8 bytes more in every board made the [`super::Mapper`] enum larger,
+    /// and games of every board took 1.5% more instructions on average.
+    ram_start: u32,
+    len: u32,
 }
 
 impl Chr {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
-        let (data, ram) = if cart.chr_rom.is_empty() {
-            (vec![0u8; cart.header.total_chr_ram().max(0x2000)].into_boxed_slice(), true)
+        let (data, ram_start) = if cart.chr_rom.is_empty() {
+            (vec![0u8; cart.header.total_chr_ram().max(0x2000)].into_boxed_slice(), 0)
         } else {
-            (cart.chr_rom.clone(), false)
+            (cart.chr_rom.clone(), cart.chr_rom.len())
         };
         if !data.len().is_power_of_two() {
             return Err(MapperError::Invalid("CHR size must be a power of two"));
         }
-        Ok(Self { data, ram })
+        let len = data.len();
+        Self::with_ram(data, ram_start..len)
+    }
+
+    fn with_ram(data: Box<[u8]>, ram: Range<usize>) -> Result<Self, MapperError> {
+        let too_large = || MapperError::Invalid("CHR memory larger than 4 GiB");
+        Ok(Self {
+            data,
+            ram_start: ram.start.try_into().map_err(|_| too_large())?,
+            len: ram.end.try_into().map_err(|_| too_large())?,
+        })
+    }
+
+    /// Where the CHR-RAM is (empty for CHR-ROM).
+    #[inline]
+    fn ram(&self) -> Range<usize> {
+        self.ram_start as usize..self.len as usize
+    }
+
+    /// CHR-ROM and `ram_len` bytes of CHR-RAM side by side, for boards that switch between
+    /// them bank by bank (TQROM): the RAM starts at [`Chr::ram_start`]. The ROM must be a
+    /// power of two in size.
+    pub fn rom_and_ram(cart: &Cartridge, ram_len: usize) -> Result<Self, MapperError> {
+        let rom = &cart.chr_rom;
+        if !rom.len().is_power_of_two() {
+            return Err(MapperError::Invalid("CHR-ROM size must be a power of two"));
+        }
+        let ram = rom.len()..rom.len() + ram_len;
+        let mut data = vec![0u8; ram.end.next_power_of_two()];
+        data[..rom.len()].copy_from_slice(rom);
+        Self::with_ram(data.into_boxed_slice(), ram)
+    }
+
+    /// Offset of the CHR-RAM (the size of the CHR-ROM; 0 if there is no ROM).
+    pub fn ram_start(&self) -> usize {
+        self.ram_start as usize
     }
 
     /// Unbanked PPU read: pattern address $0000-$1FFF, mirrored if the memory is smaller.
@@ -59,11 +103,13 @@ impl Chr {
         self.data[offset & (self.data.len() - 1)]
     }
 
-    /// PPU write at `offset`: stored for CHR-RAM, ignored for CHR-ROM.
+    /// PPU write at `offset` (wrapped to the memory size): stored for CHR-RAM, ignored for
+    /// CHR-ROM.
     #[inline]
     pub fn write_at(&mut self, offset: usize, value: u8) {
-        if self.ram {
-            self.poke(offset, value);
+        let offset = offset & (self.data.len() - 1);
+        if self.ram().contains(&offset) {
+            self.data[offset] = value;
         }
     }
 
@@ -73,11 +119,12 @@ impl Chr {
         self.data[offset & mask] = value;
     }
 
+    /// Size of the memory: the CHR-ROM and the CHR-RAM together.
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.len as usize
     }
 
-    /// The whole memory (a power of two in size).
+    /// The whole memory (a power of two in size; beyond [`Chr::len`], zeros).
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         &self.data
@@ -106,18 +153,20 @@ impl Chr {
         self.data.is_empty()
     }
 
-    /// CHR-RAM contents for save states (`None` for CHR-ROM).
+    /// CHR-RAM contents for save states (`None` without CHR-RAM).
     pub fn snapshot(&self) -> Option<Vec<u8>> {
-        self.ram.then(|| self.data.to_vec())
+        let ram = self.ram();
+        (!ram.is_empty()).then(|| self.data[ram].to_vec())
     }
 
     pub fn restore(&mut self, snap: Option<&Vec<u8>>) -> Result<(), MapperError> {
-        match (snap, self.ram) {
-            (Some(data), true) if data.len() == self.data.len() => {
-                self.data.copy_from_slice(data);
+        let ram = self.ram();
+        match snap {
+            Some(data) if !ram.is_empty() && data.len() == ram.len() => {
+                self.data[ram].copy_from_slice(data);
                 Ok(())
             }
-            (None, false) => Ok(()),
+            None if ram.is_empty() => Ok(()),
             _ => Err(MapperError::StateMismatch),
         }
     }

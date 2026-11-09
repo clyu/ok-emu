@@ -414,6 +414,17 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
             v["bank_select"] = json!(hex8(s.bank_select));
             v["bank_registers"] = json!(s.banks);
+            // TQROM: the memory each 1 KiB window of $0000-$1FFF shows, as bank bit 6 selects it.
+            if x.is_tqrom() {
+                v["chr_windows"] = json!(
+                    (0..8)
+                        .map(|w| match x.chr_window(w) {
+                            (true, bank) => format!("ram {bank}"),
+                            (false, bank) => format!("rom {bank}"),
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
             v["prg_ram"] = json!(match s.prg_ram_ctl & 0xC0 {
                 0x80 => "read/write",
                 0xC0 => "read-only",
@@ -804,7 +815,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

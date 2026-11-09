@@ -360,7 +360,7 @@ pub enum Mapper {
     Cnrom(Cnrom),
     Axrom(Axrom),
     Gxrom(Gxrom),
-    /// The MC-ACC and the TxSROM boards too.
+    /// The MC-ACC, the TxSROM boards and TQROM too.
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
@@ -445,7 +445,7 @@ impl Mapper {
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
-            118 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
+            118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             210 => Ok(Mapper::Namco175(Namco175::new(cart)?)),
             n => Err(deprecation(n).map_or(MapperError::Unsupported(n), |why| MapperError::Deprecated(n, why))),
         }
@@ -560,7 +560,8 @@ impl Mapper {
         dispatch!(self, m => m.ppu_write(addr, value))
     }
 
-    /// Byte of the pattern memory (CHR-ROM or CHR-RAM) at `offset`, regardless of banking.
+    /// Byte of the pattern memory (CHR-ROM or CHR-RAM; on TQROM both, the RAM after the ROM) at
+    /// `offset`, regardless of banking.
     pub fn chr_peek(&self, offset: usize) -> u8 {
         dispatch!(self, m => m.chr_peek(offset))
     }
@@ -570,7 +571,7 @@ impl Mapper {
         dispatch!(self, m => m.chr_poke(offset, value))
     }
 
-    /// Size of the pattern memory (CHR-ROM or CHR-RAM) in bytes.
+    /// Size of the pattern memory (CHR-ROM or CHR-RAM, or both on TQROM) in bytes.
     pub fn chr_len(&self) -> usize {
         dispatch!(self, m => m.chr_len())
     }

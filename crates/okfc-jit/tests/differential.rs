@@ -212,6 +212,15 @@ fn txsrom_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// [`mmc3_cart`] as a TQROM board (mapper 119), whose CHR banks with bit 6 set select its
+/// 8 KiB of CHR-RAM instead.
+fn tqrom_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x70, 0x70, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// [`mmc3_cart`] with Acclaim's MC-ACC: NES 2.0 mapper 4, submapper 3, 8 KiB PRG-RAM.
 fn mc_acc_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x40, 0x08, 0x30, 0, 0x07, 0, 0, 0, 0, 0];
@@ -2540,14 +2549,15 @@ proptest! {
         lockstep(&j87_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random mapper 87 program");
     }
 
-    /// Random programs on a 64 KiB MMC3 board, or a TxSROM board (`txsrom`), whose CHR banks
-    /// also select the nametables: stray writes switch PRG/CHR banks under running code,
-    /// toggle PRG-RAM protection and program the scanline IRQ.
+    /// Random programs on a 64 KiB MMC3 board (`board` 0), a TxSROM board (1), whose CHR banks
+    /// also select the nametables, or a TQROM board (2), whose CHR banks also select CHR-RAM:
+    /// stray writes switch PRG/CHR banks under running code, toggle PRG-RAM protection and
+    /// program the scanline IRQ.
     #[test]
     fn random_mmc3_programs_match_interpreter(
         mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
         reset in 0xE000u16..0xFFF0,
-        txsrom in any::<bool>(),
+        board in 0..3u8,
     ) {
         if !Jit::supported() {
             return Ok(());
@@ -2560,11 +2570,12 @@ proptest! {
         }
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
-        if txsrom {
-            lockstep(&txsrom_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random TxSROM program");
-        } else {
-            lockstep(&mmc3_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC3 program");
-        }
+        let (cart, what) = match board {
+            0 => (mmc3_cart(&prg), "random MMC3 program"),
+            1 => (txsrom_cart(&prg), "random TxSROM program"),
+            _ => (tqrom_cart(&prg), "random TQROM program"),
+        };
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), what);
     }
 
     /// Random programs on a 64 KiB MMC1 board: stray writes feed the serial port (read-modify-

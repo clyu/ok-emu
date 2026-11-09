@@ -1,5 +1,6 @@
-//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...), and mapper 118:
-//! the TxSROM boards (TLSROM, TKSROM), which take the mirroring from the CHR banks (below).
+//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...); mapper 118: the
+//! TxSROM boards (TLSROM, TKSROM), which take the mirroring from the CHR banks; and mapper
+//! 119: TQROM, which has CHR-RAM besides its CHR-ROM (both below).
 //!
 //! * $8000-$9FFF: bank select (even) / bank data (odd). Bank registers R0-R1 select 2 KiB CHR
 //!   banks, R2-R5 1 KiB CHR banks, R6-R7 8 KiB PRG banks. Bank select bit 6 swaps the PRG
@@ -60,6 +61,16 @@
 //! the page of $2000 and $2400 and R1 that of $2800 and $2C00, and with them inverted R2-R5
 //! each hold one nametable's. $3000-$3EFF, where A12 is high, takes its pages from the banks
 //! of $1000-$1FFF. CHR-ROM ends at 128 KiB (NESdev wiki, TxSROM and mapper 118).
+//!
+//! # TQROM
+//!
+//! TQROM (mapper 119) has 8 KiB of CHR-RAM besides up to 64 KiB of CHR-ROM. The MMC3's CHR
+//! A16 output, bit 6 of a CHR bank number, enables the RAM and disables the ROM, so each bank
+//! register selects the RAM (bit 6 set) or the ROM on its own. CHR A10-A15 (bits 0-5) address
+//! the ROM, and A10-A12 (bits 0-2) the RAM, which therefore repeats through bits 3-5; A17
+//! (bit 7) is not connected. Written to through $2007, the ROM ignores the write. High Speed and Pin-Bot use
+//! the board (NESdev wiki, mapper 119 and MMC3 with CHR ROM and CHR RAM). Headers that give
+//! no CHR-RAM size (iNES 1.0) get the board's 8 KiB.
 
 use std::io;
 
@@ -143,6 +154,11 @@ pub struct Mmc3 {
     prescaler: u8,
     /// TxSROM (mapper 118): CHR A17 selects the CIRAM page of the nametables.
     txsrom: bool,
+    /// TQROM (mapper 119): 1 KiB banks of CHR-RAM (at most 64), which follows the `chr_banks`
+    /// of CHR-ROM in `chr` and which bank numbers with bit 6 set select; 0 on the other
+    /// boards. A `u8` fits beside the flags, where a `usize` made the [`super::Mapper`] enum
+    /// larger, which costs games of every board instructions (see [`Chr`]).
+    chr_ram_banks: u8,
     /// Mirroring at power-on (from the header).
     initial_horizontal: bool,
     s: Mmc3State,
@@ -159,8 +175,9 @@ impl Mmc3 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
         let txsrom = h.mapper == 118;
-        // Mapper 118 has no submappers; these belong to mapper 4.
-        let submapper = if txsrom { 0 } else { h.submapper };
+        let tqrom = h.mapper == 119;
+        // Mappers 118 and 119 have no submappers; these belong to mapper 4.
+        let submapper = if h.mapper == 4 { h.submapper } else { 0 };
         match submapper {
             1 => return Err(MapperError::Invalid("MMC6 (mapper 4, submapper 1) is not supported")),
             5 => return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported")),
@@ -169,17 +186,36 @@ impl Mmc3 {
         if h.prg_rom_size < 0x4000 || !h.prg_rom_size.is_multiple_of(0x2000) {
             return Err(MapperError::Invalid("MMC3 PRG-ROM must be a multiple of 8 KiB (at least 16 KiB)"));
         }
-        let chr = Chr::new(cart)?;
+        let chr = if tqrom {
+            if cart.chr_rom.is_empty() || cart.chr_rom.len() > 0x10000 {
+                return Err(MapperError::Invalid("TQROM CHR-ROM must be 1-64 KiB"));
+            }
+            // The board's 8 KiB, unless the header gives the size.
+            let ram_len = match h.total_chr_ram() {
+                0 => 0x2000,
+                n => n,
+            };
+            if !ram_len.is_power_of_two() || !(0x400..=0x10000).contains(&ram_len) {
+                return Err(MapperError::Invalid("TQROM CHR-RAM must be a power of two of 1-64 KiB"));
+            }
+            Chr::rom_and_ram(cart, ram_len)?
+        } else {
+            Chr::new(cart)?
+        };
         if chr.len() < 0x400 {
             return Err(MapperError::Invalid("MMC3 CHR memory must be at least 1 KiB"));
         }
+        let chr_rom_len = if tqrom { chr.ram_start() } else { chr.len() };
         let initial_horizontal = h.mirroring == Mirroring::Horizontal;
         let mut m = Self {
             prg_banks: h.prg_rom_size / 0x2000,
-            chr_banks: chr.len() / 0x400,
+            chr_banks: chr_rom_len / 0x400,
             prg_ram_len: prg_ram_len(cart)?,
+            chr_ram_banks: ((chr.len() - chr_rom_len) / 0x400) as u8,
             chr,
-            four_screen: h.mirroring == Mirroring::FourScreen && !txsrom,
+            // Of these boards only TxROM ones (TVROM, TR1ROM) carry RAM for the other two
+            // nametables.
+            four_screen: h.mirroring == Mirroring::FourScreen && h.mapper == 4,
             alt_irq: submapper == 4,
             acc: submapper == 3,
             prescaler: 0,
@@ -195,7 +231,13 @@ impl Mmc3 {
     }
 
     pub fn number(&self) -> u16 {
-        if self.txsrom { 118 } else { 4 }
+        if self.txsrom {
+            118
+        } else if self.is_tqrom() {
+            119
+        } else {
+            4
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -203,6 +245,8 @@ impl Mmc3 {
             "MC-ACC"
         } else if self.txsrom {
             "TxSROM"
+        } else if self.is_tqrom() {
+            "TQROM"
         } else {
             "MMC3"
         }
@@ -212,6 +256,18 @@ impl Mmc3 {
     #[inline(always)]
     pub fn is_txsrom(&self) -> bool {
         self.txsrom
+    }
+
+    /// Is this a TQROM board (mapper 119), whose CHR banks select CHR-ROM or CHR-RAM?
+    pub fn is_tqrom(&self) -> bool {
+        self.chr_ram_banks != 0
+    }
+
+    /// What window `w` (0-7) of $0000-$1FFF shows: whether it is CHR-RAM, on TQROM (other
+    /// boards have one kind of CHR memory, given as ROM), and its 1 KiB bank in that memory.
+    pub fn chr_window(&self, w: usize) -> (bool, usize) {
+        let bank = self.chr_map[w & 7] / 0x400;
+        if bank >= self.chr_banks { (true, bank - self.chr_banks) } else { (false, bank) }
     }
 
     /// Registers and IRQ state.
@@ -257,7 +313,12 @@ impl Mmc3 {
         let flip = if self.s.bank_select & 0x80 != 0 { 4 } else { 0 };
         self.ciram_a10 = 0;
         for (i, &b) in banks.iter().enumerate() {
-            self.chr_map[i ^ flip] = (usize::from(b) % self.chr_banks) * 0x400;
+            self.chr_map[i ^ flip] = if self.chr_ram_banks != 0 && b & 0x40 != 0 {
+                // TQROM: CHR-RAM.
+                (self.chr_banks + usize::from(b) % usize::from(self.chr_ram_banks)) * 0x400
+            } else {
+                (usize::from(b) % self.chr_banks) * 0x400
+            };
             self.ciram_a10 |= (b >> 7) << (i ^ flip);
         }
         self.update_nametables();
