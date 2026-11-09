@@ -37,7 +37,9 @@ and output are in their `--help` and docstrings.
   `scripts/bench-compare.py`: it counts cycles in the kernel too, which does part of okfc's
   work (fastmem windows rebuilt with `mmap`, fastmem faults), and keeps the fewest of several
   runs, as runs vary by a few percent. Load on the other hardware thread of okfc's core
-  doubles its cycles.
+  doubles its cycles. Finding why a game is slow, or why a change made one slower, takes a
+  profile, temporary counters in the code and rebuilds, dozens of tool calls: have a
+  `profile-hotspot` agent do it.
 - Checking a change for both: `scripts/check-regression.py --rom-path <dir>` builds the base
   (HEAD, plus a series' earlier patches with `--apply`) in a worktree of its own and the
   working tree, compares their `--hash` output on every ROM and movie, runs bench-compare and
