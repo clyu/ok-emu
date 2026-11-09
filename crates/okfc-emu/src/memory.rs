@@ -12,11 +12,17 @@ pub enum MemSpace {
     /// patch memory directly, writes to I/O registers are real bus writes.
     #[default]
     Cpu,
-    /// PPU address space ($0000-$3FFF).
+    /// PPU address space ($0000-$3FFF) as the PPU bus sees it, through the mapper: $0000-$1FFF
+    /// is the pattern memory as currently banked (writes to CHR-ROM are ignored), $2000-$3EFF
+    /// the nametables as the board's mirroring places them, $3F00-$3FFF the palette, repeated
+    /// every 32 bytes ($3F10, $3F14, $3F18 and $3F1C are the entries at $3F00, $3F04, $3F08
+    /// and $3F0C).
     Ppu,
-    /// Sprite memory (256 bytes).
+    /// Sprite memory (256 bytes, addressed 0-255).
     Oam,
-    /// Palette RAM (32 bytes).
+    /// Palette RAM, 32 bytes addressed 0-31: address 0 is $3F00 of the ppu space. Each address
+    /// reads its own stored byte, so 0x10, 0x14, 0x18 and 0x1C do not show the mirrors that the
+    /// ppu space does (writes to them go to 0x00, 0x04, 0x08 and 0x0C).
     Palette,
     /// PRG-ROM image (offsets).
     PrgRom,
