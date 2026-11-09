@@ -84,4 +84,8 @@ Then answer briefly, as the caller reads it in the middle of a larger task:
 - Verdict: looks right, faults seen, or could not tell (and why).
 - Each screen you checked: frame, what it shows, anything wrong.
 - The presses, the movie path and the first line of the lockstep output.
-- The paths of at most three screenshots that best show a fault or a doubtful case.
+- The paths of at most three screenshots that best show a fault or a doubtful case. Each is
+  the original file of one frame, which the caller or the agent that examines it next gets
+  again from the movie at that frame; if it comes from a side branch that the movie does not
+  follow, give the whole `--press` list of that run and the frame. A montage or an enlargement
+  can be a second file, but not the one you name.
