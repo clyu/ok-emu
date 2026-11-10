@@ -374,6 +374,17 @@ fn h3001_cart(prg: &[u8], ram: bool) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Jaleco SS88006 (mapper 18) image with 128 KiB of patterned CHR-ROM, like the
+/// games, and battery-backed 8 KiB PRG-RAM if `ram`, like Jajamaru Gekimaden.
+fn ss88006_cart(prg: &[u8], ram: bool) -> Cartridge {
+    let flags6 = 0x20 | u8::from(ram) << 1;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, flags6, 0x18, 0, 0];
+    img.extend_from_slice(&[if ram { 0x70 } else { 0 }, 0, 0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 mapper 78 image of the given submapper (3: Holy Diver's horizontal or vertical
 /// mirroring, 1: Cosmo Carrier's single screen) with 128 KiB of patterned CHR-ROM.
 fn irem74161_cart(prg: &[u8], submapper: u8) -> Cartridge {
@@ -1529,6 +1540,103 @@ fn h3001_irq_interrupts_compiled_code() {
         seen.insert((nes.bus.peek(0x13), nes.bus.peek(0x14)));
     }
     assert!(seen.contains(&(0xBE, 0xB2)) && seen.contains(&(0xBE, 0xB3)), "{seen:02X?}");
+}
+
+/// The SS88006's IRQ counter interrupts compiled code running at $8000: the handler logs where
+/// each IRQ came in and copies a reload value one cycle shorter each time into the running
+/// counter, so the IRQs sweep over every cycle of the main loop. It also switches the bank at
+/// $8000 between two banks with the same code but different data, the bank at $C000, which the
+/// loop reads, and the PRG-RAM's write protection, under a loop that writes to it.
+#[test]
+fn ss88006_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xA2, 0xFF, 0x9A,           // SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40,     // LDA #$40 STA $4017     ; no frame IRQ
+        0xA9, 0x02, 0x8D, 0x00, 0x80,     // LDA #2 STA $8000       ; bank 2 at $8000
+        0xA9, 0x03, 0x8D, 0x02, 0x90,     // LDA #3 STA $9002       ; PRG-RAM read/write
+        0xA9, 0x00, 0x8D, 0x00, 0xE0,     // LDA #0 STA $E000
+        0x8D, 0x01, 0xE0, 0x8D, 0x03, 0xE0, // STA $E001 STA $E003
+        0xA9, 0x01, 0x8D, 0x02, 0xE0,     // LDA #1 STA $E002       ; reload $0100
+        0x8D, 0x00, 0xF0,                 // STA $F000              ; counter = reload
+        0x8D, 0x01, 0xF0,                 // STA $F001              ; count, 16 bits
+        0xA0, 0x00, 0x58,                 // LDY #0 CLI
+        0x4C, 0x00, 0x80,                 // JMP $8000
+    ];
+    #[rustfmt::skip]
+    let main = [
+        0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // INC $10 LDA $10 ADC $11
+        0x85, 0x11, 0x45, 0x10, 0x0A,     // STA $11 EOR $10 ASL A
+        0x85, 0x12, 0xAD, 0x00, 0x81,     // STA $12 LDA $8100
+        0x85, 0x13, 0xAD, 0x00, 0xC1,     // STA $13 LDA $C100
+        0x85, 0x14, 0xEE, 0x00, 0x61,     // STA $14 INC $6100
+        0xAD, 0x00, 0x61, 0x85, 0x15,     // LDA $6100 STA $15
+        0x4C, 0x00, 0x80,                 // JMP $8000
+    ];
+    let irq = 0xE000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, 0x8A, 0x48,                 // PHA TXA PHA
+        0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X        ; return address low
+        0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+        0x98, 0x29, 0x3F, 0x49, 0xFF,     // TYA AND #$3F EOR #$FF
+        0x8D, 0x00, 0xE0,                 // STA $E000
+        0x4A, 0x4A, 0x4A, 0x4A,           // LSR LSR LSR LSR
+        0x8D, 0x01, 0xE0,                 // STA $E001              ; 255 - Y & $3F
+        0xA9, 0x00, 0x8D, 0x02, 0xE0,     // LDA #0 STA $E002
+        0x8D, 0x00, 0xF0,                 // STA $F000              ; acknowledge, reload
+        0x98, 0x29, 0x01, 0x09, 0x02,     // TYA AND #1 ORA #2
+        0x8D, 0x00, 0x80,                 // STA $8000              ; bank 2 or 3
+        0x98, 0x4A, 0x29, 0x01, 0x09, 0x04, // TYA LSR AND #1 ORA #4
+        0x8D, 0x00, 0x90,                 // STA $9000              ; bank 4 or 5 at $C000
+        0x98, 0x4A, 0x4A, 0x09, 0x01,     // TYA LSR LSR ORA #1
+        0x8D, 0x02, 0x90,                 // STA $9002              ; writes from Y bit 3
+        0x98, 0x8D, 0x00, 0xA0,           // TYA STA $A000          ; CHR bank, low bits
+        0x68, 0xAA, 0x68,                 // PLA TAX PLA
+    ]);
+    let rti = 0xE000 + code.len() as u16;
+    code.push(0x40);
+    let mut prg = vec![0xEA; 0x20000];
+    for bank in 0..16 {
+        prg[bank * 0x2000] = bank as u8;
+    }
+    for bank in [2, 3] {
+        prg[bank * 0x2000..][..main.len()].copy_from_slice(&main);
+    }
+    for bank in 2..6 {
+        prg[bank * 0x2000 + 0x100] = 0xB0 + bank as u8;
+    }
+    let last = prg.len() - 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    let ([rti_lo, rti_hi], [irq_lo, irq_hi]) = (rti.to_le_bytes(), irq.to_le_bytes());
+    let end = prg.len();
+    prg[end - 6..].copy_from_slice(&[rti_lo, rti_hi, 0x00, 0xE0, irq_lo, irq_hi]);
+    let cart = ss88006_cart(&prg, true);
+    let s = lockstep(&cart, 6, |_| 0, "SS88006 IRQ");
+    assert!(s.dispatches > 1000, "{s:?}");
+    // The log saw every instruction boundary of the loop, and only those; the loop read both
+    // banks at $8000 and both at $C000.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    let entries: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+    assert!(entries.len() >= 10, "{entries:02X?}");
+    assert!(entries.iter().all(|&e| e < main.len() as u8), "{entries:02X?}");
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..30 {
+        nes.run_frame();
+        seen.insert((nes.bus.peek(0x13), nes.bus.peek(0x14)));
+    }
+    for want in [0xB2, 0xB3] {
+        assert!(seen.iter().any(|&(at_8000, _)| at_8000 == want), "{seen:02X?}");
+    }
+    for want in [0xB4, 0xB5] {
+        assert!(seen.iter().any(|&(_, at_c000)| at_c000 == want), "{seen:02X?}");
+    }
 }
 
 /// Mapper 78 switches the bank at $8000 together with the CHR bank and the mirroring: each
@@ -2812,6 +2920,29 @@ proptest! {
         prg[0x1FFFC] = reset as u8;
         prg[0x1FFFD] = (reset >> 8) as u8;
         lockstep(&h3001_cart(&prg, ram), 4, |f| (f as u8).wrapping_mul(37), "random H3001 program");
+    }
+
+    /// Random programs on a 128 KiB SS88006 board: stray writes switch PRG and CHR banks a
+    /// nibble at a time, the mirroring and the PRG-RAM's enable and protection, and program the
+    /// IRQ counter.
+    #[test]
+    fn random_ss88006_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0xE000u16..0xFFF0,
+        ram in any::<bool>(),
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x1FFFC] = reset as u8;
+        prg[0x1FFFD] = (reset >> 8) as u8;
+        lockstep(&ss88006_cart(&prg, ram), 4, |f| (f as u8).wrapping_mul(37), "random SS88006 program");
     }
 
     /// Random programs on a 128 KiB mapper 78 board: stray writes to $8000-$FFFF, ANDed with
