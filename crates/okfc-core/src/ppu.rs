@@ -121,6 +121,25 @@ impl BusFetch {
             BusFetch::Sprite(slot) => Some(sprites >> slot & 1 != 0),
         }
     }
+
+    /// The bit of [`a12_levels`] that holds the A12 level of this fetch, as [`BusFetch::a12`]
+    /// gives it: bit 9, always clear, for a nametable fetch (and an idle dot, which drives
+    /// nothing).
+    #[inline(always)]
+    const fn a12_bit(self) -> u32 {
+        match self {
+            BusFetch::Idle | BusFetch::Name => 9,
+            BusFetch::Background => 8,
+            BusFetch::Sprite(slot) => slot as u32,
+        }
+    }
+}
+
+/// The A12 level of each source of pattern fetches, at the bits [`BusFetch::a12_bit`] reads:
+/// that of sprite slot n at bit n, of the background at bit 8.
+#[inline(always)]
+fn a12_levels(bg: bool, sprites: u8) -> u16 {
+    u16::from(sprites) | u16::from(bg) << 8
 }
 
 /// [`BusFetch`] of every dot of a rendered scanline.
@@ -154,6 +173,25 @@ const BUS_CHANGES: [(u16, BusFetch); 85] = {
     }
     assert!(n == list.len());
     list
+};
+
+/// Entry `d` is the number of [`BUS_CHANGES`] before dot `d` (up to `DOTS`), so that those
+/// from dot `a` up to dot `b` are `BUS_CHANGES[CHANGES_BEFORE[a]..CHANGES_BEFORE[b]]`. A
+/// catch-up that ends inside a line replays only the changes of its span, not the whole list.
+const CHANGES_BEFORE: [u8; DOTS as usize + 1] = {
+    let mut table = [0u8; DOTS as usize + 1];
+    let mut n = 0;
+    let mut dot = 0;
+    while dot <= DOTS {
+        while n < BUS_CHANGES.len() && BUS_CHANGES[n].0 < dot {
+            // The list is in dot order, as the slices need.
+            assert!(n == 0 || BUS_CHANGES[n - 1].0 < BUS_CHANGES[n].0);
+            n += 1;
+        }
+        table[dot as usize] = n as u8;
+        dot += 1;
+    }
+    table
 };
 
 /// Byte j of `BIT_SPREAD[b]` is bit 7 - j of `b`: shifter bytes hold the leftmost pixel in
@@ -1893,6 +1931,14 @@ impl Ppu {
     /// the level of the last fetch from their source. The first one may not: a write since the
     /// previous fetch may have switched pattern tables or the sprite size, and a span in the
     /// sprite phase can start between two fetches for the same slot.
+    ///
+    /// After the first, the board only hears the fetches that change the level: a report of
+    /// the level A12 already has changes nothing, as [`Mapper::ppu_a12_line`] relies on too.
+    /// High Speed runs some 220 spans a frame; going through the whole list for each, and
+    /// calling the board for all their changes (27 on average), took a tenth of its time.
+    /// The level comes from a bit of a mask ([`BusFetch::a12_bit`]) rather than a match on
+    /// the fetch, which compiled to an indirect jump whose cost changed by 3% of the game's
+    /// time when other code moved this function by 32 bytes.
     fn drive_a12_span(&self, mapper: &mut Mapper, start: u16, end: u16) {
         let Some(first) = (start..end).find(|&dot| !matches!(BUS_FETCH[usize::from(dot)], BusFetch::Idle)) else {
             return;
@@ -1900,10 +1946,16 @@ impl Ppu {
         let line_start = self.master / self.ppu_divider - u64::from(start);
         let bg = self.ctrl & CTRL_BG_TABLE != 0;
         let sprites = (0..8).fold(0, |m, slot| m | u8::from(self.sprite_pattern_addr(slot) & 0x1000 != 0) << slot);
-        let changes = BUS_CHANGES.iter().filter(|&&(dot, _)| dot > first && dot < end);
-        for &(dot, fetch) in std::iter::once(&(first, BUS_FETCH[usize::from(first)])).chain(changes) {
-            if let Some(high) = fetch.a12(bg, sprites) {
-                mapper.ppu_a12(high, line_start + u64::from(dot));
+        let levels = a12_levels(bg, sprites);
+        let mut high = levels >> BUS_FETCH[usize::from(first)].a12_bit() & 1 != 0;
+        mapper.ppu_a12(high, line_start + u64::from(first));
+        // The changes after `first` and before `end`; none of them is idle.
+        let after_first = usize::from(CHANGES_BEFORE[usize::from(first) + 1]);
+        for &(dot, fetch) in &BUS_CHANGES[after_first..usize::from(CHANGES_BEFORE[usize::from(end)])] {
+            let level = levels >> fetch.a12_bit() & 1 != 0;
+            if level != high {
+                high = level;
+                mapper.ppu_a12(level, line_start + u64::from(dot));
             }
         }
     }
@@ -2746,6 +2798,29 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The level a span reads from the mask is the fetch's, and the changes it replays are those
+    /// of the list between its dots, for every pattern table choice and pair of dots.
+    #[test]
+    fn a12_span_lookups_match_the_fetches() {
+        for bg in [false, true] {
+            for sprites in 0..=255u8 {
+                for fetch in BUS_FETCH {
+                    if let Some(level) = fetch.a12(bg, sprites) {
+                        assert_eq!(a12_levels(bg, sprites) >> fetch.a12_bit() & 1 != 0, level, "{fetch:?}");
+                    }
+                }
+            }
+        }
+        for a in 0..=DOTS {
+            for b in a..=DOTS {
+                let listed: Vec<u16> = BUS_CHANGES.iter().map(|&(d, _)| d).filter(|d| (a..b).contains(d)).collect();
+                let range = usize::from(CHANGES_BEFORE[usize::from(a)])..usize::from(CHANGES_BEFORE[usize::from(b)]);
+                let sliced: Vec<u16> = BUS_CHANGES[range].iter().map(|&(d, _)| d).collect();
+                assert_eq!(sliced, listed, "dots {a}..{b}");
             }
         }
     }
