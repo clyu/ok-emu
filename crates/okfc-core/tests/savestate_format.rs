@@ -42,6 +42,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (66, 4, 0xad002ab9f9463bec),     // Gxrom
     (68, 11, 0xe07d02857069e310),    // Sunsoft4
     (69, 51, 0x9ce6b7f30192bbbe),    // Fme7
+    (70, 3, 0x97dda418d7ff1269),     // Bandai74161
     (73, 8, 0x43addb5f5ec6ac6a),     // Vrc3
     (75, 8, 0x987468c2d70edbd5),     // Vrc1
     (78, 3, 0x7537b818c45f17bd),     // Irem74161
@@ -51,6 +52,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (88, 11, 0x8ab6aae5f6f6703e),    // Namco108
     (118, 20, 0x1ff809801bd60c17),   // Mmc3
     (119, 8214, 0xf5729b6ea6197dc4), // Mmc3
+    (152, 3, 0x97dda418d7ff1269),    // Bandai74161
     (185, 3, 0xb1da1318e6b70b04),    // Cnrom185
     (206, 11, 0x8ab6aae5f6f6703e),   // Namco108
     (207, 143, 0x931ecea6e0e79946),  // X1005
