@@ -89,3 +89,10 @@ Then answer briefly, as the caller reads it in the middle of a larger task:
   again from the movie at that frame; if it comes from a side branch that the movie does not
   follow, give the whole `--press` list of that run and the frame. A montage or an enlargement
   can be a second file, but not the one you name.
+- Each doubt as a line starting `doubt:` that the caller can pass on as it stands to the agent
+  that examines it: what you saw, the frame of your movie where it shows (or the `--press` list
+  and the frame), and the screenshot. A doubt about what the game does, such as returning to the
+  title screen or no longer responding, is one too, with the frames around it.
+- Each scene the caller asked about that you did not reach (a save point, a battle, another
+  area) as a line starting `not reached:` with the presses you tried, the last frame you got to
+  and what you would try next, so that a follow-up message can carry on from there.
