@@ -62,7 +62,8 @@ const BOARDS: &[(u16, usize, u64)] = &[
 /// The same for the submappers whose board saves another variant than submapper 0 does, on
 /// [`cart`] with a NES 2.0 header: mapper number, submapper, length and hash.
 const SUBMAPPERS: &[(u16, u8, usize, u64)] = &[
-    (4, 3, 21, 0x90c7def7513a439a), // McAcc
+    (4, 1, 1046, 0xf881d83b86a8e0be), // Mmc6
+    (4, 3, 21, 0x90c7def7513a439a),   // McAcc
 ];
 
 /// The same for the machine state of an NROM console at power-on ([`Nes::state_contents`]):

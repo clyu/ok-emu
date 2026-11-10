@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use okfc_core::apu::namco163::Mixing;
 use okfc_core::apu::vrc7::Operator;
+use okfc_core::arena::Access;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
 use okfc_core::mapper::fme7::{self, LowWindow};
@@ -443,11 +444,25 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                         .collect::<Vec<_>>()
                 );
             }
-            v["prg_ram"] = json!(match s.prg_ram_ctl & 0xC0 {
-                0x80 => "read/write",
-                0xC0 => "read-only",
-                _ => "disabled",
-            });
+            v["prg_ram"] = match x.mmc6_ram_access() {
+                // MMC6: its RAM's halves at $7000-$71FF and $7200-$73FF (repeated through
+                // $7FFF), which $A001 enables while $8000 bit 5 is set. A half that cannot be
+                // read reads as 0, unless neither can.
+                Some(halves) => {
+                    let text = |a| match a {
+                        Access::ReadWrite => "read/write",
+                        Access::Read => "read-only",
+                        Access::None if halves == [Access::None; 2] => "open bus",
+                        Access::None => "reads 0",
+                    };
+                    json!({ "$7000-$71FF": text(halves[0]), "$7200-$73FF": text(halves[1]) })
+                }
+                None => json!(match s.prg_ram_ctl & 0xC0 {
+                    0x80 => "read/write",
+                    0xC0 => "read-only",
+                    _ => "disabled",
+                }),
+            };
             v["irq"] = json!({
                 "latch": s.irq_latch,
                 "counter": s.irq_counter,
@@ -877,7 +892,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 152 Bandai 74161/32 with one-screen mirroring, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 152 Bandai 74161/32 with one-screen mirroring, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

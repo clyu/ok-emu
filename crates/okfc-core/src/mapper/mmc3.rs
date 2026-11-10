@@ -1,6 +1,6 @@
-//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...); mapper 118: the
-//! TxSROM boards (TLSROM, TKSROM), which take the mirroring from the CHR banks; and mapper
-//! 119: TQROM, which has CHR-RAM besides its CHR-ROM (both below).
+//! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...) and MMC6 (HKROM,
+//! below); mapper 118: the TxSROM boards (TLSROM, TKSROM), which take the mirroring from the
+//! CHR banks; and mapper 119: TQROM, which has CHR-RAM besides its CHR-ROM (both below).
 //!
 //! * $8000-$9FFF: bank select (even) / bank data (odd). Bank registers R0-R1 select 2 KiB CHR
 //!   banks, R2-R5 1 KiB CHR banks, R6-R7 8 KiB PRG banks. Bank select bit 6 swaps the PRG
@@ -26,8 +26,8 @@
 //!
 //! Submapper 4 selects the IRQ behaviour of the MMC3A and NEC chips: an IRQ is raised only
 //! when the counter becomes 0 by decrementing or by a $C001 reload, so a latch of 0 gives one
-//! IRQ instead of one per scanline. Submapper 3 selects Acclaim's MC-ACC (below). Every other
-//! submapper behaves like the Sharp MMC3B/C. MMC6 (submapper 1) and the T9552 boards
+//! IRQ instead of one per scanline. Submapper 3 selects Acclaim's MC-ACC and submapper 1 the
+//! MMC6 (both below). Every other submapper behaves like the Sharp MMC3B/C. The T9552 boards
 //! (submapper 5) are rejected.
 //!
 //! # MC-ACC
@@ -50,6 +50,29 @@
 //! $2006: that fall reloads the counter, and from then on the eighth sprite fall of each line
 //! clocks it, 56 dots after the first, so the IRQ comes one line earlier than an MMC3's would.
 //! The measurements above do not cover this case.
+//!
+//! # MMC6
+//!
+//! The MMC6 (submapper 1, the HKROM board of StarTropics and Zoda's Revenge: StarTropics II)
+//! has the MMC3's registers, but instead of PRG-RAM on the board 1 KiB of RAM inside the chip,
+//! at $7000-$73FF and repeated through $7FFF; $6000-$6FFF is open bus. Its two 512-byte halves
+//! have enables of their own in $A001, and bit 5 of $8000 enables the RAM as a whole:
+//!
+//! * $8000 bit 5: while it is clear, the chip holds $A001 at 0 and ignores writes to it.
+//! * $A001 bits 5 and 4: reads and writes of $7000-$71FF; bits 7 and 6: of $7200-$73FF. A half
+//!   is written only while it can also be read. While neither half can be read, $7000-$7FFF
+//!   is open bus; while one can, the other reads as 0.
+//!
+//! (NESdev wiki, MMC6.) The games write $8000 with bit 5 set and switch $A001 between $30 (the
+//! first half read and written, the second reading 0), $B0 and $F0 around their saves. The
+//! RAM lives with the board and is read and written through the slow path, as the arena maps
+//! memory in 2 KiB pages; the header's PRG-RAM sizes stand for it, and a battery keeps it
+//! ([`super::Mapper::board_nvram`]). At power-on it holds zeros unless a battery keeps it.
+//!
+//! The IRQ follows the Sharp MMC3B/C, as the NES 2.0 submapper list has it for submapper 1;
+//! the NESdev wiki's MMC3 page notes that the MMC6 may raise a single IRQ for a latch of 0, as
+//! the MMC3A does, and that this is still being investigated. The games never load the latch
+//! with 0.
 //!
 //! # TxSROM
 //!
@@ -91,6 +114,9 @@ use crate::ppu::A12Line;
 /// or more. 10 dots tells the two apart on NTSC and PAL alike.
 pub const MIN_LOW_DOTS: u64 = 10;
 
+/// Bytes of RAM inside the MMC6.
+pub const MMC6_RAM_LEN: usize = 0x400;
+
 /// Registers and IRQ state: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mmc3State {
@@ -100,7 +126,8 @@ pub struct Mmc3State {
     pub banks: [u8; 8],
     /// $A000 bit 0: horizontal mirroring.
     pub horizontal: bool,
-    /// $A001: PRG-RAM enable (bit 7) and write protect (bit 6).
+    /// $A001: PRG-RAM enable (bit 7) and write protect (bit 6). On the MMC6, the read and
+    /// write enables of the halves of its RAM (bits 4-7), held at 0 while $8000 bit 5 is clear.
     pub prg_ram_ctl: u8,
     pub irq_latch: u8,
     pub irq_counter: u8,
@@ -135,14 +162,25 @@ impl Mmc3State {
     }
 }
 
+/// The MMC6's RAM.
+#[derive(Debug, Clone)]
+struct Mmc6Ram {
+    bytes: [u8; MMC6_RAM_LEN],
+    /// A battery keeps it while the console is off.
+    battery: bool,
+}
+
 /// MMC3 board.
 #[derive(Debug, Clone)]
 pub struct Mmc3 {
-    /// Number of 8 KiB PRG-ROM banks.
-    prg_banks: usize,
+    /// Number of 8 KiB PRG-ROM banks. This and `prg_ram_len` are `u32`s to leave room for
+    /// `mmc6` without making the struct, the largest variant of [`super::Mapper`], larger:
+    /// see `chr_ram_banks`.
+    prg_banks: u32,
     /// Number of 1 KiB CHR banks.
     chr_banks: usize,
-    prg_ram_len: usize,
+    /// PRG-RAM at $6000-$7FFF in bytes (0 on the MMC6, whose RAM is `mmc6`).
+    prg_ram_len: u32,
     chr: Chr,
     four_screen: bool,
     /// MMC3A / NEC IRQ behaviour (submapper 4).
@@ -161,6 +199,8 @@ pub struct Mmc3 {
     chr_ram_banks: u8,
     /// Mirroring at power-on (from the header).
     initial_horizontal: bool,
+    /// The MMC6 (submapper 1): its RAM; `None` on the other chips.
+    mmc6: Option<Box<Mmc6Ram>>,
     s: Mmc3State,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],
@@ -178,11 +218,10 @@ impl Mmc3 {
         let tqrom = h.mapper == 119;
         // Mappers 118 and 119 have no submappers; these belong to mapper 4.
         let submapper = if h.mapper == 4 { h.submapper } else { 0 };
-        match submapper {
-            1 => return Err(MapperError::Invalid("MMC6 (mapper 4, submapper 1) is not supported")),
-            5 => return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported")),
-            _ => {}
+        if submapper == 5 {
+            return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported"));
         }
+        let mmc6 = submapper == 1;
         if h.prg_rom_size < 0x4000 || !h.prg_rom_size.is_multiple_of(0x2000) {
             return Err(MapperError::Invalid("MMC3 PRG-ROM must be a multiple of 8 KiB (at least 16 KiB)"));
         }
@@ -208,9 +247,10 @@ impl Mmc3 {
         let chr_rom_len = if tqrom { chr.ram_start() } else { chr.len() };
         let initial_horizontal = h.mirroring == Mirroring::Horizontal;
         let mut m = Self {
-            prg_banks: h.prg_rom_size / 0x2000,
+            prg_banks: (h.prg_rom_size / 0x2000) as u32,
             chr_banks: chr_rom_len / 0x400,
-            prg_ram_len: prg_ram_len(cart)?,
+            // The header's PRG-RAM is the MMC6's own.
+            prg_ram_len: if mmc6 { 0 } else { prg_ram_len(cart)? as u32 },
             chr_ram_banks: ((chr.len() - chr_rom_len) / 0x400) as u8,
             chr,
             // Of these boards only TxROM ones (TVROM, TR1ROM) carry RAM for the other two
@@ -221,12 +261,13 @@ impl Mmc3 {
             prescaler: 0,
             txsrom,
             initial_horizontal,
+            mmc6: mmc6.then(|| Box::new(Mmc6Ram { bytes: [0; MMC6_RAM_LEN], battery: h.battery })),
             s: Mmc3State::power_on(initial_horizontal),
             chr_map: [0; 8],
             ciram_a10: 0,
             nt_offsets: [0; 4],
         };
-        m.update_chr();
+        m.power_on();
         Ok(m)
     }
 
@@ -243,6 +284,8 @@ impl Mmc3 {
     pub fn name(&self) -> &'static str {
         if self.acc {
             "MC-ACC"
+        } else if self.is_mmc6() {
+            "MMC6"
         } else if self.txsrom {
             "TxSROM"
         } else if self.is_tqrom() {
@@ -270,6 +313,53 @@ impl Mmc3 {
         if bank >= self.chr_banks { (true, bank - self.chr_banks) } else { (false, bank) }
     }
 
+    /// Is this the MMC6, with RAM of its own at $7000-$7FFF?
+    pub fn is_mmc6(&self) -> bool {
+        self.mmc6.is_some()
+    }
+
+    /// MMC6: what the CPU can do with each half of the RAM, $7000-$71FF and $7200-$73FF
+    /// ([`Access::Read`] if it is read but not written); `None` on the other chips. A half it
+    /// cannot read reads as 0, unless it can read neither.
+    pub fn mmc6_ram_access(&self) -> Option<[Access; 2]> {
+        self.mmc6.as_ref().map(|_| [0, 1].map(|half| self.mmc6_half(half)))
+    }
+
+    /// MMC6: what the CPU can do with half `half` (0 or 1) of the RAM.
+    fn mmc6_half(&self, half: usize) -> Access {
+        // Read enable in the upper bit, write enable in the lower one.
+        match self.s.prg_ram_ctl >> (4 + 2 * half) & 3 {
+            2 => Access::Read,
+            3 => Access::ReadWrite,
+            _ => Access::None,
+        }
+    }
+
+    /// MMC6: the byte of the RAM that a CPU access to `addr` reaches, and what the CPU can do
+    /// with its half; `None` outside $7000-$7FFF and on the other chips.
+    fn mmc6_byte(&self, addr: u16) -> Option<(usize, Access)> {
+        if self.mmc6.is_none() || addr & 0xF000 != 0x7000 {
+            return None;
+        }
+        let off = usize::from(addr) & (MMC6_RAM_LEN - 1);
+        Some((off, self.mmc6_half(off / (MMC6_RAM_LEN / 2))))
+    }
+
+    /// MMC6: the RAM, if a battery keeps it.
+    pub fn nvram(&self) -> &[u8] {
+        match &self.mmc6 {
+            Some(ram) if ram.battery => &ram.bytes,
+            _ => &[],
+        }
+    }
+
+    pub fn nvram_mut(&mut self) -> &mut [u8] {
+        match &mut self.mmc6 {
+            Some(ram) if ram.battery => &mut ram.bytes,
+            _ => &mut [],
+        }
+    }
+
     /// Registers and IRQ state.
     pub fn state(&self) -> &Mmc3State {
         &self.s
@@ -281,10 +371,17 @@ impl Mmc3 {
         self.acc.then_some(self.prescaler)
     }
 
-    /// Power-on register state.
+    /// Power-on register state; the battery keeps the MMC6's RAM.
     pub fn power_on(&mut self) {
         self.s = Mmc3State::power_on(self.initial_horizontal);
         self.prescaler = 0;
+        if let Some(ram) = &mut self.mmc6 {
+            // $8000 bit 5 is clear, which holds $A001 at 0.
+            self.s.prg_ram_ctl = 0;
+            if !ram.battery {
+                ram.bytes.fill(0);
+            }
+        }
         self.update_chr();
     }
 
@@ -292,7 +389,8 @@ impl Mmc3 {
 
     /// PRG bank (8 KiB units) shown in window `slot` (0 = $8000 ... 3 = $E000).
     pub fn prg_bank(&self, slot: usize) -> usize {
-        let last = self.prg_banks - 1;
+        let banks = self.prg_banks as usize;
+        let last = banks - 1;
         let swapped = self.s.bank_select & 0x40 != 0;
         let r6 = usize::from(self.s.banks[6]);
         let r7 = usize::from(self.s.banks[7]);
@@ -302,7 +400,7 @@ impl Mmc3 {
             (1, _) => r7,
             _ => last,
         };
-        bank % self.prg_banks
+        bank % banks
     }
 
     /// Derive the CHR windows and the nametables from the registers.
@@ -348,15 +446,18 @@ impl Mmc3 {
     }
 
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
-        map_prg_ram_with(arena, self.prg_ram_len, self.prg_ram_access())?;
+        map_prg_ram_with(arena, self.prg_ram_len as usize, self.prg_ram_access())?;
         self.map_prg(arena)
     }
 
     /// Re-apply the PRG-ROM windows (`ram` false) or the PRG-RAM mapping (`ram` true) after a
     /// register write.
     fn remap(&self, arena: &mut Arena, ram: bool) {
-        let result =
-            if ram { map_prg_ram_with(arena, self.prg_ram_len, self.prg_ram_access()) } else { self.map_prg(arena) };
+        let result = if ram {
+            map_prg_ram_with(arena, self.prg_ram_len as usize, self.prg_ram_access())
+        } else {
+            self.map_prg(arena)
+        };
         if let Err(e) = result {
             // Only fails if the host refuses to mmap; nothing sensible to recover.
             panic!("MMC3 bank switch failed: {e}");
@@ -371,6 +472,10 @@ impl Mmc3 {
             0x8000 => {
                 let changed = s.bank_select ^ value;
                 s.bank_select = value;
+                if self.mmc6.is_some() && value & 0x20 == 0 {
+                    // The MMC6's RAM disabled: $A001 is held at 0.
+                    s.prg_ram_ctl = 0;
+                }
                 if changed & 0x80 != 0 {
                     self.update_chr();
                 }
@@ -391,6 +496,12 @@ impl Mmc3 {
                 s.horizontal = value & 1 != 0;
                 self.update_nametables();
             }
+            // The MMC6 ignores it while $8000 bit 5 is clear, and maps no memory with it.
+            0xA001 if self.mmc6.is_some() => {
+                if s.bank_select & 0x20 != 0 {
+                    s.prg_ram_ctl = value;
+                }
+            }
             0xA001 => {
                 s.prg_ram_ctl = value;
                 self.remap(arena, true);
@@ -408,8 +519,14 @@ impl Mmc3 {
             }
             0xE001 => s.irq_enabled = true,
             // $6000-$7FFF writes that the page protection rejected (RAM disabled or
-            // write-protected).
-            _ => {}
+            // write-protected), and all of them on the MMC6, whose RAM the arena does not map.
+            _ => {
+                if let Some((off, Access::ReadWrite)) = self.mmc6_byte(addr)
+                    && let Some(ram) = &mut self.mmc6
+                {
+                    ram.bytes[off] = value;
+                }
+            }
         }
     }
 
@@ -429,12 +546,19 @@ impl Mmc3 {
         }
     }
 
-    pub fn cpu_read(&mut self, _addr: u16, _open_bus: u8) -> Option<u8> {
-        None
+    pub fn cpu_read(&mut self, addr: u16, open_bus: u8) -> Option<u8> {
+        self.cpu_peek(addr, open_bus)
     }
 
-    pub fn cpu_peek(&self, _addr: u16, _open_bus: u8) -> Option<u8> {
-        None
+    /// The MMC6's RAM; open bus elsewhere.
+    pub fn cpu_peek(&self, addr: u16, _open_bus: u8) -> Option<u8> {
+        let (off, access) = self.mmc6_byte(addr)?;
+        // Open bus while neither half can be read (read enables: bits 5 and 7).
+        if self.s.prg_ram_ctl & 0xA0 == 0 {
+            return None;
+        }
+        let ram = self.mmc6.as_ref()?;
+        Some(if access == Access::None { 0 } else { ram.bytes[off] })
     }
 
     // ------------------------------------------------------------------ PPU side
@@ -616,7 +740,9 @@ impl Mmc3 {
 
     pub fn snapshot(&self) -> MapperSnapshot {
         let (state, chr_ram) = (self.s.clone(), self.chr.snapshot());
-        if self.acc {
+        if let Some(ram) = &self.mmc6 {
+            MapperSnapshot::Mmc6 { state, ram: ram.bytes.to_vec(), chr_ram }
+        } else if self.acc {
             MapperSnapshot::McAcc { state, prescaler: self.prescaler, chr_ram }
         } else {
             MapperSnapshot::Mmc3 { state, chr_ram }
@@ -624,12 +750,18 @@ impl Mmc3 {
     }
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
-        let (state, prescaler, chr_ram) = match (snap, self.acc) {
-            (MapperSnapshot::Mmc3 { state, chr_ram }, false) => (state, 0, chr_ram),
-            (MapperSnapshot::McAcc { state, prescaler, chr_ram }, true) => (state, *prescaler, chr_ram),
+        let (state, prescaler, ram, chr_ram) = match (snap, self.acc, self.mmc6.is_some()) {
+            (MapperSnapshot::Mmc3 { state, chr_ram }, false, false) => (state, 0, None, chr_ram),
+            (MapperSnapshot::McAcc { state, prescaler, chr_ram }, true, false) => (state, *prescaler, None, chr_ram),
+            (MapperSnapshot::Mmc6 { state, ram, chr_ram }, false, true) if ram.len() == MMC6_RAM_LEN => {
+                (state, 0, Some(ram), chr_ram)
+            }
             _ => return Err(MapperError::StateMismatch),
         };
         self.chr.restore(chr_ram.as_ref())?;
+        if let (Some(ram), Some(board)) = (ram, &mut self.mmc6) {
+            board.bytes.copy_from_slice(ram);
+        }
         self.s = state.clone();
         self.prescaler = prescaler & 7;
         self.update_chr();

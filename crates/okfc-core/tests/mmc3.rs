@@ -2,7 +2,8 @@
 //! and the A12 scanline IRQ, also as the MC-ACC (submapper 3) counts it. The IRQ forecasts
 //! that let the PPU run lazily are checked against a PPU caught up at every dot. Mapper 118
 //! (TxSROM): the nametables that the CHR banks select, also switched while the PPU renders.
-//! Mapper 119 (TQROM): the CHR-RAM or CHR-ROM that each CHR bank selects, likewise.
+//! Mapper 119 (TQROM): the CHR-RAM or CHR-ROM that each CHR bank selects, likewise. The MMC6
+//! (submapper 1): its RAM's halves and enables, battery and save states, and its IRQ.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -156,10 +157,8 @@ fn prg_ram_enable_and_write_protect() {
 
 #[test]
 fn unsupported_submappers_are_rejected() {
-    for sub in [1, 5] {
-        assert!(Mapper::new(&cart(&idle_prg(), sub, 0)).is_err(), "submapper {sub}");
-    }
-    for (sub, name) in [(3, "MC-ACC"), (4, "MMC3")] {
+    assert!(Mapper::new(&cart(&idle_prg(), 5, 0)).is_err());
+    for (sub, name) in [(1, "MMC6"), (3, "MC-ACC"), (4, "MMC3")] {
         assert_eq!(Mapper::new(&cart(&idle_prg(), sub, 0)).unwrap().name(), name, "submapper {sub}");
     }
 }
@@ -406,9 +405,9 @@ fn irq_fires_on_the_expected_scanline() {
     let since = (u32::from(line) * 341 + u32::from(dot)) - (18 * 341 + 325);
     assert!((21..21 + 3 * 8).contains(&since), "line {line} dot {dot}");
 
-    // Latch 0: an IRQ on every line, on the MC-ACC too; latch 1: on every other line. These are
-    // the counts that a test on an MC-ACC cartridge found (241 and about 120).
-    for (sub, latch, irqs) in [(0, 0, 241), (3, 0, 241), (0, 1, 120), (3, 1, 120)] {
+    // Latch 0: an IRQ on every line, on the MC-ACC and the MMC6 too; latch 1: on every other
+    // line. These are the counts that a test on an MC-ACC cartridge found (241 and about 120).
+    for (sub, latch, irqs) in [(0, 0, 241), (3, 0, 241), (1, 0, 241), (0, 1, 120), (3, 1, 120)] {
         let (img, _) = irq_program(sub, 0x08, 0x1E, latch, 0);
         let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
         while nes.frame_count() < 4 {
@@ -1005,4 +1004,143 @@ fn tqrom_mid_frame_switches_render_like_dot_by_dot() {
         assert!(colors(RED) > 1000 && colors(BLUE) > 1000, "{what}: the ROM shows");
         assert!(runs > 100, "{what}: the RAM shows ({runs} runs)");
     }
+}
+
+// ---------------------------------------------------------------------- MMC6
+
+/// [`cart`] as an MMC6 (submapper 1) whose header gives 1 KiB of PRG-NVRAM with the battery,
+/// or of PRG-RAM without it.
+fn mmc6_cart(battery: bool) -> Cartridge {
+    let mut img = image(&idle_prg(), 1, u8::from(battery) << 1);
+    img[10] = if battery { 0x40 } else { 0x04 };
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// Read `addr` with `open_bus` left on the data bus.
+fn read_with_bus(nes: &mut Nes, addr: u16, open_bus: u8) -> u8 {
+    nes.bus.open_bus = open_bus;
+    nes.bus.read_access(addr)
+}
+
+#[test]
+fn mmc6_ram_halves_and_enables() {
+    let mut nes = Nes::new(&mmc6_cart(false)).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (4, "MMC6"));
+    // The RAM is in the chip: no PRG-RAM in the arena, whose pages there take the slow path.
+    assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0);
+    assert_eq!([0x6000, 0x7000, 0x7800].map(|a| nes.bus.arena.access(a)), [Access::None; 3]);
+    // Power-on: $8000 bit 5 is clear, which holds $A001 at 0 and ignores writes to it.
+    write(&mut nes, 0xA001, 0xF0);
+    assert_eq!(read_with_bus(&mut nes, 0x7000, 0x5A), 0x5A, "open bus");
+    // Bit 5 set: both halves read and written.
+    write(&mut nes, 0x8000, 0x20);
+    write(&mut nes, 0xA001, 0xF0);
+    write(&mut nes, 0x7000, 0x11);
+    write(&mut nes, 0x73FF, 0x22);
+    // 1 KiB at $7000-$73FF, repeated through $7FFF; $6000-$6FFF is open bus.
+    assert_eq!([0x7400, 0x7C00, 0x77FF, 0x7FFF].map(|a| nes.bus.read_access(a)), [0x11, 0x11, 0x22, 0x22]);
+    write(&mut nes, 0x7A00, 0x33); // $7200
+    assert_eq!(nes.bus.read_access(0x7200), 0x33);
+    assert_eq!(read_with_bus(&mut nes, 0x6000, 0x5A), 0x5A);
+    write(&mut nes, 0x6000, 0x44);
+    assert!([0x7000, 0x7200, 0x73FF].iter().all(|&a| nes.bus.peek(a) != 0x44), "a $6000 write reached the RAM");
+
+    // $30 (the games' usual value): the first half read and written, the second reads 0 and
+    // takes no writes.
+    write(&mut nes, 0xA001, 0x30);
+    assert_eq!([0x7000, 0x7200, 0x73FF].map(|a| read_with_bus(&mut nes, a, 0x5A)), [0x11, 0, 0]);
+    write(&mut nes, 0x7200, 0x55);
+    write(&mut nes, 0x7001, 0x66);
+    // $B0: the second half read too, but not written.
+    write(&mut nes, 0xA001, 0xB0);
+    assert_eq!([0x7001, 0x7200].map(|a| nes.bus.read_access(a)), [0x66, 0x33]);
+    write(&mut nes, 0x7200, 0x77);
+    assert_eq!(nes.bus.read_access(0x7200), 0x33);
+    // $80: only the second half read; the first reads 0.
+    write(&mut nes, 0xA001, 0x80);
+    assert_eq!([0x7000, 0x7200].map(|a| read_with_bus(&mut nes, a, 0x5A)), [0, 0x33]);
+    // $50: write enables without read enables write nothing, and neither half answers.
+    write(&mut nes, 0xA001, 0x50);
+    write(&mut nes, 0x7000, 0x88);
+    write(&mut nes, 0x7200, 0x88);
+    assert_eq!([0x7000, 0x7200].map(|a| read_with_bus(&mut nes, a, 0x5A)), [0x5A, 0x5A]);
+    assert_eq!(nes.bus.peek(0x7000), nes.bus.open_bus, "the debugger reads what the CPU does");
+    write(&mut nes, 0xA001, 0xF0);
+    assert_eq!([0x7000, 0x7200].map(|a| nes.bus.read_access(a)), [0x11, 0x33]);
+    assert_eq!(nes.bus.peek(0x7200), 0x33);
+
+    // Clearing $8000 bit 5 sets $A001 to 0, which setting it again leaves.
+    write(&mut nes, 0x8000, 0x06);
+    assert_eq!(read_with_bus(&mut nes, 0x7000, 0x5A), 0x5A);
+    write(&mut nes, 0x8000, 0x26);
+    assert_eq!(read_with_bus(&mut nes, 0x7000, 0x5A), 0x5A);
+    let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+    assert_eq!(board.mmc6_ram_access(), Some([Access::None; 2]));
+    write(&mut nes, 0xA001, 0xB0);
+    let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+    assert_eq!(board.mmc6_ram_access(), Some([Access::ReadWrite, Access::Read]));
+    assert_eq!(nes.bus.read_access(0x7000), 0x11);
+    // Bit 5 of $8000 leaves the banks alone: R6 (0) at $8000 in PRG mode 0.
+    assert_eq!(prg_windows(&nes), [0, 1, 6, 7]);
+}
+
+#[test]
+fn mmc6_battery_keeps_the_ram() {
+    let mut nes = Nes::new(&mmc6_cart(true)).unwrap();
+    write(&mut nes, 0x8000, 0x20);
+    write(&mut nes, 0xA001, 0xF0);
+    write(&mut nes, 0x7000, 0x55);
+    write(&mut nes, 0x73FF, 0xAA);
+    let saved = nes.battery_ram();
+    assert_eq!(saved.len(), 0x400);
+    assert_eq!((saved[0], saved[0x3FF]), (0x55, 0xAA));
+    // The power button keeps it, and disables it.
+    nes.power_on();
+    assert_eq!(read_with_bus(&mut nes, 0x7000, 0x01), 0x01);
+    write(&mut nes, 0x8000, 0x20);
+    write(&mut nes, 0xA001, 0x30);
+    assert_eq!(nes.bus.read_access(0x7000), 0x55);
+    // A save file restores it.
+    let mut fresh = Nes::new(&mmc6_cart(true)).unwrap();
+    let mut data = saved.clone();
+    data[1] = 0x42;
+    fresh.load_battery_ram(&data);
+    write(&mut fresh, 0x8000, 0x20);
+    write(&mut fresh, 0xA001, 0xF0);
+    assert_eq!([0x7000, 0x7001, 0x73FF].map(|a| fresh.bus.read_access(a)), [0x55, 0x42, 0xAA]);
+
+    // Without the battery, there is nothing to save, and the power button clears the RAM.
+    let mut nes = Nes::new(&mmc6_cart(false)).unwrap();
+    write(&mut nes, 0x8000, 0x20);
+    write(&mut nes, 0xA001, 0x30);
+    write(&mut nes, 0x7010, 0x5A);
+    assert!(nes.battery_ram().is_empty());
+    nes.power_on();
+    write(&mut nes, 0x8000, 0x20);
+    write(&mut nes, 0xA001, 0x30);
+    assert_eq!(nes.bus.read_access(0x7010), 0);
+}
+
+#[test]
+fn mmc6_save_state_restores_the_ram_and_enables() {
+    let mut nes = Nes::new(&mmc6_cart(true)).unwrap();
+    for (addr, v) in [(0x8000, 0x67), (0x8001, 3), (0xA001, 0xF0), (0x7000, 0x12), (0x7200, 0x34), (0xA001, 0x30)] {
+        write(&mut nes, addr, v);
+    }
+    let state = nes.save_state();
+    let snap = nes.bus.mapper.snapshot();
+    assert!(matches!(&snap, MapperSnapshot::Mmc6 { ram, .. } if ram[0] == 0x12 && ram[0x200] == 0x34), "{snap:?}");
+    for (addr, v) in [(0xA001, 0xF0), (0x7000, 0x56), (0x7200, 0x78), (0x8000, 0x07)] {
+        write(&mut nes, addr, v);
+    }
+    nes.load_state(&state).unwrap();
+    assert_eq!(nes.bus.mapper.snapshot(), snap);
+    assert_eq!([0x7000, 0x7200].map(|a| nes.bus.read_access(a)), [0x12, 0]);
+    write(&mut nes, 0xA001, 0xB0);
+    assert_eq!(nes.bus.read_access(0x7200), 0x34);
+    // The MMC3 and the MMC6 do not take each other's states.
+    let mut mmc3 = Mapper::new(&cart(&idle_prg(), 0, 0)).unwrap();
+    let mut mmc6 = Mapper::new(&mmc6_cart(false)).unwrap();
+    let (mmc3_snap, mmc6_snap) = (mmc3.snapshot(), mmc6.snapshot());
+    assert!(mmc3.restore(&mmc6_snap).is_err() && mmc6.restore(&mmc3_snap).is_err());
 }

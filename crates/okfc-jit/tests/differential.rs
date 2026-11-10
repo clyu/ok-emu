@@ -248,6 +248,15 @@ fn mc_acc_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// [`mmc3_cart`] as an MMC6: NES 2.0 mapper 4, submapper 1, with the battery and 1 KiB of
+/// PRG-NVRAM, the RAM inside the chip.
+fn mmc6_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x42, 0x08, 0x10, 0, 0x40, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// An iNES MMC5 (mapper 5) image (so 64 KiB of PRG-RAM) with 128 KiB of patterned CHR-ROM.
 fn mmc5_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -2670,6 +2679,75 @@ fn x1005_switches_replace_the_running_code() {
         let s = lockstep(&cart, 120, |_| 0, &what);
         assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
     }
+}
+
+/// The MMC6's RAM, which the arena does not map: compiled code reads and writes it through
+/// static and indexed addresses, its mirrors and across the boundary of its halves, while the
+/// NMI handler switches its enables ($A001) and the enable of the whole ($8000 bit 5) under
+/// whatever code it interrupted. Each access faults once and then goes to the board.
+#[test]
+fn mmc6_ram_under_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let main = [
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A,     // E000 SEI CLD LDX #$FF TXS
+        0xA9, 0x20, 0x8D, 0x00, 0x80,     // E005 LDA #$20 STA $8000 ; RAM enabled
+        0xA9, 0xF0, 0x8D, 0x01, 0xA0,     // E00A LDA #$F0 STA $A001 ; both halves read/write
+        0xA9, 0x00, 0x85, 0xF0, 0xA9, 0x72, 0x85, 0xF1, // E00F ($F0) -> $7200
+        0xA9, 0x00, 0x85, 0xF2, 0xA9, 0x7E, 0x85, 0xF3, // E017 ($F2) -> $7E00, a mirror of $7200
+        0x2C, 0x02, 0x20, 0x10, 0xFB,     // E01F BIT $2002 BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB,     // E024 BIT $2002 BPL
+        0xA9, 0x80, 0x8D, 0x00, 0x20,     // E029 LDA #$80 STA $2000 ; NMI on
+        0xA0, 0x00,                       // E02E LDY #0
+        0xEE, 0x00, 0x70,                 // E030 INC $7000
+        0xAD, 0x00, 0x74,                 // E033 LDA $7400          ; its mirror
+        0x99, 0x00, 0x03,                 // E036 STA $0300,Y
+        0xB1, 0xF0,                       // E039 LDA ($F0),Y        ; second half
+        0x18, 0x6D, 0x01, 0x70,           // E03B CLC ADC $7001
+        0x91, 0xF2,                       // E03F STA ($F2),Y        ; second half, mirrored
+        0x99, 0x00, 0x04,                 // E041 STA $0400,Y
+        0x99, 0xFF, 0x71,                 // E044 STA $71FF,Y        ; across the halves
+        0xAD, 0x02, 0x60,                 // E047 LDA $6002          ; open bus
+        0x99, 0x00, 0x05,                 // E04A STA $0500,Y
+        0xC8,                             // E04D INY
+        0x4C, 0x30, 0xE0,                 // E04E JMP $E030
+    ];
+    #[rustfmt::skip]
+    let nmi = [
+        0x48, 0x8A, 0x48,                 // E080 PHA TXA PHA
+        0xE6, 0x10, 0xA5, 0x10,           // E083 INC $10 LDA $10
+        0x29, 0x07, 0xAA,                 // E087 AND #7 TAX
+        0xBD, 0x00, 0xE1, 0x8D, 0x01, 0xA0, // E08A LDA $E100,X STA $A001 ; the halves' enables
+        0xA5, 0x10, 0x4A, 0x4A, 0x4A,     // E090 LDA $10 LSR LSR LSR
+        0x29, 0x03, 0xAA,                 // E095 AND #3 TAX
+        0xBD, 0x08, 0xE1, 0x8D, 0x00, 0x80, // E098 LDA $E108,X STA $8000 ; bit 5 every 8 frames
+        0x68, 0xAA, 0x68, 0x40,           // E09E PLA TAX PLA RTI
+    ];
+    let mut prg = vec![0xEA; 0x10000];
+    let last = 0xE000;
+    prg[last..][..main.len()].copy_from_slice(&main);
+    prg[last + 0x80..][..nmi.len()].copy_from_slice(&nmi);
+    prg[last + 0x100..][..8].copy_from_slice(&[0xF0, 0x30, 0xB0, 0x80, 0x50, 0x00, 0xC0, 0x70]);
+    prg[last + 0x108..][..4].copy_from_slice(&[0x20, 0x26, 0x00, 0x27]);
+    prg[last + 0x1FFA..].copy_from_slice(&[0x80, 0xE0, 0x00, 0xE0, 0xA1, 0xE0]);
+    let cart = mmc6_cart(&prg);
+    let what = "MMC6 RAM under compiled code";
+
+    // The program does what it says: both halves of the RAM written, and the loop runs.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..40 {
+        nes.run_frame();
+    }
+    let okfc_core::mapper::MapperSnapshot::Mmc6 { ram, .. } = nes.bus.mapper.snapshot() else {
+        panic!("{what}: not an MMC6")
+    };
+    assert!(ram[0] != 0 && ram[0x200..].iter().any(|&b| b != 0), "{what}: the loop writes both halves");
+    assert!(nes.bus.peek(0x10) >= 32, "{what}: NMIs through every $8000 value");
+
+    let s = lockstep(&cart, 120, |_| 0, what);
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
 }
 
 /// Mappers 70 and 152 switch the bank at $8000 together with the CHR bank (and on 152 the
