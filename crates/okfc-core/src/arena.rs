@@ -30,8 +30,9 @@
 //!
 //! Each of the 32 guest pages has a mapping target (a region of the backing store, or none
 //! for MMIO) and an access level. Accesses that the page protection forbids (MMIO, mapper
-//! register writes into ROM, disabled PRG-RAM, cheat-patched ROM pages) go through the slow
-//! path: the interpreter checks the attribute table, the JIT relies on the hardware fault.
+//! register writes into ROM, disabled PRG-RAM, writes to [`Region::BoardView`], cheat-patched
+//! ROM pages) go through the slow path: the interpreter checks the attribute table, the JIT
+//! relies on the hardware fault.
 
 use std::io;
 
@@ -65,9 +66,16 @@ pub enum Region {
     PrgRam = 1,
     /// Cartridge PRG-ROM.
     PrgRom = 2,
+    /// What the CPU reads from memory that the board holds itself, laid out as the CPU sees
+    /// it, for memory the arena cannot map as it is: the MMC6's 1 KiB of RAM, repeated through
+    /// $7000-$7FFF, with a half that cannot be read as zeros. The board writes it whenever
+    /// what the CPU would read changes and maps it read-only, so reads take the fast path and
+    /// writes reach the board through the slow one. Save states leave it out, and
+    /// [`Arena::poke`] does not write it.
+    BoardView = 3,
 }
 
-const REGION_COUNT: usize = 3;
+const REGION_COUNT: usize = 4;
 
 /// Access level of a guest page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,6 +144,8 @@ pub struct ArenaLayout {
     pub ram: usize,
     pub prg_ram: usize,
     pub prg_rom: usize,
+    /// [`Region::BoardView`]: 0 on most boards.
+    pub board_view: usize,
 }
 
 /// One copy of the guest address space and the mappings it holds.
@@ -210,7 +220,7 @@ impl Arena {
     /// Create an arena with every guest page unmapped.
     pub fn new(layout: ArenaLayout) -> io::Result<Self> {
         let shift = Self::host_stride_shift()?;
-        let sizes = [pad_to_page(layout.ram), pad_to_page(layout.prg_ram), pad_to_page(layout.prg_rom)];
+        let sizes = [layout.ram, layout.prg_ram, layout.prg_rom, layout.board_view].map(pad_to_page);
         let mut regions = [(0usize, 0usize); REGION_COUNT];
         let mut cursor = 0;
         for (slot, &len) in regions.iter_mut().zip(sizes.iter()) {
@@ -515,13 +525,15 @@ impl Arena {
     }
 
     /// Write to any backed guest address, regardless of page protection (debugger poke).
+    /// False for unbacked addresses, and for [`Region::BoardView`], which shows memory that
+    /// the board holds and that a write there would not reach.
     pub fn poke(&mut self, addr: u16, value: u8) -> bool {
         match self.resolve(addr) {
-            Some((r, off)) => {
+            Some((r, off)) if r != Region::BoardView => {
                 self.region_write(r, off, value);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -573,7 +585,7 @@ mod tests {
     use super::*;
 
     fn arena(prg_rom: usize) -> Arena {
-        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom }).unwrap();
+        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom, board_view: 0 }).unwrap();
         let rom: Vec<u8> = (0..prg_rom).map(|i| (i >> 8) as u8 ^ i as u8).collect();
         a.region_load(Region::PrgRom, &rom);
         for p in 0..4 {
@@ -634,7 +646,7 @@ mod tests {
 
     #[test]
     fn returning_to_a_layout_a_window_holds_is_free() {
-        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0, prg_rom: 0x8000 }).unwrap();
+        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0, prg_rom: 0x8000, board_view: 0 }).unwrap();
         let rom: Vec<u8> = (0..0x8000).map(|i| (i >> 8) as u8).collect();
         a.region_load(Region::PrgRom, &rom);
         // A new layout is built with one call: contiguous pages are coalesced.

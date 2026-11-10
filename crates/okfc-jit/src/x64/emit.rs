@@ -929,7 +929,7 @@ mod tests {
     /// but those to the exit routine may cross or end at a 32-byte boundary.
     #[test]
     fn jumps_stay_inside_32_byte_chunks() {
-        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom: 0x8000 }).unwrap();
+        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom: 0x8000, board_view: 0 }).unwrap();
         for p in 0..4 {
             a.map(p, 1, Region::Ram, 0, PageAccess::ReadWrite).unwrap();
         }

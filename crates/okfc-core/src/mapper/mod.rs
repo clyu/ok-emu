@@ -7,7 +7,9 @@
 //! Division of labour with the arena: the system maps RAM ($0000–$1FFF) and leaves the
 //! register areas ($2000–$5FFF) unmapped; the mapper owns $6000–$FFFF and the PPU pattern
 //! tables. CPU writes that the page protection rejects in the mapper's area (register writes
-//! into ROM, writes to disabled PRG-RAM) arrive at [`Mapper::cpu_write`].
+//! into ROM, writes to disabled PRG-RAM) arrive at [`Mapper::cpu_write`]. Memory that the
+//! board holds itself is read through [`Mapper::cpu_read`], unless the board keeps what the
+//! CPU reads from it in [`Region::BoardView`](crate::arena::Region::BoardView) (the MMC6).
 //!
 //! Some boards care about the CPU write timing: the MMC1 ignores serial writes on the cycle
 //! after another write, so [`Mapper::cpu_write`] says whether the previous CPU bus cycle was a
@@ -529,7 +531,20 @@ impl Mapper {
         }
     }
 
-    /// (Re)apply the CPU-side memory mappings for $6000–$FFFF to the arena.
+    /// Size of the [`BoardView`](crate::arena::Region::BoardView) region in bytes: the MMC6's
+    /// RAM as $7000-$7FFF shows it; 0 on the other boards.
+    pub fn board_view_size(&self) -> usize {
+        match self {
+            Mapper::Mmc3(m) if m.is_mmc6() => mmc3::MMC6_VIEW_LEN,
+            _ => 0,
+        }
+    }
+
+    /// (Re)apply the CPU-side memory mappings for $6000–$FFFF to the arena. A board that
+    /// shows memory of its own through [`BoardView`](crate::arena::Region::BoardView) (the
+    /// MMC6) also fills it again, so the console calls this after whatever changes that memory
+    /// or the registers other than CPU accesses: power-on, reset, loading a state or battery
+    /// data.
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
         dispatch!(self, m => m.apply_mappings(arena))
     }

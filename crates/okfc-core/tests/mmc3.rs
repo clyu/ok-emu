@@ -1026,7 +1026,8 @@ fn read_with_bus(nes: &mut Nes, addr: u16, open_bus: u8) -> u8 {
 fn mmc6_ram_halves_and_enables() {
     let mut nes = Nes::new(&mmc6_cart(false)).unwrap();
     assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (4, "MMC6"));
-    // The RAM is in the chip: no PRG-RAM in the arena, whose pages there take the slow path.
+    // The RAM is in the chip: no PRG-RAM in the arena. Until the CPU can read a half of it,
+    // $7000-$7FFF take the slow path.
     assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0);
     assert_eq!([0x6000, 0x7000, 0x7800].map(|a| nes.bus.arena.access(a)), [Access::None; 3]);
     // Power-on: $8000 bit 5 is clear, which holds $A001 at 0 and ignores writes to it.
@@ -1037,7 +1038,9 @@ fn mmc6_ram_halves_and_enables() {
     write(&mut nes, 0xA001, 0xF0);
     write(&mut nes, 0x7000, 0x11);
     write(&mut nes, 0x73FF, 0x22);
-    // 1 KiB at $7000-$73FF, repeated through $7FFF; $6000-$6FFF is open bus.
+    // 1 KiB at $7000-$73FF, repeated through $7FFF; $6000-$6FFF is open bus. Reads take the
+    // fast path, writes the slow one.
+    assert_eq!([0x6000, 0x7000, 0x7800].map(|a| nes.bus.arena.access(a)), [Access::None, Access::Read, Access::Read]);
     assert_eq!([0x7400, 0x7C00, 0x77FF, 0x7FFF].map(|a| nes.bus.read_access(a)), [0x11, 0x11, 0x22, 0x22]);
     write(&mut nes, 0x7A00, 0x33); // $7200
     assert_eq!(nes.bus.read_access(0x7200), 0x33);
@@ -1082,6 +1085,65 @@ fn mmc6_ram_halves_and_enables() {
     assert_eq!(nes.bus.read_access(0x7000), 0x11);
     // Bit 5 of $8000 leaves the banks alone: R6 (0) at $8000 in PRG mode 0.
     assert_eq!(prg_windows(&nes), [0, 1, 6, 7]);
+}
+
+/// Every read of $6000-$7FFF, with $5A left on the data bus: through the fast path where the
+/// arena maps the address, through the slow path, and by the debugger.
+fn mmc6_reads(nes: &mut Nes) -> [Vec<u8>; 3] {
+    let mut path = |slow| {
+        nes.bus.arena.set_force_slow(slow);
+        (0x6000..0x8000).map(|a| read_with_bus(nes, a, 0x5A)).collect()
+    };
+    let (fast, slow) = (path(false), path(true));
+    nes.bus.arena.set_force_slow(false);
+    nes.bus.open_bus = 0x5A;
+    [fast, slow, (0x6000..0x8000).map(|a| nes.bus.peek(a)).collect()]
+}
+
+#[test]
+fn mmc6_fast_path_reads_what_the_board_holds() {
+    let mut nes = Nes::new(&mmc6_cart(true)).unwrap();
+    let check = |nes: &mut Nes, what: &str| {
+        let [fast, slow, peek] = mmc6_reads(nes);
+        assert!(fast == slow && peek == slow, "{what}: the fast path, the slow path and peek differ");
+    };
+    write(&mut nes, 0x8000, 0x20);
+    write(&mut nes, 0xA001, 0xF0);
+    for i in 0..0x400 {
+        write(&mut nes, 0x7000 + i, (i * 7) as u8 | 1);
+    }
+    for ctl in [0xF0, 0x30, 0xB0, 0x80, 0x20, 0xA0, 0x50, 0x00, 0xC0, 0x70, 0xF0] {
+        write(&mut nes, 0xA001, ctl);
+        // A write to each half, through a mirror.
+        write(&mut nes, 0x7523, ctl ^ 0xFF);
+        write(&mut nes, 0x7F45, ctl ^ 0xFF);
+        check(&mut nes, &format!("$A001 = ${ctl:02X}"));
+    }
+    assert_eq!(nes.bus.read_access(0x7123), 0x0F);
+
+    // The RAM changed by other means than the CPU while a half can be read: battery data, a
+    // state, the power button.
+    write(&mut nes, 0xA001, 0xB0);
+    let state = nes.save_state();
+    nes.load_battery_ram(&[0xEE; 0x400]);
+    check(&mut nes, "battery data loaded");
+    assert_eq!(nes.bus.read_access(0x7E00), 0xEE);
+    nes.load_state(&state).unwrap();
+    check(&mut nes, "state loaded");
+    assert_eq!(nes.bus.read_access(0x7123), 0x0F);
+    let mut plain = Nes::new(&mmc6_cart(false)).unwrap();
+    write(&mut plain, 0x8000, 0x20);
+    write(&mut plain, 0xA001, 0xF0);
+    write(&mut plain, 0x7000, 0x12);
+    plain.power_on();
+    write(&mut plain, 0x8000, 0x20);
+    write(&mut plain, 0xA001, 0xF0);
+    check(&mut plain, "power-on");
+    assert_eq!(plain.bus.read_access(0x7000), 0);
+    // A debugger poke would not reach the board's RAM through the arena, so it writes nothing.
+    assert!(!nes.bus.arena.poke(0x7123, 0x99));
+    check(&mut nes, "poke");
+    assert_eq!(nes.bus.read_access(0x7123), 0x0F);
 }
 
 #[test]

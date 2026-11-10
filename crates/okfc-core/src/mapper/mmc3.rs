@@ -64,10 +64,19 @@
 //!   is open bus; while one can, the other reads as 0.
 //!
 //! (NESdev wiki, MMC6.) The games write $8000 with bit 5 set and switch $A001 between $30 (the
-//! first half read and written, the second reading 0), $B0 and $F0 around their saves. The
-//! RAM lives with the board and is read and written through the slow path, as the arena maps
-//! memory in 2 KiB pages; the header's PRG-RAM sizes stand for it, and a battery keeps it
-//! ([`super::Mapper::board_nvram`]). At power-on it holds zeros unless a battery keeps it.
+//! first half read and written, the second reading 0), $B0 and $F0 around their saves: 48
+//! times in the first three minutes of Zoda's Revenge, in which it read the RAM about 47 times
+//! a frame and wrote it about 10 times.
+//!
+//! The RAM lives with the board: the header's PRG-RAM sizes stand for it, and a battery keeps
+//! it ([`super::Mapper::board_nvram`]). At power-on it holds zeros unless a battery keeps it.
+//! The arena maps memory in 2 KiB pages, which cannot show 1 KiB repeated or a half as zeros,
+//! so the board keeps $7000-$7FFF as the CPU reads it in [`Region::BoardView`] and maps that
+//! read-only while a half can be read: reads take the fast path, and writes reach the board,
+//! which updates both. It fills the view again when the read enables change and in
+//! [`Mmc3::apply_mappings`]; while neither half can be read, the slow path gives the open bus.
+//! In those three minutes, reading the view took 4% fewer cycles than reading the RAM through
+//! the slow path, which leaves compiled code at every access.
 //!
 //! The IRQ follows the Sharp MMC3B/C, as the NES 2.0 submapper list has it for submapper 1;
 //! the NESdev wiki's MMC3 page notes that the MMC6 may raise a single IRQ for a latch of 0, as
@@ -99,7 +108,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
+use super::common::{Chr, PAGES_PER_8K, PRG_RAM_PAGE, PRG_ROM_PAGE, map_prg_ram_with, prg_ram_len};
 use super::{A12Forecast, ChrView, MapperError, MapperSnapshot, Nametable, ciram_nametable};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
@@ -116,6 +125,9 @@ pub const MIN_LOW_DOTS: u64 = 10;
 
 /// Bytes of RAM inside the MMC6.
 pub const MMC6_RAM_LEN: usize = 0x400;
+
+/// Bytes of the MMC6's [`Region::BoardView`]: $7000-$7FFF, which shows the RAM four times.
+pub const MMC6_VIEW_LEN: usize = 0x1000;
 
 /// Registers and IRQ state: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,19 +457,57 @@ impl Mmc3 {
         Ok(())
     }
 
+    /// Map $6000-$7FFF: the PRG-RAM, or on the MMC6 nothing at $6000-$6FFF and the view of
+    /// its RAM at $7000-$7FFF while the CPU can read a half of it.
+    fn map_prg_ram(&self, arena: &mut Arena) -> io::Result<()> {
+        if self.mmc6.is_none() {
+            return map_prg_ram_with(arena, self.prg_ram_len as usize, self.prg_ram_access());
+        }
+        arena.unmap(PRG_RAM_PAGE, 2)?;
+        // Read enables: bits 5 and 7.
+        if self.s.prg_ram_ctl & 0xA0 == 0 {
+            arena.unmap(PRG_RAM_PAGE + 2, 2)
+        } else {
+            arena.map(PRG_RAM_PAGE + 2, 2, Region::BoardView, 0, Access::Read)
+        }
+    }
+
+    /// MMC6: write what reads of $7000-$7FFF return while the CPU can read a half of the RAM
+    /// to [`Region::BoardView`]: the RAM four times over, with a half it cannot read as zeros.
+    fn fill_view(&self, arena: &mut Arena) {
+        let Some(ram) = &self.mmc6 else { return };
+        for (off, &byte) in ram.bytes.iter().enumerate() {
+            let v = if self.mmc6_half(off / (MMC6_RAM_LEN / 2)) == Access::None { 0 } else { byte };
+            for at in (off..MMC6_VIEW_LEN).step_by(MMC6_RAM_LEN) {
+                arena.region_write(Region::BoardView, at, v);
+            }
+        }
+    }
+
+    /// MMC6: write the enables of the halves of the RAM ($A001), and show the CPU what it now
+    /// reads. Writes take the slow path whatever the write enables say.
+    fn set_mmc6_ctl(&mut self, arena: &mut Arena, value: u8) {
+        let changed = self.s.prg_ram_ctl ^ value;
+        self.s.prg_ram_ctl = value;
+        if changed & 0xA0 != 0 {
+            self.fill_view(arena);
+            self.remap(arena, true);
+        }
+    }
+
+    /// Map $6000-$FFFF from the registers. On the MMC6 also fill the view of the RAM: power-on
+    /// and loading a state or battery data change the RAM or its read enables without a CPU
+    /// write.
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
-        map_prg_ram_with(arena, self.prg_ram_len as usize, self.prg_ram_access())?;
+        self.fill_view(arena);
+        self.map_prg_ram(arena)?;
         self.map_prg(arena)
     }
 
     /// Re-apply the PRG-ROM windows (`ram` false) or the PRG-RAM mapping (`ram` true) after a
     /// register write.
     fn remap(&self, arena: &mut Arena, ram: bool) {
-        let result = if ram {
-            map_prg_ram_with(arena, self.prg_ram_len as usize, self.prg_ram_access())
-        } else {
-            self.map_prg(arena)
-        };
+        let result = if ram { self.map_prg_ram(arena) } else { self.map_prg(arena) };
         if let Err(e) = result {
             // Only fails if the host refuses to mmap; nothing sensible to recover.
             panic!("MMC3 bank switch failed: {e}");
@@ -472,15 +522,15 @@ impl Mmc3 {
             0x8000 => {
                 let changed = s.bank_select ^ value;
                 s.bank_select = value;
-                if self.mmc6.is_some() && value & 0x20 == 0 {
-                    // The MMC6's RAM disabled: $A001 is held at 0.
-                    s.prg_ram_ctl = 0;
-                }
                 if changed & 0x80 != 0 {
                     self.update_chr();
                 }
                 if changed & 0x40 != 0 {
                     self.remap(arena, false);
+                }
+                if self.mmc6.is_some() && value & 0x20 == 0 {
+                    // The MMC6's RAM disabled: $A001 is held at 0.
+                    self.set_mmc6_ctl(arena, 0);
                 }
             }
             0x8001 => {
@@ -496,10 +546,10 @@ impl Mmc3 {
                 s.horizontal = value & 1 != 0;
                 self.update_nametables();
             }
-            // The MMC6 ignores it while $8000 bit 5 is clear, and maps no memory with it.
+            // The MMC6 ignores it while $8000 bit 5 is clear.
             0xA001 if self.mmc6.is_some() => {
                 if s.bank_select & 0x20 != 0 {
-                    s.prg_ram_ctl = value;
+                    self.set_mmc6_ctl(arena, value);
                 }
             }
             0xA001 => {
@@ -519,12 +569,17 @@ impl Mmc3 {
             }
             0xE001 => s.irq_enabled = true,
             // $6000-$7FFF writes that the page protection rejected (RAM disabled or
-            // write-protected), and all of them on the MMC6, whose RAM the arena does not map.
+            // write-protected), and all of them on the MMC6, whose RAM the arena shows
+            // read-only.
             _ => {
                 if let Some((off, Access::ReadWrite)) = self.mmc6_byte(addr)
                     && let Some(ram) = &mut self.mmc6
                 {
                     ram.bytes[off] = value;
+                    // A half the CPU writes it also reads.
+                    for at in (off..MMC6_VIEW_LEN).step_by(MMC6_RAM_LEN) {
+                        arena.region_write(Region::BoardView, at, value);
+                    }
                 }
             }
         }

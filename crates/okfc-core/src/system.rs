@@ -757,6 +757,7 @@ impl Nes {
             ram: RAM_SIZE,
             prg_ram: mapper.prg_ram_size(cart.header.total_prg_ram()),
             prg_rom: cart.prg_rom.len(),
+            board_view: mapper.board_view_size(),
         })?;
         arena.region_load(Region::PrgRom, &cart.prg_rom);
         let region = config.region.unwrap_or_else(|| ConsoleRegion::from_timing(cart.header.timing));
@@ -831,6 +832,9 @@ impl Nes {
         for (dst, &v) in b.mapper.board_nvram_mut().iter_mut().zip(rest) {
             *dst = v;
         }
+        // The arena may show that memory too (the MMC6's RAM).
+        // Only fails if the host refuses to mmap; nothing sensible to recover.
+        b.mapper.apply_mappings(&mut b.arena).expect("remapping the cartridge after loading its battery failed");
     }
 
     /// Replace the active Game Genie patches (addresses must be $8000–$FFFF).

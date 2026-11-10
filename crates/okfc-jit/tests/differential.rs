@@ -2681,10 +2681,12 @@ fn x1005_switches_replace_the_running_code() {
     }
 }
 
-/// The MMC6's RAM, which the arena does not map: compiled code reads and writes it through
-/// static and indexed addresses, its mirrors and across the boundary of its halves, while the
-/// NMI handler switches its enables ($A001) and the enable of the whole ($8000 bit 5) under
-/// whatever code it interrupted. Each access faults once and then goes to the board.
+/// The MMC6's RAM, which the arena shows read-only while the CPU can read a half of it (a
+/// view the board fills): compiled code reads and writes it through static and indexed
+/// addresses, its mirrors and across the boundary of its halves, while the NMI handler switches
+/// its enables ($A001) and the enable of the whole ($8000 bit 5) under whatever code it
+/// interrupted. Reads find the view, a view with a half of zeros or nothing (the board's open
+/// bus), and writes fault and go to the board.
 #[test]
 fn mmc6_ram_under_compiled_code() {
     if !Jit::supported() {

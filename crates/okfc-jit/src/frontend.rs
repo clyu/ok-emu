@@ -375,7 +375,7 @@ mod tests {
     use okfc_core::arena::{Access as PageAccess, ArenaLayout};
 
     fn arena_with(code_at: u16, code: &[u8]) -> Arena {
-        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom: 0x8000 }).unwrap();
+        let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom: 0x8000, board_view: 0 }).unwrap();
         for p in 0..4 {
             a.map(p, 1, Region::Ram, 0, PageAccess::ReadWrite).unwrap();
         }
