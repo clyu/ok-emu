@@ -21,6 +21,11 @@ failed and the exit status again, for a reader that keeps only the end of the ou
 it: the failures' details come after the steps' results, and a pipeline's status is its last
 command's.
 
+It also compares the working tree (every file git does not ignore, except patches/, which no
+step reads) as it was when the check started with the tree at its end. If a file changed in
+between, the results cover neither version: the summary names the files, says to run the check
+again, and the exit status is 1 even when every step passed.
+
 Why it runs this way:
   * The tests take minutes. Run by hand through grep, tail or head, they showed too little
     (only counts, or a line that matched without the message under it), and were run again,
@@ -31,6 +36,10 @@ Why it runs this way:
   * libtest captures what passing tests print, so a test that returns early because its ROMs
     or a Vulkan device are missing ("skipping: ...") looks like one that checked something.
     --show-output keeps that output in the log, from which the summary lists them.
+  * Files edited while a step runs end up in some steps and not in others, and the results
+    then read as the check of a tree that never existed. The changed files are named so that
+    the reader can tell an edit that matters from one that does not (a document), at the cost
+    of running again after the second kind too.
   * The release profile turns off overflow checks and debug assertions: an integer overflow
     that panics in the dev profile wraps there, and a test can pass in release that fails in
     dev (two of okfc-core's did). test-dev runs the tests in the dev profile; test runs them
@@ -38,6 +47,7 @@ Why it runs this way:
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shlex
@@ -77,6 +87,39 @@ RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) igno
 FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$")
 SECTION = re.compile(r"^---- (\S+) stdout ----$")
 FMT_DIFF = re.compile(r"^Diff in (\S+?)(?::| at line )(\d+):?$")
+
+
+def tree_state():
+    """File name -> digest of its content (None if it cannot be read) for the working tree."""
+    listing = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    state = {}
+    for raw in listing.split(b"\0"):
+        name = os.fsdecode(raw)
+        if not name or name.startswith("patches/"):
+            continue
+        try:
+            state[name] = hashlib.sha1((ROOT / name).read_bytes()).hexdigest()
+        except OSError:  # in the index but deleted, or a directory (a submodule)
+            state[name] = None
+    return state
+
+
+def changed_files(before, after):
+    """The files that differ between two tree_state() results, each with what happened to it."""
+    out = []
+    for name in sorted(before.keys() | after.keys()):
+        if before.get(name) == after.get(name):
+            continue
+        if name not in before or before[name] is None:
+            out.append(f"{name} (added)")
+        elif name not in after or after[name] is None:
+            out.append(f"{name} (removed)")
+        else:
+            out.append(f"{name} (edited)")
+    return out
 
 
 def count(n, what):
@@ -231,6 +274,7 @@ def main():
         parser.error(f"--steps takes some of {','.join(COMMANDS)}")
 
     log_dir.mkdir(parents=True, exist_ok=True)
+    tree_before = tree_state()
     env = {**os.environ, "CARGO_TERM_COLOR": "never"}
     failed, sections = [], []
     for step in steps:
@@ -290,8 +334,17 @@ def main():
     for step, details in sections:
         print(f"\n{step}:")
         print("\n".join(details))
-    exit_status = 1 if failed else 0
+    changed = changed_files(tree_before, tree_state())
+    if changed:
+        shown = changed[:MAX_DIAGNOSTICS]
+        more = len(changed) - len(shown)
+        print("\nSTOP: the working tree changed while the check ran, so its results cover neither"
+              " the tree it started with nor the one it ended with; run it again:")
+        print("\n".join(f"  {c}" for c in shown) + (f"\n  ({more} more)" if more else ""))
+    exit_status = 1 if failed or changed else 0
     outcome = f"FAILED: {', '.join(failed)}" if failed else "all steps ok"
+    if changed:
+        outcome += f"; {count(len(changed), 'file')} changed during the run, so run it again"
     print(f"\nfull-check: {outcome}; exit status {exit_status}")
     return exit_status
 
