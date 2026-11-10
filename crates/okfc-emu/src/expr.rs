@@ -207,7 +207,12 @@ impl Parser {
                     "P" => Reg::P,
                     "PC" => Reg::Pc,
                     "CYC" | "CYCLES" => Reg::Cycles,
-                    _ => return Err(format!("unknown name '{id}'")),
+                    _ => {
+                        return Err(format!(
+                            "unknown name '{id}': a condition sees the registers A X Y S P PC CYCLES and memory \
+                             [addr], not the address or value of the access that stops a breakpoint"
+                        ));
+                    }
                 };
                 Ok(Node::Reg(r))
             }
@@ -294,5 +299,15 @@ mod tests {
         assert!(Expr::parse("A ==").is_err());
         assert!(Expr::parse("Q == 1").is_err());
         assert!(Expr::parse("[1").is_err());
+    }
+
+    #[test]
+    fn unknown_name_lists_the_names_a_condition_can_use() {
+        // `value` is what a stop reports for a write, which a condition cannot see.
+        let err = Expr::parse("value == 0").err().unwrap();
+        assert!(err.starts_with("unknown name 'VALUE'"), "{err}");
+        for name in ["A X Y S P PC CYCLES", "[addr]"] {
+            assert!(err.contains(name), "{err}");
+        }
     }
 }
