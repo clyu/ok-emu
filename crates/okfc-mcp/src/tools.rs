@@ -9,6 +9,7 @@ use okfc_core::apu::vrc7::Operator;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
 use okfc_core::mapper::fme7::{self, LowWindow};
+use okfc_core::mapper::g101;
 use okfc_core::mapper::h3001;
 use okfc_core::mapper::mmc5::PrgWindow;
 use okfc_core::mapper::ss88006;
@@ -629,6 +630,16 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "asserted": s.irq_pending,
             });
         }
+        Mapper::G101(x) => {
+            let s = x.state();
+            // 8 KiB banks shown at $8000, $A000, $C000 and $E000; $9000 bit 1 says whether
+            // register $8000 switches $C000 rather than $8000 (never on Major League's board,
+            // which ignores $9000).
+            v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
+            v["prg_swapped"] = json!(s.control & g101::PRG_SWAP != 0);
+            v["chr_registers"] = json!(s.chr_banks.map(hex8));
+            v["chr_banks"] = json!((0..8).map(|w| x.chr_bank(w)).collect::<Vec<_>>());
+        }
         Mapper::Ss88006(x) => {
             let s = x.state();
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000, and 1 KiB banks at PPU
@@ -846,7 +857,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 185 CNROM with CHR enable, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 185 CNROM with CHR enable, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

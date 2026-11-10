@@ -86,6 +86,7 @@ pub mod cnrom;
 pub mod common;
 pub mod eeprom;
 pub mod fme7;
+pub mod g101;
 pub mod gxrom;
 pub mod h3001;
 pub mod irem74161;
@@ -124,6 +125,7 @@ pub use axrom::Axrom;
 pub use bandai::Bandai;
 pub use cnrom::Cnrom;
 pub use fme7::Fme7;
+pub use g101::G101;
 pub use gxrom::Gxrom;
 pub use h3001::H3001;
 pub use irem74161::Irem74161;
@@ -239,6 +241,7 @@ pub enum MapperSnapshot {
     J87 { bank: u32, chr_ram: Option<Vec<u8>> },
     Ss88006 { state: ss88006::Ss88006State, chr_ram: Option<Vec<u8>> },
     Cnrom185 { chip_select: u8, masked_reads: u8 },
+    G101 { state: g101::G101State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -396,6 +399,8 @@ pub enum Mapper {
     Namco175(Namco175),
     J87(J87),
     Ss88006(Ss88006),
+    /// Major League's board (submapper 1) too.
+    G101(G101),
 }
 
 macro_rules! dispatch {
@@ -426,6 +431,7 @@ macro_rules! dispatch {
             Mapper::Namco175($m) => $body,
             Mapper::J87($m) => $body,
             Mapper::Ss88006($m) => $body,
+            Mapper::G101($m) => $body,
         }
     };
 }
@@ -447,6 +453,7 @@ impl Mapper {
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             21 | 22 | 23 | 25 => Ok(Mapper::Vrc4(Vrc4::new(cart)?)),
             24 | 26 => Ok(Mapper::Vrc6(Vrc6::new(cart)?)),
+            32 => Ok(Mapper::G101(G101::new(cart)?)),
             33 | 48 => Ok(Mapper::Tc0190(Tc0190::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
             66 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
@@ -699,6 +706,7 @@ impl Mapper {
             Mapper::Namco175(m) => m.write_reaches_ppu(addr, value),
             Mapper::J87(m) => m.write_reaches_ppu(addr),
             Mapper::Ss88006(m) => m.write_reaches_ppu(addr),
+            Mapper::G101(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
