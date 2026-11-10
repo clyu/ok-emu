@@ -45,6 +45,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (73, 8, 0x43addb5f5ec6ac6a),     // Vrc3
     (75, 8, 0x987468c2d70edbd5),     // Vrc1
     (78, 3, 0x7537b818c45f17bd),     // Irem74161
+    (80, 143, 0x931ecea6e0e79946),   // X1005
     (85, 136, 0xcb6bb55913a82e43),   // Vrc7
     (87, 3, 0xa0871f18dce71114),     // J87
     (88, 11, 0x8ab6aae5f6f6703e),    // Namco108
@@ -52,6 +53,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (119, 8214, 0xf5729b6ea6197dc4), // Mmc3
     (185, 3, 0xb1da1318e6b70b04),    // Cnrom185
     (206, 11, 0x8ab6aae5f6f6703e),   // Namco108
+    (207, 143, 0x931ecea6e0e79946),  // X1005
     (210, 14, 0x5def53b532a6fe8a),   // Namco175
 ];
 

@@ -109,6 +109,7 @@ pub mod vrc4;
 pub mod vrc6;
 pub mod vrc7;
 pub mod vrc_irq;
+pub mod x1005;
 
 use std::io;
 use std::ops::Range;
@@ -147,6 +148,7 @@ pub use vrc3::Vrc3;
 pub use vrc4::Vrc4;
 pub use vrc6::Vrc6;
 pub use vrc7::Vrc7;
+pub use x1005::X1005;
 
 /// Mapper construction / restore errors.
 #[derive(Debug, Error)]
@@ -242,6 +244,7 @@ pub enum MapperSnapshot {
     Ss88006 { state: ss88006::Ss88006State, chr_ram: Option<Vec<u8>> },
     Cnrom185 { chip_select: u8, masked_reads: u8 },
     G101 { state: g101::G101State, chr_ram: Option<Vec<u8>> },
+    X1005 { state: x1005::X1005State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -401,6 +404,8 @@ pub enum Mapper {
     Ss88006(Ss88006),
     /// Major League's board (submapper 1) too.
     G101(G101),
+    /// Mapper 207 too.
+    X1005(X1005),
 }
 
 macro_rules! dispatch {
@@ -432,6 +437,7 @@ macro_rules! dispatch {
             Mapper::J87($m) => $body,
             Mapper::Ss88006($m) => $body,
             Mapper::G101($m) => $body,
+            Mapper::X1005($m) => $body,
         }
     };
 }
@@ -462,6 +468,7 @@ impl Mapper {
             73 => Ok(Mapper::Vrc3(Vrc3::new(cart)?)),
             75 => Ok(Mapper::Vrc1(Vrc1::new(cart)?)),
             78 => Ok(Mapper::Irem74161(Irem74161::new(cart)?)),
+            80 | 207 => Ok(Mapper::X1005(X1005::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
@@ -499,12 +506,13 @@ impl Mapper {
 
     /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
     /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
-    /// boards the header's PRG-NVRAM is the EEPROM, and there is no PRG-RAM. The Namco 340 and
-    /// mapper 87 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// boards the header's PRG-NVRAM is the EEPROM, and on the Taito X1-005 the RAM inside the
+    /// chip, and there is no PRG-RAM. The Namco 340 and mapper 87 have none either, whatever the
+    /// header says (iNES 1.0 headers give 8 KiB).
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
             Mapper::Mmc5(m) => m.prg_ram_size(),
-            Mapper::Bandai(_) => 0,
+            Mapper::Bandai(_) | Mapper::X1005(_) => 0,
             Mapper::Namco175(m) => m.prg_ram_size(),
             Mapper::J87(m) => m.prg_ram_size(),
             _ => header_total,
@@ -607,8 +615,8 @@ impl Mapper {
     }
 
     /// Where nametable `table` lives: `table` is 0-3, or the PPU address shifted right by 10,
-    /// of which most boards decode only bits 0-1. TxSROM boards (mapper 118) also decode bit 2,
-    /// PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF.
+    /// of which most boards decode only bits 0-1. TxSROM boards (mapper 118) and mapper 207 also
+    /// decode bit 2, PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF.
     #[inline]
     pub fn nametable(&self, table: u16) -> Nametable {
         match self {
@@ -617,6 +625,7 @@ impl Mapper {
             Mapper::Namco163(m) => m.nametable(table),
             Mapper::Vrc6(m) => m.nametable(table),
             Mapper::Sunsoft4(m) => m.nametable(table),
+            Mapper::X1005(m) => m.nametable(table),
             _ => ciram_nametable(self.mirroring(), table),
         }
     }
@@ -643,6 +652,7 @@ impl Mapper {
             Mapper::Namco163(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
             Mapper::Vrc6(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
             Mapper::Sunsoft4(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
+            Mapper::X1005(m) => m.ciram_offsets(),
             _ => {
                 let mirroring = self.mirroring();
                 std::array::from_fn(|t| offset(ciram_nametable(mirroring, t as u16)))
@@ -707,6 +717,7 @@ impl Mapper {
             Mapper::J87(m) => m.write_reaches_ppu(addr),
             Mapper::Ss88006(m) => m.write_reaches_ppu(addr),
             Mapper::G101(m) => m.write_reaches_ppu(addr),
+            Mapper::X1005(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -933,12 +944,13 @@ impl Mapper {
     }
 
     /// Non-volatile memory of the board outside the PRG-RAM region (the serial EEPROM of
-    /// Bandai FCG boards, the battery-backed chip RAM of the Namco 163): battery data like
-    /// battery-backed PRG-RAM.
+    /// Bandai FCG boards, the battery-backed chip RAM of the Namco 163 and the Taito X1-005):
+    /// battery data like battery-backed PRG-RAM.
     pub fn board_nvram(&self) -> &[u8] {
         match self {
             Mapper::Bandai(m) => m.eeprom().map_or(&[], |e| e.memory()),
             Mapper::Namco163(m) => m.nvram(),
+            Mapper::X1005(m) => m.nvram(),
             _ => &[],
         }
     }
@@ -948,6 +960,7 @@ impl Mapper {
         match self {
             Mapper::Bandai(m) => m.eeprom_mut().map_or(&mut [], |e| e.memory_mut()),
             Mapper::Namco163(m) => m.nvram_mut(),
+            Mapper::X1005(m) => m.nvram_mut(),
             _ => &mut [],
         }
     }
@@ -959,8 +972,8 @@ impl Mapper {
         match self {
             Mapper::Mmc1(m) => m.battery_prg_ram(nvram),
             Mapper::Mmc5(m) => m.battery_prg_ram(),
-            // The header's PRG-NVRAM is the EEPROM ([`Mapper::board_nvram`]).
-            Mapper::Bandai(_) => 0..0,
+            // The header's PRG-NVRAM is the EEPROM or the chip's RAM ([`Mapper::board_nvram`]).
+            Mapper::Bandai(_) | Mapper::X1005(_) => 0..0,
             // These have no PRG-RAM ([`Mapper::prg_ram_size`]).
             Mapper::Namco175(m) if m.is_340() => 0..0,
             Mapper::J87(_) => 0..0,
