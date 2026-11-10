@@ -39,6 +39,9 @@
 //! The MMC2 and MMC4 switch CHR banks on pattern reads themselves ([`Mmc2::ppu_read`]), so the
 //! PPU reads their pattern tables through the board, fetch by fetch.
 //!
+//! Mapper 185 images without a submapper turn their CHR-ROM on after the first reads of
+//! $2007, which the PPU reports ([`Mapper::ppu_data_read`]).
+//!
 //! # Adding a board
 //!
 //! Besides its module, and a variant at the end of [`Mapper`] and of [`MapperSnapshot`] (see
@@ -204,6 +207,8 @@ fn deprecation(mapper: u16) -> Option<&'static str> {
 ///
 /// Save states store the variant index, then the fields of its state in order without their
 /// names; `tests/savestate_format.rs` pins that encoding.
+///
+/// `Cnrom185` is mapper 185 on [`Cnrom`], which has CHR-ROM only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
@@ -233,6 +238,7 @@ pub enum MapperSnapshot {
     Namco175 { state: namco175::Namco175State, chr_ram: Option<Vec<u8>> },
     J87 { bank: u32, chr_ram: Option<Vec<u8>> },
     Ss88006 { state: ss88006::Ss88006State, chr_ram: Option<Vec<u8>> },
+    Cnrom185 { chip_select: u8, masked_reads: u8 },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -360,6 +366,7 @@ pub enum Mapper {
     /// The MMC4 too.
     Mmc2(Mmc2),
     Uxrom(Uxrom),
+    /// Mapper 185 too.
     Cnrom(Cnrom),
     Axrom(Axrom),
     Gxrom(Gxrom),
@@ -430,7 +437,7 @@ impl Mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
             1 => Ok(Mapper::Mmc1(Mmc1::new(cart)?)),
             2 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
-            3 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
+            3 | 185 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
@@ -472,11 +479,14 @@ impl Mapper {
         dispatch!(self, m => m.power_on())
     }
 
-    /// The console's reset button. Only boards that notice it (MMC5) reset registers; the
-    /// caller re-applies the mappings.
+    /// The console's reset button. Only boards that notice it reset registers (MMC5), or
+    /// what stands for them (mapper 185 without a submapper); the caller re-applies the
+    /// mappings.
     pub fn reset(&mut self) {
-        if let Mapper::Mmc5(m) = self {
-            m.reset();
+        match self {
+            Mapper::Mmc5(m) => m.reset(),
+            Mapper::Cnrom(m) => m.reset(),
+            _ => {}
         }
     }
 
@@ -527,10 +537,11 @@ impl Mapper {
 
     /// The pattern tables as currently banked, for reading without a dispatch per fetch.
     ///
-    /// It stays valid until the CPU next writes to the board: pattern reads of these boards
-    /// have no side effects, and their CHR banks only change on CPU writes (A12 only clocks
-    /// the MMC3's IRQ counter). The batched scanline renderer, during which the CPU does not
-    /// run, relies on this. The MMC5, whose banks depend on what is fetched, renders through
+    /// It stays valid until the CPU next writes to the board, or reads $2007 on mapper 185
+    /// without a submapper ([`Mapper::ppu_data_read`]): pattern reads of these boards have no
+    /// side effects, and their CHR banks only change on CPU writes (A12 only clocks the MMC3's
+    /// IRQ counter). The batched scanline renderer, during which the CPU does not run, relies
+    /// on this. The MMC5, whose banks depend on what is fetched, renders through
     /// its own fetch functions instead; for it this is the view of $2007 accesses. So do the
     /// MMC2 and MMC4, whose pattern reads switch banks; for them it is only valid until the
     /// next one. The Namco 163 renders through [`Mapper::paged_view`] while CIRAM shows in its
@@ -715,6 +726,15 @@ impl Mapper {
     pub fn ppu_register_write(&mut self, addr: u16, value: u8) {
         if let Mapper::Mmc5(m) = self {
             m.ppu_register_write(addr, value);
+        }
+    }
+
+    /// The CPU reads $2007, and the PPU has read its memory for it. Mapper 185 images without
+    /// a submapper count these reads ([`Cnrom::ppu_data_read`]).
+    #[inline]
+    pub fn ppu_data_read(&mut self) {
+        if let Mapper::Cnrom(m) = self {
+            m.ppu_data_read();
         }
     }
 

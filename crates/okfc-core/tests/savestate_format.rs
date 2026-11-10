@@ -49,6 +49,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (88, 11, 0x8ab6aae5f6f6703e),    // Namco108
     (118, 20, 0x1ff809801bd60c17),   // Mmc3
     (119, 8214, 0xf5729b6ea6197dc4), // Mmc3
+    (185, 3, 0xb1da1318e6b70b04),    // Cnrom185
     (206, 11, 0x8ab6aae5f6f6703e),   // Namco108
     (210, 14, 0x5def53b532a6fe8a),   // Namco175
 ];

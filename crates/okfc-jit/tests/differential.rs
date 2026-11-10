@@ -188,6 +188,16 @@ fn cnrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 185 image (CNROM whose latch bits 0-1 are the CHR-ROM's chip selects)
+/// with 8 KiB of patterned CHR-ROM.
+fn cnrom185_cart(prg: &[u8], submapper: u8) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 1, 0x91, 0xB8, submapper << 4, 0, 0, 0];
+    img.extend_from_slice(&[0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x2000u32).map(|i| (i * 7 + (i >> 4)) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 GxROM (mapper 66) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks).
 fn gxrom_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x21, 0x48, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -701,6 +711,84 @@ fn gxrom_switches_replace_the_running_code() {
 
     let s = lockstep(&cart, 120, |_| 0, "GxROM switches under running code");
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
+/// Mapper 185: the main loop writes the CHR-ROM's chip selects through a fastmem store
+/// (`STA ($F0),Y`) while the background renders, and the NMI handler latches the next value
+/// with a static store and reads PPU $1F20 through $2007 into $0300 plus that value: open bus
+/// while the CHR-ROM is off. Without a submapper, the handler's first two reads see no
+/// CHR-ROM and the later ones do.
+#[test]
+fn cnrom185_chip_selects_and_ppudata_reads_match_interpreter() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA9, 0x00, 0x85, 0xF0,       // LDA #$00 / STA $F0
+        0xA9, 0xFF, 0x85, 0xF1,       // LDA #$FF / STA $F1   ; ($F0) -> table at $FF00
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL *-3
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL *-3
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        code.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // LDA #$80 / STA $2000 ; NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0xA0, 0x00,                   // LDY #$00
+    ]);
+    let [main_lo, main_hi] = (0x8000 + code.len() as u16).to_le_bytes();
+    #[rustfmt::skip]
+    code.extend([
+        0x98, 0x18, 0x69, 0x05, 0x29, 0x03, 0xA8, // TYA CLC ADC #5 AND #3 TAY
+        0xB1, 0xF0,                   // LDA ($F0),Y
+        0x91, 0xF0,                   // STA ($F0),Y        ; chip select Y
+        0xEE, 0x10, 0x03,             // INC $0310
+        0x4C, main_lo, main_hi,       // JMP main
+    ]);
+    let nmi = 0x8000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, 0x8A, 0x48,             // PHA TXA PHA
+        0xEE, 0x00, 0x04,             // INC $0400
+        0xAD, 0x00, 0x04, 0x29, 0x03, 0xAA, // LDA $0400 AND #3 TAX
+        0xBD, 0x00, 0xFF,             // LDA $FF00,X
+        0x9D, 0x00, 0xFF,             // STA $FF00,X        ; chip select X
+        0xA9, 0x1F, 0x8D, 0x06, 0x20, 0xA9, 0x20, 0x8D, 0x06, 0x20, // $2006 = $1F20
+        0xAD, 0x07, 0x20,             // LDA $2007          ; fills the read buffer
+        0xAD, 0x07, 0x20,             // LDA $2007
+        0x9D, 0x00, 0x03,             // STA $0300,X
+        0xA9, 0x00, 0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20, // scroll 0, 0
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+        0x68, 0xAA, 0x68, 0x40,       // PLA TAX PLA RTI
+    ]);
+    let mut prg = vec![0xEA; 0x8000];
+    prg[..code.len()].copy_from_slice(&code);
+    for n in 0..0xF0u8 {
+        prg[0x7F00 + usize::from(n)] = n;
+    }
+    prg[0x7FF0] = 0x40; // $FFF0 RTI
+    let [nmi_lo, nmi_hi] = nmi.to_le_bytes();
+    prg[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0x80, 0xF0, 0xFF]);
+
+    // The program does what it says: on submapper 5, only chip select 1 reads the CHR-ROM.
+    let chr_1f20 = (0x1F20u32 * 7 + (0x1F20 >> 4)) as u8;
+    let mut nes = Nes::new(&cnrom185_cart(&prg, 5)).unwrap();
+    for _ in 0..8 {
+        nes.run_frame();
+    }
+    let reads: Vec<u8> = (0..4).map(|x| nes.bus.peek(0x0300 + x)).collect();
+    assert_eq!(reads, [0x20, chr_1f20, 0x20, 0x20], "reads of $1F20 by chip select");
+    assert!(nes.bus.peek(0x0400) >= 4 && nes.bus.peek(0x0310) != 0, "NMIs and main loop");
+
+    for sub in [0, 4, 5, 6, 7] {
+        let s = lockstep(&cnrom185_cart(&prg, sub), 60, |_| 0, &format!("mapper 185 submapper {sub}"));
+        assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+    }
 }
 
 /// The MMC2 and MMC4 switch the bank at $8000 under the code running there: each bank has
@@ -2643,6 +2731,30 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = cnrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random CNROM program");
+    }
+
+    /// Random programs on a 32 KiB mapper 185 board: stray writes to $8000-$FFFF turn the
+    /// CHR-ROM on and off while the PPU renders, and without a submapper, stray reads of $2007
+    /// turn it on.
+    #[test]
+    fn random_cnrom185_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x8000),
+        reset in 0x8000u16..0xFFF0,
+        submapper in prop_oneof![Just(0u8), Just(4), Just(5), Just(6), Just(7)],
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = cnrom185_cart(&prg, submapper);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 185 program");
     }
 
     /// Random programs on a 32 KiB mapper 87 board: stray writes to $6000-$7FFF switch CHR banks

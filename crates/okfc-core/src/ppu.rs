@@ -2437,6 +2437,7 @@ impl Ppu {
                     self.read_buffer = self.read_vram(mapper, addr);
                     (r, 0xFF)
                 };
+                mapper.ppu_data_read();
                 self.increment_v_after_access();
                 self.bus_follows_v(mapper);
                 r

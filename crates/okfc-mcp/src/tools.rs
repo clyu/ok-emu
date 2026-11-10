@@ -322,8 +322,15 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             v["chr_banks"] = json!([x.chr_bank(0), x.chr_bank(1)]);
         }
         Mapper::Uxrom(u) => v["prg_bank_8000"] = json!(u.bank()),
-        // 8 KiB bank shown at PPU $0000-$1FFF.
-        Mapper::Cnrom(c) => v["chr_bank"] = json!(c.bank()),
+        // 8 KiB bank shown at PPU $0000-$1FFF; on mapper 185 the latch's chip-select bits
+        // and whether the CHR-ROM answers them.
+        Mapper::Cnrom(c) => {
+            v["chr_bank"] = json!(c.bank());
+            if let Some((chip_select, on)) = c.chr_enable() {
+                v["chip_select"] = json!(chip_select);
+                v["chr"] = json!(if on { "enabled" } else { "disabled" });
+            }
+        }
         // 8 KiB bank shown at PPU $0000-$1FFF.
         Mapper::J87(j) => v["chr_bank"] = json!(j.bank()),
         // 32 KiB bank shown at $8000-$FFFF; the nametable page is in "mirroring".
@@ -839,7 +846,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3 or MC-ACC, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 33 Taito TC0190, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 73 VRC3, 75 VRC1, 78 Irem 74HC161/32, 85 VRC7, 87 J87, 88 or 206 Namco 108, 118 TxSROM, 119 TQROM, 185 CNROM with CHR enable, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
