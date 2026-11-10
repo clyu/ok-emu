@@ -265,6 +265,12 @@ fn parse_hex16(s: &str) -> Result<u16, String> {
     u16::from_str_radix(s, 16).map_err(|e| format!("invalid hex address '{s}': {e}"))
 }
 
+/// A size from the header, in KiB, or in bytes if it is not a whole number of KiB: NES 2.0
+/// headers give RAM sizes from 64 bytes up.
+fn size_text(bytes: usize) -> String {
+    if bytes.is_multiple_of(1024) { format!("{} KiB", bytes / 1024) } else { format!("{bytes} B") }
+}
+
 fn load_cart(rom: &Path) -> anyhow::Result<Cartridge> {
     Cartridge::load(rom).with_context(|| format!("failed to load {}", rom.display()))
 }
@@ -308,10 +314,10 @@ fn main() -> anyhow::Result<()> {
             println!("File      : {}", rom.display());
             println!("Format    : {:?}", h.format);
             println!("Mapper    : {} (submapper {})", h.mapper, h.submapper);
-            println!("PRG-ROM   : {} KiB", h.prg_rom_size / 1024);
-            println!("CHR-ROM   : {} KiB", h.chr_rom_size / 1024);
-            println!("PRG-RAM   : {} KiB (NV {} KiB)", h.prg_ram_size / 1024, h.prg_nvram_size / 1024);
-            println!("CHR-RAM   : {} KiB (NV {} KiB)", h.chr_ram_size / 1024, h.chr_nvram_size / 1024);
+            println!("PRG-ROM   : {}", size_text(h.prg_rom_size));
+            println!("CHR-ROM   : {}", size_text(h.chr_rom_size));
+            println!("PRG-RAM   : {} (NV {})", size_text(h.prg_ram_size), size_text(h.prg_nvram_size));
+            println!("CHR-RAM   : {} (NV {})", size_text(h.chr_ram_size), size_text(h.chr_nvram_size));
             println!("Mirroring : {:?}", h.mirroring);
             println!("Timing    : {:?}", h.timing);
             println!("Console   : {:?}", h.console);
