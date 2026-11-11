@@ -223,7 +223,7 @@ fn deprecation(mapper: u16) -> Option<&'static str> {
 /// names; `tests/savestate_format.rs` pins that encoding.
 ///
 /// `Cnrom185` is mapper 185 on [`Cnrom`], which has CHR-ROM only; `Mmc6` the MMC6 on [`Mmc3`],
-/// with the chip's RAM.
+/// with the chip's RAM; `Namco3453` mapper 154 on [`Namco108`], with the one-screen page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
@@ -261,6 +261,7 @@ pub enum MapperSnapshot {
     Sunsoft1 { latch: u8, chr_ram: Option<Vec<u8>> },
     Sunsoft2 { latch: u8, chr_ram: Option<Vec<u8>> },
     Bnrom { prg_bank: u32, chr_banks: [u32; 2], chr_ram: Option<Vec<u8>> },
+    Namco3453 { state: namco108::Namco108State, page: u8, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -414,7 +415,7 @@ pub enum Mapper {
     /// The TC0350 and TC0690 too.
     Tc0190(Tc0190),
     Sunsoft4(Sunsoft4),
-    /// Mapper 88 too.
+    /// Mappers 88 and 154 too.
     Namco108(Namco108),
     /// The Namco 340 too.
     Namco175(Namco175),
@@ -501,7 +502,7 @@ impl Mapper {
             80 | 207 => Ok(Mapper::X1005(X1005::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
-            88 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
+            88 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
             118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             184 => Ok(Mapper::Sunsoft1(Sunsoft1::new(cart)?)),
@@ -765,7 +766,7 @@ impl Mapper {
             Mapper::Irem74161(m) => m.write_reaches_ppu(addr),
             Mapper::Tc0190(m) => m.write_reaches_ppu(addr, value),
             Mapper::Sunsoft4(m) => m.write_reaches_ppu(addr),
-            Mapper::Namco108(m) => m.write_reaches_ppu(addr),
+            Mapper::Namco108(m) => m.write_reaches_ppu(addr, value),
             Mapper::Namco175(m) => m.write_reaches_ppu(addr, value),
             Mapper::J87(m) => m.write_reaches_ppu(addr),
             Mapper::Ss88006(m) => m.write_reaches_ppu(addr),

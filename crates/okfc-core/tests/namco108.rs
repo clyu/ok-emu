@@ -1,7 +1,8 @@
-//! Mappers 206 and 88 (Namco 108): PRG and CHR bank switching, the bits each register keeps,
-//! the fixed banks, the address decoding, mapper 88's CHR halves, submapper 1's unbanked PRG,
-//! the mirroring from the header, header checks, CHR-RAM, save states, and mid-frame switches
-//! of the CHR banks rendered in batches like dot by dot, using synthetic cartridges.
+//! Mappers 206, 88 and 154 (Namco 108): PRG and CHR bank switching, the bits each register
+//! keeps, the fixed banks, the address decoding, mapper 88's CHR halves, submapper 1's
+//! unbanked PRG, the mirroring from the header, mapper 154's one-screen page, header checks,
+//! CHR-RAM, save states, and mid-frame switches of the CHR banks (and of mapper 154's page)
+//! rendered in batches like dot by dot, using synthetic cartridges.
 
 use okfc_core::Nes;
 use okfc_core::cart::{Cartridge, Mirroring};
@@ -31,6 +32,11 @@ fn cart(prg: &[u8], chr: &[u8]) -> Cartridge {
 /// Mapper 88, vertical mirroring.
 fn cart88(prg: &[u8], chr: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&image(88, 0, 0x01, prg, chr)).unwrap()
+}
+
+/// Mapper 154, with the header's mirroring bits `flags6` (which the board ignores).
+fn cart154(flags6: u8, prg: &[u8], chr: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&image(154, 0, flags6, prg, chr)).unwrap()
 }
 
 /// `banks` 8 KiB banks, each starting with its number followed by a routine `INC $0300+bank;
@@ -204,6 +210,64 @@ fn mirroring_comes_from_the_header() {
 }
 
 #[test]
+fn mapper_154_selects_the_page_with_bit_6_of_every_write() {
+    // The header's mirroring does not count: vertical, horizontal or four-screen.
+    for flags6 in [0x01, 0x00, 0x08] {
+        let mut nes = Nes::new(&cart154(flags6, &prg(16, &[]), &chr(128))).unwrap();
+        let m = &nes.bus.mapper;
+        assert_eq!((m.number(), m.name()), (154, "Namco 108 (CHR A16 from PPU A12, one-screen)"));
+        assert_eq!(m.mirroring(), Mirroring::SingleScreenLow, "power-on page, flags6 {flags6:#04x}");
+        assert_eq!(nametables(m), [0; 4]);
+        // Bit 6 of a write anywhere in $8000-$FFFF selects the page, the 108's registers
+        // included; the other bits do not count.
+        for (addr, value, page) in [
+            (0xC000, 0x40, 1),
+            (0xA001, 0xBF, 0),
+            (0xFFFF, 0x7F, 1),
+            (0xE000, 0x00, 0),
+            (0x9FFE, 0x46, 1),
+            (0x8001, 0x05, 0),
+            (0x8000, 0x47, 1),
+            (0x8001, 0x41, 1),
+            (0xBFFE, 0x80, 0),
+        ] {
+            write(&mut nes, addr, value);
+            let pages = [page; 4];
+            assert_eq!(nametables(&nes.bus.mapper), pages, "after {value:#04x} to {addr:#06x}");
+        }
+        // Bit 6 of the 108's register writes still selects R6 and bank 5 at $8000 and R7
+        // and bank 1 at $A000 (the PRG registers keep four bits).
+        assert_eq!(prg_windows(&nes), [5, 1, 14]);
+        // $4020-$7FFF does not reach the latch.
+        write(&mut nes, 0x8000, 0x40);
+        for addr in [0x4020, 0x5000, 0x6000, 0x7FFF] {
+            write(&mut nes, addr, 0x00);
+        }
+        assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenHigh, "flags6 {flags6:#04x}");
+    }
+}
+
+#[test]
+fn mapper_154_banks_like_mapper_88() {
+    let mut nes = Nes::new(&cart154(0x00, &prg(16, &[]), &chr(128))).unwrap();
+    assert_eq!(prg_windows(&nes), [0, 1, 14], "power-on PRG banks");
+    assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 0x44, 0x45, 0x46, 0x47], "power-on CHR banks");
+    // With the page bit set in every write, as Devil Man writes them: the CHR registers keep
+    // six bits, and the 1 KiB banks come from the second 64 KiB.
+    set(&mut nes, 0x40, 0x7F);
+    set(&mut nes, 0x41, 0x44);
+    for (reg, bank) in [(2, 0x40), (3, 0x7F), (4, 0x41), (5, 0xD5)] {
+        set(&mut nes, 0x40 | reg, bank);
+    }
+    set(&mut nes, 0x46, 0x4D);
+    set(&mut nes, 0x47, 0x43);
+    assert_eq!(chr_windows(&nes), [0x3E, 0x3F, 0x04, 0x05, 0x40, 0x7F, 0x41, 0x55]);
+    assert_eq!(prg_windows(&nes), [13, 3, 14]);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenHigh);
+    assert!(!nes.bus.mapper.irq_line());
+}
+
+#[test]
 fn unsupported_headers_are_rejected() {
     // PRG-ROM: powers of two from 16 to 128 KiB.
     for units in [1usize, 2, 4, 8] {
@@ -216,12 +280,22 @@ fn unsupported_headers_are_rejected() {
         let err = Mapper::new(&cart88(&vec![0; units * 0x4000], &chr(8))).unwrap_err();
         assert!(err.to_string().contains("mapper 88 PRG-ROM"), "{} KiB: {err}", units * 16);
     }
-    // CHR: up to 64 KiB on mapper 206, 128 KiB on mapper 88.
+    for units in [1usize, 8] {
+        assert!(Mapper::new(&cart154(0, &vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
+    }
+    for units in [3usize, 16] {
+        let err = Mapper::new(&cart154(0, &vec![0; units * 0x4000], &chr(8))).unwrap_err();
+        assert!(err.to_string().contains("mapper 154 PRG-ROM"), "{} KiB: {err}", units * 16);
+    }
+    // CHR: up to 64 KiB on mapper 206, 128 KiB on mappers 88 and 154.
     let err = Mapper::new(&cart(&prg(8, &[]), &chr(128))).unwrap_err();
     assert!(err.to_string().contains("mapper 206 CHR"), "128 KiB: {err}");
     assert!(Mapper::new(&cart88(&prg(8, &[]), &chr(128))).is_ok(), "128 KiB");
     let err = Mapper::new(&cart88(&prg(8, &[]), &chr(256))).unwrap_err();
     assert!(err.to_string().contains("mapper 88 CHR"), "256 KiB: {err}");
+    assert!(Mapper::new(&cart154(0, &prg(8, &[]), &chr(128))).is_ok(), "128 KiB");
+    let err = Mapper::new(&cart154(0, &prg(8, &[]), &chr(256))).unwrap_err();
+    assert!(err.to_string().contains("mapper 154 CHR"), "256 KiB: {err}");
     // Submapper 1: at most 32 KiB of PRG-ROM.
     let img = image(206, 1, 0, &prg(8, &[]), &chr(8));
     let err = Mapper::new(&Cartridge::from_bytes(&img).unwrap()).unwrap_err();
@@ -269,6 +343,29 @@ fn save_state_restores_the_registers() {
     nes.power_on();
     assert_eq!(prg_windows(&nes), [0, 1, 14]);
     assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 0x44, 0x45, 0x46, 0x47]);
+}
+
+#[test]
+fn save_state_restores_the_page_of_mapper_154() {
+    let mut nes = Nes::new(&cart154(0x00, &prg(16, &[]), &chr(128))).unwrap();
+    set(&mut nes, 0x44, 0x4A);
+    set(&mut nes, 0x46, 0x47);
+    let state = nes.save_state();
+    write(&mut nes, 0xC000, 0x00);
+    set(&mut nes, 4, 0x01);
+    set(&mut nes, 6, 0x02);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenLow);
+    nes.load_state(&state).unwrap();
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenHigh, "page restored");
+    assert_eq!(chr_windows(&nes)[6], 0x4A);
+    assert_eq!(prg_windows(&nes), [7, 1, 14]);
+    // A mapper 88 state does not load into mapper 154's board, nor the reverse.
+    let other = Nes::new(&cart88(&prg(16, &[]), &chr(128))).unwrap().save_state();
+    assert!(nes.load_state(&other).is_err());
+    let mut other = Nes::new(&cart88(&prg(16, &[]), &chr(128))).unwrap();
+    assert!(other.load_state(&state).is_err());
+    nes.power_on();
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenLow, "power-on page");
 }
 
 /// A program at $E000 that, for each bank X below `banks - 2`, selects X at $8000 and X + 1
@@ -339,8 +436,10 @@ const RED: u8 = 0x16;
 const GREEN: u8 = 0x2A;
 
 /// A program that fills CIRAM page 0 with tile $00 in palette 0 (red) and page 1 with tile
-/// $FF in palette 3 (green), scrolls by half a screen so that the left half shows nametable
-/// $2000 and the right half $2400 (vertical mirroring), turns the background on (from the
+/// $FF in palette 3 (green), through $2000 and $2400 after selecting the page that mapper 154
+/// shows (a write to $C000, which reaches nothing on the other boards), scrolls by half a
+/// screen so that the left half shows nametable $2000 and the right half $2400 (vertical
+/// mirroring; one page at a time on mapper 154), turns the background on (from the
 /// pattern table that `ctrl`, written to $2000, selects) and sprites off, and then writes
 /// $8000 and $8001 in turn from a table in a loop of varying length, so that the select and
 /// the bank writes land anywhere in the lines. Every register goes round; PRG switches of R6
@@ -364,7 +463,8 @@ fn render_program(ctrl: u8) -> Vec<u8> {
     let copy = here(&a);
     a.extend([0xBD, 0x00, 0xFC, 0x8D, 0x07, 0x20, 0xE8, 0xE0, 0x20]);
     branch(&mut a, BNE, copy);
-    for (nametable, fill) in [(0x24u8, 0xFFu8), (0x20, 0x00)] {
+    for (page, nametable, fill) in [(0x40u8, 0x24u8, 0xFFu8), (0x00, 0x20, 0x00)] {
+        a.extend([0xA9, page, 0x8D, 0x00, 0xC0]); // LDA #page STA $C000
         a.extend([0xA9, nametable, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20]);
         a.extend([0xA9, fill, 0xA2, 0x00, 0xA0, 0x04]);
         let fill = here(&a);
@@ -434,11 +534,14 @@ fn render_like_dot_by_dot(cart: &Cartridge, what: &str) -> Nes {
     fast
 }
 
+/// On mapper 154, the bank writes with bit 6 set (the select writes and the PRG banks have it
+/// clear) switch the page mid-frame too: the screen shows one page at a time, so both colors
+/// show only if they do.
 #[test]
 fn mid_frame_switches_render_like_dot_by_dot() {
-    for (mapper, chr_banks) in [(206, 64), (88, 128)] {
+    for (mapper, chr_banks) in [(206, 64), (88, 128), (154, 128)] {
         // Background from $0000 (the 2 KiB banks), then from $1000 (the 1 KiB banks, from
-        // the second 64 KiB on mapper 88).
+        // the second 64 KiB on mappers 88 and 154).
         for ctrl in [0x00, 0x10] {
             let what = format!("mapper {mapper}, $2000 = {ctrl:#04x}");
             let img = image(mapper, 0, 0x01, &render_program(ctrl), &chr(chr_banks));

@@ -1,13 +1,14 @@
-//! Mappers 206 and 88: Namco 108 and its relatives (Namco 109, 118, 119, Tengen MIMIC-1), on
-//! Namco's 34xx boards and Nintendo's DxROM, and Namco's 3433 and 3443 boards (mapper 88),
-//! which give the chip twice as much CHR-ROM.
+//! Mappers 206, 88 and 154: Namco 108 and its relatives (Namco 109, 118, 119, Tengen MIMIC-1),
+//! on Namco's 34xx boards and Nintendo's DxROM, Namco's 3433 and 3443 boards (mapper 88),
+//! which give the chip twice as much CHR-ROM, and Devil Man's NAMCOT-3453 (mapper 154), which
+//! adds one-screen mirroring to mapper 88's board.
 //!
 //! * $8000-$9FFF and $A000-$BFFF: switchable 8 KiB PRG-ROM banks.
 //! * $C000-$FFFF: fixed to the last two 8 KiB banks.
 //! * Pattern tables: two switchable 2 KiB CHR banks at $0000 and $0800, and four 1 KiB banks
 //!   at $1000-$1C00.
 //! * Mirroring wired on the board: horizontal, vertical, or four-screen with RAM on the board
-//!   (DRROM, Gauntlet's).
+//!   (DRROM, Gauntlet's); selected by the CPU on mapper 154.
 //!
 //! The chip is the MMC3's predecessor, and has its bank registers without the rest: no IRQ,
 //! no mirroring or PRG-RAM control, and no PRG or CHR mode bits. It decodes CPU A0, A13 and
@@ -23,13 +24,19 @@
 //! the first 64 KiB of 128 KiB and the 1 KiB banks from the second; with 64 KiB or less it is
 //! mapper 206.
 //!
+//! Mapper 154's board latches bit 6 of every CPU write to $8000-$FFFF, the 108's own register
+//! writes included: it selects the page of CIRAM shown in all four nametables (0 = page 0,
+//! 1 = page 1). Devil Man keeps the bit in a variable that it ORs into every write to $8000
+//! and $8001, and writes it alone to $C000; it switches pages mid-frame, from its status bar
+//! on page 0 to the playfield on page 1 after a sprite 0 hit.
+//!
 //! Namco's 3407, 3417 and 3451 boards (NES 2.0 submapper 1) connect CPU A13 and A14 to their
 //! 32 KiB of PRG-ROM directly: it is not banked, whatever the game writes to R6 and R7.
 //!
 //! The boards have no PRG-RAM; only the prototype of Magical Puzzle Popils has 8 KiB, which the
 //! header gives. Some Namco 108s see CPU writes to $0000-$1FFF made while the CPU runs from
 //! $8000-$9FFF as register writes; that is not emulated. (The NESdev wiki, "INES Mapper 206",
-//! "INES Mapper 088", "DxROM" and "NES 2.0 submappers".)
+//! "INES Mapper 088", "INES Mapper 154", "DxROM" and "NES 2.0 submappers".)
 //!
 //! Many images of DxROM games give mapper 4 instead, as the MMC3 runs them the same where the
 //! mirroring is right (Gauntlet with four screens, for one).
@@ -46,8 +53,11 @@ use crate::cart::{Cartridge, Mirroring};
 const PRG_BANK: usize = 0x2000;
 /// Bits of each bank register that the chip keeps: R0 and R1 drop bit 0 of 1 KiB bank numbers.
 const REG_BITS: [u8; 8] = [0x3E, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x0F, 0x0F];
-/// Mapper 88: 1 KiB CHR bank bit set by PPU A12, which the 1 KiB banks at $1000-$1FFF have.
+/// Mappers 88 and 154: 1 KiB CHR bank bit set by PPU A12, which the 1 KiB banks at
+/// $1000-$1FFF have.
 const CHR_A16: usize = 0x40;
+/// Mapper 154: the bit of writes to $8000-$FFFF that selects the CIRAM page.
+const PAGE_BIT: u8 = 0x40;
 
 /// Registers: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,8 +80,11 @@ impl Namco108State {
 /// Namco 108 board.
 #[derive(Debug, Clone)]
 pub struct Namco108 {
-    /// Mapper 88: PPU A12 drives CHR A16.
+    /// Mappers 88 and 154: PPU A12 drives CHR A16.
     chr_a16: bool,
+    /// Mapper 154: the CIRAM page (0 or 1) shown in all four nametables, from the last write
+    /// to $8000-$FFFF; `None` on the boards whose mirroring is wired.
+    page: Option<u8>,
     /// Submapper 1 of mapper 206: PRG-ROM is not banked.
     unbanked_prg: bool,
     /// Number of 8 KiB PRG-ROM banks (a power of two).
@@ -87,14 +100,15 @@ pub struct Namco108 {
 impl Namco108 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
-        let chr_a16 = h.mapper == 88;
+        let chr_a16 = matches!(h.mapper, 88 | 154);
+        let page = (h.mapper == 154).then_some(0);
         let unbanked_prg = !chr_a16 && h.submapper == 1;
         let len = h.prg_rom_size;
         if !(len.is_power_of_two() && (2 * PRG_BANK..=0x20000).contains(&len)) {
-            return Err(MapperError::Invalid(if chr_a16 {
-                "mapper 88 PRG-ROM must be a power of two from 16 to 128 KiB"
-            } else {
-                "mapper 206 PRG-ROM must be a power of two from 16 to 128 KiB"
+            return Err(MapperError::Invalid(match h.mapper {
+                88 => "mapper 88 PRG-ROM must be a power of two from 16 to 128 KiB",
+                154 => "mapper 154 PRG-ROM must be a power of two from 16 to 128 KiB",
+                _ => "mapper 206 PRG-ROM must be a power of two from 16 to 128 KiB",
             }));
         }
         if unbanked_prg && len > 0x8000 {
@@ -102,13 +116,18 @@ impl Namco108 {
         }
         let chr = Chr::new(cart)?;
         if chr_a16 && chr.len() > 0x20000 {
-            return Err(MapperError::Invalid("mapper 88 CHR must be at most 128 KiB"));
+            return Err(MapperError::Invalid(if page.is_some() {
+                "mapper 154 CHR must be at most 128 KiB"
+            } else {
+                "mapper 88 CHR must be at most 128 KiB"
+            }));
         }
         if !chr_a16 && chr.len() > 0x10000 {
             return Err(MapperError::Invalid("mapper 206 CHR must be at most 64 KiB"));
         }
         let mut m = Self {
             chr_a16,
+            page,
             unbanked_prg,
             prg_banks: len / PRG_BANK,
             mirroring: h.mirroring,
@@ -122,11 +141,16 @@ impl Namco108 {
     }
 
     pub fn number(&self) -> u16 {
-        if self.chr_a16 { 88 } else { 206 }
+        match (self.page, self.chr_a16) {
+            (Some(_), _) => 154,
+            (None, true) => 88,
+            (None, false) => 206,
+        }
     }
 
     pub fn name(&self) -> &'static str {
         match (self.chr_a16, self.unbanked_prg) {
+            _ if self.page.is_some() => "Namco 108 (CHR A16 from PPU A12, one-screen)",
             (true, _) => "Namco 108 (CHR A16 from PPU A12)",
             (false, true) => "Namco 108 (unbanked PRG)",
             (false, false) => "Namco 108",
@@ -137,9 +161,13 @@ impl Namco108 {
         &self.s
     }
 
-    /// Power-on register state.
+    /// Power-on register state. Mapper 154's page is undefined too; Devil Man selects it in its
+    /// reset code.
     pub fn power_on(&mut self) {
         self.s = Namco108State::power_on();
+        if let Some(page) = &mut self.page {
+            *page = 0;
+        }
         self.update_chr();
     }
 
@@ -182,6 +210,11 @@ impl Namco108 {
     // ------------------------------------------------------------------ CPU side
 
     pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
+        if let Some(page) = &mut self.page
+            && addr >= 0x8000
+        {
+            *page = u8::from(value & PAGE_BIT != 0);
+        }
         match addr & 0xE001 {
             0x8000 => self.s.select = value & 7,
             0x8001 => {
@@ -198,10 +231,12 @@ impl Namco108 {
         }
     }
 
-    /// See [`super::Mapper::write_reaches_ppu`]: $8001 while it selects a CHR bank.
+    /// See [`super::Mapper::write_reaches_ppu`]: $8001 while it selects a CHR bank, and on
+    /// mapper 154 a write to $8000-$FFFF that switches the CIRAM page.
     #[inline]
-    pub fn write_reaches_ppu(&self, addr: u16) -> bool {
-        addr & 0xE001 == 0x8001 && self.s.select < 6
+    pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
+        let page_switch = self.page.is_some_and(|page| addr >= 0x8000 && u8::from(value & PAGE_BIT != 0) != page);
+        page_switch || addr & 0xE001 == 0x8001 && self.s.select < 6
     }
 
     pub fn cpu_read(&mut self, _addr: u16, _open_bus: u8) -> Option<u8> {
@@ -253,7 +288,11 @@ impl Namco108 {
     }
 
     pub fn mirroring(&self) -> Mirroring {
-        self.mirroring
+        match self.page {
+            None => self.mirroring,
+            Some(0) => Mirroring::SingleScreenLow,
+            Some(_) => Mirroring::SingleScreenHigh,
+        }
     }
 
     pub fn irq_line(&self) -> bool {
@@ -263,15 +302,22 @@ impl Namco108 {
     // ------------------------------------------------------------------ save states
 
     pub fn snapshot(&self) -> MapperSnapshot {
-        MapperSnapshot::Namco108 { state: self.s, chr_ram: self.chr.snapshot() }
+        let (state, chr_ram) = (self.s, self.chr.snapshot());
+        match self.page {
+            None => MapperSnapshot::Namco108 { state, chr_ram },
+            Some(page) => MapperSnapshot::Namco3453 { state, page, chr_ram },
+        }
     }
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
-        let MapperSnapshot::Namco108 { state, chr_ram } = snap else {
-            return Err(MapperError::StateMismatch);
+        let (state, page, chr_ram) = match (snap, self.page) {
+            (MapperSnapshot::Namco108 { state, chr_ram }, None) => (state, None, chr_ram),
+            (MapperSnapshot::Namco3453 { state, page, chr_ram }, Some(_)) => (state, Some(*page & 1), chr_ram),
+            _ => return Err(MapperError::StateMismatch),
         };
         self.chr.restore(chr_ram.as_ref())?;
         self.s = *state;
+        self.page = page;
         self.update_chr();
         Ok(())
     }
