@@ -187,6 +187,24 @@ fn axrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 34 BNROM (submapper 2) image with 8 KiB CHR-RAM.
+fn bnrom_cart(prg: &[u8]) -> Cartridge {
+    let units = (prg.len() / 0x4000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, units, 0, 0x20, 0x28, 0x20, 0, 0, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// A NES 2.0 mapper 34 NINA-001 (submapper 1) image with 8 KiB of PRG-RAM, whose last 2 KiB hold
+/// the registers, and 64 KiB of patterned CHR-ROM (sixteen 4 KiB banks).
+fn nina_cart(prg: &[u8]) -> Cartridge {
+    let units = (prg.len() / 0x4000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, units, 8, 0x21, 0x28, 0x10, 0, 0x07, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x10000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 12) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 CNROM (mapper 3) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks).
 fn cnrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x31, 0x08, submapper << 4, 0, 0, 0];
@@ -745,6 +763,114 @@ fn axrom_switches_replace_the_running_code() {
         return;
     }
     latch_switches_replace_the_running_code(|prg| axrom_cart(prg, 2), "AxROM switches under running code");
+}
+
+/// BNROM switches all of $8000-$FFFF, as AxROM does without the nametable page
+/// ([`latch_switches_replace_the_running_code`]). The board always has bus conflicts.
+#[test]
+fn bnrom_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    latch_switches_replace_the_running_code(bnrom_cart, "BNROM switches under running code");
+}
+
+/// The NINA-001's registers on top of its PRG-RAM, which the arena maps read-only in their 2 KiB
+/// page, under compiled code while the background renders. Both PRG banks hold the same program
+/// and their number at $FFF1. It copies a routine that reads $7FFD back, switches to the other
+/// PRG bank and reads its number to $7460 (as Impossible Mission II puts its own) and to $7F40,
+/// in the registers' page, and the main loop calls both, writes $7FFE with a static store, $7FFF
+/// with a read-modify-write, and $7FE0-$7FFF through a pointer (`STA ($F0),Y`), $7FFD included.
+/// The NMI handler writes $7FFF and flips the background between the pattern tables under
+/// whatever code it interrupted, the routines included. Stores to the registers' page fault and
+/// go to the board, which writes the RAM too.
+#[test]
+fn nina_registers_under_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let routine = [
+        0xAD, 0xFD, 0x7F,             // LDA $7FFD
+        0x49, 0x01,                   // EOR #$01
+        0x8D, 0xFD, 0x7F,             // STA $7FFD        ; the other PRG bank
+        0xAD, 0xF1, 0xFF,             // LDA $FFF1        ; its number
+        0x9D, 0x00, 0x05,             // STA $0500,X
+        0x60,                         // RTS
+    ];
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA2, routine.len() as u8 - 1, // LDX #len-1
+        0xBD, 0x00, 0x90,             // LDA $9000,X
+        0x9D, 0x60, 0x74,             // STA $7460,X
+        0x9D, 0x40, 0x7F,             // STA $7F40,X
+        0xCA, 0x10, 0xF4,             // DEX / BPL
+        0xA9, 0xE0, 0x85, 0xF0,       // LDA #$E0 / STA $F0
+        0xA9, 0x7F, 0x85, 0xF1,       // LDA #$7F / STA $F1   ; ($F0) -> $7FE0
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        code.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+        0xA0, 0x04, 0xA2, 0x00, // LDY #4 LDX #0
+        0x8A, 0x8D, 0x07, 0x20, // TXA STA $2007       ; tiles and attributes
+        0xE8, 0xD0, 0xF9, // INX BNE
+        0x88, 0xD0, 0xF6, // DEY BNE
+        0xA9, 0x00, 0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20, // scroll 0, 0
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // LDA #$80 / STA $2000 ; NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+    ]);
+    let main = 0x8000 + code.len() as u16;
+    let [main_lo, main_hi] = main.to_le_bytes();
+    #[rustfmt::skip]
+    code.extend([
+        0xEE, 0x00, 0x03, // INC $0300            ; rounds of the loop
+        0x20, 0x60, 0x74, // JSR $7460
+        0x20, 0x40, 0x7F, // JSR $7F40
+        0x8A, 0x8D, 0xFE, 0x7F, // TXA / STA $7FFE    ; static store
+        0xEE, 0xFF, 0x7F, // INC $7FFF            ; read-modify-write
+        0x29, 0x1F, 0xA8, 0x4A, // AND #$1F TAY LSR A
+        0x91, 0xF0, // STA ($F0),Y         ; fastmem store, $7FFD included
+        0xE8, // INX
+        0x4C, main_lo, main_hi, // JMP main
+    ]);
+    let nmi = 0x8000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, // PHA
+        0xEE, 0x00, 0x04, // INC $0400
+        0xAD, 0x00, 0x04, 0x8D, 0xFF, 0x7F, // LDA $0400 / STA $7FFF
+        0x29, 0x01, 0x0A, 0x0A, 0x0A, 0x0A, // AND #$01 ASL ASL ASL ASL
+        0x09, 0x80, 0x8D, 0x00, 0x20, // ORA #$80 / STA $2000 ; background table flips
+        0x68, // PLA
+        0x40, // RTI
+    ]);
+    let mut prg = vec![0xEA; 0x10000];
+    let [nmi_lo, nmi_hi] = nmi.to_le_bytes();
+    for (b, bank) in prg.chunks_mut(0x8000).enumerate() {
+        bank[..code.len()].copy_from_slice(&code);
+        bank[0x1000..][..routine.len()].copy_from_slice(&routine);
+        bank[0x7FF1] = b as u8;
+        bank[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0x80, nmi_lo, nmi_hi]);
+    }
+    let cart = nina_cart(&prg);
+    let what = "NINA-001 registers under compiled code";
+    // The program does what it says: the loop and the NMI ran, and the routines saw both banks.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    assert!(nes.bus.peek(0x0300) != 0 && nes.bus.peek(0x0400) >= 2, "{what}: the loop and the NMI ran");
+    let seen: Vec<u8> = (0..0x100).map(|x| nes.bus.peek(0x0500 + x)).collect();
+    assert!(seen.contains(&0) && seen.contains(&1), "{what}: both banks");
+    let s = lockstep(&cart, 120, |_| 0, what);
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
 }
 
 /// Switches of a latch at $8000-$FFFF whose bits 0-1 select the 32 KiB bank at $8000-$FFFF, on
@@ -3261,6 +3387,50 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = axrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random AxROM program");
+    }
+
+    /// Random programs on a 128 KiB BNROM board: stray writes to $8000-$FFFF, ANDed with the
+    /// ROM byte, replace all of the running code.
+    #[test]
+    fn random_bnrom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        lockstep(&bnrom_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random BNROM program");
+    }
+
+    /// Random programs on a 64 KiB NINA-001 board with 64 KiB of CHR-ROM: stray writes to
+    /// $7FFD-$7FFF replace all of the running code and switch CHR banks while the PPU renders,
+    /// and the rest of the registers' page, read-only for the fast path, is RAM that code may
+    /// run from.
+    #[test]
+    fn random_nina_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        lockstep(&nina_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random NINA-001 program");
     }
 
     /// Random programs on a 128 KiB GxROM board with 32 KiB of CHR-ROM: stray writes to

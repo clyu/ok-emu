@@ -85,6 +85,7 @@
 pub mod axrom;
 pub mod bandai;
 pub mod bandai74161;
+pub mod bnrom;
 pub mod cnrom;
 pub mod common;
 pub mod eeprom;
@@ -130,6 +131,7 @@ use crate::ppu::A12Line;
 pub use axrom::Axrom;
 pub use bandai::Bandai;
 pub use bandai74161::Bandai74161;
+pub use bnrom::Bnrom;
 pub use cnrom::Cnrom;
 pub use fme7::Fme7;
 pub use g101::G101;
@@ -258,6 +260,7 @@ pub enum MapperSnapshot {
     Mmc6 { state: mmc3::Mmc3State, ram: Vec<u8>, chr_ram: Option<Vec<u8>> },
     Sunsoft1 { latch: u8, chr_ram: Option<Vec<u8>> },
     Sunsoft2 { latch: u8, chr_ram: Option<Vec<u8>> },
+    Bnrom { prg_bank: u32, chr_banks: [u32; 2], chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -424,6 +427,8 @@ pub enum Mapper {
     Bandai74161(Bandai74161),
     Sunsoft1(Sunsoft1),
     Sunsoft2(Sunsoft2),
+    /// The NINA-001 too.
+    Bnrom(Bnrom),
 }
 
 macro_rules! dispatch {
@@ -459,6 +464,7 @@ macro_rules! dispatch {
             Mapper::Bandai74161($m) => $body,
             Mapper::Sunsoft1($m) => $body,
             Mapper::Sunsoft2($m) => $body,
+            Mapper::Bnrom($m) => $body,
         }
     };
 }
@@ -482,6 +488,7 @@ impl Mapper {
             24 | 26 => Ok(Mapper::Vrc6(Vrc6::new(cart)?)),
             32 => Ok(Mapper::G101(G101::new(cart)?)),
             33 | 48 => Ok(Mapper::Tc0190(Tc0190::new(cart)?)),
+            34 => Ok(Mapper::Bnrom(Bnrom::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
             66 | 140 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             68 => Ok(Mapper::Sunsoft4(Sunsoft4::new(cart)?)),
@@ -761,6 +768,7 @@ impl Mapper {
             Mapper::Bandai74161(m) => m.write_reaches_ppu(addr),
             Mapper::Sunsoft1(m) => m.write_reaches_ppu(addr),
             Mapper::Sunsoft2(m) => m.write_reaches_ppu(addr),
+            Mapper::Bnrom(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
