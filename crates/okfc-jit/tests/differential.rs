@@ -736,16 +736,25 @@ fn sunsoft2_switches_and_chr_enable_match_interpreter() {
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
-/// AxROM switches all of $8000-$FFFF, so every switch replaces the code doing it. Each bank
-/// has its own code at $C000 (counting where it runs) that switches banks and the nametable
-/// page through a fastmem store (`STA ($F0),Y`) and then through a static store, which the
-/// frontend hands to the interpreter; the NMI handler switches under whatever code it
-/// interrupted. Bus conflicts on.
+/// AxROM switches all of $8000-$FFFF, so every switch replaces the code doing it
+/// ([`latch_switches_replace_the_running_code`]), and the nametable page with it. Bus conflicts
+/// on.
 #[test]
 fn axrom_switches_replace_the_running_code() {
     if !Jit::supported() {
         return;
     }
+    latch_switches_replace_the_running_code(|prg| axrom_cart(prg, 2), "AxROM switches under running code");
+}
+
+/// Switches of a latch at $8000-$FFFF whose bits 0-1 select the 32 KiB bank at $8000-$FFFF, on
+/// the four-bank cartridge that `cart` builds around the program, so that every switch replaces
+/// the code doing it. Each bank has its own code at $C000 (counting where it runs) that
+/// switches banks through a fastmem store (`STA ($F0),Y`) and then through a static store,
+/// which the frontend hands to the interpreter; the NMI handler switches under whatever code it
+/// interrupted. The values come from a table at $FF00 that holds each one, for boards with bus
+/// conflicts; bit 4 changes too, AxROM's nametable page.
+fn latch_switches_replace_the_running_code(cart: fn(&[u8]) -> Cartridge, what: &str) {
     const BANKS: usize = 4;
     let mut prg = vec![0xEA; BANKS * 0x8000];
     for (b, bank) in prg.chunks_mut(0x8000).enumerate() {
@@ -782,7 +791,7 @@ fn axrom_switches_replace_the_running_code() {
         }
         bank[0x7FFA..].copy_from_slice(&[0x12, 0xE0, 0x00, 0xE0, 0x1C, 0xE0]);
     }
-    let cart = axrom_cart(&prg, 2);
+    let cart = cart(&prg);
     // The program does what it says: after the first round, the loop starts in bank 1 or
     // (after an NMI) bank 2, and every bank was switched to.
     let mut nes = Nes::new(&cart).unwrap();
@@ -794,8 +803,8 @@ fn axrom_switches_replace_the_running_code() {
     assert!((0..4).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
     assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
 
-    let s = lockstep(&cart, 120, |_| 0, "AxROM switches under running code");
-    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+    let s = lockstep(&cart, 120, |_| 0, what);
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
 }
 
 /// GxROM switches all of $8000-$FFFF together with the CHR bank, like AxROM with its
