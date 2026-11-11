@@ -171,6 +171,15 @@ fn uxrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 180 (UxROM with the first bank fixed) image with 8 KiB CHR-RAM. The board
+/// always has bus conflicts.
+fn uxrom180_cart(prg: &[u8]) -> Cartridge {
+    let banks = (prg.len() / 0x4000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, banks, 0, 0x41, 0xB8, 0, 0, 0, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 mapper 93 (Sunsoft-2 on the Sunsoft-3R board) image with 8 KiB CHR-RAM.
 fn sunsoft2_cart(prg: &[u8]) -> Cartridge {
     let banks = (prg.len() / 0x4000) as u8;
@@ -550,6 +559,13 @@ fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
 #[test]
 fn uxrom_bank_switching_matches_interpreter() {
     switches_under_running_code_16k(|prg| uxrom_cart(prg, 2), false, "UxROM bank switching");
+}
+
+/// Mapper 180 switches the bank at $C000, which holds the vectors
+/// ([`switches_under_running_code_16k`]).
+#[test]
+fn uxrom180_bank_switching_matches_interpreter() {
+    switches_under_running_code_16k(uxrom180_cart, true, "mapper 180 bank switching");
 }
 
 /// Bank switching in awkward places on a board with a switchable and a fixed 16 KiB bank: a
@@ -3352,6 +3368,29 @@ proptest! {
         prg[0xFFFD] = (reset >> 8) as u8;
         let cart = uxrom_cart(&prg, if conflicts { 2 } else { 0 });
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random UxROM program");
+    }
+
+    /// Random programs on a 64 KiB mapper 180 board: stray writes to $8000-$FFFF switch the bank
+    /// at $C000, vectors included, under running code, with bus conflicts.
+    #[test]
+    fn random_uxrom180_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        // Bank 0 shows at $C000 too at power-on.
+        prg[0x3FFC] = reset as u8;
+        prg[0x3FFD] = (reset >> 8) as u8;
+        let cart = uxrom180_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 180 program");
     }
 
     /// Random programs on a 64 KiB mapper 93 board: stray writes to $8000-$FFFF switch banks

@@ -1,5 +1,5 @@
-//! Mapper 2 (UxROM): bank switching, bus conflicts, save states and Game Genie patches on
-//! switchable banks, using a synthetic 128 KiB cartridge.
+//! Mappers 2 (UxROM) and 180 (UxROM with the first bank fixed): bank switching, bus conflicts,
+//! save states and Game Genie patches on switchable banks, using a synthetic 128 KiB cartridge.
 
 use okfc_core::Nes;
 use okfc_core::arena::Access;
@@ -21,8 +21,11 @@ struct Board {
     window: u16,
 }
 
-/// Mapper 2 fixes the last bank at $C000.
-const BOARDS: [Board; 1] = [Board { mapper: 2, name: "UxROM", fixed_bank: BANKS - 1, fixed: 0xC000, window: 0x8000 }];
+/// Mapper 2 fixes the last bank at $C000, mapper 180 the first at $8000.
+const BOARDS: [Board; 2] = [
+    Board { mapper: 2, name: "UxROM", fixed_bank: BANKS - 1, fixed: 0xC000, window: 0x8000 },
+    Board { mapper: 180, name: "UxROM (first bank fixed)", fixed_bank: 0, fixed: 0x8000, window: 0xC000 },
+];
 
 impl Board {
     /// Address of entry `n` of the bank table in the fixed bank, which holds `n`.
@@ -127,6 +130,23 @@ fn bus_conflicts_only_on_submapper_2() {
     // Bank numbers wrap at the bank count.
     select(&mut without, 9, board.table(9));
     assert_eq!(without.bus.peek(board.window), 1);
+}
+
+#[test]
+fn mapper_180_always_has_bus_conflicts() {
+    let board = BOARDS[1];
+    let mut nes = Nes::new(&image(board, &prg(board), 0)).unwrap();
+    // The table's entry 1 holds 1: writing 7 there latches 7 & 1 = 1.
+    select(&mut nes, 7, board.table(1));
+    assert_eq!(nes.bus.peek(0xC000), 1);
+    // A write to the switchable bank meets the byte it shows: $C000 holds 1 in bank 1, so
+    // writing 6 there latches 6 & 1 = 0.
+    select(&mut nes, 6, 0xC000);
+    assert_eq!(nes.bus.peek(0xC000), 0);
+    // Bank numbers wrap at the bank count, and the first bank stays at $8000.
+    select(&mut nes, 9, board.table(9));
+    assert_eq!(nes.bus.peek(0xC000), 1);
+    assert_eq!(nes.bus.peek(0x8000), 0);
 }
 
 #[test]

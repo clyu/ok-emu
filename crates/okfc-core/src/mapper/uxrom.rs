@@ -1,4 +1,5 @@
-//! Mapper 2: UxROM (UNROM, UOROM and larger NES 2.0 variants).
+//! Mappers 2 (UxROM: UNROM, UOROM and larger NES 2.0 variants) and 180 (the UNROM of Crazy
+//! Climber).
 //!
 //! * $8000-$BFFF: switchable 16 KiB PRG-ROM bank, selected by writing anywhere in
 //!   $8000-$FFFF.
@@ -10,6 +11,13 @@
 //! during the register write, so the latched value is the written value ANDed with the ROM
 //! byte at that address. Games avoid surprises by writing to a table that holds the bank
 //! number itself. Submappers 0 (unspecified) and 1 are emulated without conflicts.
+//!
+//! Mapper 180 is an UNROM board whose 74HC08 ANDs CPU A14 with the latch where UNROM's
+//! 74HC32 ORs them: $8000-$BFFF is fixed to the first bank, and the latch switches
+//! $C000-$FFFF, vectors included. Its only game, Crazy Climber, has the same vectors in every
+//! bank, pointing into the fixed bank. The board has bus conflicts, which NES 2.0 has no
+//! submapper to leave out, so they are always emulated; the game writes the bank number to a
+//! table that holds it.
 
 use std::io;
 
@@ -18,13 +26,18 @@ use super::{ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
+/// The mapper number of the board with the first bank fixed.
+const FIXED_FIRST: u16 = 180;
+
 /// UxROM board state.
 #[derive(Debug, Clone)]
 pub struct Uxrom {
     /// Number of 16 KiB PRG-ROM banks.
     banks: usize,
-    /// Bank mapped at $8000.
+    /// Bank mapped at the switchable window.
     bank: usize,
+    /// Mapper 180: the first bank is fixed at $8000 and the latch switches $C000-$FFFF.
+    fixed_first: bool,
     bus_conflicts: bool,
     prg_ram_len: usize,
     pub(super) chr: Chr,
@@ -37,10 +50,12 @@ impl Uxrom {
         if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) {
             return Err(MapperError::Invalid("UxROM PRG-ROM must be a multiple of 16 KiB"));
         }
+        let fixed_first = h.mapper == FIXED_FIRST;
         Ok(Self {
             banks: h.prg_rom_size / 0x4000,
             bank: 0,
-            bus_conflicts: h.submapper == 2,
+            fixed_first,
+            bus_conflicts: fixed_first || h.submapper == 2,
             prg_ram_len: prg_ram_len(cart)?,
             chr: Chr::new(cart)?,
             mirroring: h.mirroring,
@@ -48,23 +63,34 @@ impl Uxrom {
     }
 
     pub fn number(&self) -> u16 {
-        2
+        if self.fixed_first { FIXED_FIRST } else { 2 }
     }
 
     pub fn name(&self) -> &'static str {
-        "UxROM"
+        if self.fixed_first { "UxROM (first bank fixed)" } else { "UxROM" }
     }
 
-    /// Bank currently mapped at $8000-$BFFF.
+    /// Bank currently mapped at the switchable window ([`Uxrom::window`]).
     pub fn bank(&self) -> usize {
         self.bank
     }
 
-    fn map_switchable(&self, arena: &mut Arena) -> io::Result<()> {
-        arena.map(PRG_ROM_PAGE, PAGES_PER_16K, Region::PrgRom, self.bank * 0x4000, Access::Read)
+    /// CPU address of the switchable bank: $8000, or $C000 on mapper 180.
+    pub fn window(&self) -> u16 {
+        if self.fixed_first { 0xC000 } else { 0x8000 }
     }
 
-    /// Power-on register state: bank 0 at $8000.
+    /// First arena pages of the switchable and the fixed bank.
+    fn pages(&self) -> (usize, usize) {
+        let (low, high) = (PRG_ROM_PAGE, PRG_ROM_PAGE + PAGES_PER_16K);
+        if self.fixed_first { (high, low) } else { (low, high) }
+    }
+
+    fn map_switchable(&self, arena: &mut Arena) -> io::Result<()> {
+        arena.map(self.pages().0, PAGES_PER_16K, Region::PrgRom, self.bank * 0x4000, Access::Read)
+    }
+
+    /// Power-on register state: bank 0 in the switchable window.
     pub fn power_on(&mut self) {
         self.bank = 0;
     }
@@ -72,8 +98,8 @@ impl Uxrom {
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
         map_prg_ram(arena, self.prg_ram_len)?;
         self.map_switchable(arena)?;
-        let last = (self.banks - 1) * 0x4000;
-        arena.map(PRG_ROM_PAGE + PAGES_PER_16K, PAGES_PER_16K, Region::PrgRom, last, Access::Read)
+        let fixed = if self.fixed_first { 0 } else { (self.banks - 1) * 0x4000 };
+        arena.map(self.pages().1, PAGES_PER_16K, Region::PrgRom, fixed, Access::Read)
     }
 
     pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
