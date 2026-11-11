@@ -224,6 +224,15 @@ fn j87_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 184 (Sunsoft-1) image with 32 KiB of patterned CHR-ROM (eight 4 KiB banks),
+/// the latch at $6000-$7FFF and no PRG-RAM.
+fn sunsoft1_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x81, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 12) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// An iNES MMC3 (mapper 4) image with 8 KiB PRG-RAM and 32 KiB of patterned CHR-ROM.
 fn mmc3_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -2420,6 +2429,16 @@ fn j87_latch_writes_from_compiled_code() {
     latch_writes_from_compiled_code(j87_cart, "mapper 87 latch writes");
 }
 
+/// Mapper 184 latch writes from compiled code ([`latch_writes_from_compiled_code`]): the values
+/// switch both 4 KiB banks.
+#[test]
+fn sunsoft1_latch_writes_from_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    latch_writes_from_compiled_code(sunsoft1_cart, "mapper 184 latch writes");
+}
+
 /// Writes to a CHR bank latch at $6000-$7FFF from compiled code, on the 32 KiB cartridge that
 /// `cart` builds around the program, while the background renders: a static store to $6000, a
 /// read-modify-write of $7FFF (open bus, then two writes), a fastmem store through a pointer
@@ -3267,6 +3286,27 @@ proptest! {
         prg[0x7FFC] = reset as u8;
         prg[0x7FFD] = (reset >> 8) as u8;
         lockstep(&j87_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random mapper 87 program");
+    }
+
+    /// Random programs on a 32 KiB mapper 184 board: stray writes to $6000-$7FFF switch both
+    /// 4 KiB CHR banks while the PPU renders, and reads there are open bus.
+    #[test]
+    fn random_sunsoft1_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x8000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        lockstep(&sunsoft1_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random mapper 184 program");
     }
 
     /// Random programs on a 64 KiB MMC3 board (`board` 0), a TxSROM board (1), whose CHR banks
