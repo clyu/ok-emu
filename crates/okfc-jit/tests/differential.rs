@@ -546,65 +546,76 @@ fn mmc1_cart(prg: &[u8], sorom: bool) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
-/// Bank switching in awkward places: a routine in the switchable bank replaces its own bank
-/// through a fastmem store (`STA ($F0),Y`), and the NMI handler switches banks under
-/// whatever code it interrupted. Four banks, bus conflicts on.
+/// Bank switching in awkward places on UxROM ([`switches_under_running_code_16k`]).
 #[test]
 fn uxrom_bank_switching_matches_interpreter() {
+    switches_under_running_code_16k(|prg| uxrom_cart(prg, 2), false, "UxROM bank switching");
+}
+
+/// Bank switching in awkward places on a board with a switchable and a fixed 16 KiB bank: a
+/// routine in the switchable bank replaces its own bank through a fastmem store
+/// (`STA ($F0),Y`), and the NMI handler switches banks under whatever code it interrupted. Four
+/// banks, bus conflicts on. The last bank is fixed at $C000, or with `fixed_first` the first
+/// at $8000, which leaves the vectors in the switchable bank: every bank ends with them.
+fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, fixed_first: bool, what: &str) {
     if !Jit::supported() {
         return;
     }
     const BANKS: usize = 4;
+    let (fixed_bank, fixed, window) = if fixed_first { (0, 0x8000u16, 0xC000u16) } else { (BANKS - 1, 0xC000, 0x8000) };
     let mut prg = vec![0xEA; BANKS * 0x4000];
     for b in 0..BANKS {
         let next = ((b + 1) % BANKS) as u8;
+        #[rustfmt::skip]
         let routine = [
-            b as u8, // $8000: bank marker
-            0xA9,
-            0x40 + b as u8, // LDA #$40+b
-            0x9D,
-            0x10,
-            0x03, // STA $0310,X
-            0xA0,
-            next, // LDY #next
-            0xB1,
-            0xF0, // LDA ($F0),Y
-            0x91,
-            0xF0, // STA ($F0),Y     ; switch our own bank
-            0xEE,
-            0x20,
-            0x03, // INC $0320 (fetched from the new bank)
-            0x60, // RTS
+            b as u8,              // 00 bank marker
+            0xA9, 0x40 + b as u8, // 01 LDA #$40+b
+            0x9D, 0x10, 0x03,     // 03 STA $0310,X
+            0xA0, next,           // 06 LDY #next
+            0xB1, 0xF0,           // 08 LDA ($F0),Y
+            0x91, 0xF0,           // 0A STA ($F0),Y     ; switch our own bank
+            0xEE, 0x20, 0x03,     // 0C INC $0320 (fetched from the new bank)
+            0x60,                 // 0F RTS
         ];
         prg[b * 0x4000..][..routine.len()].copy_from_slice(&routine);
     }
-    let fixed = (BANKS - 1) * 0x4000;
+    let start = fixed + 0x2000;
+    let [table_lo, table_hi] = (fixed + 0x3F00).to_le_bytes();
+    let [routine_lo, routine_hi] = (window + 1).to_le_bytes();
+    let [loop_lo, loop_hi] = (start + 0x0F).to_le_bytes();
+    let [two_lo, two_hi] = (fixed + 0x3F02).to_le_bytes();
+    #[rustfmt::skip]
     let main = [
-        0xA9, 0x00, 0x85, 0xF0, // E000 LDA #$00 / STA $F0
-        0xA9, 0xFF, 0x85, 0xF1, // E004 LDA #$FF / STA $F1   ; ($F0) -> bank table at $FF00
-        0xA9, 0x80, 0x8D, 0x00, 0x20, // E008 LDA #$80 / STA $2000 ; NMI on
-        0xA2, 0x00, // E00D LDX #$00
-        0x8A, // E00F TXA
-        0x29, 0x03, // E010 AND #$03
-        0xA8, // E012 TAY
-        0xB1, 0xF0, // E013 LDA ($F0),Y
-        0x91, 0xF0, // E015 STA ($F0),Y         ; select bank Y
-        0x20, 0x01, 0x80, // E017 JSR $8001
-        0xE8, // E01A INX
-        0x4C, 0x0F, 0xE0, // E01B JMP $E00F
-        0x48, // E01E NMI: PHA
-        0xEE, 0x00, 0x04, // E01F INC $0400
-        0xA9, 0x02, 0x8D, 0x02, 0xFF, // E022 LDA #$02 / STA $FF02 ; switch to bank 2
-        0x68, // E027 PLA
-        0x40, // E028 RTI
+        0xA9, table_lo, 0x85, 0xF0,       // 00 LDA #<table / STA $F0
+        0xA9, table_hi, 0x85, 0xF1,       // 04 LDA #>table / STA $F1   ; ($F0) -> bank table
+        0xA9, 0x80, 0x8D, 0x00, 0x20,     // 08 LDA #$80 / STA $2000    ; NMI on
+        0xA2, 0x00,                       // 0D LDX #$00
+        0x8A,                             // 0F TXA
+        0x29, 0x03,                       // 10 AND #$03
+        0xA8,                             // 12 TAY
+        0xB1, 0xF0,                       // 13 LDA ($F0),Y
+        0x91, 0xF0,                       // 15 STA ($F0),Y             ; select bank Y
+        0x20, routine_lo, routine_hi,     // 17 JSR window+1
+        0xE8,                             // 1A INX
+        0x4C, loop_lo, loop_hi,           // 1B JMP $0F
+        0x48,                             // 1E NMI: PHA
+        0xEE, 0x00, 0x04,                 // 1F INC $0400
+        0xA9, 0x02, 0x8D, two_lo, two_hi, // 22 LDA #$02 / STA table+2 ; switch to bank 2
+        0x68,                             // 27 PLA
+        0x40,                             // 28 RTI
     ];
+    let fixed = fixed_bank * 0x4000;
     prg[fixed + 0x2000..][..main.len()].copy_from_slice(&main);
     for n in 0..=255u8 {
         prg[fixed + 0x3F00 + usize::from(n)] = n;
     }
-    prg[fixed + 0x3FFA..].copy_from_slice(&[0x1E, 0xE0, 0x00, 0xE0, 0x28, 0xE0]);
-    let cart = uxrom_cart(&prg, 2);
-    let s = lockstep(&cart, 120, |_| 0, "UxROM bank switching");
+    let [nmi_lo, nmi_hi] = (start + 0x1E).to_le_bytes();
+    let [reset_lo, reset_hi] = start.to_le_bytes();
+    let [irq_lo, irq_hi] = (start + 0x28).to_le_bytes();
+    for bank in prg.chunks_mut(0x4000) {
+        bank[0x3FFA..].copy_from_slice(&[nmi_lo, nmi_hi, reset_lo, reset_hi, irq_lo, irq_hi]);
+    }
+    let s = lockstep(&cart(&prg), 120, |_| 0, what);
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
