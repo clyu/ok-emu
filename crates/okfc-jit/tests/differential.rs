@@ -521,8 +521,8 @@ fn sunsoft4_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
-/// A NES 2.0 Namco 108 image: mapper 206 with 64 KiB of patterned CHR-ROM, or mapper 88 or
-/// 154 with 128 KiB; vertical mirroring (which mapper 154 replaces with its one-screen page).
+/// A NES 2.0 Namco 108 image: mapper 206 with 64 KiB of patterned CHR-ROM, or mapper 88, 154
+/// or 76 with 128 KiB; vertical mirroring (which mapper 154 replaces with its one-screen page).
 fn namco108_cart(prg: &[u8], mapper: u8) -> Cartridge {
     let chr_units: u8 = if mapper == 206 { 8 } else { 16 };
     let (flags6, flags7) = ((mapper & 0x0F) << 4 | 0x01, mapper & 0xF0 | 0x08);
@@ -2495,10 +2495,11 @@ fn sunsoft4_switches_and_the_option_rom_under_compiled_code() {
 /// Namco 108 bank switches under compiled code: a loop at $8000, the same in every bank but
 /// for the bank numbers it counts with, selects R6 and switches its own bank through
 /// `STA ($F0),Y` (a fastmem write that faults into the register), then switches to bank 2
-/// with a plain store; the NMI handler switches $A000 and CHR banks, mapper 154's page (bit 1
-/// of its count, written to $E000, where the other boards have no register), and leaves R6
-/// selected, with bank 5, under whatever code it interrupted. The background is on, so the CHR
-/// and page switches show.
+/// with a plain store; the NMI handler switches $A000 and CHR banks (R4 for the background's
+/// tile 0 on mapper 76, whose R2 is at $0000), mapper 154's page (bit 1 of its count, written
+/// to $E000, where the other boards have no register), and leaves R6 selected, with bank 5,
+/// under whatever code it interrupted. The background is on, so the CHR and page switches
+/// show.
 #[test]
 fn namco108_switches_replace_the_running_code() {
     if !Jit::supported() {
@@ -2559,6 +2560,7 @@ fn namco108_switches_replace_the_running_code() {
         0xA9, 0x07, 0x8D, 0x00, 0x80, 0xAD, 0x00, 0x04, 0x8D, 0x01, 0x80, // R7 = count
         0xA9, 0x00, 0x8D, 0x00, 0x80, 0xAD, 0x00, 0x04, 0x8D, 0x01, 0x80, // R0 = count
         0xA9, 0x02, 0x8D, 0x00, 0x80, 0xAD, 0x00, 0x04, 0x8D, 0x01, 0x80, // R2 = count
+        0xA9, 0x04, 0x8D, 0x00, 0x80, 0xAD, 0x00, 0x04, 0x8D, 0x01, 0x80, // R4 = count
         0xAD, 0x00, 0x04, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x8D, 0x00, 0xE0, // page = count bit 1
         0xA9, 0x06, 0x8D, 0x00, 0x80, 0xA9, 0x05, 0x8D, 0x01, 0x80, // R6 = 5, left selected
         0x68, // PLA
@@ -2569,7 +2571,7 @@ fn namco108_switches_replace_the_running_code() {
     prg[fixed + 0x100..][..code.len()].copy_from_slice(&code);
     let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
     prg[fixed + 0x1FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE1, rti_lo, rti_hi]);
-    for mapper in [206, 88, 154] {
+    for mapper in [206, 88, 154, 76] {
         let cart = namco108_cart(&prg, mapper);
         // The program does what it says: after the first round, the loop starts in bank 2 or
         // (after an NMI) bank 5, and every bank was switched to.
@@ -4035,14 +4037,15 @@ proptest! {
     }
 
     /// Random programs on a 128 KiB Namco 108 board (mapper 206, or 88 with its CHR halves, or
-    /// 154 with its one-screen page too): stray writes to $8000-$9FFF select registers and
-    /// switch the banks at $8000 and $A000 under running code, and the CHR banks (and on 154,
-    /// writes anywhere in $8000-$FFFF the page) while the PPU renders.
+    /// 154 with its one-screen page too, or 76 with its 2 KiB CHR banks): stray writes to
+    /// $8000-$9FFF select registers and switch the banks at $8000 and $A000 under running
+    /// code, and the CHR banks (and on 154, writes anywhere in $8000-$FFFF the page) while the
+    /// PPU renders.
     #[test]
     fn random_namco108_programs_match_interpreter(
         mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
         reset in 0xC000u16..0xFFF0,
-        mapper in prop_oneof![Just(206u8), Just(88), Just(154)],
+        mapper in prop_oneof![Just(206u8), Just(88), Just(154), Just(76)],
     ) {
         if !Jit::supported() {
             return Ok(());

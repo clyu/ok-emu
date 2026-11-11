@@ -1,12 +1,13 @@
-//! Mappers 206, 88 and 154: Namco 108 and its relatives (Namco 109, 118, 119, Tengen MIMIC-1),
-//! on Namco's 34xx boards and Nintendo's DxROM, Namco's 3433 and 3443 boards (mapper 88),
-//! which give the chip twice as much CHR-ROM, and Devil Man's NAMCOT-3453 (mapper 154), which
-//! adds one-screen mirroring to mapper 88's board.
+//! Mappers 206, 88, 154 and 76: Namco 108 and its relatives (Namco 109, 118, 119, Tengen
+//! MIMIC-1), on Namco's 34xx boards and Nintendo's DxROM, Namco's 3433 and 3443 boards (mapper
+//! 88), which give the chip twice as much CHR-ROM, Devil Man's NAMCOT-3453 (mapper 154), which
+//! adds one-screen mirroring to mapper 88's board, and Megami Tensei's NAMCOT-3446 (mapper 76),
+//! which gets twice as much CHR-ROM with 2 KiB banks.
 //!
 //! * $8000-$9FFF and $A000-$BFFF: switchable 8 KiB PRG-ROM banks.
 //! * $C000-$FFFF: fixed to the last two 8 KiB banks.
 //! * Pattern tables: two switchable 2 KiB CHR banks at $0000 and $0800, and four 1 KiB banks
-//!   at $1000-$1C00.
+//!   at $1000-$1C00; four 2 KiB banks on mapper 76.
 //! * Mirroring wired on the board: horizontal, vertical, or four-screen with RAM on the board
 //!   (DRROM, Gauntlet's); selected by the CPU on mapper 154.
 //!
@@ -24,6 +25,10 @@
 //! the first 64 KiB of 128 KiB and the 1 KiB banks from the second; with 64 KiB or less it is
 //! mapper 206.
 //!
+//! Mapper 76's board rewires the chip's CHR side so that R2-R5 select 2 KiB banks, at PPU
+//! $0000, $0800, $1000 and $1800, with their six bits: 128 KiB of CHR. R0 and R1 show nowhere.
+//! (The board also has a 7432, for a 28-pin CHR-ROM.)
+//!
 //! Mapper 154's board latches bit 6 of every CPU write to $8000-$FFFF, the 108's own register
 //! writes included: it selects the page of CIRAM shown in all four nametables (0 = page 0,
 //! 1 = page 1). Devil Man keeps the bit in a variable that it ORs into every write to $8000
@@ -36,7 +41,7 @@
 //! The boards have no PRG-RAM; only the prototype of Magical Puzzle Popils has 8 KiB, which the
 //! header gives. Some Namco 108s see CPU writes to $0000-$1FFF made while the CPU runs from
 //! $8000-$9FFF as register writes; that is not emulated. (The NESdev wiki, "INES Mapper 206",
-//! "INES Mapper 088", "INES Mapper 154", "DxROM" and "NES 2.0 submappers".)
+//! "INES Mapper 088", "INES Mapper 154", "INES Mapper 076", "DxROM" and "NES 2.0 submappers".)
 //!
 //! Many images of DxROM games give mapper 4 instead, as the MMC3 runs them the same where the
 //! mirroring is right (Gauntlet with four screens, for one).
@@ -59,6 +64,17 @@ const CHR_A16: usize = 0x40;
 /// Mapper 154: the bit of writes to $8000-$FFFF that selects the CIRAM page.
 const PAGE_BIT: u8 = 0x40;
 
+/// How the board connects the chip's CHR banks to the pattern tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChrWiring {
+    /// Mapper 206: as the chip addresses them, up to 64 KiB.
+    Direct,
+    /// Mappers 88 and 154: PPU A12 drives CHR A16.
+    A16FromA12,
+    /// Mapper 76: R2-R5 select 2 KiB banks.
+    Banks2k,
+}
+
 /// Registers: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Namco108State {
@@ -80,8 +96,7 @@ impl Namco108State {
 /// Namco 108 board.
 #[derive(Debug, Clone)]
 pub struct Namco108 {
-    /// Mappers 88 and 154: PPU A12 drives CHR A16.
-    chr_a16: bool,
+    chr_wiring: ChrWiring,
     /// Mapper 154: the CIRAM page (0 or 1) shown in all four nametables, from the last write
     /// to $8000-$FFFF; `None` on the boards whose mirroring is wired.
     page: Option<u8>,
@@ -100,12 +115,17 @@ pub struct Namco108 {
 impl Namco108 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
-        let chr_a16 = matches!(h.mapper, 88 | 154);
+        let chr_wiring = match h.mapper {
+            76 => ChrWiring::Banks2k,
+            88 | 154 => ChrWiring::A16FromA12,
+            _ => ChrWiring::Direct,
+        };
         let page = (h.mapper == 154).then_some(0);
-        let unbanked_prg = !chr_a16 && h.submapper == 1;
+        let unbanked_prg = chr_wiring == ChrWiring::Direct && h.submapper == 1;
         let len = h.prg_rom_size;
         if !(len.is_power_of_two() && (2 * PRG_BANK..=0x20000).contains(&len)) {
             return Err(MapperError::Invalid(match h.mapper {
+                76 => "mapper 76 PRG-ROM must be a power of two from 16 to 128 KiB",
                 88 => "mapper 88 PRG-ROM must be a power of two from 16 to 128 KiB",
                 154 => "mapper 154 PRG-ROM must be a power of two from 16 to 128 KiB",
                 _ => "mapper 206 PRG-ROM must be a power of two from 16 to 128 KiB",
@@ -115,18 +135,17 @@ impl Namco108 {
             return Err(MapperError::Invalid("mapper 206 submapper 1 PRG-ROM must be at most 32 KiB"));
         }
         let chr = Chr::new(cart)?;
-        if chr_a16 && chr.len() > 0x20000 {
-            return Err(MapperError::Invalid(if page.is_some() {
-                "mapper 154 CHR must be at most 128 KiB"
-            } else {
-                "mapper 88 CHR must be at most 128 KiB"
+        let chr_max = if chr_wiring == ChrWiring::Direct { 0x10000 } else { 0x20000 };
+        if chr.len() > chr_max {
+            return Err(MapperError::Invalid(match h.mapper {
+                76 => "mapper 76 CHR must be at most 128 KiB",
+                88 => "mapper 88 CHR must be at most 128 KiB",
+                154 => "mapper 154 CHR must be at most 128 KiB",
+                _ => "mapper 206 CHR must be at most 64 KiB",
             }));
         }
-        if !chr_a16 && chr.len() > 0x10000 {
-            return Err(MapperError::Invalid("mapper 206 CHR must be at most 64 KiB"));
-        }
         let mut m = Self {
-            chr_a16,
+            chr_wiring,
             page,
             unbanked_prg,
             prg_banks: len / PRG_BANK,
@@ -141,19 +160,21 @@ impl Namco108 {
     }
 
     pub fn number(&self) -> u16 {
-        match (self.page, self.chr_a16) {
+        match (self.page, self.chr_wiring) {
             (Some(_), _) => 154,
-            (None, true) => 88,
-            (None, false) => 206,
+            (None, ChrWiring::A16FromA12) => 88,
+            (None, ChrWiring::Banks2k) => 76,
+            (None, ChrWiring::Direct) => 206,
         }
     }
 
     pub fn name(&self) -> &'static str {
-        match (self.chr_a16, self.unbanked_prg) {
+        match (self.chr_wiring, self.unbanked_prg) {
             _ if self.page.is_some() => "Namco 108 (CHR A16 from PPU A12, one-screen)",
-            (true, _) => "Namco 108 (CHR A16 from PPU A12)",
-            (false, true) => "Namco 108 (unbanked PRG)",
-            (false, false) => "Namco 108",
+            (ChrWiring::A16FromA12, _) => "Namco 108 (CHR A16 from PPU A12)",
+            (ChrWiring::Banks2k, _) => "Namco 108 (2 KiB CHR banks)",
+            (ChrWiring::Direct, true) => "Namco 108 (unbanked PRG)",
+            (ChrWiring::Direct, false) => "Namco 108",
         }
     }
 
@@ -190,8 +211,13 @@ impl Namco108 {
 
     fn update_chr(&mut self) {
         let r = self.s.regs.map(usize::from);
-        let high = if self.chr_a16 { CHR_A16 } else { 0 };
-        let banks = [r[0], r[0] | 1, r[1], r[1] | 1, r[2] | high, r[3] | high, r[4] | high, r[5] | high];
+        let banks = match self.chr_wiring {
+            ChrWiring::Banks2k => std::array::from_fn(|w| 2 * r[2 + w / 2] + (w & 1)),
+            wiring => {
+                let high = if wiring == ChrWiring::A16FromA12 { CHR_A16 } else { 0 };
+                [r[0], r[0] | 1, r[1], r[1] | 1, r[2] | high, r[3] | high, r[4] | high, r[5] | high]
+            }
+        };
         // CHR memory is a power of two in size.
         let mask = self.chr.len() - 1;
         self.chr_map = banks.map(|b| (b * 0x400) & mask);
@@ -231,8 +257,9 @@ impl Namco108 {
         }
     }
 
-    /// See [`super::Mapper::write_reaches_ppu`]: $8001 while it selects a CHR bank, and on
-    /// mapper 154 a write to $8000-$FFFF that switches the CIRAM page.
+    /// See [`super::Mapper::write_reaches_ppu`]: $8001 while it selects a CHR bank (R0 and R1
+    /// too on mapper 76, where they show nowhere), and on mapper 154 a write to $8000-$FFFF
+    /// that switches the CIRAM page.
     #[inline]
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
         let page_switch = self.page.is_some_and(|page| addr >= 0x8000 && u8::from(value & PAGE_BIT != 0) != page);

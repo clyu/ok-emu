@@ -415,7 +415,7 @@ pub enum Mapper {
     /// The TC0350 and TC0690 too.
     Tc0190(Tc0190),
     Sunsoft4(Sunsoft4),
-    /// Mappers 88 and 154 too.
+    /// Mappers 76, 88 and 154 too.
     Namco108(Namco108),
     /// The Namco 340 too.
     Namco175(Namco175),
@@ -502,7 +502,7 @@ impl Mapper {
             80 | 207 => Ok(Mapper::X1005(X1005::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
-            88 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
+            76 | 88 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
             118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             184 => Ok(Mapper::Sunsoft1(Sunsoft1::new(cart)?)),

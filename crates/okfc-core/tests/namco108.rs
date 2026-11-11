@@ -1,8 +1,8 @@
-//! Mappers 206, 88 and 154 (Namco 108): PRG and CHR bank switching, the bits each register
-//! keeps, the fixed banks, the address decoding, mapper 88's CHR halves, submapper 1's
-//! unbanked PRG, the mirroring from the header, mapper 154's one-screen page, header checks,
-//! CHR-RAM, save states, and mid-frame switches of the CHR banks (and of mapper 154's page)
-//! rendered in batches like dot by dot, using synthetic cartridges.
+//! Mappers 206, 88, 154 and 76 (Namco 108): PRG and CHR bank switching, the bits each register
+//! keeps, the fixed banks, the address decoding, mapper 88's CHR halves, mapper 76's 2 KiB CHR
+//! banks, submapper 1's unbanked PRG, the mirroring from the header, mapper 154's one-screen
+//! page, header checks, CHR-RAM, save states, and mid-frame switches of the CHR banks (and of
+//! mapper 154's page) rendered in batches like dot by dot, using synthetic cartridges.
 
 use okfc_core::Nes;
 use okfc_core::cart::{Cartridge, Mirroring};
@@ -32,6 +32,11 @@ fn cart(prg: &[u8], chr: &[u8]) -> Cartridge {
 /// Mapper 88, vertical mirroring.
 fn cart88(prg: &[u8], chr: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&image(88, 0, 0x01, prg, chr)).unwrap()
+}
+
+/// Mapper 76, vertical mirroring.
+fn cart76(prg: &[u8], chr: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&image(76, 0, 0x01, prg, chr)).unwrap()
 }
 
 /// Mapper 154, with the header's mirroring bits `flags6` (which the board ignores).
@@ -171,6 +176,41 @@ fn mapper_88_takes_the_1_kib_banks_from_the_second_64_kib() {
 }
 
 #[test]
+fn mapper_76_selects_2_kib_chr_banks_with_r2_to_r5() {
+    let mut nes = Nes::new(&cart76(&prg(16, &[]), &chr(128))).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (76, "Namco 108 (2 KiB CHR banks)"));
+    assert_eq!(chr_windows(&nes), [8, 9, 10, 11, 12, 13, 14, 15], "power-on CHR banks");
+    // R2-R5 select 2 KiB banks at $0000, $0800, $1000 and $1800 with six bits, which reach
+    // the last 2 KiB of 128 KiB; bits above do not count.
+    for (reg, bank) in [(2, 0x3F), (3, 0x00), (4, 0x15), (5, 0xEA)] {
+        set(&mut nes, reg, bank);
+    }
+    assert_eq!(chr_windows(&nes), [0x7E, 0x7F, 0x00, 0x01, 0x2A, 0x2B, 0x54, 0x55]);
+    // R0 and R1 show nowhere.
+    set(&mut nes, 0, 0x22);
+    set(&mut nes, 1, 0x31);
+    assert_eq!(chr_windows(&nes), [0x7E, 0x7F, 0x00, 0x01, 0x2A, 0x2B, 0x54, 0x55]);
+    // PRG banking is mapper 206's; the select register keeps three bits.
+    set(&mut nes, 6, 13);
+    set(&mut nes, 0xC7, 0xF2);
+    assert_eq!(prg_windows(&nes), [13, 2, 14]);
+    assert!(!nes.bus.mapper.irq_line());
+    // A save state keeps the banks; power-on restores the first layout.
+    let state = nes.save_state();
+    set(&mut nes, 3, 0x20);
+    set(&mut nes, 6, 3);
+    nes.load_state(&state).unwrap();
+    assert_eq!(chr_windows(&nes), [0x7E, 0x7F, 0x00, 0x01, 0x2A, 0x2B, 0x54, 0x55]);
+    assert_eq!(prg_windows(&nes), [13, 2, 14]);
+    nes.power_on();
+    assert_eq!(chr_windows(&nes), [8, 9, 10, 11, 12, 13, 14, 15]);
+    // Smaller CHR keeps as many bank bits as it needs.
+    let mut small = Nes::new(&cart76(&prg(16, &[]), &chr(32))).unwrap();
+    set(&mut small, 5, 0x1B);
+    assert_eq!(chr_windows(&small)[6..], [0x16, 0x17]);
+}
+
+#[test]
 fn submapper_1_does_not_bank_prg() {
     let img = image(206, 1, 0x00, &prg(4, &[]), &chr(32));
     let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
@@ -195,7 +235,7 @@ fn mirroring_comes_from_the_header() {
         (0x01, Mirroring::Vertical, [0, 1, 0, 1]),
         (0x08, Mirroring::FourScreen, [0, 1, 2, 3]),
     ] {
-        for mapper in [206, 88] {
+        for mapper in [206, 88, 76] {
             let img = image(mapper, 0, flags6, &prg(8, &[]), &chr(64));
             let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
             assert_eq!(nes.bus.mapper.mirroring(), mirroring, "mapper {mapper}");
@@ -282,12 +322,15 @@ fn unsupported_headers_are_rejected() {
     }
     for units in [1usize, 8] {
         assert!(Mapper::new(&cart154(0, &vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
+        assert!(Mapper::new(&cart76(&vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
     }
     for units in [3usize, 16] {
         let err = Mapper::new(&cart154(0, &vec![0; units * 0x4000], &chr(8))).unwrap_err();
         assert!(err.to_string().contains("mapper 154 PRG-ROM"), "{} KiB: {err}", units * 16);
+        let err = Mapper::new(&cart76(&vec![0; units * 0x4000], &chr(8))).unwrap_err();
+        assert!(err.to_string().contains("mapper 76 PRG-ROM"), "{} KiB: {err}", units * 16);
     }
-    // CHR: up to 64 KiB on mapper 206, 128 KiB on mappers 88 and 154.
+    // CHR: up to 64 KiB on mapper 206, 128 KiB on mappers 88, 154 and 76.
     let err = Mapper::new(&cart(&prg(8, &[]), &chr(128))).unwrap_err();
     assert!(err.to_string().contains("mapper 206 CHR"), "128 KiB: {err}");
     assert!(Mapper::new(&cart88(&prg(8, &[]), &chr(128))).is_ok(), "128 KiB");
@@ -296,6 +339,14 @@ fn unsupported_headers_are_rejected() {
     assert!(Mapper::new(&cart154(0, &prg(8, &[]), &chr(128))).is_ok(), "128 KiB");
     let err = Mapper::new(&cart154(0, &prg(8, &[]), &chr(256))).unwrap_err();
     assert!(err.to_string().contains("mapper 154 CHR"), "256 KiB: {err}");
+    assert!(Mapper::new(&cart76(&prg(8, &[]), &chr(128))).is_ok(), "128 KiB");
+    let err = Mapper::new(&cart76(&prg(8, &[]), &chr(256))).unwrap_err();
+    assert!(err.to_string().contains("mapper 76 CHR"), "256 KiB: {err}");
+    // Submapper 1 does not unbank mapper 76's PRG.
+    let img = image(76, 1, 0, &prg(8, &[]), &chr(8));
+    let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
+    set(&mut nes, 6, 5);
+    assert_eq!(prg_windows(&nes)[0], 5);
     // Submapper 1: at most 32 KiB of PRG-ROM.
     let img = image(206, 1, 0, &prg(8, &[]), &chr(8));
     let err = Mapper::new(&Cartridge::from_bytes(&img).unwrap()).unwrap_err();
@@ -539,9 +590,9 @@ fn render_like_dot_by_dot(cart: &Cartridge, what: &str) -> Nes {
 /// show only if they do.
 #[test]
 fn mid_frame_switches_render_like_dot_by_dot() {
-    for (mapper, chr_banks) in [(206, 64), (88, 128), (154, 128)] {
-        // Background from $0000 (the 2 KiB banks), then from $1000 (the 1 KiB banks, from
-        // the second 64 KiB on mappers 88 and 154).
+    for (mapper, chr_banks) in [(206, 64), (88, 128), (154, 128), (76, 128)] {
+        // Background from $0000 (the 2 KiB banks; R2 and R3 on mapper 76), then from $1000
+        // (the 1 KiB banks, from the second 64 KiB on mappers 88 and 154; R4 and R5 on 76).
         for ctrl in [0x00, 0x10] {
             let what = format!("mapper {mapper}, $2000 = {ctrl:#04x}");
             let img = image(mapper, 0, 0x01, &render_program(ctrl), &chr(chr_banks));
