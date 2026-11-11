@@ -290,6 +290,9 @@ fn mirroring_text(m: &Mapper) -> String {
         Mapper::X1005(x) if x.ciram_from_chr() && m.mirroring() == Mirroring::FourScreen => {
             (0..4).map(|n| ppu_nametable_text(x.nametable(n))).collect::<Vec<_>>().join(", ")
         }
+        Mapper::Namco108(x) if x.ciram_from_chr() && m.mirroring() == Mirroring::FourScreen => {
+            (0..4).map(|n| ppu_nametable_text(x.nametable(n))).collect::<Vec<_>>().join(", ")
+        }
         _ => format!("{:?}", m.mirroring()),
     }
 }
@@ -424,7 +427,8 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             // 8 KiB banks shown at $8000, $A000, $C000 and $E000, and 1 KiB banks at PPU
             // $0000-$1C00 (R0 and R1 select two each; on mappers 88 and 154 the last four come
             // from the second 64 KiB of CHR; on mapper 76 R2-R5 select two each and R0 and R1
-            // none). Mapper 154's one-screen page is in "mirroring".
+            // none). Mapper 154's one-screen page is in "mirroring", and so are the pages that
+            // bit 5 of R0 and R1 select on mapper 95.
             v["prg_banks"] = json!((0..4).map(|slot| x.prg_bank(slot)).collect::<Vec<_>>());
             v["bank_select"] = json!(s.select);
             v["bank_registers"] = json!(s.regs);
@@ -913,7 +917,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 93 Sunsoft-2, 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 154 Namco 108 with one-screen mirroring, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 154 Namco 108 with one-screen mirroring, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

@@ -40,9 +40,9 @@ SUITES=(
 # G-101, 33 Taito TC0190, 34 BNROM/NINA-001, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 68
 # Sunsoft-4, 69 FME-7, 70/152 Bandai 74161/32, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR
 # banks, 78 Irem 74HC161/32, 80/207 Taito X1-005, 85 VRC7, 87 J87, 88/206 Namco 108, 93
-# Sunsoft-2, 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 154 Namco 108 with one-screen
-# mirroring, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable,
-# 210 Namco 175/340) are kept.
+# Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 118 TxSROM, 119 TQROM, 140 Jaleco
+# JF-11/JF-14, 154 Namco 108 with one-screen mirroring, 180 UxROM with the first bank fixed,
+# 184 Sunsoft-1, 185 CNROM with CHR enable, 210 Namco 175/340) are kept.
 VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
@@ -82,7 +82,7 @@ for suite in "${VISUAL[@]}"; do
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
     case $mapper in
-      0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 16 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 32 | 33 | 34 | 48 | 65 | 66 | 68 | 69 | 70 | 73 | 75 | 76 | 78 | 80 | 85 | 87 | 88 | 93 | 118 | 119 | 140 | 152 | 154 | 180 | 184 | 185 | 206 | 207 | 210) cp "$rom" "$DEST/visual/$suite/" ;;
+      0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 16 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 32 | 33 | 34 | 48 | 65 | 66 | 68 | 69 | 70 | 73 | 75 | 76 | 78 | 80 | 85 | 87 | 88 | 93 | 95 | 118 | 119 | 140 | 152 | 154 | 180 | 184 | 185 | 206 | 207 | 210) cp "$rom" "$DEST/visual/$suite/" ;;
     esac
   done
 done

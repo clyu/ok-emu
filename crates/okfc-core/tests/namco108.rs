@@ -1,8 +1,9 @@
-//! Mappers 206, 88, 154 and 76 (Namco 108): PRG and CHR bank switching, the bits each register
-//! keeps, the fixed banks, the address decoding, mapper 88's CHR halves, mapper 76's 2 KiB CHR
-//! banks, submapper 1's unbanked PRG, the mirroring from the header, mapper 154's one-screen
-//! page, header checks, CHR-RAM, save states, and mid-frame switches of the CHR banks (and of
-//! mapper 154's page) rendered in batches like dot by dot, using synthetic cartridges.
+//! Mappers 206, 88, 154, 76 and 95 (Namco 108): PRG and CHR bank switching, the bits each
+//! register keeps, the fixed banks, the address decoding, mapper 88's CHR halves, mapper 76's
+//! 2 KiB CHR banks, submapper 1's unbanked PRG, the mirroring from the header, mapper 154's
+//! one-screen page, mapper 95's nametables from the CHR banks, header checks, CHR-RAM, save
+//! states, and mid-frame switches of the CHR banks (and of mapper 154's page and mapper 95's
+//! nametables) rendered in batches like dot by dot, using synthetic cartridges.
 
 use okfc_core::Nes;
 use okfc_core::cart::{Cartridge, Mirroring};
@@ -37,6 +38,11 @@ fn cart88(prg: &[u8], chr: &[u8]) -> Cartridge {
 /// Mapper 76, vertical mirroring.
 fn cart76(prg: &[u8], chr: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&image(76, 0, 0x01, prg, chr)).unwrap()
+}
+
+/// Mapper 95, with the header's mirroring bits `flags6` (which the board ignores).
+fn cart95(flags6: u8, prg: &[u8], chr: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&image(95, 0, flags6, prg, chr)).unwrap()
 }
 
 /// Mapper 154, with the header's mirroring bits `flags6` (which the board ignores).
@@ -97,6 +103,12 @@ fn chr_windows(nes: &Nes) -> [u8; 8] {
 
 /// The CIRAM pages of the four nametables.
 fn nametables(m: &Mapper) -> [u8; 4] {
+    let pages = ppu_nametables(m);
+    std::array::from_fn(|t| pages[t])
+}
+
+/// The CIRAM pages of the nametables at PPU A10-A12 0-7 ($2000-$3C00).
+fn ppu_nametables(m: &Mapper) -> [u8; 8] {
     std::array::from_fn(|t| match m.nametable(t as u16) {
         Nametable::Ciram(page) => page,
         Nametable::Board => panic!("nametable {t} on the board"),
@@ -208,6 +220,73 @@ fn mapper_76_selects_2_kib_chr_banks_with_r2_to_r5() {
     let mut small = Nes::new(&cart76(&prg(16, &[]), &chr(32))).unwrap();
     set(&mut small, 5, 0x1B);
     assert_eq!(chr_windows(&small)[6..], [0x16, 0x17]);
+}
+
+#[test]
+fn mapper_95_takes_the_nametables_from_the_chr_banks() {
+    // The header's mirroring does not count: vertical, horizontal or four-screen.
+    for flags6 in [0x01, 0x00, 0x08] {
+        let mut nes = Nes::new(&cart95(flags6, &prg(16, &[]), &chr(32))).unwrap();
+        let m = &nes.bus.mapper;
+        assert_eq!((m.number(), m.name()), (95, "Namco 108 (CIRAM A10 from CHR A15)"));
+        assert_eq!(m.mirroring(), Mirroring::SingleScreenLow, "power-on pages, flags6 {flags6:#04x}");
+        assert_eq!(ppu_nametables(m), [0; 8]);
+        // Bit 5 of R0 selects the page of $2000 and $2400, bit 5 of R1 that of $2800 and
+        // $2C00, as for a pattern address with the same A10-A12; $3000-$3EFF takes its pages
+        // from R2-R5. Bits 6 and 7 are not kept.
+        set(&mut nes, 0, 0x20);
+        assert_eq!(nes.bus.mapper.mirroring(), Mirroring::FourScreen, "pages 1, 1, 0, 0");
+        assert_eq!(nametables(&nes.bus.mapper), [1, 1, 0, 0]);
+        set(&mut nes, 1, 0x26);
+        assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenHigh);
+        set(&mut nes, 0, 0xC4);
+        assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+        for (reg, bank) in [(2, 0x20), (3, 0x01), (4, 0xFF), (5, 0xDF)] {
+            set(&mut nes, reg, bank);
+        }
+        assert_eq!(ppu_nametables(&nes.bus.mapper), [0, 0, 1, 1, 1, 0, 1, 0]);
+        // Through the PPU: $2C05 and $3805 on page 1, $3405 and $2405 on page 0.
+        nes.bus.ppu.poke_vram(&mut nes.bus.mapper, 0x2C05, 0x5A);
+        nes.bus.ppu.poke_vram(&mut nes.bus.mapper, 0x2405, 0xA5);
+        let peek = |nes: &Nes, addr| nes.bus.ppu.peek_vram(&nes.bus.mapper, addr);
+        assert_eq!([peek(&nes, 0x3805), peek(&nes, 0x3405)], [0x5A, 0xA5], "flags6 {flags6:#04x}");
+        // CHR A15 does not reach 32 KiB of CHR-ROM: the banks are mapper 206's, without bit 5.
+        assert_eq!(chr_windows(&nes), [4, 5, 6, 7, 0, 1, 0x1F, 0x1F]);
+        // PRG banking is mapper 206's; $A000-$FFFF holds no register.
+        set(&mut nes, 6, 13);
+        set(&mut nes, 7, 0xF2);
+        for addr in [0xA000, 0xA001, 0xC000, 0xE001] {
+            write(&mut nes, addr, 0xFF);
+        }
+        assert_eq!(prg_windows(&nes), [13, 2, 14]);
+        assert_eq!(nametables(&nes.bus.mapper), [0, 0, 1, 1]);
+        assert!(!nes.bus.mapper.irq_line());
+    }
+    // 64 KiB of CHR take CHR A15 as the bank's bit 5 too.
+    let mut nes = Nes::new(&cart95(0x00, &prg(16, &[]), &chr(64))).unwrap();
+    set(&mut nes, 1, 0x26);
+    set(&mut nes, 4, 0x3F);
+    assert_eq!(chr_windows(&nes)[2..7], [0x26, 0x27, 4, 5, 0x3F]);
+    assert_eq!(ppu_nametables(&nes.bus.mapper), [0, 0, 1, 1, 0, 0, 1, 0]);
+}
+
+#[test]
+fn save_state_restores_the_nametables_of_mapper_95() {
+    let mut nes = Nes::new(&cart95(0x00, &prg(16, &[]), &chr(32))).unwrap();
+    set(&mut nes, 0, 0x26);
+    set(&mut nes, 5, 0x2B);
+    set(&mut nes, 6, 7);
+    let state = nes.save_state();
+    set(&mut nes, 0, 0x02);
+    set(&mut nes, 1, 0x20);
+    set(&mut nes, 5, 0x01);
+    assert_eq!(ppu_nametables(&nes.bus.mapper), [0, 0, 1, 1, 0, 0, 0, 0]);
+    nes.load_state(&state).unwrap();
+    assert_eq!(ppu_nametables(&nes.bus.mapper), [1, 1, 0, 0, 0, 0, 0, 1], "pages restored");
+    assert_eq!(chr_windows(&nes), [6, 7, 2, 3, 4, 5, 6, 0x0B]);
+    assert_eq!(prg_windows(&nes), [7, 1, 14]);
+    nes.power_on();
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::SingleScreenLow, "power-on pages");
 }
 
 #[test]
@@ -323,12 +402,15 @@ fn unsupported_headers_are_rejected() {
     for units in [1usize, 8] {
         assert!(Mapper::new(&cart154(0, &vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
         assert!(Mapper::new(&cart76(&vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
+        assert!(Mapper::new(&cart95(0, &vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
     }
     for units in [3usize, 16] {
         let err = Mapper::new(&cart154(0, &vec![0; units * 0x4000], &chr(8))).unwrap_err();
         assert!(err.to_string().contains("mapper 154 PRG-ROM"), "{} KiB: {err}", units * 16);
         let err = Mapper::new(&cart76(&vec![0; units * 0x4000], &chr(8))).unwrap_err();
         assert!(err.to_string().contains("mapper 76 PRG-ROM"), "{} KiB: {err}", units * 16);
+        let err = Mapper::new(&cart95(0, &vec![0; units * 0x4000], &chr(8))).unwrap_err();
+        assert!(err.to_string().contains("mapper 95 PRG-ROM"), "{} KiB: {err}", units * 16);
     }
     // CHR: up to 64 KiB on mapper 206, 128 KiB on mappers 88, 154 and 76.
     let err = Mapper::new(&cart(&prg(8, &[]), &chr(128))).unwrap_err();
@@ -342,6 +424,14 @@ fn unsupported_headers_are_rejected() {
     assert!(Mapper::new(&cart76(&prg(8, &[]), &chr(128))).is_ok(), "128 KiB");
     let err = Mapper::new(&cart76(&prg(8, &[]), &chr(256))).unwrap_err();
     assert!(err.to_string().contains("mapper 76 CHR"), "256 KiB: {err}");
+    assert!(Mapper::new(&cart95(0, &prg(8, &[]), &chr(64))).is_ok(), "64 KiB");
+    let err = Mapper::new(&cart95(0, &prg(8, &[]), &chr(128))).unwrap_err();
+    assert!(err.to_string().contains("mapper 95 CHR"), "128 KiB: {err}");
+    // Submapper 1 does not unbank mapper 95's PRG either.
+    let img = image(95, 1, 0, &prg(8, &[]), &chr(8));
+    let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
+    set(&mut nes, 6, 5);
+    assert_eq!(prg_windows(&nes)[0], 5);
     // Submapper 1 does not unbank mapper 76's PRG.
     let img = image(76, 1, 0, &prg(8, &[]), &chr(8));
     let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
@@ -487,10 +577,11 @@ const RED: u8 = 0x16;
 const GREEN: u8 = 0x2A;
 
 /// A program that fills CIRAM page 0 with tile $00 in palette 0 (red) and page 1 with tile
-/// $FF in palette 3 (green), through $2000 and $2400 after selecting the page that mapper 154
-/// shows (a write to $C000, which reaches nothing on the other boards), scrolls by half a
-/// screen so that the left half shows nametable $2000 and the right half $2400 (vertical
-/// mirroring; one page at a time on mapper 154), turns the background on (from the
+/// $FF in palette 3 (green), through $2000 and $2400 after selecting the page that mapper 95
+/// shows there (bit 5 of R0) and then the one that mapper 154 shows (a write to $C000, which
+/// reaches nothing on the other boards), scrolls by half a screen so that the left half shows
+/// nametable $2000 and the right half $2400 (vertical mirroring; one page at a time on mappers
+/// 154 and 95), turns the background on (from the
 /// pattern table that `ctrl`, written to $2000, selects) and sprites off, and then writes
 /// $8000 and $8001 in turn from a table in a loop of varying length, so that the select and
 /// the bank writes land anywhere in the lines. Every register goes round; PRG switches of R6
@@ -515,6 +606,7 @@ fn render_program(ctrl: u8) -> Vec<u8> {
     a.extend([0xBD, 0x00, 0xFC, 0x8D, 0x07, 0x20, 0xE8, 0xE0, 0x20]);
     branch(&mut a, BNE, copy);
     for (page, nametable, fill) in [(0x40u8, 0x24u8, 0xFFu8), (0x00, 0x20, 0x00)] {
+        a.extend([0xA9, 0x00, 0x8D, 0x00, 0x80, 0xA9, page >> 1, 0x8D, 0x01, 0x80]); // R0 = page >> 1
         a.extend([0xA9, page, 0x8D, 0x00, 0xC0]); // LDA #page STA $C000
         a.extend([0xA9, nametable, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20]);
         a.extend([0xA9, fill, 0xA2, 0x00, 0xA0, 0x04]);
@@ -586,11 +678,11 @@ fn render_like_dot_by_dot(cart: &Cartridge, what: &str) -> Nes {
 }
 
 /// On mapper 154, the bank writes with bit 6 set (the select writes and the PRG banks have it
-/// clear) switch the page mid-frame too: the screen shows one page at a time, so both colors
-/// show only if they do.
+/// clear) switch the page mid-frame too, and on mapper 95 the writes to R0 with bit 5 set: the
+/// screen shows one page at a time, so both colors show only if they do.
 #[test]
 fn mid_frame_switches_render_like_dot_by_dot() {
-    for (mapper, chr_banks) in [(206, 64), (88, 128), (154, 128), (76, 128)] {
+    for (mapper, chr_banks) in [(206, 64), (88, 128), (154, 128), (76, 128), (95, 32)] {
         // Background from $0000 (the 2 KiB banks; R2 and R3 on mapper 76), then from $1000
         // (the 1 KiB banks, from the second 64 KiB on mappers 88 and 154; R4 and R5 on 76).
         for ctrl in [0x00, 0x10] {

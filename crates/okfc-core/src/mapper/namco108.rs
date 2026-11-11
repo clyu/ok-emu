@@ -1,15 +1,16 @@
-//! Mappers 206, 88, 154 and 76: Namco 108 and its relatives (Namco 109, 118, 119, Tengen
+//! Mappers 206, 88, 154, 76 and 95: Namco 108 and its relatives (Namco 109, 118, 119, Tengen
 //! MIMIC-1), on Namco's 34xx boards and Nintendo's DxROM, Namco's 3433 and 3443 boards (mapper
 //! 88), which give the chip twice as much CHR-ROM, Devil Man's NAMCOT-3453 (mapper 154), which
-//! adds one-screen mirroring to mapper 88's board, and Megami Tensei's NAMCOT-3446 (mapper 76),
-//! which gets twice as much CHR-ROM with 2 KiB banks.
+//! adds one-screen mirroring to mapper 88's board, Megami Tensei's NAMCOT-3446 (mapper 76),
+//! which gets twice as much CHR-ROM with 2 KiB banks, and Dragon Buster's NAMCOT-3425 (mapper
+//! 95), whose CHR banks select the nametables.
 //!
 //! * $8000-$9FFF and $A000-$BFFF: switchable 8 KiB PRG-ROM banks.
 //! * $C000-$FFFF: fixed to the last two 8 KiB banks.
 //! * Pattern tables: two switchable 2 KiB CHR banks at $0000 and $0800, and four 1 KiB banks
 //!   at $1000-$1C00; four 2 KiB banks on mapper 76.
 //! * Mirroring wired on the board: horizontal, vertical, or four-screen with RAM on the board
-//!   (DRROM, Gauntlet's); selected by the CPU on mapper 154.
+//!   (DRROM, Gauntlet's); selected by the CPU on mapper 154, and by the CHR banks on mapper 95.
 //!
 //! The chip is the MMC3's predecessor, and has its bank registers without the rest: no IRQ,
 //! no mirroring or PRG-RAM control, and no PRG or CHR mode bits. It decodes CPU A0, A13 and
@@ -35,13 +36,24 @@
 //! and $8001, and writes it alone to $C000; it switches pages mid-frame, from its status bar
 //! on page 0 to the playfield on page 1 after a sprite 0 hit.
 //!
+//! Mapper 95's board connects the chip's CHR A15 output to CIRAM A10 instead of wiring the
+//! mirroring, as the TxSROM boards do with the MMC3's CHR A17: bit 5 of the CHR bank that a
+//! pattern address with the same PPU A10-A12 would select gives the CIRAM page of a nametable.
+//! The chip sees PPU A10-A12 and not A13, so bit 5 of R0 selects the page of $2000 and $2400
+//! and bit 5 of R1 that of $2800 and $2C00 (horizontal or one-screen mirroring, or horizontal
+//! with the pages swapped); $3000-$3EFF, where A12 is high, takes the pages of R2-R5. Dragon
+//! Buster's 32 KiB of CHR-ROM do not see CHR A15; larger images, up to 64 KiB, take it as their
+//! CHR A15 too, as the wiki's page of the mapper has it. Dragon Buster shows its playfield on
+//! page 0, and after a sprite 0 hit sets bit 5 of R0 and R1 for its status bar on page 1.
+//!
 //! Namco's 3407, 3417 and 3451 boards (NES 2.0 submapper 1) connect CPU A13 and A14 to their
 //! 32 KiB of PRG-ROM directly: it is not banked, whatever the game writes to R6 and R7.
 //!
 //! The boards have no PRG-RAM; only the prototype of Magical Puzzle Popils has 8 KiB, which the
 //! header gives. Some Namco 108s see CPU writes to $0000-$1FFF made while the CPU runs from
 //! $8000-$9FFF as register writes; that is not emulated. (The NESdev wiki, "INES Mapper 206",
-//! "INES Mapper 088", "INES Mapper 154", "INES Mapper 076", "DxROM" and "NES 2.0 submappers".)
+//! "INES Mapper 088", "INES Mapper 154", "INES Mapper 076", "INES Mapper 095", "Namcot 108
+//! family pinout", "DxROM" and "NES 2.0 submappers".)
 //!
 //! Many images of DxROM games give mapper 4 instead, as the MMC3 runs them the same where the
 //! mirroring is right (Gauntlet with four screens, for one).
@@ -51,7 +63,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Chr, PAGES_PER_8K, PRG_ROM_PAGE, map_prg_ram, prg_ram_len};
-use super::{ChrView, MapperError, MapperSnapshot};
+use super::{ChrView, MapperError, MapperSnapshot, Nametable, ciram_nametable};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, Mirroring};
 
@@ -63,6 +75,8 @@ const REG_BITS: [u8; 8] = [0x3E, 0x3E, 0x3F, 0x3F, 0x3F, 0x3F, 0x0F, 0x0F];
 const CHR_A16: usize = 0x40;
 /// Mapper 154: the bit of writes to $8000-$FFFF that selects the CIRAM page.
 const PAGE_BIT: u8 = 0x40;
+/// Mapper 95: CHR A15, the bit of a 1 KiB bank number that drives CIRAM A10.
+const CHR_A15_SHIFT: u32 = 5;
 
 /// How the board connects the chip's CHR banks to the pattern tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,8 +112,10 @@ impl Namco108State {
 pub struct Namco108 {
     chr_wiring: ChrWiring,
     /// Mapper 154: the CIRAM page (0 or 1) shown in all four nametables, from the last write
-    /// to $8000-$FFFF; `None` on the boards whose mirroring is wired.
+    /// to $8000-$FFFF; `None` on the other boards.
     page: Option<u8>,
+    /// Mapper 95: CHR A15 drives CIRAM A10.
+    ciram_from_chr: bool,
     /// Submapper 1 of mapper 206: PRG-ROM is not banked.
     unbanked_prg: bool,
     /// Number of 8 KiB PRG-ROM banks (a power of two).
@@ -121,12 +137,14 @@ impl Namco108 {
             _ => ChrWiring::Direct,
         };
         let page = (h.mapper == 154).then_some(0);
-        let unbanked_prg = chr_wiring == ChrWiring::Direct && h.submapper == 1;
+        let ciram_from_chr = h.mapper == 95;
+        let unbanked_prg = h.mapper == 206 && h.submapper == 1;
         let len = h.prg_rom_size;
         if !(len.is_power_of_two() && (2 * PRG_BANK..=0x20000).contains(&len)) {
             return Err(MapperError::Invalid(match h.mapper {
                 76 => "mapper 76 PRG-ROM must be a power of two from 16 to 128 KiB",
                 88 => "mapper 88 PRG-ROM must be a power of two from 16 to 128 KiB",
+                95 => "mapper 95 PRG-ROM must be a power of two from 16 to 128 KiB",
                 154 => "mapper 154 PRG-ROM must be a power of two from 16 to 128 KiB",
                 _ => "mapper 206 PRG-ROM must be a power of two from 16 to 128 KiB",
             }));
@@ -140,6 +158,7 @@ impl Namco108 {
             return Err(MapperError::Invalid(match h.mapper {
                 76 => "mapper 76 CHR must be at most 128 KiB",
                 88 => "mapper 88 CHR must be at most 128 KiB",
+                95 => "mapper 95 CHR must be at most 64 KiB",
                 154 => "mapper 154 CHR must be at most 128 KiB",
                 _ => "mapper 206 CHR must be at most 64 KiB",
             }));
@@ -147,6 +166,7 @@ impl Namco108 {
         let mut m = Self {
             chr_wiring,
             page,
+            ciram_from_chr,
             unbanked_prg,
             prg_banks: len / PRG_BANK,
             mirroring: h.mirroring,
@@ -164,6 +184,7 @@ impl Namco108 {
             (Some(_), _) => 154,
             (None, ChrWiring::A16FromA12) => 88,
             (None, ChrWiring::Banks2k) => 76,
+            (None, ChrWiring::Direct) if self.ciram_from_chr => 95,
             (None, ChrWiring::Direct) => 206,
         }
     }
@@ -171,6 +192,7 @@ impl Namco108 {
     pub fn name(&self) -> &'static str {
         match (self.chr_wiring, self.unbanked_prg) {
             _ if self.page.is_some() => "Namco 108 (CHR A16 from PPU A12, one-screen)",
+            _ if self.ciram_from_chr => "Namco 108 (CIRAM A10 from CHR A15)",
             (ChrWiring::A16FromA12, _) => "Namco 108 (CHR A16 from PPU A12)",
             (ChrWiring::Banks2k, _) => "Namco 108 (2 KiB CHR banks)",
             (ChrWiring::Direct, true) => "Namco 108 (unbanked PRG)",
@@ -180,6 +202,11 @@ impl Namco108 {
 
     pub fn state(&self) -> &Namco108State {
         &self.s
+    }
+
+    /// Mapper 95: the CHR banks select the nametables.
+    pub fn ciram_from_chr(&self) -> bool {
+        self.ciram_from_chr
     }
 
     /// Power-on register state. Mapper 154's page is undefined too; Devil Man selects it in its
@@ -258,8 +285,8 @@ impl Namco108 {
     }
 
     /// See [`super::Mapper::write_reaches_ppu`]: $8001 while it selects a CHR bank (R0 and R1
-    /// too on mapper 76, where they show nowhere), and on mapper 154 a write to $8000-$FFFF
-    /// that switches the CIRAM page.
+    /// too on mapper 76, where they show nowhere; on mapper 95 the nametables with them), and
+    /// on mapper 154 a write to $8000-$FFFF that switches the CIRAM page.
     #[inline]
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
         let page_switch = self.page.is_some_and(|page| addr >= 0x8000 && u8::from(value & PAGE_BIT != 0) != page);
@@ -314,12 +341,54 @@ impl Namco108 {
         self.chr.len()
     }
 
+    /// On mapper 95, the CIRAM page of the nametable at PPU A10-A12 `table & 7`: CHR A15 of
+    /// the bank that a pattern address with these bits selects, bit 5 of R0, R1 (2 KiB banks,
+    /// two tables each) or R2-R5.
+    #[inline]
+    fn ciram_a10(&self, table: u16) -> u8 {
+        let reg = match table & 7 {
+            t @ 0..=3 => usize::from(t >> 1),
+            t => usize::from(t) - 2,
+        };
+        self.s.regs[reg] >> CHR_A15_SHIFT & 1
+    }
+
+    /// The arrangement of the nametables; on mapper 95 the closest standard one, and
+    /// FourScreen for $2000-$27FF on page 1 and $2800-$2FFF on page 0, which
+    /// [`Namco108::nametable`] gives.
     pub fn mirroring(&self) -> Mirroring {
         match self.page {
+            _ if self.ciram_from_chr => match (self.ciram_a10(0), self.ciram_a10(2)) {
+                (0, 0) => Mirroring::SingleScreenLow,
+                (1, 1) => Mirroring::SingleScreenHigh,
+                (0, _) => Mirroring::Horizontal,
+                _ => Mirroring::FourScreen,
+            },
             None => self.mirroring,
             Some(0) => Mirroring::SingleScreenLow,
             Some(_) => Mirroring::SingleScreenHigh,
         }
+    }
+
+    /// Where nametable `table` lives (see [`super::Mapper::nametable`]). Mapper 95 decodes
+    /// PPU A10-A12 (`table & 7`) as for a pattern-table address.
+    #[inline]
+    pub fn nametable(&self, table: u16) -> Nametable {
+        if self.ciram_from_chr {
+            Nametable::Ciram(self.ciram_a10(table))
+        } else {
+            ciram_nametable(self.mirroring(), table)
+        }
+    }
+
+    /// Where each of the four nametables starts in CIRAM (see
+    /// [`super::Mapper::ciram_offsets`]).
+    #[inline]
+    pub fn ciram_offsets(&self) -> [usize; 4] {
+        std::array::from_fn(|t| match self.nametable(t as u16) {
+            Nametable::Ciram(page) => usize::from(page) * 0x400,
+            Nametable::Board => unreachable!("Namco 108 nametables are in CIRAM"),
+        })
     }
 
     pub fn irq_line(&self) -> bool {

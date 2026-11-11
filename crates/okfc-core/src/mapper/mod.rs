@@ -415,7 +415,7 @@ pub enum Mapper {
     /// The TC0350 and TC0690 too.
     Tc0190(Tc0190),
     Sunsoft4(Sunsoft4),
-    /// Mappers 76, 88 and 154 too.
+    /// Mappers 76, 88, 95 and 154 too.
     Namco108(Namco108),
     /// The Namco 340 too.
     Namco175(Namco175),
@@ -502,7 +502,7 @@ impl Mapper {
             80 | 207 => Ok(Mapper::X1005(X1005::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
-            76 | 88 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
+            76 | 88 | 95 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
             118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             184 => Ok(Mapper::Sunsoft1(Sunsoft1::new(cart)?)),
@@ -669,8 +669,8 @@ impl Mapper {
     }
 
     /// Where nametable `table` lives: `table` is 0-3, or the PPU address shifted right by 10,
-    /// of which most boards decode only bits 0-1. TxSROM boards (mapper 118) and mapper 207 also
-    /// decode bit 2, PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF.
+    /// of which most boards decode only bits 0-1. TxSROM boards (mapper 118) and mappers 95 and
+    /// 207 also decode bit 2, PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF.
     #[inline]
     pub fn nametable(&self, table: u16) -> Nametable {
         match self {
@@ -680,6 +680,7 @@ impl Mapper {
             Mapper::Vrc6(m) => m.nametable(table),
             Mapper::Sunsoft4(m) => m.nametable(table),
             Mapper::X1005(m) => m.nametable(table),
+            Mapper::Namco108(m) => m.nametable(table),
             _ => ciram_nametable(self.mirroring(), table),
         }
     }
@@ -707,6 +708,7 @@ impl Mapper {
             Mapper::Vrc6(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
             Mapper::Sunsoft4(m) => std::array::from_fn(|t| offset(m.nametable(t as u16))),
             Mapper::X1005(m) => m.ciram_offsets(),
+            Mapper::Namco108(m) => m.ciram_offsets(),
             _ => {
                 let mirroring = self.mirroring();
                 std::array::from_fn(|t| offset(ciram_nametable(mirroring, t as u16)))
