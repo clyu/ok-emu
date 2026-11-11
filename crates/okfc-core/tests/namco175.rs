@@ -368,7 +368,8 @@ fn save_state_restores_the_registers() {
     assert_eq!((read(&mut nes, 0x6010), read(&mut nes, 0x6011)), (0x77, 0x78));
     nes.power_on();
     write(&mut nes, 0x6010, 0x11);
-    assert_eq!(read(&mut nes, 0x6010), 0x77, "write-protected at power-on");
+    // Without a battery the RAM forgets 0x77; 0x11 would mean a missing write protection.
+    assert_eq!(read(&mut nes, 0x6010), 0, "write-protected at power-on");
 }
 
 /// A program at $E000 that, for each bank X below `banks - 3`, selects X at $8000, X + 1 at

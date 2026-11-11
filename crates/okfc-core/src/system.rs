@@ -850,7 +850,8 @@ impl Nes {
         self.bus.watch = watch.map(Box::new);
     }
 
-    /// Cold boot: clear RAM, reset all chips and the clock, run the CPU reset sequence.
+    /// Cold boot: clear RAM, and PRG-RAM but what the battery keeps (as a new console has
+    /// them), reset all chips and the clock, run the CPU reset sequence.
     pub fn power_on(&mut self) {
         let b = &mut self.bus;
         b.mapper.power_on();
@@ -858,6 +859,9 @@ impl Nes {
         b.mapper.apply_mappings(&mut b.arena).expect("remapping the cartridge at power-on failed");
         b.invalidate_irq_forecast();
         b.arena.region_fill(Region::Ram, 0);
+        for i in (0..b.arena.region_len(Region::PrgRam)).filter(|i| !b.battery_ram.contains(i)) {
+            b.arena.region_write(Region::PrgRam, i, 0);
+        }
         b.clock.cpu_cycles = 0;
         b.frame_done = false;
         b.open_bus = 0;

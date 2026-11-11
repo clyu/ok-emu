@@ -288,6 +288,29 @@ fn battery_ram_is_the_battery_backed_chip() {
 }
 
 #[test]
+fn cold_boot_clears_the_ram_the_battery_does_not_keep() {
+    // SKROM without a battery: the whole chip forgets.
+    let mut sk = skrom();
+    sk.bus.write_access(0x6000, 0x11);
+    sk.bus.write_access(0x7FFF, 0x22);
+    sk.power_on();
+    assert_eq!((sk.bus.read_access(0x6000), sk.bus.read_access(0x7FFF)), (0, 0));
+
+    // SOROM: bank 0 is the volatile chip, bank 1 the battery-backed one.
+    let mut so = battery_board(16, 0, 0x2000, 0x2000);
+    for bank in 0..2 {
+        load(&mut so, 0xA000, bank << 3);
+        so.bus.write_access(0x6000, 0xA0 + bank);
+    }
+    so.power_on();
+    let got = [0, 1].map(|bank| {
+        load(&mut so, 0xA000, bank << 3);
+        so.bus.read_access(0x6000)
+    });
+    assert_eq!(got, [0, 0xA1]);
+}
+
+#[test]
 fn load_battery_ram() {
     let mut nes = battery_board(16, 0, 0x2000, 0x2000);
     nes.load_battery_ram(&[1, 2, 3]);
