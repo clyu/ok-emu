@@ -1,28 +1,40 @@
 //! Mapper 66 (GxROM): PRG and CHR bank switching under running code, the latch bits of
 //! standard, MHROM and oversize images, bus conflicts, header checks, CHR-RAM, save states,
 //! and mid-frame bank switches rendered in batches like dot by dot, using synthetic
-//! cartridges.
+//! cartridges. Mapper 140 (Jaleco JF-11/JF-14): the same with its latch at $6000-$7FFF, its
+//! four CHR bits, and no PRG-RAM whatever the header says.
 
 use okfc_core::Nes;
+use okfc_core::arena::Region;
 use okfc_core::cart::{Cartridge, Mirroring};
 use okfc_core::mapper::Mapper;
 
 const BPL: u8 = 0x10;
 const BNE: u8 = 0xD0;
 
-/// NES 2.0 GxROM image with vertical mirroring. Without `chr`, the board has 32 KiB of
-/// CHR-RAM.
-fn image(prg: &[u8], chr: &[u8]) -> Vec<u8> {
+/// NES 2.0 image of mapper `mapper` (66 or 140) with vertical mirroring. Without `chr`, the
+/// board has 32 KiB of CHR-RAM.
+fn image_of(mapper: u8, prg: &[u8], chr: &[u8]) -> Vec<u8> {
     let (prg_units, chr_units) = ((prg.len() / 0x4000) as u8, (chr.len() / 0x2000) as u8);
     let chr_ram = if chr.is_empty() { 0x09 } else { 0 };
-    let mut img = vec![b'N', b'E', b'S', 0x1A, prg_units, chr_units, 0x21, 0x48, 0, 0, 0, chr_ram, 0, 0, 0, 0];
+    let (flags6, flags7) = (mapper << 4 | 0x01, mapper & 0xF0 | 0x08);
+    let mut img = vec![b'N', b'E', b'S', 0x1A, prg_units, chr_units, flags6, flags7, 0, 0, 0, chr_ram, 0, 0, 0, 0];
     img.extend_from_slice(prg);
     img.extend_from_slice(chr);
     img
 }
 
+/// NES 2.0 GxROM image ([`image_of`]).
+fn image(prg: &[u8], chr: &[u8]) -> Vec<u8> {
+    image_of(66, prg, chr)
+}
+
+fn cart_of(mapper: u8, prg: &[u8], chr: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&image_of(mapper, prg, chr)).unwrap()
+}
+
 fn cart(prg: &[u8], chr: &[u8]) -> Cartridge {
-    Cartridge::from_bytes(&image(prg, chr)).unwrap()
+    cart_of(66, prg, chr)
 }
 
 /// `banks` 32 KiB banks, each starting with its number followed by a routine `INC $0310+bank;
@@ -87,17 +99,19 @@ impl Asm {
 }
 
 /// A program at $E000 that selects PRG and CHR bank X together for each X below `banks`,
-/// storing the bank marker of $8000 at $0300+X, calling the bank's routine (which counts at
-/// $0310+bank) and storing CHR $0000, read through $2007, at $0320+X. It ends looping at the
-/// address it returns.
-fn walk(banks: usize) -> (Vec<u8>, u16) {
+/// writing the latch at `latch` + X * $11 (the value read from the table), storing the bank
+/// marker of $8000 at $0300+X, calling the bank's routine (which counts at $0310+bank) and
+/// storing CHR $0000, read through $2007, at $0320+X. It ends looping at the address it
+/// returns.
+fn walk(banks: usize, latch: u16) -> (Vec<u8>, u16) {
+    let [latch_lo, latch_hi] = latch.to_le_bytes();
     let mut a = Asm(Vec::new());
     a.init();
     a.0.extend([0xA2, 0x00]); // LDX #$00
     let step = a.here();
     a.0.extend([0x8A, 0x0A, 0x0A, 0x0A, 0x0A]); // TXA ASL ASL ASL ASL
     a.0.extend([0x86, 0x00, 0x05, 0x00, 0xA8]); // STX $00 ORA $00 TAY: latch X * $11
-    a.0.extend([0xB9, 0x00, 0xFF, 0x99, 0x00, 0xFF]); // LDA $FF00,Y STA $FF00,Y
+    a.0.extend([0xB9, 0x00, 0xFF, 0x99, latch_lo, latch_hi]); // LDA $FF00,Y STA latch,Y
     a.0.extend([0xAD, 0x00, 0x80, 0x9D, 0x00, 0x03]); // LDA $8000 STA $0300,X
     a.0.extend([0x20, 0x01, 0x80]); // JSR $8001
     a.0.extend([0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20]); // PPU address $0000
@@ -127,12 +141,13 @@ fn chr_bank(nes: &Nes) -> u8 {
     bank
 }
 
-#[test]
-fn program_switches_banks_and_reads_them() {
+/// Runs [`walk`] on four banks of PRG-ROM and CHR-ROM of mapper `mapper`, called `name`, whose
+/// program writes the latch at `latch`, and checks what it found in each bank.
+fn walk_banks(mapper: u8, name: &str, latch: u16) {
     const BANKS: usize = 4;
-    let (prg, end) = walk(BANKS);
-    let mut nes = Nes::new(&cart(&prg, &chr(BANKS))).unwrap();
-    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (66, "GxROM"));
+    let (prg, end) = walk(BANKS, latch);
+    let mut nes = Nes::new(&cart_of(mapper, &prg, &chr(BANKS))).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (u16::from(mapper), name));
     assert_eq!((prg_bank(&nes), chr_bank(&nes)), (0, 0), "power-on banks");
     for _ in 0..100_000 {
         if nes.cpu.pc == end {
@@ -149,8 +164,13 @@ fn program_switches_banks_and_reads_them() {
 }
 
 #[test]
+fn program_switches_banks_and_reads_them() {
+    walk_banks(66, "GxROM", 0xFF00);
+}
+
+#[test]
 fn latch_selects_prg_and_chr_banks() {
-    let (code, _) = walk(4);
+    let (code, _) = walk(4, 0xFF00);
     let mut nes = Nes::new(&cart(&code, &chr(4))).unwrap();
     assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Vertical, "the header's mirroring");
     select(&mut nes, 0x21);
@@ -259,10 +279,11 @@ fn save_state_restores_both_banks() {
 // ---------------------------------------------------------------------- rendering
 
 /// A program that fills the nametable with tiles 0-255, turns the background and sprites on,
-/// and then switches the latch in a loop, so that CHR switches land anywhere in the lines and
-/// PRG switches replace the loop's code (the same in every bank) under it. The loop calls each
-/// bank's routine, which counts at $0310+bank.
-fn render_program() -> Vec<u8> {
+/// and then switches the latch at `latch` + Y in a loop, so that CHR switches land anywhere in
+/// the lines and PRG switches replace the loop's code (the same in every bank) under it. The
+/// loop calls each bank's routine, which counts at $0310+bank.
+fn render_program(latch: u16) -> Vec<u8> {
+    let [latch_lo, latch_hi] = latch.to_le_bytes();
     let mut a = Asm(Vec::new());
     a.init();
     a.0.extend([0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20]); // $2006 = $3F00
@@ -280,22 +301,22 @@ fn render_program() -> Vec<u8> {
     a.0.extend([0xA9, 0x1E, 0x8D, 0x01, 0x20]); // background and sprites on
     let main = a.here();
     a.0.extend([0xE8, 0x8A, 0x29, 0x33, 0xA8]); // INX TXA AND #$33 TAY
-    a.0.extend([0xB9, 0x00, 0xFF, 0x99, 0x00, 0xFF]); // LDA $FF00,Y STA $FF00,Y
+    a.0.extend([0xB9, 0x00, 0xFF, 0x99, latch_lo, latch_hi]); // LDA $FF00,Y STA latch,Y
     a.0.extend([0x20, 0x01, 0x80]); // JSR $8001
     let [lo, hi] = main.to_le_bytes();
     a.0.extend([0x4C, lo, hi]);
     prg(4, &a.0)
 }
 
-#[test]
-fn mid_frame_bank_switches_render_like_dot_by_dot() {
-    let cart = cart(&render_program(), &chr(4));
-    let mut fast = Nes::new(&cart).unwrap();
-    let mut dots = Nes::new(&cart).unwrap();
+/// Runs [`render_program`] on `cart` in batches, dot by dot and caught up at every dot, and
+/// compares the pictures.
+fn render_like_dot_by_dot(cart: &Cartridge) {
+    let mut fast = Nes::new(cart).unwrap();
+    let mut dots = Nes::new(cart).unwrap();
     dots.bus.ppu.fast_path = false;
     // Caught up at every dot: a write that switches the CHR bank without catching the PPU up
     // first would show here.
-    let mut lockstep = Nes::new(&cart).unwrap();
+    let mut lockstep = Nes::new(cart).unwrap();
     lockstep.bus.set_ppu_lockstep(true);
     for frame in 0..8 {
         fast.run_frame();
@@ -308,4 +329,87 @@ fn mid_frame_bank_switches_render_like_dot_by_dot() {
     for b in 0..4 {
         assert!(fast.bus.peek(0x0310 + b) != 0, "the loop ran in bank {b}");
     }
+}
+
+#[test]
+fn mid_frame_bank_switches_render_like_dot_by_dot() {
+    render_like_dot_by_dot(&cart(&render_program(0xFF00), &chr(4)));
+}
+
+// ---------------------------------------------------------------------- mapper 140
+
+#[test]
+fn mapper_140_program_switches_banks_and_reads_them() {
+    walk_banks(140, "Jaleco JF-11/JF-14", 0x6000);
+}
+
+#[test]
+fn mapper_140_latch_is_at_6000_7fff() {
+    // 128 KiB of PRG-ROM and of CHR-ROM: two PRG bits and four CHR bits.
+    let mut nes = Nes::new(&cart_of(140, &prg(4, &[]), &chr(16))).unwrap();
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Vertical, "the header's mirroring");
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (0, 0), "power-on banks");
+    nes.bus.write_access(0x6000, 0x2B);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (2, 11));
+    // Anywhere in the range; bits 6-7 do nothing.
+    nes.bus.write_access(0x7FFF, 0xDE);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 14));
+    // Writes to the ROM (where GxROM would latch 0) and below $6000 do nothing.
+    nes.bus.write_access(0xFF00, 0x00);
+    nes.bus.write_access(0x8000, 0x00);
+    nes.bus.write_access(0x5FFF, 0x00);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 14));
+
+    let state = nes.save_state();
+    nes.bus.write_access(0x6000, 0x00);
+    nes.load_state(&state).unwrap();
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 14), "save state");
+
+    // Smaller CHR ignores the high bits.
+    let mut small = Nes::new(&cart_of(140, &prg(4, &[]), &chr(4))).unwrap();
+    small.bus.write_access(0x6123, 0x1E);
+    assert_eq!((prg_bank(&small), chr_bank(&small)), (1, 2));
+}
+
+#[test]
+fn mapper_140_has_no_prg_ram_whatever_the_header_says() {
+    // An iNES 1.0 header with the battery bit: such headers give 8 KiB of PRG-RAM, which would
+    // take the latch's writes; and a NES 2.0 header with 8 KiB of PRG-RAM.
+    let mut ines = image_of(140, &prg(4, &[]), &chr(4));
+    ines[6] |= 0x02;
+    ines[7] &= 0xF0;
+    let mut nes2 = image_of(140, &prg(4, &[]), &chr(4));
+    nes2[10] = 0x07;
+    for img in [ines, nes2] {
+        let cart = Cartridge::from_bytes(&img).unwrap();
+        assert_eq!(cart.header.total_prg_ram(), 0x2000);
+        let mut nes = Nes::new(&cart).unwrap();
+        assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0);
+        assert!(nes.battery_ram().is_empty(), "nothing for the battery to keep");
+        nes.bus.write_access(0x6000, 0x12);
+        assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 2), "the write reached the latch");
+        // Reads are open bus.
+        for addr in [0x6000, 0x7FFF] {
+            nes.bus.open_bus = 0x60;
+            assert_eq!(nes.bus.read_access(addr), 0x60, "${addr:04X}");
+        }
+    }
+}
+
+#[test]
+fn mapper_140_rejects_more_than_128_kib() {
+    for units in [1usize, 2, 4, 8] {
+        assert!(Mapper::new(&cart_of(140, &vec![0; units * 0x4000], &chr(4))).is_ok(), "{} KiB", units * 16);
+    }
+    for units in [6usize, 16, 32] {
+        let err = Mapper::new(&cart_of(140, &vec![0; units * 0x4000], &chr(4))).unwrap_err();
+        assert!(err.to_string().contains("mapper 140 PRG-ROM"), "{} KiB: {err}", units * 16);
+    }
+    let err = Mapper::new(&cart_of(140, &prg(4, &[]), &chr(32))).unwrap_err();
+    assert!(err.to_string().contains("mapper 140 CHR"), "256 KiB: {err}");
+}
+
+#[test]
+fn mapper_140_mid_frame_bank_switches_render_like_dot_by_dot() {
+    render_like_dot_by_dot(&cart_of(140, &render_program(0x7F00), &chr(4)));
 }

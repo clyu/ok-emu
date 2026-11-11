@@ -382,6 +382,7 @@ pub enum Mapper {
     /// Mapper 185 too.
     Cnrom(Cnrom),
     Axrom(Axrom),
+    /// Mapper 140 too.
     Gxrom(Gxrom),
     /// The MC-ACC, the MMC6, the TxSROM boards and TQROM too.
     Mmc3(Mmc3),
@@ -472,7 +473,7 @@ impl Mapper {
             32 => Ok(Mapper::G101(G101::new(cart)?)),
             33 | 48 => Ok(Mapper::Tc0190(Tc0190::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
-            66 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
+            66 | 140 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             68 => Ok(Mapper::Sunsoft4(Sunsoft4::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
             70 | 152 => Ok(Mapper::Bandai74161(Bandai74161::new(cart)?)),
@@ -518,8 +519,8 @@ impl Mapper {
     /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
     /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
     /// boards the header's PRG-NVRAM is the EEPROM, and on the Taito X1-005 and the MMC6 the RAM
-    /// inside the chip, and there is no PRG-RAM. The Namco 340 and mapper 87 have none either,
-    /// whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// inside the chip, and there is no PRG-RAM. The Namco 340 and mappers 87 and 140 have none
+    /// either, whatever the header says (iNES 1.0 headers give 8 KiB).
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
             Mapper::Mmc5(m) => m.prg_ram_size(),
@@ -527,6 +528,7 @@ impl Mapper {
             Mapper::Mmc3(m) if m.is_mmc6() => 0,
             Mapper::Namco175(m) => m.prg_ram_size(),
             Mapper::J87(m) => m.prg_ram_size(),
+            Mapper::Gxrom(m) => m.prg_ram_size(),
             _ => header_total,
         }
     }
@@ -1006,6 +1008,7 @@ impl Mapper {
             // These have no PRG-RAM ([`Mapper::prg_ram_size`]).
             Mapper::Namco175(m) if m.is_340() => 0..0,
             Mapper::J87(_) => 0..0,
+            Mapper::Gxrom(m) if m.prg_ram_size() == 0 => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,
         }

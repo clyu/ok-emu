@@ -1,4 +1,4 @@
-//! Mapper 66: GxROM (GNROM, MHROM).
+//! Mappers 66 (GxROM: GNROM, MHROM) and 140 (Jaleco JF-11 and JF-14).
 //!
 //! * $8000-$FFFF: one switchable 32 KiB PRG-ROM bank, so the code doing the switch is
 //!   replaced too (games keep their switching code at the same address in every bank). A
@@ -12,10 +12,16 @@
 //! would, for up to 512 KiB and 128 KiB; like CNROM, the bank numbers keep as many bits as
 //! the image needs.
 //!
-//! Both boards have AND-type bus conflicts: the ROM drives the data bus during the write, so
-//! the latch gets the written value ANDed with the ROM byte at that address. Games write to a
-//! byte that holds the value itself. NES 2.0 defines no submapper without them (unlike UxROM,
-//! CNROM and AxROM, where submapper 0 leaves it open), so they are always emulated.
+//! GNROM and MHROM have AND-type bus conflicts: the ROM drives the data bus during the write,
+//! so the latch gets the written value ANDed with the ROM byte at that address. Games write to
+//! a byte that holds the value itself. NES 2.0 defines no submapper without them (unlike
+//! UxROM, CNROM and AxROM, where submapper 0 leaves it open), so they are always emulated.
+//!
+//! Mapper 140, `..PP CCCC` (Bio Senshi Dan, Mississippi Satsujin Jiken, Youkai Club), is the
+//! same latch written anywhere in $6000-$7FFF instead, with four CHR bits: up to 128 KiB of
+//! PRG-ROM and 128 KiB of CHR. No ROM answers there, so there are no bus conflicts, and the
+//! board has no PRG-RAM: reads there are open bus, whatever the header says (iNES 1.0 headers
+//! give 8 KiB, which would hide the latch).
 
 use std::io;
 
@@ -31,9 +37,14 @@ const PRG_SHIFT: u8 = 4;
 /// Latch bits that select the CHR bank.
 const CHR_BITS: u8 = 0x0F;
 
+/// The mapper number of the board whose latch is at $6000-$7FFF.
+const JALECO: u16 = 140;
+
 /// GxROM board state.
 #[derive(Debug, Clone)]
 pub struct Gxrom {
+    /// The header's mapper number, 66 or 140 ([`JALECO`]).
+    number: u16,
     prg_rom_len: usize,
     /// Number of 32 KiB PRG-ROM banks (a power of two; 1 for a 16 KiB image).
     prg_banks: usize,
@@ -43,6 +54,7 @@ pub struct Gxrom {
     chr_banks: usize,
     /// CHR bank mapped at PPU $0000-$1FFF.
     chr_bank: usize,
+    /// Always 0 on mapper 140.
     prg_ram_len: usize,
     chr: Chr,
     mirroring: Mirroring,
@@ -51,32 +63,48 @@ pub struct Gxrom {
 impl Gxrom {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
+        let jaleco = h.mapper == JALECO;
         let len = h.prg_rom_size;
-        if !(len.is_power_of_two() && (0x4000..=0x80000).contains(&len)) {
-            return Err(MapperError::Invalid("GxROM PRG-ROM must be a power of two from 16 to 512 KiB"));
+        let max = if jaleco { 0x20000 } else { 0x80000 };
+        if !(len.is_power_of_two() && (0x4000..=max).contains(&len)) {
+            return Err(MapperError::Invalid(if jaleco {
+                "mapper 140 PRG-ROM must be a power of two from 16 to 128 KiB"
+            } else {
+                "GxROM PRG-ROM must be a power of two from 16 to 512 KiB"
+            }));
         }
         let chr = Chr::new(cart)?;
         if !(CHR_BANK..=0x20000).contains(&chr.len()) {
-            return Err(MapperError::Invalid("GxROM CHR must be from 8 to 128 KiB"));
+            return Err(MapperError::Invalid(if jaleco {
+                "mapper 140 CHR must be from 8 to 128 KiB"
+            } else {
+                "GxROM CHR must be from 8 to 128 KiB"
+            }));
         }
         Ok(Self {
+            number: h.mapper,
             prg_rom_len: len,
             prg_banks: len.div_ceil(PRG_BANK),
             prg_bank: 0,
             chr_banks: chr.len() / CHR_BANK,
             chr_bank: 0,
-            prg_ram_len: prg_ram_len(cart)?,
+            prg_ram_len: if jaleco { 0 } else { prg_ram_len(cart)? },
             chr,
             mirroring: h.mirroring,
         })
     }
 
     pub fn number(&self) -> u16 {
-        66
+        self.number
     }
 
     pub fn name(&self) -> &'static str {
-        "GxROM"
+        if self.number == JALECO { "Jaleco JF-11/JF-14" } else { "GxROM" }
+    }
+
+    /// Size of the PRG-RAM region: the header's, except on mapper 140, which has none.
+    pub fn prg_ram_size(&self) -> usize {
+        self.prg_ram_len
     }
 
     /// 32 KiB bank currently mapped at $8000-$FFFF.
@@ -111,10 +139,11 @@ impl Gxrom {
     }
 
     pub fn cpu_write(&mut self, arena: &mut Arena, addr: u16, value: u8, _follows_write: bool) {
-        if addr < 0x8000 {
+        if !self.is_latch(addr) {
             return;
         }
-        let value = value & arena.peek(addr).unwrap_or(0xFF);
+        // Mapper 140's latch has no ROM under it.
+        let value = if self.number == JALECO { value } else { value & arena.peek(addr).unwrap_or(0xFF) };
         // The bank counts are powers of two, so this keeps the low bits like the latch does.
         self.chr_bank = usize::from(value & CHR_BITS) & (self.chr_banks - 1);
         let prg_bank = usize::from(value >> PRG_SHIFT) & (self.prg_banks - 1);
@@ -128,12 +157,17 @@ impl Gxrom {
         }
     }
 
+    #[inline]
+    fn is_latch(&self, addr: u16) -> bool {
+        if self.number == JALECO { (0x6000..0x8000).contains(&addr) } else { addr >= 0x8000 }
+    }
+
     /// Every register write may switch the CHR bank, so the PPU has to be caught up first.
     /// Even a write that keeps the CHR bits may change them through a bus conflict, and the
     /// ROM byte is not known here.
     #[inline]
     pub fn write_reaches_ppu(&self, addr: u16) -> bool {
-        addr >= 0x8000
+        self.is_latch(addr)
     }
 
     pub fn cpu_read(&mut self, _addr: u16, _open_bus: u8) -> Option<u8> {

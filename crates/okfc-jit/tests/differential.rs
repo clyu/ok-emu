@@ -206,6 +206,15 @@ fn gxrom_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 140 (Jaleco JF-11/JF-14) image with 128 KiB of patterned CHR-ROM (sixteen
+/// 8 KiB banks), the latch at $6000-$7FFF and no PRG-RAM.
+fn jaleco140_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, 0xC1, 0x88, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 13) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 mapper 87 (J87) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks), the
 /// latch at $6000-$7FFF and no PRG-RAM.
 fn j87_cart(prg: &[u8]) -> Cartridge {
@@ -679,7 +688,7 @@ fn axrom_switches_replace_the_running_code() {
 
 /// GxROM switches all of $8000-$FFFF together with the CHR bank, like AxROM with its
 /// nametable page: each bank has its own code at $C000 (counting where it runs) that switches
-/// through a fastmem store (`STA ($F0),Y`) and then through a static store, and the NMI
+/// through a fastmem store (`STA ($F2),Y`) and then through a static store, and the NMI
 /// handler switches under whatever code it interrupted. The background is on, so the CHR
 /// switches show. The board always has bus conflicts.
 #[test]
@@ -687,6 +696,23 @@ fn gxrom_switches_replace_the_running_code() {
     if !Jit::supported() {
         return;
     }
+    switches_replace_the_running_code(gxrom_cart, 0xFF, "GxROM switches under running code");
+}
+
+/// Mapper 140 runs the program of [`gxrom_switches_replace_the_running_code`] with its latch at
+/// $6000-$7FFF, where nothing is mapped: no bus conflicts, and its stores fault in fastmem.
+#[test]
+fn jaleco140_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    switches_replace_the_running_code(jaleco140_cart, 0x60, "mapper 140 switches under running code");
+}
+
+/// The program of [`gxrom_switches_replace_the_running_code`] on the cartridge that `cart`
+/// builds around it, with the latch written in page `latch_hi`: the values come from a table
+/// at $FF00 that holds each one, which GxROM's bus conflicts need.
+fn switches_replace_the_running_code(cart: fn(&[u8]) -> Cartridge, latch_hi: u8, what: &str) {
     const BANKS: usize = 4;
     let mut prg = vec![0xEA; BANKS * 0x8000];
     #[rustfmt::skip]
@@ -695,6 +721,8 @@ fn gxrom_switches_replace_the_running_code() {
         0xA9, 0xFF, 0x85, 0xF1, // LDA #$FF / STA $F1   ; ($F0) -> table at $FF00
         0x2C, 0x02, 0x20, 0x10, 0xFB, // E008 BIT $2002 / BPL $E008
         0x2C, 0x02, 0x20, 0x10, 0xFB, // E00D BIT $2002 / BPL $E00D
+        0xA9, 0x00, 0x85, 0xF2, // LDA #$00 / STA $F2
+        0xA9, latch_hi, 0x85, 0xF3, // LDA #latch_hi / STA $F3 ; ($F2) -> the latch
         0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
     ];
     for color in [0x0F, 0x16, 0x2A, 0x30] {
@@ -712,7 +740,7 @@ fn gxrom_switches_replace_the_running_code() {
     common.extend([
         0x48, // PHA
         0xEE, 0x00, 0x04, // INC $0400
-        0xA9, 0x22, 0x8D, 0x22, 0xFF, // LDA #$22 / STA $FF22 ; PRG bank 2, CHR bank 2
+        0xA9, 0x22, 0x8D, 0x22, latch_hi, // LDA #$22 / STA latch+$22 ; PRG bank 2, CHR bank 2
         0x68, // PLA
     ]);
     let rti = 0xE000 + common.len() as u16;
@@ -723,9 +751,9 @@ fn gxrom_switches_replace_the_running_code() {
             0xEE, 0x00, 0x03, // C000 INC $0300+b
             0x98, 0x18, 0x69, 0x0D, 0x29, 0x33, 0xA8, // C003 TYA CLC ADC #$0D AND #$33 TAY
             0xB1, 0xF0, // C00A LDA ($F0),Y
-            0x91, 0xF0, // C00C STA ($F0),Y        ; PRG bank Y >> 4, CHR bank Y & 3
+            0x91, 0xF2, // C00C STA ($F2),Y        ; PRG bank Y >> 4, CHR bank Y & 3
             0xEE, 0x10, 0x03, // C00E INC $0310+b (in the new bank)
-            0xA9, 0x10, 0x8D, 0x10, 0xFF, // C011 LDA #$10 / STA $FF10 ; PRG bank 1, CHR bank 0
+            0xA9, 0x10, 0x8D, 0x10, latch_hi, // C011 LDA #$10 / STA latch+$10 ; PRG bank 1, CHR bank 0
             0xEE, 0x20, 0x03, // C016 INC $0320+b (bank 1's code)
             0x4C, 0x00, 0xC0, // C019 JMP $C000
         ];
@@ -740,7 +768,7 @@ fn gxrom_switches_replace_the_running_code() {
         let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
         bank[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE0, rti_lo, rti_hi]);
     }
-    let cart = gxrom_cart(&prg);
+    let cart = cart(&prg);
     // The program does what it says: after the first round, the loop starts in bank 1 or
     // (after an NMI) bank 2, and every bank was switched to.
     let mut nes = Nes::new(&cart).unwrap();
@@ -752,7 +780,7 @@ fn gxrom_switches_replace_the_running_code() {
     assert!((0..4).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
     assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
 
-    let s = lockstep(&cart, 120, |_| 0, "GxROM switches under running code");
+    let s = lockstep(&cart, 120, |_| 0, what);
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
 }
 
@@ -3097,6 +3125,29 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = gxrom_cart(&prg);
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random GxROM program");
+    }
+
+    /// Random programs on a 128 KiB mapper 140 board with 128 KiB of CHR-ROM: stray writes to
+    /// $6000-$7FFF replace all of the running code and switch CHR banks while the PPU renders,
+    /// and reads there are open bus.
+    #[test]
+    fn random_jaleco140_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = jaleco140_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 140 program");
     }
 
     /// Random programs on a 128 KiB MMC2 or MMC4 board: stray writes switch the PRG bank under
