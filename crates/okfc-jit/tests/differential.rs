@@ -2411,15 +2411,21 @@ fn namco175_switches_replace_the_running_code() {
     }
 }
 
-/// Mapper 87 latch writes from compiled code, while the background renders: a static store to
-/// $6000, a read-modify-write of $7FFF (open bus, then two writes), a fastmem store through a
-/// pointer into $6000-$601F (`STA ($F0),Y`), and stores from the NMI handler under whatever
-/// code it interrupted. None of them may be lost or reach the PPU early.
+/// Mapper 87 latch writes from compiled code ([`latch_writes_from_compiled_code`]).
 #[test]
 fn j87_latch_writes_from_compiled_code() {
     if !Jit::supported() {
         return;
     }
+    latch_writes_from_compiled_code(j87_cart, "mapper 87 latch writes");
+}
+
+/// Writes to a CHR bank latch at $6000-$7FFF from compiled code, on the 32 KiB cartridge that
+/// `cart` builds around the program, while the background renders: a static store to $6000, a
+/// read-modify-write of $7FFF (open bus, then two writes), a fastmem store through a pointer
+/// into $6000-$601F (`STA ($F0),Y`), and stores from the NMI handler under whatever code it
+/// interrupted. None of them may be lost or reach the PPU early.
+fn latch_writes_from_compiled_code(cart: fn(&[u8]) -> Cartridge, what: &str) {
     let mut prg = vec![0xEA; 0x8000];
     #[rustfmt::skip]
     let mut code = vec![
@@ -2468,14 +2474,14 @@ fn j87_latch_writes_from_compiled_code() {
     prg[..code.len()].copy_from_slice(&code);
     let [nmi_lo, nmi_hi] = nmi.to_le_bytes();
     prg[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0x80, nmi_lo, nmi_hi]);
-    let cart = j87_cart(&prg);
+    let cart = cart(&prg);
     let mut nes = Nes::new(&cart).unwrap();
     for _ in 0..6 {
         nes.run_frame();
     }
-    assert!(nes.bus.peek(0x0300) != 0 && nes.bus.peek(0x0400) >= 2, "the loop and the NMI ran");
-    let s = lockstep(&cart, 120, |_| 0, "mapper 87 latch writes");
-    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+    assert!(nes.bus.peek(0x0300) != 0 && nes.bus.peek(0x0400) >= 2, "{what}: the loop and the NMI ran");
+    let s = lockstep(&cart, 120, |_| 0, what);
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
 }
 
 /// G-101 bank switches and PRG-mode flips under running compiled code. The loop switches the
