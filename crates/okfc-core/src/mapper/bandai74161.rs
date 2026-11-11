@@ -57,7 +57,7 @@ pub struct Bandai74161 {
     fixed_mirroring: Option<Mirroring>,
     state: Bandai74161State,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
 }
 
 impl Bandai74161 {

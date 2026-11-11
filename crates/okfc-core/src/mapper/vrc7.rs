@@ -75,7 +75,7 @@ pub struct Vrc7 {
     submapper: u8,
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     prg_ram_len: usize,
     s: Box<Vrc7State>,
 }

@@ -27,7 +27,7 @@ pub struct Uxrom {
     bank: usize,
     bus_conflicts: bool,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

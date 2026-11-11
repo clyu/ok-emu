@@ -92,7 +92,7 @@ pub struct X1005 {
     battery: bool,
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     /// $7EF6 at power-on (the header's mirroring).
     initial_vertical: bool,
     s: X1005State,

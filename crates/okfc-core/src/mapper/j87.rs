@@ -32,7 +32,7 @@ pub struct J87 {
     banks: usize,
     /// CHR bank mapped at PPU $0000.
     bank: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

@@ -1,4 +1,4 @@
-//! System-level tests: frames, save states, fastmem behaviour seen through the CPU.
+//! System-level tests: frames, save states, fastmem behaviour seen through the CPU, cold boot.
 
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
@@ -111,3 +111,51 @@ fn nestest_screen_golden() {
 
 /// Hash of the "all tests OK" screen (verified visually against a PNG dump).
 const GOLDEN_NESTEST_SCREEN: &str = "b48815548a4aaa2e6c872c84948b9962c6c09a3a";
+
+/// A NES 2.0 cartridge of mapper `n` with `prg_units` 16 KiB of PRG-ROM, `chr_rom` bytes of
+/// CHR-ROM full of 0xC5 and 8 KiB of CHR-RAM, which boards with CHR-ROM ignore unless they
+/// have both (TQROM).
+fn chr_ram_cart(n: u16, prg_units: u8, chr_rom: usize) -> Cartridge {
+    let [lo, hi] = n.to_le_bytes();
+    let chr_units = (chr_rom / 0x2000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, prg_units, chr_units, lo << 4, lo & 0xF0 | 0x08, hi & 0x0F, 0, 0, 0x07];
+    img.resize(16 + usize::from(prg_units) * 0x4000, 0xEA);
+    img.resize(img.len() + chr_rom, 0xC5);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// A cold boot gives every board the CHR-RAM of a new console.
+#[test]
+fn cold_boot_clears_chr_ram_and_keeps_chr_rom() {
+    let (mut boards, mut both) = (Vec::new(), Vec::new());
+    for n in 0..0x1000 {
+        for chr_rom in [0, 0x10000] {
+            // 128 KiB of PRG-ROM, or 32 KiB for boards that cannot switch banks.
+            let Some(mut nes) = [8, 2].into_iter().find_map(|prg| Nes::new(&chr_ram_cart(n, prg, chr_rom)).ok()) else {
+                continue;
+            };
+            let m = &mut nes.bus.mapper;
+            let len = m.chr_len();
+            // The RAM follows the ROM.
+            for i in chr_rom..len {
+                m.chr_poke(i, 0x5A);
+            }
+            nes.power_on();
+            let m = &nes.bus.mapper;
+            let rom_kept = (0..chr_rom.min(len)).all(|i| m.chr_peek(i) == 0xC5);
+            let ram_cleared = (chr_rom..len).all(|i| m.chr_peek(i) == 0);
+            assert!(
+                rom_kept && ram_cleared,
+                "mapper {n}, {chr_rom} bytes of CHR-ROM: ROM kept {rom_kept}, RAM cleared {ram_cleared}"
+            );
+            if chr_rom == 0 {
+                boards.push(n);
+            } else if len > chr_rom {
+                both.push(n);
+            }
+        }
+    }
+    eprintln!("CHR-RAM checked on mappers {boards:?}, after CHR-ROM on {both:?}");
+    assert!(boards.len() > 30, "only {} boards took a CHR-RAM cartridge", boards.len());
+    assert_eq!(both, [119], "boards with CHR-ROM and CHR-RAM");
+}

@@ -71,7 +71,7 @@ pub struct Irem74161 {
     wiring: MirroringWiring,
     state: Irem74161State,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
 }
 
 impl Irem74161 {

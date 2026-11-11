@@ -99,7 +99,7 @@ pub struct Bandai {
     prg_banks: usize,
     /// Number of 1 KiB CHR banks.
     chr_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     /// Mirroring register at power-on (from the header).
     initial_mirroring: u8,
     s: BandaiState,

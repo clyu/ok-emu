@@ -142,7 +142,7 @@ pub struct Vrc4 {
     chr_shift: u8,
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     prg_ram_len: usize,
     /// PRG-RAM follows $9002 bit 0 (a known VRC4 board).
     ram_switch: bool,

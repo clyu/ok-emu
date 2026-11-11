@@ -93,7 +93,7 @@ pub struct Mmc1 {
     ram_bank_bits: (u8, u8),
     /// SEROM/SHROM/SH1ROM: 32 KiB of PRG-ROM, not banked (submapper 5).
     fixed_prg: bool,
-    chr: Chr,
+    pub(super) chr: Chr,
     s: Mmc1State,
     /// Offset into CHR memory of the 4 KiB windows at $0000 and $1000 (derived from `s`).
     chr_map: [usize; 2],

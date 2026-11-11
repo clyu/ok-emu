@@ -76,7 +76,7 @@ pub struct G101 {
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     /// Major League's board (submapper 1): one screen on CIRAM page 1, and $9000 ignored.
     one_screen: bool,
     /// $9000 at power-on (the header's mirroring).

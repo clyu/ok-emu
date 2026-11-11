@@ -109,7 +109,7 @@ pub struct Sunsoft4 {
     /// The option ROM, also mapped (without access) after the internal ROM's 128 KiB in the
     /// PRG-ROM region, where debugger peeks see it.
     option_rom: Option<Box<[u8]>>,
-    chr: Chr,
+    pub(super) chr: Chr,
     prg_ram_len: usize,
     s: Sunsoft4State,
     /// Where each 1 KiB page of PPU $0000-$2FFF lives (derived from `s`).

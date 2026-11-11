@@ -78,7 +78,7 @@ pub struct Namco108 {
     prg_banks: usize,
     mirroring: Mirroring,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     s: Namco108State,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],

@@ -74,7 +74,7 @@ pub struct Namco175 {
     /// The 175's mirroring, wired on the board.
     wired: Mirroring,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     s: Namco175State,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],

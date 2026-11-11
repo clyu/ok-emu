@@ -79,7 +79,7 @@ pub struct Bnrom {
     /// 4 KiB CHR banks mapped at PPU $0000 and $1000; always [`LINEAR`] on BNROM.
     chr_banks: [usize; 2],
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

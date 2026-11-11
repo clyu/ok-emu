@@ -12,7 +12,7 @@ use crate::cart::{Cartridge, Mirroring};
 pub struct Nrom {
     prg_rom_len: usize,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

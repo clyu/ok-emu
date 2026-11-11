@@ -115,7 +115,7 @@ pub struct H3001 {
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     /// Mirroring register at power-on (from the header).
     initial_mirroring: u8,
     s: H3001State,

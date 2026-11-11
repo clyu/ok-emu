@@ -80,7 +80,7 @@ pub struct Mmc2 {
     /// Number of 4 KiB CHR banks (a power of two).
     chr_banks: usize,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     s: Mmc2State,
 }
 

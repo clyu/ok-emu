@@ -38,7 +38,7 @@ pub struct Sunsoft1 {
     latch: u8,
     /// 4 KiB CHR banks mapped at PPU $0000 and $1000, from `latch`.
     chr_banks: [usize; 2],
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

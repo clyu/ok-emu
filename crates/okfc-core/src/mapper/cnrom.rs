@@ -73,7 +73,7 @@ pub struct Cnrom {
     /// Does the CHR-ROM answer, as `enable` decides from the fields above?
     chr_on: bool,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

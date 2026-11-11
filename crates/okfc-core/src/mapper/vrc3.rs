@@ -97,7 +97,7 @@ pub struct Vrc3 {
     /// Number of 16 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
     s: Vrc3State,
 }

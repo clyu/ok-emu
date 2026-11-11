@@ -47,7 +47,7 @@ pub struct Sunsoft2 {
     /// The register bits the board uses ([`LATCH_BITS`]), as last written.
     latch: u8,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

@@ -112,7 +112,7 @@ pub struct Tc0190 {
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     s: Tc0190State,
     /// Stays disabled on the TC0190.
     irq: Tc0690Irq,

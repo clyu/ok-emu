@@ -66,7 +66,7 @@ pub struct Vrc1 {
     chr_banks: usize,
     prg_ram_len: usize,
     four_screen: bool,
-    chr: Chr,
+    pub(super) chr: Chr,
     s: Vrc1State,
 }
 

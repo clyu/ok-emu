@@ -105,7 +105,7 @@ impl Namco163State {
 pub struct Namco163 {
     /// Number of 8 KiB PRG-ROM banks.
     prg_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     prg_ram_len: usize,
     /// The battery keeps the chip RAM.
     battery: bool,

@@ -125,7 +125,7 @@ impl Fme7State {
 pub struct Fme7 {
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     prg_ram_len: usize,
     /// Mirroring register at power-on (from the header).
     initial_mirroring: u8,

@@ -193,7 +193,7 @@ pub struct Mmc3 {
     chr_banks: usize,
     /// PRG-RAM at $6000-$7FFF in bytes (0 on the MMC6, whose RAM is `mmc6`).
     prg_ram_len: u32,
-    chr: Chr,
+    pub(super) chr: Chr,
     four_screen: bool,
     /// MMC3A / NEC IRQ behaviour (submapper 4).
     alt_irq: bool,

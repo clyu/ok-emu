@@ -56,7 +56,7 @@ pub struct Gxrom {
     chr_bank: usize,
     /// Always 0 on mapper 140.
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     mirroring: Mirroring,
 }
 

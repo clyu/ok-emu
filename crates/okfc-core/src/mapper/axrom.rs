@@ -42,7 +42,7 @@ pub struct Axrom {
     nametable: u8,
     bus_conflicts: bool,
     prg_ram_len: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
 }
 
 impl Axrom {

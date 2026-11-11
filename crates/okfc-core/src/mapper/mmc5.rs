@@ -229,7 +229,7 @@ pub struct Mmc5 {
     prg_banks: usize,
     prg_ram_len: usize,
     battery: Range<usize>,
-    chr: Chr,
+    pub(super) chr: Chr,
     /// $5105 at power-on (from the header's mirroring; undefined on hardware).
     initial_nametables: u8,
     s: Mmc5State,

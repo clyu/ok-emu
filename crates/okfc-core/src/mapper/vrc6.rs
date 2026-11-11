@@ -125,7 +125,7 @@ pub struct Vrc6 {
     swapped: bool,
     /// Number of 8 KiB PRG-ROM banks (a power of two).
     prg_banks: usize,
-    chr: Chr,
+    pub(super) chr: Chr,
     prg_ram_len: usize,
     s: Box<Vrc6State>,
     /// Where each 1 KiB page of PPU $0000-$2FFF lives (derived from `s`).

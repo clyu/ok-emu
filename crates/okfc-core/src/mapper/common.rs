@@ -100,6 +100,13 @@ impl Chr {
         Self::with_ram(data.into_boxed_slice(), ram)
     }
 
+    /// Power-on: the CHR-RAM forgets what it held. Nothing keeps CHR-NVRAM between runs of
+    /// okfc either, so a new console starts with it cleared too.
+    pub fn clear_ram(&mut self) {
+        let ram = self.ram();
+        self.data[ram].fill(0);
+    }
+
     /// Offset of the CHR-RAM (the size of the CHR-ROM; 0 if there is no ROM).
     pub fn ram_start(&self) -> usize {
         self.ram_start as usize

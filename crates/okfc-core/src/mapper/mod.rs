@@ -519,9 +519,14 @@ impl Mapper {
         dispatch!(self, m => m.name())
     }
 
-    /// Reset the registers to their power-on state; the caller re-applies the mappings.
+    /// Reset the registers to their power-on state and clear the CHR-RAM; the caller re-applies
+    /// the mappings.
     pub fn power_on(&mut self) {
-        dispatch!(self, m => m.power_on())
+        // Every board keeps its pattern memory in a `pub(super) chr: Chr`, so none can miss this.
+        dispatch!(self, m => {
+            m.chr.clear_ram();
+            m.power_on()
+        })
     }
 
     /// The console's reset button. Only boards that notice it reset registers (MMC5), or
