@@ -1,6 +1,6 @@
 ---
 name: screen-debug
-description: Decides whether something doubtful in a game is the game's own or an emulation fault, and for a fault finds the cause in okfc's code - a screen that looks wrong, or a behaviour such as a return to the title, a hang or a save that does not come out. It traces what the game wrote to the nametables, the palette and the board's registers, and what its code did, on an MCP instance of its own, and answers with a verdict, the evidence, and the cause as file:line with a fix to propose. Use it for what game-check reports as doubtful, or that the user describes, rather than reading screenshots or tracing in the main conversation, where it takes dozens of calls; most of the doubts turn out to be the game's own. Start one for the task and send the next doubt to the same agent with SendMessage (it queues behind the one in hand), as it already has the tools, the scripts and the code involved, which is most of the work. Give it the screenshot if there is one, how to get that moment again (ROM, okfc binary, movie, frame), what changed and which files hold it, what the checker saw, the lockstep result if known, and a port from 6504 up that no other agent uses. For a game with a battery give it a copy of the ROM in target/game-check/, as its instance saves the .sav next to the ROM. It changes no repository files.
+description: Decides whether something doubtful in a game is the game's own or an emulation fault, and for a fault finds the cause in okfc's code - a screen that looks wrong, or a behaviour such as a return to the title, a hang or a save that does not come out. It traces what the game wrote to the nametables, the palette and the board's registers, and what its code did, on an MCP instance of its own, and answers with a verdict, the evidence, and the cause as file:line with a fix to propose. Use it for what game-check reports as doubtful, or that the user describes, rather than reading screenshots or tracing in the main conversation, where it takes dozens of calls; most of the doubts turn out to be the game's own. Start one per game as soon as its checker reports a doubt, and send a later doubt about the same game to it with SendMessage, as it knows the game's code and movie. A doubt about another game gets an agent of its own: they run side by side, and an agent that took on a second game carried the first one's traces in every call (half of its tokens in one run), while a new one needs only a few calls to read what it needs. If another agent has found a fault in the same change, give its cause in a line. Give it the screenshot if there is one, how to get that moment again (ROM, okfc binary, movie, frame), what changed and which files hold it, what the checker saw, the lockstep result if known, and a port from 6504 up that no other agent uses. For a game with a battery give it a copy of the ROM in target/game-check/, as its instance saves the .sav next to the ROM. It changes no repository files.
 tools: Bash, Read
 model: sonnet
 effort: xhigh
@@ -79,6 +79,15 @@ share (the board, the PPU model) and not in a fast path.
 
 If you cannot decide, say what you ruled out and which evidence is missing (typically what
 real hardware shows) rather than guess.
+
+## Cost
+
+Every call reads the whole conversation again, so what a tool result puts into it is paid for
+by every later call: a dump of hundreds of trace lines costs more than the few lines of it
+that mattered. Print only what decides (`grep`, `head`, `tail`, or a Python session that
+prints the values it compares). If after about 40 tool calls on one doubt you have not
+decided, stop and report what you ruled out and the next step you would take; the caller can
+send you on with the same context.
 
 ## Report
 

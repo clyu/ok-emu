@@ -51,13 +51,14 @@ and output are in their `--help` and docstrings.
   `screen-debug` agent examine what they report as doubtful, a screen or a behaviour such as
   a return to the title or a save that did not come out (`game-check` reports doubts as
   faults on purpose, and most turn out to be the game's own), so that no screenshot is read
-  and no trace or breakpoint investigation runs in the main conversation. Hand it a doubt as
-  it was reported, also while it works on another: `SendMessage` queues it. Start the
-  `game-check` agents in the background, one per ROM, as soon as a build loads it, and carry
-  on with the checks above meanwhile. The movies they record go to
-  `check-regression.py --movie`, which shows that a later build still draws what they looked
-  at. Say in the summary what the games did not reach: a movie recorded with F6 gets the
-  agents there.
+  and no trace or breakpoint investigation runs in the main conversation. Start one
+  `screen-debug` per game, as soon as its `game-check` reports a doubt, and hand it the doubt
+  as it was reported; a later doubt about the same game goes to it with `SendMessage`, one
+  about another game to a new agent. Start the `game-check` agents in the background, one per
+  ROM, as soon as a build loads it, and carry on with the checks above meanwhile. The movies
+  they record go to `check-regression.py --movie`, which shows that a later build still draws
+  what they looked at. Say in the summary what the games did not reach: a movie recorded with
+  F6 gets the agents there.
 - Code comments, logs and messages are written in English.
 
 ## MCP server
