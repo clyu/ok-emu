@@ -19,6 +19,26 @@ pub const PAGES_PER_8K: usize = 0x2000 / GUEST_PAGE_SIZE;
 /// 1 KiB windows of an unbanked 8 KiB pattern memory (see [`Chr::view`]).
 pub const CHR_UNBANKED: [usize; 8] = [0, 0x400, 0x800, 0xC00, 0x1000, 0x1400, 0x1800, 0x1C00];
 
+/// What pattern reads return while nothing drives the PPU data bus: the low byte of the
+/// address, which the PPU has just put on the bus it shares with the data (NESdev wiki, "Open
+/// bus behavior"), for each offset in a 1 KiB window.
+static OPEN_BUS: [u8; 0x400] = {
+    let mut bytes = [0; 0x400];
+    let mut i = 0;
+    while i < bytes.len() {
+        bytes[i] = i as u8;
+        i += 1;
+    }
+    bytes
+};
+
+/// The pattern tables while no CHR memory answers (see [`OPEN_BUS`]), for boards that can turn
+/// theirs off.
+#[inline]
+pub fn chr_open_bus() -> ChrView<'static> {
+    ChrView { data: &OPEN_BUS, windows: [0; 8] }
+}
+
 /// Pattern memory: CHR-ROM, or CHR-RAM (8 KiB unless the header asks for more), or both
 /// ([`Chr::rom_and_ram`]).
 ///

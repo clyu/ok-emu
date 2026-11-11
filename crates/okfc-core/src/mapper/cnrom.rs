@@ -34,7 +34,7 @@
 
 use std::io;
 
-use super::common::{CHR_UNBANKED, Chr, PRG_ROM_PAGE, map_prg_ram, prg_ram_len};
+use super::common::{CHR_UNBANKED, Chr, PRG_ROM_PAGE, chr_open_bus, map_prg_ram, prg_ram_len};
 use super::{ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, GUEST_PAGE_SIZE, Region};
 use crate::cart::{Cartridge, Mirroring};
@@ -44,18 +44,6 @@ const CHR_BANK: usize = 0x2000;
 /// Reads of $2007 after power-on or reset that see no CHR-ROM on a mapper 185 image without a
 /// submapper.
 const MASKED_READS: u8 = 2;
-
-/// What pattern reads return while nothing drives the PPU data bus: the low byte of the
-/// address, for each offset in a 1 KiB window.
-static OPEN_BUS: [u8; 0x400] = {
-    let mut bytes = [0; 0x400];
-    let mut i = 0;
-    while i < bytes.len() {
-        bytes[i] = i as u8;
-        i += 1;
-    }
-    bytes
-};
 
 /// What decides whether the CHR-ROM answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,7 +240,7 @@ impl Cnrom {
     #[inline]
     pub fn chr_view(&self) -> ChrView<'_> {
         if !self.chr_on {
-            return ChrView { data: &OPEN_BUS, windows: [0; 8] };
+            return chr_open_bus();
         }
         self.chr.view(CHR_UNBANKED.map(|w| self.bank * CHR_BANK + w))
     }
