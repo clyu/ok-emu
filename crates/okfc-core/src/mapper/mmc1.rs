@@ -1,4 +1,5 @@
-//! Mapper 1: MMC1 (SxROM boards: SNROM, SLROM, SKROM, SUROM, SOROM, SXROM, SZROM, ...).
+//! Mapper 1: MMC1 (SxROM boards: SNROM, SLROM, SKROM, SUROM, SOROM, SXROM, SZROM, ...), and
+//! mapper 155: the same boards with the MMC1A (see below).
 //!
 //! The registers are loaded through a serial port at $8000-$FFFF: a write with bit 7 set
 //! clears the shift register and sets PRG mode 3; otherwise bit 0 is shifted in, LSB first,
@@ -9,6 +10,14 @@
 //!   bank at $C000) and CHR mode (bit 4: 8 KiB or two 4 KiB banks).
 //! * $A000-$BFFF / $C000-$DFFF: CHR banks for PPU $0000 / $1000 (4 KiB units).
 //! * $E000-$FFFF: 16 KiB PRG bank (bits 0-3) and PRG-RAM disable (bit 4).
+//!
+//! # MMC1A
+//!
+//! Mapper 1 is the MMC1B and later revisions, which the description above follows. On the
+//! earlier MMC1A (mapper 155), PRG-RAM is always enabled, and $E000 bit 4 instead makes bit 3
+//! drive PRG A17 in both windows, past the fixed-bank logic, which then only sets A16-A14: in
+//! mode 2 the fixed bank at $8000 is 0 or 8, in mode 3 the one at $C000 7 or 15. Tatakae!!
+//! Rahmen Man writes $E000 values with bit 4 set and keeps using its PRG-RAM.
 //!
 //! # Board variants
 //!
@@ -29,7 +38,7 @@
 //! NES 2.0 submapper 5 (SEROM, SHROM, SH1ROM) wires PRG A14 directly to the CPU: 32 KiB are
 //! mapped unbanked. The deprecated submappers are refused: 1, 2 and 4, names for boards that
 //! submapper 0 tells apart by their sizes, and 3, a name for the MMC1A (mapper 155). So are
-//! the Famicom Network System's 2ME (6) and the KS-7058 clone (7).
+//! the Famicom Network System's 2ME (6) and the KS-7058 clone (7). Mapper 155 takes 0 and 5.
 //!
 //! # Consecutive writes
 //!
@@ -93,6 +102,8 @@ pub struct Mmc1 {
     ram_bank_bits: (u8, u8),
     /// SEROM/SHROM/SH1ROM: 32 KiB of PRG-ROM, not banked (submapper 5).
     fixed_prg: bool,
+    /// MMC1A (mapper 155): $E000 bit 4 routes bit 3 to A17 rather than disabling PRG-RAM.
+    mmc1a: bool,
     pub(super) chr: Chr,
     s: Mmc1State,
     /// Offset into CHR memory of the 4 KiB windows at $0000 and $1000 (derived from `s`).
@@ -102,7 +113,10 @@ pub struct Mmc1 {
 impl Mmc1 {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
+        let mmc1a = h.mapper == 155;
         let refused = match h.submapper {
+            0 | 5 => None,
+            _ if mmc1a => Some("mapper 155 takes submapper 0, or 5 for SEROM/SHROM/SH1ROM"),
             1 => Some("mapper 1 submapper 1 is deprecated; SUROM is submapper 0, told apart by its sizes"),
             2 => Some("mapper 1 submapper 2 is deprecated; SOROM is submapper 0, told apart by its sizes"),
             3 => Some("mapper 1 submapper 3 is deprecated; the MMC1A is mapper 155"),
@@ -136,6 +150,7 @@ impl Mmc1 {
             prg_ram_len,
             ram_bank_bits: prg_ram_bank_bits(prg_ram_len, chr.len()),
             fixed_prg,
+            mmc1a,
             chr,
             s: Mmc1State::power_on(),
             chr_map: [0; 2],
@@ -145,11 +160,11 @@ impl Mmc1 {
     }
 
     pub fn number(&self) -> u16 {
-        1
+        if self.mmc1a { 155 } else { 1 }
     }
 
     pub fn name(&self) -> &'static str {
-        "MMC1"
+        if self.mmc1a { "MMC1A" } else { "MMC1" }
     }
 
     /// Registers.
@@ -171,19 +186,23 @@ impl Mmc1 {
             return slot;
         }
         let reg = usize::from(self.s.prg & 0x0F);
-        let inner = match (self.s.control >> 2) & 3 {
+        let mut inner = match (self.s.control >> 2) & 3 {
             0 | 1 => (reg & !1) | slot,
             2 => [0, reg][slot],
             _ => [reg, 0x0F][slot],
         };
+        if self.mmc1a && self.s.prg & 0x10 != 0 {
+            // Bit 3 drives A17 past the fixed-bank logic.
+            inner = (inner & 7) | (reg & 8);
+        }
         // SUROM/SXROM: the outer 256 KiB bank.
         let outer = if self.prg_banks > 16 { usize::from(self.s.chr[0] & 0x10) } else { 0 };
         (outer | inner) % self.prg_banks
     }
 
-    /// Is PRG-RAM enabled ($E000 bit 4 clear)?
+    /// Is PRG-RAM enabled ($E000 bit 4 clear, or always on the MMC1A)?
     pub fn prg_ram_enabled(&self) -> bool {
-        self.s.prg & 0x10 == 0
+        self.mmc1a || self.s.prg & 0x10 == 0
     }
 
     /// PRG-RAM bank (8 KiB units) mapped at $6000.

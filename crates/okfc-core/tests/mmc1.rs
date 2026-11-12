@@ -1,6 +1,7 @@
 //! Mapper 1 (MMC1): the serial port (including writes on consecutive cycles), PRG and CHR
 //! modes, mirroring, PRG-RAM, the large-board variants (SUROM, SOROM, SXROM, SZROM), save
-//! states, and mid-frame register writes with a lazily run PPU.
+//! states, and mid-frame register writes with a lazily run PPU. Mapper 155 (MMC1A): $E000 bit
+//! 4.
 
 use std::path::{Path, PathBuf};
 
@@ -348,6 +349,70 @@ fn unsupported_boards_are_rejected() {
     assert!(Mapper::new(&cart(8, 0, 0x10000, 0)).is_err(), "64 KiB PRG-RAM");
 }
 
+/// [`cart`] with mapper 155 (MMC1A) in the header.
+fn mmc1a_cart(prg_banks: usize, chr_banks: usize, prg_ram: usize, submapper: u8) -> Cartridge {
+    let mut img = image(prg_banks, chr_banks, prg_ram, submapper, &[]);
+    // 155 = $9B: the low nibble goes in byte 6, the high one in byte 7.
+    img[6] = (img[6] & 0x0F) | 0xB0;
+    img[7] = (img[7] & 0x0F) | 0x90;
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+#[test]
+fn mmc1a_keeps_prg_ram_enabled() {
+    let mut nes = Nes::new(&mmc1a_cart(8, 32, 0x2000, 0)).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (155, "MMC1A"));
+    nes.bus.write_access(0x6123, 0x55);
+    load(&mut nes, 0xE000, 0x13);
+    assert!(mmc1(&nes).prg_ram_enabled());
+    assert_eq!(nes.bus.arena.access(0x7FFF), Access::ReadWrite);
+    nes.bus.write_access(0x6124, 0x66);
+    assert_eq!((nes.bus.read_access(0x6123), nes.bus.read_access(0x6124)), (0x55, 0x66));
+    // With 128 KiB of PRG-ROM there is no A17 for bit 3 to drive.
+    assert_eq!(prg_windows(&nes), [3, 7]);
+    let state = nes.save_state();
+    nes.power_on();
+    nes.load_state(&state).unwrap();
+    assert_eq!((nes.bus.arena.access(0x6000), nes.bus.read_access(0x6124)), (Access::ReadWrite, 0x66));
+    // Only submappers 0 and 5 name MMC1A boards.
+    for sub in [1, 2, 3, 4, 6, 7] {
+        assert!(Mapper::new(&mmc1a_cart(8, 32, 0x2000, sub)).is_err(), "submapper {sub}");
+    }
+}
+
+#[test]
+fn mmc1a_bit_4_routes_bit_3_to_a17() {
+    let mut nes = Nes::new(&mmc1a_cart(16, 0, 0x2000, 0)).unwrap();
+    // Bit 4 clear: the fixed-bank logic sets A17 too, as on the MMC1B.
+    load(&mut nes, 0xE000, 0x02);
+    assert_eq!(prg_windows(&nes), [2, 15]);
+    // Bit 4 set: bit 3 gives the fixed bank its A17.
+    load(&mut nes, 0xE000, 0x12);
+    assert_eq!(prg_windows(&nes), [2, 7]);
+    load(&mut nes, 0xE000, 0x1A);
+    assert_eq!(prg_windows(&nes), [10, 15]);
+    // Mode 2: the bank fixed at $8000 is 0 or 8.
+    load(&mut nes, 0x8000, 0x08);
+    assert_eq!(prg_windows(&nes), [8, 10]);
+    load(&mut nes, 0xE000, 0x13);
+    assert_eq!(prg_windows(&nes), [0, 3]);
+    load(&mut nes, 0xE000, 0x0B);
+    assert_eq!(prg_windows(&nes), [0, 11]);
+    // 32 KiB mode: bit 3 is in the bank number anyway.
+    load(&mut nes, 0x8000, 0x00);
+    load(&mut nes, 0xE000, 0x1B);
+    assert_eq!(prg_windows(&nes), [10, 11]);
+    // The SUROM outer bank still sets A18.
+    let mut su = Nes::new(&mmc1a_cart(32, 0, 0x2000, 0)).unwrap();
+    load(&mut su, 0xA000, 0x10);
+    load(&mut su, 0xE000, 0x12);
+    assert_eq!(prg_windows(&su), [18, 23]);
+    // The MMC1B never bypasses the fixed bank.
+    let mut b = Nes::new(&cart(16, 0, 0x2000, 0)).unwrap();
+    load(&mut b, 0xE000, 0x12);
+    assert_eq!(prg_windows(&b), [2, 15]);
+}
+
 /// Run the CPU from `pc` until it reaches the idle loop.
 fn run_to_idle(nes: &mut Nes, pc: u16) {
     nes.cpu.pc = pc;
@@ -532,7 +597,7 @@ fn external_mmc1_roms() -> Vec<PathBuf> {
             if p.is_dir() {
                 stack.push(p);
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("nes"))
-                && Cartridge::load(&p).is_ok_and(|c| c.header.mapper == 1)
+                && Cartridge::load(&p).is_ok_and(|c| matches!(c.header.mapper, 1 | 155))
             {
                 out.push(p);
             }

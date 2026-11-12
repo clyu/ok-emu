@@ -385,6 +385,7 @@ fn ciram_nametable(mirroring: Mirroring, table: u16) -> Nametable {
 #[derive(Debug, Clone)]
 pub enum Mapper {
     Nrom(Nrom),
+    /// The MMC1A (mapper 155) too.
     Mmc1(Mmc1),
     /// The MMC4 too.
     Mmc2(Mmc2),
@@ -476,7 +477,7 @@ impl Mapper {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         match cart.header.mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
-            1 => Ok(Mapper::Mmc1(Mmc1::new(cart)?)),
+            1 | 155 => Ok(Mapper::Mmc1(Mmc1::new(cart)?)),
             2 | 180 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
             3 | 185 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
