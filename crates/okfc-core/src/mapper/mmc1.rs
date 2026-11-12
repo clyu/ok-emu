@@ -73,10 +73,68 @@ pub struct Mmc1State {
 }
 
 impl Mmc1State {
-    fn power_on() -> Self {
+    pub(super) fn power_on() -> Self {
         // Hardware tests mostly found PRG mode 3 (last bank at $C000) at power-on, which is
         // what games' reset vectors expect. The other registers are undefined.
         Self { shift: 0, shift_count: 0, control: 0x0C, chr: [0, 0], prg: 0 }
+    }
+
+    /// A CPU write to the serial port ($8000-$FFFF); `follows_write` as for
+    /// [`super::Mapper::cpu_write`]. Returns whether the registers changed: a fifth bit loaded
+    /// one, or a reset changed the PRG mode.
+    pub(super) fn serial_write(&mut self, addr: u16, value: u8, follows_write: bool) -> bool {
+        if value & 0x80 != 0 {
+            self.shift = 0;
+            self.shift_count = 0;
+            if self.control & 0x0C == 0x0C {
+                return false;
+            }
+            self.control |= 0x0C;
+            return true;
+        }
+        if follows_write {
+            return false;
+        }
+        self.shift |= (value & 1) << self.shift_count;
+        self.shift_count += 1;
+        if self.shift_count < 5 {
+            return false;
+        }
+        let v = self.shift;
+        self.shift = 0;
+        self.shift_count = 0;
+        match addr & 0x6000 {
+            0x0000 => self.control = v,
+            0x2000 => self.chr[0] = v,
+            0x4000 => self.chr[1] = v,
+            _ => self.prg = v,
+        }
+        true
+    }
+
+    /// Does a write of `value` load a register (the fifth serial write, not a reset)?
+    pub(super) fn loads_register(&self, value: u8) -> bool {
+        value & 0x80 == 0 && self.shift_count == 4
+    }
+
+    /// The 16 KiB bank that the chip's PRG A14-A17 outputs select in window `slot` (0 = $8000,
+    /// 1 = $C000), from the PRG mode and the $E000 register; boards wire them as they like.
+    pub(super) fn prg_bank(&self, slot: usize) -> usize {
+        let reg = usize::from(self.prg & 0x0F);
+        match (self.control >> 2) & 3 {
+            0 | 1 => (reg & !1) | slot,
+            2 => [0, reg][slot],
+            _ => [reg, 0x0F][slot],
+        }
+    }
+
+    pub(super) fn mirroring(&self) -> Mirroring {
+        match self.control & 3 {
+            0 => Mirroring::SingleScreenLow,
+            1 => Mirroring::SingleScreenHigh,
+            2 => Mirroring::Vertical,
+            _ => Mirroring::Horizontal,
+        }
     }
 }
 
@@ -185,15 +243,10 @@ impl Mmc1 {
         if self.fixed_prg {
             return slot;
         }
-        let reg = usize::from(self.s.prg & 0x0F);
-        let mut inner = match (self.s.control >> 2) & 3 {
-            0 | 1 => (reg & !1) | slot,
-            2 => [0, reg][slot],
-            _ => [reg, 0x0F][slot],
-        };
+        let mut inner = self.s.prg_bank(slot);
         if self.mmc1a && self.s.prg & 0x10 != 0 {
             // Bit 3 drives A17 past the fixed-bank logic.
-            inner = (inner & 7) | (reg & 8);
+            inner = (inner & 7) | usize::from(self.s.prg & 8);
         }
         // SUROM/SXROM: the outer 256 KiB bank.
         let outer = if self.prg_banks > 16 { usize::from(self.s.chr[0] & 0x10) } else { 0 };
@@ -243,34 +296,10 @@ impl Mmc1 {
             // A write to disabled PRG-RAM.
             return;
         }
-        let s = &mut self.s;
-        if value & 0x80 != 0 {
-            s.shift = 0;
-            s.shift_count = 0;
-            if s.control & 0x0C == 0x0C {
-                return;
-            }
-            s.control |= 0x0C;
-        } else {
-            if follows_write {
-                return;
-            }
-            s.shift |= (value & 1) << s.shift_count;
-            s.shift_count += 1;
-            if s.shift_count < 5 {
-                return;
-            }
-            let v = s.shift;
-            s.shift = 0;
-            s.shift_count = 0;
-            match addr & 0x6000 {
-                0x0000 => s.control = v,
-                0x2000 => s.chr[0] = v,
-                0x4000 => s.chr[1] = v,
-                _ => s.prg = v,
-            }
-            self.update_chr();
+        if !self.s.serial_write(addr, value, follows_write) {
+            return;
         }
+        self.update_chr();
         // The arena skips pages whose mapping did not change, so re-applying everything only
         // costs system calls for the windows that actually moved.
         if let Err(e) = self.apply_mappings(arena) {
@@ -282,7 +311,7 @@ impl Mmc1 {
     /// See [`super::Mapper::write_reaches_ppu`]: the fifth serial write to the control
     /// (mirroring, CHR mode) or a CHR bank register.
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
-        (0x8000..0xE000).contains(&addr) && value & 0x80 == 0 && self.s.shift_count == 4
+        (0x8000..0xE000).contains(&addr) && self.s.loads_register(value)
     }
 
     pub fn cpu_read(&mut self, _addr: u16, _open_bus: u8) -> Option<u8> {
@@ -335,12 +364,7 @@ impl Mmc1 {
     }
 
     pub fn mirroring(&self) -> Mirroring {
-        match self.s.control & 3 {
-            0 => Mirroring::SingleScreenLow,
-            1 => Mirroring::SingleScreenHigh,
-            2 => Mirroring::Vertical,
-            _ => Mirroring::Horizontal,
-        }
+        self.s.mirroring()
     }
 
     pub fn irq_line(&self) -> bool {
