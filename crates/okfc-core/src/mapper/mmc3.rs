@@ -1,6 +1,7 @@
 //! Mapper 4: MMC3 (TxROM boards: TLROM, TSROM, TKROM, TGROM, TVROM, ...) and MMC6 (HKROM,
 //! below); mapper 118: the TxSROM boards (TLSROM, TKSROM), which take the mirroring from the
-//! CHR banks; and mapper 119: TQROM, which has CHR-RAM besides its CHR-ROM (both below).
+//! CHR banks; mapper 119: TQROM, which has CHR-RAM besides its CHR-ROM; and mapper 47: NES-QJ,
+//! which holds two games (all below).
 //!
 //! * $8000-$9FFF: bank select (even) / bank data (odd). Bank registers R0-R1 select 2 KiB CHR
 //!   banks, R2-R5 1 KiB CHR banks, R6-R7 8 KiB PRG banks. Bank select bit 6 swaps the PRG
@@ -103,6 +104,24 @@
 //! (bit 7) is not connected. Written to through $2007, the ROM ignores the write. High Speed and Pin-Bot use
 //! the board (NESdev wiki, mapper 119 and MMC3 with CHR ROM and CHR RAM). Headers that give
 //! no CHR-RAM size (iNES 1.0) get the board's 8 KiB.
+//!
+//! # NES-QJ
+//!
+//! The NES-QJ board (mapper 47) holds two games, Super Spike V'Ball and Nintendo World Cup, of
+//! 128 KiB of PRG-ROM and 128 KiB of CHR-ROM each. The MMC3 addresses one of these blocks
+//! through its PRG A13-A16 and CHR A10-A16 outputs, and bit 0 of a register at $6000-$7FFF
+//! selects the block; its fixed banks are the last two of the block. The board has no PRG-RAM:
+//! the register takes the writes the MMC3 lets through to its PRG-RAM, only while $A001
+//! enables the RAM and leaves it writable (bits 7-6 = 10), and it cannot be read, so reads of
+//! $6000-$7FFF are open bus (NESdev wiki, mapper 47 and MMC3). Both blocks hold the same
+//! routine, the game's only write to the register, which it copies to RAM and runs there:
+//! $A001 = $80, the block, $A001 = $40.
+//!
+//! The wiki does not say what clears the register. Nintendo's other MMC3 multicart, mapper 37,
+//! clears its block register with the CIC's reset line, so that the reset button returns to
+//! the menu (NESdev wiki, mapper 37). Here the menu is in block 0, and power-on and reset clear
+//! the register. The MMC3 itself does not see the reset button and keeps its registers; the
+//! fixed last bank of block 0 holds the menu's reset vector.
 
 use std::io;
 
@@ -128,6 +147,12 @@ pub const MMC6_RAM_LEN: usize = 0x400;
 
 /// Bytes of the MMC6's [`Region::BoardView`]: $7000-$7FFF, which shows the RAM four times.
 pub const MMC6_VIEW_LEN: usize = 0x1000;
+
+/// NES-QJ: 8 KiB PRG-ROM banks in a block, which the MMC3's PRG A13-A16 address.
+const QJ_PRG_BANKS: usize = 16;
+
+/// NES-QJ: 1 KiB CHR-ROM banks in a block, which the MMC3's CHR A10-A16 address.
+const QJ_CHR_BANKS: usize = 128;
 
 /// Registers and IRQ state: everything a save state needs besides CHR-RAM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,12 +210,12 @@ struct Mmc6Ram {
 /// MMC3 board.
 #[derive(Debug, Clone)]
 pub struct Mmc3 {
-    /// Number of 8 KiB PRG-ROM banks. This and `prg_ram_len` are `u32`s to leave room for
-    /// `mmc6` without making the struct, the largest variant of [`super::Mapper`], larger:
-    /// see `chr_ram_banks`.
+    /// Number of 8 KiB PRG-ROM banks. This, `chr_banks` and `prg_ram_len` are `u32`s to leave
+    /// room for `mmc6`, `qj` and `block` without making the struct, the largest variant of
+    /// [`super::Mapper`], larger: see `chr_ram_banks`.
     prg_banks: u32,
-    /// Number of 1 KiB CHR banks.
-    chr_banks: usize,
+    /// Number of 1 KiB CHR-ROM banks (of CHR-RAM, on boards that have no CHR-ROM).
+    chr_banks: u32,
     /// PRG-RAM at $6000-$7FFF in bytes (0 on the MMC6, whose RAM is `mmc6`).
     prg_ram_len: u32,
     pub(super) chr: Chr,
@@ -209,6 +234,12 @@ pub struct Mmc3 {
     /// boards. A `u8` fits beside the flags, where a `usize` made the [`super::Mapper`] enum
     /// larger, which costs games of every board instructions (see [`Chr`]).
     chr_ram_banks: u8,
+    /// NES-QJ (mapper 47): the block register selects the 128 KiB of each ROM that the MMC3
+    /// addresses.
+    qj: bool,
+    /// NES-QJ: the block register, 0 or 1; 0 on the other boards. Saved besides `s`, whose
+    /// encoding the MMC3's save states pin.
+    block: u8,
     /// Mirroring at power-on (from the header).
     initial_horizontal: bool,
     /// The MMC6 (submapper 1): its RAM; `None` on the other chips.
@@ -228,7 +259,8 @@ impl Mmc3 {
         let h = &cart.header;
         let txsrom = h.mapper == 118;
         let tqrom = h.mapper == 119;
-        // Mappers 118 and 119 have no submappers; these belong to mapper 4.
+        let qj = h.mapper == 47;
+        // Mappers 47, 118 and 119 have no submappers; these belong to mapper 4.
         let submapper = if h.mapper == 4 { h.submapper } else { 0 };
         if submapper == 5 {
             return Err(MapperError::Invalid("T9552 (mapper 4, submapper 5) is not supported"));
@@ -260,9 +292,10 @@ impl Mmc3 {
         let initial_horizontal = h.mirroring == Mirroring::Horizontal;
         let mut m = Self {
             prg_banks: (h.prg_rom_size / 0x2000) as u32,
-            chr_banks: chr_rom_len / 0x400,
-            // The header's PRG-RAM is the MMC6's own.
-            prg_ram_len: if mmc6 { 0 } else { prg_ram_len(cart)? as u32 },
+            chr_banks: (chr_rom_len / 0x400) as u32,
+            // The header's PRG-RAM is the MMC6's own; NES-QJ has none, whatever an iNES 1.0
+            // header implies.
+            prg_ram_len: if mmc6 || qj { 0 } else { prg_ram_len(cart)? as u32 },
             chr_ram_banks: ((chr.len() - chr_rom_len) / 0x400) as u8,
             chr,
             // Of these boards only TxROM ones (TVROM, TR1ROM) carry RAM for the other two
@@ -272,6 +305,8 @@ impl Mmc3 {
             acc: submapper == 3,
             prescaler: 0,
             txsrom,
+            qj,
+            block: 0,
             initial_horizontal,
             mmc6: mmc6.then(|| Box::new(Mmc6Ram { bytes: [0; MMC6_RAM_LEN], battery: h.battery })),
             s: Mmc3State::power_on(initial_horizontal),
@@ -288,6 +323,8 @@ impl Mmc3 {
             118
         } else if self.is_tqrom() {
             119
+        } else if self.qj {
+            47
         } else {
             4
         }
@@ -302,6 +339,8 @@ impl Mmc3 {
             "TxSROM"
         } else if self.is_tqrom() {
             "TQROM"
+        } else if self.qj {
+            "NES-QJ"
         } else {
             "MMC3"
         }
@@ -318,11 +357,22 @@ impl Mmc3 {
         self.chr_ram_banks != 0
     }
 
+    /// Is this a NES-QJ board (mapper 47), whose block register selects half of each ROM?
+    pub fn is_qj(&self) -> bool {
+        self.qj
+    }
+
+    /// NES-QJ: the block register, 0 or 1 (`None` on the other boards).
+    pub fn block(&self) -> Option<u8> {
+        self.qj.then_some(self.block)
+    }
+
     /// What window `w` (0-7) of $0000-$1FFF shows: whether it is CHR-RAM, on TQROM (other
     /// boards have one kind of CHR memory, given as ROM), and its 1 KiB bank in that memory.
     pub fn chr_window(&self, w: usize) -> (bool, usize) {
         let bank = self.chr_map[w & 7] / 0x400;
-        if bank >= self.chr_banks { (true, bank - self.chr_banks) } else { (false, bank) }
+        let rom_banks = self.chr_banks as usize;
+        if bank >= rom_banks { (true, bank - rom_banks) } else { (false, bank) }
     }
 
     /// Is this the MMC6, with RAM of its own at $7000-$7FFF?
@@ -387,6 +437,7 @@ impl Mmc3 {
     pub fn power_on(&mut self) {
         self.s = Mmc3State::power_on(self.initial_horizontal);
         self.prescaler = 0;
+        self.block = 0;
         if let Some(ram) = &mut self.mmc6 {
             // $8000 bit 5 is clear, which holds $A001 at 0.
             self.s.prg_ram_ctl = 0;
@@ -397,11 +448,42 @@ impl Mmc3 {
         self.update_chr();
     }
 
+    /// The console's reset button, which only NES-QJ notices: the CIC's reset clears its block
+    /// register (see the module docs). The caller re-applies the mappings.
+    pub fn reset(&mut self) {
+        if self.block != 0 {
+            self.block = 0;
+            self.update_chr();
+        }
+    }
+
     // ------------------------------------------------------------------ banking
+
+    /// The 8 KiB PRG-ROM banks that the MMC3 addresses: the first and how many. All of PRG-ROM,
+    /// except on NES-QJ, where the block register selects 128 KiB.
+    fn prg_block(&self) -> (usize, usize) {
+        let banks = self.prg_banks as usize;
+        if !self.qj {
+            return (0, banks);
+        }
+        let n = banks.min(QJ_PRG_BANKS);
+        (usize::from(self.block) * n % banks, n)
+    }
+
+    /// The 1 KiB CHR-ROM banks that the MMC3 addresses, as [`Mmc3::prg_block`] gives the PRG
+    /// banks.
+    fn chr_block(&self) -> (usize, usize) {
+        let banks = self.chr_banks as usize;
+        if !self.qj {
+            return (0, banks);
+        }
+        let n = banks.min(QJ_CHR_BANKS);
+        (usize::from(self.block) * n % banks, n)
+    }
 
     /// PRG bank (8 KiB units) shown in window `slot` (0 = $8000 ... 3 = $E000).
     pub fn prg_bank(&self, slot: usize) -> usize {
-        let banks = self.prg_banks as usize;
+        let (first, banks) = self.prg_block();
         let last = banks - 1;
         let swapped = self.s.bank_select & 0x40 != 0;
         let r6 = usize::from(self.s.banks[6]);
@@ -412,7 +494,7 @@ impl Mmc3 {
             (1, _) => r7,
             _ => last,
         };
-        bank % banks
+        first + bank % banks
     }
 
     /// Derive the CHR windows and the nametables from the registers.
@@ -421,13 +503,14 @@ impl Mmc3 {
         let banks = [r[0] & 0xFE, r[0] | 1, r[1] & 0xFE, r[1] | 1, r[2], r[3], r[4], r[5]];
         // Inversion swaps the 2 KiB pair ($0000-$0FFF) with the 1 KiB banks ($1000-$1FFF).
         let flip = if self.s.bank_select & 0x80 != 0 { 4 } else { 0 };
+        let (first, rom_banks) = self.chr_block();
         self.ciram_a10 = 0;
         for (i, &b) in banks.iter().enumerate() {
             self.chr_map[i ^ flip] = if self.chr_ram_banks != 0 && b & 0x40 != 0 {
                 // TQROM: CHR-RAM.
-                (self.chr_banks + usize::from(b) % usize::from(self.chr_ram_banks)) * 0x400
+                (self.chr_banks as usize + usize::from(b) % usize::from(self.chr_ram_banks)) * 0x400
             } else {
-                (usize::from(b) % self.chr_banks) * 0x400
+                (first + usize::from(b) % rom_banks) * 0x400
             };
             self.ciram_a10 |= (b >> 7) << (i ^ flip);
         }
@@ -568,6 +651,14 @@ impl Mmc3 {
                 s.irq_pending = false;
             }
             0xE001 => s.irq_enabled = true,
+            // NES-QJ: the block register, where the PRG-RAM would be.
+            0x6000 | 0x6001 if self.qj => {
+                if Self::reaches_block(s.prg_ram_ctl, self.block, value) {
+                    self.block = value & 1;
+                    self.update_chr();
+                    self.remap(arena, false);
+                }
+            }
             // $6000-$7FFF writes that the page protection rejected (RAM disabled or
             // write-protected), and all of them on the MMC6, whose RAM the arena shows
             // read-only.
@@ -585,6 +676,13 @@ impl Mmc3 {
         }
     }
 
+    /// NES-QJ: does writing `value` to the block register change the block, while $A001 holds
+    /// `prg_ram_ctl`? The MMC3 lets the write through while the PRG-RAM is enabled and not
+    /// write-protected.
+    fn reaches_block(prg_ram_ctl: u8, block: u8, value: u8) -> bool {
+        prg_ram_ctl & 0xC0 == 0x80 && (value ^ block) & 1 != 0
+    }
+
     /// See [`super::Mapper::write_reaches_ppu`].
     pub fn write_reaches_ppu(&self, addr: u16, value: u8) -> bool {
         match addr & 0xE001 {
@@ -592,6 +690,8 @@ impl Mmc3 {
             0x8000 => (value ^ self.s.bank_select) & 0x80 != 0,
             // R0-R5 are CHR banks, R6-R7 PRG banks.
             0x8001 => self.s.bank_select & 7 < 6,
+            // NES-QJ: the block register, which selects the CHR block too.
+            0x6000 | 0x6001 if self.qj => Self::reaches_block(self.s.prg_ram_ctl, self.block, value),
             // PRG-RAM protection, and protected PRG-RAM writes ($6000-$7FFF).
             0xA001 | 0x6000 | 0x6001 => false,
             // The mirroring output, which TxSROM boards leave unconnected.
@@ -797,6 +897,8 @@ impl Mmc3 {
         let (state, chr_ram) = (self.s.clone(), self.chr.snapshot());
         if let Some(ram) = &self.mmc6 {
             MapperSnapshot::Mmc6 { state, ram: ram.bytes.to_vec(), chr_ram }
+        } else if self.qj {
+            MapperSnapshot::Qj { state, block: self.block, chr_ram }
         } else if self.acc {
             MapperSnapshot::McAcc { state, prescaler: self.prescaler, chr_ram }
         } else {
@@ -805,12 +907,16 @@ impl Mmc3 {
     }
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
-        let (state, prescaler, ram, chr_ram) = match (snap, self.acc, self.mmc6.is_some()) {
-            (MapperSnapshot::Mmc3 { state, chr_ram }, false, false) => (state, 0, None, chr_ram),
-            (MapperSnapshot::McAcc { state, prescaler, chr_ram }, true, false) => (state, *prescaler, None, chr_ram),
-            (MapperSnapshot::Mmc6 { state, ram, chr_ram }, false, true) if ram.len() == MMC6_RAM_LEN => {
-                (state, 0, Some(ram), chr_ram)
+        // NES-QJ is mapper 47, which has no submappers: neither the MC-ACC nor the MMC6.
+        let (state, prescaler, block, ram, chr_ram) = match (snap, self.acc, self.mmc6.is_some(), self.qj) {
+            (MapperSnapshot::Mmc3 { state, chr_ram }, false, false, false) => (state, 0, 0, None, chr_ram),
+            (MapperSnapshot::McAcc { state, prescaler, chr_ram }, true, false, false) => {
+                (state, *prescaler, 0, None, chr_ram)
             }
+            (MapperSnapshot::Mmc6 { state, ram, chr_ram }, false, true, false) if ram.len() == MMC6_RAM_LEN => {
+                (state, 0, 0, Some(ram), chr_ram)
+            }
+            (MapperSnapshot::Qj { state, block, chr_ram }, false, false, true) => (state, 0, *block, None, chr_ram),
             _ => return Err(MapperError::StateMismatch),
         };
         self.chr.restore(chr_ram.as_ref())?;
@@ -819,6 +925,7 @@ impl Mmc3 {
         }
         self.s = state.clone();
         self.prescaler = prescaler & 7;
+        self.block = block & 1;
         self.update_chr();
         Ok(())
     }
