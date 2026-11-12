@@ -1,6 +1,6 @@
 //! Headless runner: run a ROM for a number of frames without a window, optionally scripting
-//! controller input (or playing an input movie) and dumping a screenshot, the audio and hashes
-//! of every frame.
+//! controller input, resets and power cycles (or playing an input movie) and dumping a
+//! screenshot, the audio and hashes of every frame.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -13,17 +13,28 @@ use okfc_emu::{MovieMode, RunOutcome, Session};
 
 use crate::frame_hash::FrameHashes;
 
-/// A button held on controller 1 for a range of frames.
+/// Input given with `--press`; frame numbers count the frames of the run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Press {
-    pub buttons: u8,
-    pub first: u64,
-    pub last: u64,
+pub enum Press {
+    /// Buttons held on controller 1 from frame `first` to frame `last`.
+    Hold { buttons: u8, first: u64, last: u64 },
+    /// The reset button pressed before frame `frame` runs, or with `hard` the power switched
+    /// off and on, which keeps the cartridge's battery-backed saves as a cartridge does.
+    Reset { frame: u64, hard: bool },
 }
 
-/// Parse `BUTTONS@FRAME[-FRAME]`, e.g. `start@60`, `a+right@100-160`.
+/// Parse `BUTTONS@FRAME[-FRAME]`, e.g. `start@60`, `a+right@100-160`, or `reset@FRAME` and
+/// `power@FRAME`.
 pub fn parse_press(s: &str) -> Result<Press, String> {
     let (names, frames) = s.split_once('@').ok_or_else(|| format!("expected BUTTONS@FRAME[-FRAME], got '{s}'"))?;
+    let parse = |v: &str| v.trim().parse::<u64>().map_err(|e| format!("bad frame number '{v}': {e}"));
+    let console = names.trim().to_ascii_lowercase();
+    if let hard @ ("reset" | "power") = console.as_str() {
+        if frames.contains('-') {
+            return Err(format!("{console} happens at one frame: {console}@FRAME, got '{s}'"));
+        }
+        return Ok(Press::Reset { frame: parse(frames)?, hard: hard == "power" });
+    }
     let mut mask = 0u8;
     for name in names.split('+') {
         mask |= match name.trim().to_ascii_lowercase().as_str() {
@@ -35,10 +46,10 @@ pub fn parse_press(s: &str) -> Result<Press, String> {
             "down" => buttons::DOWN,
             "left" => buttons::LEFT,
             "right" => buttons::RIGHT,
+            "reset" | "power" => return Err(format!("{name} cannot be combined with buttons")),
             other => return Err(format!("unknown button '{other}'")),
         };
     }
-    let parse = |v: &str| v.trim().parse::<u64>().map_err(|e| format!("bad frame number '{v}': {e}"));
     let (first, last) = match frames.split_once('-') {
         Some((a, b)) => (parse(a)?, parse(b)?),
         None => {
@@ -50,7 +61,7 @@ pub fn parse_press(s: &str) -> Result<Press, String> {
     if last < first {
         return Err(format!("frame range {first}-{last} is reversed"));
     }
-    Ok(Press { buttons: mask, first, last })
+    Ok(Press::Hold { buttons: mask, first, last })
 }
 
 /// Options for a headless run.
@@ -82,7 +93,14 @@ pub fn run(session: &mut Session, opts: &HeadlessOptions) -> anyhow::Result<()> 
     let t0 = std::time::Instant::now();
     let mut frames = 0;
     while frames < opts.frames {
-        let held = opts.presses.iter().filter(|p| (p.first..=p.last).contains(&frames)).fold(0, |m, p| m | p.buttons);
+        let mut held = 0;
+        for press in &opts.presses {
+            match *press {
+                Press::Hold { buttons, first, last } if (first..=last).contains(&frames) => held |= buttons,
+                Press::Reset { frame, hard } if frame == frames => session.reset(hard)?,
+                _ => {}
+            }
+        }
         session.pads[0] = held;
         if session.run_frame()? == RunOutcome::MovieEnd {
             break;
@@ -126,13 +144,44 @@ mod tests {
 
     #[test]
     fn press_syntax() {
-        assert_eq!(parse_press("start@60"), Ok(Press { buttons: buttons::START, first: 60, last: 64 }));
+        assert_eq!(parse_press("start@60"), Ok(Press::Hold { buttons: buttons::START, first: 60, last: 64 }));
         assert_eq!(
             parse_press("A+Right@10-20"),
-            Ok(Press { buttons: buttons::A | buttons::RIGHT, first: 10, last: 20 })
+            Ok(Press::Hold { buttons: buttons::A | buttons::RIGHT, first: 10, last: 20 })
         );
+        assert_eq!(parse_press("power@7400"), Ok(Press::Reset { frame: 7400, hard: true }));
+        assert_eq!(parse_press("Reset@9"), Ok(Press::Reset { frame: 9, hard: false }));
+        assert!(parse_press("power@10-20").is_err());
+        assert!(parse_press("a+power@10").is_err());
         assert!(parse_press("start").is_err());
         assert!(parse_press("x@1").is_err());
         assert!(parse_press("a@5-1").is_err());
+    }
+
+    #[test]
+    fn a_power_cycle_keeps_the_battery_saves() {
+        let dir = std::env::temp_dir().join(format!("okfc-test-power-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // MMC1 with 8 KiB of battery-backed PRG-RAM; $C000: INC $6000; JMP $C003 counts the
+        // times the console started.
+        let mut img = vec![b'N', b'E', b'S', 0x1A, 2, 0, 0x12, 0x08, 0, 0, 0x70, 0x07, 0, 0, 0, 0];
+        let mut prg = vec![0xEA; 0x8000];
+        prg[0x4000..0x4006].copy_from_slice(&[0xEE, 0x00, 0x60, 0x4C, 0x03, 0xC0]);
+        prg[0x7FFA..].copy_from_slice(&[0x03, 0xC0, 0x00, 0xC0, 0x03, 0xC0]);
+        img.extend(prg);
+        let rom = dir.join("battery.nes");
+        std::fs::write(&rom, img).unwrap();
+
+        let started = |presses: Vec<Press>| {
+            let mut session = Session::new(okfc_emu::EngineKind::Jit, None);
+            session.load_rom(&rom).unwrap();
+            let opts = HeadlessOptions { frames: 4, screenshot: None, wav: None, presses, hash: false };
+            run(&mut session, &opts).unwrap();
+            session.emu().unwrap().nes.battery_ram()[0]
+        };
+        assert_eq!(started(vec![]), 1);
+        assert_eq!(started(vec![Press::Reset { frame: 2, hard: true }]), 2);
+        assert_eq!(started(vec![Press::Reset { frame: 1, hard: false }, Press::Reset { frame: 3, hard: true }]), 3);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

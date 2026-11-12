@@ -34,7 +34,11 @@ work).
   frames between taps. Holding Start for long pauses many games.
 - With a movie from the caller, `--play <movie>` drives the game with its input and
   `--frames N` stops it at frame N.
-- Headless runs neither read nor write save files.
+- Headless runs neither read nor write save files: every run starts with the saves of a new
+  cartridge. `--press power@N` switches the power off and on before frame N and keeps the
+  saves, as a cartridge does, so a save made earlier in the run shows after it (a continue
+  option on the title, the game resumed where it was saved). `--press reset@N` presses the
+  reset button. `--record` records both.
 
 ## What to look at
 
