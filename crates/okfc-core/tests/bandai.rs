@@ -1,6 +1,7 @@
 //! Mapper 16 (Bandai FCG-1/2, LZ93D50): banking, register ranges per submapper, mirroring,
 //! the CPU-cycle IRQ counter (its exact timing, and the lazy counting against a counter
-//! clocked in every cycle), the 24C02 EEPROM as battery data, and save states.
+//! clocked in every cycle), the 24C02 EEPROM as battery data, and save states; mapper 159,
+//! the LZ93D50 with an X24C01 EEPROM.
 
 use std::collections::HashMap;
 
@@ -24,6 +25,8 @@ enum Board {
     Fcg,
     /// NES 2.0 submapper 5, with or without a 256-byte EEPROM.
     Lz93d50 { eeprom: bool },
+    /// NES 2.0 mapper 159, with 128 bytes of PRG-NVRAM (the X24C01).
+    X24c01,
 }
 
 impl Board {
@@ -33,7 +36,7 @@ impl Board {
     }
 }
 
-/// Mapper 16 image with vertical mirroring: 16 KiB PRG banks starting with their bank
+/// Mapper 16 (or 159) image with vertical mirroring: 16 KiB PRG banks starting with their bank
 /// number, 1 KiB CHR banks with their number in the first byte and a pattern elsewhere.
 fn image(board: Board, prg: &[u8]) -> Vec<u8> {
     let (flags6, flags7, sub, nvram) = match board {
@@ -42,6 +45,8 @@ fn image(board: Board, prg: &[u8]) -> Vec<u8> {
         Board::Lz93d50 { eeprom: false } => (0x01, 0x18, 5, 0),
         // 64 << 2 = 256 bytes of PRG-NVRAM.
         Board::Lz93d50 { eeprom: true } => (0x03, 0x18, 5, 0x20),
+        // Mapper $9F; 64 << 1 = 128 bytes of PRG-NVRAM.
+        Board::X24c01 => (0xF3, 0x98, 0, 0x10),
     };
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, (CHR_BANKS / 8) as u8, flags6, flags7];
     img.extend_from_slice(&[sub << 4, 0, nvram, 0, 0, 0, 0, 0]);
@@ -157,7 +162,7 @@ fn unsupported_headers_are_rejected() {
     for sub in [1u8, 2, 3, 6] {
         assert!(rejected(&|img| img[8] = sub << 4), "submapper {sub}");
     }
-    // 128 bytes would be a 24C01 (mapper 159), 8 KiB PRG-RAM (mapper 153).
+    // 128 bytes would be an X24C01 (mapper 159), 8 KiB PRG-RAM (mapper 153).
     for nvram in [0x10u8, 0x70] {
         assert!(rejected(&|img| img[10] = nvram), "PRG-NVRAM {nvram:02X}");
         assert!(rejected(&|img| [img[8], img[10]] = [0, nvram]), "submapper 0, PRG-NVRAM {nvram:02X}");
@@ -465,6 +470,7 @@ fn lazy_counter_matches_one_clocked_every_cycle() {
         ("FCG re-armed", Board::Fcg, 3000, 255, REARM | CHR | PRG),
         ("FCG runs on", Board::Fcg, 700, 0, RUN_ON | CHR),
         ("iNES", Board::Ines, 4000, 200, REARM | CHR | EEPROM),
+        ("mapper 159", Board::X24c01, 2500, 0, REARM | CHR | PRG | EEPROM),
     ];
     for &(what, b, latch, reload, flags) in variants {
         assert!(compare_with_lockstep(&irq_program(b, latch, reload, flags), 8, what), "{what}: no IRQs");
@@ -553,6 +559,15 @@ impl Master<'_> {
         self.clock(!ack, false);
         byte
     }
+
+    /// The X24C01 takes and sends bytes LSB first.
+    fn send_lsb_first(&mut self, byte: u8) -> bool {
+        self.send(byte.reverse_bits())
+    }
+
+    fn receive_lsb_first(&mut self, ack: bool) -> u8 {
+        self.receive(ack).reverse_bits()
+    }
 }
 
 #[test]
@@ -610,4 +625,88 @@ fn eeprom_port_reads_and_boards_without_one() {
         m.stop();
         assert_eq!(nes.bus.read_access(0x6000), expected, "{b:?}: no EEPROM drives bit 4");
     }
+}
+
+// ---------------------------------------------------------------------- mapper 159
+
+#[test]
+fn mapper_159_is_the_lz93d50_with_an_x24c01() {
+    let mut nes = console(Board::X24c01);
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (159, "Bandai LZ93D50 (X24C01)"));
+    // The LZ93D50's registers: at $8000-$FFFF only, with the latched counter.
+    write(&mut nes, 0x7FF8, 1);
+    write(&mut nes, 0xC008, 2);
+    write(&mut nes, 0x8003, 50);
+    assert_eq!((prg_windows(&nes), chr_windows(&nes)[3]), ([2, 7], 50));
+    write(&mut nes, 0x800B, 10);
+    write(&mut nes, 0x800A, 1);
+    assert_eq!(cycles_until_irq(&mut nes, 100), Some(12));
+    assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0);
+    assert_eq!(nes.battery_ram(), vec![0xFF; 128], "an erased X24C01 is the battery data");
+}
+
+#[test]
+fn x24c01_holds_the_saves() {
+    let mut nes = console(Board::X24c01);
+    // As the games write: the address byte (R/W = 0) right after START, then one data byte,
+    // each acknowledged.
+    for (addr, value) in [(0x00u8, 0x12u8), (0x01, 0x34), (0x7F, 0x81)] {
+        let mut m = Master { nes: &mut nes, port: 0x800D };
+        m.start();
+        assert!(m.send_lsb_first(addr) && m.send_lsb_first(value), "${addr:02X} acknowledged");
+        m.stop();
+    }
+    let mut expected = vec![0xFF; 128];
+    [expected[0], expected[1], expected[127]] = [0x12, 0x34, 0x81];
+    assert_eq!(nes.battery_ram(), expected);
+
+    // The data survives a power cycle and a save state, and loads from a save file.
+    nes.power_on();
+    assert_eq!(nes.battery_ram(), expected, "power cycle");
+    let state = nes.save_state();
+    nes.load_battery_ram(&[0x5A; 256]);
+    assert_eq!(nes.battery_ram(), vec![0x5A; 128], "bytes past the EEPROM are ignored");
+    nes.load_state(&state).unwrap();
+    assert_eq!(nes.battery_ram(), expected, "save state");
+
+    // As the games read: the address byte with R/W = 1, then the byte, D0 first in bit 4 of
+    // $6000-$7FFF.
+    for (addr, value) in [(0x01u8, 0x34u8), (0x7F, 0x81), (0x40, 0xFF)] {
+        let mut m = Master { nes: &mut nes, port: 0x800D };
+        m.start();
+        assert!(m.send_lsb_first(0x80 | addr));
+        assert_eq!(m.receive_lsb_first(false), value, "${addr:02X}");
+        m.stop();
+    }
+    // A 24C02's device byte is just an address byte to the X24C01: $A0 sent MSB first is a
+    // write to $05, and $10 the data $08.
+    let mut m = Master { nes: &mut nes, port: 0x800D };
+    m.start();
+    assert!(m.send(0xA0) && m.send(0x10));
+    m.stop();
+    assert_eq!(nes.battery_ram()[0x05], 0x08);
+}
+
+#[test]
+fn mapper_159_headers_and_states() {
+    let base = image(Board::X24c01, &idle_prg());
+    let cart = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut img = base.clone();
+        edit(&mut img);
+        Mapper::new(&Cartridge::from_bytes(&img).unwrap())
+    };
+    // The board has its X24C01 whatever the header says, except a size that is not one.
+    let eeprom = |m: Mapper| m.board_nvram().len();
+    assert_eq!(eeprom(cart(&|_| ()).unwrap()), 128);
+    assert_eq!(eeprom(cart(&|img| img[10] = 0).unwrap()), 128, "NES 2.0 without PRG-NVRAM");
+    assert_eq!(eeprom(cart(&|img| img[7] = 0x90).unwrap()), 128, "iNES 1.0");
+    for nvram in [0x20u8, 0x70] {
+        assert!(cart(&|img| img[10] = nvram).is_err(), "PRG-NVRAM {nvram:02X}");
+    }
+    // A 24C02 board's state does not load into an X24C01 board, nor the reverse.
+    let mut x24c01 = cart(&|_| ()).unwrap();
+    let mut c24c02 = Mapper::new(&Cartridge::from_bytes(&image(Board::Ines, &idle_prg())).unwrap()).unwrap();
+    assert!(x24c01.restore(&c24c02.snapshot()).is_err());
+    assert!(c24c02.restore(&x24c01.snapshot()).is_err());
+    assert!(x24c01.restore(&x24c01.snapshot()).is_ok());
 }

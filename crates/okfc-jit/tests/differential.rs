@@ -320,14 +320,16 @@ fn mmc5_cart(prg: &[u8]) -> Cartridge {
 
 /// A Bandai FCG (mapper 16) image with 32 KiB of patterned CHR-ROM: NES 2.0 with `submapper`
 /// (4 FCG-1/2, 5 LZ93D50 with a 24C02), or iNES 1.0 for 0 (registers in both ranges and the
-/// EEPROM).
-fn bandai_cart(prg: &[u8], submapper: u8) -> Cartridge {
-    let (flags7, nvram) = match submapper {
-        0 => (0x10, 0),
-        5 => (0x18, 0x20),
+/// EEPROM); with `mapper` 159, NES 2.0 with the LZ93D50 and an X24C01.
+fn bandai_cart(prg: &[u8], mapper: u8, submapper: u8) -> Cartridge {
+    let (flags7, nvram) = match (mapper, submapper) {
+        (159, _) => (0x98, 0x10),
+        (_, 0) => (0x10, 0),
+        (_, 5) => (0x18, 0x20),
         _ => (0x18, 0),
     };
-    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0x02, flags7, submapper << 4, 0, nvram];
+    let flags6 = mapper << 4 | 0x02;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, flags6, flags7, submapper << 4, 0, nvram];
     img.resize(16, 0);
     img.extend_from_slice(prg);
     img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
@@ -1410,7 +1412,7 @@ fn bandai_irq_interrupts_compiled_code() {
         prg[last..last + code.len()].copy_from_slice(&code);
         let end = prg.len();
         prg[end - 6..].copy_from_slice(&[0x1B, 0xC0, 0x00, 0xC0, 0x30, 0xC0]);
-        let cart = bandai_cart(&prg, submapper);
+        let cart = bandai_cart(&prg, 16, submapper);
         let s = lockstep(&cart, 6, |_| 0, &format!("Bandai IRQ, submapper {submapper}"));
         assert!(s.dispatches > 1000, "{s:?}");
         // The log saw every instruction boundary of the loop.
@@ -1458,8 +1460,12 @@ fn bandai_dummy_reads_leave_the_cycle_counter_alone() {
         prg[long + 80..long + 83].copy_from_slice(&[0x4C, 0x12, 0xC0]);
         let end = prg.len();
         prg[end - 6..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x00, 0xC0]);
-        let s =
-            lockstep(&bandai_cart(&prg, submapper), 6, |_| 0, &format!("Bandai dummy reads, submapper {submapper}"));
+        let s = lockstep(
+            &bandai_cart(&prg, 16, submapper),
+            6,
+            |_| 0,
+            &format!("Bandai dummy reads, submapper {submapper}"),
+        );
         // About 10 000 instructions in all: the loop must have run compiled.
         assert!(s.interpreted < 500, "{s:?}");
     }
@@ -3842,13 +3848,14 @@ proptest! {
         lockstep(&mmc5_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC5 program");
     }
 
-    /// Random programs on a 64 KiB Bandai FCG board: stray writes switch banks and the
-    /// mirroring, drive the EEPROM and program the CPU-cycle IRQ.
+    /// Random programs on a 64 KiB Bandai FCG board (mapper 16, or 159 with the X24C01):
+    /// stray writes switch banks and the mirroring, drive the EEPROM and program the CPU-cycle
+    /// IRQ.
     #[test]
     fn random_bandai_programs_match_interpreter(
         mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
         reset in 0xC000u16..0xFFF0,
-        submapper in prop_oneof![Just(0u8), Just(4), Just(5)],
+        (mapper, submapper) in prop_oneof![Just((16u8, 0u8)), Just((16, 4)), Just((16, 5)), Just((159, 0))],
     ) {
         if !Jit::supported() {
             return Ok(());
@@ -3861,7 +3868,7 @@ proptest! {
         }
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
-        lockstep(&bandai_cart(&prg, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
+        lockstep(&bandai_cart(&prg, mapper, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
     }
 
     /// Random programs on a 64 KiB Namco 163 board: stray writes switch PRG and CHR banks and

@@ -1,4 +1,5 @@
-//! Mapper 16: Bandai FCG boards (FCG-1, FCG-2 and LZ93D50 ASICs).
+//! Mapper 16: Bandai FCG boards (FCG-1, FCG-2 and LZ93D50 ASICs), and mapper 159: the LZ93D50
+//! with a 128-byte X24C01 EEPROM instead of a 24C02.
 //!
 //! The registers repeat every 16 bytes (address bits 0-3 select one):
 //! * $x0-$x7: 1 KiB CHR bank shown at PPU $0000, $0400, ..., $1C00.
@@ -21,6 +22,9 @@
 //! write, which copies the latch they have just written. The deprecated submappers 1-3 are
 //! other boards (mappers 159, 157 and 153) and are refused.
 //!
+//! Mapper 159 is the LZ93D50 with an X24C01, whose protocol differs from the 24C02's (see
+//! [`super::eeprom`]); the NES 2.0 header gives it 128 bytes of PRG-NVRAM, or none.
+//!
 //! There is no PRG-RAM: games that save keep their data in the EEPROM, which is the board's
 //! battery data ([`super::Mapper::eeprom`]).
 //!
@@ -40,7 +44,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use super::common::{Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram};
-use super::eeprom::{EEPROM_24C02_SIZE, Eeprom24C02};
+use super::eeprom::{EEPROM_24C02_SIZE, EEPROM_X24C01_SIZE, Eeprom};
 use super::{ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, HeaderFormat, Mirroring};
@@ -50,7 +54,8 @@ use crate::cart::{Cartridge, HeaderFormat, Mirroring};
 pub enum Chip {
     /// FCG-1 or FCG-2 (submapper 4): registers at $6000-$7FFF, counter written directly.
     Fcg,
-    /// LZ93D50 (submapper 5): registers at $8000-$FFFF, latched counter, EEPROM port.
+    /// LZ93D50 (submapper 5, mapper 159): registers at $8000-$FFFF, latched counter, EEPROM
+    /// port.
     Lz93d50,
     /// Unknown (submapper 0): registers in both ranges, otherwise an LZ93D50.
     Either,
@@ -94,6 +99,8 @@ impl BandaiState {
 /// Bandai FCG board.
 #[derive(Debug, Clone)]
 pub struct Bandai {
+    /// Mapper number: 16, or 159 for the X24C01.
+    number: u16,
     chip: Chip,
     /// Number of 16 KiB PRG-ROM banks.
     prg_banks: usize,
@@ -103,7 +110,7 @@ pub struct Bandai {
     /// Mirroring register at power-on (from the header).
     initial_mirroring: u8,
     s: BandaiState,
-    eeprom: Option<Eeprom24C02>,
+    eeprom: Option<Eeprom>,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],
 }
@@ -113,19 +120,24 @@ impl Bandai {
         let h = &cart.header;
         let nes2 = h.format == HeaderFormat::Nes20;
         let invalid = |what| Err(MapperError::Invalid(what));
-        let (chip, eeprom) = match (h.submapper, h.prg_nvram_size) {
-            (0, 0 | EEPROM_24C02_SIZE) => (Chip::Either, true),
-            // A 24C01 (mapper 159) or PRG-RAM (mapper 153) would not work as a 24C02.
-            (0, _) if nes2 => return invalid("Bandai FCG: PRG-NVRAM must be none or a 256-byte EEPROM"),
+        let (chip, eeprom) = match (h.mapper, h.submapper, h.prg_nvram_size) {
+            // Every mapper 159 board has the X24C01, whether the header says so or not; with the
+            // battery flag, iNES 1.0 headers imply 8 KiB of PRG-NVRAM.
+            (159, _, 0 | EEPROM_X24C01_SIZE) => (Chip::Lz93d50, Some(Eeprom::x24c01())),
+            (159, _, _) if nes2 => return invalid("mapper 159: PRG-NVRAM must be none or the 128-byte EEPROM"),
+            (159, _, _) => (Chip::Lz93d50, Some(Eeprom::x24c01())),
+            (_, 0, 0 | EEPROM_24C02_SIZE) => (Chip::Either, Some(Eeprom::c24c02())),
+            // An X24C01 (mapper 159) or PRG-RAM (mapper 153) would not work as a 24C02.
+            (_, 0, _) if nes2 => return invalid("Bandai FCG: PRG-NVRAM must be none or a 256-byte EEPROM"),
             // With the battery flag, iNES 1.0 headers imply 8 KiB of PRG-NVRAM: here the EEPROM.
-            (0, _) => (Chip::Either, true),
-            (4, _) => (Chip::Fcg, false),
-            (5, 0) => (Chip::Lz93d50, false),
-            (5, EEPROM_24C02_SIZE) => (Chip::Lz93d50, true),
-            (5, _) => return invalid("LZ93D50: PRG-NVRAM must be none or a 256-byte EEPROM"),
-            (1, _) => return invalid("mapper 16 submapper 1 is deprecated; the 24C01 board is mapper 159"),
-            (2, _) => return invalid("mapper 16 submapper 2 is deprecated; the Datach is mapper 157"),
-            (3, _) => return invalid("mapper 16 submapper 3 is deprecated; the PRG-RAM board is mapper 153"),
+            (_, 0, _) => (Chip::Either, Some(Eeprom::c24c02())),
+            (_, 4, _) => (Chip::Fcg, None),
+            (_, 5, 0) => (Chip::Lz93d50, None),
+            (_, 5, EEPROM_24C02_SIZE) => (Chip::Lz93d50, Some(Eeprom::c24c02())),
+            (_, 5, _) => return invalid("LZ93D50: PRG-NVRAM must be none or a 256-byte EEPROM"),
+            (_, 1, _) => return invalid("mapper 16 submapper 1 is deprecated; the 24C01 board is mapper 159"),
+            (_, 2, _) => return invalid("mapper 16 submapper 2 is deprecated; the Datach is mapper 157"),
+            (_, 3, _) => return invalid("mapper 16 submapper 3 is deprecated; the PRG-RAM board is mapper 153"),
             _ => return invalid("unknown mapper 16 submapper"),
         };
         if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) || h.prg_rom_size > 0x40000 {
@@ -137,13 +149,14 @@ impl Bandai {
         }
         let initial_mirroring = u8::from(h.mirroring == Mirroring::Horizontal);
         let mut m = Self {
+            number: h.mapper,
             chip,
             prg_banks: h.prg_rom_size / 0x4000,
             chr_banks: chr.len() / 0x400,
             chr,
             initial_mirroring,
             s: BandaiState::power_on(initial_mirroring),
-            eeprom: eeprom.then(Eeprom24C02::new),
+            eeprom,
             chr_map: [0; 8],
         };
         m.update_chr();
@@ -151,11 +164,12 @@ impl Bandai {
     }
 
     pub fn number(&self) -> u16 {
-        16
+        self.number
     }
 
     pub fn name(&self) -> &'static str {
         match self.chip {
+            _ if self.number == 159 => "Bandai LZ93D50 (X24C01)",
             Chip::Fcg => "Bandai FCG-1/2",
             Chip::Lz93d50 => "Bandai LZ93D50",
             Chip::Either => "Bandai FCG",
@@ -172,11 +186,11 @@ impl Bandai {
     }
 
     /// The serial EEPROM, if the board has one.
-    pub fn eeprom(&self) -> Option<&Eeprom24C02> {
+    pub fn eeprom(&self) -> Option<&Eeprom> {
         self.eeprom.as_ref()
     }
 
-    pub fn eeprom_mut(&mut self) -> Option<&mut Eeprom24C02> {
+    pub fn eeprom_mut(&mut self) -> Option<&mut Eeprom> {
         self.eeprom.as_mut()
     }
 
@@ -283,7 +297,7 @@ impl Bandai {
         if self.chip == Chip::Fcg || !(0x6000..0x8000).contains(&addr) {
             return None;
         }
-        let sda = self.eeprom.as_ref().is_some_and(Eeprom24C02::sda_out);
+        let sda = self.eeprom.as_ref().is_some_and(Eeprom::sda_out);
         Some(open_bus & 0xE7 | u8::from(sda) << 4)
     }
 
@@ -382,7 +396,8 @@ impl Bandai {
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
         let MapperSnapshot::Bandai { state, eeprom, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
-        if eeprom.is_some() != self.eeprom.is_some() || eeprom.as_ref().is_some_and(|e| !e.is_consistent()) {
+        let chip = |e: &Option<Eeprom>| e.as_ref().map(Eeprom::chip);
+        if chip(eeprom) != chip(&self.eeprom) || eeprom.as_ref().is_some_and(|e| !e.is_consistent()) {
             return Err(MapperError::StateMismatch);
         }
         self.chr.restore(chr_ram.as_ref())?;
