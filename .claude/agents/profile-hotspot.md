@@ -74,6 +74,13 @@ base:
   graph,0.5,callee` lists who calls a hot function). Inlined functions appear as `(inlined)`
   frames, and `perf annotate -i <data> --stdio -s <symbol>` shows the instructions. Two
   builds' profiles of the same run compare with `perf diff`.
+- A 3000-frame run lasts about 0.3 s, and the kernel caps sampling at
+  `kernel.perf_event_max_sample_rate` (6500 a second on this laptop; it lowers the cap when
+  samples take too long to handle): a profile of one run holds some 1500 samples. That shows
+  where a game spends its time, not a difference of a percent between builds: 40K samples
+  over `okfc bench --repeat 25` missed 0.2% more instructions and put 100 samples too many on
+  a function that had not changed. Count such differences exactly instead: instructions with
+  `perf stat`, calls with counters or gdb (below).
 - Compiled guest code appears as addresses in `memfd:okfc-jit-code (deleted)`, without
   symbols; `X64Jit::interpret` is the interpreter running code the JIT left to it.
 
@@ -93,6 +100,29 @@ about 110 lines (bench's A12 forecasts now count these): the forecast was cached
 the board's state, which changes on every line as the PPU catches up. The forecast is an
 absolute time that stays valid while the PPU runs on by itself, as the `$2002` status forecast
 already relied on; dropping the board's state from the key took a third of the game's cycles.
+
+Cycles that change while instructions do not come from how the same code runs, and much of
+that depends on where the code lies: a change anywhere moves the code after it, and ASLR loads
+the whole binary at another address on every run. After a change to a mapper it does not use,
+Super Mario Bros. 3 took 3% more cycles in 3 of 8 runs of the new build and in none of the
+old. `branch-misses` (bench-compare's mispred column) had risen by 850K per 3000 frames;
+`perf record -e br_misp_retired.all_branches:upp -c 500` then `perf report --sort symoff` put
+them all on one branch, the exit of a loop over the 64 OAM entries in `Ppu::a12_irq_time`,
+whose code was byte for byte the same in both builds, 0x2A0 bytes further on. Only a long
+branch history predicts such an exit. Runs at a fixed address repeat such a difference:
+`setarch -R <okfc> ...` loads okfc at the kernel's address, and `setarch -R
+/lib64/ld-linux-x86-64.so.2 <okfc> ...` at the loader's, a second one. `perf record -b` and
+`perf script -F brstacksym` give one branch's own rate: every taken branch, with `/M/` when
+mispredicted and `/P/` when predicted. Taking the loop out of the forecast also took 10% of
+the game's instructions.
+
+`f() { nm -C -S "$1" | awk '$3 ~ /^[tT]$/' | cut -d' ' -f2- | grep -v ' anon\.' | sort; };
+diff <(f A) <(f B)` lists the functions whose size differs between two builds: those a change
+reached, inlining included.
+gdb counts a function's calls in a build as it is (a breakpoint with `commands`, `silent`,
+`continue`, `end`, then `info breakpoints`), once told to pass on the SIGSEGVs that the JIT's
+fastmem accesses raise on purpose: `handle SIGSEGV nostop noprint pass`, and the same for
+SIGBUS.
 
 The documentation of the code concerned states what each cache and fast path rests on, and
 code doing something alike shows what okfc already relies on.
