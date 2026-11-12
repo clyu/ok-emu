@@ -55,6 +55,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (88, 11, 0x8ab6aae5f6f6703e),    // Namco108
     (93, 3, 0xbb743717ca275bac),     // Sunsoft2
     (95, 11, 0x8ab6aae5f6f6703e),    // Namco108
+    (105, 12, 0xba4e1ba0a37a5df4),   // NesEvent
     (118, 20, 0x1ff809801bd60c17),   // Mmc3
     (119, 8214, 0xf5729b6ea6197dc4), // Mmc3
     (140, 4, 0xad002ab9f9463bec),    // Gxrom
@@ -95,15 +96,17 @@ To change the format anyway, or if only a power-on state changed, replace these 
 crates/okfc-core/tests/savestate_format.rs:";
 
 /// A cartridge for mapper `n` in an iNES header, or in a NES 2.0 header with submapper `sub`
-/// if that is not 0: 32 KiB of PRG-ROM and 8 KiB of CHR-ROM, which NROM takes too.
+/// if that is not 0: 32 KiB of PRG-ROM, which NROM takes too (256 KiB for the NES-EVENT, which
+/// only exists with that), and 8 KiB of CHR-ROM.
 fn cart(n: u16, sub: u8) -> Cartridge {
     let [lo, _] = n.to_le_bytes();
-    let mut img = vec![b'N', b'E', b'S', 0x1A, 2, 1, lo << 4, lo & 0xF0];
+    let prg_banks = if n == 105 { 16 } else { 2 };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, prg_banks, 1, lo << 4, lo & 0xF0];
     if sub != 0 {
         img[7] |= 0x08;
         img.push(sub << 4);
     }
-    img.resize(16 + 2 * 0x4000 + 0x2000, 0);
+    img.resize(16 + usize::from(prg_banks) * 0x4000 + 0x2000, 0);
     Cartridge::from_bytes(&img).unwrap()
 }
 

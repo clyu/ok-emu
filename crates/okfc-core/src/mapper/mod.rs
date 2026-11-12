@@ -22,8 +22,8 @@
 //! IRQ some dots after the rise that raises it: it learns that the PPU has got there from
 //! [`Mapper::ppu_caught_up`].
 //!
-//! The Bandai FCG, FME-7, Irem H3001, Jaleco SS88006, Namco 163, Sunsoft-3, VRC3, VRC4, VRC6
-//! and VRC7 boards count CPU cycles instead: the console clocks their counter lazily
+//! The Bandai FCG, FME-7, Irem H3001, Jaleco SS88006, Namco 163, NES-EVENT, Sunsoft-3, VRC3,
+//! VRC4, VRC6 and VRC7 boards count CPU cycles instead: the console clocks their counter lazily
 //! ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]). The Sunsoft-4 of
 //! Nantettatte!! Baseball has a licensing timer instead of an IRQ, which decides whether its
 //! option ROM answers: the console reports the cycle of the accesses that it matters to the
@@ -103,6 +103,7 @@ pub mod mmc5;
 pub mod namco108;
 pub mod namco163;
 pub mod namco175;
+pub mod nes_event;
 pub mod nrom;
 pub mod ss88006;
 pub mod sunsoft1;
@@ -148,6 +149,7 @@ pub use mmc5::Mmc5;
 pub use namco108::Namco108;
 pub use namco163::Namco163;
 pub use namco175::Namco175;
+pub use nes_event::NesEvent;
 pub use nrom::Nrom;
 pub use ss88006::Ss88006;
 pub use sunsoft1::Sunsoft1;
@@ -266,6 +268,7 @@ pub enum MapperSnapshot {
     Bnrom { prg_bank: u32, chr_banks: [u32; 2], chr_ram: Option<Vec<u8>> },
     Namco3453 { state: namco108::Namco108State, page: u8, chr_ram: Option<Vec<u8>> },
     Sunsoft3 { state: sunsoft3::Sunsoft3State, chr_ram: Option<Vec<u8>> },
+    NesEvent { state: nes_event::NesEventState, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -437,6 +440,7 @@ pub enum Mapper {
     /// The NINA-001 too.
     Bnrom(Bnrom),
     Sunsoft3(Sunsoft3),
+    NesEvent(NesEvent),
 }
 
 macro_rules! dispatch {
@@ -474,6 +478,7 @@ macro_rules! dispatch {
             Mapper::Sunsoft2($m) => $body,
             Mapper::Bnrom($m) => $body,
             Mapper::Sunsoft3($m) => $body,
+            Mapper::NesEvent($m) => $body,
         }
     };
 }
@@ -512,6 +517,7 @@ impl Mapper {
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             76 | 88 | 95 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
+            105 => Ok(Mapper::NesEvent(NesEvent::new(cart)?)),
             118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             184 => Ok(Mapper::Sunsoft1(Sunsoft1::new(cart)?)),
             210 => Ok(Mapper::Namco175(Namco175::new(cart)?)),
@@ -539,13 +545,14 @@ impl Mapper {
         })
     }
 
-    /// The console's reset button. Only boards that notice it reset registers (MMC5), or
-    /// what stands for them (mapper 185 without a submapper); the caller re-applies the
-    /// mappings.
+    /// The console's reset button. Only boards that notice it reset registers (MMC5, the
+    /// NES-EVENT's PRG lock), or what stands for them (mapper 185 without a submapper); the
+    /// caller re-applies the mappings.
     pub fn reset(&mut self) {
         match self {
             Mapper::Mmc5(m) => m.reset(),
             Mapper::Cnrom(m) => m.reset(),
+            Mapper::NesEvent(m) => m.reset(),
             _ => {}
         }
     }
@@ -787,6 +794,7 @@ impl Mapper {
             Mapper::Sunsoft2(m) => m.write_reaches_ppu(addr),
             Mapper::Bnrom(m) => m.write_reaches_ppu(addr),
             Mapper::Sunsoft3(m) => m.write_reaches_ppu(addr),
+            Mapper::NesEvent(m) => m.write_reaches_ppu(addr, value),
             _ => false,
         }
     }
@@ -938,8 +946,8 @@ impl Mapper {
     }
 
     /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, FME-7, Irem H3001,
-    /// Jaleco SS88006, Namco 163, Sunsoft-3, VRC3, VRC4, VRC6, VRC7, and the Sunsoft-4's
-    /// licensing timer)?
+    /// Jaleco SS88006, Namco 163, NES-EVENT, Sunsoft-3, VRC3, VRC4, VRC6, VRC7, and the
+    /// Sunsoft-4's licensing timer)?
     #[inline(always)]
     pub fn counts_cpu_cycles(&self) -> bool {
         match self {
@@ -951,7 +959,8 @@ impl Mapper {
             | Mapper::Vrc7(_)
             | Mapper::H3001(_)
             | Mapper::Ss88006(_)
-            | Mapper::Sunsoft3(_) => true,
+            | Mapper::Sunsoft3(_)
+            | Mapper::NesEvent(_) => true,
             Mapper::Vrc4(m) => !m.is_vrc2(),
             Mapper::Sunsoft4(m) => m.has_option_rom(),
             _ => false,
@@ -994,6 +1003,7 @@ impl Mapper {
             Mapper::Sunsoft4(m) => m.run_cpu(cycles),
             Mapper::Ss88006(m) => m.run_cpu(cycles),
             Mapper::Sunsoft3(m) => m.run_cpu(cycles),
+            Mapper::NesEvent(m) => m.run_cpu(cycles),
             _ => {}
         }
     }
@@ -1012,6 +1022,7 @@ impl Mapper {
             Mapper::H3001(m) => m.irq_cycle(),
             Mapper::Ss88006(m) => m.irq_cycle(),
             Mapper::Sunsoft3(m) => m.irq_cycle(),
+            Mapper::NesEvent(m) => m.irq_cycle(),
             _ => None,
         }
     }

@@ -13,6 +13,7 @@ use okfc_core::mapper::fme7::{self, LowWindow};
 use okfc_core::mapper::g101;
 use okfc_core::mapper::h3001;
 use okfc_core::mapper::mmc5::PrgWindow;
+use okfc_core::mapper::nes_event;
 use okfc_core::mapper::ss88006;
 use okfc_core::mapper::vrc3;
 use okfc_core::mapper::vrc4::SerialInput;
@@ -318,6 +319,28 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             v["shift_register"] = json!({ "bits": s.shift_count, "value": s.shift });
             v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
             v["prg_ram_bank"] = json!(x.prg_ram_bank());
+        }
+        Mapper::NesEvent(x) => {
+            let s = x.state();
+            let a000 = s.mmc1.chr[0];
+            // 16 KiB banks shown at $8000 and $C000 (0-7 in the first chip, 8-15 in the
+            // second); "locked": the first 32 KiB show until $A000 bit 4 goes from 0 to 1.
+            // $A000 bit 4 holds the timer at 0, bit 3 selects the second chip, bits 1-2 the
+            // 32 KiB bank of the first. The IRQ asserts when the counter reaches "irq_at".
+            v["prg_banks"] = json!([x.prg_bank(0), x.prg_bank(1)]);
+            v["locked"] = json!(!s.unlocked);
+            v["control"] = json!(hex8(s.mmc1.control));
+            v["a000"] = json!(hex8(a000));
+            v["c000"] = json!(hex8(s.mmc1.chr[1]));
+            v["prg_register"] = json!(hex8(s.mmc1.prg));
+            v["shift_register"] = json!({ "bits": s.mmc1.shift_count, "value": s.mmc1.shift });
+            v["prg_ram"] = json!(if x.prg_ram_enabled() { "enabled" } else { "disabled" });
+            v["timer"] = json!({
+                "running": a000 & nes_event::TIMER_RESET == 0 && !s.irq_pending,
+                "counter": format!("${:08X}", x.counter_at(cycles)),
+                "irq_at": format!("${:08X}", nes_event::IRQ_COUNT),
+                "asserted": s.irq_pending,
+            });
         }
         Mapper::Mmc2(x) => {
             let s = x.state();
@@ -934,7 +957,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 154 Namco 108 with one-screen mirroring, 155 MMC1A, 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 105 NES-EVENT (Nintendo World Championships 1990), 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 154 Namco 108 with one-screen mirroring, 155 MMC1A, 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

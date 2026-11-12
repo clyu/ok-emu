@@ -575,6 +575,26 @@ fn mmc1_cart(prg: &[u8], sorom: bool, mmc1a: bool) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 NES-EVENT (mapper 105) image like the Nintendo World Championships cartridge:
+/// 256 KiB of PRG-ROM in two chips, 8 KiB of PRG-RAM and 8 KiB of CHR-RAM.
+fn nes_event_cart(prg: &[u8]) -> Cartridge {
+    assert_eq!(prg.len(), 0x40000);
+    let mut img = vec![b'N', b'E', b'S', 0x1A, 16, 0, 0x90, 0x68, 0, 0, 0x07, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// A subroutine that loads A into the MMC1 register at `addr` through the serial port.
+fn mmc1_serial_routine(addr: u16) -> Vec<u8> {
+    let [lo, hi] = addr.to_le_bytes();
+    let mut code = Vec::new();
+    for i in 0..5 {
+        code.extend_from_slice(&[0x8D, lo, hi]); // STA addr
+        code.push(if i < 4 { 0x4A } else { 0x60 }); // LSR A, then RTS
+    }
+    code
+}
+
 /// Bank switching in awkward places on UxROM ([`switches_under_running_code_16k`]).
 #[test]
 fn uxrom_bank_switching_matches_interpreter() {
@@ -2079,6 +2099,193 @@ fn sunsoft3_irq_interrupts_compiled_code() {
         seen.insert((nes.bus.peek(0x13), nes.bus.peek(0x14)));
     }
     assert!(seen.contains(&(0xB2, 0xC2)) && seen.contains(&(0xB3, 0xC3)), "{seen:02X?}");
+}
+
+/// The NES-EVENT's PRG lock, chip select and banks switched under running code: every 16 KiB
+/// bank holds the same code at $C000, but for the bank number in one immediate operand. The
+/// main loop resets the serial port, loads the control register (all four PRG modes), $E000
+/// and $A000 from tables, and logs the bank number of the code that runs after each switch and
+/// the bank at $8000; the NMI interrupts it anywhere, serial writes included.
+#[test]
+fn nes_event_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let tables = 0xC100u16;
+    let (ser_8000, ser_e000, ser_a000) = (0xC200u16, 0xC220u16, 0xC240u16);
+    let call = |addr: u16| {
+        let [lo, hi] = addr.to_le_bytes();
+        [0x20, lo, hi]
+    };
+    let mut code = vec![
+        0x78, 0xA2, 0xFF, 0x9A, // SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40, // LDA #$40 STA $4017
+        0xA9, 0x00,
+    ];
+    code.extend(call(ser_a000)); // $A000 = 0: arm the lock
+    code.extend([0xA9, 0x10]);
+    code.extend(call(ser_a000)); // $A000 = $10: unlocked
+    code.extend([0xA9, 0x80, 0x8D, 0x00, 0x20, 0xA0, 0x00]); // NMI on; LDY #0
+    let main = 0xC000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x80, 0x8D, 0x00, 0x80,     // LDA #$80 STA $8000     ; reset the serial port
+        0x98, 0x29, 0x0F, 0xAA,           // TYA AND #$0F TAX
+        0xBD, tables as u8, (tables >> 8) as u8, // LDA ctl,X
+    ]);
+    code.extend(call(ser_8000));
+    code.extend([0xBD, (tables + 0x10) as u8, (tables >> 8) as u8]); // LDA e000,X
+    code.extend(call(ser_e000));
+    code.extend([0xBD, (tables + 0x20) as u8, (tables >> 8) as u8]); // LDA a000,X
+    code.extend(call(ser_a000)); // returns into the code of the bank now at $C000
+    let marker = code.len() + 1;
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x00,                       // LDA #bank (patched per bank)
+        0x99, 0x00, 0x03,                 // STA $0300,Y
+        0xAD, 0x00, 0xBF, 0x99, 0x00, 0x04, // LDA $BF00 STA $0400,Y ; the bank at $8000
+        0xC8,                             // INY
+        0x4C, main as u8, (main >> 8) as u8, // JMP main
+    ]);
+    let nmi = 0xC000 + code.len() as u16;
+    code.extend([0xE6, 0x10, 0x40]); // INC $10 RTI
+    let mut prg = vec![0xEA; 0x40000];
+    for (b, bank) in prg.chunks_mut(0x4000).enumerate() {
+        bank[..code.len()].copy_from_slice(&code);
+        bank[marker] = b as u8;
+        // Control: vertical mirroring in PRG modes 0-3; $E000 with PRG-RAM on; $A000: both
+        // chips and every bank of the first, the timer held or running.
+        for x in 0..16u8 {
+            bank[0x100 + usize::from(x)] = 0x02 | (x & 3) << 2;
+            bank[0x110 + usize::from(x)] = x.wrapping_mul(7) & 0x0F;
+            bank[0x120 + usize::from(x)] =
+                [0x10, 0x18, 0x02, 0x1C, 0x14, 0x0A, 0x16, 0x08][usize::from(x & 7)] ^ (x & 8) << 1;
+        }
+        bank[0x200..0x214].copy_from_slice(&mmc1_serial_routine(0x9FFF));
+        bank[0x220..0x234].copy_from_slice(&mmc1_serial_routine(0xFFFF));
+        bank[0x240..0x254].copy_from_slice(&mmc1_serial_routine(0xBFFF));
+        bank[0x3F00] = 0xB0 + b as u8;
+        let ([n0, n1], [r0, r1]) = (nmi.to_le_bytes(), 0xC000u16.to_le_bytes());
+        bank[0x3FFA..].copy_from_slice(&[n0, n1, r0, r1, n0, n1]);
+    }
+    let cart = nes_event_cart(&prg);
+    let s = lockstep(&cart, 30, |_| 0, "NES-EVENT switches");
+    assert!(s.blocks_compiled > 0 && s.dispatches > 1000, "{s:?}");
+    // The code of both chips ran after the switches.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..10 {
+        nes.run_frame();
+    }
+    let ran: std::collections::BTreeSet<u8> = (0..256).map(|i| nes.bus.peek(0x0300 + i)).collect();
+    assert!(ran.iter().any(|&b| b < 8) && ran.iter().any(|&b| b >= 8), "{ran:?}");
+}
+
+/// Move the NES-EVENT's counter `left` cycles short of its IRQ, as a save state could, and
+/// have the console schedule the IRQ again.
+fn nes_event_near_irq(nes: &mut Nes, left: u32) {
+    use okfc_core::mapper::MapperSnapshot;
+    use okfc_core::mapper::nes_event::IRQ_COUNT;
+    let MapperSnapshot::NesEvent { mut state, chr_ram } = nes.bus.mapper.snapshot() else { panic!("not NES-EVENT") };
+    state.counter = IRQ_COUNT - left;
+    state.irq_synced = nes.cycles();
+    nes.bus.mapper.restore(&MapperSnapshot::NesEvent { state, chr_ram }).unwrap();
+    nes.bus.set_ppu_lockstep(false); // reschedules the board's IRQ
+}
+
+/// The NES-EVENT's timer interrupts compiled code running at $8000. Its IRQ comes over six
+/// minutes after the timer starts: from a state in the main loop, the counter is put a little
+/// shorter of it each time, so that the IRQs sweep over every cycle of the loop. The handler
+/// logs where each came in, acknowledges, and starts the timer again in the other 32 KiB bank
+/// of the first chip, which has the same loop but other data.
+#[test]
+fn nes_event_irq_interrupts_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let ser_8000 = 0xC100u16;
+    let ser_a000 = 0xC120u16;
+    let call = |addr: u16| {
+        let [lo, hi] = addr.to_le_bytes();
+        [0x20, lo, hi]
+    };
+    let mut code = vec![0x78, 0xA2, 0xFF, 0x9A, 0xA9, 0x40, 0x8D, 0x17, 0x40, 0xA9, 0x00]; // ... LDA #0
+    code.extend(call(ser_a000)); // arm the lock
+    code.extend([0xA9, 0x10]);
+    code.extend(call(ser_a000)); // unlocked
+    code.extend([0xA9, 0x00]);
+    code.extend(call(ser_8000)); // PRG mode 0: 32 KiB
+    code.extend([0xA9, 0x00]);
+    code.extend(call(ser_a000)); // bank 0, the timer running
+    code.extend([0xA0, 0x00, 0x58, 0x4C, 0x00, 0x80]); // LDY #0 CLI JMP $8000
+    let irq = 0xC000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, 0x8A, 0x48,                 // PHA TXA PHA
+        0xBA, 0xBD, 0x04, 0x01,           // TSX LDA $0104,X        ; return address low
+        0x99, 0x00, 0x03, 0xC8,           // STA $0300,Y INY
+        0xA9, 0x10,                       // LDA #$10
+    ]);
+    code.extend(call(ser_a000)); // acknowledge
+    code.extend([0x98, 0x29, 0x01, 0x0A]); // TYA AND #1 ASL A
+    code.extend(call(ser_a000)); // bank 0 or 1, running again
+    code.extend([0x68, 0xAA, 0x68]); // PLA TAX PLA
+    let rti = 0xC000 + code.len() as u16;
+    code.push(0x40);
+    #[rustfmt::skip]
+    let main = [
+        0xE6, 0x10, 0xA5, 0x10, 0x65, 0x11, // INC $10 LDA $10 ADC $11
+        0x85, 0x11, 0x45, 0x10, 0x0A,     // STA $11 EOR $10 ASL A
+        0x85, 0x12, 0xAD, 0x00, 0x81,     // STA $12 LDA $8100
+        0x85, 0x13, 0x4C, 0x00, 0x80,     // STA $13 JMP $8000
+    ];
+    let mut prg = vec![0xEA; 0x40000];
+    for (b, bank) in prg.chunks_mut(0x4000).enumerate() {
+        if b % 2 == 0 {
+            bank[..main.len()].copy_from_slice(&main);
+            bank[0x100] = 0xB0 + b as u8;
+        } else {
+            bank[..code.len()].copy_from_slice(&code);
+            bank[0x100..0x114].copy_from_slice(&mmc1_serial_routine(0x9FFF));
+            bank[0x120..0x134].copy_from_slice(&mmc1_serial_routine(0xBFFF));
+            let ([n0, n1], [i0, i1]) = (rti.to_le_bytes(), irq.to_le_bytes());
+            bank[0x3FFA..].copy_from_slice(&[n0, n1, 0x00, 0xC0, i0, i1]);
+        }
+    }
+    let cart = nes_event_cart(&prg);
+    let mut reference = Nes::new(&cart).unwrap();
+    for _ in 0..3 {
+        reference.run_frame();
+    }
+    let base = reference.save_state();
+    let mut nes = Nes::new(&cart).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for k in 0..48 {
+        reference.load_state(&base).unwrap();
+        nes_event_near_irq(&mut reference, 2000 + k);
+        nes.load_state(&reference.save_state()).unwrap();
+        // As the emulator does after loading a state.
+        jit.flush();
+        reference.run_frame();
+        jit.run_frame(&mut nes);
+        assert!(reference.save_state() == nes.save_state(), "IRQ {k}: states differ");
+        assert!(reference.frame_buffer() == nes.frame_buffer(), "IRQ {k}: pictures differ");
+        assert_eq!(nes.bus.peek(0x0300), reference.bus.peek(0x0300), "IRQ {k}");
+    }
+    // Compiled code ran in every frame (the cache is flushed after each load).
+    let s = jit.stats();
+    assert!(s.blocks_compiled >= 48 && s.compiled_insns > 0 && s.dispatches > 480, "{s:?}");
+    // The IRQs came in at every instruction boundary of the loop, and only there; the second
+    // bank's data was read after the switch.
+    let mut entries = std::collections::BTreeSet::new();
+    for k in 0..48 {
+        reference.load_state(&base).unwrap();
+        nes_event_near_irq(&mut reference, 2000 + k);
+        reference.run_frame();
+        entries.insert(reference.bus.peek(0x0300));
+        assert_eq!(reference.bus.peek(0x13), 0xB2, "IRQ {k}: the loop runs in the other bank");
+    }
+    assert!(entries.len() >= 8, "{entries:02X?}");
+    assert!(entries.iter().all(|&e| e < main.len() as u8), "{entries:02X?}");
 }
 
 /// The SS88006's IRQ counter interrupts compiled code running at $8000: the handler logs where
@@ -3825,6 +4032,29 @@ proptest! {
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
         lockstep(&mmc1_cart(&prg, sorom, mmc1a), 4, |f| (f as u8).wrapping_mul(37), "random MMC1 program");
+    }
+
+    /// Random programs on the 256 KiB NES-EVENT board: stray writes feed the MMC1's serial
+    /// port, which unlocks PRG-ROM, switches chips and banks, the mirroring and PRG-RAM, and
+    /// starts and stops the timer.
+    #[test]
+    fn random_nes_event_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x40000),
+        reset in 0xC000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        // Locked at power-on, $C000 shows the first chip's second 16 KiB.
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        lockstep(&nes_event_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random NES-EVENT program");
     }
 
     /// Random programs on a 64 KiB MMC5 board: stray writes reach its registers (PRG modes
