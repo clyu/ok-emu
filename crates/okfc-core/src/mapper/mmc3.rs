@@ -460,25 +460,22 @@ impl Mmc3 {
     // ------------------------------------------------------------------ banking
 
     /// The 8 KiB PRG-ROM banks that the MMC3 addresses: the first and how many. All of PRG-ROM,
-    /// except on NES-QJ, where the block register selects 128 KiB.
+    /// except on NES-QJ, where the block register selects 128 KiB. The banks past the end of
+    /// a smaller PRG-ROM wrap around it, as [`Mmc3::prg_bank`] gives them.
     fn prg_block(&self) -> (usize, usize) {
-        let banks = self.prg_banks as usize;
         if !self.qj {
-            return (0, banks);
+            return (0, self.prg_banks as usize);
         }
-        let n = banks.min(QJ_PRG_BANKS);
-        (usize::from(self.block) * n % banks, n)
+        (usize::from(self.block) * QJ_PRG_BANKS, QJ_PRG_BANKS)
     }
 
     /// The 1 KiB CHR-ROM banks that the MMC3 addresses, as [`Mmc3::prg_block`] gives the PRG
     /// banks.
     fn chr_block(&self) -> (usize, usize) {
-        let banks = self.chr_banks as usize;
         if !self.qj {
-            return (0, banks);
+            return (0, self.chr_banks as usize);
         }
-        let n = banks.min(QJ_CHR_BANKS);
-        (usize::from(self.block) * n % banks, n)
+        (usize::from(self.block) * QJ_CHR_BANKS, QJ_CHR_BANKS)
     }
 
     /// PRG bank (8 KiB units) shown in window `slot` (0 = $8000 ... 3 = $E000).
@@ -494,7 +491,7 @@ impl Mmc3 {
             (1, _) => r7,
             _ => last,
         };
-        first + bank % banks
+        (first + bank % banks) % self.prg_banks as usize
     }
 
     /// Derive the CHR windows and the nametables from the registers.
@@ -510,7 +507,7 @@ impl Mmc3 {
                 // TQROM: CHR-RAM.
                 (self.chr_banks as usize + usize::from(b) % usize::from(self.chr_ram_banks)) * 0x400
             } else {
-                (first + usize::from(b) % rom_banks) * 0x400
+                (first + usize::from(b) % rom_banks) % self.chr_banks as usize * 0x400
             };
             self.ciram_a10 |= (b >> 7) << (i ^ flip);
         }

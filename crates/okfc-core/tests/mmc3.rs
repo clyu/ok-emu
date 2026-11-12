@@ -1307,6 +1307,22 @@ fn qj_has_no_prg_ram() {
 }
 
 #[test]
+fn qj_blocks_wrap_around_a_smaller_prg_rom() {
+    // 192 KiB of PRG-ROM (CHR sizes are powers of two): block 1 runs past its end, and its
+    // banks there wrap around to the start, as the MMC3's own bank numbers wrap around a
+    // smaller ROM.
+    let mut img = qj_image(&qj_idle_prg(), true);
+    img[4] = 12;
+    img.drain(16 + 0x30000..16 + QJ_PRG_BANKS * 0x2000);
+    let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
+    assert_eq!(prg_windows(&nes), [0, 1, 14, 15]);
+    write(&mut nes, 0x6000, 1);
+    assert_eq!(prg_windows(&nes), [16, 17, 6, 7]);
+    assert_eq!(chr_windows(&nes), [128, 129, 130, 131, 132, 133, 134, 135]);
+    assert_eq!(nes.bus.read_access(0xE000), 7, "fastmem view follows the switch");
+}
+
+#[test]
 fn qj_power_and_reset_clear_the_block() {
     let mut nes = Nes::new(&qj_cart(&qj_idle_prg())).unwrap();
     // PRG mode 1, R6 = 5, CHR inversion; block 1.
