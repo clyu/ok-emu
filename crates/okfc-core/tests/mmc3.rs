@@ -3,9 +3,9 @@
 //! that let the PPU run lazily are checked against a PPU caught up at every dot. Mapper 118
 //! (TxSROM): the nametables that the CHR banks select, also switched while the PPU renders.
 //! Mapper 119 (TQROM): the CHR-RAM or CHR-ROM that each CHR bank selects, likewise. The MMC6
-//! (submapper 1): its RAM's halves and enables, battery and save states, and its IRQ. Mapper 47
-//! (NES-QJ): the block register, its write enable, reset and save states, and blocks switched
-//! while the PPU renders.
+//! (submapper 1): its RAM's halves and enables, battery and save states, and its IRQ. Mappers 47
+//! (NES-QJ) and 37 (PAL-ZZ): the block register, its write enable, reset and save states, and
+//! blocks switched while the PPU renders.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1220,7 +1220,12 @@ const QJ_CHR_BANKS: usize = 256;
 /// with their bank number, as [`image`] makes them: NES 2.0 without PRG-RAM, or iNES 1.0,
 /// which implies 8 KiB.
 fn qj_image(prg: &[u8], nes20: bool) -> Vec<u8> {
-    let mut img = vec![b'N', b'E', b'S', 0x1A, 16, 32, 0xF0, if nes20 { 0x28 } else { 0x20 }];
+    multicart_image(47, prg, nes20)
+}
+
+/// [`qj_image`] for `mapper`.
+fn multicart_image(mapper: u8, prg: &[u8], nes20: bool) -> Vec<u8> {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, 16, 32, mapper << 4, mapper & 0xF0 | if nes20 { 0x08 } else { 0 }];
     img.resize(16, 0);
     img.extend_from_slice(prg);
     for bank in 0..QJ_CHR_BANKS {
@@ -1242,12 +1247,17 @@ fn qj_last_bank(block: usize) -> usize {
 /// [`idle_prg`] for NES-QJ: bank markers, and in the last bank of each block the endless loop
 /// at $E001 and the vectors.
 fn qj_idle_prg() -> Vec<u8> {
+    multicart_idle_prg(&[qj_last_bank(0), qj_last_bank(1)])
+}
+
+/// [`qj_idle_prg`] with the loop and the vectors at the PRG-ROM offsets `last` of the last banks
+/// of the blocks.
+fn multicart_idle_prg(last: &[usize]) -> Vec<u8> {
     let mut prg = vec![0xEA; QJ_PRG_BANKS * 0x2000];
     for b in 0..QJ_PRG_BANKS {
         prg[b * 0x2000] = b as u8;
     }
-    for block in 0..2 {
-        let last = qj_last_bank(block);
+    for &last in last {
         prg[last + 1..last + 4].copy_from_slice(&[0x4C, 0x01, 0xE0]); // $E001: JMP $E001
         prg[last + 0x1FFA..last + 0x2000].copy_from_slice(&[0x01, 0xE0, 0x01, 0xE0, 0x01, 0xE0]);
     }
@@ -1367,6 +1377,11 @@ fn qj_save_state_keeps_the_block() {
 /// `ctrl` selects), and then in a loop of varying length, from about one line to 40, writes
 /// $A001 and the block register from the 32 pairs of `writes`.
 fn qj_render_program(ctrl: u8, writes: &[(u8, u8)]) -> Vec<u8> {
+    multicart_render_program(&[qj_last_bank(0), qj_last_bank(1)], ctrl, writes)
+}
+
+/// [`qj_render_program`] in the last banks of the blocks at the PRG-ROM offsets `last`.
+fn multicart_render_program(last: &[usize], ctrl: u8, writes: &[(u8, u8)]) -> Vec<u8> {
     let mut a = Asm::new(0xE000);
     a.label("reset").op(&[0x78, 0xD8, 0xA2, 0xFF, 0x9A]); // SEI CLD LDX #$FF TXS
     a.op(&[LDA_IMM, 0]).abs(STA_ABS, 0x2000).abs(STA_ABS, 0x2001);
@@ -1391,9 +1406,8 @@ fn qj_render_program(ctrl: u8, writes: &[(u8, u8)]) -> Vec<u8> {
     a.jump(JMP, "main");
     let (code, labels) = a.finish();
 
-    let mut prg = qj_idle_prg();
-    for block in 0..2 {
-        let last = qj_last_bank(block);
+    let mut prg = multicart_idle_prg(last);
+    for &last in last {
         prg[last..last + code.len()].copy_from_slice(&code);
         for p in 0..8 {
             prg[last + 0x1C00 + 4 * p..][..4].copy_from_slice(&[0x0F, RED, GREEN, BLUE]);
@@ -1414,18 +1428,32 @@ fn qj_mid_frame_block_switches_render_like_dot_by_dot() {
     let writes: Vec<(u8, u8)> = (0..32u8)
         .map(|k| ([0x80, 0x80, 0xC0, 0x00, 0x80, 0x40, 0x80, 0xBF][usize::from(k % 8)], k.wrapping_mul(0x5B) ^ k >> 1))
         .collect();
+    let cart = |ctrl, writes: &[(u8, u8)]| qj_cart(&qj_render_program(ctrl, writes));
+    mid_frame_block_switches("NES-QJ", cart, [0, 1], &writes);
+}
+
+/// Block switches while the PPU renders, on the cartridge that `cart` makes of
+/// [`multicart_render_program`] for a value of $2000 and the 32 pairs of writes: `writes`
+/// render alike with the batched PPU, one stepped dot by dot and one caught up at every dot,
+/// and show lines of both CHR blocks, which the block register values `chr_blocks` select.
+fn mid_frame_block_switches(
+    board: &str,
+    cart: impl Fn(u8, &[(u8, u8)]) -> Cartridge,
+    chr_blocks: [u8; 2],
+    writes: &[(u8, u8)],
+) {
     for ctrl in [0x00, 0x10] {
-        let what = format!("NES-QJ, $2000 = {ctrl:#04x}");
-        // The pictures of either block alone.
+        let what = format!("{board}, $2000 = {ctrl:#04x}");
+        // The pictures of either CHR block alone.
         let only = |block: u8| {
-            let mut nes = Nes::new(&qj_cart(&qj_render_program(ctrl, &[(0x80, block); 32]))).unwrap();
+            let mut nes = Nes::new(&cart(ctrl, &[(0x80, block); 32])).unwrap();
             for _ in 0..3 {
                 nes.run_frame();
             }
             nes.frame_buffer().to_vec()
         };
-        let (block0, block1) = (only(0), only(1));
-        let cart = qj_cart(&qj_render_program(ctrl, &writes));
+        let (block0, block1) = (only(chr_blocks[0]), only(chr_blocks[1]));
+        let cart = cart(ctrl, writes);
         let mut fast = Nes::new(&cart).unwrap();
         let mut dots = Nes::new(&cart).unwrap();
         dots.bus.ppu.fast_path = false;
@@ -1452,4 +1480,141 @@ fn qj_mid_frame_block_switches_render_like_dot_by_dot() {
         }
         assert!(lines.iter().all(|&n| n > 40), "{what}: both blocks show ({lines:?} lines)");
     }
+}
+
+// ---------------------------------------------------------------------- PAL-ZZ
+
+/// PRG-ROM offsets of the last 8 KiB banks of the PAL-ZZ blocks, which $E000 shows: of blocks
+/// 0-2, of block 3 and of blocks 4-7.
+const ZZ_LAST_BANKS: [usize; 3] = [7 * 0x2000, 15 * 0x2000, 31 * 0x2000];
+
+/// PAL-ZZ (mapper 37) image of `prg` (256 KiB), as [`qj_cart`] makes them.
+fn zz_cart(prg: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&multicart_image(37, prg, true)).unwrap()
+}
+
+fn zz_idle_prg() -> Vec<u8> {
+    multicart_idle_prg(&ZZ_LAST_BANKS)
+}
+
+#[test]
+fn zz_block_register_selects_part_of_each_rom() {
+    let mut nes = Nes::new(&zz_cart(&zz_idle_prg())).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (37, "PAL-ZZ"));
+    // Power-on: block 0, 64 KiB of PRG-ROM whose last two banks are fixed, and the first
+    // 128 KiB of CHR-ROM.
+    assert_eq!(prg_windows(&nes), [0, 1, 6, 7]);
+    assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 4, 5, 6, 7]);
+    // Of R6 = $13 and R7 = $0C, PRG A16 (bit 3) shows only in blocks 4-6; the MMC3's CHR A17
+    // (bit 7 of R2 = $C9) is not connected.
+    set_bank(&mut nes, 0, 6, 0x13);
+    set_bank(&mut nes, 0, 7, 0x0C);
+    set_bank(&mut nes, 0, 2, 0xC9);
+    assert_eq!(prg_windows(&nes), [3, 4, 6, 7]);
+    assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 0x49, 5, 6, 7]);
+    // Every value, changing the block each time, at addresses all over $6000-$7FFF ($A001 = $80
+    // at power-on lets the writes through), with bits 3-7 that do not count.
+    for (k, value) in [7u8, 0, 3, 4, 1, 5, 2, 6, 3, 0].into_iter().enumerate() {
+        write(&mut nes, 0x6000 + k as u16 * 0x331, value | (k as u8) << 3);
+        let prg = match value {
+            0..=2 => [3, 4, 6, 7],
+            3 => [11, 12, 14, 15],
+            4..=6 => [19, 28, 30, 31],
+            _ => [27, 28, 30, 31],
+        };
+        let chr_block = if value >= 4 { 128 } else { 0 };
+        assert_eq!(prg_windows(&nes), prg, "block {value}");
+        assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 0x49, 5, 6, 7].map(|b| b + chr_block), "block {value}");
+        assert_eq!(nes.bus.read_access(0xE000), prg[3], "block {value}: fastmem view follows the switch");
+        let view = nes.bus.mapper.chr_view();
+        for addr in 0..0x2000u16 {
+            assert_eq!(view.read(addr), nes.bus.mapper.ppu_peek(addr), "block {value}: ${addr:04X}");
+        }
+    }
+    // Writes reach the register only while $A001 enables the PRG-RAM and leaves it writable.
+    for ctl in [0x00, 0x40, 0xC0, 0x3F] {
+        write(&mut nes, 0xA001, ctl);
+        write(&mut nes, 0x6000, 7);
+        assert_eq!(prg_windows(&nes)[3], 7, "$A001 = {ctl:#04x}");
+    }
+    write(&mut nes, 0xA001, 0xBF);
+    write(&mut nes, 0x7A5A, 0xFB);
+    assert_eq!(prg_windows(&nes), [11, 12, 14, 15]);
+    let Mapper::Mmc3(board) = &nes.bus.mapper else { panic!() };
+    assert_eq!(board.block(), Some(3));
+}
+
+#[test]
+fn zz_has_no_prg_ram() {
+    for nes20 in [true, false] {
+        let cart = Cartridge::from_bytes(&multicart_image(37, &zz_idle_prg(), nes20)).unwrap();
+        assert_eq!(cart.header.total_prg_ram(), if nes20 { 0 } else { 0x2000 }, "NES 2.0: {nes20}");
+        let mut nes = Nes::new(&cart).unwrap();
+        // Whatever the header says: the register takes the writes, and cannot be read.
+        assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0);
+        assert_eq!([0x6000, 0x7FFF].map(|a| nes.bus.arena.access(a)), [Access::None; 2]);
+        write(&mut nes, 0x6000, 3);
+        assert_eq!(prg_windows(&nes)[3], 15, "NES 2.0: {nes20}");
+        assert_eq!([0x6000, 0x7FFF].map(|a| read_with_bus(&mut nes, a, 0x5C)), [0x5C; 2], "open bus");
+        assert!(nes.battery_ram().is_empty());
+    }
+}
+
+#[test]
+fn zz_power_and_reset_clear_the_block() {
+    let mut nes = Nes::new(&zz_cart(&zz_idle_prg())).unwrap();
+    // PRG mode 1, R6 = 5, CHR inversion; block 6.
+    set_bank(&mut nes, 0xC0, 6, 5);
+    write(&mut nes, 0x6000, 6);
+    assert_eq!(prg_windows(&nes), [30, 17, 21, 31]);
+    assert_eq!(chr_windows(&nes), [132, 133, 134, 135, 128, 129, 130, 131]);
+    // The reset button clears the block register, back to the menu's; the MMC3 keeps its
+    // registers.
+    nes.reset();
+    assert_eq!(prg_windows(&nes), [6, 1, 5, 7]);
+    assert_eq!(chr_windows(&nes), [4, 5, 6, 7, 0, 1, 2, 3]);
+    write(&mut nes, 0x6000, 3);
+    nes.power_on();
+    assert_eq!(prg_windows(&nes), [0, 1, 6, 7]);
+    assert_eq!(chr_windows(&nes), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn zz_save_state_keeps_the_block() {
+    let mut nes = Nes::new(&zz_cart(&zz_idle_prg())).unwrap();
+    set_bank(&mut nes, 0, 7, 9);
+    write(&mut nes, 0x6000, 6);
+    let state = nes.save_state();
+    let snap = nes.bus.mapper.snapshot();
+    assert!(matches!(snap, MapperSnapshot::Zz { block: 6, .. }), "{snap:?}");
+    let (prg, chr) = (prg_windows(&nes), chr_windows(&nes));
+    write(&mut nes, 0x6000, 0);
+    assert_ne!(prg_windows(&nes), prg);
+    nes.load_state(&state).unwrap();
+    assert_eq!(nes.bus.mapper.snapshot(), snap);
+    assert_eq!((prg_windows(&nes), chr_windows(&nes)), (prg, chr));
+    assert_eq!(nes.bus.read_access(0xA000), 25, "fastmem view rebuilt");
+    // The MMC3, NES-QJ and PAL-ZZ do not take each other's states.
+    let mut boards = [
+        Mapper::new(&cart(&idle_prg(), 0, 0)).unwrap(),
+        Mapper::new(&qj_cart(&qj_idle_prg())).unwrap(),
+        Mapper::new(&zz_cart(&zz_idle_prg())).unwrap(),
+    ];
+    let snaps = boards.each_ref().map(Mapper::snapshot);
+    for (i, board) in boards.iter_mut().enumerate() {
+        for (j, snap) in snaps.iter().enumerate() {
+            assert_eq!(board.restore(snap).is_ok(), i == j, "state of board {j} into board {i}");
+        }
+    }
+}
+
+#[test]
+fn zz_mid_frame_block_switches_render_like_dot_by_dot() {
+    // Writes that reach the register and writes that $A001 keeps from it; bits 0-1 change the
+    // PRG block alone, bit 2 the CHR block too, and bits 3-7 nothing.
+    let writes: Vec<(u8, u8)> = (0..32u8)
+        .map(|k| ([0x80, 0x80, 0xC0, 0x00, 0x80, 0x40, 0x80, 0xBF][usize::from(k % 8)], k.wrapping_mul(0x5B) ^ k >> 1))
+        .collect();
+    let cart = |ctrl, writes: &[(u8, u8)]| zz_cart(&multicart_render_program(&ZZ_LAST_BANKS, ctrl, writes));
+    mid_frame_block_switches("PAL-ZZ", cart, [0, 4], &writes);
 }

@@ -229,7 +229,7 @@ fn deprecation(mapper: u16) -> Option<&'static str> {
 ///
 /// `Cnrom185` is mapper 185 on [`Cnrom`], which has CHR-ROM only; `Mmc6` the MMC6 on [`Mmc3`],
 /// with the chip's RAM; `Namco3453` mapper 154 on [`Namco108`], with the one-screen page; `Qj`
-/// mapper 47 on [`Mmc3`], with the block register.
+/// mapper 47 and `Zz` mapper 37 on [`Mmc3`], with the block register.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
@@ -271,6 +271,7 @@ pub enum MapperSnapshot {
     Sunsoft3 { state: sunsoft3::Sunsoft3State, chr_ram: Option<Vec<u8>> },
     NesEvent { state: nes_event::NesEventState, chr_ram: Option<Vec<u8>> },
     Qj { state: mmc3::Mmc3State, block: u8, chr_ram: Option<Vec<u8>> },
+    Zz { state: mmc3::Mmc3State, block: u8, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -405,7 +406,7 @@ pub enum Mapper {
     Axrom(Axrom),
     /// Mapper 140 too.
     Gxrom(Gxrom),
-    /// The MC-ACC, the MMC6, the TxSROM boards, TQROM and NES-QJ too.
+    /// The MC-ACC, the MMC6, the TxSROM boards, TQROM, NES-QJ and PAL-ZZ too.
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
@@ -505,7 +506,7 @@ impl Mapper {
             32 => Ok(Mapper::G101(G101::new(cart)?)),
             33 | 48 => Ok(Mapper::Tc0190(Tc0190::new(cart)?)),
             34 => Ok(Mapper::Bnrom(Bnrom::new(cart)?)),
-            47 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
+            37 | 47 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
             66 | 140 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             67 => Ok(Mapper::Sunsoft3(Sunsoft3::new(cart)?)),
@@ -549,8 +550,8 @@ impl Mapper {
     }
 
     /// The console's reset button. Only boards that notice it reset registers (MMC5, the
-    /// NES-EVENT's PRG lock, the NES-QJ's block register), or what stands for them (mapper 185
-    /// without a submapper); the caller re-applies the mappings.
+    /// NES-EVENT's PRG lock, the block register of NES-QJ and PAL-ZZ), or what stands for them
+    /// (mapper 185 without a submapper); the caller re-applies the mappings.
     pub fn reset(&mut self) {
         match self {
             Mapper::Mmc3(m) => m.reset(),
@@ -564,13 +565,13 @@ impl Mapper {
     /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
     /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
     /// boards the header's PRG-NVRAM is the EEPROM, and on the Taito X1-005 and the MMC6 the RAM
-    /// inside the chip, and there is no PRG-RAM. The Namco 340, NES-QJ and mappers 87, 140 and
-    /// 184 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// inside the chip, and there is no PRG-RAM. The Namco 340, NES-QJ, PAL-ZZ and mappers 87,
+    /// 140 and 184 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
             Mapper::Mmc5(m) => m.prg_ram_size(),
             Mapper::Bandai(_) | Mapper::X1005(_) => 0,
-            Mapper::Mmc3(m) if m.is_mmc6() || m.is_qj() => 0,
+            Mapper::Mmc3(m) if m.is_mmc6() || m.is_multicart() => 0,
             Mapper::Namco175(m) => m.prg_ram_size(),
             Mapper::J87(m) => m.prg_ram_size(),
             Mapper::Gxrom(m) => m.prg_ram_size(),
@@ -1068,7 +1069,7 @@ impl Mapper {
             // These have no PRG-RAM ([`Mapper::prg_ram_size`]).
             Mapper::Namco175(m) if m.is_340() => 0..0,
             Mapper::J87(_) | Mapper::Sunsoft1(_) => 0..0,
-            Mapper::Mmc3(m) if m.is_qj() => 0..0,
+            Mapper::Mmc3(m) if m.is_multicart() => 0..0,
             Mapper::Gxrom(m) if m.prg_ram_size() == 0 => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,

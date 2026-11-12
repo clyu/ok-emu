@@ -313,8 +313,19 @@ fn mmc6_cart(prg: &[u8]) -> Cartridge {
 /// A NES 2.0 NES-QJ (mapper 47) image like Super Spike V'Ball + Nintendo World Cup: 256 KiB of
 /// PRG-ROM and of patterned CHR-ROM, whose two blocks of 128 KiB differ, and no PRG-RAM.
 fn qj_cart(prg: &[u8]) -> Cartridge {
+    multicart(47, prg)
+}
+
+/// A NES 2.0 PAL-ZZ (mapper 37) image like Super Mario Bros. + Tetris + Nintendo World Cup, of
+/// the same ROMs as [`qj_cart`].
+fn zz_cart(prg: &[u8]) -> Cartridge {
+    multicart(37, prg)
+}
+
+/// [`qj_cart`] for `mapper`.
+fn multicart(mapper: u8, prg: &[u8]) -> Cartridge {
     assert_eq!(prg.len(), 0x40000);
-    let mut img = vec![b'N', b'E', b'S', 0x1A, 16, 32, 0xF0, 0x28, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut img = vec![b'N', b'E', b'S', 0x1A, 16, 32, mapper << 4, mapper & 0xF0 | 0x08, 0, 0, 0, 0, 0, 0, 0, 0];
     img.extend_from_slice(prg);
     img.extend((0..0x40000u32).map(|i| (i * 7 + (i >> 4) + (i >> 17) * 0x55) as u8));
     Cartridge::from_bytes(&img).unwrap()
@@ -3497,6 +3508,109 @@ fn qj_switches_replace_the_running_code() {
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
 }
 
+/// PAL-ZZ (mapper 37) block switches under compiled code: each 8 KiB bank has its own code at
+/// $8000 that counts where it runs, switches its own bank through a fastmem store to $8001,
+/// then switches the block, 0-7 in turn, through a store to $6000, which $A001 lets through or
+/// not by turns, and counts where it went on. The NMI handler, in the last bank of every PRG
+/// block (banks 7, 15 and 31), switches the block under itself and under the code it
+/// interrupted. The background is on, so the CHR blocks show.
+#[test]
+fn zz_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 32;
+    let mut prg = vec![0xEA; BANKS * 0x2000];
+    for (b, bank) in prg.chunks_mut(0x2000).enumerate() {
+        let b = b as u8;
+        #[rustfmt::skip]
+        let own = [
+            0xEE, b, 0x03,                // 8000 INC $0300+b
+            0xA9, 0x06, 0x8D, 0x00, 0x80, // 8003 LDA #$06 STA $8000 ; select R6
+            0xA5, 0x10, 0x18, 0x69, 0x05, // 8008 LDA $10 CLC ADC #$05
+            0x29, 0x0F, 0x85, 0x10,       // 800D AND #$0F STA $10  ; R6 = 0-15
+            0x91, 0xF0,                   // 8011 STA ($F0),Y        ; switch $8000
+            0xEE, 0x40 + b, 0x03,         // 8013 INC $0340+b (in the new bank)
+            0xA5, 0x11, 0x18, 0x69, 0x03, // 8016 LDA $11 CLC ADC #$03
+            0x29, 0x0F, 0x85, 0x11, 0xAA, // 801B AND #$0F STA $11 TAX
+            0xBD, 0x80, 0xE0,             // 8021 LDA $E080,X
+            0x8D, 0x01, 0xA0,             // 8024 STA $A001          ; writes reach $6000 or not
+            0x8A, 0x8D, 0x00, 0x60,       // 8027 TXA STA $6000      ; the block: bits 0-2 of $11
+            0xEE, 0x80 + b, 0x03,         // 802B INC $0380+b (in the new block, if it switched)
+            0x4C, 0x00, 0x80,             // 802E JMP $8000
+        ];
+        bank[..own.len()].copy_from_slice(&own);
+    }
+    // In the last bank of each PRG block, after its own code: $E000 shows it, but that only
+    // runs at $8000.
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA9, 0x01, 0x85, 0xF0, 0xA9, 0x80, 0x85, 0xF1, // ($F0) -> $8001
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        code.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    // Tiles $00-$FF in the nametable at $2000, and the background on.
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+        0xA2, 0x00, 0xA0, 0x04,       // LDX #0 LDY #4
+        0x8A, 0x8D, 0x07, 0x20, 0xE8, 0xD0, 0xF9, // TXA STA $2007 INX BNE
+        0x88, 0xD0, 0xF6,             // DEY BNE
+        0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20, // scroll 0, 0
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // NMI on, background at $0000
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0x4C, 0x00, 0x80,             // JMP $8000 (Y = 0)
+    ]);
+    let nmi = 0xE100 + code.len() as u16;
+    let marker = code.len() + 16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48,                         // PHA
+        0xEE, 0x00, 0x04,             // INC $0400
+        0xA9, 0x80, 0x8D, 0x01, 0xA0, // LDA #$80 STA $A001
+        0xAD, 0x00, 0x04, 0x8D, 0x00, 0x60, // LDA $0400 STA $6000 ; the block, under this code
+        0xEE, 0x10, 0x04,             // INC $0410+n (in the new block's last bank)
+        0x68,                         // PLA
+    ]);
+    let rti = 0xE100 + code.len() as u16;
+    code.push(0x40);
+    let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+    // $A001 for each value of $11: every block value (bits 0-2) gets through with one of them.
+    #[rustfmt::skip]
+    let ctl = [0x80, 0x80, 0xC0, 0x80, 0x00, 0x80, 0x80, 0x40, 0x80, 0x40, 0x80, 0x80, 0x80, 0x00, 0xC0, 0x80];
+    for (n, last) in [7, 15, 31].into_iter().enumerate() {
+        let fixed = last * 0x2000;
+        prg[fixed + 0x100..][..code.len()].copy_from_slice(&code);
+        prg[fixed + 0x100 + marker] = 0x10 + n as u8;
+        prg[fixed + 0x80..][..ctl.len()].copy_from_slice(&ctl);
+        prg[fixed + 0x1FFA..fixed + 0x2000].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE1, rti_lo, rti_hi]);
+    }
+    let cart = zz_cart(&prg);
+    let what = "PAL-ZZ switches under running code";
+
+    // The program does what it says: the loop ran in, and switched to, banks of every part of
+    // PRG-ROM (16-23 only blocks 4-6 reach), and the NMI handler went on in every last bank.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..10 {
+        nes.run_frame();
+    }
+    let counted = |base: u16, b: u16| nes.bus.peek(base + b) != 0;
+    for base in [0x0300, 0x0340, 0x0380] {
+        let ran = |part: u16| (8 * part..8 * part + 8).filter(|&b| counted(base, b)).count();
+        let parts = [0, 1, 2, 3].map(ran);
+        assert!(parts.iter().all(|&n| n >= 2), "{what}: ${base:04X}: {parts:?} banks");
+    }
+    assert!((0..3).all(|n| counted(0x0410, n)), "{what}: NMIs in every last bank");
+
+    let s = lockstep(&cart, 120, |_| 0, what);
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
+}
+
 /// Mappers 70 and 152 switch the bank at $8000 together with the CHR bank (and on 152 the
 /// one-screen page): each bank has its own code at $8000 (counting where it runs) that switches
 /// its own bank through a fastmem store (`STA ($F0),Y`) and then through a static store, and
@@ -4140,6 +4254,29 @@ proptest! {
         prg[0x1FFFC] = reset as u8;
         prg[0x1FFFD] = (reset >> 8) as u8;
         lockstep(&qj_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random NES-QJ program");
+    }
+
+    /// Random programs on the 256 KiB PAL-ZZ board: stray writes switch the block, which $A001
+    /// lets them do or not, and the MMC3's banks under running code, and program the scanline
+    /// IRQ.
+    #[test]
+    fn random_zz_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x40000),
+        reset in 0xE000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        // Block 0 at power-on: $E000 shows bank 7.
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        lockstep(&zz_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random PAL-ZZ program");
     }
 
     /// Random programs on a 64 KiB MMC1 or MMC1A board: stray writes feed the serial port
