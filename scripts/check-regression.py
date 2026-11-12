@@ -20,7 +20,9 @@ as bench-compare when no ROM ran with both builds. A ROM that only the new build
 as one of a newly supported mapper, is listed apart.
 The last line gives the findings and the exit status again, for a reader that keeps only
 the end of the output or pipes it: the emulation summary comes before bench-compare's table,
-which has a line for every ROM, and a pipeline's status is its last command's.
+which has a line for every ROM, and a pipeline's status is its last command's. It also counts
+the ROMs that bench-compare measured while other programs kept the machine busy, whose speed
+it could not tell.
 
 Why it runs this way:
   * The base is built in a git worktree and a cargo target directory of its own. Both stay
@@ -71,6 +73,7 @@ WORK = ROOT / "target" / "check-regression"
 BASE_TARGET = WORK / "base-target"
 # The last line of bench-compare's report.
 MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
+BUSY = re.compile(r"; (\d+) ROMs? measured while other programs")
 HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
 SHA1 = re.compile(r"^SHA-1\s*:\s*(\w+)$", re.MULTILINE)
 
@@ -311,9 +314,12 @@ def print_emulation(e: Emulation, roms: int, movies: int, frames: int) -> None:
 # --- speed ---
 
 
-def compare_speed(old: Path, new: Path, rom_path: Path, repeat: int, threshold: float) -> bool:
+def compare_speed(
+    old: Path, new: Path, rom_path: Path, repeat: int, threshold: float
+) -> tuple[bool, int]:
     """Print bench-compare's report; returns whether it marks ROMs as slower or the new build
-    fails on ROMs that the base runs."""
+    fails on ROMs that the base runs, and how many ROMs it marks as measured on a busy
+    machine."""
     stage(f"measuring the speed (bench-compare.py, {repeat} runs per build and ROM)")
     cmd = [sys.executable, str(BENCH_COMPARE), "--old", str(old), "--new", str(new)]
     cmd += ["--rom-path", str(rom_path), "--repeat", str(repeat), "--threshold", str(threshold)]
@@ -324,10 +330,11 @@ def compare_speed(old: Path, new: Path, rom_path: Path, repeat: int, threshold: 
         raise Failure(f"bench-compare.py failed:\n{p.stdout.rstrip()}")
     print(f"Speed (bench-compare.py, fewest cycles of {repeat} runs per build):")
     print(p.stdout.rstrip())
-    return p.returncode == 1 or int(marked[1]) > 0
+    busy = BUSY.search(p.stdout)
+    return p.returncode == 1 or int(marked[1]) > 0, int(busy[1]) if busy else 0
 
 
-def verdict(e: Emulation, benched: bool, speed_regressed: bool, status: int) -> str:
+def verdict(e: Emulation, benched: bool, speed_regressed: bool, busy: int, status: int) -> str:
     """The last line of the output: the findings and the exit status, which a reader that
     keeps only the end of the output (or pipes it) would otherwise lose."""
     if e.regressed():
@@ -343,6 +350,9 @@ def verdict(e: Emulation, benched: bool, speed_regressed: bool, status: int) -> 
         speed = "speed: slower or failing"
     else:
         speed = "speed: no ROM slower"
+    if busy:
+        roms = f"{busy} ROMs" if busy > 1 else "1 ROM"
+        speed += f", but {roms} measured while other programs kept the machine busy"
     return f"check-regression: {found}; {speed}; exit status {status}"
 
 
@@ -414,17 +424,19 @@ def main() -> int:
         print(f"new:  the working tree: {new.relative_to(ROOT)}")
         print()
         print_emulation(emulation, len(roms), len(movies), args.frames)
-        speed_regressed = False
+        speed_regressed, busy = False, 0
         if not args.no_bench:
             print(flush=True)
-            speed_regressed = compare_speed(old, new, args.rom_path, args.repeat, args.threshold)
+            speed_regressed, busy = compare_speed(
+                old, new, args.rom_path, args.repeat, args.threshold
+            )
     except Failure as e:
         print(f"check-regression: {e}", file=sys.stderr)
         print("check-regression: failed; exit status 2", file=sys.stderr)
         return 2
     status = 1 if emulation.regressed() or speed_regressed else 0
     print()
-    print(verdict(emulation, not args.no_bench, speed_regressed, status))
+    print(verdict(emulation, not args.no_bench, speed_regressed, busy, status))
     return status
 
 

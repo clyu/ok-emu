@@ -12,8 +12,9 @@ each, and each keeps its run with the fewest cycles. The report lists those cycl
 their change, split into the parts from user space and from the kernel (in percent of the old
 build's cycles, so that the parts add up), and the change in instructions and in mispredicted
 branches. It marks the ROMs whose new build takes more cycles by more than the threshold as
-possible regressions, and its last row gives the geometric mean of the changes in cycles,
-instructions and mispredictions and the plain mean of the parts.
+possible regressions, and as busy those measured while other programs kept the machine so
+busy that they shared okfc's core. Its last row gives the geometric mean of the changes in
+cycles, instructions and mispredictions and the plain mean of the parts.
 With --quiet it prints the report alone, without the builds, the number of ROMs and a line
 of progress per ROM.
 
@@ -21,7 +22,8 @@ It exits with status 1 if the new build fails on a ROM that the old one runs (th
 gives the error), with status 2 if no ROM ran with both builds or an argument is wrong, and
 with status 130 if it is interrupted (the report then holds the ROMs measured so far).
 ROMs marked as slower leave the status at 0; the report's last line counts them, "N of M ROMs
-take more cycles by more than T%", M being the ROMs that ran with both builds. It ends with
+take more cycles by more than T%", M being the ROMs that ran with both builds, and then those
+marked busy, "K ROMs measured while other programs kept ...". It ends with
 the exit status, and the reason when that is not 0, for a reader that keeps only the end of
 the output or pipes it: without it a run in which the new build failed would end like one
 without a regression, and a pipeline's status is its last command's.
@@ -36,7 +38,14 @@ Why it runs this way:
     core, which shares the core with okfc: a busy loop there doubled them, while one on okfc's
     own CPU or on another core changed them by 1% at most. Such load comes and goes, so each
     build keeps its run with the fewest cycles, which the load disturbed least, and the builds
-    take turns so that lasting load falls on both alike.
+    take turns so that lasting load falls on both alike. The scheduler gives programs cores of
+    their own while some are idle: on a laptop with 4 cores of 2 hardware threads, okfc's
+    fewest cycles stayed the same beside 3 busy loops, and beside 4 most runs took twice as
+    many. Load that lasts as long as a ROM's runs, such as other okfc instances or a build,
+    leaves no run undisturbed, so each run also measures how many hardware threads other
+    programs kept busy meanwhile (the CPU time /proc/stat counts, less that of perf and okfc,
+    over the run's wall time), and the ROMs where that came to as many as there are cores for
+    a run kept are marked busy.
   * Instructions in user space do not change with load at all (those in the kernel do): they
     repeat to within 0.01% from run to run, so a change in them is work that one build does
     and the other does not. They leave out what makes the same instructions slower or faster,
@@ -68,6 +77,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -83,6 +93,8 @@ class Counts:
     kernel: int  # cycles in the kernel
     instructions: int  # in user space
     mispredictions: int  # branches mispredicted in user space
+    # Hardware threads that other programs kept busy during the run, on average.
+    others: float = 0.0
 
     @property
     def cycles(self) -> int:
@@ -117,17 +129,41 @@ def perf_stat(cmd: list[str], log: Path) -> tuple[subprocess.CompletedProcess[st
     return proc, Counts(*(counts[event] for event in EVENTS))
 
 
+def busy_seconds() -> float:
+    """The CPU time that all hardware threads have spent busy, from /proc/stat."""
+    with open("/proc/stat") as f:
+        # cpu user nice system idle iowait irq softirq steal ...; guest time is in user's.
+        user, nice, system, _, _, irq, softirq, steal = map(int, f.readline().split()[1:9])
+    return (user + nice + system + irq + softirq + steal) / os.sysconf("SC_CLK_TCK")
+
+
+def children_seconds() -> float:
+    """The CPU time of this process's children that have ended: perf and okfc."""
+    t = os.times()
+    return t.children_user + t.children_system
+
+
+def cores() -> int:
+    """The number of CPU cores, each shared by its hardware threads."""
+    lists = Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/thread_siblings_list")
+    return len({p.read_text().strip() for p in lists}) or os.cpu_count() or 1
+
+
 def bench(okfc: Path, rom: Path, log: Path) -> Counts | str:
     """Count one run of `okfc bench`; return the counts, or why there are none."""
+    start, busy, own = time.monotonic(), busy_seconds(), children_seconds()
     try:
         proc, counts = perf_stat([str(okfc), "bench", str(rom)], log)
     except OSError as e:
         return str(e)
+    others = busy_seconds() - busy - (children_seconds() - own)
+    others /= time.monotonic() - start
     if proc.returncode != 0 or FRAMES_LINE.search(proc.stdout) is None:
         lines = proc.stdout.strip().splitlines()
         return lines[-1] if lines else f"exit status {proc.returncode}"
     if counts is None:
         return f"perf counted no {' or '.join(EVENTS)}"
+    counts.others = others
     return counts
 
 
@@ -183,18 +219,23 @@ def percent(fraction: float) -> str:
 
 
 def report(
-    rows: list[tuple[str, Result, Result]], threshold: float, interrupted: bool = False
+    rows: list[tuple[str, Result, Result]],
+    threshold: float,
+    cores: int,
+    interrupted: bool = False,
 ) -> int:
     """Print the report and return the exit status, which its last line gives too: 1 if the
     new build failed on ROMs where the old one ran, 2 if no ROM ran with both builds, 130 if
-    the run was interrupted (the rows are then the ROMs measured so far), else 0."""
+    the run was interrupted (the rows are then the ROMs measured so far), else 0. A ROM is
+    marked busy when, during a run it keeps, other programs kept as many hardware threads
+    busy as there are `cores`."""
     color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
     red, green, reset = ("\033[1;31m", "\033[32m", "\033[0m") if color else ("", "", "")
     width = max([len("ROM")] + [len(name) for name, _, _ in rows])
     head = f"{'ROM':<{width}}  {'old Mcycles':>11}  {'new Mcycles':>11}"
     print(head + "".join(f"  {name:>8}" for name in COLUMNS))
     changes = []
-    regressions = 0
+    regressions = busy = 0
     for name, old, new in rows:
         line = f"{name:<{width}}  {old.text():>11}  {new.text():>11}"
         c = change(old, new)
@@ -205,9 +246,19 @@ def report(
             continue
         changes.append(c)
         line += "".join(f"  {percent(x)}" for x in c.columns())
+        marks = []
         if c.cycles > threshold / 100:
             regressions += 1
-            print(f"{red}{line}  <- regression?{reset}")
+            marks.append("regression?")
+        assert old.best and new.best
+        others = max(old.best.others, new.best.others)
+        if others > cores - 0.5:
+            busy += 1
+            marks.append(f"busy: {others:.1f} other threads")
+        if marks:
+            line += f"  <- {', '.join(marks)}"
+        if c.cycles > threshold / 100:
+            print(f"{red}{line}{reset}")
         elif c.cycles < -threshold / 100:
             print(f"{green}{line}{reset}")
         else:
@@ -249,6 +300,13 @@ def report(
             " (mispred), among others.)"
         )
     variance = "; cycle counts vary by a percent or two" if regressions else ""
+    if busy:
+        roms, them = (f"{busy} ROMs", "them") if busy > 1 else ("1 ROM", "it")
+        variance += (
+            f"; {roms} measured while other programs kept as many hardware threads busy as"
+            f" there are cores ({cores}), enough for one to share okfc's core, which doubles its"
+            f" cycles (marked busy): measure {them} again on a quiet machine"
+        )
     why = f"; {failure}" if failure else ""
     print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%"
           f"{variance}{why}; exit status {status}")
@@ -334,11 +392,11 @@ def main() -> int:
             if rows:
                 if not args.quiet:
                     print()
-                report(rows, args.threshold, interrupted=True)
+                report(rows, args.threshold, cores(), interrupted=True)
             return 130
     if not args.quiet:
         print()
-    return report(rows, args.threshold)
+    return report(rows, args.threshold, cores())
 
 
 if __name__ == "__main__":
