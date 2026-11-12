@@ -716,7 +716,8 @@ const fn tile_at(dot: u16) -> u8 {
 /// The sprites sprite evaluation selects for each visible line: the first eight in range, in
 /// OAM order, and whether it sets the overflow flag. Derived from OAM and the sprite height,
 /// so it is only rebuilt after one of them changes instead of scanning all 64 sprites for
-/// every line (see [`Ppu::evaluate_sprites`]).
+/// every line (see [`Ppu::evaluate_sprites`], and [`Ppu::a12_irq_time`], which replays a
+/// frame's lines for every forecast).
 #[derive(Debug, Clone)]
 struct SpriteLines {
     /// The lists match the current OAM.
@@ -727,6 +728,12 @@ struct SpriteLines {
     index: [[u8; 8]; HEIGHT],
     /// Bit n of word n / 64: evaluating line n sets the overflow flag.
     overflow: [u64; 4],
+    /// `a12` matches the lists. Only A12 forecasts need it, so it is worked out for them
+    /// ([`Ppu::update_sprite_a12`]) rather than with the lists.
+    a12_valid: bool,
+    /// With 8x16 sprites, the A12 level of each slot's pattern fetches (bit n = slot n): bit 0
+    /// of the sprite's tile number, or 1 for an empty slot, which fetches tile $FF.
+    a12: [u8; HEIGHT],
 }
 
 impl SpriteLines {
@@ -750,7 +757,15 @@ impl SpriteLines {
 
 impl Default for SpriteLines {
     fn default() -> Self {
-        Self { valid: false, tall: false, count: [0; HEIGHT], index: [[0; 8]; HEIGHT], overflow: [0; 4] }
+        Self {
+            valid: false,
+            tall: false,
+            count: [0; HEIGHT],
+            index: [[0; 8]; HEIGHT],
+            overflow: [0; 4],
+            a12_valid: false,
+            a12: [0xFF; HEIGHT],
+        }
     }
 }
 
@@ -1374,11 +1389,15 @@ impl Ppu {
     /// scanline, through the same filter as the board. A game typically arms the IRQ in
     /// vblank for a line far down the next frame, so most of the replay is whole lines that
     /// count fewer rises than are left; those only need their total effect
-    /// ([`A12Line::effect`]).
-    pub fn a12_irq_time(&self, f: &A12Forecast, horizon: u64) -> Option<u64> {
+    /// ([`A12Line::effect`]). With 8x16 sprites, the sprites of each line come from
+    /// `sprite_lines`, which this brings up to date ([`Ppu::update_sprite_a12`]).
+    pub fn a12_irq_time(&mut self, f: &A12Forecast, horizon: u64) -> Option<u64> {
         if !self.rendering_enabled() {
             // Without rendering only CPU accesses move A12, and they ask again.
             return None;
+        }
+        if self.ctrl & CTRL_SPRITE_16 != 0 {
+            self.update_sprite_a12();
         }
         let div = self.ppu_divider;
         let bg = self.ctrl & CTRL_BG_TABLE != 0;
@@ -1453,7 +1472,8 @@ impl Ppu {
         A12Inputs { ctrl, rendering: self.rendering_enabled(), oam_gen }
     }
 
-    /// A12 level of each sprite slot's pattern fetches during `line` (bit n = slot n).
+    /// A12 level of each sprite slot's pattern fetches during `line` (bit n = slot n). With
+    /// 8x16 sprites, `sprite_lines` must be up to date ([`Ppu::update_sprite_a12`]).
     fn sprite_fetch_a12(&self, line: u16) -> u8 {
         if line == self.scanline && self.dot > 257 {
             // The sprites fetched on this line are already evaluated.
@@ -1462,24 +1482,34 @@ impl Ppu {
         if self.ctrl & CTRL_SPRITE_16 == 0 {
             return if self.ctrl & CTRL_SPRITE_TABLE != 0 { 0xFF } else { 0 };
         }
-        // 8x16: a sprite's table is bit 0 of its tile number; empty slots fetch tile $FF. The
-        // first eight sprites in range are fetched, as in `evaluate_sprites`.
-        let mut mask = 0xFF;
-        if line < HEIGHT as u16 {
-            let mut slot = 0;
-            for s in self.oam.chunks_exact(4) {
-                if line.wrapping_sub(u16::from(s[0])) < 16 {
-                    if s[1] & 1 == 0 {
-                        mask &= !(1 << slot);
-                    }
-                    slot += 1;
-                    if slot == 8 {
-                        break;
-                    }
-                }
-            }
+        // Scanning OAM here for every line of every forecast took 10% of the host instructions
+        // of Super Mario Bros. 3, and the scan's exit, which only a long branch history
+        // predicts, was predicted or not depending on where the code landed: a change
+        // elsewhere that moved it cost 3% more cycles in mispredictions.
+        debug_assert!(self.sprite_lines.valid && self.sprite_lines.tall && self.sprite_lines.a12_valid);
+        // The pre-render line fetches no sprites, only tile $FF.
+        self.sprite_lines.a12.get(usize::from(line)).copied().unwrap_or(0xFF)
+    }
+
+    /// Bring `sprite_lines` up to date for 8x16 sprites, `a12` included. Worked out with the
+    /// lists, `a12` took 0.2% more host instructions in games with 8x16 sprites on boards that
+    /// do not watch A12, such as Contra.
+    fn update_sprite_a12(&mut self) {
+        if !(self.sprite_lines.valid && self.sprite_lines.tall) {
+            self.build_sprite_lines(true);
         }
-        mask
+        let lines = &mut *self.sprite_lines;
+        if lines.a12_valid {
+            return;
+        }
+        for line in 0..HEIGHT {
+            let sprites = &lines.index[line][..usize::from(lines.count[line])];
+            // An 8x16 sprite's pattern table is bit 0 of its tile number.
+            lines.a12[line] = sprites.iter().enumerate().fold(0xFF, |mask, (slot, &n)| {
+                if self.oam[usize::from(n) * 4 + 1] & 1 == 0 { mask & !(1 << slot) } else { mask }
+            });
+        }
+        lines.a12_valid = true;
     }
 
     /// Tell an A12-watching board about the fetch at `dot` (dot-by-dot path).
@@ -2266,6 +2296,7 @@ impl Ppu {
         let lines = &mut *self.sprite_lines;
         lines.count = [0; HEIGHT];
         lines.overflow = [0; 4];
+        lines.a12_valid = false;
         for (n, sprite) in self.oam.chunks_exact(4).enumerate() {
             let y = usize::from(sprite[0]);
             for line in y..(y + height).min(HEIGHT) {
@@ -2825,6 +2856,24 @@ mod tests {
         }
     }
 
+    /// [`Ppu::sprite_fetch_a12`] with the sprites of 8x16 lines found in OAM rather than in
+    /// `sprite_lines`: the first eight in range, as sprite evaluation selects them.
+    fn sprite_fetch_a12_from_oam(ppu: &Ppu, line: u16) -> u8 {
+        if line == ppu.scanline && ppu.dot > 257 || ppu.ctrl & CTRL_SPRITE_16 == 0 {
+            return ppu.sprite_fetch_a12(line);
+        }
+        let mut mask = 0xFF;
+        if line < HEIGHT as u16 {
+            let in_range = ppu.oam.chunks_exact(4).filter(|s| line.wrapping_sub(u16::from(s[0])) < 16);
+            for (slot, s) in in_range.take(8).enumerate() {
+                if s[1] & 1 == 0 {
+                    mask &= !(1 << slot);
+                }
+            }
+        }
+        mask
+    }
+
     /// The A12 forecast as it was before whole lines were skipped: every fetch of every line
     /// through the filter.
     fn a12_irq_time_per_fetch(ppu: &Ppu, f: &A12Forecast, horizon: u64) -> Option<u64> {
@@ -2839,7 +2888,7 @@ mod tests {
         let mut line_start = ppu.master / div - u64::from(ppu.dot) + skipped;
         loop {
             if line < HEIGHT as u16 || line == ppu.prerender_line {
-                let sprites = if first <= 320 { ppu.sprite_fetch_a12(line) } else { 0 };
+                let sprites = if first <= 320 { sprite_fetch_a12_from_oam(ppu, line) } else { 0 };
                 for &(dot, fetch) in BUS_CHANGES.iter().skip_while(|&&(d, _)| d < first) {
                     let Some(level) = fetch.a12(bg, sprites) else { continue };
                     if level == high {
@@ -2876,8 +2925,10 @@ mod tests {
         }
     }
 
-    /// Skipping whole lines must not change any forecast: random PPU states (position, pattern
-    /// tables, sprite size, OAM, NTSC/PAL) and filter states, against the per-fetch replay.
+    /// Skipping whole lines, and taking 8x16 sprites from `sprite_lines`, must not change any
+    /// forecast: random PPU states (position, pattern tables, sprite size, OAM, sprite lists
+    /// out of date or built for the other size, NTSC/PAL) and filter states, against the
+    /// per-fetch replay with sprites found in OAM.
     #[test]
     fn a12_forecast_matches_the_per_fetch_replay() {
         let mut seed = 0x9E37_79B9u32;
@@ -2897,6 +2948,17 @@ mod tests {
                 *b = rand() as u8;
             }
             ppu.evaluate_sprites(rand() as u16 % HEIGHT as u16);
+            // The forecast brings the sprite lists up to date itself: lists out of date, built
+            // for the other size, without `a12`, or with `a12` of other sprites.
+            match rand() % 4 {
+                0 => ppu.sprite_lines.valid = false,
+                1 => ppu.build_sprite_lines(ppu.ctrl & CTRL_SPRITE_16 == 0),
+                2 => {}
+                _ => {
+                    ppu.update_sprite_a12();
+                    ppu.poke_oam(rand() as u8, rand() as u8);
+                }
+            }
             ppu.scanline = (rand() % u32::from(ppu.scanlines)) as u16;
             ppu.dot = (rand() % u32::from(DOTS)) as u16;
             ppu.odd_frame = rand() & 1 != 0;
