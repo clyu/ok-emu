@@ -138,7 +138,9 @@ enum Command {
     Run {
         /// iNES / NES 2.0 ROM file (optional with --mcp: load one with the load_rom tool).
         rom: Option<PathBuf>,
-        /// Run without a window.
+        /// Run without a window. Without --mcp, the run neither reads nor writes the save file
+        /// of a cartridge with a battery (the .sav next to the ROM), saved cheats or states:
+        /// it starts with the saves of a new cartridge and keeps none.
         #[arg(long)]
         headless: bool,
         /// Start in fullscreen.
@@ -169,7 +171,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = PresentArg::Mailbox)]
         present: PresentArg,
         /// Windowed mode: quit after this many frames (for smoke tests).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "headless")]
         exit_after_frames: Option<u64>,
         /// Enable a cheat: Game Genie (`SXIOPO`), RAM freeze (`0075:09`) or conditional
         /// freeze (`0075:03:09`). Repeatable.
@@ -177,20 +179,23 @@ enum Command {
         cheats: Vec<String>,
         /// Number of frames to run in headless mode [default: 600, or the length of the
         /// movie given with --play].
-        #[arg(long)]
+        #[arg(long, requires = "headless", conflicts_with = "mcp")]
         frames: Option<u64>,
-        /// Save the last frame as a PNG file.
-        #[arg(long)]
+        /// Headless mode: save the last frame as a PNG file.
+        #[arg(long, requires = "headless", conflicts_with = "mcp")]
         screenshot: Option<PathBuf>,
-        /// Record the audio as a 16-bit mono WAV file.
-        #[arg(long)]
+        /// Headless mode: record the audio as a 16-bit mono WAV file.
+        #[arg(long, requires = "headless", conflicts_with = "mcp")]
         wav: Option<PathBuf>,
         /// Print hashes of the picture and audio of every frame: builds that print the same
         /// ones emulated the run alike, as the JIT and the interpreter must.
         #[arg(long, requires = "headless", conflicts_with = "mcp")]
         hash: bool,
-        /// Hold controller-1 buttons, e.g. `start@60` or `a+right@100-160` (repeatable).
-        #[arg(long = "press", value_parser = headless::parse_press)]
+        /// Headless mode: hold controller-1 buttons, e.g. `start@60` or `a+right@100-160`
+        /// (repeatable). Not with --play: the movie gives the input, and the run stops where
+        /// it ends.
+        #[arg(long = "press", value_parser = headless::parse_press, requires = "headless",
+              conflicts_with_all = ["mcp", "play"])]
         presses: Vec<headless::Press>,
         /// Record the controller input of every frame, from power-on, into an input movie
         /// file (replaced). In the window, F6 starts and stops recording into the ROM's movie
@@ -201,6 +206,9 @@ enum Command {
         /// by frame; local input is ignored until it ends. The window then pauses (P continues
         /// with your input); headless runs stop, and run the whole movie unless --frames is
         /// given. In the window, F7 plays the last movie (or the ROM's slot) and stops.
+        /// The save file of a cartridge with a battery (the .sav next to the ROM) is not
+        /// written while the movie plays, nor when it ends with the saves the movie made: they
+        /// are not the player's. Only what the game saves after that reaches it.
         #[arg(long, value_name = "FILE")]
         play: Option<PathBuf>,
         /// CPU execution engine.
@@ -430,4 +438,29 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::Cli;
+
+    fn parses(args: &[&str]) -> bool {
+        Cli::try_parse_from([&["okfc", "run", "game.nes"], args].concat()).is_ok()
+    }
+
+    #[test]
+    fn options_of_one_mode_are_refused_in_the_other() {
+        Cli::command().debug_assert();
+        for opt in [["--frames", "9"], ["--screenshot", "a.png"], ["--wav", "a.wav"], ["--press", "start@9"]] {
+            assert!(parses(&["--headless", opt[0], opt[1]]), "{opt:?} headless");
+            assert!(!parses(&[opt[0], opt[1]]), "{opt:?} in the window, which would ignore it");
+            assert!(!parses(&["--headless", "--mcp", "stdio", opt[0], opt[1]]), "{opt:?} with --mcp");
+        }
+        assert!(!parses(&["--headless", "--play", "a.okmv", "--press", "start@9"]), "the movie's input wins");
+        assert!(parses(&["--headless", "--record", "a.okmv", "--press", "start@9"]));
+        assert!(parses(&["--exit-after-frames", "9"]));
+        assert!(!parses(&["--headless", "--exit-after-frames", "9"]));
+    }
 }
