@@ -7,12 +7,13 @@ Usage:
 
 Each ROM (*.nes directly in DIR) is benchmarked with `okfc bench ROM` under `perf stat`, which
 counts the CPU cycles that okfc spends in user space and in the kernel, and its instructions
-in user space. The builds take turns, one run at a time and N runs each, and each keeps its
-run with the fewest cycles. The report lists those cycle counts, their change, split into
-the parts from user space and from the kernel (in percent of the old build's cycles, so that
-the parts add up), and the change in instructions. It marks the ROMs whose new build takes
-more cycles by more than the threshold as possible regressions, and its last row gives the
-geometric mean of the changes in cycles and instructions and the plain mean of the parts.
+and mispredicted branches in user space. The builds take turns, one run at a time and N runs
+each, and each keeps its run with the fewest cycles. The report lists those cycle counts,
+their change, split into the parts from user space and from the kernel (in percent of the old
+build's cycles, so that the parts add up), and the change in instructions and in mispredicted
+branches. It marks the ROMs whose new build takes more cycles by more than the threshold as
+possible regressions, and its last row gives the geometric mean of the changes in cycles,
+instructions and mispredictions and the plain mean of the parts.
 With --quiet it prints the report alone, without the builds, the number of ROMs and a line
 of progress per ROM.
 
@@ -36,9 +37,18 @@ Why it runs this way:
     own CPU or on another core changed them by 1% at most. Such load comes and goes, so each
     build keeps its run with the fewest cycles, which the load disturbed least, and the builds
     take turns so that lasting load falls on both alike.
-  * Instructions in user space do not change with load at all (those in the kernel do), but
-    leave out what makes the same instructions slower or faster, such as cache misses, branch
-    mispredictions and code alignment.
+  * Instructions in user space do not change with load at all (those in the kernel do): they
+    repeat to within 0.01% from run to run, so a change in them is work that one build does
+    and the other does not. They leave out what makes the same instructions slower or faster,
+    such as cache misses, branch mispredictions and code alignment, and some of that depends
+    on where the code lies, which a change anywhere moves for all the code after it and ASLR
+    moves again on every run. After a change to a mapper that it does not use, Super Mario
+    Bros. 3 took 3% more cycles for the same instructions in 3 of 8 runs of the new build and
+    in none of the old: a loop exit in `Ppu::a12_irq_time`, which only a long branch history
+    predicts, went from predicted to mispredicted, 850K times in 3000 frames. Hence the count
+    of mispredicted branches; other such effects show in cycles alone (Super Mario Bros. took
+    2% fewer cycles with one build than with another, for the same instructions and as many
+    mispredictions).
   * Each run is a process of its own, so the counts include starting okfc and loading the ROM,
     some 25M cycles, half of them in the kernel: 1-3% of what a game's 3000 frames take.
 
@@ -64,7 +74,7 @@ from pathlib import Path
 # The line `okfc bench` prints once its runs have finished, e.g.
 # "frames    : 3000 in 0.384 s (7805.2 fps)": without it, they did not finish.
 FRAMES_LINE = re.compile(r"^frames\s*:\s*\d+ in ", re.MULTILINE)
-EVENTS = ("cycles:u", "cycles:k", "instructions:u")
+EVENTS = ("cycles:u", "cycles:k", "instructions:u", "branch-misses:u")
 
 
 @dataclass
@@ -72,6 +82,7 @@ class Counts:
     user: int  # cycles in user space
     kernel: int  # cycles in the kernel
     instructions: int  # in user space
+    mispredictions: int  # branches mispredicted in user space
 
     @property
     def cycles(self) -> int:
@@ -103,7 +114,7 @@ def perf_stat(cmd: list[str], log: Path) -> tuple[subprocess.CompletedProcess[st
                 counts[event] = counts.get(event, 0) + int(fields[0])
     if not all(event in counts for event in EVENTS):
         return proc, None
-    return proc, Counts(counts["cycles:u"], counts["cycles:k"], counts["instructions:u"])
+    return proc, Counts(*(counts[event] for event in EVENTS))
 
 
 def bench(okfc: Path, rom: Path, log: Path) -> Counts | str:
@@ -145,12 +156,13 @@ class Change:
     user: float  # the part of `cycles` from user space: change in user cycles / old cycles
     kernel: float  # the part from the kernel, so that user + kernel == cycles
     instructions: float  # new / old - 1
+    mispredictions: float  # new / old - 1
 
-    def columns(self) -> tuple[float, float, float, float]:
-        return (self.cycles, self.user, self.kernel, self.instructions)
+    def columns(self) -> tuple[float, float, float, float, float]:
+        return (self.cycles, self.user, self.kernel, self.instructions, self.mispredictions)
 
 
-COLUMNS = ("cycles", "user", "kernel", "insns")
+COLUMNS = ("cycles", "user", "kernel", "insns", "mispred")
 
 
 def change(old: Result, new: Result) -> Change | None:
@@ -162,6 +174,7 @@ def change(old: Result, new: Result) -> Change | None:
         user=(n.user - o.user) / o.cycles,
         kernel=(n.kernel - o.kernel) / o.cycles,
         instructions=n.instructions / o.instructions - 1,
+        mispredictions=n.mispredictions / o.mispredictions - 1,
     )
 
 
@@ -209,6 +222,7 @@ def report(
             sum(c.user for c in changes) / len(changes),
             sum(c.kernel for c in changes) / len(changes),
             geometric([c.instructions for c in changes]),
+            geometric([c.mispredictions for c in changes]),
         )
         label = f"{'mean':<{width}}  {'':>11}  {'':>11}"
         print(label + "".join(f"  {percent(x)}" for x in means))
@@ -227,6 +241,13 @@ def report(
     status = 1 if new_fails else 0 if changes else 2
     if interrupted:
         status, failure = 130, "interrupted: only the ROMs measured so far"
+    if regressions:
+        print(
+            "(insns repeat to within 0.01% from run to run, so a change there is work. The same"
+            " work also takes more or fewer cycles where its code lies elsewhere, which any change"
+            " moves and ASLR moves on every run: that changes how well branches are predicted"
+            " (mispred), among others.)"
+        )
     variance = "; cycle counts vary by a percent or two" if regressions else ""
     why = f"; {failure}" if failure else ""
     print(f"{regressions} of {len(changes)} ROMs take more cycles by more than {threshold:g}%"
