@@ -22,11 +22,12 @@
 //! IRQ some dots after the rise that raises it: it learns that the PPU has got there from
 //! [`Mapper::ppu_caught_up`].
 //!
-//! The Bandai FCG, FME-7, Irem H3001, Jaleco SS88006, Namco 163, VRC3, VRC4, VRC6 and VRC7
-//! boards count CPU cycles instead: the console clocks their counter lazily
-//! ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]). The Sunsoft-4 of Nantettatte!! Baseball has a licensing
-//! timer instead of an IRQ, which decides whether its option ROM answers: the console reports
-//! the cycle of the accesses that it matters to the same way.
+//! The Bandai FCG, FME-7, Irem H3001, Jaleco SS88006, Namco 163, Sunsoft-3, VRC3, VRC4, VRC6
+//! and VRC7 boards count CPU cycles instead: the console clocks their counter lazily
+//! ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]). The Sunsoft-4 of
+//! Nantettatte!! Baseball has a licensing timer instead of an IRQ, which decides whether its
+//! option ROM answers: the console reports the cycle of the accesses that it matters to the
+//! same way.
 //!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
 //! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
@@ -106,6 +107,7 @@ pub mod nrom;
 pub mod ss88006;
 pub mod sunsoft1;
 pub mod sunsoft2;
+pub mod sunsoft3;
 pub mod sunsoft4;
 pub mod tc0190;
 pub mod uxrom;
@@ -150,6 +152,7 @@ pub use nrom::Nrom;
 pub use ss88006::Ss88006;
 pub use sunsoft1::Sunsoft1;
 pub use sunsoft2::Sunsoft2;
+pub use sunsoft3::Sunsoft3;
 pub use sunsoft4::Sunsoft4;
 pub use tc0190::Tc0190;
 pub use uxrom::Uxrom;
@@ -262,6 +265,7 @@ pub enum MapperSnapshot {
     Sunsoft2 { latch: u8, chr_ram: Option<Vec<u8>> },
     Bnrom { prg_bank: u32, chr_banks: [u32; 2], chr_ram: Option<Vec<u8>> },
     Namco3453 { state: namco108::Namco108State, page: u8, chr_ram: Option<Vec<u8>> },
+    Sunsoft3 { state: sunsoft3::Sunsoft3State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -432,6 +436,7 @@ pub enum Mapper {
     Sunsoft2(Sunsoft2),
     /// The NINA-001 too.
     Bnrom(Bnrom),
+    Sunsoft3(Sunsoft3),
 }
 
 macro_rules! dispatch {
@@ -468,6 +473,7 @@ macro_rules! dispatch {
             Mapper::Sunsoft1($m) => $body,
             Mapper::Sunsoft2($m) => $body,
             Mapper::Bnrom($m) => $body,
+            Mapper::Sunsoft3($m) => $body,
         }
     };
 }
@@ -494,6 +500,7 @@ impl Mapper {
             34 => Ok(Mapper::Bnrom(Bnrom::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
             66 | 140 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
+            67 => Ok(Mapper::Sunsoft3(Sunsoft3::new(cart)?)),
             68 => Ok(Mapper::Sunsoft4(Sunsoft4::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
             70 | 152 => Ok(Mapper::Bandai74161(Bandai74161::new(cart)?)),
@@ -779,6 +786,7 @@ impl Mapper {
             Mapper::Sunsoft1(m) => m.write_reaches_ppu(addr),
             Mapper::Sunsoft2(m) => m.write_reaches_ppu(addr),
             Mapper::Bnrom(m) => m.write_reaches_ppu(addr),
+            Mapper::Sunsoft3(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -930,7 +938,8 @@ impl Mapper {
     }
 
     /// Does the board have a counter clocked by every CPU cycle (Bandai FCG, FME-7, Irem H3001,
-    /// Jaleco SS88006, Namco 163, VRC3, VRC4, VRC6, VRC7, and the Sunsoft-4's licensing timer)?
+    /// Jaleco SS88006, Namco 163, Sunsoft-3, VRC3, VRC4, VRC6, VRC7, and the Sunsoft-4's
+    /// licensing timer)?
     #[inline(always)]
     pub fn counts_cpu_cycles(&self) -> bool {
         match self {
@@ -941,7 +950,8 @@ impl Mapper {
             | Mapper::Vrc6(_)
             | Mapper::Vrc7(_)
             | Mapper::H3001(_)
-            | Mapper::Ss88006(_) => true,
+            | Mapper::Ss88006(_)
+            | Mapper::Sunsoft3(_) => true,
             Mapper::Vrc4(m) => !m.is_vrc2(),
             Mapper::Sunsoft4(m) => m.has_option_rom(),
             _ => false,
@@ -983,6 +993,7 @@ impl Mapper {
             Mapper::H3001(m) => m.run_cpu(cycles),
             Mapper::Sunsoft4(m) => m.run_cpu(cycles),
             Mapper::Ss88006(m) => m.run_cpu(cycles),
+            Mapper::Sunsoft3(m) => m.run_cpu(cycles),
             _ => {}
         }
     }
@@ -1000,6 +1011,7 @@ impl Mapper {
             Mapper::Vrc7(m) => m.irq_cycle(),
             Mapper::H3001(m) => m.irq_cycle(),
             Mapper::Ss88006(m) => m.irq_cycle(),
+            Mapper::Sunsoft3(m) => m.irq_cycle(),
             _ => None,
         }
     }
