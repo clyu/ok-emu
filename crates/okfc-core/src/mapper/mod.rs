@@ -229,7 +229,8 @@ fn deprecation(mapper: u16) -> Option<&'static str> {
 ///
 /// `Cnrom185` is mapper 185 on [`Cnrom`], which has CHR-ROM only; `Mmc6` the MMC6 on [`Mmc3`],
 /// with the chip's RAM; `Namco3453` mapper 154 on [`Namco108`], with the one-screen page; `Qj`
-/// mapper 47 and `Zz` mapper 37 on [`Mmc3`], with the block register.
+/// mapper 47 and `Zz` mapper 37 on [`Mmc3`], with the block register; `BandaiWram` mapper 153
+/// on [`Bandai`], with the WRAM enable and without an EEPROM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
@@ -272,6 +273,7 @@ pub enum MapperSnapshot {
     NesEvent { state: nes_event::NesEventState, chr_ram: Option<Vec<u8>> },
     Qj { state: mmc3::Mmc3State, block: u8, chr_ram: Option<Vec<u8>> },
     Zz { state: mmc3::Mmc3State, block: u8, chr_ram: Option<Vec<u8>> },
+    BandaiWram { state: bandai::BandaiState, wram_enabled: bool, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -410,6 +412,7 @@ pub enum Mapper {
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
+    /// Mappers 153 and 159 too.
     Bandai(Bandai),
     /// The Sunsoft 5A and 5B too.
     Fme7(Fme7),
@@ -498,7 +501,7 @@ impl Mapper {
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
             9 | 10 => Ok(Mapper::Mmc2(Mmc2::new(cart)?)),
-            16 | 159 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
+            16 | 153 | 159 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             18 => Ok(Mapper::Ss88006(Ss88006::new(cart)?)),
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             21 | 22 | 23 | 25 => Ok(Mapper::Vrc4(Vrc4::new(cart)?)),
@@ -567,10 +570,12 @@ impl Mapper {
     /// boards the header's PRG-NVRAM is the EEPROM, and on the Taito X1-005 and the MMC6 the RAM
     /// inside the chip, and there is no PRG-RAM. The Namco 340, NES-QJ, PAL-ZZ and mappers 87,
     /// 140 and 184 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// Mapper 153 always has its 8 KiB of WRAM.
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
             Mapper::Mmc5(m) => m.prg_ram_size(),
-            Mapper::Bandai(_) | Mapper::X1005(_) => 0,
+            Mapper::Bandai(m) => m.prg_ram_size(),
+            Mapper::X1005(_) => 0,
             Mapper::Mmc3(m) if m.is_mmc6() || m.is_multicart() => 0,
             Mapper::Namco175(m) => m.prg_ram_size(),
             Mapper::J87(m) => m.prg_ram_size(),
@@ -1063,6 +1068,8 @@ impl Mapper {
         match self {
             Mapper::Mmc1(m) => m.battery_prg_ram(nvram),
             Mapper::Mmc5(m) => m.battery_prg_ram(),
+            // The WRAM of mapper 153, whose size an iNES 1.0 header does not give.
+            Mapper::Bandai(m) if m.has_wram() => 0..nvram.min(m.prg_ram_size()),
             // The header's PRG-NVRAM is the EEPROM or the chip's RAM ([`Mapper::board_nvram`]).
             Mapper::Bandai(_) | Mapper::X1005(_) => 0..0,
             Mapper::Mmc3(m) if m.is_mmc6() => 0..0,
@@ -1073,6 +1080,16 @@ impl Mapper {
             Mapper::Gxrom(m) if m.prg_ram_size() == 0 => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).
             _ => 0..nvram,
+        }
+    }
+
+    /// What each byte of the battery-backed PRG-RAM ([`Mapper::battery_prg_ram`]) of a new
+    /// cartridge holds until a save file replaces it: $FF for the WRAM of mapper 153 (see
+    /// [`bandai`]), 0 on the other boards.
+    pub fn new_battery_prg_ram_fill(&self) -> u8 {
+        match self {
+            Mapper::Bandai(m) if m.has_wram() => 0xFF,
+            _ => 0,
         }
     }
 

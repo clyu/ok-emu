@@ -1,5 +1,6 @@
-//! Mapper 16: Bandai FCG boards (FCG-1, FCG-2 and LZ93D50 ASICs), and mapper 159: the LZ93D50
-//! with a 128-byte X24C01 EEPROM instead of a 24C02.
+//! Mapper 16: Bandai FCG boards (FCG-1, FCG-2 and LZ93D50 ASICs); mapper 159: the LZ93D50
+//! with a 128-byte X24C01 EEPROM instead of a 24C02; mapper 153: the LZ93D50 with 8 KiB of
+//! battery-backed WRAM and 512 KiB of PRG-ROM (Famicom Jump II).
 //!
 //! The registers repeat every 16 bytes (address bits 0-3 select one):
 //! * $x0-$x7: 1 KiB CHR bank shown at PPU $0000, $0400, ..., $1C00.
@@ -25,8 +26,35 @@
 //! Mapper 159 is the LZ93D50 with an X24C01, whose protocol differs from the 24C02's (see
 //! [`super::eeprom`]); the NES 2.0 header gives it 128 bytes of PRG-NVRAM, or none.
 //!
-//! There is no PRG-RAM: games that save keep their data in the EEPROM, which is the board's
-//! battery data ([`super::Mapper::eeprom`]).
+//! Mappers 16 and 159 have no PRG-RAM: games that save keep their data in the EEPROM, which is
+//! the board's battery data ([`super::Mapper::board_nvram`]).
+//!
+//! # Mapper 153
+//!
+//! The LZ93D50 of Famicom Jump II's board (BA-JUMP2) drives other chips than on mapper 16
+//! (NESdev wiki, "INES Mapper 153" and "Bandai LZ93D50 pinout"):
+//! * Its SCL output, bit 5 of $xD, is the chip enable of 8 KiB of WRAM at $6000-$7FFF: 1
+//!   enables it. Disabled, the RAM leaves reads open bus and ignores writes. The power-on state
+//!   is not documented; here the RAM starts disabled, and the game enables it in its reset code
+//!   before it touches the RAM. Nothing answers the chip's EEPROM read-back, so the chip drives
+//!   no bit of $6000-$7FFF reads.
+//! * Its CHR A10 output is PRG A18, which selects the 256 KiB half of PRG-ROM for both $8000
+//!   and $C000; $C000 shows the last bank of that half. The other CHR outputs are not
+//!   connected: the 8 KiB of CHR-RAM are not banked.
+//!
+//! The chip drives CHR A10 from bit 0 of the CHR register that PPU A10-A12 select, and the
+//! board grounds PPU A12, so the bank follows $x0-$x3 by turns as the PPU fetches, and games
+//! write the same value to all four (and to $x4-$x7). Here bit 0 of $x0 selects the half, which
+//! is the half the four select whenever they agree. Famicom Jump II writes $x0 first, and runs
+//! its switches from the last bank of each half, which holds the same code in both.
+//!
+//! The NES 2.0 header gives the WRAM as 8 KiB of PRG-NVRAM; an iNES 1.0 header's PRG-RAM size
+//! does not matter.
+//!
+//! A new cartridge's WRAM, until a save file replaces it, holds $FF. SRAM powers up in no set
+//! pattern, and the game keeps variables in the WRAM: with all zeros it freezes at its first
+//! boot (NESdev wiki), as its first frame overruns into the NMI, whose handler then calls into
+//! the zeroed WRAM.
 //!
 //! # IRQ counter
 //!
@@ -40,14 +68,18 @@
 //! schedules an event for the cycle in which the IRQ asserts ([`Bandai::irq_cycle`]).
 
 use std::io;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-use super::common::{Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram};
+use super::common::{CHR_UNBANKED, Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram_with};
 use super::eeprom::{EEPROM_24C02_SIZE, EEPROM_X24C01_SIZE, Eeprom};
 use super::{ChrView, MapperError, MapperSnapshot};
 use crate::arena::{Access, Arena, Region};
 use crate::cart::{Cartridge, HeaderFormat, Mirroring};
+
+/// The WRAM of mapper 153.
+const WRAM_LEN: usize = 0x2000;
 
 /// Which ASIC the board has, as far as the header tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,9 +131,12 @@ impl BandaiState {
 /// Bandai FCG board.
 #[derive(Debug, Clone)]
 pub struct Bandai {
-    /// Mapper number: 16, or 159 for the X24C01.
+    /// Mapper number: 16, 153 for the WRAM, or 159 for the X24C01.
     number: u16,
     chip: Chip,
+    /// $xD bit 5 (mapper 153): the WRAM is enabled. Outside [`BandaiState`], whose encoding
+    /// the save states of mappers 16 and 159 keep.
+    wram_enabled: bool,
     /// Number of 16 KiB PRG-ROM banks.
     prg_banks: usize,
     /// Number of 1 KiB CHR banks.
@@ -121,6 +156,10 @@ impl Bandai {
         let nes2 = h.format == HeaderFormat::Nes20;
         let invalid = |what| Err(MapperError::Invalid(what));
         let (chip, eeprom) = match (h.mapper, h.submapper, h.prg_nvram_size) {
+            (153, _, _) if nes2 && (h.prg_ram_size, h.prg_nvram_size) != (0, WRAM_LEN) => {
+                return invalid("mapper 153: the WRAM must be given as 8 KiB of PRG-NVRAM");
+            }
+            (153, _, _) => (Chip::Lz93d50, None),
             // Every mapper 159 board has the X24C01, whether the header says so or not; with the
             // battery flag, iNES 1.0 headers imply 8 KiB of PRG-NVRAM.
             (159, _, 0 | EEPROM_X24C01_SIZE) => (Chip::Lz93d50, Some(Eeprom::x24c01())),
@@ -140,10 +179,19 @@ impl Bandai {
             (_, 3, _) => return invalid("mapper 16 submapper 3 is deprecated; the PRG-RAM board is mapper 153"),
             _ => return invalid("unknown mapper 16 submapper"),
         };
-        if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) || h.prg_rom_size > 0x40000 {
-            return Err(MapperError::Invalid("Bandai FCG PRG-ROM must be 16-256 KiB in 16 KiB banks"));
+        let wram = h.mapper == 153;
+        let max_prg = if wram { 0x80000 } else { 0x40000 };
+        if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) || h.prg_rom_size > max_prg {
+            return invalid(if wram {
+                "mapper 153: PRG-ROM must be 16-512 KiB in 16 KiB banks"
+            } else {
+                "Bandai FCG PRG-ROM must be 16-256 KiB in 16 KiB banks (512 KiB is mapper 153)"
+            });
         }
         let chr = Chr::new(cart)?;
+        if wram && chr.len() != 0x2000 {
+            return invalid("mapper 153: CHR memory must be 8 KiB, which the board does not bank");
+        }
         if chr.len() < 0x400 {
             return Err(MapperError::Invalid("Bandai FCG CHR memory must be at least 1 KiB"));
         }
@@ -151,6 +199,7 @@ impl Bandai {
         let mut m = Self {
             number: h.mapper,
             chip,
+            wram_enabled: false,
             prg_banks: h.prg_rom_size / 0x4000,
             chr_banks: chr.len() / 0x400,
             chr,
@@ -170,6 +219,7 @@ impl Bandai {
     pub fn name(&self) -> &'static str {
         match self.chip {
             _ if self.number == 159 => "Bandai LZ93D50 (X24C01)",
+            _ if self.number == 153 => "Bandai LZ93D50 (WRAM)",
             Chip::Fcg => "Bandai FCG-1/2",
             Chip::Lz93d50 => "Bandai LZ93D50",
             Chip::Either => "Bandai FCG",
@@ -185,6 +235,22 @@ impl Bandai {
         &self.s
     }
 
+    /// Does the board have the 8 KiB of WRAM and the outer PRG bank (mapper 153)?
+    #[inline]
+    pub fn has_wram(&self) -> bool {
+        self.number == 153
+    }
+
+    /// Size of the PRG-RAM region: the WRAM of mapper 153; none on the other boards.
+    pub fn prg_ram_size(&self) -> usize {
+        if self.has_wram() { WRAM_LEN } else { 0 }
+    }
+
+    /// Mapper 153: is the WRAM enabled ($xD bit 5)? `None` on the other boards.
+    pub fn wram_enabled(&self) -> Option<bool> {
+        self.has_wram().then_some(self.wram_enabled)
+    }
+
     /// The serial EEPROM, if the board has one.
     pub fn eeprom(&self) -> Option<&Eeprom> {
         self.eeprom.as_ref()
@@ -197,6 +263,7 @@ impl Bandai {
     /// Power-on register state. The EEPROM keeps its contents.
     pub fn power_on(&mut self) {
         self.s = BandaiState::power_on(self.initial_mirroring);
+        self.wram_enabled = false;
         if let Some(e) = &mut self.eeprom {
             e.power_on();
         }
@@ -207,25 +274,43 @@ impl Bandai {
 
     /// PRG-ROM bank (16 KiB units) shown at $8000 (`slot` 0) or $C000 (1).
     pub fn prg_bank(&self, slot: usize) -> usize {
-        if slot == 0 { usize::from(self.s.prg_bank) % self.prg_banks } else { self.prg_banks - 1 }
+        if !self.has_wram() {
+            return if slot == 0 { usize::from(self.s.prg_bank) % self.prg_banks } else { self.prg_banks - 1 };
+        }
+        // Mapper 153: PRG A18 from bit 0 of $x0 (see the module documentation).
+        let outer = usize::from(self.s.chr_banks[0] & 1) << 4;
+        let inner = if slot == 0 { usize::from(self.s.prg_bank) } else { 0xF };
+        (outer | inner) % self.prg_banks
     }
 
     fn update_chr(&mut self) {
+        if self.has_wram() {
+            self.chr_map = CHR_UNBANKED;
+            return;
+        }
         for (w, &b) in self.chr_map.iter_mut().zip(&self.s.chr_banks) {
             *w = (usize::from(b) % self.chr_banks) * 0x400;
         }
     }
 
-    fn map_switchable(&self, arena: &mut Arena) -> io::Result<()> {
-        arena.map(PRG_ROM_PAGE, PAGES_PER_16K, Region::PrgRom, self.prg_bank(0) * 0x4000, Access::Read)
+    fn map_prg_rom(&self, arena: &mut Arena, slots: Range<usize>) -> io::Result<()> {
+        for slot in slots {
+            let page = PRG_ROM_PAGE + slot * PAGES_PER_16K;
+            arena.map(page, PAGES_PER_16K, Region::PrgRom, self.prg_bank(slot) * 0x4000, Access::Read)?;
+        }
+        Ok(())
+    }
+
+    fn map_wram(&self, arena: &mut Arena) -> io::Result<()> {
+        // Without WRAM, $6000-$7FFF holds registers (or the EEPROM port), so accesses there
+        // reach the board.
+        let access = if self.wram_enabled { Access::ReadWrite } else { Access::None };
+        map_prg_ram_with(arena, self.prg_ram_size(), access)
     }
 
     pub fn apply_mappings(&self, arena: &mut Arena) -> io::Result<()> {
-        // No PRG-RAM: $6000-$7FFF holds registers, so accesses there reach the board.
-        map_prg_ram(arena, 0)?;
-        self.map_switchable(arena)?;
-        let last = self.prg_bank(1) * 0x4000;
-        arena.map(PRG_ROM_PAGE + PAGES_PER_16K, PAGES_PER_16K, Region::PrgRom, last, Access::Read)
+        self.map_wram(arena)?;
+        self.map_prg_rom(arena, 0..2)
     }
 
     // ------------------------------------------------------------------ CPU side
@@ -246,19 +331,22 @@ impl Bandai {
         if !self.decodes(addr) {
             return;
         }
-        let latched = self.chip != Chip::Fcg;
+        let (latched, wram) = (self.chip != Chip::Fcg, self.has_wram());
         let s = &mut self.s;
+        // Remapping only fails if the host refuses to mmap; nothing sensible to recover.
+        let remapped = |r: io::Result<()>| r.unwrap_or_else(|e| panic!("Bandai FCG bank switch failed: {e}"));
         match addr & 0xF {
+            0 if wram => {
+                s.chr_banks[0] = value;
+                remapped(self.map_prg_rom(arena, 0..2));
+            }
             r @ 0..=7 => {
                 s.chr_banks[usize::from(r)] = value;
                 self.update_chr();
             }
             8 => {
                 s.prg_bank = value & 0x0F;
-                if let Err(e) = self.map_switchable(arena) {
-                    // Only fails if the host refuses to mmap; nothing sensible to recover.
-                    panic!("Bandai FCG bank switch failed: {e}");
-                }
+                remapped(self.map_prg_rom(arena, 0..1));
             }
             9 => s.mirroring = value & 3,
             0xA => {
@@ -273,6 +361,10 @@ impl Bandai {
                 let shift = if addr & 0xF == 0xB { 0 } else { 8 };
                 *target = *target & !(0xFF << shift) | u16::from(value) << shift;
             }
+            0xD if wram => {
+                self.wram_enabled = value & 0x20 != 0;
+                remapped(self.map_wram(arena));
+            }
             0xD if self.chip != Chip::Fcg => {
                 if let Some(e) = &mut self.eeprom {
                     e.drive(value & 0x20 != 0, value & 0x40 != 0);
@@ -282,9 +374,14 @@ impl Bandai {
         }
     }
 
-    /// See [`super::Mapper::write_reaches_ppu`]: the CHR banks and the mirroring.
+    /// See [`super::Mapper::write_reaches_ppu`]: the CHR banks and the mirroring (mapper 153
+    /// banks no CHR).
     pub fn write_reaches_ppu(&self, addr: u16) -> bool {
-        self.decodes(addr) && matches!(addr & 0xF, 0..=7 | 9)
+        self.decodes(addr)
+            && match addr & 0xF {
+                0..=7 => !self.has_wram(),
+                r => r == 9,
+            }
     }
 
     pub fn cpu_read(&mut self, addr: u16, open_bus: u8) -> Option<u8> {
@@ -292,9 +389,9 @@ impl Bandai {
     }
 
     /// The LZ93D50 drives bits 3 and 4 of reads at $6000-$7FFF: 0, and the EEPROM's SDA
-    /// (0 without an EEPROM).
+    /// (0 without an EEPROM), except on mapper 153, where these are reads of disabled WRAM.
     pub fn cpu_peek(&self, addr: u16, open_bus: u8) -> Option<u8> {
-        if self.chip == Chip::Fcg || !(0x6000..0x8000).contains(&addr) {
+        if self.chip == Chip::Fcg || self.has_wram() || !(0x6000..0x8000).contains(&addr) {
             return None;
         }
         let sda = self.eeprom.as_ref().is_some_and(Eeprom::sda_out);
@@ -391,11 +488,22 @@ impl Bandai {
     // ------------------------------------------------------------------ save states
 
     pub fn snapshot(&self) -> MapperSnapshot {
-        MapperSnapshot::Bandai { state: self.s.clone(), eeprom: self.eeprom.clone(), chr_ram: self.chr.snapshot() }
+        let (state, chr_ram) = (self.s.clone(), self.chr.snapshot());
+        if self.has_wram() {
+            MapperSnapshot::BandaiWram { state, wram_enabled: self.wram_enabled, chr_ram }
+        } else {
+            MapperSnapshot::Bandai { state, eeprom: self.eeprom.clone(), chr_ram }
+        }
     }
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
-        let MapperSnapshot::Bandai { state, eeprom, chr_ram } = snap else { return Err(MapperError::StateMismatch) };
+        let (state, eeprom, wram_enabled, chr_ram) = match snap {
+            MapperSnapshot::Bandai { state, eeprom, chr_ram } if !self.has_wram() => (state, eeprom, false, chr_ram),
+            MapperSnapshot::BandaiWram { state, wram_enabled, chr_ram } if self.has_wram() => {
+                (state, &None, *wram_enabled, chr_ram)
+            }
+            _ => return Err(MapperError::StateMismatch),
+        };
         let chip = |e: &Option<Eeprom>| e.as_ref().map(Eeprom::chip);
         if chip(eeprom) != chip(&self.eeprom) || eeprom.as_ref().is_some_and(|e| !e.is_consistent()) {
             return Err(MapperError::StateMismatch);
@@ -403,6 +511,7 @@ impl Bandai {
         self.chr.restore(chr_ram.as_ref())?;
         self.s = state.clone();
         self.eeprom.clone_from(eeprom);
+        self.wram_enabled = wram_enabled;
         self.update_chr();
         Ok(())
     }

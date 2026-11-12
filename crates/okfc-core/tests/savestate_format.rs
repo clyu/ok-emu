@@ -62,6 +62,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (119, 8214, 0xf5729b6ea6197dc4), // Mmc3
     (140, 4, 0xad002ab9f9463bec),    // Gxrom
     (152, 3, 0x97dda418d7ff1269),    // Bandai74161
+    (153, 18, 0xb01d5ff71b94dac4),   // BandaiWram
     (154, 12, 0x0f67cc759ec2ed5b),   // Namco3453
     (155, 8, 0x5ff5653912c2808a),    // Mmc1
     (159, 157, 0x796b0c9f9473b317),  // Bandai

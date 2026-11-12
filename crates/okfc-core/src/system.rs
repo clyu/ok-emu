@@ -760,6 +760,11 @@ impl Nes {
             board_view: mapper.board_view_size(),
         })?;
         arena.region_load(Region::PrgRom, &cart.prg_rom);
+        // A new cartridge's battery RAM, until a save file replaces it.
+        let fill = mapper.new_battery_prg_ram_fill();
+        for i in battery_ram.clone() {
+            arena.region_write(Region::PrgRam, i, fill);
+        }
         let region = config.region.unwrap_or_else(|| ConsoleRegion::from_timing(cart.header.timing));
         let timing = region.params();
         let half = timing.cpu_divider / 2;

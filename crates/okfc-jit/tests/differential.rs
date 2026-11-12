@@ -357,6 +357,15 @@ fn bandai_cart(prg: &[u8], mapper: u8, submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 153 image (the LZ93D50 with 8 KiB of battery-backed WRAM) of 512 KiB of
+/// PRG-ROM, with 8 KiB of CHR-RAM.
+fn bandai153_cart(prg: &[u8]) -> Cartridge {
+    assert_eq!(prg.len(), 0x80000);
+    let mut img = vec![b'N', b'E', b'S', 0x1A, 32, 0, 0x92, 0x98, 0, 0, 0x70, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A Namco 163 (mapper 19) image with 64 KiB of patterned CHR-ROM and battery-backed 8 KiB
 /// PRG-RAM: NES 2.0 with `submapper` (2 without expansion sound, 5 loud), or iNES 1.0 for 0.
 fn namco163_cart(prg: &[u8], submapper: u8) -> Cartridge {
@@ -3611,6 +3620,95 @@ fn zz_switches_replace_the_running_code() {
     assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
 }
 
+/// Mapper 153 switches the 256 KiB half of PRG-ROM, at $8000 and $C000 at once, under compiled
+/// code: each 16 KiB bank has its own code at $8000 that counts where it runs, switches its own
+/// bank within the half through a fastmem store to $8008, switches the half through a store to
+/// $8000 and counts where it went on, then enables or disables the WRAM by turns and increments
+/// $6000. The NMI handler, in the last bank of both halves, switches the half under itself and
+/// under the code it interrupted, and the mirroring.
+#[test]
+fn bandai153_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 32;
+    let mut prg = vec![0xEA; BANKS * 0x4000];
+    for (b, bank) in prg.chunks_mut(0x4000).enumerate() {
+        let b = b as u8;
+        #[rustfmt::skip]
+        let own = [
+            0xEE, b, 0x03,                // 8000 INC $0300+b
+            0xA5, 0x10, 0x18, 0x69, 0x05, // 8003 LDA $10 CLC ADC #$05
+            0x29, 0x0F, 0x85, 0x10,       // 8008 AND #$0F STA $10  ; bank 0-15 of the half
+            0x91, 0xF0,                   // 800C STA ($F0),Y        ; switch $8000
+            0xEE, 0x40 + b, 0x03,         // 800E INC $0340+b (in the new bank)
+            0xA5, 0x11, 0x49, 0x01, 0x85, 0x11, // 8011 LDA $11 EOR #$01 STA $11
+            0x8D, 0x00, 0x80,             // 8017 STA $8000          ; the half: bit 0 of $11
+            0xEE, 0x80 + b, 0x03,         // 801A INC $0380+b (in the other half)
+            0x0A, 0x0A, 0x0A, 0x0A, 0x0A, // 801D ASL x5             ; $20 or 0
+            0x8D, 0x0D, 0x80,             // 8022 STA $800D          ; WRAM on or off
+            0xEE, 0x00, 0x60,             // 8025 INC $6000          ; counts while it is on
+            0xAD, 0x01, 0x60, 0x8D, 0x00, 0x05, // 8028 LDA $6001 STA $0500
+            0x4C, 0x00, 0x80,             // 802E JMP $8000
+        ];
+        bank[..own.len()].copy_from_slice(&own);
+    }
+    // In the last bank of each half, after its own code: $C000 shows it, but that only runs at
+    // $8000.
+    #[rustfmt::skip]
+    let code = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA9, 0x08, 0x85, 0xF0, 0xA9, 0x80, 0x85, 0xF1, // ($F0) -> $8008
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0xA0, 0x00,                   // LDY #$00
+        0x4C, 0x00, 0x80,             // JMP $8000
+    ];
+    let nmi = 0xC100 + code.len() as u16;
+    let marker = code.len() + 14;
+    let mut code = code;
+    #[rustfmt::skip]
+    code.extend([
+        0x48,                         // PHA
+        0xEE, 0x00, 0x04,             // INC $0400
+        0xA5, 0x11, 0x49, 0x01, 0x85, 0x11, // LDA $11 EOR #$01 STA $11
+        0x8D, 0x00, 0x80,             // STA $8000 ; the half, under this code
+        0xEE, 0x10, 0x04,             // INC $0410+half (in the new half's last bank)
+        0x8D, 0x09, 0x80,             // STA $8009 ; mirroring
+        0x68,                         // PLA
+    ]);
+    let rti = 0xC100 + code.len() as u16;
+    code.push(0x40);
+    let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+    for half in 0..2 {
+        let fixed = (half * BANKS / 2 + BANKS / 2 - 1) * 0x4000;
+        prg[fixed + 0x100..][..code.len()].copy_from_slice(&code);
+        prg[fixed + 0x100 + marker] = 0x10 + half as u8;
+        prg[fixed + 0x3FFA..fixed + 0x4000].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xC1, rti_lo, rti_hi]);
+    }
+    let cart = bandai153_cart(&prg);
+    let what = "mapper 153 switches under running code";
+
+    // The program does what it says: the loop ran in, and switched to, banks of both halves,
+    // the NMI handler went on in either half, and the WRAM counted while it was on.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..10 {
+        nes.run_frame();
+    }
+    let counted = |base: u16, b: u16| nes.bus.peek(base + b) != 0;
+    for base in [0x0300, 0x0340, 0x0380] {
+        let ran = |half: u16| (16 * half..16 * half + 16).filter(|&b| counted(base, b)).count();
+        assert!(ran(0) >= 4 && ran(1) >= 4, "{what}: ${base:04X}: {} and {} banks", ran(0), ran(1));
+    }
+    assert!(counted(0x0410, 0) && counted(0x0410, 1), "{what}: NMIs in both halves");
+    assert!(nes.bus.peek(0x6000) != 0, "{what}: WRAM");
+
+    let s = lockstep(&cart, 120, |_| 0, what);
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
+}
+
 /// Mappers 70 and 152 switch the bank at $8000 together with the CHR bank (and on 152 the
 /// one-screen page): each bank has its own code at $8000 (counting where it runs) that switches
 /// its own bank through a fastmem store (`STA ($F0),Y`) and then through a static store, and
@@ -4347,14 +4445,15 @@ proptest! {
         lockstep(&mmc5_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC5 program");
     }
 
-    /// Random programs on a 64 KiB Bandai FCG board (mapper 16, or 159 with the X24C01):
-    /// stray writes switch banks and the mirroring, drive the EEPROM and program the CPU-cycle
-    /// IRQ.
+    /// Random programs on a 64 KiB Bandai FCG board (mapper 16, or 159 with the X24C01), or
+    /// on mapper 153, whose halves of PRG-ROM hold the program repeated and the program
+    /// rotated by 8 KiB: stray writes switch banks, halves and the mirroring, drive the EEPROM
+    /// or the WRAM enable and program the CPU-cycle IRQ.
     #[test]
     fn random_bandai_programs_match_interpreter(
         mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
         reset in 0xC000u16..0xFFF0,
-        (mapper, submapper) in prop_oneof![Just((16u8, 0u8)), Just((16, 4)), Just((16, 5)), Just((159, 0))],
+        (mapper, submapper) in prop_oneof![Just((16u8, 0u8)), Just((16, 4)), Just((16, 5)), Just((159, 0)), Just((153, 0))],
     ) {
         if !Jit::supported() {
             return Ok(());
@@ -4367,7 +4466,14 @@ proptest! {
         }
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
-        lockstep(&bandai_cart(&prg, mapper, submapper), 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
+        let cart = if mapper == 153 {
+            let rotated = prg[0x2000..].iter().chain(&prg[..0x2000]);
+            let halves: Vec<u8> = prg.iter().cycle().take(0x40000).chain(rotated.cycle().take(0x40000)).copied().collect();
+            bandai153_cart(&halves)
+        } else {
+            bandai_cart(&prg, mapper, submapper)
+        };
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
     }
 
     /// Random programs on a 64 KiB Namco 163 board: stray writes switch PRG and CHR banks and

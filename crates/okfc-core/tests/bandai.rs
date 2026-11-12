@@ -1,7 +1,7 @@
 //! Mapper 16 (Bandai FCG-1/2, LZ93D50): banking, register ranges per submapper, mirroring,
 //! the CPU-cycle IRQ counter (its exact timing, and the lazy counting against a counter
 //! clocked in every cycle), the 24C02 EEPROM as battery data, and save states; mapper 159,
-//! the LZ93D50 with an X24C01 EEPROM.
+//! the LZ93D50 with an X24C01 EEPROM; mapper 153, the LZ93D50 with WRAM and an outer PRG bank.
 
 use std::collections::HashMap;
 
@@ -27,6 +27,8 @@ enum Board {
     Lz93d50 { eeprom: bool },
     /// NES 2.0 mapper 159, with 128 bytes of PRG-NVRAM (the X24C01).
     X24c01,
+    /// NES 2.0 mapper 153, with 8 KiB of PRG-NVRAM (the WRAM) and 8 KiB of CHR-RAM.
+    Wram,
 }
 
 impl Board {
@@ -47,11 +49,16 @@ fn image(board: Board, prg: &[u8]) -> Vec<u8> {
         Board::Lz93d50 { eeprom: true } => (0x03, 0x18, 5, 0x20),
         // Mapper $9F; 64 << 1 = 128 bytes of PRG-NVRAM.
         Board::X24c01 => (0xF3, 0x98, 0, 0x10),
+        // Mapper $99; 64 << 7 = 8 KiB of PRG-NVRAM.
+        Board::Wram => (0x93, 0x98, 0, 0x70),
     };
-    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, (CHR_BANKS / 8) as u8, flags6, flags7];
-    img.extend_from_slice(&[sub << 4, 0, nvram, 0, 0, 0, 0, 0]);
+    let chr_rom_banks = if board == Board::Wram { 0 } else { CHR_BANKS };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, (chr_rom_banks / 8) as u8, flags6, flags7];
+    // 64 << 7 = 8 KiB of CHR-RAM without CHR-ROM.
+    let chr_ram = if chr_rom_banks == 0 { 0x07 } else { 0 };
+    img.extend_from_slice(&[sub << 4, 0, nvram, chr_ram, 0, 0, 0, 0]);
     img.extend_from_slice(prg);
-    for bank in 0..CHR_BANKS {
+    for bank in 0..chr_rom_banks {
         img.push(bank as u8);
         img.extend((1..0x400u32).map(|i| (i.wrapping_mul(37) ^ (i >> 3) ^ (bank as u32 * 11)) as u8));
     }
@@ -432,10 +439,14 @@ fn irq_program(board: Board, latch: u16, reload: u8, flags: u8) -> Cartridge {
 /// The board state with the counter as of now: the cycle up to which it was last clocked
 /// depends on how often it was brought up to date, which the program cannot see.
 fn board_view(nes: &Nes) -> String {
-    let MapperSnapshot::Bandai { mut state, eeprom, .. } = nes.bus.mapper.snapshot() else { panic!() };
+    let (mut state, rest) = match nes.bus.mapper.snapshot() {
+        MapperSnapshot::Bandai { state, eeprom, .. } => (state, format!("{eeprom:?}")),
+        MapperSnapshot::BandaiWram { state, wram_enabled, .. } => (state, format!("WRAM {wram_enabled}")),
+        s => panic!("{s:?}"),
+    };
     state.irq_counter = board(nes).irq_counter_at(nes.cycles());
     state.irq_synced = 0;
-    format!("{state:?} {eeprom:?}")
+    format!("{state:?} {rest}")
 }
 
 /// Run `cart` with lazy counting and with the counter (and the PPU) caught up in every cycle;
@@ -444,6 +455,12 @@ fn compare_with_lockstep(cart: &Cartridge, frames: u64, what: &str) -> bool {
     let mut lazy = Nes::new(cart).unwrap();
     let mut slow = Nes::new(cart).unwrap();
     slow.bus.set_ppu_lockstep(true);
+    // Tiles in the CHR-RAM of mapper 153 (CHR-ROM ignores the writes).
+    for nes in [&mut lazy, &mut slow] {
+        for addr in 0..0x2000u16 {
+            nes.bus.mapper.ppu_write(addr, (addr.wrapping_mul(37) ^ addr >> 4) as u8);
+        }
+    }
     let mut irqs = false;
     for frame in 0..frames {
         lazy.run_frame();
@@ -471,6 +488,8 @@ fn lazy_counter_matches_one_clocked_every_cycle() {
         ("FCG runs on", Board::Fcg, 700, 0, RUN_ON | CHR),
         ("iNES", Board::Ines, 4000, 200, REARM | CHR | EEPROM),
         ("mapper 159", Board::X24c01, 2500, 0, REARM | CHR | PRG | EEPROM),
+        // 128 KiB of PRG-ROM: the IRQ handler's writes to $x0 select no other half.
+        ("mapper 153", Board::Wram, 3000, 200, REARM | CHR | PRG | EEPROM),
     ];
     for &(what, b, latch, reload, flags) in variants {
         assert!(compare_with_lockstep(&irq_program(b, latch, reload, flags), 8, what), "{what}: no IRQs");
@@ -709,4 +728,161 @@ fn mapper_159_headers_and_states() {
     assert!(x24c01.restore(&c24c02.snapshot()).is_err());
     assert!(c24c02.restore(&x24c01.snapshot()).is_err());
     assert!(x24c01.restore(&x24c01.snapshot()).is_ok());
+}
+
+// ---------------------------------------------------------------------- mapper 153
+
+/// 16 KiB PRG banks of the mapper 153 test board (512 KiB, as on Famicom Jump II).
+const WRAM_PRG_BANKS: usize = 32;
+
+/// Mapper 153 image: [`idle_prg`] for 512 KiB, with the idle loop and vectors in the last bank
+/// of both halves.
+fn wram_console() -> Nes {
+    let mut prg = vec![0xEA; WRAM_PRG_BANKS * 0x4000];
+    for b in 0..WRAM_PRG_BANKS {
+        prg[b * 0x4000] = b as u8;
+    }
+    for last in [15 * 0x4000, 31 * 0x4000] {
+        prg[last + 1..last + 4].copy_from_slice(&[0x4C, 0x01, 0xC0]); // $C001: JMP $C001
+        prg[last + 0x3FFA..last + 0x4000].copy_from_slice(&[0x01, 0xC0, 0x01, 0xC0, 0x01, 0xC0]);
+    }
+    Nes::new(&Cartridge::from_bytes(&image(Board::Wram, &prg)).unwrap()).unwrap()
+}
+
+#[test]
+fn mapper_153_switches_the_half_of_prg_rom_with_x0() {
+    let mut nes = wram_console();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (153, "Bandai LZ93D50 (WRAM)"));
+    assert_eq!(prg_windows(&nes), [0, 15], "power-on: bank 0, then the last bank of the first half");
+    write(&mut nes, 0x8008, 3);
+    assert_eq!(prg_windows(&nes), [3, 15]);
+    // Bit 0 of $x0 is PRG A18, for both windows; the other bits do nothing.
+    write(&mut nes, 0x8000, 0xFF);
+    assert_eq!(prg_windows(&nes), [19, 31]);
+    assert_eq!(nes.bus.read_access(0xC000), 31, "fastmem view follows the switch");
+    write(&mut nes, 0x8008, 0x1E);
+    assert_eq!(prg_windows(&nes), [30, 31], "four bits of $x8 select the bank in the half");
+    write(&mut nes, 0xFFF0, 0xFE);
+    assert_eq!(prg_windows(&nes), [14, 15], "the registers repeat every 16 bytes");
+    // $x1-$x7 do not reach PRG A18 here, nor the PPU: the CHR-RAM is not banked.
+    for r in 1..8 {
+        write(&mut nes, 0x8000 + r, 1);
+    }
+    assert_eq!(prg_windows(&nes), [14, 15]);
+    for addr in [0x8000u16, 0x8003, 0x8007, 0xBFF4] {
+        assert!(!nes.bus.mapper.write_reaches_ppu(addr, 1), "${addr:04X}");
+    }
+    assert!(nes.bus.mapper.write_reaches_ppu(0x8009, 1));
+    for w in 0..8u16 {
+        nes.bus.mapper.ppu_write(w * 0x400, 0x40 + w as u8);
+    }
+    assert_eq!(chr_windows(&nes), [0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]);
+    let view = nes.bus.mapper.chr_view();
+    for addr in 0..0x2000u16 {
+        assert_eq!(view.read(addr), nes.bus.mapper.ppu_peek(addr), "${addr:04X}");
+    }
+    // The registers are at $8000-$FFFF only; the IRQ counter is latched.
+    write(&mut nes, 0x6008, 5);
+    write(&mut nes, 0x6000, 1);
+    assert_eq!(prg_windows(&nes), [14, 15]);
+    write(&mut nes, 0x800B, 10);
+    write(&mut nes, 0x800A, 1);
+    assert_eq!(cycles_until_irq(&mut nes, 100), Some(12));
+    write(&mut nes, 0x8009, 1);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+}
+
+#[test]
+fn mapper_153_wram_follows_bit_5_of_xd() {
+    let mut nes = wram_console();
+    assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0x2000);
+    // Disabled at power-on: open bus, writes ignored. The chip drives no bit of the reads.
+    nes.bus.open_bus = 0xA5;
+    assert_eq!(nes.bus.read_access(0x6000), 0xA5);
+    write(&mut nes, 0x6000, 0x12);
+    write(&mut nes, 0x800D, 0xDF);
+    nes.bus.open_bus = 0xFF;
+    assert_eq!(nes.bus.read_access(0x7FFF), 0xFF, "bit 5 clear: still disabled");
+    write(&mut nes, 0xC00D, 0x20);
+    assert_eq!(nes.bus.read_access(0x6000), 0xFF, "the write while disabled did not reach the RAM");
+    write(&mut nes, 0x6000, 0x12);
+    write(&mut nes, 0x7FFF, 0x34);
+    assert_eq!((nes.bus.read_access(0x6000), nes.bus.read_access(0x7FFF)), (0x12, 0x34));
+    // Disabled again, the RAM keeps its contents (and the debugger sees them).
+    write(&mut nes, 0x800D, 0);
+    nes.bus.open_bus = 0x5A;
+    assert_eq!(nes.bus.read_access(0x6000), 0x5A);
+    assert_eq!(nes.bus.peek(0x7FFF), 0x34);
+    assert!(board(&nes).eeprom().is_none());
+
+    // The WRAM is the battery data, all $FF on a new cartridge; a power cycle keeps it and
+    // disables the RAM.
+    let mut expected = vec![0xFF; 0x2000];
+    [expected[0], expected[0x1FFF]] = [0x12, 0x34];
+    assert_eq!(nes.battery_ram(), expected);
+    write(&mut nes, 0x800D, 0x20);
+    nes.power_on();
+    assert_eq!(nes.battery_ram(), expected, "power cycle");
+    assert_eq!(board(&nes).wram_enabled(), Some(false));
+    nes.bus.open_bus = 0x5A;
+    assert_eq!(nes.bus.read_access(0x6000), 0x5A);
+    nes.load_battery_ram(&[0x77; 0x3000]);
+    assert_eq!(nes.battery_ram(), vec![0x77; 0x2000], "bytes past the WRAM are ignored");
+}
+
+#[test]
+fn mapper_153_save_states() {
+    let mut nes = wram_console();
+    write(&mut nes, 0x800D, 0x20);
+    write(&mut nes, 0x8000, 1);
+    write(&mut nes, 0x8008, 6);
+    write(&mut nes, 0x6123, 0x99);
+    let state = nes.save_state();
+    let MapperSnapshot::BandaiWram { wram_enabled: true, chr_ram: Some(_), .. } = nes.bus.mapper.snapshot() else {
+        panic!("{:?}", nes.bus.mapper.snapshot());
+    };
+    write(&mut nes, 0x800D, 0);
+    write(&mut nes, 0x8000, 0);
+    write(&mut nes, 0x6123, 0);
+    nes.load_state(&state).unwrap();
+    assert_eq!(prg_windows(&nes), [22, 31]);
+    assert_eq!(nes.bus.read_access(0x6123), 0x99, "enabled, with its contents");
+    // A mapper 16 board's state does not load into mapper 153, nor the reverse.
+    let mut lz93d50 = Mapper::new(&Cartridge::from_bytes(&image(Board::Ines, &idle_prg())).unwrap()).unwrap();
+    assert!(nes.bus.mapper.restore(&lz93d50.snapshot()).is_err());
+    assert!(lz93d50.restore(&nes.bus.mapper.snapshot()).is_err());
+}
+
+#[test]
+fn mapper_153_headers() {
+    let base = image(Board::Wram, &vec![0; WRAM_PRG_BANKS * 0x4000]);
+    let cart = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut img = base.clone();
+        edit(&mut img);
+        Nes::new(&Cartridge::from_bytes(&img).unwrap())
+    };
+    assert!(cart(&|_| ()).is_ok());
+    // NES 2.0 gives the WRAM as 8 KiB of PRG-NVRAM.
+    for nvram in [0x00u8, 0x60, 0x80, 0x07, 0x77] {
+        assert!(cart(&|img| img[10] = nvram).is_err(), "PRG-RAM {nvram:02X}");
+    }
+    // iNES 1.0 headers do not give the size; the WRAM is battery data with the battery flag.
+    for (flags6, battery) in [(0x93u8, 0x2000), (0x91, 0)] {
+        let nes = cart(&|img| {
+            [img[6], img[7], img[10], img[11]] = [flags6, 0x90, 0, 0];
+            img[8] = 4;
+        })
+        .unwrap();
+        assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0x2000, "iNES {flags6:02X}");
+        assert_eq!(nes.battery_ram().len(), battery, "iNES {flags6:02X}");
+    }
+    // At most 512 KiB of PRG-ROM; 8 KiB of CHR memory.
+    assert!(
+        cart(&|img| {
+            img[4] = 64;
+            img.extend(vec![0; 0x80000]);
+        })
+        .is_err()
+    );
+    assert!(cart(&|img| img[11] = 0x08).is_err(), "16 KiB of CHR-RAM");
 }
