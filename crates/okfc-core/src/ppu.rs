@@ -2516,7 +2516,7 @@ impl Ppu {
                     // The palette answers from inside the PPU, while the buffer takes what the
                     // cartridge puts on the bus at $3Fxx: on most boards the nametable at
                     // $2Fxx, but boards that decode PPU A12 (TxSROM, mappers 95 and 207) can
-                    // map another one there.
+                    // map another one there, and on mapper 77 nothing answers.
                     self.read_buffer = self.nt_read(mapper, addr);
                     ((self.palette[palette_index(addr)] & 0x3F) | (self.latch() & 0xC0), 0x3F)
                 } else {

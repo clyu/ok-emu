@@ -97,6 +97,7 @@ pub mod h3001;
 pub mod irem74161;
 pub mod j87;
 pub mod jf17;
+pub mod lrog017;
 pub mod mmc1;
 pub mod mmc2;
 pub mod mmc3;
@@ -144,6 +145,7 @@ pub use h3001::H3001;
 pub use irem74161::Irem74161;
 pub use j87::J87;
 pub use jf17::Jf17;
+pub use lrog017::Lrog017;
 pub use mmc1::Mmc1;
 pub use mmc2::Mmc2;
 pub use mmc3::Mmc3;
@@ -277,6 +279,7 @@ pub enum MapperSnapshot {
     Zz { state: mmc3::Mmc3State, block: u8, chr_ram: Option<Vec<u8>> },
     BandaiWram { state: bandai::BandaiState, wram_enabled: bool, chr_ram: Option<Vec<u8>> },
     Jf17 { state: jf17::Jf17State, chr_ram: Option<Vec<u8>> },
+    Lrog017 { state: lrog017::Lrog017State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -328,7 +331,8 @@ pub enum Nametable {
     /// A 1 KiB page of the PPU's nametable RAM: CIRAM page 0 or 1, or pages 2-3 that
     /// four-screen boards add.
     Ciram(u8),
-    /// Memory of the board ([`Mapper::nt_read`], [`Mapper::nt_write`]).
+    /// Memory of the board ([`Mapper::nt_read`], [`Mapper::nt_write`]), or on mapper 77 none:
+    /// $3000-$3FFF reads as open bus there.
     Board,
 }
 
@@ -451,6 +455,7 @@ pub enum Mapper {
     Sunsoft3(Sunsoft3),
     NesEvent(NesEvent),
     Jf17(Jf17),
+    Lrog017(Lrog017),
 }
 
 macro_rules! dispatch {
@@ -490,6 +495,7 @@ macro_rules! dispatch {
             Mapper::Sunsoft3($m) => $body,
             Mapper::NesEvent($m) => $body,
             Mapper::Jf17($m) => $body,
+            Mapper::Lrog017($m) => $body,
         }
     };
 }
@@ -524,6 +530,7 @@ impl Mapper {
             72 | 92 => Ok(Mapper::Jf17(Jf17::new(cart)?)),
             73 => Ok(Mapper::Vrc3(Vrc3::new(cart)?)),
             75 => Ok(Mapper::Vrc1(Vrc1::new(cart)?)),
+            77 => Ok(Mapper::Lrog017(Lrog017::new(cart)?)),
             78 => Ok(Mapper::Irem74161(Irem74161::new(cart)?)),
             80 | 207 => Ok(Mapper::X1005(X1005::new(cart)?)),
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
@@ -574,8 +581,8 @@ impl Mapper {
     /// Size of the PRG-RAM region in bytes, given the header's total. Boards whose RAM the
     /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
     /// boards the header's PRG-NVRAM is the EEPROM, and on the Taito X1-005 and the MMC6 the RAM
-    /// inside the chip, and there is no PRG-RAM. The Namco 340, NES-QJ, PAL-ZZ and mappers 87,
-    /// 140 and 184 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// inside the chip, and there is no PRG-RAM. The Namco 340, NES-QJ, PAL-ZZ and mappers 77,
+    /// 87, 140 and 184 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
     /// Mapper 153 always has its 8 KiB of WRAM.
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {
@@ -587,6 +594,7 @@ impl Mapper {
             Mapper::J87(m) => m.prg_ram_size(),
             Mapper::Gxrom(m) => m.prg_ram_size(),
             Mapper::Sunsoft1(m) => m.prg_ram_size(),
+            Mapper::Lrog017(m) => m.prg_ram_size(),
             _ => header_total,
         }
     }
@@ -701,7 +709,8 @@ impl Mapper {
 
     /// Where nametable `table` lives: `table` is 0-3, or the PPU address shifted right by 10,
     /// of which most boards decode only bits 0-1. TxSROM boards (mapper 118) and mappers 95 and
-    /// 207 also decode bit 2, PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF.
+    /// 207 also decode bit 2, PPU A12, which sets $3000-$3EFF apart from $2000-$2EFF; so does
+    /// mapper 77, where nothing answers there ([`Nametable::Board`]).
     #[inline]
     pub fn nametable(&self, table: u16) -> Nametable {
         match self {
@@ -712,6 +721,7 @@ impl Mapper {
             Mapper::Sunsoft4(m) => m.nametable(table),
             Mapper::X1005(m) => m.nametable(table),
             Mapper::Namco108(m) => m.nametable(table),
+            Mapper::Lrog017(m) => m.nametable(table),
             _ => ciram_nametable(self.mirroring(), table),
         }
     }
@@ -747,13 +757,14 @@ impl Mapper {
         }
     }
 
-    /// Read of a nametable byte ($2000-$2FFF) that [`Mapper::nametable`] says the board holds.
+    /// Read of a nametable byte ($2000-$3FFF) that [`Mapper::nametable`] says the board holds.
     pub fn nt_read(&self, addr: u16) -> u8 {
         match self {
             Mapper::Mmc5(m) => m.nt_read(addr),
             Mapper::Namco163(m) => m.nt_read(addr),
             Mapper::Vrc6(m) => m.nt_read(addr),
             Mapper::Sunsoft4(m) => m.nt_read(addr),
+            Mapper::Lrog017(m) => m.nt_read(addr),
             _ => 0,
         }
     }
@@ -812,6 +823,7 @@ impl Mapper {
             Mapper::Sunsoft3(m) => m.write_reaches_ppu(addr),
             Mapper::NesEvent(m) => m.write_reaches_ppu(addr, value),
             Mapper::Jf17(m) => m.write_reaches_ppu(addr, value),
+            Mapper::Lrog017(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }
@@ -1082,7 +1094,7 @@ impl Mapper {
             Mapper::Mmc3(m) if m.is_mmc6() => 0..0,
             // These have no PRG-RAM ([`Mapper::prg_ram_size`]).
             Mapper::Namco175(m) if m.is_340() => 0..0,
-            Mapper::J87(_) | Mapper::Sunsoft1(_) => 0..0,
+            Mapper::J87(_) | Mapper::Sunsoft1(_) | Mapper::Lrog017(_) => 0..0,
             Mapper::Mmc3(m) if m.is_multicart() => 0..0,
             Mapper::Gxrom(m) if m.prg_ram_size() == 0 => 0..0,
             // These boards have a single RAM chip (at most 8 KiB).

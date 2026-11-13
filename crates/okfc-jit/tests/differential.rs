@@ -534,6 +534,15 @@ fn jf17_cart(prg: &[u8], mapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Irem LROG017 (mapper 77) image with 32 KiB of patterned CHR-ROM (sixteen 2 KiB
+/// banks), four-screen nametables and 8 KiB of CHR-RAM, like Napoleon Senki's.
+fn lrog017_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 4, 0xD8, 0x48, 0, 0, 0, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x8000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 11) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 Jaleco SS88006 (mapper 18) image with 128 KiB of patterned CHR-ROM, like the
 /// games, and battery-backed 8 KiB PRG-RAM if `ram`, like Jajamaru Gekimaden.
 fn ss88006_cart(prg: &[u8], ram: bool) -> Cartridge {
@@ -3911,6 +3920,91 @@ fn jf17_strobes_replace_the_running_code() {
     }
 }
 
+/// Mapper 77 switches all of $8000-$FFFF with its latch's low nibble and the CHR-ROM bank at
+/// PPU $0000 with the high one: each bank has its own code at $C000 (counting where it runs)
+/// that switches through a fastmem store (`STA ($F2),Y`) and then through a static store, and
+/// the NMI handler switches under whatever code it interrupted. The background is on, so the
+/// CHR switches show. The board always has bus conflicts: the values come from a table at
+/// $FF00 that holds each one.
+#[test]
+fn lrog017_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 4;
+    let mut prg = vec![0xEA; BANKS * 0x8000];
+    #[rustfmt::skip]
+    let mut common = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA9, 0x00, 0x85, 0xF0, 0x85, 0xF2, // LDA #$00 / STA $F0 / STA $F2
+        0xA9, 0xFF, 0x85, 0xF1, 0x85, 0xF3, // LDA #$FF / STA $F1 / STA $F3 ; both -> $FF00
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        common.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    #[rustfmt::skip]
+    common.extend([
+        0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+        0xA0, 0x10, 0xA2, 0x00, // LDY #16 LDX #0
+        0x8A, 0x8D, 0x07, 0x20, // TXA STA $2007       ; the four nametables
+        0xE8, 0xD0, 0xF9, // INX BNE
+        0x88, 0xD0, 0xF6, // DEY BNE
+        0xA9, 0x00, 0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20, // scroll 0, 0
+        0xA9, 0x80, 0x8D, 0x00, 0x20, // LDA #$80 / STA $2000 ; NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0xA0, 0x00, // LDY #$00
+        0x4C, 0x00, 0xC0, // JMP $C000
+    ]);
+    let nmi = 0xE000 + common.len() as u16;
+    #[rustfmt::skip]
+    common.extend([
+        0x48, // PHA
+        0xEE, 0x00, 0x04, // INC $0400
+        0xA9, 0x52, 0x8D, 0x52, 0xFF, // LDA #$52 / STA $FF52 ; PRG bank 2, CHR bank 5
+        0x68, // PLA
+    ]);
+    let rti = 0xE000 + common.len() as u16;
+    common.push(0x40);
+    for (b, bank) in prg.chunks_mut(0x8000).enumerate() {
+        let b = b as u8;
+        #[rustfmt::skip]
+        let own = [
+            0xEE, b, 0x03, // C000 INC $0300+b
+            0x98, 0x18, 0x69, 0x1D, 0x29, 0xF3, 0xA8, // C003 TYA CLC ADC #$1D AND #$F3 TAY
+            0xB1, 0xF0, // C00A LDA ($F0),Y
+            0x91, 0xF2, // C00C STA ($F2),Y        ; PRG bank Y & 3, CHR bank Y >> 4
+            0xEE, 0x10 + b, 0x03, // C00E INC $0310+b (in the new bank)
+            0xA9, 0x01, 0x8D, 0x01, 0xFF, // C011 LDA #$01 / STA $FF01 ; PRG bank 1, CHR bank 0
+            0xEE, 0x20 + b, 0x03, // C016 INC $0320+b (bank 1's code)
+            0x4C, 0x00, 0xC0, // C019 JMP $C000
+        ];
+        bank[0x4000..][..own.len()].copy_from_slice(&own);
+        bank[0x6000..][..common.len()].copy_from_slice(&common);
+        for n in 0..0xFAu8 {
+            bank[0x7F00 + usize::from(n)] = n;
+        }
+        let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+        bank[0x7FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE0, rti_lo, rti_hi]);
+    }
+    let cart = lrog017_cart(&prg);
+    // The program does what it says: after the first round, the loop starts in bank 1 or
+    // (after an NMI) bank 2, and every bank was switched to.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    let counts: Vec<u8> = (0..BANKS as u16).map(|b| nes.bus.peek(0x0300 + b)).collect();
+    assert_eq!((counts[0], counts[3]), (1, 0), "loop starts: {counts:?}");
+    assert!((0..BANKS as u16).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
+    assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
+
+    let s = lockstep(&cart, 120, |_| 0, "mapper 77 switches under running code");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
 /// A program that copies `routine` to RAM at `at`, sets S to `s` and runs the routine with
 /// X = 0. The routine ends with JMP $9000, where X is stored to $0300.
 fn ram_routine_cart(at: u16, s: u8, routine: &[u8]) -> Cartridge {
@@ -5064,6 +5158,29 @@ proptest! {
         prg[0x3FFC] = reset as u8;
         prg[0x3FFD] = (reset >> 8) as u8;
         lockstep(&jf17_cart(&prg, 92), 4, |f| (f as u8).wrapping_mul(37), "random mapper 92 program");
+    }
+
+    /// Random programs on a 128 KiB mapper 77 board with 32 KiB of CHR-ROM: stray writes to
+    /// $8000-$FFFF, ANDed with the ROM byte, replace all of the running code and switch the
+    /// CHR-ROM bank while the PPU renders.
+    #[test]
+    fn random_lrog017_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        // The reset vector of bank 0, which comes up at $8000.
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        lockstep(&lrog017_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random mapper 77 program");
     }
 
     /// Random programs copied into RAM and executed there (self-checking blocks, mirrors).
