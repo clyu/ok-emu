@@ -2513,7 +2513,11 @@ impl Ppu {
                 let addr = self.v & 0x3FFF;
                 self.bus_follows_v(mapper);
                 let r = if addr >= 0x3F00 {
-                    self.read_buffer = self.read_vram(mapper, addr - 0x1000);
+                    // The palette answers from inside the PPU, while the buffer takes what the
+                    // cartridge puts on the bus at $3Fxx: on most boards the nametable at
+                    // $2Fxx, but boards that decode PPU A12 (TxSROM, mappers 95 and 207) can
+                    // map another one there.
+                    self.read_buffer = self.nt_read(mapper, addr);
                     ((self.palette[palette_index(addr)] & 0x3F) | (self.latch() & 0xC0), 0x3F)
                 } else {
                     let r = self.read_buffer;

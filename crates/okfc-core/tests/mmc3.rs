@@ -715,6 +715,19 @@ fn txsrom_ppudata_reaches_the_selected_page() {
     let peek = |addr| ppu.peek_vram(&nes.bus.mapper, addr);
     assert_eq!((peek(0x2410), peek(0x2810), peek(0x2420), peek(0x2820)), (0x22, 0x11, 0x00, 0x33));
     assert_eq!(peek(0x3010), 0x11, "$3000 shows page 1 like $2800");
+
+    // A palette read fills the buffer with the byte the board shows at $3Fxx itself: R5
+    // selects page 0 for $3C00-$3FFF, where $2C00-$2FFF shows page 1 through R1.
+    poke(&mut nes, 0x2F10, 0x44);
+    poke(&mut nes, 0x2310, 0x55);
+    set_bank(&mut nes, 0, 5, 0x00);
+    write(&mut nes, 0x2006, 0x3F);
+    write(&mut nes, 0x2006, 0x10);
+    nes.bus.read_access(0x2007);
+    // The next read below the palette returns the buffer.
+    write(&mut nes, 0x2006, 0x20);
+    write(&mut nes, 0x2006, 0x00);
+    assert_eq!(nes.bus.read_access(0x2007), 0x55, "buffer from $3F10 (page 0), not $2F10 (page 1)");
 }
 
 #[test]
