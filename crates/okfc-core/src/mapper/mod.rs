@@ -521,7 +521,7 @@ impl Mapper {
             68 => Ok(Mapper::Sunsoft4(Sunsoft4::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
             70 | 152 => Ok(Mapper::Bandai74161(Bandai74161::new(cart)?)),
-            72 => Ok(Mapper::Jf17(Jf17::new(cart)?)),
+            72 | 92 => Ok(Mapper::Jf17(Jf17::new(cart)?)),
             73 => Ok(Mapper::Vrc3(Vrc3::new(cart)?)),
             75 => Ok(Mapper::Vrc1(Vrc1::new(cart)?)),
             78 => Ok(Mapper::Irem74161(Irem74161::new(cart)?)),
