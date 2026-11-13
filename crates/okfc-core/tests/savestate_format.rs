@@ -47,6 +47,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (68, 11, 0xe07d02857069e310),    // Sunsoft4
     (69, 51, 0x9ce6b7f30192bbbe),    // Fme7
     (70, 3, 0x97dda418d7ff1269),     // Bandai74161
+    (72, 5, 0xa7a820b2e86a85a4),     // Jf17
     (73, 8, 0x43addb5f5ec6ac6a),     // Vrc3
     (75, 8, 0x987468c2d70edbd5),     // Vrc1
     (76, 11, 0x8ab6aae5f6f6703e),    // Namco108
