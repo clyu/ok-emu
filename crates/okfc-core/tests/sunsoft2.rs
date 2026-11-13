@@ -1,10 +1,11 @@
-//! Mapper 93 (Sunsoft-2 on the Sunsoft-3R board): bank switching, bus conflicts, the CHR-RAM
-//! enable, smaller and refused images, save states, and mid-frame register writes with a lazily
-//! run PPU.
+//! Mappers 93 and 89 (Sunsoft-2 on the Sunsoft-3R and Sunsoft-3 boards): bank switching, bus
+//! conflicts, the CHR-RAM enable of mapper 93, the CHR-ROM bank and one-screen mirroring of
+//! mapper 89, smaller and refused images, save states, and mid-frame register writes with a
+//! lazily run PPU.
 
 use okfc_core::Nes;
 use okfc_core::arena::Region;
-use okfc_core::cart::Cartridge;
+use okfc_core::cart::{Cartridge, Mirroring};
 use okfc_core::mapper::{Mapper, MapperSnapshot};
 
 /// NES 2.0 mapper 93 image with vertical mirroring, no PRG-RAM, 8 KiB of CHR-RAM and `banks`
@@ -33,6 +34,50 @@ fn image(banks: usize, program: &[u8]) -> Vec<u8> {
 /// 128 KiB of PRG-ROM, as Shanghai and Fantasy Zone have.
 fn cart(program: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&image(8, program)).unwrap()
+}
+
+/// NES 2.0 mapper 89 image: [`image`]'s PRG-ROM, horizontal mirroring in the header (as Mito
+/// Koumon's says), and `chr_banks` 8 KiB banks of CHR-ROM holding [`chr_byte`].
+fn image89(banks: usize, chr_banks: usize, program: &[u8]) -> Vec<u8> {
+    let mut img = image(banks, program);
+    img[5] = chr_banks as u8;
+    img[6] = 0x90;
+    img[11] = 0;
+    img.extend((0..chr_banks * 0x2000).map(chr_byte));
+    img
+}
+
+/// 128 KiB of PRG-ROM and of CHR-ROM, as Mito Koumon has.
+fn cart89(program: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&image89(8, 16, program)).unwrap()
+}
+
+/// Mapper 89's CHR-ROM byte at `offset`: [`pattern`] of the PPU address, with the high nibble
+/// flipped by the bank number.
+fn chr_byte(offset: usize) -> u8 {
+    pattern(offset as u16 & 0x1FFF) ^ ((offset >> 13) as u8) << 4
+}
+
+/// The 8 KiB CHR-ROM bank that PPU $0000-$1FFF shows on mapper 89, from bytes in both pattern
+/// tables; checks that the renderer's view agrees.
+fn chr_bank(nes: &Nes) -> usize {
+    let mapper = &nes.bus.mapper;
+    let view = mapper.chr_view();
+    for addr in (0..0x2000).step_by(0x3FF) {
+        assert_eq!(view.read(addr), mapper.ppu_peek(addr), "${addr:04X} in the renderer's view");
+    }
+    let bank = usize::from((mapper.ppu_peek(0x0123) ^ pattern(0x0123)) >> 4);
+    assert_eq!(mapper.ppu_peek(0x1FF0), chr_byte(bank * 0x2000 + 0x1FF0), "bank {bank} at $1FF0");
+    bank
+}
+
+/// Is CIRAM page 1 shown in the nametables (mapper 89's one-screen mirroring)?
+fn page_high(nes: &Nes) -> bool {
+    match nes.bus.mapper.mirroring() {
+        Mirroring::SingleScreenLow => false,
+        Mirroring::SingleScreenHigh => true,
+        m => panic!("{m:?} mirroring"),
+    }
 }
 
 /// Writes `value` to the register through the table at $FF00, free of bus conflicts.
@@ -125,6 +170,7 @@ fn register_bits_and_bus_conflicts() {
     for (value, expected) in [(0x31, (3, true)), (0x50, (5, false)), (0x8F, (0, true)), (0xFE, (7, false))] {
         nes.bus.write_access(0xFFFF, value); // $FFFF holds $FF: no conflict
         assert_eq!((bank(&nes), chr_on(&nes)), expected, "{value:#04X}");
+        assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Vertical, "the header's mirroring");
     }
     // The latch gets the value ANDed with the ROM byte at the address.
     nes.bus.write_access(0xFF21, 0x71);
@@ -239,6 +285,121 @@ fn save_state_restores_the_latch_and_chr_ram() {
     assert!(m.restore(&MapperSnapshot::Sunsoft2 { latch: 0x71, chr_ram: ram }).is_ok());
 }
 
+// ---------------------------------------------------------------------- mapper 89
+
+#[test]
+fn mapper_89_register_bits_and_bus_conflicts() {
+    let mut nes = Nes::new(&cart89(&[])).unwrap();
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (89, "Sunsoft-2 (Sunsoft-3)"));
+    // Power-on state: PRG bank 0 at $8000, the last bank fixed at $C000, CHR bank 0, CIRAM
+    // page 0, whatever the header's mirroring.
+    assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), (0, 0, false));
+    assert_eq!(nes.bus.peek(0xC000), 7);
+    // `CPPP MCCC`: the CHR bank is bit 7 above bits 0-2.
+    for (value, expected) in [
+        (0x01, (0, 1, false)),
+        (0x07, (0, 7, false)),
+        (0x08, (0, 0, true)),
+        (0x80, (0, 8, false)),
+        (0x87, (0, 15, false)),
+        (0x70, (7, 0, false)),
+        (0x5A, (5, 2, true)),
+        (0xA5, (2, 13, false)),
+        (0xFF, (7, 15, true)),
+    ] {
+        nes.bus.write_access(0xFFFF, value); // $FFFF holds $FF: no conflict
+        assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), expected, "{value:#04X}");
+        assert_eq!(nes.bus.peek(0xC000), 7, "the last bank stays at $C000");
+    }
+    // The latch gets the value ANDed with the ROM byte at the address.
+    nes.bus.write_access(0xFF5A, 0xFF);
+    assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), (5, 2, true), "$FF & $5A");
+    nes.bus.write_access(0xFF21, 0xA5);
+    assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), (2, 1, false), "$A5 & $21");
+    // Writes below $8000 do not reach it.
+    for addr in [0x4020, 0x5FFF, 0x6000, 0x7FFF] {
+        nes.bus.write_access(addr, 0xFF);
+        assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), (2, 1, false), "${addr:04X}");
+    }
+}
+
+#[test]
+fn mapper_89_shows_the_ciram_page_in_all_four_nametables() {
+    let mut nes = Nes::new(&cart89(&[])).unwrap();
+    let ppu_write = |nes: &mut Nes, addr: u16, value: u8| {
+        nes.bus.write_access(0x2006, (addr >> 8) as u8);
+        nes.bus.write_access(0x2006, addr as u8);
+        nes.bus.write_access(0x2007, value);
+    };
+    let ppu_read = |nes: &mut Nes, addr: u16| {
+        nes.bus.write_access(0x2006, (addr >> 8) as u8);
+        nes.bus.write_access(0x2006, addr as u8);
+        nes.bus.read_access(0x2007); // fills the read buffer
+        nes.bus.read_access(0x2007)
+    };
+    // Each page gets its own byte through a different nametable.
+    ppu_write(&mut nes, 0x2C45, 0x11);
+    select(&mut nes, 0x08);
+    ppu_write(&mut nes, 0x2045, 0x22);
+    for (latch, value) in [(0x00, 0x11), (0x08, 0x22), (0xF7, 0x11), (0x88, 0x22)] {
+        select(&mut nes, latch);
+        for nametable in [0x2000, 0x2400, 0x2800, 0x2C00] {
+            assert_eq!(ppu_read(&mut nes, nametable + 0x45), value, "latch {latch:#04X}, ${nametable:04X}");
+        }
+    }
+}
+
+#[test]
+fn mapper_89_smaller_and_refused_images() {
+    // 32 KiB of CHR-ROM: four banks, chosen by bits 0-1.
+    let mut nes = Nes::new(&Cartridge::from_bytes(&image89(8, 4, &[])).unwrap()).unwrap();
+    for (value, expected) in [(0x07, 3), (0x80, 0), (0x86, 2), (0x05, 1)] {
+        select(&mut nes, value);
+        assert_eq!(chr_bank(&nes), expected, "latch {value:#04X}");
+    }
+    // CHR-ROM takes no writes.
+    nes.bus.mapper.ppu_write(0x0123, 0);
+    assert_eq!(chr_bank(&nes), 1, "CHR-ROM takes no writes");
+    // 32 KiB of PRG-ROM ignores the high bank bits; the header's vertical mirroring is ignored
+    // too.
+    let mut img = image89(2, 16, &[]);
+    img[6] |= 0x01;
+    let mut nes = Nes::new(&Cartridge::from_bytes(&img).unwrap()).unwrap();
+    assert_eq!(nes.bus.peek(0xC000), 1);
+    for (value, expected) in [(0x31, 1), (0x28, 0), (0x71, 1)] {
+        select(&mut nes, value);
+        assert_eq!((bank(&nes), page_high(&nes)), (expected, value & 0x08 != 0), "latch {value:#04X}");
+    }
+    // More than the three PRG bank bits or the four CHR bank bits address is not this board.
+    let mut img = image89(8, 16, &[]);
+    img[4] = 16;
+    img.splice(16..16, vec![0xEA; 8 * 0x4000]);
+    let err = Mapper::new(&Cartridge::from_bytes(&img).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("mapper 89 PRG-ROM"), "256 KiB PRG-ROM: {err}");
+    let img = image89(8, 32, &[]);
+    let err = Mapper::new(&Cartridge::from_bytes(&img).unwrap()).unwrap_err();
+    assert!(err.to_string().contains("mapper 89 takes 8 to 128 KiB of CHR"), "256 KiB CHR-ROM: {err}");
+}
+
+#[test]
+fn mapper_89_save_state_restores_the_latch() {
+    let mut nes = Nes::new(&cart89(&[])).unwrap();
+    select(&mut nes, 0xDB); // 1101 1011
+    let state = nes.save_state();
+    select(&mut nes, 0x24);
+    nes.load_state(&state).unwrap();
+    assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), (5, 11, true));
+    assert_eq!(nes.bus.read_access(0x8001), 0xA9, "the bank is mapped for the CPU too");
+    nes.power_on();
+    assert_eq!((bank(&nes), chr_bank(&nes), page_high(&nes)), (0, 0, false), "power-on latch 0");
+
+    // Every bit is the board's; a state with CHR-RAM is not.
+    let m = &mut nes.bus.mapper;
+    assert!(m.restore(&MapperSnapshot::Sunsoft2 { latch: 0xFF, chr_ram: Some(vec![0; 0x2000]) }).is_err(), "CHR-RAM");
+    assert!(m.restore(&MapperSnapshot::Sunsoft2 { latch: 0xFF, chr_ram: None }).is_ok());
+    assert_eq!(m.chr_view().read(0x0123), chr_byte(15 * 0x2000 + 0x0123));
+}
+
 // ---------------------------------------------------------------------- lazy PPU
 
 /// Everything the program can observe, plus the picture.
@@ -249,16 +410,16 @@ fn observable(nes: &Nes) -> (Vec<u8>, Vec<u8>, Vec<u16>, String, u64) {
     (regs, ram, nes.frame_buffer().to_vec(), format!("{:?}", nes.bus.mapper.snapshot()), nes.cycles())
 }
 
-/// With the background on and 8x16 sprites on both pattern tables, the main loop turns the
-/// CHR-RAM on and off and switches PRG banks every 20 CPU cycles, at a different dot of every
-/// scanline. The PPU runs lazily and is caught up before each register write; one stepped dot
-/// by dot, and one caught up at every dot, must give the same picture.
-#[test]
-fn mid_frame_chr_enable_writes_render_like_dot_by_dot() {
+/// With the background on and 8x16 sprites on both pattern tables, the main loop writes latch
+/// `X & mask` and switches PRG banks every 20 CPU cycles, at a different dot of every scanline.
+/// The PPU runs lazily and is caught up before each register write; one stepped dot by dot, and
+/// one caught up at every dot, must give the same picture. The program fills CIRAM page 0, and
+/// with `both_pages` page 1 too, with tiles.
+fn assert_writes_render_like_dot_by_dot(cart: impl Fn(&[u8]) -> Cartridge, mask: u8, both_pages: bool) {
     #[rustfmt::skip]
     let mut code = vec![
         0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
-        0xAD, 0x01, 0xFF, 0x8D, 0x01, 0xFF, // LDA $FF01 STA $FF01 ; CHR-RAM on
+        0xAD, 0x01, 0xFF, 0x8D, 0x01, 0xFF, // LDA $FF01 STA $FF01 ; CHR-RAM on, or CHR bank 1
         0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 BPL *-3
         0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 BPL *-3
         0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
@@ -278,6 +439,20 @@ fn mid_frame_chr_enable_writes_render_like_dot_by_dot() {
         0x8A, 0x8D, 0x07, 0x20,       // TXA STA $2007   ; tiles and attributes
         0xE8, 0xD0, 0xF9,             // INX BNE *-7
         0x88, 0xD0, 0xF6,             // DEY BNE *-10
+    ]);
+    if both_pages {
+        #[rustfmt::skip]
+        code.extend_from_slice(&[
+            0xAD, 0x09, 0xFF, 0x8D, 0x09, 0xFF, // LDA $FF09 STA $FF09 ; CIRAM page 1
+            0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2000
+            0xA0, 0x04,                   // LDY #4 (X is 0)
+            0x8A, 0x49, 0x5A, 0x8D, 0x07, 0x20, // TXA EOR #$5A STA $2007 ; other tiles
+            0xE8, 0xD0, 0xF7,             // INX BNE *-9
+            0x88, 0xD0, 0xF4,             // DEY BNE *-12
+        ]);
+    }
+    #[rustfmt::skip]
+    code.extend_from_slice(&[
         // OAM: 64 sprites in a grid, tile = index, so even and odd tiles take both tables.
         0x8A, 0x29, 0xF0, 0x8D, 0x04, 0x20, // TXA AND #$F0 STA $2004 ; Y
         0x8A, 0x8D, 0x04, 0x20,       // TXA STA $2004   ; tile
@@ -292,9 +467,9 @@ fn mid_frame_chr_enable_writes_render_like_dot_by_dot() {
     let main = 0xE000 + code.len() as u16;
     #[rustfmt::skip]
     code.extend_from_slice(&[
-        0x8A, 0x29, 0x71, 0xA8,       // TXA AND #$71 TAY
+        0x8A, 0x29, mask, 0xA8,       // TXA AND #mask TAY
         0xB9, 0x00, 0xFF,             // LDA $FF00,Y
-        0x99, 0x00, 0xFF,             // STA $FF00,Y     ; bank Y >> 4, CHR-RAM on if odd
+        0x99, 0x00, 0xFF,             // STA $FF00,Y     ; latch Y
         0xE8,                         // INX
         0x4C, main as u8, (main >> 8) as u8, // JMP main
     ]);
@@ -323,4 +498,18 @@ fn mid_frame_chr_enable_writes_render_like_dot_by_dot() {
     let last = pictures.last().unwrap();
     assert!(last.iter().any(|&p| p != last[0]), "blank picture");
     assert!(fast.cpu.pc >= main && fast.cpu.pc < main + 14, "main loop at {:04X}", fast.cpu.pc);
+}
+
+/// Mapper 93: PRG bank Y >> 4, the CHR-RAM on if Y is odd.
+#[test]
+fn mid_frame_chr_enable_writes_render_like_dot_by_dot() {
+    assert_writes_render_like_dot_by_dot(cart, 0x71, false);
+}
+
+/// Mapper 89: every bit, so the CHR-ROM bank and the CIRAM page switch too. The table at $FF00
+/// ends at $EF; latches from $F0 up take the bytes at $FFF0-$FFF9 instead, which are bank
+/// numbers too. Its writes to the CHR-ROM are ignored.
+#[test]
+fn mid_frame_chr_bank_and_page_writes_render_like_dot_by_dot() {
+    assert_writes_render_like_dot_by_dot(cart89, 0xF9, true);
 }

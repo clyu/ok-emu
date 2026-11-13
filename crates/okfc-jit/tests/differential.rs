@@ -180,11 +180,16 @@ fn uxrom180_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
-/// A NES 2.0 mapper 93 (Sunsoft-2 on the Sunsoft-3R board) image with 8 KiB CHR-RAM.
-fn sunsoft2_cart(prg: &[u8]) -> Cartridge {
+/// A NES 2.0 image of the Sunsoft-2: mapper 93 (the Sunsoft-3R board) with 8 KiB CHR-RAM, or
+/// mapper 89 (the Sunsoft-3 board) with 128 KiB of patterned CHR-ROM, like the games.
+fn sunsoft2_cart(prg: &[u8], mapper: u8) -> Cartridge {
     let banks = (prg.len() / 0x4000) as u8;
-    let mut img = vec![b'N', b'E', b'S', 0x1A, banks, 0, 0xD1, 0x58, 0, 0, 0, 0x07, 0, 0, 0, 0];
+    let (chr_banks, flags6, chr_ram) = if mapper == 89 { (16, 0x90, 0) } else { (0, 0xD1, 0x07) };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, banks, chr_banks, flags6, 0x58, 0, 0, 0, chr_ram, 0, 0, 0, 0];
     img.extend_from_slice(prg);
+    if mapper == 89 {
+        img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 13) as u8));
+    }
     Cartridge::from_bytes(&img).unwrap()
 }
 
@@ -776,16 +781,24 @@ fn bank_switches_back_and_forth_keep_their_links() {
     assert!(s.links < 64, "links redone after bank switches: {s:?}");
 }
 
-/// Mapper 93 bank switches under running code and CHR-RAM enable writes while the background
-/// renders. Each of the eight banks has a routine at $8000 that switches its own bank and
-/// toggles the CHR-RAM through a fastmem store (`STA ($F0),Y`), then goes on in the new bank;
-/// the NMI handler does the same with a static store under whatever code it interrupted. The
-/// board always has bus conflicts.
+/// Mapper 93 and 89 bank switches under running code, and CHR-RAM enable writes (mapper 93) or
+/// CHR-ROM bank and CIRAM page switches (mapper 89) while the background renders. Each of the
+/// eight banks has a routine at $8000 that switches its own bank and the rest through a fastmem
+/// store (`STA ($F0),Y`), then goes on in the new bank; the NMI handler does the same with a
+/// static store under whatever code it interrupted. The boards always have bus conflicts.
 #[test]
 fn sunsoft2_switches_and_chr_enable_match_interpreter() {
     if !Jit::supported() {
         return;
     }
+    // The routine's step and mask, and the NMI handler's mask: on mapper 89 they reach every
+    // latch bit, and all of the routine's latches lie in the table at $FF00.
+    for (mapper, step, mask, nmi_mask) in [(93u8, 0x31u8, 0x71u8, 0x71u8), (89, 0x39, 0xFF, 0xEF)] {
+        sunsoft2_switches_match_interpreter(mapper, step, mask, nmi_mask);
+    }
+}
+
+fn sunsoft2_switches_match_interpreter(mapper: u8, step: u8, mask: u8, nmi_mask: u8) {
     const BANKS: usize = 8;
     let mut prg = vec![0xEA; BANKS * 0x4000];
     for (b, bank) in prg.chunks_mut(0x4000).enumerate() {
@@ -793,10 +806,10 @@ fn sunsoft2_switches_and_chr_enable_match_interpreter() {
         #[rustfmt::skip]
         let routine = [
             0xEE, b, 0x03,                // 00 INC $0300+b
-            0xA5, 0x10, 0x18, 0x69, 0x31, // 03 LDA $10 CLC ADC #$31
-            0x29, 0x71, 0x85, 0x10, 0xA8, // 08 AND #$71 STA $10 TAY
+            0xA5, 0x10, 0x18, 0x69, step, // 03 LDA $10 CLC ADC #step
+            0x29, mask, 0x85, 0x10, 0xA8, // 08 AND #mask STA $10 TAY
             0xB1, 0xF0,                   // 0D LDA ($F0),Y
-            0x91, 0xF0,                   // 0F STA ($F0),Y   ; bank Y >> 4, CHR-RAM on if odd
+            0x91, 0xF0,                   // 0F STA ($F0),Y   ; latch Y: bank Y >> 4
             0xEE, 0x10 + b, 0x03,         // 11 INC $0310+b (in the new bank)
             0x60,                         // 14 RTS
         ];
@@ -845,7 +858,7 @@ fn sunsoft2_switches_and_chr_enable_match_interpreter() {
     code.extend([
         0x48, 0x8A, 0x48,             // PHA TXA PHA
         0xEE, 0x00, 0x04,             // INC $0400
-        0xAD, 0x00, 0x04, 0x29, 0x71, 0xAA, // LDA $0400 AND #$71 TAX
+        0xAD, 0x00, 0x04, 0x29, nmi_mask, 0xAA, // LDA $0400 AND #nmi_mask TAX
         0xBD, 0x00, 0xFF,             // LDA $FF00,X
         0x9D, 0x00, 0xFF,             // STA $FF00,X        ; static store
         0x68, 0xAA, 0x68, 0x40,       // PLA TAX PLA RTI
@@ -857,18 +870,21 @@ fn sunsoft2_switches_and_chr_enable_match_interpreter() {
     }
     let [nmi_lo, nmi_hi] = nmi.to_le_bytes();
     prg[fixed + 0x3FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xC1, nmi_lo, nmi_hi]);
-    let cart = sunsoft2_cart(&prg);
+    let cart = sunsoft2_cart(&prg, mapper);
     // The program does what it says: the routine ran in every bank and went on in every bank,
     // and the NMI handler ran (filling the CHR-RAM takes the first five frames).
     let mut nes = Nes::new(&cart).unwrap();
     for _ in 0..10 {
         nes.run_frame();
     }
-    assert!((0..8).all(|b| nes.bus.peek(0x0300 + b) != 0 && nes.bus.peek(0x0310 + b) != 0), "every bank");
-    assert!(nes.bus.peek(0x0400) >= 2, "the NMI");
+    assert!(
+        (0..8).all(|b| nes.bus.peek(0x0300 + b) != 0 && nes.bus.peek(0x0310 + b) != 0),
+        "mapper {mapper}: every bank"
+    );
+    assert!(nes.bus.peek(0x0400) >= 2, "mapper {mapper}: the NMI");
 
-    let s = lockstep(&cart, 120, |_| 0, "mapper 93 switches under running code");
-    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+    let s = lockstep(&cart, 120, |_| 0, &format!("mapper {mapper} switches under running code"));
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "mapper {mapper}: {s:?}");
 }
 
 /// AxROM switches all of $8000-$FFFF, so every switch replaces the code doing it
@@ -4239,13 +4255,14 @@ proptest! {
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 180 program");
     }
 
-    /// Random programs on a 64 KiB mapper 93 board: stray writes to $8000-$FFFF switch banks
-    /// under running code and turn the CHR-RAM on and off while the PPU renders, with bus
-    /// conflicts.
+    /// Random programs on a 64 KiB mapper 93 or 89 board: stray writes to $8000-$FFFF switch
+    /// banks under running code, and turn the CHR-RAM on and off (mapper 93) or switch the
+    /// CHR-ROM bank and the CIRAM page (mapper 89) while the PPU renders, with bus conflicts.
     #[test]
     fn random_sunsoft2_programs_match_interpreter(
         mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
         reset in 0xC000u16..0xFFF0,
+        mapper in prop_oneof![Just(93u8), Just(89)],
     ) {
         if !Jit::supported() {
             return Ok(());
@@ -4258,7 +4275,8 @@ proptest! {
         }
         prg[0xFFFC] = reset as u8;
         prg[0xFFFD] = (reset >> 8) as u8;
-        lockstep(&sunsoft2_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random mapper 93 program");
+        let what = format!("random mapper {mapper} program");
+        lockstep(&sunsoft2_cart(&prg, mapper), 4, |f| (f as u8).wrapping_mul(37), &what);
     }
 
     /// Random programs on a 128 KiB AxROM board: stray writes to $8000-$FFFF replace all of the

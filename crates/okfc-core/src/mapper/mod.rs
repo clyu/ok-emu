@@ -449,6 +449,7 @@ pub enum Mapper {
     /// Mapper 152 too.
     Bandai74161(Bandai74161),
     Sunsoft1(Sunsoft1),
+    /// Mapper 89 too.
     Sunsoft2(Sunsoft2),
     /// The NINA-001 too.
     Bnrom(Bnrom),
@@ -536,7 +537,7 @@ impl Mapper {
             85 => Ok(Mapper::Vrc7(Vrc7::new(cart)?)),
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             76 | 88 | 95 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
-            93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
+            89 | 93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
             105 => Ok(Mapper::NesEvent(NesEvent::new(cart)?)),
             118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             184 => Ok(Mapper::Sunsoft1(Sunsoft1::new(cart)?)),

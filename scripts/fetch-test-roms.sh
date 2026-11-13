@@ -40,9 +40,9 @@ SUITES=(
 # TC0190, 34 BNROM/NINA-001, 37 PAL-ZZ, 47 NES-QJ, 48 Taito TC0690, 65 Irem H3001, 66 GxROM,
 # 67 Sunsoft-3, 68 Sunsoft-4, 69 FME-7, 70/152 Bandai 74161/32, 72/92 Jaleco JF-17/JF-19, 73
 # VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 77 Irem LROG017, 78 Irem 74HC161/32,
-# 80/207 Taito X1-005, 85 VRC7, 87 J87, 88/206 Namco 108, 93 Sunsoft-2, 95 Namco 108 with
-# CHR-selected nametables, 105 NES-EVENT, 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 153
-# Bandai LZ93D50 with WRAM, 154 Namco 108 with one-screen mirroring, 155 MMC1A, 159 Bandai
+# 80/207 Taito X1-005, 85 VRC7, 87 J87, 88/206 Namco 108, 89/93 Sunsoft-2, 95 Namco 108
+# with CHR-selected nametables, 105 NES-EVENT, 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14,
+# 153 Bandai LZ93D50 with WRAM, 154 Namco 108 with one-screen mirroring, 155 MMC1A, 159 Bandai
 # LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with
 # CHR enable, 210 Namco 175/340) are kept.
 VISUAL=(
@@ -84,7 +84,7 @@ for suite in "${VISUAL[@]}"; do
     read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
     case $mapper in
-      0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 16 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 32 | 33 | 34 | 37 | 47 | 48 | 65 | 66 | 67 | 68 | 69 | 70 | 72 | 73 | 75 | 76 | 77 | 78 | 80 | 85 | 87 | 88 | 92 | 93 | 95 | 105 | 118 | 119 | 140 | 152 | 153 | 154 | 155 | 159 | 180 | 184 | 185 | 206 | 207 | 210) cp "$rom" "$DEST/visual/$suite/" ;;
+      0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 16 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 32 | 33 | 34 | 37 | 47 | 48 | 65 | 66 | 67 | 68 | 69 | 70 | 72 | 73 | 75 | 76 | 77 | 78 | 80 | 85 | 87 | 88 | 89 | 92 | 93 | 95 | 105 | 118 | 119 | 140 | 152 | 153 | 154 | 155 | 159 | 180 | 184 | 185 | 206 | 207 | 210) cp "$rom" "$DEST/visual/$suite/" ;;
     esac
   done
 done
