@@ -198,10 +198,29 @@ pub struct Arena {
 unsafe impl Send for Arena {}
 
 /// A hash of a window's page tags: windows with different keys hold different layouts (equal
-/// keys still need the tags compared).
+/// keys still need the tags compared). It is the sum of the tags, each times a factor of its
+/// page ([`PAGE_FACTORS`]), which compiles to a few vector multiplies: a hash that took the
+/// tags one after the other, a chain of 32 dependent multiplies, took some 15% of the time
+/// Super Mario Bros. 3 spent switching banks.
 fn layout_key(tags: &[u32; GUEST_PAGES]) -> u64 {
-    tags.iter().fold(0, |h, &t| (h.rotate_left(5) ^ u64::from(t)).wrapping_mul(0x517C_C1B7_2722_0A95))
+    tags.iter().zip(&PAGE_FACTORS).fold(0, |h, (&t, &k)| h.wrapping_add(u64::from(t).wrapping_mul(k)))
 }
+
+/// The factors of the pages' tags in [`layout_key`]: numbers from SplitMix64, so that the
+/// differences between the tags of two layouts cannot cancel out through a pattern in the
+/// factors, as they would with factors such as 1, 2, 3 and so on.
+const PAGE_FACTORS: [u64; GUEST_PAGES] = {
+    let mut factors = [0; GUEST_PAGES];
+    let mut page = 0;
+    while page < GUEST_PAGES {
+        let mut x = (page as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        factors[page] = x ^ (x >> 31);
+        page += 1;
+    }
+    factors
+};
 
 fn pad_to_page(len: usize) -> usize {
     len.div_ceil(GUEST_PAGE_SIZE) * GUEST_PAGE_SIZE
@@ -395,15 +414,22 @@ impl Arena {
         if range.clone().all(|page| effective(page, &self.logical[page]) == self.pages[page]) {
             return Ok(());
         }
-        let mut desired = self.pages;
-        for page in range {
-            desired[page] = effective(page, &self.logical[page]);
+        // The layout asked for is the one in use with the pages of the range changed: only
+        // their tags need computing here, and only their pages and attributes change below.
+        // Building the whole layout and the tags and attributes of all 32 pages, hashed one
+        // after the other, took Super Mario Bros. 3 some 400 cycles more per switch (1.3% of
+        // its time).
+        let mut tags = *self.tags;
+        for page in range.clone() {
+            tags[page] = effective(page, &self.logical[page]).tag();
         }
-        let tags = desired.map(|d| d.tag());
-        let key = layout_key(&tags);
-        let index = match (0..WINDOWS).find(|&w| self.keys[w] == key && self.windows[w].tags == tags) {
+        let index = match self.find_window(layout_key(&tags), &tags) {
             Some(index) => index,
             None => {
+                let mut desired = self.pages;
+                for page in range.clone() {
+                    desired[page] = effective(page, &self.logical[page]);
+                }
                 let victim = (0..WINDOWS)
                     .filter(|&w| w != self.current)
                     .min_by_key(|&w| self.windows[w].used)
@@ -417,12 +443,29 @@ impl Arena {
         self.current = index;
         // SAFETY: the window lies inside the reservation.
         self.base = unsafe { self.reservation.as_ptr().add(index * Self::window_span(self.shift)) };
-        self.pages = desired;
         *self.tags = tags;
-        for (attr, page) in self.attrs.iter_mut().zip(&desired) {
-            *attr = if self.force_slow { 0 } else { page.access.attr() };
+        for page in range {
+            let mapping = effective(page, &self.logical[page]);
+            self.pages[page] = mapping;
+            self.attrs[page] = if self.force_slow { 0 } else { mapping.access.attr() };
         }
         Ok(())
+    }
+
+    /// The first window that holds the layout with these tags and their [`layout_key`].
+    fn find_window(&self, key: u64, tags: &[u32; GUEST_PAGES]) -> Option<usize> {
+        const { assert!(WINDOWS <= 64, "the windows with the key are a 64-bit mask") };
+        // A mask of the windows with the key, which compiles to a few vector compares where
+        // a search stopping at the first match compared the keys one by one.
+        let mut matches = self.keys.iter().enumerate().fold(0u64, |m, (w, &k)| m | u64::from(k == key) << w);
+        while matches != 0 {
+            let w = matches.trailing_zeros() as usize;
+            if self.windows[w].tags == *tags {
+                return Some(w);
+            }
+            matches &= matches - 1;
+        }
+        None
     }
 
     /// Map the pages of window `index` that differ from `desired`, coalescing contiguous
