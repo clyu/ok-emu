@@ -1,6 +1,6 @@
 ---
 name: profile-hotspot
-description: Finds where okfc spends its time on a game and why, and proposes a change that makes it faster and emulates the same. It profiles with perf, counts calls and the work each does with temporary counters in a copy of the source of its own, prototypes the change there and measures it against the unchanged build. It answers with the cause in figures (calls per frame, work per call), a diff for git apply, its effect in cycles and instructions, and the hashes it compared, which are all the checking the diff has had. Give it the ROM (and a movie when the time goes in play rather than in title and demo screens), the question and what you saw (bench figures, a profile, two builds to compare). It starts from the working tree as it is then. It times with cycle counts, which load on the other hardware thread of its core doubles: run it in the foreground, or nothing heavy meanwhile. It has one copy of the source, so run one at a time and send follow-ups with SendMessage.
+description: Finds where okfc spends its time on a game and why, and proposes a change that makes it faster and emulates the same. It profiles with perf, counts calls and the work each does with temporary counters in a copy of the source of its own, prototypes the change there and measures it against the unchanged build. It answers with the cause in figures (calls per frame, work per call), a diff for git apply, its effect in cycles and instructions and the hashes it compared, on the ROMs and movies it profiled: the rest of the checking, `scripts/full-check.py` and `scripts/check-regression.py` over every ROM, is the caller's, and the agent runs neither. Give it the ROM (and a movie when the time goes in play rather than in title and demo screens), the question and what you saw (bench figures, a profile, two builds to compare). It starts from the working tree as it is then. It times with cycle counts, which load on the other hardware thread of its core doubles: run it in the foreground, or nothing heavy meanwhile. It has one copy of the source, so run one at a time and send follow-ups with SendMessage.
 tools: Bash, Read, Edit, Write
 model: opus
 effort: xhigh
@@ -132,9 +132,25 @@ code doing something alike shows what okfc already relies on.
 An optimization emulates exactly as before: `okfc run <rom> --headless --hash` prints the same
 hashes with okfc-base and okfc-new (and with `--engine interp`) on every ROM and movie you
 profiled. Prototype the change in your copy, build it as `$OUT/okfc-new`, compare the hashes,
-and measure it with bench-compare. Find what the change rests on and what could break it:
-which code paths change its inputs, and which tests cover it (whether one fails with a
-safeguard taken out shows whether the case it guards against can arise).
+and measure it with bench-compare on those ROMs and movies, and on a few more that the change
+reaches (a directory of symlinks in `$OUT`). Find what the change rests on and what could
+break it: which code paths change its inputs, and which tests cover it (whether one fails
+with a safeguard taken out shows whether the case it guards against can arise).
+
+The caller applies your diff and then runs `scripts/full-check.py` (fmt, clippy, the whole
+workspace's tests in release and in dev) and `scripts/check-regression.py` (the hashes of
+every ROM in `rom/` and of every movie, with the JIT and with the interpreter, and
+bench-compare over all the ROMs). A run of yours over the same ROMs or tests is repeated
+there, with the same figures. So run only what those do not, and what you need to decide
+whether the change is right:
+
+- hashes and bench-compare on the ROMs and movies you profiled and the few more, not on all
+  of `rom/`;
+- `okfc lockstep` on the ROM and movie you profiled, when the change reaches the JIT or the
+  PPU's fast paths: the caller does not run it;
+- the tests that cover the change and those of the crate you changed (`cargo test --profile
+  quick -p <crate>`), as you need them while you work, and `cargo fmt` on your diff; not
+  the workspace's tests, clippy or a dev build's run.
 
 If several causes share the time, rank them by their share. If nothing is worth changing, say
 so with the figures.
@@ -145,10 +161,12 @@ so with the figures.
   scene where the time goes.
 - The cause, with the counts behind it.
 - The change: what it does, what it rests on and what could break it, the tests that cover
-  it, its effect per ROM (cycles and instructions, base and new), and whether the hashes are
-  alike.
+  it, its effect per ROM you measured (cycles and instructions, base and new), and whether
+  the hashes are alike.
 - Other candidates you looked at, with their shares and why you left them.
 - What remains hot after the change.
-- Whether the machine was quiet while you measured, and what you did not check.
+- Whether the machine was quiet while you measured, which ROMs, movies and tests your
+  figures and hashes cover, and what you did not check that `full-check.py` and
+  `check-regression.py` do not cover either.
 
 End with the paths of the diff, the binaries and the perf data.
