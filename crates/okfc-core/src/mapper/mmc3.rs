@@ -607,11 +607,13 @@ impl Mmc3 {
     }
 
     fn map_prg(&self, arena: &mut Arena) -> io::Result<()> {
-        for slot in 0..4 {
-            let page = PRG_ROM_PAGE + slot * PAGES_PER_8K;
-            arena.map(page, PAGES_PER_8K, Region::PrgRom, self.prg_bank(slot) * 0x2000, Access::Read)?;
-        }
-        Ok(())
+        (0..4).try_for_each(|slot| self.map_prg_slot(arena, slot))
+    }
+
+    /// Map PRG-ROM window `slot` (0 = $8000 ... 3 = $E000).
+    fn map_prg_slot(&self, arena: &mut Arena, slot: usize) -> io::Result<()> {
+        let page = PRG_ROM_PAGE + slot * PAGES_PER_8K;
+        arena.map(page, PAGES_PER_8K, Region::PrgRom, self.prg_bank(slot) * 0x2000, Access::Read)
     }
 
     /// Map $6000-$7FFF: the PRG-RAM, or on the MMC6 nothing at $6000-$6FFF and the view of
@@ -664,9 +666,13 @@ impl Mmc3 {
     /// Re-apply the PRG-ROM windows (`ram` false) or the PRG-RAM mapping (`ram` true) after a
     /// register write.
     fn remap(&self, arena: &mut Arena, ram: bool) {
-        let result = if ram { self.map_prg_ram(arena) } else { self.map_prg(arena) };
+        Self::switched(if ram { self.map_prg_ram(arena) } else { self.map_prg(arena) });
+    }
+
+    /// Stop on a bank switch that failed: only if the host refuses to mmap, from which there
+    /// is nothing sensible to recover.
+    fn switched(result: io::Result<()>) {
         if let Err(e) = result {
-            // Only fails if the host refuses to mmap; nothing sensible to recover.
             panic!("MMC3 bank switch failed: {e}");
         }
     }
@@ -692,11 +698,21 @@ impl Mmc3 {
             }
             0x8001 => {
                 let r = usize::from(s.bank_select & 7);
-                s.banks[r] = value;
+                let old = std::mem::replace(&mut s.banks[r], value);
                 if r < 6 {
                     self.update_chr();
-                } else {
-                    self.remap(arena, false);
+                } else if old != value {
+                    // Only the window that the register selects changes: R7 selects $A000, R6
+                    // $8000, or $C000 in the swapped mode. Mapping all four windows again, each
+                    // with the two divisions of `prg_bank`, took Super Mario Bros. 3 1.3% of
+                    // its time: it writes R6 or R7 18 times a frame, 5 of them with the bank
+                    // the register already holds.
+                    let slot = match (r, s.bank_select & 0x40 != 0) {
+                        (7, _) => 1,
+                        (_, false) => 0,
+                        (_, true) => 2,
+                    };
+                    Self::switched(self.map_prg_slot(arena, slot));
                 }
             }
             0xA000 => {
