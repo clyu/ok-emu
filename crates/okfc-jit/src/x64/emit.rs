@@ -65,13 +65,27 @@ pub struct LinkSite {
     pub target: u16,
 }
 
-/// Output of [`emit_block`].
+/// Output of [`emit_block`], and the buffers it assembles in. The dispatcher keeps one and
+/// passes it to every compilation, which then allocates nothing once the buffers have grown:
+/// with buffers of their own, each block took some 20 calls to the allocator, a quarter of
+/// the time of a frame that compiled 535 blocks (Super Mario Bros. 3 starting World 1-1).
 #[derive(Debug)]
 pub struct Emitted {
     pub code: Vec<u8>,
     /// (site offset, thunk offset) pairs, relative to the block start.
     pub sites: Vec<(usize, usize)>,
     pub links: Vec<LinkSite>,
+    /// Assembler for address 0: blocks only use relocations relative to the block, and
+    /// [`Emitter::jump_to_exit`] encodes the one jump that leaves it, as the assembler cannot
+    /// be moved to the block's address.
+    ops: Asm,
+    cold: Vec<Cold>,
+}
+
+impl Default for Emitted {
+    fn default() -> Self {
+        Self { code: Vec::new(), sites: Vec::new(), links: Vec::new(), ops: Asm::new(0), cold: Vec::new() }
+    }
 }
 
 /// Offsets of the global routines inside their code buffer.
@@ -257,18 +271,21 @@ struct Emitter<'a> {
     bus: BusVal,
 }
 
-/// Compile a block for execution at host address `base`.
+/// Compile a block for execution at host address `base` into `out`, replacing what it held.
 ///
 /// `first_link_id` is the dispatcher's id for the block's first static exit; later exits get
 /// consecutive ids.
-pub fn emit_block(ir: &BlockIr, base: usize, env: &Env, first_link_id: u32) -> Emitted {
+pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first_link_id: u32) {
+    out.sites.clear();
+    out.links.clear();
     let mut e = Emitter {
-        ops: Asm::new(base),
+        // Taken for the time being; an empty assembler allocates nothing.
+        ops: std::mem::replace(&mut out.ops, Asm::new(0)),
         base,
         env,
-        cold: Vec::new(),
-        sites: Vec::new(),
-        links: Vec::new(),
+        cold: std::mem::take(&mut out.cold),
+        sites: std::mem::take(&mut out.sites),
+        links: std::mem::take(&mut out.links),
         first_link_id,
         cycles: 0,
         bus: BusVal::Static(0),
@@ -280,8 +297,11 @@ pub fn emit_block(ir: &BlockIr, base: usize, env: &Env, first_link_id: u32) -> E
     }
     e.epilogue(ir);
     e.emit_cold();
-    let Emitter { ops, sites, links, .. } = e;
-    Emitted { code: ops.finalize().expect("block assembles"), sites, links }
+    out.code.clear();
+    // Resolves the relocations and empties the assembler, which keeps its buffers.
+    out.code.extend(e.ops.drain().expect("block assembles"));
+    let Emitter { ops, cold, sites, links, .. } = e;
+    (out.ops, out.cold, out.sites, out.links) = (ops, cold, sites, links);
 }
 
 impl Emitter<'_> {
@@ -730,9 +750,14 @@ impl Emitter<'_> {
         }
     }
 
+    /// `jmp rel32` to the exit routine, encoded here: the assembler does not know the block's
+    /// address (see [`Emitted::ops`]).
     fn jump_to_exit(&mut self, reason: ExitReason) {
-        let exit = self.env.exit;
-        asm!(self.ops ; mov eax, reason as i32 ; jmp extern exit);
+        asm!(self.ops ; mov eax, reason as i32);
+        let next = self.base + self.ops.offset().0 + 5;
+        let rel = i32::try_from(self.env.exit as i64 - next as i64).expect("exit routine within 2 GiB of the block");
+        self.ops.push(0xE9);
+        self.ops.extend(rel.to_le_bytes());
     }
 
     /// Store the last bus value into the context.
@@ -874,7 +899,9 @@ impl Emitter<'_> {
 
     fn emit_cold(&mut self) {
         let attrs = self.env.attrs as i64;
-        for c in std::mem::take(&mut self.cold) {
+        // Taken out while the loop emits, and put back to keep its buffer.
+        let mut cold = std::mem::take(&mut self.cold);
+        for c in cold.drain(..) {
             match c {
                 Cold::Exit { label, reason, pc, insns, cycles } => {
                     asm!(self.ops ; =>label);
@@ -915,6 +942,7 @@ impl Emitter<'_> {
                 }
             }
         }
+        self.cold = cold;
     }
 }
 
@@ -953,13 +981,24 @@ mod tests {
         }
         let exit = 0x3F00_0000;
         let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, chaining: true };
+        // One for all blocks, as the dispatcher does.
+        let mut out = Emitted::default();
         for &(pc, _) in programs {
             let ir = build_block(&a, pc).unwrap();
             for misalign in 0..32 {
                 let base = 0x4000_0000 + misalign;
-                let code = emit_block(&ir, base, &env, 0).code;
+                emit_block(&mut out, &ir, base, &env, 0);
+                let code = &out.code;
+                let end = base as u64 + code.len() as u64;
                 let mut prev: Option<iced_x86::Instruction> = None;
-                for insn in Decoder::with_ip(64, &code, base as u64, DecoderOptions::NONE) {
+                for insn in Decoder::with_ip(64, code, base as u64, DecoderOptions::NONE) {
+                    if insn.op0_kind() == iced_x86::OpKind::NearBranch64 {
+                        let target = insn.near_branch_target();
+                        assert!(
+                            (base as u64..end).contains(&target) || target == exit as u64,
+                            "${pc:04X} at +{misalign}: {insn} leaves the block but not for the exit routine"
+                        );
+                    }
                     let jcc = matches!(
                         insn.mnemonic(),
                         Host::Je | Host::Jne | Host::Jae | Host::Jb | Host::Js | Host::Jns | Host::Ja | Host::Jbe

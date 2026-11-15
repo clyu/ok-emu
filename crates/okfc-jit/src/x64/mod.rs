@@ -14,7 +14,7 @@ use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, STATUS_READ_CYCLE, build_block, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
 use code::CodeMemory;
-use emit::{Env, LinkSite, emit_block, emit_globals};
+use emit::{Emitted, Env, LinkSite, emit_block, emit_globals};
 use fault::{FaultTable, Registration, Site};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
@@ -85,6 +85,8 @@ pub struct X64Jit {
     fast_table: Box<[FastEntry]>,
     binding: Option<Binding>,
     ctx: Box<JitCtx>,
+    /// What the last compilation emitted, in buffers that every compilation reuses.
+    emitted: Emitted,
     /// The read of $2002 that compiled code left to the interpreter last, if nothing has been
     /// interpreted since (see [`X64Jit::interpret_status`]).
     status_pc: Option<u16>,
@@ -122,6 +124,7 @@ impl X64Jit {
             fast_table: vec![FastEntry::EMPTY; 0x10000].into_boxed_slice(),
             binding: None,
             ctx: Box::default(),
+            emitted: Emitted::default(),
             status_pc: None,
             stats: JitStats::default(),
         })
@@ -399,16 +402,17 @@ impl X64Jit {
     fn compile(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
         let ir = build_block(&nes.bus.arena, pc)?;
         let env = self.env();
-        let mut emitted = emit_block(&ir, self.code.next_rx(), &env, self.links.len() as u32);
-        let start = match self.code.append(&emitted.code) {
+        emit_block(&mut self.emitted, &ir, self.code.next_rx(), &env, self.links.len() as u32);
+        let start = match self.code.append(&self.emitted.code) {
             Some(off) => off,
             None => {
                 // Cache full: start over and assemble again at the new address.
                 self.flush();
-                emitted = emit_block(&ir, self.code.next_rx(), &env, 0);
-                self.code.append(&emitted.code)?
+                emit_block(&mut self.emitted, &ir, self.code.next_rx(), &env, 0);
+                self.code.append(&self.emitted.code)?
             }
         };
+        let emitted = &self.emitted;
         for &(site, thunk) in &emitted.sites {
             self.faults.push(Site { site: (start + site) as u32, thunk: (start + thunk) as u32 });
         }

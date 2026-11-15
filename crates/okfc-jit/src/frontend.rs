@@ -206,7 +206,7 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     let self_check = region != Region::PrgRom;
     let peek = |a: u16| arena.peek(a).unwrap_or(0xFF);
 
-    let mut insns: Vec<Insn> = Vec::new();
+    let mut insns: Vec<Insn> = Vec::with_capacity(MAX_BLOCK_INSNS);
     let mut max_cycles = 0u32;
     let mut cur = pc;
     let mut end = loop {
