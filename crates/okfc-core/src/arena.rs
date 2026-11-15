@@ -186,6 +186,11 @@ pub struct Arena {
     /// Pages forced inaccessible while keeping their logical mapping (Game Genie patches:
     /// every read must take the slow path). Survives bank switches.
     read_protect: u32,
+    /// The fast-path attributes and the tags of `pages`, which the JIT reads. `apply` updates
+    /// these three tables only for the pages it maps and takes the others as they are, so
+    /// whatever else changes them must leave them those of the current window, as
+    /// `set_force_slow` does. `tables_match_the_mappings_after_any_mix_of_calls` checks
+    /// that after a mix of the calls that change them, and a new one belongs in it.
     attrs: Box<[u8; GUEST_PAGES]>,
     tags: Box<[u32; GUEST_PAGES]>,
     remaps: u64,
@@ -780,6 +785,142 @@ mod tests {
         a.set_access(12, 4, Access::Read).unwrap();
         assert_eq!(a.read(0x6123), Some(0x78));
         assert!(!a.write(0x6123, 0));
+    }
+
+    /// What `apply` keeps up to date (the mappings in effect, their tags and attributes, the
+    /// window in use and the keys of the windows), checked after every call of a long mix of
+    /// them against what it is when computed afresh from the calls made. A bank switch
+    /// recomputes only the pages it maps (see `Arena::attrs`).
+    #[test]
+    fn tables_match_the_mappings_after_any_mix_of_calls() {
+        fn check(a: &Arena, logical: &[PageMapping; GUEST_PAGES], protect: u32, slow: bool, step: usize) {
+            assert_eq!(a.logical, *logical, "step {step}: logical mappings");
+            let window = &a.windows[a.current];
+            for (page, &l) in logical.iter().enumerate() {
+                let m = if protect & (1 << page) != 0 && l.target.is_some() {
+                    PageMapping { access: Access::None, ..l }
+                } else {
+                    l
+                };
+                assert_eq!((a.pages[page], window.pages[page]), (m, m), "step {step}, page {page}: mapping");
+                assert_eq!((a.tags[page], window.tags[page]), (m.tag(), m.tag()), "step {step}, page {page}: tag");
+                let attr = if slow { 0 } else { m.access.attr() };
+                assert_eq!(a.attrs[page], attr, "step {step}, page {page}: attributes");
+                if let (Some((region, offset)), false) = (m.target, m.access == Access::None) {
+                    let addr = ((page << GUEST_PAGE_SHIFT) | 0x123) as u16;
+                    // SAFETY: the window maps the page readable if it holds the mapping it has
+                    // just been checked to have.
+                    let read = unsafe { a.read_unchecked(addr) };
+                    assert_eq!(
+                        read,
+                        a.region_read(region, offset as usize | 0x123),
+                        "step {step}, page {page}: memory"
+                    );
+                }
+            }
+            let base = a.reservation.as_ptr().wrapping_add(a.current * Arena::window_span(a.shift));
+            assert_eq!(a.base, base, "step {step}: base");
+            for (w, held) in a.windows.iter().enumerate() {
+                assert!(
+                    held.pages.iter().zip(&held.tags).all(|(p, &t)| p.tag() == t),
+                    "step {step}: tags of window {w}"
+                );
+                assert_eq!(a.keys[w], layout_key(&held.tags), "step {step}: key of window {w}");
+            }
+        }
+
+        let mut a = arena(2 * 0x2000);
+        let mut logical = a.logical;
+        let (mut protect, mut slow) = (0u32, false);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let accesses = [Access::None, Access::Read, Access::ReadWrite];
+        let (mut hits, mut rebuilds) = (0, 0);
+        for step in 0..5000 {
+            let (window, calls) = (a.window(), a.remap_count());
+            match next(20) {
+                // An 8 KiB PRG-ROM bank in one of the four slots at $8000-$FFFF.
+                0..=13 => {
+                    let (first, offset) = (16 + 4 * next(4), 0x2000 * next(2));
+                    a.map(first, 4, Region::PrgRom, offset, Access::Read).unwrap();
+                    for (i, l) in logical[first..first + 4].iter_mut().enumerate() {
+                        let target = Some((Region::PrgRom, (offset + i * GUEST_PAGE_SIZE) as u32));
+                        *l = PageMapping { target, access: Access::Read };
+                    }
+                }
+                // PRG-RAM mapped at $6000-$7FFF with some access level or unmapped, or a few
+                // pages from $6000 given another access level.
+                14 | 15 => match next(3) {
+                    0 => {
+                        let access = accesses[next(3)];
+                        a.map(12, 4, Region::PrgRam, 0, access).unwrap();
+                        for (i, l) in logical[12..16].iter_mut().enumerate() {
+                            *l = PageMapping { target: Some((Region::PrgRam, (i * GUEST_PAGE_SIZE) as u32)), access };
+                        }
+                    }
+                    1 => {
+                        a.unmap(12, 4).unwrap();
+                        logical[12..16].fill(PageMapping::UNMAPPED);
+                    }
+                    _ => {
+                        let (first, count, access) = (12 + next(17), 1 + next(4), accesses[next(3)]);
+                        a.set_access(first, count, access).unwrap();
+                        for l in &mut logical[first..first + count] {
+                            l.access = if l.target.is_some() { access } else { Access::None };
+                        }
+                    }
+                },
+                // Game Genie patches on up to two of a few pages from $6000.
+                16 => {
+                    protect = (0..next(3)).fold(0, |m, _| m | (1 << (12 + 4 * next(5))));
+                    a.set_read_protect(protect).unwrap();
+                }
+                _ => {
+                    slow = !slow;
+                    a.set_force_slow(slow);
+                }
+            }
+            check(&a, &logical, protect, slow, step);
+            if a.remap_count() != calls {
+                rebuilds += 1;
+            } else if a.window() != window {
+                hits += 1;
+            }
+        }
+        assert!(hits >= 500 && rebuilds >= 500, "{hits} switches to a window held, {rebuilds} rebuilds");
+    }
+
+    /// Different layouts can have equal keys: a window whose key matches the layout asked for
+    /// but whose tags differ is passed over, both when no window holds the layout and when one
+    /// after it does.
+    #[test]
+    fn a_window_with_the_key_but_another_layout_is_passed_over() {
+        let mut a = arena(0x8000);
+        a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
+        let mut tags = *a.tags;
+        for (i, tag) in tags[16..24].iter_mut().enumerate() {
+            let target = Some((Region::PrgRom, (0x4000 + i * GUEST_PAGE_SIZE) as u32));
+            *tag = PageMapping { target, access: Access::Read }.tag();
+        }
+        a.keys.fill(layout_key(&tags));
+        let calls = a.remap_count();
+        a.map(16, 8, Region::PrgRom, 0x4000, Access::Read).unwrap();
+        assert!(a.remap_count() > calls, "no window holds the layout: one is rebuilt");
+        assert_eq!(a.read(0x8000), Some(a.region_read(Region::PrgRom, 0x4000)));
+        let held = a.window();
+        assert_ne!(held, 0, "window 0, with the key and another layout, comes first");
+
+        a.map(16, 8, Region::PrgRom, 0, Access::Read).unwrap();
+        a.keys.fill(layout_key(&tags));
+        let calls = a.remap_count();
+        a.map(16, 8, Region::PrgRom, 0x4000, Access::Read).unwrap();
+        assert_eq!((a.window(), a.remap_count()), (held, calls), "the window that holds the layout is taken");
+        assert_eq!(a.read(0x8000), Some(a.region_read(Region::PrgRom, 0x4000)));
     }
 
     #[test]
