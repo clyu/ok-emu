@@ -609,6 +609,15 @@ fn irem74161_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 97 (Irem TAM-S1) image with 8 KiB of patterned CHR-ROM, so that the
+/// mirroring switches show (the game has 8 KiB of CHR-RAM; the board does not bank CHR).
+fn tam_s1_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 1, 0x10, 0x68, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x2000u32).map(|i| (i * 7 + (i >> 4)) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 mapper 33 (TC0190) or 48 (TC0690) image with 256 KiB of patterned CHR-ROM.
 fn tc0190_cart(prg: &[u8], mapper: u8) -> Cartridge {
     let (flags6, flags7) = ((mapper & 0x0F) << 4, mapper & 0xF0 | 0x08);
@@ -693,27 +702,50 @@ fn mmc1_serial_routine(addr: u16) -> Vec<u8> {
 /// Bank switching in awkward places on UxROM ([`switches_under_running_code_16k`]).
 #[test]
 fn uxrom_bank_switching_matches_interpreter() {
-    switches_under_running_code_16k(|prg| uxrom_cart(prg, 2), false, "UxROM bank switching");
+    switches_under_running_code_16k(|prg| uxrom_cart(prg, 2), Fixed16k::LastHigh, "UxROM bank switching");
 }
 
 /// Mapper 180 switches the bank at $C000, which holds the vectors
 /// ([`switches_under_running_code_16k`]).
 #[test]
 fn uxrom180_bank_switching_matches_interpreter() {
-    switches_under_running_code_16k(uxrom180_cart, true, "mapper 180 bank switching");
+    switches_under_running_code_16k(uxrom180_cart, Fixed16k::FirstLow, "mapper 180 bank switching");
+}
+
+/// Mapper 97 switches the bank at $C000, which holds the vectors, through its register at
+/// $8000-$BFFF in the fixed bank ([`switches_under_running_code_16k`]).
+#[test]
+fn tam_s1_bank_switching_matches_interpreter() {
+    switches_under_running_code_16k(tam_s1_cart, Fixed16k::LastLow, "mapper 97 bank switching");
+}
+
+/// Which 16 KiB bank a board with a switchable and a fixed one fixes, and where.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fixed16k {
+    /// The last bank at $C000 (UxROM).
+    LastHigh,
+    /// The first bank at $8000 (mapper 180).
+    FirstLow,
+    /// The last bank at $8000 (mapper 97).
+    LastLow,
 }
 
 /// Bank switching in awkward places on a board with a switchable and a fixed 16 KiB bank: a
 /// routine in the switchable bank replaces its own bank through a fastmem store
 /// (`STA ($F0),Y`), and the NMI handler switches banks under whatever code it interrupted. Four
-/// banks, bus conflicts on. The last bank is fixed at $C000, or with `fixed_first` the first
-/// at $8000, which leaves the vectors in the switchable bank: every bank ends with them.
-fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, fixed_first: bool, what: &str) {
+/// banks, selected through a table in the fixed bank that holds each value, as bus conflicts
+/// need (on for UxROM and mapper 180; mapper 97 has none). A fixed bank at $8000 leaves the
+/// vectors in the switchable bank: every bank ends with them.
+fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, layout: Fixed16k, what: &str) {
     if !Jit::supported() {
         return;
     }
     const BANKS: usize = 4;
-    let (fixed_bank, fixed, window) = if fixed_first { (0, 0x8000u16, 0xC000u16) } else { (BANKS - 1, 0xC000, 0x8000) };
+    let (fixed_bank, fixed, window) = match layout {
+        Fixed16k::LastHigh => (BANKS - 1, 0xC000u16, 0x8000u16),
+        Fixed16k::FirstLow => (0, 0x8000, 0xC000),
+        Fixed16k::LastLow => (BANKS - 1, 0x8000, 0xC000),
+    };
     let mut prg = vec![0xEA; BANKS * 0x4000];
     for b in 0..BANKS {
         let next = ((b + 1) % BANKS) as u8;
@@ -2631,6 +2663,96 @@ fn irem74161_switches_replace_the_running_code() {
     }
 }
 
+/// Mapper 97 switches the bank at $C000 together with the mirroring, through its register in
+/// the fixed bank at $8000-$BFFF: each bank has its own code at $C000 (counting where it runs)
+/// that switches its own bank through a fastmem store (`STA ($F0),Y`) and then through a static
+/// store, and the NMI handler switches under whatever code it interrupted. The vectors are in
+/// the switchable bank, so every bank ends with them. The background is on, so the mirroring
+/// switches show.
+#[test]
+fn tam_s1_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 8;
+    let mut prg = vec![0xEA; BANKS * 0x4000];
+    for (b, bank) in prg.chunks_mut(0x4000).enumerate() {
+        let b = b as u8;
+        #[rustfmt::skip]
+        let own = [
+            0xEE, b, 0x03, // C000 INC $0300+b
+            0x98, 0x18, 0x69, 0x1D, 0xA8, // C003 TYA CLC ADC #$1D TAY
+            0xB1, 0xF0, // C008 LDA ($F0),Y
+            0x91, 0xF0, // C00A STA ($F0),Y        ; register Y: mirroring and PRG bank
+            0xEE, 0x10 + b, 0x03, // C00C INC $0310+b (in the new bank)
+            0xA9, 0x82, 0x8D, 0x82, 0xBE, // C00F LDA #$82 / STA $BE82 ; PRG bank 2, vertical
+            0xEE, 0x20 + b, 0x03, // C014 INC $0320+b (bank 2's code)
+            0x4C, 0x00, 0xC0, // C017 JMP $C000
+        ];
+        bank[..own.len()].copy_from_slice(&own);
+    }
+    #[rustfmt::skip]
+    let mut code = vec![
+        0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+        0xA9, 0x00, 0x85, 0xF0, // LDA #$00 / STA $F0
+        0xA9, 0xBE, 0x85, 0xF1, // LDA #$BE / STA $F1   ; ($F0) -> table at $BE00
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+        0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+    ];
+    for color in [0x0F, 0x16, 0x2A, 0x30] {
+        code.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+    }
+    // CIRAM page 1 full of tile $FF, which vertical mirroring shows at $2400 (page 0 holds
+    // tile 0), so that the mirroring switches show.
+    #[rustfmt::skip]
+    code.extend([
+        0xA9, 0x80, 0x8D, 0x80, 0xBE, // LDA #$80 / STA $BE80 ; vertical
+        0xA9, 0x24, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2400
+        0xA9, 0xFF, 0xA2, 0x00, 0xA0, 0x04, // LDA #$FF LDX #0 LDY #4
+        0x8D, 0x07, 0x20, 0xE8, 0xD0, 0xFA, // STA $2007 INX BNE
+        0x88, 0xD0, 0xF7, // DEY BNE
+        0xA9, 0x00, 0x8D, 0x00, 0xBE, // LDA #$00 / STA $BE00 ; horizontal, bank 0
+        0xA9, 0x80, 0x8D, 0x05, 0x20, 0x8D, 0x00, 0x20, // scroll X 128 (left half $2000) ; NMI on
+        0xA9, 0x0A, 0x8D, 0x01, 0x20, // LDA #$0A / STA $2001 ; background on
+        0xA0, 0x00, // LDY #$00
+        0x4C, 0x00, 0xC0, // JMP $C000
+    ]);
+    let nmi = 0xA000 + code.len() as u16;
+    #[rustfmt::skip]
+    code.extend([
+        0x48, // PHA
+        0xEE, 0x00, 0x04, // INC $0400
+        0xA9, 0x45, 0x8D, 0x45, 0xBE, // LDA #$45 / STA $BE45 ; PRG bank 5, horizontal
+        0x68, // PLA
+    ]);
+    let rti = 0xA000 + code.len() as u16;
+    code.push(0x40);
+    let fixed = (BANKS - 1) * 0x4000;
+    prg[fixed + 0x2000..][..code.len()].copy_from_slice(&code);
+    for n in 0..=0xFFu8 {
+        prg[fixed + 0x3E00 + usize::from(n)] = n;
+    }
+    let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+    for bank in prg.chunks_mut(0x4000) {
+        bank[0x3FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xA0, rti_lo, rti_hi]);
+    }
+    let cart = tam_s1_cart(&prg);
+    // The program does what it says: after the first round, the loop starts in bank 2 or
+    // (after an NMI) bank 5, and every bank was switched to.
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..6 {
+        nes.run_frame();
+    }
+    let counts: Vec<u8> = (0..BANKS as u16).map(|b| nes.bus.peek(0x0300 + b)).collect();
+    assert_eq!((counts[0], counts[1]), (1, 0), "loop starts: {counts:?}");
+    assert!((0..BANKS as u16).all(|b| nes.bus.peek(0x0310 + b) != 0), "switch targets");
+    assert!(nes.bus.peek(0x0400) >= 2, "NMIs");
+
+    let s = lockstep(&cart, 120, |_| 0, "mapper 97 switches under running code");
+    assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{s:?}");
+}
+
 /// The TC0190 (mapper 33) switches the bank at $8000 together with the mirroring: each bank
 /// has its own code at $8000 (counting where it runs) that switches its own bank through a
 /// fastmem store (`STA ($F0),Y`) and then through a static store to a mirror of the
@@ -4344,6 +4466,29 @@ proptest! {
         prg[0x3FFD] = (reset >> 8) as u8;
         let cart = uxrom180_cart(&prg);
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 180 program");
+    }
+
+    /// Random programs on a 64 KiB mapper 97 board: stray writes to $8000-$BFFF switch the bank
+    /// at $C000, vectors included, and the mirroring, under running code.
+    #[test]
+    fn random_tam_s1_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        // Bank 0 shows at $C000 at power-on.
+        prg[0x3FFC] = reset as u8;
+        prg[0x3FFD] = (reset >> 8) as u8;
+        let cart = tam_s1_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 97 program");
     }
 
     /// Random programs on a 64 KiB mapper 93 or 89 board: stray writes to $8000-$FFFF switch

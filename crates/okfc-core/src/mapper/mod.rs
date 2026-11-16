@@ -114,6 +114,7 @@ pub mod sunsoft1;
 pub mod sunsoft2;
 pub mod sunsoft3;
 pub mod sunsoft4;
+pub mod tam_s1;
 pub mod tc0190;
 pub mod uxrom;
 pub mod vrc1;
@@ -162,6 +163,7 @@ pub use sunsoft1::Sunsoft1;
 pub use sunsoft2::Sunsoft2;
 pub use sunsoft3::Sunsoft3;
 pub use sunsoft4::Sunsoft4;
+pub use tam_s1::TamS1;
 pub use tc0190::Tc0190;
 pub use uxrom::Uxrom;
 pub use vrc1::Vrc1;
@@ -284,6 +286,7 @@ pub enum MapperSnapshot {
     Jf17 { state: jf17::Jf17State, chr_ram: Option<Vec<u8>> },
     Lrog017 { state: lrog017::Lrog017State, chr_ram: Option<Vec<u8>> },
     Datach { state: bandai::BandaiState, datach: bandai::DatachState, chr_ram: Option<Vec<u8>> },
+    TamS1 { state: tam_s1::TamS1State, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -461,6 +464,7 @@ pub enum Mapper {
     NesEvent(NesEvent),
     Jf17(Jf17),
     Lrog017(Lrog017),
+    TamS1(TamS1),
 }
 
 macro_rules! dispatch {
@@ -501,6 +505,7 @@ macro_rules! dispatch {
             Mapper::NesEvent($m) => $body,
             Mapper::Jf17($m) => $body,
             Mapper::Lrog017($m) => $body,
+            Mapper::TamS1($m) => $body,
         }
     };
 }
@@ -542,6 +547,7 @@ impl Mapper {
             87 => Ok(Mapper::J87(J87::new(cart)?)),
             76 | 88 | 95 | 154 | 206 => Ok(Mapper::Namco108(Namco108::new(cart)?)),
             89 | 93 => Ok(Mapper::Sunsoft2(Sunsoft2::new(cart)?)),
+            97 => Ok(Mapper::TamS1(TamS1::new(cart)?)),
             105 => Ok(Mapper::NesEvent(NesEvent::new(cart)?)),
             118 | 119 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             184 => Ok(Mapper::Sunsoft1(Sunsoft1::new(cart)?)),
@@ -829,6 +835,7 @@ impl Mapper {
             Mapper::NesEvent(m) => m.write_reaches_ppu(addr, value),
             Mapper::Jf17(m) => m.write_reaches_ppu(addr, value),
             Mapper::Lrog017(m) => m.write_reaches_ppu(addr),
+            Mapper::TamS1(m) => m.write_reaches_ppu(addr, value),
             _ => false,
         }
     }
