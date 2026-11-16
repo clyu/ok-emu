@@ -1,5 +1,5 @@
-//! Mappers 2 (UxROM: UNROM, UOROM and larger NES 2.0 variants) and 180 (the UNROM of Crazy
-//! Climber).
+//! Mappers 2 (UxROM: UNROM, UOROM and larger NES 2.0 variants), 94 (UN1ROM) and 180 (the
+//! UNROM of Crazy Climber).
 //!
 //! * $8000-$BFFF: switchable 16 KiB PRG-ROM bank, selected by writing anywhere in
 //!   $8000-$FFFF.
@@ -18,6 +18,11 @@
 //! bank, pointing into the fixed bank. The board has bus conflicts, which NES 2.0 has no
 //! submapper to leave out, so they are always emulated; the game writes the bank number to a
 //! table that holds it.
+//!
+//! Mapper 94 is UN1ROM (HVC-UN1ROM), the board of Senjou no Ookami: UNROM with the bank number
+//! in bits 2-4 of the written value (`xxxP PPxx` on the NESdev wiki), for 128 KiB of PRG-ROM.
+//! It has bus conflicts, always emulated too; the game writes the bank number shifted left by
+//! two to a table at $FF00 that holds it so.
 
 use std::io;
 
@@ -28,16 +33,22 @@ use crate::cart::{Cartridge, Mirroring};
 
 /// The mapper number of the board with the first bank fixed.
 const FIXED_FIRST: u16 = 180;
+/// The mapper number of UN1ROM, which takes the bank number from bits 2-4.
+const UN1ROM: u16 = 94;
 
 /// UxROM board state.
 #[derive(Debug, Clone)]
 pub struct Uxrom {
+    /// iNES mapper number: 2, [`UN1ROM`] or [`FIXED_FIRST`].
+    number: u16,
     /// Number of 16 KiB PRG-ROM banks.
     banks: usize,
     /// Bank mapped at the switchable window.
     bank: usize,
     /// Mapper 180: the first bank is fixed at $8000 and the latch switches $C000-$FFFF.
     fixed_first: bool,
+    /// Bit of the written value that the bank number starts at: 2 on UN1ROM, else 0.
+    shift: u32,
     bus_conflicts: bool,
     prg_ram_len: usize,
     pub(super) chr: Chr,
@@ -51,11 +62,14 @@ impl Uxrom {
             return Err(MapperError::Invalid("UxROM PRG-ROM must be a multiple of 16 KiB"));
         }
         let fixed_first = h.mapper == FIXED_FIRST;
+        let un1rom = h.mapper == UN1ROM;
         Ok(Self {
+            number: h.mapper,
             banks: h.prg_rom_size / 0x4000,
             bank: 0,
             fixed_first,
-            bus_conflicts: fixed_first || h.submapper == 2,
+            shift: if un1rom { 2 } else { 0 },
+            bus_conflicts: fixed_first || un1rom || h.submapper == 2,
             prg_ram_len: prg_ram_len(cart)?,
             chr: Chr::new(cart)?,
             mirroring: h.mirroring,
@@ -63,11 +77,15 @@ impl Uxrom {
     }
 
     pub fn number(&self) -> u16 {
-        if self.fixed_first { FIXED_FIRST } else { 2 }
+        self.number
     }
 
     pub fn name(&self) -> &'static str {
-        if self.fixed_first { "UxROM (first bank fixed)" } else { "UxROM" }
+        match self.number {
+            FIXED_FIRST => "UxROM (first bank fixed)",
+            UN1ROM => "UN1ROM",
+            _ => "UxROM",
+        }
     }
 
     /// Bank currently mapped at the switchable window ([`Uxrom::window`]).
@@ -107,7 +125,7 @@ impl Uxrom {
             return;
         }
         let value = if self.bus_conflicts { value & arena.peek(addr).unwrap_or(0xFF) } else { value };
-        let bank = usize::from(value) % self.banks;
+        let bank = usize::from(value >> self.shift) % self.banks;
         if bank == self.bank {
             return;
         }

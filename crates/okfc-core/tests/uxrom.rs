@@ -1,5 +1,6 @@
-//! Mappers 2 (UxROM) and 180 (UxROM with the first bank fixed): bank switching, bus conflicts,
-//! save states and Game Genie patches on switchable banks, using a synthetic 128 KiB cartridge.
+//! Mappers 2 (UxROM), 94 (UN1ROM) and 180 (UxROM with the first bank fixed): bank switching,
+//! bus conflicts, save states and Game Genie patches on switchable banks, using a synthetic
+//! 128 KiB cartridge.
 
 use okfc_core::Nes;
 use okfc_core::arena::Access;
@@ -19,16 +20,26 @@ struct Board {
     fixed: u16,
     /// CPU address of the switchable bank.
     window: u16,
+    /// Bit of the written value that the bank number starts at.
+    shift: u32,
 }
 
-/// Mapper 2 fixes the last bank at $C000, mapper 180 the first at $8000.
-const BOARDS: [Board; 2] = [
-    Board { mapper: 2, name: "UxROM", fixed_bank: BANKS - 1, fixed: 0xC000, window: 0x8000 },
-    Board { mapper: 180, name: "UxROM (first bank fixed)", fixed_bank: 0, fixed: 0x8000, window: 0xC000 },
+/// Mappers 2 and 94 fix the last bank at $C000, mapper 180 the first at $8000. Mapper 94 takes
+/// the bank number from bits 2-4.
+const BOARDS: [Board; 3] = [
+    Board { mapper: 2, name: "UxROM", fixed_bank: BANKS - 1, fixed: 0xC000, window: 0x8000, shift: 0 },
+    Board { mapper: 180, name: "UxROM (first bank fixed)", fixed_bank: 0, fixed: 0x8000, window: 0xC000, shift: 0 },
+    Board { mapper: 94, name: "UN1ROM", fixed_bank: BANKS - 1, fixed: 0xC000, window: 0x8000, shift: 2 },
 ];
 
 impl Board {
-    /// Address of entry `n` of the bank table in the fixed bank, which holds `n`.
+    /// The value that selects `bank`.
+    fn value(self, bank: u8) -> u8 {
+        bank << self.shift
+    }
+
+    /// Address of entry `n` of the bank table in the fixed bank, which holds the value that
+    /// selects bank `n`.
     fn table(self, n: u8) -> u16 {
         self.fixed + 0x3F00 + u16::from(n)
     }
@@ -46,8 +57,8 @@ fn image(board: Board, prg: &[u8], submapper: u8) -> Cartridge {
 
 /// Every bank starts with its number followed by a routine `LDA #$40+bank; STA $0310,X;
 /// RTS`, which the switchable bank shows at `window + 1`, and ends with the vectors. The fixed
-/// bank holds the test program at `fixed + $2000` and the bank table (`table[n] = n`, so the
-/// bank writes are free of bus conflicts).
+/// bank holds the test program at `fixed + $2000` and the bank table (`table[n]` holds the value
+/// that selects bank `n`, so the bank writes are free of bus conflicts).
 fn prg(board: Board) -> Vec<u8> {
     let mut prg = vec![0xEA; BANKS * 0x4000];
     for b in 0..BANKS {
@@ -78,7 +89,7 @@ fn prg(board: Board) -> Vec<u8> {
     let fixed = board.fixed_bank * 0x4000;
     prg[fixed + 0x2000..][..code.len()].copy_from_slice(&code);
     for n in 0..=255u8 {
-        prg[fixed + 0x3F00 + usize::from(n)] = n;
+        prg[fixed + 0x3F00 + usize::from(n)] = board.value(n);
     }
     // Vectors: NMI and IRQ -> RTI, reset -> the program.
     let [rti_lo, rti_hi] = at(0x19);
@@ -150,12 +161,28 @@ fn mapper_180_always_has_bus_conflicts() {
 }
 
 #[test]
+fn mapper_94_takes_the_bank_from_bits_2_to_4_with_bus_conflicts() {
+    let board = BOARDS[2];
+    let mut nes = Nes::new(&image(board, &prg(board), 0)).unwrap();
+    // The table's entry 5 holds 5 << 2 = $14: writing $FF there latches $14, bank 5.
+    select(&mut nes, 0xFF, board.table(5));
+    assert_eq!(nes.bus.peek(0x8000), 5);
+    // Elsewhere the fixed bank holds $EA: writing $0F latches $0F & $EA = $0A, bank 2.
+    select(&mut nes, 0x0F, board.fixed + 0x1000);
+    assert_eq!(nes.bus.peek(0x8000), 2);
+    // Entry $3F holds $FC: bits 5-7 are not part of the bank number, bank 7.
+    select(&mut nes, 0xFF, board.table(0x3F));
+    assert_eq!(nes.bus.peek(0x8000), 7);
+    assert_eq!(nes.bus.peek(0xC000), BANKS as u8 - 1);
+}
+
+#[test]
 fn save_state_restores_the_bank() {
     for board in BOARDS {
         let mut nes = Nes::new(&image(board, &prg(board), 0)).unwrap();
-        select(&mut nes, 3, board.table(3));
+        select(&mut nes, board.value(3), board.table(3));
         let state = nes.save_state();
-        select(&mut nes, 5, board.table(5));
+        select(&mut nes, board.value(5), board.table(5));
         assert_eq!(nes.bus.peek(board.window), 5, "{board:?}");
         nes.load_state(&state).unwrap();
         assert_eq!(nes.bus.peek(board.window), 3, "{board:?}");
@@ -171,7 +198,7 @@ fn game_genie_patch_follows_bank_switches() {
         // Replace the window's first byte with $EE only while bank 3 is mapped (compare value 3).
         nes.set_rom_patches(vec![RomPatch { addr, value: 0xEE, compare: Some(3) }]).unwrap();
         for (bank, expected) in [(3u8, 0xEE), (4, 4), (3, 0xEE), (0, 0)] {
-            select(&mut nes, bank, board.table(bank));
+            select(&mut nes, board.value(bank), board.table(bank));
             assert_eq!(nes.bus.arena.access(addr), Access::None, "patched page stays read-protected");
             assert_eq!(nes.bus.read_access(addr), expected, "bank {bank} on {board:?}");
         }

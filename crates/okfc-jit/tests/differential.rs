@@ -202,6 +202,15 @@ fn uxrom180_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 94 (UN1ROM: UxROM with the bank number in bits 2-4) image with 8 KiB
+/// CHR-RAM. The board always has bus conflicts.
+fn un1rom_cart(prg: &[u8]) -> Cartridge {
+    let banks = (prg.len() / 0x4000) as u8;
+    let mut img = vec![b'N', b'E', b'S', 0x1A, banks, 0, 0xE1, 0x58, 0, 0, 0, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 image of the Sunsoft-2: mapper 93 (the Sunsoft-3R board) with 8 KiB CHR-RAM, or
 /// mapper 89 (the Sunsoft-3 board) with 128 KiB of patterned CHR-ROM, like the games.
 fn sunsoft2_cart(prg: &[u8], mapper: u8) -> Cartridge {
@@ -702,21 +711,27 @@ fn mmc1_serial_routine(addr: u16) -> Vec<u8> {
 /// Bank switching in awkward places on UxROM ([`switches_under_running_code_16k`]).
 #[test]
 fn uxrom_bank_switching_matches_interpreter() {
-    switches_under_running_code_16k(|prg| uxrom_cart(prg, 2), Fixed16k::LastHigh, "UxROM bank switching");
+    switches_under_running_code_16k(|prg| uxrom_cart(prg, 2), Fixed16k::LastHigh, 0, "UxROM bank switching");
+}
+
+/// Mapper 94 takes the bank number from bits 2-4 ([`switches_under_running_code_16k`]).
+#[test]
+fn un1rom_bank_switching_matches_interpreter() {
+    switches_under_running_code_16k(un1rom_cart, Fixed16k::LastHigh, 2, "mapper 94 bank switching");
 }
 
 /// Mapper 180 switches the bank at $C000, which holds the vectors
 /// ([`switches_under_running_code_16k`]).
 #[test]
 fn uxrom180_bank_switching_matches_interpreter() {
-    switches_under_running_code_16k(uxrom180_cart, Fixed16k::FirstLow, "mapper 180 bank switching");
+    switches_under_running_code_16k(uxrom180_cart, Fixed16k::FirstLow, 0, "mapper 180 bank switching");
 }
 
 /// Mapper 97 switches the bank at $C000, which holds the vectors, through its register at
 /// $8000-$BFFF in the fixed bank ([`switches_under_running_code_16k`]).
 #[test]
 fn tam_s1_bank_switching_matches_interpreter() {
-    switches_under_running_code_16k(tam_s1_cart, Fixed16k::LastLow, "mapper 97 bank switching");
+    switches_under_running_code_16k(tam_s1_cart, Fixed16k::LastLow, 0, "mapper 97 bank switching");
 }
 
 /// Which 16 KiB bank a board with a switchable and a fixed one fixes, and where.
@@ -733,10 +748,11 @@ enum Fixed16k {
 /// Bank switching in awkward places on a board with a switchable and a fixed 16 KiB bank: a
 /// routine in the switchable bank replaces its own bank through a fastmem store
 /// (`STA ($F0),Y`), and the NMI handler switches banks under whatever code it interrupted. Four
-/// banks, selected through a table in the fixed bank that holds each value, as bus conflicts
-/// need (on for UxROM and mapper 180; mapper 97 has none). A fixed bank at $8000 leaves the
-/// vectors in the switchable bank: every bank ends with them.
-fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, layout: Fixed16k, what: &str) {
+/// banks, selected through a table in the fixed bank whose entry `n` holds the value that
+/// selects bank `n` (`n << shift`), as bus conflicts need (on for UxROM and mappers 94 and 180;
+/// mapper 97 has none). A fixed bank at $8000 leaves the vectors in the switchable bank: every
+/// bank ends with them.
+fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, layout: Fixed16k, shift: u32, what: &str) {
     if !Jit::supported() {
         return;
     }
@@ -767,6 +783,7 @@ fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, layout: Fixed16
     let [routine_lo, routine_hi] = (window + 1).to_le_bytes();
     let [loop_lo, loop_hi] = (start + 0x0F).to_le_bytes();
     let [two_lo, two_hi] = (fixed + 0x3F02).to_le_bytes();
+    let two = 2u8 << shift;
     #[rustfmt::skip]
     let main = [
         0xA9, table_lo, 0x85, 0xF0,       // 00 LDA #<table / STA $F0
@@ -783,14 +800,14 @@ fn switches_under_running_code_16k(cart: fn(&[u8]) -> Cartridge, layout: Fixed16
         0x4C, loop_lo, loop_hi,           // 1B JMP $0F
         0x48,                             // 1E NMI: PHA
         0xEE, 0x00, 0x04,                 // 1F INC $0400
-        0xA9, 0x02, 0x8D, two_lo, two_hi, // 22 LDA #$02 / STA table+2 ; switch to bank 2
+        0xA9, two, 0x8D, two_lo, two_hi,  // 22 LDA #two / STA table+2 ; switch to bank 2
         0x68,                             // 27 PLA
         0x40,                             // 28 RTI
     ];
     let fixed = fixed_bank * 0x4000;
     prg[fixed + 0x2000..][..main.len()].copy_from_slice(&main);
     for n in 0..=255u8 {
-        prg[fixed + 0x3F00 + usize::from(n)] = n;
+        prg[fixed + 0x3F00 + usize::from(n)] = n << shift;
     }
     let [nmi_lo, nmi_hi] = (start + 0x1E).to_le_bytes();
     let [reset_lo, reset_hi] = start.to_le_bytes();
@@ -4466,6 +4483,28 @@ proptest! {
         prg[0x3FFD] = (reset >> 8) as u8;
         let cart = uxrom180_cart(&prg);
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 180 program");
+    }
+
+    /// Random programs on a 64 KiB mapper 94 board: stray writes to $8000-$FFFF switch banks by
+    /// bits 2-3 of the value under running code, with bus conflicts.
+    #[test]
+    fn random_un1rom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
+        reset in 0xC000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0xFFFC] = reset as u8;
+        prg[0xFFFD] = (reset >> 8) as u8;
+        let cart = un1rom_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 94 program");
     }
 
     /// Random programs on a 64 KiB mapper 97 board: stray writes to $8000-$BFFF switch the bank

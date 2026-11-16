@@ -415,7 +415,7 @@ pub enum Mapper {
     Mmc1(Mmc1),
     /// The MMC4 too.
     Mmc2(Mmc2),
-    /// Mapper 180 too.
+    /// UN1ROM (mapper 94) and mapper 180 too.
     Uxrom(Uxrom),
     /// Mapper 185 too.
     Cnrom(Cnrom),
@@ -516,7 +516,7 @@ impl Mapper {
         match cart.header.mapper {
             0 => Ok(Mapper::Nrom(Nrom::new(cart)?)),
             1 | 155 => Ok(Mapper::Mmc1(Mmc1::new(cart)?)),
-            2 | 180 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
+            2 | 94 | 180 => Ok(Mapper::Uxrom(Uxrom::new(cart)?)),
             3 | 185 => Ok(Mapper::Cnrom(Cnrom::new(cart)?)),
             4 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),

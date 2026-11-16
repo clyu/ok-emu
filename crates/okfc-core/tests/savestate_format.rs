@@ -60,6 +60,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (89, 3, 0xbb743717ca275bac),     // Sunsoft2
     (92, 5, 0xa7a820b2e86a85a4),     // Jf17
     (93, 3, 0xbb743717ca275bac),     // Sunsoft2
+    (94, 3, 0xd0a397186727310c),     // Uxrom
     (95, 11, 0x8ab6aae5f6f6703e),    // Namco108
     (97, 3, 0xe6c39e17e2af5503),     // TamS1
     (105, 12, 0xba4e1ba0a37a5df4),   // NesEvent
