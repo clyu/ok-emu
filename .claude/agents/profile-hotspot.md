@@ -1,6 +1,6 @@
 ---
 name: profile-hotspot
-description: Finds where okfc spends its time on a game and why, and proposes a change that makes it faster and emulates the same. It profiles with perf, counts calls and the work each does with temporary counters in a copy of the source of its own, prototypes the change there and measures it against the unchanged build. It answers with the cause in figures (calls per frame, work per call), a diff for git apply, its effect in cycles and instructions and the hashes it compared, on the ROMs and movies it profiled: the rest of the checking, `scripts/full-check.py` and `scripts/check-regression.py` over every ROM, is the caller's, and the agent runs neither. Give it the ROM (and a movie when the time goes in play rather than in title and demo screens), the question and what you saw (bench figures, a profile, two builds to compare). It starts from the working tree as it is then. It times with cycle counts, which load on the other hardware thread of its core doubles: run it in the foreground, or nothing heavy meanwhile. It has one copy of the source, so run one at a time.
+description: Finds where okfc spends its time on a game and why, and proposes a change that makes it faster and emulates the same. It profiles with perf, counts calls and the work each does with temporary counters in a copy of the source of its own, prototypes the change there and measures it against the unchanged build. It answers with the cause in figures and a diff for git apply. Give it the ROM (and a movie when the time goes in play rather than in title and demo screens), the question and what you saw (bench figures, a profile, two builds to compare). It starts from the working tree as it is then. It times with cycle counts: run it in the foreground, or nothing heavy meanwhile. It has one copy of the source, so run one at a time.
 tools: Bash, Read, Edit, Write
 model: opus
 effort: xhigh
@@ -101,15 +101,12 @@ the board's state, which changes on every line as the PPU catches up. The foreca
 absolute time that stays valid while the PPU runs on by itself, as the `$2002` status forecast
 already relied on; dropping the board's state from the key took a third of the game's cycles.
 
-Cycles that change while instructions do not come from how the same code runs, and much of
-that depends on where the code lies: a change anywhere moves the code after it, and ASLR loads
-the whole binary at another address on every run. After a change to a mapper it does not use,
-Super Mario Bros. 3 took 3% more cycles in 3 of 8 runs of the new build and in none of the
-old. `branch-misses` (bench-compare's mispred column) had risen by 850K per 3000 frames;
-`perf record -e br_misp_retired.all_branches:upp -c 500` then `perf report --sort symoff` put
-them all on one branch, the exit of a loop over the 64 OAM entries in `Ppu::a12_irq_time`,
-whose code was byte for byte the same in both builds, 0x2A0 bytes further on. Only a long
-branch history predicts such an exit. Runs at a fixed address repeat such a difference:
+Cycles that change while instructions do not are a matter of where the code lies:
+`scripts/bench-compare.py`'s docstring tells the case of Super Mario Bros. 3, whose mispredicted
+branches were on one loop exit in `Ppu::a12_irq_time`. `perf record -e
+br_misp_retired.all_branches:upp -c 500` then `perf report --sort symoff` put the misses all on
+that branch; its code was byte for byte the same in both builds, 0x2A0 bytes further on. Runs at
+a fixed address repeat such a difference:
 `setarch -R <okfc> ...` loads okfc at the kernel's address, and `setarch -R
 /lib64/ld-linux-x86-64.so.2 <okfc> ...` at the loader's, a second one. `perf record -b` and
 `perf script -F brstacksym` give one branch's own rate: every taken branch, with `/M/` when

@@ -46,18 +46,13 @@ and output are in their `--help` and docstrings.
   prints a summary. What it turns up (pictures or sound that differ, a slower build, movies
   that no longer load) means changing the code, after which a full check made before it has
   to run again. Doing so by hand has pitfalls, which its docstring explains.
-- Whether a game looks right, which lockstep and `--hash` do not show: after a change to a
-  mapper, the PPU or rendering, have `game-check` agents play the affected games and a
-  `screen-debug` agent examine what they report as doubtful, a screen or a behaviour such as
-  a return to the title or a save that did not come out (`game-check` reports doubts as
-  faults on purpose, and most turn out to be the game's own), so that no screenshot is read
-  and no trace or breakpoint investigation runs in the main conversation. Start one
-  `screen-debug` per game, as soon as its `game-check` reports a doubt, and hand it the doubt
-  as it was reported. Start the `game-check` agents in the background, one per
-  ROM, as soon as a build loads it, and carry on with the checks above meanwhile. The movies
-  they record go to `check-regression.py --movie`, which shows that a later build still draws
-  what they looked at. Say in the summary what the games did not reach: a movie recorded with
-  F6 gets the agents there.
+- After a change to a mapper, the PPU or rendering, check that the affected games look right:
+  have `game-check` agents play them, and one `screen-debug` per game examine each doubt they
+  report, so that no screenshot is read and no trace or breakpoint investigation runs in the
+  main conversation. Meanwhile, carry on with the checks above. The movies they record go to
+  `check-regression.py --movie`, which shows that a later build still draws what they looked
+  at. Say in the summary what the games did not reach: a movie recorded with F6 gets the
+  agents there.
 - A later doubt, or any follow-up to a `game-check`, `screen-debug` or `profile-hotspot` agent,
   goes to a new agent, given the movie and the lines or figures of the old report that bear on
   it, unless the agent that has run is small and fresh: its finished notice shows under about
@@ -88,9 +83,8 @@ Which instance to use:
   opening a window on their desktop yourself.
 - For anything that does not need the user's game, start a headless instance of your own
   (after `cargo build --release`) with `scripts/okfc_mcp.py start [<rom>]` and pass
-  `--port 6503`; `okfc_mcp.py stop` ends it (a `pkill -f` pattern would also match the Bash
-  tool's own shell). It keeps its own cheats and saved states, but shares the `.sav` files
-  next to the ROM with the window (see below).
+  `--port 6503`; `okfc_mcp.py stop` ends it. It keeps its own cheats and saved states, but
+  shares the `.sav` files next to the ROM with the window (see below).
 - To examine something the user saw in their game, ask them to record it (F6 starts and stops;
   the movie goes to `$XDG_DATA_HOME/okfc/movies/<sha1>.okmv`, default `~/.local/share/okfc/`)
   and start your instance with `okfc_mcp.py start <rom> --play <file>`. Emulation is
