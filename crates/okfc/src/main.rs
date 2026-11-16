@@ -1,6 +1,7 @@
 //! OK-FC (Overkill FC) executable.
 
 mod app;
+mod barcode_box;
 mod bench;
 mod disasm;
 mod emu_thread;
@@ -9,6 +10,7 @@ mod gamepad_db;
 mod headless;
 mod input;
 mod lockstep;
+mod osd;
 mod sdl;
 
 use std::io::{BufWriter, Write};

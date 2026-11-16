@@ -16,10 +16,11 @@ use sdl3_sys::gamepad::{SDL_GamepadAxis, SDL_GamepadButton};
 use sdl3_sys::keycode::{SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT};
 use sdl3_sys::scancode::*;
 
+use crate::barcode_box::{BarcodeBox, BoxKey};
 use crate::emu_thread::{Command, EmuThread, Shared};
 use crate::gamepad_db::GamepadDb;
 use crate::input::InputState;
-use crate::sdl::{AudioOut, Gamepad, Sdl, Window};
+use crate::sdl::{self, AudioOut, Gamepad, Sdl, Window};
 use okfc_emu::{DisplayInfo, EngineKind, MovieMode, Session};
 use okfc_mcp::{EmuHandle, Transport};
 
@@ -119,7 +120,7 @@ pub fn mcp_handle(tx: &mpsc::Sender<Command>) -> EmuHandle {
 
 const HELP: &str = "keys: arrows/Z/X/Enter/RShift = pad, P pause, Tab fast-forward, Ctrl+R reset, \
                     Ctrl+Shift+R power cycle, F5 save, F8 load, F6 record input/stop, F7 replay/stop, \
-                    F11/Alt+Enter fullscreen; close the window to quit";
+                    F9 type a barcode card (Datach), F11/Alt+Enter fullscreen; close the window to quit";
 
 pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     if opts.rom.is_none() && opts.mcp.is_none() {
@@ -171,6 +172,9 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
     let mut pads: Vec<Gamepad> = Vec::new();
     let mut gamepad_db = GamepadDb::new();
     let mut frame = vec![0u16; WIDTH * HEIGHT];
+    let mut barcode = BarcodeBox::default();
+    // The picture with the open barcode box over it.
+    let mut boxed = vec![0u16; WIDTH * HEIGHT];
     let mut seq = 0u64;
     let mut redraw = true;
     let mut title_at = Instant::now();
@@ -196,7 +200,24 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
                     let ctrl = k.r#mod & SDL_KMOD_CTRL != 0;
                     let shift = k.r#mod & SDL_KMOD_SHIFT != 0;
                     let alt = k.r#mod & SDL_KMOD_ALT != 0;
-                    if !ctrl && !alt && input.key(k.scancode, k.down) {
+                    let fullscreen = k.scancode == SDL_SCANCODE_F11 || (k.scancode == SDL_SCANCODE_RETURN && alt);
+                    // The open barcode box takes the presses of all other keys; releases still
+                    // reach the pad, for keys held since before it opened.
+                    if barcode.is_open() && k.down && !fullscreen {
+                        match barcode.key(k.scancode, ctrl, k.repeat, sdl::clipboard_text) {
+                            BoxKey::Open => {}
+                            BoxKey::Swipe(code) => {
+                                send(Command::SwipeBarcode(code));
+                                send(Command::Hold(false));
+                            }
+                            BoxKey::Cancel => send(Command::Hold(false)),
+                        }
+                        redraw = true;
+                        continue;
+                    }
+                    // A repeat only restates a press, and that of a key whose press the box
+                    // took (Enter, which swipes) must not reach the pad.
+                    if !ctrl && !alt && !k.repeat && input.key(k.scancode, k.down) {
                         continue;
                     }
                     if k.scancode == SDL_SCANCODE_TAB {
@@ -214,8 +235,13 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
                         SDL_SCANCODE_F6 => send(Command::ToggleRecord),
                         SDL_SCANCODE_F7 => send(Command::TogglePlay),
                         SDL_SCANCODE_F8 => send(Command::LoadState),
-                        SDL_SCANCODE_F11 => window.set_fullscreen(!window.is_fullscreen()),
-                        SDL_SCANCODE_RETURN if alt => window.set_fullscreen(!window.is_fullscreen()),
+                        SDL_SCANCODE_F9 if shared.barcode_reader.load(Ordering::Relaxed) => {
+                            barcode.open();
+                            send(Command::Hold(true));
+                            redraw = true;
+                        }
+                        SDL_SCANCODE_F9 => shared.notify("no barcode reader: F9 is for Datach games (mapper 157)"),
+                        _ if fullscreen => window.set_fullscreen(!window.is_fullscreen()),
                         _ => {}
                     }
                 }
@@ -275,7 +301,14 @@ pub fn run(opts: GuiOptions) -> anyhow::Result<()> {
             }
         }
         if redraw {
-            renderer.draw(&frame).context("rendering failed")?;
+            let picture = if barcode.is_open() {
+                boxed.copy_from_slice(&frame);
+                barcode.draw(&mut boxed);
+                &boxed
+            } else {
+                &frame
+            };
+            renderer.draw(picture).context("rendering failed")?;
             redraw = false;
             if renderer.present_mode() != present_mode {
                 present_mode = renderer.present_mode();

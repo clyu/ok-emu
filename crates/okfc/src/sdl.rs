@@ -7,6 +7,7 @@ use std::ffi::{CStr, CString, c_char};
 
 use okfc_gfx::ash::{self, vk};
 use sdl3_sys::audio::*;
+use sdl3_sys::clipboard::SDL_GetClipboardText;
 use sdl3_sys::error::SDL_GetError;
 use sdl3_sys::events::{SDL_Event, SDL_PollEvent};
 use sdl3_sys::gamepad::{
@@ -194,6 +195,12 @@ fn take_sdl_string(p: *mut c_char) -> Option<String> {
     // SAFETY: allocated by SDL and no longer used.
     unsafe { SDL_free(p.cast()) };
     Some(s)
+}
+
+/// The text on the clipboard, if any.
+pub fn clipboard_text() -> Option<String> {
+    // SAFETY: the result is a string we must free (empty when there is no text), or NULL.
+    take_sdl_string(unsafe { SDL_GetClipboardText() }).filter(|s| !s.is_empty())
 }
 
 /// The mapping SDL uses for a joystick, as `GUID,name,mapping`.

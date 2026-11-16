@@ -24,6 +24,10 @@ pub enum Command {
     ToggleRecord,
     /// Play the last movie (else the ROM's slot), or stop playing.
     TogglePlay,
+    /// Swipe this barcode card past the Datach's reader when the next frame starts.
+    SwipeBarcode(String),
+    /// The window takes keys in a box over the picture: run no frames until `Hold(false)`.
+    Hold(bool),
     FastForward(bool),
     /// The renderer's device or present mode changed (reported by `get_status`).
     Display(DisplayInfo),
@@ -42,6 +46,8 @@ impl std::fmt::Debug for Command {
             Command::LoadState => f.write_str("LoadState"),
             Command::ToggleRecord => f.write_str("ToggleRecord"),
             Command::TogglePlay => f.write_str("TogglePlay"),
+            Command::SwipeBarcode(code) => write!(f, "SwipeBarcode({code})"),
+            Command::Hold(on) => write!(f, "Hold({on})"),
             Command::FastForward(on) => write!(f, "FastForward({on})"),
             Command::Display(d) => write!(f, "Display({d:?})"),
             Command::Job(_) => f.write_str("Job"),
@@ -72,6 +78,8 @@ pub struct Shared {
     pub title: Mutex<String>,
     /// Input movie being recorded or played.
     pub movie: Mutex<Option<MovieStatus>>,
+    /// The cartridge has a barcode reader (the Datach's).
+    pub barcode_reader: AtomicBool,
 }
 
 impl Shared {
@@ -85,10 +93,12 @@ impl Shared {
             message: Mutex::new(None),
             title: Mutex::new(String::new()),
             movie: Mutex::new(None),
+            barcode_reader: AtomicBool::new(false),
         })
     }
 
-    fn notify(&self, msg: impl Into<String>) {
+    /// Show `msg` in the window title for a while.
+    pub fn notify(&self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::info!("{msg}");
         *self.message.lock().unwrap() = Some((msg, Instant::now()));
@@ -121,13 +131,20 @@ struct Pacing {
     frame_time: Duration,
     next: Instant,
     fast_forward: bool,
+    /// The window holds emulation (see [`Command::Hold`]).
+    held: bool,
     generation: u64,
 }
 
 impl EmuThread {
     pub fn run(mut self) {
-        let mut pacing =
-            Pacing { frame_time: Duration::ZERO, next: Instant::now(), fast_forward: false, generation: u64::MAX };
+        let mut pacing = Pacing {
+            frame_time: Duration::ZERO,
+            next: Instant::now(),
+            fast_forward: false,
+            held: false,
+            generation: u64::MAX,
+        };
         self.sync(&mut pacing);
         let mut count = 0u64;
         let mut saved_at = Instant::now();
@@ -141,7 +158,7 @@ impl EmuThread {
             }
 
             // Commands.
-            let idle = self.session.paused || self.session.emu.is_none();
+            let idle = self.session.paused || pacing.held || self.session.emu.is_none();
             let cmd = if idle {
                 match self.commands.recv_timeout(Duration::from_millis(50)) {
                     Ok(c) => Some(c),
@@ -336,6 +353,18 @@ impl EmuThread {
                     }
                 }
             }
+            Command::SwipeBarcode(code) => {
+                let replaying = s.movie_status().is_some_and(|m| m.mode == MovieMode::Playing);
+                match s.swipe_barcode(&code) {
+                    Ok(code) if replaying => self.shared.notify(format!("barcode card {code} swiped, replay stopped")),
+                    Ok(code) => self.shared.notify(format!("barcode card {code} swiped")),
+                    Err(e) => self.shared.notify(format!("cannot swipe {code}: {e}")),
+                }
+            }
+            Command::Hold(on) => {
+                pacing.held = on;
+                pacing.next = Instant::now();
+            }
             Command::FastForward(on) => {
                 pacing.fast_forward = on;
                 pacing.next = Instant::now();
@@ -373,6 +402,8 @@ impl EmuThread {
             let rom = self.session.rom_name();
             *self.shared.title.lock().unwrap() =
                 if rom.is_empty() { "no ROM".into() } else { format!("{rom} [{engine}]") };
+            let reader = self.session.emu.as_ref().is_some_and(|e| e.nes.bus.mapper.barcode_reader().is_some());
+            self.shared.barcode_reader.store(reader, Ordering::Relaxed);
         }
     }
 
@@ -493,6 +524,7 @@ mod tests {
         tx.send(Command::FastForward(true)).unwrap();
         tx.send(Command::ToggleRecord).unwrap();
         wait_until("recording", || movie().is_some_and(|m| m.mode == MovieMode::Recording && m.frames >= 20));
+        assert!(!shared.barcode_reader.load(Ordering::Relaxed), "NROM has no barcode reader");
         tx.send(Command::ToggleRecord).unwrap();
         wait_until("recording saved", || message().starts_with("recording saved"));
         assert!(movie().is_none());
@@ -543,6 +575,55 @@ mod tests {
         tx.send(Command::Quit).unwrap();
         handle.join().unwrap();
         assert_eq!(std::fs::read(&sav).unwrap()[0], 0x5A);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_hold_keeps_back_the_frame_that_takes_a_swiped_card() {
+        let dir = std::env::temp_dir().join(format!("okfc-test-barcode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // NES 2.0 mapper 157 (the Datach) with 8 KiB of CHR-RAM, full of NOPs.
+        let mut img = b"NES\x1A\x01\x00\xD0\x98\x00\x00\x00\x07".to_vec();
+        img.resize(16, 0);
+        img.resize(16 + 0x4000, 0xEA);
+        let rom = dir.join("datach.nes");
+        std::fs::write(&rom, img).unwrap();
+
+        let mut session = Session::new(okfc_emu::EngineKind::Jit, Some(dir.join("data")));
+        session.load_rom(&rom).unwrap();
+        let shared = Shared::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let emu = EmuThread { session, audio: None, shared: shared.clone(), commands: rx, exit_after: None };
+        let handle = std::thread::spawn(move || emu.run());
+        let message = || shared.message.lock().unwrap().as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
+        // What the emulation thread sees, once it has handled the commands sent before.
+        let ask = |f: fn(&mut Session) -> (Option<String>, Option<String>)| {
+            let (rtx, rrx) = std::sync::mpsc::channel();
+            tx.send(Command::Job(Box::new(move |s: &mut Session| rtx.send(f(s)).unwrap()))).unwrap();
+            rrx.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+        let cards = |s: &mut Session| {
+            let reader = s.emu.as_ref().unwrap().nes.bus.mapper.barcode_reader().unwrap();
+            (s.pending_swipe().map(str::to_owned), reader.swipe_state().map(|c| c.code.clone()))
+        };
+
+        wait_until("a frame", || shared.frames.load(Ordering::Relaxed) >= 1);
+        assert!(shared.barcode_reader.load(Ordering::Relaxed));
+        tx.send(Command::Hold(true)).unwrap();
+        ask(cards);
+        let held = shared.frames.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(shared.frames.load(Ordering::Relaxed), held, "no frames while held");
+
+        tx.send(Command::SwipeBarcode("73513537".into())).unwrap();
+        assert_eq!(ask(cards), (Some("73513537".into()), None), "the card waits for the next frame");
+        assert_eq!(message(), "barcode card 73513537 swiped");
+        tx.send(Command::Hold(false)).unwrap();
+        wait_until("frames after the hold", || shared.frames.load(Ordering::Relaxed) > held);
+        assert_eq!(ask(cards), (None, Some("73513537".into())));
+
+        tx.send(Command::Quit).unwrap();
+        handle.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 }
