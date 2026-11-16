@@ -420,7 +420,7 @@ pub enum Mapper {
     /// Mapper 185 too.
     Cnrom(Cnrom),
     Axrom(Axrom),
-    /// Mapper 140 too.
+    /// Mappers 86 and 140 too.
     Gxrom(Gxrom),
     /// The MC-ACC, the MMC6, the TxSROM boards, TQROM, NES-QJ and PAL-ZZ too.
     Mmc3(Mmc3),
@@ -532,7 +532,7 @@ impl Mapper {
             34 => Ok(Mapper::Bnrom(Bnrom::new(cart)?)),
             37 | 47 => Ok(Mapper::Mmc3(Mmc3::new(cart)?)),
             65 => Ok(Mapper::H3001(H3001::new(cart)?)),
-            66 | 140 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
+            66 | 86 | 140 => Ok(Mapper::Gxrom(Gxrom::new(cart)?)),
             67 => Ok(Mapper::Sunsoft3(Sunsoft3::new(cart)?)),
             68 => Ok(Mapper::Sunsoft4(Sunsoft4::new(cart)?)),
             69 => Ok(Mapper::Fme7(Fme7::new(cart)?)),
@@ -593,7 +593,8 @@ impl Mapper {
     /// header cannot describe (MMC5 with an iNES 1.0 header) choose their own; on Bandai FCG
     /// boards the header's PRG-NVRAM is the EEPROM, and on the Taito X1-005 and the MMC6 the RAM
     /// inside the chip, and there is no PRG-RAM. The Namco 340, NES-QJ, PAL-ZZ and mappers 77,
-    /// 87, 140 and 184 have none either, whatever the header says (iNES 1.0 headers give 8 KiB).
+    /// 86, 87, 140 and 184 have none either, whatever the header says (iNES 1.0 headers give
+    /// 8 KiB).
     /// Mapper 153 always has its 8 KiB of WRAM.
     pub fn prg_ram_size(&self, header_total: usize) -> usize {
         match self {

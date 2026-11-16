@@ -2,7 +2,9 @@
 //! standard, MHROM and oversize images, bus conflicts, header checks, CHR-RAM, save states,
 //! and mid-frame bank switches rendered in batches like dot by dot, using synthetic
 //! cartridges. Mapper 140 (Jaleco JF-11/JF-14): the same with its latch at $6000-$7FFF, its
-//! four CHR bits, and no PRG-RAM whatever the header says.
+//! four CHR bits, and no PRG-RAM whatever the header says. Mapper 86 (Jaleco JF-13): the same
+//! with its register at $6000-$6FFF, the high CHR bit in bit 6, and the writes to its speech
+//! chip at $7000-$7FFF doing nothing.
 
 use okfc_core::Nes;
 use okfc_core::arena::Region;
@@ -12,7 +14,7 @@ use okfc_core::mapper::Mapper;
 const BPL: u8 = 0x10;
 const BNE: u8 = 0xD0;
 
-/// NES 2.0 image of mapper `mapper` (66 or 140) with vertical mirroring. Without `chr`, the
+/// NES 2.0 image of mapper `mapper` (66, 140 or 86) with vertical mirroring. Without `chr`, the
 /// board has 32 KiB of CHR-RAM.
 fn image_of(mapper: u8, prg: &[u8], chr: &[u8]) -> Vec<u8> {
     let (prg_units, chr_units) = ((prg.len() / 0x4000) as u8, (chr.len() / 0x2000) as u8);
@@ -371,14 +373,15 @@ fn mapper_140_latch_is_at_6000_7fff() {
     assert_eq!((prg_bank(&small), chr_bank(&small)), (1, 2));
 }
 
-#[test]
-fn mapper_140_has_no_prg_ram_whatever_the_header_says() {
+/// Mapper `mapper` (140 or 86) has no PRG-RAM, whatever the header says: its latch is written
+/// at $6000, and reads of $6000-$7FFF are open bus.
+fn has_no_prg_ram_whatever_the_header_says(mapper: u8) {
     // An iNES 1.0 header with the battery bit: such headers give 8 KiB of PRG-RAM, which would
     // take the latch's writes; and a NES 2.0 header with 8 KiB of PRG-RAM.
-    let mut ines = image_of(140, &prg(4, &[]), &chr(4));
+    let mut ines = image_of(mapper, &prg(4, &[]), &chr(4));
     ines[6] |= 0x02;
     ines[7] &= 0xF0;
-    let mut nes2 = image_of(140, &prg(4, &[]), &chr(4));
+    let mut nes2 = image_of(mapper, &prg(4, &[]), &chr(4));
     nes2[10] = 0x07;
     for img in [ines, nes2] {
         let cart = Cartridge::from_bytes(&img).unwrap();
@@ -397,6 +400,11 @@ fn mapper_140_has_no_prg_ram_whatever_the_header_says() {
 }
 
 #[test]
+fn mapper_140_has_no_prg_ram_whatever_the_header_says() {
+    has_no_prg_ram_whatever_the_header_says(140);
+}
+
+#[test]
 fn mapper_140_rejects_more_than_128_kib() {
     for units in [1usize, 2, 4, 8] {
         assert!(Mapper::new(&cart_of(140, &vec![0; units * 0x4000], &chr(4))).is_ok(), "{} KiB", units * 16);
@@ -412,4 +420,68 @@ fn mapper_140_rejects_more_than_128_kib() {
 #[test]
 fn mapper_140_mid_frame_bank_switches_render_like_dot_by_dot() {
     render_like_dot_by_dot(&cart_of(140, &render_program(0x7F00), &chr(4)));
+}
+
+// ---------------------------------------------------------------------- mapper 86
+
+#[test]
+fn mapper_86_program_switches_banks_and_reads_them() {
+    walk_banks(86, "Jaleco JF-13", 0x6000);
+}
+
+#[test]
+fn mapper_86_register_is_at_6000_6fff() {
+    // 128 KiB of PRG-ROM and 64 KiB of CHR-ROM: two PRG bits and three CHR bits.
+    let mut nes = Nes::new(&cart_of(86, &prg(4, &[]), &chr(8))).unwrap();
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Vertical, "the header's mirroring");
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (0, 0), "power-on banks");
+    nes.bus.write_access(0x6000, 0x21);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (2, 1));
+    // Bit 6 is the high CHR bit; anywhere in the range.
+    nes.bus.write_access(0x6FFF, 0x43);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (0, 7));
+    nes.bus.write_access(0x6800, 0x70);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (3, 4));
+    // Bits 7 and 2-3 do nothing.
+    nes.bus.write_access(0x6000, 0x9E);
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 2));
+    // The speech chip's register, the ROM and the area below $6000 do nothing to the banks.
+    for addr in [0x7000, 0x7FFF, 0xFF00, 0xE000, 0x8000, 0x5FFF] {
+        nes.bus.write_access(addr, 0x00);
+        nes.bus.write_access(addr, 0x7F);
+        assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 2), "${addr:04X}");
+    }
+
+    let state = nes.save_state();
+    nes.bus.write_access(0x6000, 0x00);
+    nes.load_state(&state).unwrap();
+    assert_eq!((prg_bank(&nes), chr_bank(&nes)), (1, 2), "save state");
+
+    // Smaller CHR ignores the high bit.
+    let mut small = Nes::new(&cart_of(86, &prg(4, &[]), &chr(4))).unwrap();
+    small.bus.write_access(0x6123, 0x53);
+    assert_eq!((prg_bank(&small), chr_bank(&small)), (1, 3));
+}
+
+#[test]
+fn mapper_86_has_no_prg_ram_whatever_the_header_says() {
+    has_no_prg_ram_whatever_the_header_says(86);
+}
+
+#[test]
+fn mapper_86_rejects_more_than_128_kib_of_prg_or_64_kib_of_chr() {
+    for units in [1usize, 2, 4, 8] {
+        assert!(Mapper::new(&cart_of(86, &vec![0; units * 0x4000], &chr(8))).is_ok(), "{} KiB", units * 16);
+    }
+    for units in [6usize, 16, 32] {
+        let err = Mapper::new(&cart_of(86, &vec![0; units * 0x4000], &chr(4))).unwrap_err();
+        assert!(err.to_string().contains("mapper 86 PRG-ROM"), "{} KiB: {err}", units * 16);
+    }
+    let err = Mapper::new(&cart_of(86, &prg(4, &[]), &chr(16))).unwrap_err();
+    assert!(err.to_string().contains("mapper 86 CHR"), "128 KiB: {err}");
+}
+
+#[test]
+fn mapper_86_mid_frame_bank_switches_render_like_dot_by_dot() {
+    render_like_dot_by_dot(&cart_of(86, &render_program(0x6F00), &chr(4)));
 }

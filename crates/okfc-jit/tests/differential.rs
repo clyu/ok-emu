@@ -286,6 +286,15 @@ fn jaleco140_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 86 (Jaleco JF-13) image with 64 KiB of patterned CHR-ROM (eight 8 KiB
+/// banks), the bank register at $6000-$6FFF, the speech chip at $7000-$7FFF and no PRG-RAM.
+fn jaleco86_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 8, 0x61, 0x58, 0, 0, 0, 0, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    img.extend((0..0x10000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 13) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 mapper 87 (J87) image with 32 KiB of patterned CHR-ROM (four 8 KiB banks), the
 /// latch at $6000-$7FFF and no PRG-RAM.
 fn j87_cart(prg: &[u8]) -> Cartridge {
@@ -1176,6 +1185,16 @@ fn jaleco140_switches_replace_the_running_code() {
         return;
     }
     switches_replace_the_running_code(jaleco140_cart, 0x60, "mapper 140 switches under running code");
+}
+
+/// Mapper 86 runs the program of [`gxrom_switches_replace_the_running_code`] with its register
+/// at $6000-$6FFF, where nothing is mapped: no bus conflicts, and its stores fault in fastmem.
+#[test]
+fn jaleco86_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    switches_replace_the_running_code(jaleco86_cart, 0x60, "mapper 86 switches under running code");
 }
 
 /// The program of [`gxrom_switches_replace_the_running_code`] on the cartridge that `cart`
@@ -4666,6 +4685,29 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = jaleco140_cart(&prg);
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 140 program");
+    }
+
+    /// Random programs on a 128 KiB mapper 86 board with 64 KiB of CHR-ROM: stray writes to
+    /// $6000-$6FFF replace all of the running code and switch CHR banks while the PPU renders,
+    /// those to $7000-$7FFF (the speech chip) do nothing, and reads there are open bus.
+    #[test]
+    fn random_jaleco86_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = jaleco86_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 86 program");
     }
 
     /// Random programs on a 128 KiB MMC2 or MMC4 board: stray writes switch the PRG bank under

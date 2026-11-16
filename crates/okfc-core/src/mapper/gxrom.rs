@@ -1,4 +1,4 @@
-//! Mappers 66 (GxROM: GNROM, MHROM) and 140 (Jaleco JF-11 and JF-14).
+//! Mappers 66 (GxROM: GNROM, MHROM), 140 (Jaleco JF-11 and JF-14) and 86 (Jaleco JF-13).
 //!
 //! * $8000-$FFFF: one switchable 32 KiB PRG-ROM bank, so the code doing the switch is
 //!   replaced too (games keep their switching code at the same address in every bank). A
@@ -22,6 +22,17 @@
 //! PRG-ROM and 128 KiB of CHR. No ROM answers there, so there are no bus conflicts, and the
 //! board has no PRG-RAM: reads there are open bus, whatever the header says (iNES 1.0 headers
 //! give 8 KiB, which would hide the latch).
+//!
+//! Mapper 86, `.CPP ..CC` (JF-13: Moero!! Pro Yakyuu), is a register written anywhere in
+//! $6000-$6FFF: bits 4-5 select the PRG bank, and bits 6, 1 and 0, from the high bit down, the
+//! CHR bank, for up to 128 KiB of PRG-ROM and 64 KiB of CHR. Writes to $7000-$7FFF go to a NEC
+//! uPD7756C, which plays speech recorded in its own mask ROM (`..RP TTTT`: bit 5 low resets
+//! it, bit 4 low starts track TTTT). The image does not hold that ROM, so these writes do
+//! nothing here and the game plays without its voices; its code is the same either way, as
+//! the board decodes writes only and the game cannot read whether the chip is busy. No
+//! PRG-RAM and no bus conflicts, as on mapper 140. The decoder also answers writes to
+//! $E000-$FFFF, as it sees /ROMSEL high in the first half of every cycle (NESdev wiki); the
+//! game writes to $6000 and $7000 only, so they are left out.
 
 use std::io;
 
@@ -37,14 +48,21 @@ const PRG_SHIFT: u8 = 4;
 /// Latch bits that select the CHR bank.
 const CHR_BITS: u8 = 0x0F;
 
-/// The mapper number of the board whose latch is at $6000-$7FFF.
-const JALECO: u16 = 140;
+/// The board, from the header's mapper number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Board {
+    /// Mapper 66: the latch at $8000-$FFFF, with bus conflicts.
+    Gxrom,
+    /// Mapper 140: the latch at $6000-$7FFF.
+    Jf11,
+    /// Mapper 86: the register at $6000-$6FFF, the speech chip at $7000-$7FFF.
+    Jf13,
+}
 
 /// GxROM board state.
 #[derive(Debug, Clone)]
 pub struct Gxrom {
-    /// The header's mapper number, 66 or 140 ([`JALECO`]).
-    number: u16,
+    board: Board,
     prg_rom_len: usize,
     /// Number of 32 KiB PRG-ROM banks (a power of two; 1 for a 16 KiB image).
     prg_banks: usize,
@@ -54,7 +72,7 @@ pub struct Gxrom {
     chr_banks: usize,
     /// CHR bank mapped at PPU $0000-$1FFF.
     chr_bank: usize,
-    /// Always 0 on mapper 140.
+    /// Always 0 on mappers 140 and 86.
     prg_ram_len: usize,
     pub(super) chr: Chr,
     mirroring: Mirroring,
@@ -63,46 +81,70 @@ pub struct Gxrom {
 impl Gxrom {
     pub fn new(cart: &Cartridge) -> Result<Self, MapperError> {
         let h = &cart.header;
-        let jaleco = h.mapper == JALECO;
+        let board = match h.mapper {
+            140 => Board::Jf11,
+            86 => Board::Jf13,
+            _ => Board::Gxrom,
+        };
+        // The most each latch addresses, and what to say when an image has more.
+        let (prg_max, chr_max, prg_error, chr_error) = match board {
+            Board::Gxrom => (
+                0x80000,
+                0x20000,
+                "GxROM PRG-ROM must be a power of two from 16 to 512 KiB",
+                "GxROM CHR must be from 8 to 128 KiB",
+            ),
+            Board::Jf11 => (
+                0x20000,
+                0x20000,
+                "mapper 140 PRG-ROM must be a power of two from 16 to 128 KiB",
+                "mapper 140 CHR must be from 8 to 128 KiB",
+            ),
+            Board::Jf13 => (
+                0x20000,
+                0x10000,
+                "mapper 86 PRG-ROM must be a power of two from 16 to 128 KiB",
+                "mapper 86 CHR must be from 8 to 64 KiB",
+            ),
+        };
         let len = h.prg_rom_size;
-        let max = if jaleco { 0x20000 } else { 0x80000 };
-        if !(len.is_power_of_two() && (0x4000..=max).contains(&len)) {
-            return Err(MapperError::Invalid(if jaleco {
-                "mapper 140 PRG-ROM must be a power of two from 16 to 128 KiB"
-            } else {
-                "GxROM PRG-ROM must be a power of two from 16 to 512 KiB"
-            }));
+        if !(len.is_power_of_two() && (0x4000..=prg_max).contains(&len)) {
+            return Err(MapperError::Invalid(prg_error));
         }
         let chr = Chr::new(cart)?;
-        if !(CHR_BANK..=0x20000).contains(&chr.len()) {
-            return Err(MapperError::Invalid(if jaleco {
-                "mapper 140 CHR must be from 8 to 128 KiB"
-            } else {
-                "GxROM CHR must be from 8 to 128 KiB"
-            }));
+        if !(CHR_BANK..=chr_max).contains(&chr.len()) {
+            return Err(MapperError::Invalid(chr_error));
         }
         Ok(Self {
-            number: h.mapper,
+            board,
             prg_rom_len: len,
             prg_banks: len.div_ceil(PRG_BANK),
             prg_bank: 0,
             chr_banks: chr.len() / CHR_BANK,
             chr_bank: 0,
-            prg_ram_len: if jaleco { 0 } else { prg_ram_len(cart)? },
+            prg_ram_len: if board == Board::Gxrom { prg_ram_len(cart)? } else { 0 },
             chr,
             mirroring: h.mirroring,
         })
     }
 
     pub fn number(&self) -> u16 {
-        self.number
+        match self.board {
+            Board::Gxrom => 66,
+            Board::Jf11 => 140,
+            Board::Jf13 => 86,
+        }
     }
 
     pub fn name(&self) -> &'static str {
-        if self.number == JALECO { "Jaleco JF-11/JF-14" } else { "GxROM" }
+        match self.board {
+            Board::Gxrom => "GxROM",
+            Board::Jf11 => "Jaleco JF-11/JF-14",
+            Board::Jf13 => "Jaleco JF-13",
+        }
     }
 
-    /// Size of the PRG-RAM region: the header's, except on mapper 140, which has none.
+    /// Size of the PRG-RAM region: the header's, except on mappers 140 and 86, which have none.
     pub fn prg_ram_size(&self) -> usize {
         self.prg_ram_len
     }
@@ -142,11 +184,18 @@ impl Gxrom {
         if !self.is_latch(addr) {
             return;
         }
-        // Mapper 140's latch has no ROM under it.
-        let value = if self.number == JALECO { value } else { value & arena.peek(addr).unwrap_or(0xFF) };
+        let (prg_bank, chr_bank) = match self.board {
+            Board::Gxrom => {
+                let value = value & arena.peek(addr).unwrap_or(0xFF);
+                (value >> PRG_SHIFT, value & CHR_BITS)
+            }
+            // No ROM under these.
+            Board::Jf11 => (value >> PRG_SHIFT, value & CHR_BITS),
+            Board::Jf13 => (value >> PRG_SHIFT & 3, value >> 4 & 4 | value & 3),
+        };
         // The bank counts are powers of two, so this keeps the low bits like the latch does.
-        self.chr_bank = usize::from(value & CHR_BITS) & (self.chr_banks - 1);
-        let prg_bank = usize::from(value >> PRG_SHIFT) & (self.prg_banks - 1);
+        self.chr_bank = usize::from(chr_bank) & (self.chr_banks - 1);
+        let prg_bank = usize::from(prg_bank) & (self.prg_banks - 1);
         if prg_bank == self.prg_bank {
             return;
         }
@@ -157,9 +206,14 @@ impl Gxrom {
         }
     }
 
+    /// Whether a write to `addr` reaches the bank latch (and not the speech chip of mapper 86).
     #[inline]
     fn is_latch(&self, addr: u16) -> bool {
-        if self.number == JALECO { (0x6000..0x8000).contains(&addr) } else { addr >= 0x8000 }
+        match self.board {
+            Board::Gxrom => addr >= 0x8000,
+            Board::Jf11 => (0x6000..0x8000).contains(&addr),
+            Board::Jf13 => (0x6000..0x7000).contains(&addr),
+        }
     }
 
     /// Every register write may switch the CHR bank, so the PPU has to be caught up first.
