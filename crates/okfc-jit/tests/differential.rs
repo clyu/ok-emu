@@ -583,6 +583,30 @@ fn x1005_cart(prg: &[u8], mapper: u8, battery: bool) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 Taito X1-017 image, mapper 82 or 552, with 128 KiB of patterned CHR-ROM and the
+/// chip's RAM, battery-backed like the games' (8 KiB of PRG-NVRAM in the header).
+fn x1017_cart(prg: &[u8], mapper: u16) -> Cartridge {
+    let [lo, hi] = mapper.to_le_bytes();
+    let (flags6, flags7) = ((lo & 0x0F) << 4 | 0x02, lo & 0xF0 | 0x08);
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 16, flags6, flags7, hi, 0];
+    img.extend_from_slice(&[0x70, 0, 0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    img.extend((0..0x20000u32).map(|i| (i * 7 + (i >> 4)) as u8 ^ (i >> 10) as u8));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// The 8 KiB banks of a mapper 82 image of 128 KiB in the ROM's order, which mapper 552 gives:
+/// bank `b` of the image is the ROM's bank with the four bits of `b` reversed. Both images
+/// then run alike.
+fn x1017_rom_order(prg: &[u8]) -> Vec<u8> {
+    let mut rom = vec![0; prg.len()];
+    for (b, bank) in prg.chunks(0x2000).enumerate() {
+        let to = usize::from((b as u8).reverse_bits() >> 4);
+        rom[to * 0x2000..][..0x2000].copy_from_slice(bank);
+    }
+    rom
+}
+
 /// A NES 2.0 Bandai 74161/32 image, mapper 70 with vertical mirroring or mapper 152 (one
 /// screen, switched by the latch), with 128 KiB of patterned CHR-ROM.
 fn bandai74161_cart(prg: &[u8], mapper: u8) -> Cartridge {
@@ -3640,6 +3664,124 @@ fn x1005_switches_replace_the_running_code() {
     }
 }
 
+/// X1-017 bank switches under running compiled code, on mapper 82 and on the same program in
+/// mapper 552's bank order. The loop switches the bank it runs from at $8000 through a store to
+/// $7EFA from compiled code (bank `n` is the value `n << 2` on mapper 82), shows the new bank at
+/// $C000 too and goes on there, where it switches the bank it runs from once more, and counts
+/// in each part of the chip's RAM. The NMI handler switches $A000 and calls the bank there,
+/// switches CHR banks and flips the mirroring and the CHR inversion. With the RAM left
+/// disabled, its counts go nowhere.
+#[test]
+fn x1017_switches_replace_the_running_code() {
+    if !Jit::supported() {
+        return;
+    }
+    const BANKS: usize = 16;
+    let mut prg = vec![0xEA; BANKS * 0x2000];
+    for (b, bank) in prg.chunks_mut(0x2000).enumerate() {
+        let b = b as u8;
+        #[rustfmt::skip]
+        let own = [
+            0xEE, b, 0x03, // 00 INC $0300+b        ; at $8000
+            0xA5, 0x10, 0x18, 0x69, 0x14, // 03 LDA $10 CLC ADC #$14 ; 5 banks on
+            0x29, 0x3C, 0x85, 0x10, // 08 AND #$3C STA $10
+            0x91, 0xF0, // 0C STA ($F0),Y        ; switch $8000 ($7EFA)
+            0xEE, 0x10 + b, 0x03, // 0E INC $0310+b (in the new bank)
+            0x8D, 0xFC, 0x7E, // 11 STA $7EFC           ; the same bank at $C000
+            0x4C, 0x17, 0xC0, // 14 JMP $C017
+            0xEE, 0x20 + b, 0x03, // 17 INC $0320+b        ; at $C000
+            0xA5, 0x10, 0x18, 0x69, 0x10, // 1A LDA $10 CLC ADC #$10 ; 4 banks on
+            0x29, 0x3C, 0x85, 0x10, // 1F AND #$3C STA $10
+            0x8D, 0xFC, 0x7E, // 23 STA $7EFC           ; switch $C000
+            0xEE, 0x30 + b, 0x03, // 26 INC $0330+b (in the new bank)
+            0xEE, 0x00, 0x64, 0xEE, 0x00, 0x6C, 0xEE, 0x00, 0x73, // 29 INC $6400 $6C00 $7300 ; the RAM
+            0x4C, 0x00, 0x80, // 32 JMP $8000
+            0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, // 35
+            0xEE, 0x40 + b, 0x03, 0x60, // 3C INC $0340+b RTS  ; called at $A03C
+        ];
+        bank[..own.len()].copy_from_slice(&own);
+    }
+    // In the last bank, after its own code: $E000 shows it, but it only runs at $8000 and $C000.
+    let program = |enable_ram: bool| {
+        // The keys, or values one off.
+        let keys = [0xCA, 0x69, 0x84].map(|k: u8| if enable_ram { k } else { k ^ 1 });
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A, // SEI CLD LDX #$FF TXS
+            0xA9, 0xFA, 0x85, 0xF0, 0xA9, 0x7E, 0x85, 0xF1, // ($F0) -> $7EFA
+            0xA9, 0x00, 0x85, 0x10, 0xA8, // LDA #$00 / STA $10 / TAY
+            0x8D, 0xFA, 0x7E, // STA $7EFA            ; bank 0 at $8000
+            0xA9, keys[0], 0x8D, 0xF7, 0x7E, // the RAM enables
+            0xA9, keys[1], 0x8D, 0xF8, 0x7E,
+            0xA9, keys[2], 0x8D, 0xF9, 0x7E,
+            0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+            0x2C, 0x02, 0x20, 0x10, 0xFB, // BIT $2002 / BPL
+            0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $3F00
+        ];
+        for color in [0x0F, 0x16, 0x2A, 0x30] {
+            code.extend([0xA9, color, 0x8D, 0x07, 0x20]);
+        }
+        // CIRAM page 1 full of tile $FF (page 0 holds tile 0), which vertical mirroring shows at
+        // $2400, so that the mirroring switches show too.
+        #[rustfmt::skip]
+        code.extend([
+            0xA9, 0x28, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20, // $2006 = $2800 (page 1)
+            0xA9, 0xFF, 0xA2, 0x00, 0xA0, 0x04, // LDA #$FF LDX #0 LDY #4
+            0x8D, 0x07, 0x20, 0xE8, 0xD0, 0xFA, // STA $2007 INX BNE
+            0x88, 0xD0, 0xF7, // DEY BNE
+            0xA9, 0x80, 0x8D, 0x05, 0x20, 0x8D, 0x00, 0x20, // scroll X 128 (left half $2000) ; NMI on
+            0xA9, 0x1A, 0x8D, 0x01, 0x20, // LDA #$1A / STA $2001 ; background and sprites on
+            0xA0, 0x00, // LDY #$00
+            0x4C, 0x00, 0x80, // JMP $8000
+        ]);
+        let nmi = 0xE100 + code.len() as u16;
+        #[rustfmt::skip]
+        code.extend([
+            0x48, // PHA
+            0xEE, 0x00, 0x04, // INC $0400
+            0xAD, 0x00, 0x04, 0x29, 0x0F, // LDA $0400 / AND #$0F
+            0x0A, 0x0A, 0x8D, 0xFB, 0x7E, // ASL A / ASL A / STA $7EFB ; bank at $A000
+            0x8D, 0xF2, 0x7E, 0x8D, 0xF1, 0x7E, // STA $7EF2 / STA $7EF1 ; CHR banks
+            0x4A, 0x4A, 0x8D, 0xF6, 0x7E, // LSR A / LSR A / STA $7EF6 ; mirroring and inversion
+            0x20, 0x3C, 0xA0, // JSR $A03C            ; its INC $0340+b
+            0x68, // PLA
+        ]);
+        let rti = 0xE100 + code.len() as u16;
+        code.push(0x40);
+        let mut prg = prg.clone();
+        let fixed = (BANKS - 1) * 0x2000;
+        prg[fixed + 0x100..][..code.len()].copy_from_slice(&code);
+        let ([nmi_lo, nmi_hi], [rti_lo, rti_hi]) = (nmi.to_le_bytes(), rti.to_le_bytes());
+        prg[fixed + 0x1FFA..].copy_from_slice(&[nmi_lo, nmi_hi, 0x00, 0xE1, rti_lo, rti_hi]);
+        prg
+    };
+    for (mapper, enable_ram) in [(82, true), (82, false), (552, true)] {
+        let prg = if mapper == 82 { program(enable_ram) } else { x1017_rom_order(&program(enable_ram)) };
+        let cart = x1017_cart(&prg, mapper);
+        let what = format!("mapper {mapper} (RAM enabled {enable_ram}) switches under running code");
+        // The program does what it says: the banks whose counters it increments.
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..6 {
+            nes.run_frame();
+        }
+        let ran =
+            |base: u16| -> Vec<u8> { (0..BANKS as u8).filter(|&b| nes.bus.peek(base + u16::from(b)) != 0).collect() };
+        let all: Vec<u8> = (0..BANKS as u8).collect();
+        assert_eq!(ran(0x0300), all, "{what}: rounds of the loop start in every bank");
+        assert_eq!(ran(0x0310), all, "{what}: $8000 switched to every bank");
+        assert_eq!(ran(0x0320), all, "{what}: $C000 showed every bank");
+        assert_eq!(ran(0x0330), all, "{what}: $C000 switched to every bank");
+        assert!(nes.bus.peek(0x0400) >= 2 && ran(0x0340).len() >= 2, "{what}: NMIs and their calls to $A03C");
+        let okfc_core::mapper::Mapper::X1017(board) = &nes.bus.mapper else { panic!("{what}: not an X1-017 board") };
+        let ram = &board.state().ram;
+        let counted = [0x400, 0xC00, 0x1300].map(|at| ram[at] != 0);
+        assert_eq!(counted, [enable_ram; 3], "{what}: the loop counts in each part of the RAM");
+
+        let s = lockstep(&cart, 120, |_| 0, &what);
+        assert!(s.blocks_compiled > 0 && s.fastmem_faults > 0, "{what}: {s:?}");
+    }
+}
+
 /// The MMC6's RAM, which the arena shows read-only while the CPU can read a half of it (a
 /// view the board fills): compiled code reads and writes it through static and indexed
 /// addresses, its mirrors and across the boundary of its halves, while the NMI handler switches
@@ -5461,6 +5603,46 @@ proptest! {
         prg[0x1FFFD] = (reset >> 8) as u8;
         let what = format!("random mapper {mapper} program");
         lockstep(&x1005_cart(&prg, mapper, mapper == 80), 4, |f| (f as u8).wrapping_mul(37), &what);
+    }
+
+    /// Random programs on a 128 KiB X1-017 board (mapper 82, or 552 with the bits of the PRG bank
+    /// registers in the other order), with the RAM enabled at reset and the absolute stores,
+    /// increments, decrements and loads aimed at the board's registers ($7EF0-$7EFF) and at
+    /// $6000-$7FFF, where its RAM is: they switch the PRG banks at $8000-$DFFF under running
+    /// code, the CHR banks, their inversion and the mirroring while the PPU renders, and the RAM
+    /// enables, and read the RAM or the pull-downs.
+    #[test]
+    fn random_x1017_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x20000),
+        reset in 0xE000u16..0xFFE0,
+        mapper in prop_oneof![Just(82u16), Just(552)],
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        for i in 0..prg.len() - 2 {
+            // STY, STA, STX, STA abs,Y, STA abs,X, INC, INC abs,X, DEC, DEC abs,X, LDA, LDA abs,X
+            // and LDA abs,Y.
+            if matches!(prg[i], 0x8C | 0x8D | 0x8E | 0x99 | 0x9D | 0xEE | 0xFE | 0xCE | 0xDE | 0xAD | 0xBD | 0xB9) {
+                let lo = prg[i + 1];
+                (prg[i + 1], prg[i + 2]) = if lo & 0x40 != 0 { (lo, 0x60 | lo & 0x1F) } else { (0xF0 | lo & 0x0F, 0x7E) };
+            }
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        // LDA #$CA / STA $7EF7 / LDA #$69 / STA $7EF8 / LDA #$84 / STA $7EF9 at reset.
+        let at = usize::from(reset - 0xE000) + 0x1E000;
+        prg[at..at + 15].copy_from_slice(&[
+            0xA9, 0xCA, 0x8D, 0xF7, 0x7E, 0xA9, 0x69, 0x8D, 0xF8, 0x7E, 0xA9, 0x84, 0x8D, 0xF9, 0x7E,
+        ]);
+        prg[0x1FFFC] = reset as u8;
+        prg[0x1FFFD] = (reset >> 8) as u8;
+        let what = format!("random mapper {mapper} program");
+        lockstep(&x1017_cart(&prg, mapper), 4, |f| (f as u8).wrapping_mul(37), &what);
     }
 
     /// Random programs on a 128 KiB mapper 70 or 152 board: stray writes to $8000-$FFFF, ANDed
