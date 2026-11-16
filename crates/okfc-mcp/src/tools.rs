@@ -9,6 +9,7 @@ use okfc_core::apu::vrc7::Operator;
 use okfc_core::arena::Access;
 use okfc_core::cart::Mirroring;
 use okfc_core::input::buttons;
+use okfc_core::mapper::eeprom::Eeprom;
 use okfc_core::mapper::fme7::{self, LowWindow};
 use okfc_core::mapper::g101;
 use okfc_core::mapper::h3001;
@@ -623,12 +624,24 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled": s.irq_enabled,
                 "asserted": s.irq_pending,
             });
-            v["eeprom"] = json!(x.eeprom().map(|e| json!({
-                "chip": e.chip(),
-                "size": e.memory().len(),
-                "bus": format!("{:?}", e.phase).to_lowercase(),
-                "address": hex8(e.address),
-            })));
+            let eeprom = |e: &Eeprom| {
+                json!({
+                    "chip": e.chip(),
+                    "size": e.memory().len(),
+                    "bus": format!("{:?}", e.phase).to_lowercase(),
+                    "address": hex8(e.address),
+                })
+            };
+            v["eeprom"] = json!(x.eeprom().map(eeprom));
+            if let Some(reader) = x.barcode_reader() {
+                // The Datach: the X24C01 of Battle Rush's cartridge, and the card swiped last.
+                v["cart_eeprom"] = json!(x.cart_eeprom().map(eeprom));
+                v["barcode"] = json!(reader.swipe_state().map(|s| json!({
+                    "code": s.code,
+                    "start_cycle": s.start,
+                    "reading": reader.is_reading(cycles),
+                })));
+            }
         }
         Mapper::Fme7(x) => {
             let s = x.state();
@@ -992,7 +1005,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 37 PAL-ZZ (Super Mario Bros. + Tetris + Nintendo World Cup), 47 NES-QJ (Super Spike V'Ball + Nintendo World Cup), 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 72 Jaleco JF-17, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 77 Irem LROG017, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 89 Sunsoft-2 on the Sunsoft-3 board, 92 Jaleco JF-19, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 105 NES-EVENT (Nintendo World Championships 1990), 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 153 Bandai LZ93D50 with WRAM (Famicom Jump II), 154 Namco 108 with one-screen mirroring, 155 MMC1A, 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 37 PAL-ZZ (Super Mario Bros. + Tetris + Nintendo World Cup), 47 NES-QJ (Super Spike V'Ball + Nintendo World Cup), 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 72 Jaleco JF-17, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 77 Irem LROG017, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 89 Sunsoft-2 on the Sunsoft-3 board, 92 Jaleco JF-19, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 105 NES-EVENT (Nintendo World Championships 1990), 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 153 Bandai LZ93D50 with WRAM (Famicom Jump II), 154 Namco 108 with one-screen mirroring, 155 MMC1A, 157 Bandai Datach, 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

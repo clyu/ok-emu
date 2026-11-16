@@ -27,7 +27,8 @@
 //! ([`Mapper::run_cpu`]) and schedules their IRQ ([`Mapper::cpu_irq_cycle`]). The Sunsoft-4 of
 //! Nantettatte!! Baseball has a licensing timer instead of an IRQ, which decides whether its
 //! option ROM answers: the console reports the cycle of the accesses that it matters to the
-//! same way.
+//! same way. So it does for the Datach's barcode reader, whose output depends on the cycle of
+//! the read ([`Mapper::run_cpu_for_read`]).
 //!
 //! The MMC5 goes further: it watches every PPU read, supplies nametables of its own
 //! ([`Mapper::nametable`]), substitutes background tiles, counts lines from the reads, and
@@ -86,6 +87,7 @@
 pub mod axrom;
 pub mod bandai;
 pub mod bandai74161;
+pub mod barcode;
 pub mod bnrom;
 pub mod cnrom;
 pub mod common;
@@ -234,7 +236,8 @@ fn deprecation(mapper: u16) -> Option<&'static str> {
 /// `Cnrom185` is mapper 185 on [`Cnrom`], which has CHR-ROM only; `Mmc6` the MMC6 on [`Mmc3`],
 /// with the chip's RAM; `Namco3453` mapper 154 on [`Namco108`], with the one-screen page; `Qj`
 /// mapper 47 and `Zz` mapper 37 on [`Mmc3`], with the block register; `BandaiWram` mapper 153
-/// on [`Bandai`], with the WRAM enable and without an EEPROM.
+/// on [`Bandai`], with the WRAM enable and without an EEPROM; `Datach` mapper 157 on
+/// [`Bandai`], with the base unit's 24C02, the cartridge's X24C01 and the card being swiped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MapperSnapshot {
     Nrom { chr_ram: Option<Vec<u8>> },
@@ -280,6 +283,7 @@ pub enum MapperSnapshot {
     BandaiWram { state: bandai::BandaiState, wram_enabled: bool, chr_ram: Option<Vec<u8>> },
     Jf17 { state: jf17::Jf17State, chr_ram: Option<Vec<u8>> },
     Lrog017 { state: lrog017::Lrog017State, chr_ram: Option<Vec<u8>> },
+    Datach { state: bandai::BandaiState, datach: bandai::DatachState, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -419,7 +423,7 @@ pub enum Mapper {
     Mmc3(Mmc3),
     /// Boxed: its ExRAM, audio and bus tracking would more than double the size of the enum.
     Mmc5(Box<Mmc5>),
-    /// Mappers 153 and 159 too.
+    /// Mappers 153, 157 and 159 too.
     Bandai(Bandai),
     /// The Sunsoft 5A and 5B too.
     Fme7(Fme7),
@@ -513,7 +517,7 @@ impl Mapper {
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
             9 | 10 => Ok(Mapper::Mmc2(Mmc2::new(cart)?)),
-            16 | 153 | 159 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
+            16 | 153 | 157 | 159 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             18 => Ok(Mapper::Ss88006(Ss88006::new(cart)?)),
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
             21 | 22 | 23 | 25 => Ok(Mapper::Vrc4(Vrc4::new(cart)?)),
@@ -1007,12 +1011,25 @@ impl Mapper {
     ///
     /// The Sunsoft-4 takes the cycle of every read of its option ROM, whose answer depends on
     /// the licensing timer, dummy reads included: it only notes the cycle, without saving it.
+    /// So does the Datach for reads of $6000-$7FFF, where its barcode reader answers.
     #[inline]
     pub fn read_sees_cpu_counter(&self, addr: u16) -> bool {
         match self {
             Mapper::Namco163(_) => Namco163::reads_counter(addr),
             Mapper::Sunsoft4(m) => m.reads_option_rom(addr),
+            Mapper::Bandai(m) => m.reads_barcode(addr),
             _ => false,
+        }
+    }
+
+    /// Bring the board to the cycle of a read that [`Mapper::read_sees_cpu_counter`] selects,
+    /// `cycles` being the count after it: [`Mapper::run_cpu`], except on the Datach, which
+    /// only notes the cycle and leaves its IRQ counter alone.
+    #[inline]
+    pub fn run_cpu_for_read(&mut self, cycles: u64) {
+        match self {
+            Mapper::Bandai(m) => m.note_read_cycle(cycles),
+            _ => self.run_cpu(cycles),
         }
     }
 
@@ -1057,27 +1074,45 @@ impl Mapper {
         }
     }
 
-    /// Non-volatile memory of the board outside the PRG-RAM region (the serial EEPROM of
+    /// Non-volatile memory of the board outside the PRG-RAM region (the serial EEPROMs of
     /// Bandai FCG boards, the battery-backed chip RAM of the Namco 163, the Taito X1-005 and the
-    /// MMC6): battery data like battery-backed PRG-RAM.
-    pub fn board_nvram(&self) -> &[u8] {
+    /// MMC6): battery data like battery-backed PRG-RAM, in two parts that follow each other in
+    /// the save file, as the Datach has two EEPROMs; the second is empty on the other boards.
+    pub fn board_nvram(&self) -> [&[u8]; 2] {
         match self {
-            Mapper::Mmc3(m) => m.nvram(),
-            Mapper::Bandai(m) => m.eeprom().map_or(&[], |e| e.memory()),
-            Mapper::Namco163(m) => m.nvram(),
-            Mapper::X1005(m) => m.nvram(),
-            _ => &[],
+            Mapper::Mmc3(m) => [m.nvram(), &[]],
+            Mapper::Bandai(m) => m.nvram(),
+            Mapper::Namco163(m) => [m.nvram(), &[]],
+            Mapper::X1005(m) => [m.nvram(), &[]],
+            _ => [&[], &[]],
         }
     }
 
     /// Mutable [`Mapper::board_nvram`].
-    pub fn board_nvram_mut(&mut self) -> &mut [u8] {
+    pub fn board_nvram_mut(&mut self) -> [&mut [u8]; 2] {
         match self {
-            Mapper::Mmc3(m) => m.nvram_mut(),
-            Mapper::Bandai(m) => m.eeprom_mut().map_or(&mut [], |e| e.memory_mut()),
-            Mapper::Namco163(m) => m.nvram_mut(),
-            Mapper::X1005(m) => m.nvram_mut(),
-            _ => &mut [],
+            Mapper::Mmc3(m) => [m.nvram_mut(), &mut []],
+            Mapper::Bandai(m) => m.nvram_mut(),
+            Mapper::Namco163(m) => [m.nvram_mut(), &mut []],
+            Mapper::X1005(m) => [m.nvram_mut(), &mut []],
+            _ => [&mut [], &mut []],
+        }
+    }
+
+    /// The Datach's barcode reader (mapper 157); `None` on the other boards.
+    pub fn barcode_reader(&self) -> Option<&barcode::BarcodeReader> {
+        match self {
+            Mapper::Bandai(m) => m.barcode_reader(),
+            _ => None,
+        }
+    }
+
+    /// Swipe a card past the Datach's barcode reader, starting at CPU cycle count `cycles`
+    /// (see [`barcode::BarcodeReader::swipe`]).
+    pub fn swipe_barcode(&mut self, code: &str, cycles: u64) -> Result<&barcode::Swipe, barcode::BarcodeError> {
+        match self {
+            Mapper::Bandai(m) => m.swipe_barcode(code, cycles),
+            _ => Err(barcode::BarcodeError::NoReader),
         }
     }
 

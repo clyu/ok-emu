@@ -1,7 +1,8 @@
 //! Mapper 16 (Bandai FCG-1/2, LZ93D50): banking, register ranges per submapper, mirroring,
 //! the CPU-cycle IRQ counter (its exact timing, and the lazy counting against a counter
 //! clocked in every cycle), the 24C02 EEPROM as battery data, and save states; mapper 159,
-//! the LZ93D50 with an X24C01 EEPROM; mapper 153, the LZ93D50 with WRAM and an outer PRG bank.
+//! the LZ93D50 with an X24C01 EEPROM; mapper 153, the LZ93D50 with WRAM and an outer PRG bank;
+//! mapper 157, the Datach, with two EEPROMs on one SDA and its barcode reader.
 
 use std::collections::HashMap;
 
@@ -29,6 +30,9 @@ enum Board {
     X24c01,
     /// NES 2.0 mapper 153, with 8 KiB of PRG-NVRAM (the WRAM) and 8 KiB of CHR-RAM.
     Wram,
+    /// NES 2.0 mapper 157, with 8 KiB of CHR-RAM, and with 128 bytes of PRG-NVRAM for the
+    /// cartridge's X24C01 or none.
+    Datach { x24c01: bool },
 }
 
 impl Board {
@@ -51,8 +55,11 @@ fn image(board: Board, prg: &[u8]) -> Vec<u8> {
         Board::X24c01 => (0xF3, 0x98, 0, 0x10),
         // Mapper $99; 64 << 7 = 8 KiB of PRG-NVRAM.
         Board::Wram => (0x93, 0x98, 0, 0x70),
+        // Mapper $9D.
+        Board::Datach { x24c01: false } => (0xD1, 0x98, 0, 0),
+        Board::Datach { x24c01: true } => (0xD3, 0x98, 0, 0x10),
     };
-    let chr_rom_banks = if board == Board::Wram { 0 } else { CHR_BANKS };
+    let chr_rom_banks = if matches!(board, Board::Wram | Board::Datach { .. }) { 0 } else { CHR_BANKS };
     let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, (chr_rom_banks / 8) as u8, flags6, flags7];
     // 64 << 7 = 8 KiB of CHR-RAM without CHR-ROM.
     let chr_ram = if chr_rom_banks == 0 { 0x07 } else { 0 };
@@ -442,6 +449,7 @@ fn board_view(nes: &Nes) -> String {
     let (mut state, rest) = match nes.bus.mapper.snapshot() {
         MapperSnapshot::Bandai { state, eeprom, .. } => (state, format!("{eeprom:?}")),
         MapperSnapshot::BandaiWram { state, wram_enabled, .. } => (state, format!("WRAM {wram_enabled}")),
+        MapperSnapshot::Datach { state, datach, .. } => (state, format!("{datach:?}")),
         s => panic!("{s:?}"),
     };
     state.irq_counter = board(nes).irq_counter_at(nes.cycles());
@@ -490,6 +498,9 @@ fn lazy_counter_matches_one_clocked_every_cycle() {
         ("mapper 159", Board::X24c01, 2500, 0, REARM | CHR | PRG | EEPROM),
         // 128 KiB of PRG-ROM: the IRQ handler's writes to $x0 select no other half.
         ("mapper 153", Board::Wram, 3000, 200, REARM | CHR | PRG | EEPROM),
+        // The IRQ handler's writes to $x0 clock the X24C01, and the main loop reads the
+        // barcode reader.
+        ("mapper 157", Board::Datach { x24c01: true }, 2500, 100, REARM | CHR | PRG | EEPROM),
     ];
     for &(what, b, latch, reload, flags) in variants {
         assert!(compare_with_lockstep(&irq_program(b, latch, reload, flags), 8, what), "{what}: no IRQs");
@@ -536,12 +547,40 @@ fn save_state_keeps_the_running_counter() {
 struct Master<'a> {
     nes: &'a mut Nes,
     port: u16,
+    /// SCL is bit 3 of $8000-$8003 instead, as for the X24C01 of the Datach's cartridge.
+    chr_scl: bool,
 }
 
-impl Master<'_> {
+impl<'a> Master<'a> {
+    fn new(nes: &'a mut Nes, port: u16) -> Self {
+        Self { nes, port, chr_scl: false }
+    }
+
+    /// The Datach's cartridge EEPROM, as Battle Rush drives it.
+    fn cart(nes: &'a mut Nes) -> Self {
+        Self { nes, port: 0x800D, chr_scl: true }
+    }
+
     fn lines(&mut self, scl: bool, sda: bool, read: bool) {
-        let v = u8::from(scl) << 5 | u8::from(sda) << 6 | u8::from(read) << 7;
-        self.nes.bus.write_access(self.port, v);
+        if !self.chr_scl {
+            let v = u8::from(scl) << 5 | u8::from(sda) << 6 | u8::from(read) << 7;
+            self.nes.bus.write_access(self.port, v);
+            return;
+        }
+        // Two registers: SDA changes while SCL is low, before it rises or after it falls.
+        let sda_port = |m: &mut Self| m.nes.bus.write_access(m.port, u8::from(sda) << 6 | u8::from(read) << 7);
+        let scl_regs = |m: &mut Self| {
+            for r in 0x8000..0x8004 {
+                m.nes.bus.write_access(r, u8::from(scl) << 3);
+            }
+        };
+        if scl {
+            sda_port(self);
+            scl_regs(self);
+        } else {
+            scl_regs(self);
+            sda_port(self);
+        }
     }
 
     fn start(&mut self) {
@@ -594,7 +633,7 @@ fn eeprom_holds_the_saves() {
     for (b, port) in [(Board::Lz93d50 { eeprom: true }, 0x800D), (Board::Ines, 0x600D)] {
         let mut nes = console(b);
         assert_eq!(nes.battery_ram(), vec![0xFF; 256], "{b:?}: an erased 24C02 is the battery data");
-        let mut m = Master { nes: &mut nes, port };
+        let mut m = Master::new(&mut nes, port);
         m.start();
         assert!(m.send(0xA0) && m.send(0x40), "{b:?}: acknowledged");
         assert!(m.send(0x11) && m.send(0x22));
@@ -612,7 +651,7 @@ fn eeprom_holds_the_saves() {
         nes.load_state(&state).unwrap();
         assert_eq!(nes.battery_ram(), expected, "{b:?}: save state");
 
-        let mut m = Master { nes: &mut nes, port };
+        let mut m = Master::new(&mut nes, port);
         m.start();
         assert!(m.send(0xA0) && m.send(0x41));
         m.start();
@@ -638,7 +677,7 @@ fn eeprom_port_reads_and_boards_without_one() {
         // The LZ93D50 still drives bits 3 and 4; the FCG drives nothing.
         let expected = if b == Board::Fcg { 0xFF } else { 0xE7 };
         assert_eq!(nes.bus.read_access(0x6000), expected, "{b:?}");
-        let mut m = Master { nes: &mut nes, port: b.regs() + 0xD };
+        let mut m = Master::new(&mut nes, b.regs() + 0xD);
         m.start();
         m.send(0xA0);
         m.stop();
@@ -670,7 +709,7 @@ fn x24c01_holds_the_saves() {
     // As the games write: the address byte (R/W = 0) right after START, then one data byte,
     // each acknowledged.
     for (addr, value) in [(0x00u8, 0x12u8), (0x01, 0x34), (0x7F, 0x81)] {
-        let mut m = Master { nes: &mut nes, port: 0x800D };
+        let mut m = Master::new(&mut nes, 0x800D);
         m.start();
         assert!(m.send_lsb_first(addr) && m.send_lsb_first(value), "${addr:02X} acknowledged");
         m.stop();
@@ -691,7 +730,7 @@ fn x24c01_holds_the_saves() {
     // As the games read: the address byte with R/W = 1, then the byte, D0 first in bit 4 of
     // $6000-$7FFF.
     for (addr, value) in [(0x01u8, 0x34u8), (0x7F, 0x81), (0x40, 0xFF)] {
-        let mut m = Master { nes: &mut nes, port: 0x800D };
+        let mut m = Master::new(&mut nes, 0x800D);
         m.start();
         assert!(m.send_lsb_first(0x80 | addr));
         assert_eq!(m.receive_lsb_first(false), value, "${addr:02X}");
@@ -699,7 +738,7 @@ fn x24c01_holds_the_saves() {
     }
     // A 24C02's device byte is just an address byte to the X24C01: $A0 sent MSB first is a
     // write to $05, and $10 the data $08.
-    let mut m = Master { nes: &mut nes, port: 0x800D };
+    let mut m = Master::new(&mut nes, 0x800D);
     m.start();
     assert!(m.send(0xA0) && m.send(0x10));
     m.stop();
@@ -715,7 +754,7 @@ fn mapper_159_headers_and_states() {
         Mapper::new(&Cartridge::from_bytes(&img).unwrap())
     };
     // The board has its X24C01 whatever the header says, except a size that is not one.
-    let eeprom = |m: Mapper| m.board_nvram().len();
+    let eeprom = |m: Mapper| m.board_nvram().concat().len();
     assert_eq!(eeprom(cart(&|_| ()).unwrap()), 128);
     assert_eq!(eeprom(cart(&|img| img[10] = 0).unwrap()), 128, "NES 2.0 without PRG-NVRAM");
     assert_eq!(eeprom(cart(&|img| img[7] = 0x90).unwrap()), 128, "iNES 1.0");
@@ -884,5 +923,216 @@ fn mapper_153_headers() {
         })
         .is_err()
     );
+    assert!(cart(&|img| img[11] = 0x08).is_err(), "16 KiB of CHR-RAM");
+}
+
+// ---------------------------------------------------------------------- mapper 157
+
+#[test]
+fn mapper_157_is_the_lz93d50_with_unbanked_chr_ram() {
+    let mut nes = console(Board::Datach { x24c01: false });
+    assert_eq!((nes.bus.mapper.number(), nes.bus.mapper.name()), (157, "Bandai Datach"));
+    // The LZ93D50's registers: at $8000-$FFFF only, with the latched counter.
+    write(&mut nes, 0x7FF8, 1);
+    write(&mut nes, 0xC008, 2);
+    assert_eq!(prg_windows(&nes), [2, 7]);
+    write(&mut nes, 0x8009, 1);
+    assert_eq!(nes.bus.mapper.mirroring(), Mirroring::Horizontal);
+    write(&mut nes, 0x800B, 10);
+    write(&mut nes, 0x800A, 1);
+    assert_eq!(cycles_until_irq(&mut nes, 100), Some(12));
+    // 8 KiB of CHR-RAM, which $x0-$x7 do not bank.
+    let tile = |addr: u16| (addr >> 4) as u8 ^ addr as u8;
+    for addr in 0..0x2000u16 {
+        nes.bus.mapper.ppu_write(addr, tile(addr));
+    }
+    for r in 0..8u16 {
+        write(&mut nes, 0x8000 + r, 0x35 + r as u8);
+        assert!(!nes.bus.mapper.write_reaches_ppu(0x8000 + r, 0x35), "${r:X}: no CHR bank");
+    }
+    assert!(nes.bus.mapper.write_reaches_ppu(0x8009, 1), "the mirroring does");
+    let view = nes.bus.mapper.chr_view();
+    for addr in 0..0x2000u16 {
+        assert_eq!((nes.bus.mapper.ppu_peek(addr), view.read(addr)), (tile(addr), tile(addr)), "${addr:04X}");
+    }
+    assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0);
+    assert_eq!(nes.battery_ram(), vec![0xFF; 256], "the base unit's 24C02");
+    // Bit 4: SDA released; bit 3: no card, dark; the rest is open bus.
+    nes.bus.open_bus = 0xFF;
+    assert_eq!(nes.bus.read_access(0x6000), 0xF7);
+}
+
+#[test]
+fn datach_eeproms_share_sda_and_the_save_file() {
+    let mut nes = console(Board::Datach { x24c01: true });
+    assert_eq!(nes.battery_ram(), vec![0xFF; 256 + 128], "the 24C02, then the X24C01");
+    // The X24C01, clocked by bit 3 of $8000-$8003, as Battle Rush writes it: while it
+    // acknowledges, bit 4 reads its SDA, the idle 24C02 releasing the line.
+    let mut m = Master::cart(&mut nes);
+    m.start();
+    assert!(m.send_lsb_first(0x05) && m.send_lsb_first(0x42), "the X24C01 acknowledges");
+    m.stop();
+    // The 24C02, clocked by bit 5 of $800D: the X24C01 does not see its traffic.
+    let mut m = Master::new(&mut nes, 0x800D);
+    m.start();
+    assert!(m.send(0xA0) && m.send(0x05) && m.send(0x24), "the 24C02 acknowledges");
+    m.stop();
+    let mut expected = vec![0xFF; 384];
+    [expected[0x05], expected[256 + 0x05]] = [0x24, 0x42];
+    assert_eq!(nes.battery_ram(), expected);
+
+    // Each answers its own reads.
+    let mut m = Master::cart(&mut nes);
+    m.start();
+    assert!(m.send_lsb_first(0x80 | 0x05));
+    assert_eq!(m.receive_lsb_first(false), 0x42);
+    m.stop();
+    let mut m = Master::new(&mut nes, 0x800D);
+    m.start();
+    assert!(m.send(0xA0) && m.send(0x05));
+    m.start();
+    assert!(m.send(0xA1));
+    assert_eq!(m.receive(false), 0x24);
+    m.stop();
+
+    // Both come back from the save file, and the 24C02 alone on games without the X24C01.
+    let mut data = vec![0x11; 256];
+    data.extend([0x22; 128]);
+    nes.load_battery_ram(&data);
+    assert_eq!(nes.battery_ram(), data);
+    let mut lone = console(Board::Datach { x24c01: false });
+    lone.load_battery_ram(&data);
+    assert_eq!(lone.battery_ram(), vec![0x11; 256]);
+}
+
+#[test]
+fn datach_eeproms_pull_sda_low_together() {
+    let mut nes = console(Board::Datach { x24c01: true });
+    // The X24C01 acknowledges its address byte and holds SDA low through the ninth clock.
+    let mut m = Master::cart(&mut nes);
+    m.start();
+    for _ in 0..8 {
+        m.clock(true, false);
+    }
+    m.lines(false, true, true);
+    m.lines(true, true, true);
+    assert_eq!(m.nes.bus.read_access(0x6000) & 0x10, 0, "the X24C01 pulls SDA low");
+    // The 24C02, on its own SCL, drives nothing meanwhile; when it pulls SDA low and the
+    // X24C01 lets go, bit 4 is still low.
+    m.lines(false, true, true);
+    m.stop();
+    assert_ne!(m.nes.bus.read_access(0x6000) & 0x10, 0, "both release SDA");
+    let mut m = Master::new(&mut nes, 0x800D);
+    m.start();
+    for i in (0..8).rev() {
+        m.clock(0xA0u8 >> i & 1 != 0, false);
+    }
+    m.lines(false, true, true);
+    m.lines(true, true, true);
+    assert_eq!(m.nes.bus.read_access(0x6000) & 0x10, 0, "the 24C02 acknowledges");
+}
+
+#[test]
+fn barcode_reader_answers_in_bit_3() {
+    let mut nes = console(Board::Datach { x24c01: false });
+    let light = |nes: &mut Nes| nes.bus.read_access(0x6000) & 0x08 != 0;
+    assert!(!light(&mut nes), "no card: dark");
+    let swipe = nes.swipe_barcode("7351353").unwrap();
+    assert_eq!((swipe.code.as_str(), swipe.start), ("73513537", nes.cycles()));
+    // The level of every cycle, as runs of light and dark.
+    let mut runs: Vec<(bool, u64)> = Vec::new();
+    for _ in 0..140_000 {
+        let l = light(&mut nes);
+        match runs.last_mut() {
+            Some((level, n)) if *level == l => *n += 1,
+            _ => runs.push((l, 1)),
+        }
+        nes.bus.end_cycle();
+    }
+    // The margin, the start guard (bar, space, bar) and the 7 of 73513537 (L: 0111011), a
+    // module being 1000 cycles; a read sees the level at the end of its cycle.
+    let modules: Vec<(bool, u64)> = runs[..7].iter().map(|&(l, n)| (l, n.div_ceil(1000))).collect();
+    assert_eq!(modules, [(true, 33), (false, 1), (true, 1), (false, 1), (true, 1), (false, 3), (true, 1)]);
+    assert_eq!(runs[0].1, 33_000 - 1, "the read in the swipe's first cycle sees its second");
+    // EAN-8: 22 bars and 21 spaces between the margins; then dark, the card gone.
+    assert_eq!(runs.len(), 1 + 43 + 1 + 1, "{runs:?}");
+    let total: u64 = runs[1..44].iter().map(|r| r.1).sum();
+    assert_eq!(total, 67_000, "67 modules");
+    assert_eq!(runs[44], (true, 32_000));
+    assert!(!runs[45].0, "dark after the card");
+    // Other boards have no reader.
+    assert!(console(Board::Lz93d50 { eeprom: true }).swipe_barcode("7351353").is_err());
+    assert!(nes.swipe_barcode("12345").is_err(), "not an EAN-13 or EAN-8");
+}
+
+#[test]
+fn datach_save_states() {
+    let mut nes = console(Board::Datach { x24c01: true });
+    write(&mut nes, 0x8008, 5);
+    let mut m = Master::cart(&mut nes);
+    m.start();
+    assert!(m.send_lsb_first(0x10) && m.send_lsb_first(0x99));
+    m.stop();
+    nes.swipe_barcode("4006381333931").unwrap();
+    for _ in 0..40_000 {
+        nes.bus.end_cycle();
+    }
+    let state = nes.save_state();
+    let MapperSnapshot::Datach { datach, .. } = nes.bus.mapper.snapshot() else {
+        panic!("{:?}", nes.bus.mapper.snapshot());
+    };
+    assert!(datach.cart_eeprom.is_some());
+    assert_eq!(datach.swipe.map(|s| s.code).as_deref(), Some("4006381333931"));
+    let levels = |nes: &mut Nes| {
+        (0..100_000)
+            .map(|_| {
+                nes.bus.end_cycle();
+                nes.bus.read_access(0x6000) & 0x08
+            })
+            .collect::<Vec<_>>()
+    };
+    let after = levels(&mut nes);
+    write(&mut nes, 0x8008, 0);
+    nes.load_battery_ram(&[0; 384]);
+    nes.load_state(&state).unwrap();
+    assert_eq!(prg_windows(&nes), [5, 7]);
+    assert_eq!(nes.battery_ram()[256 + 0x10], 0x99);
+    assert!(levels(&mut nes) == after, "the swipe goes on");
+    // A power cycle takes the card away and keeps the EEPROMs.
+    nes.power_on();
+    assert_eq!(nes.bus.mapper.barcode_reader().unwrap().swipe_state(), None);
+    assert_eq!(nes.battery_ram()[256 + 0x10], 0x99);
+
+    // Mapper 16's state does not load into the Datach, nor the reverse, nor a Datach's into
+    // one with another set of EEPROMs.
+    let mut lz93d50 = Mapper::new(&Cartridge::from_bytes(&image(Board::Ines, &idle_prg())).unwrap()).unwrap();
+    let mut lone = console(Board::Datach { x24c01: false });
+    assert!(nes.bus.mapper.restore(&lz93d50.snapshot()).is_err());
+    assert!(lz93d50.restore(&nes.bus.mapper.snapshot()).is_err());
+    assert!(lone.bus.mapper.restore(&nes.bus.mapper.snapshot()).is_err());
+    assert!(nes.bus.mapper.restore(&lone.bus.mapper.snapshot()).is_err());
+}
+
+#[test]
+fn mapper_157_headers() {
+    let base = image(Board::Datach { x24c01: false }, &idle_prg());
+    let cart = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut img = base.clone();
+        edit(&mut img);
+        Nes::new(&Cartridge::from_bytes(&img).unwrap())
+    };
+    assert_eq!(cart(&|_| ()).unwrap().battery_ram().len(), 256);
+    assert_eq!(cart(&|img| img[10] = 0x10).unwrap().battery_ram().len(), 384, "with the X24C01");
+    // NES 2.0 gives the X24C01 as 128 bytes of PRG-NVRAM, and nothing else.
+    for nvram in [0x20u8, 0x70, 0x07, 0x17] {
+        assert!(cart(&|img| img[10] = nvram).is_err(), "PRG-RAM {nvram:02X}");
+    }
+    // iNES 1.0: the battery flag stands for the X24C01.
+    for (flags6, eeproms) in [(0xD3u8, 384), (0xD1, 256)] {
+        let nes = cart(&|img| [img[6], img[7], img[10], img[11]] = [flags6, 0x90, 0, 0]).unwrap();
+        assert_eq!(nes.battery_ram().len(), eeproms, "iNES {flags6:02X}");
+        assert_eq!(nes.bus.arena.region_len(Region::PrgRam), 0, "iNES {flags6:02X}");
+    }
+    // 8 KiB of CHR memory.
     assert!(cart(&|img| img[11] = 0x08).is_err(), "16 KiB of CHR-RAM");
 }

@@ -146,6 +146,17 @@ impl Eeprom {
         self.out
     }
 
+    /// The game drives SCL to this level, SDA staying where it was (the Datach clocks the
+    /// X24C01 of Battle Rush through another register than the one that drives SDA).
+    pub fn drive_scl(&mut self, scl: bool) {
+        self.drive(scl, self.sda);
+    }
+
+    /// The game drives SDA to this level, SCL staying where it was.
+    pub fn drive_sda(&mut self, sda: bool) {
+        self.drive(self.scl, sda);
+    }
+
     /// The game drives SCL and SDA to these levels.
     pub fn drive(&mut self, scl: bool, sda: bool) {
         let (was_scl, was_sda) = (self.scl, self.sda);

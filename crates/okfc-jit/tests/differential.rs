@@ -26,6 +26,19 @@ fn lockstep_with(
     input: impl Fn(u64) -> u8,
     what: &str,
 ) -> okfc_jit::JitStats {
+    lockstep_doing(config, cart, frames, input, |_, _| (), what)
+}
+
+/// [`lockstep_with`], with `before(frame, console)` done to both consoles before each frame,
+/// such as swiping a barcode.
+fn lockstep_doing(
+    config: JitConfig,
+    cart: &Cartridge,
+    frames: u64,
+    input: impl Fn(u64) -> u8,
+    before: impl Fn(u64, &mut Nes),
+    what: &str,
+) -> okfc_jit::JitStats {
     let mut reference = Nes::new(cart).unwrap();
     let mut nes = Nes::new(cart).unwrap();
     let mut jit = Jit::new(config).unwrap();
@@ -33,10 +46,12 @@ fn lockstep_with(
     for frame in 0..frames {
         reference.set_buttons(0, input(frame));
         nes.set_buttons(0, input(frame));
+        before(frame, &mut reference);
+        before(frame, &mut nes);
         reference.run_frame();
         jit.run_frame(&mut nes);
         if reference.save_state() != nes.save_state() || reference.frame_buffer() != nes.frame_buffer() {
-            let detail = find_divergence(cart, frame + 1, &input);
+            let detail = find_divergence(cart, frame + 1, &input, &before);
             panic!("{what}: diverged in frame {frame}\n{detail}");
         }
     }
@@ -53,13 +68,20 @@ fn lockstep_with(
 
 /// Re-run without chaining and compare after every dispatcher slice to locate the first
 /// diverging instruction.
-fn find_divergence(cart: &Cartridge, frames: u64, input: &impl Fn(u64) -> u8) -> String {
+fn find_divergence(
+    cart: &Cartridge,
+    frames: u64,
+    input: &impl Fn(u64) -> u8,
+    before: &impl Fn(u64, &mut Nes),
+) -> String {
     let mut reference = Nes::new(cart).unwrap();
     let mut nes = Nes::new(cart).unwrap();
     let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
     for frame in 0..frames {
         reference.set_buttons(0, input(frame));
         nes.set_buttons(0, input(frame));
+        before(frame, &mut reference);
+        before(frame, &mut nes);
         if let Err(detail) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
             return detail;
         }
@@ -369,6 +391,24 @@ fn bandai153_cart(prg: &[u8]) -> Cartridge {
     let mut img = vec![b'N', b'E', b'S', 0x1A, 32, 0, 0x92, 0x98, 0, 0, 0x70, 0x07, 0, 0, 0, 0];
     img.extend_from_slice(prg);
     Cartridge::from_bytes(&img).unwrap()
+}
+
+/// A NES 2.0 mapper 157 image (the Datach) with the cartridge's X24C01 and 8 KiB of CHR-RAM.
+fn datach_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 0, 0xD2, 0x98, 0, 0, 0x10, 0x07, 0, 0, 0, 0];
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// Swipe a card past the Datach's barcode reader before frame 1, and another before frame 5,
+/// while the previous one is still passing.
+fn swipe_cards(frame: u64, nes: &mut Nes) {
+    let code = match frame {
+        1 => "4006381333931",
+        5 => "7351353",
+        _ => return,
+    };
+    nes.swipe_barcode(code).unwrap();
 }
 
 /// A Namco 163 (mapper 19) image with 64 KiB of patterned CHR-ROM and battery-backed 8 KiB
@@ -1555,6 +1595,57 @@ fn bandai_dummy_reads_leave_the_cycle_counter_alone() {
         // About 10 000 instructions in all: the loop must have run compiled.
         assert!(s.interpreted < 500, "{s:?}");
     }
+}
+
+/// Compiled code polls the Datach's barcode reader, whose output depends on the cycle of each
+/// read, while cards pass: it logs how many polls each level lasted, as the games do. The
+/// CPU-cycle IRQ interrupts the loop, and an indexed read in it dummy-reads $7Fxx, where the
+/// reader answers too.
+#[test]
+fn datach_barcode_reads_in_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x20000];
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0xA2, 0xFF, 0x9A,           // C000 SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40,     // C004 LDA #$40 STA $4017   ; no frame IRQ
+        0xA9, 0x00, 0x8D, 0x0B, 0x80,     // C009 LDA #0 STA $800B
+        0xA9, 0x05, 0x8D, 0x0C, 0x80,     // C00E LDA #5 STA $800C     ; 1280 cycles
+        0xA9, 0x01, 0x8D, 0x0A, 0x80,     // C013 LDA #1 STA $800A
+        0xA0, 0x00, 0x58,                 // C018 LDY #0 CLI
+        0xA2, 0x00,                       // C01B LDX #0
+        0xAD, 0x00, 0x60,                 // C01D LDA $6000
+        0x29, 0x08, 0xC5, 0x10,           // C020 AND #8 CMP $10
+        0xD0, 0x09,                       // C024 BNE $C02F
+        0xBD, 0xF0, 0x7F,                 // C026 LDA $7FF0,X          ; dummy read $7Fxx
+        0xE8, 0xD0, 0xF2,                 // C029 INX BNE $C01D
+        0x4C, 0x1B, 0xC0,                 // C02C JMP $C01B
+        0x85, 0x10, 0x8A,                 // C02F STA $10 TXA
+        0x99, 0x00, 0x03, 0xC8,           // C032 STA $0300,Y INY
+        0x4C, 0x1B, 0xC0,                 // C036 JMP $C01B
+        // C039: IRQ handler
+        0x48, 0xE6, 0x11,                 // PHA INC $11
+        0x8D, 0x0A, 0x80,                 // STA $800A                 ; acknowledge, go on
+        0x68, 0x40,                       // PLA RTI
+    ];
+    let last = prg.len() - 0x4000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    let end = prg.len();
+    prg[end - 6..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x39, 0xC0]);
+    let cart = datach_cart(&prg);
+    let s = lockstep_doing(JitConfig::default(), &cart, 10, |_| 0, swipe_cards, "Datach barcode polls");
+    assert!(s.dispatches > 1000, "{s:?}");
+    // The log saw the bars of both cards: the second cut the first short.
+    let mut nes = Nes::new(&cart).unwrap();
+    for frame in 0..10 {
+        swipe_cards(frame, &mut nes);
+        nes.run_frame();
+    }
+    let logged = (0..256u16).filter(|&i| nes.bus.peek(0x0300 + i) != 0).count();
+    assert!(logged >= 60, "{logged} runs logged");
+    assert!(nes.bus.peek(0x11) > 100, "IRQs");
 }
 
 /// The CPU-cycle IRQ of the Namco 163 interrupts compiled code: the handler logs where each
@@ -4670,15 +4761,16 @@ proptest! {
         lockstep(&mmc5_cart(&prg), 4, |f| (f as u8).wrapping_mul(37), "random MMC5 program");
     }
 
-    /// Random programs on a 64 KiB Bandai FCG board (mapper 16, or 159 with the X24C01), or
-    /// on mapper 153, whose halves of PRG-ROM hold the program repeated and the program
-    /// rotated by 8 KiB: stray writes switch banks, halves and the mirroring, drive the EEPROM
-    /// or the WRAM enable and program the CPU-cycle IRQ.
+    /// Random programs on a 64 KiB Bandai FCG board (mapper 16, or 159 with the X24C01), on
+    /// mapper 153, whose halves of PRG-ROM hold the program repeated and the program rotated
+    /// by 8 KiB, or on the Datach (mapper 157), with the program repeated and cards swiped:
+    /// stray writes switch banks, halves and the mirroring, drive the EEPROMs or the WRAM
+    /// enable and program the CPU-cycle IRQ, and stray reads see the barcode reader.
     #[test]
     fn random_bandai_programs_match_interpreter(
         mut prg in proptest::collection::vec(any::<u8>(), 0x10000),
         reset in 0xC000u16..0xFFF0,
-        (mapper, submapper) in prop_oneof![Just((16u8, 0u8)), Just((16, 4)), Just((16, 5)), Just((159, 0)), Just((153, 0))],
+        (mapper, submapper) in prop_oneof![Just((16u8, 0u8)), Just((16, 4)), Just((16, 5)), Just((159, 0)), Just((153, 0)), Just((157, 0))],
     ) {
         if !Jit::supported() {
             return Ok(());
@@ -4695,10 +4787,14 @@ proptest! {
             let rotated = prg[0x2000..].iter().chain(&prg[..0x2000]);
             let halves: Vec<u8> = prg.iter().cycle().take(0x40000).chain(rotated.cycle().take(0x40000)).copied().collect();
             bandai153_cart(&halves)
+        } else if mapper == 157 {
+            datach_cart(&prg.repeat(4))
         } else {
             bandai_cart(&prg, mapper, submapper)
         };
-        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random Bandai program");
+        let input = |f| (f as u8).wrapping_mul(37);
+        let swipe = |f, nes: &mut Nes| if mapper == 157 { swipe_cards(f, nes) };
+        lockstep_doing(JitConfig::default(), &cart, 4, input, swipe, "random Bandai program");
     }
 
     /// Random programs on a 64 KiB Namco 163 board: stray writes switch PRG and CHR banks and

@@ -14,6 +14,7 @@ use crate::counters::{BusCounters, Counters};
 use crate::cpu::disasm::nestest_line;
 use crate::cpu::{Cpu, CpuBus, VECTOR_NMI};
 use crate::input::Controllers;
+use crate::mapper::barcode::{BarcodeError, Swipe};
 use crate::mapper::{IrqForecast, Mapper, MapperError};
 use crate::ppu::{A12Inputs, Ppu, StatusReadState};
 use crate::sched::{EventKind, NEVER, Scheduler};
@@ -529,7 +530,7 @@ impl SysBus {
         if self.mapper.read_sees_cpu_counter(addr) {
             // As for writes, the counter has been clocked by this cycle. Any IRQ this raises
             // is the one already scheduled for the end of it.
-            self.mapper.run_cpu(self.clock.cpu_cycles + 1);
+            self.mapper.run_cpu_for_read(self.clock.cpu_cycles + 1);
         }
         if !self.mapper.read_reaches_ppu(addr) {
             return self.mapper.cpu_read(addr, self.open_bus);
@@ -822,7 +823,7 @@ impl Nes {
     pub fn battery_ram(&self) -> Vec<u8> {
         let b = &self.bus;
         let mut data: Vec<u8> = b.battery_ram.clone().map(|i| b.arena.region_read(Region::PrgRam, i)).collect();
-        data.extend_from_slice(b.mapper.board_nvram());
+        data.extend(b.mapper.board_nvram().concat());
         data
     }
 
@@ -834,7 +835,8 @@ impl Nes {
             b.arena.region_write(Region::PrgRam, i, v);
         }
         let rest = data.get(b.battery_ram.len()..).unwrap_or_default();
-        for (dst, &v) in b.mapper.board_nvram_mut().iter_mut().zip(rest) {
+        let board = b.mapper.board_nvram_mut();
+        for (dst, &v) in board.into_iter().flatten().zip(rest) {
             *dst = v;
         }
         // The arena may show that memory too (the MMC6's RAM).
@@ -952,6 +954,13 @@ impl Nes {
     /// CPU cycles since power-on.
     pub fn cycles(&self) -> u64 {
         self.bus.clock.cpu_cycles
+    }
+
+    /// Swipe a card past the barcode reader of the Datach (mapper 157), from this cycle on;
+    /// `code` is its number (see [`BarcodeReader::swipe`](crate::mapper::barcode::BarcodeReader::swipe)).
+    pub fn swipe_barcode(&mut self, code: &str) -> Result<Swipe, BarcodeError> {
+        let cycles = self.bus.clock.cpu_cycles;
+        self.bus.mapper.swipe_barcode(code, cycles).cloned()
     }
 
     /// Most recently completed frame (256×240 9-bit pixels).

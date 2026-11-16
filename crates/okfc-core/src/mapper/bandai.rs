@@ -1,6 +1,7 @@
 //! Mapper 16: Bandai FCG boards (FCG-1, FCG-2 and LZ93D50 ASICs); mapper 159: the LZ93D50
 //! with a 128-byte X24C01 EEPROM instead of a 24C02; mapper 153: the LZ93D50 with 8 KiB of
-//! battery-backed WRAM and 512 KiB of PRG-ROM (Famicom Jump II).
+//! battery-backed WRAM and 512 KiB of PRG-ROM (Famicom Jump II); mapper 157: the LZ93D50 of the
+//! Datach Joint ROM System, with its barcode reader.
 //!
 //! The registers repeat every 16 bytes (address bits 0-3 select one):
 //! * $x0-$x7: 1 KiB CHR bank shown at PPU $0000, $0400, ..., $1C00.
@@ -26,8 +27,8 @@
 //! Mapper 159 is the LZ93D50 with an X24C01, whose protocol differs from the 24C02's (see
 //! [`super::eeprom`]); the NES 2.0 header gives it 128 bytes of PRG-NVRAM, or none.
 //!
-//! Mappers 16 and 159 have no PRG-RAM: games that save keep their data in the EEPROM, which is
-//! the board's battery data ([`super::Mapper::board_nvram`]).
+//! Mappers 16, 157 and 159 have no PRG-RAM: games that save keep their data in the EEPROM,
+//! which is the board's battery data ([`super::Mapper::board_nvram`]).
 //!
 //! # Mapper 153
 //!
@@ -56,6 +57,27 @@
 //! boot (NESdev wiki), as its first frame overruns into the NMI, whose handler then calls into
 //! the zeroed WRAM.
 //!
+//! # Mapper 157
+//!
+//! The Datach is a base unit with a barcode reader, into which game cartridges plug; the
+//! LZ93D50 is in the base unit (NESdev wiki, "INES Mapper 157"):
+//! * The game's 256 KiB of PRG-ROM are banked as on mapper 16; its 8 KiB of CHR-RAM are not
+//!   banked, as the board grounds the chip's PPU A12 and A13 inputs.
+//! * A 24C02 in the base unit takes $xD as on mapper 16. Battle Rush has an X24C01 in its
+//!   cartridge too, on the same SDA (bit 6 of $xD) but with its own SCL: the chip's CHR A13
+//!   output, which is bit 3 of the CHR register that PPU A10-A11 select, $x0-$x3 as PPU A12
+//!   is grounded. The game writes the same value to all four, so here bit 3 of the last write
+//!   to any of them is SCL, which is what all four give whenever they agree. The two EEPROMs
+//!   pull SDA low together: bit 4 of $6000-$7FFF reads 0 if either does.
+//! * Bit 3 of $6000-$7FFF reads the barcode reader ([`super::barcode`]), whose output depends
+//!   on the cycle of the read ([`Bandai::note_read_cycle`]).
+//!
+//! The NES 2.0 header gives the X24C01 as 128 bytes of PRG-NVRAM, and leaves out the 24C02,
+//! which every base unit has. An iNES 1.0 header cannot tell: the battery flag stands for the
+//! X24C01, which only Battle Rush has. The battery data holds the 24C02, then the X24C01: the
+//! 24C02 of a real base unit serves every game plugged into it, but here each game keeps its
+//! own.
+//!
 //! # IRQ counter
 //!
 //! While counting is enabled, every CPU cycle (M2) clocks the 16-bit counter: a clock that
@@ -72,6 +94,7 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use super::barcode::{BarcodeError, BarcodeReader, Swipe};
 use super::common::{CHR_UNBANKED, Chr, PAGES_PER_16K, PRG_ROM_PAGE, map_prg_ram_with};
 use super::eeprom::{EEPROM_24C02_SIZE, EEPROM_X24C01_SIZE, Eeprom};
 use super::{ChrView, MapperError, MapperSnapshot};
@@ -128,10 +151,32 @@ impl BandaiState {
     }
 }
 
+/// What a save state of the Datach holds besides the LZ93D50's registers and the CHR-RAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatachState {
+    /// The base unit's 24C02.
+    pub eeprom: Eeprom,
+    /// The X24C01 of Battle Rush's cartridge.
+    pub cart_eeprom: Option<Eeprom>,
+    /// The card swiped last.
+    pub swipe: Option<Swipe>,
+}
+
+/// What the Datach (mapper 157) has besides the LZ93D50 and the 24C02.
+#[derive(Debug, Clone)]
+struct Datach {
+    /// The X24C01 of Battle Rush's cartridge, clocked by bit 3 of $x0-$x3.
+    cart_eeprom: Option<Eeprom>,
+    reader: BarcodeReader,
+    /// CPU cycle count after the latest read of $6000-$7FFF, at which the reader's output is
+    /// read. Not saved: it is reported again before each read.
+    read_cycles: u64,
+}
+
 /// Bandai FCG board.
 #[derive(Debug, Clone)]
 pub struct Bandai {
-    /// Mapper number: 16, 153 for the WRAM, or 159 for the X24C01.
+    /// Mapper number: 16, 153 for the WRAM, 157 for the Datach, or 159 for the X24C01.
     number: u16,
     chip: Chip,
     /// $xD bit 5 (mapper 153): the WRAM is enabled. Outside [`BandaiState`], whose encoding
@@ -145,7 +190,10 @@ pub struct Bandai {
     /// Mirroring register at power-on (from the header).
     initial_mirroring: u8,
     s: BandaiState,
+    /// The 24C02, or the X24C01 of mapper 159; on the Datach, the 24C02 of the base unit.
     eeprom: Option<Eeprom>,
+    /// Boxed, as few boards have it.
+    datach: Option<Box<Datach>>,
     /// Offset into CHR memory of each 1 KiB window of $0000-$1FFF (derived from `s`).
     chr_map: [usize; 8],
 }
@@ -160,6 +208,10 @@ impl Bandai {
                 return invalid("mapper 153: the WRAM must be given as 8 KiB of PRG-NVRAM");
             }
             (153, _, _) => (Chip::Lz93d50, None),
+            (157, _, _) if nes2 && (h.prg_ram_size != 0 || !matches!(h.prg_nvram_size, 0 | EEPROM_X24C01_SIZE)) => {
+                return invalid("mapper 157: PRG-NVRAM must be none or the cartridge's 128-byte X24C01");
+            }
+            (157, _, _) => (Chip::Lz93d50, Some(Eeprom::c24c02())),
             // Every mapper 159 board has the X24C01, whether the header says so or not; with the
             // battery flag, iNES 1.0 headers imply 8 KiB of PRG-NVRAM.
             (159, _, 0 | EEPROM_X24C01_SIZE) => (Chip::Lz93d50, Some(Eeprom::x24c01())),
@@ -180,6 +232,15 @@ impl Bandai {
             _ => return invalid("unknown mapper 16 submapper"),
         };
         let wram = h.mapper == 153;
+        let datach = (h.mapper == 157).then(|| {
+            // iNES 1.0: the battery flag (see the module documentation).
+            let x24c01 = if nes2 { h.prg_nvram_size == EEPROM_X24C01_SIZE } else { h.battery };
+            Box::new(Datach {
+                cart_eeprom: x24c01.then(Eeprom::x24c01),
+                reader: BarcodeReader::default(),
+                read_cycles: 0,
+            })
+        });
         let max_prg = if wram { 0x80000 } else { 0x40000 };
         if h.prg_rom_size == 0 || !h.prg_rom_size.is_multiple_of(0x4000) || h.prg_rom_size > max_prg {
             return invalid(if wram {
@@ -191,6 +252,9 @@ impl Bandai {
         let chr = Chr::new(cart)?;
         if wram && chr.len() != 0x2000 {
             return invalid("mapper 153: CHR memory must be 8 KiB, which the board does not bank");
+        }
+        if datach.is_some() && chr.len() != 0x2000 {
+            return invalid("mapper 157: CHR memory must be 8 KiB, which the board does not bank");
         }
         if chr.len() < 0x400 {
             return Err(MapperError::Invalid("Bandai FCG CHR memory must be at least 1 KiB"));
@@ -206,6 +270,7 @@ impl Bandai {
             initial_mirroring,
             s: BandaiState::power_on(initial_mirroring),
             eeprom,
+            datach,
             chr_map: [0; 8],
         };
         m.update_chr();
@@ -220,6 +285,7 @@ impl Bandai {
         match self.chip {
             _ if self.number == 159 => "Bandai LZ93D50 (X24C01)",
             _ if self.number == 153 => "Bandai LZ93D50 (WRAM)",
+            _ if self.number == 157 => "Bandai Datach",
             Chip::Fcg => "Bandai FCG-1/2",
             Chip::Lz93d50 => "Bandai LZ93D50",
             Chip::Either => "Bandai FCG",
@@ -241,6 +307,18 @@ impl Bandai {
         self.number == 153
     }
 
+    /// Is it the Datach (mapper 157), with its barcode reader?
+    #[inline]
+    pub fn is_datach(&self) -> bool {
+        self.datach.is_some()
+    }
+
+    /// Does the board bank CHR (not on mappers 153 and 157)?
+    #[inline]
+    fn banks_chr(&self) -> bool {
+        !matches!(self.number, 153 | 157)
+    }
+
     /// Size of the PRG-RAM region: the WRAM of mapper 153; none on the other boards.
     pub fn prg_ram_size(&self) -> usize {
         if self.has_wram() { WRAM_LEN } else { 0 }
@@ -260,12 +338,46 @@ impl Bandai {
         self.eeprom.as_mut()
     }
 
+    /// The X24C01 in the cartridge of a Datach game (Battle Rush).
+    pub fn cart_eeprom(&self) -> Option<&Eeprom> {
+        self.datach.as_ref().and_then(|d| d.cart_eeprom.as_ref())
+    }
+
+    /// The battery data, in the order of the save file: the EEPROM, then the cartridge's
+    /// X24C01 on the Datach.
+    pub fn nvram(&self) -> [&[u8]; 2] {
+        [self.eeprom().map_or(&[], Eeprom::memory), self.cart_eeprom().map_or(&[], Eeprom::memory)]
+    }
+
+    pub fn nvram_mut(&mut self) -> [&mut [u8]; 2] {
+        let cart = self.datach.as_mut().and_then(|d| d.cart_eeprom.as_mut());
+        [self.eeprom.as_mut().map_or(&mut [], Eeprom::memory_mut), cart.map_or(&mut [], Eeprom::memory_mut)]
+    }
+
+    /// The Datach's barcode reader.
+    pub fn barcode_reader(&self) -> Option<&BarcodeReader> {
+        self.datach.as_ref().map(|d| &d.reader)
+    }
+
+    /// Swipe a card past the Datach's barcode reader, starting at CPU cycle count `cycles`
+    /// (see [`BarcodeReader::swipe`]).
+    pub fn swipe_barcode(&mut self, code: &str, cycles: u64) -> Result<&Swipe, BarcodeError> {
+        self.datach.as_mut().ok_or(BarcodeError::NoReader)?.reader.swipe(code, cycles)
+    }
+
     /// Power-on register state. The EEPROM keeps its contents.
     pub fn power_on(&mut self) {
         self.s = BandaiState::power_on(self.initial_mirroring);
         self.wram_enabled = false;
         if let Some(e) = &mut self.eeprom {
             e.power_on();
+        }
+        if let Some(d) = &mut self.datach {
+            if let Some(e) = &mut d.cart_eeprom {
+                e.power_on();
+            }
+            d.reader.power_on();
+            d.read_cycles = 0;
         }
         self.update_chr();
     }
@@ -284,7 +396,7 @@ impl Bandai {
     }
 
     fn update_chr(&mut self) {
-        if self.has_wram() {
+        if !self.banks_chr() {
             self.chr_map = CHR_UNBANKED;
             return;
         }
@@ -340,6 +452,12 @@ impl Bandai {
                 s.chr_banks[0] = value;
                 remapped(self.map_prg_rom(arena, 0..2));
             }
+            r @ 0..=3 if self.datach.is_some() => {
+                s.chr_banks[usize::from(r)] = value;
+                if let Some(e) = self.datach.as_mut().and_then(|d| d.cart_eeprom.as_mut()) {
+                    e.drive_scl(value & 0x08 != 0);
+                }
+            }
             r @ 0..=7 => {
                 s.chr_banks[usize::from(r)] = value;
                 self.update_chr();
@@ -369,17 +487,20 @@ impl Bandai {
                 if let Some(e) = &mut self.eeprom {
                     e.drive(value & 0x20 != 0, value & 0x40 != 0);
                 }
+                if let Some(e) = self.datach.as_mut().and_then(|d| d.cart_eeprom.as_mut()) {
+                    e.drive_sda(value & 0x40 != 0);
+                }
             }
             _ => {}
         }
     }
 
-    /// See [`super::Mapper::write_reaches_ppu`]: the CHR banks and the mirroring (mapper 153
-    /// banks no CHR).
+    /// See [`super::Mapper::write_reaches_ppu`]: the CHR banks and the mirroring (mappers 153
+    /// and 157 bank no CHR).
     pub fn write_reaches_ppu(&self, addr: u16) -> bool {
         self.decodes(addr)
             && match addr & 0xF {
-                0..=7 => !self.has_wram(),
+                0..=7 => self.banks_chr(),
                 r => r == 9,
             }
     }
@@ -389,13 +510,38 @@ impl Bandai {
     }
 
     /// The LZ93D50 drives bits 3 and 4 of reads at $6000-$7FFF: 0, and the EEPROM's SDA
-    /// (0 without an EEPROM), except on mapper 153, where these are reads of disabled WRAM.
+    /// (0 without an EEPROM), except on mapper 153, where these are reads of disabled WRAM. On
+    /// the Datach, bit 3 is the barcode reader's output at the cycle of the read, and bit 4 is
+    /// low if either EEPROM pulls SDA low.
     pub fn cpu_peek(&self, addr: u16, open_bus: u8) -> Option<u8> {
         if self.chip == Chip::Fcg || self.has_wram() || !(0x6000..0x8000).contains(&addr) {
             return None;
         }
-        let sda = self.eeprom.as_ref().is_some_and(Eeprom::sda_out);
-        Some(open_bus & 0xE7 | u8::from(sda) << 4)
+        let mut sda = self.eeprom.as_ref().is_some_and(Eeprom::sda_out);
+        let mut light = false;
+        if let Some(d) = &self.datach {
+            sda &= d.cart_eeprom.as_ref().is_none_or(Eeprom::sda_out);
+            light = d.reader.output(d.read_cycles);
+        }
+        Some(open_bus & 0xE7 | u8::from(sda) << 4 | u8::from(light) << 3)
+    }
+
+    /// Does a read of `addr` see the barcode reader, which needs the cycle of the read
+    /// ([`super::Mapper::read_sees_cpu_counter`])?
+    #[inline]
+    pub fn reads_barcode(&self, addr: u16) -> bool {
+        self.datach.is_some() && (0x6000..0x8000).contains(&addr)
+    }
+
+    /// The console's report of the CPU cycle count after a read of $6000-$7FFF on the Datach,
+    /// which the barcode reader's output depends on. It leaves the IRQ counter alone: clocking
+    /// it at reads, which compiled code skips when they are dummy reads, would save other
+    /// states than the interpreter.
+    #[inline]
+    pub fn note_read_cycle(&mut self, cycles: u64) {
+        if let Some(d) = &mut self.datach {
+            d.read_cycles = cycles;
+        }
     }
 
     // ------------------------------------------------------------------ PPU side
@@ -489,7 +635,14 @@ impl Bandai {
 
     pub fn snapshot(&self) -> MapperSnapshot {
         let (state, chr_ram) = (self.s.clone(), self.chr.snapshot());
-        if self.has_wram() {
+        if let (Some(d), Some(eeprom)) = (&self.datach, &self.eeprom) {
+            let datach = DatachState {
+                eeprom: eeprom.clone(),
+                cart_eeprom: d.cart_eeprom.clone(),
+                swipe: d.reader.swipe_state().cloned(),
+            };
+            MapperSnapshot::Datach { state, datach, chr_ram }
+        } else if self.has_wram() {
             MapperSnapshot::BandaiWram { state, wram_enabled: self.wram_enabled, chr_ram }
         } else {
             MapperSnapshot::Bandai { state, eeprom: self.eeprom.clone(), chr_ram }
@@ -497,6 +650,12 @@ impl Bandai {
     }
 
     pub fn restore(&mut self, snap: &MapperSnapshot) -> Result<(), MapperError> {
+        if let MapperSnapshot::Datach { state, datach, chr_ram } = snap {
+            return self.restore_datach(state, datach, chr_ram);
+        }
+        if self.datach.is_some() {
+            return Err(MapperError::StateMismatch);
+        }
         let (state, eeprom, wram_enabled, chr_ram) = match snap {
             MapperSnapshot::Bandai { state, eeprom, chr_ram } if !self.has_wram() => (state, eeprom, false, chr_ram),
             MapperSnapshot::BandaiWram { state, wram_enabled, chr_ram } if self.has_wram() => {
@@ -512,6 +671,33 @@ impl Bandai {
         self.s = state.clone();
         self.eeprom.clone_from(eeprom);
         self.wram_enabled = wram_enabled;
+        self.update_chr();
+        Ok(())
+    }
+    fn restore_datach(
+        &mut self,
+        state: &BandaiState,
+        saved: &DatachState,
+        chr_ram: &Option<Vec<u8>>,
+    ) -> Result<(), MapperError> {
+        let DatachState { eeprom, cart_eeprom, swipe } = saved;
+        let Some(d) = &mut self.datach else { return Err(MapperError::StateMismatch) };
+        let chip = |e: Option<&Eeprom>| e.map(Eeprom::chip);
+        let consistent = |e: Option<&Eeprom>| e.is_none_or(Eeprom::is_consistent);
+        if chip(Some(eeprom)) != chip(self.eeprom.as_ref())
+            || chip(cart_eeprom.as_ref()) != chip(d.cart_eeprom.as_ref())
+            || !consistent(Some(eeprom))
+            || !consistent(cart_eeprom.as_ref())
+        {
+            return Err(MapperError::StateMismatch);
+        }
+        let mut reader = BarcodeReader::default();
+        reader.restore(swipe.as_ref()).map_err(|_| MapperError::StateMismatch)?;
+        self.chr.restore(chr_ram.as_ref())?;
+        self.s = state.clone();
+        self.eeprom = Some(eeprom.clone());
+        d.cart_eeprom.clone_from(cart_eeprom);
+        d.reader = reader;
         self.update_chr();
         Ok(())
     }
