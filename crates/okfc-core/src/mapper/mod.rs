@@ -91,6 +91,7 @@ pub mod barcode;
 pub mod bnrom;
 pub mod cnrom;
 pub mod common;
+pub mod cprom;
 pub mod eeprom;
 pub mod fme7;
 pub mod g101;
@@ -141,6 +142,7 @@ pub use bandai::Bandai;
 pub use bandai74161::Bandai74161;
 pub use bnrom::Bnrom;
 pub use cnrom::Cnrom;
+pub use cprom::Cprom;
 pub use fme7::Fme7;
 pub use g101::G101;
 pub use gxrom::Gxrom;
@@ -287,6 +289,7 @@ pub enum MapperSnapshot {
     Lrog017 { state: lrog017::Lrog017State, chr_ram: Option<Vec<u8>> },
     Datach { state: bandai::BandaiState, datach: bandai::DatachState, chr_ram: Option<Vec<u8>> },
     TamS1 { state: tam_s1::TamS1State, chr_ram: Option<Vec<u8>> },
+    Cprom { page: u8, chr_ram: Option<Vec<u8>> },
 }
 
 /// What the console needs to predict the IRQ of an A12-clocked scanline counter.
@@ -465,6 +468,7 @@ pub enum Mapper {
     Jf17(Jf17),
     Lrog017(Lrog017),
     TamS1(TamS1),
+    Cprom(Cprom),
 }
 
 macro_rules! dispatch {
@@ -506,6 +510,7 @@ macro_rules! dispatch {
             Mapper::Jf17($m) => $body,
             Mapper::Lrog017($m) => $body,
             Mapper::TamS1($m) => $body,
+            Mapper::Cprom($m) => $body,
         }
     };
 }
@@ -522,6 +527,7 @@ impl Mapper {
             5 => Ok(Mapper::Mmc5(Box::new(Mmc5::new(cart)?))),
             7 => Ok(Mapper::Axrom(Axrom::new(cart)?)),
             9 | 10 => Ok(Mapper::Mmc2(Mmc2::new(cart)?)),
+            13 => Ok(Mapper::Cprom(Cprom::new(cart)?)),
             16 | 153 | 157 | 159 => Ok(Mapper::Bandai(Bandai::new(cart)?)),
             18 => Ok(Mapper::Ss88006(Ss88006::new(cart)?)),
             19 => Ok(Mapper::Namco163(Namco163::new(cart)?)),
@@ -837,6 +843,7 @@ impl Mapper {
             Mapper::Jf17(m) => m.write_reaches_ppu(addr, value),
             Mapper::Lrog017(m) => m.write_reaches_ppu(addr),
             Mapper::TamS1(m) => m.write_reaches_ppu(addr, value),
+            Mapper::Cprom(m) => m.write_reaches_ppu(addr),
             _ => false,
         }
     }

@@ -86,6 +86,15 @@ impl Chr {
         self.ram_start as usize..self.len as usize
     }
 
+    /// `len` bytes of CHR-RAM (a power of two), for boards whose RAM the header may not give:
+    /// an iNES 1.0 header without CHR-ROM reads as 8 KiB.
+    pub fn ram_only(len: usize) -> Result<Self, MapperError> {
+        if !len.is_power_of_two() {
+            return Err(MapperError::Invalid("CHR size must be a power of two"));
+        }
+        Self::with_ram(vec![0u8; len].into_boxed_slice(), 0..len)
+    }
+
     /// CHR-ROM and `ram_len` bytes of CHR-RAM side by side, for boards that switch between
     /// them bank by bank (TQROM): the RAM starts at [`Chr::ram_start`]. The ROM must be a
     /// power of two in size.

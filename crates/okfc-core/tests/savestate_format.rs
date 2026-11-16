@@ -26,6 +26,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (7, 4, 0x4cfad6c24f7bf87d),      // Axrom
     (9, 10, 0x821d00d963e1ab6c),     // Mmc2
     (10, 10, 0x821d00d963e1ab6c),    // Mmc2
+    (13, 16390, 0xd9ce271a1406a1a6), // Cprom
     (16, 285, 0x1d62fa9dc2300e3a),   // Bandai
     (18, 20, 0x4217352f84aa9670),    // Ss88006
     (19, 168, 0xdcad9c30af8912e7),   // Namco163
@@ -108,16 +109,17 @@ crates/okfc-core/tests/savestate_format.rs:";
 
 /// A cartridge for mapper `n` in an iNES header, or in a NES 2.0 header with submapper `sub`
 /// if that is not 0: 32 KiB of PRG-ROM, which NROM takes too (256 KiB for the NES-EVENT, which
-/// only exists with that), and 8 KiB of CHR-ROM.
+/// only exists with that), and 8 KiB of CHR-ROM (none for CPROM, which only has CHR-RAM).
 fn cart(n: u16, sub: u8) -> Cartridge {
     let [lo, _] = n.to_le_bytes();
     let prg_banks = if n == 105 { 16 } else { 2 };
-    let mut img = vec![b'N', b'E', b'S', 0x1A, prg_banks, 1, lo << 4, lo & 0xF0];
+    let chr_banks = if n == 13 { 0 } else { 1 };
+    let mut img = vec![b'N', b'E', b'S', 0x1A, prg_banks, chr_banks, lo << 4, lo & 0xF0];
     if sub != 0 {
         img[7] |= 0x08;
         img.push(sub << 4);
     }
-    img.resize(16 + usize::from(prg_banks) * 0x4000 + 0x2000, 0);
+    img.resize(16 + usize::from(prg_banks) * 0x4000 + usize::from(chr_banks) * 0x2000, 0);
     Cartridge::from_bytes(&img).unwrap()
 }
 

@@ -259,6 +259,14 @@ fn cnrom_cart(prg: &[u8], submapper: u8) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
+/// A NES 2.0 mapper 13 (CPROM) image with the board's 16 KiB of CHR-RAM, vertical mirroring.
+fn cprom_cart(prg: &[u8]) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, (prg.len() / 0x4000) as u8, 0, 0xD1, 0x08, 0, 0, 0, 0x08];
+    img.extend_from_slice(&[0, 0, 0, 0]);
+    img.extend_from_slice(prg);
+    Cartridge::from_bytes(&img).unwrap()
+}
+
 /// A NES 2.0 mapper 185 image (CNROM whose latch bits 0-1 are the CHR-ROM's chip selects)
 /// with 8 KiB of patterned CHR-ROM.
 fn cnrom185_cart(prg: &[u8], submapper: u8) -> Cartridge {
@@ -4800,6 +4808,29 @@ proptest! {
         prg[0x7FFD] = (reset >> 8) as u8;
         let cart = cnrom185_cart(&prg, submapper);
         lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random mapper 185 program");
+    }
+
+    /// Random programs on a 32 KiB CPROM board: stray writes to $8000-$FFFF switch the CHR-RAM
+    /// page at PPU $1000 while the PPU renders, with bus conflicts, and stray writes to $2007
+    /// fill the pages.
+    #[test]
+    fn random_cprom_programs_match_interpreter(
+        mut prg in proptest::collection::vec(any::<u8>(), 0x8000),
+        reset in 0x8000u16..0xFFF0,
+    ) {
+        if !Jit::supported() {
+            return Ok(());
+        }
+        const JAMS: [u8; 12] = [0x02, 0x12, 0x22, 0x32, 0x42, 0x52, 0x62, 0x72, 0x92, 0xB2, 0xD2, 0xF2];
+        for b in prg.iter_mut() {
+            if JAMS.contains(b) {
+                *b = 0xEA;
+            }
+        }
+        prg[0x7FFC] = reset as u8;
+        prg[0x7FFD] = (reset >> 8) as u8;
+        let cart = cprom_cart(&prg);
+        lockstep(&cart, 4, |f| (f as u8).wrapping_mul(37), "random CPROM program");
     }
 
     /// Random programs on a 32 KiB mapper 87 board: stray writes to $6000-$7FFF switch CHR banks
