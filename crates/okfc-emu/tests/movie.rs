@@ -148,3 +148,85 @@ fn playback_checks_the_rom_and_stops_on_state_loads() {
     assert!(err.contains("another ROM"), "{err}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Address of the sensor-polling loop in [`barcode_log_rom`].
+const POLL_LOOP: u16 = 0xC005;
+
+/// Writes a Datach (mapper 157) ROM whose main loop polls the barcode reader (bit 3 of
+/// $6000) and logs at $0300 how many polls each level lasted, as the games time the bars. RAM
+/// then depends on the cycle at which every card was swiped.
+fn barcode_log_rom(dir: &Path) -> PathBuf {
+    let mut prg = vec![0xEA; 0x4000];
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x78, 0xA0, 0x00,                 // C000 SEI LDY #0
+        0xA2, 0x00,                       // C003 LDX #0
+        0xAD, 0x00, 0x60, 0x29, 0x08,     // C005 LDA $6000 AND #8
+        0xC5, 0x10, 0xD0, 0x05,           // C00A CMP $10 BNE $C013
+        0xE8, 0xD0, 0xF4, 0xF0, 0xF0,     // C00E INX BNE $C005 BEQ $C003
+        0x85, 0x10, 0x8A,                 // C013 STA $10 TXA
+        0x99, 0x00, 0x03, 0xC8,           // C016 STA $0300,Y INY
+        0x4C, 0x03, 0xC0,                 // C01A JMP $C003
+        0x40,                             // C01D RTI
+    ];
+    prg[..code.len()].copy_from_slice(code);
+    prg[0x3FFA..].copy_from_slice(&[0x1D, 0xC0, 0x00, 0xC0, 0x1D, 0xC0]);
+    // NES 2.0 mapper $9D with 8 KiB of CHR-RAM.
+    let mut img = b"NES\x1A\x01\x00\xD0\x98\x00\x00\x00\x07".to_vec();
+    img.resize(16, 0);
+    img.extend(prg);
+    let rom = dir.join("barcode-log.nes");
+    std::fs::write(&rom, img).unwrap();
+    rom
+}
+
+#[test]
+fn barcode_cards_play_back() {
+    let dir = scratch("barcode");
+    let rom = barcode_log_rom(&dir);
+    let movie = dir.join("cards.okmv");
+    let mut s = Session::new(EngineKind::Jit, None);
+    s.load_rom(&rom).unwrap();
+    s.run_frame().unwrap();
+    s.start_recording(&movie).unwrap();
+    for i in 0u64..40 {
+        match i {
+            2 => assert_eq!(s.swipe_barcode("400638133393").unwrap(), "4006381333931"),
+            // Swiped before a power cycle in the same frame: the card comes after it.
+            12 => {
+                s.swipe_barcode("73513537").unwrap();
+                s.reset(true).unwrap();
+            }
+            25 => {
+                // Stopped inside a frame: the card waits for the next one, in the recording
+                // as in playback.
+                let id = s.emu().unwrap().add_breakpoint(BreakKind::Exec, POLL_LOOP, POLL_LOOP, None).unwrap();
+                assert!(matches!(s.run_frame().unwrap(), RunOutcome::Break(_)));
+                s.emu().unwrap().remove_breakpoint(id);
+                s.swipe_barcode("4006381333931").unwrap();
+                assert_eq!(s.pending_swipe(), Some("4006381333931"));
+            }
+            _ => {}
+        }
+        assert_eq!(s.run_frame().unwrap(), RunOutcome::Frame);
+    }
+    s.stop_movie().unwrap();
+    let recorded = snapshot(&s);
+    let logged = recorded.0[0x300..0x400].iter().filter(|&&n| n != 0).count();
+    assert!(logged > 60, "the ROM logged the bars: {logged} runs");
+
+    s.start_playback(&movie).unwrap();
+    while s.run_frame().unwrap() != RunOutcome::MovieEnd {}
+    assert!(snapshot(&s) == recorded, "playback diverged from the recording");
+
+    // A card the movie did not swipe ends playback; boards without a reader refuse cards.
+    s.start_playback(&movie).unwrap();
+    s.run_frame().unwrap();
+    s.swipe_barcode("73513537").unwrap();
+    assert!(s.movie_status().is_none());
+    assert!(s.swipe_barcode("12345").is_err(), "not an EAN-13 or EAN-8 number");
+    s.load_rom(&input_log_rom(&dir)).unwrap();
+    let err = s.swipe_barcode("73513537").unwrap_err().to_string();
+    assert!(err.contains("no barcode reader"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}

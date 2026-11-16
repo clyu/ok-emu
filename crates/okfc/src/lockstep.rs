@@ -44,18 +44,24 @@ impl Input {
             // Held 8 frames at a time, long enough for games to act on.
             Input::Random => {
                 let pad = ((frame / 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8;
-                Some(FrameInput { pads: [pad, 0], command: FrameCommand::None })
+                Some(FrameInput { pads: [pad, 0], ..FrameInput::default() })
             }
         }
     }
 }
 
-/// Perform the frame's console command and set its input, as movie playback does.
+/// Perform the frame's console command, swipe its card and set its input, as movie playback
+/// does.
 fn begin_frame(nes: &mut Nes, input: FrameInput) {
     match input.command {
         FrameCommand::None => {}
         FrameCommand::Reset => nes.reset(),
         FrameCommand::PowerCycle => nes.power_on(),
+    }
+    if let Some(card) = input.swipe
+        && let Err(e) = nes.swipe_barcode(card.as_str())
+    {
+        tracing::warn!("cannot swipe {}: {e}", card.as_str());
     }
     for (port, buttons) in input.pads.into_iter().enumerate() {
         nes.set_buttons(port, buttons);

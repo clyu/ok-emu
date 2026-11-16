@@ -1,6 +1,6 @@
 //! Headless runner: run a ROM for a number of frames without a window, optionally scripting
-//! controller input, resets and power cycles (or playing an input movie) and dumping a
-//! screenshot, the audio and hashes of every frame.
+//! controller input, resets, power cycles and barcode cards (or playing an input movie) and
+//! dumping a screenshot, the audio and hashes of every frame.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use okfc_core::input::buttons;
+use okfc_core::mapper::barcode;
 use okfc_emu::media::WavWriter;
 use okfc_emu::{MovieMode, RunOutcome, Session};
 
@@ -21,13 +22,20 @@ pub enum Press {
     /// The reset button pressed before frame `frame` runs, or with `hard` the power switched
     /// off and on, which keeps the cartridge's battery-backed saves as a cartridge does.
     Reset { frame: u64, hard: bool },
+    /// A barcode card swiped past the Datach's reader as frame `frame` starts: its number,
+    /// check digit included.
+    Swipe { frame: u64, code: String },
 }
 
-/// Parse `BUTTONS@FRAME[-FRAME]`, e.g. `start@60`, `a+right@100-160`, or `reset@FRAME` and
-/// `power@FRAME`.
+/// Parse `BUTTONS@FRAME[-FRAME]`, e.g. `start@60`, `a+right@100-160`, `reset@FRAME`,
+/// `power@FRAME`, or `barcode:CODE@FRAME`.
 pub fn parse_press(s: &str) -> Result<Press, String> {
     let (names, frames) = s.split_once('@').ok_or_else(|| format!("expected BUTTONS@FRAME[-FRAME], got '{s}'"))?;
     let parse = |v: &str| v.trim().parse::<u64>().map_err(|e| format!("bad frame number '{v}': {e}"));
+    if let Some(code) = names.trim().strip_prefix("barcode:") {
+        let code = barcode::complete(code).map_err(|e| e.to_string())?;
+        return Ok(Press::Swipe { frame: parse(frames)?, code });
+    }
     let console = names.trim().to_ascii_lowercase();
     if let hard @ ("reset" | "power") = console.as_str() {
         if frames.contains('-') {
@@ -98,6 +106,9 @@ pub fn run(session: &mut Session, opts: &HeadlessOptions) -> anyhow::Result<()> 
             match *press {
                 Press::Hold { buttons, first, last } if (first..=last).contains(&frames) => held |= buttons,
                 Press::Reset { frame, hard } if frame == frames => session.reset(hard)?,
+                Press::Swipe { frame, ref code } if frame == frames => {
+                    session.swipe_barcode(code)?;
+                }
                 _ => {}
             }
         }
@@ -151,6 +162,8 @@ mod tests {
         );
         assert_eq!(parse_press("power@7400"), Ok(Press::Reset { frame: 7400, hard: true }));
         assert_eq!(parse_press("Reset@9"), Ok(Press::Reset { frame: 9, hard: false }));
+        assert_eq!(parse_press("barcode:7351353@120"), Ok(Press::Swipe { frame: 120, code: "73513537".into() }));
+        assert!(parse_press("barcode:123@1").is_err(), "not an EAN-13 or EAN-8 number");
         assert!(parse_press("power@10-20").is_err());
         assert!(parse_press("a+power@10").is_err());
         assert!(parse_press("start").is_err());

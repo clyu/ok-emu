@@ -124,8 +124,8 @@ impl BarcodeReader {
     }
 }
 
-/// `code` with its check digit: 13 or 8 digits.
-fn complete(code: &str) -> Result<String, BarcodeError> {
+/// `code` with its check digit: 13 or 8 digits (see [`BarcodeReader::swipe`]).
+pub fn complete(code: &str) -> Result<String, BarcodeError> {
     let digits: Vec<u8> = code.bytes().map(|b| b.wrapping_sub(b'0')).collect();
     if digits.iter().any(|&d| d > 9) {
         return Err(BarcodeError::Format(code.to_string()));

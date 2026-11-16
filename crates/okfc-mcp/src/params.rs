@@ -138,6 +138,14 @@ pub struct Reset {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SwipeBarcode {
+    /// The card's number: 13 (EAN-13) or 8 (EAN-8) digits, or 12 or 7, to which the check
+    /// digit is added.
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Count {
     /// How many (default 1).
     pub count: Option<u64>,

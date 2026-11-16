@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use okfc_core::cart::Cartridge;
+use okfc_core::mapper::barcode::{self, BarcodeError};
 use serde::Serialize;
 
-use crate::movie::{self, Begin, FrameCommand, Movie, MovieHeader, MovieRun, MovieStatus};
+use crate::movie::{self, Barcode, Begin, FrameCommand, Movie, MovieHeader, MovieRun, MovieStatus};
 use crate::{BreakKind, Cheat, EmuError, Emulator, EngineKind, RunOutcome, paths};
 
 /// Where [`Session::run_until`] stops.
@@ -85,6 +86,8 @@ pub struct Session {
     battery_saved: Vec<u8>,
     /// Movie being recorded or played.
     movie: Option<MovieRun>,
+    /// Card to swipe past the Datach's barcode reader when the next frame starts.
+    swipe: Option<Barcode>,
 }
 
 impl Session {
@@ -104,6 +107,7 @@ impl Session {
             display: None,
             battery_saved: Vec::new(),
             movie: None,
+            swipe: None,
         }
     }
 
@@ -121,6 +125,7 @@ impl Session {
             tracing::warn!("{e}");
         }
         self.last_movie = None;
+        self.swipe = None;
         let sha1 = cart.sha1_hex();
         if let Some(dir) = &self.data_dir {
             load_cheats(&mut emu, &paths::cheats_path(dir, &sha1));
@@ -185,7 +190,7 @@ impl Session {
     /// Run one frame. Execution pauses by itself on a breakpoint, a CPU jam or the end of a
     /// movie being played.
     pub fn run_frame(&mut self) -> Result<RunOutcome, EmuError> {
-        if let Some(end) = self.begin_movie()? {
+        if let Some(end) = self.begin_frame()? {
             return Ok(end);
         }
         self.apply_buttons();
@@ -205,7 +210,7 @@ impl Session {
     /// Pause and execute `n` instructions.
     pub fn step(&mut self, n: u64) -> Result<RunOutcome, EmuError> {
         self.paused = true;
-        if let Some(end) = self.begin_movie()? {
+        if let Some(end) = self.begin_frame()? {
             return Ok(end);
         }
         self.apply_buttons();
@@ -241,7 +246,7 @@ impl Session {
                         return Ok(RunOutcome::Reached);
                     }
                     if left < FINE_STEP_CYCLES {
-                        if let Some(end) = self.begin_movie()? {
+                        if let Some(end) = self.begin_frame()? {
                             return Ok(end);
                         }
                         let emu = self.emu()?;
@@ -297,6 +302,28 @@ impl Session {
         }
         self.last_stop = None;
         Ok(())
+    }
+
+    /// Swipe a barcode card past the reader of the Datach (mapper 157): `code` is its number,
+    /// 13 (EAN-13) or 8 (EAN-8) digits, or 12 or 7, to which the check digit is added. The
+    /// card reaches the reader when the next frame starts, which is where a movie being
+    /// recorded stores it; a movie being played stops, since it did not swipe it. Returns the
+    /// number with its check digit.
+    pub fn swipe_barcode(&mut self, code: &str) -> Result<String, EmuError> {
+        if self.emu_ref()?.nes.bus.mapper.barcode_reader().is_none() {
+            return Err(EmuError::Invalid(BarcodeError::NoReader.to_string()));
+        }
+        let code = barcode::complete(code).map_err(|e| EmuError::Invalid(e.to_string()))?;
+        if self.movie.as_ref().is_some_and(MovieRun::is_playing) {
+            self.stop_movie()?;
+        }
+        self.swipe = Barcode::new(&code);
+        Ok(code)
+    }
+
+    /// The card that [`Session::swipe_barcode`] swipes when the next frame starts.
+    pub fn pending_swipe(&self) -> Option<&str> {
+        self.swipe.as_ref().map(Barcode::as_str)
     }
 
     /// Load a save state. A movie being recorded or played stops: the state does not
@@ -401,12 +428,19 @@ impl Session {
         }
     }
 
-    /// Let the movie set the input (and perform a recorded reset) before the console runs.
-    /// Returns the outcome when playback has ended instead.
-    fn begin_movie(&mut self) -> Result<Option<RunOutcome>, EmuError> {
+    /// Let the movie set the input (and perform a recorded reset and swipe a card) before the
+    /// console runs, and swipe the card that [`Session::swipe_barcode`] left. Returns the
+    /// outcome when playback has ended instead.
+    fn begin_frame(&mut self) -> Result<Option<RunOutcome>, EmuError> {
         let live = self.live_buttons();
-        let (Some(run), Some(emu)) = (&mut self.movie, &mut self.emu) else { return Ok(None) };
-        let begin = match run.begin(emu.nes.frame_count(), live) {
+        let Some(emu) = &mut self.emu else { return Ok(None) };
+        let Some(run) = &mut self.movie else {
+            if let Some(card) = self.swipe.take() {
+                swipe(emu, card);
+            }
+            return Ok(None);
+        };
+        let begin = match run.begin(emu.nes.frame_count(), live, &mut self.swipe) {
             Ok(b) => b,
             Err(e) => {
                 // A recording that cannot be written ends; the game goes on.
@@ -416,13 +450,16 @@ impl Session {
             }
         };
         match begin {
-            Begin::Run(pads, command) => {
-                match command {
+            Begin::Run(input) => {
+                match input.command {
                     FrameCommand::None => {}
                     FrameCommand::Reset => emu.reset(),
                     FrameCommand::PowerCycle => emu.power_cycle(),
                 }
-                for (port, buttons) in pads.into_iter().enumerate() {
+                if let Some(card) = input.swipe {
+                    swipe(emu, card);
+                }
+                for (port, buttons) in input.pads.into_iter().enumerate() {
                     emu.nes.set_buttons(port, buttons);
                 }
                 Ok(None)
@@ -485,6 +522,13 @@ impl Session {
 
 fn no_rom() -> EmuError {
     EmuError::Invalid("no ROM loaded".into())
+}
+
+/// Swipe a card past the Datach's reader; the movie or [`Session::swipe_barcode`] checked it.
+fn swipe(emu: &mut Emulator, card: Barcode) {
+    if let Err(e) = emu.nes.swipe_barcode(card.as_str()) {
+        tracing::warn!("cannot swipe {}: {e}", card.as_str());
+    }
 }
 
 /// Save file of a ROM's battery-backed RAM: the ROM's path with the extension `.sav`, the

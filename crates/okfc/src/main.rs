@@ -193,9 +193,11 @@ enum Command {
         hash: bool,
         /// Headless mode: hold controller-1 buttons, e.g. `start@60` or `a+right@100-160`, or
         /// before a frame press reset (`reset@N`) or switch the power off and on (`power@N`),
-        /// which keeps the battery-backed saves as a cartridge does (repeatable; --record
-        /// records them too). Not with --play: the movie gives the input, and the run stops
-        /// where it ends.
+        /// which keeps the battery-backed saves as a cartridge does, or swipe a barcode card
+        /// past the reader of the Datach (mapper 157) as a frame starts
+        /// (`barcode:4006381333931@N`: its 13 or 8 digits, or 12 or 7 without the check
+        /// digit; the game must be asking for a card) (repeatable; --record records them too).
+        /// Not with --play: the movie gives the input, and the run stops where it ends.
         #[arg(long = "press", value_parser = headless::parse_press, requires = "headless",
               conflicts_with_all = ["mcp", "play"])]
         presses: Vec<headless::Press>,

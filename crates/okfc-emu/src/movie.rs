@@ -7,7 +7,12 @@
 //! - 8-byte magic `OKFCMOVI`, `u32` format version;
 //! - `u32` length + JSON [`MovieHeader`] (ROM, enabled cheats, emulator version);
 //! - `u32` length + the save state the movie starts from;
-//! - one 3-byte record per frame: controller 1, controller 2, [`FrameCommand`].
+//! - one record per frame: controller 1, controller 2, the [`FrameCommand`] byte, whose bit 7
+//!   says that the frame swipes a barcode card past the Datach's reader: its number follows,
+//!   as a length byte and as many ASCII digits ([`Barcode`]).
+//!
+//! Frames without a card take 3 bytes. The format version stays 1 with the cards: builds that
+//! know none read movies without them, and refuse the others ("unknown frame command").
 //!
 //! Records are appended while recording and flushed regularly, so the file of a recording
 //! cut short by a crash still plays up to that point; a partial last record is ignored.
@@ -26,7 +31,8 @@ use crate::EmuError;
 
 const MAGIC: &[u8; 8] = b"OKFCMOVI";
 const VERSION: u32 = 1;
-const RECORD_LEN: usize = 3;
+/// In the command byte: a card swiped with the frame follows.
+const SWIPE: u8 = 0x80;
 
 /// A console button press recorded with a frame, performed before the frame runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,11 +62,38 @@ impl FrameCommand {
     }
 }
 
-/// The input of one frame.
+/// The number of a barcode card swiped past the Datach's reader (mapper 157) with a frame: 8
+/// or 13 ASCII digits, check digit included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Barcode {
+    len: u8,
+    digits: [u8; 13],
+}
+
+impl Barcode {
+    /// `None` unless `code` is 8 or 13 ASCII digits.
+    pub fn new(code: &str) -> Option<Self> {
+        let b = code.as_bytes();
+        if !matches!(b.len(), 8 | 13) || !b.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut digits = [0; 13];
+        digits[..b.len()].copy_from_slice(b);
+        Some(Self { len: b.len() as u8, digits })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.digits[..usize::from(self.len)]).expect("ASCII digits")
+    }
+}
+
+/// The input of one frame. The console performs the command, then swipes the card, before
+/// the frame runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameInput {
     pub pads: [u8; 2],
     pub command: FrameCommand,
+    pub swipe: Option<Barcode>,
 }
 
 /// What a movie was recorded with, besides the start state.
@@ -103,11 +136,21 @@ impl Movie {
         let (header, rest) = take_block(rest).ok_or_else(|| bad("truncated header"))?;
         let header: MovieHeader =
             serde_json::from_slice(header).map_err(|e| EmuError::Invalid(format!("corrupt movie header: {e}")))?;
-        let (state, rest) = take_block(rest).ok_or_else(|| bad("truncated start state"))?;
-        let frames = rest
-            .chunks_exact(RECORD_LEN)
-            .map(|r| Ok(FrameInput { pads: [r[0], r[1]], command: FrameCommand::from_byte(r[2])? }))
-            .collect::<Result<_, EmuError>>()?;
+        let (state, mut rest) = take_block(rest).ok_or_else(|| bad("truncated start state"))?;
+        let mut frames = Vec::new();
+        // A partial last record (of a recording cut short) ends the movie.
+        while let Some((&[p0, p1, command], tail)) = rest.split_first_chunk::<3>() {
+            let mut input =
+                FrameInput { pads: [p0, p1], command: FrameCommand::from_byte(command & !SWIPE)?, swipe: None };
+            rest = tail;
+            if command & SWIPE != 0 {
+                let Some((code, tail)) = take_code(rest) else { break };
+                let card = std::str::from_utf8(code).ok().and_then(Barcode::new);
+                input.swipe = Some(card.ok_or_else(|| EmuError::Invalid("corrupt movie: bad barcode".into()))?);
+                rest = tail;
+            }
+            frames.push(input);
+        }
         Ok(Self { header, state: state.to_vec(), frames })
     }
 
@@ -144,6 +187,13 @@ fn take_u32(data: &[u8]) -> Option<(u32, &[u8])> {
     Some((u32::from_le_bytes(*n), rest))
 }
 
+/// A barcode's length byte and its digits.
+fn take_code(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&len, rest) = data.split_first()?;
+    let len = usize::from(len);
+    (rest.len() >= len).then(|| rest.split_at(len))
+}
+
 fn take_block(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let (len, rest) = take_u32(data)?;
     let len = usize::try_from(len).ok()?;
@@ -177,8 +227,9 @@ pub struct MovieStatus {
 /// What the session does before the console runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Begin {
-    /// Run with these pads (after performing the command, at the start of a frame).
-    Run([u8; 2], FrameCommand),
+    /// Run with this input (after performing its command and swiping its card, at the start
+    /// of a frame).
+    Run(FrameInput),
     /// Playback has passed its last frame.
     End,
 }
@@ -258,25 +309,28 @@ impl MovieRun {
     }
 
     /// Called whenever the console is about to run. Recording stores `live` as the input of
-    /// a frame that starts now; playback returns the recorded input. The caller performs the
-    /// command (a power cycle is accounted for here).
-    pub fn begin(&mut self, frame_count: u64, live: [u8; 2]) -> Result<Begin, EmuError> {
+    /// a frame that starts now, with the card in `swipe`, which it takes then: a card swiped
+    /// in the middle of a frame waits for the next one, where playback swipes it too.
+    /// Playback returns the recorded input. The caller performs the command (a power cycle is
+    /// accounted for here) and swipes the card.
+    pub fn begin(&mut self, frame_count: u64, live: [u8; 2], swipe: &mut Option<Barcode>) -> Result<Begin, EmuError> {
         let pos = self.pos(frame_count);
         match &mut self.tape {
             Tape::Recording { out, len, last, pending } => {
                 // Frames entered by stepping across a frame end ran with the previous input.
                 while *len < pos {
-                    *last = FrameInput { pads: last.pads, command: std::mem::take(pending) };
+                    *last = FrameInput { pads: last.pads, command: std::mem::take(pending), swipe: None };
                     write_record(out, last)?;
                     *len += 1;
                 }
                 if *len == pos {
-                    *last = FrameInput { pads: live, command: std::mem::take(pending) };
+                    *last = FrameInput { pads: live, command: std::mem::take(pending), swipe: swipe.take() };
                     write_record(out, last)?;
                     *len += 1;
+                    // The command was performed when it was recorded.
+                    return Ok(Begin::Run(FrameInput { command: FrameCommand::None, ..*last }));
                 }
-                // The command was performed when it was recorded.
-                Ok(Begin::Run(last.pads, FrameCommand::None))
+                Ok(Begin::Run(FrameInput { pads: last.pads, ..FrameInput::default() }))
             }
             Tape::Playing { frames, next_start } => {
                 let Some(&input) = usize::try_from(pos).ok().and_then(|i| frames.get(i)) else {
@@ -284,7 +338,7 @@ impl MovieRun {
                 };
                 if pos < *next_start {
                     // Finishing a frame that was interrupted (breakpoint, stepping).
-                    return Ok(Begin::Run(input.pads, FrameCommand::None));
+                    return Ok(Begin::Run(FrameInput { pads: input.pads, ..FrameInput::default() }));
                 }
                 *next_start = pos + 1;
                 if input.command == FrameCommand::PowerCycle {
@@ -292,7 +346,7 @@ impl MovieRun {
                     self.base_frame = 0;
                     self.base_pos = pos;
                 }
-                Ok(Begin::Run(input.pads, input.command))
+                Ok(Begin::Run(input))
             }
         }
     }
@@ -323,7 +377,13 @@ impl MovieRun {
 }
 
 fn write_record(out: &mut BufWriter<File>, input: &FrameInput) -> std::io::Result<()> {
-    out.write_all(&[input.pads[0], input.pads[1], input.command.to_byte()])
+    let swipe = if input.swipe.is_some() { SWIPE } else { 0 };
+    out.write_all(&[input.pads[0], input.pads[1], input.command.to_byte() | swipe])?;
+    if let Some(card) = &input.swipe {
+        out.write_all(&[card.len])?;
+        out.write_all(card.as_str().as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Codes of the enabled cheats, sorted (for comparing a movie's with the session's).
@@ -346,10 +406,12 @@ mod tests {
     fn written_movie_reads_back() {
         let dir = std::env::temp_dir().join(format!("okfc-movie-write-{}", std::process::id()));
         let path = dir.join("m.okmv");
+        let card = Barcode::new;
         let frames = vec![
-            FrameInput { pads: [1, 2], command: FrameCommand::None },
-            FrameInput { pads: [0, 0], command: FrameCommand::Reset },
-            FrameInput { pads: [0x80, 0], command: FrameCommand::PowerCycle },
+            FrameInput { pads: [1, 2], command: FrameCommand::None, swipe: None },
+            FrameInput { pads: [0, 0], command: FrameCommand::Reset, swipe: None },
+            FrameInput { pads: [0x80, 0], command: FrameCommand::PowerCycle, swipe: card("4006381333931") },
+            FrameInput { pads: [0, 0], command: FrameCommand::None, swipe: card("73513537") },
         ];
         Movie { header: header(), state: b"STATE".to_vec(), frames: frames.clone() }.write(&path).unwrap();
         let movie = Movie::read(&path).unwrap();
@@ -362,15 +424,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("okfc-movie-unit-{}", std::process::id()));
         let path = dir.join("m.okmv");
         let mut rec = MovieRun::record(&path, &header(), b"STATE", 100).unwrap();
-        assert_eq!(rec.begin(100, [1, 2]).unwrap(), Begin::Run([1, 2], FrameCommand::None));
-        // A breakpoint interrupted frame 0: new live input does not change it.
-        assert_eq!(rec.begin(100, [9, 9]).unwrap(), Begin::Run([1, 2], FrameCommand::None));
+        let run = |pads, swipe| Begin::Run(FrameInput { pads, command: FrameCommand::None, swipe });
+        let mut none = None;
+        assert_eq!(rec.begin(100, [1, 2], &mut none).unwrap(), run([1, 2], None));
+        // A breakpoint interrupted frame 0: new live input does not change it, and a card
+        // swiped meanwhile waits for the next frame.
+        let card = Barcode::new("73513537");
+        let mut swipe = card;
+        assert_eq!(rec.begin(100, [9, 9], &mut swipe).unwrap(), run([1, 2], None));
+        assert_eq!(swipe, card, "still pending");
         rec.command(FrameCommand::Reset, 101);
-        assert_eq!(rec.begin(101, [3, 0]).unwrap(), Begin::Run([3, 0], FrameCommand::None));
+        assert_eq!(rec.begin(101, [3, 0], &mut swipe).unwrap(), run([3, 0], card), "swiped now");
+        assert_eq!(swipe, None);
         // Stepping ran into frames 2 and 3 with the old input; frame 4 starts with new input.
-        rec.begin(104, [4, 0]).unwrap();
+        rec.begin(104, [4, 0], &mut none).unwrap();
         rec.command(FrameCommand::PowerCycle, 0);
-        rec.begin(0, [5, 0]).unwrap();
+        rec.begin(0, [5, 0], &mut none).unwrap();
         assert_eq!(rec.status(0).frames, 6);
         drop(rec);
         let mut data = std::fs::read(&path).unwrap();
@@ -380,27 +449,29 @@ mod tests {
 
         assert_eq!(movie.header, header());
         assert_eq!(movie.state, b"STATE");
-        let input = |p0, command| FrameInput { pads: [p0, if p0 == 1 { 2 } else { 0 }], command };
+        let input = |p0, command, swipe| FrameInput { pads: [p0, if p0 == 1 { 2 } else { 0 }], command, swipe };
         assert_eq!(
             movie.frames,
             [
-                input(1, FrameCommand::None),
-                input(3, FrameCommand::Reset),
-                input(3, FrameCommand::None),
-                input(3, FrameCommand::None),
-                input(4, FrameCommand::None),
-                input(5, FrameCommand::PowerCycle),
+                input(1, FrameCommand::None, None),
+                input(3, FrameCommand::Reset, card),
+                input(3, FrameCommand::None, None),
+                input(3, FrameCommand::None, None),
+                input(4, FrameCommand::None, None),
+                input(5, FrameCommand::PowerCycle, None),
             ]
         );
 
-        // Playback follows the same frames, finishing interrupted ones without new commands.
+        // Playback follows the same frames, finishing interrupted ones without new commands or
+        // cards.
         let mut play = MovieRun::play(&path, movie.frames, 100);
-        assert_eq!(play.begin(100, [0; 2]).unwrap(), Begin::Run([1, 2], FrameCommand::None));
-        assert_eq!(play.begin(101, [0; 2]).unwrap(), Begin::Run([3, 0], FrameCommand::Reset));
-        assert_eq!(play.begin(101, [0; 2]).unwrap(), Begin::Run([3, 0], FrameCommand::None));
-        assert_eq!(play.begin(105, [0; 2]).unwrap(), Begin::Run([5, 0], FrameCommand::PowerCycle));
+        let begin = |play: &mut MovieRun, frame| play.begin(frame, [0; 2], &mut None).unwrap();
+        assert_eq!(begin(&mut play, 100), run([1, 2], None));
+        assert_eq!(begin(&mut play, 101), Begin::Run(input(3, FrameCommand::Reset, card)));
+        assert_eq!(begin(&mut play, 101), run([3, 0], None));
+        assert_eq!(begin(&mut play, 105), Begin::Run(input(5, FrameCommand::PowerCycle, None)));
         assert_eq!(play.status(0).frame, 5, "the power cycle restarts the PPU frame counter");
-        assert_eq!(play.begin(1, [0; 2]).unwrap(), Begin::End);
+        assert_eq!(begin(&mut play, 1), Begin::End);
     }
 
     #[test]
@@ -411,7 +482,29 @@ mod tests {
         let json = serde_json::to_vec(&header()).unwrap();
         put_block(&mut bad_command, &json).unwrap();
         put_block(&mut bad_command, b"").unwrap();
+        let mut bad_card = bad_command.clone();
         bad_command.extend_from_slice(&[0, 0, 9]);
         assert!(Movie::parse(&bad_command).is_err());
+        bad_card.extend_from_slice(&[0, 0, 0x80, 3, b'1', b'2', b'3']);
+        assert!(Movie::parse(&bad_card).is_err(), "not an EAN-13 or EAN-8 number");
+    }
+
+    /// Frames without a card keep 3 bytes; a card cut short at the end of a recording is a
+    /// partial record.
+    #[test]
+    fn cards_follow_their_frame() {
+        let mut data = b"OKFCMOVI\x01\0\0\0".to_vec();
+        put_block(&mut data, &serde_json::to_vec(&header()).unwrap()).unwrap();
+        put_block(&mut data, b"S").unwrap();
+        data.extend_from_slice(&[1, 0, 0, 2, 0, 0x81, 8]);
+        data.extend_from_slice(b"73513537");
+        data.extend_from_slice(&[3, 0, 0]);
+        let frames = Movie::parse(&data).unwrap().frames;
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1].command, FrameCommand::Reset);
+        assert_eq!(frames[1].swipe.as_ref().map(Barcode::as_str), Some("73513537"));
+        assert_eq!(frames[2].pads, [3, 0]);
+        data.extend_from_slice(&[4, 0, 0x80, 13, b'4', b'0']);
+        assert_eq!(Movie::parse(&data).unwrap().frames.len(), 3, "partial last record");
     }
 }

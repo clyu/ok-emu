@@ -238,6 +238,9 @@ fn status_json(s: &Session) -> Value {
             "frames": m.frames,
         })),
         "mapper": mapper_json(&emu.nes.bus.mapper, emu.nes.cycles()),
+        // A barcode card swiped with swipe_barcode that reaches the Datach's reader when the
+        // next frame starts.
+        "pending_card": s.pending_swipe(),
         // Vulkan device and present mode of the window; null when headless.
         "display": s.display,
     })
@@ -1005,7 +1008,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 37 PAL-ZZ (Super Mario Bros. + Tetris + Nintendo World Cup), 47 NES-QJ (Super Spike V'Ball + Nintendo World Cup), 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 72 Jaleco JF-17, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 77 Irem LROG017, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 89 Sunsoft-2 on the Sunsoft-3 board, 92 Jaleco JF-19, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 105 NES-EVENT (Nintendo World Championships 1990), 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 153 Bandai LZ93D50 with WRAM (Famicom Jump II), 154 Namco 108 with one-screen mirroring, 155 MMC1A, 157 Bandai Datach, 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 37 PAL-ZZ (Super Mario Bros. + Tetris + Nintendo World Cup), 47 NES-QJ (Super Spike V'Ball + Nintendo World Cup), 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 72 Jaleco JF-17, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 77 Irem LROG017, 78 Irem 74HC161/32, 80 Taito X1-005, 85 VRC7, 87 J87, 88 or 206 Namco 108, 89 Sunsoft-2 on the Sunsoft-3 board, 92 Jaleco JF-19, 93 Sunsoft-2, 95 Namco 108 with CHR-selected nametables, 105 NES-EVENT (Nintendo World Championships 1990), 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 153 Bandai LZ93D50 with WRAM (Famicom Jump II), 154 Namco 108 with one-screen mirroring, 155 MMC1A, 157 Bandai Datach (barcode cards: swipe_barcode), 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {
@@ -1043,6 +1046,17 @@ impl OkfcServer {
         self.session(move |s| {
             s.reset(p.hard).msg()?;
             Ok(status_json(s))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Swipe a barcode card past the reader of the Bandai Datach (mapper 157). The card reaches the reader when the next frame starts and takes 160,000 CPU cycles (about 5.4 frames) to pass, so the game must be asking for a card then: run frames afterwards. A movie being recorded stores the swipe; one being played stops. get_status shows the card under mapper.barcode once swiped (reading: still passing), and under pending_card until then. Returns the number with its check digit, and the status."
+    )]
+    async fn swipe_barcode(&self, Parameters(p): Parameters<SwipeBarcode>) -> ToolResult {
+        self.session(move |s| {
+            let code = s.swipe_barcode(&p.code).msg()?;
+            Ok(json!({ "card": code, "status": status_json(s) }))
         })
         .await
     }
