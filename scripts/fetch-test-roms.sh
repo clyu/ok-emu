@@ -81,8 +81,10 @@ for suite in "${VISUAL[@]}"; do
   mkdir -p "$DEST/visual/$suite"
   find "$SRC/$suite" -maxdepth 1 -iname '*.nes' -print0 | while IFS= read -r -d '' rom; do
     [[ "$(head -c 4 "$rom" | od -An -tx1 | tr -d ' ')" == "4e45531a" ]] || continue
-    read -r b6 b7 < <(od -An -tu1 -j6 -N2 "$rom")
+    read -r b6 b7 b8 < <(od -An -tu1 -j6 -N3 "$rom")
     mapper=$(( b6 >> 4 | (b7 & 0xF0) ))
+    # NES 2.0 headers give bits 8-11 in byte 8.
+    if (( (b7 & 0x0C) == 0x08 )); then mapper=$(( mapper | (b8 & 0x0F) << 8 )); fi
     case $mapper in
       0 | 1 | 2 | 3 | 4 | 5 | 7 | 9 | 10 | 13 | 16 | 18 | 19 | 21 | 22 | 23 | 24 | 25 | 26 | 32 | 33 | 34 | 37 | 47 | 48 | 65 | 66 | 67 | 68 | 69 | 70 | 72 | 73 | 75 | 76 | 77 | 78 | 80 | 85 | 86 | 87 | 88 | 89 | 92 | 93 | 94 | 95 | 97 | 105 | 118 | 119 | 140 | 152 | 153 | 154 | 155 | 157 | 159 | 180 | 184 | 185 | 206 | 207 | 210) cp "$rom" "$DEST/visual/$suite/" ;;
     esac

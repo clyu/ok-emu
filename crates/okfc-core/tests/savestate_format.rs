@@ -108,16 +108,17 @@ To change the format anyway, or if only a power-on state changed, replace these 
 crates/okfc-core/tests/savestate_format.rs:";
 
 /// A cartridge for mapper `n` in an iNES header, or in a NES 2.0 header with submapper `sub`
-/// if that is not 0: 32 KiB of PRG-ROM, which NROM takes too (256 KiB for the NES-EVENT, which
-/// only exists with that), and 8 KiB of CHR-ROM (none for CPROM, which only has CHR-RAM).
+/// if that is not 0 or `n` is above 255: 32 KiB of PRG-ROM, which NROM takes too (256 KiB for
+/// the NES-EVENT, which only exists with that), and 8 KiB of CHR-ROM (none for CPROM, which
+/// only has CHR-RAM).
 fn cart(n: u16, sub: u8) -> Cartridge {
-    let [lo, _] = n.to_le_bytes();
+    let [lo, hi] = n.to_le_bytes();
     let prg_banks = if n == 105 { 16 } else { 2 };
     let chr_banks = if n == 13 { 0 } else { 1 };
     let mut img = vec![b'N', b'E', b'S', 0x1A, prg_banks, chr_banks, lo << 4, lo & 0xF0];
-    if sub != 0 {
+    if sub != 0 || hi != 0 {
         img[7] |= 0x08;
-        img.push(sub << 4);
+        img.push(sub << 4 | hi);
     }
     img.resize(16 + usize::from(prg_banks) * 0x4000 + usize::from(chr_banks) * 0x2000, 0);
     Cartridge::from_bytes(&img).unwrap()
@@ -139,7 +140,8 @@ fn encoding(value: &impl Serialize) -> (usize, u64) {
 fn save_state_encoding_is_unchanged() {
     let (mut supported, mut submappers, mut changed, mut added) =
         (Vec::new(), Vec::new(), String::new(), String::new());
-    for n in 0..=255 {
+    // NES 2.0 mapper numbers have 12 bits.
+    for n in 0..=4095 {
         let mapper = match Mapper::new(&cart(n, 0)) {
             Ok(m) => m,
             Err(MapperError::Unsupported(_) | MapperError::Deprecated(..)) => continue,
