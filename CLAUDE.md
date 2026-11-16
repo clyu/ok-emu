@@ -53,12 +53,18 @@ and output are in their `--help` and docstrings.
   faults on purpose, and most turn out to be the game's own), so that no screenshot is read
   and no trace or breakpoint investigation runs in the main conversation. Start one
   `screen-debug` per game, as soon as its `game-check` reports a doubt, and hand it the doubt
-  as it was reported; a later doubt about the same game goes to it with `SendMessage`, one
-  about another game to a new agent. Start the `game-check` agents in the background, one per
+  as it was reported. Start the `game-check` agents in the background, one per
   ROM, as soon as a build loads it, and carry on with the checks above meanwhile. The movies
   they record go to `check-regression.py --movie`, which shows that a later build still draws
   what they looked at. Say in the summary what the games did not reach: a movie recorded with
   F6 gets the agents there.
+- A later doubt, or any follow-up to a `game-check`, `screen-debug` or `profile-hotspot` agent,
+  goes to a new agent, given the movie and the lines or figures of the old report that bear on
+  it, unless the agent that has run is small and fresh: its finished notice shows under about
+  80k `subagent_tokens` (its context size) and it finished less than 5 minutes ago. Then
+  `SendMessage` reaches it with what it has learned still known (for `profile-hotspot`, its
+  copy of the source too). Every call of an agent reads its whole conversation again, and an
+  idle agent's cache is gone after 5 minutes.
 - Code comments, logs and messages are written in English.
 
 ## MCP server
