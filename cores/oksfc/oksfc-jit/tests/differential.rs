@@ -2,6 +2,7 @@
 //! consoles, one on each engine, which must be alike after every frame (their whole save
 //! states). The programs work in WRAM mostly, but reach registers, ROM and open bus too, and
 //! switch the widths and decimal mode, so that blocks leave instructions to the interpreter.
+//! They run from ROM, or from WRAM, where they also change their own code.
 
 use oksfc_core::Snes;
 use oksfc_core::cart::Cartridge;
@@ -37,6 +38,10 @@ struct Gen<'a> {
     code: Vec<u8>,
     m8: bool,
     x8: bool,
+    /// Where the code runs, a 24-bit address.
+    origin: u32,
+    /// It runs in WRAM.
+    ram: bool,
 }
 
 impl Gen<'_> {
@@ -216,9 +221,17 @@ impl Gen<'_> {
                 if self.rng.below(2) == 0 {
                     self.emit(&[0x82, 0x00, 0x00]);
                 } else {
-                    let next = 0x8000 + PRELUDE.len() + self.code.len() + 4;
-                    self.emit(&[0x5C, next as u8, (next >> 8) as u8, 0x00]);
+                    let next = self.origin + self.code.len() as u32 + 4;
+                    self.emit(&[0x5C, next as u8, (next >> 8) as u8, (next >> 16) as u8]);
                 }
+            }
+            _ if self.ram && self.rng.below(2) == 0 => {
+                // Code that changes itself: STA into the operand of the LDA # after it, of the
+                // accumulator's width.
+                let operand = self.origin + self.code.len() as u32 + 5;
+                self.emit(&[0x8F, operand as u8, (operand >> 8) as u8, (operand >> 16) as u8, 0xA9]);
+                let v = self.imm_m();
+                self.emit(&v);
             }
             _ => {
                 // An instruction of the interpreter's.
@@ -242,20 +255,35 @@ const PRELUDE: &[u8] = &[
     0x2B, // PLD
 ];
 
-/// A LoROM image of the program from seed `seed`.
-fn program(seed: u64) -> Cartridge {
+/// Where programs in WRAM run, and where ROM holds them.
+const RAM_ORIGIN: u32 = 0x7E_2000;
+const RAM_BODY_IN_ROM: usize = 0x2000;
+
+/// A LoROM image of the program from seed `seed`, which runs in ROM or in `ram`.
+fn program(seed: u64, ram: bool) -> Cartridge {
     let mut rng = Rng(seed | 1);
-    let mut g = Gen { rng: &mut rng, code: Vec::new(), m8: false, x8: false };
+    let origin = if ram { RAM_ORIGIN } else { 0x8000 + PRELUDE.len() as u32 };
+    let mut g = Gen { rng: &mut rng, code: Vec::new(), m8: false, x8: false, origin, ram };
     for _ in 0..120 {
         g.insn();
     }
     let mut rom = vec![0u8; 0x2_0000];
-    let body = 0x8000 + PRELUDE.len();
-    let mut code = PRELUDE.to_vec();
-    code.extend_from_slice(&g.code);
+    let mut body = g.code;
     // Back to 16-bit registers, and around again.
-    code.extend_from_slice(&[0xC2, 0x30, 0x4C, body as u8, (body >> 8) as u8]);
-    assert!(code.len() < 0x1000, "{} bytes", code.len());
+    body.extend_from_slice(&[0xC2, 0x30, 0x4C, origin as u8, (origin >> 8) as u8]);
+    assert!(body.len() < 0x1000, "{} bytes", body.len());
+    let mut code = PRELUDE.to_vec();
+    if ram {
+        // MVN copies the body to WRAM, and INY; RTS to $7E:9000 for JSR $9000 there; MVN
+        // leaves DB the destination's bank.
+        let n = body.len() as u16 - 1;
+        code.extend_from_slice(&[0xA2, 0x00, 0xA0, 0xA0, 0x00, 0x20, 0xA9, n as u8, (n >> 8) as u8, 0x54, 0x7E, 0x00]);
+        code.extend_from_slice(&[0xA2, 0x00, 0x90, 0xA0, 0x00, 0x90, 0xA9, 0x01, 0x00, 0x54, 0x7E, 0x00]);
+        code.extend_from_slice(&[0xF4, 0x7F, 0x7F, 0xAB, 0xAB, 0x5C, 0x00, 0x20, 0x7E]);
+        rom[RAM_BODY_IN_ROM..RAM_BODY_IN_ROM + body.len()].copy_from_slice(&body);
+    } else {
+        code.extend_from_slice(&body);
+    }
     rom[..code.len()].copy_from_slice(&code);
     rom[0x1000..0x1002].copy_from_slice(&[0xC8, 0x60]);
     rom[0x1100..0x1102].copy_from_slice(&[0x88, 0x6B]);
@@ -274,9 +302,9 @@ fn random_programs_run_alike_on_both_engines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let mut compiled = 0;
-    for seed in 1..=60u64 {
-        let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let (mut compiled, mut modified) = (0, 0);
+    for (seed, ram) in (1..=60u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
         let mut jit = Jit::new(JitConfig::default()).unwrap();
@@ -285,14 +313,16 @@ fn random_programs_run_alike_on_both_engines() {
             jit.run_frame(&mut jitted);
             if interp.save_state() != jitted.save_state() {
                 panic!(
-                    "seed {seed}, frame {frame}: the consoles differ\n  interpreter: {:?} clock {} mdr {:02X}\n  JIT:         {:?} clock {} mdr {:02X}",
+                    "seed {seed} (in RAM: {ram}), frame {frame}: the consoles differ\n  interpreter: {:?} clock {} mdr {:02X}\n  JIT:         {:?} clock {} mdr {:02X}",
                     interp.cpu, interp.bus.clock, interp.bus.mdr, jitted.cpu, jitted.bus.clock, jitted.bus.mdr
                 );
             }
         }
         compiled += jit.stats().dispatches;
+        modified += jit.stats().self_modified;
     }
     assert!(compiled > 1000, "compiled code ran {compiled} times");
+    assert!(modified > 100, "{modified} blocks in RAM changed");
 }
 
 /// The same programs without links, compared with the interpreter after every block: a
@@ -303,14 +333,14 @@ fn random_programs_run_alike_block_by_block() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    for seed in 1..=20u64 {
-        let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    for (seed, ram) in (1..=20u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
         let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
         for frame in 0..4 {
             if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
-                panic!("seed {seed}, frame {frame}: {detail}");
+                panic!("seed {seed} (in RAM: {ram}), frame {frame}: {detail}");
             }
         }
         assert!(interp.save_state() == jitted.save_state(), "seed {seed}: the consoles differ after their frames");

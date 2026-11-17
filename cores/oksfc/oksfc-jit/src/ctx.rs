@@ -15,6 +15,9 @@ pub enum ExitReason {
     /// The instruction at `exit_pc` might not end before the next event: the interpreter runs
     /// it.
     Budget = 2,
+    /// The block's code in RAM is no longer what it was compiled from: nothing of it ran, and
+    /// it goes on at `exit_pc`, its start, in a block compiled anew.
+    Modified = 3,
 }
 
 /// Guest state and exit information exchanged with generated code (`r14` points here).

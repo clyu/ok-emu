@@ -118,6 +118,7 @@ enum Cold {
     Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize },
     Exit { label: DynamicLabel, pc: u32 },
     Budget { label: DynamicLabel, pc: u32 },
+    Modified { label: DynamicLabel, pc: u32 },
 }
 
 /// How an instruction accesses its operand, as the interpreter's cycles differ by it.
@@ -168,6 +169,9 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         pc: block.key.pc,
         mdr: None,
     };
+    if let Some(bytes) = &block.check {
+        em.check_code(block.key.pc, bytes);
+    }
     for insn in &block.insns {
         em.insn(insn);
     }
@@ -225,6 +229,35 @@ impl Em<'_> {
         self.cold.push(Cold::Exit { label, pc: self.pc });
         self.exit = Some(label);
         label
+    }
+
+    /// Leave the block, before anything of it, if the code at `pc` (in RAM) is no longer
+    /// `bytes`. They are in the bank of `pc` and readable in the fastmem arena.
+    fn check_code(&mut self, pc: u32, bytes: &[u8]) {
+        let modified = self.ops.new_dynamic_label();
+        self.cold.push(Cold::Modified { label: modified, pc });
+        let mut at = 0;
+        while at < bytes.len() {
+            let addr = (pc + at as u32) as i32;
+            let rest = &bytes[at..];
+            if let Some(eight) = rest.first_chunk::<8>() {
+                asm!(self.ops
+                    ; mov r11, QWORD u64::from_le_bytes(*eight) as i64
+                    ; cmp QWORD [r15 + addr], r11
+                );
+                at += 8;
+            } else if let Some(four) = rest.first_chunk::<4>() {
+                asm!(self.ops ; cmp DWORD [r15 + addr], u32::from_le_bytes(*four) as i32);
+                at += 4;
+            } else if let Some(two) = rest.first_chunk::<2>() {
+                asm!(self.ops ; cmp WORD [r15 + addr], u16::from_le_bytes(*two) as i16);
+                at += 2;
+            } else {
+                asm!(self.ops ; cmp BYTE [r15 + addr], rest[0] as i8);
+                at += 1;
+            }
+            asm!(self.ops ; jne =>modified);
+        }
     }
 
     /// Add a cycle without an access.
@@ -1142,6 +1175,14 @@ impl Em<'_> {
                         ; =>label
                         ; mov DWORD [r14 + off::EXIT_PC], pc as i32
                         ; mov eax, ExitReason::Budget as i32
+                    );
+                    self.jump_exit();
+                }
+                Cold::Modified { label, pc } => {
+                    asm!(self.ops
+                        ; =>label
+                        ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                        ; mov eax, ExitReason::Modified as i32
                     );
                     self.jump_exit();
                 }

@@ -128,6 +128,7 @@ fn block_listing(snes: &Snes, key: BlockKey, stop: u32, reason: ExitReason) -> V
         ExitReason::Next => format!("(went on at {at})"),
         ExitReason::Interpret => format!("(left the instruction at {at} to the interpreter)"),
         ExitReason::Budget => format!("(left the instruction at {at} to the interpreter, before the next event)"),
+        ExitReason::Modified => format!("(its code had changed: compiled anew at {at})"),
     });
     lines
 }

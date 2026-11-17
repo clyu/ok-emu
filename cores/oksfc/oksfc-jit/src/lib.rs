@@ -50,6 +50,8 @@ pub struct JitStats {
     pub fastmem_faults: u64,
     /// Exits made to jump to the blocks they lead to.
     pub links: u64,
+    /// Blocks in RAM dropped as their code changed.
+    pub self_modified: u64,
     pub flushes: u64,
 }
 
@@ -64,6 +66,7 @@ impl std::ops::Sub for JitStats {
             interpreted: self.interpreted - o.interpreted,
             fastmem_faults: self.fastmem_faults - o.fastmem_faults,
             links: self.links - o.links,
+            self_modified: self.self_modified - o.self_modified,
             flushes: self.flushes - o.flushes,
         }
     }

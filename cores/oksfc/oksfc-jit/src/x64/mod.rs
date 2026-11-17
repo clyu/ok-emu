@@ -22,13 +22,20 @@ type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 /// The code cache's size.
 const CACHE_SIZE: usize = 32 << 20;
 
-/// A compiled block: its entry, the most master cycles it takes, and the pages of its code
-/// with their tags when it was compiled (a page mapped otherwise since makes it stale).
+/// The times the code of a block in RAM may change before it is left to the interpreter: code
+/// that the program changes as it runs (an operand rewritten on each pass of a loop) would
+/// otherwise be compiled again and again.
+const MAX_RECOMPILES: u32 = 16;
+
+/// A compiled block: its entry, the most master cycles it takes, the pages of its code with
+/// their tags when it was compiled (a page mapped otherwise since makes it stale), and the
+/// exits linked to it (the cache offsets of their jumps' rel32).
 #[derive(Debug)]
 struct Compiled {
     entry: usize,
     max_cycles: u64,
     pages: Vec<(usize, u32)>,
+    incoming: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -45,6 +52,8 @@ pub struct X64Jit {
     blocks: HashMap<BlockKey, Option<Compiled>>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: HashMap<BlockKey, Vec<usize>>,
+    /// The times the code of each block in RAM changed.
+    recompiles: HashMap<BlockKey, u32>,
     ctx: Box<JitCtx>,
     /// Master cycles of an access by 32 KiB of the address space, with MEMSEL set.
     speeds: Box<[u8; 0x202]>,
@@ -77,6 +86,7 @@ impl X64Jit {
             enter,
             blocks: HashMap::new(),
             unlinked: HashMap::new(),
+            recompiles: HashMap::new(),
             ctx: Box::default(),
             speeds,
             emitted: Emitted::default(),
@@ -93,6 +103,7 @@ impl X64Jit {
     pub fn flush(&mut self) {
         self.blocks.clear();
         self.unlinked.clear();
+        self.recompiles.clear();
         self.code.truncate(self.globals_end);
         self.faults.truncate(self.globals_end as u32);
         self.stats.flushes += 1;
@@ -109,25 +120,48 @@ impl X64Jit {
     /// The block for `key`, compiled now if it is new or stale.
     fn block(&mut self, snes: &Snes, key: BlockKey) -> Option<(usize, u64)> {
         let arena = &snes.bus.arena;
-        if let Some(entry) = self.blocks.get(&key) {
-            match entry {
-                None => return None,
-                Some(b) if b.pages.iter().all(|&(p, tag)| arena.tag(p) == tag) => {
-                    return Some((b.entry, b.max_cycles));
-                }
-                Some(_) => {}
+        match self.blocks.get(&key) {
+            Some(None) => return None,
+            Some(Some(b)) if b.pages.iter().all(|&(p, tag)| arena.tag(p) == tag) => {
+                return Some((b.entry, b.max_cycles));
             }
+            Some(Some(_)) => self.invalidate(key),
+            None => {}
         }
         let compiled = self.compile(snes, key);
         let found = compiled.as_ref().map(|b| (b.entry, b.max_cycles));
         self.blocks.insert(key, compiled);
-        if let Some((entry, _)) = found {
+        if found.is_some() {
             // The exits that wait for this block go to it now.
             for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
-                self.link(rel32, entry);
+                self.link(rel32, key);
             }
         }
         found
+    }
+
+    /// Drop the block of `key`: the exits linked to it go to the dispatcher again, and wait
+    /// for the block compiled next for `key`.
+    fn invalidate(&mut self, key: BlockKey) {
+        if let Some(Some(b)) = self.blocks.remove(&key) {
+            for &rel32 in &b.incoming {
+                // The jump's own next instruction: the exit to the dispatcher.
+                self.code.patch(rel32, &0i32.to_le_bytes());
+            }
+            self.unlinked.entry(key).or_default().extend(b.incoming);
+        }
+    }
+
+    /// The code of the block of `key`, in RAM, changed: compile it anew, or leave it to the
+    /// interpreter once it has changed too often.
+    fn modified(&mut self, key: BlockKey) {
+        self.stats.self_modified += 1;
+        self.invalidate(key);
+        let times = self.recompiles.entry(key).or_default();
+        *times += 1;
+        if *times >= MAX_RECOMPILES {
+            self.blocks.insert(key, None);
+        }
     }
 
     fn compile(&mut self, snes: &Snes, key: BlockKey) -> Option<Compiled> {
@@ -161,23 +195,28 @@ impl X64Jit {
             }
             let rel32 = offset + link.rel32;
             match self.blocks.get(&link.target) {
-                Some(Some(b)) => {
-                    let entry = b.entry;
-                    self.link(rel32, entry);
-                }
+                Some(Some(_)) => self.link(rel32, link.target),
                 Some(None) => {}
                 None => self.unlinked.entry(link.target).or_default().push(rel32),
             }
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
-        Some(Compiled { entry: self.code.rx_base() + offset, max_cycles: u64::from(self.emitted.max_cycles), pages })
+        Some(Compiled {
+            entry: self.code.rx_base() + offset,
+            max_cycles: u64::from(self.emitted.max_cycles),
+            pages,
+            incoming: Vec::new(),
+        })
     }
 
-    /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to `entry`.
-    fn link(&mut self, rel32: usize, entry: usize) {
+    /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block
+    /// of `target`.
+    fn link(&mut self, rel32: usize, target: BlockKey) {
+        let Some(Some(b)) = self.blocks.get_mut(&target) else { return };
+        b.incoming.push(rel32);
         let from = self.code.rx_base() + rel32 + 4;
-        let rel = (entry as i64 - from as i64) as i32;
+        let rel = (b.entry as i64 - from as i64) as i32;
         self.code.patch(rel32, &rel.to_le_bytes());
         self.stats.links += 1;
     }
@@ -207,6 +246,7 @@ impl X64Jit {
                     match reason {
                         ExitReason::Next => {}
                         ExitReason::Interpret => interpret = true,
+                        ExitReason::Modified => self.modified(key),
                         ExitReason::Budget => {
                             // Up to the event that compiled code stopped short of, and at least
                             // an instruction: the clock can be at an event that has not
@@ -257,7 +297,8 @@ impl X64Jit {
         match reason {
             0 => ExitReason::Next,
             1 => ExitReason::Interpret,
-            _ => ExitReason::Budget,
+            2 => ExitReason::Budget,
+            _ => ExitReason::Modified,
         }
     }
 }

@@ -1,5 +1,5 @@
-//! The blocks that the JIT compiles: runs of 65816 instructions in ROM, in native mode, as the
-//! widths of the accumulator and the index registers make them.
+//! The blocks that the JIT compiles: runs of 65816 instructions in ROM or WRAM, in native
+//! mode, as the widths of the accumulator and the index registers make them.
 //!
 //! # What is compiled
 //!
@@ -14,9 +14,16 @@
 //! (MVN, MVP), jump through a pointer, and WDM are left to the interpreter: a block ends
 //! before them. A block ends after a jump, a call, a return or a branch, and after a REP or
 //! SEP that changes the widths, whose blocks are other blocks.
+//!
+//! # Code in WRAM
+//!
+//! The program may change code in WRAM, by its stores or by DMA. Compiled code compares the
+//! bytes of a block in WRAM with those it was compiled from whenever it enters it, and a store
+//! ends such a block (it may have changed what follows), so that the code after it is compared
+//! again first.
 
 use oksfc_core::Snes;
-use oksfc_core::arena::Region;
+use oksfc_core::arena::{ATTR_READ, Region};
 use oksfc_core::cpu::disasm::{Decoded, Mode as DisasmMode};
 
 /// Instructions in a block, at most.
@@ -217,6 +224,16 @@ pub struct Block {
     pub key: BlockKey,
     pub insns: Vec<Insn>,
     pub end: BlockEnd,
+    /// The block's code is in RAM: its bytes, from `key.pc` to the end of its last instruction,
+    /// which compiled code compares on entry.
+    pub check: Option<Vec<u8>>,
+}
+
+/// A byte of code: its value, and whether it is in RAM, where the program may change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeByte {
+    pub value: u8,
+    pub ram: bool,
 }
 
 fn mem_mode(mode: DisasmMode) -> Option<Mode> {
@@ -340,36 +357,63 @@ pub fn classify(d: &Decoded) -> Option<Kind> {
     })
 }
 
-/// The byte at `addr` as the processor reads it, where it is ROM (patched by cheats or not):
-/// the code that [`decode_block`] takes.
-pub fn code_byte(snes: &Snes, addr: u32) -> Option<u8> {
-    match snes.bus.arena.resolve(addr) {
-        Some((Region::Rom | Region::Patch, _)) => Some(snes.bus.peek(addr)),
-        _ => None,
-    }
+/// The byte at `addr` as the processor reads it, where it is code that [`decode_block`] takes:
+/// in ROM (patched by cheats or not), or in WRAM where compiled code reads it from the fastmem
+/// arena (not where a debugger watches it).
+pub fn code_byte(snes: &Snes, addr: u32) -> Option<CodeByte> {
+    let arena = &snes.bus.arena;
+    let ram = match arena.resolve(addr) {
+        Some((Region::Rom | Region::Patch, _)) => false,
+        Some((Region::Wram, _)) if arena.attr(addr) & ATTR_READ != 0 => true,
+        _ => return None,
+    };
+    Some(CodeByte { value: snes.bus.peek(addr), ram })
+}
+
+/// The instruction of `kind` writes memory.
+fn stores(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Alu(Alu::Sta, _)
+            | Kind::Stx(_)
+            | Kind::Sty(_)
+            | Kind::Stz(_)
+            | Kind::Rmw(_, Some(_))
+            | Kind::Push(_)
+            | Kind::Pea
+            | Kind::Pei
+            | Kind::Per
+            | Kind::Jsr
+            | Kind::Jsl
+    )
 }
 
 /// The block of `key`: its instructions from `key.pc` on, as long as they are compilable and
-/// `rom(addr)` gives their bytes (the bytes of ROM, `None` elsewhere).
-pub fn decode_block(key: BlockKey, rom: impl Fn(u32) -> Option<u8>) -> Block {
+/// `code(addr)` gives their bytes (`None` where there is no code to compile), all in ROM or
+/// all in RAM.
+pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
     let (mut pc, mut m8, mut x8) = (key.pc, key.m8, key.x8);
+    let ram = code(pc).is_some_and(|b| b.ram);
+    let byte = |a: u32| code(a).filter(|b| b.ram == ram).map(|b| b.value);
     let mut insns = Vec::new();
     let end = loop {
         if insns.len() == MAX_BLOCK_INSNS {
             break BlockEnd::Next(pc);
         }
-        // An instruction in ROM, not wrapping in its bank.
-        let Some(op) = rom(pc) else { break BlockEnd::Interpret(pc) };
-        let d = Decoded::decode(pc, m8, x8, |a| rom(a).unwrap_or(op));
-        let in_rom = (1..u32::from(d.len)).all(|i| (pc & 0xFFFF) + i <= 0xFFFF && rom(pc + i).is_some());
-        let Some(kind) = classify(&d).filter(|_| in_rom) else { break BlockEnd::Interpret(pc) };
+        // An instruction in code, not wrapping in its bank.
+        let Some(op) = byte(pc) else { break BlockEnd::Interpret(pc) };
+        let d = Decoded::decode(pc, m8, x8, |a| byte(a).unwrap_or(op));
+        let in_code = (1..u32::from(d.len)).all(|i| (pc & 0xFFFF) + i <= 0xFFFF && byte(pc + i).is_some());
+        let Some(kind) = classify(&d).filter(|_| in_code) else { break BlockEnd::Interpret(pc) };
         let insn = Insn { pc, d, kind };
         insns.push(insn);
         pc = insn.next_pc();
+        // In RAM, the bytes that compiled code compares follow each other in the bank.
+        if ram && (stores(kind) || pc & 0xFFFF < insn.pc & 0xFFFF) && !is_control(kind) {
+            break BlockEnd::Next(pc);
+        }
         match kind {
-            Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl => {
-                break BlockEnd::Control;
-            }
+            _ if is_control(kind) => break BlockEnd::Control,
             Kind::Rep | Kind::Sep => {
                 let widths = d.widths_after();
                 if widths != (m8, x8) {
@@ -380,7 +424,17 @@ pub fn decode_block(key: BlockKey, rom: impl Fn(u32) -> Option<u8>) -> Block {
             _ => {}
         }
     };
-    Block { key, insns, end }
+    // Instructions follow each other without a gap, from key.pc on.
+    let check = ram.then(|| {
+        let len = insns.last().map_or(0, |i| i.next_pc().wrapping_sub(key.pc) & 0xFFFF);
+        (0..len).map(|i| byte(key.pc + i).expect("decoded from these bytes")).collect()
+    });
+    Block { key, insns, end, check }
+}
+
+/// The instruction of `kind` ends its block, going on elsewhere.
+fn is_control(kind: Kind) -> bool {
+    matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
 }
 
 #[cfg(test)]
@@ -389,7 +443,43 @@ mod tests {
 
     fn block(code: &[u8], m8: bool, x8: bool) -> Block {
         let key = BlockKey { pc: 0x80_8000, m8, x8, memsel: false };
-        decode_block(key, |a| code.get((a - 0x80_8000) as usize).copied())
+        decode_block(key, |a| code.get((a - 0x80_8000) as usize).map(|&value| CodeByte { value, ram: false }))
+    }
+
+    /// The block of `code` at $7E:2000 in WRAM.
+    fn ram_block(code: &[u8]) -> Block {
+        let key = BlockKey { pc: 0x7E_2000, m8: true, x8: true, memsel: false };
+        decode_block(key, |a| code.get((a - 0x7E_2000) as usize).map(|&value| CodeByte { value, ram: true }))
+    }
+
+    #[test]
+    fn blocks_in_ram_end_after_stores_and_keep_their_bytes() {
+        // LDA #$12, STA $2005 (into the code that follows), INC A, BRA.
+        let code = [0xA9, 0x12, 0x8D, 0x05, 0x20, 0x1A, 0x80, 0xFE];
+        let b = ram_block(&code);
+        assert_eq!((b.insns.len(), b.end), (2, BlockEnd::Next(0x7E_2005)));
+        assert_eq!(b.check.as_deref(), Some(&code[..5]));
+        // Without a store, up to the branch.
+        let b = ram_block(&code[5..]);
+        assert_eq!((b.insns.len(), b.end, b.check.as_deref()), (2, BlockEnd::Control, Some(&code[5..])));
+        // A call stores its return address, and ends the block anyway.
+        let b = ram_block(&[0xEA, 0x20, 0x00, 0x30]);
+        assert_eq!((b.insns.len(), b.end), (2, BlockEnd::Control));
+        // ROM blocks keep no bytes and go on after stores.
+        let b = block(&code, true, true);
+        assert_eq!((b.insns.len(), b.check), (4, None));
+    }
+
+    #[test]
+    fn blocks_stay_in_rom_or_in_ram() {
+        // NOPs in RAM up to $7FFF, then in ROM.
+        let key = BlockKey { pc: 0x00_7FFE, m8: true, x8: true, memsel: false };
+        let b = decode_block(key, |a| Some(CodeByte { value: 0xEA, ram: a < 0x00_8000 }));
+        assert_eq!((b.insns.len(), b.end), (2, BlockEnd::Interpret(0x00_8000)));
+        assert_eq!(b.check, Some(vec![0xEA, 0xEA]));
+        // And the other way round.
+        let b = decode_block(key, |a| Some(CodeByte { value: 0xEA, ram: a >= 0x00_8000 }));
+        assert_eq!((b.insns.len(), b.end, b.check), (2, BlockEnd::Interpret(0x00_8000), None));
     }
 
     #[test]
