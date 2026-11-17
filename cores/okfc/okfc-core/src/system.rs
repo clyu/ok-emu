@@ -225,10 +225,10 @@ impl SysBus {
         self.next_event_cycle
     }
 
-    /// What reads of $2002 and of side-effect-free memory can change on the bus. An
-    /// iteration of a polling loop that leaves it (and the CPU) as it was changed nothing but
-    /// the time, and so do the iterations after it until [`SysBus::status_steady_until`]:
-    /// the JIT skips those.
+    /// What reads of $2002, of side-effect-free memory and of the board's CPU-cycle counter
+    /// can change on the bus. An iteration of a polling loop that leaves it (and the CPU) as it
+    /// was changed nothing but the time, and so do the iterations after it until
+    /// [`SysBus::read_steady_until`]: the JIT skips those.
     pub fn poll_mark(&self) -> PollMark {
         PollMark { ppu: self.ppu.status_read_state(), open_bus: self.open_bus, cpu_wrote: self.cpu_wrote }
     }
@@ -239,6 +239,44 @@ impl SysBus {
         let until = self.ppu.kept_status_forecast()?;
         // A read in cycle q happens at master time q * divider + read_offset - PPU_OFFSET.
         Some((until + PPU_OFFSET).saturating_sub(self.read_offset).div_ceil(self.clock.cpu_divider))
+    }
+
+    /// Can [`SysBus::read_steady_until`] tell how long reads of `addr` see the same value:
+    /// a $2002 mirror, or a register of the board that shows its CPU-cycle counter alone
+    /// ([`Mapper::reads_counter_alone`])?
+    pub fn forecasts_reads(&self, addr: u16) -> bool {
+        Self::is_status(addr) || addr >= 0x4020 && self.mapper.reads_counter_alone(addr)
+    }
+
+    /// Is `addr` a mirror of $2002?
+    fn is_status(addr: u16) -> bool {
+        (0x2000..0x4000).contains(&addr) && addr & 7 == 2
+    }
+
+    /// The first CPU cycle in which a read of `addr` may see another value than the read of it
+    /// in cycle `read`, the last thing that touched the console, if only such reads touch it
+    /// until then: [`SysBus::status_steady_until`] for $2002, the next change of what the
+    /// board's counter shows for its registers ([`Mapper::counter_steady_until`]). `None` for
+    /// addresses that [`SysBus::forecasts_reads`] leaves out, and for $2002 while the PPU keeps
+    /// no forecast.
+    pub fn read_steady_until(&self, addr: u16, read: u64) -> Option<u64> {
+        if Self::is_status(addr) {
+            self.status_steady_until()
+        } else if addr >= 0x4020 {
+            self.mapper.counter_steady_until(addr, read)
+        } else {
+            None
+        }
+    }
+
+    /// Account for reads of `addr` that the JIT skipped after [`SysBus::read_steady_until`]
+    /// found them to see what the read before them saw, the last of them in cycle `last`: a
+    /// lazily clocked counter goes where that read would have left it, so the console saves
+    /// the same state as after the interpreter's reads. Reads of $2002 leave nothing behind.
+    pub fn skipped_reads(&mut self, addr: u16, last: u64) {
+        if addr >= 0x4020 && self.mapper.read_sees_cpu_counter(addr) {
+            self.mapper.run_cpu_for_read(last + 1);
+        }
     }
 
     /// Schedule the next PPU event: vblank start/end, or the dot at which the mapper's

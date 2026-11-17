@@ -28,8 +28,9 @@ struct FastEntry {
     host: u64,
     /// Mapping tag of the PC's page when the entry was made (`u32::MAX` matches no page).
     tag: u32,
-    /// Index of the block in `meta` when `host` is not 0. Otherwise the $2002 polling loop
-    /// at the PC, if any ([`PollLoop::insns`] in bits 0-7, `max_cycles` in bits 8-15).
+    /// Index of the block in `meta` when `host` is not 0. Otherwise the polling loop at the
+    /// PC, if any ([`PollLoop::insns`] in bits 0-7, `max_cycles` in bits 8-15, `addr` in bits
+    /// 16-31).
     index: u32,
 }
 
@@ -231,7 +232,11 @@ impl X64Jit {
             // `block_at` has just filled the entry if the PC is in PRG-ROM.
             let fast = self.fast_table[usize::from(pc)];
             if fast.host == 0 && fast.index != 0 && fast.tag == nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT)) {
-                let l = PollLoop { insns: fast.index as u8, max_cycles: (fast.index >> 8) as u8 };
+                let l = PollLoop {
+                    insns: fast.index as u8,
+                    max_cycles: (fast.index >> 8) as u8,
+                    addr: (fast.index >> 16) as u16,
+                };
                 return self.poll(nes, l);
             }
             return self.interpret(nes);
@@ -324,15 +329,26 @@ impl X64Jit {
         self.ctx.status_value = u32::from(nes.bus.ppu.peek_register(2));
     }
 
-    /// Run an iteration of the $2002 polling loop `l` at the PC through the interpreter. If it
+    /// Run an iteration of the polling loop `l` at the PC through the interpreter. If it
     /// changed nothing but the time (registers, the PPU state a read can change and the open
     /// bus are as before), skip the iterations that do the same: those whose read comes
-    /// before the flags may change, and that end before the next event.
+    /// before the value read may change, and that end before the next event. A skipped read
+    /// of the board's counter only clocks it, which is done once for all of them.
     ///
-    /// The interrupt checks in [`X64Jit::step`] have passed, and the iteration ends before
+    /// The iteration after the skipped ones sees the new value and so changes the registers;
+    /// the one after it may then skip again. The first runs in the same call: calls would
+    /// otherwise alternate between an iteration that changes something and one that skips,
+    /// and the branch that tells them apart would be mispredicted in most of them, as the
+    /// interpreter runs between two calls and the predictor's history does not reach back to
+    /// the last one. Kaijuu Monogatari waits for 70 changes of the Namco 163's counter in
+    /// each frame: with alternating calls, it took 170K more mispredictions in 3000 frames
+    /// (7%) and 2% more cycles.
+    ///
+    /// The interrupt checks in [`X64Jit::step`] have passed, and each iteration ends before
     /// the next event, so no interrupt can be taken during it: only an event could raise an
-    /// interrupt line, and the read of $2002 can only lower NMI. Skipped iterations meet no
-    /// event either, so they leave every line as it is.
+    /// interrupt line, the read of $2002 can only lower NMI, and the loop leaves the I flag
+    /// alone ([`poll_loop`]), so the checks still pass after it. Skipped iterations meet no
+    /// event either, so they leave every line as it is: the counter's IRQ is an event.
     fn poll(&mut self, nes: &mut Nes, l: PollLoop) {
         let start = nes.cycles();
         if start + u64::from(l.max_cycles) >= nes.bus.next_event_cycle() || nes.bus.watch.is_some() {
@@ -345,17 +361,26 @@ impl X64Jit {
         if nes.cpu != cpu || nes.bus.poll_mark() != mark {
             return;
         }
-        let Some(steady) = nes.bus.status_steady_until() else { return };
+        let read = start + STATUS_READ_CYCLE;
+        let Some(steady) = nes.bus.read_steady_until(l.addr, read) else { return };
         let now = nes.cycles();
         let period = now - start;
-        // Iteration i (from 0) reads $2002 in cycle now + i * period + STATUS_READ_CYCLE, and
-        // the event comes at the end of cycle `deadline - 1`.
+        // Iteration i (from 0) reads in cycle now + i * period + STATUS_READ_CYCLE, and the
+        // event comes at the end of cycle `deadline - 1`.
         let before_flags = steady.saturating_sub(now + STATUS_READ_CYCLE).div_ceil(period);
         let before_event = (nes.bus.next_event_cycle() - 1 - now) / period;
         let skip = before_flags.min(before_event);
+        if skip > 0 {
+            nes.bus.skipped_reads(l.addr, read + skip * period);
+        }
         nes.bus.clock.cpu_cycles += skip * period;
         self.stats.skipped_insns += skip * u64::from(l.insns);
         okfc_core::count!(self.stats.skipped_cycles += skip * period);
+        if nes.cycles() + u64::from(l.max_cycles) < nes.bus.next_event_cycle() {
+            for _ in 0..l.insns {
+                self.interpret(nes);
+            }
+        }
     }
 
     /// Find or compile the block for `pc` under the current memory mapping.
@@ -373,7 +398,7 @@ impl X64Jit {
             Some(&cached) => cached,
             None => {
                 // Polling loops are skipped rather than compiled (see `poll`).
-                let polls = region == Region::PrgRom && poll_loop(&nes.bus.arena, pc).is_some();
+                let polls = region == Region::PrgRom && Self::poll_loop(nes, pc).is_some();
                 let compiled = if polls { None } else { self.compile(nes, pc) };
                 // Writable memory can change; don't remember "uncompilable" for it.
                 if compiled.is_some() || region == Region::PrgRom {
@@ -390,13 +415,19 @@ impl X64Jit {
                 self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
             }
             None if region == Region::PrgRom => {
-                let index =
-                    poll_loop(&nes.bus.arena, pc).map_or(0, |l| u32::from(l.insns) | u32::from(l.max_cycles) << 8);
+                let index = Self::poll_loop(nes, pc)
+                    .map_or(0, |l| u32::from(l.insns) | u32::from(l.max_cycles) << 8 | u32::from(l.addr) << 16);
                 self.fast_table[usize::from(pc)] = FastEntry { host: 0, tag, index };
             }
             None => {}
         }
         found
+    }
+
+    /// The polling loop at `pc` that [`X64Jit::poll`] can skip: one whose reads the console
+    /// can forecast.
+    fn poll_loop(nes: &Nes, pc: u16) -> Option<PollLoop> {
+        poll_loop(&nes.bus.arena, pc).filter(|l| nes.bus.forecasts_reads(l.addr))
     }
 
     fn compile(&mut self, nes: &Nes, pc: u16) -> Option<usize> {

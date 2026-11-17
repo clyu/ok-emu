@@ -1810,6 +1810,56 @@ fn namco163_irq_interrupts_compiled_code() {
     }
 }
 
+/// Loops that wait for the Namco 163's counter, as Kaijuu Monogatari does for its split: the
+/// JIT skips the iterations of the one polling $5800 while the high bits stay, and must leave
+/// the counter clocked as far as the interpreter's reads do. The waits last 1 to 8 steps of the
+/// high bits, the one polling $5000 cannot be skipped, and the NMI handler moves the counter
+/// in the middle of some.
+#[test]
+fn namco163_counter_polls_are_skipped_exactly() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x20000];
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0xA2, 0xFF, 0x9A,           // E000 SEI LDX #$FF TXS
+        0xA9, 0x40, 0x8D, 0x17, 0x40,     // E004 LDA #$40 STA $4017   ; no frame IRQ
+        0xA9, 0x80, 0x8D, 0x00, 0x20,     // E009 LDA #$80 STA $2000   ; NMI on
+        0xA9, 0x00, 0x8D, 0x00, 0x50,     // E00E LDA #0 STA $5000
+        0xA5, 0x10, 0x29, 0x3F, 0x85, 0x11, // E013 LDA $10 AND #$3F STA $11
+        0x09, 0x80, 0x8D, 0x00, 0x58,     // E019 ORA #$80 STA $5800   ; counter $11 * 256, enabled
+        0xA5, 0x10, 0x29, 0x07, 0x38,     // E01E LDA $10 AND #7 SEC
+        0x65, 0x11, 0x85, 0x11,           // E023 ADC $11 STA $11      ; 1 to 8 steps on
+        0xAD, 0x00, 0x58, 0x29, 0x7F,     // E027 LDA $5800 AND #$7F
+        0xC5, 0x11, 0x90, 0xF7,           // E02C CMP $11 BCC $E027    ; until the high bits
+        0xAD, 0x00, 0x50, 0xC9, 0xF0,     // E030 LDA $5000 CMP #$F0
+        0x90, 0xF9,                       // E035 BCC $E030            ; until the low byte
+        0xE6, 0x10, 0x4C, 0x0E, 0xE0,     // E037 INC $10 JMP $E00E
+        // E03C: NMI handler
+        0x48, 0xE6, 0x12, 0xA5, 0x12,     // PHA INC $12 LDA $12
+        0x8D, 0x00, 0x50, 0x68, 0x40,     // STA $5000 PLA RTI
+    ];
+    let last = prg.len() - 0x2000;
+    prg[last..last + code.len()].copy_from_slice(&code);
+    let end = prg.len();
+    prg[end - 6..].copy_from_slice(&[0x3C, 0xE0, 0x00, 0xE0, 0x3C, 0xE0]);
+    let cart = namco163_cart(&prg, 2);
+    let what = "Namco 163 counter polls";
+    let s = lockstep(&cart, 6, |_| 0, what);
+    assert!(s.skipped_insns > s.interpreted, "{what}: {s:?}");
+    // Compared after every step, board included: the skipped reads clock the counter.
+    let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
+    let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+    for frame in 0..6 {
+        if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
+            panic!("{what}, step by step: frame {frame}: {e}");
+        }
+    }
+    let (waits, nmis) = (nes.bus.peek(0x10), nes.bus.peek(0x12));
+    assert!(waits > 50 && nmis >= 5, "{what}: {waits} waits, {nmis} NMIs");
+}
+
 /// The VRC4's IRQ counter in cycle mode interrupts compiled code: the handler logs where each
 /// IRQ came in and restarts the counter one cycle sooner each time, so the IRQs sweep over
 /// every cycle of the main loop. The handler also switches PRG and CHR banks, swap mode and

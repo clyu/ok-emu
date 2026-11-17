@@ -491,6 +491,22 @@ impl Namco163 {
         (u64::from(s.irq_counter) + n).min(u64::from(IRQ_END)) as u16
     }
 
+    /// The first CPU cycle after `read` in which a read of counter register `addr` sees
+    /// another value than a read in cycle `read`, if no write reaches the counter in between;
+    /// the counter must not have been clocked past that read ([`Namco163::run_cpu`]). $5000
+    /// shows bits 0-7, which change with every clock, and $5800 bits 8-14 and the enable,
+    /// which change once in 256 clocks, until the counter stops at $7FFF.
+    pub fn counter_steady_until(&self, addr: u16, read: u64) -> u64 {
+        // A read in cycle q sees the counter after the clocks of the cycles before q + 1.
+        let seen = self.irq_counter_at(read + 1);
+        if !self.s.irq_enabled || seen == IRQ_END {
+            return u64::MAX;
+        }
+        // In $7F00-$7FFE the high bits stay: the bound is early, which only costs time.
+        let clocks = if addr < 0x5800 { 1 } else { 0x100 - u64::from(seen & 0xFF) };
+        read + clocks
+    }
+
     // ------------------------------------------------------------------ save states
 
     pub fn snapshot(&self) -> MapperSnapshot {

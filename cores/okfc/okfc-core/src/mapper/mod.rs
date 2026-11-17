@@ -1045,6 +1045,28 @@ impl Mapper {
         }
     }
 
+    /// Does a CPU read of `addr` see the board's CPU-cycle counter and nothing else, and do
+    /// nothing but clock it ([`Mapper::read_sees_cpu_counter`])? Then the time alone changes
+    /// what it sees, and [`Mapper::counter_steady_until`] tells when: the Namco 163's counter
+    /// registers. Not the Sunsoft-4's option ROM or the Datach's barcode reader, whose answers
+    /// depend on more.
+    #[inline]
+    pub fn reads_counter_alone(&self, addr: u16) -> bool {
+        matches!(self, Mapper::Namco163(_)) && Namco163::reads_counter(addr)
+    }
+
+    /// The first CPU cycle after `read` in which a read of `addr`, one that
+    /// [`Mapper::reads_counter_alone`] selects, may see another value than a read in cycle
+    /// `read`, if no write reaches the board in between; the counter must not have been
+    /// clocked past that read. `None` for other reads.
+    #[inline]
+    pub fn counter_steady_until(&self, addr: u16, read: u64) -> Option<u64> {
+        match self {
+            Mapper::Namco163(m) if Namco163::reads_counter(addr) => Some(m.counter_steady_until(addr, read)),
+            _ => None,
+        }
+    }
+
     /// Bring the board to the cycle of a read that [`Mapper::read_sees_cpu_counter`] selects,
     /// `cycles` being the count after it: [`Mapper::run_cpu`], except on the Datach, which
     /// only notes the cycle and leaves its IRQ counter alone.

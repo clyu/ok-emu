@@ -21,9 +21,10 @@
 //! event can fall inside a block (see [`BlockIr::max_cycles`]), interrupt lines are constant
 //! while compiled code runs, which keeps the interrupt timing exact.
 //!
-//! Loops that wait for a $2002 flag start with an instruction the interpreter must run, but
-//! once they settle, their iterations change nothing but the time: the dispatcher skips those
-//! up to the next possible flag change instead (see [`poll_loop`]).
+//! Loops that wait for a $2002 flag, or for a board's CPU-cycle counter, start with an
+//! instruction the interpreter must run, but once they settle, their iterations change nothing
+//! but the time: the dispatcher skips those up to the next possible change of the value read
+//! instead (see [`poll_loop`]).
 //!
 //! Loops that do more while they wait, such as counting down a timeout in RAM, cannot be
 //! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
@@ -276,13 +277,15 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
 }
 
-/// A loop that does nothing but poll $2002 (see [`poll_loop`]).
+/// A loop that does nothing but poll $2002 or a board register (see [`poll_loop`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollLoop {
-    /// Instructions in one iteration, the read of $2002 first.
+    /// Instructions in one iteration, the read first.
     pub insns: u8,
     /// Worst-case cycles of one iteration.
     pub max_cycles: u8,
+    /// The address it reads: a $2002 mirror, or a board register in $4020-$5FFF.
+    pub addr: u16,
 }
 
 /// Longest polling loop recognised, in instructions.
@@ -292,17 +295,20 @@ const MAX_POLL_INSNS: u8 = 6;
 /// operand: the last. A [`PollLoop`] starts with one, and so do [`MemClass::Status`] reads.
 pub const STATUS_READ_CYCLE: u64 = 3;
 
-/// Recognise a loop at `pc` in PRG-ROM that does nothing but poll $2002: an absolute-mode
-/// read of a $2002 mirror, then instructions that only use registers, immediate operands and
-/// zero-page or absolute reads of internal RAM, and a conditional branch back to `pc`, all in
-/// one guest page. Games wait for vblank or a sprite 0 hit this way, often for thousands of
-/// cycles.
+/// Recognise a loop at `pc` in PRG-ROM that does nothing but poll $2002 or a board register:
+/// an absolute-mode read of a $2002 mirror or of $4020-$5FFF, then instructions that only use
+/// registers, immediate operands and zero-page or absolute reads of internal RAM, and a
+/// conditional branch back to `pc`, all in one guest page. Games wait for vblank or a sprite 0
+/// hit this way, often for thousands of cycles, and some for a board's CPU-cycle counter to
+/// pass a value (Kaijuu Monogatari waits for the Namco 163's to reach $46F0 for its split,
+/// over a third of each frame).
 ///
-/// Once an iteration leaves the registers as they were and its read of $2002 changes
-/// nothing, the following iterations do exactly the same until the flags may change, so the
+/// Once an iteration leaves the registers as they were and its read changes nothing, the
+/// following iterations do exactly the same until the value read may change, so the
 /// dispatcher skips them. That only needs the loop to read nothing else with side effects and
-/// to write nothing; the dispatcher checks the rest. Such a loop is not compiled: compiled
-/// code would run every iteration.
+/// to write nothing; the dispatcher checks the rest, and only takes the loops whose reads the
+/// console can forecast ([`okfc_core::system::SysBus::forecasts_reads`]). Such a loop is not
+/// compiled: compiled code would run every iteration.
 pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
     use Mnemonic::*;
     if arena.resolve(pc)?.0 != Region::PrgRom {
@@ -312,6 +318,7 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
     let peek = |a: u16| arena.peek(a).unwrap_or(0xFF);
     let mut cur = pc;
     let mut max_cycles = 0;
+    let mut addr = 0;
     for n in 0..MAX_POLL_INSNS {
         let d = Decoded::decode(cur, peek);
         let next = cur.wrapping_add(u16::from(d.size()));
@@ -323,11 +330,17 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
         let m = d.info.mnemonic;
         let reads = d.info.access == Access::Read;
         let ok = match d.info.mode {
-            AddrMode::Abs if n == 0 => classify(&d) == Some(MemClass::Status),
+            AddrMode::Abs if n == 0 => {
+                addr = d.op16();
+                classify(&d) == Some(MemClass::Status) || reads && (0x4020..0x6000).contains(&addr)
+            }
             _ if n == 0 => false,
             AddrMode::Rel => {
-                return (d.branch_target() == pc)
-                    .then(|| PollLoop { insns: n + 1, max_cycles: (max_cycles + 2) as u8 });
+                return (d.branch_target() == pc).then(|| PollLoop {
+                    insns: n + 1,
+                    max_cycles: (max_cycles + 2) as u8,
+                    addr,
+                });
             }
             AddrMode::Imp => matches!(
                 m,
@@ -446,6 +459,10 @@ mod tests {
             (&[0xAD, 0x02, 0x20, 0x0D, 0x16, 0x40, 0x10, 0xF8], None), // ORA $4016 reads I/O
             (&[0xAD, 0x02, 0x20, 0x10, 0xFC], None),                // branches past the read
             (&[0xA5, 0x10, 0xAD, 0x02, 0x20, 0x10, 0xF9], None),    // the read is not first
+            // LDA $5800; AND #$7F; CMP #$46; BCC: a board's counter (Kaijuu Monogatari)
+            (&[0xAD, 0x00, 0x58, 0x29, 0x7F, 0xC9, 0x46, 0x90, 0xF7], Some(4)),
+            (&[0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0xF9], None), // $4016 is no board's
+            (&[0x8D, 0x00, 0x58, 0x10, 0xFB], None),             // STA $5800 writes
         ];
         for (code, want) in cases {
             let a = arena_with(0x8100, code);
