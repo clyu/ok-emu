@@ -1,12 +1,20 @@
 //! Drawing the picture a line at a time, as the line's horizontal blanking starts: the BGs of
-//! modes 0 and 1 and the sprites, in the priority order of the BG mode, on the main screen.
+//! modes 0-6 and the sprites, in the priority order of the BG mode, on the main screen and, for
+//! the hi-res modes and pseudo-hires, the sub screen, whose dots then come between the main
+//! screen's in a line of 512. Lines go into a buffer of 512 × 480, by field in interlaced
+//! frames; as vblank starts, the frame's picture is taken from it at the size the frame needs.
 //!
 //! References: fullsnes ("SNES PPU Video Memory (VRAM)", "SNES PPU Sprites (OBJs)", "SNES PPU
-//! BG Priority"), the SNESdev wiki ("Backgrounds", "Sprites", "Tilemaps").
+//! BG Priority", "SNES PPU Offset-per-Tile Mode", "SNES PPU Interlace/Hires"), the SNESdev wiki
+//! ("Backgrounds", "Sprites", "Tilemaps", "Offset-per-tile", "Tiles", "PPU registers").
 
 use super::{HEIGHT, Ppu, WIDTH};
 
-/// A dot of the line as the layers drawn so far cover it: the colour of the frontmost, BGR555,
+/// Columns and rows of the line buffer: hi-res lines, interlaced frames.
+pub const LINE_STRIDE: usize = 2 * WIDTH;
+pub const MAX_ROWS: usize = 2 * HEIGHT;
+
+/// A dot of a screen as the layers drawn so far cover it: the colour of the frontmost, BGR555,
 /// and its depth (0 for the backdrop).
 #[derive(Debug, Clone, Copy, Default)]
 struct Dot {
@@ -20,6 +28,11 @@ struct ObjDot {
     index: u8,
     priority: u8,
 }
+
+/// A dot of a BG's line: its colour (bits 0-14), whether there is one (bit 15) and the
+/// priority of its tile (bit 16).
+const OPAQUE: u32 = 1 << 15;
+const PRIORITY: u32 = 1 << 16;
 
 /// The depths of the layers in a BG mode (larger is in front), 0 for a layer the mode does
 /// not have: each BG's tiles of priority 0 and 1, the sprites of priorities 0-3.
@@ -35,6 +48,12 @@ const MODE1: Order = Order { bg: [[6, 9], [5, 8], [1, 3], [0, 0]], obj: [2, 4, 7
 /// With BGMODE bit 3, BG3's priority tiles come before all: BG3H, OBJ3, BG1H, BG2H, OBJ2,
 /// BG1L, BG2L, OBJ1, OBJ0, BG3L.
 const MODE1_BG3: Order = Order { bg: [[5, 8], [4, 7], [1, 10], [0, 0]], obj: [2, 3, 6, 9] };
+/// Modes 2-5: OBJ3, BG1H, OBJ2, BG2H, OBJ1, BG1L, OBJ0, BG2L.
+const MODE2: Order = Order { bg: [[3, 7], [1, 5], [0, 0], [0, 0]], obj: [2, 4, 6, 8] };
+/// OBJ3, BG1H, OBJ2, OBJ1, BG1L, OBJ0.
+const MODE6: Order = Order { bg: [[2, 5], [0, 0], [0, 0], [0, 0]], obj: [1, 3, 4, 6] };
+/// OBJ3, OBJ2, BG2H (EXTBG), OBJ1, BG1, OBJ0, BG2L (EXTBG).
+const MODE7: Order = Order { bg: [[3, 3], [1, 5], [0, 0], [0, 0]], obj: [2, 4, 6, 7] };
 
 /// The sizes of sprites (width, height), small and large, by OBSEL bits 5-7.
 const OBJ_SIZES: [[(u16, u16); 2]; 8] = [
@@ -52,111 +71,269 @@ const OBJ_SIZES: [[(u16, u16); 2]; 8] = [
 const OBJ_RANGE: usize = 32;
 const OBJ_TILES: usize = 34;
 
+/// How a BG of a mode is drawn: bits per dot, its first colour in CGRAM.
+fn bg_format(mode: u8, bg: usize) -> Option<(u16, u16)> {
+    Some(match (mode, bg) {
+        (0, _) => (2, bg as u16 * 32),
+        (1, 0 | 1) | (2, 0 | 1) | (3, 1) | (5, 0) | (6, 0) => (4, 0),
+        (1, 2) | (4, 1) | (5, 1) => (2, 0),
+        (3, 0) | (4, 0) => (8, 0),
+        _ => return None,
+    })
+}
+
+/// The colour of a dot of an 8-bit tile in direct colour: the dot's BBGGGRRR and the tile's
+/// palette bits as the low bits of each.
+fn direct_colour(c: u16, palette: u16) -> u16 {
+    let r = (c & 7) << 2 | (palette & 1) << 1;
+    let g = (c >> 3 & 7) << 2 | (palette & 2);
+    let b = (c >> 6 & 3) << 3 | (palette & 4);
+    b << 10 | g << 5 | r
+}
+
 impl Ppu {
     /// The picture of the last frame: its pixels (BGR555 with the brightness applied), width
-    /// and height.
+    /// (256, or 512 if a line of it was hi-res) and height (240, or 480 interlaced).
     pub fn picture(&self) -> (&[u16], usize, usize) {
-        (&self.frame[..WIDTH * HEIGHT], WIDTH, HEIGHT)
+        (&self.frame[..self.frame_width * self.frame_height], self.frame_width, self.frame_height)
+    }
+
+    /// Lines of the frame are interlaced: the row of the buffer of line `v`.
+    fn row(&self, v: u16) -> usize {
+        if self.interlace_frame { 2 * usize::from(v) + usize::from(self.field) } else { usize::from(v) }
     }
 
     /// Draw line `v` (1-239) of the picture as the registers and memories are now.
     pub fn render_line(&mut self, v: u16) {
-        let y = usize::from(v);
-        if y >= HEIGHT {
+        if usize::from(v) >= HEIGHT {
             return;
         }
+        let row = self.row(v);
         if self.forced_blank() {
-            self.frame[y * WIDTH..(y + 1) * WIDTH].fill(0);
+            self.lines[row * LINE_STRIDE..(row + 1) * LINE_STRIDE].fill(0);
+            self.line_hires[row] = false;
             return;
         }
-        let backdrop = Dot { z: 0, colour: self.cgram[0] };
-        let mut dots = [backdrop; WIDTH];
         let mode = self.r.bgmode & 7;
+        let true_hires = mode == 5 || mode == 6;
+        let hires = true_hires || self.r.setini & 0x08 != 0;
         let order = match mode {
             0 => &MODE0,
             1 if self.r.bgmode & 0x08 != 0 => &MODE1_BG3,
             1 => &MODE1,
-            // The other modes come later; their sprites show already.
-            _ => &MODE1,
+            2..=5 => &MODE2,
+            6 => &MODE6,
+            _ => &MODE7,
         };
-        let tm = self.r.tm;
+        let mut main = [Dot { z: 0, colour: self.cgram[0] }; WIDTH];
+        // The sub screen's backdrop is the fixed colour.
+        let mut sub = [Dot { z: 0, colour: self.r.coldata }; WIDTH];
+        let (tm, ts) = (self.r.tm, if hires { self.r.ts } else { 0 });
+        let mut line = [0u32; LINE_STRIDE];
         for bg in 0..4 {
-            if tm & 1 << bg == 0 || order.bg[bg][0] == 0 || mode > 1 {
+            let Some((bpp, palette)) = bg_format(mode, bg) else { continue };
+            if (tm | ts) & 1 << bg == 0 {
                 continue;
             }
-            let (bpp, palette) = match (mode, bg) {
-                (0, _) => (2, bg as u16 * 32),
-                (_, 2) => (2, 0),
-                _ => (4, 0),
-            };
-            self.draw_bg(bg, bpp, palette, order.bg[bg], v, &mut dots);
+            let direct = bpp == 8 && self.r.cgwsel & 1 != 0;
+            self.bg_line(bg, bpp, palette, direct, true_hires, v, &mut line);
+            let z = order.bg[bg];
+            // In the hi-res modes, the BG's even dots go to the sub screen and its odd ones to
+            // the main screen.
+            let (of_main, of_sub) = if true_hires { (1, 0) } else { (0, 0) };
+            let step = if true_hires { 2 } else { 1 };
+            if tm & 1 << bg != 0 {
+                merge(&mut main, |x| line[x * step + of_main], z);
+            }
+            if ts & 1 << bg != 0 {
+                merge(&mut sub, |x| line[x * step + of_sub], z);
+            }
         }
-        if tm & 0x10 != 0 {
+        if (tm | ts) & 0x10 != 0 {
             let mut obj = [ObjDot::default(); WIDTH];
             self.draw_sprites(v, &mut obj);
-            for (d, o) in dots.iter_mut().zip(&obj) {
-                let z = order.obj[usize::from(o.priority)];
-                if o.index != 0 && z > d.z {
-                    *d = Dot { z, colour: self.cgram[usize::from(o.index)] };
+            for (screen, on) in [(&mut main, tm & 0x10 != 0), (&mut sub, ts & 0x10 != 0)] {
+                if !on {
+                    continue;
+                }
+                for (d, o) in screen.iter_mut().zip(&obj) {
+                    let z = order.obj[usize::from(o.priority)];
+                    if o.index != 0 && z > d.z {
+                        *d = Dot { z, colour: self.cgram[usize::from(o.index)] };
+                    }
                 }
             }
         }
         let scale = brightness_table(self.r.inidisp & 0x0F);
-        let out = &mut self.frame[y * WIDTH..(y + 1) * WIDTH];
-        for (o, d) in out.iter_mut().zip(&dots) {
-            *o = apply_brightness(d.colour, &scale);
+        let out = &mut self.lines[row * LINE_STRIDE..(row + 1) * LINE_STRIDE];
+        if hires {
+            for (x, (m, s)) in main.iter().zip(&sub).enumerate() {
+                out[2 * x] = apply_brightness(s.colour, &scale);
+                out[2 * x + 1] = apply_brightness(m.colour, &scale);
+            }
+        } else {
+            for (o, d) in out.iter_mut().zip(&main) {
+                *o = apply_brightness(d.colour, &scale);
+            }
+        }
+        self.line_hires[row] = hires;
+        self.frame_hires |= hires;
+    }
+
+    /// The frame ends as vblank starts at line `vblank`: its picture, from the lines drawn
+    /// (and in an interlaced frame, the other field's from the frame before), at 512 columns
+    /// if a line was hi-res, 480 rows if interlaced. Line 0 and the lines from `vblank` on
+    /// are black.
+    pub fn finish_frame(&mut self, vblank: u16) {
+        let width = if self.frame_hires { LINE_STRIDE } else { WIDTH };
+        let height = if self.interlace_frame { MAX_ROWS } else { HEIGHT };
+        for r in 0..height {
+            let v = if self.interlace_frame { r / 2 } else { r };
+            let out = &mut self.frame[r * width..(r + 1) * width];
+            let src = &self.lines[r * LINE_STRIDE..(r + 1) * LINE_STRIDE];
+            if v == 0 || v >= usize::from(vblank) {
+                out.fill(0);
+            } else if self.line_hires[r] == (width == LINE_STRIDE) {
+                out.copy_from_slice(&src[..width]);
+            } else if self.line_hires[r] {
+                // A hi-res line of the other field in a frame without one: its main screen.
+                for (o, pair) in out.iter_mut().zip(src.chunks_exact(2)) {
+                    *o = pair[1];
+                }
+            } else {
+                for (pair, &d) in out.chunks_exact_mut(2).zip(&src[..WIDTH]) {
+                    pair.fill(d);
+                }
+            }
+        }
+        self.frame_width = width;
+        self.frame_height = height;
+    }
+
+    /// Draw BG `bg`'s line at `v` into `line`: tiles of `bpp` bits with colours from CGRAM
+    /// index `palette` on (or `direct` colour), 512 dots wide for the hi-res modes. Modes 2,
+    /// 4 and 6 take each column's scroll from BG3's tilemap (offset-per-tile).
+    #[allow(clippy::too_many_arguments)]
+    fn bg_line(&self, bg: usize, bpp: u16, palette: u16, direct: bool, hires: bool, v: u16, line: &mut [u32]) {
+        let mode = self.r.bgmode & 7;
+        let (hofs, vofs) = (self.r.hofs[bg], self.r.vofs[bg]);
+        if !matches!(mode, 2 | 4 | 6) {
+            let width = if hires { LINE_STRIDE } else { WIDTH };
+            self.bg_span(bg, bpp, palette, direct, hires, v, hofs, vofs, 0..width, line);
+            return;
+        }
+        // Column 0, the one the fine scroll cuts, keeps the BG's scroll; column n takes the
+        // offsets of entry n - 1 of BG3's tilemap, from where BG3's scroll puts it.
+        let fine = usize::from(hofs & 7);
+        let (map3, wide3, tall3) = self.tilemap(2);
+        let (col3, row3) = (self.r.hofs[2] >> 3, self.r.vofs[2] >> 3);
+        let applies = 0x2000 << bg;
+        let k = if hires { 2 } else { 1 };
+        for n in 0..=32usize {
+            let (first, last) = ((n * 8).saturating_sub(fine), (n * 8 + 8 - fine).min(WIDTH));
+            if first >= last {
+                continue;
+            }
+            let (mut h, mut vv) = (hofs, vofs);
+            if n > 0 {
+                let entry = |row| self.vram[usize::from(map_address(map3, wide3, tall3, col3 + n as u16 - 1, row))];
+                let first_row = entry(row3);
+                if mode == 4 {
+                    // One row: bit 15 says whether the entry is a vertical offset.
+                    if first_row & applies != 0 {
+                        if first_row & 0x8000 != 0 {
+                            vv = first_row & 0x3FF;
+                        } else {
+                            h = (first_row & 0x3F8) | (hofs & 7);
+                        }
+                    }
+                } else {
+                    if first_row & applies != 0 {
+                        h = (first_row & 0x3F8) | (hofs & 7);
+                    }
+                    let second = entry(row3 + 1);
+                    if second & applies != 0 {
+                        vv = second & 0x3FF;
+                    }
+                }
+            }
+            self.bg_span(bg, bpp, palette, direct, hires, v, h, vv, first * k..last * k, line);
         }
     }
 
-    /// Lines `from` to the bottom of the picture are not drawn this frame: black.
-    pub fn blank_lines(&mut self, from: u16) {
-        let from = usize::from(from).min(HEIGHT);
-        self.frame[from * WIDTH..HEIGHT * WIDTH].fill(0);
+    /// BG `bg`'s tilemap: its address, and whether it is two screens wide and two high.
+    fn tilemap(&self, bg: usize) -> (u16, bool, bool) {
+        let sc = self.r.bgsc[bg];
+        (u16::from(sc & 0xFC) << 8, sc & 1 != 0, sc & 2 != 0)
     }
 
-    /// Draw BG `bg`'s line at `v`: tiles of `bpp` bits, colours from CGRAM index `palette`
-    /// on, at depths `z` by the tiles' priority.
-    fn draw_bg(&self, bg: usize, bpp: u16, palette: u16, z: [u8; 2], v: u16, dots: &mut [Dot; WIDTH]) {
-        let sc = self.r.bgsc[bg];
-        let map = u16::from(sc & 0xFC) << 8;
-        let (wide, tall) = (sc & 1 != 0, sc & 2 != 0);
+    /// Dots `span` of BG `bg`'s line at `v` with scroll `hofs`, `vofs`.
+    #[allow(clippy::too_many_arguments)]
+    fn bg_span(
+        &self,
+        bg: usize,
+        bpp: u16,
+        palette: u16,
+        direct: bool,
+        hires: bool,
+        v: u16,
+        hofs: u16,
+        vofs: u16,
+        span: std::ops::Range<usize>,
+        line: &mut [u32],
+    ) {
+        let (map, wide, tall) = self.tilemap(bg);
         let chr = u16::from(self.r.nba[bg / 2] >> (4 * (bg & 1)) & 0x0F) << 12;
-        let big = self.r.bgmode & (0x10 << bg) != 0;
-        let shift = if big { 4 } else { 3 };
-        // The line shows the BG's row of the line plus the scroll.
-        let y = v.wrapping_add(self.r.vofs[bg]) & 0x3FF;
-        let ty = y >> shift;
-        let hofs = self.r.hofs[bg];
+        let tall_tiles = self.r.bgmode & (0x10 << bg) != 0;
+        // The hi-res modes' tiles are 16 dots wide; the tile size makes them 16 high.
+        let wide_tiles = tall_tiles || hires;
+        let (x_shift, y_shift) = (if wide_tiles { 4 } else { 3 }, if tall_tiles { 4 } else { 3 });
+        // A hi-res mode's scroll counts dots of 256; in an interlaced frame its lines are
+        // those of both fields, and its vertical scroll counts them.
+        let y = if hires && self.interlace_frame {
+            (2 * v + u16::from(self.field)).wrapping_add(vofs)
+        } else {
+            v.wrapping_add(vofs)
+        } & 0x3FF;
+        let h = if hires { u32::from(hofs) * 2 } else { u32::from(hofs) };
+        let ty = y >> y_shift;
         let tile_words = bpp * 4;
-        let mut x = 0;
-        while x < WIDTH {
-            let px = (x as u16).wrapping_add(hofs) & 0x3FF;
-            let entry = self.vram[usize::from(map_address(map, wide, tall, px >> shift, ty))];
+        let mut x = span.start;
+        while x < span.end {
+            let bx = (x as u32 + h) & 0x7FF;
+            let entry = self.vram[usize::from(map_address(map, wide, tall, (bx >> x_shift) as u16, ty))];
             let (hflip, vflip) = (entry & 0x4000 != 0, entry & 0x8000 != 0);
             let mut tile = entry & 0x3FF;
-            let mut row = y & 7;
-            if big {
-                // A 16×16 tile is four 8×8 ones: n, n+1, n+16, n+17.
-                let (col, half) = ((px >> 3 & 1) ^ u16::from(hflip), (y >> 3 & 1) ^ u16::from(vflip));
-                tile += col + 16 * half;
+            if wide_tiles {
+                // A 16-dot tile is two: n and n + 1.
+                tile += (bx >> 3 & 1) as u16 ^ u16::from(hflip);
             }
-            if vflip {
-                row = 7 - row;
+            if tall_tiles {
+                tile += 16 * ((y >> 3 & 1) ^ u16::from(vflip));
             }
+            let row = if vflip { 7 - (y & 7) } else { y & 7 };
             let addr = chr.wrapping_add(tile.wrapping_mul(tile_words)).wrapping_add(row);
             let mut pixels = self.sliver(addr, bpp);
             if hflip {
                 pixels.reverse();
             }
-            let colours = palette + (entry >> 10 & 7) * (1 << bpp);
-            let depth = z[usize::from(entry >> 13 & 1)];
-            for &c in &pixels[usize::from(px & 7)..] {
-                if x == WIDTH {
+            let pal = entry >> 10 & 7;
+            let colours = palette + pal * (1 << bpp);
+            let priority = if entry & 0x2000 != 0 { PRIORITY } else { 0 };
+            for &c in &pixels[(bx & 7) as usize..] {
+                if x == span.end {
                     break;
                 }
-                if c != 0 && depth > dots[x].z {
-                    dots[x] = Dot { z: depth, colour: self.cgram[usize::from(colours + u16::from(c)) & 0xFF] };
-                }
+                line[x] = if c == 0 {
+                    0
+                } else {
+                    let colour = if direct {
+                        direct_colour(u16::from(c), pal)
+                    } else {
+                        self.cgram[usize::from(colours + u16::from(c)) & 0xFF]
+                    };
+                    u32::from(colour) | OPAQUE | priority
+                };
                 x += 1;
             }
         }
@@ -183,6 +360,9 @@ impl Ppu {
     /// one before it, whatever their priorities.
     fn draw_sprites(&mut self, v: u16, line: &mut [ObjDot; WIDTH]) {
         let sizes = OBJ_SIZES[usize::from(self.r.obsel >> 5)];
+        // With OBJ interlace in an interlaced frame, a line shows every other row of the
+        // sprites, by field: they look half as tall.
+        let obj_interlace = self.interlace_frame && self.r.setini & 0x02 != 0;
         let first = if self.oam_priority { usize::from(self.oam_addr >> 2) & 0x7F } else { 0 };
         let mut range = [0usize; OBJ_RANGE];
         let mut n = 0;
@@ -193,7 +373,7 @@ impl Ppu {
             let dy = v.wrapping_sub(1).wrapping_sub(y) & 0xFF;
             // Entirely off the left of the screen, but for X = -256, which counts.
             let off_left = x > 256 && x + w - 1 < 512;
-            if dy >= h || off_left {
+            if dy >= h >> u8::from(obj_interlace) || off_left {
                 continue;
             }
             if n == OBJ_RANGE {
@@ -211,6 +391,9 @@ impl Ppu {
             let [_, _, name, attr] = self.oam_entry(s);
             let (hflip, vflip) = (attr & 0x40 != 0, attr & 0x80 != 0);
             let mut dy = v.wrapping_sub(1).wrapping_sub(y) & 0xFF;
+            if obj_interlace {
+                dy = 2 * dy + u16::from(self.field);
+            }
             if vflip {
                 dy = h - 1 - dy;
             }
@@ -274,6 +457,21 @@ fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
     addr & 0x7FFF
 }
 
+/// Put a BG's dots, `dot(x)` for each dot of the screen, at the depths `z` of their tiles'
+/// priorities where nothing nearer covers them.
+fn merge(screen: &mut [Dot; WIDTH], dot: impl Fn(usize) -> u32, z: [u8; 2]) {
+    for (x, d) in screen.iter_mut().enumerate() {
+        let p = dot(x);
+        if p & OPAQUE == 0 {
+            continue;
+        }
+        let depth = z[usize::from(p & PRIORITY != 0)];
+        if depth > d.z {
+            *d = Dot { z: depth, colour: p as u16 & 0x7FFF };
+        }
+    }
+}
+
 /// Each 5-bit intensity at brightness `b` (0-15): `b + 1` sixteenths of it.
 fn brightness_table(b: u8) -> [u8; 32] {
     std::array::from_fn(|c| (c as u16 * (u16::from(b) + 1) / 16) as u8)
@@ -317,7 +515,7 @@ mod tests {
     }
 
     fn line(p: &Ppu, v: usize) -> &[u16] {
-        &p.frame[v * WIDTH..(v + 1) * WIDTH]
+        &p.lines[v * LINE_STRIDE..v * LINE_STRIDE + WIDTH]
     }
 
     #[test]
@@ -450,6 +648,114 @@ mod tests {
         // The slivers load from the last sprite's on: the first sprites lose theirs.
         assert_eq!(l[255], 0x7C00);
         assert_eq!(l[0], 0, "sprite 0's slivers did not load");
+    }
+
+    /// Store tile `n` of 8 bits per dot at `chr`, every dot `c`.
+    fn tile8(p: &mut Ppu, chr: usize, n: usize, c: u8) {
+        for r in 0..8 {
+            for pair in 0..4 {
+                let plane = |k: usize| if c >> k & 1 != 0 { 0xFF } else { 0 };
+                p.vram[chr + n * 32 + 8 * pair + r] = u16::from_le_bytes([plane(2 * pair), plane(2 * pair + 1)]);
+            }
+        }
+    }
+
+    #[test]
+    fn eight_bit_tiles_take_direct_colour() {
+        let mut p = ppu();
+        p.r.bgmode = 3;
+        p.r.tm = 0x01;
+        p.r.bgsc[0] = 0x10;
+        // BBGGGRRR = 11 010 101, palette 5.
+        tile8(&mut p, 0, 1, 0xD5);
+        p.vram[0x1000] = 0x1401;
+        p.cgram[0xD5] = 0x1234;
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], 0x1234, "through CGRAM");
+        p.r.cgwsel = 0x01;
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], 28 << 10 | 8 << 5 | 22, "BGR from the dot, the low bits from the palette");
+    }
+
+    #[test]
+    fn offset_per_tile_scrolls_each_column() {
+        let mut p = ppu();
+        p.r.bgmode = 2;
+        p.r.tm = 0x01;
+        p.r.bgsc = [0x10, 0, 0x20, 0];
+        // Tile n is all colour n + 1; the tilemap's row 0 is tiles 0-31, row 1 tile 20.
+        for n in 0..32 {
+            tile4(&mut p, 0, n, |_, _| n as u8 % 15 + 1);
+            p.vram[0x1000 + n] = n as u16;
+            p.vram[0x1020 + n] = 20;
+        }
+        for c in 0..16 {
+            p.cgram[c] = c as u16;
+        }
+        // BG3's tilemap: entry 0 of row 0 scrolls column 1 of BG1 by 40 dots, entry 2 of row
+        // 1 column 3 down 8 lines; entry 1 does not apply to BG1.
+        p.vram[0x2000] = 0x2000 | 40;
+        p.vram[0x2001] = 0x4000 | 80;
+        p.vram[0x2022] = 0x2000 | 8;
+        p.render_line(1);
+        let columns: Vec<u16> = (0..5).map(|c| line(&p, 1)[c * 8]).collect();
+        assert_eq!(columns, [1, 7, 3, 6, 5]);
+        // Mode 4: one row, bit 15 for a vertical offset.
+        p.r.bgmode = 4;
+        p.r.bgsc[1] = 0x30;
+        p.vram[0x2001] = 0x8000 | 0x2000 | 8;
+        tile4(&mut p, 0x3000, 0, |_, _| 0);
+        p.r.nba[0] = 0x04;
+        // 8-bit tiles at $4000: tile n of colour n + 1 (CGRAM 1-15).
+        for n in 0..32 {
+            tile8(&mut p, 0x4000, n, n as u8 % 15 + 1);
+        }
+        p.render_line(1);
+        let columns: Vec<u16> = (0..4).map(|c| line(&p, 1)[c * 8]).collect();
+        assert_eq!(columns, [1, 7, 6, 4]);
+    }
+
+    #[test]
+    fn hi_res_lines_put_the_sub_screen_between_the_main_screen_s_dots() {
+        let mut p = ppu();
+        p.r.bgmode = 5;
+        p.r.tm = 0x01;
+        p.r.coldata = 0x0421;
+        p.r.bgsc[0] = 0x10;
+        // A 16-dot tile is tiles 2 and 3: colours 1-8, then 9.
+        tile4(&mut p, 0, 2, |_, x| x as u8 + 1);
+        tile4(&mut p, 0, 3, |_, _| 9);
+        p.vram[0x1000] = 2;
+        for c in 0..16 {
+            p.cgram[c] = c as u16;
+        }
+        p.render_line(1);
+        p.finish_frame(225);
+        let (picture, width, height) = p.picture();
+        assert_eq!((width, height), (512, 240));
+        let row = &picture[512..512 + 12];
+        assert_eq!(row, [0x0421, 2, 0x0421, 4, 0x0421, 6, 0x0421, 8, 0x0421, 9, 0x0421, 9], "sub, main, ...");
+        // BG1 on the sub screen too; a low-res line in the frame is doubled.
+        p.r.ts = 0x01;
+        p.render_line(1);
+        p.r.bgmode = 1;
+        p.render_line(2);
+        p.finish_frame(225);
+        let picture = p.picture().0;
+        assert_eq!(&picture[512..512 + 4], [1, 2, 3, 4]);
+        assert_eq!(picture[1024], picture[1025], "line 2 is low-res");
+    }
+
+    #[test]
+    fn interlaced_frames_draw_each_field_s_lines() {
+        let mut p = ppu();
+        p.cgram[0] = 0x7FFF;
+        p.frame_start(true, true);
+        p.render_line(10);
+        p.finish_frame(225);
+        let (picture, width, height) = p.picture();
+        assert_eq!((width, height), (256, 480));
+        assert_eq!((picture[21 * 256], picture[20 * 256]), (0x7FFF, 0), "line 10 of the odd field is row 21");
     }
 
     #[test]

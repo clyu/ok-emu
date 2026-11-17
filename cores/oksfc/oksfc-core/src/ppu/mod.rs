@@ -116,9 +116,20 @@ pub struct Ppu {
     pub time_over: bool,
     /// The console is a PAL one ($213F bit 4).
     pub pal: bool,
-    /// The picture, drawn line by line.
+    /// The lines drawn ([`render`]): rows of 512 dots, 480 of them for interlaced frames,
+    /// and which are hi-res.
+    #[serde(with = "words")]
+    pub lines: Box<[u16]>,
+    pub line_hires: Vec<bool>,
+    /// The frame being drawn has a hi-res line, is interlaced, and is of the odd field.
+    pub frame_hires: bool,
+    pub interlace_frame: bool,
+    pub field: bool,
+    /// The last frame's picture ([`Ppu::picture`]) and its size.
     #[serde(with = "words")]
     pub frame: Box<[u16]>,
+    pub frame_width: usize,
+    pub frame_height: usize,
 }
 
 impl Ppu {
@@ -151,7 +162,14 @@ impl Ppu {
             range_over: false,
             time_over: false,
             pal,
-            frame: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
+            lines: vec![0; render::LINE_STRIDE * render::MAX_ROWS].into_boxed_slice(),
+            line_hires: vec![false; render::MAX_ROWS],
+            frame_hires: false,
+            interlace_frame: false,
+            field: false,
+            frame: vec![0; render::LINE_STRIDE * render::MAX_ROWS].into_boxed_slice(),
+            frame_width: WIDTH,
+            frame_height: HEIGHT,
         }
     }
 
@@ -431,18 +449,22 @@ impl Ppu {
         Some(value)
     }
 
-    /// The start of a frame: out of forced blank, the sprite overflow flags clear.
-    pub fn frame_start(&mut self) {
+    /// The start of a frame, interlaced or not, of field `field`: out of forced blank, the
+    /// sprite overflow flags clear.
+    pub fn frame_start(&mut self, interlace: bool, field: bool) {
+        self.interlace_frame = interlace;
+        self.field = field;
+        self.frame_hires = false;
         if !self.forced_blank() {
             self.range_over = false;
             self.time_over = false;
         }
     }
 
-    /// The start of vblank: the lines below the picture are black, and the OAM address goes
-    /// back to what $2102-$2103 set.
+    /// The start of vblank: the frame's picture is done, and the OAM address goes back to
+    /// what $2102-$2103 set.
     pub fn vblank(&mut self) {
-        self.blank_lines(self.vblank_line());
+        self.finish_frame(self.vblank_line());
         if !self.forced_blank() {
             self.oam_addr = self.oam_addr_reload << 1;
         }

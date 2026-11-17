@@ -452,7 +452,7 @@ impl SysBus {
         if self.v == 0 {
             self.vblank = false;
             self.interlace = self.ppu.interlace();
-            self.ppu.frame_start();
+            self.ppu.frame_start(self.interlace, self.field);
         }
         // Overscan set after vblank started at line 225 does not start it again at 240.
         if !self.vblank && self.v == self.vblank_line() {
@@ -1430,15 +1430,17 @@ mod tests {
             bus.write(0x2122, colour as u8);
             bus.write(0x2122, (colour >> 8) as u8);
         };
-        let first = |bus: &SysBus, v: usize| bus.ppu.frame[v * 256];
+        // The lines drawn so far, and the picture once the frame is done.
+        let drawn = |bus: &SysBus, v: usize| bus.ppu.lines[v * 512];
+        let first = |bus: &SysBus, v: usize| bus.ppu.picture().0[v * 256];
         bus.write(0x2100, 0x0F);
         backdrop(&mut bus, 0x001F);
         idle_until(&mut bus, |b| b.v == 60 && b.hcycle() > HDMA_AT + 8);
         backdrop(&mut bus, 0x7C00);
         idle_until(&mut bus, |b| b.v == 62);
-        assert_eq!([first(&bus, 59), first(&bus, 60), first(&bus, 61)], [0x001F, 0x001F, 0x7C00]);
+        assert_eq!([drawn(&bus, 59), drawn(&bus, 60), drawn(&bus, 61)], [0x001F, 0x001F, 0x7C00]);
         idle_until(&mut bus, |b| b.v == 225);
-        assert_eq!([first(&bus, 0), first(&bus, 224), first(&bus, 225)], [0, 0x7C00, 0]);
+        assert_eq!([first(&bus, 0), first(&bus, 59), first(&bus, 224), first(&bus, 225)], [0, 0x001F, 0x7C00, 0]);
     }
 
     #[test]
