@@ -181,10 +181,11 @@ pub trait Input: Copy + Default + PartialEq + Debug + Send + Sync + 'static {
     fn merge(self, other: Self) -> Self;
 }
 
-/// One byte of buttons per controller, for consoles with 1, 2 or 4 of them.
+/// One byte, or for controllers of more than 8 buttons one word, of buttons per controller,
+/// for consoles with 1, 2 or 4 of them.
 macro_rules! buttons_per_controller {
-    ($($controllers:literal),*) => {$(
-        impl Input for [u8; $controllers] {
+    ($($buttons:ty: $($controllers:literal),*;)*) => {$($(
+        impl Input for [$buttons; $controllers] {
             fn merge(mut self, other: Self) -> Self {
                 for (a, b) in self.iter_mut().zip(other) {
                     *a |= b;
@@ -192,9 +193,12 @@ macro_rules! buttons_per_controller {
                 self
             }
         }
-    )*};
+    )*)*};
 }
-buttons_per_controller!(1, 2, 4);
+buttons_per_controller! {
+    u8: 1, 2, 4;
+    u16: 1, 2, 4;
+}
 
 /// A button on the console itself, pressed before a frame runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -307,6 +311,7 @@ mod tests {
     #[test]
     fn inputs_merge_per_controller() {
         assert_eq!([0x01u8, 0x80].merge([0x10, 0x80]), [0x11, 0x80]);
+        assert_eq!([0x0800u16, 0x0001].merge([0x0010, 0x8000]), [0x0810, 0x8001]);
     }
 
     #[test]
