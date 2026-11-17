@@ -498,8 +498,17 @@ impl Cpu {
                     bus.idle();
                     offset = offset.wrapping_add(self.x);
                 }
-                let lo = bus.read(self.direct(offset));
-                let hi = bus.read(self.direct(offset.wrapping_add(1)));
+                let at = self.direct(offset);
+                // In emulation mode, (dp,X) takes the pointer's high byte from the next byte
+                // of the page of its low byte's, even with D's low byte not zero (gilyon's
+                // cputest, test $27).
+                let next = if self.e && mode == Mode::DpXInd {
+                    (at & 0xFF00) | (at + 1) & 0xFF
+                } else {
+                    self.direct(offset.wrapping_add(1))
+                };
+                let lo = bus.read(at);
+                let hi = bus.read(next);
                 let base = db | u32::from(u16::from_le_bytes([lo, hi]));
                 if mode == Mode::DpIndY { indexed(self, &mut || bus.idle(), base, self.y) } else { Loc::long(base) }
             }

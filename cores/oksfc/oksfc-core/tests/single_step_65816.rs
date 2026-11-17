@@ -6,6 +6,11 @@
 //! others are idle cycles to it. So the processor's reads and writes must be those cycles,
 //! with their addresses and data, and its idle cycles the rest.
 //!
+//! The vectors follow the datasheet where the hardware does otherwise: in emulation mode with
+//! the low byte of D not zero, (dp,X) takes its pointer's high byte from the next byte of the
+//! page of its low byte's (gilyon's cputest, test $27, which shows what consoles do), where
+//! they take it from the next address. The vectors of such pointers are left out.
+//!
 //! `scripts/fetch-test-roms.sh` downloads the start of each file (`--large`: all of it); the
 //! test cuts a file after its last whole instruction. `OKSFC_SST_LIMIT` caps the instructions
 //! taken from each file, `OKSFC_SST_FILTER` names the files to run (`a9.n`, `a9`).
@@ -156,6 +161,17 @@ fn run(t: &Test) -> Option<String> {
     (!diff.is_empty()).then(|| diff.join("\n  "))
 }
 
+/// Whether `t` is a (dp,X) instruction in emulation mode whose pointer, with D's low byte not
+/// zero, starts at the last byte of a page.
+fn page_wrapping_pointer(t: &Test) -> bool {
+    let i = &t.initial;
+    let byte = |addr: u32| i.ram.iter().find(|&&(a, _)| a == addr).map(|&(_, v)| v);
+    let pc = u32::from(i.pbr) << 16 | u32::from(i.pc);
+    let (Some(op), Some(dp)) = (byte(pc), byte(pc & 0xFF_0000 | (pc + 1) & 0xFFFF)) else { return false };
+    let pointer = i.d.wrapping_add(u16::from(dp)).wrapping_add(i.x & 0xFF);
+    i.e == 1 && op & 0x1F == 0x01 && i.d & 0xFF != 0 && pointer & 0xFF == 0xFF
+}
+
 #[test]
 fn single_step_vectors() {
     let dir = dir();
@@ -177,7 +193,8 @@ fn single_step_vectors() {
         let list: Vec<Test> =
             serde_json::from_str(&whole_tests(&text, limit)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mut failures = 0;
-        for t in &list {
+        let list: Vec<&Test> = list.iter().filter(|t| !page_wrapping_pointer(t)).collect();
+        for &t in &list {
             if let Some(diff) = run(t) {
                 if failures < 2 {
                     eprintln!("{}: {}\n  {diff}", name, t.name);
