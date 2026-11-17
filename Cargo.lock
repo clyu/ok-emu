@@ -1239,6 +1239,7 @@ dependencies = [
  "ok-ui",
  "oksfc-core",
  "oksfc-emu",
+ "oksfc-mcp",
  "tracing",
 ]
 
@@ -1267,6 +1268,23 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "oksfc-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ok-api",
+ "ok-debug",
+ "ok-mcp",
+ "ok-run",
+ "oksfc-core",
+ "oksfc-emu",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

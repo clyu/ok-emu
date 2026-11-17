@@ -1,0 +1,934 @@
+//! The MCP tools.
+
+use std::fmt::Write as _;
+
+use ok_api::Machine;
+use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
+use ok_run::media::picture_to_png;
+use oksfc_core::cpu::disasm::Decoded;
+use oksfc_core::cpu::flags;
+use oksfc_core::io::buttons;
+use oksfc_emu::machine::parse_buttons as parse_button_list;
+use oksfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, SessionExt, Until, views};
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use serde_json::{Value, json};
+
+use crate::EmuHandle;
+use crate::params::*;
+
+const INSTRUCTIONS: &str = "\
+OK-SFC, the SNES/Super Famicom core of ok-emu. Addresses and register values in arguments are \
+JSON integers (decimal) or hex strings (\"7E0010\", \"$808000\", \"0x808000\"); addresses of \
+the S-CPU are 24 bits, bank first. Counts and frame numbers are integers. Addresses in results \
+are hex strings. Memory spaces: cpu (24 bits, reads without effects), wram, sram, rom (by \
+offset in the image), vram (bytes), cgram, oam, aram (the S-SMP's RAM), dsp. WRAM's first 8 KiB \
+in the system banks ($00-$3F, $80-$BF at $0000-$1FFF) are the bytes of bank $7E: breakpoints on \
+either see accesses through the other. Stepping tools (step_instruction, step_frame, run_until) \
+pause the emulator first; resume lets it run in real time. Typical cheat hunt: memsearch_start, \
+change the value in game (set_input + step_frame), memsearch_filter, repeat, then watch_add or \
+cheat_add \"7E0010:09\".";
+
+/// The tool set; one instance per client connection.
+#[derive(Clone)]
+pub struct OksfcServer {
+    emu: EmuHandle,
+    tool_router: ToolRouter<Self>,
+}
+
+impl std::fmt::Debug for OksfcServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OksfcServer").finish_non_exhaustive()
+    }
+}
+
+fn hex8(v: u8) -> String {
+    format!("${v:02X}")
+}
+
+fn hex16(v: u16) -> String {
+    format!("${v:04X}")
+}
+
+fn hex24(v: u32) -> String {
+    format!("${v:06X}")
+}
+
+fn outcome_json(out: &RunOutcome) -> Value {
+    match out {
+        RunOutcome::Frame => json!({ "stop": "frame" }),
+        RunOutcome::Stepped => json!({ "stop": "stepped" }),
+        RunOutcome::Reached => json!({ "stop": "reached" }),
+        RunOutcome::MovieEnd => json!({ "stop": "movie_end" }),
+        RunOutcome::Break(b) => json!({
+            "stop": "breakpoint",
+            "breakpoint": b.breakpoint,
+            "kind": b.kind,
+            "pc": hex24(b.pc),
+            "addr": b.addr.map(hex24),
+            "value": b.value.map(hex8),
+            "v": b.v,
+            "h": b.h,
+        }),
+    }
+}
+
+/// The status flags, upper case for those set.
+fn flags_text(p: u8, e: bool) -> String {
+    let names = if e { "NV-BDIZC" } else { "NVMXDIZC" };
+    names.chars().enumerate().map(|(i, c)| if p & (0x80 >> i) != 0 { c } else { c.to_ascii_lowercase() }).collect()
+}
+
+fn cpu_json(emu: &Emulator) -> Value {
+    let snes = &emu.snes;
+    let c = &snes.cpu;
+    let next = Decoded::decode(c.pc24(), c.m8(), c.x8(), |a| snes.bus.peek(a)).text(c.pc24());
+    json!({
+        "pc": hex24(c.pc24()),
+        "a": hex16(c.a),
+        "x": hex16(c.x),
+        "y": hex16(c.y),
+        "s": hex16(c.s),
+        "d": hex16(c.d),
+        "db": hex8(c.db),
+        "p": hex8(c.p),
+        "flags": flags_text(c.p, c.e),
+        "emulation": c.e,
+        "m": if c.m8() { 8 } else { 16 },
+        "x_width": if c.x8() { 8 } else { 16 },
+        "waiting": c.waiting,
+        "stopped": c.stopped,
+        "next": next,
+        "master_cycles": snes.bus.clock,
+        "v": snes.bus.v,
+        "h": snes.bus.hcycle(),
+    })
+}
+
+fn ppu_json(emu: &Emulator) -> Value {
+    let b = &emu.snes.bus;
+    let p = &b.ppu;
+    let r = &p.r;
+    let bgs: Vec<Value> = (0..4)
+        .map(|bg| {
+            let sc = r.bgsc[bg];
+            let map_size = ["32x32", "64x32", "32x64", "64x64"][usize::from(sc & 3)];
+            json!({
+                "map": hex16(u16::from(sc & 0xFC) << 8),
+                "map_size": map_size,
+                "tiles": hex16(u16::from(r.nba[bg / 2] >> (4 * (bg & 1)) & 0x0F) << 12),
+                "tile_size": if r.bgmode & (0x10 << bg) != 0 { 16 } else { 8 },
+                "hofs": r.hofs[bg],
+                "vofs": r.vofs[bg],
+                "main": r.tm & 1 << bg != 0,
+                "sub": r.ts & 1 << bg != 0,
+            })
+        })
+        .collect();
+    json!({
+        "frame": b.frame,
+        "v": b.v,
+        "h": b.hcycle(),
+        "vblank": b.vblank,
+        "forced_blank": p.forced_blank(),
+        "brightness": r.inidisp & 0x0F,
+        "mode": r.bgmode & 7,
+        "bg3_priority": r.bgmode & 0x08 != 0,
+        "bgs": bgs,
+        "sprites": {
+            "main": r.tm & 0x10 != 0,
+            "sub": r.ts & 0x10 != 0,
+            "obsel": hex8(r.obsel),
+            "tiles": hex16(u16::from(r.obsel & 7) << 13),
+            "range_over": p.range_over,
+            "time_over": p.time_over,
+        },
+        "registers": {
+            "inidisp": hex8(r.inidisp), "bgmode": hex8(r.bgmode), "mosaic": hex8(r.mosaic),
+            "m7sel": hex8(r.m7sel), "m7": r.m7, "m7x": r.m7x, "m7y": r.m7y,
+            "m7hofs": r.m7hofs, "m7vofs": r.m7vofs,
+            "w12sel": hex8(r.w12sel), "w34sel": hex8(r.w34sel), "wobjsel": hex8(r.wobjsel),
+            "wh": r.wh, "wbglog": hex8(r.wbglog), "wobjlog": hex8(r.wobjlog),
+            "tm": hex8(r.tm), "ts": hex8(r.ts), "tmw": hex8(r.tmw), "tsw": hex8(r.tsw),
+            "cgwsel": hex8(r.cgwsel), "cgadsub": hex8(r.cgadsub), "coldata": hex16(r.coldata),
+            "setini": hex8(r.setini),
+        },
+        "vram_address": hex16(p.vram_addr),
+        "vmain": hex8(p.vmain),
+        "oam_address": hex16(p.oam_addr),
+        "cgram_address": p.cg_addr,
+        "latched_counters": { "h": p.latched_h, "v": p.latched_v, "latched": p.latched },
+    })
+}
+
+fn dma_json(emu: &Emulator) -> Value {
+    let b = &emu.snes.bus;
+    let channels: Vec<Value> = b
+        .dma
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            json!({
+                "channel": i,
+                "params": hex8(c.params),
+                "direction": if c.b_to_a() { "B to A" } else { "A to B" },
+                "pattern": c.params & 7,
+                "b_address": hex16(0x2100 | u16::from(c.b_addr)),
+                "a_address": hex24(u32::from(c.a_bank) << 16 | u32::from(c.a_addr)),
+                "count": c.count,
+                "hdma": b.hdma_enable & 1 << i != 0,
+                "hdma_indirect": c.indirect(),
+                "hdma_table": hex24(u32::from(c.a_bank) << 16 | u32::from(c.table)),
+                "hdma_indirect_address": hex24(u32::from(c.indirect_bank) << 16 | u32::from(c.count)),
+                "hdma_line_counter": c.line_counter,
+                "hdma_done": c.hdma_done,
+            })
+        })
+        .collect();
+    json!({ "mdmaen": hex8(b.dma_pending), "hdmaen": hex8(b.hdma_enable), "channels": channels })
+}
+
+fn apu_json(emu: &Emulator) -> Value {
+    let apu = &emu.snes.bus.apu;
+    let (r, m) = (&apu.smp.r, &apu.mem);
+    let timers: Vec<Value> = m
+        .timers
+        .iter()
+        .map(|t| json!({ "enabled": t.enabled, "target": t.target, "stage": t.stage, "counter": t.counter }))
+        .collect();
+    json!({
+        "smp": {
+            "pc": hex16(r.pc), "a": hex8(r.a), "x": hex8(r.x), "y": hex8(r.y),
+            "sp": hex8(r.sp), "psw": hex8(r.psw),
+            "flags": "NVPBHIZC".chars().enumerate()
+                .map(|(i, c)| if r.psw & (0x80 >> i) != 0 { c } else { c.to_ascii_lowercase() })
+                .collect::<String>(),
+            "stopped": r.stopped,
+            "mid_instruction": apu.smp.partial.is_some(),
+        },
+        "cycles": m.cycles,
+        "ipl_rom_shown": m.control & 0x80 != 0,
+        "control": hex8(m.control),
+        "ports_from_cpu": m.from_cpu.map(hex8),
+        "ports_to_cpu": m.to_cpu.map(hex8),
+        "timers": timers,
+        "dsp_address": hex8(m.dsp_addr),
+    })
+}
+
+/// The names of the buttons in `mask`.
+fn button_names(mask: u16) -> Vec<&'static str> {
+    [
+        (buttons::A, "a"),
+        (buttons::B, "b"),
+        (buttons::X, "x"),
+        (buttons::Y, "y"),
+        (buttons::L, "l"),
+        (buttons::R, "r"),
+        (buttons::SELECT, "select"),
+        (buttons::START, "start"),
+        (buttons::UP, "up"),
+        (buttons::DOWN, "down"),
+        (buttons::LEFT, "left"),
+        (buttons::RIGHT, "right"),
+    ]
+    .into_iter()
+    .filter(|&(b, _)| mask & b != 0)
+    .map(|(_, n)| n)
+    .collect()
+}
+
+fn status_json(s: &Session) -> Value {
+    let held: Vec<Value> = (0..2)
+        .map(|port| (port, s.held(port)))
+        .filter(|(port, h)| h.input[*port] != 0)
+        .map(|(i, h)| json!({ "port": i + 1, "buttons": button_names(h.input[i]), "frames_left": h.frames }))
+        .collect();
+    let Some(emu) = &s.machine else {
+        return json!({ "rom": null, "engine": s.config.engine, "paused": s.paused, "display": s.display });
+    };
+    json!({
+        "rom": s.rom,
+        "sha1": s.rom_id,
+        "engine": emu.engine().name(),
+        "region": emu.snes.bus.timing.region.to_string(),
+        "paused": s.paused,
+        "frame": emu.frame_count(),
+        "master_cycles": emu.snes.bus.clock,
+        "pc": hex24(emu.snes.cpu.pc24()),
+        "last_stop": s.last_stop.clone().map(|out| outcome_json(&out.into())),
+        "breakpoints": emu.debugger.list().len(),
+        "tracing": emu.debugger.tracing(),
+        "watches": emu.watches().len(),
+        "cheats": emu.cheats().len(),
+        // The battery's SRAM is written here about a second after the game changes it.
+        "save_file": s.battery_path(),
+        "search_candidates": emu.search.as_ref().map(|m| m.count()),
+        "held_input": held,
+        // A movie being recorded or played sets the input frame by frame (held input and the
+        // user's controllers are ignored during playback).
+        "movie": s.movie_status().map(|m| json!({
+            "mode": m.mode,
+            "path": s.movie_path(),
+            "frame": m.frame,
+            "frames": m.frames,
+        })),
+        // Vulkan device and present mode of the window; null when headless.
+        "display": s.display,
+    })
+}
+
+fn cheat_json(c: &oksfc_emu::Cheat) -> Value {
+    let (kind, addr, value, compare) = match c.effect {
+        CheatEffect::RomPatch { addr, value, compare } => ("rom_patch", addr, value, compare),
+        CheatEffect::Freeze { addr, value, compare } => ("freeze", addr, value, compare),
+    };
+    json!({
+        "id": c.id,
+        "code": c.code,
+        "effect": kind,
+        "addr": hex24(addr),
+        "value": hex8(value),
+        "compare": compare.map(hex8),
+        "enabled": c.enabled,
+        "description": c.description,
+    })
+}
+
+fn search_results(emu: &Emulator, limit: usize) -> Value {
+    emu.search_results(limit)
+        .into_iter()
+        .map(|c| json!({ "addr": hex24(c.addr), "value": c.value, "previous": c.previous }))
+        .collect()
+}
+
+fn watches_json(emu: &Emulator) -> Value {
+    emu.watches()
+        .into_iter()
+        .map(|(w, v)| {
+            json!({ "id": w.id, "label": w.label, "space": w.space, "addr": hex24(w.addr), "type": w.ty, "value": v, "freeze": w.freeze })
+        })
+        .collect()
+}
+
+fn breakpoints_json(emu: &Emulator) -> Value {
+    emu.debugger
+        .list()
+        .iter()
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "kind": b.kind,
+                "start": hex24(b.start),
+                "end": hex24(b.end),
+                "condition": b.condition.as_ref().map(|c| c.to_string()),
+                "enabled": b.enabled,
+                "hits": b.hits,
+            })
+        })
+        .collect()
+}
+
+/// A width argument: 8 or 16 bits, as whether 8.
+fn width8(w: Option<u8>, now: bool) -> Result<bool, String> {
+    match w {
+        None => Ok(now),
+        Some(8) => Ok(true),
+        Some(16) => Ok(false),
+        Some(n) => Err(format!("a width is 8 or 16, not {n}")),
+    }
+}
+
+impl OksfcServer {
+    pub fn new(emu: EmuHandle) -> Self {
+        Self { emu, tool_router: Self::tool_router() }
+    }
+
+    /// Run `f` on the emulation thread; `Err` becomes a tool error the client sees.
+    async fn session<F>(&self, f: F) -> ToolResult
+    where
+        F: FnOnce(&mut Session) -> Result<Value, String> + Send + 'static,
+    {
+        tools::call(&self.emu, f).await
+    }
+
+    /// Like [`Self::session`] with the loaded emulator.
+    async fn emu<F>(&self, f: F) -> ToolResult
+    where
+        F: FnOnce(&mut Emulator) -> Result<Value, String> + Send + 'static,
+    {
+        self.session(|s| f(s.machine().msg()?)).await
+    }
+
+    /// Run `f` producing a whole tool result (e.g. with an image).
+    async fn raw<F>(&self, f: F) -> ToolResult
+    where
+        F: FnOnce(&mut Session) -> Result<CallToolResult, String> + Send + 'static,
+    {
+        tools::call_raw(&self.emu, f).await
+    }
+}
+
+#[tool_router]
+impl OksfcServer {
+    // ------------------------------------------------------------------ control
+
+    #[tool(
+        description = "Load a SNES ROM image (.sfc, or .smc with a 512-byte copier header; LoROM, HiROM or ExHiROM boards with SRAM, no enhancement chips) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+    )]
+    async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
+        self.session(move |s| {
+            if let Some(kind) = p.engine {
+                s.set_engine(kind).msg()?;
+            }
+            let emu = s.load_rom(std::path::Path::new(&p.path)).msg()?;
+            let cart = emu.cartridge();
+            let info = json!({
+                "title": cart.header.title,
+                "map": cart.header.map.to_string(),
+                "rom_bytes": cart.rom.len(),
+                "sram_bytes": cart.header.sram_size,
+                "battery": cart.header.battery,
+                "cheats_loaded": emu.cheats().len(),
+            });
+            let mut status = status_json(s);
+            status["cartridge"] = info;
+            if s.battery_path().is_some() {
+                // Said here rather than in every status: right after loading is when a caller
+                // picks the ROM file it experiments on.
+                status["save_file_shared"] = json!(
+                    "save_file is the cartridge's battery save: every ok-emu that runs this ROM file, \
+                     the user's window included, reads it at power-on and writes it about a second \
+                     after the game changes the SRAM (not while a movie plays) and on quit"
+                );
+            }
+            Ok(status)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Press the reset button, or power cycle with hard=true. A movie being recorded stores it; one being played stops."
+    )]
+    async fn reset(&self, Parameters(p): Parameters<Reset>) -> ToolResult {
+        self.session(move |s| {
+            s.reset(p.hard).msg()?;
+            Ok(status_json(s))
+        })
+        .await
+    }
+
+    #[tool(description = "Pause emulation.")]
+    async fn pause(&self) -> ToolResult {
+        self.session(|s| {
+            s.paused = true;
+            Ok(status_json(s))
+        })
+        .await
+    }
+
+    #[tool(description = "Resume real-time emulation (it pauses again by itself on a breakpoint).")]
+    async fn resume(&self) -> ToolResult {
+        self.session(|s| {
+            s.machine().msg()?;
+            s.paused = false;
+            s.last_stop = None;
+            Ok(status_json(s))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Pause and run instructions of the S-CPU one at a time (default 1, at most 1000000), stopping early on breakpoints. Returns the CPU state."
+    )]
+    async fn step_instruction(&self, Parameters(p): Parameters<Count>) -> ToolResult {
+        self.session(move |s| {
+            let n = p.count.unwrap_or(1).clamp(1, 1_000_000);
+            let out = s.step(n).msg()?;
+            let emu = s.machine().msg()?;
+            Ok(json!({ "outcome": outcome_json(&out), "cpu": cpu_json(emu) }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Pause and run whole frames (default 1, at most 36000), stopping early on breakpoints or at the end of a movie being played. A frame ends as vblank starts. Held input (set_input) counts down per frame."
+    )]
+    async fn step_frame(&self, Parameters(p): Parameters<Count>) -> ToolResult {
+        self.session(move |s| {
+            let n = p.count.unwrap_or(1).clamp(1, 36_000);
+            s.paused = true;
+            let mut ran = 0;
+            let mut out = RunOutcome::Frame;
+            while ran < n {
+                out = s.run_frame().msg()?.into();
+                if out == RunOutcome::MovieEnd {
+                    break; // Nothing ran.
+                }
+                ran += 1;
+                if out != RunOutcome::Frame {
+                    break;
+                }
+            }
+            let emu = s.machine().msg()?;
+            Ok(json!({
+                "outcome": outcome_json(&out),
+                "frames_run": ran,
+                "frame": emu.frame_count(),
+                "pc": hex24(emu.snes.cpu.pc24()),
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Pause and run until the next instruction is at `pc` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass (default 600, at most 36000). outcome.stop is \"reached\", \"breakpoint\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up after `max_frames` frames without reaching the target)."
+    )]
+    async fn run_until(&self, Parameters(p): Parameters<RunUntil>) -> ToolResult {
+        self.session(move |s| {
+            let until = match (p.pc, p.frame) {
+                (Some(pc), None) => Until::Pc(pc.u32()? & 0xFF_FFFF),
+                (None, Some(f)) => Until::Frame(f),
+                (None, None) => Until::Break,
+                _ => return Err("give at most one of pc, frame".into()),
+            };
+            let max = p.max_frames.unwrap_or(600).min(36_000);
+            let out = s.run_until(until, max).msg()?;
+            let emu = s.machine().msg()?;
+            Ok(json!({ "outcome": outcome_json(&out), "frame": emu.frame_count(), "cpu": cpu_json(emu) }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Emulator status: ROM, engine, region, paused, frame and master cycle counters, last stop, debugger and cheat counts, held input, the input movie being recorded or played, and the window's Vulkan device and present mode (display; null when headless)."
+    )]
+    async fn get_status(&self) -> ToolResult {
+        self.session(|s| Ok(status_json(s))).await
+    }
+
+    // ------------------------------------------------------------------ state
+
+    #[tool(
+        description = "65816 registers, flags (upper case = set), the widths of A and X/Y, the next instruction, the master cycle counter and where the picture is (v: line, h: master cycle in it)."
+    )]
+    async fn get_cpu_state(&self) -> ToolResult {
+        self.emu(|emu| Ok(cpu_json(emu))).await
+    }
+
+    #[tool(description = "Set 65816 registers (pc as 24 bits, a, x, y, s, d, db, p); omitted ones are unchanged.")]
+    async fn set_cpu_registers(&self, Parameters(p): Parameters<SetCpu>) -> ToolResult {
+        self.emu(move |emu| {
+            let c = &mut emu.snes.cpu;
+            if let Some(v) = p.pc {
+                let pc = v.u32()?;
+                (c.pb, c.pc) = ((pc >> 16) as u8, pc as u16);
+            }
+            for (reg, v) in [(&mut c.a, p.a), (&mut c.x, p.x), (&mut c.y, p.y), (&mut c.s, p.s), (&mut c.d, p.d)] {
+                if let Some(v) = v {
+                    *reg = v.u16()?;
+                }
+            }
+            if let Some(v) = p.db {
+                c.db = v.u8()?;
+            }
+            if let Some(v) = p.p {
+                c.p = v.u8()? | if c.e { flags::M | flags::X } else { 0 };
+            }
+            Ok(cpu_json(emu))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "PPU state: where the picture is (frame, v, h), the BG mode, each BG's tilemap, tiles, size, scroll and screens, the sprites' settings and overflow flags, every register as last written, and the VRAM, OAM and CGRAM addresses."
+    )]
+    async fn get_ppu_state(&self) -> ToolResult {
+        self.emu(|emu| Ok(ppu_json(emu))).await
+    }
+
+    #[tool(description = "DMA and HDMA: $420B/$420C and each channel's registers and HDMA state.")]
+    async fn get_dma_state(&self) -> ToolResult {
+        self.emu(|emu| Ok(dma_json(emu))).await
+    }
+
+    #[tool(
+        description = "The S-SMP: the SPC700's registers, its cycle count, the ports between it and the S-CPU, its timers and control register. It runs behind the S-CPU and catches up at accesses to the ports and at the end of each frame."
+    )]
+    async fn get_apu_state(&self) -> ToolResult {
+        self.emu(|emu| {
+            emu.snes.bus.sync_apu();
+            Ok(apu_json(emu))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ memory
+
+    #[tool(
+        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state."
+    )]
+    async fn read_memory(&self, Parameters(p): Parameters<ReadMemory>) -> ToolResult {
+        self.emu(move |emu| {
+            let addr = p.address.u32()?;
+            let len = p.length.unwrap_or(256).clamp(1, 4096) as usize;
+            let data = emu.read_memory(p.space, addr, len).msg()?;
+            let digits = if p.space == MemSpace::Cpu || p.space == MemSpace::Rom { 6 } else { 4 };
+            Ok(Value::String(hexdump(addr, &data, digits)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes."
+    )]
+    async fn write_memory(&self, Parameters(p): Parameters<WriteMemory>) -> ToolResult {
+        self.emu(move |emu| {
+            let addr = p.address.u32()?;
+            emu.write_memory(p.space, addr, &p.data.0).msg()?;
+            Ok(Value::String(format!("wrote {} bytes at ${addr:06X} ({:?})", p.data.0.len(), p.space)))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Disassemble 65816 code (default: from the PC, '>' marks it). Immediate operands take the widths of A and X/Y given (default: as the flags are now) and follow the REP and SEP on the way."
+    )]
+    async fn disassemble(&self, Parameters(p): Parameters<Disassemble>) -> ToolResult {
+        self.emu(move |emu| {
+            let snes = &emu.snes;
+            let pc = snes.cpu.pc24();
+            let mut addr = match p.address {
+                Some(a) => a.u32()? & 0xFF_FFFF,
+                None => pc,
+            };
+            let (mut m8, mut x8) = (width8(p.m, snes.cpu.m8())?, width8(p.x, snes.cpu.x8())?);
+            let count = p.count.unwrap_or(16).clamp(1, 256);
+            let mut out = String::new();
+            for _ in 0..count {
+                let d = Decoded::decode(addr, m8, x8, |a| snes.bus.peek(a));
+                let bytes: Vec<String> = d.bytes[..usize::from(d.len)].iter().map(|b| format!("{b:02X}")).collect();
+                let mark = if addr == pc { '>' } else { ' ' };
+                let _ = writeln!(
+                    out,
+                    "{mark}{:02X}:{:04X}  {:<12}{}",
+                    addr >> 16,
+                    addr & 0xFFFF,
+                    bytes.join(" "),
+                    d.text(addr)
+                );
+                (m8, x8) = d.widths_after();
+                addr = addr & 0xFF_0000 | (addr + u32::from(d.len)) & 0xFFFF;
+            }
+            Ok(Value::String(out))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ search & watch
+
+    #[tool(
+        description = "Start a value search: snapshot every candidate address (default: WRAM in the cpu space, all of another space). Narrow it with memsearch_filter."
+    )]
+    async fn memsearch_start(&self, Parameters(p): Parameters<SearchStart>) -> ToolResult {
+        self.emu(move |emu| {
+            let last = (p.space.size(&emu.snes) as u32).saturating_sub(1);
+            let range = match (p.start, p.end) {
+                (None, None) => None,
+                (Some(a), Some(b)) => Some((a.u32()?, b.u32()?)),
+                (Some(a), None) => Some((a.u32()?, last)),
+                (None, Some(b)) => Some((0, b.u32()?)),
+            };
+            let n = emu.search_start(p.space, p.ty, range);
+            Ok(json!({ "candidates": n, "space": p.space, "type": p.ty }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Keep the search candidates matching a comparison against `value` or against the previous snapshot; the current values become the new snapshot."
+    )]
+    async fn memsearch_filter(&self, Parameters(p): Parameters<SearchFilter>) -> ToolResult {
+        self.emu(move |emu| {
+            let value = || p.value.ok_or_else(|| format!("{:?} needs a value", p.op));
+            let filter = match p.op {
+                FilterOp::Eq => Filter::Eq(value()?),
+                FilterOp::Ne => Filter::Ne(value()?),
+                FilterOp::Lt => Filter::Lt(value()?),
+                FilterOp::Gt => Filter::Gt(value()?),
+                FilterOp::Changed => Filter::Changed,
+                FilterOp::Unchanged => Filter::Unchanged,
+                FilterOp::Increased => Filter::Increased,
+                FilterOp::Decreased => Filter::Decreased,
+                FilterOp::IncreasedBy => Filter::IncreasedBy(value()?),
+                FilterOp::DecreasedBy => Filter::DecreasedBy(value()?),
+            };
+            let n = emu.search_filter(filter).msg()?;
+            Ok(json!({ "candidates": n, "results": search_results(emu, p.limit.unwrap_or(20)) }))
+        })
+        .await
+    }
+
+    #[tool(description = "List search candidates with their current and previous values.")]
+    async fn memsearch_results(&self, Parameters(p): Parameters<Limit>) -> ToolResult {
+        self.emu(move |emu| {
+            let s = emu.search.as_ref().ok_or("no search in progress; call memsearch_start")?;
+            Ok(json!({ "candidates": s.count(), "results": search_results(emu, p.limit.unwrap_or(100)) }))
+        })
+        .await
+    }
+
+    #[tool(description = "Add a watched value, optionally frozen (written before every frame).")]
+    async fn watch_add(&self, Parameters(p): Parameters<WatchAdd>) -> ToolResult {
+        self.emu(move |emu| {
+            let addr = p.address.u32()?;
+            if addr as usize >= p.space.size(&emu.snes) {
+                return Err(format!("${addr:06X} is outside the {:?} space", p.space));
+            }
+            let id = emu.add_watch(&p.label, p.space, addr, p.ty, p.freeze);
+            Ok(json!({ "id": id, "watches": watches_json(emu) }))
+        })
+        .await
+    }
+
+    #[tool(description = "List watched values with their current values.")]
+    async fn watch_list(&self) -> ToolResult {
+        self.emu(|emu| Ok(watches_json(emu))).await
+    }
+
+    #[tool(description = "Remove a watched value.")]
+    async fn watch_remove(&self, Parameters(p): Parameters<Id>) -> ToolResult {
+        self.emu(move |emu| {
+            if !emu.remove_watch(p.id) {
+                return Err(format!("no watch #{}", p.id));
+            }
+            Ok(watches_json(emu))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ debugger
+
+    #[tool(
+        description = "Add a breakpoint on a range of the S-CPU's 24-bit addresses. While any breakpoint is enabled, frames run in the interpreter an instruction at a time. A read or write breakpoint (DMA's accesses too) stops after the instruction that made the access (or started the DMA); the stop's v and h are where the picture was at the access."
+    )]
+    async fn breakpoint_add(&self, Parameters(p): Parameters<BreakpointAdd>) -> ToolResult {
+        self.emu(move |emu| {
+            let start = p.address.u32()?;
+            let end = match p.end {
+                Some(e) => e.u32()?,
+                None => start,
+            };
+            if start > 0xFF_FFFF || end > 0xFF_FFFF {
+                return Err("addresses have 24 bits".into());
+            }
+            let id = emu.add_breakpoint(p.kind, start, end, p.condition.as_deref()).msg()?;
+            Ok(json!({ "id": id, "breakpoints": breakpoints_json(emu) }))
+        })
+        .await
+    }
+
+    #[tool(description = "List breakpoints with hit counts.")]
+    async fn breakpoint_list(&self) -> ToolResult {
+        self.emu(|emu| Ok(breakpoints_json(emu))).await
+    }
+
+    #[tool(description = "Remove a breakpoint.")]
+    async fn breakpoint_remove(&self, Parameters(p): Parameters<Id>) -> ToolResult {
+        self.emu(move |emu| {
+            if !emu.remove_breakpoint(p.id).msg()? {
+                return Err(format!("no breakpoint #{}", p.id));
+            }
+            Ok(breakpoints_json(emu))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Instruction trace: per instruction its address, bytes and text, the registers, and the line (V) and master cycle in it (H). Pass enable=N to start recording the last N instructions, enable=0 to stop."
+    )]
+    async fn get_trace(&self, Parameters(p): Parameters<Trace>) -> ToolResult {
+        self.emu(move |emu| {
+            if let Some(n) = p.enable {
+                emu.debugger.set_trace(n.min(1_000_000));
+            }
+            if !emu.debugger.tracing() {
+                return Ok(Value::String("tracing is off; call get_trace with enable=N to start".into()));
+            }
+            let lines = emu.debugger.trace(p.count.unwrap_or(64));
+            if lines.is_empty() {
+                return Ok(Value::String("tracing is on; no instructions recorded yet".into()));
+            }
+            Ok(Value::String(lines.join("\n")))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ input & video
+
+    #[tool(
+        description = "Hold controller buttons (combined with the local keyboard and gamepads) for a number of frames, or until changed. Then use step_frame or resume to let the game see them. A movie being recorded records them; one being played ignores them."
+    )]
+    async fn set_input(&self, Parameters(p): Parameters<SetInput>) -> ToolResult {
+        self.session(move |s| {
+            let port = match p.port.unwrap_or(1) {
+                n @ 1..=2 => usize::from(n - 1),
+                n => return Err(format!("port must be 1 or 2, got {n}")),
+            };
+            let mask = if p.buttons.is_empty() { 0 } else { parse_button_list(&p.buttons.join("+"))? };
+            s.hold_buttons(port, mask, p.frames);
+            Ok(status_json(s)["held_input"].take())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Screenshot of the last completed frame as a PNG image: 256x240 (line 0 is never drawn; games without overscan draw lines 1-224)."
+    )]
+    async fn screenshot(&self, Parameters(p): Parameters<Scale>) -> ToolResult {
+        self.raw(move |s| {
+            let k = scale_arg(p.scale, 1)?;
+            let emu = s.machine().msg()?;
+            let picture = emu.picture();
+            let png = if k == 1 {
+                picture_to_png(&Emulator::video(), picture).msg()?
+            } else {
+                let rgba = Emulator::video().rgba(picture.pixels);
+                let mut img = ok_debug::image::Image::new(picture.width, picture.height);
+                for (i, px) in rgba.chunks_exact(4).enumerate() {
+                    img.put(i as u32 % picture.width, i as u32 / picture.width, [px[0], px[1], px[2]]);
+                }
+                img.scaled(k).to_png().msg()?
+            };
+            Ok(tools::png_result(&png, format!("frame {}", emu.frame_count())))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Render VRAM as tiles, 16 to a row, in the colours of a palette: tiles of 2, 4 or 8 bits from a word address."
+    )]
+    async fn render_tiles(&self, Parameters(p): Parameters<Tiles>) -> ToolResult {
+        self.raw(move |s| {
+            let k = scale_arg(p.scale, 2)?;
+            let bpp = u16::from(p.bpp.unwrap_or(4));
+            let palette = u16::from(p.palette.unwrap_or(0));
+            let colours = match (bpp, palette) {
+                (8, _) => 0,
+                (2 | 4, 0..=7) => palette << bpp,
+                (4, 8..=15) => palette * 16,
+                (2 | 4, _) => return Err(format!("palette {palette} is not one of {bpp}-bit tiles")),
+                _ => return Err(format!("tiles have 2, 4 or 8 bits per dot, not {bpp}")),
+            };
+            let address = p.address.map_or(Ok(0), |a| a.u16())? & 0x7FFF;
+            let count = p.count.unwrap_or(512).clamp(1, 4096);
+            let emu = s.machine().msg()?;
+            let img = views::tiles(&emu.snes, bpp, address, count, colours).scaled(k);
+            Ok(tools::png_result(
+                &img.to_png().msg()?,
+                format!("{count} tiles of {bpp} bits from VRAM ${address:04X}, colours from {colours}"),
+            ))
+        })
+        .await
+    }
+
+    #[tool(description = "Render CGRAM's 256 colours, 16 to a row (row 8 on: the sprites').")]
+    async fn render_palette(&self, Parameters(p): Parameters<Scale>) -> ToolResult {
+        self.raw(move |s| {
+            let k = scale_arg(p.scale, 2)?;
+            let emu = s.machine().msg()?;
+            let img = views::palette(&emu.snes).scaled(k);
+            Ok(tools::png_result(&img.to_png().msg()?, "CGRAM".into()))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ save states
+
+    #[tool(description = "Save the machine state to a file (default: the per-ROM slot used by F5/F8).")]
+    async fn save_state(&self, Parameters(p): Parameters<StateFile>) -> ToolResult {
+        self.session(move |s| {
+            let path = p.path.map(std::path::PathBuf::from).or_else(|| s.state_path()).ok_or("no path given")?;
+            let data = s.machine().msg()?.save_state();
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir).msg()?;
+            }
+            std::fs::write(&path, &data).msg()?;
+            Ok(json!({ "path": path, "bytes": data.len() }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Load a machine state saved by save_state (or the F5 hotkey) for the same ROM. A movie being recorded or played stops."
+    )]
+    async fn load_state(&self, Parameters(p): Parameters<StateFile>) -> ToolResult {
+        self.session(move |s| {
+            let path = p.path.map(std::path::PathBuf::from).or_else(|| s.state_path()).ok_or("no path given")?;
+            let data = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            s.load_state(&data).msg()?;
+            Ok(status_json(s))
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ cheats
+
+    #[tool(
+        description = "Add and enable a cheat: Pro Action Replay (7E0DBE05), Game Genie (DD62-6DAD) or raw (7E0DBE:05, or 7E0DBE:03:05 with the value it must hold). A code for ROM changes what reads at its address see; one for WRAM or SRAM writes its value before every frame. The ROM's cheat list is saved."
+    )]
+    async fn cheat_add(&self, Parameters(p): Parameters<CheatAdd>) -> ToolResult {
+        self.session(move |s| {
+            let emu = s.machine().msg()?;
+            let id = emu.add_cheat(&p.code, &p.description).msg()?;
+            let cheat = emu.cheats().iter().find(|c| c.id == id).map(cheat_json);
+            s.save_cheats().msg()?;
+            Ok(json!(cheat))
+        })
+        .await
+    }
+
+    #[tool(description = "List cheats with their decoded effects.")]
+    async fn cheat_list(&self) -> ToolResult {
+        self.emu(|emu| Ok(emu.cheats().iter().map(cheat_json).collect())).await
+    }
+
+    #[tool(description = "Remove a cheat (the ROM's cheat list is saved).")]
+    async fn cheat_remove(&self, Parameters(p): Parameters<Id>) -> ToolResult {
+        self.session(move |s| {
+            let emu = s.machine().msg()?;
+            if !emu.remove_cheat(p.id).msg()? {
+                return Err(format!("no cheat #{}", p.id));
+            }
+            let list: Value = emu.cheats().iter().map(cheat_json).collect();
+            s.save_cheats().msg()?;
+            Ok(list)
+        })
+        .await
+    }
+
+    #[tool(description = "Enable or disable a cheat (the ROM's cheat list is saved).")]
+    async fn cheat_toggle(&self, Parameters(p): Parameters<CheatToggle>) -> ToolResult {
+        self.session(move |s| {
+            let emu = s.machine().msg()?;
+            if !emu.set_cheat_enabled(p.id, p.enabled).msg()? {
+                return Err(format!("no cheat #{}", p.id));
+            }
+            let list: Value = emu.cheats().iter().map(cheat_json).collect();
+            s.save_cheats().msg()?;
+            Ok(list)
+        })
+        .await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for OksfcServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("ok-emu", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+}

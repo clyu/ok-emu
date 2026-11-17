@@ -10,6 +10,7 @@ use oksfc_core::io::buttons;
 use oksfc_core::ppu::{HEIGHT, WIDTH};
 
 use crate::movie::{self, FrameInput};
+use crate::views::rgb;
 use crate::work::Work;
 use crate::{BreakInfo, Cheat, Config, EmuError, Emulator, RunOutcome};
 
@@ -57,15 +58,6 @@ pub fn parse_buttons(names: &str) -> Result<u16, String> {
         };
     }
     Ok(mask)
-}
-
-/// A BGR555 colour as 8 bits a channel.
-fn rgb(c: u16) -> [u8; 3] {
-    let channel = |shift: u16| {
-        let v = (c >> shift & 0x1F) as u8;
-        v << 3 | v >> 2
-    };
-    [channel(0), channel(5), channel(10)]
 }
 
 impl Machine for Emulator {
@@ -138,7 +130,7 @@ impl Machine for Emulator {
     fn run_frame(&mut self) -> Result<(), Stop> {
         match Emulator::run_frame(self) {
             RunOutcome::Break(b) => Err(Stop::Break(b)),
-            RunOutcome::Frame | RunOutcome::Stepped => Ok(()),
+            _ => Ok(()),
         }
     }
 

@@ -19,6 +19,7 @@ ok-gfx.workspace = true
 ok-mcp.workspace = true
 oksfc-core.workspace = true
 oksfc-emu.workspace = true
+oksfc-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true

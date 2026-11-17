@@ -10,6 +10,8 @@ pub mod engine;
 pub mod machine;
 pub mod memory;
 pub mod movie;
+pub mod session;
+pub mod views;
 pub mod work;
 
 use oksfc_core::Snes;
@@ -25,6 +27,8 @@ pub use engine::{Engine, EngineKind};
 pub use machine::{SnesShared, Stop};
 pub use memory::{MemSearch, MemSpace, Space, Watch};
 pub use ok_debug::{Candidate, Filter, ValueType};
+pub use ok_run::{DisplayInfo, Held, MovieMode, MovieStatus, Outcome};
+pub use session::{Session, SessionExt, Until};
 
 /// What goes wrong.
 #[derive(Debug, Error)]
@@ -50,6 +54,21 @@ pub enum RunOutcome {
     /// A breakpoint stopped it: before the instruction at an exec breakpoint, after the one
     /// that made the access of a read or write breakpoint.
     Break(BreakInfo),
+    /// What a run-until asked for happened.
+    Reached,
+    /// The movie being played has no more frames; nothing ran and execution paused. Input
+    /// comes from the controllers again.
+    MovieEnd,
+}
+
+impl From<Outcome<Stop>> for RunOutcome {
+    fn from(out: Outcome<Stop>) -> Self {
+        match out {
+            Outcome::Frame => RunOutcome::Frame,
+            Outcome::Stopped(Stop::Break(b)) => RunOutcome::Break(b),
+            Outcome::MovieEnd => RunOutcome::MovieEnd,
+        }
+    }
 }
 
 /// How to build a console, besides its cartridge.
@@ -96,6 +115,11 @@ impl Emulator {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Switch engines (compiled code is dropped).
+    pub fn set_engine(&mut self, kind: EngineKind) {
+        self.engine = Engine::new(kind);
     }
 
     /// Run until the picture of a frame is done, or a breakpoint stops it.

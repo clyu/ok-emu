@@ -2,7 +2,8 @@
 //!
 //! The emulator is `oksfc_emu`'s (on `oksfc_core`), which ok-emu's shared code runs as its
 //! machine. This crate makes the core of it that the executable lists ([`CORE`]): the options
-//! and subcommands that are the console's own ([`cli`]) and its part of the window ([`ui`]).
+//! and subcommands that are the console's own ([`cli`]), its part of the window ([`ui`]) and
+//! its MCP tools (`oksfc_mcp`).
 
 pub mod cli;
 pub mod disasm;
@@ -55,8 +56,8 @@ impl Console for Oksfc {
         cli::command(matches)
     }
 
-    fn serve_mcp(_: Handle<Session<Emulator>>, _: Transport, _: Shutdown) -> anyhow::Result<()> {
-        anyhow::bail!("OK-SFC has no MCP tools yet")
+    fn serve_mcp(handle: Handle<Session<Emulator>>, transport: Transport, shutdown: Shutdown) -> anyhow::Result<()> {
+        oksfc_mcp::serve(handle, transport, shutdown)
     }
 }
 
