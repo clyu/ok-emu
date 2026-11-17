@@ -141,7 +141,7 @@ impl Ppu {
         // The sub screen's backdrop is the fixed colour.
         let mut sub = [Dot { z: 0, colour: self.r.coldata, layer: BACKDROP }; WIDTH];
         let math = self.r.cgadsub & 0x3F != 0 && self.r.cgwsel & 0x30 != 0x30;
-        let math_of_sub = math && self.r.cgwsel & 0x02 != 0 && !hires;
+        let math_of_sub = math && self.r.cgwsel & 0x02 != 0;
         let (tm, ts) = (self.r.tm, if hires || math_of_sub { self.r.ts } else { 0 });
         let masks: [Option<[bool; WIDTH]>; 6] = std::array::from_fn(|layer| self.window(layer));
         // Where the windows mask a layer on a screen (TMW, TSW).
@@ -211,39 +211,71 @@ impl Ppu {
         // Colour math, and the main screen's dots made black, where the colour window says.
         let inside = masks[COLOUR_WINDOW].unwrap_or([false; WIDTH]);
         let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
+        let subtract = self.r.cgadsub & 0x80 != 0;
+        // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
+        let sub_dot = |x: usize| if sub[x].layer == BACKDROP { self.cgram[0] } else { sub[x].colour };
+        let mut main_out = [0u16; WIDTH];
+        let mut sub_out = [0u16; WIDTH];
         if clip != 0 || math {
-            for (x, d) in main.iter_mut().enumerate() {
-                let black = region(clip, inside[x]);
-                if black {
-                    d.colour = 0;
-                }
+            // In hi-res, each sub screen dot goes through colour math too, as the main screen
+            // dot before it does: made black with it, and with its colour where that one takes
+            // the sub screen's. So the reference picture of PeterLemon's
+            // HiColor64PerTileRowPseudoHiRes shows each dot as the mean of the two layers' dots
+            // on either side of it, where the demo halves the sum of BG1 on the main screen and
+            // BG2 on the sub screen.
+            let mut before = DotMath::default();
+            for (x, d) in main.iter().enumerate() {
                 let layer_math = match d.layer {
                     OBJ_NO_MATH => false,
                     OBJ => self.r.cgadsub & 0x10 != 0,
                     BACKDROP => self.r.cgadsub & 0x20 != 0,
                     bg => self.r.cgadsub & 1 << bg != 0,
                 };
-                if !math || !layer_math || region(no_math, inside[x]) || true_hires {
-                    continue;
-                }
+                let black = region(clip, inside[x]);
                 // The sub screen's dot, or the fixed colour; a sub screen with nothing there
                 // gives the fixed colour, not halved.
-                let (operand, halve) =
-                    if math_of_sub { (sub[x].colour, sub[x].layer != BACKDROP) } else { (self.r.coldata, true) };
-                let halve = halve && self.r.cgadsub & 0x40 != 0 && !black;
-                d.colour = colour_math(d.colour, operand, self.r.cgadsub & 0x80 != 0, halve);
+                let transparent = sub[x].layer == BACKDROP;
+                let m = DotMath {
+                    on: math && layer_math && !region(no_math, inside[x]),
+                    black,
+                    of_sub: math_of_sub && !transparent,
+                    halve: self.r.cgadsub & 0x40 != 0 && !(math_of_sub && transparent) && !black,
+                    colour: d.colour,
+                };
+                if hires {
+                    let s = if before.black { 0 } else { sub_dot(x) };
+                    sub_out[x] = if before.on {
+                        let operand = if before.of_sub { before.colour } else { self.r.coldata };
+                        colour_math(s, operand, subtract, before.halve)
+                    } else {
+                        s
+                    };
+                }
+                let colour = if black { 0 } else { d.colour };
+                main_out[x] = if m.on {
+                    let operand = if m.of_sub { sub[x].colour } else { self.r.coldata };
+                    colour_math(colour, operand, subtract, m.halve)
+                } else {
+                    colour
+                };
+                before = m;
+            }
+        } else {
+            for x in 0..WIDTH {
+                main_out[x] = main[x].colour;
+                sub_out[x] = sub_dot(x);
             }
         }
         let scale = brightness_table(self.r.inidisp & 0x0F);
         let out = &mut self.lines[row * LINE_STRIDE..(row + 1) * LINE_STRIDE];
         if hires {
-            for (x, (m, s)) in main.iter().zip(&sub).enumerate() {
-                out[2 * x] = apply_brightness(s.colour, &scale);
-                out[2 * x + 1] = apply_brightness(m.colour, &scale);
+            for (x, (m, s)) in main_out.iter().zip(&sub_out).enumerate() {
+                out[2 * x] = apply_brightness(*s, &scale);
+                out[2 * x + 1] = apply_brightness(*m, &scale);
             }
         } else {
-            for (o, d) in out.iter_mut().zip(&main) {
-                *o = apply_brightness(d.colour, &scale);
+            for (o, &c) in out.iter_mut().zip(&main_out) {
+                *o = apply_brightness(c, &scale);
             }
         }
         self.line_hires[row] = hires;
@@ -625,6 +657,20 @@ fn merge(screen: &mut [Dot; WIDTH], dot: impl Fn(usize) -> u32, z: [u8; 2], laye
 
 /// Where a region setting of CGWSEL (bits 6-7, bits 4-5) holds, `inside` the colour window
 /// or not: 0 nowhere, 1 outside, 2 inside, 3 everywhere.
+/// What colour math does to a main screen dot.
+#[derive(Debug, Clone, Copy, Default)]
+struct DotMath {
+    /// It takes part in colour math.
+    on: bool,
+    /// The colour window makes it black.
+    black: bool,
+    /// The other operand is the sub screen's dot, not the fixed colour.
+    of_sub: bool,
+    halve: bool,
+    /// Its colour.
+    colour: u16,
+}
+
 fn region(setting: u8, inside: bool) -> bool {
     match setting & 3 {
         0 => false,
@@ -901,15 +947,17 @@ mod tests {
         tile4(&mut p, 0, 2, |_, x| x as u8 + 1);
         tile4(&mut p, 0, 3, |_, _| 9);
         p.vram[0x1000] = 2;
-        for c in 0..16 {
+        for c in 1..16 {
             p.cgram[c] = c as u16;
         }
+        p.cgram[0] = 0x7C00;
         p.render_line(1);
         p.finish_frame(225);
         let (picture, width, height) = p.picture();
         assert_eq!((width, height), (512, 240));
+        // Where the sub screen has nothing, colour 0, not the fixed colour.
         let row = &picture[512..512 + 12];
-        assert_eq!(row, [0x0421, 2, 0x0421, 4, 0x0421, 6, 0x0421, 8, 0x0421, 9, 0x0421, 9], "sub, main, ...");
+        assert_eq!(row, [0x7C00, 2, 0x7C00, 4, 0x7C00, 6, 0x7C00, 8, 0x7C00, 9, 0x7C00, 9], "sub, main, ...");
         // BG1 on the sub screen too; a low-res line in the frame is doubled.
         p.r.ts = 0x01;
         p.render_line(1);
@@ -919,6 +967,38 @@ mod tests {
         let picture = p.picture().0;
         assert_eq!(&picture[512..512 + 4], [1, 2, 3, 4]);
         assert_eq!(picture[1024], picture[1025], "line 2 is low-res");
+    }
+
+    #[test]
+    fn hi_res_colour_math_blends_each_dot_with_the_one_before() {
+        // Pseudo hi-res: BG1 (dot x of colour x % 8 + 1) on the main screen, BG2 (colour 10)
+        // on the sub screen, the sum of the two halved: each main screen dot with the sub
+        // screen's dot before it, each sub screen dot with the main screen's before it.
+        let mut p = striped();
+        p.r.setini = 0x08;
+        (p.r.ts, p.r.bgsc[1]) = (0x02, 0x14);
+        tile4(&mut p, 0, 2, |_, _| 10);
+        for t in 0..32 {
+            p.vram[0x1400 + t] = 2;
+        }
+        p.cgram[10] = 10;
+        (p.r.cgwsel, p.r.cgadsub) = (0x02, 0x41);
+        p.render_line(1);
+        p.finish_frame(225);
+        let row = |p: &Ppu| p.picture().0[512..512 + 8].to_vec();
+        // (1 + 10) / 2, (10 + 1) / 2, (2 + 10) / 2, ...
+        assert_eq!(row(&p), [10, 5, 5, 6, 6, 6, 6, 7]);
+        // The main screen black: the sub screen's colour added, not halved; and the sub
+        // screen's dots black, with the main screen's colour added.
+        p.r.cgwsel = 0xC2;
+        p.render_line(1);
+        p.finish_frame(225);
+        assert_eq!(row(&p), [10, 10, 1, 10, 2, 10, 3, 10]);
+        // Without colour math, each screen's own dots.
+        (p.r.cgwsel, p.r.cgadsub) = (0x02, 0x40);
+        p.render_line(1);
+        p.finish_frame(225);
+        assert_eq!(row(&p), [10, 1, 10, 2, 10, 3, 10, 4]);
     }
 
     #[test]
