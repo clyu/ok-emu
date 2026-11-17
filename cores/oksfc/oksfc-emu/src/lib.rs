@@ -1,11 +1,13 @@
 //! OK-SFC as the machine that ok-emu's shared code runs ([`machine`]): [`Emulator`] owns a
 //! console and the engine that runs its S-CPU, powers it on again with its cartridge, and
-//! adds a debugger ([`debug`]). While breakpoints or a trace are on, frames run an
-//! instruction at a time in the interpreter; otherwise on the engine at full speed.
+//! adds a debugger ([`debug`]) and the reading, writing, searching and watching of its
+//! memories ([`memory`]). While breakpoints or a trace are on, frames run an instruction at
+//! a time in the interpreter; otherwise on the engine at full speed.
 
 pub mod debug;
 pub mod engine;
 pub mod machine;
+pub mod memory;
 pub mod movie;
 pub mod work;
 
@@ -18,6 +20,8 @@ use thiserror::Error;
 pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger};
 pub use engine::{Engine, EngineKind};
 pub use machine::{SnesShared, Stop};
+pub use memory::{MemSearch, MemSpace, Space, Watch};
+pub use ok_debug::{Candidate, Filter, ValueType};
 
 /// What goes wrong.
 #[derive(Debug, Error)]
@@ -59,6 +63,9 @@ pub struct Emulator {
     pub snes: Snes,
     engine: Engine,
     pub debugger: Debugger,
+    pub search: Option<MemSearch>,
+    watches: Vec<Watch>,
+    next_id: u32,
     /// What a power cycle builds the console from again.
     cart: Cartridge,
     region: Option<Region>,
@@ -70,6 +77,9 @@ impl Emulator {
             snes: Snes::new(&cart, config.region)?,
             engine: Engine::new(config.engine),
             debugger: Debugger::default(),
+            search: None,
+            watches: Vec::new(),
+            next_id: 0,
             cart,
             region: config.region,
         })
@@ -85,6 +95,7 @@ impl Emulator {
 
     /// Run until the picture of a frame is done, or a breakpoint stops it.
     pub fn run_frame(&mut self) -> RunOutcome {
+        self.apply_freezes();
         if self.debugger.active() {
             return self.run_debug(None);
         }
@@ -175,6 +186,86 @@ impl Emulator {
         self.engine.flush();
         Ok(())
     }
+
+    // ------------------------------------------------------------------ memory
+
+    /// Check that `len` bytes from `addr` lie in `space`.
+    fn check_range(&self, space: MemSpace, addr: u32, len: usize) -> Result<(), EmuError> {
+        let size = space.size(&self.snes);
+        if addr as usize + len > size {
+            return Err(EmuError::Invalid(format!("the range exceeds the {size}-byte {space:?} space")));
+        }
+        Ok(())
+    }
+
+    pub fn read_memory(&self, space: MemSpace, addr: u32, len: usize) -> Result<Vec<u8>, EmuError> {
+        self.check_range(space, addr, len)?;
+        Ok((0..len).map(|i| memory::peek(&self.snes, space, addr as usize + i)).collect())
+    }
+
+    pub fn write_memory(&mut self, space: MemSpace, addr: u32, data: &[u8]) -> Result<(), EmuError> {
+        self.check_range(space, addr, data.len())?;
+        let mut code_changed = false;
+        for (i, &b) in data.iter().enumerate() {
+            code_changed |= memory::poke(&mut self.snes, space, addr as usize + i, b);
+        }
+        if code_changed {
+            self.engine.flush();
+        }
+        Ok(())
+    }
+
+    /// Start a search of the values of type `ty` in `space`, over `range` or the space's
+    /// usual one ([`memory::search_ranges`]); how many candidates it has.
+    pub fn search_start(&mut self, space: MemSpace, ty: ValueType, range: Option<(u32, u32)>) -> usize {
+        let ranges = range.map_or_else(|| memory::search_ranges(&self.snes, space), |r| vec![r]);
+        let s = MemSearch::start(space, &Space(&self.snes, space), ty, &ranges);
+        let n = s.count();
+        self.search = Some(s);
+        n
+    }
+
+    pub fn search_filter(&mut self, filter: Filter) -> Result<usize, EmuError> {
+        let s = self.search.as_mut().ok_or_else(|| EmuError::Invalid("no search in progress".into()))?;
+        s.filter(&Space(&self.snes, s.space), filter);
+        Ok(s.count())
+    }
+
+    /// Up to `limit` candidates of the search, with their values now and at the last step.
+    pub fn search_results(&self, limit: usize) -> Vec<Candidate> {
+        self.search.as_ref().map_or_else(Vec::new, |s| s.results(&Space(&self.snes, s.space), limit))
+    }
+
+    /// Watch a value; with `freeze`, write it there before every frame.
+    pub fn add_watch(&mut self, label: &str, space: MemSpace, addr: u32, ty: ValueType, freeze: Option<i64>) -> u32 {
+        self.next_id += 1;
+        self.watches.push(Watch { id: self.next_id, label: label.into(), space, addr, ty, freeze });
+        self.next_id
+    }
+
+    pub fn remove_watch(&mut self, id: u32) -> bool {
+        let n = self.watches.len();
+        self.watches.retain(|w| w.id != id);
+        n != self.watches.len()
+    }
+
+    /// The watches with their values now.
+    pub fn watches(&self) -> Vec<(Watch, i64)> {
+        self.watches.iter().map(|w| (w.clone(), w.ty.read(&Space(&self.snes, w.space), w.addr as usize))).collect()
+    }
+
+    /// Write the frozen values again; before every frame.
+    fn apply_freezes(&mut self) {
+        for w in &self.watches {
+            if let Some(v) = w.freeze {
+                for (i, b) in w.ty.encode(v).into_iter().enumerate() {
+                    memory::poke(&mut self.snes, w.space, w.addr as usize + i, b);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the console
 
     /// Press the reset button.
     pub fn reset(&mut self) {

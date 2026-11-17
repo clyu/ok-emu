@@ -1262,6 +1262,7 @@ dependencies = [
  "ok-debug",
  "ok-run",
  "oksfc-core",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror",
