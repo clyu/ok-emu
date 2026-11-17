@@ -1,4 +1,4 @@
-//! Virtual-memory primitives used by the fastmem arena and the JIT code cache.
+//! Virtual-memory primitives for the cores' fastmem arenas and JIT code caches.
 //!
 //! * [`SharedMemory`]: an anonymous shared memory object (Linux: `memfd`) that can be mapped
 //!   at several places at once, so mirrors and dual RW/RX views are coherent by construction.
@@ -36,7 +36,7 @@ mod tests {
     #[test]
     fn double_mapping_is_coherent() {
         let ps = page_size();
-        let mem = SharedMemory::new("okfc-test", ps).unwrap();
+        let mem = SharedMemory::new("ok-vmem-test", ps).unwrap();
         let res = Reservation::new(4 * ps).unwrap();
         res.map_shared(0, &mem, 0, ps, Prot::ReadWrite).unwrap();
         res.map_shared(2 * ps, &mem, 0, ps, Prot::Read).unwrap();
@@ -56,7 +56,7 @@ mod tests {
     #[test]
     fn misaligned_requests_are_rejected() {
         let ps = page_size();
-        let mem = SharedMemory::new("okfc-test", ps).unwrap();
+        let mem = SharedMemory::new("ok-vmem-test", ps).unwrap();
         let res = Reservation::new(2 * ps).unwrap();
         assert!(res.map_shared(1, &mem, 0, ps, Prot::Read).is_err());
         assert!(res.map_shared(0, &mem, 0, 3 * ps, Prot::Read).is_err());

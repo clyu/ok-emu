@@ -4,7 +4,7 @@
 
 use std::io;
 
-use okfc_core::host::vmem::{Mapping, Prot, SharedMemory, page_size};
+use ok_vmem::{Mapping, Prot, SharedMemory, page_size};
 
 #[derive(Debug)]
 pub struct CodeMemory {

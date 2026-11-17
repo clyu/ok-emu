@@ -12,14 +12,12 @@ publish.workspace = true
 counters = []
 
 [dependencies]
+ok-vmem.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 sha1_smol.workspace = true
 serde.workspace = true
 postcard.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [lints]
 workspace = true

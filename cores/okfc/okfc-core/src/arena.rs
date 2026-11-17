@@ -36,7 +36,7 @@
 
 use std::io;
 
-use crate::host::vmem::{Mapping, Prot, Reservation, SharedMemory, page_size};
+use ok_vmem::{Mapping, Prot, Reservation, SharedMemory, page_size};
 
 /// log2 of the guest page size.
 pub const GUEST_PAGE_SHIFT: u32 = 11;

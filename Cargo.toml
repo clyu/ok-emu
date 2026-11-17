@@ -7,6 +7,7 @@ members = [
     "crates/ok-gfx",
     "crates/ok-mcp",
     "crates/ok-run",
+    "crates/ok-vmem",
     "crates/ok-emu",
     "cores/okfc/okfc-core",
     "cores/okfc/okfc-jit",
@@ -30,6 +31,7 @@ ok-ui-sdl = { path = "crates/ok-ui-sdl" }
 ok-gfx = { path = "crates/ok-gfx" }
 ok-mcp = { path = "crates/ok-mcp" }
 ok-run = { path = "crates/ok-run" }
+ok-vmem = { path = "crates/ok-vmem" }
 okfc-core = { path = "cores/okfc/okfc-core" }
 okfc-jit = { path = "cores/okfc/okfc-jit" }
 okfc-emu = { path = "cores/okfc/okfc-emu" }

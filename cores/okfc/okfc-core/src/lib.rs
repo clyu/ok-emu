@@ -10,7 +10,6 @@ pub mod cart;
 pub mod clock;
 pub mod counters;
 pub mod cpu;
-pub mod host;
 pub mod input;
 pub mod mapper;
 pub mod palette;

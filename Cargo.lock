@@ -1119,6 +1119,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok-vmem"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "okfc"
 version = "0.1.0"
 dependencies = [
@@ -1141,7 +1148,7 @@ dependencies = [
 name = "okfc-core"
 version = "0.1.0"
 dependencies = [
- "libc",
+ "ok-vmem",
  "postcard",
  "serde",
  "sha1_smol",
@@ -1172,6 +1179,7 @@ dependencies = [
  "dynasmrt",
  "iced-x86",
  "libc",
+ "ok-vmem",
  "okfc-core",
  "proptest",
  "thiserror",
