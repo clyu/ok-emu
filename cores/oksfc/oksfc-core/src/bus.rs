@@ -15,6 +15,7 @@ use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
+use crate::ppu::Ppu;
 
 /// Master cycles of an access, by region.
 pub const FAST: u64 = 6;
@@ -51,8 +52,10 @@ pub struct SysBus {
     pub line_cycles: u64,
     /// The field bit, which flips every frame.
     pub field: bool,
-    /// Interlaced video (the PPU's SETINI).
+    /// Interlaced video: the PPU's SETINI as the frame started.
     pub interlace: bool,
+    /// Vertical blanking: from the line after the picture's last to the end of the frame.
+    pub vblank: bool,
     /// Frames finished since power-on.
     pub frame: u64,
     /// The last line of the picture is done: a frame ends.
@@ -71,6 +74,7 @@ pub struct SysBus {
     /// The S-SMP, which runs behind the S-CPU until an access to the ports between them
     /// (or the end of a frame) has it catch up.
     pub apu: Apu,
+    pub ppu: Ppu,
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
     pub hdma_enable: u8,
@@ -115,6 +119,7 @@ impl SysBus {
             line_cycles: timing.line_cycles(0, false, false),
             field: false,
             interlace: false,
+            vblank: false,
             frame: 0,
             frame_done: false,
             mdr: 0,
@@ -124,6 +129,7 @@ impl SysBus {
             pads: [0; 2],
             dma: [Channel::default(); 8],
             apu: Apu::new(),
+            ppu: Ppu::new(region == VideoRegion::Pal),
             dma_pending: 0,
             hdma_enable: 0,
             hdma_init_due: false,
@@ -162,7 +168,7 @@ impl SysBus {
 
     /// The line on which vblank starts: 225, or 240 with the PPU's overscan.
     pub fn vblank_line(&self) -> u16 {
-        225
+        self.ppu.vblank_line()
     }
 
     /// Master cycles since the line started.
@@ -280,7 +286,14 @@ impl SysBus {
             self.v = 0;
             self.field = !self.field;
         }
-        if self.v == self.vblank_line() {
+        if self.v == 0 {
+            self.vblank = false;
+            self.interlace = self.ppu.interlace();
+        }
+        // Overscan set after vblank started at line 225 does not start it again at 240.
+        if !self.vblank && self.v == self.vblank_line() {
+            self.vblank = true;
+            self.ppu.vblank();
             self.frame += 1;
             self.frame_done = true;
             self.nmi_set = self.line_start + NMI_AT;
@@ -290,7 +303,7 @@ impl SysBus {
             self.nmi_clear = self.line_start + NMI_AT;
             self.hdma_init = self.line_start + HDMA_INIT_AT;
         }
-        if self.v < self.vblank_line() {
+        if !self.vblank {
             self.hdma_line = self.line_start + HDMA_AT;
         }
         self.line_cycles = self.timing.line_cycles(self.v, self.interlace, self.field);
@@ -319,10 +332,9 @@ impl SysBus {
     /// $4212: vblank (bit 7), hblank (bit 6) and the automatic controller read (bit 0).
     fn hvbjoy(&self) -> u8 {
         let h = self.hcycle();
-        let vblank = self.v >= self.vblank_line();
         // Hblank from dot 274 to dot 1.
         let hblank = !(4..1096).contains(&h);
-        u8::from(vblank) << 7 | u8::from(hblank) << 6 | u8::from(self.io.joy_busy)
+        u8::from(self.vblank) << 7 | u8::from(hblank) << 6 | u8::from(self.io.joy_busy)
     }
 
     // ------------------------------------------------------------------ the bus
@@ -430,7 +442,13 @@ impl SysBus {
                     }
                     self.reschedule_irq();
                 }
-                0x4201 => self.io.wrio = value,
+                0x4201 => {
+                    // The I/O port's bit 7 is the PPU's latch input: going low latches.
+                    if self.io.wrio & 0x80 != 0 && value & 0x80 == 0 {
+                        self.latch_counters();
+                    }
+                    self.io.wrio = value;
+                }
                 0x4202 => self.io.wrmpya = value,
                 0x4203 => self.io.start_multiply(value),
                 0x4204 => self.io.wrdiva = (self.io.wrdiva & 0xFF00) | u16::from(value),
@@ -468,9 +486,22 @@ impl SysBus {
         self.apu.run_until(target);
     }
 
+    /// The PPU latches its H and V counters at the current dot.
+    fn latch_counters(&mut self) {
+        self.ppu.latch_counters(self.v, self.hcycle(), self.line_cycles);
+    }
+
     /// Read B-bus register $21xx.
     pub fn b_read(&mut self, b: u8) -> u8 {
         match b {
+            0x37 => {
+                // Only while the I/O port's bit 7, the PPU's latch input, is high.
+                if self.io.wrio & 0x80 != 0 {
+                    self.latch_counters();
+                }
+                self.mdr
+            }
+            0x00..=0x3F => self.ppu.read(b, self.field).unwrap_or(self.mdr),
             0x40..=0x7F => {
                 self.sync_apu();
                 self.apu.cpu_read(usize::from(b & 3))
@@ -487,6 +518,7 @@ impl SysBus {
     /// Write B-bus register $21xx.
     pub fn b_write(&mut self, b: u8, value: u8) {
         match b {
+            0x00..=0x33 => self.ppu.write(b, value, self.vblank),
             0x40..=0x7F => {
                 self.sync_apu();
                 self.apu.cpu_write(usize::from(b & 3), value);
@@ -1082,6 +1114,67 @@ mod tests {
         bus.write(0x2142, 0x77);
         until_port(&mut bus, 2, 0x77);
         assert_eq!(bus.apu.mem.ram[0x0300], 0x8F, "the code is in RAM");
+    }
+
+    #[test]
+    fn the_counters_latch_on_reading_2137_and_on_the_io_port() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // Past the line's DRAM refresh.
+        idle_until(&mut bus, |b| b.v == 100 && b.hcycle() > 600);
+        let h = bus.hcycle();
+        bus.read(0x2137);
+        // The B-bus takes 6 master cycles, and reads 4 before the end.
+        let dot = Ppu::dot(h + 2, 1364);
+        let pair = |bus: &mut SysBus, reg| u16::from_le_bytes([bus.read(reg), bus.read(reg) & 1]);
+        assert_eq!((pair(&mut bus, 0x213C), pair(&mut bus, 0x213D)), (dot, 100));
+        assert_eq!(bus.read(0x213F) & 0x40, 0x40, "latched");
+        assert_eq!(bus.read(0x213F) & 0x40, 0, "reading $213F clears the flag");
+        // The I/O port going low latches; while it is low, $2137 does not.
+        idle_until(&mut bus, |b| b.v == 120);
+        bus.write(0x4201, 0x7F);
+        assert_eq!(bus.read(0x213F) & 0x40, 0x40);
+        assert_eq!((bus.read(0x213D), bus.read(0x213D) & 1), (120, 0));
+        idle_until(&mut bus, |b| b.v == 121);
+        bus.read(0x2137);
+        bus.write(0x4201, 0x00);
+        assert_eq!(bus.read(0x213F) & 0x40, 0);
+    }
+
+    #[test]
+    fn vram_takes_writes_only_in_vblank_or_forced_blank() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        let store = |bus: &mut SysBus, word: u16| {
+            for (reg, v) in
+                [(0x2115, 0x80), (0x2116, 0x00), (0x2117, 0x20), (0x2118, word as u8), (0x2119, (word >> 8) as u8)]
+            {
+                bus.write(reg, v);
+            }
+        };
+        store(&mut bus, 0x1111);
+        assert_eq!(bus.ppu.vram[0x2000], 0x1111, "forced blank since power-on");
+        bus.write(0x2100, 0x0F);
+        idle_until(&mut bus, |b| b.v == 10);
+        store(&mut bus, 0x2222);
+        assert_eq!(bus.ppu.vram[0x2000], 0x1111, "the picture is being drawn");
+        idle_until(&mut bus, |b| b.vblank);
+        store(&mut bus, 0x3333);
+        assert_eq!(bus.ppu.vram[0x2000], 0x3333);
+    }
+
+    #[test]
+    fn overscan_starts_vblank_at_line_240_once_a_frame() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Pal).unwrap();
+        assert_eq!(bus.read(0x213F) & 0x10, 0x10, "a PAL console");
+        bus.write(0x2133, 0x04);
+        idle_until(&mut bus, |b| b.frame_done);
+        assert_eq!(bus.v, 240);
+        bus.write(0x2133, 0x00);
+        idle_until(&mut bus, |b| b.v == 230);
+        bus.write(0x2133, 0x04);
+        let frame = bus.frame;
+        idle_until(&mut bus, |b| b.v == 1);
+        assert_eq!(bus.frame, frame, "vblank started at 225");
+        assert!(!bus.vblank);
     }
 
     #[test]
