@@ -83,6 +83,8 @@ pub fn run<M: Machine>(session: &mut Session<M>, opts: &HeadlessOptions<M::Input
         }
         None => None,
     };
+    // A core builds its palette anew each time.
+    let video = M::video();
     let mut hashes = opts.hash.then(FrameHashes::new);
     session.machine()?.take_audio();
     let t0 = std::time::Instant::now();
@@ -108,7 +110,7 @@ pub fn run<M: Machine>(session: &mut Session<M>, opts: &HeadlessOptions<M::Input
             w.write(&audio)?;
         }
         if let Some(h) = hashes.as_mut() {
-            h.add_frame(machine.picture(), &audio);
+            h.add_frame(&video, machine.picture(), &audio);
         }
     }
     let secs = t0.elapsed().as_secs_f64();
@@ -123,7 +125,7 @@ pub fn run<M: Machine>(session: &mut Session<M>, opts: &HeadlessOptions<M::Input
         w.finish()?;
     }
     if let Some(path) = &opts.screenshot {
-        let png = media::picture_to_png(&M::video(), session.machine()?.picture())?;
+        let png = media::picture_to_png(&video, session.machine()?.picture())?;
         std::fs::write(path, png).with_context(|| format!("cannot write {}", path.display()))?;
     }
     if let Some(h) = hashes {

@@ -82,7 +82,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 |_, instance| window.create_vulkan_surface(instance.handle()),
                 w,
                 h,
-                Source { width: video.width, height: video.height },
+                Source { width: video.width, height: video.height, max_scale: video.max_scale },
                 opts.renderer,
             )?;
             tracing::info!(device = renderer.device_name(), "renderer ready");
@@ -114,6 +114,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
 
             let pixels = (video.width * video.height) as usize;
             Ok(Box::new(WindowApp::<C> {
+                size: (video.width, video.height),
                 renderer,
                 present_mode,
                 shared,
@@ -141,8 +142,9 @@ struct WindowApp<C: Console> {
     /// The emulation thread, until it was stopped.
     emu: Option<std::thread::JoinHandle<()>>,
     ui: C::Ui,
-    /// The newest picture.
+    /// The newest picture, and its size.
     frame: Vec<u16>,
+    size: (u32, u32),
     /// The picture with what the core draws over it.
     overlaid: Vec<u16>,
     seq: u64,
@@ -223,20 +225,24 @@ impl<C: Console> App for WindowApp<C> {
         {
             let slot = self.shared.frame.lock().unwrap();
             if slot.seq != self.seq {
-                self.frame.copy_from_slice(&slot.pixels);
+                self.frame.clear();
+                self.frame.extend_from_slice(&slot.pixels);
+                self.size = (slot.width, slot.height);
                 self.seq = slot.seq;
                 self.redraw.set(true);
             }
         }
         let flow = if self.redraw.get() {
+            let (w, h) = self.size;
             let picture = if self.ui.overlay() {
-                self.overlaid.copy_from_slice(&self.frame);
-                self.ui.draw(&mut self.overlaid);
+                self.overlaid.clear();
+                self.overlaid.extend_from_slice(&self.frame);
+                self.ui.draw(&mut self.overlaid, w, h);
                 &self.overlaid
             } else {
                 &self.frame
             };
-            self.renderer.draw(picture).context("rendering failed")?;
+            self.renderer.draw(picture, w, h).context("rendering failed")?;
             self.redraw.set(false);
             if self.renderer.present_mode() != self.present_mode {
                 self.present_mode = self.renderer.present_mode();

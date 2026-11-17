@@ -1,6 +1,8 @@
 //! Hashes of the picture and audio of every frame of a run (`ok-emu run --headless --hash`):
 //! builds that give the same ones emulated the run alike, as the engines of a core must.
 
+use ok_api::{Picture, Video};
+
 /// The video and audio hashes of a run.
 #[derive(Debug, Clone)]
 pub struct FrameHashes {
@@ -20,11 +22,16 @@ impl FrameHashes {
     }
 
     /// Add a frame's picture and audio. The number of samples goes in too, so samples that
-    /// move to another frame change the hash.
-    pub fn add_frame(&mut self, picture: &[u16], samples: &[f32]) {
+    /// move to another frame change the hash; and the picture's size, if it is not the usual
+    /// one of `video`, so that the same pixels in lines of another length do too.
+    pub fn add_frame(&mut self, video: &Video, picture: Picture<'_>, samples: &[f32]) {
+        if !video.is_usual(picture) {
+            // Four words, which keep the pixels' groups on the lanes they have.
+            self.video.add(&[u64::from(picture.width), u64::from(picture.height), 0, 0]);
+        }
         // Four pixels to a word, the first in the low bits.
         let word = |px: &[u16]| px.iter().rev().fold(0, |w, &px| w << 16 | u64::from(px));
-        let (groups, rest) = picture.as_chunks::<16>();
+        let (groups, rest) = picture.pixels.as_chunks::<16>();
         self.video.add_groups(groups.iter().map(|g| [word(&g[..4]), word(&g[4..8]), word(&g[8..12]), word(&g[12..])]));
         self.video.add(&rest.chunks(4).map(word).collect::<Vec<_>>());
         self.audio.add(&[samples.len() as u64]);
@@ -128,6 +135,25 @@ mod tests {
         let mut swapped = base.clone();
         swapped.swap(10, 11);
         assert_ne!(hash(&swapped), reference);
+    }
+
+    /// The same pixels in lines of another length are another picture, and a picture of the
+    /// usual size hashes as its pixels alone.
+    #[test]
+    fn a_picture_of_another_size_hashes_apart() {
+        let video = Video { width: 8, height: 2, max_scale: [2, 2], palette: Vec::new() };
+        let px: Vec<u16> = (0..32).collect();
+        let hash = |w: u32, h: u32| {
+            let mut f = FrameHashes::new();
+            f.add_frame(&video, Picture { pixels: &px[..(w * h) as usize], width: w, height: h }, &[]);
+            f.finish().0
+        };
+        assert_ne!(hash(16, 2), hash(8, 4));
+        let mut words = WordHash::new();
+        words.add(
+            &px[..16].chunks(4).map(|c| c.iter().rev().fold(0, |w, &p| w << 16 | u64::from(p))).collect::<Vec<_>>(),
+        );
+        assert_eq!(hash(8, 2), words.finish());
     }
 
     /// Adding the words in parts gives the hash of the whole.

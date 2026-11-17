@@ -124,8 +124,8 @@ pub trait Machine: Sized + Send + 'static {
     /// Run to the end of the frame, or until something stops it.
     fn run_frame(&mut self) -> Result<(), Self::Stop>;
 
-    /// The last finished frame: [`Video::width`]×[`Video::height`] pixels, line by line.
-    fn picture(&self) -> &[u16];
+    /// The last finished frame.
+    fn picture(&self) -> Picture<'_>;
 
     /// The audio produced since the last call.
     fn take_audio(&mut self) -> Vec<f32>;
@@ -230,13 +230,43 @@ pub enum Pressed<I, E> {
 /// The pictures of a core's machines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Video {
+    /// The size of a picture, in pixels of the console's usual shape (see [`Picture`]).
     pub width: u32,
     pub height: u32,
+    /// How many times as many columns and lines a picture can have at most: `[1, 1]` for a
+    /// console whose pictures keep the size above.
+    pub max_scale: [u32; 2],
     /// The colour of every value that a pixel can have, from 0 on.
     pub palette: Vec<[u8; 3]>,
 }
 
+/// A picture of a machine: `width`×`height` pixels, line by line. Its size is that of
+/// [`Video`] with the columns and the lines each repeated a whole number of times, up to
+/// [`Video::max_scale`]: a console that draws some frames with twice as many pixels to a line,
+/// or interlaced with twice as many lines, gives those frames that size, and its others the
+/// usual one. What is shown of it ([`Video`]'s part that a view chooses) covers the same part of
+/// the screen either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picture<'a> {
+    pub pixels: &'a [u16],
+    pub width: u32,
+    pub height: u32,
+}
+
 impl Video {
+    /// Whether `picture` has the usual size.
+    pub fn is_usual(&self, picture: Picture<'_>) -> bool {
+        (picture.width, picture.height) == (self.width, self.height)
+    }
+
+    /// The pixels of a picture of this size, `[columns, lines]` times as many, are allowed.
+    pub fn allows(&self, picture: Picture<'_>) -> bool {
+        let fits = |n: u32, of: u32, max: u32| of > 0 && n.is_multiple_of(of) && (1..=max).contains(&(n / of));
+        fits(picture.width, self.width, self.max_scale[0])
+            && fits(picture.height, self.height, self.max_scale[1])
+            && picture.pixels.len() == (picture.width * picture.height) as usize
+    }
+
     /// A picture as RGBA8.
     pub fn rgba(&self, picture: &[u16]) -> Vec<u8> {
         let mut out = Vec::with_capacity(picture.len() * 4);
@@ -281,7 +311,19 @@ mod tests {
 
     #[test]
     fn pixels_without_a_colour_are_black() {
-        let video = Video { width: 2, height: 1, palette: vec![[1, 2, 3]] };
+        let video = Video { width: 2, height: 1, max_scale: [1, 1], palette: vec![[1, 2, 3]] };
         assert_eq!(video.rgba(&[0, 7]), [1, 2, 3, 255, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn pictures_repeat_the_usual_size() {
+        let video = Video { width: 4, height: 2, max_scale: [2, 1], palette: Vec::new() };
+        let px = [0u16; 16];
+        let picture = |w: u32, h: u32| Picture { pixels: &px[..(w * h) as usize], width: w, height: h };
+        assert!(video.allows(picture(4, 2)) && video.is_usual(picture(4, 2)));
+        assert!(video.allows(picture(8, 2)) && !video.is_usual(picture(8, 2)));
+        assert!(!video.allows(picture(6, 2)), "not a whole number of times");
+        assert!(!video.allows(picture(4, 4)), "lines cannot double");
+        assert!(!video.allows(Picture { pixels: &px[..3], width: 4, height: 2 }), "too few pixels");
     }
 }

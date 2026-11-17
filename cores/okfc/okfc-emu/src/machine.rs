@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ok_api::{Machine, Pressed, Video};
+use ok_api::{Machine, Picture, Pressed, Video};
 use okfc_core::cart::Cartridge;
 use okfc_core::input::buttons;
 use okfc_core::mapper::barcode::{self, BarcodeError};
@@ -92,7 +92,12 @@ impl Machine for Emulator {
     }
 
     fn video() -> Video {
-        Video { width: WIDTH as u32, height: HEIGHT as u32, palette: palette::generate(&PaletteParams::default()) }
+        Video {
+            width: WIDTH as u32,
+            height: HEIGHT as u32,
+            max_scale: [1, 1],
+            palette: palette::generate(&PaletteParams::default()),
+        }
     }
 
     fn engine(&self) -> &'static str {
@@ -139,8 +144,8 @@ impl Machine for Emulator {
         }
     }
 
-    fn picture(&self) -> &[u16] {
-        self.nes.frame_buffer()
+    fn picture(&self) -> Picture<'_> {
+        Picture { pixels: self.nes.frame_buffer(), width: WIDTH as u32, height: HEIGHT as u32 }
     }
 
     fn take_audio(&mut self) -> Vec<f32> {

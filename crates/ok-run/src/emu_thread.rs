@@ -55,11 +55,13 @@ impl<M: Machine> std::fmt::Debug for Command<M> {
     }
 }
 
-/// The most recent finished frame.
+/// The most recent finished frame: `width`×`height` pixels (see [`ok_api::Picture`]).
 #[derive(Debug)]
 pub struct FrameSlot {
     pub seq: u64,
     pub pixels: Vec<u16>,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// State shared between the UI and the emulation thread.
@@ -87,7 +89,12 @@ impl<M: Machine> Shared<M> {
         let video = M::video();
         Arc::new(Self {
             input: Mutex::new(M::Input::default()),
-            frame: Mutex::new(FrameSlot { seq: 0, pixels: vec![0; (video.width * video.height) as usize] }),
+            frame: Mutex::new(FrameSlot {
+                seq: 0,
+                pixels: vec![0; (video.width * video.height) as usize],
+                width: video.width,
+                height: video.height,
+            }),
             paused: AtomicBool::new(false),
             running: AtomicBool::new(true),
             frames: AtomicU64::new(0),
@@ -401,8 +408,11 @@ impl<M: Machine> EmuThread<M> {
 
     fn publish_frame(&self) {
         if let Some(machine) = &self.session.machine {
+            let picture = machine.picture();
             let mut slot = self.shared.frame.lock().unwrap();
-            slot.pixels.copy_from_slice(machine.picture());
+            slot.pixels.clear();
+            slot.pixels.extend_from_slice(picture.pixels);
+            (slot.width, slot.height) = (picture.width, picture.height);
             slot.seq += 1;
         }
     }

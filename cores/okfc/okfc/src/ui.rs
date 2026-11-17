@@ -88,7 +88,7 @@ impl CoreUi<Emulator> for NesUi {
         self.barcode.is_open()
     }
 
-    fn draw(&self, picture: &mut [u16]) {
+    fn draw(&self, picture: &mut [u16], _width: u32, _height: u32) {
         self.barcode.draw(picture);
     }
 }

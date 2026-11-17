@@ -22,9 +22,11 @@ struct Params {
     filter_mode: u32,
     // 1 if the target format is sRGB (values must be linearized before the store).
     srgb_target: u32,
-    // Visible part of the source: first column and line, then column and line counts.
+    // Visible part of the frame: first column and line, then column and line counts.
     visible_origin: vec2<f32>,
     visible_size: vec2<f32>,
+    // Size of the frame, which fills the top left of the texture.
+    picture_size: vec2<f32>,
 }
 
 var<immediate> params: Params;
@@ -52,10 +54,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let region = vec2<f32>(0.5) - vec2<f32>(0.5) / scale;
         let center_dist = fract(texel) - vec2<f32>(0.5);
         let f = (center_dist - clamp(center_dist, -region, region)) * scale + vec2<f32>(0.5);
-        let uv = (floor(texel) + f) / source_size;
-        color = textureSample(src, linear_sampler, uv);
+        // The texels around the frame, in a texture larger than it, hold no part of it: clamp
+        // as at the edge of the texture.
+        let at = clamp(floor(texel) + f, vec2<f32>(0.5), params.picture_size - vec2<f32>(0.5));
+        color = textureSample(src, linear_sampler, at / source_size);
     } else {
-        color = textureSample(src, nearest_sampler, texel / source_size);
+        let at = clamp(texel, vec2<f32>(0.0), params.picture_size - vec2<f32>(0.5));
+        color = textureSample(src, nearest_sampler, at / source_size);
     }
     if (params.srgb_target == 1u) {
         color = vec4<f32>(srgb_to_linear(color.rgb), 1.0);

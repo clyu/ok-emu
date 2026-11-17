@@ -93,8 +93,8 @@ pub trait CoreUi<M: Machine>: Default + 'static {
     /// Whether the core draws over the picture now.
     fn overlay(&self) -> bool;
 
-    /// Draw over `picture`, a copy of the machine's.
-    fn draw(&self, picture: &mut [u16]);
+    /// Draw over `picture`, a copy of the machine's of `width`×`height` pixels.
+    fn draw(&self, picture: &mut [u16], width: u32, height: u32);
 }
 
 /// What a [`CoreUi`] can do to the window and the emulation thread.

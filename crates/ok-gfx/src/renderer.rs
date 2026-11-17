@@ -21,7 +21,7 @@ use crate::layout::{Rect, Scale, View, picture_rect};
 
 const FRAMES_IN_FLIGHT: usize = 2;
 /// Size of the present shader's immediate parameters (`Params` in present.wgsl).
-const PUSH_BYTES: usize = 32;
+const PUSH_BYTES: usize = 40;
 /// Entries of the palette: one for every value a pixel can have.
 pub const PALETTE_ENTRIES: usize = 1 << 16;
 
@@ -84,15 +84,33 @@ impl PresentMode {
 /// The pictures a renderer draws: `width`×`height` pixels of 16 bits, each an index into the
 /// palette (see [`Renderer::set_palette`]). A console with up to 16 bits of colour per pixel
 /// fills the palette with its colour space; one with fewer colours than that, with those.
+///
+/// A picture can also have its columns and its lines each a whole number of times as many, up
+/// to `max_scale`, for a console that draws some frames finer than others: the view stays in
+/// the pixels of `width`×`height`, and a finer picture fills the same area of the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Source {
     pub width: u32,
     pub height: u32,
+    /// At most how many times as many columns and lines a picture has.
+    pub max_scale: [u32; 2],
 }
 
 impl Source {
-    fn pixels(self) -> usize {
-        (self.width * self.height) as usize
+    /// Pictures of `width`×`height` pixels, all of them.
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height, max_scale: [1, 1] }
+    }
+
+    /// The size of the largest picture.
+    fn max_size(self) -> (u32, u32) {
+        (self.width * self.max_scale[0], self.height * self.max_scale[1])
+    }
+
+    /// Whether a picture of `width`×`height` pixels is one of the source's.
+    fn allows(self, width: u32, height: u32) -> bool {
+        let fits = |n: u32, of: u32, max: u32| n.is_multiple_of(of) && (1..=max).contains(&(n / of));
+        fits(width, self.width, self.max_scale[0]) && fits(height, self.height, self.max_scale[1])
     }
 }
 
@@ -173,6 +191,8 @@ pub struct Renderer {
     memory_props: vk::PhysicalDeviceMemoryProperties,
     device_name: String,
     source: Source,
+    /// The size of the frame being drawn.
+    picture: (u32, u32),
     config: RendererConfig,
 
     cmd_pool: vk::CommandPool,
@@ -322,6 +342,7 @@ impl Renderer {
             memory_props,
             device_name,
             source,
+            picture: (source.width, source.height),
             config,
             cmd_pool: vk::CommandPool::null(),
             frames: Vec::new(),
@@ -385,9 +406,10 @@ impl Renderer {
         }
     }
 
-    /// Bytes of one frame.
+    /// Bytes of the largest frame.
     fn frame_bytes(&self) -> usize {
-        self.source.pixels() * 2
+        let (w, h) = self.source.max_size();
+        (w * h) as usize * 2
     }
 
     /// Change scaling options.
@@ -510,16 +532,17 @@ impl Renderer {
             }
         }
 
-        // Shared images and buffers.
+        // Shared images and buffers, of the size of the largest frame.
+        let (w, h) = self.source.max_size();
         self.index_image = self.create_image(
-            self.source.width,
-            self.source.height,
+            w,
+            h,
             vk::Format::R16_UINT,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
         )?;
         self.decoded_image = self.create_image(
-            self.source.width,
-            self.source.height,
+            w,
+            h,
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED,
         )?;
@@ -817,9 +840,12 @@ impl Renderer {
 
     // ------------------------------------------------------------------ drawing
 
-    /// Render one frame (the source's pixels, line by line) and present it.
-    pub fn draw(&mut self, frame: &[u16]) -> Result<(), GfxError> {
-        assert_eq!(frame.len(), self.source.pixels());
+    /// Render one frame of `width`×`height` pixels, line by line, and present it. Its size is
+    /// one of the source's.
+    pub fn draw(&mut self, frame: &[u16], width: u32, height: u32) -> Result<(), GfxError> {
+        assert!(self.source.allows(width, height), "a {width}x{height} frame is none of {:?}", self.source);
+        assert_eq!(frame.len(), (width * height) as usize);
+        self.picture = (width, height);
         if self.swapchain_dirty {
             self.recreate_swapchain()?;
             if self.swapchain_dirty {
@@ -862,14 +888,10 @@ impl Renderer {
         };
 
         // Upload the frame.
-        // SAFETY: the staging buffer is mapped, as long as a frame (checked above), and idle
-        // (fence waited).
+        // SAFETY: the staging buffer is mapped, holds the largest frame (checked above), and is
+        // idle (fence waited).
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                frame.as_ptr() as *const u8,
-                self.frames[f].staging.mapped,
-                self.frame_bytes(),
-            )
+            std::ptr::copy_nonoverlapping(frame.as_ptr() as *const u8, self.frames[f].staging.mapped, frame.len() * 2)
         };
         let c = &self.config;
         let rect = picture_rect(extent.width, extent.height, c.scale, &c.view);
@@ -948,7 +970,7 @@ impl Renderer {
                 .image_subresource(
                     vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
                 )
-                .image_extent(vk::Extent3D { width: self.source.width, height: self.source.height, depth: 1 });
+                .image_extent(vk::Extent3D { width: self.picture.0, height: self.picture.1, depth: 1 });
             d.cmd_copy_buffer_to_image(
                 cmd,
                 self.frames[f].staging.buffer,
@@ -981,7 +1003,7 @@ impl Renderer {
                 &[self.decode_set],
                 &[],
             );
-            d.cmd_dispatch(cmd, self.source.width.div_ceil(8), self.source.height.div_ceil(8), 1);
+            d.cmd_dispatch(cmd, self.picture.0.div_ceil(8), self.picture.1.div_ceil(8), 1);
             barrier(
                 d,
                 cmd,
@@ -1040,10 +1062,13 @@ impl Renderer {
             };
             push[8..12].copy_from_slice(&filter.to_le_bytes());
             push[12..16].copy_from_slice(&u32::from(srgb_target).to_le_bytes());
-            // Visible part of the source: first column and line, then column and line counts.
+            // Visible part of the frame: first column and line, then column and line counts, in
+            // its pixels; then the frame's size.
             let view = &self.config.view;
-            let visible = [view.x, view.y, view.width, view.height];
-            for (chunk, v) in push[16..32].chunks_exact_mut(4).zip(visible) {
+            let (w, h) = self.picture;
+            let (kx, ky) = (w / self.source.width, h / self.source.height);
+            let visible = [view.x * kx, view.y * ky, view.width * kx, view.height * ky, w, h];
+            for (chunk, v) in push[16..40].chunks_exact_mut(4).zip(visible) {
                 chunk.copy_from_slice(&(v as f32).to_le_bytes());
             }
             d.cmd_push_constants(cmd, self.present_pipeline_layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
