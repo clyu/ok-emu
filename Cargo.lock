@@ -1259,6 +1259,7 @@ name = "oksfc-emu"
 version = "0.1.0"
 dependencies = [
  "ok-api",
+ "ok-debug",
  "ok-run",
  "oksfc-core",
  "serde",

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ok-api.workspace = true
+ok-debug.workspace = true
 ok-run.workspace = true
 oksfc-core.workspace = true
 serde.workspace = true

@@ -18,6 +18,7 @@ use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::ppu::Ppu;
+use crate::watch::{BusWatch, WatchHit};
 
 /// Master cycles of an access, by region.
 pub const FAST: u64 = 6;
@@ -106,6 +107,9 @@ pub struct SysBus {
     /// (or the end of a frame) has it catch up.
     pub apu: Apu,
     pub ppu: Ppu,
+    /// What a debugger watches, and the pages that go the slow way for it.
+    pub watch: Option<Box<BusWatch>>,
+    watch_pages: Vec<usize>,
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
     pub hdma_enable: u8,
@@ -162,6 +166,8 @@ impl SysBus {
             dma: [Channel::default(); 8],
             apu: Apu::new(),
             ppu: Ppu::new(region == VideoRegion::Pal),
+            watch: None,
+            watch_pages: Vec::new(),
             dma_pending: 0,
             hdma_enable: 0,
             hdma_init_due: false,
@@ -194,6 +200,8 @@ impl SysBus {
             arena: _,
             apu: _,
             ppu: _,
+            watch: _,
+            watch_pages: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -495,14 +503,57 @@ impl SysBus {
         if let Some(v) = self.arena.read(addr) {
             return v;
         }
-        self.read_slow(addr)
+        let v = self.read_slow(addr);
+        if self.watch.is_some() {
+            self.note_watched(addr, v, false);
+        }
+        v
     }
 
     /// Write `addr` without a cycle passing.
     pub fn write_access(&mut self, addr: u32, value: u8) {
         if !self.arena.write(addr, value) {
             self.write_slow(addr, value);
+            if self.watch.is_some() {
+                self.note_watched(addr, value, true);
+            }
         }
+    }
+
+    /// Keep an access if it is watched.
+    #[cold]
+    fn note_watched(&mut self, addr: u32, value: u8, write: bool) {
+        let (v, h) = (self.v, self.hcycle());
+        if let Some(w) = self.watch.as_deref_mut()
+            && w.watches(addr, write)
+        {
+            w.hit = Some(WatchHit { addr, value, write, v, h });
+        }
+    }
+
+    /// Watch the accesses that `watch` names, or none. The pages of its ranges go the slow
+    /// way, and every other page that shows the same memory (WRAM's in the system banks).
+    pub fn set_watch(&mut self, watch: Option<BusWatch>) -> std::io::Result<()> {
+        for page in std::mem::take(&mut self.watch_pages) {
+            self.arena.set_slow(page, false)?;
+        }
+        if let Some(w) = &watch {
+            let in_range = |page: usize| {
+                let (first, last) = ((page << PAGE_SHIFT) as u32, ((page + 1) << PAGE_SHIFT) as u32 - 1);
+                w.ranges().any(|(a, b)| a <= last && b >= first)
+            };
+            let targets: Vec<_> =
+                (0..PAGES).filter(|&p| in_range(p)).filter_map(|p| self.arena.page(p).target).collect();
+            for page in 0..PAGES {
+                let shows = self.arena.page(page).target.is_some_and(|t| targets.contains(&t));
+                if shows || (in_range(page) && self.arena.page(page).target.is_some()) {
+                    self.arena.set_slow(page, true)?;
+                    self.watch_pages.push(page);
+                }
+            }
+        }
+        self.watch = watch.map(Box::new);
+        Ok(())
     }
 
     #[cold]
@@ -1265,6 +1316,25 @@ mod tests {
         bus.write(0x2142, 0x77);
         until_port(&mut bus, 2, 0x77);
         assert_eq!(bus.apu.mem.ram[0x0300], 0x8F, "the code is in RAM");
+    }
+
+    #[test]
+    fn watched_accesses_go_the_slow_way_through_every_mirror() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        let mut w = BusWatch::default();
+        w.add(0x7E_0010, 0x7E_0010, false, true);
+        w.add(0x00_4212, 0x00_4212, true, false);
+        bus.set_watch(Some(w)).unwrap();
+        assert_eq!(bus.arena.read(0x80_0010), None, "the mirror's page goes the slow way");
+        bus.write(0x80_0010, 0x55);
+        let hit = bus.watch.as_mut().unwrap().hit.take().unwrap();
+        assert_eq!((hit.addr, hit.value, hit.write), (0x80_0010, 0x55, true));
+        assert_eq!(bus.peek(0x7E_0010), 0x55);
+        bus.read(0x7E_0010);
+        bus.read(0x00_4212);
+        assert_eq!(bus.watch.as_mut().unwrap().hit.take().map(|h| h.addr), Some(0x00_4212));
+        bus.set_watch(None).unwrap();
+        assert_eq!(bus.arena.read(0x80_0010), Some(0x55), "the fast way again");
     }
 
     #[test]

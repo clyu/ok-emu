@@ -11,15 +11,20 @@ use oksfc_core::ppu::{HEIGHT, WIDTH};
 
 use crate::movie::{self, FrameInput};
 use crate::work::Work;
-use crate::{Config, EmuError, Emulator};
+use crate::{BreakInfo, Config, EmuError, Emulator, RunOutcome};
 
-/// Why a frame stopped before its end: nothing stops one yet.
+/// Why a frame stopped before its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stop {}
+pub enum Stop {
+    /// A breakpoint (see [`RunOutcome::Break`]).
+    Break(BreakInfo),
+}
 
 impl std::fmt::Display for Stop {
-    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match *self {}
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::Break(b) => write!(f, "breakpoint #{} at ${:02X}:{:04X}", b.breakpoint, b.pc >> 16, b.pc & 0xFFFF),
+        }
     }
 }
 
@@ -131,8 +136,10 @@ impl Machine for Emulator {
     }
 
     fn run_frame(&mut self) -> Result<(), Stop> {
-        Emulator::run_frame(self);
-        Ok(())
+        match Emulator::run_frame(self) {
+            RunOutcome::Break(b) => Err(Stop::Break(b)),
+            RunOutcome::Frame | RunOutcome::Stepped => Ok(()),
+        }
     }
 
     fn picture(&self) -> Picture<'_> {
