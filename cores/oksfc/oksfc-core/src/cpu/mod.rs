@@ -8,6 +8,7 @@
 //! instruction operation, as the SingleStepTests 65816 vectors (tests/single_step.rs) show
 //! them cycle by cycle.
 
+pub mod disasm;
 mod exec;
 
 use serde::{Deserialize, Serialize};

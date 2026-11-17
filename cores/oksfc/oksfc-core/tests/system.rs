@@ -54,3 +54,17 @@ fn the_h_timer_interrupts_every_line() {
     let after = u16::from_le_bytes([snes.bus.peek(0x7E_0000), snes.bus.peek(0x7E_0001)]);
     assert_eq!(after - before, 262);
 }
+
+/// A trace line names the instruction about to run and the registers.
+#[test]
+fn trace_lines_show_the_next_instruction() {
+    let mut snes = native(&[0xA9, 0x12, 0x80, 0xFE], &[], &[]);
+    // SEI, CLC, XCE, REP #$30, LDX #$1FFF, TXS, SEP #$20: native mode, 8-bit A.
+    for _ in 0..7 {
+        snes.step();
+    }
+    let line = snes.trace_line();
+    assert!(line.starts_with("00:800B  A9 12       LDA #$12        A:0000 X:1FFF Y:0000 S:1FFF"), "{line}");
+    // XCE left the carry set: emulation mode was.
+    assert!(line.contains(" P:nvMxdIzC N "), "{line}");
+}
