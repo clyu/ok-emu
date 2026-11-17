@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ok-api.workspace = true
+ok-debug.workspace = true
 ok-run.workspace = true
 okfc-core.workspace = true
 okfc-jit.workspace = true

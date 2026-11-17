@@ -1045,6 +1045,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok-debug"
+version = "0.1.0"
+dependencies = [
+ "ok-run",
+ "schemars",
+ "serde",
+]
+
+[[package]]
 name = "ok-emu"
 version = "0.1.0"
 dependencies = [
@@ -1171,6 +1180,7 @@ name = "okfc-emu"
 version = "0.1.0"
 dependencies = [
  "ok-api",
+ "ok-debug",
  "ok-run",
  "okfc-core",
  "okfc-jit",

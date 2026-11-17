@@ -11,7 +11,6 @@
 pub mod cheat;
 pub mod debug;
 pub mod engine;
-pub mod expr;
 pub mod machine;
 pub mod memory;
 pub mod movie;
@@ -31,7 +30,8 @@ pub use cheat::{Cheat, CheatEffect};
 pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger};
 pub use engine::{Engine, EngineKind};
 pub use machine::{NesShared, Stop};
-pub use memory::{Filter, MemSearch, MemSpace, ValueType, Watch};
+pub use memory::{MemSearch, MemSpace, Space, Watch};
+pub use ok_debug::{Filter, ValueType};
 pub use ok_run::{DisplayInfo, Held, MovieMode, MovieStatus, Outcome, Playback};
 pub use okfc_jit::{BlockInfo, JitStats};
 pub use session::{Session, SessionExt, Until};
@@ -170,7 +170,7 @@ impl Emulator {
             }
         }
         self.debugger.remove(id);
-        self.debugger.resume_pc = None;
+        self.debugger.forget_resume();
         out
     }
 
@@ -290,7 +290,8 @@ impl Emulator {
     // ------------------------------------------------------------------ search & watch
 
     pub fn search_start(&mut self, space: MemSpace, ty: ValueType, range: Option<(u32, u32)>) -> usize {
-        let s = MemSearch::start(&self.nes, space, ty, range);
+        let ranges = range.map_or_else(|| memory::search_ranges(&self.nes, space), |r| vec![r]);
+        let s = MemSearch::start(space, &Space(&self.nes, space), ty, &ranges);
         let n = s.count();
         self.search = Some(s);
         n
@@ -298,8 +299,14 @@ impl Emulator {
 
     pub fn search_filter(&mut self, filter: Filter) -> Result<usize, EmuError> {
         let s = self.search.as_mut().ok_or_else(|| EmuError::Invalid("no search in progress".into()))?;
-        s.filter(&self.nes, filter);
+        s.filter(&Space(&self.nes, s.space), filter);
         Ok(s.count())
+    }
+
+    /// Up to `limit` candidates of the search in progress, with their current and baseline
+    /// values.
+    pub fn search_results(&self, limit: usize) -> Vec<ok_debug::Candidate> {
+        self.search.as_ref().map_or_else(Vec::new, |s| s.results(&Space(&self.nes, s.space), limit))
     }
 
     pub fn add_watch(&mut self, label: &str, space: MemSpace, addr: u32, ty: ValueType, freeze: Option<i64>) -> u32 {
@@ -316,7 +323,7 @@ impl Emulator {
 
     /// Watches with their current values.
     pub fn watches(&self) -> Vec<(Watch, i64)> {
-        self.watches.iter().map(|w| (w.clone(), w.ty.read(&self.nes, w.space, w.addr as usize))).collect()
+        self.watches.iter().map(|w| (w.clone(), w.ty.read(&Space(&self.nes, w.space), w.addr as usize))).collect()
     }
 
     // ------------------------------------------------------------------ cheats

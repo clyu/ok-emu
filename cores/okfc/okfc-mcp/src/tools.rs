@@ -1617,8 +1617,10 @@ impl OkfcServer {
 }
 
 fn search_results(emu: &Emulator, limit: usize) -> Value {
-    let Some(s) = &emu.search else { return json!([]) };
-    s.results(&emu.nes, limit)
+    if emu.search.is_none() {
+        return json!([]);
+    }
+    emu.search_results(limit)
         .into_iter()
         .map(|c| json!({ "addr": hex16(c.addr as u16), "value": c.value, "previous": c.previous }))
         .collect()
@@ -1641,8 +1643,8 @@ fn breakpoints_json(emu: &Emulator) -> Value {
             json!({
                 "id": b.id,
                 "kind": b.kind,
-                "start": hex16(b.start),
-                "end": hex16(b.end),
+                "start": hex16(b.start as u16),
+                "end": hex16(b.end as u16),
                 "condition": b.condition.as_ref().map(|c| c.to_string()),
                 "enabled": b.enabled,
                 "hits": b.hits,

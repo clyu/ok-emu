@@ -3,33 +3,34 @@
 //! ```text
 //! A == $10 && [$0300] > 5 || (X & 0x80) != 0
 //! ```
-//! Operands: numbers (`$1F`, `0x1F`, `31`), registers `A X Y S P PC CYC`, memory `[addr]`
-//! (one byte, side-effect free). Operators by precedence: `!` / unary `-`; `&` `|` `^` `+` `-`;
-//! comparisons; `&&`; `||`.
+//! Operands: numbers (`$1F`, `0x1F`, `31`), the registers a core names ([`Names`]), memory
+//! `[addr]` (one byte, side-effect free). Operators by precedence: `!` / unary `-`; `&` `|`
+//! `^` `+` `-`; comparisons; `&&`; `||`.
 
 use std::fmt;
 
 /// Values an expression can read.
 pub trait ExprEnv {
-    fn reg(&self, r: Reg) -> i64;
-    fn mem(&self, addr: u16) -> u8;
+    /// The register that [`Names::registers`] numbers `r`.
+    fn reg(&self, r: usize) -> i64;
+    fn mem(&self, addr: u32) -> u8;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reg {
-    A,
-    X,
-    Y,
-    S,
-    P,
-    Pc,
-    Cycles,
+/// What the expressions of a core can name.
+#[derive(Debug)]
+pub struct Names {
+    /// The names of the registers, in upper case, each with the number [`ExprEnv::reg`] gets.
+    pub registers: &'static [(&'static str, usize)],
+    /// The registers as the error of an unknown name lists them (`A X Y S P PC CYCLES`).
+    pub listed: &'static str,
+    /// The bits of an address `[addr]` that the core's bus has.
+    pub address_mask: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
     Num(i64),
-    Reg(Reg),
+    Reg(usize),
     Mem(Box<Node>),
     Not(Box<Node>),
     Neg(Box<Node>),
@@ -58,6 +59,7 @@ enum Op {
 pub struct Expr {
     root: Node,
     source: String,
+    address_mask: u32,
 }
 
 impl fmt::Display for Expr {
@@ -123,12 +125,13 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
-struct Parser {
+struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
+    names: &'a Names,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek_sym(&self) -> Option<&'static str> {
         match self.toks.get(self.pos) {
             Some(Tok::Sym(s)) => Some(s),
@@ -199,22 +202,14 @@ impl Parser {
             }
             Some(Tok::Ident(id)) => {
                 self.pos += 1;
-                let r = match id.as_str() {
-                    "A" => Reg::A,
-                    "X" => Reg::X,
-                    "Y" => Reg::Y,
-                    "S" | "SP" => Reg::S,
-                    "P" => Reg::P,
-                    "PC" => Reg::Pc,
-                    "CYC" | "CYCLES" => Reg::Cycles,
-                    _ => {
-                        return Err(format!(
-                            "unknown name '{id}': a condition sees the registers A X Y S P PC CYCLES and memory \
-                             [addr], not the address or value of the access that stops a breakpoint"
-                        ));
-                    }
-                };
-                Ok(Node::Reg(r))
+                match self.names.registers.iter().find(|(name, _)| *name == id) {
+                    Some(&(_, r)) => Ok(Node::Reg(r)),
+                    None => Err(format!(
+                        "unknown name '{id}': a condition sees the registers {} and memory [addr], not the address \
+                         or value of the access that stops a breakpoint",
+                        self.names.listed
+                    )),
+                }
             }
             other => Err(format!("expected a value, found {other:?}")),
         }
@@ -222,17 +217,17 @@ impl Parser {
 }
 
 impl Expr {
-    pub fn parse(src: &str) -> Result<Self, String> {
-        let mut p = Parser { toks: tokenize(src)?, pos: 0 };
+    pub fn parse(src: &str, names: &Names) -> Result<Self, String> {
+        let mut p = Parser { toks: tokenize(src)?, pos: 0, names };
         let root = p.or()?;
         if p.pos != p.toks.len() {
             return Err(format!("unexpected trailing input: {:?}", &p.toks[p.pos..]));
         }
-        Ok(Self { root, source: src.trim().to_string() })
+        Ok(Self { root, source: src.trim().to_string(), address_mask: names.address_mask })
     }
 
     pub fn eval(&self, env: &dyn ExprEnv) -> i64 {
-        eval(&self.root, env)
+        eval(&self.root, env, self.address_mask)
     }
 
     pub fn is_true(&self, env: &dyn ExprEnv) -> bool {
@@ -240,15 +235,15 @@ impl Expr {
     }
 }
 
-fn eval(n: &Node, env: &dyn ExprEnv) -> i64 {
+fn eval(n: &Node, env: &dyn ExprEnv, mask: u32) -> i64 {
     match n {
         Node::Num(v) => *v,
         Node::Reg(r) => env.reg(*r),
-        Node::Mem(a) => i64::from(env.mem(eval(a, env) as u16)),
-        Node::Not(a) => i64::from(eval(a, env) == 0),
-        Node::Neg(a) => -eval(a, env),
+        Node::Mem(a) => i64::from(env.mem(eval(a, env, mask) as u32 & mask)),
+        Node::Not(a) => i64::from(eval(a, env, mask) == 0),
+        Node::Neg(a) => -eval(a, env, mask),
         Node::Bin(op, a, b) => {
-            let (x, y) = (eval(a, env), eval(b, env));
+            let (x, y) = (eval(a, env, mask), eval(b, env, mask));
             match op {
                 Op::And => x & y,
                 Op::Or => x | y,
@@ -272,39 +267,57 @@ fn eval(n: &Node, env: &dyn ExprEnv) -> i64 {
 mod tests {
     use super::*;
 
+    /// The names of a 6502.
+    const NAMES: Names = Names {
+        registers: &[("A", 0), ("X", 1), ("Y", 2), ("S", 3), ("SP", 3), ("P", 4), ("PC", 5), ("CYC", 6), ("CYCLES", 6)],
+        listed: "A X Y S P PC CYCLES",
+        address_mask: 0xFFFF,
+    };
+
     struct Env;
     impl ExprEnv for Env {
-        fn reg(&self, r: Reg) -> i64 {
+        fn reg(&self, r: usize) -> i64 {
             match r {
-                Reg::A => 0x10,
-                Reg::X => 0x80,
-                Reg::Pc => 0xC000,
+                0 => 0x10,
+                1 => 0x80,
+                5 => 0xC000,
                 _ => 0,
             }
         }
-        fn mem(&self, addr: u16) -> u8 {
+        fn mem(&self, addr: u32) -> u8 {
             (addr & 0xFF) as u8
         }
     }
 
+    fn parse(s: &str) -> Result<Expr, String> {
+        Expr::parse(s, &NAMES)
+    }
+
     #[test]
     fn evaluates() {
-        let t = |s: &str| Expr::parse(s).unwrap().is_true(&Env);
+        let t = |s: &str| parse(s).unwrap().is_true(&Env);
         assert!(t("A == $10"));
         assert!(t("a==16 && [$0305] > 4"));
         assert!(!t("A != 0x10 || [5] < 5"));
         assert!(t("(X & 0x80) != 0"));
         assert!(t("PC >= $C000 && !(Y)"));
         assert!(t("[A + 1] == 17"));
-        assert!(Expr::parse("A ==").is_err());
-        assert!(Expr::parse("Q == 1").is_err());
-        assert!(Expr::parse("[1").is_err());
+        assert!(parse("A ==").is_err());
+        assert!(parse("Q == 1").is_err());
+        assert!(parse("[1").is_err());
+    }
+
+    /// Addresses keep the bits of the bus: on a 16-bit one, $1_0005 is $0005.
+    #[test]
+    fn addresses_wrap_around_the_bus() {
+        assert!(parse("[$10005] == 5").unwrap().is_true(&Env));
+        assert!(parse("[-1] == $FF").unwrap().is_true(&Env));
     }
 
     #[test]
     fn unknown_name_lists_the_names_a_condition_can_use() {
         // `value` is what a stop reports for a write, which a condition cannot see.
-        let err = Expr::parse("value == 0").err().unwrap();
+        let err = parse("value == 0").err().unwrap();
         assert!(err.starts_with("unknown name 'VALUE'"), "{err}");
         for name in ["A X Y S P PC CYCLES", "[addr]"] {
             assert!(err.contains(name), "{err}");

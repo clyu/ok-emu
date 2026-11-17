@@ -84,7 +84,7 @@ fn search_finds_the_counter() {
     }
     emu.step(40);
     let n = emu.search_filter(Filter::Changed).unwrap();
-    let hits = emu.search.as_ref().unwrap().results(&emu.nes, 10);
+    let hits = emu.search_results(10);
     assert!(hits.iter().any(|c| c.addr == 0x10), "{n} candidates: {hits:?}");
     assert!(n <= 3, "{hits:?}");
 }
