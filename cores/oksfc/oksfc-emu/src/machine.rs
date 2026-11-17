@@ -11,7 +11,7 @@ use oksfc_core::ppu::{HEIGHT, WIDTH};
 
 use crate::movie::{self, FrameInput};
 use crate::work::Work;
-use crate::{BreakInfo, Config, EmuError, Emulator, RunOutcome};
+use crate::{BreakInfo, Cheat, Config, EmuError, Emulator, RunOutcome};
 
 /// Why a frame stopped before its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,21 +168,25 @@ impl Machine for Emulator {
         Emulator::load_battery(self, data);
     }
 
-    fn add_cheat(&mut self, _code: &str) -> Result<(), EmuError> {
-        Err(EmuError::Invalid("OK-SFC has no cheats yet".into()))
+    fn add_cheat(&mut self, code: &str) -> Result<(), EmuError> {
+        Emulator::add_cheat(self, code, "").map(|_| ())
     }
 
     fn cheats_json(&self) -> String {
-        "[]".into()
+        serde_json::to_string_pretty(self.cheats()).expect("cheats are plain data")
     }
 
     fn load_cheats(&mut self, json: &str) -> Result<usize, String> {
-        let list: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        if list.is_empty() { Ok(0) } else { Err("OK-SFC has no cheats yet".into()) }
+        let list: Vec<Cheat> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let n = list.len();
+        self.set_cheats(list).map_err(|e| format!("cannot apply its cheats: {e}"))?;
+        Ok(n)
     }
 
     fn enabled_cheats(&self) -> Vec<String> {
-        Vec::new()
+        let mut codes: Vec<String> = self.cheats().iter().filter(|c| c.enabled).map(|c| c.code.clone()).collect();
+        codes.sort();
+        codes
     }
 
     fn encode_frame(frame: &FrameInput, out: &mut Vec<u8>) {

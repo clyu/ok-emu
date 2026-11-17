@@ -1,9 +1,10 @@
 //! OK-SFC as the machine that ok-emu's shared code runs ([`machine`]): [`Emulator`] owns a
 //! console and the engine that runs its S-CPU, powers it on again with its cartridge, and
-//! adds a debugger ([`debug`]) and the reading, writing, searching and watching of its
-//! memories ([`memory`]). While breakpoints or a trace are on, frames run an instruction at
-//! a time in the interpreter; otherwise on the engine at full speed.
+//! adds a debugger ([`debug`]), the reading, writing, searching and watching of its memories
+//! ([`memory`]) and cheats ([`cheat`]). While breakpoints or a trace are on, frames run an
+//! instruction at a time in the interpreter; otherwise on the engine at full speed.
 
+pub mod cheat;
 pub mod debug;
 pub mod engine;
 pub mod machine;
@@ -13,10 +14,12 @@ pub mod work;
 
 use oksfc_core::Snes;
 use oksfc_core::arena::Region as Memory;
-use oksfc_core::cart::{Cartridge, Region};
+use oksfc_core::cart::{CartTarget, Cartridge, Region};
+use oksfc_core::patch::RomPatch;
 use serde::Serialize;
 use thiserror::Error;
 
+pub use cheat::{Cheat, CheatEffect};
 pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger};
 pub use engine::{Engine, EngineKind};
 pub use machine::{SnesShared, Stop};
@@ -65,6 +68,7 @@ pub struct Emulator {
     pub debugger: Debugger,
     pub search: Option<MemSearch>,
     watches: Vec<Watch>,
+    cheats: Vec<Cheat>,
     next_id: u32,
     /// What a power cycle builds the console from again.
     cart: Cartridge,
@@ -79,6 +83,7 @@ impl Emulator {
             debugger: Debugger::default(),
             search: None,
             watches: Vec::new(),
+            cheats: Vec::new(),
             next_id: 0,
             cart,
             region: config.region,
@@ -210,7 +215,8 @@ impl Emulator {
             code_changed |= memory::poke(&mut self.snes, space, addr as usize + i, b);
         }
         if code_changed {
-            self.engine.flush();
+            // The copies of patched pages take the change too.
+            self.sync_cheats()?;
         }
         Ok(())
     }
@@ -254,8 +260,15 @@ impl Emulator {
         self.watches.iter().map(|w| (w.clone(), w.ty.read(&Space(&self.snes, w.space), w.addr as usize))).collect()
     }
 
-    /// Write the frozen values again; before every frame.
+    /// Write the frozen values again (of watches and cheats); before every frame.
     fn apply_freezes(&mut self) {
+        for c in self.cheats.iter().filter(|c| c.enabled) {
+            if let CheatEffect::Freeze { addr, value, compare } = c.effect
+                && compare.is_none_or(|cmp| self.snes.bus.peek(addr) == cmp)
+            {
+                memory::poke(&mut self.snes, MemSpace::Cpu, addr as usize, value);
+            }
+        }
         for w in &self.watches {
             if let Some(v) = w.freeze {
                 for (i, b) in w.ty.encode(v).into_iter().enumerate() {
@@ -263,6 +276,65 @@ impl Emulator {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------ cheats
+
+    /// Add and enable a cheat (see [`cheat::parse_code`]).
+    pub fn add_cheat(&mut self, code: &str, description: &str) -> Result<u32, EmuError> {
+        let board = self.snes.bus.board;
+        let effect = CheatEffect::of(code, |a| matches!(board.target(a), Some(CartTarget::Rom(_))))
+            .map_err(EmuError::Invalid)?;
+        self.next_id += 1;
+        self.cheats.push(Cheat {
+            id: self.next_id,
+            code: code.trim().to_ascii_uppercase(),
+            effect,
+            enabled: true,
+            description: description.into(),
+        });
+        if let Err(e) = self.sync_cheats() {
+            self.cheats.pop();
+            self.sync_cheats()?;
+            return Err(e);
+        }
+        Ok(self.next_id)
+    }
+
+    pub fn remove_cheat(&mut self, id: u32) -> Result<bool, EmuError> {
+        let n = self.cheats.len();
+        self.cheats.retain(|c| c.id != id);
+        self.sync_cheats()?;
+        Ok(n != self.cheats.len())
+    }
+
+    pub fn set_cheat_enabled(&mut self, id: u32, enabled: bool) -> Result<bool, EmuError> {
+        let found = self.cheats.iter_mut().find(|c| c.id == id).map(|c| c.enabled = enabled).is_some();
+        self.sync_cheats()?;
+        Ok(found)
+    }
+
+    pub fn cheats(&self) -> &[Cheat] {
+        &self.cheats
+    }
+
+    /// Replace the cheat list (e.g. one saved with the ROM); their ids are given again.
+    pub fn set_cheats(&mut self, cheats: Vec<Cheat>) -> Result<(), EmuError> {
+        self.cheats = cheats;
+        for c in &mut self.cheats {
+            self.next_id += 1;
+            c.id = self.next_id;
+        }
+        self.sync_cheats()
+    }
+
+    /// Show the enabled cheats' bytes in ROM.
+    fn sync_cheats(&mut self) -> Result<(), EmuError> {
+        let patches: Vec<RomPatch> =
+            self.cheats.iter().filter(|c| c.enabled).filter_map(|c| c.effect.rom_patch()).collect();
+        self.snes.bus.set_rom_patches(&patches)?;
+        self.engine.flush();
+        Ok(())
     }
 
     // ------------------------------------------------------------------ the console
@@ -277,7 +349,8 @@ impl Emulator {
         let battery = self.battery();
         self.snes = Snes::new(&self.cart, self.region)?;
         self.load_battery(&battery);
-        self.sync_watch()
+        self.sync_watch()?;
+        self.sync_cheats()
     }
 
     pub fn save_state(&self) -> Vec<u8> {

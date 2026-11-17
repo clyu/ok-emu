@@ -33,7 +33,10 @@ impl Console for Oksfc {
     type Ui = ui::SnesUi;
 
     const ROM_HELP: &'static str = "SNES ROM image (.sfc, or .smc with a 512-byte copier header)";
-    const CHEAT_HELP: &'static str = "Enable a cheat (OK-SFC has none yet). Repeatable";
+    const CHEAT_HELP: &'static str = "Enable a cheat: Pro Action Replay (`7E0DBE05`), Game Genie (`DD62-6DAD`) or raw \
+                                      (`7E0DBE:05`, or `7E0DBE:03:05` with the value it must hold); a code for ROM \
+                                      changes what reads there see, one for WRAM or SRAM freezes the value. \
+                                      Repeatable";
     const PRESS_HELP: &'static str = "";
 
     fn config(options: &cli::Options) -> Config {

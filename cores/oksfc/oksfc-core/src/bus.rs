@@ -110,6 +110,9 @@ pub struct SysBus {
     /// What a debugger watches, and the pages that go the slow way for it.
     pub watch: Option<Box<BusWatch>>,
     watch_pages: Vec<usize>,
+    /// The pages that show ROM with a cheat's bytes ([`crate::patch`]), and what they
+    /// showed before.
+    pub(crate) patched: Vec<(usize, (Region, usize))>,
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
     pub hdma_enable: u8,
@@ -168,6 +171,7 @@ impl SysBus {
             ppu: Ppu::new(region == VideoRegion::Pal),
             watch: None,
             watch_pages: Vec::new(),
+            patched: Vec::new(),
             dma_pending: 0,
             hdma_enable: 0,
             hdma_init_due: false,
@@ -202,6 +206,7 @@ impl SysBus {
             ppu: _,
             watch: _,
             watch_pages: _,
+            patched: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -1335,6 +1340,25 @@ mod tests {
         assert_eq!(bus.watch.as_mut().unwrap().hit.take().map(|h| h.addr), Some(0x00_4212));
         bus.set_watch(None).unwrap();
         assert_eq!(bus.arena.read(0x80_0010), Some(0x55), "the fast way again");
+    }
+
+    #[test]
+    fn rom_patches_show_only_at_their_address() {
+        use crate::patch::RomPatch;
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        let patch = |addr, value, compare| RomPatch { addr, value, compare };
+        let patches = [patch(0x00_8010, 0x99, None), patch(0x00_8011, 0x77, Some(0x55)), patch(0x7E_0000, 1, None)];
+        bus.set_rom_patches(&patches).unwrap();
+        assert_eq!(bus.read(0x00_8010), 0x99);
+        assert_eq!(bus.read(0x80_8010), 0x10, "the mirror in bank $80 keeps the ROM's byte");
+        assert_eq!(bus.read(0x00_8011), 0x11, "the ROM does not hold the compare value");
+        assert_eq!(bus.peek(0x7E_0000), 0, "not ROM: left out");
+        assert_eq!(bus.arena.region(Region::Rom)[0x10], 0x10, "the ROM itself is kept");
+        bus.set_rom_patches(&[]).unwrap();
+        assert_eq!(bus.read(0x00_8010), 0x10);
+        let many: Vec<RomPatch> =
+            (0..65).map(|i| patch(0x00_8000 + i * 0x1000 % 0x8000 + (i / 8) * 0x1_0000, 0, None)).collect();
+        assert!(bus.set_rom_patches(&many).is_err(), "65 pages");
     }
 
     #[test]
