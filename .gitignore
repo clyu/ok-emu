@@ -5,6 +5,8 @@
 /cores/*/tests/roms/external
 # Your own ROMs dropped into the repository root.
 /*.nes
+/*.sfc
+/*.smc
 # Personal Claude Code settings and notes.
 /.claude/settings.local.json
 /CLAUDE.local.md

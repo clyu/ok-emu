@@ -1,0 +1,27 @@
+[package]
+name = "oksfc"
+description = "OK-SFC: the SNES/Super Famicom core of ok-emu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Keep oksfc-core's counters in release builds too.
+counters = ["oksfc-core/counters"]
+
+[dependencies]
+ok-api.workspace = true
+ok-run.workspace = true
+ok-ui.workspace = true
+ok-gfx.workspace = true
+ok-mcp.workspace = true
+oksfc-core.workspace = true
+oksfc-emu.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

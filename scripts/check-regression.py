@@ -80,9 +80,9 @@ MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
 BUSY = re.compile(r"; (\d+) ROMs? measured while other programs")
 HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
 # The extensions of the cores' ROMs (`extensions` of each core's machine), as bench-compare has.
-ROM_SUFFIXES = (".nes",)
+ROM_SUFFIXES = (".nes", ".sfc", ".smc")
 # The magic numbers of the cores' input movies (`MOVIE_MAGIC`).
-MOVIE_MAGICS = (b"OKFCMOVI",)
+MOVIE_MAGICS = (b"OKFCMOVI", b"OKSFCMOV")
 SHA1 = re.compile(r"^SHA-1\s*:\s*(\w+)$", re.MULTILINE)
 
 
