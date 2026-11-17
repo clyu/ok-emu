@@ -1,10 +1,16 @@
 //! The PPU (the two chips, PPU1 and PPU2): its memories, the registers the S-CPU reaches at
-//! $2100-$213F and the counters it latches.
+//! $2100-$213F, the counters it latches, and the picture it draws ([`render`]).
 //!
 //! References: fullsnes ("SNES Picture Processing Unit"), the SNESdev wiki ("PPU registers",
 //! "Timing").
 
+pub mod render;
+
 use crate::clock::LINE_CYCLES;
+
+/// Width and lines of the picture: 256 dots, lines 0-239 (line 0 is never drawn).
+pub const WIDTH: usize = 256;
+pub const HEIGHT: usize = 240;
 
 /// The PPUs' versions in $213E and $213F.
 pub const PPU1_VERSION: u8 = 1;
@@ -104,6 +110,8 @@ pub struct Ppu {
     pub time_over: bool,
     /// The console is a PAL one ($213F bit 4).
     pub pal: bool,
+    /// The picture, drawn line by line.
+    pub frame: Box<[u16]>,
 }
 
 impl Ppu {
@@ -136,6 +144,7 @@ impl Ppu {
             range_over: false,
             time_over: false,
             pal,
+            frame: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
         }
     }
 
@@ -415,8 +424,18 @@ impl Ppu {
         Some(value)
     }
 
-    /// The start of vblank: the OAM address goes back to what $2102-$2103 set.
+    /// The start of a frame: out of forced blank, the sprite overflow flags clear.
+    pub fn frame_start(&mut self) {
+        if !self.forced_blank() {
+            self.range_over = false;
+            self.time_over = false;
+        }
+    }
+
+    /// The start of vblank: the lines below the picture are black, and the OAM address goes
+    /// back to what $2102-$2103 set.
     pub fn vblank(&mut self) {
+        self.blank_lines(self.vblank_line());
         if !self.forced_blank() {
             self.oam_addr = self.oam_addr_reload << 1;
         }

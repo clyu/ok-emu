@@ -28,7 +28,8 @@ pub const REFRESH_AT: u64 = 538;
 pub const REFRESH_CYCLES: u64 = 40;
 /// Master cycle of line 0 at which the HDMA channels load their tables.
 pub const HDMA_INIT_AT: u64 = 12;
-/// Master cycle of a line at which HDMA transfers in the horizontal blanking.
+/// Master cycle of a line at which the PPU has drawn it and HDMA transfers in the horizontal
+/// blanking.
 pub const HDMA_AT: u64 = 1104;
 /// Master cycles that a DMA or HDMA run takes before its channels, and each channel more.
 pub const DMA_OVERHEAD: u64 = 8;
@@ -87,13 +88,14 @@ pub struct SysBus {
     poll_nmi: bool,
     poll_irq: bool,
     /// Master cycles of the events of the line still to come, `u64::MAX` for none: the DRAM
-    /// refresh, the NMI flag set and cleared, the counters matching the timer's and the IRQ
-    /// that follows, the automatic controller read's start and end.
+    /// refresh, the NMI flag set and cleared, HDMA's table loads, the line drawn by the PPU
+    /// and HDMA's transfers in its horizontal blanking, the counters matching the timer's and
+    /// the IRQ that follows, the automatic controller read's start and end.
     refresh: u64,
     nmi_set: u64,
     nmi_clear: u64,
     hdma_init: u64,
-    hdma_line: u64,
+    hblank: u64,
     irq_match: u64,
     irq_fire: u64,
     joy_start: u64,
@@ -141,7 +143,7 @@ impl SysBus {
             nmi_set: u64::MAX,
             nmi_clear: NMI_AT,
             hdma_init: HDMA_INIT_AT,
-            hdma_line: HDMA_AT,
+            hblank: HDMA_AT,
             irq_match: u64::MAX,
             irq_fire: u64::MAX,
             joy_start: u64::MAX,
@@ -219,8 +221,11 @@ impl SysBus {
                     self.edge_due = true;
                 }
             }
-            if self.clock >= self.hdma_line {
-                self.hdma_line = u64::MAX;
+            if self.clock >= self.hblank {
+                self.hblank = u64::MAX;
+                if self.v > 0 {
+                    self.ppu.render_line(self.v);
+                }
                 if self.hdma_active() != 0 {
                     self.hdma_line_due = true;
                     self.edge_due = true;
@@ -289,6 +294,7 @@ impl SysBus {
         if self.v == 0 {
             self.vblank = false;
             self.interlace = self.ppu.interlace();
+            self.ppu.frame_start();
         }
         // Overscan set after vblank started at line 225 does not start it again at 240.
         if !self.vblank && self.v == self.vblank_line() {
@@ -304,7 +310,7 @@ impl SysBus {
             self.hdma_init = self.line_start + HDMA_INIT_AT;
         }
         if !self.vblank {
-            self.hdma_line = self.line_start + HDMA_AT;
+            self.hblank = self.line_start + HDMA_AT;
         }
         self.line_cycles = self.timing.line_cycles(self.v, self.interlace, self.field);
         self.refresh = self.line_start + REFRESH_AT;
@@ -317,7 +323,7 @@ impl SysBus {
             self.nmi_set,
             self.nmi_clear,
             self.hdma_init,
-            self.hdma_line,
+            self.hblank,
             self.irq_match,
             self.irq_fire,
             self.joy_start,
@@ -1175,6 +1181,25 @@ mod tests {
         idle_until(&mut bus, |b| b.v == 1);
         assert_eq!(bus.frame, frame, "vblank started at 225");
         assert!(!bus.vblank);
+    }
+
+    #[test]
+    fn the_ppu_draws_a_line_as_its_horizontal_blanking_starts() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        let backdrop = |bus: &mut SysBus, colour: u16| {
+            bus.write(0x2121, 0);
+            bus.write(0x2122, colour as u8);
+            bus.write(0x2122, (colour >> 8) as u8);
+        };
+        let first = |bus: &SysBus, v: usize| bus.ppu.frame[v * 256];
+        bus.write(0x2100, 0x0F);
+        backdrop(&mut bus, 0x001F);
+        idle_until(&mut bus, |b| b.v == 60 && b.hcycle() > HDMA_AT + 8);
+        backdrop(&mut bus, 0x7C00);
+        idle_until(&mut bus, |b| b.v == 62);
+        assert_eq!([first(&bus, 59), first(&bus, 60), first(&bus, 61)], [0x001F, 0x001F, 0x7C00]);
+        idle_until(&mut bus, |b| b.v == 225);
+        assert_eq!([first(&bus, 0), first(&bus, 224), first(&bus, 225)], [0, 0x7C00, 0]);
     }
 
     #[test]
