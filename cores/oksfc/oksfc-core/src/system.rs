@@ -18,6 +18,8 @@ pub enum SnesError {
 pub struct Snes {
     pub cpu: Cpu,
     pub bus: SysBus,
+    /// The SHA-1 of the cartridge's ROM, which save states name.
+    pub rom_sha1: [u8; 20],
 }
 
 impl Snes {
@@ -25,7 +27,7 @@ impl Snes {
     /// cartridge's header asks for).
     pub fn new(cart: &Cartridge, region: Option<Region>) -> Result<Self, SnesError> {
         let bus = SysBus::new(cart, region.unwrap_or_else(|| cart.region()))?;
-        let mut snes = Self { cpu: Cpu::default(), bus };
+        let mut snes = Self { cpu: Cpu::default(), bus, rom_sha1: cart.sha1 };
         snes.cpu.reset(&mut snes.bus);
         Ok(snes)
     }

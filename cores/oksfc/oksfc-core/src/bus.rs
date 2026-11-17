@@ -8,6 +8,8 @@
 //! without an access is 6. A read takes the data 4 master cycles before the end of its
 //! cycle, a write at its end.
 
+use serde::{Deserialize, Serialize};
+
 use crate::apu::Apu;
 use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, Region as VideoRegion};
@@ -37,6 +39,34 @@ pub const HDMA_OVERHEAD: u64 = 18;
 pub const DMA_CHANNEL: u64 = 8;
 /// Master cycles of a byte that DMA moves.
 pub const DMA_BYTE: u64 = 8;
+
+/// What a save state keeps of the bus but its memories, the S-SMP and the PPU.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusState {
+    clock: u64,
+    v: u16,
+    line_start: u64,
+    line_cycles: u64,
+    field: bool,
+    interlace: bool,
+    vblank: bool,
+    frame: u64,
+    mdr: u8,
+    memsel: bool,
+    wram_port: u32,
+    io: CpuIo,
+    pads: [u16; 2],
+    dma: [Channel; 8],
+    dma_pending: u8,
+    hdma_enable: u8,
+    hdma_init_due: bool,
+    hdma_line_due: bool,
+    edge_due: bool,
+    poll_nmi: bool,
+    poll_irq: bool,
+    /// The events to come, as in [`SysBus`].
+    events: [u64; 9],
+}
 
 /// The bus and everything on it but the processor.
 #[derive(Debug)]
@@ -153,6 +183,121 @@ impl SysBus {
         bus.io.reset();
         bus.update_next_event();
         Ok(bus)
+    }
+
+    /// What a save state keeps of the bus (see [`BusState`]).
+    pub fn state(&self) -> BusState {
+        // All the fields, so that a new one is not left out unnoticed.
+        let &Self {
+            timing: _,
+            board: _,
+            arena: _,
+            apu: _,
+            ppu: _,
+            frame_done: _,
+            next_event: _,
+            clock,
+            v,
+            line_start,
+            line_cycles,
+            field,
+            interlace,
+            vblank,
+            frame,
+            mdr,
+            memsel,
+            wram_port,
+            ref io,
+            pads,
+            dma,
+            dma_pending,
+            hdma_enable,
+            hdma_init_due,
+            hdma_line_due,
+            edge_due,
+            poll_nmi,
+            poll_irq,
+            refresh,
+            nmi_set,
+            nmi_clear,
+            hdma_init,
+            hblank,
+            irq_match,
+            irq_fire,
+            joy_start,
+            joy_end,
+        } = self;
+        BusState {
+            clock,
+            v,
+            line_start,
+            line_cycles,
+            field,
+            interlace,
+            vblank,
+            frame,
+            mdr,
+            memsel,
+            wram_port,
+            io: io.clone(),
+            pads,
+            dma,
+            dma_pending,
+            hdma_enable,
+            hdma_init_due,
+            hdma_line_due,
+            edge_due,
+            poll_nmi,
+            poll_irq,
+            events: [refresh, nmi_set, nmi_clear, hdma_init, hblank, irq_match, irq_fire, joy_start, joy_end],
+        }
+    }
+
+    /// Go back to `state`, in the middle of no frame's end.
+    pub fn restore(&mut self, state: BusState) {
+        let BusState {
+            clock,
+            v,
+            line_start,
+            line_cycles,
+            field,
+            interlace,
+            vblank,
+            frame,
+            mdr,
+            memsel,
+            wram_port,
+            io,
+            pads,
+            dma,
+            dma_pending,
+            hdma_enable,
+            hdma_init_due,
+            hdma_line_due,
+            edge_due,
+            poll_nmi,
+            poll_irq,
+            events,
+        } = state;
+        (self.clock, self.v, self.line_start, self.line_cycles) = (clock, v, line_start, line_cycles);
+        (self.field, self.interlace, self.vblank, self.frame) = (field, interlace, vblank, frame);
+        (self.mdr, self.memsel, self.wram_port, self.io, self.pads) = (mdr, memsel, wram_port, io, pads);
+        (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
+        (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
+        (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
+        [
+            self.refresh,
+            self.nmi_set,
+            self.nmi_clear,
+            self.hdma_init,
+            self.hblank,
+            self.irq_match,
+            self.irq_fire,
+            self.joy_start,
+            self.joy_end,
+        ] = events;
+        self.frame_done = false;
+        self.update_next_event();
     }
 
     /// The reset button: the S-CPU's registers go back to their state at power-on.

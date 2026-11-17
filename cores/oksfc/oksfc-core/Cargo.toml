@@ -15,9 +15,10 @@ counters = []
 ok-vmem.workspace = true
 thiserror.workspace = true
 sha1_smol.workspace = true
+serde.workspace = true
+postcard.workspace = true
 
 [dev-dependencies]
-serde.workspace = true
 serde_json.workspace = true
 
 [lints]

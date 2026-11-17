@@ -5,8 +5,10 @@
 //! References: fullsnes ("SNES DMA Transfers", "SNES DMA and HDMA Timings"), the SNESdev
 //! wiki ("DMA registers", "HDMA").
 
+use serde::{Deserialize, Serialize};
+
 /// One channel's registers ($43x0-$43xF) and HDMA state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     /// $43x0: direction (bit 7: B-bus to A-bus), HDMA indirect (bit 6), A-bus step (bits 3-4),
     /// transfer pattern (bits 0-2).

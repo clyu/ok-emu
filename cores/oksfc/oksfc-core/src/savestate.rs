@@ -1,0 +1,220 @@
+//! Save states.
+//!
+//! Layout: an 8-byte magic, the format version as a little-endian `u32`, then a postcard
+//! record of the whole console but what the cartridge gives (its ROM, the board, the arena's
+//! mappings). Memories are byte strings, which postcard copies as they are: as sequences of
+//! integers it would encode them one by one, making a save slower than a frame.
+
+use serde::de::{Error as _, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
+
+use crate::apu::Apu;
+use crate::arena::Region;
+use crate::bus::BusState;
+use crate::cart::Region as VideoRegion;
+use crate::cpu::Cpu;
+use crate::ppu::Ppu;
+use crate::system::Snes;
+
+const MAGIC: &[u8; 8] = b"OKSFCSAV";
+/// The format's version.
+pub const VERSION: u32 = 1;
+
+/// What keeps a state from loading.
+#[derive(Debug, Error)]
+pub enum SaveStateError {
+    #[error("not an OK-SFC save state")]
+    BadMagic,
+    #[error("unsupported save state version {found} (expected {expected})")]
+    Version { found: u32, expected: u32 },
+    #[error("save state belongs to a different ROM")]
+    RomMismatch,
+    /// The fields of a state are stored in order without their names, so a state saved by a
+    /// build whose state has other fields fails here too, not only a damaged one.
+    #[error(
+        "cannot decode the save state ({0}): it holds the state's fields in order without their \
+         names, so a state saved by a build whose state has other fields fails like this, as \
+         does a damaged file"
+    )]
+    Decode(postcard::Error),
+    #[error("save state does not fit this console: {0}")]
+    Layout(&'static str),
+}
+
+/// Not `#[from]`, which would also make the postcard error the source: printers of the error
+/// chain end with the last source, whose bare message names no cause.
+impl From<postcard::Error> for SaveStateError {
+    fn from(e: postcard::Error) -> Self {
+        Self::Decode(e)
+    }
+}
+
+/// The console's state.
+#[derive(Debug, Serialize, Deserialize)]
+struct State {
+    rom_sha1: [u8; 20],
+    region: VideoRegion,
+    cpu: Cpu,
+    bus: BusState,
+    #[serde(with = "bytes")]
+    wram: Vec<u8>,
+    #[serde(with = "bytes")]
+    sram: Vec<u8>,
+    apu: Apu,
+    ppu: Ppu,
+}
+
+impl Snes {
+    /// The whole console's state.
+    pub fn save_state(&self) -> Vec<u8> {
+        let b = &self.bus;
+        let state = State {
+            rom_sha1: self.rom_sha1,
+            region: b.timing.region,
+            cpu: self.cpu.clone(),
+            bus: b.state(),
+            wram: b.arena.region(Region::Wram).to_vec(),
+            sram: b.arena.region(Region::Sram).to_vec(),
+            apu: b.apu.clone(),
+            ppu: b.ppu.clone(),
+        };
+        let mut out = Vec::with_capacity(512 * 1024);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        postcard::to_extend(&state, out).expect("serializing into a Vec cannot fail")
+    }
+
+    /// Go back to a state that [`Snes::save_state`] made with the same ROM.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), SaveStateError> {
+        let rest = data.strip_prefix(MAGIC.as_slice()).ok_or(SaveStateError::BadMagic)?;
+        let (version, payload) = rest.split_first_chunk::<4>().ok_or(SaveStateError::BadMagic)?;
+        let found = u32::from_le_bytes(*version);
+        if found != VERSION {
+            return Err(SaveStateError::Version { found, expected: VERSION });
+        }
+        let state: State = postcard::from_bytes(payload)?;
+        if state.rom_sha1 != self.rom_sha1 {
+            return Err(SaveStateError::RomMismatch);
+        }
+        let b = &mut self.bus;
+        if state.region != b.timing.region {
+            return Err(SaveStateError::Layout("it is of a console of the other region"));
+        }
+        if state.wram.len() != b.arena.region_len(Region::Wram) || state.sram.len() != b.arena.region_len(Region::Sram)
+        {
+            return Err(SaveStateError::Layout("RAM sizes differ"));
+        }
+        if state.ppu.frame.len() != b.ppu.frame.len() {
+            return Err(SaveStateError::Layout("picture sizes differ"));
+        }
+        self.cpu = state.cpu;
+        b.restore(state.bus);
+        b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
+        b.arena.region_mut(Region::Sram).copy_from_slice(&state.sram);
+        b.apu = state.apu;
+        b.ppu = state.ppu;
+        Ok(())
+    }
+}
+
+/// A memory of a fixed or any size, which a state stores whole.
+pub trait Memory<E>: Sized {
+    fn items(&self) -> &[E];
+    /// The memory holding `items`, unless they are too many or too few.
+    fn from_items(items: Vec<E>) -> Option<Self>;
+}
+
+impl<E, const N: usize> Memory<E> for Box<[E; N]> {
+    fn items(&self) -> &[E] {
+        &self[..]
+    }
+
+    fn from_items(items: Vec<E>) -> Option<Self> {
+        items.into_boxed_slice().try_into().ok()
+    }
+}
+
+impl<E, const N: usize> Memory<E> for [E; N] {
+    fn items(&self) -> &[E] {
+        self
+    }
+
+    fn from_items(items: Vec<E>) -> Option<Self> {
+        items.try_into().ok()
+    }
+}
+
+impl<E> Memory<E> for Box<[E]> {
+    fn items(&self) -> &[E] {
+        self
+    }
+
+    fn from_items(items: Vec<E>) -> Option<Self> {
+        Some(items.into_boxed_slice())
+    }
+}
+
+impl<E> Memory<E> for Vec<E> {
+    fn items(&self) -> &[E] {
+        self
+    }
+
+    fn from_items(items: Vec<E>) -> Option<Self> {
+        Some(items)
+    }
+}
+
+/// A byte string, whatever the deserializer hands it as.
+fn byte_string<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    struct Bytes;
+    impl Visitor<'_> for Bytes {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a byte string")
+        }
+
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+    }
+    d.deserialize_byte_buf(Bytes)
+}
+
+/// `#[serde(with = "bytes")]`: a memory of bytes as a byte string.
+pub mod bytes {
+    use super::*;
+
+    pub fn serialize<S: Serializer, M: Memory<u8>>(m: &M, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(m.items())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, M: Memory<u8>>(d: D) -> Result<M, D::Error> {
+        M::from_items(byte_string(d)?).ok_or_else(|| D::Error::custom("a memory of another size"))
+    }
+}
+
+/// `#[serde(with = "words")]`: a memory of 16-bit words as a byte string, little-endian.
+pub mod words {
+    use super::*;
+
+    pub fn serialize<S: Serializer, M: Memory<u16>>(m: &M, s: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = m.items().iter().flat_map(|w| w.to_le_bytes()).collect();
+        s.serialize_bytes(&bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, M: Memory<u16>>(d: D) -> Result<M, D::Error> {
+        let bytes = byte_string(d)?;
+        let (words, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(D::Error::custom("an odd number of bytes for words"));
+        }
+        M::from_items(words.iter().map(|&w| u16::from_le_bytes(w)).collect())
+            .ok_or_else(|| D::Error::custom("a memory of another size"))
+    }
+}

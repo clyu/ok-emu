@@ -4,6 +4,9 @@
 //! References: fullsnes ("SNES APU Main CPU Communication Port", "SNES APU SPC700 I/O
 //! Ports"), the SNESdev wiki ("S-SMP").
 
+use serde::{Deserialize, Serialize};
+
+use crate::savestate::bytes;
 use crate::smp::{SmpBus, Spc700};
 
 /// The 64-byte boot ROM at $FFC0-$FFFF: it clears the zero page, signals $BBAA on ports 0
@@ -22,7 +25,7 @@ pub const FAST_TIMER: u64 = 16;
 pub const SAMPLE_CYCLES: u64 = 32;
 
 /// One of the three timers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Timer {
     pub enabled: bool,
     /// $FA-$FC: stages per count, 0 for 256.
@@ -47,8 +50,9 @@ impl Timer {
 }
 
 /// Everything of the S-SMP but its processor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmpMemory {
+    #[serde(with = "bytes")]
     pub ram: Box<[u8; 0x1_0000]>,
     /// $F0 TEST and $F1 CONTROL as last written.
     pub test: u8,
@@ -56,6 +60,7 @@ pub struct SmpMemory {
     /// $F2: the S-DSP register that $F3 reaches.
     pub dsp_addr: u8,
     /// The S-DSP's registers.
+    #[serde(with = "bytes")]
     pub dsp: [u8; 128],
     /// What the S-CPU wrote to ports 0-3 ($2140-$2143), which the S-SMP reads at $F4-$F7.
     pub from_cpu: [u8; 4],
@@ -66,7 +71,9 @@ pub struct SmpMemory {
     pub timers: [Timer; 3],
     /// S-SMP cycles since power-on.
     pub cycles: u64,
-    /// Samples made, two (left, right) each, since they were last taken.
+    /// Samples made, two (left, right) each, since they were last taken: output, which
+    /// states do not keep.
+    #[serde(skip)]
     pub samples: Vec<i16>,
 }
 
@@ -188,7 +195,7 @@ impl SmpBus for SmpMemory {
 }
 
 /// The S-SMP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Apu {
     pub smp: Spc700,
     pub mem: SmpMemory,

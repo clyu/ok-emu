@@ -1,0 +1,79 @@
+//! Save states: a console loaded from one goes on as the one that saved it.
+
+mod common;
+
+use common::native;
+use oksfc_core::Snes;
+use oksfc_core::savestate::{SaveStateError, VERSION};
+
+/// Turns the picture on, and loops writing a counter to CGRAM and to the S-SMP's port 0; the
+/// NMI handler counts frames.
+fn console() -> Snes {
+    native(
+        &[
+            0xA9, 0x0F, // LDA #$0F
+            0x8D, 0x00, 0x21, // STA $2100
+            0xA9, 0x81, // LDA #$81
+            0x8D, 0x00, 0x42, // STA $4200
+            0xE6, 0x10, // INC $10
+            0xA5, 0x10, // LDA $10
+            0x8D, 0x22, 0x21, // STA $2122
+            0x8D, 0x40, 0x21, // STA $2140
+            0x80, 0xF4, // BRA -12
+        ],
+        &[
+            0xEE, 0x00, 0x00, // INC $0000
+            0xAD, 0x10, 0x42, // LDA $4210
+            0x40, // RTI
+        ],
+        &[],
+    )
+}
+
+/// Five frames with B held: the state and the picture after them.
+fn run(snes: &mut Snes) -> (Vec<u8>, Vec<u16>) {
+    for _ in 0..5 {
+        snes.set_pads([0x8000, 0]);
+        snes.run_frame();
+    }
+    (snes.save_state(), snes.bus.ppu.frame.to_vec())
+}
+
+#[test]
+fn a_loaded_state_goes_on_as_the_console_that_saved_it() {
+    let mut snes = console();
+    for _ in 0..3 {
+        snes.run_frame();
+    }
+    // In the middle of a frame.
+    for _ in 0..1234 {
+        snes.step();
+    }
+    let state = snes.save_state();
+    assert_eq!(state[8..12], VERSION.to_le_bytes());
+    let (after, picture) = run(&mut snes);
+    assert!(picture.iter().any(|&p| p != 0), "the picture is not black");
+
+    let mut other = console();
+    other.load_state(&state).unwrap();
+    assert!(other.save_state() == state, "the state loads as it was saved");
+    let (other_after, other_picture) = run(&mut other);
+    assert!(other_after == after, "the states differ after five frames");
+    assert!(other_picture == picture, "the pictures differ after five frames");
+}
+
+#[test]
+fn states_of_other_roms_and_damaged_ones_do_not_load() {
+    let state = console().save_state();
+    let mut other_rom = native(&[0xEA], &[], &[]);
+    assert!(matches!(other_rom.load_state(&state), Err(SaveStateError::RomMismatch)));
+    let mut snes = console();
+    assert!(matches!(snes.load_state(b"OKFCSAVE\x01\0\0\0"), Err(SaveStateError::BadMagic)));
+    let mut later = state.clone();
+    later[8] = 99;
+    assert!(matches!(snes.load_state(&later), Err(SaveStateError::Version { found: 99, .. })));
+    let e = snes.load_state(&state[..state.len() / 2]).unwrap_err();
+    assert!(e.to_string().contains("saved by a build whose state has other fields"), "{e}");
+    // Printers of the error chain end with its last error: this one, not postcard's.
+    assert!(std::error::Error::source(&e).is_none());
+}

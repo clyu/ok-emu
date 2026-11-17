@@ -7,6 +7,7 @@
 use std::fmt;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Length of the header that copier devices put before the ROM: a file whose length is 512
@@ -58,7 +59,7 @@ impl fmt::Display for MapMode {
 }
 
 /// Video timing, from the country code of the header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Region {
     /// 60 Hz, 262 lines.
     #[default]

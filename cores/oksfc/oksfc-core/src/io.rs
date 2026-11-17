@@ -5,6 +5,8 @@
 //! ("MMIO registers"), and for the multiplier and divider, which shift one bit a CPU cycle,
 //! the multiplier test on the nesdev forum (t=24087).
 
+use serde::{Deserialize, Serialize};
+
 /// Buttons of a standard controller, in the order it shifts them out (B first) and as the
 /// auto-read registers hold them ($4219 the high byte, $4218 the low).
 pub mod buttons {
@@ -35,7 +37,7 @@ pub const IRQ_DELAY: u64 = 10;
 pub const NMI_AT: u64 = 2;
 
 /// The registers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuIo {
     /// $4200: NMI enable (bit 7), H and V timer IRQs (bits 4-5), automatic controller read
     /// (bit 0).

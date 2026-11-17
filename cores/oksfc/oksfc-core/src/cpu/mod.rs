@@ -10,6 +10,8 @@
 
 mod exec;
 
+use serde::{Deserialize, Serialize};
+
 /// Status flags (P).
 pub mod flags {
     pub const C: u8 = 0x01;
@@ -38,7 +40,7 @@ pub mod vectors {
 }
 
 /// An interrupt request that the bus has for the processor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Interrupt {
     Nmi,
     Irq,
@@ -59,7 +61,7 @@ pub trait Bus {
 }
 
 /// The registers and the state of the processor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cpu {
     /// The accumulator (C); A is its low byte, B its high byte.
     pub a: u16,

@@ -14,6 +14,8 @@
 
 mod exec;
 
+use serde::{Deserialize, Serialize};
+
 /// Status flags (PSW).
 pub mod flags {
     pub const C: u8 = 0x01;
@@ -36,7 +38,7 @@ pub trait SmpBus {
 }
 
 /// The registers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Regs {
     pub a: u8,
     pub x: u8,
@@ -53,7 +55,7 @@ const MAX_READS: usize = 8;
 
 /// An instruction stopped part of the way: its registers at the start, how many of its cycles
 /// are done, and the values of its reads among them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Partial {
     pub start: Regs,
     pub cycles: u8,
@@ -61,7 +63,7 @@ pub struct Partial {
 }
 
 /// The processor.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Spc700 {
     pub r: Regs,
     /// The instruction that a run stopped inside.

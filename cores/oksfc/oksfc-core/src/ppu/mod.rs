@@ -6,7 +6,10 @@
 
 pub mod render;
 
+use serde::{Deserialize, Serialize};
+
 use crate::clock::LINE_CYCLES;
+use crate::savestate::{bytes, words};
 
 /// Width and lines of the picture: 256 dots, lines 0-239 (line 0 is never drawn).
 pub const WIDTH: usize = 256;
@@ -17,7 +20,7 @@ pub const PPU1_VERSION: u8 = 1;
 pub const PPU2_VERSION: u8 = 3;
 
 /// The registers that a frame's picture depends on, as the S-CPU last wrote them.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Regs {
     /// $2100: forced blank (bit 7), brightness.
     pub inidisp: u8,
@@ -64,14 +67,17 @@ pub struct Regs {
 }
 
 /// The PPU.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ppu {
     pub r: Regs,
     /// 32K words of video memory.
+    #[serde(with = "words")]
     pub vram: Box<[u16; 0x8000]>,
     /// 256 colours, BGR555.
+    #[serde(with = "words")]
     pub cgram: Box<[u16; 256]>,
     /// 544 bytes: 128 sprites of 4 bytes, then 2 bits more of each.
+    #[serde(with = "bytes")]
     pub oam: Box<[u8; 544]>,
     /// $2115: address increment and remapping.
     pub vmain: u8,
@@ -111,6 +117,7 @@ pub struct Ppu {
     /// The console is a PAL one ($213F bit 4).
     pub pal: bool,
     /// The picture, drawn line by line.
+    #[serde(with = "words")]
     pub frame: Box<[u16]>,
 }
 
