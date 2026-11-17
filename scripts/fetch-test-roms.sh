@@ -127,6 +127,15 @@ if ((LARGE)); then
 else
   curl -sSf --parallel --parallel-max 16 -r 0-262143 -K "$config"
 fi
+# SingleStepTests SPC700 (MIT): 84 MB, all of it.
+local SPC="https://raw.githubusercontent.com/SingleStepTests/spc700/main/v1"
+mkdir -p "$DEST/singlestep/spc700"
+config="$TMP/oksfc-spc700.curl"
+for op in $(seq 0 255); do
+  printf 'url = "%s/%02x.json"\noutput = "%s/singlestep/spc700/%02x.json"\n' "$SPC" "$op" "$DEST" "$op" >> "$config"
+done
+echo "Downloading SingleStepTests SPC700"
+curl -sSf --parallel --parallel-max 16 -K "$config"
 echo "oksfc: installed $(find "$DEST" -type f | wc -l) files into $DEST"
 }
 

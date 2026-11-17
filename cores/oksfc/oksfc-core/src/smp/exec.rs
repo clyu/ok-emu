@@ -1,0 +1,904 @@
+//! The instructions of the SPC700.
+
+use super::flags::{B, C, H, I, N, P, V, Z};
+use super::{SmpBus, Spc700};
+
+/// An ALU operation on A (or another register) and an operand.
+type Alu = fn(&mut Spc700, u8, u8) -> u8;
+/// A shift, rotate, increment or decrement.
+type Unary = fn(&mut Spc700, u8) -> u8;
+
+impl Spc700 {
+    pub(super) fn fetch(&mut self, bus: &mut impl SmpBus) -> u8 {
+        let v = bus.read(self.r.pc);
+        self.r.pc = self.r.pc.wrapping_add(1);
+        v
+    }
+
+    fn fetch16(&mut self, bus: &mut impl SmpBus) -> u16 {
+        let lo = self.fetch(bus);
+        u16::from(lo) | u16::from(self.fetch(bus)) << 8
+    }
+
+    /// The direct page address of `offset`: page 0, or page 1 with P set.
+    fn dp(&self, offset: u8) -> u16 {
+        u16::from(self.r.psw & P != 0) << 8 | u16::from(offset)
+    }
+
+    fn load(&mut self, bus: &mut impl SmpBus, offset: u8) -> u8 {
+        bus.read(self.dp(offset))
+    }
+
+    fn store(&mut self, bus: &mut impl SmpBus, offset: u8, v: u8) {
+        bus.write(self.dp(offset), v);
+    }
+
+    fn push(&mut self, bus: &mut impl SmpBus, v: u8) {
+        bus.write(0x0100 | u16::from(self.r.sp), v);
+        self.r.sp = self.r.sp.wrapping_sub(1);
+    }
+
+    fn pull(&mut self, bus: &mut impl SmpBus) -> u8 {
+        self.r.sp = self.r.sp.wrapping_add(1);
+        bus.read(0x0100 | u16::from(self.r.sp))
+    }
+
+    fn flag(&self, f: u8) -> bool {
+        self.r.psw & f != 0
+    }
+
+    fn set(&mut self, f: u8, on: bool) {
+        if on {
+            self.r.psw |= f;
+        } else {
+            self.r.psw &= !f;
+        }
+    }
+
+    fn nz(&mut self, v: u8) {
+        self.set(Z, v == 0);
+        self.set(N, v & 0x80 != 0);
+    }
+
+    /// The dummy read of the byte after the opcode, which instructions without an operand
+    /// make.
+    fn dummy(&mut self, bus: &mut impl SmpBus) {
+        bus.read(self.r.pc);
+    }
+
+    pub(super) fn execute(&mut self, bus: &mut impl SmpBus, op: u8) {
+        let r = self.r;
+        // The six ALU instructions of A, by the high nibble's upper bits, in their twelve
+        // modes.
+        if let Some(alu) = alu_op(op) {
+            match op & 0x1F {
+                0x04 => self.direct_read(bus, alu, Reg::A),
+                0x05 => self.absolute_read(bus, alu, Reg::A),
+                0x06 => {
+                    self.dummy(bus);
+                    let v = self.load(bus, r.x);
+                    self.r.a = alu(self, r.a, v);
+                }
+                0x07 => {
+                    let offset = self.fetch(bus);
+                    bus.idle();
+                    let addr = self.pointer(bus, offset.wrapping_add(r.x));
+                    let v = bus.read(addr);
+                    self.r.a = alu(self, r.a, v);
+                }
+                0x08 => {
+                    let v = self.fetch(bus);
+                    self.r.a = alu(self, r.a, v);
+                }
+                0x09 => {
+                    let src = self.fetch(bus);
+                    let rhs = self.load(bus, src);
+                    let dst = self.fetch(bus);
+                    let lhs = self.load(bus, dst);
+                    let v = alu(self, lhs, rhs);
+                    if is_cmp(op) {
+                        bus.idle();
+                    } else {
+                        self.store(bus, dst, v);
+                    }
+                }
+                0x14 => self.direct_indexed_read(bus, alu, Reg::A, r.x),
+                0x15 => self.absolute_indexed_read(bus, alu, r.x),
+                0x16 => self.absolute_indexed_read(bus, alu, r.y),
+                0x17 => {
+                    let offset = self.fetch(bus);
+                    bus.idle();
+                    let base = self.pointer(bus, offset);
+                    let v = bus.read(base.wrapping_add(u16::from(r.y)));
+                    self.r.a = alu(self, r.a, v);
+                }
+                0x18 => {
+                    let imm = self.fetch(bus);
+                    let addr = self.fetch(bus);
+                    let lhs = self.load(bus, addr);
+                    let v = alu(self, lhs, imm);
+                    if is_cmp(op) {
+                        bus.idle();
+                    } else {
+                        self.store(bus, addr, v);
+                    }
+                }
+                _ => {
+                    // 0x19: (X), (Y)
+                    self.dummy(bus);
+                    let rhs = self.load(bus, r.y);
+                    let lhs = self.load(bus, r.x);
+                    let v = alu(self, lhs, rhs);
+                    if is_cmp(op) {
+                        bus.idle();
+                    } else {
+                        self.store(bus, r.x, v);
+                    }
+                }
+            }
+            return;
+        }
+        match op {
+            // ---------------------------------------------------------- loads into A, X, Y
+            0xE4 => self.direct_read(bus, Self::ld, Reg::A),
+            0xE5 => self.absolute_read(bus, Self::ld, Reg::A),
+            0xE6 => {
+                self.dummy(bus);
+                let v = self.load(bus, r.x);
+                self.r.a = self.ld(r.a, v);
+            }
+            0xE7 => {
+                let offset = self.fetch(bus);
+                bus.idle();
+                let addr = self.pointer(bus, offset.wrapping_add(r.x));
+                let v = bus.read(addr);
+                self.r.a = self.ld(r.a, v);
+            }
+            0xE8 => {
+                let v = self.fetch(bus);
+                self.r.a = self.ld(r.a, v);
+            }
+            0xF4 => self.direct_indexed_read(bus, Self::ld, Reg::A, r.x),
+            0xF5 => self.absolute_indexed_read(bus, Self::ld, r.x),
+            0xF6 => self.absolute_indexed_read(bus, Self::ld, r.y),
+            0xF7 => {
+                let offset = self.fetch(bus);
+                bus.idle();
+                let base = self.pointer(bus, offset);
+                let v = bus.read(base.wrapping_add(u16::from(r.y)));
+                self.r.a = self.ld(r.a, v);
+            }
+            0xBF => {
+                // MOV A, (X)+
+                self.dummy(bus);
+                let v = self.load(bus, r.x);
+                self.r.x = r.x.wrapping_add(1);
+                bus.idle();
+                self.r.a = self.ld(r.a, v);
+            }
+            0xCD => {
+                let v = self.fetch(bus);
+                self.r.x = self.ld(r.x, v);
+            }
+            0xF8 => self.direct_read(bus, Self::ld, Reg::X),
+            0xF9 => self.direct_indexed_read(bus, Self::ld, Reg::X, r.y),
+            0xE9 => self.absolute_read(bus, Self::ld, Reg::X),
+            0x8D => {
+                let v = self.fetch(bus);
+                self.r.y = self.ld(r.y, v);
+            }
+            0xEB => self.direct_read(bus, Self::ld, Reg::Y),
+            0xFB => self.direct_indexed_read(bus, Self::ld, Reg::Y, r.x),
+            0xEC => self.absolute_read(bus, Self::ld, Reg::Y),
+
+            // ---------------------------------------------------------- stores
+            0xC4 => self.direct_write(bus, r.a),
+            0xD8 => self.direct_write(bus, r.x),
+            0xCB => self.direct_write(bus, r.y),
+            0xD4 => self.direct_indexed_write(bus, r.a, r.x),
+            0xD9 => self.direct_indexed_write(bus, r.x, r.y),
+            0xDB => self.direct_indexed_write(bus, r.y, r.x),
+            0xC5 => self.absolute_write(bus, r.a, None),
+            0xC9 => self.absolute_write(bus, r.x, None),
+            0xCC => self.absolute_write(bus, r.y, None),
+            0xD5 => self.absolute_write(bus, r.a, Some(r.x)),
+            0xD6 => self.absolute_write(bus, r.a, Some(r.y)),
+            0xC6 => {
+                self.dummy(bus);
+                self.load(bus, r.x);
+                self.store(bus, r.x, r.a);
+            }
+            0xAF => {
+                // MOV (X)+, A
+                self.dummy(bus);
+                bus.idle();
+                self.store(bus, r.x, r.a);
+                self.r.x = r.x.wrapping_add(1);
+            }
+            0xC7 => {
+                let offset = self.fetch(bus);
+                bus.idle();
+                let addr = self.pointer(bus, offset.wrapping_add(r.x));
+                bus.read(addr);
+                bus.write(addr, r.a);
+            }
+            0xD7 => {
+                let offset = self.fetch(bus);
+                let base = self.pointer(bus, offset);
+                bus.idle();
+                let addr = base.wrapping_add(u16::from(r.y));
+                bus.read(addr);
+                bus.write(addr, r.a);
+            }
+            0xFA => {
+                // MOV dp, dp: no read of the destination.
+                let src = self.fetch(bus);
+                let v = self.load(bus, src);
+                let dst = self.fetch(bus);
+                self.store(bus, dst, v);
+            }
+            0x8F => {
+                let imm = self.fetch(bus);
+                let addr = self.fetch(bus);
+                self.load(bus, addr);
+                self.store(bus, addr, imm);
+            }
+
+            // ---------------------------------------------------------- register transfers
+            0x7D => self.transfer(bus, r.x, Reg::A),
+            0xDD => self.transfer(bus, r.y, Reg::A),
+            0x5D => self.transfer(bus, r.a, Reg::X),
+            0xFD => self.transfer(bus, r.a, Reg::Y),
+            0x9D => self.transfer(bus, r.sp, Reg::X),
+            0xBD => {
+                self.dummy(bus);
+                self.r.sp = r.x;
+            }
+
+            // ---------------------------------------------------------- compares of X and Y
+            0xC8 => {
+                let v = self.fetch(bus);
+                self.cmp(r.x, v);
+            }
+            0x3E => self.direct_read(bus, Self::cmp, Reg::X),
+            0x1E => self.absolute_read(bus, Self::cmp, Reg::X),
+            0xAD => {
+                let v = self.fetch(bus);
+                self.cmp(r.y, v);
+            }
+            0x7E => self.direct_read(bus, Self::cmp, Reg::Y),
+            0x5E => self.absolute_read(bus, Self::cmp, Reg::Y),
+
+            // ---------------------------------------------------------- read-modify-write
+            0x0B => self.direct_modify(bus, Self::asl),
+            0x2B => self.direct_modify(bus, Self::rol),
+            0x4B => self.direct_modify(bus, Self::lsr),
+            0x6B => self.direct_modify(bus, Self::ror),
+            0x8B => self.direct_modify(bus, Self::dec),
+            0xAB => self.direct_modify(bus, Self::inc),
+            0x1B => self.direct_indexed_modify(bus, Self::asl),
+            0x3B => self.direct_indexed_modify(bus, Self::rol),
+            0x5B => self.direct_indexed_modify(bus, Self::lsr),
+            0x7B => self.direct_indexed_modify(bus, Self::ror),
+            0x9B => self.direct_indexed_modify(bus, Self::dec),
+            0xBB => self.direct_indexed_modify(bus, Self::inc),
+            0x0C => self.absolute_modify(bus, Self::asl),
+            0x2C => self.absolute_modify(bus, Self::rol),
+            0x4C => self.absolute_modify(bus, Self::lsr),
+            0x6C => self.absolute_modify(bus, Self::ror),
+            0x8C => self.absolute_modify(bus, Self::dec),
+            0xAC => self.absolute_modify(bus, Self::inc),
+            0x1C => self.implied(bus, Self::asl, Reg::A),
+            0x3C => self.implied(bus, Self::rol, Reg::A),
+            0x5C => self.implied(bus, Self::lsr, Reg::A),
+            0x7C => self.implied(bus, Self::ror, Reg::A),
+            0x9C => self.implied(bus, Self::dec, Reg::A),
+            0xBC => self.implied(bus, Self::inc, Reg::A),
+            0x1D => self.implied(bus, Self::dec, Reg::X),
+            0x3D => self.implied(bus, Self::inc, Reg::X),
+            0xDC => self.implied(bus, Self::dec, Reg::Y),
+            0xFC => self.implied(bus, Self::inc, Reg::Y),
+
+            // ---------------------------------------------------------- 16-bit
+            0xBA | 0x7A | 0x9A => {
+                // MOVW, ADDW, SUBW YA, dp
+                let addr = self.fetch(bus);
+                let lo = self.load(bus, addr);
+                bus.idle();
+                let hi = self.load(bus, addr.wrapping_add(1));
+                let data = u16::from_le_bytes([lo, hi]);
+                let ya = u16::from_le_bytes([r.a, r.y]);
+                let v = match op {
+                    0xBA => {
+                        self.set(Z, data == 0);
+                        self.set(N, data & 0x8000 != 0);
+                        data
+                    }
+                    0x7A => self.addw(ya, data),
+                    _ => self.subw(ya, data),
+                };
+                [self.r.a, self.r.y] = v.to_le_bytes();
+            }
+            0x5A => {
+                // CMPW YA, dp
+                let addr = self.fetch(bus);
+                let lo = self.load(bus, addr);
+                let hi = self.load(bus, addr.wrapping_add(1));
+                let ya = i32::from(u16::from_le_bytes([r.a, r.y]));
+                let z = ya - i32::from(u16::from_le_bytes([lo, hi]));
+                self.set(C, z >= 0);
+                self.set(Z, z as u16 == 0);
+                self.set(N, z & 0x8000 != 0);
+            }
+            0xDA => {
+                // MOVW dp, YA
+                let addr = self.fetch(bus);
+                self.load(bus, addr);
+                self.store(bus, addr, r.a);
+                self.store(bus, addr.wrapping_add(1), r.y);
+            }
+            0x3A | 0x1A => {
+                // INCW, DECW dp
+                let addr = self.fetch(bus);
+                let lo = self.load(bus, addr);
+                let step: u16 = if op == 0x3A { 1 } else { 0xFFFF };
+                let low = u16::from(lo).wrapping_add(step);
+                self.store(bus, addr, low as u8);
+                let hi = self.load(bus, addr.wrapping_add(1));
+                let v = low.wrapping_add(u16::from(hi) << 8);
+                self.store(bus, addr.wrapping_add(1), (v >> 8) as u8);
+                self.set(Z, v == 0);
+                self.set(N, v & 0x8000 != 0);
+            }
+
+            // ---------------------------------------------------------- multiply, divide, BCD
+            0xCF => {
+                self.dummy(bus);
+                for _ in 0..7 {
+                    bus.idle();
+                }
+                let ya = u16::from(r.y) * u16::from(r.a);
+                [self.r.a, self.r.y] = ya.to_le_bytes();
+                self.nz(self.r.y);
+            }
+            0x9E => {
+                self.dummy(bus);
+                for _ in 0..10 {
+                    bus.idle();
+                }
+                self.divide();
+            }
+            0xDF => {
+                self.dummy(bus);
+                bus.idle();
+                let mut a = r.a;
+                if self.flag(C) || a > 0x99 {
+                    a = a.wrapping_add(0x60);
+                    self.set(C, true);
+                }
+                if self.flag(H) || a & 0x0F > 0x09 {
+                    a = a.wrapping_add(0x06);
+                }
+                self.r.a = a;
+                self.nz(a);
+            }
+            0xBE => {
+                self.dummy(bus);
+                bus.idle();
+                let mut a = r.a;
+                if !self.flag(C) || a > 0x99 {
+                    a = a.wrapping_sub(0x60);
+                    self.set(C, false);
+                }
+                if !self.flag(H) || a & 0x0F > 0x09 {
+                    a = a.wrapping_sub(0x06);
+                }
+                self.r.a = a;
+                self.nz(a);
+            }
+            0x9F => {
+                self.dummy(bus);
+                bus.idle();
+                bus.idle();
+                bus.idle();
+                self.r.a = r.a.rotate_left(4);
+                self.nz(self.r.a);
+            }
+
+            // ---------------------------------------------------------- branches
+            0x2F => self.branch(bus, true),
+            0x10 => self.branch(bus, !self.flag(N)),
+            0x30 => self.branch(bus, self.flag(N)),
+            0x50 => self.branch(bus, !self.flag(V)),
+            0x70 => self.branch(bus, self.flag(V)),
+            0x90 => self.branch(bus, !self.flag(C)),
+            0xB0 => self.branch(bus, self.flag(C)),
+            0xD0 => self.branch(bus, !self.flag(Z)),
+            0xF0 => self.branch(bus, self.flag(Z)),
+            _ if op & 0x0F == 0x03 => {
+                // BBS (even high nibble) and BBC dp.bit
+                let addr = self.fetch(bus);
+                let v = self.load(bus, addr);
+                bus.idle();
+                let rel = self.fetch(bus);
+                let set = v & 1 << (op >> 5) != 0;
+                self.take(bus, rel, set == (op & 0x10 == 0));
+            }
+            0x2E => {
+                // CBNE dp
+                let addr = self.fetch(bus);
+                let v = self.load(bus, addr);
+                bus.idle();
+                let rel = self.fetch(bus);
+                self.take(bus, rel, r.a != v);
+            }
+            0xDE => {
+                // CBNE dp+X
+                let addr = self.fetch(bus);
+                bus.idle();
+                let v = self.load(bus, addr.wrapping_add(r.x));
+                bus.idle();
+                let rel = self.fetch(bus);
+                self.take(bus, rel, r.a != v);
+            }
+            0x6E => {
+                // DBNZ dp
+                let addr = self.fetch(bus);
+                let v = self.load(bus, addr).wrapping_sub(1);
+                self.store(bus, addr, v);
+                let rel = self.fetch(bus);
+                self.take(bus, rel, v != 0);
+            }
+            0xFE => {
+                // DBNZ Y
+                self.dummy(bus);
+                bus.idle();
+                let rel = self.fetch(bus);
+                self.r.y = r.y.wrapping_sub(1);
+                self.take(bus, rel, self.r.y != 0);
+            }
+
+            // ---------------------------------------------------------- jumps and calls
+            0x5F => self.r.pc = self.fetch16(bus),
+            0x1F => {
+                let base = self.fetch16(bus);
+                bus.idle();
+                let at = base.wrapping_add(u16::from(r.x));
+                let lo = bus.read(at);
+                let hi = bus.read(at.wrapping_add(1));
+                self.r.pc = u16::from_le_bytes([lo, hi]);
+            }
+            0x3F => {
+                let target = self.fetch16(bus);
+                bus.idle();
+                self.push(bus, (self.r.pc >> 8) as u8);
+                self.push(bus, self.r.pc as u8);
+                bus.idle();
+                bus.idle();
+                self.r.pc = target;
+            }
+            0x4F => {
+                let low = self.fetch(bus);
+                bus.idle();
+                self.push(bus, (self.r.pc >> 8) as u8);
+                self.push(bus, self.r.pc as u8);
+                bus.idle();
+                self.r.pc = 0xFF00 | u16::from(low);
+            }
+            _ if op & 0x0F == 0x01 => {
+                // TCALL n
+                self.dummy(bus);
+                bus.idle();
+                self.push(bus, (self.r.pc >> 8) as u8);
+                self.push(bus, self.r.pc as u8);
+                bus.idle();
+                let vector = 0xFFDE - (u16::from(op >> 4) << 1);
+                let lo = bus.read(vector);
+                let hi = bus.read(vector + 1);
+                self.r.pc = u16::from_le_bytes([lo, hi]);
+            }
+            0x0F => {
+                // BRK
+                self.dummy(bus);
+                self.push(bus, (self.r.pc >> 8) as u8);
+                self.push(bus, self.r.pc as u8);
+                self.push(bus, self.r.psw);
+                bus.idle();
+                let lo = bus.read(0xFFDE);
+                let hi = bus.read(0xFFDF);
+                self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.set(I, false);
+                self.set(B, true);
+            }
+            0x6F => {
+                self.dummy(bus);
+                bus.idle();
+                let lo = self.pull(bus);
+                let hi = self.pull(bus);
+                self.r.pc = u16::from_le_bytes([lo, hi]);
+            }
+            0x7F => {
+                self.dummy(bus);
+                bus.idle();
+                self.r.psw = self.pull(bus);
+                let lo = self.pull(bus);
+                let hi = self.pull(bus);
+                self.r.pc = u16::from_le_bytes([lo, hi]);
+            }
+
+            // ---------------------------------------------------------- stack
+            0x2D | 0x4D | 0x6D | 0x0D => {
+                self.dummy(bus);
+                let v = match op {
+                    0x2D => r.a,
+                    0x4D => r.x,
+                    0x6D => r.y,
+                    _ => r.psw,
+                };
+                self.push(bus, v);
+                bus.idle();
+            }
+            0xAE | 0xCE | 0xEE | 0x8E => {
+                self.dummy(bus);
+                bus.idle();
+                let v = self.pull(bus);
+                match op {
+                    0xAE => self.r.a = v,
+                    0xCE => self.r.x = v,
+                    0xEE => self.r.y = v,
+                    _ => self.r.psw = v,
+                }
+            }
+
+            // ---------------------------------------------------------- bits
+            _ if op & 0x0F == 0x02 => {
+                // SET1 (even high nibble) and CLR1 dp.bit
+                let addr = self.fetch(bus);
+                let v = self.load(bus, addr);
+                let bit = 1 << (op >> 5);
+                self.store(bus, addr, if op & 0x10 == 0 { v | bit } else { v & !bit });
+            }
+            0x0E | 0x4E => {
+                // TSET1, TCLR1 !abs
+                let addr = self.fetch16(bus);
+                let v = bus.read(addr);
+                let diff = r.a.wrapping_sub(v);
+                self.nz(diff);
+                bus.read(addr);
+                bus.write(addr, if op == 0x0E { v | r.a } else { v & !r.a });
+            }
+            0x0A | 0x2A | 0x4A | 0x6A | 0x8A | 0xAA | 0xCA | 0xEA => {
+                // OR1, AND1, EOR1, MOV1 and NOT1 with a bit of !abs (13 bits, the bit number
+                // in the top 3).
+                let operand = self.fetch16(bus);
+                let (addr, bit) = (operand & 0x1FFF, operand >> 13);
+                let v = bus.read(addr);
+                let m = v >> bit & 1 != 0;
+                let c = self.flag(C);
+                match op {
+                    0x0A => {
+                        bus.idle();
+                        self.set(C, c | m);
+                    }
+                    0x2A => {
+                        bus.idle();
+                        self.set(C, c | !m);
+                    }
+                    0x4A => self.set(C, c & m),
+                    0x6A => self.set(C, c & !m),
+                    0x8A => {
+                        bus.idle();
+                        self.set(C, c ^ m);
+                    }
+                    0xAA => self.set(C, m),
+                    0xCA => {
+                        bus.idle();
+                        let v = (v & !(1 << bit)) | u8::from(c) << bit;
+                        bus.write(addr, v);
+                    }
+                    _ => bus.write(addr, v ^ 1 << bit),
+                }
+            }
+
+            // ---------------------------------------------------------- flags
+            0x60 => self.flag_op(bus, C, false),
+            0x80 => self.flag_op(bus, C, true),
+            0x20 => self.flag_op(bus, P, false),
+            0x40 => self.flag_op(bus, P, true),
+            0xE0 => {
+                self.dummy(bus);
+                self.set(V | H, false);
+            }
+            0xED => {
+                self.dummy(bus);
+                bus.idle();
+                self.set(C, !self.flag(C));
+            }
+            0xA0 | 0xC0 => {
+                self.dummy(bus);
+                bus.idle();
+                self.set(I, op == 0xA0);
+            }
+
+            // ---------------------------------------------------------- the rest
+            0x00 => self.dummy(bus),
+            0xEF | 0xFF => {
+                // SLEEP and STOP: nothing on the S-SMP wakes it.
+                self.dummy(bus);
+                bus.idle();
+                self.r.stopped = true;
+            }
+            _ => unreachable!("opcode ${op:02X} has no arm"),
+        }
+    }
+
+    // ------------------------------------------------------------------ addressing
+
+    /// A 16-bit pointer at direct page `offset`; its high byte wraps within the page.
+    fn pointer(&mut self, bus: &mut impl SmpBus, offset: u8) -> u16 {
+        let lo = self.load(bus, offset);
+        let hi = self.load(bus, offset.wrapping_add(1));
+        u16::from_le_bytes([lo, hi])
+    }
+
+    fn reg(&mut self, reg: Reg) -> &mut u8 {
+        match reg {
+            Reg::A => &mut self.r.a,
+            Reg::X => &mut self.r.x,
+            Reg::Y => &mut self.r.y,
+        }
+    }
+
+    fn direct_read(&mut self, bus: &mut impl SmpBus, alu: Alu, reg: Reg) {
+        let addr = self.fetch(bus);
+        let v = self.load(bus, addr);
+        let r = *self.reg(reg);
+        let out = alu(self, r, v);
+        *self.reg(reg) = out;
+    }
+
+    fn direct_indexed_read(&mut self, bus: &mut impl SmpBus, alu: Alu, reg: Reg, index: u8) {
+        let addr = self.fetch(bus);
+        bus.idle();
+        let v = self.load(bus, addr.wrapping_add(index));
+        let r = *self.reg(reg);
+        let out = alu(self, r, v);
+        *self.reg(reg) = out;
+    }
+
+    fn absolute_read(&mut self, bus: &mut impl SmpBus, alu: Alu, reg: Reg) {
+        let addr = self.fetch16(bus);
+        let v = bus.read(addr);
+        let r = *self.reg(reg);
+        let out = alu(self, r, v);
+        *self.reg(reg) = out;
+    }
+
+    fn absolute_indexed_read(&mut self, bus: &mut impl SmpBus, alu: Alu, index: u8) {
+        let base = self.fetch16(bus);
+        bus.idle();
+        let v = bus.read(base.wrapping_add(u16::from(index)));
+        self.r.a = alu(self, self.r.a, v);
+    }
+
+    fn direct_write(&mut self, bus: &mut impl SmpBus, v: u8) {
+        let addr = self.fetch(bus);
+        self.load(bus, addr);
+        self.store(bus, addr, v);
+    }
+
+    fn direct_indexed_write(&mut self, bus: &mut impl SmpBus, v: u8, index: u8) {
+        let addr = self.fetch(bus).wrapping_add(index);
+        bus.idle();
+        self.load(bus, addr);
+        self.store(bus, addr, v);
+    }
+
+    /// A store to !abs, or !abs+`index` with a cycle more to add it, after a read of the
+    /// address.
+    fn absolute_write(&mut self, bus: &mut impl SmpBus, v: u8, index: Option<u8>) {
+        let mut addr = self.fetch16(bus);
+        if let Some(index) = index {
+            bus.idle();
+            addr = addr.wrapping_add(u16::from(index));
+        }
+        bus.read(addr);
+        bus.write(addr, v);
+    }
+
+    fn direct_modify(&mut self, bus: &mut impl SmpBus, f: Unary) {
+        let addr = self.fetch(bus);
+        let v = self.load(bus, addr);
+        let out = f(self, v);
+        self.store(bus, addr, out);
+    }
+
+    fn direct_indexed_modify(&mut self, bus: &mut impl SmpBus, f: Unary) {
+        let addr = self.fetch(bus).wrapping_add(self.r.x);
+        bus.idle();
+        let v = self.load(bus, addr);
+        let out = f(self, v);
+        self.store(bus, addr, out);
+    }
+
+    fn absolute_modify(&mut self, bus: &mut impl SmpBus, f: Unary) {
+        let addr = self.fetch16(bus);
+        let v = bus.read(addr);
+        let out = f(self, v);
+        bus.write(addr, out);
+    }
+
+    fn implied(&mut self, bus: &mut impl SmpBus, f: Unary, reg: Reg) {
+        self.dummy(bus);
+        let r = *self.reg(reg);
+        let out = f(self, r);
+        *self.reg(reg) = out;
+    }
+
+    fn transfer(&mut self, bus: &mut impl SmpBus, v: u8, to: Reg) {
+        self.dummy(bus);
+        *self.reg(to) = v;
+        self.nz(v);
+    }
+
+    fn flag_op(&mut self, bus: &mut impl SmpBus, f: u8, on: bool) {
+        self.dummy(bus);
+        self.set(f, on);
+    }
+
+    fn branch(&mut self, bus: &mut impl SmpBus, taken: bool) {
+        let rel = self.fetch(bus);
+        self.take(bus, rel, taken);
+    }
+
+    /// The two cycles more of a branch taken, which moves the PC by `rel`.
+    fn take(&mut self, bus: &mut impl SmpBus, rel: u8, taken: bool) {
+        if taken {
+            bus.idle();
+            bus.idle();
+            self.r.pc = self.r.pc.wrapping_add_signed(i16::from(rel as i8));
+        }
+    }
+
+    // ------------------------------------------------------------------ ALU
+
+    fn ld(&mut self, _: u8, v: u8) -> u8 {
+        self.nz(v);
+        v
+    }
+
+    fn or(&mut self, a: u8, v: u8) -> u8 {
+        self.ld(a, a | v)
+    }
+
+    fn and(&mut self, a: u8, v: u8) -> u8 {
+        self.ld(a, a & v)
+    }
+
+    fn eor(&mut self, a: u8, v: u8) -> u8 {
+        self.ld(a, a ^ v)
+    }
+
+    /// Compare: the flags of `a - v`, and `a` unchanged.
+    fn cmp(&mut self, a: u8, v: u8) -> u8 {
+        self.set(C, a >= v);
+        self.nz(a.wrapping_sub(v));
+        a
+    }
+
+    fn adc(&mut self, a: u8, v: u8) -> u8 {
+        let r = u16::from(a) + u16::from(v) + u16::from(self.flag(C));
+        self.set(C, r > 0xFF);
+        self.set(H, (u16::from(a) ^ u16::from(v) ^ r) & 0x10 != 0);
+        self.set(V, !(a ^ v) & (a ^ r as u8) & 0x80 != 0);
+        self.ld(a, r as u8)
+    }
+
+    fn sbc(&mut self, a: u8, v: u8) -> u8 {
+        self.adc(a, !v)
+    }
+
+    fn addw(&mut self, ya: u16, v: u16) -> u16 {
+        self.set(C, false);
+        let lo = self.adc(ya as u8, v as u8);
+        let hi = self.adc((ya >> 8) as u8, (v >> 8) as u8);
+        let r = u16::from_le_bytes([lo, hi]);
+        self.set(Z, r == 0);
+        r
+    }
+
+    fn subw(&mut self, ya: u16, v: u16) -> u16 {
+        self.set(C, true);
+        let lo = self.sbc(ya as u8, v as u8);
+        let hi = self.sbc((ya >> 8) as u8, (v >> 8) as u8);
+        let r = u16::from_le_bytes([lo, hi]);
+        self.set(Z, r == 0);
+        r
+    }
+
+    fn asl(&mut self, v: u8) -> u8 {
+        self.set(C, v & 0x80 != 0);
+        let r = v << 1;
+        self.nz(r);
+        r
+    }
+
+    fn lsr(&mut self, v: u8) -> u8 {
+        self.set(C, v & 1 != 0);
+        let r = v >> 1;
+        self.nz(r);
+        r
+    }
+
+    fn rol(&mut self, v: u8) -> u8 {
+        let r = v << 1 | u8::from(self.flag(C));
+        self.set(C, v & 0x80 != 0);
+        self.nz(r);
+        r
+    }
+
+    fn ror(&mut self, v: u8) -> u8 {
+        let r = v >> 1 | u8::from(self.flag(C)) << 7;
+        self.set(C, v & 1 != 0);
+        self.nz(r);
+        r
+    }
+
+    fn inc(&mut self, v: u8) -> u8 {
+        let r = v.wrapping_add(1);
+        self.nz(r);
+        r
+    }
+
+    fn dec(&mut self, v: u8) -> u8 {
+        let r = v.wrapping_sub(1);
+        self.nz(r);
+        r
+    }
+
+    /// DIV YA, X: the quotient in A and the remainder in Y, with the S-SMP's results where
+    /// the quotient does not fit in 9 bits.
+    fn divide(&mut self) {
+        let (x, y) = (u32::from(self.r.x), u32::from(self.r.y));
+        let ya = u32::from(u16::from_le_bytes([self.r.a, self.r.y]));
+        self.set(H, y & 15 >= x & 15);
+        self.set(V, y >= x);
+        if y < x << 1 {
+            // The quotient fits in 9 bits (V and A).
+            self.r.a = (ya / x) as u8;
+            self.r.y = (ya % x) as u8;
+        } else {
+            self.r.a = (255 - (ya - (x << 9)) / (256 - x)) as u8;
+            self.r.y = (x + (ya - (x << 9)) % (256 - x)) as u8;
+        }
+        self.nz(self.r.a);
+    }
+}
+
+/// The register an instruction reads into.
+#[derive(Debug, Clone, Copy)]
+enum Reg {
+    A,
+    X,
+    Y,
+}
+
+/// The ALU operation of an opcode whose low nibble is 4-9 in the even and odd rows of OR,
+/// AND, EOR, CMP, ADC and SBC.
+fn alu_op(op: u8) -> Option<Alu> {
+    if !matches!(op & 0x0F, 0x04..=0x09) || op >= 0xC0 {
+        return None;
+    }
+    Some(match op >> 5 {
+        0 => Spc700::or,
+        1 => Spc700::and,
+        2 => Spc700::eor,
+        3 => Spc700::cmp,
+        4 => Spc700::adc,
+        _ => Spc700::sbc,
+    })
+}
+
+fn is_cmp(op: u8) -> bool {
+    op >> 5 == 3
+}
