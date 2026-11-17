@@ -23,7 +23,6 @@ use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
 use okfc_core::cpu::disasm::Decoded;
 use okfc_core::palette::{self, PaletteParams};
-use okfc_core::ppu::{HEIGHT, WIDTH};
 use okfc_core::system::RomPatch;
 use serde::Serialize;
 use thiserror::Error;
@@ -397,12 +396,6 @@ impl Emulator {
     }
 
     // ------------------------------------------------------------------ output
-
-    /// The last frame as a PNG image.
-    pub fn screenshot_png(&self) -> std::io::Result<Vec<u8>> {
-        let rgba = palette::frame_to_rgba(self.nes.frame_buffer(), &self.palette);
-        ok_run::media::encode_png_rgba(WIDTH as u32, HEIGHT as u32, &rgba)
-    }
 
     pub fn palette(&self) -> &[[u8; 3]] {
         &self.palette
