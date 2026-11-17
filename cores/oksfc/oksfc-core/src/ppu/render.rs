@@ -1,12 +1,14 @@
 //! Drawing the picture a line at a time, as the line's horizontal blanking starts: the BGs of
-//! modes 0-6 and the sprites, in the priority order of the BG mode, on the main screen and, for
-//! the hi-res modes and pseudo-hires, the sub screen, whose dots then come between the main
-//! screen's in a line of 512. Lines go into a buffer of 512 × 480, by field in interlaced
+//! modes 0-6 (with mosaic) and the sprites, in the priority order of the BG mode, where the
+//! windows do not mask them, on the main screen and the sub screen; colour math of the two,
+//! and for the hi-res modes and pseudo-hires the sub screen's dots between the main screen's in
+//! a line of 512. Lines go into a buffer of 512 × 480, by field in interlaced
 //! frames; as vblank starts, the frame's picture is taken from it at the size the frame needs.
 //!
 //! References: fullsnes ("SNES PPU Video Memory (VRAM)", "SNES PPU Sprites (OBJs)", "SNES PPU
-//! BG Priority", "SNES PPU Offset-per-Tile Mode", "SNES PPU Interlace/Hires"), the SNESdev wiki
-//! ("Backgrounds", "Sprites", "Tilemaps", "Offset-per-tile", "Tiles", "PPU registers").
+//! BG Priority", "SNES PPU Offset-per-Tile Mode", "SNES PPU Interlace/Hires", "SNES PPU
+//! Color-Math", "SNES PPU Window"), the SNESdev wiki ("Backgrounds", "Sprites", "Tilemaps",
+//! "Offset-per-tile", "Tiles", "PPU registers", "Color math", "Windows").
 
 use super::{HEIGHT, Ppu, WIDTH};
 
@@ -15,12 +17,22 @@ pub const LINE_STRIDE: usize = 2 * WIDTH;
 pub const MAX_ROWS: usize = 2 * HEIGHT;
 
 /// A dot of a screen as the layers drawn so far cover it: the colour of the frontmost, BGR555,
-/// and its depth (0 for the backdrop).
+/// its depth (0 for the backdrop) and layer.
 #[derive(Debug, Clone, Copy, Default)]
 struct Dot {
     z: u8,
     colour: u16,
+    layer: u8,
 }
+
+/// The layers, as colour math tells them apart: BG1-BG4 are 0-3.
+const OBJ: u8 = 4;
+/// Sprites of palettes 0-3, which colour math leaves alone.
+const OBJ_NO_MATH: u8 = 5;
+const BACKDROP: u8 = 6;
+
+/// The windows' layers in their registers: BG1-BG4, OBJ, then the colour window.
+const COLOUR_WINDOW: usize = 5;
 
 /// A dot of the line's sprites: its CGRAM index (0 for none) and priority.
 #[derive(Debug, Clone, Copy, Default)]
@@ -125,10 +137,15 @@ impl Ppu {
             6 => &MODE6,
             _ => &MODE7,
         };
-        let mut main = [Dot { z: 0, colour: self.cgram[0] }; WIDTH];
+        let mut main = [Dot { z: 0, colour: self.cgram[0], layer: BACKDROP }; WIDTH];
         // The sub screen's backdrop is the fixed colour.
-        let mut sub = [Dot { z: 0, colour: self.r.coldata }; WIDTH];
-        let (tm, ts) = (self.r.tm, if hires { self.r.ts } else { 0 });
+        let mut sub = [Dot { z: 0, colour: self.r.coldata, layer: BACKDROP }; WIDTH];
+        let math = self.r.cgadsub & 0x3F != 0 && self.r.cgwsel & 0x30 != 0x30;
+        let math_of_sub = math && self.r.cgwsel & 0x02 != 0 && !hires;
+        let (tm, ts) = (self.r.tm, if hires || math_of_sub { self.r.ts } else { 0 });
+        let masks: [Option<[bool; WIDTH]>; 6] = std::array::from_fn(|layer| self.window(layer));
+        // Where the windows mask a layer on a screen (TMW, TSW).
+        let masked = |layer: usize, on: u8| if on & 1 << layer != 0 { masks[layer].as_ref() } else { None };
         let mut line = [0u32; LINE_STRIDE];
         for bg in 0..4 {
             let Some((bpp, palette)) = bg_format(mode, bg) else { continue };
@@ -136,32 +153,75 @@ impl Ppu {
                 continue;
             }
             let direct = bpp == 8 && self.r.cgwsel & 1 != 0;
-            self.bg_line(bg, bpp, palette, direct, true_hires, v, &mut line);
+            // Mosaic: the BG's line of the first line of the block, its first dot's colour
+            // over the block (in dots of 256), blocks counted from line 1.
+            let size = u16::from(self.r.mosaic >> 4) + 1;
+            let mosaic = size > 1 && self.r.mosaic & 1 << bg != 0;
+            let v_bg = if mosaic { v - (v - 1) % size } else { v };
+            self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, &mut line);
+            if mosaic {
+                let block = usize::from(size) * if true_hires { 2 } else { 1 };
+                let width = if true_hires { LINE_STRIDE } else { WIDTH };
+                for x in 0..width {
+                    line[x] = line[x - x % block];
+                }
+            }
             let z = order.bg[bg];
             // In the hi-res modes, the BG's even dots go to the sub screen and its odd ones to
             // the main screen.
             let (of_main, of_sub) = if true_hires { (1, 0) } else { (0, 0) };
             let step = if true_hires { 2 } else { 1 };
+            let layer = bg as u8;
             if tm & 1 << bg != 0 {
-                merge(&mut main, |x| line[x * step + of_main], z);
+                merge(&mut main, |x| line[x * step + of_main], z, layer, masked(bg, self.r.tmw));
             }
             if ts & 1 << bg != 0 {
-                merge(&mut sub, |x| line[x * step + of_sub], z);
+                merge(&mut sub, |x| line[x * step + of_sub], z, layer, masked(bg, self.r.tsw));
             }
         }
         if (tm | ts) & 0x10 != 0 {
             let mut obj = [ObjDot::default(); WIDTH];
             self.draw_sprites(v, &mut obj);
-            for (screen, on) in [(&mut main, tm & 0x10 != 0), (&mut sub, ts & 0x10 != 0)] {
+            for (screen, on, mask) in
+                [(&mut main, tm & 0x10 != 0, masked(4, self.r.tmw)), (&mut sub, ts & 0x10 != 0, masked(4, self.r.tsw))]
+            {
                 if !on {
                     continue;
                 }
-                for (d, o) in screen.iter_mut().zip(&obj) {
+                for (x, (d, o)) in screen.iter_mut().zip(&obj).enumerate() {
                     let z = order.obj[usize::from(o.priority)];
-                    if o.index != 0 && z > d.z {
-                        *d = Dot { z, colour: self.cgram[usize::from(o.index)] };
+                    if o.index != 0 && z > d.z && !mask.is_some_and(|m| m[x]) {
+                        // Palettes 4-7 (CGRAM 192-255) take part in colour math.
+                        let layer = if o.index >= 192 { OBJ } else { OBJ_NO_MATH };
+                        *d = Dot { z, colour: self.cgram[usize::from(o.index)], layer };
                     }
                 }
+            }
+        }
+        // Colour math, and the main screen's dots made black, where the colour window says.
+        let inside = masks[COLOUR_WINDOW].unwrap_or([false; WIDTH]);
+        let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
+        if clip != 0 || math {
+            for (x, d) in main.iter_mut().enumerate() {
+                let black = region(clip, inside[x]);
+                if black {
+                    d.colour = 0;
+                }
+                let layer_math = match d.layer {
+                    OBJ_NO_MATH => false,
+                    OBJ => self.r.cgadsub & 0x10 != 0,
+                    BACKDROP => self.r.cgadsub & 0x20 != 0,
+                    bg => self.r.cgadsub & 1 << bg != 0,
+                };
+                if !math || !layer_math || region(no_math, inside[x]) || true_hires {
+                    continue;
+                }
+                // The sub screen's dot, or the fixed colour; a sub screen with nothing there
+                // gives the fixed colour, not halved.
+                let (operand, halve) =
+                    if math_of_sub { (sub[x].colour, sub[x].layer != BACKDROP) } else { (self.r.coldata, true) };
+                let halve = halve && self.r.cgadsub & 0x40 != 0 && !black;
+                d.colour = colour_math(d.colour, operand, self.r.cgadsub & 0x80 != 0, halve);
             }
         }
         let scale = brightness_table(self.r.inidisp & 0x0F);
@@ -259,6 +319,41 @@ impl Ppu {
             }
             self.bg_span(bg, bpp, palette, direct, hires, v, h, vv, first * k..last * k, line);
         }
+    }
+
+    /// Where the windows cover `layer` (BG1-BG4, OBJ, colour), `None` for nowhere: window 1
+    /// and window 2, each enabled and inverted by the layer's half of W12SEL, W34SEL or
+    /// WOBJSEL, and if both are enabled combined by its WBGLOG or WOBJLOG (OR, AND, XOR,
+    /// XNOR). A window covers the dots from its left to its right edge, none if left > right.
+    fn window(&self, layer: usize) -> Option<[bool; WIDTH]> {
+        let r = &self.r;
+        let sel = [r.w12sel, r.w12sel, r.w34sel, r.w34sel, r.wobjsel, r.wobjsel][layer] >> (4 * (layer & 1)) & 0x0F;
+        let logic = match layer {
+            0..=3 => r.wbglog >> (2 * layer) & 3,
+            4 => r.wobjlog & 3,
+            _ => r.wobjlog >> 2 & 3,
+        };
+        let (one, two) = (sel & 0x02 != 0, sel & 0x08 != 0);
+        if !one && !two {
+            return None;
+        }
+        let inside = |x: usize, left: u8, right: u8, invert: bool| {
+            (usize::from(left)..=usize::from(right)).contains(&x) != invert
+        };
+        Some(std::array::from_fn(|x| {
+            let a = inside(x, r.wh[0], r.wh[1], sel & 0x01 != 0);
+            let b = inside(x, r.wh[2], r.wh[3], sel & 0x04 != 0);
+            match (one, two) {
+                (true, false) => a,
+                (false, true) => b,
+                _ => match logic {
+                    0 => a | b,
+                    1 => a & b,
+                    2 => a ^ b,
+                    _ => !(a ^ b),
+                },
+            }
+        }))
     }
 
     /// BG `bg`'s tilemap: its address, and whether it is two screens wide and two high.
@@ -458,18 +553,42 @@ fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
 }
 
 /// Put a BG's dots, `dot(x)` for each dot of the screen, at the depths `z` of their tiles'
-/// priorities where nothing nearer covers them.
-fn merge(screen: &mut [Dot; WIDTH], dot: impl Fn(usize) -> u32, z: [u8; 2]) {
+/// priorities where nothing nearer covers them and `mask` does not.
+fn merge(screen: &mut [Dot; WIDTH], dot: impl Fn(usize) -> u32, z: [u8; 2], layer: u8, mask: Option<&[bool; WIDTH]>) {
     for (x, d) in screen.iter_mut().enumerate() {
         let p = dot(x);
-        if p & OPAQUE == 0 {
+        if p & OPAQUE == 0 || mask.is_some_and(|m| m[x]) {
             continue;
         }
         let depth = z[usize::from(p & PRIORITY != 0)];
         if depth > d.z {
-            *d = Dot { z: depth, colour: p as u16 & 0x7FFF };
+            *d = Dot { z: depth, colour: p as u16 & 0x7FFF, layer };
         }
     }
+}
+
+/// Where a region setting of CGWSEL (bits 6-7, bits 4-5) holds, `inside` the colour window
+/// or not: 0 nowhere, 1 outside, 2 inside, 3 everywhere.
+fn region(setting: u8, inside: bool) -> bool {
+    match setting & 3 {
+        0 => false,
+        1 => !inside,
+        2 => inside,
+        _ => true,
+    }
+}
+
+/// `a` plus or minus `b`, each channel halved if `halve`, then kept within 0-31.
+fn colour_math(a: u16, b: u16, subtract: bool, halve: bool) -> u16 {
+    let channel = |shift: u16| {
+        let (x, y) = (i32::from(a >> shift & 0x1F), i32::from(b >> shift & 0x1F));
+        let mut v = if subtract { x - y } else { x + y };
+        if halve {
+            v >>= 1;
+        }
+        (v.clamp(0, 31) as u16) << shift
+    };
+    channel(0) | channel(5) | channel(10)
 }
 
 /// Each 5-bit intensity at brightness `b` (0-15): `b + 1` sixteenths of it.
@@ -756,6 +875,87 @@ mod tests {
         let (picture, width, height) = p.picture();
         assert_eq!((width, height), (256, 480));
         assert_eq!((picture[21 * 256], picture[20 * 256]), (0x7FFF, 0), "line 10 of the odd field is row 21");
+    }
+
+    /// BG1 in mode 1, tilemap at $1000 of tile 1, whose dot x is colour x + 1 (CGRAM 1-8
+    /// holding 1-8).
+    fn striped() -> Ppu {
+        let mut p = ppu();
+        p.r.bgmode = 1;
+        p.r.tm = 0x01;
+        p.r.bgsc[0] = 0x10;
+        tile4(&mut p, 0, 1, |_, x| x as u8 + 1);
+        for t in 0..32 {
+            p.vram[0x1000 + t] = 1;
+        }
+        for c in 1..9 {
+            p.cgram[c] = c as u16;
+        }
+        p
+    }
+
+    #[test]
+    fn windows_mask_a_layer_on_a_screen() {
+        let mut p = striped();
+        p.cgram[0] = 0x7FFF;
+        // Window 1 over dots 10-19 masks BG1 on the main screen.
+        (p.r.w12sel, p.r.wh[0], p.r.wh[1], p.r.tmw) = (0x02, 10, 19, 0x01);
+        p.render_line(1);
+        let shown = |p: &Ppu| -> Vec<bool> { line(p, 1)[..24].iter().map(|&c| c != 0x7FFF).collect() };
+        let expect = |f: &dyn Fn(usize) -> bool| -> Vec<bool> { (0..24).map(f).collect() };
+        assert_eq!(shown(&p), expect(&|x| !(10..=19).contains(&x)));
+        p.r.w12sel = 0x03;
+        p.render_line(1);
+        assert_eq!(shown(&p), expect(&|x| (10..=19).contains(&x)), "inverted");
+        // Both windows, ANDed: window 2 over 15-30.
+        (p.r.w12sel, p.r.wh[2], p.r.wh[3], p.r.wbglog) = (0x0A, 15, 30, 0x01);
+        p.render_line(1);
+        assert_eq!(shown(&p), expect(&|x| !(15..=19).contains(&x)));
+        p.r.tmw = 0;
+        p.render_line(1);
+        assert_eq!(shown(&p), expect(&|_| true), "TMW off");
+    }
+
+    #[test]
+    fn colour_math_adds_or_subtracts_the_fixed_colour_or_the_sub_screen() {
+        let mut p = ppu();
+        let bgr = |b: u16, g: u16, r: u16| b << 10 | g << 5 | r;
+        p.cgram[0] = bgr(10, 10, 10);
+        p.r.coldata = bgr(31, 4, 20);
+        // The backdrop takes part, halved.
+        p.r.cgadsub = 0x60;
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], bgr(20, 7, 15));
+        p.r.cgadsub = 0xA0;
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], bgr(0, 6, 0), "subtracted, kept at 0");
+        // Black on the main screen everywhere: the fixed colour added, not halved.
+        (p.r.cgwsel, p.r.cgadsub) = (0xC0, 0x60);
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], bgr(31, 4, 20));
+        // The sub screen as the operand: BG1 there, halved; where it has nothing, the fixed
+        // colour, not halved.
+        let mut p = striped();
+        p.cgram[0] = bgr(10, 10, 10);
+        p.r.coldata = bgr(0, 0, 2);
+        (p.r.tm, p.r.ts, p.r.cgwsel, p.r.cgadsub) = (0, 0x01, 0x02, 0x60);
+        p.vram[0x1001] = 0;
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], bgr(5, 5, 5), "(10 + 1) / 2 per channel, red 1");
+        assert_eq!(line(&p, 1)[8], bgr(10, 10, 12), "column 1: no tile on the sub screen");
+        // Colour math only outside the colour window (window 1 over 0-3).
+        (p.r.wobjsel, p.r.wh[0], p.r.wh[1], p.r.cgwsel) = (0x20, 0, 3, 0x22);
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], bgr(10, 10, 10), "inside: no math");
+        assert_eq!(line(&p, 1)[4], bgr(5, 5, 7), "(10 + 5) / 2 red");
+    }
+
+    #[test]
+    fn mosaic_repeats_a_block_s_first_dot() {
+        let mut p = striped();
+        p.r.mosaic = 0x31;
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..10], [1, 1, 1, 1, 5, 5, 5, 5, 1, 1]);
     }
 
     #[test]
