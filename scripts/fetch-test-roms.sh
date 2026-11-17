@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Download third-party NES test ROMs (blargg et al.) used by the extended test suite.
-# They are not committed; they land in cores/okfc/tests/roms/external/ (gitignored).
+# Download the third-party test ROMs that the cores' extended tests use: fetch-test-roms.sh
+# [CORE...], every core's by default. They are not committed; each core's land in
+# cores/<core>/tests/roms/external/ (gitignored), which the download replaces.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="$ROOT/cores/okfc/tests/roms/external"
-URL="https://github.com/christopherpow/nes-test-roms/archive/refs/heads/master.zip"
-SUITES=(
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+# okfc: NES test ROMs (blargg et al.).
+fetch_okfc() {
+local DEST="$ROOT/cores/okfc/tests/roms/external" suite
+local URL="https://github.com/christopherpow/nes-test-roms/archive/refs/heads/master.zip"
+local SUITES=(
   instr_test-v5/rom_singles
   instr_misc/rom_singles
   instr_timing/rom_singles
@@ -46,7 +52,7 @@ SUITES=(
 # Namco 108 with one-screen mirroring, 155 MMC1A, 157 Bandai Datach, 159 Bandai LZ93D50 with an
 # X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 210
 # Namco 175/340) are kept.
-VISUAL=(
+local VISUAL=(
   sprite_hit_tests_2005.10.05
   sprite_overflow_tests
   blargg_ppu_tests_2005.09.15b
@@ -63,13 +69,11 @@ VISUAL=(
   mmc5test_v2
 )
 
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
 echo "Downloading $URL"
-curl -sSfL -o "$TMP/roms.zip" "$URL"
-mkdir -p "$TMP/x"
-unzip -q "$TMP/roms.zip" -d "$TMP/x"
-SRC="$TMP/x/nes-test-roms-master"
+curl -sSfL -o "$TMP/okfc.zip" "$URL"
+mkdir -p "$TMP/okfc"
+unzip -q "$TMP/okfc.zip" -d "$TMP/okfc"
+local SRC="$TMP/okfc/nes-test-roms-master"
 rm -rf "$DEST"
 # nestest (CPU trace reference): the ROM and its log, kept with the other visual ROMs.
 mkdir -p "$DEST/visual/other"
@@ -91,4 +95,13 @@ for suite in "${VISUAL[@]}"; do
     esac
   done
 done
-echo "Installed $(find "$DEST" -iname '*.nes' | wc -l) ROMs into $DEST"
+echo "okfc: installed $(find "$DEST" -iname '*.nes' | wc -l) ROMs into $DEST"
+}
+
+CORES=(okfc)
+for core in "${@:-${CORES[@]}}"; do
+  case " ${CORES[*]} " in
+    *" $core "*) "fetch_$core" ;;
+    *) echo "fetch-test-roms: no core is named '$core'; the cores are: ${CORES[*]}" >&2; exit 2 ;;
+  esac
+done
