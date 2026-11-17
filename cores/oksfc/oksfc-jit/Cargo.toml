@@ -9,6 +9,11 @@ publish.workspace = true
 
 [dependencies]
 oksfc-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+ok-jit-x64.workspace = true
+dynasmrt.workspace = true
 
 [lints]
 workspace = true

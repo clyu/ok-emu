@@ -15,8 +15,7 @@ use crate::{disasm, load_cart};
 pub enum EngineArg {
     /// The cycle-exact interpreter.
     Interp,
-    /// The JIT compiler (falls back to the interpreter where it cannot compile; until the
-    /// 65816 has one, the interpreter).
+    /// The JIT compiler (leaves to the interpreter what it does not compile).
     Jit,
 }
 

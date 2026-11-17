@@ -1263,6 +1263,7 @@ dependencies = [
  "ok-debug",
  "ok-run",
  "oksfc-core",
+ "oksfc-jit",
  "schemars",
  "serde",
  "serde_json",
@@ -1274,7 +1275,10 @@ dependencies = [
 name = "oksfc-jit"
 version = "0.1.0"
 dependencies = [
+ "dynasmrt",
+ "ok-jit-x64",
  "oksfc-core",
+ "thiserror",
 ]
 
 [[package]]

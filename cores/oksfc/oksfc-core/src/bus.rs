@@ -331,6 +331,16 @@ impl SysBus {
         self.ppu.vblank_line()
     }
 
+    /// Master cycle of the next event: compiled code runs only up to before it.
+    pub fn next_event(&self) -> u64 {
+        self.next_event
+    }
+
+    /// DMA or HDMA waits for the processor's next cycle.
+    pub fn dma_due(&self) -> bool {
+        self.edge_due
+    }
+
     /// Master cycles since the line started.
     pub fn hcycle(&self) -> u64 {
         self.clock - self.line_start

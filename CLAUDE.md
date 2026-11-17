@@ -4,13 +4,14 @@ Emulator of several consoles in Rust: each console is a core, and shared code th
 console runs the machine of any core. OK-FC (Overkill FC, `okfc`), for the NES/Famicom, has a
 cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem, a dot-accurate PPU,
 and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with cartridges
-without enhancement chips, has a cycle-exact 65816 interpreter (no JIT yet: `--engine jit` runs
-the interpreter), the S-SMP kept in step with it cycle by cycle, a PPU that draws a line at a
-time (BG modes 0-7 with hi-res and interlace, sprites, windows, colour math and mosaic, but not
-yet register writes in the middle of a line), the S-DSP making a sample at a time, and the same
-kinds of MCP tools. okfc's supported mappers are the arms of `Mapper::new` in
-`cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with what adding one touches
-besides its module (hooks that silently default for boards they leave out, tests).
+without enhancement chips, has a cycle-exact 65816 interpreter plus an x86-64 JIT with
+host-mapped fastmem for native-mode code in ROM, the S-SMP kept in step with it cycle by cycle,
+a PPU that draws a line at a time (BG modes 0-7 with hi-res and interlace, sprites, windows,
+colour math and mosaic, but not yet register writes in the middle of a line), the S-DSP making a
+sample at a time, and the same kinds of MCP tools. okfc's supported mappers are the arms of
+`Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with what
+adding one touches besides its module (hooks that silently default for boards they leave out,
+tests).
 
 Shared crates, in `crates/`: `ok-emu` (binary: chooses the core by the extension of the ROM's
 file name or `--core <name>` before the command, and the UI backend), `ok-api` (`Machine`, what
@@ -30,8 +31,8 @@ The okfc core, in `cores/okfc/`: `okfc-core` (cartridge, CPU, PPU, APU, mappers,
 
 The oksfc core, in `cores/oksfc/`: `oksfc-core` (cartridge, 65816, S-CPU bus with DMA, PPU,
 S-SMP, arena, save states, watched accesses, ROM patches), `oksfc-emu` (emulator facade as a
-`Machine`, debugger, memory spaces, cheats), `oksfc-mcp` (MCP tools), `oksfc` (its options, its
-own commands `info`, `trace` and `disasm`, and its part of the window).
+`Machine`, debugger, memory spaces, cheats), `oksfc-jit`, `oksfc-mcp` (MCP tools), `oksfc` (its
+options, its own commands `info`, `trace` and `disasm`, and its part of the window).
 
 This file is read at the start of every conversation, whatever its task; the tools' options
 and output are in their `--help` and docstrings.

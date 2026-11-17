@@ -1,0 +1,1269 @@
+//! x86-64 code generation (System V ABI).
+//!
+//! Registers while generated code runs:
+//!
+//! | host  | guest / role                                                        |
+//! |-------|---------------------------------------------------------------------|
+//! | r15   | fastmem base (guest address 0)                                      |
+//! | r14   | `&JitCtx`                                                           |
+//! | r13   | master clock                                                        |
+//! | r12d  | C (A in its low byte)                                               |
+//! | ebx   | X                                                                   |
+//! | ebp   | Y                                                                   |
+//! | esi   | S                                                                   |
+//! | edi   | N and Z: Z = (edi & 0xFFFF) == 0, N = (edi & 0x18000) != 0          |
+//! | r8d   | C flag (0/1)                                                        |
+//! | r9d   | V flag (0/1)                                                        |
+//!
+//! Scratch: eax (data), ecx (guest address), edx, r10, r11. D, DB and the other flags live in
+//! the context. A result of 8 bits sets edi to itself shifted left by 8, one of 16 bits to
+//! itself, so that bit 15 is N either way; bit 16 holds an N that Z does not follow (BIT).
+//!
+//! Every access of guest memory is a 5-byte instruction at `[r15 + rcx]` (a site) with a
+//! thunk in the block's cold code: a site whose page is not mapped faults, the fault handler
+//! patches it into a jump to the thunk, and the thunk does the access if the page's attributes
+//! allow it, or leaves the instruction to the interpreter. An instruction changes guest state
+//! only after its last access that may fail, so that leaving it undone needs nothing but the
+//! clock as it started, which it keeps in the context. Its cycles are those the interpreter's
+//! would take, cycle by cycle.
+
+use dynasmrt::x64::X64Relocation;
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
+use oksfc_core::bus::speed;
+
+use crate::ctx::{ExitReason, off};
+use crate::frontend::{Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Rmw, StackReg, Transfer};
+
+type Asm = VecAssembler<X64Relocation>;
+
+macro_rules! asm {
+    ($ops:expr ; $($t:tt)*) => {
+        dynasm!($ops ; .arch x64 ; $($t)*)
+    };
+}
+
+/// Master cycles of a cycle without an access, and the most a memory access takes.
+const IDLE: u32 = 6;
+const MEMORY: u32 = 8;
+/// The most master cycles a compiled instruction takes besides fetching its bytes: its other
+/// cycles are at most seven, each at most a memory access long. Seven are those of a 16-bit
+/// read-modify-write of `dp,X` with a direct page not aligned to 256 bytes (`ASL $12,X`): the
+/// direct page's cycle, the index's, two reads, the modification, two writes.
+const MAX_BEYOND_FETCH: u32 = 7 * MEMORY;
+
+/// Host addresses baked into generated code.
+#[derive(Debug, Clone, Copy)]
+pub struct Env {
+    /// The arena's page attributes.
+    pub attrs: usize,
+    /// Master cycles of an access by 32 KiB of the address space (with MEMSEL set).
+    pub speeds: usize,
+    /// The exit routine.
+    pub exit: usize,
+}
+
+/// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), the
+/// most master cycles it takes, and its exits that can jump to the block they go on in.
+#[derive(Debug, Default)]
+pub struct Emitted {
+    pub code: Vec<u8>,
+    pub sites: Vec<(usize, usize)>,
+    pub max_cycles: u32,
+    pub links: Vec<Link>,
+}
+
+/// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the
+/// exit sequence until the block it leads to is compiled and the jump made to go there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub rel32: usize,
+    pub target: BlockKey,
+}
+
+/// What a site does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read8,
+    Read16,
+    Write8,
+    Write16,
+}
+
+impl Access {
+    /// The instruction, always 5 bytes.
+    fn bytes(self) -> [u8; 5] {
+        match self {
+            // movzx eax, byte [r15 + rcx]
+            Access::Read8 => [0x41, 0x0F, 0xB6, 0x04, 0x0F],
+            // movzx eax, word [r15 + rcx]
+            Access::Read16 => [0x41, 0x0F, 0xB7, 0x04, 0x0F],
+            // mov [r15 + rcx + 0], al
+            Access::Write8 => [0x41, 0x88, 0x44, 0x0F, 0x00],
+            // mov [r15 + rcx], ax
+            Access::Write16 => [0x66, 0x41, 0x89, 0x04, 0x0F],
+        }
+    }
+
+    fn attr(self) -> u8 {
+        match self {
+            Access::Read8 | Access::Read16 => ATTR_READ,
+            Access::Write8 | Access::Write16 => ATTR_WRITE,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Cold {
+    Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize },
+    Exit { label: DynamicLabel, pc: u32 },
+    Budget { label: DynamicLabel, pc: u32 },
+}
+
+/// How an instruction accesses its operand, as the interpreter's cycles differ by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Read,
+    Write,
+    Modify,
+}
+
+struct Em<'a> {
+    ops: Asm,
+    /// Host address of the block.
+    base: usize,
+    env: &'a Env,
+    memsel: bool,
+    m8: bool,
+    x8: bool,
+    cold: Vec<Cold>,
+    /// Sites: their offset and the index of their thunk in `cold`.
+    sites: Vec<(usize, usize)>,
+    links: Vec<Link>,
+    max: u32,
+    /// Static master cycles of the instruction being emitted.
+    statics: u32,
+    /// The instruction's exit that leaves it to the interpreter.
+    exit: Option<DynamicLabel>,
+    pc: u32,
+    /// The last byte on the bus, if the instruction's last access so far was a fetch.
+    mdr: Option<u8>,
+}
+
+/// Compile `block` for the host address `base`.
+pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
+    let mut em = Em {
+        ops: Asm::new(0),
+        base,
+        env,
+        memsel: block.key.memsel,
+        m8: block.key.m8,
+        x8: block.key.x8,
+        cold: Vec::new(),
+        sites: Vec::new(),
+        links: Vec::new(),
+        max: 0,
+        statics: 0,
+        exit: None,
+        pc: block.key.pc,
+        mdr: None,
+    };
+    for insn in &block.insns {
+        em.insn(insn);
+    }
+    match block.end {
+        BlockEnd::Control => {}
+        BlockEnd::Next(pc) => em.exit_to(pc),
+        BlockEnd::Interpret(pc) => em.exit_unlinked(pc),
+    }
+    em.finish()
+}
+
+impl Em<'_> {
+    // ------------------------------------------------------------------ plumbing
+
+    fn wa(&self) -> u32 {
+        if self.m8 { 1 } else { 2 }
+    }
+
+    fn wx(&self) -> u32 {
+        if self.x8 { 1 } else { 2 }
+    }
+
+    /// Jump to the exit routine with the reason in eax.
+    fn jump_exit(&mut self) {
+        let at = self.ops.offset().0;
+        let rel = self.env.exit as i64 - (self.base + at + 5) as i64;
+        self.ops.push(0xE9);
+        self.ops.extend((rel as i32).to_le_bytes());
+    }
+
+    /// Leave the block to go on at `pc`, in the block of the widths the code has there once
+    /// that is compiled.
+    fn exit_to(&mut self, pc: u32) {
+        self.ops.extend([0xE9, 0, 0, 0, 0]);
+        let rel32 = self.ops.offset().0 - 4;
+        self.links.push(Link { rel32, target: BlockKey { pc, m8: self.m8, x8: self.x8, memsel: self.memsel } });
+        self.exit_unlinked(pc);
+    }
+
+    /// Leave the block to go on at `pc` in the dispatcher.
+    fn exit_unlinked(&mut self, pc: u32) {
+        asm!(self.ops
+            ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+            ; mov eax, ExitReason::Next as i32
+        );
+        self.jump_exit();
+    }
+
+    /// The exit that leaves the current instruction to the interpreter.
+    fn insn_exit(&mut self) -> DynamicLabel {
+        if let Some(l) = self.exit {
+            return l;
+        }
+        let label = self.ops.new_dynamic_label();
+        self.cold.push(Cold::Exit { label, pc: self.pc });
+        self.exit = Some(label);
+        label
+    }
+
+    /// Add a cycle without an access.
+    fn idle(&mut self) {
+        self.statics += IDLE;
+    }
+
+    /// The penalty of the direct page modes when D's low byte is not zero.
+    fn direct_penalty(&mut self) {
+        asm!(self.ops
+            ; test DWORD [r14 + off::D], 0xFF
+            ; jz >no
+            ; add r13, IDLE as i32
+            ; no:
+        );
+        self.max += IDLE;
+    }
+
+    /// Add the cycles of `n` accesses to the page of the address in ecx (clobbers edx, r10).
+    fn data_cost(&mut self, n: u32) {
+        if self.memsel {
+            asm!(self.ops
+                ; mov edx, ecx
+                ; shr edx, 15
+                ; mov r10, QWORD self.env.speeds as i64
+                ; movzx edx, BYTE [r10 + rdx]
+            );
+            for _ in 0..n {
+                asm!(self.ops ; add r13, rdx);
+            }
+        } else {
+            self.statics += MEMORY * n;
+        }
+        self.max += MEMORY * n;
+    }
+
+    /// The fastmem access `access` at ecx, with eax the value.
+    fn site(&mut self, access: Access) {
+        let label = self.ops.new_dynamic_label();
+        let back = self.ops.new_dynamic_label();
+        let exit = self.insn_exit();
+        let site = self.ops.offset().0;
+        self.ops.extend(access.bytes());
+        asm!(self.ops ; =>back);
+        self.sites.push((site, self.cold.len()));
+        self.cold.push(Cold::Thunk { label, back, access, exit, site });
+    }
+
+    /// Leave the instruction to the interpreter if `w` bytes at ecx cross a page.
+    fn page_check(&mut self, w: u32) {
+        if w == 2 {
+            let exit = self.insn_exit();
+            asm!(self.ops
+                ; mov edx, ecx
+                ; and edx, 0xFFF
+                ; cmp edx, 0xFFF
+                ; je =>exit
+            );
+        }
+    }
+
+    /// Read `w` bytes at ecx into eax.
+    fn read(&mut self, w: u32) {
+        self.page_check(w);
+        self.site(if w == 1 { Access::Read8 } else { Access::Read16 });
+        self.data_cost(w);
+        // The last byte read: the high one.
+        if w == 1 {
+            asm!(self.ops ; mov BYTE [r14 + off::MDR], al);
+        } else {
+            asm!(self.ops ; mov edx, eax ; shr edx, 8 ; mov BYTE [r14 + off::MDR], dl);
+        }
+        self.mdr = None;
+    }
+
+    /// Write `w` bytes of eax at ecx; `high_first` for the accesses that write the high byte
+    /// first, whose last byte is the low one.
+    fn write(&mut self, w: u32, high_first: bool) {
+        self.page_check(w);
+        self.site(if w == 1 { Access::Write8 } else { Access::Write16 });
+        self.data_cost(w);
+        if w == 1 || high_first {
+            asm!(self.ops ; mov BYTE [r14 + off::MDR], al);
+        } else {
+            asm!(self.ops ; mov edx, eax ; shr edx, 8 ; mov BYTE [r14 + off::MDR], dl);
+        }
+        self.mdr = None;
+    }
+
+    /// Set N and Z from eax of `w` bytes.
+    fn nz_eax(&mut self, w: u32) {
+        if w == 1 {
+            asm!(self.ops ; movzx edi, al ; shl edi, 8);
+        } else {
+            asm!(self.ops ; movzx edi, ax);
+        }
+    }
+
+    /// N and Z of A (r12d) of the accumulator's width.
+    fn nz_a(&mut self) {
+        if self.m8 {
+            asm!(self.ops ; movzx edi, r12b ; shl edi, 8);
+        } else {
+            asm!(self.ops ; movzx edi, r12w);
+        }
+    }
+
+    /// Set A from eax as wide as the accumulator.
+    fn set_a(&mut self) {
+        if self.m8 {
+            asm!(self.ops ; mov r12b, al);
+        } else {
+            asm!(self.ops ; mov r12d, eax);
+        }
+    }
+
+    // ------------------------------------------------------------------ operands
+
+    /// The address of a memory operand in ecx, with the cycles of computing it.
+    fn address(&mut self, mode: Mode, operand: u32, usage: Use) {
+        let op8 = (operand & 0xFF) as i32;
+        let op16 = (operand & 0xFFFF) as i32;
+        match mode {
+            Mode::Abs | Mode::AbsX | Mode::AbsY => {
+                asm!(self.ops
+                    ; mov ecx, DWORD [r14 + off::DB]
+                    ; shl ecx, 16
+                    ; or ecx, op16
+                );
+                if mode != Mode::Abs {
+                    self.indexed(if mode == Mode::AbsX { Reg::X } else { Reg::Y }, usage);
+                }
+            }
+            Mode::Long => asm!(self.ops ; mov ecx, operand as i32),
+            Mode::LongX => {
+                asm!(self.ops
+                    ; mov ecx, operand as i32
+                    ; add ecx, ebx
+                    ; and ecx, 0xFF_FFFF
+                );
+            }
+            Mode::Dp | Mode::DpX | Mode::DpY => {
+                self.direct_penalty();
+                asm!(self.ops
+                    ; mov ecx, DWORD [r14 + off::D]
+                    ; add ecx, op8
+                );
+                if mode != Mode::Dp {
+                    self.idle();
+                    if mode == Mode::DpX {
+                        asm!(self.ops ; add ecx, ebx);
+                    } else {
+                        asm!(self.ops ; add ecx, ebp);
+                    }
+                }
+                asm!(self.ops ; and ecx, 0xFFFF);
+            }
+            Mode::DpInd | Mode::DpXInd | Mode::DpIndY => {
+                self.direct_penalty();
+                asm!(self.ops
+                    ; mov ecx, DWORD [r14 + off::D]
+                    ; add ecx, op8
+                );
+                if mode == Mode::DpXInd {
+                    self.idle();
+                    asm!(self.ops ; add ecx, ebx);
+                }
+                asm!(self.ops ; and ecx, 0xFFFF);
+                self.pointer16();
+                if mode == Mode::DpIndY {
+                    self.indexed(Reg::Y, usage);
+                }
+            }
+            Mode::DpIndLong | Mode::DpIndLongY => {
+                self.direct_penalty();
+                asm!(self.ops
+                    ; mov ecx, DWORD [r14 + off::D]
+                    ; add ecx, op8
+                    ; and ecx, 0xFFFF
+                );
+                // Three bytes from bank 0, wrapping in it.
+                self.read(1);
+                asm!(self.ops
+                    ; mov r11d, eax
+                    ; inc ecx
+                    ; and ecx, 0xFFFF
+                );
+                self.read(1);
+                asm!(self.ops
+                    ; shl eax, 8
+                    ; or r11d, eax
+                    ; inc ecx
+                    ; and ecx, 0xFFFF
+                );
+                self.read(1);
+                asm!(self.ops
+                    ; shl eax, 16
+                    ; or eax, r11d
+                    ; mov ecx, eax
+                );
+                if mode == Mode::DpIndLongY {
+                    asm!(self.ops
+                        ; add ecx, ebp
+                        ; and ecx, 0xFF_FFFF
+                    );
+                }
+            }
+            Mode::Sr | Mode::SrIndY => {
+                self.idle();
+                asm!(self.ops
+                    ; lea ecx, [rsi + op8]
+                    ; and ecx, 0xFFFF
+                );
+                if mode == Mode::SrIndY {
+                    self.pointer16();
+                    self.idle();
+                    asm!(self.ops
+                        ; add ecx, ebp
+                        ; and ecx, 0xFF_FFFF
+                    );
+                }
+            }
+        }
+    }
+
+    /// Read a 16-bit pointer from bank 0 at ecx (the second byte wrapping in the bank) and
+    /// make ecx the address it points to in the data bank.
+    fn pointer16(&mut self) {
+        self.read(1);
+        asm!(self.ops
+            ; mov r11d, eax
+            ; inc ecx
+            ; and ecx, 0xFFFF
+        );
+        self.read(1);
+        asm!(self.ops
+            ; shl eax, 8
+            ; or r11d, eax
+            ; mov ecx, DWORD [r14 + off::DB]
+            ; shl ecx, 16
+            ; or ecx, r11d
+        );
+    }
+
+    /// Index the address in ecx: a cycle more, unless a read with 8-bit index registers stays
+    /// in the page.
+    fn indexed(&mut self, reg: Reg, usage: Use) {
+        asm!(self.ops ; mov edx, ecx);
+        match reg {
+            Reg::X => asm!(self.ops ; add ecx, ebx),
+            Reg::Y => asm!(self.ops ; add ecx, ebp),
+        }
+        asm!(self.ops ; and ecx, 0xFF_FFFF);
+        if usage != Use::Read || !self.x8 {
+            self.idle();
+        } else {
+            asm!(self.ops
+                ; xor edx, ecx
+                ; test edx, 0xFF_FF00u32 as i32
+                ; jz >same
+                ; add r13, IDLE as i32
+                ; same:
+            );
+            self.max += IDLE;
+        }
+    }
+
+    /// The value of an operand of `w` bytes in eax.
+    fn load(&mut self, insn: &Insn, operand: Operand, w: u32) {
+        match operand {
+            Operand::Imm => {
+                let v = insn.operand() & if w == 1 { 0xFF } else { 0xFFFF };
+                asm!(self.ops ; mov eax, v as i32);
+            }
+            Operand::Mem(mode) => {
+                self.address(mode, insn.operand(), Use::Read);
+                self.read(w);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ instructions
+
+    fn insn(&mut self, insn: &Insn) {
+        self.pc = insn.pc;
+        self.statics = 0;
+        self.exit = None;
+        // Leave the instruction to the interpreter if it might not end before the next event.
+        let budget = self.ops.new_dynamic_label();
+        self.cold.push(Cold::Budget { label: budget, pc: insn.pc });
+        let longest = MEMORY * u32::from(insn.d.len) + MAX_BEYOND_FETCH;
+        asm!(self.ops
+            ; lea rax, [r13 + longest as i32]
+            ; cmp rax, QWORD [r14 + off::DEADLINE]
+            ; jae =>budget
+        );
+        if may_leave(insn.kind) {
+            asm!(self.ops ; mov QWORD [r14 + off::INSN_CLOCK], r13);
+        }
+        // The instruction's bytes, fetched first, each at its address's speed.
+        for i in 0..u32::from(insn.d.len) {
+            let addr = insn.pc & 0xFF_0000 | (insn.pc + i) & 0xFFFF;
+            self.statics += speed(addr, self.memsel) as u32;
+        }
+        self.mdr = Some(insn.d.bytes[usize::from(insn.d.len) - 1]);
+        match insn.kind {
+            Kind::Alu(alu, operand) => self.alu(insn, alu, operand),
+            Kind::Ldx(operand) | Kind::Ldy(operand) => {
+                let w = self.wx();
+                self.load(insn, operand, w);
+                if matches!(insn.kind, Kind::Ldx(_)) {
+                    asm!(self.ops ; mov ebx, eax);
+                } else {
+                    asm!(self.ops ; mov ebp, eax);
+                }
+                self.nz_eax(w);
+            }
+            Kind::Stx(mode) | Kind::Sty(mode) | Kind::Stz(mode) => {
+                let w = if matches!(insn.kind, Kind::Stz(_)) { self.wa() } else { self.wx() };
+                self.address(mode, insn.operand(), Use::Write);
+                match insn.kind {
+                    Kind::Stx(_) => asm!(self.ops ; mov eax, ebx),
+                    Kind::Sty(_) => asm!(self.ops ; mov eax, ebp),
+                    _ => asm!(self.ops ; xor eax, eax),
+                }
+                self.write(w, false);
+            }
+            Kind::Cpx(operand) | Kind::Cpy(operand) => {
+                let w = self.wx();
+                self.load(insn, operand, w);
+                if matches!(insn.kind, Kind::Cpx(_)) {
+                    asm!(self.ops ; mov edx, ebx);
+                } else {
+                    asm!(self.ops ; mov edx, ebp);
+                }
+                self.compare(w);
+            }
+            Kind::Bit(operand) => self.bit(insn, operand),
+            Kind::Rmw(rmw, mode) => self.rmw(insn, rmw, mode),
+            Kind::Inx | Kind::Iny | Kind::Dex | Kind::Dey => {
+                self.idle();
+                let mask = if self.x8 { 0xFF } else { 0xFFFF };
+                match insn.kind {
+                    Kind::Inx => asm!(self.ops ; inc ebx ; and ebx, mask ; mov eax, ebx),
+                    Kind::Iny => asm!(self.ops ; inc ebp ; and ebp, mask ; mov eax, ebp),
+                    Kind::Dex => asm!(self.ops ; dec ebx ; and ebx, mask ; mov eax, ebx),
+                    _ => asm!(self.ops ; dec ebp ; and ebp, mask ; mov eax, ebp),
+                }
+                let w = self.wx();
+                self.nz_eax(w);
+            }
+            Kind::Transfer(t) => self.transfer(t),
+            Kind::Xba => {
+                self.idle();
+                self.idle();
+                asm!(self.ops
+                    ; rol r12w, 8
+                    ; movzx edi, r12b
+                    ; shl edi, 8
+                );
+            }
+            Kind::Clc => {
+                self.idle();
+                asm!(self.ops ; xor r8d, r8d);
+            }
+            Kind::Sec => {
+                self.idle();
+                asm!(self.ops ; mov r8d, 1);
+            }
+            Kind::Clv => {
+                self.idle();
+                asm!(self.ops ; xor r9d, r9d);
+            }
+            Kind::Cld => {
+                self.idle();
+                asm!(self.ops ; and DWORD [r14 + off::P], !8);
+            }
+            Kind::Sed => {
+                self.idle();
+                asm!(self.ops ; or DWORD [r14 + off::P], 8);
+            }
+            Kind::Rep | Kind::Sep => self.rep_sep(insn),
+            Kind::Push(reg) => self.push(insn, reg),
+            Kind::Pull(reg) => self.pull(reg),
+            Kind::Pea | Kind::Pei | Kind::Per => self.push_word(insn),
+            Kind::Branch(cond) => self.branch(insn, cond),
+            Kind::Brl => {
+                self.idle();
+                let target = insn.pc & 0xFF_0000 | (insn.next_pc() + insn.operand()) & 0xFFFF;
+                self.end_insn();
+                self.exit_to(target);
+            }
+            Kind::Jmp => {
+                let target = insn.pc & 0xFF_0000 | insn.operand();
+                self.end_insn();
+                self.exit_to(target);
+            }
+            Kind::Jml => {
+                self.end_insn();
+                self.exit_to(insn.operand());
+            }
+            Kind::Jsr | Kind::Jsl => self.call(insn),
+            Kind::Rts | Kind::Rtl => self.ret(insn),
+            Kind::Nop => self.idle(),
+        }
+        if !matches!(
+            insn.kind,
+            Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl
+        ) {
+            self.end_insn();
+        }
+    }
+
+    /// The instruction's static cycles and its last byte on the bus, once it has run.
+    fn end_insn(&mut self) {
+        if self.statics > 0 {
+            asm!(self.ops ; add r13, self.statics as i32);
+            self.max += self.statics;
+            self.statics = 0;
+        }
+        if let Some(b) = self.mdr.take() {
+            asm!(self.ops ; mov BYTE [r14 + off::MDR], b as i8);
+        }
+    }
+
+    fn alu(&mut self, insn: &Insn, alu: Alu, operand: Operand) {
+        let w = self.wa();
+        if alu == Alu::Sta {
+            let Operand::Mem(mode) = operand else { unreachable!("STA has no immediate mode") };
+            self.address(mode, insn.operand(), Use::Write);
+            asm!(self.ops ; mov eax, r12d);
+            self.write(w, false);
+            return;
+        }
+        self.load(insn, operand, w);
+        match alu {
+            Alu::Ora | Alu::And | Alu::Eor => {
+                match (alu, w) {
+                    (Alu::Ora, 1) => asm!(self.ops ; or r12b, al),
+                    (Alu::And, 1) => asm!(self.ops ; and r12b, al),
+                    (Alu::Eor, 1) => asm!(self.ops ; xor r12b, al),
+                    (Alu::Ora, _) => asm!(self.ops ; or r12w, ax),
+                    (Alu::And, _) => asm!(self.ops ; and r12w, ax),
+                    _ => asm!(self.ops ; xor r12w, ax),
+                }
+                self.nz_a();
+            }
+            Alu::Lda => {
+                self.set_a();
+                self.nz_eax(w);
+            }
+            Alu::Cmp => {
+                asm!(self.ops ; mov edx, r12d);
+                self.compare(w);
+            }
+            Alu::Adc | Alu::Sbc => {
+                // Decimal arithmetic is the interpreter's.
+                let exit = self.insn_exit();
+                asm!(self.ops
+                    ; test DWORD [r14 + off::P], 8
+                    ; jnz =>exit
+                    ; mov edx, r12d
+                    ; bt r8d, 0
+                );
+                match (alu, w) {
+                    (Alu::Adc, 1) => asm!(self.ops ; adc dl, al ; setc r8b),
+                    (Alu::Adc, _) => asm!(self.ops ; adc dx, ax ; setc r8b),
+                    (_, 1) => asm!(self.ops ; cmc ; sbb dl, al ; setnc r8b),
+                    _ => asm!(self.ops ; cmc ; sbb dx, ax ; setnc r8b),
+                }
+                asm!(self.ops ; seto r9b ; mov eax, edx);
+                self.set_a();
+                self.nz_a();
+            }
+            Alu::Sta => unreachable!(),
+        }
+    }
+
+    /// Compare edx with eax, of `w` bytes: C if no borrow, N and Z of the difference.
+    fn compare(&mut self, w: u32) {
+        if w == 1 {
+            asm!(self.ops
+                ; cmp dl, al
+                ; setae r8b
+                ; sub dl, al
+                ; movzx edi, dl
+                ; shl edi, 8
+            );
+        } else {
+            asm!(self.ops
+                ; cmp dx, ax
+                ; setae r8b
+                ; sub dx, ax
+                ; movzx edi, dx
+            );
+        }
+    }
+
+    /// BIT: Z from A AND the operand; from memory, N and V from its top bits.
+    fn bit(&mut self, insn: &Insn, operand: Operand) {
+        let w = self.wa();
+        self.load(insn, operand, w);
+        let (mask, top) = if w == 1 { (0xFF, 0x80) } else { (0xFFFF, 0x8000) };
+        asm!(self.ops
+            ; mov edx, r12d
+            ; and edx, eax
+            ; and edx, mask
+            ; xor ecx, ecx
+            ; test edx, edx
+            ; setnz cl
+        );
+        if operand == Operand::Imm {
+            // N stays: into bit 16.
+            asm!(self.ops
+                ; xor edx, edx
+                ; test edi, 0x18000
+                ; setnz dl
+            );
+        } else {
+            asm!(self.ops
+                ; xor edx, edx
+                ; test eax, top
+                ; setnz dl
+                ; test eax, top >> 1
+                ; setnz r9b
+            );
+        }
+        asm!(self.ops
+            ; shl edx, 16
+            ; or ecx, edx
+            ; mov edi, ecx
+        );
+    }
+
+    /// The shifts, increments and test-and-set/reset, of A or of memory.
+    fn rmw(&mut self, insn: &Insn, rmw: Rmw, mode: Option<Mode>) {
+        let w = self.wa();
+        let (mask, top) = if w == 1 { (0xFF, 0x80) } else { (0xFFFF, 0x8000) };
+        match mode {
+            None => {
+                self.idle();
+                asm!(self.ops ; mov eax, r12d ; and eax, mask);
+            }
+            Some(mode) => {
+                self.address(mode, insn.operand(), Use::Modify);
+                self.read(w);
+                self.idle();
+            }
+        }
+        // The result in eax; the new C in r11d, or for TSB and TRB the new edi in r11d.
+        match rmw {
+            Rmw::Asl => asm!(self.ops ; xor r11d, r11d ; test eax, top ; setnz r11b ; shl eax, 1 ; and eax, mask),
+            Rmw::Lsr => asm!(self.ops ; mov r11d, eax ; and r11d, 1 ; shr eax, 1),
+            Rmw::Rol => asm!(self.ops
+                ; xor r11d, r11d
+                ; test eax, top
+                ; setnz r11b
+                ; shl eax, 1
+                ; or eax, r8d
+                ; and eax, mask
+            ),
+            Rmw::Ror => {
+                let top_bit = if w == 1 { 7 } else { 15 };
+                asm!(self.ops
+                    ; mov r11d, eax
+                    ; and r11d, 1
+                    ; shr eax, 1
+                    ; mov edx, r8d
+                    ; shl edx, top_bit
+                    ; or eax, edx
+                );
+            }
+            Rmw::Inc => asm!(self.ops ; inc eax ; and eax, mask),
+            Rmw::Dec => asm!(self.ops ; dec eax ; and eax, mask),
+            Rmw::Tsb | Rmw::Trb => {
+                // Z of A AND the operand, N kept in bit 16.
+                asm!(self.ops
+                    ; mov edx, r12d
+                    ; and edx, eax
+                    ; and edx, mask
+                    ; xor r11d, r11d
+                    ; test edx, edx
+                    ; setnz r11b
+                    ; xor edx, edx
+                    ; test edi, 0x18000
+                    ; setnz dl
+                    ; shl edx, 16
+                    ; or r11d, edx
+                );
+                if rmw == Rmw::Tsb {
+                    asm!(self.ops ; or eax, r12d ; and eax, mask);
+                } else {
+                    asm!(self.ops ; mov edx, r12d ; not edx ; and eax, edx ; and eax, mask);
+                }
+            }
+        }
+        match mode {
+            None => self.set_a(),
+            // The high byte first: a 16-bit write ends with the low byte.
+            Some(_) => self.write(w, true),
+        }
+        match rmw {
+            Rmw::Tsb | Rmw::Trb => asm!(self.ops ; mov edi, r11d),
+            Rmw::Inc | Rmw::Dec => self.nz_eax(w),
+            _ => {
+                asm!(self.ops ; mov r8d, r11d);
+                self.nz_eax(w);
+            }
+        }
+    }
+
+    fn transfer(&mut self, t: Transfer) {
+        self.idle();
+        let xm = if self.x8 { 0xFF } else { 0xFFFF };
+        let wx = self.wx();
+        match t {
+            Transfer::Tax | Transfer::Tay | Transfer::Tsx | Transfer::Txy | Transfer::Tyx => {
+                match t {
+                    Transfer::Tax | Transfer::Tay => asm!(self.ops ; mov eax, r12d),
+                    Transfer::Tsx => asm!(self.ops ; mov eax, esi),
+                    Transfer::Txy => asm!(self.ops ; mov eax, ebx),
+                    _ => asm!(self.ops ; mov eax, ebp),
+                }
+                asm!(self.ops ; and eax, xm);
+                match t {
+                    Transfer::Tay | Transfer::Txy => asm!(self.ops ; mov ebp, eax),
+                    _ => asm!(self.ops ; mov ebx, eax),
+                }
+                self.nz_eax(wx);
+            }
+            Transfer::Txa | Transfer::Tya => {
+                if t == Transfer::Txa {
+                    asm!(self.ops ; mov eax, ebx);
+                } else {
+                    asm!(self.ops ; mov eax, ebp);
+                }
+                self.set_a();
+                self.nz_a();
+            }
+            Transfer::Txs => asm!(self.ops ; mov esi, ebx),
+            Transfer::Tcs => asm!(self.ops ; mov esi, r12d),
+            Transfer::Tsc => asm!(self.ops ; mov r12d, esi ; movzx edi, r12w),
+            Transfer::Tcd => asm!(self.ops ; mov DWORD [r14 + off::D], r12d ; movzx edi, r12w),
+            Transfer::Tdc => asm!(self.ops ; mov r12d, DWORD [r14 + off::D] ; movzx edi, r12w),
+        }
+    }
+
+    /// The status register into ecx (clobbers edx).
+    fn materialize_p(&mut self) {
+        asm!(self.ops
+            ; mov ecx, DWORD [r14 + off::P]
+            ; and ecx, 0x3C
+            ; or ecx, r8d
+            ; mov edx, r9d
+            ; shl edx, 6
+            ; or ecx, edx
+            ; test di, di
+            ; jnz >nonzero
+            ; or ecx, 0x02
+            ; nonzero:
+            ; test edi, 0x18000
+            ; jz >positive
+            ; or ecx, 0x80
+            ; positive:
+        );
+    }
+
+    fn rep_sep(&mut self, insn: &Insn) {
+        self.idle();
+        let v = i32::from(insn.d.bytes[1]);
+        self.materialize_p();
+        if matches!(insn.kind, Kind::Rep) {
+            asm!(self.ops ; and ecx, !v);
+        } else {
+            asm!(self.ops ; or ecx, v);
+        }
+        asm!(self.ops
+            ; mov DWORD [r14 + off::P], ecx
+            ; mov r8d, ecx
+            ; and r8d, 1
+            ; mov r9d, ecx
+            ; shr r9d, 6
+            ; and r9d, 1
+            ; xor edi, edi
+            ; test ecx, 0x02
+            ; setz dil
+            ; xor edx, edx
+            ; test ecx, 0x80
+            ; setnz dl
+            ; shl edx, 16
+            ; or edi, edx
+        );
+        // Index registers of 8 bits lose their high bytes.
+        if matches!(insn.kind, Kind::Sep) && v & 0x10 != 0 {
+            asm!(self.ops ; and ebx, 0xFF ; and ebp, 0xFF);
+        }
+        // The widths from here on (the block ends here if they changed).
+        (self.m8, self.x8) = insn.d.widths_after();
+    }
+
+    /// Write eax of `w` bytes on the stack below S (the high byte first) and move S.
+    fn push_value(&mut self, w: u32) {
+        asm!(self.ops ; lea ecx, [rsi + 1 - w as i32] ; and ecx, 0xFFFF);
+        self.write(w, true);
+        asm!(self.ops ; sub esi, w as i32 ; and esi, 0xFFFF);
+    }
+
+    fn push(&mut self, insn: &Insn, reg: StackReg) {
+        self.idle();
+        let w = match reg {
+            StackReg::A => self.wa(),
+            StackReg::X | StackReg::Y => self.wx(),
+            StackReg::D => 2,
+            _ => 1,
+        };
+        match reg {
+            StackReg::A => asm!(self.ops ; mov eax, r12d),
+            StackReg::X => asm!(self.ops ; mov eax, ebx),
+            StackReg::Y => asm!(self.ops ; mov eax, ebp),
+            StackReg::D => asm!(self.ops ; mov eax, DWORD [r14 + off::D]),
+            StackReg::Db => asm!(self.ops ; mov eax, DWORD [r14 + off::DB]),
+            StackReg::Pb => asm!(self.ops ; mov eax, (insn.pc >> 16) as i32),
+            StackReg::P => {
+                self.materialize_p();
+                asm!(self.ops ; mov eax, ecx);
+            }
+        }
+        self.push_value(w);
+    }
+
+    fn pull(&mut self, reg: StackReg) {
+        self.idle();
+        self.idle();
+        let w = match reg {
+            StackReg::A => self.wa(),
+            StackReg::X | StackReg::Y => self.wx(),
+            StackReg::D => 2,
+            _ => 1,
+        };
+        asm!(self.ops ; lea ecx, [rsi + 1] ; and ecx, 0xFFFF);
+        self.read(w);
+        asm!(self.ops ; add esi, w as i32 ; and esi, 0xFFFF);
+        match reg {
+            StackReg::A => {
+                self.set_a();
+                self.nz_eax(w);
+            }
+            StackReg::X => {
+                asm!(self.ops ; mov ebx, eax);
+                self.nz_eax(w);
+            }
+            StackReg::Y => {
+                asm!(self.ops ; mov ebp, eax);
+                self.nz_eax(w);
+            }
+            StackReg::Db => {
+                asm!(self.ops ; mov DWORD [r14 + off::DB], eax);
+                self.nz_eax(1);
+            }
+            StackReg::D => {
+                asm!(self.ops ; mov DWORD [r14 + off::D], eax);
+                self.nz_eax(2);
+            }
+            StackReg::P | StackReg::Pb => unreachable!("PLP is the interpreter's; there is no PLK"),
+        }
+    }
+
+    /// PEA, PEI and PER: a word on the stack.
+    fn push_word(&mut self, insn: &Insn) {
+        match insn.kind {
+            Kind::Pea => asm!(self.ops ; mov eax, insn.operand() as i32),
+            Kind::Pei => {
+                self.direct_penalty();
+                asm!(self.ops
+                    ; mov ecx, DWORD [r14 + off::D]
+                    ; add ecx, insn.operand() as i32
+                    ; and ecx, 0xFFFF
+                );
+                self.read(1);
+                asm!(self.ops ; mov r11d, eax ; inc ecx ; and ecx, 0xFFFF);
+                self.read(1);
+                asm!(self.ops ; shl eax, 8 ; or eax, r11d);
+            }
+            _ => {
+                self.idle();
+                let v = (insn.next_pc() + insn.operand()) & 0xFFFF;
+                asm!(self.ops ; mov eax, v as i32);
+            }
+        }
+        self.push_value(2);
+    }
+
+    fn branch(&mut self, insn: &Insn, cond: Cond) {
+        let target = insn.pc & 0xFF_0000 | insn.next_pc().wrapping_add(insn.operand() as u8 as i8 as u32) & 0xFFFF;
+        self.end_insn();
+        let taken = self.ops.new_dynamic_label();
+        match cond {
+            Cond::Always => asm!(self.ops ; jmp =>taken),
+            Cond::Eq => asm!(self.ops ; test di, di ; jz =>taken),
+            Cond::Ne => asm!(self.ops ; test di, di ; jnz =>taken),
+            Cond::Mi => asm!(self.ops ; test edi, 0x18000 ; jnz =>taken),
+            Cond::Pl => asm!(self.ops ; test edi, 0x18000 ; jz =>taken),
+            Cond::Cs => asm!(self.ops ; test r8d, r8d ; jnz =>taken),
+            Cond::Cc => asm!(self.ops ; test r8d, r8d ; jz =>taken),
+            Cond::Vs => asm!(self.ops ; test r9d, r9d ; jnz =>taken),
+            Cond::Vc => asm!(self.ops ; test r9d, r9d ; jz =>taken),
+        }
+        if cond != Cond::Always {
+            self.exit_to(insn.next_pc());
+        }
+        // A cycle more to take it.
+        asm!(self.ops ; =>taken ; add r13, IDLE as i32);
+        self.max += IDLE;
+        self.exit_to(target);
+    }
+
+    /// JSR and JSL: the return address (and for JSL the bank) on the stack, then the jump.
+    fn call(&mut self, insn: &Insn) {
+        self.idle();
+        let ret = insn.next_pc().wrapping_sub(1) & 0xFFFF;
+        if matches!(insn.kind, Kind::Jsr) {
+            asm!(self.ops ; mov eax, ret as i32);
+            self.push_value(2);
+            let target = insn.pc & 0xFF_0000 | insn.operand() & 0xFFFF;
+            self.end_insn();
+            self.exit_to(target);
+            return;
+        }
+        // Three bytes below S, in one page: the bank, then the return address.
+        let exit = self.insn_exit();
+        asm!(self.ops
+            ; mov edx, esi
+            ; and edx, 0xFFF
+            ; cmp edx, 2
+            ; jb =>exit
+            ; mov ecx, esi
+            ; mov eax, (insn.pc >> 16) as i32
+        );
+        self.write(1, true);
+        asm!(self.ops
+            ; lea ecx, [rsi - 2]
+            ; mov eax, ret as i32
+        );
+        self.write(2, true);
+        asm!(self.ops ; sub esi, 3 ; and esi, 0xFFFF);
+        self.end_insn();
+        self.exit_to(insn.operand());
+    }
+
+    /// RTS and RTL: the return address from the stack, plus 1.
+    fn ret(&mut self, insn: &Insn) {
+        self.idle();
+        self.idle();
+        let rtl = matches!(insn.kind, Kind::Rtl);
+        asm!(self.ops ; lea ecx, [rsi + 1] ; and ecx, 0xFFFF);
+        if rtl {
+            // Three bytes above S, in one page.
+            let exit = self.insn_exit();
+            asm!(self.ops
+                ; mov edx, ecx
+                ; and edx, 0xFFF
+                ; cmp edx, 0xFFD
+                ; ja =>exit
+            );
+        }
+        self.read(2);
+        asm!(self.ops ; inc eax ; and eax, 0xFFFF ; mov r11d, eax);
+        if rtl {
+            asm!(self.ops ; lea ecx, [rsi + 3] ; and ecx, 0xFFFF);
+            self.read(1);
+            asm!(self.ops ; shl eax, 16 ; or r11d, eax ; add esi, 3 ; and esi, 0xFFFF);
+        } else {
+            self.idle();
+            asm!(self.ops ; or r11d, (insn.pc & 0xFF_0000) as i32 ; add esi, 2 ; and esi, 0xFFFF);
+        }
+        self.end_insn();
+        asm!(self.ops
+            ; mov DWORD [r14 + off::EXIT_PC], r11d
+            ; mov eax, ExitReason::Next as i32
+        );
+        self.jump_exit();
+    }
+
+    // ------------------------------------------------------------------ the cold code
+
+    fn finish(mut self) -> Emitted {
+        let cold = std::mem::take(&mut self.cold);
+        let mut thunks = vec![0; cold.len()];
+        for (i, c) in cold.iter().enumerate() {
+            match *c {
+                Cold::Thunk { label, back, access, exit, .. } => {
+                    thunks[i] = self.ops.offset().0;
+                    asm!(self.ops
+                        ; =>label
+                        ; mov edx, ecx
+                        ; shr edx, 12
+                        ; mov r10, QWORD self.env.attrs as i64
+                        ; test BYTE [r10 + rdx], access.attr() as i8
+                        ; jz =>exit
+                    );
+                    self.ops.extend(access.bytes());
+                    asm!(self.ops ; jmp =>back);
+                }
+                Cold::Exit { label, pc } => {
+                    asm!(self.ops
+                        ; =>label
+                        ; mov r13, QWORD [r14 + off::INSN_CLOCK]
+                        ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                        ; mov eax, ExitReason::Interpret as i32
+                    );
+                    self.jump_exit();
+                }
+                Cold::Budget { label, pc } => {
+                    asm!(self.ops
+                        ; =>label
+                        ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                        ; mov eax, ExitReason::Budget as i32
+                    );
+                    self.jump_exit();
+                }
+            }
+        }
+        let sites = self
+            .sites
+            .iter()
+            .map(|&(site, i)| {
+                debug_assert!(matches!(cold[i], Cold::Thunk { site: s, .. } if s == site));
+                (site, thunks[i])
+            })
+            .collect();
+        let code = self.ops.finalize().expect("blocks assemble");
+        Emitted { code, sites, max_cycles: self.max, links: std::mem::take(&mut self.links) }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Reg {
+    X,
+    Y,
+}
+
+/// Whether an instruction may leave itself to the interpreter (it reaches memory, or does
+/// arithmetic that may be decimal).
+fn may_leave(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Alu(Alu::Adc | Alu::Sbc, _)
+            | Kind::Alu(_, Operand::Mem(_))
+            | Kind::Ldx(Operand::Mem(_))
+            | Kind::Ldy(Operand::Mem(_))
+            | Kind::Cpx(Operand::Mem(_))
+            | Kind::Cpy(Operand::Mem(_))
+            | Kind::Bit(Operand::Mem(_))
+            | Kind::Stx(_)
+            | Kind::Sty(_)
+            | Kind::Stz(_)
+            | Kind::Rmw(_, Some(_))
+            | Kind::Push(_)
+            | Kind::Pull(_)
+            | Kind::Pea
+            | Kind::Pei
+            | Kind::Per
+            | Kind::Jsr
+            | Kind::Jsl
+            | Kind::Rts
+            | Kind::Rtl
+    )
+}
+
+/// Emit the entry and exit routines at host address `base`: `enter(ctx, target) -> reason`
+/// loads the guest state from the context and jumps to `target`; the exit routine (reached
+/// with the reason in eax) stores the guest state back and returns the reason.
+pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
+    let mut ops = Asm::new(base);
+    let enter = ops.offset().0;
+    asm!(ops
+        ; push rbx
+        ; push rbp
+        ; push r12
+        ; push r13
+        ; push r14
+        ; push r15
+        ; sub rsp, 8
+        ; mov r14, rdi
+        ; mov rax, rsi
+        ; mov r15, QWORD [r14 + off::FASTMEM]
+        ; mov r13, QWORD [r14 + off::CLOCK]
+        ; mov r12d, DWORD [r14 + off::A]
+        ; mov ebx, DWORD [r14 + off::X]
+        ; mov ebp, DWORD [r14 + off::Y]
+        ; mov esi, DWORD [r14 + off::S]
+        ; mov ecx, DWORD [r14 + off::P]
+        ; mov r8d, ecx
+        ; and r8d, 1
+        ; mov r9d, ecx
+        ; shr r9d, 6
+        ; and r9d, 1
+        ; xor edi, edi
+        ; test ecx, 0x02
+        ; setz dil
+        ; xor edx, edx
+        ; test ecx, 0x80
+        ; setnz dl
+        ; shl edx, 16
+        ; or edi, edx
+        ; jmp rax
+    );
+    ops.align(16, 0xCC);
+    let exit = ops.offset().0;
+    asm!(ops
+        ; mov DWORD [r14 + off::REASON], eax
+        ; mov DWORD [r14 + off::A], r12d
+        ; mov DWORD [r14 + off::X], ebx
+        ; mov DWORD [r14 + off::Y], ebp
+        ; mov DWORD [r14 + off::S], esi
+        ; mov QWORD [r14 + off::CLOCK], r13
+        ; mov ecx, DWORD [r14 + off::P]
+        ; and ecx, 0x3C
+        ; or ecx, r8d
+        ; mov edx, r9d
+        ; shl edx, 6
+        ; or ecx, edx
+        ; test di, di
+        ; jnz >nonzero
+        ; or ecx, 0x02
+        ; nonzero:
+        ; test edi, 0x18000
+        ; jz >positive
+        ; or ecx, 0x80
+        ; positive:
+        ; mov DWORD [r14 + off::P], ecx
+        ; add rsp, 8
+        ; pop r15
+        ; pop r14
+        ; pop r13
+        ; pop r12
+        ; pop rbp
+        ; pop rbx
+        ; ret
+    );
+    (ops.finalize().expect("global routines assemble"), enter, exit)
+}

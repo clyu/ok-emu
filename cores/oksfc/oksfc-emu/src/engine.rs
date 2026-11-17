@@ -1,6 +1,7 @@
 //! What runs the S-CPU.
 
 use oksfc_core::Snes;
+use oksfc_jit::{Jit, JitStats};
 
 /// Which engine to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -8,8 +9,7 @@ use oksfc_core::Snes;
 pub enum EngineKind {
     /// The cycle-exact interpreter.
     Interp,
-    /// The JIT compiler, which falls back to the interpreter where it cannot compile; until
-    /// the 65816 has one, the interpreter.
+    /// The JIT compiler, which leaves to the interpreter what it does not compile.
     #[default]
     Jit,
 }
@@ -18,27 +18,48 @@ pub enum EngineKind {
 #[derive(Debug)]
 pub enum Engine {
     Interp,
+    Jit(Box<Jit>),
 }
 
 impl Engine {
     pub fn new(kind: EngineKind) -> Self {
         match kind {
-            EngineKind::Interp | EngineKind::Jit => Engine::Interp,
+            EngineKind::Interp => Engine::Interp,
+            EngineKind::Jit => match Jit::new() {
+                Ok(jit) => Engine::Jit(Box::new(jit)),
+                Err(e) => {
+                    tracing::warn!("cannot start the JIT ({e}); using the interpreter");
+                    Engine::Interp
+                }
+            },
         }
     }
 
     pub fn run_frame(&mut self, snes: &mut Snes) {
         match self {
             Engine::Interp => snes.run_frame(),
+            Engine::Jit(jit) => jit.run_frame(snes),
         }
     }
 
-    /// Drop compiled code (after the console's memory changed behind it).
-    pub fn flush(&mut self) {}
+    /// Drop compiled code (after the console's memory changed behind it, or a new console).
+    pub fn flush(&mut self) {
+        if let Engine::Jit(jit) = self {
+            jit.flush();
+        }
+    }
 
     pub fn name(&self) -> &'static str {
         match self {
             Engine::Interp => "interpreter",
+            Engine::Jit(_) => "jit",
+        }
+    }
+
+    pub fn stats(&self) -> Option<JitStats> {
+        match self {
+            Engine::Interp => None,
+            Engine::Jit(jit) => Some(jit.stats()),
         }
     }
 }
