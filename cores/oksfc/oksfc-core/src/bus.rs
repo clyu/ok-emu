@@ -12,6 +12,7 @@ use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, Region as VideoRegion};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
+use crate::dma::{Channel, a_bus_reachable};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 
 /// Master cycles of an access, by region.
@@ -23,6 +24,16 @@ pub const XSLOW: u64 = 12;
 pub const REFRESH_AT: u64 = 538;
 /// Master cycles the refresh takes.
 pub const REFRESH_CYCLES: u64 = 40;
+/// Master cycle of line 0 at which the HDMA channels load their tables.
+pub const HDMA_INIT_AT: u64 = 12;
+/// Master cycle of a line at which HDMA transfers in the horizontal blanking.
+pub const HDMA_AT: u64 = 1104;
+/// Master cycles that a DMA or HDMA run takes before its channels, and each channel more.
+pub const DMA_OVERHEAD: u64 = 8;
+pub const HDMA_OVERHEAD: u64 = 18;
+pub const DMA_CHANNEL: u64 = 8;
+/// Master cycles of a byte that DMA moves.
+pub const DMA_BYTE: u64 = 8;
 
 /// The bus and everything on it but the processor.
 #[derive(Debug)]
@@ -55,6 +66,15 @@ pub struct SysBus {
     pub io: CpuIo,
     /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
     pub pads: [u16; 2],
+    pub dma: [Channel; 8],
+    /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
+    pub dma_pending: u8,
+    pub hdma_enable: u8,
+    /// HDMA's tables are to be loaded, or its line's transfers done.
+    hdma_init_due: bool,
+    hdma_line_due: bool,
+    /// DMA or HDMA waits for the start of the processor's next cycle.
+    edge_due: bool,
     /// The interrupts that the processor would take, as of the start of the last cycle.
     poll_nmi: bool,
     poll_irq: bool,
@@ -64,6 +84,8 @@ pub struct SysBus {
     refresh: u64,
     nmi_set: u64,
     nmi_clear: u64,
+    hdma_init: u64,
+    hdma_line: u64,
     irq_match: u64,
     irq_fire: u64,
     joy_start: u64,
@@ -96,11 +118,19 @@ impl SysBus {
             wram_port: 0,
             io: CpuIo::default(),
             pads: [0; 2],
+            dma: [Channel::default(); 8],
+            dma_pending: 0,
+            hdma_enable: 0,
+            hdma_init_due: false,
+            hdma_line_due: false,
+            edge_due: false,
             poll_nmi: false,
             poll_irq: false,
             refresh: REFRESH_AT,
             nmi_set: u64::MAX,
             nmi_clear: NMI_AT,
+            hdma_init: HDMA_INIT_AT,
+            hdma_line: HDMA_AT,
             irq_match: u64::MAX,
             irq_fire: u64::MAX,
             joy_start: u64::MAX,
@@ -116,6 +146,8 @@ impl SysBus {
     pub fn reset(&mut self) {
         self.io.reset();
         self.memsel = false;
+        self.dma_pending = 0;
+        self.hdma_enable = 0;
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
         self.update_next_event();
@@ -163,6 +195,23 @@ impl SysBus {
             if self.clock >= self.nmi_clear {
                 self.nmi_clear = u64::MAX;
                 self.io.nmi_flag = false;
+            }
+            if self.clock >= self.hdma_init {
+                self.hdma_init = u64::MAX;
+                for c in &mut self.dma {
+                    c.hdma_done = true;
+                }
+                if self.hdma_enable != 0 {
+                    self.hdma_init_due = true;
+                    self.edge_due = true;
+                }
+            }
+            if self.clock >= self.hdma_line {
+                self.hdma_line = u64::MAX;
+                if self.hdma_active() != 0 {
+                    self.hdma_line_due = true;
+                    self.edge_due = true;
+                }
             }
             if self.clock >= self.irq_match {
                 self.irq_fire = self.irq_fire.min(self.irq_match + IRQ_DELAY);
@@ -232,6 +281,10 @@ impl SysBus {
         }
         if self.v == 0 {
             self.nmi_clear = self.line_start + NMI_AT;
+            self.hdma_init = self.line_start + HDMA_INIT_AT;
+        }
+        if self.v < self.vblank_line() {
+            self.hdma_line = self.line_start + HDMA_AT;
         }
         self.line_cycles = self.timing.line_cycles(self.v, self.interlace, self.field);
         self.refresh = self.line_start + REFRESH_AT;
@@ -243,6 +296,8 @@ impl SysBus {
             self.refresh,
             self.nmi_set,
             self.nmi_clear,
+            self.hdma_init,
+            self.hdma_line,
             self.irq_match,
             self.irq_fire,
             self.joy_start,
@@ -290,11 +345,10 @@ impl SysBus {
         let a = addr & 0xFFFF;
         if bank & 0x40 == 0 && a < 0x6000 {
             return match a {
-                0x2180 => {
-                    let v = self.arena.region(Region::Wram)[self.wram_port as usize];
-                    self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
-                    v
-                }
+                0x2100..=0x21FF => self.b_read(a as u8),
+                0x420B => self.dma_pending,
+                0x420C => self.hdma_enable,
+                0x4300..=0x437F => self.dma[(a as usize >> 4) & 7].read(a as u8),
                 // The controller ports: data lines 0 (bits 0 and 1 for a second controller of
                 // a multitap, not connected); $4017's bits 2-4 are tied high.
                 0x4016 => (self.mdr & 0xFC) | self.io.shift_out(0, self.pads),
@@ -342,13 +396,14 @@ impl SysBus {
         let a = addr & 0xFFFF;
         if bank & 0x40 == 0 && a < 0x6000 {
             match a {
-                0x2180 => {
-                    self.arena.region_mut(Region::Wram)[self.wram_port as usize] = value;
-                    self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
+                0x2100..=0x21FF => self.b_write(a as u8, value),
+                0x420B => {
+                    // It starts at the processor's next cycle.
+                    self.dma_pending = value;
+                    self.edge_due |= value != 0;
                 }
-                0x2181 => self.wram_port = (self.wram_port & 0x1FF00) | u32::from(value),
-                0x2182 => self.wram_port = (self.wram_port & 0x100FF) | u32::from(value) << 8,
-                0x2183 => self.wram_port = (self.wram_port & 0x0FFFF) | u32::from(value & 1) << 16,
+                0x420C => self.hdma_enable = value,
+                0x4300..=0x437F => self.dma[(a as usize >> 4) & 7].write(a as u8, value),
                 0x4016 => {
                     let strobe = value & 1 != 0;
                     if self.io.strobe && !strobe {
@@ -400,6 +455,204 @@ impl SysBus {
         }
     }
 
+    /// Read B-bus register $21xx.
+    pub fn b_read(&mut self, b: u8) -> u8 {
+        match b {
+            0x80 => {
+                let v = self.arena.region(Region::Wram)[self.wram_port as usize];
+                self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
+                v
+            }
+            _ => self.mdr,
+        }
+    }
+
+    /// Write B-bus register $21xx.
+    pub fn b_write(&mut self, b: u8, value: u8) {
+        match b {
+            0x80 => {
+                self.arena.region_mut(Region::Wram)[self.wram_port as usize] = value;
+                self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
+            }
+            0x81 => self.wram_port = (self.wram_port & 0x1FF00) | u32::from(value),
+            0x82 => self.wram_port = (self.wram_port & 0x100FF) | u32::from(value) << 8,
+            0x83 => self.wram_port = (self.wram_port & 0x0FFFF) | u32::from(value & 1) << 16,
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ DMA and HDMA
+
+    /// At the start of a processor cycle of `speed` master cycles: HDMA and DMA that wait
+    /// for it run, aligned to 8 master cycles, and the processor goes on at a cycle of its own
+    /// clock after them.
+    #[cold]
+    fn edge(&mut self, speed: u64) {
+        self.edge_due = false;
+        if !self.hdma_init_due && !self.hdma_line_due && self.dma_pending == 0 {
+            return;
+        }
+        let start = self.clock;
+        self.tick((8 - self.clock % 8) % 8);
+        self.run_hdma();
+        if self.dma_pending != 0 {
+            self.tick(DMA_OVERHEAD);
+            for ch in 0..8 {
+                if self.dma_pending & 1 << ch != 0 {
+                    self.run_dma(ch);
+                }
+            }
+            self.dma_pending = 0;
+        }
+        // HDMA that came due in the last bytes.
+        self.run_hdma();
+        let took = self.clock - start;
+        self.tick(speed - took % speed);
+    }
+
+    /// One channel's general DMA, all its bytes but where HDMA comes in between.
+    fn run_dma(&mut self, ch: usize) {
+        self.tick(DMA_CHANNEL);
+        let mut index = 0;
+        loop {
+            if self.hdma_init_due || self.hdma_line_due {
+                self.run_hdma();
+            }
+            let c = self.dma[ch];
+            let b = c.b_addr.wrapping_add(c.pattern()[index % c.pattern().len()]);
+            self.transfer(u32::from(c.a_bank) << 16 | u32::from(c.a_addr), b, c.b_to_a());
+            let c = &mut self.dma[ch];
+            c.step_a();
+            c.count = c.count.wrapping_sub(1);
+            index += 1;
+            if c.count == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Move a byte between the A-bus at `a` and the B-bus at $21`b`.
+    fn transfer(&mut self, a: u32, b: u8, b_to_a: bool) {
+        // WRAM cannot go to WRAM through the WRAM port.
+        let wram = (a & 0xFE_0000) == 0x7E_0000 || (a & 0x40_E000) == 0;
+        let valid = b != 0x80 || !wram;
+        self.tick(DMA_BYTE / 2);
+        if b_to_a {
+            let v = self.b_read(b);
+            self.mdr = v;
+            self.tick(DMA_BYTE / 2);
+            if valid && a_bus_reachable(a) {
+                self.write_access(a, v);
+            }
+        } else {
+            let v = if a_bus_reachable(a) { self.read_access(a) } else { self.mdr };
+            self.mdr = v;
+            self.tick(DMA_BYTE / 2);
+            if valid {
+                self.b_write(b, v);
+            }
+        }
+    }
+
+    /// HDMA's table loads at the start of a frame and its transfers of a line, if due.
+    fn run_hdma(&mut self) {
+        if self.hdma_init_due {
+            self.hdma_init_due = false;
+            self.hdma_init();
+        }
+        if self.hdma_line_due {
+            self.hdma_line_due = false;
+            self.hdma_line();
+        }
+    }
+
+    /// Read a byte of an HDMA table or indirect data, 8 master cycles.
+    fn hdma_fetch(&mut self, addr: u32) -> u8 {
+        self.tick(DMA_BYTE);
+        let v = if a_bus_reachable(addr) { self.read_access(addr) } else { self.mdr };
+        self.mdr = v;
+        v
+    }
+
+    /// Load channel `ch`'s next line count and, for indirect HDMA, its data address; a count
+    /// of 0 ends its table for the frame.
+    fn hdma_load(&mut self, ch: usize) {
+        let c = self.dma[ch];
+        let count = self.hdma_fetch(u32::from(c.a_bank) << 16 | u32::from(c.table));
+        let c = &mut self.dma[ch];
+        c.table = c.table.wrapping_add(1);
+        c.line_counter = count;
+        c.do_transfer = true;
+        c.hdma_done = count == 0;
+        if c.indirect() {
+            let bank = u32::from(c.a_bank) << 16;
+            let lo = self.hdma_fetch(bank | u32::from(self.dma[ch].table));
+            let hi = self.hdma_fetch(bank | u32::from(self.dma[ch].table.wrapping_add(1)));
+            let c = &mut self.dma[ch];
+            c.table = c.table.wrapping_add(2);
+            c.count = u16::from_le_bytes([lo, hi]);
+        }
+    }
+
+    /// The channels that do HDMA and whose tables have not ended.
+    fn hdma_active(&self) -> u8 {
+        (0..8).filter(|&ch| !self.dma[ch].hdma_done).fold(0u8, |m, ch| m | 1 << ch) & self.hdma_enable
+    }
+
+    fn hdma_init(&mut self) {
+        if self.hdma_enable == 0 {
+            return;
+        }
+        self.tick(HDMA_OVERHEAD);
+        for ch in 0..8 {
+            if self.hdma_enable & 1 << ch == 0 {
+                continue;
+            }
+            // HDMA takes the channel from general DMA.
+            self.dma_pending &= !(1 << ch);
+            self.dma[ch].table = self.dma[ch].a_addr;
+            self.tick(DMA_CHANNEL);
+            self.hdma_load(ch);
+        }
+    }
+
+    fn hdma_line(&mut self) {
+        let active = self.hdma_active();
+        if active == 0 {
+            return;
+        }
+        self.tick(HDMA_OVERHEAD);
+        for ch in (0..8).filter(|ch| active & 1 << ch != 0) {
+            self.dma_pending &= !(1 << ch);
+            self.tick(DMA_CHANNEL);
+            let c = self.dma[ch];
+            if c.do_transfer {
+                for (i, &offset) in c.pattern().iter().enumerate() {
+                    let c = self.dma[ch];
+                    let a = if c.indirect() {
+                        u32::from(c.indirect_bank) << 16 | u32::from(c.count.wrapping_add(i as u16))
+                    } else {
+                        u32::from(c.a_bank) << 16 | u32::from(c.table.wrapping_add(i as u16))
+                    };
+                    self.transfer(a, c.b_addr.wrapping_add(offset), c.b_to_a());
+                }
+                let n = c.pattern().len() as u16;
+                let c = &mut self.dma[ch];
+                if c.indirect() {
+                    c.count = c.count.wrapping_add(n);
+                } else {
+                    c.table = c.table.wrapping_add(n);
+                }
+            }
+            let c = &mut self.dma[ch];
+            c.line_counter = c.line_counter.wrapping_sub(1);
+            c.do_transfer = c.line_counter & 0x80 != 0;
+            if c.line_counter & 0x7F == 0 {
+                self.hdma_load(ch);
+            }
+        }
+    }
+
     /// The timer's registers changed: when its IRQ comes in this line.
     fn reschedule_irq(&mut self) {
         self.schedule_irq(self.clock);
@@ -434,6 +687,9 @@ impl cpu::Bus for SysBus {
     fn read(&mut self, addr: u32) -> u8 {
         self.poll();
         let speed = self.speed(addr);
+        if self.edge_due {
+            self.edge(speed);
+        }
         self.tick(speed - 4);
         let v = self.read_access(addr);
         self.mdr = v;
@@ -447,6 +703,9 @@ impl cpu::Bus for SysBus {
         self.poll();
         self.io.alu_cycle();
         let speed = self.speed(addr);
+        if self.edge_due {
+            self.edge(speed);
+        }
         self.tick(speed);
         self.mdr = value;
         self.write_access(addr, value);
@@ -455,6 +714,9 @@ impl cpu::Bus for SysBus {
     #[inline(always)]
     fn idle(&mut self) {
         self.poll();
+        if self.edge_due {
+            self.edge(FAST);
+        }
         self.tick(FAST);
         self.io.alu_cycle();
     }
@@ -698,6 +960,61 @@ mod tests {
         bus.write(0x4016, 0);
         let bits: Vec<u8> = (0..12).map(|_| bus.read(0x4016) & 1).collect();
         assert_eq!(bits, [0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0]);
+    }
+
+    /// Point the WRAM port at `addr`.
+    fn wram_port(bus: &mut SysBus, addr: u32) {
+        for (i, reg) in [0x2181, 0x2182, 0x2183].into_iter().enumerate() {
+            bus.write(reg, (addr >> (8 * i)) as u8);
+        }
+    }
+
+    #[test]
+    fn dma_moves_bytes_while_the_processor_waits() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        wram_port(&mut bus, 0x1000);
+        // Channel 2: 300 bytes of ROM from $01:8010 to $2180, one register.
+        for (reg, v) in [(0x4320, 0x00), (0x4321, 0x80), (0x4322, 0x10), (0x4323, 0x80), (0x4324, 0x01)] {
+            bus.write(reg, v);
+        }
+        bus.write(0x4325, 300u16 as u8);
+        bus.write(0x4326, (300u16 >> 8) as u8);
+        bus.write(0x420B, 0x04);
+        let before = bus.clock;
+        bus.idle();
+        let took = bus.clock - before;
+        // 8 a byte, 8 + 8 of overhead, up to 8 to align and a cycle of 6 to resume, and the
+        // DRAM refreshes of the two lines it takes.
+        assert!((300 * 8 + 16 + 6..=300 * 8 + 16 + 7 + 12 + 2 * 40).contains(&took), "{took}");
+        let wram = bus.arena.region(Region::Wram);
+        // ROM byte i of the image is i's low byte: $01:8010 is offset $8010.
+        assert!((0..300).all(|i| wram[0x1000 + i] == (0x10 + i) as u8));
+        assert_eq!(bus.read(0x4325), 0, "the count runs down to 0");
+        assert_eq!(bus.read(0x420B), 0);
+    }
+
+    #[test]
+    fn hdma_writes_a_line_s_bytes_in_its_horizontal_blank() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // A table in SRAM (WRAM cannot go to the WRAM port): 2 lines of $11, then 3 lines
+        // with a byte each, then the end.
+        let table = [0x02, 0x11, 0x83, 0x21, 0x22, 0x23, 0x00];
+        for (i, &v) in table.iter().enumerate() {
+            bus.write(0x70_0100 + i as u32, v);
+        }
+        for (reg, v) in [(0x4300, 0x00), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
+            bus.write(reg, v);
+        }
+        bus.write(0x420C, 0x01);
+        wram_port(&mut bus, 0x2000);
+        // The tables load as a frame starts.
+        idle_until(&mut bus, |b| b.v == 225);
+        idle_until(&mut bus, |b| b.v == 10);
+        let wram = bus.arena.region(Region::Wram);
+        // Line 0: $11, line 1: nothing (the count was 2 without the repeat bit), lines 2-4:
+        // $21-$23, then the table ends.
+        assert_eq!(&wram[0x2000..0x2006], [0x11, 0x21, 0x22, 0x23, 0x00, 0x00]);
+        assert_eq!(bus.wram_port, 0x2004);
     }
 
     #[test]
