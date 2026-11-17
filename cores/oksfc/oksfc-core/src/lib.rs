@@ -2,8 +2,9 @@
 //!
 //! The cartridge and how it maps onto the S-CPU's bus ([`cart`]), the 65816 ([`cpu`]), the
 //! bus with its timing ([`bus`], [`clock`]) and the fastmem arena that the JIT shares
-//! ([`arena`]), the S-SMP's processor ([`smp`]), the S-CPU's registers ([`io`]) and DMA ([`dma`]), the console ([`system`]).
+//! ([`arena`]), the S-SMP ([`smp`], [`apu`]), the S-CPU's registers ([`io`]) and DMA ([`dma`]), the console ([`system`]).
 
+pub mod apu;
 pub mod arena;
 pub mod bus;
 pub mod cart;

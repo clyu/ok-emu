@@ -52,5 +52,6 @@ impl Snes {
         while !self.bus.frame_done {
             self.cpu.step(&mut self.bus);
         }
+        self.bus.sync_apu();
     }
 }

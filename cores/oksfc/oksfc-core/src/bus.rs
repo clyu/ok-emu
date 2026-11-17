@@ -8,6 +8,7 @@
 //! without an access is 6. A read takes the data 4 master cycles before the end of its
 //! cycle, a write at its end.
 
+use crate::apu::Apu;
 use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, Region as VideoRegion};
 use crate::clock::Timing;
@@ -67,6 +68,9 @@ pub struct SysBus {
     /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
     pub pads: [u16; 2],
     pub dma: [Channel; 8],
+    /// The S-SMP, which runs behind the S-CPU until an access to the ports between them
+    /// (or the end of a frame) has it catch up.
+    pub apu: Apu,
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
     pub hdma_enable: u8,
@@ -119,6 +123,7 @@ impl SysBus {
             io: CpuIo::default(),
             pads: [0; 2],
             dma: [Channel::default(); 8],
+            apu: Apu::new(),
             dma_pending: 0,
             hdma_enable: 0,
             hdma_init_due: false,
@@ -148,6 +153,8 @@ impl SysBus {
         self.memsel = false;
         self.dma_pending = 0;
         self.hdma_enable = 0;
+        self.sync_apu();
+        self.apu.reset();
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
         self.update_next_event();
@@ -455,9 +462,19 @@ impl SysBus {
         }
     }
 
+    /// Run the S-SMP up to the S-CPU's moment.
+    pub fn sync_apu(&mut self) {
+        let target = self.timing.smp_cycles(self.clock);
+        self.apu.run_until(target);
+    }
+
     /// Read B-bus register $21xx.
     pub fn b_read(&mut self, b: u8) -> u8 {
         match b {
+            0x40..=0x7F => {
+                self.sync_apu();
+                self.apu.cpu_read(usize::from(b & 3))
+            }
             0x80 => {
                 let v = self.arena.region(Region::Wram)[self.wram_port as usize];
                 self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
@@ -470,6 +487,10 @@ impl SysBus {
     /// Write B-bus register $21xx.
     pub fn b_write(&mut self, b: u8, value: u8) {
         match b {
+            0x40..=0x7F => {
+                self.sync_apu();
+                self.apu.cpu_write(usize::from(b & 3), value);
+            }
             0x80 => {
                 self.arena.region_mut(Region::Wram)[self.wram_port as usize] = value;
                 self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
@@ -1015,6 +1036,52 @@ mod tests {
         // $21-$23, then the table ends.
         assert_eq!(&wram[0x2000..0x2006], [0x11, 0x21, 0x22, 0x23, 0x00, 0x00]);
         assert_eq!(bus.wram_port, 0x2004);
+    }
+
+    /// The S-CPU's side of the IPL ROM's protocol: upload `code` to `at` in the S-SMP's RAM
+    /// and have it jump there.
+    fn upload(bus: &mut SysBus, at: u16, code: &[u8]) {
+        let wait = until_port;
+        wait(bus, 0, 0xAA);
+        wait(bus, 1, 0xBB);
+        bus.write(0x2142, at as u8);
+        bus.write(0x2143, (at >> 8) as u8);
+        bus.write(0x2141, 0x01);
+        bus.write(0x2140, 0xCC);
+        wait(bus, 0, 0xCC);
+        for (i, &byte) in code.iter().enumerate() {
+            bus.write(0x2141, byte);
+            bus.write(0x2140, i as u8);
+            wait(bus, 0, i as u8);
+        }
+        bus.write(0x2142, at as u8);
+        bus.write(0x2143, (at >> 8) as u8);
+        bus.write(0x2141, 0x00);
+        let kick = (code.len() as u8).wrapping_add(1);
+        bus.write(0x2140, kick);
+        wait(bus, 0, kick);
+    }
+
+    /// Idle cycles until the S-CPU reads `v` at port `port`.
+    fn until_port(bus: &mut SysBus, port: u32, v: u8) {
+        let mut n = 0;
+        while bus.read(0x2140 + port) != v {
+            bus.idle();
+            n += 1;
+            assert!(n < 1_000_000, "port {port} never reads ${v:02X}");
+        }
+    }
+
+    #[test]
+    fn the_s_smp_runs_what_the_s_cpu_uploads() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // MOV $F7, #$5A; MOV A, $F6; MOV $F6, A; BRA -6: answers on port 3, echoes port 2
+        // on port 2.
+        upload(&mut bus, 0x0300, &[0x8F, 0x5A, 0xF7, 0xE4, 0xF6, 0xC4, 0xF6, 0x2F, 0xFA]);
+        until_port(&mut bus, 3, 0x5A);
+        bus.write(0x2142, 0x77);
+        until_port(&mut bus, 2, 0x77);
+        assert_eq!(bus.apu.mem.ram[0x0300], 0x8F, "the code is in RAM");
     }
 
     #[test]
