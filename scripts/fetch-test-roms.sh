@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 # Download the third-party test ROMs that the cores' extended tests use: fetch-test-roms.sh
-# [CORE...], every core's by default. They are not committed; each core's land in
-# cores/<core>/tests/roms/external/ (gitignored), which the download replaces.
+# [--large] [CORE...], every core's by default. They are not committed; each core's land in
+# cores/<core>/tests/roms/external/ (gitignored), which the download replaces. --large also
+# fetches the whole of the suites that take gigabytes (the 65816 SingleStepTests), of which
+# the tests use a sample otherwise.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LARGE=0
+if [[ "${1:-}" == --large ]]; then
+  LARGE=1
+  shift
+fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -98,7 +105,32 @@ done
 echo "okfc: installed $(find "$DEST" -iname '*.nes' | wc -l) ROMs into $DEST"
 }
 
-CORES=(okfc)
+# oksfc: SNES test suites.
+fetch_oksfc() {
+local DEST="$ROOT/cores/oksfc/tests/roms/external"
+rm -rf "$DEST"
+# SingleStepTests 65816 (MIT): 10,000 instructions of each opcode in each mode, as JSON with
+# every bus cycle. The whole set is 2.7 GB; without --large only the start of each file, which
+# the tests cut at its last whole instruction.
+local SST="https://raw.githubusercontent.com/SingleStepTests/65816/main/v1"
+mkdir -p "$DEST/singlestep/65816"
+local config="$TMP/oksfc-65816.curl" op mode
+for op in $(seq 0 255); do
+  for mode in e n; do
+    printf 'url = "%s/%02x.%s.json"\noutput = "%s/singlestep/65816/%02x.%s.json"\n' \
+      "$SST" "$op" "$mode" "$DEST" "$op" "$mode" >> "$config"
+  done
+done
+echo "Downloading SingleStepTests 65816$( ((LARGE)) || echo ' (the first 256 KiB of each file)')"
+if ((LARGE)); then
+  curl -sSf --parallel --parallel-max 16 -K "$config"
+else
+  curl -sSf --parallel --parallel-max 16 -r 0-262143 -K "$config"
+fi
+echo "oksfc: installed $(find "$DEST" -type f | wc -l) files into $DEST"
+}
+
+CORES=(okfc oksfc)
 for core in "${@:-${CORES[@]}}"; do
   case " ${CORES[*]} " in
     *" $core "*) "fetch_$core" ;;
