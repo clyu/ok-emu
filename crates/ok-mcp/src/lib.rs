@@ -8,6 +8,8 @@
 //! Transports: stdio (the client launches `ok-emu`) and Streamable HTTP on
 //! `127.0.0.1:<port>/mcp` (attach to a running instance).
 
+pub mod tools;
+
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;

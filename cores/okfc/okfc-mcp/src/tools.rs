@@ -1,9 +1,8 @@
 //! The MCP tools.
 
-use std::fmt::Display;
 use std::fmt::Write as _;
 
-use base64::Engine as _;
+use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use okfc_core::apu::namco163::Mixing;
 use okfc_core::apu::vrc7::Operator;
 use okfc_core::arena::Access;
@@ -23,14 +22,12 @@ use okfc_emu::views::{self, Image};
 use okfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, SessionExt, Until};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 
+use crate::EmuHandle;
 use crate::params::*;
-use crate::{EmuHandle, Stopped};
-
-type ToolResult = Result<CallToolResult, McpError>;
 
 const INSTRUCTIONS: &str = "\
 OK-FC, the NES/Famicom core of ok-emu. Addresses and register values in arguments are JSON \
@@ -60,29 +57,6 @@ fn hex8(v: u8) -> String {
 
 fn hex16(v: u16) -> String {
     format!("${v:04X}")
-}
-
-fn text_result(v: Value) -> CallToolResult {
-    let text = match v {
-        Value::String(s) => s,
-        other => other.to_string(),
-    };
-    CallToolResult::success(vec![ContentBlock::text(text)])
-}
-
-fn stopped(_: Stopped) -> McpError {
-    McpError::internal_error("the emulation thread has stopped", None)
-}
-
-/// Turn any displayable error into a tool error message.
-trait OrMsg<T> {
-    fn msg(self) -> Result<T, String>;
-}
-
-impl<T, E: Display> OrMsg<T> for Result<T, E> {
-    fn msg(self) -> Result<T, String> {
-        self.map_err(|e| e.to_string())
-    }
 }
 
 fn outcome_json(out: &RunOutcome) -> Value {
@@ -158,15 +132,6 @@ fn ppu_json(emu: &Emulator) -> Value {
         "scroll": { "x": scroll_x, "y": scroll_y },
         "mirroring": mirroring_text(&emu.nes.bus.mapper),
     })
-}
-
-fn hexdump(base: u32, data: &[u8]) -> String {
-    let mut out = String::new();
-    for (i, chunk) in data.chunks(16).enumerate() {
-        let bytes: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
-        let _ = writeln!(out, "{:04X}: {}", base as usize + i * 16, bytes.join(" "));
-    }
-    out
 }
 
 fn parse_buttons(names: &[String]) -> Result<u8, String> {
@@ -976,16 +941,7 @@ fn cheat_json(c: &okfc_emu::Cheat) -> Value {
 }
 
 fn png_result(img: &Image, caption: String) -> Result<CallToolResult, String> {
-    let png = img.to_png().msg()?;
-    let data = base64::engine::general_purpose::STANDARD.encode(png);
-    Ok(CallToolResult::success(vec![ContentBlock::image(data, "image/png"), ContentBlock::text(caption)]))
-}
-
-fn scale_arg(scale: Option<u32>, default: u32) -> Result<u32, String> {
-    match scale.unwrap_or(default) {
-        k @ 1..=4 => Ok(k),
-        k => Err(format!("scale must be 1-4, got {k}")),
-    }
+    Ok(tools::png_result(&img.to_png().msg()?, caption))
 }
 
 impl OkfcServer {
@@ -998,10 +954,7 @@ impl OkfcServer {
     where
         F: FnOnce(&mut Session) -> Result<Value, String> + Send + 'static,
     {
-        match self.emu.call(f).await.map_err(stopped)? {
-            Ok(v) => Ok(text_result(v)),
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e)])),
-        }
+        tools::call(&self.emu, f).await
     }
 
     /// Like [`Self::session`] with the loaded emulator.
@@ -1017,10 +970,7 @@ impl OkfcServer {
     where
         F: FnOnce(&mut Session) -> Result<CallToolResult, String> + Send + 'static,
     {
-        match self.emu.call(f).await.map_err(stopped)? {
-            Ok(r) => Ok(r),
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e)])),
-        }
+        tools::call_raw(&self.emu, f).await
     }
 }
 
@@ -1232,7 +1182,7 @@ impl OkfcServer {
             let addr = p.address.u32()?;
             let len = p.length.unwrap_or(256).clamp(1, 4096) as usize;
             let data = emu.read_memory(p.space, addr, len).msg()?;
-            Ok(Value::String(hexdump(addr, &data)))
+            Ok(Value::String(hexdump(addr, &data, 4)))
         })
         .await
     }

@@ -1095,7 +1095,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
@@ -1210,7 +1214,6 @@ name = "okfc-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "ok-mcp",
  "ok-run",
  "okfc-core",
