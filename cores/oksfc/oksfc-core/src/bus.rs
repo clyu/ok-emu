@@ -12,6 +12,7 @@ use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, Region as VideoRegion};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
+use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 
 /// Master cycles of an access, by region.
 pub const FAST: u64 = 6;
@@ -50,9 +51,24 @@ pub struct SysBus {
     pub memsel: bool,
     /// The WRAM port's address ($2181-$2183), 17 bits.
     pub wram_port: u32,
-    /// Master cycle of this line's DRAM refresh, `u64::MAX` once it is done.
+    /// The S-CPU's registers.
+    pub io: CpuIo,
+    /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
+    pub pads: [u16; 2],
+    /// The interrupts that the processor would take, as of the start of the last cycle.
+    poll_nmi: bool,
+    poll_irq: bool,
+    /// Master cycles of the events of the line still to come, `u64::MAX` for none: the DRAM
+    /// refresh, the NMI flag set and cleared, the counters matching the timer's and the IRQ
+    /// that follows, the automatic controller read's start and end.
     refresh: u64,
-    /// Master cycle of the next event: the earliest of the line's end and its refresh.
+    nmi_set: u64,
+    nmi_clear: u64,
+    irq_match: u64,
+    irq_fire: u64,
+    joy_start: u64,
+    joy_end: u64,
+    /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
 }
 
@@ -78,11 +94,31 @@ impl SysBus {
             mdr: 0,
             memsel: false,
             wram_port: 0,
+            io: CpuIo::default(),
+            pads: [0; 2],
+            poll_nmi: false,
+            poll_irq: false,
             refresh: REFRESH_AT,
+            nmi_set: u64::MAX,
+            nmi_clear: NMI_AT,
+            irq_match: u64::MAX,
+            irq_fire: u64::MAX,
+            joy_start: u64::MAX,
+            joy_end: u64::MAX,
             next_event: 0,
         };
+        bus.io.reset();
         bus.update_next_event();
         Ok(bus)
+    }
+
+    /// The reset button: the S-CPU's registers go back to their state at power-on.
+    pub fn reset(&mut self) {
+        self.io.reset();
+        self.memsel = false;
+        self.irq_fire = u64::MAX;
+        self.schedule_irq(self.clock);
+        self.update_next_event();
     }
 
     /// The line on which vblank starts: 225, or 240 with the PPU's overscan.
@@ -117,6 +153,41 @@ impl SysBus {
                 self.refresh = u64::MAX;
                 self.clock += REFRESH_CYCLES;
             }
+            if self.clock >= self.nmi_set {
+                self.nmi_set = u64::MAX;
+                self.io.nmi_flag = true;
+                if self.io.nmi_enabled() {
+                    self.io.nmi_pending = true;
+                }
+            }
+            if self.clock >= self.nmi_clear {
+                self.nmi_clear = u64::MAX;
+                self.io.nmi_flag = false;
+            }
+            if self.clock >= self.irq_match {
+                self.irq_fire = self.irq_fire.min(self.irq_match + IRQ_DELAY);
+                self.irq_match = u64::MAX;
+            }
+            if self.clock >= self.irq_fire {
+                self.irq_fire = u64::MAX;
+                if self.io.irq_mode() != 0 {
+                    self.io.irq_flag = true;
+                }
+            }
+            if self.clock >= self.joy_start {
+                self.joy_start = u64::MAX;
+                if self.io.auto_joypad() {
+                    self.io.joy_busy = true;
+                    self.joy_end = self.line_start + AUTO_JOYPAD_AT + AUTO_JOYPAD_CYCLES;
+                }
+            }
+            if self.clock >= self.joy_end {
+                self.joy_end = u64::MAX;
+                self.io.joy_busy = false;
+                // The two ports' controllers; the other two are on a multitap.
+                self.io.joy = [self.pads[0], self.pads[1], 0, 0];
+                self.io.latch([0xFFFF; 2]);
+            }
             if self.clock >= self.line_start + self.line_cycles {
                 self.next_line();
                 continue;
@@ -124,6 +195,26 @@ impl SysBus {
             break;
         }
         self.update_next_event();
+    }
+
+    /// The master cycle at which the counters match the timer's HTIME and VTIME in this line,
+    /// if they still will after master cycle `from`.
+    fn schedule_irq(&mut self, from: u64) {
+        let io = &self.io;
+        let h = io.htime_cycles();
+        let at = match io.irq_mode() {
+            1 if h < self.line_cycles => self.line_start + h,
+            2 if self.v == io.vtime => self.line_start,
+            3 if self.v == io.vtime && h < self.line_cycles => self.line_start + h,
+            _ => u64::MAX,
+        };
+        // A match already past in this line does not count again; a timer set in a line at
+        // VTIME matches as it is set.
+        self.irq_match = match io.irq_mode() {
+            2 if at != u64::MAX => at.max(from),
+            _ if at >= from => at,
+            _ => u64::MAX,
+        };
     }
 
     fn next_line(&mut self) {
@@ -136,13 +227,40 @@ impl SysBus {
         if self.v == self.vblank_line() {
             self.frame += 1;
             self.frame_done = true;
+            self.nmi_set = self.line_start + NMI_AT;
+            self.joy_start = self.line_start + AUTO_JOYPAD_AT;
+        }
+        if self.v == 0 {
+            self.nmi_clear = self.line_start + NMI_AT;
         }
         self.line_cycles = self.timing.line_cycles(self.v, self.interlace, self.field);
         self.refresh = self.line_start + REFRESH_AT;
+        self.schedule_irq(self.line_start);
     }
 
     fn update_next_event(&mut self) {
-        self.next_event = self.refresh.min(self.line_start + self.line_cycles);
+        self.next_event = [
+            self.refresh,
+            self.nmi_set,
+            self.nmi_clear,
+            self.irq_match,
+            self.irq_fire,
+            self.joy_start,
+            self.joy_end,
+            self.line_start + self.line_cycles,
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(u64::MAX);
+    }
+
+    /// $4212: vblank (bit 7), hblank (bit 6) and the automatic controller read (bit 0).
+    fn hvbjoy(&self) -> u8 {
+        let h = self.hcycle();
+        let vblank = self.v >= self.vblank_line();
+        // Hblank from dot 274 to dot 1.
+        let hblank = !(4..1096).contains(&h);
+        u8::from(vblank) << 7 | u8::from(hblank) << 6 | u8::from(self.io.joy_busy)
     }
 
     // ------------------------------------------------------------------ the bus
@@ -177,6 +295,30 @@ impl SysBus {
                     self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
                     v
                 }
+                // The controller ports: data lines 0 (bits 0 and 1 for a second controller of
+                // a multitap, not connected); $4017's bits 2-4 are tied high.
+                0x4016 => (self.mdr & 0xFC) | self.io.shift_out(0, self.pads),
+                0x4017 => (self.mdr & 0xE0) | 0x1C | self.io.shift_out(1, self.pads),
+                0x4210 => {
+                    let v = (self.mdr & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION;
+                    self.io.nmi_flag = false;
+                    v
+                }
+                0x4211 => {
+                    let v = (self.mdr & 0x7F) | u8::from(self.io.irq_flag) << 7;
+                    self.io.irq_flag = false;
+                    v
+                }
+                0x4212 => (self.mdr & 0x3E) | self.hvbjoy(),
+                0x4213 => self.io.wrio,
+                0x4214 => self.io.rddiv as u8,
+                0x4215 => (self.io.rddiv >> 8) as u8,
+                0x4216 => self.io.rdmpy as u8,
+                0x4217 => (self.io.rdmpy >> 8) as u8,
+                0x4218..=0x421F => {
+                    let pad = self.io.joy[(a as usize - 0x4218) / 2];
+                    if a & 1 == 0 { pad as u8 } else { (pad >> 8) as u8 }
+                }
                 _ => self.mdr,
             };
         }
@@ -207,6 +349,47 @@ impl SysBus {
                 0x2181 => self.wram_port = (self.wram_port & 0x1FF00) | u32::from(value),
                 0x2182 => self.wram_port = (self.wram_port & 0x100FF) | u32::from(value) << 8,
                 0x2183 => self.wram_port = (self.wram_port & 0x0FFFF) | u32::from(value & 1) << 16,
+                0x4016 => {
+                    let strobe = value & 1 != 0;
+                    if self.io.strobe && !strobe {
+                        self.io.latch(self.pads);
+                    }
+                    self.io.strobe = strobe;
+                }
+                0x4200 => {
+                    let was = self.io.nmi_enabled();
+                    self.io.nmitimen = value;
+                    // Enabling NMI in vblank, with the flag still set, requests one.
+                    if !was && self.io.nmi_enabled() && self.io.nmi_flag {
+                        self.io.nmi_pending = true;
+                    }
+                    if self.io.irq_mode() == 0 {
+                        self.io.irq_flag = false;
+                    }
+                    self.reschedule_irq();
+                }
+                0x4201 => self.io.wrio = value,
+                0x4202 => self.io.wrmpya = value,
+                0x4203 => self.io.start_multiply(value),
+                0x4204 => self.io.wrdiva = (self.io.wrdiva & 0xFF00) | u16::from(value),
+                0x4205 => self.io.wrdiva = (self.io.wrdiva & 0x00FF) | u16::from(value) << 8,
+                0x4206 => self.io.start_divide(value),
+                0x4207 => {
+                    self.io.htime = (self.io.htime & 0x100) | u16::from(value);
+                    self.reschedule_irq();
+                }
+                0x4208 => {
+                    self.io.htime = (self.io.htime & 0xFF) | u16::from(value & 1) << 8;
+                    self.reschedule_irq();
+                }
+                0x4209 => {
+                    self.io.vtime = (self.io.vtime & 0x100) | u16::from(value);
+                    self.reschedule_irq();
+                }
+                0x420A => {
+                    self.io.vtime = (self.io.vtime & 0xFF) | u16::from(value & 1) << 8;
+                    self.reschedule_irq();
+                }
                 0x420D => self.memsel = value & 1 != 0,
                 _ => {}
             }
@@ -215,6 +398,12 @@ impl SysBus {
         if let Some(CartTarget::Sram(o)) = self.board.target(addr) {
             self.arena.region_mut(Region::Sram)[o] = value;
         }
+    }
+
+    /// The timer's registers changed: when its IRQ comes in this line.
+    fn reschedule_irq(&mut self) {
+        self.schedule_irq(self.clock);
+        self.update_next_event();
     }
 
     /// The byte at `addr` as a debugger sees it: memory, or open bus for the registers, which
@@ -231,19 +420,32 @@ impl SysBus {
     }
 }
 
+impl SysBus {
+    /// The start of a processor cycle: what interrupts it would take after this one.
+    #[inline(always)]
+    fn poll(&mut self) {
+        self.poll_nmi = self.io.nmi_pending;
+        self.poll_irq = self.io.irq_flag;
+    }
+}
+
 impl cpu::Bus for SysBus {
     #[inline(always)]
     fn read(&mut self, addr: u32) -> u8 {
+        self.poll();
         let speed = self.speed(addr);
         self.tick(speed - 4);
         let v = self.read_access(addr);
         self.mdr = v;
         self.tick(4);
+        self.io.alu_cycle();
         v
     }
 
     #[inline(always)]
     fn write(&mut self, addr: u32, value: u8) {
+        self.poll();
+        self.io.alu_cycle();
         let speed = self.speed(addr);
         self.tick(speed);
         self.mdr = value;
@@ -252,11 +454,18 @@ impl cpu::Bus for SysBus {
 
     #[inline(always)]
     fn idle(&mut self) {
+        self.poll();
         self.tick(FAST);
+        self.io.alu_cycle();
     }
 
     fn interrupt(&mut self) -> Option<Interrupt> {
-        None
+        if self.poll_nmi {
+            self.poll_nmi = false;
+            self.io.nmi_pending = false;
+            return Some(Interrupt::Nmi);
+        }
+        self.poll_irq.then_some(Interrupt::Irq)
     }
 }
 
@@ -393,6 +602,102 @@ mod tests {
         bus.write(0x2183, 1);
         assert_eq!(bus.read(0x2180), 1);
         assert_eq!(bus.read(0x2180), 2);
+    }
+
+    /// Idle cycles until `done`.
+    fn idle_until(bus: &mut SysBus, done: impl Fn(&SysBus) -> bool) {
+        let mut n = 0;
+        while !done(bus) {
+            bus.idle();
+            n += 1;
+            assert!(n < 1_000_000, "never");
+        }
+    }
+
+    #[test]
+    fn vblank_sets_the_nmi_flag_and_requests_an_nmi_if_enabled() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        bus.write(0x4200, 0x80);
+        idle_until(&mut bus, |b| b.v == 225);
+        assert!(bus.hcycle() < NMI_AT + 6);
+        idle_until(&mut bus, |b| b.io.nmi_flag);
+        assert!((NMI_AT..NMI_AT + 6).contains(&bus.hcycle()));
+        // The processor sees it as of the start of the next cycle.
+        assert_eq!(bus.interrupt(), None);
+        bus.idle();
+        assert_eq!(bus.interrupt(), Some(Interrupt::Nmi));
+        assert_eq!(bus.interrupt(), None, "taken");
+        assert_eq!(bus.read(0x4210) & 0x8F, 0x80 | CPU_VERSION);
+        assert_eq!(bus.read(0x4210) & 0x80, 0, "reading clears it");
+        // Enabling NMI while the flag is set requests one.
+        bus.write(0x4200, 0);
+        idle_until(&mut bus, |b| b.v == 0);
+        idle_until(&mut bus, |b| b.v == 225 && b.io.nmi_flag);
+        bus.write(0x4200, 0x80);
+        bus.idle();
+        assert_eq!(bus.interrupt(), Some(Interrupt::Nmi));
+    }
+
+    #[test]
+    fn the_timer_irq_comes_ten_cycles_after_the_counters_match() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        idle_until(&mut bus, |b| b.v == 10);
+        // HTIME 100 on every line: dot 101 is master cycle 404.
+        bus.write(0x4207, 100);
+        bus.write(0x4200, 0x10);
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        assert_eq!(bus.v, 10);
+        assert!((404 + IRQ_DELAY..404 + IRQ_DELAY + 6).contains(&bus.hcycle()), "{}", bus.hcycle());
+        assert_eq!(bus.read(0x4211) & 0x80, 0x80);
+        assert!(!bus.io.irq_flag, "reading acknowledges it");
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        assert_eq!(bus.v, 11, "every line");
+        // Disabling the timer acknowledges it.
+        bus.write(0x4200, 0);
+        assert!(!bus.io.irq_flag);
+        // VTIME 200 alone: once a frame, at the start of the line.
+        bus.write(0x4209, 200);
+        bus.write(0x4200, 0x20);
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        assert_eq!(bus.v, 200);
+        assert!(bus.hcycle() < IRQ_DELAY + 6);
+    }
+
+    #[test]
+    fn products_and_quotients_appear_bit_by_bit() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        bus.write(0x4202, 0x81);
+        bus.write(0x4203, 0x02);
+        for _ in 0..8 {
+            bus.idle();
+        }
+        assert_eq!((bus.read(0x4216), bus.read(0x4217)), (0x02, 0x01));
+        for (reg, v) in [(0x4204, 0x10), (0x4205, 0x27), (0x4206, 100)] {
+            bus.write(reg, v);
+        }
+        // Read 4 cycles in: not done.
+        let early = bus.read(0x4214);
+        for _ in 0..16 {
+            bus.idle();
+        }
+        let q = u16::from_le_bytes([bus.read(0x4214), bus.read(0x4215)]);
+        assert_eq!(q, 10_000 / 100);
+        assert_ne!(u16::from(early), q);
+    }
+
+    #[test]
+    fn the_controllers_are_read_at_vblank_and_by_hand() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        bus.pads = [crate::io::buttons::A | crate::io::buttons::START, crate::io::buttons::L];
+        bus.write(0x4200, 0x01);
+        idle_until(&mut bus, |b| b.io.joy_busy);
+        assert_eq!(bus.read(0x4212) & 1, 1);
+        idle_until(&mut bus, |b| !b.io.joy_busy);
+        assert_eq!([bus.read(0x4218), bus.read(0x4219), bus.read(0x421A)], [0x80, 0x10, 0x20]);
+        bus.write(0x4016, 1);
+        bus.write(0x4016, 0);
+        let bits: Vec<u8> = (0..12).map(|_| bus.read(0x4016) & 1).collect();
+        assert_eq!(bits, [0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0]);
     }
 
     #[test]

@@ -30,6 +30,17 @@ impl Snes {
         Ok(snes)
     }
 
+    /// Press the reset button.
+    pub fn reset(&mut self) {
+        self.bus.reset();
+        self.cpu.reset(&mut self.bus);
+    }
+
+    /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
+    pub fn set_pads(&mut self, pads: [u16; 2]) {
+        self.bus.pads = pads;
+    }
+
     /// Run one instruction (or take an interrupt, or a cycle while the processor waits).
     pub fn step(&mut self) {
         self.cpu.step(&mut self.bus);
