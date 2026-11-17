@@ -72,7 +72,7 @@ pub fn peek(snes: &Snes, space: MemSpace, addr: usize) -> u8 {
         MemSpace::Cgram => word_byte(&ppu.cgram[..], addr),
         MemSpace::Oam => ppu.oam[addr],
         MemSpace::Aram => bus.apu.mem.ram[addr],
-        MemSpace::Dsp => bus.apu.mem.dsp[addr],
+        MemSpace::Dsp => bus.apu.mem.dsp.regs[addr],
     }
 }
 
@@ -123,7 +123,7 @@ pub fn poke(snes: &mut Snes, space: MemSpace, addr: usize, value: u8) -> bool {
             false
         }
         MemSpace::Dsp => {
-            bus.apu.mem.dsp[addr] = value;
+            bus.apu.mem.dsp.regs[addr] = value;
             false
         }
     }

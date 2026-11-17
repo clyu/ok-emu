@@ -1,11 +1,12 @@
-//! The S-SMP: the SPC700 with its 64 KiB of RAM (shared with the S-DSP), its three timers,
-//! the four ports to the S-CPU and the IPL ROM it starts from.
+//! The S-SMP: the SPC700 with its 64 KiB of RAM (shared with the S-DSP, [`crate::dsp`]), its
+//! three timers, the four ports to the S-CPU and the IPL ROM it starts from.
 //!
 //! References: fullsnes ("SNES APU Main CPU Communication Port", "SNES APU SPC700 I/O
 //! Ports"), the SNESdev wiki ("S-SMP").
 
 use serde::{Deserialize, Serialize};
 
+use crate::dsp::Dsp;
 use crate::savestate::bytes;
 use crate::smp::{SmpBus, Spc700};
 
@@ -59,9 +60,8 @@ pub struct SmpMemory {
     pub control: u8,
     /// $F2: the S-DSP register that $F3 reaches.
     pub dsp_addr: u8,
-    /// The S-DSP's registers.
-    #[serde(with = "bytes")]
-    pub dsp: [u8; 128],
+    /// The S-DSP, whose registers $F2-$F3 reach.
+    pub dsp: Dsp,
     /// What the S-CPU wrote to ports 0-3 ($2140-$2143), which the S-SMP reads at $F4-$F7.
     pub from_cpu: [u8; 4],
     /// What the S-SMP wrote to $F4-$F7, which the S-CPU reads at $2140-$2143.
@@ -84,7 +84,7 @@ impl SmpMemory {
             test: 0x0A,
             control: 0xB0,
             dsp_addr: 0,
-            dsp: [0; 128],
+            dsp: Dsp::new(),
             from_cpu: [0; 4],
             to_cpu: [0; 4],
             aux: [0; 2],
@@ -111,8 +111,8 @@ impl SmpMemory {
             }
         }
         if self.cycles.is_multiple_of(SAMPLE_CYCLES) {
-            // The S-DSP is silent for now.
-            self.samples.extend_from_slice(&[0, 0]);
+            let sample = self.dsp.sample(&mut self.ram);
+            self.samples.extend_from_slice(&sample);
         }
     }
 
@@ -121,7 +121,7 @@ impl SmpMemory {
         match addr {
             0x00F0..=0x00FF => match addr {
                 0xF2 => self.dsp_addr,
-                0xF3 => self.dsp[usize::from(self.dsp_addr & 0x7F)],
+                0xF3 => self.dsp.read(self.dsp_addr),
                 0xF4..=0xF7 => self.from_cpu[usize::from(addr - 0xF4)],
                 0xF8 | 0xF9 => self.aux[usize::from(addr - 0xF8)],
                 0xFD..=0xFF => self.timers[usize::from(addr - 0xFD)].counter,
@@ -156,11 +156,7 @@ impl SmpMemory {
                 self.control = v;
             }
             0xF2 => self.dsp_addr = v,
-            0xF3 => {
-                if self.dsp_addr < 0x80 {
-                    self.dsp[usize::from(self.dsp_addr)] = v;
-                }
-            }
+            0xF3 => self.dsp.write(self.dsp_addr, v),
             0xF4..=0xF7 => self.to_cpu[usize::from(addr - 0xF4)] = v,
             0xF8 | 0xF9 => self.aux[usize::from(addr - 0xF8)] = v,
             0xFA..=0xFC => self.timers[usize::from(addr - 0xFA)].target = v,
@@ -223,6 +219,8 @@ impl Apu {
         m.test = 0x0A;
         m.from_cpu = [0; 4];
         m.to_cpu = [0; 4];
+        // The S-DSP's soft reset, muted, without echo writes.
+        m.dsp.write(0x6C, 0xE0);
         for t in &mut m.timers {
             t.enabled = false;
         }

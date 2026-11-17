@@ -2,7 +2,7 @@
 //!
 //! The cartridge and how it maps onto the S-CPU's bus ([`cart`]), the 65816 ([`cpu`]), the
 //! bus with its timing ([`bus`], [`clock`]) and the fastmem arena that the JIT shares
-//! ([`arena`]), the S-SMP ([`smp`], [`apu`]), the S-CPU's registers ([`io`]) and DMA
+//! ([`arena`]), the S-SMP ([`smp`], [`apu`]) and the S-DSP ([`dsp`]), the S-CPU's registers ([`io`]) and DMA
 //! ([`dma`]), the PPU ([`ppu`]), the console ([`system`]), its save states ([`savestate`]),
 //! the accesses a debugger watches ([`watch`]) and the bytes of ROM that cheats change
 //! ([`patch`]).
@@ -14,6 +14,7 @@ pub mod cart;
 pub mod clock;
 pub mod cpu;
 pub mod dma;
+pub mod dsp;
 pub mod io;
 pub mod patch;
 pub mod ppu;
