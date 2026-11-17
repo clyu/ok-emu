@@ -1,0 +1,19 @@
+[package]
+name = "oksfc-core"
+description = "OK-SFC emulation core: cartridge, 65816 interpreter, S-CPU bus, PPU, S-SMP, S-DSP, fastmem arena"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Keep the counters of src/counters.rs in release builds too (dev builds always keep them).
+counters = []
+
+[dependencies]
+thiserror.workspace = true
+sha1_smol.workspace = true
+
+[lints]
+workspace = true
