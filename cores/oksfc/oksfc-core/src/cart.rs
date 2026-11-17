@@ -141,6 +141,14 @@ pub enum CartTarget {
     Sram(usize),
 }
 
+/// How a board maps its memories onto the S-CPU's bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Board {
+    pub map: MapMode,
+    pub rom_size: usize,
+    pub sram_size: usize,
+}
+
 impl Cartridge {
     /// Parse an image, which may start with a copier header.
     pub fn from_bytes(data: &[u8]) -> Result<Self, CartError> {
@@ -183,24 +191,35 @@ impl Cartridge {
         }
     }
 
+    pub fn board(&self) -> Board {
+        Board { map: self.header.map, rom_size: self.rom.len(), sram_size: self.header.sram_size }
+    }
+
+    /// See [`Board::target`].
+    pub fn target(&self, addr: u32) -> Option<CartTarget> {
+        self.board().target(addr)
+    }
+}
+
+impl Board {
     /// What the cartridge puts at `addr` of the S-CPU's bus (A-bus, 24 bits), if anything.
     /// The S-CPU's own regions (WRAM, I/O) are not asked: banks $00-$3F and $80-$BF below
     /// $8000 are the cartridge's only at $6000-$7FFF.
     pub fn target(&self, addr: u32) -> Option<CartTarget> {
         let bank = (addr >> 16) as usize & 0xFF;
         let a = addr as usize & 0xFFFF;
-        let rom = |offset: usize| Some(CartTarget::Rom(mirror(offset, self.rom.len())));
+        let rom = |offset: usize| Some(CartTarget::Rom(mirror(offset, self.rom_size)));
         let sram = |offset: usize| {
-            let size = self.header.sram_size;
+            let size = self.sram_size;
             (size > 0).then(|| CartTarget::Sram(offset % size))
         };
         let system = bank & 0x40 == 0 && a < 0x8000;
-        match self.header.map {
+        match self.map {
             MapMode::LoRom => {
                 let b = bank & 0x7F;
                 if (0x70..0x7E).contains(&b) && a < 0x8000 {
                     // SRAM; a LoROM board with none leaves the space open.
-                    if self.header.sram_size > 0 { sram((b - 0x70) * 0x8000 + a) } else { None }
+                    if self.sram_size > 0 { sram((b - 0x70) * 0x8000 + a) } else { None }
                 } else if (0x7E..0x80).contains(&bank) || (system && a < 0x8000) {
                     None
                 } else if a >= 0x8000 {
@@ -211,7 +230,7 @@ impl Cartridge {
                 }
             }
             MapMode::HiRom | MapMode::ExHiRom => {
-                let ex = self.header.map == MapMode::ExHiRom;
+                let ex = self.map == MapMode::ExHiRom;
                 // ExHiROM: the first 4 MiB in banks $80-$FF, the rest in $00-$7D.
                 let high = if ex && bank & 0x80 == 0 { 0x40_0000 } else { 0 };
                 if system {

@@ -12,6 +12,7 @@ publish.workspace = true
 counters = []
 
 [dependencies]
+ok-vmem.workspace = true
 thiserror.workspace = true
 sha1_smol.workspace = true
 

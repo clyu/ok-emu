@@ -1,6 +1,14 @@
 //! OK-SFC emulation core: the SNES/Super Famicom.
 //!
-//! The cartridge and how it maps onto the S-CPU's bus ([`cart`]), the 65816 ([`cpu`]).
+//! The cartridge and how it maps onto the S-CPU's bus ([`cart`]), the 65816 ([`cpu`]), the
+//! bus with its timing ([`bus`], [`clock`]) and the fastmem arena that the JIT shares
+//! ([`arena`]), the console ([`system`]).
 
+pub mod arena;
+pub mod bus;
 pub mod cart;
+pub mod clock;
 pub mod cpu;
+pub mod system;
+
+pub use system::{Snes, SnesError};

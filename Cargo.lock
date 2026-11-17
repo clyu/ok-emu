@@ -1229,6 +1229,7 @@ dependencies = [
 name = "oksfc-core"
 version = "0.1.0"
 dependencies = [
+ "ok-vmem",
  "serde",
  "serde_json",
  "sha1_smol",
