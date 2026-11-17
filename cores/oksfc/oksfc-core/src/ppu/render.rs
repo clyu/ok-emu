@@ -1,5 +1,5 @@
 //! Drawing the picture a line at a time, as the line's horizontal blanking starts: the BGs of
-//! modes 0-6 (with mosaic) and the sprites, in the priority order of the BG mode, where the
+//! modes 0-7 (with mosaic) and the sprites, in the priority order of the BG mode, where the
 //! windows do not mask them, on the main screen and the sub screen; colour math of the two,
 //! and for the hi-res modes and pseudo-hires the sub screen's dots between the main screen's in
 //! a line of 512. Lines go into a buffer of 512 × 480, by field in interlaced
@@ -7,7 +7,7 @@
 //!
 //! References: fullsnes ("SNES PPU Video Memory (VRAM)", "SNES PPU Sprites (OBJs)", "SNES PPU
 //! BG Priority", "SNES PPU Offset-per-Tile Mode", "SNES PPU Interlace/Hires", "SNES PPU
-//! Color-Math", "SNES PPU Window"), the SNESdev wiki ("Backgrounds", "Sprites", "Tilemaps",
+//! Color-Math", "SNES PPU Window", "SNES PPU Rotation/Scaling"), the SNESdev wiki ("Backgrounds", "Sprites", "Tilemaps",
 //! "Offset-per-tile", "Tiles", "PPU registers", "Color math", "Windows").
 
 use super::{HEIGHT, Ppu, WIDTH};
@@ -148,7 +148,13 @@ impl Ppu {
         let masked = |layer: usize, on: u8| if on & 1 << layer != 0 { masks[layer].as_ref() } else { None };
         let mut line = [0u32; LINE_STRIDE];
         for bg in 0..4 {
-            let Some((bpp, palette)) = bg_format(mode, bg) else { continue };
+            // Mode 7's BG1, and with EXTBG its BG2.
+            let format = if mode == 7 {
+                (bg == 0 || (bg == 1 && self.r.setini & 0x40 != 0)).then_some((8, 0))
+            } else {
+                bg_format(mode, bg)
+            };
+            let Some((bpp, palette)) = format else { continue };
             if (tm | ts) & 1 << bg == 0 {
                 continue;
             }
@@ -158,7 +164,11 @@ impl Ppu {
             let size = u16::from(self.r.mosaic >> 4) + 1;
             let mosaic = size > 1 && self.r.mosaic & 1 << bg != 0;
             let v_bg = if mosaic { v - (v - 1) % size } else { v };
-            self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, &mut line);
+            if mode == 7 {
+                self.mode7_line(v_bg, bg == 1, &mut line);
+            } else {
+                self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, &mut line);
+            }
             if mosaic {
                 let block = usize::from(size) * if true_hires { 2 } else { 1 };
                 let width = if true_hires { LINE_STRIDE } else { WIDTH };
@@ -354,6 +364,52 @@ impl Ppu {
                 },
             }
         }))
+    }
+
+    /// Mode 7's line at `v` into `line`, of BG1 or with `extbg` of BG2: a dot of the screen
+    /// shows the dot of the 1024 × 1024 field that the matrix (M7A-M7D), the centre (M7X,
+    /// M7Y) and the scroll take it to. The field's tilemap is the low bytes of VRAM's first
+    /// 16K words, 128 × 128 tiles, and its 256 tiles of 8-bit dots the high bytes. Outside
+    /// the field, M7SEL repeats it, leaves the dots transparent or shows tile 0. BG2 takes
+    /// bit 7 of a dot as its priority and the rest as its colour.
+    fn mode7_line(&self, v: u16, extbg: bool, line: &mut [u32]) {
+        let r = &self.r;
+        // The scroll and the centre are 13-bit, their difference taken as 10-bit.
+        let clip = |n: i32| if n & 0x2000 != 0 { n | !0x3FF } else { n & 0x3FF };
+        let [a, b, c, d] = r.m7.map(i32::from);
+        let (x0, y0) = (i32::from(r.m7x), i32::from(r.m7y));
+        let (dx, dy) = (clip(i32::from(r.m7hofs) - x0), clip(i32::from(r.m7vofs) - y0));
+        let y = if r.m7sel & 2 != 0 { 255 - i32::from(v) } else { i32::from(v) };
+        let start_x = ((a * dx) & !63) + ((b * dy) & !63) + ((b * y) & !63) + (x0 << 8);
+        let start_y = ((c * dx) & !63) + ((d * dy) & !63) + ((d * y) & !63) + (y0 << 8);
+        let outside = r.m7sel >> 6;
+        let direct = !extbg && r.cgwsel & 1 != 0;
+        for (x, out) in line[..WIDTH].iter_mut().enumerate() {
+            let tx = if r.m7sel & 1 != 0 { 255 - x as i32 } else { x as i32 };
+            let (px, py) = ((start_x + a * tx) >> 8, (start_y + c * tx) >> 8);
+            let in_field = (0..1024).contains(&px) && (0..1024).contains(&py);
+            let tile = match outside {
+                2 if !in_field => {
+                    *out = 0;
+                    continue;
+                }
+                3 if !in_field => 0,
+                _ => usize::from(self.vram[((py >> 3 & 127) * 128 + (px >> 3 & 127)) as usize] as u8),
+            };
+            let dot = (self.vram[tile * 64 + ((py & 7) * 8 + (px & 7)) as usize] >> 8) as u8;
+            *out = if extbg {
+                match dot & 0x7F {
+                    0 => 0,
+                    c => u32::from(self.cgram[usize::from(c)]) | OPAQUE | if dot & 0x80 != 0 { PRIORITY } else { 0 },
+                }
+            } else if dot == 0 {
+                0
+            } else if direct {
+                u32::from(direct_colour(u16::from(dot), 0)) | OPAQUE
+            } else {
+                u32::from(self.cgram[usize::from(dot)]) | OPAQUE
+            };
+        }
     }
 
     /// BG `bg`'s tilemap: its address, and whether it is two screens wide and two high.
@@ -956,6 +1012,53 @@ mod tests {
         p.r.mosaic = 0x31;
         p.render_line(1);
         assert_eq!(&line(&p, 1)[..10], [1, 1, 1, 1, 5, 5, 5, 5, 1, 1]);
+    }
+
+    /// Mode 7 with the field's tile (0, 0) tile 1, whose dot (x, y) is colour 8y + x + 1, and
+    /// the rest tile 0, of colour 200.
+    fn mode7() -> Ppu {
+        let mut p = ppu();
+        p.r.bgmode = 7;
+        p.r.tm = 0x01;
+        p.r.m7 = [0x100, 0, 0, 0x100];
+        p.vram[0] = 1;
+        for i in 0..64 {
+            p.vram[64 + i] |= (i as u16 + 1) << 8;
+            p.vram[i] |= 200 << 8;
+        }
+        for c in 0..=255 {
+            p.cgram[c] = c as u16;
+        }
+        p
+    }
+
+    #[test]
+    fn mode_7_maps_the_screen_through_its_matrix() {
+        let mut p = mode7();
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..9], [9, 10, 11, 12, 13, 14, 15, 16, 200], "row 1 of tile 1, then tile 0");
+        // Twice as far across the field per dot.
+        p.r.m7[0] = 0x200;
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..5], [9, 11, 13, 15, 200]);
+        // Scrolled left of the field: transparent there, or tile 0 with M7SEL.
+        (p.r.m7[0], p.r.m7hofs) = (0x100, -4);
+        p.r.m7sel = 0x80;
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..6], [0, 0, 0, 0, 9, 10], "the backdrop, then the field");
+        p.r.m7sel = 0xC0;
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..6], [200, 200, 200, 200, 9, 10], "tile 0's dots");
+    }
+
+    #[test]
+    fn extbg_draws_bg2_from_the_same_dots_with_their_priority() {
+        let mut p = mode7();
+        // Dot (0, 1) of tile 1 gets bit 7: BG2 in front of the sprites of priority 1.
+        p.vram[64 + 8] = (0x80 | 5) << 8;
+        (p.r.tm, p.r.setini) = (0x02, 0x40);
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..2], [5, 10]);
     }
 
     #[test]

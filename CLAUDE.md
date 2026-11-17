@@ -6,7 +6,7 @@ cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem, a dot-
 and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with cartridges
 without enhancement chips, has a cycle-exact 65816 interpreter (no JIT yet: `--engine jit` runs
 the interpreter), the S-SMP kept in step with it cycle by cycle, a PPU that draws a line at a
-time (BG modes 0-6 with hi-res and interlace, sprites, windows, colour math and mosaic so far;
+time (BG modes 0-7 with hi-res and interlace, sprites, windows, colour math and mosaic so far;
 the S-DSP is silent), and the same kinds of MCP tools. okfc's supported mappers are the arms of
 `Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with what
 adding one touches besides its module (hooks that silently default for boards they leave out,
