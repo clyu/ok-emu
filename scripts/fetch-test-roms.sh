@@ -136,6 +136,27 @@ for op in $(seq 0 255); do
 done
 echo "Downloading SingleStepTests SPC700"
 curl -sSf --parallel --parallel-max 16 -K "$config"
+# gilyon/snes-tests v1.4 (MIT): cputest runs every 65816 instruction in every addressing
+# mode, spctest every SPC700 instruction; each shows "Success" or "Failed" on BG1.
+echo "Downloading gilyon/snes-tests"
+curl -sSfL -o "$TMP/gilyon.zip" https://github.com/gilyon/snes-tests/releases/download/v1.4/snes-tests.zip
+unzip -q "$TMP/gilyon.zip" -d "$TMP/gilyon"
+mkdir -p "$DEST/gilyon"
+cp "$TMP/gilyon/LICENSE" "$TMP/gilyon/cputest/cputest-full.sfc" "$TMP/gilyon/cputest/cputest-basic.sfc" \
+  "$TMP/gilyon/spctest/spctest.sfc" "$DEST/gilyon/"
+# PeterLemon/SNES CPUTest (no license stated: fetched, never committed): groups of 65816 and
+# SPC700 instructions, each test showing PASS or FAIL on BG1.
+local LEMON="https://raw.githubusercontent.com/PeterLemon/SNES/master/CPUTest" t
+mkdir -p "$DEST/peterlemon"
+config="$TMP/oksfc-peterlemon.curl"
+for t in ADC AND ASL BIT BRA CMP DEC EOR INC JMP LDR LSR MOV MSC ORA PHL PSR RET ROL ROR SBC STR TRN; do
+  printf 'url = "%s/CPU/%s/CPU%s.sfc"\noutput = "%s/peterlemon/CPU%s.sfc"\n' "$LEMON" "$t" "$t" "$DEST" "$t" >> "$config"
+done
+for t in ADC AND DEC EOR INC ORA SBC; do
+  printf 'url = "%s/SPC700/%s/SPC700%s.sfc"\noutput = "%s/peterlemon/SPC700%s.sfc"\n' "$LEMON" "$t" "$t" "$DEST" "$t" >> "$config"
+done
+echo "Downloading PeterLemon/SNES CPUTest"
+curl -sSf --parallel --parallel-max 16 -K "$config"
 echo "oksfc: installed $(find "$DEST" -type f | wc -l) files into $DEST"
 }
 
