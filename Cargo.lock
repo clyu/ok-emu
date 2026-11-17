@@ -1271,6 +1271,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oksfc-jit"
+version = "0.1.0"
+dependencies = [
+ "oksfc-core",
+]
+
+[[package]]
 name = "oksfc-mcp"
 version = "0.1.0"
 dependencies = [
