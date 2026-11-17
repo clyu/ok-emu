@@ -1,9 +1,13 @@
 # ok-emu
 
 Emulator of several consoles in Rust: each console is a core, and shared code that names no
-console runs the machine of any core. The one core so far is OK-FC (Overkill FC, `okfc`), for
-the NES/Famicom: cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem,
-dot-accurate PPU, and MCP tools for debugging. The supported mappers are the arms of
+console runs the machine of any core. OK-FC (Overkill FC, `okfc`), for the NES/Famicom, has a
+cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem, a dot-accurate PPU,
+and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with cartridges
+without enhancement chips, has a cycle-exact 65816 interpreter (no JIT yet: `--engine jit` runs
+the interpreter), the S-SMP kept in step with it cycle by cycle, a PPU that draws a line at a
+time (BG modes 0 and 1 and sprites so far; the S-DSP is silent), and the same kinds of MCP
+tools. okfc's supported mappers are the arms of
 `Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with what
 adding one touches besides its module (hooks that silently default for boards they leave out,
 tests).
@@ -24,6 +28,11 @@ The okfc core, in `cores/okfc/`: `okfc-core` (cartridge, CPU, PPU, APU, mappers,
 `okfc-mcp` (MCP tools), `okfc` (its options, its own commands `info`, `trace`, `disasm` and
 `lockstep`, and its part of the window).
 
+The oksfc core, in `cores/oksfc/`: `oksfc-core` (cartridge, 65816, S-CPU bus with DMA, PPU,
+S-SMP, arena, save states, watched accesses, ROM patches), `oksfc-emu` (emulator facade as a
+`Machine`, debugger, memory spaces, cheats), `oksfc-mcp` (MCP tools), `oksfc` (its options, its
+own commands `info`, `trace` and `disasm`, and its part of the window).
+
 This file is read at the start of every conversation, whatever its task; the tools' options
 and output are in their `--help` and docstrings.
 
@@ -40,8 +49,8 @@ and output are in their `--help` and docstrings.
   minutes. Like release, it has no overflow checks or debug assertions; plain `cargo test`
   uses dev, which does. Its `--hash` output is the same; it runs games about 10% slower, and
   its speed does not tell release's.
-- Exactness of the fast paths: `ok-emu lockstep <rom>` runs the JIT, the interpreter and a PPU
-  stepped dot by dot side by side and stops at the first frame in which they differ. The
+- Exactness of the fast paths (okfc): `ok-emu lockstep <rom>` runs the JIT, the interpreter and
+  a PPU stepped dot by dot side by side and stops at the first frame in which they differ. The
   tests of the JIT and the batched PPU only cover small programs. From power-on it feeds
   pseudo-random input; `--play <movie>` checks a stretch of play.
 - Equivalence of builds: `ok-emu run <rom> --headless --hash [--play <movie>]` prints hashes of
@@ -87,7 +96,8 @@ emulation starts paused.
   sessions, SSE replies and images; from Python it also batches many calls, such as a whole
   memsearch loop. Its module docstring explains its commands, how it reads values and its
   Python interface.
-- The native tools from `.mcp.json` (`ok-emu` on port 6502, `ok-emu-headless` over stdio) are
+- The native tools from `.mcp.json` (`ok-emu` on port 6502, `ok-emu-headless` and
+  `ok-emu-sfc-headless` over stdio) are
   usually turned off, as Claude Code connects enabled servers at startup. Use them when
   `mcp__ok-emu*` tools are present (screenshots come back inline), and otherwise the script.
 
@@ -115,19 +125,21 @@ Which instance to use:
 - Paths given to `save_state`, `load_state` and `load_rom` are resolved by the ok-emu process
   (relative to the directory the user started it in, usually the repository root), not by
   Claude's shell.
-- `screenshot` returns the raw 256x240 picture. Garbage in the top and bottom 8 lines while
-  scrolling vertically, and in the right 8 columns while scrolling horizontally with
-  horizontal mirroring (e.g. Super Mario Bros. 3), is the game's own: TVs hid it, and the
-  window crops it.
+- `screenshot` returns the raw 256x240 picture. On the NES, garbage in the top and bottom 8
+  lines while scrolling vertically, and in the right 8 columns while scrolling horizontally
+  with horizontal mirroring (e.g. Super Mario Bros. 3), is the game's own: TVs hid it, and the
+  window crops it. On the SNES, line 0 is never drawn, and games without the PPU's overscan
+  draw lines 1-224, which the window shows.
 
 ### Finding and changing game variables
 
 - Narrow addresses down with `memsearch_start` / `memsearch_filter` while changing the value in
-  game, then confirm one from the game's own code: `ok-emu disasm <rom> --writes 079F` lists the
-  instructions in PRG-ROM that write it, with the two before each.
-- `ok-emu disasm <rom>` disassembles PRG-ROM from the file, without a mapper: banks the game has
-  not mapped in, and ROMs of boards okfc cannot run yet.
+  game, then confirm one from the game's own code: for an NES game, `ok-emu disasm <rom>
+  --writes 079F` lists the instructions in PRG-ROM that write it, with the two before each.
+- `ok-emu disasm <rom>` disassembles ROM from the file: okfc's without a mapper (banks the game
+  has not mapped in, and ROMs of boards okfc cannot run yet), oksfc's as the board maps it.
 - Cheats added with `cheat_add` are saved per ROM and come back on the next start.
-- Battery-backed PRG-RAM (in-game saves, e.g. Zelda) goes to a `.sav` file next to the ROM
-  about a second after it changes and on quit. Writes to $6000-$7FFF on such cartridges, and
-  loading a state, reach the user's save file.
+- Battery-backed PRG-RAM or SRAM (in-game saves, e.g. Zelda) goes to a `.sav` file next to
+  the ROM about a second after it changes and on quit. Writes to it (NES: $6000-$7FFF on such
+  cartridges; SNES: the `sram` space or its addresses in the cpu space), and loading a state,
+  reach the user's save file.
