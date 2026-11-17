@@ -13,7 +13,8 @@ file name or `--core <name>` before the command, and the UI backend), `ok-api` (
 the shared code runs, and `Core`, what the binary lists), `ok-run` (session, input movies,
 emulation thread, window, headless runner, benchmark: the `run` and `bench` commands of every
 core), `ok-ui` (what a UI backend is), `ok-ui-sdl` (SDL3), `ok-gfx` (Vulkan), `ok-mcp` (MCP
-transports), `ok-vmem` (host memory mapped at several places, for fastmem and JIT code). What
+transports), `ok-vmem` (host memory mapped at several places, for fastmem and JIT code),
+`ok-jit-x64` (JIT code memory, the fastmem fault handler that backpatches accesses). What
 adding a core takes is in the documentation of `ok_run::Console`, and a UI backend in that of
 the `ok-ui` crate.
 

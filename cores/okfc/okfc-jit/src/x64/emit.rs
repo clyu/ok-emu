@@ -27,6 +27,7 @@
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use ok_jit_x64::align_jump;
 use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT};
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
@@ -188,46 +189,6 @@ fn emit_materialize_p(ops: &mut Asm, base: usize, brk: bool) {
         ; or ecx, 0x80
         ; positive:
     );
-}
-
-/// Pad with NOPs, if needed, so that the next `len` bytes, which end with a jump (and start
-/// with the compare or test fused with it, if any), neither cross nor end at a 32-byte
-/// boundary. `base` is the host address of `ops`.
-///
-/// The microcode fix for Intel's jump erratum (Skylake to Comet Lake) keeps the 32-byte chunks
-/// with such jumps out of the decoded-instruction cache. Tight guest loops ran up to twice as
-/// slow when one of their jumps fell on a boundary, so how fast a game ran changed by several
-/// percent with where its blocks happened to land in the code cache.
-///
-/// The build asks LLVM to do the same for okfc's own code (see `.cargo/config.toml`), but
-/// that cannot reach code generated at run time: this is its counterpart for compiled blocks.
-fn align_jump(ops: &mut Asm, base: usize, len: usize) {
-    debug_assert!(len < 32);
-    let at = base + ops.offset().0;
-    let end = at + len;
-    if at / 32 != (end - 1) / 32 || end.is_multiple_of(32) {
-        nops(ops, 32 - at % 32);
-    }
-}
-
-/// `n` bytes of the recommended multi-byte NOPs.
-fn nops(ops: &mut Asm, mut n: usize) {
-    const NOPS: [&[u8]; 9] = [
-        &[0x90],
-        &[0x66, 0x90],
-        &[0x0F, 0x1F, 0x00],
-        &[0x0F, 0x1F, 0x40, 0x00],
-        &[0x0F, 0x1F, 0x44, 0x00, 0x00],
-        &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
-        &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
-        &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
-        &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
-    ];
-    while n > 0 {
-        let k = n.min(NOPS.len());
-        ops.extend(NOPS[k - 1].iter().copied());
-        n -= k;
-    }
 }
 
 /// Where an operand lives after address computation.

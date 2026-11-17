@@ -207,7 +207,7 @@ impl Jit {
             .collect();
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         let host = self.inner.host_code(nes, pc).map(|(addr, bytes)| {
-            let listing = x64::disassemble(addr, &bytes);
+            let listing = ok_jit_x64::disassemble(addr, &bytes);
             HostCode { addr, bytes, listing }
         });
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]

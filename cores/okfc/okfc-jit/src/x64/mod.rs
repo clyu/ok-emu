@@ -1,8 +1,6 @@
 //! x86-64 backend: code cache, dispatcher, block linking.
 
-mod code;
 mod emit;
-mod fault;
 
 use std::collections::HashMap;
 
@@ -13,9 +11,9 @@ use okfc_core::cpu::CpuBus;
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, STATUS_READ_CYCLE, build_block, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
-use code::CodeMemory;
 use emit::{Emitted, Env, LinkSite, emit_block, emit_globals};
-use fault::{FaultTable, Registration, Site};
+use ok_jit_x64::CodeMemory;
+use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
@@ -100,7 +98,7 @@ impl X64Jit {
             // The code generator assumes 4 KiB pages (stride 2).
             return Err(JitError::Unsupported);
         }
-        let mut code = CodeMemory::new(config.cache_size)?;
+        let mut code = CodeMemory::new("okfc-jit-code", config.cache_size)?;
         let globals = emit_globals(code.next_rx());
         let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base();
@@ -108,7 +106,7 @@ impl X64Jit {
         // System V calling convention declared by `EnterFn`.
         let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
         let faults = Box::new(FaultTable::new(rx, code.rw_base()));
-        let registration = fault::register(rx, rx + code.len(), &*faults).ok_or(JitError::Memory(
+        let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
         ))?;
         Ok(Self {
@@ -499,21 +497,4 @@ impl X64Jit {
             *fast = FastEntry::EMPTY;
         }
     }
-}
-
-/// Intel-syntax listing of x86-64 machine code located at `addr`.
-pub fn disassemble(addr: u64, code: &[u8]) -> Vec<String> {
-    use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter};
-    let mut decoder = Decoder::with_ip(64, code, addr, DecoderOptions::NONE);
-    let mut formatter = IntelFormatter::new();
-    let mut insn = Instruction::default();
-    let mut out = Vec::new();
-    let mut text = String::new();
-    while decoder.can_decode() {
-        decoder.decode_out(&mut insn);
-        text.clear();
-        formatter.format(&insn, &mut text);
-        out.push(format!("{:012X}  {text}", insn.ip()));
-    }
-    out
 }

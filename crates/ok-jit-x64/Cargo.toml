@@ -1,0 +1,17 @@
+[package]
+name = "ok-jit-x64"
+description = "What the x86-64 JITs of ok-emu's cores share: code memory, fastmem fault backpatching, jump alignment, disassembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+ok-vmem.workspace = true
+dynasmrt.workspace = true
+libc.workspace = true
+iced-x86.workspace = true
+
+[lints]
+workspace = true

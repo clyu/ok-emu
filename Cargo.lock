@@ -1071,6 +1071,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok-jit-x64"
+version = "0.1.0"
+dependencies = [
+ "dynasmrt",
+ "iced-x86",
+ "libc",
+ "ok-vmem",
+]
+
+[[package]]
 name = "ok-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1178,8 +1188,7 @@ version = "0.1.0"
 dependencies = [
  "dynasmrt",
  "iced-x86",
- "libc",
- "ok-vmem",
+ "ok-jit-x64",
  "okfc-core",
  "proptest",
  "thiserror",

@@ -16,9 +16,11 @@ pub struct CodeMemory {
 }
 
 impl CodeMemory {
-    pub fn new(len: usize) -> io::Result<Self> {
+    /// `len` bytes, rounded up to whole pages, of shared memory named `name` (as `/proc` shows
+    /// it).
+    pub fn new(name: &str, len: usize) -> io::Result<Self> {
         let len = len.div_ceil(page_size()) * page_size();
-        let mem = SharedMemory::new("okfc-jit-code", len)?;
+        let mem = SharedMemory::new(name, len)?;
         let rw = mem.map(0, len, Prot::ReadWrite)?;
         let rx = mem.map(0, len, Prot::ReadExec)?;
         Ok(Self { _mem: mem, rw, rx, len, cursor: 0 })
@@ -34,7 +36,8 @@ impl CodeMemory {
         self.rw.as_ptr() as usize
     }
 
-    pub fn len(&self) -> usize {
+    /// Bytes of code it holds, used or not.
+    pub fn size(&self) -> usize {
         self.len
     }
 

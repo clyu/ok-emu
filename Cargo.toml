@@ -5,6 +5,7 @@ members = [
     "crates/ok-ui",
     "crates/ok-ui-sdl",
     "crates/ok-gfx",
+    "crates/ok-jit-x64",
     "crates/ok-mcp",
     "crates/ok-run",
     "crates/ok-vmem",
@@ -29,6 +30,7 @@ ok-api = { path = "crates/ok-api" }
 ok-ui = { path = "crates/ok-ui" }
 ok-ui-sdl = { path = "crates/ok-ui-sdl" }
 ok-gfx = { path = "crates/ok-gfx" }
+ok-jit-x64 = { path = "crates/ok-jit-x64" }
 ok-mcp = { path = "crates/ok-mcp" }
 ok-run = { path = "crates/ok-run" }
 ok-vmem = { path = "crates/ok-vmem" }
