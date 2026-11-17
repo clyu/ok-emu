@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a change for regressions: compare okfc built from the working tree with a base.
+"""Check a change for regressions: compare ok-emu built from the working tree with a base.
 
 Usage:
     check-regression.py --rom-path DIR [--base REV] [--apply PATCH ...] [--movie PATH ...]
@@ -7,8 +7,8 @@ Usage:
 
 It builds the base, REV (HEAD by default) with the given patches applied, and the working
 tree as it is, then compares the two builds on the ROMs in DIR:
-  * emulation: the picture and audio hashes of `okfc run --headless --hash`, from power-on
-    for --frames frames (3000, as many as `okfc bench` runs), and to their end for the
+  * emulation: the picture and audio hashes of `ok-emu run --headless --hash`, from power-on
+    for --frames frames (3000, as many as `ok-emu bench` runs), and to their end for the
     movies given (files, or directories of .okmv files), each on the ROM in DIR whose SHA-1
     the movie names; the new build also runs each with --engine interp, and hashes that
     differ from its JIT's are a regression like those that differ from the base's;
@@ -29,7 +29,7 @@ Why it runs this way:
     between runs, and the worktree is checked out again only when the base changes:
     rewritten files get new times, which cargo takes for changes.
   * The worktree lies outside the repository, in the cache directory
-    ($XDG_CACHE_HOME/okfc/check-regression/): cargo reads the .cargo/config.toml of every
+    ($XDG_CACHE_HOME/ok-emu/check-regression/): cargo reads the .cargo/config.toml of every
     directory above the one it builds in and joins their rustflags, so a worktree inside the
     repository would build with the flags of the working tree as well as its own. The target
     directory is target/check-regression/, which `cargo clean` removes.
@@ -43,13 +43,17 @@ Why it runs this way:
   * Only the new build runs the interpreter: its JIT is compared with the base's already,
     so one run more per ROM and movie shows whether all three agree. A run with the
     interpreter takes about three times as long as one with the JIT: the hashes of 44 games
-    for 3000 frames took 25 s instead of 8. `okfc lockstep` compares more (whole states every
+    for 3000 frames took 25 s instead of 8. `ok-emu lockstep` compares more (whole states every
     frame, and the PPU stepped dot by dot) but takes some 25 times as long as the JIT, and
     from power-on it feeds pseudo-random input, so it checks other runs than these.
-  * The two binaries are copied to target/check-regression/okfc-old and okfc-new, where no
-    later build replaces them.
+  * The two binaries are copied to target/check-regression/ok-emu-old and ok-emu-new, where
+    no later build replaces them.
 
-Headless runs and `okfc bench` neither read nor write save files.
+Headless runs and `ok-emu bench` neither read nor write save files.
+
+The ROMs are the files in DIR with an extension in ROM_SUFFIXES, those of the cores whose
+commands the comparison runs: `info` (for the `SHA-1 :` line that ties a movie to its ROM),
+`run --headless --hash [--play MOVIE] [--engine interp]` and, in bench-compare, `bench`.
 """
 
 from __future__ import annotations
@@ -75,6 +79,10 @@ BASE_TARGET = WORK / "base-target"
 MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
 BUSY = re.compile(r"; (\d+) ROMs? measured while other programs")
 HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
+# The extensions of the cores' ROMs (`extensions` of each core's machine), as bench-compare has.
+ROM_SUFFIXES = (".nes",)
+# The magic numbers of the cores' input movies (`MOVIE_MAGIC`).
+MOVIE_MAGICS = (b"OKFCMOVI",)
 SHA1 = re.compile(r"^SHA-1\s*:\s*(\w+)$", re.MULTILINE)
 
 
@@ -106,7 +114,7 @@ def base_worktree() -> Path:
     """The worktree of this repository's base, in the cache directory."""
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     repo = hashlib.sha1(str(ROOT).encode()).hexdigest()[:12]
-    return cache / "okfc" / "check-regression" / repo / "base-src"
+    return cache / "ok-emu" / "check-regression" / repo / "base-src"
 
 
 def prepare_base(rev: str, patches: list[Path]) -> tuple[Path, str]:
@@ -154,14 +162,14 @@ def remap_to_root(src: Path) -> dict[str, str]:
 
 
 def build(src: Path, target: Path, what: str, env: dict[str, str] | None = None) -> Path:
-    """Build okfc as `cargo build --release` does in `src`; returns the binary."""
+    """Build ok-emu as `cargo build --release` does in `src`; returns the binary."""
     stage(f"building {what}")
     env = dict(os.environ, **(env or {}), CARGO_TARGET_DIR=str(target))
     p = run(["cargo", "build", "--release"], src, env)
     if p.returncode:
         tail = "\n".join(p.stdout.rstrip().splitlines()[-30:])
         raise Failure(f"building {what} failed:\n{tail}")
-    return target / "release" / "okfc"
+    return target / "release" / "ok-emu"
 
 
 def keep(binary: Path, name: str) -> Path:
@@ -177,7 +185,7 @@ def keep(binary: Path, name: str) -> Path:
 
 @dataclass
 class Run:
-    """One ROM from power-on, or one movie: what the summary calls it and okfc's arguments."""
+    """One ROM from power-on, or one movie: what the summary calls it and ok-emu's arguments."""
 
     name: str
     args: list[str]
@@ -186,8 +194,8 @@ class Run:
     interp: tuple[str, str] | str = ""  # the new build's with --engine interp
 
 
-def hashes(okfc: Path, args: list[str]) -> tuple[str, str] | str:
-    p = run([str(okfc), *args])
+def hashes(ok_emu: Path, args: list[str]) -> tuple[str, str] | str:
+    p = run([str(ok_emu), *args])
     found = dict(HASH.findall(p.stdout))
     if p.returncode or set(found) != {"video", "audio"}:
         lines = p.stdout.strip().splitlines()
@@ -206,17 +214,17 @@ def movie_files(paths: list[Path]) -> list[Path]:
 
 
 def movie_rom_sha1(path: Path) -> str:
-    """The SHA-1 of the ROM a movie was recorded on, from its header (see okfc-emu's
-    movie.rs: magic, version, then the length and JSON of the header)."""
+    """The SHA-1 of the ROM a movie was recorded on, from its header (see ok-run's
+    movie.rs: the core's magic, version, then the length and JSON of the header)."""
     data = path.read_bytes()
-    if data[:8] != b"OKFCMOVI" or len(data) < 16:
-        raise Failure(f"{path}: not an okfc movie")
+    if data[:8] not in MOVIE_MAGICS or len(data) < 16:
+        raise Failure(f"{path}: not an input movie of ok-emu")
     (length,) = struct.unpack_from("<I", data, 12)
     return json.loads(data[16 : 16 + length])["rom_sha1"].lower()
 
 
-def rom_sha1(okfc: Path, rom: Path) -> str | None:
-    match = SHA1.search(run([str(okfc), "info", str(rom)]).stdout)
+def rom_sha1(ok_emu: Path, rom: Path) -> str | None:
+    match = SHA1.search(run([str(ok_emu), "info", str(rom)]).stdout)
     return match[1].lower() if match else None
 
 
@@ -290,15 +298,15 @@ def print_emulation(e: Emulation, roms: int, movies: int, frames: int) -> None:
     what = f"{roms} ROMs for {frames} frames from power-on"
     if movies:
         what += f" and {movies} movie{'s' if movies > 1 else ''} to their end"
-    print(f"Emulation (okfc run --hash; the new build also with --engine interp), {what}:")
+    print(f"Emulation (ok-emu run --hash; the new build also with --engine interp), {what}:")
     print(f"  {len(e.alike)} alike")
     for r, which in e.differ:
         print(f"  DIFFER ({' and '.join(which)}): {r.name}")
     for r, which in e.engines_differ:
         print(f"  NEW BUILD'S JIT AND INTERPRETER DIFFER ({which}): {r.name}")
     if e.engines_differ:
-        print(f"  (`okfc lockstep ROM --play MOVIE` tells the frame and the instruction; record a"
-              f" run from power-on with `okfc run ROM --headless --frames {frames} --record"
+        print(f"  (`ok-emu lockstep ROM --play MOVIE` tells the frame and the instruction; record a"
+              f" run from power-on with `ok-emu run ROM --headless --frames {frames} --record"
               " MOVIE` first: lockstep's own input from power-on is pseudo-random, these had"
               " none)")
     for r in e.new_fails:
@@ -358,10 +366,10 @@ def verdict(e: Emulation, benched: bool, speed_regressed: bool, busy: int, statu
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Compare okfc built from the working tree with a base build: emulation "
+        description="Compare ok-emu built from the working tree with a base build: emulation "
         "(hashes) and speed (bench-compare.py) over the ROMs in a directory."
     )
-    parser.add_argument("--rom-path", type=Path, required=True, help="directory of .nes files")
+    parser.add_argument("--rom-path", type=Path, required=True, help="directory of ROM files")
     parser.add_argument("--base", default="HEAD", help="revision to compare with (default HEAD)")
     parser.add_argument(
         "--apply",
@@ -396,11 +404,11 @@ def main() -> int:
 
     if not args.rom_path.is_dir():
         parser.error(f"--rom-path: {args.rom_path} is not a directory")
-    roms = [p.resolve() for p in args.rom_path.iterdir() if p.suffix.lower() == ".nes"]
+    roms = [p.resolve() for p in args.rom_path.iterdir() if p.suffix.lower() in ROM_SUFFIXES]
     roms = [p for p in roms if p.is_file()]
     roms.sort(key=lambda p: p.name.lower())
     if not roms:
-        parser.error(f"--rom-path: no .nes files in {args.rom_path}")
+        parser.error(f"--rom-path: no {'/'.join(ROM_SUFFIXES)} files in {args.rom_path}")
     patches = [p.resolve() for p in args.apply]
     for p in patches:
         if not p.is_file():
@@ -415,10 +423,10 @@ def main() -> int:
     try:
         # The change first: it is the one more likely not to build.
         target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
-        new = keep(build(ROOT, target, "the working tree"), "okfc-new")
+        new = keep(build(ROOT, target, "the working tree"), "ok-emu-new")
         src, base = prepare_base(args.base, patches)
         base_env = remap_to_root(src)
-        old = keep(build(src, BASE_TARGET, f"the base, {base}", base_env), "okfc-old")
+        old = keep(build(src, BASE_TARGET, f"the base, {base}", base_env), "ok-emu-old")
         emulation = compare_emulation(old, new, roms, movies, args.frames)
         print(f"base: {base}: {old.relative_to(ROOT)}")
         print(f"new:  the working tree: {new.relative_to(ROOT)}")

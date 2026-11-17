@@ -1,0 +1,131 @@
+//! Offscreen rendering on whatever Vulkan device is available (llvmpipe in CI): the GPU
+//! palette decode + nearest scaling must reproduce the CPU conversion exactly.
+
+use ok_gfx::{Filter, Renderer, RendererConfig, Scale, Source, View};
+
+const SOURCE: Source = Source { width: 256, height: 240 };
+
+fn palette() -> Vec<[u8; 3]> {
+    (0..512u32).map(|i| [(i * 7) as u8, (i * 13 + 5) as u8, (i * 31 + 9) as u8]).collect()
+}
+
+fn frame() -> Vec<u16> {
+    (0..256 * 240u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 23) as u16 & 0x1FF).collect()
+}
+
+/// A renderer of the whole 256×240 source, with pixels 8:7 wide if `wide`.
+fn renderer(w: u32, h: u32, filter: Filter, scale: Scale, wide: bool) -> Option<Renderer> {
+    let view = View { pixel_aspect: if wide { 8.0 / 7.0 } else { 1.0 }, ..View::full(256, 240) };
+    renderer_with(w, h, SOURCE, RendererConfig { filter, scale, ..RendererConfig::new(view) })
+}
+
+fn renderer_with(w: u32, h: u32, source: Source, config: RendererConfig) -> Option<Renderer> {
+    match Renderer::new_offscreen(w, h, source, config) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            eprintln!("skipping: no usable Vulkan device ({e})");
+            None
+        }
+    }
+}
+
+#[test]
+fn identity_scale_is_pixel_exact() {
+    let Some(mut r) = renderer(256, 240, Filter::Nearest, Scale::Stretch, false) else { return };
+    eprintln!("device: {}", r.device_name());
+    assert_eq!(r.present_mode(), None, "offscreen rendering has no swapchain");
+    let pal = palette();
+    r.set_palette(&pal);
+    let frame = frame();
+    // Draw a few times to exercise both frames in flight.
+    for _ in 0..3 {
+        r.draw(&frame).unwrap();
+    }
+    let rgba = r.read_offscreen().unwrap();
+    for (i, &px) in frame.iter().enumerate() {
+        let [cr, cg, cb] = pal[usize::from(px)];
+        let got = &rgba[i * 4..i * 4 + 4];
+        assert_eq!(got, [cr, cg, cb, 0xFF], "pixel {} ({}, {})", i, i % 256, i / 256);
+    }
+}
+
+#[test]
+fn integer_scale_with_letterbox() {
+    let Some(mut r) = renderer(600, 500, Filter::Nearest, Scale::Integer, false) else { return };
+    let pal = palette();
+    r.set_palette(&pal);
+    let frame = frame();
+    r.draw(&frame).unwrap();
+    let rgba = r.read_offscreen().unwrap();
+    // 2x scale: 512x480 centred in 600x500 → offset (44, 10).
+    let at = |x: usize, y: usize| &rgba[(y * 600 + x) * 4..(y * 600 + x) * 4 + 4];
+    assert_eq!(at(0, 0), [0, 0, 0, 255], "letterbox must be black");
+    assert_eq!(at(599, 499), [0, 0, 0, 255]);
+    for &(sx, sy) in &[(0usize, 0usize), (255, 239), (100, 37), (17, 200)] {
+        let [cr, cg, cb] = pal[usize::from(frame[sy * 256 + sx])];
+        for (dx, dy) in [(0, 0), (1, 1)] {
+            assert_eq!(at(44 + sx * 2 + dx, 10 + sy * 2 + dy), [cr, cg, cb, 255], "source ({sx}, {sy})");
+        }
+    }
+}
+
+#[test]
+fn sharp_bilinear_with_wide_pixels_renders() {
+    let Some(mut r) = renderer(1280, 960, Filter::SharpBilinear, Scale::Fit, true) else { return };
+    r.set_palette(&palette());
+    let frame = vec![0x30u16; 256 * 240];
+    r.draw(&frame).unwrap();
+    let rgba = r.read_offscreen().unwrap();
+    // A uniform frame stays uniform inside the picture area; the sides are letterboxed.
+    let center = &rgba[(480 * 1280 + 640) * 4..(480 * 1280 + 640) * 4 + 4];
+    let p = palette()[0x30];
+    assert_eq!(center, [p[0], p[1], p[2], 255]);
+    assert_eq!(&rgba[(480 * 1280) * 4..(480 * 1280) * 4 + 4], [0, 0, 0, 255]);
+}
+
+/// Render the test frame at 1x with nearest filtering into an output of the size of `view`
+/// and check that output pixel (x, y) shows source pixel (x + `view.x`, y + `view.y`).
+fn assert_cropped(view: View) {
+    let (w, h, dx, dy) = (view.width as usize, view.height as usize, view.x as usize, view.y as usize);
+    let config = RendererConfig { filter: Filter::Nearest, scale: Scale::Stretch, ..RendererConfig::new(view) };
+    let Some(mut r) = renderer_with(view.width, view.height, SOURCE, config) else { return };
+    let pal = palette();
+    r.set_palette(&pal);
+    let frame = frame();
+    r.draw(&frame).unwrap();
+    let rgba = r.read_offscreen().unwrap();
+    for y in 0..h {
+        for x in 0..w {
+            let [cr, cg, cb] = pal[usize::from(frame[(y + dy) * 256 + x + dx])];
+            let i = (y * w + x) * 4;
+            assert_eq!(&rgba[i..i + 4], [cr, cg, cb, 0xFF], "output ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn a_view_hides_the_lines_and_columns_outside_it() {
+    assert_cropped(View { y: 8, height: 224, ..View::full(256, 240) });
+    assert_cropped(View { x: 8, width: 240, ..View::full(256, 240) });
+    assert_cropped(View { x: 8, y: 8, width: 240, height: 224, pixel_aspect: 1.0 });
+}
+
+/// A source of another size, whose pixels use the whole palette.
+#[test]
+fn sources_of_any_size_use_all_of_the_palette() {
+    let source = Source { width: 320, height: 224 };
+    let config =
+        RendererConfig { filter: Filter::Nearest, scale: Scale::Stretch, ..RendererConfig::new(View::full(320, 224)) };
+    let Some(mut r) = renderer_with(320, 224, source, config) else { return };
+    let pal: Vec<[u8; 3]> = (0..=u16::MAX).map(|i| [(i >> 8) as u8, i as u8, (i >> 3) as u8]).collect();
+    r.set_palette(&pal);
+    let frame: Vec<u16> = (0..320 * 224u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as u16).collect();
+    for _ in 0..3 {
+        r.draw(&frame).unwrap();
+    }
+    let rgba = r.read_offscreen().unwrap();
+    for (i, &px) in frame.iter().enumerate() {
+        let [cr, cg, cb] = pal[usize::from(px)];
+        assert_eq!(&rgba[i * 4..i * 4 + 4], [cr, cg, cb, 0xFF], "pixel ({}, {})", i % 320, i / 320);
+    }
+}

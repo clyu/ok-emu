@@ -1036,22 +1036,105 @@ dependencies = [
 ]
 
 [[package]]
-name = "okfc"
+name = "ok-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ok-ui",
+]
+
+[[package]]
+name = "ok-emu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "ok-api",
+ "ok-ui",
+ "ok-ui-sdl",
+ "okfc",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ok-gfx"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "naga",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "ok-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "rmcp",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ok-run"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "ok-api",
+ "ok-gfx",
+ "ok-mcp",
+ "ok-ui",
+ "png",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "ok-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
+]
+
+[[package]]
+name = "ok-ui-sdl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ash",
+ "ok-ui",
+ "sdl3-sys",
+ "tracing",
+]
+
+[[package]]
+name = "okfc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "clap",
- "libc",
+ "ok-api",
+ "ok-gfx",
+ "ok-mcp",
+ "ok-run",
+ "ok-ui",
  "okfc-core",
  "okfc-emu",
- "okfc-gfx",
  "okfc-jit",
  "okfc-mcp",
- "sdl3-sys",
  "serde_json",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1070,22 +1153,14 @@ dependencies = [
 name = "okfc-emu"
 version = "0.1.0"
 dependencies = [
+ "ok-api",
+ "ok-run",
  "okfc-core",
  "okfc-jit",
  "png",
  "schemars",
  "serde",
  "serde_json",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "okfc-gfx"
-version = "0.1.0"
-dependencies = [
- "ash",
- "naga",
  "thiserror",
  "tracing",
 ]
@@ -1108,15 +1183,15 @@ name = "okfc-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
  "base64 0.22.1",
+ "ok-mcp",
+ "ok-run",
  "okfc-core",
  "okfc-emu",
  "rmcp",
  "schemars",
  "serde",
  "serde_json",
- "tokio",
  "tracing",
 ]
 

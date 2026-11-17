@@ -1,0 +1,15 @@
+[package]
+name = "ok-ui"
+description = "What the window code of ok-emu and a UI backend see of each other"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

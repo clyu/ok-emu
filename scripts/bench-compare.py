@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Compare the emulation speed of two okfc builds over every ROM in a directory.
+"""Compare the emulation speed of two ok-emu builds over every ROM in a directory.
 
 Usage:
-    bench-compare.py --old OLD_OKFC --new NEW_OKFC --rom-path DIR
+    bench-compare.py --old OLD_OK_EMU --new NEW_OK_EMU --rom-path DIR
                      [--repeat N] [--threshold PERCENT] [--quiet]
 
-Each ROM (*.nes directly in DIR) is benchmarked with `okfc bench ROM` under `perf stat`, which
-counts the CPU cycles that okfc spends in user space and in the kernel, and its instructions
+Each ROM (a file directly in DIR with an extension in ROM_SUFFIXES, those of the cores' ROMs)
+is benchmarked with `ok-emu bench ROM` under `perf stat`, which counts the CPU cycles that
+ok-emu spends in user space and in the kernel, and its instructions
 and mispredicted branches in user space. The builds take turns, one run at a time and N runs
 each, and each keeps its run with the fewest cycles. The report lists those cycle counts,
 their change, split into the parts from user space and from the kernel (in percent of the old
 build's cycles, so that the parts add up), and the change in instructions and in mispredicted
 branches. It marks the ROMs whose new build takes more cycles by more than the threshold as
 possible regressions, and as busy those measured while other programs kept the machine so
-busy that they shared okfc's core. Its last row gives the geometric mean of the changes in
+busy that they shared ok-emu's core. Its last row gives the geometric mean of the changes in
 cycles, instructions and mispredictions and the plain mean of the parts.
 With --quiet it prints the report alone, without the builds, the number of ROMs and a line
 of progress per ROM.
@@ -29,21 +30,21 @@ the output or pipes it: without it a run in which the new build failed would end
 without a regression, and a pipeline's status is its last command's.
 
 Why it runs this way:
-  * Wall time grows whenever another program takes okfc's CPU for a while and when a laptop
-    lowers its clock as it heats up. Cycles leave out the time okfc waits for the CPU, and as
+  * Wall time grows whenever another program takes ok-emu's CPU for a while and when a laptop
+    lowers its clock as it heats up. Cycles leave out the time ok-emu waits for the CPU, and as
     cycles rather than seconds they hardly depend on the clock.
-  * The kernel does part of okfc's work: bank switches that rebuild a fastmem window call
+  * The kernel does part of ok-emu's work: bank switches that rebuild a fastmem window call
     mmap, and the JIT's fastmem accesses fault into a signal handler.
   * Cycles still grow while another program runs on the other hardware thread of the same
-    core, which shares the core with okfc: a busy loop there doubled them, while one on okfc's
+    core, which shares the core with ok-emu: a busy loop there doubled them, while one on ok-emu's
     own CPU or on another core changed them by 1% at most. Such load comes and goes, so each
     build keeps its run with the fewest cycles, which the load disturbed least, and the builds
     take turns so that lasting load falls on both alike. The scheduler gives programs cores of
-    their own while some are idle: on a laptop with 4 cores of 2 hardware threads, okfc's
+    their own while some are idle: on a laptop with 4 cores of 2 hardware threads, ok-emu's
     fewest cycles stayed the same beside 3 busy loops, and beside 4 most runs took twice as
-    many. Load that lasts as long as a ROM's runs, such as other okfc instances or a build,
+    many. Load that lasts as long as a ROM's runs, such as other ok-emu instances or a build,
     leaves no run undisturbed, so each run also measures how many hardware threads other
-    programs kept busy meanwhile (the CPU time /proc/stat counts, less that of perf and okfc,
+    programs kept busy meanwhile (the CPU time /proc/stat counts, less that of perf and ok-emu,
     over the run's wall time), and the ROMs where that came to as many as there are cores for
     a run kept are marked busy.
   * Instructions in user space do not change with load at all (those in the kernel do): they
@@ -58,14 +59,14 @@ Why it runs this way:
     of mispredicted branches; other such effects show in cycles alone (Super Mario Bros. took
     2% fewer cycles with one build than with another, for the same instructions and as many
     mispredictions).
-  * Each run is a process of its own, so the counts include starting okfc and loading the ROM,
+  * Each run is a process of its own, so the counts include starting ok-emu and loading the ROM,
     some 25M cycles, half of them in the kernel: 1-3% of what a game's 3000 frames take.
 
 Even so, cycle counts vary by a percent or two. perf has to be installed and allowed to count
 the user-space and kernel events of one's own processes (kernel.perf_event_paranoid at most
-1). `okfc bench` neither reads nor writes save files, cheats or states.
+1). `ok-emu bench` neither reads nor writes save files, cheats or states.
 
-Every build replaces target/release/okfc.
+Every build replaces target/release/ok-emu.
 """
 
 from __future__ import annotations
@@ -81,10 +82,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# The line `okfc bench` prints once its runs have finished, e.g.
+# The line `ok-emu bench` prints once its runs have finished, e.g.
 # "frames    : 3000 in 0.384 s (7805.2 fps)": without it, they did not finish.
 FRAMES_LINE = re.compile(r"^frames\s*:\s*\d+ in ", re.MULTILINE)
 EVENTS = ("cycles:u", "cycles:k", "instructions:u", "branch-misses:u")
+# The extensions of the cores' ROMs (`extensions` of each core's machine), as check-regression
+# has.
+ROM_SUFFIXES = (".nes",)
 
 
 @dataclass
@@ -138,7 +142,7 @@ def busy_seconds() -> float:
 
 
 def children_seconds() -> float:
-    """The CPU time of this process's children that have ended: perf and okfc."""
+    """The CPU time of this process's children that have ended: perf and ok-emu."""
     t = os.times()
     return t.children_user + t.children_system
 
@@ -149,11 +153,11 @@ def cores() -> int:
     return len({p.read_text().strip() for p in lists}) or os.cpu_count() or 1
 
 
-def bench(okfc: Path, rom: Path, log: Path) -> Counts | str:
-    """Count one run of `okfc bench`; return the counts, or why there are none."""
+def bench(ok_emu: Path, rom: Path, log: Path) -> Counts | str:
+    """Count one run of `ok-emu bench`; return the counts, or why there are none."""
     start, busy, own = time.monotonic(), busy_seconds(), children_seconds()
     try:
-        proc, counts = perf_stat([str(okfc), "bench", str(rom)], log)
+        proc, counts = perf_stat([str(ok_emu), "bench", str(rom)], log)
     except OSError as e:
         return str(e)
     others = busy_seconds() - busy - (children_seconds() - own)
@@ -304,7 +308,7 @@ def report(
         roms, them = (f"{busy} ROMs", "them") if busy > 1 else ("1 ROM", "it")
         variance += (
             f"; {roms} measured while other programs kept as many hardware threads busy as"
-            f" there are cores ({cores}), enough for one to share okfc's core, which doubles its"
+            f" there are cores ({cores}), enough for one to share ok-emu's core, which doubles its"
             f" cycles (marked busy): measure {them} again on a quiet machine"
         )
     why = f"; {failure}" if failure else ""
@@ -315,11 +319,11 @@ def report(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Compare the emulation speed of two okfc builds over the ROMs in a directory."
+        description="Compare the emulation speed of two ok-emu builds over the ROMs in a directory."
     )
-    parser.add_argument("--old", type=Path, required=True, help="okfc binary to compare against")
-    parser.add_argument("--new", type=Path, required=True, help="okfc binary under test")
-    parser.add_argument("--rom-path", type=Path, required=True, help="directory of .nes files")
+    parser.add_argument("--old", type=Path, required=True, help="ok-emu binary to compare against")
+    parser.add_argument("--new", type=Path, required=True, help="ok-emu binary under test")
+    parser.add_argument("--rom-path", type=Path, required=True, help="directory of ROM files")
     parser.add_argument(
         "--repeat", type=int, default=5, help="runs per build and ROM, one at a time (default 5)"
     )
@@ -342,10 +346,10 @@ def main() -> int:
         parser.error(f"--rom-path: {args.rom_path} is not a directory")
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
-    roms = [p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() == ".nes"]
+    roms = [p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() in ROM_SUFFIXES]
     roms.sort(key=lambda p: p.name.lower())
     if not roms:
-        parser.error(f"--rom-path: no .nes files in {args.rom_path}")
+        parser.error(f"--rom-path: no {'/'.join(ROM_SUFFIXES)} files in {args.rom_path}")
 
     with tempfile.TemporaryDirectory(prefix="bench-compare-") as tmp:
         log = Path(tmp) / "perf.csv"
@@ -376,11 +380,11 @@ def main() -> int:
                     # Alternate which build goes first: the second run of a turn took about
                     # 0.2% more cycles even when both were the same build.
                     builds = [(args.old, old), (args.new, new)]
-                    for okfc, result in builds if turn % 2 == 0 else reversed(builds):
+                    for ok_emu, result in builds if turn % 2 == 0 else reversed(builds):
                         # A build that failed on this ROM fails again: emulation is
                         # deterministic.
                         if result.error is None:
-                            result.add(bench(okfc, rom, log))
+                            result.add(bench(ok_emu, rom, log))
                 c = change(old, new)
                 shown = f" Mcycles ({percent(c.cycles).strip()} cycles)" if c else ""
                 progress = f"[{i}/{len(roms)}] {rom.name}: old {old.text()}, new {new.text()}"

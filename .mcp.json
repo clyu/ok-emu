@@ -1,13 +1,13 @@
 {
   "mcpServers": {
-    "okfc": {
+    "ok-emu": {
       "type": "http",
       "url": "http://127.0.0.1:6502/mcp"
     },
-    "okfc-headless": {
+    "ok-emu-headless": {
       "type": "stdio",
-      "command": "./target/release/okfc",
-      "args": ["run", "--headless", "--mcp", "stdio"]
+      "command": "./target/release/ok-emu",
+      "args": ["--core", "okfc", "run", "--headless", "--mcp", "stdio"]
     }
   }
 }

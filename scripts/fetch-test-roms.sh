@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Download third-party NES test ROMs (blargg et al.) used by the extended test suite.
-# They are not committed; they land in tests/roms/external/ (gitignored).
+# They are not committed; they land in cores/okfc/tests/roms/external/ (gitignored).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="$ROOT/tests/roms/external"
+DEST="$ROOT/cores/okfc/tests/roms/external"
 URL="https://github.com/christopherpow/nes-test-roms/archive/refs/heads/master.zip"
 SUITES=(
   instr_test-v5/rom_singles

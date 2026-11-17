@@ -2,11 +2,11 @@
 *.sav
 *.okst
 /scratch
-/tests/roms/external
+/cores/*/tests/roms/external
 # Your own ROMs dropped into the repository root.
 /*.nes
 # Personal Claude Code settings and notes.
 /.claude/settings.local.json
 /CLAUDE.local.md
-# Bytecode from importing scripts/okfc_mcp.py.
+# Bytecode from importing scripts/ok_emu_mcp.py.
 __pycache__/

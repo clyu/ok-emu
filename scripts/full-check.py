@@ -43,7 +43,7 @@ Why it runs this way:
   * The release profile turns off overflow checks and debug assertions: an integer overflow
     that panics in the dev profile wraps there, and a test can pass in release that fails in
     dev (two of okfc-core's did). test-dev runs the tests in the dev profile; test runs them
-    as okfc is built to be played, with thin LTO and one codegen unit.
+    as ok-emu is built to be played, with thin LTO and one codegen unit.
 """
 
 import argparse

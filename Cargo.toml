@@ -1,14 +1,20 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/okfc-core",
-    "crates/okfc-jit",
-    "crates/okfc-emu",
-    "crates/okfc-gfx",
-    "crates/okfc-mcp",
-    "crates/okfc",
+    "crates/ok-api",
+    "crates/ok-ui",
+    "crates/ok-ui-sdl",
+    "crates/ok-gfx",
+    "crates/ok-mcp",
+    "crates/ok-run",
+    "crates/ok-emu",
+    "cores/okfc/okfc-core",
+    "cores/okfc/okfc-jit",
+    "cores/okfc/okfc-emu",
+    "cores/okfc/okfc-mcp",
+    "cores/okfc/okfc",
 ]
-default-members = ["crates/okfc"]
+default-members = ["crates/ok-emu"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,11 +24,17 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-okfc-core = { path = "crates/okfc-core" }
-okfc-jit = { path = "crates/okfc-jit" }
-okfc-emu = { path = "crates/okfc-emu" }
-okfc-gfx = { path = "crates/okfc-gfx" }
-okfc-mcp = { path = "crates/okfc-mcp" }
+ok-api = { path = "crates/ok-api" }
+ok-ui = { path = "crates/ok-ui" }
+ok-ui-sdl = { path = "crates/ok-ui-sdl" }
+ok-gfx = { path = "crates/ok-gfx" }
+ok-mcp = { path = "crates/ok-mcp" }
+ok-run = { path = "crates/ok-run" }
+okfc-core = { path = "cores/okfc/okfc-core" }
+okfc-jit = { path = "cores/okfc/okfc-jit" }
+okfc-emu = { path = "cores/okfc/okfc-emu" }
+okfc-mcp = { path = "cores/okfc/okfc-mcp" }
+okfc = { path = "cores/okfc/okfc" }
 
 thiserror = "2"
 anyhow = "1"

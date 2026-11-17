@@ -1,0 +1,16 @@
+[package]
+name = "ok-api"
+description = "What ok-emu and a console core see of each other"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ok-ui.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

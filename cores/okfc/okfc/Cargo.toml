@@ -1,0 +1,30 @@
+[package]
+name = "okfc"
+description = "OK-FC (Overkill FC): the NES/Famicom core of ok-emu, an overengineered one"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Keep the counters of okfc-core's src/counters.rs in release builds too.
+counters = ["okfc-core/counters"]
+
+[dependencies]
+ok-api.workspace = true
+ok-run.workspace = true
+ok-ui.workspace = true
+ok-gfx.workspace = true
+ok-mcp.workspace = true
+okfc-core.workspace = true
+okfc-emu.workspace = true
+okfc-jit.workspace = true
+okfc-mcp.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

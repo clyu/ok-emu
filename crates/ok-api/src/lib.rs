@@ -1,0 +1,287 @@
+//! What ok-emu and a console core see of each other.
+//!
+//! - [`Machine`] is a console with a ROM loaded, as the shared code runs it (`ok-run`:
+//!   sessions, input movies, the emulation thread, the window, headless runs, benchmarks).
+//!   A core implements it for its emulator. The shared code is generic over the machine, so
+//!   a core's own tools (a debugger, MCP tools) work on the same session with the machine's
+//!   real type.
+//! - [`Core`] is a whole core as the `ok-emu` executable sees it: a name, the file names it
+//!   takes, and a command line. `ok_run::CoreOf` makes one from a machine and the rest of
+//!   what a core brings (`ok_run::Console`, whose documentation says what adding a core
+//!   takes).
+
+use std::fmt::{Debug, Display};
+use std::path::{Path, PathBuf};
+
+/// A console core, as the executable sees it.
+pub trait Core: Sync {
+    /// Short name, as `--core` takes it and as it names the core's data directory.
+    fn name(&self) -> &'static str;
+
+    /// The console it emulates, for people.
+    fn system(&self) -> &'static str;
+
+    /// The file name extensions of its ROMs, in lower case without the dot. A file with one
+    /// of them on the command line chooses this core.
+    fn extensions(&self) -> &'static [&'static str];
+
+    /// Its command line: a command whose subcommands (`info`, `run`, ...) are the core's,
+    /// with the arguments and the output that the core gives each.
+    fn cli(&self) -> clap::Command;
+
+    /// Run the subcommand in `matches`, which [`Core::cli`] parsed.
+    fn run(&self, matches: &clap::ArgMatches, host: &Host<'_>) -> anyhow::Result<()>;
+}
+
+/// What the executable gives a core to run with.
+#[derive(Clone)]
+pub struct Host<'a> {
+    /// The window system, for the commands that open a window.
+    pub ui: &'a dyn ok_ui::Backend,
+    /// The core's own directory for the user's data (saved states, cheats, input movies).
+    pub data_dir: PathBuf,
+}
+
+impl Debug for Host<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host").field("data_dir", &self.data_dir).finish_non_exhaustive()
+    }
+}
+
+/// A console with a ROM loaded.
+///
+/// Emulation is deterministic: a machine in a given state that gets the same input, events
+/// and resets frame by frame goes through the same states, pictures and sound. Input movies
+/// and the comparisons of builds rest on it.
+pub trait Machine: Sized + Send + 'static {
+    /// The core's name, as in [`Core::name`]; with [`Machine::VERSION`] it names the emulator
+    /// in the header of an input movie.
+    const NAME: &'static str;
+    /// As in [`Core::system`].
+    const SYSTEM: &'static str;
+    /// As in [`Core::extensions`].
+    const EXTENSIONS: &'static [&'static str];
+    const VERSION: &'static str;
+    /// The first 8 bytes and the format version of the core's input movies, whose frame
+    /// records it encodes itself ([`Machine::encode_frame`]).
+    const MOVIE_MAGIC: &'static [u8; 8];
+    const MOVIE_VERSION: u32;
+    /// The audio that [`Machine::take_audio`] gives: samples a second, and channels, whose
+    /// samples alternate.
+    const SAMPLE_RATE: u32;
+    const CHANNELS: u32;
+
+    /// How to build the machine, besides the ROM (e.g. which CPU engine runs it).
+    type Config: Clone + Debug + Send + 'static;
+    /// The state of the controllers, as a frame sees it.
+    type Input: Input;
+    /// Something else that is done to the console as a frame starts, and that an input movie
+    /// records with the frame (e.g. a card swiped past a reader).
+    type Event: Copy + Debug + PartialEq + Send + Sync + 'static;
+    /// Why a frame stopped before its end (e.g. a breakpoint). It reads as a short message
+    /// for the window title.
+    type Stop: Clone + Debug + Display + PartialEq + Send + 'static;
+    /// Counts of the work that emulating took, for the benchmark.
+    type Work: Work;
+    /// Facts about the machine that the window's thread reads while the emulation thread
+    /// runs it.
+    type Shared: Default + Debug + Send + Sync + 'static;
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Load the ROM image in `path` and power the machine on.
+    fn load(path: &Path, config: &Self::Config) -> Result<Self, Self::Error>;
+
+    /// What tells the ROM from every other: the SHA-1 of its contents in hex. It names the
+    /// ROM's files in the data directory and ties an input movie to the ROM.
+    fn rom_id(&self) -> String;
+
+    /// The pictures of the core's machines.
+    fn video() -> Video;
+
+    /// What runs the CPU (e.g. "jit"), for the window title and reports.
+    fn engine(&self) -> &'static str;
+
+    /// Frames a second.
+    fn frame_rate(&self) -> f64;
+
+    /// Frames finished since power-on; a power cycle starts it again from 0.
+    fn frame_count(&self) -> u64;
+
+    /// Set the controllers for what runs next.
+    fn set_input(&mut self, input: Self::Input);
+
+    /// Whether `event` can be done to the console, and why not (e.g. the cartridge has
+    /// nothing to swipe a card past).
+    fn accepts(&self, event: &Self::Event) -> Result<(), Self::Error>;
+
+    /// Do `event` to the console; a frame is about to start.
+    fn deliver(&mut self, event: Self::Event);
+
+    /// Press the reset button, or with `hard` switch the power off and on, which keeps what
+    /// a battery keeps.
+    fn reset(&mut self, hard: bool);
+
+    /// Run to the end of the frame, or until something stops it.
+    fn run_frame(&mut self) -> Result<(), Self::Stop>;
+
+    /// The last finished frame: [`Video::width`]×[`Video::height`] pixels, line by line.
+    fn picture(&self) -> &[u16];
+
+    /// The audio produced since the last call.
+    fn take_audio(&mut self) -> Vec<f32>;
+
+    /// The whole state of the machine, to load into a machine with the same ROM.
+    fn save_state(&self) -> Vec<u8>;
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), Self::Error>;
+
+    /// The memory that a battery keeps (a game's saves); empty if the machine has none.
+    fn battery(&self) -> Vec<u8>;
+
+    /// Restore the battery-backed memory, as far as `data` fits it.
+    fn load_battery(&mut self, data: &[u8]);
+
+    /// Add and enable a cheat given by its code, whose forms are the core's.
+    fn add_cheat(&mut self, code: &str) -> Result<(), Self::Error>;
+
+    /// The cheat list as JSON, to keep with the ROM and give back to [`Machine::load_cheats`].
+    fn cheats_json(&self) -> String;
+
+    /// Replace the cheat list with a saved one; returns how many cheats it has.
+    fn load_cheats(&mut self, json: &str) -> Result<usize, String>;
+
+    /// The codes of the enabled cheats, sorted. An input movie names them: cheats change
+    /// what a game does.
+    fn enabled_cheats(&self) -> Vec<String>;
+
+    /// Append the record of one frame of an input movie.
+    fn encode_frame(frame: &FrameInput<Self::Input, Self::Event>, out: &mut Vec<u8>);
+
+    /// Decode the record at the start of `data`: the frame and the bytes it took, `None` if
+    /// `data` ends within it (a recording cut short), or what is wrong with it.
+    #[allow(clippy::type_complexity)]
+    fn decode_frame(data: &[u8]) -> Result<Option<(FrameInput<Self::Input, Self::Event>, usize)>, String>;
+
+    /// What `--press WHAT@FRAME` of a headless run does: buttons held on the first
+    /// controller (`a+right`), or an event.
+    fn parse_press(what: &str) -> Result<Pressed<Self::Input, Self::Event>, String>;
+
+    /// The work done since power-on.
+    fn work(&self) -> Self::Work;
+
+    /// Tell the window's thread about the machine, or that there is none; called when a ROM
+    /// was loaded.
+    fn publish(machine: Option<&Self>, shared: &Self::Shared);
+}
+
+/// The state of a console's controllers.
+pub trait Input: Copy + Default + PartialEq + Debug + Send + Sync + 'static {
+    /// The buttons that either holds: the keyboard's with a gamepad's, the player's with
+    /// those that a remote control holds.
+    fn merge(self, other: Self) -> Self;
+}
+
+/// One byte of buttons per controller, for consoles with 1, 2 or 4 of them.
+macro_rules! buttons_per_controller {
+    ($($controllers:literal),*) => {$(
+        impl Input for [u8; $controllers] {
+            fn merge(mut self, other: Self) -> Self {
+                for (a, b) in self.iter_mut().zip(other) {
+                    *a |= b;
+                }
+                self
+            }
+        }
+    )*};
+}
+buttons_per_controller!(1, 2, 4);
+
+/// A button on the console itself, pressed before a frame runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameCommand {
+    #[default]
+    None,
+    Reset,
+    PowerCycle,
+}
+
+/// What a frame runs with, as an input movie records it. The console performs the command,
+/// then the event, before the frame runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameInput<I, E> {
+    pub input: I,
+    pub command: FrameCommand,
+    pub event: Option<E>,
+}
+
+impl<I: Default, E> Default for FrameInput<I, E> {
+    fn default() -> Self {
+        Self { input: I::default(), command: FrameCommand::None, event: None }
+    }
+}
+
+/// What a `--press` names (see [`Machine::parse_press`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressed<I, E> {
+    Input(I),
+    Event(E),
+}
+
+/// The pictures of a core's machines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Video {
+    pub width: u32,
+    pub height: u32,
+    /// The colour of every value that a pixel can have, from 0 on.
+    pub palette: Vec<[u8; 3]>,
+}
+
+impl Video {
+    /// A picture as RGBA8.
+    pub fn rgba(&self, picture: &[u16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(picture.len() * 4);
+        for &px in picture {
+            let [r, g, b] = self.palette.get(usize::from(px)).copied().unwrap_or_default();
+            out.extend_from_slice(&[r, g, b, 0xFF]);
+        }
+        out
+    }
+}
+
+/// Counts of the work a machine did, between two moments or since power-on.
+pub trait Work: Copy + Default + Send + 'static {
+    /// Columns that [`Work::slowest_row`] adds to the table of the slowest frames, each
+    /// headed by its name.
+    const SLOWEST_COLUMNS: &'static str;
+
+    /// Cycles of the console's CPU.
+    fn cycles(&self) -> u64;
+
+    /// The work done since `earlier`.
+    fn since(self, earlier: Self) -> Self;
+
+    /// Every count with its name, for the benchmark's frame log.
+    fn fields(&self) -> Vec<(&'static str, u64)>;
+
+    /// Where the work of `frames` frames went, as the lines of the benchmark's report.
+    fn report(&self, frames: u64) -> String;
+
+    /// The counts of one frame under [`Work::SLOWEST_COLUMNS`].
+    fn slowest_row(&self) -> String;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inputs_merge_per_controller() {
+        assert_eq!([0x01u8, 0x80].merge([0x10, 0x80]), [0x11, 0x80]);
+    }
+
+    #[test]
+    fn pixels_without_a_colour_are_black() {
+        let video = Video { width: 2, height: 1, palette: vec![[1, 2, 3]] };
+        assert_eq!(video.rgba(&[0, 7]), [1, 2, 3, 255, 0, 0, 0, 255]);
+    }
+}

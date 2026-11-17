@@ -1,0 +1,18 @@
+[package]
+name = "ok-ui-sdl"
+description = "SDL3 UI backend of ok-emu: window, keyboard, gamepads, audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ok-ui.workspace = true
+ash.workspace = true
+sdl3-sys.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
