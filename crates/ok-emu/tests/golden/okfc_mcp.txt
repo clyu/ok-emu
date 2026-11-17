@@ -1,0 +1,1393 @@
+{
+  "tools": [
+    {
+      "description": "Add a breakpoint on a CPU address range. While any breakpoint is enabled, execution uses the instruction-by-instruction interpreter. A read or write breakpoint stops after the instruction that made the access, and the stop's `ppu` is where the PPU was at the access (frame, scanline, dot).",
+      "inputSchema": {
+        "$defs": {
+          "BreakKind": {
+            "description": "What a breakpoint reacts to.",
+            "oneOf": [
+              {
+                "const": "exec",
+                "description": "Instruction fetch at the address.",
+                "type": "string"
+              },
+              {
+                "const": "read",
+                "description": "CPU read.",
+                "type": "string"
+              },
+              {
+                "const": "write",
+                "description": "CPU write.",
+                "type": "string"
+              },
+              {
+                "const": "access",
+                "description": "CPU read or write.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "First address of the range.",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "condition": {
+            "description": "Stop only when this holds, e.g. `A == $10 && [$0300] > 5`. Registers A X Y S P PC\nCYCLES, memory `[addr]`, operators `== != < <= > >= && || ! & | ^ + -`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end": {
+            "description": "Last address of the range (default: `address`).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/BreakKind",
+            "description": "exec: instruction fetch; read/write/access: CPU data accesses."
+          }
+        },
+        "required": [
+          "kind",
+          "address"
+        ],
+        "type": "object"
+      },
+      "name": "breakpoint_add"
+    },
+    {
+      "description": "List breakpoints with hit counts.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "breakpoint_list"
+    },
+    {
+      "description": "Remove a breakpoint.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "breakpoint_remove"
+    },
+    {
+      "description": "Add and enable a cheat: Game Genie (6 or 8 letters), RAM freeze AAAA:VV or conditional freeze AAAA:CC:VV. The ROM's cheat list is saved.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "Game Genie code (`SXIOPO`, `AAEAULPA`), RAM freeze `AAAA:VV` or conditional\nfreeze `AAAA:CC:VV` (hex).",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "name": "cheat_add"
+    },
+    {
+      "description": "List cheats with their decoded effects.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "cheat_list"
+    },
+    {
+      "description": "Remove a cheat (the ROM's cheat list is saved).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "cheat_remove"
+    },
+    {
+      "description": "Enable or disable a cheat (the ROM's cheat list is saved).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "name": "cheat_toggle"
+    },
+    {
+      "description": "Disassemble 6502 code (default: from the PC). '>' marks the PC; '*' marks unofficial opcodes.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "Start address (default: the PC).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "count": {
+            "description": "Number of instructions (default 16, at most 256).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "disassemble"
+    },
+    {
+      "description": "APU state: $4015 status and every channel's internal registers.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_apu_state"
+    },
+    {
+      "description": "CPU registers, flags (upper case = set), cycle counter, interrupt state and the next instruction.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_cpu_state"
+    },
+    {
+      "description": "PPU state as of the CPU's current cycle, where the next instruction starts: position (scanline, dot, frame), registers, decoded PPUCTRL/PPUMASK, scroll and mirroring. At a read or write breakpoint that is after the instruction that made the access; the stop's `ppu` is where the PPU was at the access.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_ppu_state"
+    },
+    {
+      "description": "Emulator status: ROM, engine, paused, frame and cycle counters, last stop reason, debugger/cheat counts, held input, input movie being recorded or played, mapper banks and IRQ counter, and the window's Vulkan device and present mode (display; null when headless).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_status"
+    },
+    {
+      "description": "Instruction trace (nestest format). Pass enable=N to start recording the last N instructions, enable=0 to stop.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "description": "Number of recent lines to return (default 64).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "enable": {
+            "description": "Start tracing the last N instructions (0 stops). Tracing runs the interpreter\ninstruction by instruction, which is slower.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "get_trace"
+    },
+    {
+      "description": "Show the JIT block at an address (default: the PC): guest instructions, worst-case cycles and, if compiled, the generated x86-64 code.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "Guest address of the block (default: the PC).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "jit_block_info"
+    },
+    {
+      "description": "Discard all JIT-compiled code.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "jit_flush"
+    },
+    {
+      "description": "JIT counters (blocks compiled, code bytes, dispatches, links, fastmem faults, ...).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "jit_stats"
+    },
+    {
+      "description": "Load an iNES/NES 2.0 ROM file (mapper 0 NROM, 1 MMC1, 2 UxROM, 3 CNROM, 4 MMC3, MC-ACC or MMC6, 5 MMC5, 7 AxROM, 9 MMC2, 10 MMC4, 13 CPROM, 16 Bandai FCG, 18 Jaleco SS88006, 19 Namco 163, 21/22/23/25 VRC2/VRC4, 24/26 VRC6, 32 Irem G-101, 33 Taito TC0190, 34 BNROM or NINA-001, 37 PAL-ZZ (Super Mario Bros. + Tetris + Nintendo World Cup), 47 NES-QJ (Super Spike V'Ball + Nintendo World Cup), 48 Taito TC0690, 65 Irem H3001, 66 GxROM, 67 Sunsoft-3, 68 Sunsoft-4, 69 Sunsoft FME-7/5A/5B, 70 Bandai 74161/32, 72 Jaleco JF-17, 73 VRC3, 75 VRC1, 76 Namco 108 with 2 KiB CHR banks, 77 Irem LROG017, 78 Irem 74HC161/32, 80 Taito X1-005, 82 Taito X1-017 (in the bank order of mapper 82 images), 85 VRC7, 86 Jaleco JF-13 (without its speech), 87 J87, 88 or 206 Namco 108, 89 Sunsoft-2 on the Sunsoft-3 board, 92 Jaleco JF-19, 93 Sunsoft-2, 94 UN1ROM, 95 Namco 108 with CHR-selected nametables, 97 Irem TAM-S1, 105 NES-EVENT (Nintendo World Championships 1990), 118 TxSROM, 119 TQROM, 140 Jaleco JF-11/JF-14, 152 Bandai 74161/32 with one-screen mirroring, 153 Bandai LZ93D50 with WRAM (Famicom Jump II), 154 Namco 108 with one-screen mirroring, 155 MMC1A, 157 Bandai Datach (barcode cards: swipe_barcode), 159 Bandai LZ93D50 with an X24C01, 180 UxROM with the first bank fixed, 184 Sunsoft-1, 185 CNROM with CHR enable, 207 Taito X1-005 with CHR-selected nametables, 210 Namco 175/340, 552 Taito X1-017) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied.",
+      "inputSchema": {
+        "$defs": {
+          "EngineKind": {
+            "description": "Which engine to use.",
+            "oneOf": [
+              {
+                "const": "interp",
+                "description": "Cycle-exact interpreter.",
+                "type": "string"
+              },
+              {
+                "const": "jit",
+                "description": "JIT compiler (falls back to the interpreter where unsupported).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "engine": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EngineKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "CPU engine for the new ROM (default: keep the current one)."
+          },
+          "path": {
+            "description": "Path of an iNES / NES 2.0 ROM file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "load_rom"
+    },
+    {
+      "description": "Load a machine state saved by save_state (or the F5 hotkey) for the same ROM. A movie being recorded or played stops.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "File path (default: the per-ROM slot also used by the F5/F8 hotkeys).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "load_state"
+    },
+    {
+      "description": "Keep the search candidates matching a comparison against `value` or against the previous snapshot; the current values become the new snapshot.",
+      "inputSchema": {
+        "$defs": {
+          "FilterOp": {
+            "description": "Comparison applied by `memsearch_filter`.",
+            "oneOf": [
+              {
+                "const": "eq",
+                "description": "Equal to `value`.",
+                "type": "string"
+              },
+              {
+                "const": "ne",
+                "description": "Not equal to `value`.",
+                "type": "string"
+              },
+              {
+                "const": "lt",
+                "description": "Less than `value`.",
+                "type": "string"
+              },
+              {
+                "const": "gt",
+                "description": "Greater than `value`.",
+                "type": "string"
+              },
+              {
+                "const": "changed",
+                "description": "Different from the previous snapshot.",
+                "type": "string"
+              },
+              {
+                "const": "unchanged",
+                "description": "Same as the previous snapshot.",
+                "type": "string"
+              },
+              {
+                "const": "increased",
+                "description": "Greater than the previous snapshot.",
+                "type": "string"
+              },
+              {
+                "const": "decreased",
+                "description": "Less than the previous snapshot.",
+                "type": "string"
+              },
+              {
+                "const": "increased_by",
+                "description": "Exactly `value` more than the previous snapshot.",
+                "type": "string"
+              },
+              {
+                "const": "decreased_by",
+                "description": "Exactly `value` less than the previous snapshot.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Candidates to list (default 20).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "op": {
+            "$ref": "#/$defs/FilterOp"
+          },
+          "value": {
+            "description": "Operand for eq/ne/lt/gt/increased_by/decreased_by.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      },
+      "name": "memsearch_filter"
+    },
+    {
+      "description": "List search candidates with their current and previous values.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum number of entries (default 100).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "memsearch_results"
+    },
+    {
+      "description": "Start a value search: snapshot every candidate address (default: CPU RAM plus PRG-RAM). Narrow it with memsearch_filter.",
+      "inputSchema": {
+        "$defs": {
+          "MemSpace": {
+            "description": "Address spaces the debugger can read and write.",
+            "oneOf": [
+              {
+                "const": "cpu",
+                "description": "CPU address space ($0000-$FFFF). Reads never have side effects; writes to RAM/ROM\npatch memory directly, writes to I/O registers are real bus writes.",
+                "type": "string"
+              },
+              {
+                "const": "ppu",
+                "description": "PPU address space ($0000-$3FFF) as the PPU bus sees it, through the mapper: $0000-$1FFF\nis the pattern memory as currently banked (writes to CHR-ROM are ignored), $2000-$3EFF\nthe nametables as the board's mirroring places them, $3F00-$3FFF the palette, repeated\nevery 32 bytes ($3F10, $3F14, $3F18 and $3F1C are the entries at $3F00, $3F04, $3F08\nand $3F0C).",
+                "type": "string"
+              },
+              {
+                "const": "oam",
+                "description": "Sprite memory (256 bytes, addressed 0-255).",
+                "type": "string"
+              },
+              {
+                "const": "palette",
+                "description": "Palette RAM, 32 bytes addressed 0-31: address 0 is $3F00 of the ppu space, mapped as the\nPPU does, so 0x10, 0x14, 0x18 and 0x1C are the entries at 0x00, 0x04, 0x08 and 0x0C, for\nreads and writes alike.",
+                "type": "string"
+              },
+              {
+                "const": "prg_rom",
+                "description": "PRG-ROM image (offsets).",
+                "type": "string"
+              },
+              {
+                "const": "chr",
+                "description": "CHR memory (offsets).",
+                "type": "string"
+              }
+            ]
+          },
+          "ValueType": {
+            "description": "How a searched/watched value is stored.",
+            "oneOf": [
+              {
+                "enum": [
+                  "u8",
+                  "i8",
+                  "i16"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "u16",
+                "description": "Little-endian 16-bit.",
+                "type": "string"
+              },
+              {
+                "const": "bcd",
+                "description": "Two decimal digits in one byte ($42 = 42).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "end": {
+            "description": "Last address (inclusive).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "space": {
+            "$ref": "#/$defs/MemSpace",
+            "default": "cpu",
+            "description": "Address space (default cpu)."
+          },
+          "start": {
+            "description": "First address (default: CPU RAM $0000-$07FF plus PRG-RAM, or the whole space).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "type": {
+            "$ref": "#/$defs/ValueType",
+            "default": "u8",
+            "description": "Value type (default u8)."
+          }
+        },
+        "type": "object"
+      },
+      "name": "memsearch_start"
+    },
+    {
+      "description": "Pause emulation.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "pause"
+    },
+    {
+      "description": "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00; as at $3F10 and the like, $10, $14, $18 and $1C are $00, $04, $08 and $0C.",
+      "inputSchema": {
+        "$defs": {
+          "MemSpace": {
+            "description": "Address spaces the debugger can read and write.",
+            "oneOf": [
+              {
+                "const": "cpu",
+                "description": "CPU address space ($0000-$FFFF). Reads never have side effects; writes to RAM/ROM\npatch memory directly, writes to I/O registers are real bus writes.",
+                "type": "string"
+              },
+              {
+                "const": "ppu",
+                "description": "PPU address space ($0000-$3FFF) as the PPU bus sees it, through the mapper: $0000-$1FFF\nis the pattern memory as currently banked (writes to CHR-ROM are ignored), $2000-$3EFF\nthe nametables as the board's mirroring places them, $3F00-$3FFF the palette, repeated\nevery 32 bytes ($3F10, $3F14, $3F18 and $3F1C are the entries at $3F00, $3F04, $3F08\nand $3F0C).",
+                "type": "string"
+              },
+              {
+                "const": "oam",
+                "description": "Sprite memory (256 bytes, addressed 0-255).",
+                "type": "string"
+              },
+              {
+                "const": "palette",
+                "description": "Palette RAM, 32 bytes addressed 0-31: address 0 is $3F00 of the ppu space, mapped as the\nPPU does, so 0x10, 0x14, 0x18 and 0x1C are the entries at 0x00, 0x04, 0x08 and 0x0C, for\nreads and writes alike.",
+                "type": "string"
+              },
+              {
+                "const": "prg_rom",
+                "description": "PRG-ROM image (offsets).",
+                "type": "string"
+              },
+              {
+                "const": "chr",
+                "description": "CHR memory (offsets).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "length": {
+            "description": "Number of bytes (default 256, at most 4096).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "space": {
+            "$ref": "#/$defs/MemSpace",
+            "default": "cpu",
+            "description": "Address space (default cpu)."
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "type": "object"
+      },
+      "name": "read_memory"
+    },
+    {
+      "description": "Render all four nametables (512x480, mirroring applied) with the current background pattern table and palettes.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "render_nametables"
+    },
+    {
+      "description": "Render both pattern tables ($0000 left, $1000 right) with a palette.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "palette": {
+            "description": "Palette 0-7 to draw with (0-3 background, 4-7 sprites; default 0).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scale": {
+            "description": "Integer upscale factor 1-4 (default 2).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "render_pattern_tables"
+    },
+    {
+      "description": "Press the reset button, or power cycle with hard=true. A movie being recorded stores it; one being played stops.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "hard": {
+            "default": false,
+            "description": "Power cycle instead of pressing the reset button.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "reset"
+    },
+    {
+      "description": "Resume real-time emulation (it pauses again by itself on a breakpoint or CPU jam).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "resume"
+    },
+    {
+      "description": "Pause and run until the PC reaches `pc`, the cycle counter reaches `cycle` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass (default 600, at most 36000; larger values are capped). outcome.stop is \"reached\", \"breakpoint\", \"jammed\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up after `max_frames` frames without reaching the target).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "cycle": {
+            "description": "Stop when the CPU cycle counter reaches this value.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "frame": {
+            "description": "Stop when the PPU frame counter reaches this value.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_frames": {
+            "description": "Give up after this many frames (default 600, at most 36000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pc": {
+            "description": "Stop when the PC reaches this address (before the instruction executes).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "run_until"
+    },
+    {
+      "description": "Save the machine state to a file (default: the per-ROM slot used by F5/F8).",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "File path (default: the per-ROM slot also used by the F5/F8 hotkeys).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "save_state"
+    },
+    {
+      "description": "Screenshot of the last completed frame as a PNG image.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "scale": {
+            "description": "Integer upscale factor 1-4 (default 1).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "screenshot"
+    },
+    {
+      "description": "Set CPU registers (pc, a, x, y, s, p); omitted ones are unchanged.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "p": {
+            "description": "Status register (bit 5 is forced on, bit 4 off).",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "pc": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "s": {
+            "description": "Stack pointer.",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "x": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          },
+          "y": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "set_cpu_registers"
+    },
+    {
+      "description": "Hold controller buttons (combined with the local keyboard/gamepad) for a number of frames, or until changed. Then use step_frame or resume to let the game see them. A movie being recorded records them; one being played ignores them.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "buttons": {
+            "description": "Buttons to hold: a, b, select, start, up, down, left, right. Empty releases all.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "frames": {
+            "description": "Release after this many frames (default: hold until the next set_input).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "Controller 1 or 2 (default 1).",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "buttons"
+        ],
+        "type": "object"
+      },
+      "name": "set_input"
+    },
+    {
+      "description": "Pause and run whole frames (default 1, at most 36000), stopping early on breakpoints or at the end of a movie being played. Held input (set_input) counts down per frame.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "description": "How many (default 1).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "step_frame"
+    },
+    {
+      "description": "Pause and execute instructions one at a time (default 1, at most 1000000), stopping early on breakpoints. Returns the CPU state.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "description": "How many (default 1).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "step_instruction"
+    },
+    {
+      "description": "Swipe a barcode card past the reader of the Bandai Datach (mapper 157). The card reaches the reader when the next frame starts and takes 160,000 CPU cycles (about 5.4 frames) to pass, so the game must be asking for a card then: run frames afterwards. A movie being recorded stores the swipe; one being played stops. get_status shows the card under mapper.barcode once swiped (reading: still passing), and under pending_card until then. Returns the number with its check digit, and the status.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "The card's number: 13 (EAN-13) or 8 (EAN-8) digits, or 12 or 7, to which the check\ndigit is added.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "name": "swipe_barcode"
+    },
+    {
+      "description": "Add a watched value, optionally frozen (rewritten before every frame).",
+      "inputSchema": {
+        "$defs": {
+          "MemSpace": {
+            "description": "Address spaces the debugger can read and write.",
+            "oneOf": [
+              {
+                "const": "cpu",
+                "description": "CPU address space ($0000-$FFFF). Reads never have side effects; writes to RAM/ROM\npatch memory directly, writes to I/O registers are real bus writes.",
+                "type": "string"
+              },
+              {
+                "const": "ppu",
+                "description": "PPU address space ($0000-$3FFF) as the PPU bus sees it, through the mapper: $0000-$1FFF\nis the pattern memory as currently banked (writes to CHR-ROM are ignored), $2000-$3EFF\nthe nametables as the board's mirroring places them, $3F00-$3FFF the palette, repeated\nevery 32 bytes ($3F10, $3F14, $3F18 and $3F1C are the entries at $3F00, $3F04, $3F08\nand $3F0C).",
+                "type": "string"
+              },
+              {
+                "const": "oam",
+                "description": "Sprite memory (256 bytes, addressed 0-255).",
+                "type": "string"
+              },
+              {
+                "const": "palette",
+                "description": "Palette RAM, 32 bytes addressed 0-31: address 0 is $3F00 of the ppu space, mapped as the\nPPU does, so 0x10, 0x14, 0x18 and 0x1C are the entries at 0x00, 0x04, 0x08 and 0x0C, for\nreads and writes alike.",
+                "type": "string"
+              },
+              {
+                "const": "prg_rom",
+                "description": "PRG-ROM image (offsets).",
+                "type": "string"
+              },
+              {
+                "const": "chr",
+                "description": "CHR memory (offsets).",
+                "type": "string"
+              }
+            ]
+          },
+          "ValueType": {
+            "description": "How a searched/watched value is stored.",
+            "oneOf": [
+              {
+                "enum": [
+                  "u8",
+                  "i8",
+                  "i16"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "u16",
+                "description": "Little-endian 16-bit.",
+                "type": "string"
+              },
+              {
+                "const": "bcd",
+                "description": "Two decimal digits in one byte ($42 = 42).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "freeze": {
+            "description": "Keep the value at this number (rewritten before every frame).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "default": "",
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/$defs/MemSpace",
+            "default": "cpu",
+            "description": "Address space (default cpu)."
+          },
+          "type": {
+            "$ref": "#/$defs/ValueType",
+            "default": "u8",
+            "description": "Value type (default u8)."
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "type": "object"
+      },
+      "name": "watch_add"
+    },
+    {
+      "description": "List watched values with their current values.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "watch_list"
+    },
+    {
+      "description": "Remove a watched value.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "name": "watch_remove"
+    },
+    {
+      "description": "Write bytes. cpu space: RAM/PRG-RAM directly, ROM is patched (compiled code is invalidated), I/O registers get real bus writes.",
+      "inputSchema": {
+        "$defs": {
+          "MemSpace": {
+            "description": "Address spaces the debugger can read and write.",
+            "oneOf": [
+              {
+                "const": "cpu",
+                "description": "CPU address space ($0000-$FFFF). Reads never have side effects; writes to RAM/ROM\npatch memory directly, writes to I/O registers are real bus writes.",
+                "type": "string"
+              },
+              {
+                "const": "ppu",
+                "description": "PPU address space ($0000-$3FFF) as the PPU bus sees it, through the mapper: $0000-$1FFF\nis the pattern memory as currently banked (writes to CHR-ROM are ignored), $2000-$3EFF\nthe nametables as the board's mirroring places them, $3F00-$3FFF the palette, repeated\nevery 32 bytes ($3F10, $3F14, $3F18 and $3F1C are the entries at $3F00, $3F04, $3F08\nand $3F0C).",
+                "type": "string"
+              },
+              {
+                "const": "oam",
+                "description": "Sprite memory (256 bytes, addressed 0-255).",
+                "type": "string"
+              },
+              {
+                "const": "palette",
+                "description": "Palette RAM, 32 bytes addressed 0-31: address 0 is $3F00 of the ppu space, mapped as the\nPPU does, so 0x10, 0x14, 0x18 and 0x1C are the entries at 0x00, 0x04, 0x08 and 0x0C, for\nreads and writes alike.",
+                "type": "string"
+              },
+              {
+                "const": "prg_rom",
+                "description": "PRG-ROM image (offsets).",
+                "type": "string"
+              },
+              {
+                "const": "chr",
+                "description": "CHR memory (offsets).",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "address": {
+            "description": "JSON integer (decimal) or hex string such as \"C000\", \"$C000\" or \"0xC000\"",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "data": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "maximum": 255,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "Hex string such as \"A9 00 8D\" or an array of byte values"
+          },
+          "space": {
+            "$ref": "#/$defs/MemSpace",
+            "default": "cpu",
+            "description": "Address space (default cpu)."
+          }
+        },
+        "required": [
+          "address",
+          "data"
+        ],
+        "type": "object"
+      },
+      "name": "write_memory"
+    }
+  ]
+}
+
+> get_status {}
+{"breakpoints":0,"cheats":0,"cpu_cycles":7,"display":null,"engine":"jit","frame":0,"held_input":[],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":null,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":false,"watches":0}
+
+> step_instruction {"count":3}
+{"cpu":{"a":"$00","cycles":13,"flags":"Nv-bdIzc","irq_ready":false,"jammed":false,"next":"TXS","nmi_pending":false,"p":"$A4","pc":"$C008","s":"$FD","x":"$FF","y":"$00"},"outcome":{"stop":"stepped"}}
+
+> get_cpu_state {}
+{"a":"$00","cycles":13,"flags":"Nv-bdIzc","irq_ready":false,"jammed":false,"next":"TXS","nmi_pending":false,"p":"$A4","pc":"$C008","s":"$FD","x":"$FF","y":"$00"}
+
+> step_frame {"count":10}
+{"frame":10,"frames_run":10,"outcome":{"stop":"frame"},"pc":"$C291"}
+
+> get_ppu_state {}
+{"background_pattern":"$0000","base_nametable":"$2000","ctrl":"$80","dot":4,"emphasis":0,"fine_x":0,"frame":10,"grayscale":false,"mask":"$0E","mirroring":"Horizontal","nmi_enabled":true,"oam_addr":"$00","odd_frame":true,"scanline":241,"scroll":{"x":0,"y":0},"show_background":true,"show_sprites":false,"sprite_pattern":"$0000","sprite_size":"8x8","status":"$A0","t":"$0000","v":"$0802","vram_increment":1,"w":false}
+
+> get_apu_state {}
+{"irq":false,"state":{"audio_frame_start":295420,"cycle":295420,"dmc":{"bits_remaining":6,"buffer":0,"buffer_empty":true,"bytes_remaining":0,"current_addr":49152,"irq":false,"irq_enabled":false,"level":0,"looping":false,"period":428,"sample_addr":49152,"sample_len":1,"shift":0,"silence":true,"timer":327},"five_step":true,"frame_cycle":16667,"frame_irq":false,"frame_step":2,"irq_inhibit":true,"last_out":0.25547710061073303,"noise":{"env":{"constant":false,"decay":0,"divider":0,"looping":false,"start":false,"volume":0},"len":{"enabled":false,"halt":false,"value":0},"mode":false,"period":4,"shift":11028,"timer":0},"pending_4017":null,"pulse":[{"duty":0,"env":{"constant":false,"decay":0,"divider":0,"looping":false,"start":false,"volume":0},"len":{"enabled":false,"halt":false,"value":0},"ones_complement":true,"period":0,"step":2,"sweep_divider":0,"sweep_enabled":false,"sweep_negate":false,"sweep_period":0,"sweep_reload":false,"sweep_shift":0,"timer":0},{"duty":0,"env":{"constant":false,"decay":0,"divider":0,"looping":false,"start":false,"volume":0},"len":{"enabled":false,"halt":false,"value":0},"ones_complement":false,"period":0,"step":2,"sweep_divider":0,"sweep_enabled":false,"sweep_negate":false,"sweep_period":0,"sweep_reload":false,"sweep_shift":0,"timer":0}],"region":"Ntsc","sample_rate":48000,"triangle":{"len":{"enabled":false,"halt":false,"value":0},"linear":0,"linear_reload":false,"linear_reload_value":0,"period":0,"step":0,"timer":0}},"status_4015":"$00"}
+
+> set_cpu_registers {"a":"12","p":"$24","x":34}
+{"a":"$12","cycles":295420,"flags":"nv-bdIzc","irq_ready":false,"jammed":false,"next":"BEQ $C28F","nmi_pending":true,"p":"$24","pc":"$C291","s":"$FD","x":"$22","y":"$F2"}
+
+> write_memory {"address":"$0300","data":"DE AD BE EF"}
+wrote 4 bytes at $0300 (Cpu)
+
+> read_memory {"address":"$02F8","length":24}
+02F8: 00 00 00 00 00 00 00 00 DE AD BE EF 00 00 00 00
+0308: 00 00 00 00 00 00 00 00
+
+
+> read_memory {"address":"$3F00","length":32,"space":"ppu"}
+3F00: 0F 06 12 33 33 06 12 33 38 06 12 33 3A 06 12 33
+3F10: 0F 06 12 33 33 06 12 33 38 06 12 33 3A 06 12 33
+
+
+> read_memory {"address":"0","length":16,"space":"prg_rom"}
+0000: 4C F5 C5 60 78 D8 A2 FF 9A AD 02 20 10 FB AD 02
+
+
+> read_memory {"address":"0xFFFF","length":2}
+error
+range exceeds the 65536-byte Cpu space
+
+> disassemble {"count":4}
+>C291  F0 FC     BEQ $C28F
+ C293  60        RTS
+ C294  A9 00     LDA #$00
+ C296  8D 05 20  STA $2005
+
+
+> disassemble {"address":"$0300","count":2}
+ 0300  DE AD BE  DEC $BEAD,X
+ 0303  EF 00 00 *ISB $0000
+
+
+> memsearch_start {}
+{"candidates":10240,"space":"cpu","type":"u8"}
+
+> memsearch_filter {"op":"eq","value":222}
+{"candidates":1,"results":[{"addr":"$0300","previous":222,"value":222}]}
+
+> memsearch_results {"limit":5}
+{"candidates":1,"results":[{"addr":"$0300","previous":222,"value":222}]}
+
+> memsearch_start {"end":"$0307","start":"$0300","type":"u16"}
+{"candidates":7,"space":"cpu","type":"u16"}
+
+> write_memory {"address":"$0300","data":"00 01"}
+wrote 2 bytes at $0300 (Cpu)
+
+> memsearch_filter {"op":"changed"}
+{"candidates":2,"results":[{"addr":"$0300","previous":256,"value":256},{"addr":"$0301","previous":48641,"value":48641}]}
+
+> memsearch_results {}
+{"candidates":2,"results":[{"addr":"$0300","previous":256,"value":256},{"addr":"$0301","previous":48641,"value":48641}]}
+
+> watch_add {"address":"$0300","label":"w","type":"u16"}
+{"id":1,"watches":[{"addr":"$0300","freeze":null,"id":1,"label":"w","space":"cpu","type":"u16","value":256}]}
+
+> watch_add {"address":"$0302","freeze":7}
+{"id":2,"watches":[{"addr":"$0300","freeze":null,"id":1,"label":"w","space":"cpu","type":"u16","value":256},{"addr":"$0302","freeze":7,"id":2,"label":"","space":"cpu","type":"u8","value":190}]}
+
+> watch_list {}
+[{"addr":"$0300","freeze":null,"id":1,"label":"w","space":"cpu","type":"u16","value":256},{"addr":"$0302","freeze":7,"id":2,"label":"","space":"cpu","type":"u8","value":190}]
+
+> step_frame {}
+{"frame":11,"frames_run":1,"outcome":{"stop":"frame"},"pc":"$C5AF"}
+
+> watch_remove {"id":1}
+[{"addr":"$0302","freeze":7,"id":2,"label":"","space":"cpu","type":"u8","value":7}]
+
+> watch_list {}
+[{"addr":"$0302","freeze":7,"id":2,"label":"","space":"cpu","type":"u8","value":7}]
+
+> breakpoint_add {"address":"$0300","end":"$0301","kind":"write"}
+{"breakpoints":[{"condition":null,"enabled":true,"end":"$0301","hits":0,"id":1,"kind":"write","start":"$0300"}],"id":1}
+
+> breakpoint_add {"address":"$C000","condition":"a == 1 && x > 2","kind":"exec"}
+{"breakpoints":[{"condition":null,"enabled":true,"end":"$0301","hits":0,"id":1,"kind":"write","start":"$0300"},{"condition":"a == 1 && x > 2","enabled":true,"end":"$C000","hits":0,"id":2,"kind":"exec","start":"$C000"}],"id":2}
+
+> breakpoint_list {}
+[{"condition":null,"enabled":true,"end":"$0301","hits":0,"id":1,"kind":"write","start":"$0300"},{"condition":"a == 1 && x > 2","enabled":true,"end":"$C000","hits":0,"id":2,"kind":"exec","start":"$C000"}]
+
+> write_memory {"address":"$C000","data":"8D 00 03"}
+wrote 3 bytes at $C000 (Cpu)
+
+> set_cpu_registers {"pc":"C000"}
+{"a":"$07","cycles":325208,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"STA $0300","nmi_pending":false,"p":"$27","pc":"$C000","s":"$FA","x":"$00","y":"$F2"}
+
+> step_frame {"count":2}
+{"frame":11,"frames_run":1,"outcome":{"addr":"$0300","breakpoint":1,"kind":"write","pc":"$C003","ppu":{"dot":37,"frame":11,"scanline":241},"stop":"breakpoint","value":"$07"},"pc":"$C003"}
+
+> breakpoint_remove {"id":1}
+[{"condition":"a == 1 && x > 2","enabled":true,"end":"$C000","hits":0,"id":2,"kind":"exec","start":"$C000"}]
+
+> breakpoint_remove {"id":2}
+[]
+
+> breakpoint_list {}
+[]
+
+> run_until {"pc":"$C003"}
+{"cpu":{"a":"$07","cycles":325212,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"RTS","nmi_pending":false,"p":"$27","pc":"$C003","s":"$FA","x":"$00","y":"$F2"},"frame":11,"outcome":{"stop":"reached"}}
+
+> run_until {"frame":20}
+{"cpu":{"a":"$0A","cycles":474103,"flags":"nv-bdIZc","irq_ready":false,"jammed":true,"next":"SAX ($FE,X)","nmi_pending":false,"p":"$26","pc":"$01C8","s":"$C4","x":"$4D","y":"$00"},"frame":16,"outcome":{"stop":"jammed"}}
+
+> run_until {"frame":2,"pc":1}
+error
+give at most one of pc, cycle, frame
+
+> get_trace {"enable":16}
+tracing is on; no instructions recorded yet
+
+> step_instruction {"count":5}
+{"cpu":{"a":"$0A","cycles":474104,"flags":"nv-bdIZc","irq_ready":false,"jammed":true,"next":"SAX ($FE,X)","nmi_pending":false,"p":"$26","pc":"$01C8","s":"$C4","x":"$4D","y":"$00"},"outcome":{"stop":"jammed"}}
+
+> get_trace {"count":5}
+01C8  83 FE    *SAX ($FE,X) @ 4B = 0000 = 2A    A:0A X:4D Y:00 P:26 SP:C4 PPU:241,  4 CYC:474103
+
+> set_input {"buttons":["a","start"],"frames":2}
+[{"buttons":["a","start"],"frames_left":2,"port":1}]
+
+> set_input {"buttons":["jump"]}
+error
+unknown button 'jump'
+
+> screenshot {}
+image "image/png" 5200 bytes, hash f2cebb9948d00839
+frame 16
+
+> screenshot {"scale":2}
+image "image/png" 8328 bytes, hash 980e38fcdb868cfd
+frame 16
+
+> render_nametables {}
+image "image/png" 8884 bytes, hash 8f326b61c97d1d61
+scroll {"x":0,"y":0} mirroring "Horizontal"
+
+> render_pattern_tables {"palette":1}
+image "image/png" 4104 bytes, hash 9e15cff71eab8ffe
+pattern tables, palette 1
+
+> save_state {"path":"<data>/golden.okst"}
+{"bytes":84081,"path":"<data>/golden.okst"}
+
+> step_frame {"count":3}
+{"frame":16,"frames_run":1,"outcome":{"stop":"jammed"},"pc":"$01C8"}
+
+> load_state {"path":"<data>/golden.okst"}
+{"breakpoints":0,"cheats":0,"cpu_cycles":474104,"display":null,"engine":"jit","frame":16,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$01C8","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+
+> get_status {}
+{"breakpoints":0,"cheats":0,"cpu_cycles":474104,"display":null,"engine":"jit","frame":16,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$01C8","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+
+> cheat_add {"code":"0300:42","description":"freeze"}
+{"addr":"$0300","code":"0300:42","compare":null,"description":"freeze","effect":"freeze","enabled":true,"id":3,"value":"$42"}
+
+> cheat_add {"code":"0301:00:05"}
+{"addr":"$0301","code":"0301:00:05","compare":"$00","description":"","effect":"freeze","enabled":true,"id":4,"value":"$05"}
+
+> cheat_add {"code":"SXIOPO"}
+{"addr":"$91D9","code":"SXIOPO","compare":null,"description":"","effect":"rom_patch","enabled":true,"id":5,"value":"$AD"}
+
+> cheat_add {"code":"nonsense"}
+{"addr":"$DFF8","code":"NONSENSE","compare":"$8D","description":"","effect":"rom_patch","enabled":true,"id":6,"value":"$9F"}
+
+> cheat_toggle {"enabled":false,"id":3}
+[{"addr":"$0300","code":"0300:42","compare":null,"description":"freeze","effect":"freeze","enabled":false,"id":3,"value":"$42"},{"addr":"$0301","code":"0301:00:05","compare":"$00","description":"","effect":"freeze","enabled":true,"id":4,"value":"$05"},{"addr":"$91D9","code":"SXIOPO","compare":null,"description":"","effect":"rom_patch","enabled":true,"id":5,"value":"$AD"},{"addr":"$DFF8","code":"NONSENSE","compare":"$8D","description":"","effect":"rom_patch","enabled":true,"id":6,"value":"$9F"}]
+
+> cheat_list {}
+[{"addr":"$0300","code":"0300:42","compare":null,"description":"freeze","effect":"freeze","enabled":false,"id":3,"value":"$42"},{"addr":"$0301","code":"0301:00:05","compare":"$00","description":"","effect":"freeze","enabled":true,"id":4,"value":"$05"},{"addr":"$91D9","code":"SXIOPO","compare":null,"description":"","effect":"rom_patch","enabled":true,"id":5,"value":"$AD"},{"addr":"$DFF8","code":"NONSENSE","compare":"$8D","description":"","effect":"rom_patch","enabled":true,"id":6,"value":"$9F"}]
+
+> cheat_remove {"id":4}
+[{"addr":"$0300","code":"0300:42","compare":null,"description":"freeze","effect":"freeze","enabled":false,"id":3,"value":"$42"},{"addr":"$91D9","code":"SXIOPO","compare":null,"description":"","effect":"rom_patch","enabled":true,"id":5,"value":"$AD"},{"addr":"$DFF8","code":"NONSENSE","compare":"$8D","description":"","effect":"rom_patch","enabled":true,"id":6,"value":"$9F"}]
+
+> cheat_list {}
+[{"addr":"$0300","code":"0300:42","compare":null,"description":"freeze","effect":"freeze","enabled":false,"id":3,"value":"$42"},{"addr":"$91D9","code":"SXIOPO","compare":null,"description":"","effect":"rom_patch","enabled":true,"id":5,"value":"$AD"},{"addr":"$DFF8","code":"NONSENSE","compare":"$8D","description":"","effect":"rom_patch","enabled":true,"id":6,"value":"$9F"}]
+
+> swipe_barcode {"code":"4006381333931"}
+error
+the board has no barcode reader (only the Datach, mapper 157, has one)
+
+> jit_stats {}
+{"blocks_compiled":147,"code_bytes":35669,"dispatches":6094,"engine":"jit","fastmem_faults":1,"flushes":2,"interpreted_instructions":52003,"links":55,"self_modified":2}
+
+> jit_block_info {}
+block $01C8: 1 instructions, max 6 cycles, self-checking (writable memory)
+01C8  83 FE     SAX ($FE,X)  ; Fastmem
+
+not compiled yet (run the code first)
+
+> jit_flush {}
+compiled code discarded
+
+> reset {}
+{"breakpoints":0,"cheats":3,"cpu_cycles":474111,"display":null,"engine":"jit","frame":16,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+
+> reset {"hard":true}
+{"breakpoints":0,"cheats":3,"cpu_cycles":7,"display":null,"engine":"jit","frame":0,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+
+> pause {}
+{"breakpoints":0,"cheats":3,"cpu_cycles":7,"display":null,"engine":"jit","frame":0,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+
+> load_rom {"path":"/nonexistent.nes"}
+error
+cannot load /nonexistent.nes: No such file or directory (os error 2)
+
+> load_rom {"engine":"interp","path":"<rom>"}
+{"breakpoints":0,"cartridge":{"cheats_loaded":3,"chr_bytes":8192,"mapper":"0 (NROM)","mirroring":"Horizontal","prg_rom_bytes":16384},"cheats":3,"cpu_cycles":7,"display":null,"engine":"interpreter","frame":0,"held_input":[],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":null,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":false,"watches":0}
+
+> get_status {}
+{"breakpoints":0,"cheats":3,"cpu_cycles":7,"display":null,"engine":"interpreter","frame":0,"held_input":[],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":null,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":false,"watches":0}

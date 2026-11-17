@@ -262,6 +262,149 @@ fn stdio_session() {
     c.finish();
 }
 
+/// The transcript of a session that calls every tool, compared with `golden/okfc_mcp.txt`:
+/// the tool list with its schemas and every reply, whole. Images are given by a hash of their
+/// data, and what changes from run to run (the data directory, JIT host addresses) is masked.
+/// `OK_EMU_BLESS=1` writes the file anew.
+#[test]
+fn replies_match_the_golden_transcript() {
+    if !rom_available() {
+        return;
+    }
+    let data = TempDir::new("mcp-golden");
+    let mut c = Client::spawn(&data);
+    initialize(&mut c);
+    let mut out = String::new();
+    let list = c.request("tools/list", json!({}));
+    out.push_str(&serde_json::to_string_pretty(&list["result"]).unwrap());
+    out.push('\n');
+    let state = data.0.join("golden.okst");
+    let state = state.to_str().unwrap();
+    let calls: &[(&str, Value)] = &[
+        ("get_status", json!({})),
+        ("step_instruction", json!({ "count": 3 })),
+        ("get_cpu_state", json!({})),
+        ("step_frame", json!({ "count": 10 })),
+        ("get_ppu_state", json!({})),
+        ("get_apu_state", json!({})),
+        ("set_cpu_registers", json!({ "a": "12", "x": 34, "p": "$24" })),
+        ("write_memory", json!({ "address": "$0300", "data": "DE AD BE EF" })),
+        ("read_memory", json!({ "address": "$02F8", "length": 24 })),
+        ("read_memory", json!({ "space": "ppu", "address": "$3F00", "length": 32 })),
+        ("read_memory", json!({ "space": "prg_rom", "address": "0", "length": 16 })),
+        ("read_memory", json!({ "address": "0xFFFF", "length": 2 })),
+        ("disassemble", json!({ "count": 4 })),
+        ("disassemble", json!({ "address": "$0300", "count": 2 })),
+        ("memsearch_start", json!({})),
+        ("memsearch_filter", json!({ "op": "eq", "value": 0xDE })),
+        ("memsearch_results", json!({ "limit": 5 })),
+        ("memsearch_start", json!({ "type": "u16", "start": "$0300", "end": "$0307" })),
+        ("write_memory", json!({ "address": "$0300", "data": "00 01" })),
+        ("memsearch_filter", json!({ "op": "changed" })),
+        ("memsearch_results", json!({})),
+        ("watch_add", json!({ "address": "$0300", "label": "w", "type": "u16" })),
+        ("watch_add", json!({ "address": "$0302", "freeze": 7 })),
+        ("watch_list", json!({})),
+        ("step_frame", json!({})),
+        ("watch_remove", json!({ "id": 1 })),
+        ("watch_list", json!({})),
+        ("breakpoint_add", json!({ "kind": "write", "address": "$0300", "end": "$0301" })),
+        ("breakpoint_add", json!({ "kind": "exec", "address": "$C000", "condition": "a == 1 && x > 2" })),
+        ("breakpoint_list", json!({})),
+        ("write_memory", json!({ "address": "$C000", "data": "8D 00 03" })),
+        ("set_cpu_registers", json!({ "pc": "C000" })),
+        ("step_frame", json!({ "count": 2 })),
+        ("breakpoint_remove", json!({ "id": 1 })),
+        ("breakpoint_remove", json!({ "id": 2 })),
+        ("breakpoint_list", json!({})),
+        ("run_until", json!({ "pc": "$C003" })),
+        ("run_until", json!({ "frame": 20 })),
+        ("run_until", json!({ "pc": 1, "frame": 2 })),
+        ("get_trace", json!({ "enable": 16 })),
+        ("step_instruction", json!({ "count": 5 })),
+        ("get_trace", json!({ "count": 5 })),
+        ("set_input", json!({ "buttons": ["a", "start"], "frames": 2 })),
+        ("set_input", json!({ "buttons": ["jump"] })),
+        ("screenshot", json!({})),
+        ("screenshot", json!({ "scale": 2 })),
+        ("render_nametables", json!({})),
+        ("render_pattern_tables", json!({ "palette": 1 })),
+        ("save_state", json!({ "path": state })),
+        ("step_frame", json!({ "count": 3 })),
+        ("load_state", json!({ "path": state })),
+        ("get_status", json!({})),
+        ("cheat_add", json!({ "code": "0300:42", "description": "freeze" })),
+        ("cheat_add", json!({ "code": "0301:00:05" })),
+        ("cheat_add", json!({ "code": "SXIOPO" })),
+        ("cheat_add", json!({ "code": "nonsense" })),
+        ("cheat_toggle", json!({ "id": 3, "enabled": false })),
+        ("cheat_list", json!({})),
+        ("cheat_remove", json!({ "id": 4 })),
+        ("cheat_list", json!({})),
+        ("swipe_barcode", json!({ "code": "4006381333931" })),
+        ("jit_stats", json!({})),
+        ("jit_block_info", json!({})),
+        ("jit_flush", json!({})),
+        ("reset", json!({})),
+        ("reset", json!({ "hard": true })),
+        ("pause", json!({})),
+        ("load_rom", json!({ "path": "/nonexistent.nes" })),
+        ("load_rom", json!({ "path": ROM, "engine": "interp" })),
+        ("get_status", json!({})),
+    ];
+    for (name, args) in calls {
+        let (err, content) = c.call(name, args.clone());
+        out.push_str(&format!("\n> {name} {args}\n"));
+        if err {
+            out.push_str("error\n");
+        }
+        for block in content {
+            match block["type"].as_str() {
+                Some("image") => {
+                    let data = block["data"].as_str().unwrap_or_default();
+                    let hash = data
+                        .bytes()
+                        .fold(0xCBF2_9CE4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
+                    out.push_str(&format!("image {} {} bytes, hash {hash:016x}\n", block["mimeType"], data.len()));
+                }
+                _ => {
+                    out.push_str(block["text"].as_str().unwrap_or_default());
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    c.finish();
+
+    let out = out.replace(data.0.to_str().unwrap(), "<data>").replace(ROM, "<rom>");
+    // Where the JIT's code lies in the host's memory.
+    let out = match out.find("host code at ") {
+        Some(at) => {
+            let end = out[at..].find("\n\n>").map_or(out.len(), |e| at + e);
+            format!("{}host code ...{}", &out[..at], &out[end..])
+        }
+        None => out,
+    };
+    let golden = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/okfc_mcp.txt"));
+    if std::env::var_os("OK_EMU_BLESS").is_some() {
+        std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
+        std::fs::write(&golden, &out).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&golden).unwrap_or_default();
+    if out != expected {
+        let actual = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("okfc_mcp.txt");
+        std::fs::write(&actual, &out).unwrap();
+        panic!(
+            "the replies differ from {}: see `diff {} {}`, and write the file anew with OK_EMU_BLESS=1 if \
+             the change is meant",
+            golden.display(),
+            golden.display(),
+            actual.display()
+        );
+    }
+}
+
 #[test]
 fn ppu_state_is_as_of_the_cpu_cycle() {
     if !rom_available() {
