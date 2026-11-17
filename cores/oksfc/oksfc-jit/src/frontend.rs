@@ -15,6 +15,8 @@
 //! before them. A block ends after a jump, a call, a return or a branch, and after a REP or
 //! SEP that changes the widths, whose blocks are other blocks.
 
+use oksfc_core::Snes;
+use oksfc_core::arena::Region;
 use oksfc_core::cpu::disasm::{Decoded, Mode as DisasmMode};
 
 /// Instructions in a block, at most.
@@ -336,6 +338,15 @@ pub fn classify(d: &Decoded) -> Option<Kind> {
         "NOP" => Kind::Nop,
         _ => return None,
     })
+}
+
+/// The byte at `addr` as the processor reads it, where it is ROM (patched by cheats or not):
+/// the code that [`decode_block`] takes.
+pub fn code_byte(snes: &Snes, addr: u32) -> Option<u8> {
+    match snes.bus.arena.resolve(addr) {
+        Some((Region::Rom | Region::Patch, _)) => Some(snes.bus.peek(addr)),
+        _ => None,
+    }
 }
 
 /// The block of `key`: its instructions from `key.pc` on, as long as they are compilable and

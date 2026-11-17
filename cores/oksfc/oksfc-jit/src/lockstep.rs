@@ -1,0 +1,133 @@
+//! The JIT against the interpreter, block by block: where `ok-emu lockstep` finds that a frame
+//! differs, this finds the block of compiled code after which the processor's registers, the
+//! clock or the RAM first differ.
+
+use oksfc_core::Snes;
+use oksfc_core::arena::Region;
+use oksfc_core::cpu::Cpu;
+
+use crate::Jit;
+use crate::ctx::ExitReason;
+use crate::frontend::{BlockKey, code_byte, decode_block};
+
+/// What [`run_frame_compared`] finds when nothing differs after any block.
+pub const NOT_FOUND: &str = "no block leaves the registers, the clock or the RAM otherwise than the interpreter; \
+     the difference is in what compiled code does not do itself";
+
+/// Run a frame of `snes` with `jit`, which must not link its blocks
+/// ([`crate::JitConfig::linking`]), and of `reference` with the interpreter, both from the
+/// same state, comparing them after each block run by compiled code and each instruction run
+/// by the interpreter. The error names the first block or instruction after which they differ,
+/// and how.
+pub fn run_frame_compared(reference: &mut Snes, snes: &mut Snes, jit: &mut Jit) -> Result<(), String> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let inner = &mut jit.inner;
+        reference.bus.frame_done = false;
+        let mut before = reference.cpu.clone();
+        inner.drive(snes, |snes, run| {
+            match run {
+                None => reference.step(),
+                Some(_) => {
+                    while reference.bus.clock < snes.bus.clock && !reference.bus.frame_done {
+                        reference.step();
+                    }
+                }
+            }
+            // An instruction that compiled code leaves to the interpreter may have put bytes on
+            // the bus before leaving; the interpreter runs it next, whose first access, the
+            // fetch of its opcode, puts another there.
+            let open_bus = !matches!(run, Some((_, ExitReason::Interpret)));
+            if let Some(found) = differences(reference, snes, open_bus) {
+                let what = match run {
+                    Some((key, reason)) => format!(
+                        "after the compiled block at {:02X}:{:04X} ({}-bit A, {}-bit X and Y):\n  {}",
+                        key.pc >> 16,
+                        key.pc & 0xFFFF,
+                        if key.m8 { 8 } else { 16 },
+                        if key.x8 { 8 } else { 16 },
+                        block_listing(snes, key, snes.cpu.pc24(), reason).join("\n  ")
+                    ),
+                    None => format!("after the interpreter's instruction at {:02X}:{:04X}", before.pb, before.pc),
+                };
+                return Err(format!(
+                    "{what}\nstarting from {}\nthe interpreter, then the JIT, differ in:\n  {}",
+                    registers(&before),
+                    found.join("\n  ")
+                ));
+            }
+            before = snes.cpu.clone();
+            Ok(())
+        })?;
+        reference.bus.sync_apu();
+        Ok(())
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        let _ = (reference, snes, jit);
+        Err("the JIT is not supported on this platform".to_owned())
+    }
+}
+
+/// The registers of `c`, as a trace line shows them.
+fn registers(c: &Cpu) -> String {
+    format!(
+        "{:02X}:{:04X} A:{:04X} X:{:04X} Y:{:04X} S:{:04X} D:{:04X} DB:{:02X} P:{:02X}",
+        c.pb, c.pc, c.a, c.x, c.y, c.s, c.d, c.db, c.p
+    )
+}
+
+/// What differs between `a` and `b` in what compiled code changes: the processor, the clock,
+/// the open bus (if `open_bus`) and the RAM; `None` if nothing.
+fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    if a.cpu != b.cpu {
+        out.push(format!("registers: {} vs {}", registers(&a.cpu), registers(&b.cpu)));
+        if (a.cpu.e, a.cpu.waiting, a.cpu.stopped, a.cpu.pending)
+            != (b.cpu.e, b.cpu.waiting, b.cpu.stopped, b.cpu.pending)
+        {
+            out.push(format!("processor state: {:?} vs {:?}", a.cpu, b.cpu));
+        }
+    }
+    if a.bus.clock != b.bus.clock {
+        out.push(format!("master clock: {} vs {}", a.bus.clock, b.bus.clock));
+    }
+    if open_bus && a.bus.mdr != b.bus.mdr {
+        out.push(format!("open bus: ${:02X} vs ${:02X}", a.bus.mdr, b.bus.mdr));
+    }
+    for (region, name, bank) in [(Region::Wram, "WRAM", 0x7E_0000), (Region::Sram, "SRAM", 0)] {
+        let (x, y) = (a.bus.arena.region(region), b.bus.arena.region(region));
+        if x == y {
+            continue;
+        }
+        let differ: Vec<usize> = (0..x.len()).filter(|&i| x[i] != y[i]).collect();
+        if let Some(&first) = differ.first() {
+            let at = if bank != 0 { format!("${:06X}", bank + first) } else { format!("offset ${first:X}") };
+            out.push(format!(
+                "{name}: {} bytes, the first at {at}: ${:02X} vs ${:02X}",
+                differ.len(),
+                x[first],
+                y[first]
+            ));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The instructions of the block for `key`, as the JIT decodes them, up to the one at `stop`
+/// (where the run went on, for `reason`) if the block has it.
+fn block_listing(snes: &Snes, key: BlockKey, stop: u32, reason: ExitReason) -> Vec<String> {
+    let block = decode_block(key, |addr| code_byte(snes, addr));
+    let ran = block.insns.iter().position(|i| i.pc == stop).unwrap_or(block.insns.len());
+    let mut lines: Vec<String> = block.insns[..ran]
+        .iter()
+        .map(|i| format!("{:02X}:{:04X}  {}", i.pc >> 16, i.pc & 0xFFFF, i.d.text(i.pc)))
+        .collect();
+    let at = format!("{:02X}:{:04X}", stop >> 16, stop & 0xFFFF);
+    lines.push(match reason {
+        ExitReason::Next => format!("(went on at {at})"),
+        ExitReason::Interpret => format!("(left the instruction at {at} to the interpreter)"),
+        ExitReason::Budget => format!("(left the instruction at {at} to the interpreter, before the next event)"),
+    });
+    lines
+}

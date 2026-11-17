@@ -1,5 +1,5 @@
 //! The console's own part of the command line: the options it adds to `run` and `bench`,
-//! and the subcommands `info`, `trace` and `disasm`.
+//! and the subcommands `info`, `trace`, `disasm` and `lockstep`.
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use clap::{FromArgMatches, Subcommand};
 use oksfc_core::Snes;
 use oksfc_core::cart::Region;
 
-use crate::{disasm, load_cart};
+use crate::{disasm, load_cart, lockstep};
 
 /// What runs the S-CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -106,6 +106,24 @@ enum Command {
         #[arg(long)]
         x16: bool,
     },
+    /// Run the JIT and the interpreter side by side and stop at the first frame in which they
+    /// differ, telling in what, and after which block of compiled code.
+    Lockstep {
+        /// SNES ROM image.
+        rom: PathBuf,
+        /// Number of frames to run [default: 3600, or the length of the movie given with
+        /// --play].
+        #[arg(long)]
+        frames: Option<u64>,
+        /// Play an input movie instead of pseudo-random input from power-on: start from its
+        /// state and feed its input, as `run --play` does, to check a stretch of play.
+        #[arg(long, value_name = "FILE")]
+        play: Option<PathBuf>,
+        /// When the consoles differ, write a movie of the run from that frame on, to check it
+        /// again quickly or to examine it with `run --play`.
+        #[arg(long, value_name = "FILE")]
+        save_movie: Option<PathBuf>,
+    },
 }
 
 /// The subcommands, as clap describes them.
@@ -119,6 +137,9 @@ pub fn command(matches: &clap::ArgMatches) -> anyhow::Result<()> {
         Command::Info { rom } => info(&rom),
         Command::Trace { rom, count } => trace(&rom, count),
         Command::Disasm { rom, start, count, m16, x16 } => disasm::run(&rom, start, count, !m16, !x16),
+        Command::Lockstep { rom, frames, play, save_movie } => {
+            lockstep::run(&lockstep::LockstepOptions { rom, play, frames, save_movie })
+        }
     }
 }
 
@@ -179,5 +200,6 @@ mod tests {
         assert!(parses(&["disasm", "game.sfc", "--start", "80:8000", "--m16"]));
         assert!(parses(&["disasm", "game.sfc", "--start", "nmi"]));
         assert!(!parses(&["disasm", "game.sfc", "--start", "1234567"]));
+        assert!(parses(&["lockstep", "game.sfc", "--frames", "60", "--save-movie", "x.okmv"]));
     }
 }

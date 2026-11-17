@@ -32,7 +32,7 @@ The okfc core, in `cores/okfc/`: `okfc-core` (cartridge, CPU, PPU, APU, mappers,
 The oksfc core, in `cores/oksfc/`: `oksfc-core` (cartridge, 65816, S-CPU bus with DMA, PPU,
 S-SMP, arena, save states, watched accesses, ROM patches), `oksfc-emu` (emulator facade as a
 `Machine`, debugger, memory spaces, cheats), `oksfc-jit`, `oksfc-mcp` (MCP tools), `oksfc` (its
-options, its own commands `info`, `trace` and `disasm`, and its part of the window).
+options, its own commands `info`, `trace`, `disasm` and `lockstep`, and its part of the window).
 
 This file is read at the start of every conversation, whatever its task; the tools' options
 and output are in their `--help` and docstrings.
@@ -50,7 +50,7 @@ and output are in their `--help` and docstrings.
   minutes. Like release, it has no overflow checks or debug assertions; plain `cargo test`
   uses dev, which does. Its `--hash` output is the same; it runs games about 10% slower, and
   its speed does not tell release's.
-- Exactness of the fast paths (okfc): `ok-emu lockstep <rom>` runs the JIT, the interpreter and
+- Exactness of the fast paths: `ok-emu lockstep <rom>` runs the JIT, the interpreter and (okfc)
   a PPU stepped dot by dot side by side and stops at the first frame in which they differ. The
   tests of the JIT and the batched PPU only cover small programs. From power-on it feeds
   pseudo-random input; `--play <movie>` checks a stretch of play.

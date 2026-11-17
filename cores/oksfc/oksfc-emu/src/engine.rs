@@ -1,7 +1,7 @@
 //! What runs the S-CPU.
 
 use oksfc_core::Snes;
-use oksfc_jit::{Jit, JitStats};
+use oksfc_jit::{Jit, JitConfig, JitStats};
 
 /// Which engine to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -25,7 +25,7 @@ impl Engine {
     pub fn new(kind: EngineKind) -> Self {
         match kind {
             EngineKind::Interp => Engine::Interp,
-            EngineKind::Jit => match Jit::new() {
+            EngineKind::Jit => match Jit::new(JitConfig::default()) {
                 Ok(jit) => Engine::Jit(Box::new(jit)),
                 Err(e) => {
                     tracing::warn!("cannot start the JIT ({e}); using the interpreter");

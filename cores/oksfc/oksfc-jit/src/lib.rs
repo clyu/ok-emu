@@ -7,6 +7,7 @@
 
 pub mod ctx;
 pub mod frontend;
+pub mod lockstep;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod x64;
@@ -21,6 +22,20 @@ pub enum JitError {
     Unsupported,
     #[error("code memory: {0}")]
     Memory(#[from] std::io::Error),
+}
+
+/// How the JIT runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitConfig {
+    /// Exits jump to the compiled blocks they lead to. Without it every block returns to the
+    /// dispatcher, which [`lockstep`] needs to compare each with the interpreter.
+    pub linking: bool,
+}
+
+impl Default for JitConfig {
+    fn default() -> Self {
+        Self { linking: true }
+    }
 }
 
 /// Counts of the JIT's work.
@@ -67,13 +82,14 @@ impl Jit {
         cfg!(all(target_arch = "x86_64", target_os = "linux"))
     }
 
-    pub fn new() -> Result<Self, JitError> {
+    pub fn new(config: JitConfig) -> Result<Self, JitError> {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         {
-            Ok(Self { inner: x64::X64Jit::new()? })
+            Ok(Self { inner: x64::X64Jit::new(config)? })
         }
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
         {
+            let _ = config;
             Err(JitError::Unsupported)
         }
     }

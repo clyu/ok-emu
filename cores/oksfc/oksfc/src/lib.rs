@@ -8,6 +8,7 @@
 pub mod cli;
 pub mod disasm;
 pub mod input;
+pub mod lockstep;
 pub mod ui;
 pub mod video;
 

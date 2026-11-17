@@ -1239,7 +1239,9 @@ dependencies = [
  "ok-ui",
  "oksfc-core",
  "oksfc-emu",
+ "oksfc-jit",
  "oksfc-mcp",
+ "serde_json",
  "tracing",
 ]
 

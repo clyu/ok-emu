@@ -19,9 +19,11 @@ ok-gfx.workspace = true
 ok-mcp.workspace = true
 oksfc-core.workspace = true
 oksfc-emu.workspace = true
+oksfc-jit.workspace = true
 oksfc-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 
 [lints]

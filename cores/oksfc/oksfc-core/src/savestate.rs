@@ -68,8 +68,22 @@ struct State {
 impl Snes {
     /// The whole console's state.
     pub fn save_state(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512 * 1024);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        postcard::to_extend(&self.machine_state(), out).expect("serializing into a Vec cannot fail")
+    }
+
+    /// The state that [`Snes::save_state`] stores. Serialized in a self-describing format such
+    /// as JSON, it names the fields in which two consoles differ, where the save states only
+    /// show that they do.
+    pub fn state_contents(&self) -> impl Serialize + use<> {
+        self.machine_state()
+    }
+
+    fn machine_state(&self) -> State {
         let b = &self.bus;
-        let state = State {
+        State {
             rom_sha1: self.rom_sha1,
             region: b.timing.region,
             cpu: self.cpu.clone(),
@@ -78,11 +92,7 @@ impl Snes {
             sram: b.arena.region(Region::Sram).to_vec(),
             apu: b.apu.clone(),
             ppu: b.ppu.clone(),
-        };
-        let mut out = Vec::with_capacity(512 * 1024);
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        postcard::to_extend(&state, out).expect("serializing into a Vec cannot fail")
+        }
     }
 
     /// Go back to a state that [`Snes::save_state`] made with the same ROM.

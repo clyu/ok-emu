@@ -82,8 +82,8 @@ controller.
 screen shows, and nothing in the board or the PPU made the screen differ from them. That a
 picture looks like scenery is no evidence. A fault is the first place where what the hardware
 does differs from what the core does; name its file:line, the registers' values and the frame
-and scanline where you saw it. For the NES, `ok-emu lockstep <rom> --play <movie>` says whether
-the JIT, the interpreter and the dot-by-dot PPU agree; if they do, the fault is in logic they
+and scanline where you saw it. `ok-emu lockstep <rom> --play <movie>` says whether the JIT,
+the interpreter and (NES) the dot-by-dot PPU agree; if they do, the fault is in logic they
 share (the board, the PPU model) and not in a fast path.
 
 If you cannot decide, say what you ruled out and which evidence is missing (typically what

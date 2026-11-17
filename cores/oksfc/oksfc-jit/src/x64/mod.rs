@@ -8,13 +8,13 @@ use std::collections::HashMap;
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
-use oksfc_core::arena::{PAGE_SHIFT, Region};
+use oksfc_core::arena::PAGE_SHIFT;
 use oksfc_core::bus::speed;
 use oksfc_core::cpu::flags;
 
 use crate::ctx::{ExitReason, JitCtx};
-use crate::frontend::{BlockKey, decode_block};
-use crate::{JitError, JitStats};
+use crate::frontend::{BlockKey, code_byte, decode_block};
+use crate::{JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, emit_block, emit_globals};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
@@ -50,10 +50,12 @@ pub struct X64Jit {
     speeds: Box<[u8; 0x202]>,
     emitted: Emitted,
     stats: JitStats,
+    /// Exits jump to the blocks they lead to ([`JitConfig::linking`]).
+    linking: bool,
 }
 
 impl X64Jit {
-    pub fn new() -> Result<Self, JitError> {
+    pub fn new(config: JitConfig) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-jit-code", CACHE_SIZE)?;
         let (globals, enter, exit) = emit_globals(code.next_rx());
         let base = code.append(&globals).ok_or(JitError::Unsupported)?;
@@ -79,6 +81,7 @@ impl X64Jit {
             speeds,
             emitted: Emitted::default(),
             stats: JitStats::default(),
+            linking: config.linking,
         })
     }
 
@@ -129,12 +132,7 @@ impl X64Jit {
 
     fn compile(&mut self, snes: &Snes, key: BlockKey) -> Option<Compiled> {
         let bus = &snes.bus;
-        // The code as the processor reads it, where it is ROM (patched by cheats or not).
-        let rom = |addr: u32| match bus.arena.resolve(addr) {
-            Some((Region::Rom | Region::Patch, _)) => Some(bus.peek(addr)),
-            _ => None,
-        };
-        let block = decode_block(key, rom);
+        let block = decode_block(key, |addr| code_byte(snes, addr));
         if block.insns.is_empty() {
             return None;
         }
@@ -158,6 +156,9 @@ impl X64Jit {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
         }
         for link in std::mem::take(&mut self.emitted.links) {
+            if !self.linking {
+                break;
+            }
             let rel32 = offset + link.rel32;
             match self.blocks.get(&link.target) {
                 Some(Some(b)) => {
@@ -183,6 +184,17 @@ impl X64Jit {
 
     /// Run the console until the picture of a frame is done.
     pub fn run_frame(&mut self, snes: &mut Snes) {
+        let Ok(()) = self.drive(snes, |_, _| Ok::<(), std::convert::Infallible>(()));
+    }
+
+    /// [`X64Jit::run_frame`], calling `after` after each instruction of the interpreter (with
+    /// `None`) and each run of compiled code (with its block's key and why it ended), and
+    /// stopping at its first error.
+    pub fn drive<E>(
+        &mut self,
+        snes: &mut Snes,
+        mut after: impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
         snes.bus.frame_done = false;
         let mut interpret = false;
         while !snes.bus.frame_done {
@@ -190,7 +202,9 @@ impl X64Jit {
                 let c = &snes.cpu;
                 let key = BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel };
                 if let Some((entry, _)) = self.block(snes, key) {
-                    match self.run(snes, entry) {
+                    let reason = self.run(snes, entry);
+                    after(snes, Some((key, reason)))?;
+                    match reason {
                         ExitReason::Next => {}
                         ExitReason::Interpret => interpret = true,
                         ExitReason::Budget => {
@@ -202,6 +216,7 @@ impl X64Jit {
                             loop {
                                 snes.step();
                                 self.stats.interpreted += 1;
+                                after(snes, None)?;
                                 if snes.bus.clock >= event || snes.bus.frame_done {
                                     break;
                                 }
@@ -214,8 +229,10 @@ impl X64Jit {
             interpret = false;
             snes.step();
             self.stats.interpreted += 1;
+            after(snes, None)?;
         }
         snes.bus.sync_apu();
+        Ok(())
     }
 
     /// Run the block at `entry` and the state back into the console.

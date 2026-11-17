@@ -92,7 +92,7 @@ unnoticed.
 Record the play and check it, which also gives the caller a movie for `--hash` checks:
 
     "$OK_EMU" run "<rom>" --headless --frames <last> <every --press> --record $OUT/play.okmv
-    "$OK_EMU" lockstep "<rom>" --play $OUT/play.okmv 2>&1 | head -3   # only the NES's core has it
+    "$OK_EMU" lockstep "<rom>" --play $OUT/play.okmv 2>&1 | head -3
 
 Then answer briefly, as the caller reads it in the middle of a larger task:
 - Verdict: looks right, faults seen, or could not tell (and why).

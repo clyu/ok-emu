@@ -5,7 +5,7 @@
 
 use oksfc_core::Snes;
 use oksfc_core::cart::Cartridge;
-use oksfc_jit::Jit;
+use oksfc_jit::{Jit, JitConfig, lockstep};
 
 /// xorshift64*.
 struct Rng(u64);
@@ -279,7 +279,7 @@ fn random_programs_run_alike_on_both_engines() {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new().unwrap();
+        let mut jit = Jit::new(JitConfig::default()).unwrap();
         for frame in 0..8 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
@@ -293,4 +293,27 @@ fn random_programs_run_alike_on_both_engines() {
         compiled += jit.stats().dispatches;
     }
     assert!(compiled > 1000, "compiled code ran {compiled} times");
+}
+
+/// The same programs without links, compared with the interpreter after every block: a
+/// difference that later code would hide still shows.
+#[test]
+fn random_programs_run_alike_block_by_block() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    for seed in 1..=20u64 {
+        let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut interp = Snes::new(&cart, None).unwrap();
+        let mut jitted = Snes::new(&cart, None).unwrap();
+        let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+        for frame in 0..4 {
+            if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+                panic!("seed {seed}, frame {frame}: {detail}");
+            }
+        }
+        assert!(interp.save_state() == jitted.save_state(), "seed {seed}: the consoles differ after their frames");
+        assert_eq!(jit.stats().links, 0);
+    }
 }
