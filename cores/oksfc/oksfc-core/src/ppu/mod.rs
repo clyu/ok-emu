@@ -121,6 +121,9 @@ pub struct Ppu {
     #[serde(with = "words")]
     pub lines: Box<[u16]>,
     pub line_hires: Vec<bool>,
+    /// The dots of the line being drawn that are drawn already, 0-256: a register written in
+    /// the middle of a line draws them before it changes.
+    pub drawn: u16,
     /// The frame being drawn has a hi-res line, is interlaced, and is of the odd field.
     pub frame_hires: bool,
     pub interlace_frame: bool,
@@ -164,6 +167,7 @@ impl Ppu {
             pal,
             lines: vec![0; render::LINE_STRIDE * render::MAX_ROWS].into_boxed_slice(),
             line_hires: vec![false; render::MAX_ROWS],
+            drawn: 0,
             frame_hires: false,
             interlace_frame: false,
             field: false,

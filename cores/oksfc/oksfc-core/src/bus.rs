@@ -34,6 +34,9 @@ pub const HDMA_INIT_AT: u64 = 12;
 /// Master cycle of a line at which the PPU has drawn it and HDMA transfers in the horizontal
 /// blanking.
 pub const HDMA_AT: u64 = 1104;
+/// Master cycle of a line at which the PPU draws its first dot, and the next every 4 cycles
+/// (fullsnes, "SNES Timings": H=22-277 draw picture).
+pub const DRAW_AT: u64 = 88;
 /// Master cycles that a DMA or HDMA run takes before its channels, and each channel more.
 pub const DMA_OVERHEAD: u64 = 8;
 pub const HDMA_OVERHEAD: u64 = 18;
@@ -770,10 +773,28 @@ impl SysBus {
         }
     }
 
+    /// Draw the dots of the line that the PPU has drawn by now. Only the lines of the picture
+    /// are drawn: no horizontal blanking ends the others, so the dots drawn of one would be
+    /// taken for the first dots of line 1 of the next frame.
+    fn draw_to_now(&mut self) {
+        let h = self.clock.saturating_sub(self.line_start);
+        if self.v > 0 && !self.vblank && (DRAW_AT..HDMA_AT).contains(&h) {
+            self.ppu.render_until(self.v, ((h - DRAW_AT) / 4) as u16);
+        }
+    }
+
     /// Write B-bus register $21xx.
     pub fn b_write(&mut self, b: u8, value: u8) {
         match b {
-            0x00..=0x33 => self.ppu.write(b, value, self.vblank),
+            0x00..=0x33 => {
+                // A write that changes how the PPU draws, in the middle of a line: the dots
+                // before it are drawn as they were. Not the memories' ports, which a DMA
+                // writes byte after byte.
+                if !matches!(b, 0x02..=0x04 | 0x15..=0x19 | 0x21 | 0x22) {
+                    self.draw_to_now();
+                }
+                self.ppu.write(b, value, self.vblank);
+            }
             0x40..=0x7F => {
                 self.sync_apu();
                 self.apu.cpu_write(usize::from(b & 3), value);
@@ -1131,6 +1152,51 @@ mod tests {
         assert_eq!(took(&mut bus, 0x00_8000), 8, "banks $00-$7F stay slow");
         assert_eq!(took(&mut bus, 0x7E_0000), 8, "WRAM");
         assert_eq!(took(&mut bus, 0xC0_0000), 6);
+    }
+
+    #[test]
+    fn a_ppu_register_written_in_the_middle_of_a_line_leaves_the_dots_before_it() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // The backdrop, colour 1, at full brightness from line 1, forced blank from dot 100.
+        bus.ppu.r.inidisp = 0x0F;
+        bus.ppu.cgram[0] = 1;
+        while bus.v != 1 {
+            bus.tick(2);
+        }
+        let at = bus.line_start + DRAW_AT + 4 * 100;
+        bus.tick(at - FAST - bus.clock);
+        bus.write(0x00_2100, 0x80);
+        assert_eq!(bus.clock, at);
+        while bus.v == 1 {
+            bus.tick(2);
+        }
+        let (stride, width) = (crate::ppu::render::LINE_STRIDE, crate::ppu::WIDTH);
+        let l = &bus.ppu.lines[stride..stride + width];
+        assert!(l[..100].iter().all(|&c| c == 1), "{l:?}");
+        assert!(l[100..].iter().all(|&c| c == 0), "{l:?}");
+    }
+
+    #[test]
+    fn a_ppu_register_written_in_vblank_leaves_no_dots_drawn_for_the_next_frame() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // The backdrop, colour 1, at full brightness, then colour 2 from the next frame.
+        bus.ppu.r.inidisp = 0x0F;
+        bus.ppu.cgram[0] = 1;
+        while bus.v != 225 {
+            bus.tick(2);
+        }
+        bus.ppu.cgram[0] = 2;
+        // BG1's horizontal scroll, in vblank at the dot where 40 dots would have been drawn.
+        let at = bus.line_start + DRAW_AT + 4 * 40;
+        bus.tick(at - FAST - bus.clock);
+        bus.write(0x00_210D, 0x00);
+        assert_eq!(bus.clock, at);
+        while bus.v != 2 || bus.vblank {
+            bus.tick(2);
+        }
+        let (stride, width) = (crate::ppu::render::LINE_STRIDE, crate::ppu::WIDTH);
+        let l = &bus.ppu.lines[stride..stride + width];
+        assert!(l.iter().all(|&c| c == 2), "{l:?}");
     }
 
     #[test]

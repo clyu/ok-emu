@@ -1,9 +1,10 @@
-//! Drawing the picture a line at a time, as the line's horizontal blanking starts: the BGs of
-//! modes 0-7 (with mosaic) and the sprites, in the priority order of the BG mode, where the
-//! windows do not mask them, on the main screen and the sub screen; colour math of the two,
-//! and for the hi-res modes and pseudo-hires the sub screen's dots between the main screen's in
-//! a line of 512. Lines go into a buffer of 512 × 480, by field in interlaced
-//! frames; as vblank starts, the frame's picture is taken from it at the size the frame needs.
+//! Drawing the picture a line at a time, as the line's horizontal blanking starts, or the
+//! part of it drawn by the time a register changes in the middle of it: the BGs of modes 0-7
+//! (with mosaic) and the sprites, in the priority order of the BG mode, where the windows do
+//! not mask them, on the main screen and the sub screen; colour math of the two, and for the
+//! hi-res modes and pseudo-hires the sub screen's dots between the main screen's in a line of
+//! 512. Lines go into a buffer of 512 × 480, by field in interlaced frames; as vblank starts,
+//! the frame's picture is taken from it at the size the frame needs.
 //!
 //! References: fullsnes ("SNES PPU Video Memory (VRAM)", "SNES PPU Sprites (OBJs)", "SNES PPU
 //! BG Priority", "SNES PPU Offset-per-Tile Mode", "SNES PPU Interlace/Hires", "SNES PPU
@@ -115,15 +116,24 @@ impl Ppu {
         if self.interlace_frame { 2 * usize::from(v) + usize::from(self.field) } else { usize::from(v) }
     }
 
-    /// Draw line `v` (1-239) of the picture as the registers and memories are now.
+    /// Draw line `v` (1-239) of the picture, what is left of it, as the registers and memories
+    /// are now.
     pub fn render_line(&mut self, v: u16) {
-        if usize::from(v) >= HEIGHT {
+        self.render_until(v, WIDTH as u16);
+        self.drawn = 0;
+    }
+
+    /// Draw the dots of line `v` after those drawn already up to dot `x`, as the registers and
+    /// memories are now: a register written in the middle of the line changes the dots from
+    /// the one drawn as it is written on.
+    pub fn render_until(&mut self, v: u16, x: u16) {
+        let (from, to) = (usize::from(self.drawn), usize::from(x).min(WIDTH));
+        if from >= to || usize::from(v) >= HEIGHT {
             return;
         }
-        let row = self.row(v);
+        self.drawn = to as u16;
         if self.forced_blank() {
-            self.lines[row * LINE_STRIDE..(row + 1) * LINE_STRIDE].fill(0);
-            self.line_hires[row] = false;
+            self.put_dots(v, from..to, false, &[0; WIDTH], &[0; WIDTH]);
             return;
         }
         let mode = self.r.bgmode & 7;
@@ -266,20 +276,35 @@ impl Ppu {
                 sub_out[x] = sub_dot(x);
             }
         }
+        self.put_dots(v, from..to, hires, &main_out, &sub_out);
+    }
+
+    /// Put dots `span` of line `v` into the lines drawn, the main screen's, and if `hires`
+    /// the sub screen's between them in a line of 512. A line that turns hi-res in its middle
+    /// has its dots before made pairs, and so do the dots after if it turns back.
+    fn put_dots(&mut self, v: u16, span: std::ops::Range<usize>, hires: bool, main: &[u16; WIDTH], sub: &[u16; WIDTH]) {
+        let row = self.row(v);
         let scale = brightness_table(self.r.inidisp & 0x0F);
         let out = &mut self.lines[row * LINE_STRIDE..(row + 1) * LINE_STRIDE];
-        if hires {
-            for (x, (m, s)) in main_out.iter().zip(&sub_out).enumerate() {
-                out[2 * x] = apply_brightness(*s, &scale);
-                out[2 * x + 1] = apply_brightness(*m, &scale);
-            }
-        } else {
-            for (o, &c) in out.iter_mut().zip(&main_out) {
-                *o = apply_brightness(c, &scale);
+        let before = span.start > 0 && self.line_hires[row];
+        if hires && span.start > 0 && !before {
+            for x in (0..span.start).rev() {
+                out[2 * x + 1] = out[x];
+                out[2 * x] = out[x];
             }
         }
-        self.line_hires[row] = hires;
-        self.frame_hires |= hires;
+        let wide = hires || before;
+        for x in span {
+            let m = apply_brightness(main[x], &scale);
+            if wide {
+                out[2 * x] = if hires { apply_brightness(sub[x], &scale) } else { m };
+                out[2 * x + 1] = m;
+            } else {
+                out[x] = m;
+            }
+        }
+        self.line_hires[row] = wide;
+        self.frame_hires |= wide;
     }
 
     /// The frame ends as vblank starts at line `vblank`: its picture, from the lines drawn
@@ -1092,6 +1117,50 @@ mod tests {
         p.r.mosaic = 0x31;
         p.render_line(1);
         assert_eq!(&line(&p, 1)[..10], [1, 1, 1, 1, 5, 5, 5, 5, 1, 1]);
+    }
+
+    #[test]
+    fn a_register_written_in_the_middle_of_a_line_changes_the_dots_after() {
+        // The backdrop is colour 1, BG1's dots colour 2.
+        let mut p = ppu();
+        p.r.bgmode = 1;
+        p.r.bgsc[0] = 0x10;
+        tile4(&mut p, 0, 0, |_, _| 1);
+        (p.cgram[0], p.cgram[1]) = (1, 2);
+        p.render_until(1, 100);
+        p.r.tm = 0x01;
+        p.render_until(1, 200);
+        p.render_until(1, 150);
+        p.r.inidisp = 0x80;
+        p.render_line(1);
+        let l = line(&p, 1);
+        assert!(l[..100].iter().all(|&c| c == 1), "{l:?}");
+        assert!(l[100..200].iter().all(|&c| c == 2), "{l:?}");
+        assert!(l[200..].iter().all(|&c| c == 0), "forced blank: {l:?}");
+        assert_eq!(p.drawn, 0);
+        assert!(!p.line_hires[1]);
+    }
+
+    #[test]
+    fn a_line_turned_hi_res_in_its_middle_has_its_dots_before_as_pairs() {
+        // BG1, of colour 2, on the sub screen only; the backdrop colour 1.
+        let mut p = ppu();
+        p.r.bgmode = 1;
+        (p.r.ts, p.r.bgsc[0]) = (0x01, 0x10);
+        tile4(&mut p, 0, 0, |_, _| 1);
+        (p.cgram[0], p.cgram[1]) = (1, 2);
+        p.render_until(1, 10);
+        // Pseudo-hires from dot 10: the sub screen's dots before the main screen's.
+        p.r.setini = 0x08;
+        p.render_until(1, 20);
+        // And back: dots of 256 as pairs.
+        p.r.setini = 0;
+        p.render_line(1);
+        assert!(p.line_hires[1] && p.frame_hires);
+        let l = &p.lines[LINE_STRIDE..2 * LINE_STRIDE];
+        assert!(l[..20].iter().all(|&c| c == 1), "{:?}", &l[..40]);
+        assert_eq!(&l[20..24], [2, 1, 2, 1]);
+        assert!(l[40..].iter().all(|&c| c == 1), "{:?}", &l[36..48]);
     }
 
     /// Mode 7 with the field's tile (0, 0) tile 1, whose dot (x, y) is colour 8y + x + 1, and

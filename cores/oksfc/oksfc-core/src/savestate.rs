@@ -19,7 +19,7 @@ use crate::system::Snes;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// What keeps a state from loading.
 #[derive(Debug, Error)]
