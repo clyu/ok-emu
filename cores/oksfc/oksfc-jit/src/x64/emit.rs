@@ -63,13 +63,12 @@ pub struct Env {
     pub exit: usize,
 }
 
-/// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), the
-/// most master cycles it takes, and its exits that can jump to the block they go on in.
+/// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), and
+/// its exits that can jump to the block they go on in.
 #[derive(Debug, Default)]
 pub struct Emitted {
     pub code: Vec<u8>,
     pub sites: Vec<(usize, usize)>,
-    pub max_cycles: u32,
     pub links: Vec<Link>,
 }
 
@@ -141,7 +140,6 @@ struct Em<'a> {
     /// Sites: their offset and the index of their thunk in `cold`.
     sites: Vec<(usize, usize)>,
     links: Vec<Link>,
-    max: u32,
     /// Static master cycles of the instruction being emitted.
     statics: u32,
     /// The instruction's exit that leaves it to the interpreter.
@@ -163,7 +161,6 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         cold: Vec::new(),
         sites: Vec::new(),
         links: Vec::new(),
-        max: 0,
         statics: 0,
         exit: None,
         pc: block.key.pc,
@@ -273,7 +270,6 @@ impl Em<'_> {
             ; add r13, IDLE as i32
             ; no:
         );
-        self.max += IDLE;
     }
 
     /// Add the cycles of `n` accesses to the page of the address in ecx (clobbers edx, r10).
@@ -291,7 +287,6 @@ impl Em<'_> {
         } else {
             self.statics += MEMORY * n;
         }
-        self.max += MEMORY * n;
     }
 
     /// The fastmem access `access` at ecx, with eax the value.
@@ -521,7 +516,6 @@ impl Em<'_> {
                 ; add r13, IDLE as i32
                 ; same:
             );
-            self.max += IDLE;
         }
     }
 
@@ -675,7 +669,6 @@ impl Em<'_> {
     fn end_insn(&mut self) {
         if self.statics > 0 {
             asm!(self.ops ; add r13, self.statics as i32);
-            self.max += self.statics;
             self.statics = 0;
         }
         if let Some(b) = self.mdr.take() {
@@ -1070,7 +1063,6 @@ impl Em<'_> {
         }
         // A cycle more to take it.
         asm!(self.ops ; =>taken ; add r13, IDLE as i32);
-        self.max += IDLE;
         self.exit_to(target);
     }
 
@@ -1197,7 +1189,7 @@ impl Em<'_> {
             })
             .collect();
         let code = self.ops.finalize().expect("blocks assemble");
-        Emitted { code, sites, max_cycles: self.max, links: std::mem::take(&mut self.links) }
+        Emitted { code, sites, links: std::mem::take(&mut self.links) }
     }
 }
 

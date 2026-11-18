@@ -27,13 +27,12 @@ const CACHE_SIZE: usize = 32 << 20;
 /// otherwise be compiled again and again.
 const MAX_RECOMPILES: u32 = 16;
 
-/// A compiled block: its entry, the most master cycles it takes, the pages of its code with
-/// their tags when it was compiled (a page mapped otherwise since makes it stale), and the
-/// exits linked to it (the cache offsets of their jumps' rel32).
+/// A compiled block: its entry, the pages of its code with their tags when it was compiled (a
+/// page mapped otherwise since makes it stale), and the exits linked to it (the cache offsets
+/// of their jumps' rel32).
 #[derive(Debug)]
 struct Compiled {
     entry: usize,
-    max_cycles: u64,
     pages: Vec<(usize, u32)>,
     incoming: Vec<usize>,
 }
@@ -117,19 +116,17 @@ impl X64Jit {
         !(c.e || c.waiting || c.stopped || interrupt || b.dma_due()) && b.io.mul_left == 0 && b.io.div_left == 0
     }
 
-    /// The block for `key`, compiled now if it is new or stale.
-    fn block(&mut self, snes: &Snes, key: BlockKey) -> Option<(usize, u64)> {
+    /// The entry of the block for `key`, compiled now if it is new or stale.
+    fn block(&mut self, snes: &Snes, key: BlockKey) -> Option<usize> {
         let arena = &snes.bus.arena;
         match self.blocks.get(&key) {
             Some(None) => return None,
-            Some(Some(b)) if b.pages.iter().all(|&(p, tag)| arena.tag(p) == tag) => {
-                return Some((b.entry, b.max_cycles));
-            }
+            Some(Some(b)) if b.pages.iter().all(|&(p, tag)| arena.tag(p) == tag) => return Some(b.entry),
             Some(Some(_)) => self.invalidate(key),
             None => {}
         }
         let compiled = self.compile(snes, key);
-        let found = compiled.as_ref().map(|b| (b.entry, b.max_cycles));
+        let found = compiled.as_ref().map(|b| b.entry);
         self.blocks.insert(key, compiled);
         if found.is_some() {
             // The exits that wait for this block go to it now.
@@ -202,12 +199,7 @@ impl X64Jit {
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
-        Some(Compiled {
-            entry: self.code.rx_base() + offset,
-            max_cycles: u64::from(self.emitted.max_cycles),
-            pages,
-            incoming: Vec::new(),
-        })
+        Some(Compiled { entry: self.code.rx_base() + offset, pages, incoming: Vec::new() })
     }
 
     /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block
@@ -240,7 +232,7 @@ impl X64Jit {
             if !interpret && Self::may_enter(snes) {
                 let c = &snes.cpu;
                 let key = BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel };
-                if let Some((entry, _)) = self.block(snes, key) {
+                if let Some(entry) = self.block(snes, key) {
                     let reason = self.run(snes, entry);
                     after(snes, Some((key, reason)))?;
                     match reason {
