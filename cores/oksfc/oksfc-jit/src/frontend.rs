@@ -15,6 +15,9 @@
 //! before them. A block ends after a jump, a call, a return or a branch, and after a REP or
 //! SEP that changes the widths, whose blocks are other blocks.
 //!
+//! A loop that polls one of the S-CPU's registers is not compiled: the dispatcher skips its
+//! iterations ([`poll_loop`]).
+//!
 //! # Code in WRAM
 //!
 //! The program may change code in WRAM, by its stores or by DMA. Compiled code compares the
@@ -203,6 +206,11 @@ impl Insn {
     /// The address of the next instruction: the program counter wraps in its bank.
     pub fn next_pc(&self) -> u32 {
         self.pc & 0xFF_0000 | (self.pc + u32::from(self.d.len)) & 0xFFFF
+    }
+
+    /// Where a branch goes if taken: relative to the next instruction, in the bank.
+    pub fn branch_target(&self) -> u32 {
+        self.pc & 0xFF_0000 | self.next_pc().wrapping_add(self.operand() as u8 as i8 as u32) & 0xFFFF
     }
 }
 
@@ -432,6 +440,87 @@ pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Bl
     Block { key, insns, end, check }
 }
 
+/// A loop that reads a register until its value changes (see [`poll_loop`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollLoop {
+    /// Instructions in an iteration, the read first.
+    pub insns: u8,
+    /// The address read: 24 bits if `long`, else 16 in the data bank.
+    pub addr: u32,
+    pub long: bool,
+}
+
+impl PollLoop {
+    /// The 24-bit address read with the data bank `db`.
+    pub fn addr(&self, db: u8) -> u32 {
+        if self.long { self.addr } else { u32::from(db) << 16 | self.addr }
+    }
+}
+
+/// Instructions in a polling loop, at most.
+const MAX_POLL_INSNS: usize = 4;
+
+/// The polling loop that `block` is, if it is one: in ROM, a read of a byte at an absolute or
+/// long address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
+/// instructions that use only the registers and immediate operands, and a conditional branch
+/// back to the read. Programs wait this way for the NMI flag ($4210), for vblank, hblank or the
+/// automatic controller read to start or end ($4212), some of them for most of a frame.
+///
+/// Once an iteration has left the processor as it was, the next ones do the same as long as
+/// the value read stays the same and reading it changes nothing: the dispatcher runs such an
+/// iteration, then skips those that follow it as far as the bus can tell
+/// ([`oksfc_core::bus::SysBus::poll_steady`]). Compiled, the loop would leave every read to
+/// the interpreter.
+pub fn poll_loop(block: &Block) -> Option<PollLoop> {
+    let (first, rest) = block.insns.split_first()?;
+    let (last, body) = rest.split_last()?;
+    let (mode, byte) = match first.kind {
+        Kind::Alu(Alu::Sta, _) => return None,
+        Kind::Alu(_, Operand::Mem(mode)) | Kind::Bit(Operand::Mem(mode)) => (mode, block.key.m8),
+        Kind::Ldx(Operand::Mem(mode))
+        | Kind::Ldy(Operand::Mem(mode))
+        | Kind::Cpx(Operand::Mem(mode))
+        | Kind::Cpy(Operand::Mem(mode)) => (mode, block.key.x8),
+        _ => return None,
+    };
+    let long = match mode {
+        Mode::Abs => false,
+        Mode::Long => true,
+        _ => return None,
+    };
+    let registers_only = body.iter().all(|i| {
+        matches!(
+            i.kind,
+            Kind::Alu(_, Operand::Imm)
+                | Kind::Ldx(Operand::Imm)
+                | Kind::Ldy(Operand::Imm)
+                | Kind::Cpx(Operand::Imm)
+                | Kind::Cpy(Operand::Imm)
+                | Kind::Bit(Operand::Imm)
+                | Kind::Rmw(_, None)
+                | Kind::Inx
+                | Kind::Iny
+                | Kind::Dex
+                | Kind::Dey
+                | Kind::Transfer(_)
+                | Kind::Xba
+                | Kind::Clc
+                | Kind::Sec
+                | Kind::Cld
+                | Kind::Sed
+                | Kind::Clv
+                | Kind::Nop
+        )
+    });
+    let back = matches!(last.kind, Kind::Branch(c) if c != Cond::Always) && last.branch_target() == block.key.pc;
+    let rom = block.check.is_none();
+    (byte && registers_only && back && rom && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
+        insns: block.insns.len() as u8,
+        addr: first.operand(),
+        long,
+    })
+}
+
 /// The instruction of `kind` ends its block, going on elsewhere.
 fn is_control(kind: Kind) -> bool {
     matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
@@ -501,6 +590,38 @@ mod tests {
         // Code that runs out of ROM.
         let b = block(&[0xA9], false, true);
         assert_eq!((b.insns.len(), b.end), (0, BlockEnd::Interpret(0x80_8000)));
+    }
+
+    #[test]
+    fn polling_loops_read_a_byte_and_branch_back() {
+        let found = |code: &[u8], m8, x8| poll_loop(&block(code, m8, x8)).map(|l| (l.insns, l.addr, l.long));
+        // BIT $4210; BPL.
+        assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], true, true), Some((2, 0x4210, false)));
+        // LDA $004212; LSR; AND #$01; BNE.
+        let code = [0xAF, 0x12, 0x42, 0x00, 0x4A, 0x29, 0x01, 0xD0, 0xF7];
+        assert_eq!(found(&code, true, false), Some((4, 0x00_4212, true)));
+        // LDY $4212; CPY #$40; BCC: with 8-bit index registers only.
+        let code = [0xAC, 0x12, 0x42, 0xC0, 0x40, 0x90, 0xF9];
+        assert_eq!(found(&code, false, true), Some((3, 0x4212, false)));
+        assert_eq!(found(&[0xAC, 0x12, 0x42, 0xC0, 0x40, 0x00, 0x90, 0xF8], true, false), None);
+        // A 16-bit read, which reads two registers.
+        assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], false, true), None);
+        for code in [
+            // BRA, a branch elsewhere.
+            &[0x2C, 0x10, 0x42, 0x80, 0xFB][..],
+            &[0x2C, 0x10, 0x42, 0x10, 0xFC],
+            // An indexed read; a store or another read after it; a store first.
+            &[0x3C, 0x10, 0x42, 0x10, 0xFB],
+            &[0x2C, 0x10, 0x42, 0x85, 0x10, 0x10, 0xF9],
+            &[0x2C, 0x10, 0x42, 0xA5, 0x10, 0x10, 0xF9],
+            &[0x8D, 0x10, 0x42, 0x10, 0xFB],
+            // Five instructions.
+            &[0x2C, 0x10, 0x42, 0xEA, 0xEA, 0xEA, 0x10, 0xF8],
+        ] {
+            assert_eq!(found(code, true, true), None, "{code:02X?}");
+        }
+        // In RAM.
+        assert_eq!(poll_loop(&ram_block(&[0x2C, 0x10, 0x42, 0x10, 0xFB])), None);
     }
 
     #[test]

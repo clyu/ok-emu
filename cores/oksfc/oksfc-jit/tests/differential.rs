@@ -347,3 +347,144 @@ fn random_programs_run_alike_block_by_block() {
         assert_eq!(jit.stats().links, 0);
     }
 }
+
+/// Code at $8000 of a LoROM image, with labels.
+struct Code(Vec<u8>);
+
+impl Code {
+    /// The address of the next byte in bank $00.
+    fn here(&self) -> u16 {
+        0x8000 + self.0.len() as u16
+    }
+
+    fn op(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+
+    /// The branch `op` to `to`.
+    fn branch(&mut self, op: u8, to: u16) {
+        let offset = i32::from(to) - i32::from(self.here()) - 2;
+        self.op(&[op, offset as i8 as u8]);
+    }
+
+    /// A loop of `insns` and the branch `op` back to the first.
+    fn poll(&mut self, insns: &[&[u8]], op: u8) {
+        let start = self.here();
+        for insn in insns {
+            self.op(insn);
+        }
+        self.branch(op, start);
+    }
+}
+
+/// A program that waits in polling loops of $4210, $4211 and $4212 of every form that the
+/// JIT skips, and of some that it does not, while NMIs, the timer's IRQs (taken or not), the
+/// automatic controller read and HDMA come; from ROM in bank $00 and, with MEMSEL set, in
+/// bank $80 every other time.
+fn polling_program() -> Cartridge {
+    const BPL: u8 = 0x10;
+    const BMI: u8 = 0x30;
+    const BVC: u8 = 0x50;
+    const BVS: u8 = 0x70;
+    const BCC: u8 = 0x90;
+    const BCS: u8 = 0xB0;
+    const BNE: u8 = 0xD0;
+    const BEQ: u8 = 0xF0;
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1F00.
+    c.op(&[0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0x00, 0x1F, 0x9A]);
+    // HDMA channel 0 from the table at $00:9000 to $2132; the timer at dot 200 of every line;
+    // MEMSEL.
+    c.op(&[0x9C, 0x00, 0x43, 0xA9, 0x32, 0x8D, 0x01, 0x43, 0xA2, 0x00, 0x90, 0x8E, 0x02, 0x43]);
+    c.op(&[0x9C, 0x04, 0x43, 0xA9, 0x01, 0x8D, 0x0C, 0x42]);
+    c.op(&[0xA9, 200, 0x8D, 0x07, 0x42, 0x9C, 0x08, 0x42, 0xA9, 0x01, 0x8D, 0x0D, 0x42]);
+    let main = c.here();
+    // NMI, the timer's IRQ and the controller read on: the NMI flag, the read's start and
+    // end, vblank's end.
+    c.op(&[0xA9, 0x91, 0x8D, 0x00, 0x42]);
+    c.poll(&[&[0x2C, 0x10, 0x42]], BPL);
+    c.poll(&[&[0xAD, 0x12, 0x42], &[0x4A]], BCC);
+    c.poll(&[&[0xAD, 0x12, 0x42], &[0x4A]], BCS);
+    c.poll(&[&[0x2C, 0x12, 0x42]], BMI);
+    // 16 lines: hblank's end and start, the timer's flag (I is set).
+    c.op(&[0xA2, 0x10, 0x00]);
+    let lines = c.here();
+    c.poll(&[&[0x2C, 0x12, 0x42]], BVS);
+    c.poll(&[&[0x2C, 0x12, 0x42]], BVC);
+    c.poll(&[&[0xAD, 0x11, 0x42]], BPL);
+    c.op(&[0xCA]);
+    c.branch(BNE, lines);
+    // Without NMI: vblank by a long address, the NMI flag, vblank's end; then with 8-bit
+    // index registers, hblank (or vblank) by LDY and CPY.
+    c.op(&[0xA9, 0x11, 0x8D, 0x00, 0x42]);
+    c.poll(&[&[0xAF, 0x12, 0x42, 0x00], &[0x29, 0x80]], BEQ);
+    c.poll(&[&[0xAD, 0x10, 0x42]], BPL);
+    c.poll(&[&[0x2C, 0x12, 0x42]], BMI);
+    c.op(&[0xE2, 0x10]);
+    c.poll(&[&[0xAC, 0x12, 0x42], &[0xC0, 0x40]], BCC);
+    c.op(&[0xC2, 0x10]);
+    // 8 lines with the timer's IRQ taken: hblank's end and start; then 16-bit reads of
+    // $4212, which are compiled.
+    c.op(&[0x58, 0xA2, 0x08, 0x00]);
+    let lines = c.here();
+    c.poll(&[&[0x2C, 0x12, 0x42]], BVS);
+    c.poll(&[&[0x2C, 0x12, 0x42]], BVC);
+    c.op(&[0xCA]);
+    c.branch(BNE, lines);
+    c.op(&[0x78, 0xC2, 0x20]);
+    c.poll(&[&[0xAD, 0x12, 0x42], &[0x29, 0x40, 0x00]], BNE);
+    c.op(&[0xE2, 0x20]);
+    // Around again, in bank $80 every other time.
+    c.op(&[0xE6, 0x10, 0xA5, 0x10, 0x4A]);
+    c.op(&[BCS, 4, 0x5C, main as u8, (main >> 8) as u8, 0x00, 0x5C, main as u8, (main >> 8) as u8, 0x80]);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    // The HDMA table, the NMI handler (RTI), the IRQ handler (which acknowledges it).
+    rom[0x1000..0x1007].copy_from_slice(&[0x10, 0x3F, 0x20, 0x1F, 0x01, 0x5F, 0x00]);
+    rom[0x1100] = 0x40;
+    rom[0x1200..0x1206].copy_from_slice(&[0x48, 0xAD, 0x11, 0x42, 0x68, 0x40]);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT POLL       ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&[0x00, 0x91]);
+    rom[h + 0x2E..h + 0x30].copy_from_slice(&[0x00, 0x92]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn polling_loops_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = polling_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..24 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    let s = jit.stats();
+    assert!(s.skipped > s.interpreted, "{s:?}");
+    assert!(interp.bus.peek(0x10) > 8, "the program went around {} times", interp.bus.peek(0x10));
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..8 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+    assert!(jit.stats().skipped > 0);
+}

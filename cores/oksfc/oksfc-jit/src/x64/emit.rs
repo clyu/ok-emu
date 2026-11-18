@@ -1044,7 +1044,7 @@ impl Em<'_> {
     }
 
     fn branch(&mut self, insn: &Insn, cond: Cond) {
-        let target = insn.pc & 0xFF_0000 | insn.next_pc().wrapping_add(insn.operand() as u8 as i8 as u32) & 0xFFFF;
+        let target = insn.branch_target();
         self.end_insn();
         let taken = self.ops.new_dynamic_label();
         match cond {

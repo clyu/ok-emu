@@ -40,6 +40,9 @@ pub const HDMA_OVERHEAD: u64 = 18;
 pub const DMA_CHANNEL: u64 = 8;
 /// Master cycles of a byte that DMA moves.
 pub const DMA_BYTE: u64 = 8;
+/// Master cycles of a line at which $4212's hblank flag clears (dot 1) and sets (dot 274).
+pub const HBLANK_END: u64 = 4;
+pub const HBLANK_START: u64 = 1096;
 
 /// What a save state keeps of the bus but its memories, the S-SMP and the PPU.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +70,13 @@ pub struct BusState {
     poll_irq: bool,
     /// The events to come, as in [`SysBus`].
     events: [u64; 9],
+}
+
+/// What [`SysBus::poll_mark`] compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollMark {
+    mdr: u8,
+    flags: [bool; 4],
 }
 
 /// The bus and everything on it but the processor.
@@ -505,10 +515,38 @@ impl SysBus {
 
     /// $4212: vblank (bit 7), hblank (bit 6) and the automatic controller read (bit 0).
     fn hvbjoy(&self) -> u8 {
-        let h = self.hcycle();
-        // Hblank from dot 274 to dot 1.
-        let hblank = !(4..1096).contains(&h);
+        let hblank = !(HBLANK_END..HBLANK_START).contains(&self.hcycle());
         u8::from(self.vblank) << 7 | u8::from(hblank) << 6 | u8::from(self.io.joy_busy)
+    }
+
+    /// The master cycle up to which reads of `addr` from master cycle `from` on read the same
+    /// and change nothing, if none of them clears a flag and no event comes first: `None` where
+    /// it cannot tell, and for reads that a debugger watches. The JIT skips the polling loops
+    /// that read these registers.
+    ///
+    /// Only events change $4210-$4212, but $4212's hblank flag, which changes at two points of
+    /// each line, and the flags that reading $4210 and $4211 clears. Their bits of open bus are
+    /// the byte on the bus before the read, the same for the same instruction.
+    pub fn poll_steady(&self, addr: u32, from: u64) -> Option<u64> {
+        if self.watch.is_some() || addr & 0x40_0000 != 0 {
+            return None;
+        }
+        match addr & 0xFFFF {
+            0x4210 | 0x4211 => Some(u64::MAX),
+            0x4212 => {
+                let changes = [HBLANK_END, HBLANK_START].map(|h| self.line_start + h);
+                Some(changes.into_iter().find(|&at| at > from).unwrap_or(u64::MAX))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the processor's cycles change on the bus besides the clock, when they come before
+    /// the next event, write nothing and read only memory and the registers of
+    /// [`SysBus::poll_steady`]: the open bus, the flags that reading $4210 and $4211 clears,
+    /// the interrupts polled.
+    pub fn poll_mark(&self) -> PollMark {
+        PollMark { mdr: self.mdr, flags: [self.io.nmi_flag, self.io.irq_flag, self.poll_nmi, self.poll_irq] }
     }
 
     // ------------------------------------------------------------------ the bus

@@ -13,7 +13,7 @@ use oksfc_core::bus::speed;
 use oksfc_core::cpu::flags;
 
 use crate::ctx::{ExitReason, JitCtx};
-use crate::frontend::{BlockKey, code_byte, decode_block};
+use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, emit_block, emit_globals};
 
@@ -37,6 +37,25 @@ struct Compiled {
     incoming: Vec<usize>,
 }
 
+/// What the dispatcher does at a block's key.
+#[derive(Debug)]
+enum Entry {
+    Compiled(Compiled),
+    /// A polling loop in the pages given with their tags, which [`X64Jit::poll`] runs.
+    Poll(PollLoop, Vec<(usize, u32)>),
+    /// The interpreter runs the code.
+    Interpret,
+}
+
+/// What [`X64Jit::block`] found.
+#[derive(Debug, Clone, Copy)]
+enum Dispatch {
+    /// Compiled code, at this entry.
+    Run(usize),
+    Poll(PollLoop),
+    Interpret,
+}
+
 #[derive(Debug)]
 pub struct X64Jit {
     /// First, as fields drop in order: the fault handler must stop matching the cache's range
@@ -47,8 +66,7 @@ pub struct X64Jit {
     enter: EnterFn,
     exit: usize,
     globals_end: usize,
-    /// `None` for code that the interpreter runs.
-    blocks: HashMap<BlockKey, Option<Compiled>>,
+    blocks: HashMap<BlockKey, Entry>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: HashMap<BlockKey, Vec<usize>>,
     /// The times the code of each block in RAM changed.
@@ -116,19 +134,25 @@ impl X64Jit {
         !(c.e || c.waiting || c.stopped || interrupt || b.dma_due()) && b.io.mul_left == 0 && b.io.div_left == 0
     }
 
-    /// The entry of the block for `key`, compiled now if it is new or stale.
-    fn block(&mut self, snes: &Snes, key: BlockKey) -> Option<usize> {
+    /// What to do at `key`: its block is compiled now if it is new or stale.
+    fn block(&mut self, snes: &Snes, key: BlockKey) -> Dispatch {
         let arena = &snes.bus.arena;
+        let fresh = |pages: &[(usize, u32)]| pages.iter().all(|&(p, tag)| arena.tag(p) == tag);
         match self.blocks.get(&key) {
-            Some(None) => return None,
-            Some(Some(b)) if b.pages.iter().all(|&(p, tag)| arena.tag(p) == tag) => return Some(b.entry),
-            Some(Some(_)) => self.invalidate(key),
+            Some(Entry::Interpret) => return Dispatch::Interpret,
+            Some(Entry::Compiled(b)) if fresh(&b.pages) => return Dispatch::Run(b.entry),
+            Some(&Entry::Poll(l, ref pages)) if fresh(pages) => return Dispatch::Poll(l),
+            Some(_) => self.invalidate(key),
             None => {}
         }
-        let compiled = self.compile(snes, key);
-        let found = compiled.as_ref().map(|b| b.entry);
-        self.blocks.insert(key, compiled);
-        if found.is_some() {
+        let entry = self.compile(snes, key);
+        let found = match &entry {
+            Entry::Compiled(b) => Dispatch::Run(b.entry),
+            &Entry::Poll(l, _) => Dispatch::Poll(l),
+            Entry::Interpret => Dispatch::Interpret,
+        };
+        self.blocks.insert(key, entry);
+        if let Dispatch::Run(_) = found {
             // The exits that wait for this block go to it now.
             for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
                 self.link(rel32, key);
@@ -140,7 +164,7 @@ impl X64Jit {
     /// Drop the block of `key`: the exits linked to it go to the dispatcher again, and wait
     /// for the block compiled next for `key`.
     fn invalidate(&mut self, key: BlockKey) {
-        if let Some(Some(b)) = self.blocks.remove(&key) {
+        if let Some(Entry::Compiled(b)) = self.blocks.remove(&key) {
             for &rel32 in &b.incoming {
                 // The jump's own next instruction: the exit to the dispatcher.
                 self.code.patch(rel32, &0i32.to_le_bytes());
@@ -157,15 +181,16 @@ impl X64Jit {
         let times = self.recompiles.entry(key).or_default();
         *times += 1;
         if *times >= MAX_RECOMPILES {
-            self.blocks.insert(key, None);
+            self.blocks.insert(key, Entry::Interpret);
         }
     }
 
-    fn compile(&mut self, snes: &Snes, key: BlockKey) -> Option<Compiled> {
+    /// The block of `key` compiled, or the polling loop it is, or else the interpreter's.
+    fn compile(&mut self, snes: &Snes, key: BlockKey) -> Entry {
         let bus = &snes.bus;
         let block = decode_block(key, |addr| code_byte(snes, addr));
         if block.insns.is_empty() {
-            return None;
+            return Entry::Interpret;
         }
         let mut pages: Vec<(usize, u32)> = Vec::new();
         for insn in &block.insns {
@@ -176,13 +201,17 @@ impl X64Jit {
                 }
             }
         }
+        // A polling loop of a register whose reads the bus forecasts runs in `poll`.
+        if let Some(l) = poll_loop(&block).filter(|l| bus.poll_steady(l.addr(snes.cpu.db), bus.clock).is_some()) {
+            return Entry::Poll(l, pages);
+        }
         let env = Env { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
             self.flush();
         }
         let base = self.code.next_rx();
         self.emitted = emit_block(&block, base, &env);
-        let offset = self.code.append(&self.emitted.code)?;
+        let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret };
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
         }
@@ -192,20 +221,20 @@ impl X64Jit {
             }
             let rel32 = offset + link.rel32;
             match self.blocks.get(&link.target) {
-                Some(Some(_)) => self.link(rel32, link.target),
-                Some(None) => {}
+                Some(Entry::Compiled(_)) => self.link(rel32, link.target),
+                Some(_) => {}
                 None => self.unlinked.entry(link.target).or_default().push(rel32),
             }
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
-        Some(Compiled { entry: self.code.rx_base() + offset, pages, incoming: Vec::new() })
+        Entry::Compiled(Compiled { entry: self.code.rx_base() + offset, pages, incoming: Vec::new() })
     }
 
     /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block
     /// of `target`.
     fn link(&mut self, rel32: usize, target: BlockKey) {
-        let Some(Some(b)) = self.blocks.get_mut(&target) else { return };
+        let Some(Entry::Compiled(b)) = self.blocks.get_mut(&target) else { return };
         b.incoming.push(rel32);
         let from = self.code.rx_base() + rel32 + 4;
         let rel = (b.entry as i64 - from as i64) as i32;
@@ -232,11 +261,19 @@ impl X64Jit {
             if !interpret && Self::may_enter(snes) {
                 let c = &snes.cpu;
                 let key = BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel };
-                if let Some(entry) = self.block(snes, key) {
+                let entry = match self.block(snes, key) {
+                    Dispatch::Run(entry) => Some(entry),
+                    Dispatch::Poll(l) => {
+                        self.poll(snes, key, l, &mut after)?;
+                        continue;
+                    }
+                    Dispatch::Interpret => None,
+                };
+                if let Some(entry) = entry {
                     let reason = self.run(snes, entry);
                     after(snes, Some((key, reason)))?;
                     match reason {
-                        ExitReason::Next => {}
+                        ExitReason::Next | ExitReason::Skipped => {}
                         ExitReason::Interpret => interpret = true,
                         ExitReason::Modified => self.modified(key),
                         ExitReason::Budget => {
@@ -264,6 +301,51 @@ impl X64Jit {
             after(snes, None)?;
         }
         snes.bus.sync_apu();
+        Ok(())
+    }
+
+    /// Run an iteration of the polling loop `l` at `key` in the interpreter, and if it changed
+    /// nothing but the clock, skip the iterations that would follow it alike: those that end
+    /// before the next event, whose reads come before the value read may change
+    /// ([`oksfc_core::bus::SysBus::poll_steady`]). Each skipped iteration takes the time of the
+    /// one that ran, as it meets no event (which could stop the processor) and runs the same
+    /// instructions on the same registers.
+    ///
+    /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
+    /// event can request one; no DMA or multiplication runs, and only a write could start one.
+    /// The loop reads nothing but the register and its own code, and writes nothing
+    /// ([`poll_loop`]), so all that an iteration changes is in the processor's registers and
+    /// [`oksfc_core::bus::SysBus::poll_mark`].
+    fn poll<E>(
+        &mut self,
+        snes: &mut Snes,
+        key: BlockKey,
+        l: PollLoop,
+        after: &mut impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (start, event) = (snes.bus.clock, snes.bus.next_event());
+        let (cpu, mark) = (snes.cpu.clone(), snes.bus.poll_mark());
+        for _ in 0..l.insns {
+            snes.step();
+            self.stats.interpreted += 1;
+            after(snes, None)?;
+            if snes.bus.frame_done {
+                return Ok(());
+            }
+        }
+        let now = snes.bus.clock;
+        // The same again, before the event: the clock would have gone past it with it.
+        if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event {
+            return Ok(());
+        }
+        let Some(steady) = snes.bus.poll_steady(l.addr(snes.cpu.db), start) else { return Ok(()) };
+        let period = now - start;
+        let skip = ((event - 1 - now) / period).min(steady.saturating_sub(now) / period);
+        if skip > 0 {
+            snes.bus.clock += skip * period;
+            self.stats.skipped += skip * u64::from(l.insns);
+            after(snes, Some((key, ExitReason::Skipped)))?;
+        }
         Ok(())
     }
 

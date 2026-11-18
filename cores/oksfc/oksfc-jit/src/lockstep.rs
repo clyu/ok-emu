@@ -41,7 +41,12 @@ pub fn run_frame_compared(reference: &mut Snes, snes: &mut Snes, jit: &mut Jit) 
             if let Some(found) = differences(reference, snes, open_bus) {
                 let what = match run {
                     Some((key, reason)) => format!(
-                        "after the compiled block at {:02X}:{:04X} ({}-bit A, {}-bit X and Y):\n  {}",
+                        "after the {} at {:02X}:{:04X} ({}-bit A, {}-bit X and Y):\n  {}",
+                        if reason == ExitReason::Skipped {
+                            "skipped iterations of the polling loop"
+                        } else {
+                            "compiled block"
+                        },
                         key.pc >> 16,
                         key.pc & 0xFFFF,
                         if key.m8 { 8 } else { 16 },
@@ -129,6 +134,7 @@ fn block_listing(snes: &Snes, key: BlockKey, stop: u32, reason: ExitReason) -> V
         ExitReason::Interpret => format!("(left the instruction at {at} to the interpreter)"),
         ExitReason::Budget => format!("(left the instruction at {at} to the interpreter, before the next event)"),
         ExitReason::Modified => format!("(its code had changed: compiled anew at {at})"),
+        ExitReason::Skipped => format!("(went on at {at} after the iterations)"),
     });
     lines
 }

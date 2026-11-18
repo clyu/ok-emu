@@ -18,6 +18,9 @@ pub enum ExitReason {
     /// The block's code in RAM is no longer what it was compiled from: nothing of it ran, and
     /// it goes on at `exit_pc`, its start, in a block compiled anew.
     Modified = 3,
+    /// Not of compiled code: the dispatcher skipped iterations of the polling loop at the
+    /// block's address ([`crate::frontend::poll_loop`]).
+    Skipped = 4,
 }
 
 /// Guest state and exit information exchanged with generated code (`r14` points here).

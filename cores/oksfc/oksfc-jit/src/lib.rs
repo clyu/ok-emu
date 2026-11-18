@@ -47,6 +47,8 @@ pub struct JitStats {
     pub dispatches: u64,
     /// Instructions the interpreter ran for the JIT.
     pub interpreted: u64,
+    /// Instructions of polling loops skipped ([`frontend::poll_loop`]).
+    pub skipped: u64,
     pub fastmem_faults: u64,
     /// Exits made to jump to the blocks they lead to.
     pub links: u64,
@@ -64,6 +66,7 @@ impl std::ops::Sub for JitStats {
             code_bytes: self.code_bytes - o.code_bytes,
             dispatches: self.dispatches - o.dispatches,
             interpreted: self.interpreted - o.interpreted,
+            skipped: self.skipped - o.skipped,
             fastmem_faults: self.fastmem_faults - o.fastmem_faults,
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,
