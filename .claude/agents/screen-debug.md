@@ -64,8 +64,9 @@ An SNES screen (`.sfc`, `.smc`) is made from VRAM (tilemaps and tiles), CGRAM (c
 (sprites) and the PPU's registers ($2100-$2133), which games often change from line to line
 with HDMA or an IRQ; there is no board mapping. `get_ppu_state` gives the BG mode, each BG's
 tilemap and tile addresses, tile size, scroll and screens; `get_dma_state` the HDMA channels and
-tables; `render_tiles` (with the BG's bits per dot and tile address) and `render_palette` show
-the memories, and `read_memory` reads the vram, cgram and oam spaces. Write breakpoints on
+tables; `render_bg_layer` a BG's whole tilemap (mode 7's field) as the registers set it up,
+`render_tiles` (with the BG's bits per dot and tile address) and `render_palette` the memories,
+and `read_memory` reads the vram, cgram and oam spaces. Write breakpoints on
 $002100-$002133 give the values written and the line (`v`) of each write, DMA's and HDMA's too.
 Addresses are 24 bits, bank first; `ok-emu disasm <rom> --start <addr>` disassembles from the
 file, with the widths of immediate operands from `--m16`/`--x16` and the REP and SEP on the way.

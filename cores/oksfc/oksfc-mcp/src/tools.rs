@@ -834,6 +834,43 @@ impl OksfcServer {
         .await
     }
 
+    #[tool(
+        description = "Render a BG's whole tilemap as the PPU's registers set it up (mode, tilemap and tile addresses, tile size; no offset-per-tile), transparent dots in CGRAM colour 0; in mode 7, the 1024x1024 field (BG1, or BG2 with EXTBG)."
+    )]
+    async fn render_bg_layer(&self, Parameters(p): Parameters<BgLayer>) -> ToolResult {
+        self.raw(move |s| {
+            let k = scale_arg(p.scale, 1)?;
+            if !(1..=4).contains(&p.bg) {
+                return Err(format!("the BGs are 1-4, not {}", p.bg));
+            }
+            let bg = usize::from(p.bg - 1);
+            let emu = s.machine().msg()?;
+            let r = &emu.snes.bus.ppu.r;
+            let mode = r.bgmode & 7;
+            let img = views::bg_layer(&emu.snes, bg).ok_or_else(|| format!("mode {mode} has no BG{}", p.bg))?;
+            let text = if mode == 7 {
+                format!(
+                    "BG{} in mode 7: matrix {:?}, centre ({}, {}), scroll ({}, {}), M7SEL ${:02X}",
+                    p.bg, r.m7, r.m7x, r.m7y, r.m7hofs, r.m7vofs, r.m7sel
+                )
+            } else {
+                let sc = r.bgsc[bg];
+                format!(
+                    "BG{} in mode {mode}: {}x{} tiles at VRAM ${:04X}, tile data at ${:04X}, scroll ({}, {})",
+                    p.bg,
+                    if sc & 1 != 0 { 64 } else { 32 },
+                    if sc & 2 != 0 { 64 } else { 32 },
+                    (u16::from(sc & 0xFC) << 8) & 0x7FFF,
+                    (u16::from(r.nba[bg / 2] >> (4 * (bg & 1)) & 0x0F) << 12) & 0x7FFF,
+                    r.hofs[bg],
+                    r.vofs[bg]
+                )
+            };
+            Ok(tools::png_result(&img.scaled(k).to_png().msg()?, text))
+        })
+        .await
+    }
+
     #[tool(description = "Render CGRAM's 256 colours, 16 to a row (row 8 on: the sprites').")]
     async fn render_palette(&self, Parameters(p): Parameters<Scale>) -> ToolResult {
         self.raw(move |s| {

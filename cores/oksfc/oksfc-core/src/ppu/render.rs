@@ -84,7 +84,7 @@ const OBJ_RANGE: usize = 32;
 const OBJ_TILES: usize = 34;
 
 /// How a BG of a mode is drawn: bits per dot, its first colour in CGRAM.
-fn bg_format(mode: u8, bg: usize) -> Option<(u16, u16)> {
+pub fn bg_format(mode: u8, bg: usize) -> Option<(u16, u16)> {
     Some(match (mode, bg) {
         (0, _) => (2, bg as u16 * 32),
         (1, 0 | 1) | (2, 0 | 1) | (3, 1) | (5, 0) | (6, 0) => (4, 0),
@@ -96,7 +96,7 @@ fn bg_format(mode: u8, bg: usize) -> Option<(u16, u16)> {
 
 /// The colour of a dot of an 8-bit tile in direct colour: the dot's BBGGGRRR and the tile's
 /// palette bits as the low bits of each.
-fn direct_colour(c: u16, palette: u16) -> u16 {
+pub fn direct_colour(c: u16, palette: u16) -> u16 {
     let r = (c & 7) << 2 | (palette & 1) << 1;
     let g = (c >> 3 & 7) << 2 | (palette & 2);
     let b = (c >> 6 & 3) << 3 | (palette & 4);
@@ -629,7 +629,7 @@ impl Ppu {
 /// The word address of the entry of a tilemap at `map` for tile column `tx` and row `ty`: a
 /// tilemap is one to four screens of 32×32 entries, side by side if `wide`, one above
 /// another if `tall`, repeated.
-fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
+pub fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
     let mut addr = map + (ty & 31) * 32 + (tx & 31);
     if wide && tx & 32 != 0 {
         addr += 0x400;

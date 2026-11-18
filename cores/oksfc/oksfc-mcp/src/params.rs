@@ -237,6 +237,15 @@ pub struct Tiles {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct BgLayer {
+    /// The BG: 1-4.
+    pub bg: u8,
+    /// Integer upscale factor 1-4 (default 1).
+    pub scale: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StateFile {
     /// File path (default: the per-ROM slot also used by the F5/F8 hotkeys).
     pub path: Option<String>,

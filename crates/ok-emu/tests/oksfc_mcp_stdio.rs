@@ -176,6 +176,7 @@ fn stdio_session() {
         "set_input",
         "screenshot",
         "render_tiles",
+        "render_bg_layer",
         "render_palette",
         "save_state",
         "load_state",
@@ -232,5 +233,9 @@ fn stdio_session() {
     assert!(!err && tiles.iter().any(|b| b["type"] == "image"), "{tiles:?}");
     let (err, _) = c.call("render_tiles", json!({ "bpp": 3 }));
     assert!(err, "3 bits per dot");
+    let (err, layer) = c.call("render_bg_layer", json!({ "bg": 1 }));
+    assert!(!err && layer.iter().any(|b| b["type"] == "image"), "{layer:?}");
+    let (err, _) = c.call("render_bg_layer", json!({ "bg": 5 }));
+    assert!(err, "BG5");
     c.finish();
 }
