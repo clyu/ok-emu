@@ -170,7 +170,8 @@ impl Ppu {
             }
             let direct = bpp == 8 && self.r.cgwsel & 1 != 0;
             // Mosaic: the BG's line of the first line of the block, its first dot's colour
-            // over the block (in dots of 256), blocks counted from line 1.
+            // over the block (`size` dots of the BG's line: of 256, or of 512 in hi-res), blocks
+            // counted from line 1.
             let size = u16::from(self.r.mosaic >> 4) + 1;
             let mosaic = size > 1 && self.r.mosaic & 1 << bg != 0;
             let v_bg = if mosaic { v - (v - 1) % size } else { v };
@@ -180,7 +181,9 @@ impl Ppu {
                 self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, &mut line);
             }
             if mosaic {
-                let block = usize::from(size) * if true_hires { 2 } else { 1 };
+                // In hi-res a block is `size` dots of the 512, not two of them per unit: the
+                // Mosaic Mode 5 reference picture of the demo set has 16-dot blocks at size 16.
+                let block = usize::from(size);
                 let width = if true_hires { LINE_STRIDE } else { WIDTH };
                 for x in 0..width {
                     line[x] = line[x - x % block];
@@ -1117,6 +1120,28 @@ mod tests {
         p.r.mosaic = 0x31;
         p.render_line(1);
         assert_eq!(&line(&p, 1)[..10], [1, 1, 1, 1, 5, 5, 5, 5, 1, 1]);
+    }
+
+    #[test]
+    fn hi_res_mosaic_blocks_are_counted_in_dots_of_512() {
+        // Mode 5, BG1 on both screens: the picture's row is the BG's line of 512 dots. Its
+        // 16-dot tile is tiles 2 and 3: colours 1-8, then 9.
+        let mut p = ppu();
+        p.r.bgmode = 5;
+        (p.r.tm, p.r.ts) = (0x01, 0x01);
+        p.r.bgsc[0] = 0x10;
+        tile4(&mut p, 0, 2, |_, x| x as u8 + 1);
+        tile4(&mut p, 0, 3, |_, _| 9);
+        p.vram[0x1000] = 2;
+        for c in 1..16 {
+            p.cgram[c] = c as u16;
+        }
+        // Size 4: blocks of 4 dots of the 512, not 8.
+        p.r.mosaic = 0x31;
+        p.render_line(1);
+        p.finish_frame(225);
+        let row = &p.picture().0[512..512 + 16];
+        assert_eq!(row, [1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9, 9, 9, 9, 9, 9]);
     }
 
     #[test]
