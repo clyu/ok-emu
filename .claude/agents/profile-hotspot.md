@@ -57,7 +57,7 @@ base:
   by builds with `--features counters` (and dev builds), which emulate the same but
   run some 0.5% more instructions: count with such a build, time with one without. They are
   documented in `cores/okfc/okfc-core/src/counters.rs` and `JitStats`; for an SNES ROM, bench
-  shows only the master and S-SMP cycles per frame. `ok-emu run <rom> --headless
+  shows the master and S-SMP cycles per frame and oksfc-jit's `JitStats`. `ok-emu run <rom> --headless
   --frames N --screenshot $OUT/fN.png` shows a frame, to name the scene where the time goes.
 - The CPU is a laptop's (Intel i5-10210U, 4 cores of 2 hardware threads) whose clock follows
   load and heat, so seconds mislead: a change that took 33% fewer cycles showed 14% fewer
