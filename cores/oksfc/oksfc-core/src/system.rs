@@ -44,8 +44,13 @@ impl Snes {
         self.bus.pads = pads;
     }
 
-    /// Run one instruction (or take an interrupt, or a cycle while the processor waits).
+    /// Run one instruction (or take an interrupt). A processor that waits for an interrupt
+    /// (WAI) or has stopped (STP) idles up to the cycle in which the next event comes.
     pub fn step(&mut self) {
+        let c = &self.cpu;
+        if c.stopped || c.waiting && c.pending.is_none() {
+            self.bus.skip_idle(c.stopped);
+        }
         self.cpu.step(&mut self.bus);
     }
 
@@ -85,7 +90,7 @@ impl Snes {
     pub fn run_frame(&mut self) {
         self.bus.frame_done = false;
         while !self.bus.frame_done {
-            self.cpu.step(&mut self.bus);
+            self.step();
         }
         self.bus.sync_apu();
     }

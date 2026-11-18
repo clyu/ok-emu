@@ -349,6 +349,25 @@ impl SysBus {
         self.next_event
     }
 
+    /// Go past the idle cycles of a processor that waits for an interrupt, or with `stopped`
+    /// has stopped, that end before the next event, when only an event could change what they
+    /// do: no DMA or HDMA is due, no multiplication or division runs, the interrupts polled
+    /// are those requested, and the waiting processor has none to wake it. They change nothing
+    /// but the clock, a fast cycle each.
+    pub fn skip_idle(&mut self, stopped: bool) {
+        let polled = (self.poll_nmi, self.poll_irq);
+        if self.edge_due
+            || self.io.mul_left > 0
+            || self.io.div_left > 0
+            || polled != (self.io.nmi_pending, self.io.irq_flag)
+            || !stopped && polled != (false, false)
+        {
+            return;
+        }
+        let cycles = self.next_event.saturating_sub(self.clock + 1) / FAST;
+        self.clock += cycles * FAST;
+    }
+
     /// DMA or HDMA waits for the processor's next cycle.
     pub fn dma_due(&self) -> bool {
         self.edge_due

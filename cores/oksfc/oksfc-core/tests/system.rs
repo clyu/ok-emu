@@ -55,6 +55,51 @@ fn the_h_timer_interrupts_every_line() {
     assert_eq!(after - before, 262);
 }
 
+/// A processor that waits (WAI) or has stopped (STP) idles up to the next event at once, and
+/// the console goes on as it would a cycle at a time: with the NMI and the H timer's IRQ
+/// waking it (I is set, so the IRQ is not taken), a multiplication running as it waits, and
+/// the automatic controller read; it stops after 1200 wakes, in its fifth frame. Each wake
+/// adds the H counter's low byte, latched as it wakes, to $0002.
+#[test]
+fn waiting_and_stopped_processors_skip_to_the_next_event() {
+    let code = [
+        0xA9, 200, // LDA #200
+        0x8D, 0x07, 0x42, // STA $4207
+        0xA9, 0x91, // LDA #$91
+        0x8D, 0x00, 0x42, // STA $4200
+        0xA2, 0xB0, 0x04, // LDX #1200
+        // loop:
+        0xA9, 0x12, // LDA #$12
+        0x8D, 0x02, 0x42, // STA $4202
+        0x8D, 0x03, 0x42, // STA $4203
+        0xCB, // WAI
+        0xAD, 0x37, 0x21, // LDA $2137
+        0xAD, 0x3C, 0x21, // LDA $213C
+        0x18, // CLC
+        0x6D, 0x02, 0x00, // ADC $0002
+        0x8D, 0x02, 0x00, // STA $0002
+        0xAD, 0x3C, 0x21, // LDA $213C
+        0xAD, 0x11, 0x42, // LDA $4211
+        0xCA, // DEX
+        0xD0, 0xE1, // BNE loop
+        0xDB, // STP
+    ];
+    let (nmi, irq) = ([0xEE, 0x00, 0x00, 0xAD, 0x10, 0x42, 0x40], [0x40]);
+    let mut skipping = native(&code, &nmi, &irq);
+    let mut stepping = native(&code, &nmi, &irq);
+    for frame in 0..6 {
+        skipping.run_frame();
+        stepping.bus.frame_done = false;
+        while !stepping.bus.frame_done {
+            stepping.cpu.step(&mut stepping.bus);
+        }
+        stepping.bus.sync_apu();
+        assert!(skipping.save_state() == stepping.save_state(), "frame {frame}: {:?}", skipping.cpu);
+        assert_eq!(skipping.cpu.stopped, frame >= 4, "frame {frame}");
+    }
+    assert_eq!(skipping.bus.peek(0x7E_0000), 4, "NMIs taken");
+}
+
 /// A trace line names the instruction about to run and the registers.
 #[test]
 fn trace_lines_show_the_next_instruction() {
