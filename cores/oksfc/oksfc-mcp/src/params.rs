@@ -246,6 +246,13 @@ pub struct BgLayer {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct JitBlock {
+    /// 24-bit address of the block (default: the PC).
+    pub address: Option<Num>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StateFile {
     /// File path (default: the per-ROM slot also used by the F5/F8 hotkeys).
     pub path: Option<String>,

@@ -28,6 +28,7 @@ pub use machine::{SnesShared, Stop};
 pub use memory::{MemSearch, MemSpace, Space, Watch};
 pub use ok_debug::{Candidate, Filter, ValueType};
 pub use ok_run::{DisplayInfo, Held, MovieMode, MovieStatus, Outcome};
+pub use oksfc_jit::{BlockInfo, Dispatched, JitStats};
 pub use session::{Session, SessionExt, Until};
 
 /// What goes wrong.
@@ -120,6 +121,20 @@ impl Emulator {
     /// Switch engines (compiled code is dropped).
     pub fn set_engine(&mut self, kind: EngineKind) {
         self.engine = Engine::new(kind);
+    }
+
+    /// Drop the JIT's compiled code.
+    pub fn flush_code(&mut self) {
+        self.engine.flush();
+    }
+
+    /// What the JIT does with the code at `pc` (24 bits): `None` with the interpreter, or if
+    /// the first instruction there is the interpreter's.
+    pub fn jit_block_info(&self, pc: u32) -> Option<BlockInfo> {
+        match &self.engine {
+            Engine::Jit(jit) => jit.block_info(&self.snes, pc),
+            Engine::Interp => None,
+        }
     }
 
     /// Run until the picture of a frame is done, or a breakpoint stops it.

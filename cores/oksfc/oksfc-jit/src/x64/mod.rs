@@ -14,7 +14,7 @@ use oksfc_core::cpu::flags;
 
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
-use crate::{JitConfig, JitError, JitStats};
+use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, emit_block, emit_globals};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
@@ -33,6 +33,7 @@ const MAX_RECOMPILES: u32 = 16;
 #[derive(Debug)]
 struct Compiled {
     entry: usize,
+    len: usize,
     pages: Vec<(usize, u32)>,
     incoming: Vec<usize>,
 }
@@ -161,6 +162,23 @@ impl X64Jit {
         found
     }
 
+    /// What the dispatcher has for `key`, and the code compiled for it: its address and bytes.
+    pub fn lookup(&self, snes: &Snes, key: BlockKey) -> (Dispatched, Option<(u64, Vec<u8>)>) {
+        let fresh = |pages: &[(usize, u32)]| pages.iter().all(|&(p, tag)| snes.bus.arena.tag(p) == tag);
+        match self.blocks.get(&key) {
+            None => (Dispatched::Nothing, None),
+            Some(Entry::Interpret) => (Dispatched::Interpreter, None),
+            Some(Entry::Poll(_, pages)) if fresh(pages) => (Dispatched::PollLoop, None),
+            Some(Entry::Compiled(b)) if fresh(&b.pages) => {
+                // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the
+                // mapped, readable view of the code cache.
+                let bytes = unsafe { std::slice::from_raw_parts(b.entry as *const u8, b.len) }.to_vec();
+                (Dispatched::Compiled, Some((b.entry as u64, bytes)))
+            }
+            Some(_) => (Dispatched::Stale, None),
+        }
+    }
+
     /// Drop the block of `key`: the exits linked to it go to the dispatcher again, and wait
     /// for the block compiled next for `key`.
     fn invalidate(&mut self, key: BlockKey) {
@@ -228,7 +246,12 @@ impl X64Jit {
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
-        Entry::Compiled(Compiled { entry: self.code.rx_base() + offset, pages, incoming: Vec::new() })
+        Entry::Compiled(Compiled {
+            entry: self.code.rx_base() + offset,
+            len: self.emitted.code.len(),
+            pages,
+            incoming: Vec::new(),
+        })
     }
 
     /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block

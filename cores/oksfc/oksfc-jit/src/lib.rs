@@ -75,6 +75,41 @@ impl std::ops::Sub for JitStats {
     }
 }
 
+/// What the dispatcher has for a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatched {
+    /// Nothing: the code has not run with these widths and MEMSEL.
+    Nothing,
+    Compiled,
+    /// A polling loop, whose iterations it skips ([`frontend::poll_loop`]).
+    PollLoop,
+    /// The interpreter runs it: its code changed too often, or the code cache is full.
+    Interpreter,
+    /// Something whose memory is mapped otherwise since, which it compiles anew.
+    Stale,
+}
+
+/// What the JIT does with the code at an address, for the widths of A, X and Y and MEMSEL now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockInfo {
+    /// The block's instructions, a listing line each, and a last line on where it ends.
+    pub guest: Vec<String>,
+    /// The block is in WRAM: its code compares its bytes on entry.
+    pub self_check: bool,
+    pub dispatched: Dispatched,
+    /// The code compiled for it.
+    pub host: Option<HostCode>,
+}
+
+/// Generated code of a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCode {
+    pub addr: u64,
+    pub bytes: Vec<u8>,
+    /// An instruction a line.
+    pub listing: Vec<String>,
+}
+
 /// The JIT.
 #[derive(Debug)]
 pub struct Jit {
@@ -115,6 +150,44 @@ impl Jit {
     pub fn flush(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.flush();
+    }
+
+    /// The block at `pc` (24 bits) for the widths of A, X and Y and MEMSEL now: `None` if its
+    /// first instruction is the interpreter's.
+    pub fn block_info(&self, snes: &Snes, pc: u32) -> Option<BlockInfo> {
+        use frontend::{BlockEnd, BlockKey, code_byte, decode_block};
+        let key = BlockKey { pc, m8: snes.cpu.m8(), x8: snes.cpu.x8(), memsel: snes.bus.memsel };
+        let block = decode_block(key, |addr| code_byte(snes, addr));
+        if block.insns.is_empty() {
+            return None;
+        }
+        let at = |pc: u32| format!("{:02X}:{:04X}", pc >> 16, pc & 0xFFFF);
+        let mut guest: Vec<String> = block
+            .insns
+            .iter()
+            .map(|i| {
+                let bytes: Vec<String> = (0..u32::from(i.d.len))
+                    .filter_map(|n| code_byte(snes, i.pc & 0xFF_0000 | (i.pc + n) & 0xFFFF))
+                    .map(|b| format!("{:02X}", b.value))
+                    .collect();
+                format!("{}  {:<12} {}", at(i.pc), bytes.join(" "), i.d.text(i.pc))
+            })
+            .collect();
+        guest.push(match block.end {
+            BlockEnd::Control => "(ends with its jump, call, return or branch)".into(),
+            BlockEnd::Next(pc) => format!("(goes on at {} in another block)", at(pc)),
+            BlockEnd::Interpret(pc) => format!("(leaves the instruction at {} to the interpreter)", at(pc)),
+        });
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let (dispatched, host) = {
+            let (dispatched, host) = self.inner.lookup(snes, key);
+            let host =
+                host.map(|(addr, bytes)| HostCode { addr, listing: ok_jit_x64::disassemble(addr, &bytes), bytes });
+            (dispatched, host)
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let (dispatched, host) = (Dispatched::Nothing, None);
+        Some(BlockInfo { guest, self_check: block.check.is_some(), dispatched, host })
     }
 
     pub fn stats(&self) -> JitStats {

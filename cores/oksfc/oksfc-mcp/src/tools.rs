@@ -9,7 +9,7 @@ use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::cpu::flags;
 use oksfc_core::io::buttons;
 use oksfc_emu::machine::parse_buttons as parse_button_list;
-use oksfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, SessionExt, Until, views};
+use oksfc_emu::{CheatEffect, Dispatched, Emulator, Filter, MemSpace, RunOutcome, Session, SessionExt, Until, views};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
@@ -956,6 +956,89 @@ impl OksfcServer {
             let list: Value = emu.cheats().iter().map(cheat_json).collect();
             s.save_cheats().msg()?;
             Ok(list)
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ JIT
+
+    #[tool(
+        description = "JIT counters: blocks compiled, code bytes, dispatches, instructions interpreted and skipped in polling loops, links, fastmem faults, blocks in RAM whose code changed, flushes."
+    )]
+    async fn jit_stats(&self) -> ToolResult {
+        self.emu(|emu| {
+            let Some(st) = emu.engine().stats() else {
+                return Ok(json!({ "engine": emu.engine().name() }));
+            };
+            Ok(json!({
+                "engine": emu.engine().name(),
+                "blocks_compiled": st.blocks_compiled,
+                "code_bytes": st.code_bytes,
+                "dispatches": st.dispatches,
+                "interpreted_instructions": st.interpreted,
+                "skipped_instructions": st.skipped,
+                "links": st.links,
+                "fastmem_faults": st.fastmem_faults,
+                "self_modified": st.self_modified,
+                "flushes": st.flushes,
+            }))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Show the JIT's block at a 24-bit address (default: the PC), for the widths of A, X and Y and MEMSEL now: its 65816 instructions, where it ends, whether it is compiled, a polling loop the dispatcher skips, or left to the interpreter, and the x86-64 code compiled for it."
+    )]
+    async fn jit_block_info(&self, Parameters(p): Parameters<JitBlock>) -> ToolResult {
+        self.emu(move |emu| {
+            let pc = match p.address {
+                Some(a) => a.u32()? & 0xFF_FFFF,
+                None => emu.snes.cpu.pc24(),
+            };
+            if emu.engine().stats().is_none() {
+                return Err("the interpreter is running; load the ROM with engine=jit".into());
+            }
+            let info = emu
+                .jit_block_info(pc)
+                .ok_or_else(|| format!("no block at {}: its first instruction is the interpreter's", hex24(pc)))?;
+            let c = &emu.snes.cpu;
+            let state = match info.dispatched {
+                Dispatched::Nothing => "not run yet",
+                Dispatched::Compiled => "compiled",
+                Dispatched::PollLoop => "a polling loop, whose iterations the dispatcher skips",
+                Dispatched::Interpreter => "left to the interpreter",
+                Dispatched::Stale => "stale (its memory is mapped otherwise since): compiled anew when it runs",
+            };
+            let mut out = format!(
+                "block {} ({}-bit A, {}-bit X and Y{}): {} instruction{}, {state}{}\n",
+                hex24(pc),
+                if c.m8() { 8 } else { 16 },
+                if c.x8() { 8 } else { 16 },
+                if emu.snes.bus.memsel { ", MEMSEL" } else { "" },
+                info.guest.len() - 1,
+                if info.guest.len() == 2 { "" } else { "s" },
+                if info.self_check { ", in WRAM: compares its code on entry" } else { "" }
+            );
+            out.push_str(&info.guest.join("\n"));
+            if let Some(h) = &info.host {
+                let _ = write!(
+                    out,
+                    "\n\nx86-64 code at {:#x} ({} bytes):\n{}",
+                    h.addr,
+                    h.bytes.len(),
+                    h.listing.join("\n")
+                );
+            }
+            Ok(Value::String(out))
+        })
+        .await
+    }
+
+    #[tool(description = "Discard all JIT-compiled code.")]
+    async fn jit_flush(&self) -> ToolResult {
+        self.emu(|emu| {
+            emu.flush_code();
+            Ok(Value::String("compiled code discarded".into()))
         })
         .await
     }

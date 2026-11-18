@@ -184,6 +184,9 @@ fn stdio_session() {
         "cheat_list",
         "cheat_remove",
         "cheat_toggle",
+        "jit_stats",
+        "jit_block_info",
+        "jit_flush",
     ] {
         assert!(names.contains(&expected), "{expected} missing from {names:?}");
     }
@@ -237,5 +240,15 @@ fn stdio_session() {
     assert!(!err && layer.iter().any(|b| b["type"] == "image"), "{layer:?}");
     let (err, _) = c.call("render_bg_layer", json!({ "bg": 5 }));
     assert!(err, "BG5");
+
+    // The program runs in emulation mode, which the JIT leaves to the interpreter.
+    let stats = c.json("jit_stats", json!({}));
+    if stats["engine"] == "jit" {
+        assert_eq!(stats["blocks_compiled"], 0, "{stats}");
+        let block = c.text("jit_block_info", json!({ "address": "$008000" }));
+        assert!(block.starts_with("block $008000 (8-bit A, 8-bit X and Y): 5 instructions, not run yet"), "{block}");
+        assert!(block.contains("00:800A  80 FE        BRA $800A"), "{block}");
+    }
+    c.text("jit_flush", json!({}));
     c.finish();
 }
