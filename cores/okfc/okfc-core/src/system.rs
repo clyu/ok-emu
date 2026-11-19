@@ -415,6 +415,32 @@ impl SysBus {
         self.ppu.run_until(t, &mut self.mapper);
     }
 
+    /// Bring the PPU, and what runs lazily with it, up to the current cycle boundary, for a
+    /// debugger, which reads memory as it is now, or writes it, which would otherwise land in
+    /// the PPU's past: the PPU and what it drives on the board (the MMC2's latches, the MMC5's
+    /// frame detection), and the board's CPU-cycle counter. Between instructions, everything
+    /// they raise by then has been raised by its event, so the game runs as it would have; a
+    /// raised IRQ that the board asserts later (the TC0690's) still waits for its event.
+    ///
+    /// The audio is left alone, as running it at other cycles than the console does changes
+    /// the order in which the APU's output and the cartridge's are summed, and so the last bits
+    /// of the samples. The APU reads as it is now through a copy ([`SysBus::apu_now`]); the
+    /// cartridge's audio registers read as of the last time it ran.
+    pub fn catch_up(&mut self) {
+        self.sync_ppu();
+        self.mapper.sync_ppu_bus(self.ppu.dot_clock());
+        self.mapper.run_cpu(self.clock.cpu_cycles);
+    }
+
+    /// The APU as it is at the current cycle boundary, for a debugger: a copy that makes no
+    /// sound, run up to it. The APU itself runs lazily, at accesses to its registers, at its
+    /// events (IRQs, DMC fetches) and at the end of each frame.
+    pub fn apu_now(&self) -> Apu {
+        let mut apu = self.apu.silent_copy();
+        apu.run_until(self.clock.cpu_cycles);
+        apu
+    }
+
     /// Service every event due at the current time.
     pub fn service_events(&mut self) {
         loop {
@@ -703,7 +729,7 @@ impl SysBus {
     pub fn peek(&self, addr: u16) -> u8 {
         match addr {
             0x2000..=0x3FFF => self.ppu.peek_register(addr),
-            0x4015 => self.apu.peek_status(),
+            0x4015 => self.apu_now().peek_status(),
             0x4016 | 0x4017 => self.pads.peek(usize::from(addr & 1)) | (self.open_bus & 0xE0),
             0x4000..=0x401F => self.open_bus,
             _ => match self.arena.peek(addr) {
@@ -951,8 +977,9 @@ impl Nes {
     /// clocked lazily too, at their IRQ and at accesses to their registers. A loop that steps
     /// until such a state has some value can thus wait forever: in a program that does not
     /// touch the PPU, `bus.ppu.scanline` reads 0, 241 or 261 between steps.
-    /// [`SysBus::sync_ppu`] after each step catches the PPU up to it, and
-    /// [`SysBus::set_ppu_lockstep`] catches the PPU and the counters up at every dot and cycle.
+    /// [`SysBus::sync_ppu`] after each step catches the PPU up to it, [`SysBus::catch_up`] the
+    /// board's counter as well, and [`SysBus::set_ppu_lockstep`] catches the PPU and the
+    /// counters up at every dot and cycle.
     /// Either way a step runs a whole instruction, so a state shorter than one (the 12 dots
     /// between a TC0690 raising its IRQ and asserting it) can begin and end within a step.
     #[inline]

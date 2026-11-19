@@ -196,7 +196,7 @@
       "name": "disassemble"
     },
     {
-      "description": "APU state: $4015 status and every channel's internal registers.",
+      "description": "APU state as of the CPU's current cycle: $4015 status and every channel's internal registers. The APU runs behind the CPU, catching up at accesses to its registers, at its IRQs and DMC fetches and at the end of each frame; this tool, and reads of $4015, show a copy of it run up to now, which leaves the sound alone.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -572,7 +572,7 @@
       "name": "pause"
     },
     {
-      "description": "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00; as at $3F10 and the like, $10, $14, $18 and $1C are $00, $04, $08 and $0C.",
+      "description": "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00; as at $3F10 and the like, $10, $14, $18 and $1C are $00, $04, $08 and $0C. The PPU and the board's counters, which run behind the CPU, first catch up with it, so that memory and registers read as they are now; the game runs as it would have.",
       "inputSchema": {
         "$defs": {
           "MemSpace": {
@@ -1077,7 +1077,7 @@
       "name": "watch_remove"
     },
     {
-      "description": "Write bytes. cpu space: RAM/PRG-RAM directly, ROM is patched (compiled code is invalidated), I/O registers get real bus writes.",
+      "description": "Write bytes. cpu space: RAM/PRG-RAM directly, ROM is patched (compiled code is invalidated), I/O registers get real bus writes. The PPU and the board's counters, which run behind the CPU, first catch up with it, so that they see the bytes from now on.",
       "inputSchema": {
         "$defs": {
           "MemSpace": {

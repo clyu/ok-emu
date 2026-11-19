@@ -248,19 +248,31 @@ impl Emulator {
 
     // ------------------------------------------------------------------ memory
 
-    pub fn read_memory(&self, space: MemSpace, addr: u32, len: usize) -> Result<Vec<u8>, EmuError> {
+    /// Have the PPU and the board's counters, which run lazily behind the CPU, catch up with it
+    /// ([`okfc_core::system::SysBus::catch_up`]), so that memory reads as it is at the CPU's
+    /// moment, and writes land there rather than in the PPU's past. Reads, writes, searches,
+    /// watches and freezes do so first.
+    fn catch_up(&mut self) {
+        self.nes.bus.catch_up();
+    }
+
+    /// Read memory as it is at the CPU's moment ([`Self::catch_up`]).
+    pub fn read_memory(&mut self, space: MemSpace, addr: u32, len: usize) -> Result<Vec<u8>, EmuError> {
         let size = space.size(&self.nes);
         if addr as usize + len > size {
             return Err(EmuError::Invalid(format!("range exceeds the {size}-byte {space:?} space")));
         }
+        self.catch_up();
         Ok((0..len).map(|i| memory::peek(&self.nes, space, addr as usize + i)).collect())
     }
 
+    /// Write memory at the CPU's moment ([`Self::catch_up`]).
     pub fn write_memory(&mut self, space: MemSpace, addr: u32, data: &[u8]) -> Result<(), EmuError> {
         let size = space.size(&self.nes);
         if addr as usize + data.len() > size {
             return Err(EmuError::Invalid(format!("range exceeds the {size}-byte {space:?} space")));
         }
+        self.catch_up();
         let mut code_changed = false;
         for (i, &b) in data.iter().enumerate() {
             code_changed |= memory::poke(&mut self.nes, space, addr as usize + i, b);
@@ -290,6 +302,7 @@ impl Emulator {
     // ------------------------------------------------------------------ search & watch
 
     pub fn search_start(&mut self, space: MemSpace, ty: ValueType, range: Option<(u32, u32)>) -> usize {
+        self.catch_up();
         let ranges = range.map_or_else(|| memory::search_ranges(&self.nes, space), |r| vec![r]);
         let s = MemSearch::start(space, &Space(&self.nes, space), ty, &ranges);
         let n = s.count();
@@ -298,6 +311,7 @@ impl Emulator {
     }
 
     pub fn search_filter(&mut self, filter: Filter) -> Result<usize, EmuError> {
+        self.catch_up();
         let s = self.search.as_mut().ok_or_else(|| EmuError::Invalid("no search in progress".into()))?;
         s.filter(&Space(&self.nes, s.space), filter);
         Ok(s.count())
@@ -305,7 +319,8 @@ impl Emulator {
 
     /// Up to `limit` candidates of the search in progress, with their current and baseline
     /// values.
-    pub fn search_results(&self, limit: usize) -> Vec<ok_debug::Candidate> {
+    pub fn search_results(&mut self, limit: usize) -> Vec<ok_debug::Candidate> {
+        self.catch_up();
         self.search.as_ref().map_or_else(Vec::new, |s| s.results(&Space(&self.nes, s.space), limit))
     }
 
@@ -321,8 +336,13 @@ impl Emulator {
         n != self.watches.len()
     }
 
+    pub fn watch_count(&self) -> usize {
+        self.watches.len()
+    }
+
     /// Watches with their current values.
-    pub fn watches(&self) -> Vec<(Watch, i64)> {
+    pub fn watches(&mut self) -> Vec<(Watch, i64)> {
+        self.catch_up();
         self.watches.iter().map(|w| (w.clone(), w.ty.read(&Space(&self.nes, w.space), w.addr as usize))).collect()
     }
 
@@ -384,8 +404,15 @@ impl Emulator {
         Ok(())
     }
 
-    /// Re-apply RAM freezes (cheats and frozen watches); called before every frame.
+    /// Write the frozen values again (of cheats and watches), at the CPU's moment
+    /// ([`Self::catch_up`]); before every frame.
     fn apply_freezes(&mut self) {
+        let frozen = |c: &Cheat| c.enabled && matches!(c.effect, CheatEffect::Freeze { .. });
+        if !self.cheats.iter().any(frozen) && self.watches.iter().all(|w| w.freeze.is_none()) {
+            // What runs behind the CPU then catches up only where the game has it.
+            return;
+        }
+        self.catch_up();
         for c in self.cheats.iter().filter(|c| c.enabled) {
             if let CheatEffect::Freeze { addr, value, compare } = c.effect
                 && compare.is_none_or(|cmp| self.nes.bus.peek(addr) == cmp)

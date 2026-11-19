@@ -1163,6 +1163,30 @@ impl Apu {
         std::mem::take(&mut self.samples)
     }
 
+    /// A copy without the audio output or its samples, to run ahead and look at.
+    pub fn silent_copy(&self) -> Apu {
+        Apu {
+            region: self.region,
+            pulse: self.pulse,
+            triangle: self.triangle,
+            noise: self.noise,
+            dmc: self.dmc,
+            cycle: self.cycle,
+            five_step: self.five_step,
+            irq_inhibit: self.irq_inhibit,
+            frame_irq: self.frame_irq,
+            frame_step: self.frame_step,
+            frame_cycle: self.frame_cycle,
+            pending_4017: self.pending_4017,
+            sample_rate: self.sample_rate,
+            audio_frame_start: self.audio_frame_start,
+            last_out: self.last_out,
+            mix: self.mix.clone(),
+            blip: None,
+            samples: Vec::new(),
+        }
+    }
+
     // ------------------------------------------------------------------ interrupts & DMA
 
     /// IRQ output (frame counter or DMC).

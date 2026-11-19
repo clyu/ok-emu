@@ -143,3 +143,128 @@ fn rom_writes_invalidate_compiled_code() {
     assert_eq!(lines[0].text, "DEC $10");
     assert_eq!(lines[1].text, "LDA $9000");
 }
+
+/// A cartridge on board `mapper` (iNES number) with 32 KiB of PRG-ROM holding `code` at
+/// `offset`, which reset runs at $8000 + `offset`, and 8 KiB of CHR-ROM filled with `chr`.
+fn board(mapper: u8, offset: usize, code: &[u8], chr: u8) -> Cartridge {
+    let mut img = vec![b'N', b'E', b'S', 0x1A, 2, 1, mapper << 4, mapper & 0xF0];
+    img.resize(16, 0);
+    let mut prg = vec![0xEAu8; 0x8000];
+    prg[offset..offset + code.len()].copy_from_slice(code);
+    let [lo, hi] = (0x8000 + offset as u16).to_le_bytes();
+    prg[0x7FFC] = lo;
+    prg[0x7FFD] = hi;
+    img.extend_from_slice(&prg);
+    img.extend(std::iter::repeat_n(chr, 0x2000));
+    Cartridge::from_bytes(&img).unwrap()
+}
+
+/// Run on from the end of a frame (the start of vblank, line 241) to about line 120 of the
+/// next picture: 16000 CPU cycles are 48000 dots, 141 lines of 341. The PPU, left alone by
+/// the programs below, is then still at the end of vblank (line 261).
+fn to_mid_picture(emu: &mut Emulator) {
+    let start = emu.nes.cycles();
+    while emu.nes.cycles() - start < 16_000 {
+        emu.step(1);
+    }
+}
+
+#[test]
+fn writes_land_where_the_cpu_is_in_the_picture() {
+    // With rendering off, as COUNTER leaves it, every line shows the backdrop colour.
+    const RED: u8 = 0x16;
+    type Write = fn(&mut Emulator);
+    let ways: [(&str, Write); 2] = [
+        ("write_memory", |emu| emu.write_memory(MemSpace::Palette, 0, &[RED]).unwrap()),
+        ("a frozen watch", |emu| {
+            // Written at the start of the next frame, here.
+            emu.add_watch("backdrop", MemSpace::Palette, 0, ValueType::U8, Some(RED.into()));
+        }),
+    ];
+    for (way, write) in ways {
+        let mut emu = Emulator::new(&cart(&COUNTER, &[]), EngineKind::Jit).unwrap();
+        emu.run_frame();
+        to_mid_picture(&mut emu);
+        write(&mut emu);
+        emu.run_frame();
+        let fb = emu.nes.frame_buffer();
+        let red = (0..240).find(|y| fb[y * 256..][..256].iter().all(|&p| p & 0x3F == u16::from(RED)));
+        assert!(red.is_some_and(|y| (115..=125).contains(&y)), "{way}: red from line {red:?}, not about 120");
+    }
+}
+
+#[test]
+fn reads_see_the_ppu_where_the_cpu_is() {
+    // Rendering on, with every tile solid and sprite 0 at (64, 32): its hit comes at line 33
+    // and stays in $2002 until the end of vblank.
+    #[rustfmt::skip]
+    let code = [
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // wait for vblank: BIT $2002 ; BPL
+        0x2C, 0x02, 0x20, 0x10, 0xFB, // and again, for the PPU to take writes
+        0xA9, 0x00, 0x8D, 0x03, 0x20, // LDA #0 ; STA $2003
+        0xA9, 0x20, 0x8D, 0x04, 0x20, // sprite 0: Y 32,
+        0xA9, 0x00, 0x8D, 0x04, 0x20, // tile 0,
+        0x8D, 0x04, 0x20,             // attributes 0,
+        0xA9, 0x40, 0x8D, 0x04, 0x20, // X 64
+        0xA9, 0x1E, 0x8D, 0x01, 0x20, // LDA #$1E ; STA $2001
+        0xE6, 0x10, 0x4C, 0x26, 0x80, // loop: INC $10 ; JMP loop
+    ];
+    type Read = fn(&mut Emulator) -> u8;
+    let ways: [(&str, Read); 3] = [
+        ("read_memory", |emu| emu.read_memory(MemSpace::Cpu, 0x2002, 1).unwrap()[0]),
+        ("a watch", |emu| {
+            emu.add_watch("status", MemSpace::Cpu, 0x2002, ValueType::U8, None);
+            emu.watches()[0].1 as u8
+        }),
+        ("a search", |emu| {
+            emu.search_start(MemSpace::Cpu, ValueType::U8, Some((0x2002, 0x2002)));
+            emu.search_results(1)[0].value as u8
+        }),
+    ];
+    for (way, read) in ways {
+        let mut emu = Emulator::new(&board(0, 0, &code, 0xFF), EngineKind::Jit).unwrap();
+        for _ in 0..4 {
+            emu.run_frame();
+        }
+        to_mid_picture(&mut emu);
+        assert_ne!(read(&mut emu) & 0x40, 0, "{way}: no sprite 0 hit in $2002 at line 120");
+    }
+}
+
+#[test]
+fn reads_see_the_boards_counter_and_the_apu_where_the_cpu_is() {
+    // The Namco 163's IRQ counter, from 0 and enabled, goes up by one every CPU cycle.
+    #[rustfmt::skip]
+    let code = [
+        0xA9, 0x00, 0x8D, 0x00, 0x50, // LDA #0 ; STA $5000
+        0xA9, 0x80, 0x8D, 0x00, 0x58, // LDA #$80 ; STA $5800
+        0xE6, 0x10, 0x4C, 0x0A, 0xE0, // loop: INC $10 ; JMP loop
+    ];
+    let mut emu = Emulator::new(&board(19, 0x6000, &code, 0), EngineKind::Jit).unwrap();
+    emu.step(10);
+    let counter = |emu: &mut Emulator| {
+        let lo = emu.read_memory(MemSpace::Cpu, 0x5000, 1).unwrap()[0];
+        let hi = emu.read_memory(MemSpace::Cpu, 0x5800, 1).unwrap()[0];
+        (u64::from(hi & 0x7F) << 8 | u64::from(lo), emu.nes.cycles())
+    };
+    let (before, then) = counter(&mut emu);
+    emu.step(200);
+    let (after, now) = counter(&mut emu);
+    assert_eq!(after - before, now - then, "the counter read {before} and then {after}");
+
+    // A pulse whose length counter (2) runs out at the second half-frame clock, about
+    // 29830 cycles after the frame counter's reset: after the end of the first frame (27400
+    // cycles in), before the second, at which the APU would run anyway.
+    #[rustfmt::skip]
+    let code = [
+        0xA9, 0x40, 0x8D, 0x17, 0x40, // LDA #$40 ; STA $4017: 4 steps, no IRQ
+        0xA9, 0x01, 0x8D, 0x15, 0x40, // LDA #1 ; STA $4015
+        0xA9, 0x18, 0x8D, 0x03, 0x40, // LDA #$18 ; STA $4003: length 2
+        0xE6, 0x10, 0x4C, 0x0F, 0x80, // loop: INC $10 ; JMP loop
+    ];
+    let mut emu = Emulator::new(&board(0, 0, &code, 0), EngineKind::Jit).unwrap();
+    emu.run_frame();
+    assert_eq!(emu.read_memory(MemSpace::Cpu, 0x4015, 1).unwrap()[0] & 1, 1, "the pulse sounds");
+    to_mid_picture(&mut emu);
+    assert_eq!(emu.read_memory(MemSpace::Cpu, 0x4015, 1).unwrap()[0] & 1, 0, "the pulse has stopped");
+}

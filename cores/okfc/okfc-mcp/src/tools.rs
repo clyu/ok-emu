@@ -185,7 +185,7 @@ fn status_json(s: &Session) -> Value {
         "last_stop": s.last_stop.clone().map(|out| outcome_json(&out.into())),
         "breakpoints": emu.debugger.list().len(),
         "tracing": emu.debugger.tracing(),
-        "watches": emu.watches().len(),
+        "watches": emu.watch_count(),
         "cheats": emu.cheats().len(),
         // Battery-backed PRG-RAM (or a board's EEPROM) is written here about a second after
         // the game changes it.
@@ -1163,11 +1163,13 @@ impl OkfcServer {
         .await
     }
 
-    #[tool(description = "APU state: $4015 status and every channel's internal registers.")]
+    #[tool(
+        description = "APU state as of the CPU's current cycle: $4015 status and every channel's internal registers. The APU runs behind the CPU, catching up at accesses to its registers, at its IRQs and DMC fetches and at the end of each frame; this tool, and reads of $4015, show a copy of it run up to now, which leaves the sound alone."
+    )]
     async fn get_apu_state(&self) -> ToolResult {
         self.emu(|emu| {
-            let apu = &emu.nes.bus.apu;
-            Ok(json!({ "status_4015": hex8(apu.peek_status()), "irq": apu.irq(), "state": serde_json::to_value(apu).msg()? }))
+            let apu = emu.nes.bus.apu_now();
+            Ok(json!({ "status_4015": hex8(apu.peek_status()), "irq": apu.irq(), "state": serde_json::to_value(&apu).msg()? }))
         })
         .await
     }
@@ -1175,7 +1177,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ memory
 
     #[tool(
-        description = "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00; as at $3F10 and the like, $10, $14, $18 and $1C are $00, $04, $08 and $0C."
+        description = "Hex dump of memory (cpu reads have no side effects). ppu space reads the PPU bus through the mapper (CHR banking, nametable mirroring), with the palette at $3F00-$3FFF; palette space is the 32 bytes of palette RAM addressed 0-31, not from $3F00; as at $3F10 and the like, $10, $14, $18 and $1C are $00, $04, $08 and $0C. The PPU and the board's counters, which run behind the CPU, first catch up with it, so that memory and registers read as they are now; the game runs as it would have."
     )]
     async fn read_memory(&self, Parameters(p): Parameters<ReadMemory>) -> ToolResult {
         self.emu(move |emu| {
@@ -1188,7 +1190,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Write bytes. cpu space: RAM/PRG-RAM directly, ROM is patched (compiled code is invalidated), I/O registers get real bus writes."
+        description = "Write bytes. cpu space: RAM/PRG-RAM directly, ROM is patched (compiled code is invalidated), I/O registers get real bus writes. The PPU and the board's counters, which run behind the CPU, first catch up with it, so that they see the bytes from now on."
     )]
     async fn write_memory(&self, Parameters(p): Parameters<WriteMemory>) -> ToolResult {
         self.emu(move |emu| {
@@ -1268,8 +1270,8 @@ impl OkfcServer {
     #[tool(description = "List search candidates with their current and previous values.")]
     async fn memsearch_results(&self, Parameters(p): Parameters<Limit>) -> ToolResult {
         self.emu(move |emu| {
-            let s = emu.search.as_ref().ok_or("no search in progress; call memsearch_start")?;
-            Ok(json!({ "candidates": s.count(), "results": search_results(emu, p.limit.unwrap_or(100)) }))
+            let n = emu.search.as_ref().ok_or("no search in progress; call memsearch_start")?.count();
+            Ok(json!({ "candidates": n, "results": search_results(emu, p.limit.unwrap_or(100)) }))
         })
         .await
     }
@@ -1396,6 +1398,8 @@ impl OkfcServer {
     async fn render_nametables(&self) -> ToolResult {
         self.raw(|s| {
             let emu = s.machine().msg()?;
+            // What the board shows in the pattern tables may depend on the PPU's progress.
+            emu.nes.bus.catch_up();
             let img = views::nametables(&emu.nes, emu.palette());
             let ppu = ppu_json(emu);
             png_result(&img, format!("scroll {} mirroring {}", ppu["scroll"], ppu["mirroring"]))
@@ -1412,6 +1416,7 @@ impl OkfcServer {
                 return Err(format!("palette must be 0-7, got {palette}"));
             }
             let emu = s.machine().msg()?;
+            emu.nes.bus.catch_up();
             let img = views::pattern_tables(&emu.nes, emu.palette(), palette).scaled(k);
             png_result(&img, format!("pattern tables, palette {palette}"))
         })
@@ -1566,7 +1571,7 @@ impl OkfcServer {
     }
 }
 
-fn search_results(emu: &Emulator, limit: usize) -> Value {
+fn search_results(emu: &mut Emulator, limit: usize) -> Value {
     if emu.search.is_none() {
         return json!([]);
     }
@@ -1576,7 +1581,7 @@ fn search_results(emu: &Emulator, limit: usize) -> Value {
         .collect()
 }
 
-fn watches_json(emu: &Emulator) -> Value {
+fn watches_json(emu: &mut Emulator) -> Value {
     emu.watches()
         .into_iter()
         .map(|(w, v)| {
