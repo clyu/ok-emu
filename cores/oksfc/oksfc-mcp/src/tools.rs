@@ -627,7 +627,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "The S-SMP: the SPC700's registers, its cycle count, the ports between it and the S-CPU, its timers and control register. It runs behind the S-CPU and catches up at accesses to the ports and at the end of each frame."
+        description = "The S-SMP: the SPC700's registers, its cycle count, the ports between it and the S-CPU, its timers and control register. It runs behind the S-CPU and catches up at accesses to the ports, at the end of each frame, and before memory is read: this tool, read_memory, memsearch, watches."
     )]
     async fn get_apu_state(&self) -> ToolResult {
         self.emu(|emu| {
@@ -647,7 +647,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ memory
 
     #[tool(
-        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state. The SA-1 first catches up with the S-CPU, so its memories read as they are now; the game runs as it would have."
+        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that their memories read as they are now; the game runs as it would have."
     )]
     async fn read_memory(&self, Parameters(p): Parameters<ReadMemory>) -> ToolResult {
         self.emu(move |emu| {

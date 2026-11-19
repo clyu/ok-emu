@@ -77,6 +77,73 @@ fn frozen_watches_are_written_before_every_frame() {
     assert_eq!(emu.read_memory(MemSpace::Wram, 0x20, 1).unwrap(), [53]);
 }
 
+/// The console of [`emulator`] with the S-SMP counting at $10 of ARAM and writing the count
+/// to the S-DSP's register $5D.
+fn smp_emulator() -> Emulator {
+    let mut emu = emulator();
+    let smp = [
+        0x8F, 0x5D, 0xF2, // MOV $F2,#$5D
+        0xAB, 0x10, // loop: INC $10
+        0xE4, 0x10, // MOV A,$10
+        0xC4, 0xF3, // MOV $F3,A
+        0x2F, 0xF8, // BRA loop
+    ];
+    emu.write_memory(MemSpace::Aram, 0x200, &smp).unwrap();
+    emu.snes.bus.apu.smp.r.pc = 0x200;
+    emu
+}
+
+/// The count in ARAM and in the S-DSP's register once the S-SMP has caught up with the S-CPU,
+/// in a copy of `emu`.
+fn smp_caught_up(emu: &Emulator) -> (u8, u8) {
+    let mut copy = emulator();
+    copy.load_state(&emu.save_state()).unwrap();
+    copy.snes.bus.sync_apu();
+    let mem = &copy.snes.bus.apu.mem;
+    (mem.ram[0x10], mem.dsp.regs[0x5D])
+}
+
+/// The S-SMP runs behind the S-CPU; reads show what it has written by the S-CPU's moment, in
+/// the aram and dsp spaces.
+#[test]
+fn reads_see_the_s_smp_caught_up_with_the_s_cpu() {
+    // A console for each space, so that no other read has caught the S-SMP up.
+    let [mut aram, mut dsp] = std::array::from_fn(|_| smp_emulator());
+    for (frames, steps) in [(1, 0), (0, 40), (0, 7), (1, 0), (0, 100)] {
+        for emu in [&mut aram, &mut dsp] {
+            for _ in 0..frames {
+                emu.run_frame();
+            }
+            emu.step(steps);
+        }
+        let (count, dir) = smp_caught_up(&aram);
+        let at = format!("after {frames} frames, {steps} steps");
+        assert_eq!(aram.read_memory(MemSpace::Aram, 0x10, 1).unwrap(), [count], "{at}");
+        assert_eq!(dsp.read_memory(MemSpace::Dsp, 0x5D, 1).unwrap(), [dir], "{at}");
+    }
+}
+
+/// Catching the S-SMP up for a read leaves it as running frames does, inside an instruction
+/// too.
+#[test]
+fn reads_leave_the_s_smp_as_it_runs() {
+    let mut plain = smp_emulator();
+    plain.run_frame();
+    let mut read = smp_emulator();
+    let mut cut = 0;
+    while read.snes.bus.clock < plain.snes.bus.clock {
+        read.step(1);
+        read.read_memory(MemSpace::Aram, 0x10, 1).unwrap();
+        cut += usize::from(read.snes.bus.apu.smp.partial.is_some());
+    }
+    assert_eq!(read.snes.bus.clock, plain.snes.bus.clock);
+    assert!(cut > 100, "reads stopped the S-SMP inside an instruction {cut} times");
+    read.snes.bus.sync_apu();
+    let apu = &plain.snes.bus.apu;
+    assert!(apu.mem.cycles > 10_000, "the S-SMP ran: {} cycles", apu.mem.cycles);
+    assert!(read.snes.bus.apu == *apu, "the S-SMP and the S-DSP");
+}
+
 /// A 128 KiB SA-1 cartridge. The S-CPU releases the SA-1 and counts at $7E:0000 while the
 /// SA-1 counts at $10 of I-RAM and requests an IRQ of the S-CPU every 64 counts; the S-CPU's
 /// IRQ handler counts the IRQs at $7E:0001 and keeps its own count at $7E:0002.

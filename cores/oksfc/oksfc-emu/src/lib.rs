@@ -243,9 +243,10 @@ impl Emulator {
     }
 
     /// Have what runs behind the S-CPU catch up with it, so that its memories read as they are
-    /// at the S-CPU's moment: the SA-1, without taking the IRQ it requests, which the S-CPU
-    /// takes when it would have anyway. Reads, searches and watches do so first.
+    /// at the S-CPU's moment: the S-SMP, and the SA-1 without taking the IRQ it requests, which
+    /// the S-CPU takes when it would have anyway. Reads, searches and watches do so first.
     fn catch_up(&mut self) {
+        self.snes.bus.sync_apu();
         self.snes.bus.catch_up_sa1();
     }
 
