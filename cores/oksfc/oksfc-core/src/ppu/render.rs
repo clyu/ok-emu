@@ -287,7 +287,7 @@ impl Ppu {
     /// has its dots before made pairs, and so do the dots after if it turns back.
     fn put_dots(&mut self, v: u16, span: std::ops::Range<usize>, hires: bool, main: &[u16; WIDTH], sub: &[u16; WIDTH]) {
         let row = self.row(v);
-        let scale = brightness_table(self.r.inidisp & 0x0F);
+        let brightness = self.r.inidisp & 0x0F;
         let out = &mut self.lines[row * LINE_STRIDE..(row + 1) * LINE_STRIDE];
         let before = span.start > 0 && self.line_hires[row];
         if hires && span.start > 0 && !before {
@@ -297,14 +297,12 @@ impl Ppu {
             }
         }
         let wide = hires || before;
-        for x in span {
-            let m = apply_brightness(main[x], &scale);
-            if wide {
-                out[2 * x] = if hires { apply_brightness(sub[x], &scale) } else { m };
-                out[2 * x + 1] = m;
-            } else {
-                out[x] = m;
-            }
+        if brightness == 0x0F {
+            // At full brightness every intensity is its own, as `brightness_table(15)` gives.
+            put_span(out, span, wide, hires, main, sub, |c| c & 0x7FFF);
+        } else {
+            let scale = brightness_table(brightness);
+            put_span(out, span, wide, hires, main, sub, |c| apply_brightness(c, &scale));
         }
         self.line_hires[row] = wide;
         self.frame_hires |= wide;
@@ -741,6 +739,30 @@ fn plane_pair(w: u16) -> u64 {
     SPREAD[usize::from(w as u8)] | SPREAD[usize::from(w >> 8)] << 1
 }
 
+/// Put dots `span` of a line into `out`, a line of 512 if `wide`, each made a colour of the
+/// picture by `bright`: in a wide line, a dot of the main screen with the sub screen's before
+/// it if `hires`, otherwise twice.
+#[inline]
+fn put_span(
+    out: &mut [u16],
+    span: std::ops::Range<usize>,
+    wide: bool,
+    hires: bool,
+    main: &[u16; WIDTH],
+    sub: &[u16; WIDTH],
+    bright: impl Fn(u16) -> u16,
+) {
+    for x in span {
+        let m = bright(main[x]);
+        if wide {
+            out[2 * x] = if hires { bright(sub[x]) } else { m };
+            out[2 * x + 1] = m;
+        } else {
+            out[x] = m;
+        }
+    }
+}
+
 /// Each 5-bit intensity at brightness `b` (0-15): `b + 1` sixteenths of it.
 fn brightness_table(b: u8) -> [u8; 32] {
     std::array::from_fn(|c| (c as u16 * (u16::from(b) + 1) / 16) as u8)
@@ -765,6 +787,14 @@ mod tests {
             p.oam[s * 4 + 1] = 240;
         }
         p
+    }
+
+    #[test]
+    fn full_brightness_keeps_each_colour() {
+        let scale = brightness_table(15);
+        for c in 0..=u16::MAX {
+            assert_eq!(apply_brightness(c, &scale), c & 0x7FFF, "colour {c:04X}");
+        }
     }
 
     #[test]
