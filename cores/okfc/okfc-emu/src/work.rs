@@ -100,8 +100,8 @@ impl ok_api::Work for Work {
             out.push_str(
                 "  counts  : this build keeps no others; builds with `--features counters` (and dev builds) add \
                  where the CPU cycles went, the PPU's catch-ups and their paths, forecasts and bus accesses, but \
-                 run 0.5% more instructions on average: `cargo build --profile quick --features counters` builds \
-                 one in target/quick/ok-emu, in seconds after a change, and leaves target/release/ok-emu to time\n",
+                 run 0.5% more instructions on average: `cargo build` builds a dev one in target/debug/ok-emu, \
+                 which counts the same at about 55% of release's speed, and leaves target/release/ok-emu to time\n",
             );
         } else if jit {
             let _ = writeln!(

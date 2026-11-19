@@ -39,9 +39,10 @@ base:
   `.cargo/config.toml` of every directory above the one it builds in.
 - A release build takes two to three minutes after a change to okfc-core (and so does the
   first one in `$TGT`); the Bash tool stops a command after two minutes unless you pass a
-  longer timeout. `--profile quick` (binary in `$TGT/quick/ok-emu`) takes two minutes the first
-  time and seconds after, emulates and counts the same, but inlines differently and runs
-  slower: profile and time release builds only.
+  longer timeout. A dev build (`cargo build`, binary in `$TGT/debug/ok-emu`) shares its
+  crates with `cargo test`, keeps bench's counters without `--features counters`, and
+  emulates and counts the same, but inlines differently and runs games at about 55% of
+  release's speed: profile and time release builds only.
 - Copy every build you measure to `$OUT` under a name of its own, as the next build replaces
   the one in `$TGT`.
 
@@ -90,8 +91,8 @@ base:
 A profile tells where the time goes, not why. A hot function does more work per call than it
 needs, or is called more often than it needs, and perf does not tell the two apart. Counters
 do: bench's tell it for the paths they count. For other code, add temporary ones to your copy
-(atomic statics, printed with `eprintln!` every so many calls or at a given frame), build with
-`--profile quick`, and count the calls per frame, the work each call does (lines,
+(atomic statics, printed with `eprintln!` every so many calls or at a given frame), build
+with plain `cargo build` (dev), and count the calls per frame, the work each call does (lines,
 iterations), the frames in which they come (which scene), and for a cache, how often it misses
 and which part of its key changed.
 
@@ -146,9 +147,9 @@ whether the change is right:
   of `rom/`;
 - `ok-emu lockstep` on the ROM and movie you profiled, when the change reaches the JIT or the
   PPU's fast paths: the caller does not run it;
-- the tests that cover the change and those of the crate you changed (`cargo test --profile
-  quick -p <crate>`), as you need them while you work, and `cargo fmt` on your diff; not
-  the workspace's tests, clippy or a dev build's run.
+- the tests that cover the change and those of the crate you changed (`cargo test -p
+  <crate>`), as you need them while you work, and `cargo fmt` on your diff; not the tests
+  of other crates, or clippy.
 
 If several causes share the time, rank them by their share. If nothing is worth changing, say
 so with the figures.

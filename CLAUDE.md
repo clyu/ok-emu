@@ -47,11 +47,14 @@ and output are in their `--help` and docstrings.
   catch what the tests in release would, of the packages that the working tree's changes
   reach). It takes minutes, summarizes failures, diagnostics and skipped tests, and keeps
   every step's whole output in `target/full-check/`.
-- `cargo build --profile quick` builds `target/quick/ok-emu`, and `cargo test --profile quick`
-  runs the tests with it: after a change to okfc-core it rebuilds in seconds where release takes about two
-  minutes. Like release, it has no overflow checks or debug assertions; plain `cargo test`
-  uses dev, which does. Its `--hash` output is the same; it runs games about 10% slower, and
-  its speed does not tell release's.
+- While changing code, use dev: `cargo build` (`target/debug/ok-emu`) and `cargo test -p
+  <crate>`. It builds incrementally, has overflow checks and debug assertions, and shares
+  `target/debug` with the full check's tests; another profile compiles what a change reaches
+  once more. It runs games at about 55% of release's speed (SNES games still some ten times
+  as fast as the console). `--profile quick` (`target/quick/ok-emu`) has release's
+  configuration and runs them about 10% slower than release: for long runs, such as
+  `lockstep` over a long movie. Both hash as release does; the speed of neither tells
+  release's.
 - Exactness of the fast paths: `ok-emu lockstep <rom>` runs the JIT, the interpreter and (okfc)
   a PPU stepped dot by dot side by side and stops at the first frame in which they differ. The
   tests of the JIT and the batched PPU only cover small programs. From power-on it feeds
