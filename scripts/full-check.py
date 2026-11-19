@@ -11,15 +11,17 @@ The steps, all of them by default:
   test-dev  cargo test --no-fail-fast --workspace -- --show-output
 Arguments after `--` take the place of --workspace in both test steps, to run some of the
 tests the same way: `full-check.py --steps test -- -p okfc-jit --test differential h3001`.
+When fmt or clippy fails, the test steps after it do not run; `--steps test,test-dev` runs
+them regardless.
 
 Each step's output goes whole to DIR/<step>.log (target/full-check/ by default, overwritten
 by the next run). The summary gives every step's result and time, the compiler's errors and
 warnings, the files rustfmt would change, each failed test with its output (the panic
 message, a proptest's minimal input), test binaries that crashed, and the tests that printed
 "skipping". It exits with status 1 if a step failed. The last line gives the steps that
-failed and the exit status again, for a reader that keeps only the end of the output or pipes
-it: the failures' details come after the steps' results, and a pipeline's status is its last
-command's.
+failed, those that did not run, and the exit status again, for a reader that keeps only the
+end of the output or pipes it: the failures' details come after the steps' results, and a
+pipeline's status is its last command's.
 
 It also compares the working tree (every file git does not ignore, except patches/, which no
 step reads) as it was when the check started with the tree at its end. If a file changed in
@@ -30,9 +32,12 @@ Why it runs this way:
   * The tests take minutes. Run by hand through grep, tail or head, they showed too little
     (only counts, or a line that matched without the message under it), and were run again,
     in the same command or in the next turn, to see what the filter had left out.
-  * Every step runs even when one before it fails. A formatting diff used to stop the chain
-    after a second, and the whole check then ran again, although `cargo fmt --all` changes
-    no behaviour.
+  * fmt and clippy both run even when the other fails, and so do test and test-dev, so that
+    one run shows everything to fix. A formatting diff used to stop the chain after a second,
+    and clippy's warnings then came only in the next run.
+  * The tests do not run after fmt or clippy failed. Fixing what those report changes the
+    tree, and the whole check ran again after it every time, even when `cargo fmt --all`
+    alone had made the change: the minutes the tests had taken in the first run were lost.
   * libtest captures what passing tests print, so a test that returns early because its ROMs
     or a Vulkan device are missing ("skipping: ...") looks like one that checked something.
     --show-output keeps that output in the log, from which the summary lists them.
@@ -66,6 +71,8 @@ COMMANDS = {
 }
 # The steps that run cargo test, which take the arguments after `--`.
 TESTS = ("test", "test-dev")
+# The steps whose failure keeps the test steps after them from running.
+LINTS = ("fmt", "clippy")
 
 # Limits that keep one bad change (a broken macro, a proptest's long input) from flooding the
 # summary; the logs have everything.
@@ -276,8 +283,16 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     tree_before = tree_state()
     env = {**os.environ, "CARGO_TERM_COLOR": "never"}
-    failed, sections = [], []
+    failed, not_run, sections = [], [], []
     for step in steps:
+        log = log_dir / f"{step}.log"
+        lints_failed = [s for s in failed if s in LINTS]
+        if step in TESTS and lints_failed:
+            # Replaces an earlier run's log, which would otherwise read as this run's.
+            log.write_text(f"not run: {', '.join(lints_failed)} failed\n")
+            not_run.append(step)
+            print(f"{step:8} {'not run':16} {'':6}  {', '.join(lints_failed)} failed", flush=True)
+            continue
         cmd = list(COMMANDS[step])
         if step in TESTS:
             args = ["--workspace"] if test_args is None else list(test_args)
@@ -286,7 +301,6 @@ def main():
             else:
                 args += ["--", "--show-output"]
             cmd += args
-        log = log_dir / f"{step}.log"
         start = time.monotonic()
         with open(log, "w") as f:
             f.write(f"$ {shlex.join(cmd)}\n")
@@ -328,7 +342,8 @@ def main():
         if details:
             sections.append((step, details))
 
-    names = steps[0] if len(steps) == 1 else f"{{{','.join(steps)}}}"
+    ran = [s for s in steps if s not in not_run]
+    names = ran[0] if len(ran) == 1 else f"{{{','.join(ran)}}}"
     print(f"logs: {relative(str(log_dir))}/{names}.log (each step's whole output; running the"
           " check again without a change gives the same)")
     for step, details in sections:
@@ -343,6 +358,10 @@ def main():
         print("\n".join(f"  {c}" for c in shown) + (f"\n  ({more} more)" if more else ""))
     exit_status = 1 if failed or changed else 0
     outcome = f"FAILED: {', '.join(failed)}" if failed else "all steps ok"
+    if not_run:
+        lints_failed = " and ".join(s for s in failed if s in LINTS)
+        outcome += (f"; {', '.join(not_run)} not run, as fixing what {lints_failed} found"
+                    " changes the tree they would test")
     if changed:
         outcome += f"; {count(len(changed), 'file')} changed during the run, so run it again"
     print(f"\nfull-check: {outcome}; exit status {exit_status}")
