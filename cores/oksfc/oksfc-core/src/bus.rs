@@ -119,7 +119,7 @@ pub struct SysBus {
     pub pads: [u16; 2],
     pub dma: [Channel; 8],
     /// The S-SMP, which runs behind the S-CPU until an access to the ports between them
-    /// (or the end of a frame, or a debugger reading memory) has it catch up.
+    /// (or the end of a frame, or a debugger reading or writing memory) has it catch up.
     pub apu: Apu,
     pub ppu: Ppu,
     /// What a debugger watches, and the pages that go the slow way for it.

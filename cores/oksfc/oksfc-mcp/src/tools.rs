@@ -627,7 +627,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "The S-SMP: the SPC700's registers, its cycle count, the ports between it and the S-CPU, its timers and control register. It runs behind the S-CPU and catches up at accesses to the ports, at the end of each frame, and before memory is read: this tool, read_memory, memsearch, watches."
+        description = "The S-SMP: the SPC700's registers, its cycle count, the ports between it and the S-CPU, its timers and control register. It runs behind the S-CPU and catches up at accesses to the ports, at the end of each frame, and before memory is read or written: this tool, read_memory, write_memory, memsearch, watches, frozen values."
     )]
     async fn get_apu_state(&self) -> ToolResult {
         self.emu(|emu| {
@@ -638,7 +638,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, every quarter line, and before memory is read: read_memory, memsearch, watches; this does not make it catch up), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
+        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, every quarter line, and before memory is read or written: read_memory, write_memory, memsearch, watches, frozen values; this does not make it catch up), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
     )]
     async fn get_sa1_state(&self) -> ToolResult {
         self.emu(|emu| Ok(sa1_json(emu))).await
@@ -661,7 +661,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes."
+        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that they see the bytes from now on."
     )]
     async fn write_memory(&self, Parameters(p): Parameters<WriteMemory>) -> ToolResult {
         self.emu(move |emu| {

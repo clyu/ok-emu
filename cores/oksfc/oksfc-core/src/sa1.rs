@@ -1006,10 +1006,10 @@ impl SysBus {
 
     /// Run the SA-1, if the cartridge has one, up to the S-CPU's moment, without taking the
     /// IRQ it requests of the S-CPU: for a debugger, which reads its memories as they are
-    /// now without changing what the game does. The S-CPU takes that IRQ at the next
-    /// [`SysBus::sync_sa1`], as it would have anyway: the SA-1 runs the same instructions
-    /// whether it catches up at once or in several steps, as nothing it sees changes before
-    /// that sync.
+    /// now, or writes them, without changing anything else the game does. The S-CPU takes
+    /// that IRQ at the next [`SysBus::sync_sa1`], as it would have anyway: the SA-1 runs the
+    /// same instructions whether it catches up at once or in several steps, as nothing it
+    /// sees changes before that sync.
     pub fn catch_up_sa1(&mut self) {
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
         if sa1.r.clock < self.clock {

@@ -2,7 +2,7 @@
 //! them.
 
 use oksfc_core::cart::Cartridge;
-use oksfc_emu::{Config, Emulator, EngineKind, Filter, MemSpace, ValueType};
+use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, Filter, MemSpace, RunOutcome, ValueType};
 
 /// A console whose NMI handler counts frames at $7E:0020.
 fn emulator() -> Emulator {
@@ -144,6 +144,37 @@ fn reads_leave_the_s_smp_as_it_runs() {
     assert!(read.snes.bus.apu == *apu, "the S-SMP and the S-DSP");
 }
 
+/// What [`Emulator::run_frame`] does before the frame's first instruction: write the frozen
+/// values.
+fn apply_freezes(emu: &mut Emulator) {
+    let pc = emu.snes.cpu.pc24();
+    let next = emu.add_breakpoint(BreakKind::Exec, pc, pc, None).unwrap();
+    assert!(matches!(emu.run_frame(), RunOutcome::Break(_)), "a frame that stops at once");
+    emu.remove_breakpoint(next).unwrap();
+}
+
+/// Writes land at the S-CPU's moment, once the S-SMP has caught up with it: a byte of the
+/// aram or dsp space, written by write_memory or frozen by a watch, reads back as written.
+#[test]
+fn writes_land_after_the_s_smp_caught_up() {
+    for steps in [0, 40, 100] {
+        for (space, addr) in [(MemSpace::Aram, 0x10), (MemSpace::Dsp, 0x5D)] {
+            let [mut write, mut freeze] = std::array::from_fn(|_| smp_emulator());
+            for emu in [&mut write, &mut freeze] {
+                emu.run_frame();
+                emu.step(steps);
+            }
+            write.write_memory(space, addr, &[0xA5]).unwrap();
+            freeze.add_watch("frozen", space, addr, ValueType::U8, Some(0xA5));
+            apply_freezes(&mut freeze);
+            for (how, emu) in [("write_memory", &mut write), ("a frozen watch", &mut freeze)] {
+                let at = format!("{how} at ${addr:02X} of {space:?}, {steps} steps after a frame");
+                assert_eq!(emu.read_memory(space, addr, 1).unwrap(), [0xA5], "{at}");
+            }
+        }
+    }
+}
+
 /// A 128 KiB SA-1 cartridge. The S-CPU releases the SA-1 and counts at $7E:0000 while the
 /// SA-1 counts at $10 of I-RAM and requests an IRQ of the S-CPU every 64 counts; the S-CPU's
 /// IRQ handler counts the IRQs at $7E:0001 and keeps its own count at $7E:0002.
@@ -229,6 +260,38 @@ fn reads_see_the_sa1_caught_up_with_the_s_cpu() {
         assert_eq!(start.search_results(1)[0].previous, want, "the values a search starts from, {at}");
         assert_eq!(results.search_results(1)[0].value, want, "search results {at}");
         assert_eq!(filter.search_filter(Filter::Eq(want)).unwrap(), 1, "search filter {at}");
+    }
+}
+
+/// Writes land at the S-CPU's moment, once the SA-1 has caught up with it: the count at $10
+/// of I-RAM reads back as written by write_memory (in the iram space, the SA-1's and the cpu
+/// space), or frozen by a watch or by a cheat that compares it first.
+#[test]
+fn writes_land_after_the_sa1_caught_up() {
+    type Write = fn(&mut Emulator);
+    let ways: [(&str, Write); 5] = [
+        ("write_memory in iram", |emu| emu.write_memory(MemSpace::Iram, 0x10, &[0xA5]).unwrap()),
+        ("write_memory in sa1", |emu| emu.write_memory(MemSpace::Sa1, 0x10, &[0xA5]).unwrap()),
+        ("write_memory in cpu", |emu| emu.write_memory(MemSpace::Cpu, 0x00_3010, &[0xA5]).unwrap()),
+        ("a frozen watch", |emu| {
+            emu.add_watch("count", MemSpace::Iram, 0x10, ValueType::U8, Some(0xA5));
+            apply_freezes(emu);
+        }),
+        ("a cheat with the count as compare value", |emu| {
+            let count = iram_caught_up(emu, 0x10);
+            emu.add_cheat(&format!("003010:{count:02X}:A5"), "").unwrap();
+            apply_freezes(emu);
+        }),
+    ];
+    for steps in [0, 5, 40] {
+        for (how, write) in ways {
+            let mut emu = sa1_emulator();
+            emu.run_frame();
+            emu.step(steps);
+            write(&mut emu);
+            let at = format!("{how}, {steps} steps after a frame");
+            assert_eq!(emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap(), [0xA5], "{at}");
+        }
     }
 }
 

@@ -243,8 +243,9 @@ impl Emulator {
     }
 
     /// Have what runs behind the S-CPU catch up with it, so that its memories read as they are
-    /// at the S-CPU's moment: the S-SMP, and the SA-1 without taking the IRQ it requests, which
-    /// the S-CPU takes when it would have anyway. Reads, searches and watches do so first.
+    /// at the S-CPU's moment, and writes land there rather than in its past: the S-SMP, and the
+    /// SA-1 without taking the IRQ it requests, which the S-CPU takes when it would have
+    /// anyway. Reads, writes, searches, watches and freezes do so first.
     fn catch_up(&mut self) {
         self.snes.bus.sync_apu();
         self.snes.bus.catch_up_sa1();
@@ -257,8 +258,10 @@ impl Emulator {
         Ok((0..len).map(|i| memory::peek(&self.snes, space, addr as usize + i)).collect())
     }
 
+    /// Write memory at the S-CPU's moment ([`Self::catch_up`]).
     pub fn write_memory(&mut self, space: MemSpace, addr: u32, data: &[u8]) -> Result<(), EmuError> {
         self.check_range(space, addr, data.len())?;
+        self.catch_up();
         let mut code_changed = false;
         for (i, &b) in data.iter().enumerate() {
             code_changed |= memory::poke(&mut self.snes, space, addr as usize + i, b);
@@ -317,8 +320,15 @@ impl Emulator {
         self.watches.iter().map(|w| (w.clone(), w.ty.read(&Space(&self.snes, w.space), w.addr as usize))).collect()
     }
 
-    /// Write the frozen values again (of watches and cheats); before every frame.
+    /// Write the frozen values again (of watches and cheats), at the S-CPU's moment
+    /// ([`Self::catch_up`]); before every frame.
     fn apply_freezes(&mut self) {
+        let frozen = |c: &Cheat| c.enabled && matches!(c.effect, CheatEffect::Freeze { .. });
+        if !self.cheats.iter().any(frozen) && self.watches.iter().all(|w| w.freeze.is_none()) {
+            // What runs behind the S-CPU then catches up only where the game has it.
+            return;
+        }
+        self.catch_up();
         for c in self.cheats.iter().filter(|c| c.enabled) {
             if let CheatEffect::Freeze { addr, value, compare } = c.effect
                 && compare.is_none_or(|cmp| self.snes.bus.peek(addr) == cmp)
