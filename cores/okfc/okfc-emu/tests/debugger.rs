@@ -1,6 +1,7 @@
 //! Debugger, memory tools and cheats through the `Emulator` facade.
 
 use okfc_core::cart::Cartridge;
+use okfc_core::mapper::Mapper;
 use okfc_emu::{BreakKind, Emulator, EngineKind, Filter, MemSpace, RunOutcome, ValueType};
 
 /// nestest.nes and its log from the third-party test ROM set (see scripts/fetch-test-roms.sh).
@@ -269,11 +270,11 @@ fn reads_see_the_boards_counter_and_the_apu_where_the_cpu_is() {
     assert_eq!(emu.read_memory(MemSpace::Cpu, 0x4015, 1).unwrap()[0] & 1, 0, "the pulse has stopped");
 }
 
-#[test]
-fn reads_see_the_cartridges_sound_where_the_cpu_is() {
-    // The Namco 163 with channel 8 alone enabled updates it every 15 CPU cycles. With a
-    // frequency of $10000 and a wave of 256 samples, the top byte of its phase, at which the
-    // RAM address is left, goes up by one at every update.
+/// A Namco 163 with channel 8 alone enabled, which it updates every 15 CPU cycles, in the
+/// middle of the second frame's picture. With a frequency of $10000 and a wave of 256 samples,
+/// the top byte of its phase, RAM $7D, at which the RAM address is left, goes up by one at
+/// every update.
+fn namco163_counting() -> Emulator {
     #[rustfmt::skip]
     let code = [
         0x78,                         // SEI
@@ -290,12 +291,23 @@ fn reads_see_the_cartridges_sound_where_the_cpu_is() {
     let mut emu = Emulator::new(&board(19, 0x6000, &code, 0), EngineKind::Jit).unwrap();
     emu.run_frame();
     to_mid_picture(&mut emu);
-    let phase = |emu: &mut Emulator| (emu.read_memory(MemSpace::Cpu, 0x4800, 1).unwrap()[0], emu.nes.cycles());
-    let (before, then) = phase(&mut emu);
+    emu
+}
+
+/// The top byte of channel 8's phase as `read` gives it, before and after 200 more jumps of
+/// 3 cycles, in which the channel is updated 40 times wherever they start.
+fn phase_over_200_jumps(emu: &mut Emulator, read: fn(&mut Emulator) -> u8) -> (u8, u8) {
+    let (before, then) = (read(emu), emu.nes.cycles());
     emu.step(200);
-    let (after, now) = phase(&mut emu);
-    // 200 jumps of 3 cycles, in which the channel is updated 40 times wherever they start.
+    let (after, now) = (read(emu), emu.nes.cycles());
     assert_eq!(now - then, 600);
+    (before, after)
+}
+
+#[test]
+fn reads_see_the_cartridges_sound_where_the_cpu_is() {
+    let mut emu = namco163_counting();
+    let (before, after) = phase_over_200_jumps(&mut emu, |emu| emu.read_memory(MemSpace::Cpu, 0x4800, 1).unwrap()[0]);
     assert_eq!(after.wrapping_sub(before), 40, "the phase read {before} and then {after}");
 
     // The MMC5's pulse 1 with a length of 4, which the chip's own clock, every 7424 cycles,
@@ -313,4 +325,15 @@ fn reads_see_the_cartridges_sound_where_the_cpu_is() {
     assert_eq!(emu.read_memory(MemSpace::Cpu, 0x5015, 1).unwrap()[0] & 1, 1, "the pulse sounds");
     to_mid_picture(&mut emu);
     assert_eq!(emu.read_memory(MemSpace::Cpu, 0x5015, 1).unwrap()[0] & 1, 0, "the pulse has stopped");
+}
+
+#[test]
+fn the_board_shows_its_sound_where_the_cpu_is() {
+    // What get_status shows of the board.
+    let mut emu = namco163_counting();
+    let (before, after) = phase_over_200_jumps(&mut emu, |emu| match emu.nes.bus.mapper_now() {
+        Mapper::Namco163(x) => x.state().audio.ram[0x7D],
+        _ => unreachable!(),
+    });
+    assert_eq!(after.wrapping_sub(before), 40, "the phase showed {before} and then {after}");
 }

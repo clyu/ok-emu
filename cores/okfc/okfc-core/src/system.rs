@@ -425,7 +425,8 @@ impl SysBus {
     /// The audio is left alone, as running it at other cycles than the console does changes
     /// the order in which the APU's output and the cartridge's are summed, and so the last bits
     /// of the samples. The APU and the cartridge's channels read as they are now through
-    /// copies run up to it ([`SysBus::apu_now`], [`crate::apu::ExpansionAudio::peek_at`]).
+    /// copies run up to it ([`SysBus::apu_now`], [`crate::apu::ExpansionAudio::peek_at`],
+    /// [`SysBus::mapper_now`]).
     pub fn catch_up(&mut self) {
         self.sync_ppu();
         self.mapper.sync_ppu_bus(self.ppu.dot_clock());
@@ -439,6 +440,19 @@ impl SysBus {
         let mut apu = self.apu.silent_copy();
         apu.run_until(self.clock.cpu_cycles);
         apu
+    }
+
+    /// The board as it is at the current cycle boundary, for a debugger: a copy whose sound
+    /// channels, which run lazily as the APU does, have run up to it, reporting their output
+    /// to a copy of the APU that makes no sound (see [`crate::apu::ExpansionAudio::peek_at`]).
+    /// Only the channels run: the counters that the board clocks lazily read as of now through
+    /// their `_at` methods, given the cycle count.
+    pub fn mapper_now(&self) -> Mapper {
+        let mut mapper = self.mapper.clone();
+        if let Some(audio) = mapper.audio() {
+            audio.run_until(self.clock.cpu_cycles, &mut self.apu.silent_copy());
+        }
+        mapper
     }
 
     /// Service every event due at the current time.

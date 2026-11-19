@@ -200,7 +200,8 @@ fn status_json(s: &Session) -> Value {
             "frame": m.frame,
             "frames": m.frames,
         })),
-        "mapper": mapper_json(&emu.nes.bus.mapper, emu.nes.cycles()),
+        // A copy whose sound channels, which run behind the CPU, have run up to now.
+        "mapper": mapper_json(&emu.nes.bus.mapper_now(), emu.nes.cycles()),
         // A barcode card swiped with swipe_barcode that reaches the Datach's reader when the
         // next frame starts.
         "pending_card": s.pending_swipe(),
@@ -265,8 +266,8 @@ fn mirroring_text(m: &Mapper) -> String {
     }
 }
 
-/// Board and its bank / IRQ registers (`cycles`: the CPU cycle count, for counters that the
-/// board clocks lazily).
+/// Board and its bank / IRQ registers, and its sound channels as `m` has run them (`cycles`:
+/// the CPU cycle count, for counters that the board clocks lazily).
 fn mapper_json(m: &Mapper, cycles: u64) -> Value {
     let mut v = json!({
         "number": m.number(),
@@ -634,8 +635,7 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled": s.irq_control & fme7::IRQ_ENABLE != 0,
                 "asserted": s.irq_pending,
             });
-            // The 5B's channels as of the last time the console ran them (register writes,
-            // frame ends).
+            // The 5B's channels.
             let a = &s.audio;
             let e = &a.envelope;
             v["audio"] = json!({
@@ -851,8 +851,6 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled_after_ack": irq.enable_after_ack,
                 "asserted": irq.pending,
             });
-            // The channels as of the last time the console ran them (register writes, frame
-            // ends).
             let a = &s.audio;
             v["audio"] = json!({
                 "pulses": a.pulse.map(|p| json!({
@@ -895,7 +893,6 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
                 "enabled_after_ack": irq.enable_after_ack,
                 "asserted": irq.pending,
             });
-            // The chip as of the last time the console ran it (register writes, frame ends).
             let a = &s.audio;
             let operator =
                 |o: &Operator| json!({ "envelope": format!("{:?}", o.envelope).to_lowercase(), "level": o.level });
