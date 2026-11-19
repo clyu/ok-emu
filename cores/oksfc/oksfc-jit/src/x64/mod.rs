@@ -4,6 +4,7 @@
 mod emit;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
@@ -26,6 +27,33 @@ const CACHE_SIZE: usize = 32 << 20;
 /// that the program changes as it runs (an operand rewritten on each pass of a loop) would
 /// otherwise be compiled again and again.
 const MAX_RECOMPILES: u32 = 16;
+
+/// A map keyed by [`BlockKey`].
+type KeyMap<V> = HashMap<BlockKey, V, BuildHasherDefault<KeyHasher>>;
+
+/// The hasher of [`KeyMap`]: the dispatcher looks a block up before each run of compiled
+/// code, and the standard maps' SipHash, which withstands keys chosen to collide, made games
+/// take 2-4% longer. Keys come from the game's code, and need only be spread: a multiply by
+/// an odd constant mixes each bit of the key into the bits above it, and the rotation brings
+/// the best-mixed bits down to the bottom, where the map takes a key's bucket from.
+#[derive(Debug, Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b.into());
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
 
 /// A compiled block: its entry, the pages of its code with their tags when it was compiled (a
 /// page mapped otherwise since makes it stale), and the exits linked to it (the cache offsets
@@ -67,11 +95,11 @@ pub struct X64Jit {
     enter: EnterFn,
     exit: usize,
     globals_end: usize,
-    blocks: HashMap<BlockKey, Entry>,
+    blocks: KeyMap<Entry>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
-    unlinked: HashMap<BlockKey, Vec<usize>>,
+    unlinked: KeyMap<Vec<usize>>,
     /// The times the code of each block in RAM changed.
-    recompiles: HashMap<BlockKey, u32>,
+    recompiles: KeyMap<u32>,
     ctx: Box<JitCtx>,
     /// Master cycles of an access by 32 KiB of the address space, with MEMSEL set.
     speeds: Box<[u8; 0x202]>,
@@ -102,9 +130,9 @@ impl X64Jit {
             code,
             faults,
             enter,
-            blocks: HashMap::new(),
-            unlinked: HashMap::new(),
-            recompiles: HashMap::new(),
+            blocks: KeyMap::default(),
+            unlinked: KeyMap::default(),
+            recompiles: KeyMap::default(),
             ctx: Box::default(),
             speeds,
             emitted: Emitted::default(),

@@ -34,12 +34,21 @@ pub const MAX_BLOCK_INSNS: usize = 32;
 
 /// What a block was compiled for: its first instruction's 24-bit address, the widths of the
 /// accumulator and the index registers, and MEMSEL (which makes ROM at $80:8000 on faster).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockKey {
     pub pc: u32,
     pub m8: bool,
     pub x8: bool,
     pub memsel: bool,
+}
+
+impl std::hash::Hash for BlockKey {
+    /// As one word, which the code cache's hasher mixes in one step: written field by field,
+    /// it would take four.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let flags = u64::from(self.m8) | u64::from(self.x8) << 1 | u64::from(self.memsel) << 2;
+        state.write_u64(u64::from(self.pc) | flags << 32);
+    }
 }
 
 /// How an instruction finds its operand in memory.
