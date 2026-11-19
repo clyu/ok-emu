@@ -243,15 +243,17 @@ impl Ppu {
         let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
         let subtract = self.r.cgadsub & 0x80 != 0;
         // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
-        let sub_dot = |x: usize| if sub[x].layer() == BACKDROP { self.cgram[0] } else { sub[x].colour() };
+        let colour0 = self.cgram[0];
+        let sub_dot = |x: usize| if sub[x].layer() == BACKDROP { colour0 } else { sub[x].colour() };
         let mut main_out = [0u16; WIDTH];
         let mut sub_out = [0u16; WIDTH];
         if clip != 0 || math {
             // What colour math does to a main screen dot depends on its layer, whether the
             // colour window covers it and whether the sub screen has nothing there: worked out
-            // for each of these before the line's dots, `rules[layer << 2 | inside << 1 |
-            // transparent]`.
-            let rule = |layer: u8, inside: bool, transparent: bool| {
+            // for each of these before the line's dots.
+            let mut rules = MathRules::default();
+            for case in 0..4 * (u32::from(BACKDROP) + 1) {
+                let (layer, inside, transparent) = ((case >> 2) as u8, case & 2 != 0, case & 1 != 0);
                 let layer_math = match layer {
                     OBJ_NO_MATH => false,
                     OBJ => self.r.cgadsub & 0x10 != 0,
@@ -259,44 +261,32 @@ impl Ppu {
                     bg => self.r.cgadsub & 1 << bg != 0,
                 };
                 let black = region(clip, inside);
+                let holds = |b: bool| u32::from(b) << case;
+                rules.on |= holds(math && layer_math && !region(no_math, inside));
+                rules.black |= holds(black);
                 // The sub screen's dot, or the fixed colour; a sub screen with nothing there
                 // gives the fixed colour, not halved.
-                DotMath {
-                    on: math && layer_math && !region(no_math, inside),
-                    black,
-                    of_sub: math_of_sub && !transparent,
-                    halve: self.r.cgadsub & 0x40 != 0 && !(math_of_sub && transparent) && !black,
-                }
+                rules.of_sub |= holds(math_of_sub && !transparent);
+                rules.halve |= holds(self.r.cgadsub & 0x40 != 0 && !(math_of_sub && transparent) && !black);
+            }
+            let fixed = self.r.coldata;
+            let case = |x: usize| {
+                u32::from(main[x].layer()) << 2 | u32::from(inside[x]) << 1 | u32::from(sub[x].layer() == BACKDROP)
             };
-            let rules: [DotMath; 4 * (BACKDROP as usize + 1)] =
-                std::array::from_fn(|i| rule((i >> 2) as u8, i & 2 != 0, i & 1 != 0));
+            for x in 0..WIDTH {
+                main_out[x] = rules.apply(case(x), main[x].colour(), sub[x].colour(), fixed, subtract);
+            }
             // In hi-res, each sub screen dot goes through colour math too, as the main screen
             // dot before it does: made black with it, and with its colour where that one takes
             // the sub screen's. So the reference picture of PeterLemon's
             // HiColor64PerTileRowPseudoHiRes shows each dot as the mean of the two layers' dots
             // on either side of it, where the demo halves the sum of BG1 on the main screen and
-            // BG2 on the sub screen.
-            let (mut before, mut before_colour) = (DotMath::default(), 0);
-            for (x, d) in main.iter().enumerate() {
-                let transparent = sub[x].layer() == BACKDROP;
-                let m = rules[usize::from(d.layer()) << 2 | usize::from(inside[x]) << 1 | usize::from(transparent)];
-                if hires {
-                    let s = if before.black { 0 } else { sub_dot(x) };
-                    sub_out[x] = if before.on {
-                        let operand = if before.of_sub { before_colour } else { self.r.coldata };
-                        colour_math(s, operand, subtract, before.halve)
-                    } else {
-                        s
-                    };
+            // BG2 on the sub screen. The first has no dot before it, and is left alone.
+            if hires {
+                sub_out[0] = sub_dot(0);
+                for x in 1..WIDTH {
+                    sub_out[x] = rules.apply(case(x - 1), sub_dot(x), main[x - 1].colour(), fixed, subtract);
                 }
-                let colour = if m.black { 0 } else { d.colour() };
-                main_out[x] = if m.on {
-                    let operand = if m.of_sub { sub[x].colour() } else { self.r.coldata };
-                    colour_math(colour, operand, subtract, m.halve)
-                } else {
-                    colour
-                };
-                (before, before_colour) = (m, d.colour());
             }
         } else {
             for x in 0..WIDTH {
@@ -705,16 +695,33 @@ fn merge<T: Copy>(screen: &mut [Dot; WIDTH], dots: &[T; WIDTH], dot: impl Fn(T) 
     }
 }
 
-/// What colour math does to a main screen dot.
+/// What colour math does to a main screen dot, in each case of its layer, whether the colour
+/// window covers it and whether the sub screen has nothing there: bit `layer << 2 | inside <<
+/// 1 | transparent` of each set. Taken out with a shift rather than looked up in a table, and
+/// the colour worked out whether colour math takes place or not, so that the compiler does
+/// several dots at once.
 #[derive(Debug, Clone, Copy, Default)]
-struct DotMath {
-    /// It takes part in colour math.
-    on: bool,
+struct MathRules {
+    /// The dot takes part in colour math.
+    on: u32,
     /// The colour window makes it black.
-    black: bool,
+    black: u32,
     /// The other operand is the sub screen's dot, not the fixed colour.
-    of_sub: bool,
-    halve: bool,
+    of_sub: u32,
+    halve: u32,
+}
+
+impl MathRules {
+    /// The dot of colour `colour` in `case` after colour math, with `other` the other
+    /// screen's dot it goes with and `fixed` the fixed colour.
+    #[inline(always)]
+    fn apply(self, case: u32, colour: u16, other: u16, fixed: u16, subtract: bool) -> u16 {
+        let holds = |set: u32| set >> case & 1 != 0;
+        let colour = if holds(self.black) { 0 } else { colour };
+        let operand = if holds(self.of_sub) { other } else { fixed };
+        let mixed = colour_math(colour, operand, subtract, holds(self.halve));
+        if holds(self.on) { mixed } else { colour }
+    }
 }
 
 /// Where a region setting of CGWSEL (bits 6-7, bits 4-5) holds, `inside` the colour window
