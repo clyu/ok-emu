@@ -401,27 +401,31 @@ impl Ppu {
             4 => r.wobjlog & 3,
             _ => r.wobjlog >> 2 & 3,
         };
-        let (one, two) = (sel & 0x02 != 0, sel & 0x08 != 0);
-        if !one && !two {
-            return None;
-        }
-        let inside = |x: usize, left: u8, right: u8, invert: bool| {
-            (usize::from(left)..=usize::from(right)).contains(&x) != invert
-        };
-        Some(std::array::from_fn(|x| {
-            let a = inside(x, r.wh[0], r.wh[1], sel & 0x01 != 0);
-            let b = inside(x, r.wh[2], r.wh[3], sel & 0x04 != 0);
-            match (one, two) {
-                (true, false) => a,
-                (false, true) => b,
-                _ => match logic {
-                    0 => a | b,
-                    1 => a & b,
-                    2 => a ^ b,
-                    _ => !(a ^ b),
-                },
+        // Window `w`'s dots, the others if `invert`, filled as spans rather than tested a dot
+        // at a time.
+        let covers = |w: usize, invert: bool| {
+            let mut m = [invert; WIDTH];
+            let (left, right) = (usize::from(r.wh[2 * w]), usize::from(r.wh[2 * w + 1]));
+            if left <= right {
+                m[left..=right].fill(!invert);
             }
-        }))
+            m
+        };
+        let one = (sel & 0x02 != 0).then(|| covers(0, sel & 0x01 != 0));
+        let two = (sel & 0x08 != 0).then(|| covers(1, sel & 0x04 != 0));
+        match (one, two) {
+            (Some(mut a), Some(b)) => {
+                let pairs = a.iter_mut().zip(&b);
+                match logic {
+                    0 => pairs.for_each(|(a, b)| *a |= b),
+                    1 => pairs.for_each(|(a, b)| *a &= b),
+                    2 => pairs.for_each(|(a, b)| *a ^= b),
+                    _ => pairs.for_each(|(a, b)| *a = *a == *b),
+                }
+                Some(a)
+            }
+            (a, b) => a.or(b),
+        }
     }
 
     /// Mode 7's line at `v` into `line`, of BG1 or with `extbg` of BG2: a dot of the screen
@@ -1140,6 +1144,36 @@ mod tests {
         p.r.tmw = 0;
         p.render_line(1);
         assert_eq!(shown(&p), expect(&|_| true), "TMW off");
+    }
+
+    #[test]
+    fn a_window_mask_covers_each_dot_its_windows_and_logic_give() {
+        let mut p = ppu();
+        // Each window's edges from these: empty (left > right), one dot, the whole line.
+        let edges = [0, 7, 128, 254, 255];
+        let n = edges.len();
+        for sel in 0..16u8 {
+            for logic in 0..4u8 {
+                for e in 0..n.pow(4) {
+                    let [l1, r1, l2, r2] = std::array::from_fn(|i| edges[e / n.pow(i as u32) % n]);
+                    (p.r.w12sel, p.r.wbglog, p.r.wh) = (sel, logic, [l1, r1, l2, r2]);
+                    let inside = |x: usize, left: u8, right: u8, invert: u8| {
+                        (usize::from(left)..=usize::from(right)).contains(&x) != (sel & invert != 0)
+                    };
+                    let expect = (sel & 0x0A != 0).then(|| {
+                        std::array::from_fn(|x| {
+                            let (a, b) = (inside(x, l1, r1, 0x01), inside(x, l2, r2, 0x04));
+                            match (sel & 0x02 != 0, sel & 0x08 != 0) {
+                                (true, false) => a,
+                                (false, true) => b,
+                                _ => [a | b, a & b, a ^ b, !(a ^ b)][usize::from(logic)],
+                            }
+                        })
+                    });
+                    assert_eq!(p.window(0), expect, "W12SEL {sel:X}, WBGLOG {logic}, {l1}-{r1}, {l2}-{r2}");
+                }
+            }
+        }
     }
 
     #[test]
