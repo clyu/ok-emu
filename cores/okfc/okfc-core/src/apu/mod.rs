@@ -46,6 +46,15 @@ pub trait ExpansionAudio {
     fn read(&mut self, addr: u16) -> Option<u8>;
     /// Side-effect-free [`ExpansionAudio::read`].
     fn peek(&self, addr: u16) -> Option<u8>;
+    /// [`ExpansionAudio::peek`] as of CPU cycle `target`, for a debugger, which reads as of now
+    /// while the channels lag behind: a copy of them runs up to it, reporting its output to
+    /// `apu`, a copy that makes no sound ([`Apu::silent_copy`]). Running the channels
+    /// themselves would change the order in which their output and the APU's are summed, and
+    /// so the last bits of the samples. By default the registers read the same whenever the
+    /// channels run, and this is `peek`.
+    fn peek_at(&self, addr: u16, _target: u64, _apu: &mut Apu) -> Option<u8> {
+        self.peek(addr)
+    }
     /// CPU write to a register that [`ExpansionAudio::decodes`].
     fn write(&mut self, addr: u16, value: u8, apu: &mut Apu);
 }

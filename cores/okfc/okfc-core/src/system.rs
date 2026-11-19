@@ -424,8 +424,8 @@ impl SysBus {
     ///
     /// The audio is left alone, as running it at other cycles than the console does changes
     /// the order in which the APU's output and the cartridge's are summed, and so the last bits
-    /// of the samples. The APU reads as it is now through a copy ([`SysBus::apu_now`]); the
-    /// cartridge's audio registers read as of the last time it ran.
+    /// of the samples. The APU and the cartridge's channels read as they are now through
+    /// copies run up to it ([`SysBus::apu_now`], [`crate::apu::ExpansionAudio::peek_at`]).
     pub fn catch_up(&mut self) {
         self.sync_ppu();
         self.mapper.sync_ppu_bus(self.ppu.dot_clock());
@@ -736,7 +736,9 @@ impl SysBus {
                 Some(v) if self.patch_pages & (1 << (addr >> GUEST_PAGE_SHIFT)) != 0 => self.apply_patches(addr, v),
                 Some(v) => v,
                 None => match self.mapper.audio_ref() {
-                    Some(audio) if audio.decodes(addr, false) => audio.peek(addr),
+                    Some(audio) if audio.decodes(addr, false) => {
+                        audio.peek_at(addr, self.clock.cpu_cycles, &mut self.apu.silent_copy())
+                    }
                     _ => self.mapper.cpu_peek(addr, self.open_bus),
                 }
                 .unwrap_or(self.open_bus),

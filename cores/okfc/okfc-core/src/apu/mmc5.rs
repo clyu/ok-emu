@@ -278,6 +278,13 @@ impl ExpansionAudio for Mmc5Audio {
         Mmc5Audio::peek(self, addr)
     }
 
+    /// The length counters, which $5015 reads, run out as the channels run.
+    fn peek_at(&self, addr: u16, target: u64, apu: &mut Apu) -> Option<u8> {
+        let mut audio = self.clone();
+        audio.run_until(target, apu);
+        audio.peek(addr)
+    }
+
     fn write(&mut self, addr: u16, value: u8, apu: &mut Apu) {
         Mmc5Audio::write(self, addr, value, apu);
     }

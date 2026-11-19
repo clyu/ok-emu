@@ -544,6 +544,13 @@ impl ExpansionAudio for Namco163 {
         self.s.audio.peek(addr)
     }
 
+    /// The channels store their phases in the RAM as they run.
+    fn peek_at(&self, addr: u16, target: u64, apu: &mut Apu) -> Option<u8> {
+        let mut audio = self.s.audio.clone();
+        audio.run_until(target, apu, self.gain);
+        audio.peek(addr)
+    }
+
     fn write(&mut self, addr: u16, value: u8, apu: &mut Apu) {
         self.s.audio.write(addr, value, apu, self.gain);
     }

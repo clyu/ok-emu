@@ -268,3 +268,49 @@ fn reads_see_the_boards_counter_and_the_apu_where_the_cpu_is() {
     to_mid_picture(&mut emu);
     assert_eq!(emu.read_memory(MemSpace::Cpu, 0x4015, 1).unwrap()[0] & 1, 0, "the pulse has stopped");
 }
+
+#[test]
+fn reads_see_the_cartridges_sound_where_the_cpu_is() {
+    // The Namco 163 with channel 8 alone enabled updates it every 15 CPU cycles. With a
+    // frequency of $10000 and a wave of 256 samples, the top byte of its phase, at which the
+    // RAM address is left, goes up by one at every update.
+    #[rustfmt::skip]
+    let code = [
+        0x78,                         // SEI
+        0xA9, 0xF8, 0x8D, 0x00, 0xF8, // LDA #$F8 ; STA $F800: RAM $78, auto-increment
+        0xA9, 0x00, 0xA2, 0x08,       // LDA #0 ; LDX #8
+        0x8D, 0x00, 0x48,             // clear: STA $4800 (channel 8's registers, $78-$7F)
+        0xCA, 0xD0, 0xFA,             // DEX ; BNE clear
+        0xA9, 0x7C, 0x8D, 0x00, 0xF8, // LDA #$7C ; STA $F800
+        0xA9, 0x01, 0x8D, 0x00, 0x48, // LDA #1 ; STA $4800: frequency $10000, 256 samples
+        0xA9, 0x7D, 0x8D, 0x00, 0xF8, // LDA #$7D ; STA $F800: the phase's top byte
+        0xA9, 0x00, 0x8D, 0x00, 0xE0, // LDA #0 ; STA $E000: sound on
+        0x4C, 0x24, 0xE0,             // loop: JMP loop
+    ];
+    let mut emu = Emulator::new(&board(19, 0x6000, &code, 0), EngineKind::Jit).unwrap();
+    emu.run_frame();
+    to_mid_picture(&mut emu);
+    let phase = |emu: &mut Emulator| (emu.read_memory(MemSpace::Cpu, 0x4800, 1).unwrap()[0], emu.nes.cycles());
+    let (before, then) = phase(&mut emu);
+    emu.step(200);
+    let (after, now) = phase(&mut emu);
+    // 200 jumps of 3 cycles, in which the channel is updated 40 times wherever they start.
+    assert_eq!(now - then, 600);
+    assert_eq!(after.wrapping_sub(before), 40, "the phase read {before} and then {after}");
+
+    // The MMC5's pulse 1 with a length of 4, which the chip's own clock, every 7424 cycles,
+    // runs out at 29696 cycles: after the end of the first frame (27400 cycles in), before
+    // the second, at which the console would run the channels anyway.
+    #[rustfmt::skip]
+    let code = [
+        0xA9, 0x01, 0x8D, 0x15, 0x50, // LDA #1 ; STA $5015
+        0xA9, 0x10, 0x8D, 0x00, 0x50, // LDA #$10 ; STA $5000: volume 0, length counted
+        0xA9, 0x28, 0x8D, 0x03, 0x50, // LDA #$28 ; STA $5003: length 4
+        0x4C, 0x0F, 0xE0,             // loop: JMP loop
+    ];
+    let mut emu = Emulator::new(&board(5, 0x6000, &code, 0), EngineKind::Jit).unwrap();
+    emu.run_frame();
+    assert_eq!(emu.read_memory(MemSpace::Cpu, 0x5015, 1).unwrap()[0] & 1, 1, "the pulse sounds");
+    to_mid_picture(&mut emu);
+    assert_eq!(emu.read_memory(MemSpace::Cpu, 0x5015, 1).unwrap()[0] & 1, 0, "the pulse has stopped");
+}
