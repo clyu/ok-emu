@@ -707,17 +707,27 @@ fn region(setting: u8, inside: bool) -> bool {
     }
 }
 
-/// `a` plus or minus `b`, each channel halved if `halve`, then kept within 0-31.
+/// `a` plus or minus `b`, each channel halved if `halve`, then kept within 0-31: the three
+/// channels at once, each in a byte of a word, where no carry or borrow reaches the next.
 fn colour_math(a: u16, b: u16, subtract: bool, halve: bool) -> u16 {
-    let channel = |shift: u16| {
-        let (x, y) = (i32::from(a >> shift & 0x1F), i32::from(b >> shift & 0x1F));
-        let mut v = if subtract { x - y } else { x + y };
-        if halve {
-            v >>= 1;
-        }
-        (v.clamp(0, 31) as u16) << shift
+    let spread = |c: u16| {
+        let c = u32::from(c);
+        c & 0x1F | (c & 0x3E0) << 3 | (c & 0x7C00) << 6
     };
-    channel(0) | channel(5) | channel(10)
+    // 31 in each channel of `v` whose bit 5 is set.
+    let bit5 = |v: u32| ((v & 0x20_2020) >> 5) * 0x1F;
+    let (a, b) = (spread(a), spread(b));
+    let v = if subtract {
+        // 32 plus the difference, whose bit 5 is clear where the difference is negative: 0
+        // there.
+        let d = (a | 0x20_2020) - b;
+        d & bit5(d)
+    } else {
+        a + b
+    };
+    // A sum over 31, whose bit 5 is set, made 31 unless halved.
+    let v = if halve { v >> 1 } else { v | bit5(v) };
+    (v & 0x1F | v >> 3 & 0x3E0 | v >> 6 & 0x7C00) as u16
 }
 
 /// A byte of a bit plane spread over the 8 dots of a sliver, a dot a byte from the left:
@@ -1208,6 +1218,30 @@ mod tests {
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], bgr(10, 10, 10), "inside: no math");
         assert_eq!(line(&p, 1)[4], bgr(5, 5, 7), "(10 + 5) / 2 red");
+    }
+
+    #[test]
+    fn colour_math_gives_each_channel_the_sum_or_difference_of_its_own() {
+        // A channel at a time, as the sum or difference of two numbers.
+        let reference = |a: u16, b: u16, subtract: bool, halve: bool| {
+            let channel = |shift: u16| {
+                let (x, y) = (i32::from(a >> shift & 0x1F), i32::from(b >> shift & 0x1F));
+                let mut v = if subtract { x - y } else { x + y };
+                if halve {
+                    v >>= 1;
+                }
+                (v.clamp(0, 31) as u16) << shift
+            };
+            channel(0) | channel(5) | channel(10)
+        };
+        // Every pair of values in each channel, beside other pairs in the other channels.
+        for (x, y) in (0..32).flat_map(|x| (0..32).map(move |y| (x, y))) {
+            let (a, b) = (x | y << 5 | (31 - x) << 10, y | x << 5 | (31 - y) << 10);
+            for (subtract, halve) in [(false, false), (false, true), (true, false), (true, true)] {
+                let what = format!("{a:04X} and {b:04X}, subtract {subtract}, halve {halve}");
+                assert_eq!(colour_math(a, b, subtract, halve), reference(a, b, subtract, halve), "{what}");
+            }
+        }
     }
 
     #[test]
