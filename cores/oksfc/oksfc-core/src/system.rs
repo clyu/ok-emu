@@ -55,35 +55,11 @@ impl Snes {
     }
 
     /// A line of a trace: the next instruction, the registers and where the picture is (the
-    /// line and the master cycle in it).
-    ///
-    /// `00:8000  A9 12     LDA #$12        A:0000 X:0000 Y:0000 S:01FF D:0000 DB:00 P:nvMXdIzc E V:  0 H:  186`
+    /// line and the master cycle in it); see [`Cpu::trace_line`].
     pub fn trace_line(&self) -> String {
         let c = &self.cpu;
-        let pc = c.pc24();
-        let d = Decoded::decode(pc, c.m8(), c.x8(), |a| self.bus.peek(a));
-        let bytes: Vec<String> = d.bytes[..usize::from(d.len)].iter().map(|b| format!("{b:02X}")).collect();
-        let flags: String = "nvmxdizc"
-            .chars()
-            .enumerate()
-            .map(|(i, f)| if c.p & 0x80 >> i != 0 { f.to_ascii_uppercase() } else { f })
-            .collect();
-        format!(
-            "{:02X}:{:04X}  {:<12}{:<16}A:{:04X} X:{:04X} Y:{:04X} S:{:04X} D:{:04X} DB:{:02X} P:{flags} {} V:{:>3} H:{:>4}",
-            c.pb,
-            c.pc,
-            bytes.join(" "),
-            d.text(pc),
-            c.a,
-            c.x,
-            c.y,
-            c.s,
-            c.d,
-            c.db,
-            if c.e { 'E' } else { 'N' },
-            self.bus.v,
-            self.bus.hcycle()
-        )
+        let op = Decoded::decode(c.pc24(), c.m8(), c.x8(), |a| self.bus.peek(a));
+        c.trace_line(&op, self.bus.v, self.bus.hcycle())
     }
 
     /// Run until the picture of a frame is done.

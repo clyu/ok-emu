@@ -143,6 +143,33 @@ impl Cpu {
         self.p & flags::X != 0
     }
 
+    /// A line of a trace: `op`, the instruction at the program counter, the registers before
+    /// it, and where the picture is (line `v`, master cycle `h` in it).
+    ///
+    /// `00:8000  A9 12     LDA #$12        A:0000 X:0000 Y:0000 S:01FF D:0000 DB:00 P:nvMXdIzc E V:  0 H:  186`
+    pub fn trace_line(&self, op: &disasm::Decoded, v: u16, h: u64) -> String {
+        let bytes: Vec<String> = op.bytes[..usize::from(op.len)].iter().map(|b| format!("{b:02X}")).collect();
+        let flags: String = "nvmxdizc"
+            .chars()
+            .enumerate()
+            .map(|(i, f)| if self.p & 0x80 >> i != 0 { f.to_ascii_uppercase() } else { f })
+            .collect();
+        format!(
+            "{:02X}:{:04X}  {:<12}{:<16}A:{:04X} X:{:04X} Y:{:04X} S:{:04X} D:{:04X} DB:{:02X} P:{flags} {} V:{v:>3} H:{h:>4}",
+            self.pb,
+            self.pc,
+            bytes.join(" "),
+            op.text(self.pc24()),
+            self.a,
+            self.x,
+            self.y,
+            self.s,
+            self.d,
+            self.db,
+            if self.e { 'E' } else { 'N' },
+        )
+    }
+
     /// Set P, keeping what emulation mode and 8-bit index registers require.
     pub fn set_p(&mut self, p: u8) {
         self.p = p;
