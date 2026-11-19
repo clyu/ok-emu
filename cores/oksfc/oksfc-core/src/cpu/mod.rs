@@ -55,6 +55,12 @@ pub trait Bus {
     fn write(&mut self, addr: u32, value: u8);
     /// A cycle without a memory access.
     fn idle(&mut self);
+    /// Read a byte of an interrupt vector (24 bits, in bank $00), a cycle like [`Bus::read`]:
+    /// a chip that knows the processor is fetching a vector may answer other than the memory
+    /// there.
+    fn vector(&mut self, addr: u32) -> u8 {
+        self.read(addr)
+    }
     /// The interrupt requested as of the start of the cycle just finished, which the
     /// processor polls at the end of each instruction: an NMI (which this takes, as the
     /// processor takes it), else the IRQ line's level. The processor masks an IRQ itself.
@@ -176,8 +182,8 @@ impl Cpu {
             bus.read(u32::from(self.s));
             self.s = 0x0100 | (self.s.wrapping_sub(1) & 0xFF);
         }
-        let lo = bus.read(u32::from(vectors::RESET));
-        let hi = bus.read(u32::from(vectors::RESET) + 1);
+        let lo = bus.vector(u32::from(vectors::RESET));
+        let hi = bus.vector(u32::from(vectors::RESET) + 1);
         self.pc = u16::from_le_bytes([lo, hi]);
     }
 
@@ -240,8 +246,8 @@ impl Cpu {
     fn enter(&mut self, bus: &mut impl Bus, vector: u16) {
         self.p = (self.p | flags::I) & !flags::D;
         self.pb = 0;
-        let lo = bus.read(u32::from(vector));
-        let hi = bus.read(u32::from(vector) + 1);
+        let lo = bus.vector(u32::from(vector));
+        let hi = bus.vector(u32::from(vector) + 1);
         self.pc = u16::from_le_bytes([lo, hi]);
     }
 
