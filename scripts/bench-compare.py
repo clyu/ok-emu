@@ -298,10 +298,15 @@ def report(
         status, failure = 130, "interrupted: only the ROMs measured so far"
     if regressions:
         print(
-            "(insns repeat to within 0.01% from run to run, so a change there is work. The same"
-            " work also takes more or fewer cycles where its code lies elsewhere, which any change"
-            " moves and ASLR moves on every run: that changes how well branches are predicted"
-            " (mispred), among others.)"
+            "(insns repeat to within 0.01% from run to run, so a change there is more work, or the"
+            " same work compiled into more instructions: the counters of `ok-emu bench`, which a"
+            " dev build (`cargo build`) keeps and counts the same with, tell the two apart. More"
+            " work shows in a dev build too, where a change can be tried and rebuilt; more"
+            " instructions for the same work show only in release builds such as these, as dev"
+            " inlines differently. The same work also takes more or fewer cycles where its code"
+            " lies elsewhere, which any change moves and ASLR moves on every run: that changes how"
+            " well branches are predicted (mispred), among others, and as a rebuild moves the code"
+            " again, only these two binaries show it.)"
         )
     variance = "; cycle counts vary by a percent or two" if regressions else ""
     if busy:
