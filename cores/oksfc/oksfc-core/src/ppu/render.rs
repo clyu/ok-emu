@@ -17,13 +17,29 @@ use super::{HEIGHT, Ppu, WIDTH};
 pub const LINE_STRIDE: usize = 2 * WIDTH;
 pub const MAX_ROWS: usize = 2 * HEIGHT;
 
-/// A dot of a screen as the layers drawn so far cover it: the colour of the frontmost, BGR555,
-/// its depth (0 for the backdrop) and layer.
+/// A dot of a screen as the layers drawn so far cover it: the colour of the frontmost, BGR555
+/// (the low 16 bits), its layer (bits 16-23) and depth (bits 24-31, 0 for the backdrop). Also a
+/// dot of the line's sprites, 0 for none. In a word, so that `merge` does the same few
+/// operations on each, which the compiler does for several dots at once.
 #[derive(Debug, Clone, Copy, Default)]
-struct Dot {
-    z: u8,
-    colour: u16,
-    layer: u8,
+struct Dot(u32);
+
+impl Dot {
+    fn new(z: u8, colour: u16, layer: u8) -> Dot {
+        Dot(u32::from(z) << 24 | u32::from(layer) << 16 | u32::from(colour))
+    }
+
+    fn z(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+
+    fn colour(self) -> u16 {
+        self.0 as u16
+    }
+
+    fn layer(self) -> u8 {
+        (self.0 >> 16) as u8
+    }
 }
 
 /// The layers, as colour math tells them apart: BG1-BG4 are 0-3.
@@ -34,13 +50,6 @@ const BACKDROP: u8 = 6;
 
 /// The windows' layers in their registers: BG1-BG4, OBJ, then the colour window.
 const COLOUR_WINDOW: usize = 5;
-
-/// A dot of the line's sprites: its CGRAM index (0 for none) and priority.
-#[derive(Debug, Clone, Copy, Default)]
-struct ObjDot {
-    index: u8,
-    priority: u8,
-}
 
 /// A dot of a BG's line: its colour (bits 0-14), whether there is one (bit 15) and the
 /// priority of its tile (bit 16).
@@ -147,15 +156,18 @@ impl Ppu {
             6 => &MODE6,
             _ => &MODE7,
         };
-        let mut main = [Dot { z: 0, colour: self.cgram[0], layer: BACKDROP }; WIDTH];
+        let mut main = [Dot::new(0, self.cgram[0], BACKDROP); WIDTH];
         // The sub screen's backdrop is the fixed colour.
-        let mut sub = [Dot { z: 0, colour: self.r.coldata, layer: BACKDROP }; WIDTH];
+        let mut sub = [Dot::new(0, self.r.coldata, BACKDROP); WIDTH];
         let math = self.r.cgadsub & 0x3F != 0 && self.r.cgwsel & 0x30 != 0x30;
         let math_of_sub = math && self.r.cgwsel & 0x02 != 0;
         let (tm, ts) = (self.r.tm, if hires || math_of_sub { self.r.ts } else { 0 });
         let masks: [Option<[bool; WIDTH]>; 6] = std::array::from_fn(|layer| self.window(layer));
         // Where the windows mask a layer on a screen (TMW, TSW).
-        let masked = |layer: usize, on: u8| if on & 1 << layer != 0 { masks[layer].as_ref() } else { None };
+        let masked = |layer: usize, on: u8| match &masks[layer] {
+            Some(mask) if on & 1 << layer != 0 => mask,
+            _ => &[false; WIDTH],
+        };
         let mut line = [0u32; LINE_STRIDE];
         for bg in 0..4 {
             // Mode 7's BG1, and with EXTBG its BG2.
@@ -189,36 +201,41 @@ impl Ppu {
                     line[x] = line[x - x % block];
                 }
             }
-            let z = order.bg[bg];
             // In the hi-res modes, the BG's even dots go to the sub screen and its odd ones to
             // the main screen.
-            let (of_main, of_sub) = if true_hires { (1, 0) } else { (0, 0) };
-            let step = if true_hires { 2 } else { 1 };
-            let layer = bg as u8;
+            let halves: [[u32; WIDTH]; 2];
+            let (of_main, of_sub): (&[u32; WIDTH], &[u32; WIDTH]) = if true_hires {
+                halves = [std::array::from_fn(|x| line[2 * x + 1]), std::array::from_fn(|x| line[2 * x])];
+                (&halves[0], &halves[1])
+            } else {
+                let dots = line[..WIDTH].try_into().unwrap();
+                (dots, dots)
+            };
+            // A dot of the line as a `Dot` of the BG at the depth of its tile's priority, 0
+            // where it has none.
+            let [low, high] = order.bg[bg].map(|z| Dot::new(z, 0, bg as u8).0);
+            let dot = |p: u32| {
+                // `high` for a tile of priority 1, worked out rather than chosen: the compiler
+                // makes a choice of two values a lookup in memory, which `merge` cannot do for
+                // several dots at once.
+                let at = low ^ ((low ^ high) * (p >> 16 & 1));
+                Dot(if p & OPAQUE != 0 { at | p & 0x7FFF } else { 0 })
+            };
             if tm & 1 << bg != 0 {
-                merge(&mut main, |x| line[x * step + of_main], z, layer, masked(bg, self.r.tmw));
+                merge(&mut main, of_main, dot, masked(bg, self.r.tmw));
             }
             if ts & 1 << bg != 0 {
-                merge(&mut sub, |x| line[x * step + of_sub], z, layer, masked(bg, self.r.tsw));
+                merge(&mut sub, of_sub, dot, masked(bg, self.r.tsw));
             }
         }
         if (tm | ts) & 0x10 != 0 {
-            let mut obj = [ObjDot::default(); WIDTH];
-            self.draw_sprites(v, &mut obj);
-            for (screen, on, mask) in
-                [(&mut main, tm & 0x10 != 0, masked(4, self.r.tmw)), (&mut sub, ts & 0x10 != 0, masked(4, self.r.tsw))]
-            {
-                if !on {
-                    continue;
-                }
-                for (x, (d, o)) in screen.iter_mut().zip(&obj).enumerate() {
-                    let z = order.obj[usize::from(o.priority)];
-                    if o.index != 0 && z > d.z && !mask.is_some_and(|m| m[x]) {
-                        // Palettes 4-7 (CGRAM 192-255) take part in colour math.
-                        let layer = if o.index >= 192 { OBJ } else { OBJ_NO_MATH };
-                        *d = Dot { z, colour: self.cgram[usize::from(o.index)], layer };
-                    }
-                }
+            let mut obj = [Dot(0); WIDTH];
+            self.draw_sprites(v, order.obj, &mut obj);
+            if tm & 0x10 != 0 {
+                merge(&mut main, &obj, |d| d, masked(4, self.r.tmw));
+            }
+            if ts & 0x10 != 0 {
+                merge(&mut sub, &obj, |d| d, masked(4, self.r.tsw));
             }
         }
         // Colour math, and the main screen's dots made black, where the colour window says.
@@ -226,7 +243,7 @@ impl Ppu {
         let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
         let subtract = self.r.cgadsub & 0x80 != 0;
         // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
-        let sub_dot = |x: usize| if sub[x].layer == BACKDROP { self.cgram[0] } else { sub[x].colour };
+        let sub_dot = |x: usize| if sub[x].layer() == BACKDROP { self.cgram[0] } else { sub[x].colour() };
         let mut main_out = [0u16; WIDTH];
         let mut sub_out = [0u16; WIDTH];
         if clip != 0 || math {
@@ -261,8 +278,8 @@ impl Ppu {
             // BG2 on the sub screen.
             let (mut before, mut before_colour) = (DotMath::default(), 0);
             for (x, d) in main.iter().enumerate() {
-                let transparent = sub[x].layer == BACKDROP;
-                let m = rules[usize::from(d.layer) << 2 | usize::from(inside[x]) << 1 | usize::from(transparent)];
+                let transparent = sub[x].layer() == BACKDROP;
+                let m = rules[usize::from(d.layer()) << 2 | usize::from(inside[x]) << 1 | usize::from(transparent)];
                 if hires {
                     let s = if before.black { 0 } else { sub_dot(x) };
                     sub_out[x] = if before.on {
@@ -272,18 +289,18 @@ impl Ppu {
                         s
                     };
                 }
-                let colour = if m.black { 0 } else { d.colour };
+                let colour = if m.black { 0 } else { d.colour() };
                 main_out[x] = if m.on {
-                    let operand = if m.of_sub { sub[x].colour } else { self.r.coldata };
+                    let operand = if m.of_sub { sub[x].colour() } else { self.r.coldata };
                     colour_math(colour, operand, subtract, m.halve)
                 } else {
                     colour
                 };
-                (before, before_colour) = (m, d.colour);
+                (before, before_colour) = (m, d.colour());
             }
         } else {
             for x in 0..WIDTH {
-                main_out[x] = main[x].colour;
+                main_out[x] = main[x].colour();
                 sub_out[x] = sub_dot(x);
             }
         }
@@ -575,8 +592,9 @@ impl Ppu {
     /// The sprites of line `v`: the first 32 on the line from the first sprite on (sprite 0,
     /// or with OAM priority rotation the one at the OAM address), then their tiles' slivers,
     /// from the last sprite's to the first's, up to 34. A sprite in front of another is the
-    /// one before it, whatever their priorities.
-    fn draw_sprites(&mut self, v: u16, line: &mut [ObjDot; WIDTH]) {
+    /// one before it, whatever their priorities. Each dot at the depth in `z` of its sprite's
+    /// priority.
+    fn draw_sprites(&mut self, v: u16, z: [u8; 4], line: &mut [Dot; WIDTH]) {
         let sizes = OBJ_SIZES[usize::from(self.r.obsel >> 5)];
         // With OBJ interlace in an interlaced frame, a line shows every other row of the
         // sprites, by field: they look half as tall.
@@ -618,7 +636,9 @@ impl Ppu {
             let table = if attr & 1 != 0 { base.wrapping_add(gap) } else { base };
             let (name_col, name_row) = (u16::from(name) & 0x0F, u16::from(name) >> 4);
             let colours = 128 + u16::from(attr >> 1 & 7) * 16;
-            let priority = attr >> 4 & 3;
+            // Palettes 4-7 (CGRAM 192-255) take part in colour math.
+            let layer = if colours >= 192 { OBJ } else { OBJ_NO_MATH };
+            let z = z[usize::from(attr >> 4 & 3)];
             let columns = w / 8;
             for t in 0..columns {
                 let sx = (x + t * 8) & 511;
@@ -640,7 +660,7 @@ impl Ppu {
                 for (i, &c) in pixels.iter().enumerate() {
                     let dot = usize::from((sx + i as u16) & 511);
                     if c != 0 && dot < WIDTH {
-                        line[dot] = ObjDot { index: (colours + u16::from(c)) as u8, priority };
+                        line[dot] = Dot::new(z, self.cgram[usize::from(colours + u16::from(c))], layer);
                     }
                 }
             }
@@ -675,18 +695,13 @@ pub fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
     addr & 0x7FFF
 }
 
-/// Put a BG's dots, `dot(x)` for each dot of the screen, at the depths `z` of their tiles'
-/// priorities where nothing nearer covers them and `mask` does not.
-fn merge(screen: &mut [Dot; WIDTH], dot: impl Fn(usize) -> u32, z: [u8; 2], layer: u8, mask: Option<&[bool; WIDTH]>) {
-    for (x, d) in screen.iter_mut().enumerate() {
-        let p = dot(x);
-        if p & OPAQUE == 0 || mask.is_some_and(|m| m[x]) {
-            continue;
-        }
-        let depth = z[usize::from(p & PRIORITY != 0)];
-        if depth > d.z {
-            *d = Dot { z: depth, colour: p as u16 & 0x7FFF, layer };
-        }
+/// Put a layer's dots, `dot` of each of `dots`, into `screen` where they are nearer than what
+/// is there and `mask` does not cover them. The same operations on every dot, choosing rather
+/// than branching, so that they are done on several at once.
+fn merge<T: Copy>(screen: &mut [Dot; WIDTH], dots: &[T; WIDTH], dot: impl Fn(T) -> Dot, mask: &[bool; WIDTH]) {
+    for ((d, &p), &hidden) in screen.iter_mut().zip(dots).zip(mask) {
+        let p = dot(p);
+        *d = if p.z() > d.z() && !hidden { p } else { *d };
     }
 }
 
@@ -1224,6 +1239,44 @@ mod tests {
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], bgr(10, 10, 10), "inside: no math");
         assert_eq!(line(&p, 1)[4], bgr(5, 5, 7), "(10 + 5) / 2 red");
+    }
+
+    /// Sprite 0 at (0, 0) on line 1, its tile all colour 1, of palette 0 (`cgram[129]`).
+    fn one_sprite() -> Ppu {
+        let mut p = ppu();
+        tile4(&mut p, 0x4000, 0, |_, _| 1);
+        p.r.obsel = 0x02;
+        p.oam[0..4].copy_from_slice(&[0, 0, 0, 0]);
+        p.oam[0x200] = 0;
+        p
+    }
+
+    #[test]
+    fn only_sprites_of_palettes_4_7_take_part_in_colour_math() {
+        let mut p = one_sprite();
+        (p.cgram[129], p.cgram[193], p.r.coldata) = (0x0010, 0x0020, 0x0001);
+        // The fixed colour added to the sprites.
+        (p.r.tm, p.r.cgadsub) = (0x10, 0x10);
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], 0x0010, "palette 0");
+        p.oam[3] = 0x08;
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], 0x0021, "palette 4");
+    }
+
+    #[test]
+    fn the_sub_screen_s_windows_mask_its_sprites() {
+        let mut p = one_sprite();
+        (p.cgram[0], p.cgram[129], p.r.coldata) = (0x0400, 0x0010, 0x0001);
+        // The sub screen's sprite added to the backdrop; where it has nothing there, the
+        // fixed colour. Window 1 over dot 0 for the sprites, on the main screen only.
+        (p.r.tm, p.r.ts, p.r.cgwsel, p.r.cgadsub) = (0, 0x10, 0x02, 0x20);
+        (p.r.wobjsel, p.r.wh[0], p.r.wh[1], p.r.tmw) = (0x02, 0, 0, 0x10);
+        p.render_line(1);
+        assert_eq!(line(&p, 1)[0], 0x0410);
+        p.r.tsw = 0x10;
+        p.render_line(1);
+        assert_eq!(&line(&p, 1)[..2], [0x0401, 0x0410], "masked at dot 0 by TSW");
     }
 
     #[test]
