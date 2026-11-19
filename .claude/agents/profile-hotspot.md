@@ -135,8 +135,8 @@ reaches (a directory of symlinks in `$OUT`). Find what the change rests on and w
 break it: which code paths change its inputs, and which tests cover it (whether one fails
 with a safeguard taken out shows whether the case it guards against can arise).
 
-The caller applies your diff and then runs `scripts/full-check.py` (fmt, clippy, the whole
-workspace's tests in release and in dev) and `scripts/check-regression.py` (the hashes of
+The caller applies your diff and then runs `scripts/full-check.py` (fmt, clippy, the
+workspace's tests in dev) and `scripts/check-regression.py` (the hashes of
 every ROM in `rom/` and of every movie, with the JIT and with the interpreter, and
 bench-compare over all the ROMs). A run of yours over the same ROMs or tests is repeated
 there, with the same figures. So run only what those do not, and what you need to decide

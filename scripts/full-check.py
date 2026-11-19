@@ -2,16 +2,17 @@
 """Run the full check once, keep each step's whole output and print a summary.
 
 Usage:
-    full-check.py [--steps fmt,clippy,test,test-dev] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
+    full-check.py [--steps STEP,...] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
 
-The steps, all of them by default:
-  fmt       cargo fmt --all --check
-  clippy    cargo clippy --workspace --all-targets -- -D warnings
-  test      cargo test --release --no-fail-fast --workspace -- --show-output
-  test-dev  cargo test --no-fail-fast --workspace -- --show-output
+The steps, all but `test` by default (`--steps fmt,clippy,clippy-release,test-dev`):
+  fmt             cargo fmt --all --check
+  clippy          cargo clippy --workspace --all-targets -- -D warnings
+  clippy-release  cargo clippy --profile quick --workspace --all-targets -- -D warnings
+  test            cargo test --release --no-fail-fast --workspace -- --show-output
+  test-dev        cargo test --no-fail-fast --workspace -- --show-output
 Arguments after `--` take the place of --workspace in both test steps, to run some of the
-tests the same way: `full-check.py --steps test -- -p okfc-jit --test differential h3001`.
-When fmt or clippy fails, the test steps after it do not run; `--steps test,test-dev` runs
+tests the same way: `full-check.py --steps test-dev -- -p okfc-jit --test differential h3001`.
+When fmt or a clippy step fails, the test steps after it do not run; `--steps test-dev` runs
 them regardless.
 
 Each step's output goes whole to DIR/<step>.log (target/full-check/ by default, overwritten
@@ -32,12 +33,13 @@ Why it runs this way:
   * The tests take minutes. Run by hand through grep, tail or head, they showed too little
     (only counts, or a line that matched without the message under it), and were run again,
     in the same command or in the next turn, to see what the filter had left out.
-  * fmt and clippy both run even when the other fails, and so do test and test-dev, so that
-    one run shows everything to fix. A formatting diff used to stop the chain after a second,
-    and clippy's warnings then came only in the next run.
-  * The tests do not run after fmt or clippy failed. Fixing what those report changes the
-    tree, and the whole check ran again after it every time, even when `cargo fmt --all`
-    alone had made the change: the minutes the tests had taken in the first run were lost.
+  * fmt and the clippy steps all run even when another fails, and so do test and test-dev, so
+    that one run shows everything to fix. A formatting diff used to stop the chain after a
+    second, and clippy's warnings then came only in the next run.
+  * The tests do not run after fmt or a clippy step failed. Fixing what those report
+    changes the tree, and the whole check ran again after it every time, even when
+    `cargo fmt --all` alone had made the change: the minutes the tests had taken in the
+    first run were lost.
   * libtest captures what passing tests print, so a test that returns early because its ROMs
     or a Vulkan device are missing ("skipping: ...") looks like one that checked something.
     --show-output keeps that output in the log, from which the summary lists them.
@@ -45,10 +47,18 @@ Why it runs this way:
     then read as the check of a tree that never existed. The changed files are named so that
     the reader can tell an edit that matters from one that does not (a document), at the cost
     of running again after the second kind too.
-  * The release profile turns off overflow checks and debug assertions: an integer overflow
-    that panics in the dev profile wraps there, and a test can pass in release that fails in
-    dev (two of okfc-core's did). test-dev runs the tests in the dev profile; test runs them
-    as ok-emu is built to be played, with thin LTO and one codegen unit.
+  * The tests run in the dev profile, whose overflow checks and debug assertions catch what a
+    run in release would: an integer overflow that panics there wraps in release, and a test
+    can pass in release that fails in dev (two of okfc-core's did; none has failed only in
+    release). Building them in release, as ok-emu is built to be played (thin LTO and one
+    codegen unit, which every test binary repeats when it links), took 9.5 minutes after a
+    change to okfc-core, and running them 2.3 minutes: `--steps test` still does. What
+    release does compile differently, the code under `cfg(not(debug_assertions))` (okfc-core's
+    counters), clippy-release checks, with the quick profile, which has release's
+    configuration and needs no code generated. ok-emu as played is checked by
+    scripts/check-regression.py, which compares its release build on every ROM and movie.
+  * clippy-release repeats the warnings of clippy for code both configurations compile; its
+    summary leaves those out and gives only how many there were.
 """
 
 import argparse
@@ -66,13 +76,18 @@ ROOT = Path(__file__).resolve().parent.parent
 COMMANDS = {
     "fmt": ["cargo", "fmt", "--all", "--check"],
     "clippy": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+    "clippy-release": [
+        "cargo", "clippy", "--profile", "quick", "--workspace", "--all-targets", "--", "-D",
+        "warnings",
+    ],
     "test": ["cargo", "test", "--release", "--no-fail-fast"],
     "test-dev": ["cargo", "test", "--no-fail-fast"],
 }
+DEFAULT_STEPS = ("fmt", "clippy", "clippy-release", "test-dev")
 # The steps that run cargo test, which take the arguments after `--`.
 TESTS = ("test", "test-dev")
 # The steps whose failure keeps the test steps after them from running.
-LINTS = ("fmt", "clippy")
+LINTS = ("fmt", "clippy", "clippy-release")
 
 # Limits that keep one bad change (a broken macro, a proptest's long input) from flooding the
 # summary; the logs have everything.
@@ -131,6 +146,11 @@ def changed_files(before, after):
 
 def count(n, what):
     return f"{n} {what}{'' if n == 1 else 's'}"
+
+
+def listed(names):
+    """`a`, `a and b`, `a, b and c`."""
+    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
 
 
 def clip(line):
@@ -273,7 +293,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--steps", default=",".join(COMMANDS), help="default: %(default)s")
+    parser.add_argument("--steps", default=",".join(DEFAULT_STEPS), help="default: %(default)s")
     parser.add_argument("--log-dir", type=Path, default=ROOT / "target" / "full-check")
     opts = parser.parse_args(argv)
     steps, log_dir = opts.steps.split(","), opts.log_dir
@@ -284,14 +304,15 @@ def main():
     tree_before = tree_state()
     env = {**os.environ, "CARGO_TERM_COLOR": "never"}
     failed, not_run, sections = [], [], []
+    clippy_found = []  # clippy's diagnostics, which clippy-release repeats
     for step in steps:
         log = log_dir / f"{step}.log"
         lints_failed = [s for s in failed if s in LINTS]
         if step in TESTS and lints_failed:
             # Replaces an earlier run's log, which would otherwise read as this run's.
-            log.write_text(f"not run: {', '.join(lints_failed)} failed\n")
+            log.write_text(f"not run: {listed(lints_failed)} failed\n")
             not_run.append(step)
-            print(f"{step:8} {'not run':16} {'':6}  {', '.join(lints_failed)} failed", flush=True)
+            print(f"{step:14} {'not run':16} {'':6}  {listed(lints_failed)} failed", flush=True)
             continue
         cmd = list(COMMANDS[step])
         if step in TESTS:
@@ -319,6 +340,12 @@ def main():
         if step in TESTS:
             # clippy shows the same warnings, with its own on top; only errors stop the tests.
             found = [d for d in found if d[0].startswith("error")]
+        repeated = 0
+        if step == "clippy":
+            clippy_found = found
+        elif step == "clippy-release" and clippy_found:
+            repeated = sum(d in clippy_found for d in found)
+            found = [d for d in found if d not in clippy_found]
         summary, details = "", []
         if step == "fmt" and code:
             details = fmt_report(lines)
@@ -333,12 +360,14 @@ def main():
             if len(found) > MAX_DIAGNOSTICS:
                 shown.append(f"  ({len(found) - MAX_DIAGNOSTICS} more in the log)")
             details = shown + details
+        if repeated:
+            details.append(f"  (and {count(repeated, 'diagnostic')} of clippy's, shown under it)")
         if code and not details:
             details = ["  (no summary: read the log)"] + block(lines[-15:], "  ")
         if code:
             failed.append(step)
         status = "ok" if code == 0 else f"FAILED (exit {code})"
-        print(f"{step:8} {status:16} {seconds:5.0f}s  {summary}".rstrip(), flush=True)
+        print(f"{step:14} {status:16} {seconds:5.0f}s  {summary}".rstrip(), flush=True)
         if details:
             sections.append((step, details))
 
@@ -359,7 +388,7 @@ def main():
     exit_status = 1 if failed or changed else 0
     outcome = f"FAILED: {', '.join(failed)}" if failed else "all steps ok"
     if not_run:
-        lints_failed = " and ".join(s for s in failed if s in LINTS)
+        lints_failed = listed([s for s in failed if s in LINTS])
         outcome += (f"; {', '.join(not_run)} not run, as fixing what {lints_failed} found"
                     " changes the tree they would test")
     if changed:
