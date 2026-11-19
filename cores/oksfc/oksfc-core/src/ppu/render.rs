@@ -552,17 +552,14 @@ impl Ppu {
 
     /// The 8 dots of a row of a tile of `bpp` bits whose first word is at `addr`: pairs of
     /// bit planes in the words at `addr`, `addr + 8`, `addr + 16`, `addr + 24`.
+    #[inline]
     fn sliver(&self, addr: u16, bpp: u16) -> [u8; 8] {
-        let mut out = [0u8; 8];
+        let mut out = 0;
         for pair in 0..bpp / 2 {
             let w = self.vram[usize::from(addr.wrapping_add(8 * pair) & 0x7FFF)];
-            let (lo, hi) = (w as u8, (w >> 8) as u8);
-            for (i, o) in out.iter_mut().enumerate() {
-                let bit = 7 - i;
-                *o |= ((lo >> bit & 1) | (hi >> bit & 1) << 1) << (2 * pair);
-            }
+            out |= plane_pair(w) << (2 * pair);
         }
-        out
+        out.to_le_bytes()
     }
 
     /// The sprites of line `v`: the first 32 on the line from the first sprite on (sprite 0,
@@ -721,6 +718,29 @@ fn colour_math(a: u16, b: u16, subtract: bool, halve: bool) -> u16 {
     channel(0) | channel(5) | channel(10)
 }
 
+/// A byte of a bit plane spread over the 8 dots of a sliver, a dot a byte from the left:
+/// byte i of `SPREAD[b]` is bit 7 - i of `b`.
+const SPREAD: [u64; 256] = {
+    let mut t = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        let mut i = 0;
+        while i < 8 {
+            t[b] |= (b as u64 >> (7 - i) & 1) << (8 * i);
+            i += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// The 8 dots of a word of two bit planes, a dot a byte from the left: bit 0 of each from
+/// the low byte, bit 1 from the high byte.
+#[inline]
+fn plane_pair(w: u16) -> u64 {
+    SPREAD[usize::from(w as u8)] | SPREAD[usize::from(w >> 8)] << 1
+}
+
 /// Each 5-bit intensity at brightness `b` (0-15): `b + 1` sixteenths of it.
 fn brightness_table(b: u8) -> [u8; 32] {
     std::array::from_fn(|c| (c as u16 * (u16::from(b) + 1) / 16) as u8)
@@ -745,6 +765,18 @@ mod tests {
             p.oam[s * 4 + 1] = 240;
         }
         p
+    }
+
+    #[test]
+    fn plane_pair_gives_each_dot_its_bits_of_both_planes() {
+        for w in 0..=u16::MAX {
+            let [lo, hi] = w.to_le_bytes();
+            let dots = plane_pair(w).to_le_bytes();
+            for (i, &d) in dots.iter().enumerate() {
+                let bit = 7 - i;
+                assert_eq!(d, (lo >> bit & 1) | (hi >> bit & 1) << 1, "word {w:04X}, dot {i}");
+            }
+        }
     }
 
     /// Store tile `n` of 4 bits per dot at `chr`, every dot of row r colour `colour(r, x)`.
