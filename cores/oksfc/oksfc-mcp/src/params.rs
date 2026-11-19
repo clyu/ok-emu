@@ -93,6 +93,10 @@ pub struct Disassemble {
     pub m: Option<u8>,
     /// Width of the index registers at the start, 8 or 16 (default: as the X flag says now).
     pub x: Option<u8>,
+    /// The SA-1's code, in its address space, from its PC and with its flags by default
+    /// (default false: the S-CPU's).
+    #[serde(default)]
+    pub sa1: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

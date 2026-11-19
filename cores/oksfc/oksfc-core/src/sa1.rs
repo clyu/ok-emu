@@ -401,6 +401,12 @@ impl Sa1 {
             }
         }
     }
+
+    /// The byte at `addr` as the SA-1 sees it, without effects (its registers read as open
+    /// bus).
+    pub fn peek(&self, addr: u32, rom: &[u8], bwram: &[u8]) -> u8 {
+        peek(&self.r, &self.iram, &self.rom_map, rom, bwram, addr).unwrap_or(self.r.mdr)
+    }
 }
 
 /// The byte at `addr` of the SA-1's space that is memory (ROM, I-RAM, BW-RAM and its bitmap
@@ -1075,6 +1081,42 @@ impl SysBus {
         let a = addr as usize & 0xFFFF;
         let sa1 = self.sa1.as_deref()?;
         (addr & 0x40_0000 == 0 && (0x3000..0x3800).contains(&a)).then(|| sa1.iram[a & (IRAM_SIZE - 1)])
+    }
+
+    /// The byte at `addr` of the SA-1's space, without effects.
+    pub fn sa1_space_peek(&self, addr: u32) -> Option<u8> {
+        let sa1 = self.sa1.as_deref()?;
+        Some(sa1.peek(addr, self.arena.region(Region::Rom), self.arena.region(Region::Sram)))
+    }
+
+    /// Write the memory at `addr` of the SA-1's space without effects (not its registers);
+    /// whether it was ROM, which code compiled from it then no longer shows.
+    pub fn sa1_space_poke(&mut self, addr: u32, value: u8) -> bool {
+        let Some(sa1) = self.sa1.as_deref_mut() else { return false };
+        match place(&sa1.r, addr) {
+            Place::Rom => {
+                let base = sa1.rom_map[(addr >> 15) as usize & (CHUNKS - 1)] as usize;
+                let rom = self.arena.region_mut(Region::Rom);
+                let i = mirror(base + (addr as usize & 0x7FFF), rom.len());
+                rom[i] = value;
+                return true;
+            }
+            Place::Iram(o) => sa1.iram[o] = value,
+            Place::Bwram(o) => {
+                let bwram = self.arena.region_mut(Region::Sram);
+                if let Some(o) = bw_offset(bwram, o) {
+                    bwram[o] = value;
+                }
+            }
+            Place::Bitmap(dot) => {
+                let (r, bwram) = (&sa1.r, self.arena.region_mut(Region::Sram));
+                if let Some((o, shift, mask)) = bitmap_byte(r, bwram, dot) {
+                    bwram[o] = (bwram[o] & !(mask << shift)) | (value & mask) << shift;
+                }
+            }
+            Place::Register | Place::Open => {}
+        }
+        false
     }
 
     /// The reset button, for the chip: its registers and the Super MMC's banks as at

@@ -23,8 +23,10 @@ const INSTRUCTIONS: &str = "\
 OK-SFC, the SNES/Super Famicom core of ok-emu. Addresses and register values in arguments are \
 JSON integers (decimal) or hex strings (\"7E0010\", \"$808000\", \"0x808000\"); addresses of \
 the S-CPU are 24 bits, bank first. Counts and frame numbers are integers. Addresses in results \
-are hex strings. Memory spaces: cpu (24 bits, reads without effects), wram, sram, rom (by \
-offset in the image), vram (bytes), cgram, oam, aram (the S-SMP's RAM), dsp. WRAM's first 8 KiB \
+are hex strings. Memory spaces: cpu (24 bits, reads without effects), wram, sram (or the \
+SA-1's BW-RAM), rom (by offset in the image), vram (bytes), cgram, oam, aram (the S-SMP's RAM), \
+dsp, and on a cartridge with an SA-1 iram (its 2 KiB) and sa1 (its 24-bit space, reads without \
+effects). WRAM's first 8 KiB \
 in the system banks ($00-$3F, $80-$BF at $0000-$1FFF) are the bytes of bank $7E: breakpoints on \
 either see accesses through the other. Stepping tools (step_instruction, step_frame, run_until) \
 pause the emulator first; resume lets it run in real time. Typical cheat hunt: memsearch_start, \
@@ -104,6 +106,76 @@ fn cpu_json(emu: &Emulator) -> Value {
         "master_cycles": snes.bus.clock,
         "v": snes.bus.v,
         "h": snes.bus.hcycle(),
+    })
+}
+
+/// The SA-1, which runs behind the S-CPU: its processor, where it is in time, and its
+/// registers.
+fn sa1_json(emu: &Emulator) -> Value {
+    let b = &emu.snes.bus;
+    let Some(s) = b.sa1.as_deref() else { return Value::Null };
+    let (c, r) = (&s.cpu, &s.r);
+    let next = Decoded::decode(c.pc24(), c.m8(), c.x8(), |a| b.sa1_space_peek(a).unwrap_or(0)).text(c.pc24());
+    let mode = ["multiply", "divide", "sum", "sum"][usize::from(r.mcnt & 3)];
+    json!({
+        "cpu": {
+            "pc": hex24(c.pc24()),
+            "a": hex16(c.a),
+            "x": hex16(c.x),
+            "y": hex16(c.y),
+            "s": hex16(c.s),
+            "d": hex16(c.d),
+            "db": hex8(c.db),
+            "p": hex8(c.p),
+            "flags": flags_text(c.p, c.e),
+            "emulation": c.e,
+            "m": if c.m8() { 8 } else { 16 },
+            "x_width": if c.x8() { 8 } else { 16 },
+            "waiting": c.waiting,
+            "stopped": c.stopped,
+            "next": next,
+        },
+        "master_cycles": r.clock,
+        "behind_s_cpu": b.clock.saturating_sub(r.clock),
+        "held_in_reset": r.held,
+        "halted": r.waiting,
+        "message_to_sa1": r.smeg,
+        "message_to_s_cpu": r.cmeg,
+        "vectors": {
+            "reset": hex16(r.crv),
+            "nmi": hex16(r.cnv),
+            "irq": hex16(r.civ),
+            "s_cpu_nmi": r.nvsw.then(|| hex16(r.snv)),
+            "s_cpu_irq": r.ivsw.then(|| hex16(r.siv)),
+        },
+        "sa1_interrupts": { "requested_cfr": hex8(r.cfr), "enabled_cie": hex8(r.cie), "nmi_due": r.nmi_due },
+        "s_cpu_interrupts": {
+            "from_sa1": r.cpu_irq,
+            "character_conversion": r.cpu_cc_irq,
+            "enabled_sie": hex8(r.sie),
+            "irq_line": b.cart_irq,
+        },
+        "mmc_banks": r.banks.map(hex8),
+        "bw_ram_block_s_cpu": hex8(r.bmaps),
+        "bw_ram_block_sa1": hex8(r.bmap),
+        "bitmap_bits_per_dot": if r.bbf & 0x80 != 0 { 2 } else { 4 },
+        "dma": {
+            "dcnt": hex8(r.dcnt),
+            "cdma": hex8(r.cdma),
+            "source": hex24(r.sda),
+            "destination": hex24(r.dda),
+            "count": r.dtc,
+            "character_conversion_1": r.cc1,
+        },
+        "arithmetic": {
+            "mode": mode,
+            "ma": hex16(r.ma),
+            "mb": hex16(r.mb),
+            "result": format!("{:010X}", r.mr),
+            "overflow": r.overflow,
+        },
+        "timer": { "tmc": hex8(r.tmc), "hcnt": r.hcnt, "vcnt": r.vcnt, "next_match": r.timer_next },
+        "bit_fields": { "vbd": hex8(r.vbd), "address": hex24(r.va), "bit": r.vbit },
     })
 }
 
@@ -565,6 +637,13 @@ impl OksfcServer {
         .await
     }
 
+    #[tool(
+        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, and every quarter line; this does not make it catch up), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
+    )]
+    async fn get_sa1_state(&self) -> ToolResult {
+        self.emu(|emu| Ok(sa1_json(emu))).await
+    }
+
     // ------------------------------------------------------------------ memory
 
     #[tool(
@@ -599,16 +678,22 @@ impl OksfcServer {
     async fn disassemble(&self, Parameters(p): Parameters<Disassemble>) -> ToolResult {
         self.emu(move |emu| {
             let snes = &emu.snes;
-            let pc = snes.cpu.pc24();
+            let (cpu, peek): (_, &dyn Fn(u32) -> u8) = if p.sa1 {
+                let sa1 = snes.bus.sa1.as_deref().ok_or("the cartridge has no SA-1")?;
+                (&sa1.cpu, &|a| snes.bus.sa1_space_peek(a).unwrap_or(0))
+            } else {
+                (&snes.cpu, &|a| snes.bus.peek(a))
+            };
+            let pc = cpu.pc24();
             let mut addr = match p.address {
                 Some(a) => a.u32()? & 0xFF_FFFF,
                 None => pc,
             };
-            let (mut m8, mut x8) = (width8(p.m, snes.cpu.m8())?, width8(p.x, snes.cpu.x8())?);
+            let (mut m8, mut x8) = (width8(p.m, cpu.m8())?, width8(p.x, cpu.x8())?);
             let count = p.count.unwrap_or(16).clamp(1, 256);
             let mut out = String::new();
             for _ in 0..count {
-                let d = Decoded::decode(addr, m8, x8, |a| snes.bus.peek(a));
+                let d = Decoded::decode(addr, m8, x8, peek);
                 let bytes: Vec<String> = d.bytes[..usize::from(d.len)].iter().map(|b| format!("{b:02X}")).collect();
                 let mark = if addr == pc { '>' } else { ' ' };
                 let _ = writeln!(

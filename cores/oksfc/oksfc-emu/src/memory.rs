@@ -4,6 +4,7 @@
 use oksfc_core::Snes;
 use oksfc_core::arena::Region;
 use oksfc_core::cart::CartTarget;
+use oksfc_core::sa1::IRAM_SIZE;
 use serde::{Deserialize, Serialize};
 
 /// The memory spaces.
@@ -17,7 +18,7 @@ pub enum MemSpace {
     Cpu,
     /// The 128 KiB of WRAM ($7E:0000-$7F:FFFF of the cpu space).
     Wram,
-    /// The cartridge's SRAM.
+    /// The cartridge's SRAM, or the SA-1's BW-RAM.
     Sram,
     /// The cartridge's ROM, by offset in the image.
     Rom,
@@ -31,6 +32,12 @@ pub enum MemSpace {
     Aram,
     /// The S-DSP's 128 registers.
     Dsp,
+    /// The SA-1's 2 KiB of I-RAM, on a cartridge with one.
+    Iram,
+    /// The SA-1's 24-bit address space, on a cartridge with one: I-RAM at $0000-$07FF, the
+    /// bitmap view of BW-RAM in banks $60-$6F. Reads have no effects (its registers read as
+    /// the open bus); writes go to the memory there (ROM too), not to its registers.
+    Sa1,
 }
 
 impl MemSpace {
@@ -45,6 +52,8 @@ impl MemSpace {
             MemSpace::Oam => 544,
             MemSpace::Aram => 0x1_0000,
             MemSpace::Dsp => 128,
+            MemSpace::Iram => snes.bus.sa1.as_ref().map_or(0, |_| IRAM_SIZE),
+            MemSpace::Sa1 => snes.bus.sa1.as_ref().map_or(0, |_| 0x100_0000),
         }
     }
 }
@@ -73,6 +82,8 @@ pub fn peek(snes: &Snes, space: MemSpace, addr: usize) -> u8 {
         MemSpace::Oam => ppu.oam[addr],
         MemSpace::Aram => bus.apu.mem.ram[addr],
         MemSpace::Dsp => bus.apu.mem.dsp.regs[addr],
+        MemSpace::Iram => bus.sa1.as_ref().map_or(0, |s| s.iram[addr]),
+        MemSpace::Sa1 => bus.sa1_space_peek(addr as u32 & 0xFF_FFFF).unwrap_or(0),
     }
 }
 
@@ -126,6 +137,13 @@ pub fn poke(snes: &mut Snes, space: MemSpace, addr: usize, value: u8) -> bool {
             bus.apu.mem.dsp.regs[addr] = value;
             false
         }
+        MemSpace::Iram => {
+            if let Some(s) = bus.sa1.as_deref_mut() {
+                s.iram[addr] = value;
+            }
+            false
+        }
+        MemSpace::Sa1 => bus.sa1_space_poke(addr as u32 & 0xFF_FFFF, value),
     }
 }
 
@@ -149,10 +167,20 @@ pub type MemSearch = ok_debug::MemSearch<MemSpace>;
 /// A watched value in the console's memory.
 pub type Watch = ok_debug::Watch<MemSpace>;
 
-/// The addresses a search covers by default: WRAM in the cpu space, the whole of another.
+/// The addresses a search covers by default: WRAM in the cpu space, I-RAM and BW-RAM in the
+/// SA-1's, the whole of another.
 pub fn search_ranges(snes: &Snes, space: MemSpace) -> Vec<(u32, u32)> {
     match space {
         MemSpace::Cpu => vec![(0x7E_0000, 0x7F_FFFF)],
+        // I-RAM and BW-RAM.
+        MemSpace::Sa1 if snes.bus.sa1.is_some() => {
+            let bwram = snes.bus.arena.region_len(Region::Sram).min(0x10_0000) as u32;
+            let mut ranges = vec![(0, IRAM_SIZE as u32 - 1)];
+            if bwram > 0 {
+                ranges.push((0x40_0000, 0x40_0000 + bwram - 1));
+            }
+            ranges
+        }
         s => match s.size(snes) {
             0 => Vec::new(),
             n => vec![(0, n as u32 - 1)],
