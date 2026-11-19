@@ -100,6 +100,22 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
     if open_bus && a.bus.mdr != b.bus.mdr {
         out.push(format!("open bus: ${:02X} vs ${:02X}", a.bus.mdr, b.bus.mdr));
     }
+    if let (Some(x), Some(y)) = (a.bus.sa1.as_deref(), b.bus.sa1.as_deref())
+        && x != y
+    {
+        let (p, q) = (&x.cpu, &y.cpu);
+        out.push(format!(
+            "the SA-1: {} at master cycle {} vs {} at {}{}",
+            registers(p),
+            x.r.clock,
+            registers(q),
+            y.r.clock,
+            if x.iram != y.iram { ", and its I-RAM" } else { "" }
+        ));
+    }
+    if a.bus.cart_irq != b.bus.cart_irq {
+        out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));
+    }
     for (region, name, bank) in [(Region::Wram, "WRAM", 0x7E_0000), (Region::Sram, "SRAM", 0)] {
         let (x, y) = (a.bus.arena.region(region), b.bus.arena.region(region));
         if x == y {

@@ -4,11 +4,12 @@ Emulator of several consoles in Rust: each console is a core, and shared code th
 console runs the machine of any core. OK-FC (Overkill FC, `okfc`), for the NES/Famicom, has a
 cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem, a dot-accurate PPU,
 and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with cartridges
-without enhancement chips, has a cycle-exact 65816 interpreter plus an x86-64 JIT with
-host-mapped fastmem for native-mode code in ROM and WRAM, the S-SMP kept in step with it cycle
-by cycle, a PPU that draws a line at a time, or up to a register write in its middle (BG
-modes 0-7 with hi-res and interlace, sprites, windows, colour math and mosaic), the
-S-DSP making a sample at a time, and the same kinds of MCP tools. okfc's supported mappers are
+without enhancement chips or with the SA-1, has a cycle-exact 65816 interpreter plus an x86-64
+JIT with host-mapped fastmem for native-mode code in ROM and WRAM, the S-SMP kept in step with
+it cycle by cycle, the SA-1's 65816 interpreted as it catches up with it, a PPU that draws a
+line at a time, or up to a register write in its middle (BG modes 0-7 with hi-res and
+interlace, sprites, windows, colour math and mosaic), the S-DSP making a sample at a time, and
+the same kinds of MCP tools. okfc's supported mappers are
 the arms of `Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends
 with what adding one touches besides its module (hooks that silently default for boards they
 leave out, tests).
@@ -30,7 +31,7 @@ The okfc core, in `cores/okfc/`: `okfc-core` (cartridge, CPU, PPU, APU, mappers,
 `lockstep`, and its part of the window).
 
 The oksfc core, in `cores/oksfc/`: `oksfc-core` (cartridge, 65816, S-CPU bus with DMA, PPU,
-S-SMP, arena, save states, watched accesses, ROM patches), `oksfc-emu` (emulator facade as a
+S-SMP, SA-1, arena, save states, watched accesses, ROM patches), `oksfc-emu` (emulator facade as a
 `Machine`, debugger, memory spaces, cheats), `oksfc-jit`, `oksfc-mcp` (MCP tools), `oksfc` (its
 options, its own commands `info`, `trace`, `disasm` and `lockstep`, and its part of the window).
 

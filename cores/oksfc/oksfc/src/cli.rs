@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{FromArgMatches, Subcommand};
 use oksfc_core::Snes;
-use oksfc_core::cart::Region;
+use oksfc_core::cart::{MapMode, Region};
 
 use crate::{disasm, load_cart, lockstep};
 
@@ -156,7 +156,8 @@ fn info(rom: &Path) -> anyhow::Result<()> {
     println!("Title     : {}", h.title);
     println!("Map       : {}{}", h.map, if h.fast_rom { " (FastROM)" } else { "" });
     println!("ROM       : {}", kib(cart.rom.len()));
-    println!("SRAM      : {}{}", kib(h.sram_size), if h.battery { " with a battery" } else { "" });
+    let ram = if h.map == MapMode::Sa1 { "BW-RAM" } else { "SRAM  " };
+    println!("{ram}    : {}{}", kib(h.sram_size), if h.battery { " with a battery" } else { "" });
     println!("Chipset   : ${:02X}", h.chipset);
     println!("Region    : {} (country ${:02X})", cart.region(), h.country);
     println!("Version   : 1.{}", h.version);

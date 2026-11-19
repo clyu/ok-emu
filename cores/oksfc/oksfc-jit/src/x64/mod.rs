@@ -107,6 +107,9 @@ pub struct X64Jit {
     stats: JitStats,
     /// Exits jump to the blocks they lead to ([`JitConfig::linking`]).
     linking: bool,
+    /// The bus's [`oksfc_core::bus::SysBus::map_generation`] that the code was compiled for:
+    /// a block linked to another runs it without the dispatcher's look at its pages.
+    map_generation: u64,
 }
 
 impl X64Jit {
@@ -138,6 +141,7 @@ impl X64Jit {
             emitted: Emitted::default(),
             stats: JitStats::default(),
             linking: config.linking,
+            map_generation: 0,
         })
     }
 
@@ -159,7 +163,7 @@ impl X64Jit {
     /// processor, no DMA or multiplication going on.
     fn may_enter(snes: &Snes) -> bool {
         let (c, b) = (&snes.cpu, &snes.bus);
-        let interrupt = c.pending.is_some() || b.io.nmi_pending || (b.io.irq_flag && c.p & flags::I == 0);
+        let interrupt = c.pending.is_some() || b.io.nmi_pending || (b.irq_line() && c.p & flags::I == 0);
         !(c.e || c.waiting || c.stopped || interrupt || b.dma_due()) && b.io.mul_left == 0 && b.io.div_left == 0
     }
 
@@ -309,6 +313,10 @@ impl X64Jit {
         snes.bus.frame_done = false;
         let mut interpret = false;
         while !snes.bus.frame_done {
+            if snes.bus.map_generation != self.map_generation {
+                self.flush();
+                self.map_generation = snes.bus.map_generation;
+            }
             if !interpret && Self::may_enter(snes) {
                 let c = &snes.cpu;
                 let key = BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel };

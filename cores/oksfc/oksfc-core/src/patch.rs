@@ -23,6 +23,8 @@ impl SysBus {
         for (page, target) in std::mem::take(&mut self.patched) {
             self.arena.map(page, Some(target), false)?;
         }
+        // Kept for when the SA-1's Super MMC maps ROM otherwise.
+        self.rom_patches = patches.to_vec();
         let mut pages: Vec<usize> = patches
             .iter()
             .map(|p| (p.addr as usize & 0xFF_FFFF) >> PAGE_SHIFT)

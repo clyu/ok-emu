@@ -1,0 +1,1343 @@
+//! The SA-1: a second 65816 on the cartridge, at half the master clock (10.74 MHz), with 2 KiB
+//! of I-RAM, the board's BW-RAM (the arena's SRAM, which a battery may keep), the Super MMC
+//! that maps ROM for both processors, registers through which the two send each other
+//! messages and interrupts, a timer, DMA between its memories and from bitmaps to the PPU's
+//! characters, an arithmetic unit and a reader of bit fields of any length.
+//!
+//! # The S-CPU's side
+//!
+//! The S-CPU sees the chip's registers at $2200-$23FF and I-RAM at $3000-$37FF of banks
+//! $00-$3F and $80-$BF, BW-RAM at $6000-$7FFF there (the 8 KiB block that BMAPS chooses) and
+//! in banks $40-$4F, and ROM as the Super MMC maps it ([`crate::cart::Board::target`]). ROM is
+//! in fastmem, mapped anew when the MMC's registers change, which bumps
+//! [`SysBus::map_generation`]; the rest goes the slow way.
+//!
+//! # Time
+//!
+//! The SA-1 runs behind the S-CPU and catches up to it ([`SysBus::sync_sa1`]) before each
+//! access of the S-CPU to the chip, its I-RAM or BW-RAM, before the S-CPU fetches a vector
+//! that the chip may supply, and at an event of the bus every [`SYNC_PERIOD`] master cycles,
+//! which bounds how late an IRQ that the SA-1 requests reaches the S-CPU (which takes it as
+//! of the end of an instruction, [`SysBus::cart_irq`]). Until it catches up, nothing changes
+//! what it sees, so it runs whole instructions, the last ending at most an instruction past
+//! the S-CPU's moment. Compiled code and the interpreter of the S-CPU meet it at the same
+//! cycles: its accesses go the slow way, which the interpreter takes, and events come at the
+//! same cycles in both. A save state keeps the SA-1's state after the console's
+//! ([`Sa1State`]).
+//!
+//! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
+//! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
+//! not counted.
+//!
+//! What is not emulated: the write protection of BW-RAM and I-RAM (SBWE, CBWE, BWPA, SIWP and
+//! CIWP are kept but protect nothing), and DMA's sharing of the bus with the SA-1, which
+//! waits while a transfer runs.
+//!
+//! Reference: fullsnes ("SNES Cart SA-1"), for the registers and the memory map. The results
+//! of the arithmetic unit beyond its 32-bit products and quotients (the fifth byte after a
+//! multiplication, a division by zero, the overflow flag) are not documented there: see
+//! `Chip::arithmetic`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::arena::{PAGE_SHIFT, PAGE_SIZE, PAGES, Region};
+use crate::bus::SysBus;
+use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
+use crate::clock::LINE_CYCLES;
+use crate::cpu::{self, Cpu, Interrupt};
+use crate::savestate::bytes;
+
+/// I-RAM: 2 KiB.
+pub const IRAM_SIZE: usize = 0x800;
+/// Master cycles of a cycle of the SA-1.
+pub const CYCLE: u64 = 2;
+/// Master cycles of an access to BW-RAM.
+pub const BWRAM_CYCLE: u64 = 4;
+/// Master cycles between the events of the bus at which the SA-1 catches up with the S-CPU: a
+/// quarter of a line.
+pub const SYNC_PERIOD: u64 = 341;
+
+/// 32 KiB pieces of the 24-bit address space, by which the SA-1's ROM map goes.
+const CHUNKS: usize = 0x200;
+/// A piece of the space that is not ROM.
+const NO_ROM: u32 = u32::MAX;
+
+/// Bits of $2301 (CFR) and $220A (CIE): the SA-1's interrupts.
+pub mod irq {
+    /// IRQ from the S-CPU ($2200 bit 7).
+    pub const CPU: u8 = 0x80;
+    /// The timer matched.
+    pub const TIMER: u8 = 0x40;
+    /// Normal DMA ended.
+    pub const DMA: u8 = 0x20;
+    /// NMI from the S-CPU ($2200 bit 4).
+    pub const NMI: u8 = 0x10;
+}
+
+/// The 40 bits of the arithmetic unit's result.
+const MR_MASK: u64 = (1 << 40) - 1;
+
+/// The chip's registers and the time the SA-1 has run to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Regs {
+    /// Master cycles since power-on that the SA-1 has run to (a multiple of [`CYCLE`]).
+    pub clock: u64,
+    /// The last byte on the SA-1's data bus.
+    pub mdr: u8,
+    /// Lines of a frame of the timer in its H/V mode: 262, or 312 on a PAL console.
+    pub lines: u16,
+
+    /// $2200 (CCNT): the SA-1 waits (bit 6, RDYB) or is held in reset (bit 5, RESB); the
+    /// message to it (bits 0-3, SMEG), which $2301 shows.
+    pub waiting: bool,
+    pub held: bool,
+    pub smeg: u8,
+    /// Released from reset: it fetches its reset vector before its next instruction.
+    pub reset_due: bool,
+    /// $2203-$2208: the SA-1's reset, NMI and IRQ vectors (CRV, CNV, CIV).
+    pub crv: u16,
+    pub cnv: u16,
+    pub civ: u16,
+    /// $2209 (SCNT): the S-CPU's IRQ (bit 6) and NMI (bit 4) vectors are SIV and SNV; the
+    /// message to the S-CPU (bits 0-3, CMEG), which $2300 shows.
+    pub ivsw: bool,
+    pub nvsw: bool,
+    pub cmeg: u8,
+    /// $220C-$220F: SNV and SIV.
+    pub snv: u16,
+    pub siv: u16,
+    /// $2201 (SIE): the S-CPU's IRQs from the SA-1 (bit 7) and from character conversion DMA
+    /// (bit 5) enabled.
+    pub sie: u8,
+    /// $2300 (SFR) bits 7 and 5: the SA-1 requested an IRQ of the S-CPU ($2209 bit 7), and
+    /// character conversion DMA is ready; $2202 (SIC) clears them.
+    pub cpu_irq: bool,
+    pub cpu_cc_irq: bool,
+    /// $220A (CIE): the SA-1's interrupts enabled ([`irq`]).
+    pub cie: u8,
+    /// $2301 (CFR) bits 4-7: the SA-1's interrupts requested ([`irq`]); $220B (CIC) clears
+    /// them.
+    pub cfr: u8,
+    /// An NMI is to be taken: the S-CPU requested one while CIE enabled it, or CIE enabled
+    /// one requested.
+    pub nmi_due: bool,
+
+    /// $2210 (TMC): linear mode (bit 7), V (bit 1) and H (bit 0) matches interrupt.
+    pub tmc: u8,
+    /// $2212-$2215: the H count (in dots of 4 master cycles) and the V count to match, 9
+    /// bits each.
+    pub hcnt: u16,
+    pub vcnt: u16,
+    /// The counters at master cycle `timer_at`, as master cycles since they were both 0:
+    /// the V count times the master cycles of the mode's line, plus the H count's.
+    pub timer_pos: u64,
+    pub timer_at: u64,
+    /// $2302-$2305: the counters as reading $2302 latched them.
+    pub hcr: u16,
+    pub vcr: u16,
+    /// Master cycle of the timer's next match that interrupts, `u64::MAX` for none.
+    pub timer_next: u64,
+
+    /// $2220-$2223 (CXB-FXB): the Super MMC's banks.
+    pub banks: [u8; 4],
+    /// $2224 (BMAPS), $2225 (BMAP): the block of BW-RAM at $6000 for the S-CPU and the SA-1
+    /// (whose bit 7 shows the bitmap view instead).
+    pub bmaps: u8,
+    pub bmap: u8,
+    /// $2226 (SBWE), $2227 (CBWE), $2228 (BWPA), $2229 (SIWP), $222A (CIWP): the write
+    /// protection, kept but not applied.
+    pub sbwe: u8,
+    pub cbwe: u8,
+    pub bwpa: u8,
+    pub siwp: u8,
+    pub ciwp: u8,
+
+    /// $2230 (DCNT): DMA enabled (bit 7), character conversion (bit 5) of type 1 (bit 4) or
+    /// 2, to BW-RAM (bit 2) or I-RAM, from ROM, BW-RAM or I-RAM (bits 0-1).
+    pub dcnt: u8,
+    /// $2231 (CDMA): character conversion's colours (bits 0-1: 8, 4 or 2 bits a dot) and the
+    /// width of its bitmap in characters (bits 2-4: a power of two).
+    pub cdma: u8,
+    /// $2232-$2237: DMA's source (24 bits) and destination.
+    pub sda: u32,
+    pub dda: u32,
+    /// $2238-$2239: the bytes normal DMA moves.
+    pub dtc: u16,
+    /// Character conversion DMA of type 1 runs: the S-CPU reads BW-RAM as characters.
+    pub cc1: bool,
+    /// The characters it has converted, the last one into the buffer's other half.
+    pub cc1_chars: u32,
+    /// The next line of characters that type 2 converts (0-15: two characters).
+    pub cc2_line: u8,
+    /// $223F (BBF): the bitmap view has 2 bits a dot (bit 7), else 4.
+    pub bbf: u8,
+    /// $2240-$224F (BRF): two lines of 8 dots for type 2.
+    pub brf: [u8; 16],
+
+    /// $2250 (MCNT): cumulative sum (bit 1), else division (bit 0) or multiplication.
+    pub mcnt: u8,
+    /// $2251-$2254: the operands.
+    pub ma: u16,
+    pub mb: u16,
+    /// $2306-$230A: the result, 40 bits.
+    pub mr: u64,
+    /// $230B bit 7: the last cumulative sum overflowed.
+    pub overflow: bool,
+
+    /// $2258 (VBD): the bits a field has (bits 0-3, 0 for 16), read with the pointer moving
+    /// on as $230D is read (bit 7) or as VBD is written.
+    pub vbd: u8,
+    /// $2259-$225B: the address of the bit fields, and the bit in its byte where the next
+    /// starts.
+    pub va: u32,
+    pub vbit: u8,
+}
+
+impl Regs {
+    fn new(lines: u16) -> Self {
+        Self {
+            clock: 0,
+            mdr: 0,
+            lines,
+            waiting: false,
+            held: true,
+            smeg: 0,
+            reset_due: false,
+            crv: 0,
+            cnv: 0,
+            civ: 0,
+            ivsw: false,
+            nvsw: false,
+            cmeg: 0,
+            snv: 0,
+            siv: 0,
+            sie: 0,
+            cpu_irq: false,
+            cpu_cc_irq: false,
+            cie: 0,
+            cfr: 0,
+            nmi_due: false,
+            tmc: 0,
+            hcnt: 0,
+            vcnt: 0,
+            timer_pos: 0,
+            timer_at: 0,
+            hcr: 0,
+            vcr: 0,
+            timer_next: u64::MAX,
+            banks: SA1_BANKS,
+            bmaps: 0,
+            bmap: 0,
+            sbwe: 0,
+            cbwe: 0,
+            bwpa: 0,
+            siwp: 0,
+            ciwp: 0,
+            dcnt: 0,
+            cdma: 0,
+            sda: 0,
+            dda: 0,
+            dtc: 0,
+            cc1: false,
+            cc1_chars: 0,
+            cc2_line: 0,
+            bbf: 0,
+            brf: [0; 16],
+            mcnt: 0,
+            ma: 0,
+            mb: 0,
+            mr: 0,
+            overflow: false,
+            vbd: 0,
+            va: 0,
+            vbit: 0,
+        }
+    }
+
+    /// The SA-1's IRQ line: an interrupt requested and enabled ([`irq`] but the NMI).
+    pub fn irq_line(&self) -> bool {
+        self.cfr & self.cie & (irq::CPU | irq::TIMER | irq::DMA) != 0
+    }
+
+    /// The S-CPU's IRQ line from the chip: the SA-1's request or character conversion DMA's,
+    /// enabled.
+    pub fn cpu_irq_line(&self) -> bool {
+        self.cpu_irq && self.sie & 0x80 != 0 || self.cpu_cc_irq && self.sie & 0x20 != 0
+    }
+
+    // ------------------------------------------------------------------ the timer
+
+    /// Master cycles of a line of the timer and lines of its frame: the console's lines in
+    /// H/V mode, 512 lines of 2048 master cycles (512 dots) in linear mode.
+    fn timer_shape(&self) -> (u64, u64) {
+        if self.tmc & 0x80 != 0 { (2048, 512) } else { (LINE_CYCLES, u64::from(self.lines)) }
+    }
+
+    /// The counters at master cycle `t` (not before `timer_at`), as in `timer_pos`.
+    fn timer_pos_at(&self, t: u64) -> u64 {
+        let (line, lines) = self.timer_shape();
+        (self.timer_pos + t.saturating_sub(self.timer_at)) % (line * lines)
+    }
+
+    /// The H and V counts at master cycle `t`: dots and lines.
+    fn counters(&self, t: u64) -> (u16, u16) {
+        let (line, _) = self.timer_shape();
+        let pos = self.timer_pos_at(t);
+        (((pos % line) / 4) as u16, (pos / line) as u16)
+    }
+
+    /// Set the counters at master cycle `t` to `h` dots and `v` lines in the timer's mode now.
+    fn set_counters(&mut self, t: u64, h: u16, v: u16) {
+        let (line, lines) = self.timer_shape();
+        self.timer_pos = (u64::from(v) * line + u64::from(h) * 4) % (line * lines);
+        self.timer_at = t;
+    }
+
+    /// When the timer next matches after master cycle `now`, as TMC, HCNT and VCNT have it:
+    /// the H count matches HCNT on every line, the V count VCNT at the start of its line, or
+    /// both at once.
+    fn schedule_timer(&mut self, now: u64) {
+        let (line, lines) = self.timer_shape();
+        let (h, v) = (u64::from(self.hcnt) * 4, u64::from(self.vcnt));
+        let pos = self.timer_pos_at(now);
+        let period = line * lines;
+        let (target, every) = match self.tmc & 3 {
+            1 if h < line => (h, line),
+            2 if v < lines => (v * line, period),
+            3 if h < line && v < lines => (v * line + h, period),
+            _ => {
+                self.timer_next = u64::MAX;
+                return;
+            }
+        };
+        // A match at `now` itself has been taken.
+        let wait = (target + period - pos % every) % every;
+        self.timer_next = now + if wait == 0 { every } else { wait };
+    }
+}
+
+/// What a save state keeps of the SA-1: the chip, the IRQ it requested of the S-CPU as of its
+/// last catching up, and when it catches up next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sa1State {
+    pub sa1: Sa1,
+    pub cart_irq: bool,
+    pub sync_at: u64,
+}
+
+/// The SA-1: its processor, its registers and I-RAM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sa1 {
+    pub cpu: Cpu,
+    pub r: Regs,
+    #[serde(with = "bytes")]
+    pub iram: Box<[u8; IRAM_SIZE]>,
+    /// The offset in ROM of each 32 KiB of the space that the Super MMC maps ROM to,
+    /// [`NO_ROM`] for the others; derived from `r.banks`.
+    #[serde(skip, default = "no_rom_map")]
+    rom_map: Box<[u32; CHUNKS]>,
+}
+
+fn no_rom_map() -> Box<[u32; CHUNKS]> {
+    Box::new([NO_ROM; CHUNKS])
+}
+
+impl Sa1 {
+    /// The chip at power-on, held in reset, on a board with `rom_size` bytes of ROM, in a
+    /// console whose frames have `lines` lines.
+    pub fn new(rom_size: usize, lines: u16) -> Self {
+        let mut sa1 =
+            Self { cpu: Cpu::default(), r: Regs::new(lines), iram: Box::new([0; IRAM_SIZE]), rom_map: no_rom_map() };
+        sa1.map_rom(rom_size);
+        sa1
+    }
+
+    /// The reset button: the registers go back to their state at power-on and the SA-1 is
+    /// held in reset; I-RAM keeps what it holds.
+    pub fn reset(&mut self, rom_size: usize) {
+        let (clock, lines) = (self.r.clock, self.r.lines);
+        self.r = Regs { clock, timer_at: clock, ..Regs::new(lines) };
+        self.map_rom(rom_size);
+    }
+
+    /// Work out where the SA-1 sees ROM from the MMC's registers (after they or a state
+    /// loaded changed them).
+    pub fn map_rom(&mut self, rom_size: usize) {
+        for (chunk, base) in self.rom_map.iter_mut().enumerate() {
+            let addr = (chunk as u32) << 15;
+            let bank = addr >> 16;
+            let rom = bank >= 0xC0 || bank & 0x40 == 0 && addr & 0x8000 != 0;
+            *base = if rom { mirror(sa1_rom_offset(addr, self.r.banks), rom_size) as u32 } else { NO_ROM };
+        }
+    }
+
+    /// The chip with the board's memories.
+    fn chip<'a>(&'a mut self, rom: &'a [u8], bwram: &'a mut [u8]) -> (&'a mut Cpu, Chip<'a>) {
+        let Sa1 { cpu, r, iram, rom_map } = self;
+        (cpu, Chip { r, iram, rom_map, rom, bwram })
+    }
+
+    /// Run the SA-1 until its clock reaches master cycle `target`, in whole instructions.
+    pub fn run_until(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) {
+        let (cpu, mut chip) = self.chip(rom, bwram);
+        while chip.r.clock < target {
+            if chip.r.held || chip.r.waiting {
+                chip.idle_until(target);
+                break;
+            }
+            if chip.r.reset_due {
+                chip.r.reset_due = false;
+                cpu.reset(&mut chip);
+                continue;
+            }
+            // Waiting or stopped, only the timer can change anything before `target`.
+            if cpu.stopped || cpu.waiting && !chip.wakes() {
+                chip.idle_until(target.min(chip.r.timer_next));
+                continue;
+            }
+            cpu.step(&mut chip);
+            if chip.r.clock >= chip.r.timer_next {
+                chip.timer_matched();
+            }
+        }
+    }
+}
+
+/// The byte at `addr` of the SA-1's space that is memory (ROM, I-RAM, BW-RAM and its bitmap
+/// view), without effects.
+fn peek(r: &Regs, iram: &[u8; IRAM_SIZE], rom_map: &[u32; CHUNKS], rom: &[u8], bwram: &[u8], addr: u32) -> Option<u8> {
+    load(r, iram, rom_map, rom, bwram, place(r, addr), addr)
+}
+
+/// The byte at `addr`, which is at `place`, if it is memory.
+#[inline(always)]
+fn load(
+    r: &Regs,
+    iram: &[u8; IRAM_SIZE],
+    rom_map: &[u32; CHUNKS],
+    rom: &[u8],
+    bwram: &[u8],
+    place: Place,
+    addr: u32,
+) -> Option<u8> {
+    match place {
+        Place::Rom => {
+            let base = rom_map[(addr >> 15) as usize & (CHUNKS - 1)];
+            (base != NO_ROM).then(|| {
+                let i = base as usize + (addr as usize & 0x7FFF);
+                rom.get(i).copied().unwrap_or_else(|| rom[mirror(i, rom.len())])
+            })
+        }
+        Place::Iram(o) => Some(iram[o]),
+        Place::Bwram(o) => bw_offset(bwram, o).map(|o| bwram[o]),
+        Place::Bitmap(o) => bitmap_byte(r, bwram, o).map(|(o, shift, mask)| bwram[o] >> shift & mask),
+        Place::Register | Place::Open => None,
+    }
+}
+
+/// What an address of the SA-1's space is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Rom,
+    /// I-RAM at an offset: $0000-$07FF and $3000-$37FF of banks $00-$3F and $80-$BF.
+    Iram(usize),
+    /// BW-RAM at an offset (before its size wraps it): $6000-$7FFF there (the block that BMAP
+    /// chooses) and banks $40-$4F.
+    Bwram(usize),
+    /// The bitmap view of BW-RAM, by dot: banks $60-$6F, and $6000-$7FFF when BMAP's bit 7
+    /// chooses one of its blocks.
+    Bitmap(usize),
+    /// $2200-$23FF.
+    Register,
+    Open,
+}
+
+#[inline(always)]
+fn place(r: &Regs, addr: u32) -> Place {
+    let bank = (addr >> 16) as usize & 0xFF;
+    let a = addr as usize & 0xFFFF;
+    if bank & 0x40 == 0 {
+        match a {
+            0x8000.. => Place::Rom,
+            0x0000..=0x07FF | 0x3000..=0x37FF => Place::Iram(a & (IRAM_SIZE - 1)),
+            0x2200..=0x23FF => Place::Register,
+            0x6000..=0x7FFF if r.bmap & 0x80 != 0 => Place::Bitmap(usize::from(r.bmap & 0x7F) * 0x2000 + (a - 0x6000)),
+            0x6000..=0x7FFF => Place::Bwram(usize::from(r.bmap & 0x1F) * 0x2000 + (a - 0x6000)),
+            _ => Place::Open,
+        }
+    } else {
+        match bank {
+            0xC0.. => Place::Rom,
+            0x40..=0x4F => Place::Bwram((bank & 0x0F) << 16 | a),
+            0x60..=0x6F => Place::Bitmap((bank & 0x0F) << 16 | a),
+            _ => Place::Open,
+        }
+    }
+}
+
+/// `offset` in BW-RAM, which repeats over its size (a power of two); none without any.
+fn bw_offset(bwram: &[u8], offset: usize) -> Option<usize> {
+    (!bwram.is_empty()).then(|| offset & (bwram.len() - 1))
+}
+
+/// The byte of BW-RAM that dot `dot` of the bitmap view is in, its shift and its mask: two
+/// dots a byte, the first in the low nibble, or with BBF's bit 7 four, the first in the low
+/// bits.
+fn bitmap_byte(r: &Regs, bwram: &[u8], dot: usize) -> Option<(usize, u32, u8)> {
+    if r.bbf & 0x80 == 0 {
+        Some((bw_offset(bwram, dot >> 1)?, (dot as u32 & 1) * 4, 0x0F))
+    } else {
+        Some((bw_offset(bwram, dot >> 2)?, (dot as u32 & 3) * 2, 0x03))
+    }
+}
+
+/// Which processor writes a register: each has its own, and both those of character
+/// conversion DMA ($2231-$2237).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Cpu,
+    Sa1,
+}
+
+/// The chip with the memories it reaches: what its registers, its DMA and the SA-1's bus
+/// work on.
+struct Chip<'a> {
+    r: &'a mut Regs,
+    iram: &'a mut [u8; IRAM_SIZE],
+    rom_map: &'a [u32; CHUNKS],
+    rom: &'a [u8],
+    bwram: &'a mut [u8],
+}
+
+impl Chip<'_> {
+    /// Let master cycles pass up to `until` (rounded up to a cycle of the SA-1), and the
+    /// timer match in them.
+    fn idle_until(&mut self, until: u64) {
+        self.r.clock = self.r.clock.max(until.next_multiple_of(CYCLE));
+        if self.r.clock >= self.r.timer_next {
+            self.timer_matched();
+        }
+    }
+
+    /// The timer has matched (once or more) by now.
+    fn timer_matched(&mut self) {
+        self.r.cfr |= irq::TIMER;
+        self.r.schedule_timer(self.r.clock);
+    }
+
+    /// An interrupt would end a WAI.
+    fn wakes(&self) -> bool {
+        self.r.nmi_due || self.r.irq_line()
+    }
+
+    fn peek(&self, addr: u32) -> u8 {
+        peek(self.r, self.iram, self.rom_map, self.rom, self.bwram, addr).unwrap_or(self.r.mdr)
+    }
+
+    /// Read `addr` as the SA-1 does; the master cycles it takes.
+    fn access_read(&mut self, addr: u32) -> (u8, u64) {
+        let place = place(self.r, addr);
+        let cycles = if matches!(place, Place::Bwram(_) | Place::Bitmap(_)) { BWRAM_CYCLE } else { CYCLE };
+        let v = match place {
+            Place::Register => self.sa1_read_reg(addr as u16),
+            _ => load(self.r, self.iram, self.rom_map, self.rom, self.bwram, place, addr).unwrap_or(self.r.mdr),
+        };
+        (v, cycles)
+    }
+
+    /// Write `addr` as the SA-1 does; the master cycles it takes.
+    fn access_write(&mut self, addr: u32, value: u8) -> u64 {
+        match place(self.r, addr) {
+            Place::Rom | Place::Open => CYCLE,
+            Place::Iram(o) => {
+                self.iram[o] = value;
+                CYCLE
+            }
+            Place::Register => {
+                self.write_reg(addr as u16, value, Side::Sa1);
+                CYCLE
+            }
+            Place::Bwram(o) => {
+                if let Some(o) = bw_offset(self.bwram, o) {
+                    self.bwram[o] = value;
+                }
+                BWRAM_CYCLE
+            }
+            Place::Bitmap(dot) => {
+                if let Some((o, shift, mask)) = bitmap_byte(self.r, self.bwram, dot) {
+                    let b = &mut self.bwram[o];
+                    *b = (*b & !(mask << shift)) | (value & mask) << shift;
+                }
+                BWRAM_CYCLE
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ registers
+
+    /// $2300 as the S-CPU reads it (SFR), or open bus for the others.
+    fn cpu_read_reg(&self, a: u16, open: u8) -> u8 {
+        let r = &self.r;
+        match a {
+            0x2300 => {
+                u8::from(r.cpu_irq) << 7
+                    | u8::from(r.ivsw) << 6
+                    | u8::from(r.cpu_cc_irq) << 5
+                    | u8::from(r.nvsw) << 4
+                    | r.cmeg
+            }
+            _ => open,
+        }
+    }
+
+    /// A register as the SA-1 reads it: $2301-$230D, else open bus.
+    fn sa1_read_reg(&mut self, a: u16) -> u8 {
+        let r = &mut *self.r;
+        match a {
+            0x2301 => r.cfr | r.smeg,
+            0x2302 => {
+                (r.hcr, r.vcr) = r.counters(r.clock);
+                r.hcr as u8
+            }
+            0x2303 => (r.hcr >> 8) as u8,
+            0x2304 => r.vcr as u8,
+            0x2305 => (r.vcr >> 8) as u8,
+            0x2306..=0x230A => (r.mr >> (8 * (a - 0x2306))) as u8,
+            0x230B => u8::from(r.overflow) << 7,
+            0x230C => self.bit_field() as u8,
+            0x230D => {
+                let v = (self.bit_field() >> 8) as u8;
+                if self.r.vbd & 0x80 != 0 {
+                    self.advance_bits();
+                }
+                v
+            }
+            _ => r.mdr,
+        }
+    }
+
+    /// Write a register from `side`; whether the Super MMC's banks changed.
+    fn write_reg(&mut self, a: u16, v: u8, side: Side) -> bool {
+        let r = &mut *self.r;
+        let word = |w: &mut u16, high: bool| {
+            *w = if high { (*w & 0xFF) | u16::from(v) << 8 } else { (*w & 0xFF00) | u16::from(v) }
+        };
+        let odd = a & 1 != 0;
+        match (side, a) {
+            (Side::Cpu, 0x2200) => {
+                if r.held && v & 0x20 == 0 {
+                    r.reset_due = true;
+                }
+                r.waiting = v & 0x40 != 0;
+                r.held = v & 0x20 != 0;
+                r.smeg = v & 0x0F;
+                if v & 0x80 != 0 {
+                    r.cfr |= irq::CPU;
+                }
+                if v & 0x10 != 0 {
+                    r.cfr |= irq::NMI;
+                    if r.cie & irq::NMI != 0 {
+                        r.nmi_due = true;
+                    }
+                }
+            }
+            (Side::Cpu, 0x2201) => r.sie = v & 0xA0,
+            (Side::Cpu, 0x2202) => {
+                r.cpu_irq &= v & 0x80 == 0;
+                r.cpu_cc_irq &= v & 0x20 == 0;
+            }
+            (Side::Cpu, 0x2203 | 0x2204) => word(&mut r.crv, a == 0x2204),
+            (Side::Cpu, 0x2205 | 0x2206) => word(&mut r.cnv, a == 0x2206),
+            (Side::Cpu, 0x2207 | 0x2208) => word(&mut r.civ, a == 0x2208),
+            (Side::Sa1, 0x2209) => {
+                r.cpu_irq |= v & 0x80 != 0;
+                r.ivsw = v & 0x40 != 0;
+                r.nvsw = v & 0x10 != 0;
+                r.cmeg = v & 0x0F;
+            }
+            (Side::Sa1, 0x220A) => {
+                let enabled = v & !r.cie;
+                r.cie = v & 0xF0;
+                if enabled & r.cfr & irq::NMI != 0 {
+                    r.nmi_due = true;
+                }
+            }
+            (Side::Sa1, 0x220B) => r.cfr &= !(v & 0xF0),
+            (Side::Sa1, 0x220C | 0x220D) => word(&mut r.snv, odd),
+            (Side::Sa1, 0x220E | 0x220F) => word(&mut r.siv, odd),
+            (Side::Sa1, 0x2210) => {
+                let now = r.clock;
+                let (h, v_count) = r.counters(now);
+                r.tmc = v & 0x83;
+                r.set_counters(now, h, v_count);
+                r.schedule_timer(now);
+            }
+            (Side::Sa1, 0x2211) => {
+                r.set_counters(r.clock, 0, 0);
+                r.schedule_timer(r.clock);
+            }
+            (Side::Sa1, 0x2212..=0x2215) => {
+                let w = if a < 0x2214 { &mut r.hcnt } else { &mut r.vcnt };
+                word(w, odd);
+                *w &= 0x1FF;
+                r.schedule_timer(r.clock);
+            }
+            (Side::Cpu, 0x2220..=0x2223) => {
+                let i = usize::from(a - 0x2220);
+                let changed = r.banks[i] != v;
+                r.banks[i] = v;
+                return changed;
+            }
+            (Side::Cpu, 0x2224) => r.bmaps = v,
+            (Side::Sa1, 0x2225) => r.bmap = v,
+            (Side::Cpu, 0x2226) => r.sbwe = v,
+            (Side::Sa1, 0x2227) => r.cbwe = v,
+            (Side::Cpu, 0x2228) => r.bwpa = v,
+            (Side::Cpu, 0x2229) => r.siwp = v,
+            (Side::Sa1, 0x222A) => r.ciwp = v,
+            (Side::Sa1, 0x2230) => {
+                r.dcnt = v;
+                if v & 0x80 == 0 {
+                    r.cc2_line = 0;
+                }
+            }
+            (_, 0x2231) => {
+                r.cdma = v;
+                if v & 0x80 != 0 {
+                    r.cc1 = false;
+                }
+            }
+            (_, 0x2232..=0x2234) => {
+                let shift = 8 * u32::from(a - 0x2232);
+                r.sda = (r.sda & !(0xFF << shift)) | u32::from(v) << shift;
+            }
+            (_, 0x2235..=0x2237) => {
+                let shift = 8 * u32::from(a - 0x2235);
+                r.dda = (r.dda & !(0xFF << shift)) | u32::from(v) << shift;
+                self.dda_written(a);
+            }
+            (Side::Sa1, 0x2238 | 0x2239) => word(&mut r.dtc, a == 0x2239),
+            (Side::Sa1, 0x223F) => r.bbf = v,
+            (Side::Sa1, 0x2240..=0x224F) => {
+                r.brf[usize::from(a & 0x0F)] = v;
+                // Type 2 converts a line as its eighth dot is written.
+                if a & 7 == 7 && r.dcnt & 0xB0 == 0xA0 {
+                    self.convert_line();
+                }
+            }
+            (Side::Sa1, 0x2250) => {
+                r.mcnt = v & 3;
+                if v & 2 != 0 {
+                    r.mr = 0;
+                    r.overflow = false;
+                }
+            }
+            (Side::Sa1, 0x2251 | 0x2252) => word(&mut r.ma, a == 0x2252),
+            (Side::Sa1, 0x2253) => word(&mut r.mb, false),
+            (Side::Sa1, 0x2254) => {
+                word(&mut r.mb, true);
+                self.arithmetic();
+            }
+            (Side::Sa1, 0x2258) => {
+                r.vbd = v;
+                if v & 0x80 == 0 {
+                    self.advance_bits();
+                }
+            }
+            (Side::Sa1, 0x2259..=0x225B) => {
+                let shift = 8 * u32::from(a - 0x2259);
+                r.va = (r.va & !(0xFF << shift)) | u32::from(v) << shift;
+                if a == 0x225B {
+                    r.vbit = 0;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    // ------------------------------------------------------------------ arithmetic
+
+    /// The operation of MCNT, as MB's high byte is written: a signed multiplication of MA by
+    /// MB, a division of MA (signed) by MB (unsigned) into a quotient (bits 0-15) and a
+    /// remainder that is never negative (bits 16-31), or a cumulative sum of products in 40
+    /// bits.
+    ///
+    /// Not documented, and chosen so: a product fills all 40 bits, as the sum would; a
+    /// division by zero gives a quotient of $FFFF and the dividend as the remainder; the
+    /// overflow flag says the sum left the range of 40 signed bits. A multiplication and a
+    /// sum clear MB and keep MA for the next; a division clears both.
+    fn arithmetic(&mut self) {
+        let r = &mut *self.r;
+        let product = i64::from(r.ma as i16) * i64::from(r.mb as i16);
+        if r.mcnt & 2 != 0 {
+            let sum = ((r.mr << 24) as i64 >> 24) + product;
+            r.overflow = !(-(1 << 39)..1 << 39).contains(&sum);
+            r.mr = sum as u64 & MR_MASK;
+            r.mb = 0;
+        } else if r.mcnt & 1 != 0 {
+            let (dividend, divisor) = (i32::from(r.ma as i16), i32::from(r.mb));
+            let (quotient, remainder) = if divisor == 0 {
+                (0xFFFF, dividend as u16)
+            } else {
+                let rem = dividend.rem_euclid(divisor);
+                (((dividend - rem) / divisor) as u16, rem as u16)
+            };
+            r.mr = u64::from(remainder) << 16 | u64::from(quotient);
+            r.ma = 0;
+            r.mb = 0;
+        } else {
+            r.mr = product as u64 & MR_MASK;
+            r.mb = 0;
+        }
+    }
+
+    // ------------------------------------------------------------------ bit fields
+
+    /// The 16 bits from the field pointer on: the 3 bytes at VA, from bit `vbit`.
+    fn bit_field(&self) -> u16 {
+        let va = self.r.va;
+        let bytes = (0..3).fold(0u32, |acc, i| acc | u32::from(self.peek((va + i) & 0xFF_FFFF)) << (8 * i));
+        (bytes >> self.r.vbit) as u16
+    }
+
+    /// Move the field pointer past a field of VBD's length.
+    fn advance_bits(&mut self) {
+        let r = &mut *self.r;
+        let len = match r.vbd & 0x0F {
+            0 => 16,
+            n => u32::from(n),
+        };
+        let bit = u32::from(r.vbit) + len;
+        r.va = (r.va + (bit >> 3)) & 0xFF_FFFF;
+        r.vbit = (bit & 7) as u8;
+    }
+
+    // ------------------------------------------------------------------ DMA
+
+    /// DDA's byte at `a` was written: normal DMA to I-RAM starts with its middle byte, to
+    /// BW-RAM with its high byte; character conversion of type 1 with the middle byte.
+    fn dda_written(&mut self, a: u16) {
+        let dcnt = self.r.dcnt;
+        if dcnt & 0x80 == 0 {
+            return;
+        }
+        let to_bwram = dcnt & 0x04 != 0;
+        match (dcnt & 0x30, a) {
+            (0x00, 0x2236) if !to_bwram => self.normal_dma(),
+            (0x00, 0x2237) if to_bwram => self.normal_dma(),
+            (0x30, 0x2236) => {
+                // The S-CPU's DMA reads the characters from BW-RAM from now on, which an IRQ
+                // tells it.
+                self.r.cc1 = true;
+                self.r.cc1_chars = 0;
+                self.r.cpu_cc_irq = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Normal DMA: DTC bytes from SDA (ROM, BW-RAM or I-RAM) to DDA (I-RAM or BW-RAM), at a
+    /// cycle a byte, or two with BW-RAM, while the SA-1 waits; then its interrupt. A transfer
+    /// between two places of the same memory moves nothing.
+    fn normal_dma(&mut self) {
+        let (src, to_bwram) = (self.r.dcnt & 3, self.r.dcnt & 0x04 != 0);
+        let valid = matches!((src, to_bwram), (0, _) | (1, false) | (2, true));
+        let cycles = if src == 0 && !to_bwram { CYCLE } else { BWRAM_CYCLE };
+        for _ in 0..self.r.dtc {
+            let (s, d) = (self.r.sda, self.r.dda);
+            if valid {
+                let v = match src {
+                    0 => self.peek(s),
+                    1 => bw_offset(self.bwram, s as usize).map_or(self.r.mdr, |o| self.bwram[o]),
+                    _ => self.iram[s as usize & (IRAM_SIZE - 1)],
+                };
+                if to_bwram {
+                    if let Some(o) = bw_offset(self.bwram, d as usize) {
+                        self.bwram[o] = v;
+                    }
+                } else {
+                    self.iram[d as usize & (IRAM_SIZE - 1)] = v;
+                }
+            }
+            self.r.sda = (s + 1) & 0xFF_FFFF;
+            self.r.dda = (d + 1) & 0xFF_FFFF;
+            self.r.clock += cycles;
+        }
+        self.r.dtc = 0;
+        self.r.cfr |= irq::DMA;
+    }
+
+    /// Bits a dot of character conversion: 8, 4 or 2 (CDMA bits 0-1).
+    fn cc_depth(&self) -> usize {
+        8 >> (self.r.cdma & 3).min(2)
+    }
+
+    /// Character conversion of type 1, as the S-CPU reads BW-RAM at `offset`: the bitmap at
+    /// SDA, CDMA's characters wide, read as characters one after the other, which the chip
+    /// converts into the two halves of a buffer in I-RAM at DDA in turn, each as the S-CPU
+    /// reads its first byte.
+    fn cc1_read(&mut self, offset: usize) -> u8 {
+        if self.bwram.is_empty() {
+            return self.r.mdr;
+        }
+        let depth = self.cc_depth();
+        let char_bytes = 8 * depth;
+        let rel = offset.wrapping_sub(self.r.sda as usize) & (self.bwram.len() - 1);
+        let (tile, byte) = (rel / char_bytes, rel % char_bytes);
+        let half = (tile & 1) * char_bytes;
+        let buffer = self.r.dda as usize;
+        if byte == 0 {
+            let width = 1usize << ((self.r.cdma >> 2) & 7).min(5);
+            let line_bytes = width * depth;
+            let mut at = self.r.sda as usize + (tile / width) * 8 * line_bytes + (tile % width) * depth;
+            for y in 0..8 {
+                let mut dots = 0u64;
+                for i in 0..depth {
+                    let o = bw_offset(self.bwram, at + i).expect("BW-RAM is there");
+                    dots |= u64::from(self.bwram[o]) << (8 * i);
+                }
+                at += line_bytes;
+                let planes = planar(dots, depth);
+                for (p, &plane) in planes[..depth].iter().enumerate() {
+                    self.iram[(buffer + half + 2 * y + ((p & 6) << 3) + (p & 1)) & (IRAM_SIZE - 1)] = plane;
+                }
+            }
+            self.r.cc1_chars = self.r.cc1_chars.wrapping_add(1);
+        }
+        self.iram[(buffer + half + byte) & (IRAM_SIZE - 1)]
+    }
+
+    /// Character conversion of type 2: the line of 8 dots in BRF's half just written goes
+    /// into I-RAM as a line of a character, at DDA's two characters, the lines of the first
+    /// then of the second.
+    fn convert_line(&mut self) {
+        let depth = self.cc_depth();
+        let line = usize::from(self.r.cc2_line);
+        let dots = self.r.brf[(line & 1) * 8..][..8]
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (x, &d)| acc | u64::from(d) << (x * depth));
+        let base = (self.r.dda as usize & (IRAM_SIZE - 1) & !(16 * depth - 1)) + (line & 8) * depth + (line & 7) * 2;
+        for (p, &plane) in planar(dots, depth)[..depth].iter().enumerate() {
+            self.iram[(base + ((p & 6) << 3) + (p & 1)) & (IRAM_SIZE - 1)] = plane;
+        }
+        self.r.cc2_line = (self.r.cc2_line + 1) & 15;
+    }
+}
+
+/// The planes of a line of 8 dots of `depth` bits each, the first dot in the lowest bits of
+/// `dots`: plane p has bit p of each dot, the first dot in bit 7.
+fn planar(dots: u64, depth: usize) -> [u8; 8] {
+    let mut planes = [0u8; 8];
+    for x in 0..8 {
+        let dot = dots >> (x * depth);
+        for (p, plane) in planes[..depth].iter_mut().enumerate() {
+            *plane |= ((dot >> p) as u8 & 1) << (7 - x);
+        }
+    }
+    planes
+}
+
+impl cpu::Bus for Chip<'_> {
+    #[inline(always)]
+    fn read(&mut self, addr: u32) -> u8 {
+        let (v, cycles) = self.access_read(addr);
+        self.r.clock += cycles;
+        self.r.mdr = v;
+        v
+    }
+
+    #[inline(always)]
+    fn write(&mut self, addr: u32, value: u8) {
+        self.r.mdr = value;
+        let cycles = self.access_write(addr, value);
+        self.r.clock += cycles;
+    }
+
+    #[inline(always)]
+    fn idle(&mut self) {
+        self.r.clock += CYCLE;
+    }
+
+    /// The SA-1's vectors are its registers: CRV for reset, CNV for NMI and CIV for IRQ, in
+    /// native mode.
+    fn vector(&mut self, addr: u32) -> u8 {
+        let r = &*self.r;
+        let v = match addr {
+            0xFFFC | 0xFFFD => r.crv,
+            0xFFEA | 0xFFEB => r.cnv,
+            0xFFEE | 0xFFEF => r.civ,
+            _ => return self.read(addr),
+        };
+        let v = if addr & 1 == 0 { v as u8 } else { (v >> 8) as u8 };
+        self.r.clock += CYCLE;
+        self.r.mdr = v;
+        v
+    }
+
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        if self.r.nmi_due {
+            self.r.nmi_due = false;
+            return Some(Interrupt::Nmi);
+        }
+        self.r.irq_line().then_some(Interrupt::Irq)
+    }
+}
+
+// ---------------------------------------------------------------------- the S-CPU's side
+
+impl SysBus {
+    /// Run the SA-1, if the cartridge has one, up to the S-CPU's moment, and take the IRQ it
+    /// requests of the S-CPU.
+    pub fn sync_sa1(&mut self) {
+        let Some(sa1) = self.sa1.as_deref_mut() else { return };
+        if sa1.r.clock < self.clock {
+            let (rom, bwram) = self.arena.rom_and_sram();
+            sa1.run_until(self.clock, rom, bwram);
+        }
+        self.cart_irq = sa1.r.cpu_irq_line();
+    }
+
+    /// Where the S-CPU's access to `addr`, which is the SA-1's, goes: BW-RAM at an offset, or
+    /// the chip's registers or I-RAM ($2200-$23FF, $3000-$37FF of the system banks).
+    fn sa1_place(&self, addr: u32) -> Option<usize> {
+        match self.board.target(addr) {
+            Some(CartTarget::Sram(o)) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// The S-CPU reads `addr` of the SA-1's: its registers, I-RAM or BW-RAM.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sa1_read(&mut self, addr: u32) -> u8 {
+        let bw = self.sa1_place(addr);
+        self.sync_sa1();
+        let open = self.mdr;
+        let Some(sa1) = self.sa1.as_deref_mut() else { return open };
+        let (rom, bwram) = self.arena.rom_and_sram();
+        let (_, mut chip) = sa1.chip(rom, bwram);
+        let a = addr as u16;
+        match bw {
+            Some(o) if chip.r.cc1 => chip.cc1_read(o),
+            Some(o) => chip.bwram[o],
+            None if a >= 0x3000 => chip.iram[usize::from(a) & (IRAM_SIZE - 1)],
+            None => chip.cpu_read_reg(a, open),
+        }
+    }
+
+    /// The S-CPU writes `addr` of the SA-1's.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sa1_write(&mut self, addr: u32, value: u8) {
+        let bw = self.sa1_place(addr);
+        self.sync_sa1();
+        let Some(sa1) = self.sa1.as_deref_mut() else { return };
+        let rom_size = self.board.rom_size;
+        let (rom, bwram) = self.arena.rom_and_sram();
+        let (_, mut chip) = sa1.chip(rom, bwram);
+        let a = addr as u16;
+        let mut banks = false;
+        match bw {
+            Some(o) => chip.bwram[o] = value,
+            None if a >= 0x3000 => chip.iram[usize::from(a) & (IRAM_SIZE - 1)] = value,
+            None => banks = chip.write_reg(a, value, Side::Cpu),
+        }
+        self.board.bw_block = sa1.r.bmaps;
+        self.cart_irq = sa1.r.cpu_irq_line();
+        if banks {
+            self.board.banks = sa1.r.banks;
+            sa1.map_rom(rom_size);
+            self.map_sa1_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
+        }
+    }
+
+    /// The vector byte at `addr` that the chip supplies instead of ROM, as SCNT has it: SNV at
+    /// $FFEA-$FFEB, SIV at $FFEE-$FFEF.
+    #[cold]
+    pub(crate) fn sa1_vector(&mut self, addr: u32) -> Option<u8> {
+        if !matches!(addr, 0xFFEA | 0xFFEB | 0xFFEE | 0xFFEF) {
+            return None;
+        }
+        self.sync_sa1();
+        let r = &self.sa1.as_deref()?.r;
+        let v = match addr {
+            0xFFEA | 0xFFEB if r.nvsw => r.snv,
+            0xFFEE | 0xFFEF if r.ivsw => r.siv,
+            _ => return None,
+        };
+        Some(if addr & 1 == 0 { v as u8 } else { (v >> 8) as u8 })
+    }
+
+    /// The byte of I-RAM at `addr` of the S-CPU's space, if it is there.
+    pub(crate) fn sa1_peek(&self, addr: u32) -> Option<u8> {
+        let a = addr as usize & 0xFFFF;
+        let sa1 = self.sa1.as_deref()?;
+        (addr & 0x40_0000 == 0 && (0x3000..0x3800).contains(&a)).then(|| sa1.iram[a & (IRAM_SIZE - 1)])
+    }
+
+    /// The reset button, for the chip: its registers and the Super MMC's banks as at
+    /// power-on.
+    pub(crate) fn reset_sa1(&mut self) {
+        self.sync_sa1();
+        let rom_size = self.board.rom_size;
+        let Some(sa1) = self.sa1.as_deref_mut() else { return };
+        sa1.reset(rom_size);
+        self.cart_irq = false;
+        (self.board.banks, self.board.bw_block) = (SA1_BANKS, 0);
+        self.map_sa1_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
+    }
+
+    /// What a save state keeps of the SA-1, if the cartridge has one.
+    pub(crate) fn sa1_state(&self) -> Option<Sa1State> {
+        let sa1 = self.sa1.as_deref()?.clone();
+        Some(Sa1State { sa1, cart_irq: self.cart_irq, sync_at: self.sa1_sync })
+    }
+
+    /// Take the SA-1's state from a save state.
+    pub(crate) fn restore_sa1(&mut self, state: Sa1State) -> std::io::Result<()> {
+        let Sa1State { mut sa1, cart_irq, sync_at } = state;
+        sa1.map_rom(self.board.rom_size);
+        (self.board.banks, self.board.bw_block) = (sa1.r.banks, sa1.r.bmaps);
+        (self.cart_irq, self.sa1_sync) = (cart_irq, sync_at);
+        self.sa1 = Some(Box::new(sa1));
+        self.update_next_event();
+        self.map_sa1_rom()
+    }
+
+    /// Map the pages of ROM in the S-CPU's space as the Super MMC's banks now have them, if
+    /// any changed: the pages that cheats patch are patched again, and those of a watch's
+    /// ranges go the slow way again. Compiled code of the S-CPU is stale then
+    /// ([`SysBus::map_generation`]).
+    pub(crate) fn map_sa1_rom(&mut self) -> std::io::Result<()> {
+        // What each page showed before the cheats patched it.
+        let unpatched = |bus: &SysBus, page: usize| {
+            bus.patched.iter().find(|&&(p, _)| p == page).map_or(bus.arena.page(page).target, |&(_, t)| Some(t))
+        };
+        let changed: Vec<(usize, (Region, usize))> = (0..PAGES)
+            .filter_map(|page| {
+                let addr = (page << PAGE_SHIFT) as u32;
+                let rom = addr >> 16 >= 0xC0 || addr & 0x40_0000 == 0 && addr & 0x8000 != 0;
+                let target = rom.then(|| rom_page(&self.board, addr)).flatten()?;
+                (unpatched(self, page) != Some(target)).then_some((page, target))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let patches = std::mem::take(&mut self.rom_patches);
+        self.set_rom_patches(&[])?;
+        for &(page, target) in &changed {
+            self.arena.map(page, Some(target), false)?;
+        }
+        self.set_rom_patches(&patches)?;
+        let watch = self.watch.take().map(|w| *w);
+        self.set_watch(watch)?;
+        self.map_generation += 1;
+        Ok(())
+    }
+}
+
+/// What a page of ROM at `addr` shows, if its bytes are one page of ROM.
+fn rom_page(board: &crate::cart::Board, addr: u32) -> Option<(Region, usize)> {
+    let last = addr + PAGE_SIZE as u32 - 1;
+    match (board.target(addr), board.target(last)) {
+        (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) if e == o + PAGE_SIZE - 1 => Some((Region::Rom, o)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Bus as _;
+
+    fn regs() -> Regs {
+        Regs::new(262)
+    }
+
+    /// An SA-1 with 64 KiB of ROM, each byte its offset's low byte but for `rom`'s at the
+    /// start, and 8 KiB of BW-RAM.
+    struct Board {
+        sa1: Sa1,
+        rom: Vec<u8>,
+        bwram: Vec<u8>,
+    }
+
+    impl Board {
+        fn new(rom: &[u8]) -> Self {
+            let mut image: Vec<u8> = (0..0x1_0000u32).map(|i| i as u8).collect();
+            image[..rom.len()].copy_from_slice(rom);
+            Self { sa1: Sa1::new(image.len(), 262), rom: image, bwram: vec![0; 0x2000] }
+        }
+
+        fn chip(&mut self) -> Chip<'_> {
+            self.sa1.chip(&self.rom, &mut self.bwram).1
+        }
+
+        /// The SA-1 writes registers.
+        fn write(&mut self, writes: &[(u16, u8)]) {
+            let mut chip = self.chip();
+            for &(a, v) in writes {
+                chip.write(u32::from(a), v);
+            }
+        }
+
+        fn read(&mut self, a: u16) -> u8 {
+            self.chip().read(u32::from(a))
+        }
+    }
+
+    #[test]
+    fn the_arithmetic_unit_multiplies_divides_and_sums() {
+        let mut b = Board::new(&[]);
+        // -3 * 1000
+        b.write(&[(0x2250, 0), (0x2251, 0xFD), (0x2252, 0xFF), (0x2253, 0xE8), (0x2254, 0x03)]);
+        assert_eq!(b.sa1.r.mr, (-3000i64 as u64) & MR_MASK);
+        assert_eq!((b.read(0x2306), b.read(0x2307), b.read(0x230A)), (0x48, 0xF4, 0xFF));
+        assert_eq!((b.sa1.r.ma, b.sa1.r.mb), (0xFFFD, 0), "MA kept for the next");
+        // -7 / 2: -4, remainder 1.
+        b.write(&[(0x2250, 1), (0x2251, 0xF9), (0x2252, 0xFF), (0x2253, 2), (0x2254, 0)]);
+        assert_eq!(b.sa1.r.mr, 1 << 16 | 0xFFFC);
+        // 100 * 200 + -5 * 4
+        b.write(&[(0x2250, 2), (0x2251, 100), (0x2252, 0), (0x2253, 200), (0x2254, 0)]);
+        b.write(&[(0x2251, 0xFB), (0x2252, 0xFF), (0x2253, 4), (0x2254, 0)]);
+        assert_eq!(b.sa1.r.mr, 19_980);
+        assert_eq!(b.read(0x230B), 0);
+        b.write(&[(0x2250, 2)]);
+        assert_eq!(b.sa1.r.mr, 0, "a new sum");
+    }
+
+    #[test]
+    fn bit_fields_are_read_from_rom_a_length_at_a_time() {
+        let mut b = Board::new(&[0b1011_0110, 0b0101_1100, 0b1110_0001, 0xFF]);
+        // $00:8000 is ROM's first byte; 4-bit fields, the pointer moving on with $230D.
+        b.write(&[(0x2258, 0x84), (0x2259, 0x00), (0x225A, 0x80), (0x225B, 0x00)]);
+        assert_eq!(b.read(0x230C), 0b1011_0110);
+        assert_eq!(b.read(0x230D), 0b0101_1100);
+        assert_eq!(b.read(0x230C), 0b1100_1011, "4 bits on");
+        b.read(0x230D);
+        // Fixed mode: writing VBD moves it, 3 bits.
+        b.write(&[(0x2258, 0x03)]);
+        assert_eq!((b.sa1.r.va, b.sa1.r.vbit), (0x00_8001, 3));
+        assert_eq!(b.read(0x230C), 0b0010_1011, "$E15C >> 3");
+    }
+
+    #[test]
+    fn normal_dma_moves_rom_to_i_ram_and_interrupts() {
+        let mut b = Board::new(&[]);
+        b.write(&[(0x220A, irq::DMA), (0x2230, 0x80), (0x2232, 0x10), (0x2233, 0x80), (0x2234, 0x00)]);
+        b.write(&[(0x2238, 4), (0x2239, 0), (0x2235, 0x20), (0x2236, 0x00)]);
+        assert_eq!(&b.sa1.iram[0x20..0x24], &[0x10, 0x11, 0x12, 0x13]);
+        assert!(b.sa1.r.irq_line());
+        // I-RAM to BW-RAM starts with DDA's high byte.
+        b.write(&[(0x2230, 0x86), (0x2232, 0x20), (0x2233, 0), (0x2238, 2), (0x2235, 0x08), (0x2236, 0)]);
+        assert_eq!(b.bwram[8], 0, "not yet");
+        b.write(&[(0x2237, 0)]);
+        assert_eq!(&b.bwram[8..10], &[0x10, 0x11]);
+    }
+
+    #[test]
+    fn character_conversion_2_turns_lines_of_dots_into_planes() {
+        let mut b = Board::new(&[]);
+        // 4 bits a dot, the buffer at I-RAM $100.
+        b.write(&[(0x2231, 0x01), (0x2235, 0x00), (0x2236, 0x01), (0x2230, 0xA0)]);
+        for x in 0..8u16 {
+            b.write(&[(0x2240 + x, x as u8 + 8)]);
+        }
+        // Dots 8-15: plane 3 all set, plane 0 every other.
+        let iram = &b.sa1.iram;
+        assert_eq!((iram[0x100], iram[0x101], iram[0x110], iram[0x111]), (0b0101_0101, 0b0011_0011, 0b0000_1111, 0xFF));
+        for x in 0..8u16 {
+            b.write(&[(0x2248 + x, 1)]);
+        }
+        assert_eq!((b.sa1.iram[0x102], b.sa1.iram[0x103]), (0xFF, 0), "the second line");
+    }
+
+    #[test]
+    fn character_conversion_1_reads_a_bitmap_as_characters() {
+        let mut b = Board::new(&[]);
+        // 2 bits a dot, 2 characters wide: a line of the bitmap has 4 bytes. Character 1's
+        // first line: dots 3, 0, 0, 0, 0, 0, 0, 1.
+        b.bwram[2] = 0x03;
+        b.bwram[3] = 0x40;
+        b.write(&[(0x2230, 0xB0), (0x2231, 0x06), (0x2232, 0), (0x2233, 0), (0x2234, 0)]);
+        b.write(&[(0x2235, 0x00), (0x2236, 0x02)]);
+        assert!(b.sa1.r.cc1 && b.sa1.r.cpu_cc_irq);
+        let mut chip = b.chip();
+        let first: Vec<u8> = (0..16).map(|i| chip.cc1_read(i)).collect();
+        assert!(first.iter().all(|&v| v == 0), "character 0 is empty: {first:?}");
+        assert_eq!((chip.cc1_read(16), chip.cc1_read(17)), (0b1000_0001, 0b1000_0000));
+        assert_eq!(b.sa1.iram[0x210], 0b1000_0001, "in the buffer's second half");
+        b.write(&[(0x2231, 0x80)]);
+        assert!(!b.sa1.r.cc1);
+    }
+
+    #[test]
+    fn the_bitmap_view_reads_and_writes_dots() {
+        let mut b = Board::new(&[]);
+        b.write(&[(0x223F, 0x80)]);
+        b.chip().write(0x60_0005, 0xFF);
+        assert_eq!(b.bwram[1], 0b0000_1100, "2 bits a dot, the second dot of the second byte");
+        b.write(&[(0x223F, 0x00), (0x2225, 0x80)]);
+        b.chip().write(0x00_6003, 0x0A);
+        assert_eq!(b.bwram[1], 0b1010_1100, "4 bits a dot through $6000");
+        assert_eq!(b.read(0x6003), 0x0A);
+        b.write(&[(0x2225, 0x00)]);
+        assert_eq!(b.read(0x6001), 0b1010_1100, "BW-RAM itself");
+    }
+
+    #[test]
+    fn the_sa1_fetches_its_vectors_from_its_registers() {
+        let mut b = Board::new(&[]);
+        b.sa1.r.crv = 0x8123;
+        b.sa1.r.civ = 0x9456;
+        let mut chip = b.chip();
+        assert_eq!((chip.vector(0xFFFC), chip.vector(0xFFFD), chip.vector(0xFFEF)), (0x23, 0x81, 0x94));
+        assert_eq!(chip.vector(0xFFE6), 0xE6, "BRK's is in ROM");
+    }
+
+    #[test]
+    fn the_timer_matches_its_h_count_on_every_line_and_its_v_count_once_a_frame() {
+        let mut r = regs();
+        r.hcnt = 100;
+        r.tmc = 1;
+        r.schedule_timer(0);
+        assert_eq!(r.timer_next, 400);
+        r.schedule_timer(400);
+        assert_eq!(r.timer_next, 400 + LINE_CYCLES);
+        r.tmc = 3;
+        r.vcnt = 2;
+        r.schedule_timer(400);
+        assert_eq!(r.timer_next, 2 * LINE_CYCLES + 400);
+        r.tmc = 2;
+        r.schedule_timer(2 * LINE_CYCLES + 400);
+        assert_eq!(r.timer_next, 262 * LINE_CYCLES + 2 * LINE_CYCLES);
+        r.tmc = 0x81;
+        r.set_counters(1000, 0, 0);
+        r.schedule_timer(1000);
+        assert_eq!(r.timer_next, 1400, "linear mode, from a restart");
+        r.hcnt = 0x1FF;
+        r.tmc = 1;
+        r.schedule_timer(1000);
+        assert_eq!(r.timer_next, u64::MAX, "beyond the line");
+    }
+
+    #[test]
+    fn the_counters_count_dots_and_lines() {
+        let mut r = regs();
+        r.set_counters(10, 0, 0);
+        assert_eq!(r.counters(10 + 3 * LINE_CYCLES + 8), (2, 3));
+        assert_eq!(r.counters(10 + 262 * LINE_CYCLES), (0, 0), "a frame later");
+    }
+
+    #[test]
+    fn planes_take_a_bit_of_each_dot() {
+        // 2 bits a dot: dots 0..8 are 0, 1, 2, 3, 0, 1, 2, 3.
+        let dots = (0..8).fold(0u64, |acc, x| acc | (x % 4) << (2 * x));
+        let p = planar(dots, 2);
+        assert_eq!(p[0], 0b0101_0101);
+        assert_eq!(p[1], 0b0011_0011);
+    }
+}

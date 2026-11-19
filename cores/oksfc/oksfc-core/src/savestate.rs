@@ -2,8 +2,11 @@
 //!
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then a postcard
 //! record of the whole console but what the cartridge gives (its ROM, the board, the arena's
-//! mappings). Memories are byte strings, which postcard copies as they are: as sequences of
-//! integers it would encode them one by one, making a save slower than a frame.
+//! mappings), and on a cartridge with an SA-1 a second record of the SA-1's state: the states
+//! of consoles without one are what they were before the SA-1 was emulated, and the movies
+//! that start from them still play. Memories are byte strings, which postcard copies as they
+//! are: as sequences of integers it would encode them one by one, making a save slower than a
+//! frame.
 
 use serde::de::{Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -15,6 +18,7 @@ use crate::bus::BusState;
 use crate::cart::Region as VideoRegion;
 use crate::cpu::Cpu;
 use crate::ppu::Ppu;
+use crate::sa1::Sa1State;
 use crate::system::Snes;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
@@ -65,20 +69,32 @@ struct State {
     ppu: Ppu,
 }
 
+/// What [`Snes::state_contents`] gives: the state and the SA-1's.
+#[derive(Debug, Serialize)]
+struct Contents {
+    #[serde(flatten)]
+    state: State,
+    sa1: Option<Sa1State>,
+}
+
 impl Snes {
     /// The whole console's state.
     pub fn save_state(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(512 * 1024);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
-        postcard::to_extend(&self.machine_state(), out).expect("serializing into a Vec cannot fail")
+        let mut out = postcard::to_extend(&self.machine_state(), out).expect("serializing into a Vec cannot fail");
+        if let Some(sa1) = self.bus.sa1_state() {
+            out = postcard::to_extend(&sa1, out).expect("serializing into a Vec cannot fail");
+        }
+        out
     }
 
     /// The state that [`Snes::save_state`] stores. Serialized in a self-describing format such
     /// as JSON, it names the fields in which two consoles differ, where the save states only
     /// show that they do.
     pub fn state_contents(&self) -> impl Serialize + use<> {
-        self.machine_state()
+        Contents { state: self.machine_state(), sa1: self.bus.sa1_state() }
     }
 
     fn machine_state(&self) -> State {
@@ -103,7 +119,8 @@ impl Snes {
         if found != VERSION {
             return Err(SaveStateError::Version { found, expected: VERSION });
         }
-        let state: State = postcard::from_bytes(payload)?;
+        let (state, rest): (State, &[u8]) = postcard::take_from_bytes(payload)?;
+        let sa1: Option<Sa1State> = if rest.is_empty() { None } else { Some(postcard::from_bytes(rest)?) };
         if state.rom_sha1 != self.rom_sha1 {
             return Err(SaveStateError::RomMismatch);
         }
@@ -118,12 +135,18 @@ impl Snes {
         if state.ppu.frame.len() != b.ppu.frame.len() {
             return Err(SaveStateError::Layout("picture sizes differ"));
         }
+        if sa1.is_some() != b.sa1.is_some() {
+            return Err(SaveStateError::Layout("one has an SA-1, the other not"));
+        }
         self.cpu = state.cpu;
         b.restore(state.bus);
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
         b.arena.region_mut(Region::Sram).copy_from_slice(&state.sram);
         b.apu = state.apu;
         b.ppu = state.ppu;
+        if let Some(sa1) = sa1 {
+            b.restore_sa1(sa1).map_err(|_| SaveStateError::Layout("the SA-1's ROM cannot be mapped"))?;
+        }
         Ok(())
     }
 }

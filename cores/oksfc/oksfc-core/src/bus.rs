@@ -12,12 +12,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::apu::Apu;
 use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
-use crate::cart::{Board, CartTarget, Cartridge, Region as VideoRegion};
+use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
+use crate::patch::RomPatch;
 use crate::ppu::Ppu;
+use crate::sa1::{self, Sa1};
 use crate::watch::{BusWatch, WatchHit};
 
 /// Master cycles of an access, by region.
@@ -71,7 +73,7 @@ pub struct BusState {
     edge_due: bool,
     poll_nmi: bool,
     poll_irq: bool,
-    /// The events to come, as in [`SysBus`].
+    /// The events to come, as in [`SysBus`] (but the SA-1's, which its own state keeps).
     events: [u64; 9],
 }
 
@@ -124,8 +126,16 @@ pub struct SysBus {
     pub watch: Option<Box<BusWatch>>,
     watch_pages: Vec<usize>,
     /// The pages that show ROM with a cheat's bytes ([`crate::patch`]), and what they
-    /// showed before.
+    /// showed before; and the cheats' bytes.
     pub(crate) patched: Vec<(usize, (Region, usize))>,
+    pub(crate) rom_patches: Vec<RomPatch>,
+    /// The SA-1, on a cartridge that has one.
+    pub sa1: Option<Box<Sa1>>,
+    /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
+    pub cart_irq: bool,
+    /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
+    /// SA-1's Super MMC): code compiled from them before is stale.
+    pub map_generation: u64,
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
     pub hdma_enable: u8,
@@ -134,13 +144,16 @@ pub struct SysBus {
     hdma_line_due: bool,
     /// DMA or HDMA waits for the start of the processor's next cycle.
     edge_due: bool,
-    /// The interrupts that the processor would take, as of the start of the last cycle.
+    /// The interrupts that the processor would take, as of the start of the last cycle: the
+    /// NMI, the timer's IRQ. The cartridge's IRQ, which changes only where the SA-1 catches
+    /// up, is taken as of the instruction's end.
     poll_nmi: bool,
     poll_irq: bool,
     /// Master cycles of the events of the line still to come, `u64::MAX` for none: the DRAM
     /// refresh, the NMI flag set and cleared, HDMA's table loads, the line drawn by the PPU
     /// and HDMA's transfers in its horizontal blanking, the counters matching the timer's and
-    /// the IRQ that follows, the automatic controller read's start and end.
+    /// the IRQ that follows, the automatic controller read's start and end, the SA-1's
+    /// catching up.
     refresh: u64,
     nmi_set: u64,
     nmi_clear: u64,
@@ -150,6 +163,7 @@ pub struct SysBus {
     irq_fire: u64,
     joy_start: u64,
     joy_end: u64,
+    pub(crate) sa1_sync: u64,
     /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
 }
@@ -161,6 +175,7 @@ impl SysBus {
         arena.region_mut(Region::Rom).copy_from_slice(&cart.rom);
         map_memories(&mut arena, &board)?;
         let timing = Timing::new(region);
+        let sa1 = (board.map == MapMode::Sa1).then(|| Box::new(Sa1::new(cart.rom.len(), timing.lines(false, false))));
         let mut bus = Self {
             timing,
             board,
@@ -185,6 +200,11 @@ impl SysBus {
             watch: None,
             watch_pages: Vec::new(),
             patched: Vec::new(),
+            rom_patches: Vec::new(),
+            sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
+            sa1,
+            cart_irq: false,
+            map_generation: 0,
             dma_pending: 0,
             hdma_enable: 0,
             hdma_init_due: false,
@@ -220,6 +240,13 @@ impl SysBus {
             watch: _,
             watch_pages: _,
             patched: _,
+            rom_patches: _,
+            map_generation: _,
+            // The SA-1's own state keeps these ([`SysBus::sa1_state`]), so that the states of
+            // consoles without one are as before.
+            sa1: _,
+            cart_irq: _,
+            sa1_sync: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -334,6 +361,7 @@ impl SysBus {
         self.hdma_enable = 0;
         self.sync_apu();
         self.apu.reset();
+        self.reset_sa1();
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
         self.update_next_event();
@@ -360,12 +388,18 @@ impl SysBus {
             || self.io.mul_left > 0
             || self.io.div_left > 0
             || polled != (self.io.nmi_pending, self.io.irq_flag)
-            || !stopped && polled != (false, false)
+            || !stopped && (polled != (false, false) || self.cart_irq)
         {
             return;
         }
         let cycles = self.next_event.saturating_sub(self.clock + 1) / FAST;
         self.clock += cycles * FAST;
+    }
+
+    /// The processor's IRQ line: the timer's IRQ ($4211) or the cartridge's.
+    #[inline(always)]
+    pub fn irq_line(&self) -> bool {
+        self.io.irq_flag || self.cart_irq
     }
 
     /// DMA or HDMA waits for the processor's next cycle.
@@ -455,6 +489,10 @@ impl SysBus {
                 self.io.joy = [self.pads[0], self.pads[1], 0, 0];
                 self.io.latch([0xFFFF; 2]);
             }
+            if self.clock >= self.sa1_sync {
+                self.sa1_sync = self.clock + sa1::SYNC_PERIOD;
+                self.sync_sa1();
+            }
             if self.clock >= self.line_start + self.line_cycles {
                 self.next_line();
                 continue;
@@ -517,7 +555,7 @@ impl SysBus {
         self.schedule_irq(self.line_start);
     }
 
-    fn update_next_event(&mut self) {
+    pub(crate) fn update_next_event(&mut self) {
         self.next_event = [
             self.refresh,
             self.nmi_set,
@@ -528,6 +566,7 @@ impl SysBus {
             self.irq_fire,
             self.joy_start,
             self.joy_end,
+            self.sa1_sync,
             self.line_start + self.line_cycles,
         ]
         .into_iter()
@@ -669,11 +708,14 @@ impl SysBus {
                     let pad = self.io.joy[(a as usize - 0x4218) / 2];
                     if a & 1 == 0 { pad as u8 } else { (pad >> 8) as u8 }
                 }
+                // The SA-1's registers and I-RAM.
+                0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_read(addr),
                 _ => self.mdr,
             };
         }
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
+            Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
             // SRAM too small to fill a page.
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
             None => self.mdr,
@@ -748,12 +790,17 @@ impl SysBus {
                     self.reschedule_irq();
                 }
                 0x420D => self.memsel = value & 1 != 0,
+                0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_write(addr, value),
                 _ => {}
             }
             return;
         }
         if let Some(CartTarget::Sram(o)) = self.board.target(addr) {
-            self.arena.region_mut(Region::Sram)[o] = value;
+            if self.sa1.is_some() {
+                self.sa1_write(addr, value);
+            } else {
+                self.arena.region_mut(Region::Sram)[o] = value;
+            }
         }
     }
 
@@ -1013,6 +1060,9 @@ impl SysBus {
         if let Some((region, o)) = self.arena.resolve(addr) {
             return self.arena.region(region)[o];
         }
+        if let Some(v) = self.sa1_peek(addr) {
+            return v;
+        }
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
@@ -1069,13 +1119,25 @@ impl cpu::Bus for SysBus {
         self.io.alu_cycle();
     }
 
+    /// The SA-1 may supply the NMI and IRQ vectors.
+    fn vector(&mut self, addr: u32) -> u8 {
+        let v = self.read(addr);
+        if self.sa1.is_some()
+            && let Some(v) = self.sa1_vector(addr)
+        {
+            self.mdr = v;
+            return v;
+        }
+        v
+    }
+
     fn interrupt(&mut self) -> Option<Interrupt> {
         if self.poll_nmi {
             self.poll_nmi = false;
             self.io.nmi_pending = false;
             return Some(Interrupt::Nmi);
         }
-        self.poll_irq.then_some(Interrupt::Irq)
+        (self.poll_irq || self.cart_irq).then_some(Interrupt::Irq)
     }
 }
 
@@ -1118,7 +1180,10 @@ fn map_memories(arena: &mut Arena, board: &Board) -> std::io::Result<()> {
                 (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) if e == o + PAGE_SIZE - 1 => {
                     Some((Region::Rom, o, false))
                 }
-                (Some(CartTarget::Sram(o)), Some(CartTarget::Sram(e))) if e == o + PAGE_SIZE - 1 => {
+                // The SA-1's BW-RAM goes the slow way, where the SA-1 catches up first.
+                (Some(CartTarget::Sram(o)), Some(CartTarget::Sram(e)))
+                    if e == o + PAGE_SIZE - 1 && board.map != MapMode::Sa1 =>
+                {
                     Some((Region::Sram, o, true))
                 }
                 _ => None,

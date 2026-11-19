@@ -488,3 +488,117 @@ fn polling_loops_run_alike_on_both_engines() {
     }
     assert!(jit.stats().skipped > 0);
 }
+
+/// A 2 MiB SA-1 cartridge with 8 KiB of BW-RAM. The S-CPU works in WRAM in a loop (compiled
+/// code) that reaches I-RAM and BW-RAM (the interpreter, which the SA-1 catches up with),
+/// interrupts the SA-1, and switches the Super MMC's bank D between blocks 0 and 1, reading
+/// it back (ROM mapped anew); its IRQ handler counts the SA-1's answers. The SA-1 counts in
+/// I-RAM and BW-RAM, and answers each IRQ with one to the S-CPU.
+fn sa1_program() -> Cartridge {
+    let cpu: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, // REP #$10
+        0xE2, 0x20, // SEP #$20
+        0xA2, 0xFF, 0x1F, // LDX #$1FFF
+        0x9A, // TXS
+        // The SA-1's vectors: reset $C000, IRQ $C800; release it.
+        0xA9, 0x00, 0x8D, 0x03, 0x22, 0xA9, 0xC0, 0x8D, 0x04, 0x22, // CRV
+        0xA9, 0x00, 0x8D, 0x07, 0x22, 0xA9, 0xC8, 0x8D, 0x08, 0x22, // CIV
+        0x9C, 0x00, 0x22, // STZ $2200
+        0xA9, 0x80, 0x8D, 0x01, 0x22, // LDA #$80; STA $2201
+        0x58, // CLI
+        // loop ($8028):
+        0xA2, 0x40, 0x00, // LDX #$0040
+        // inner ($802B):
+        0xEE, 0x10, 0x00, // INC $0010
+        0xAD, 0x10, 0x00, // LDA $0010
+        0x18, 0x6D, 0x11, 0x00, // CLC; ADC $0011
+        0x8D, 0x11, 0x00, // STA $0011
+        0x8D, 0x10, 0x30, // STA $3010
+        0xAF, 0x20, 0x00, 0x40, // LDA $40:0020
+        0x8D, 0x15, 0x00, // STA $0015
+        0xCA, // DEX
+        0xD0, 0xE6, // BNE inner
+        0xA9, 0x80, 0x8D, 0x00, 0x22, // LDA #$80; STA $2200
+        0xEE, 0x12, 0x00, // INC $0012
+        0xAD, 0x12, 0x00, // LDA $0012
+        0x29, 0x01, 0x09, 0x80, // AND #$01; ORA #$80
+        0x8D, 0x21, 0x22, // STA $2221
+        0xAF, 0x00, 0x80, 0x20, // LDA $20:8000
+        0x8D, 0x13, 0x00, // STA $0013
+        0x4C, 0x28, 0x80, // JMP loop
+    ];
+    let irq: &[u8] = &[
+        0xEE, 0x14, 0x00, // INC $0014
+        0xA9, 0x80, 0x8D, 0x02, 0x22, // LDA #$80; STA $2202
+        0x40, // RTI
+    ];
+    let sa1: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x07, 0x9A, // LDX #$07FF; TXS
+        0xA9, 0x80, 0x8D, 0x0A, 0x22, // LDA #$80; STA $220A
+        0x58, // CLI
+        // loop:
+        0xEE, 0x00, 0x04, // INC $0400
+        0xAD, 0x00, 0x04, // LDA $0400
+        0x8F, 0x20, 0x00, 0x40, // STA $40:0020
+        0x80, 0xF4, // BRA loop
+    ];
+    let sa1_irq: &[u8] = &[
+        0xA9, 0x80, 0x8D, 0x0B, 0x22, // LDA #$80; STA $220B
+        0xA9, 0x80, 0x8D, 0x09, 0x22, // LDA #$80; STA $2209
+        0x40, // RTI
+    ];
+    let mut rom = vec![0u8; 0x20_0000];
+    for (at, bytes) in [(0, cpu), (0x1800, irq), (0x4000, sa1), (0x4800, sa1_irq)] {
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    rom[0x10_0000] = 0xB1;
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SA-1       ");
+    rom[h + 0x15] = 0x23;
+    rom[h + 0x16] = 0x34;
+    rom[h + 0x17] = 0x0B;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2E..h + 0x30].copy_from_slice(&0x9800u16.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn programs_with_an_sa1_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = sa1_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..12 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    assert_eq!(jitted.cpu.pb, 0, "{:?}", jitted.cpu);
+    let answers = jitted.bus.peek(0x7E_0014);
+    assert!(answers > 4, "the SA-1 answered {answers} times");
+    assert!(jitted.bus.map_generation > 4, "bank D was switched {} times", jitted.bus.map_generation);
+    assert!(jit.stats().dispatches > 1000 && jit.stats().flushes > 4, "{:?}", jit.stats());
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}

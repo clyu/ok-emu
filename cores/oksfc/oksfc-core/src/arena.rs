@@ -229,6 +229,19 @@ impl Arena {
         // the same memory are only used through `self` too.
         unsafe { std::slice::from_raw_parts_mut(self.backing.as_ptr().add(self.offsets[i]), self.sizes[i]) }
     }
+
+    /// ROM to read and SRAM to write at once, as a coprocessor that reaches both does.
+    pub fn rom_and_sram(&mut self) -> (&[u8], &mut [u8]) {
+        let (rom, sram) = (Region::Rom as usize, Region::Sram as usize);
+        let base = self.backing.as_ptr();
+        // SAFETY: as in `region_mut`; the two regions lie apart in the backing mapping.
+        unsafe {
+            (
+                std::slice::from_raw_parts(base.add(self.offsets[rom]), self.sizes[rom]),
+                std::slice::from_raw_parts_mut(base.add(self.offsets[sram]), self.sizes[sram]),
+            )
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 //! SRAM onto the S-CPU's bus, found by scoring the places it can be.
 //!
 //! References: the SNESdev wiki (<https://snes.nesdev.org/wiki/ROM_header>,
-//! <https://snes.nesdev.org/wiki/Memory_map>) and fullsnes ("SNES Cartridges").
+//! <https://snes.nesdev.org/wiki/Memory_map>) and fullsnes ("SNES Cartridges", and "SNES
+//! Cart SA-1" for the SA-1's map).
 
 use std::fmt;
 use std::path::Path;
@@ -26,13 +27,18 @@ pub enum MapMode {
     HiRom,
     /// Mode 25: HiROM with up to 8 MiB, the second 4 MiB in banks $00-$7D.
     ExHiRom,
+    /// Mode 23: the SA-1's Super MMC maps 1 MiB blocks of ROM, which its registers choose,
+    /// LoROM-like in banks $00-$3F and $80-$BF and 64 KiB a bank in $C0-$FF; its BW-RAM is
+    /// at $6000-$7FFF of those banks (an 8 KiB block of it) and in banks $40-$4F (see
+    /// [`crate::sa1`]).
+    Sa1,
 }
 
 impl MapMode {
     /// File offset of the header at $00:FFC0 of the bus.
     fn header_offset(self) -> usize {
         match self {
-            MapMode::LoRom => 0x7FC0,
+            MapMode::LoRom | MapMode::Sa1 => 0x7FC0,
             MapMode::HiRom => 0xFFC0,
             MapMode::ExHiRom => 0x40_FFC0,
         }
@@ -43,6 +49,7 @@ impl MapMode {
         match self {
             MapMode::LoRom => 0,
             MapMode::HiRom => 1,
+            MapMode::Sa1 => 3,
             MapMode::ExHiRom => 5,
         }
     }
@@ -54,6 +61,7 @@ impl fmt::Display for MapMode {
             MapMode::LoRom => "LoROM",
             MapMode::HiRom => "HiROM",
             MapMode::ExHiRom => "ExHiROM",
+            MapMode::Sa1 => "SA-1",
         })
     }
 }
@@ -147,8 +155,17 @@ pub enum CartTarget {
 pub struct Board {
     pub map: MapMode,
     pub rom_size: usize,
+    /// SRAM, or the SA-1's BW-RAM, in bytes.
     pub sram_size: usize,
+    /// The SA-1's Super MMC: the ROM blocks of banks C, D, E and F ($2220-$2223), and the
+    /// 8 KiB block of BW-RAM at $6000 ($2224, BMAPS). Other boards have none; these are the
+    /// values at power-on.
+    pub banks: [u8; 4],
+    pub bw_block: u8,
 }
+
+/// The SA-1's Super MMC registers at power-on: banks C to F show blocks 0 to 3.
+pub const SA1_BANKS: [u8; 4] = [0, 1, 2, 3];
 
 impl Cartridge {
     /// Parse an image, which may start with a copier header.
@@ -157,7 +174,7 @@ impl Cartridge {
         if rom.len() < MIN_LEN {
             return Err(CartError::TooSmall(rom.len()));
         }
-        let (map, _) = [MapMode::LoRom, MapMode::HiRom, MapMode::ExHiRom]
+        let (map, _) = [MapMode::LoRom, MapMode::Sa1, MapMode::HiRom, MapMode::ExHiRom]
             .into_iter()
             .filter_map(|m| score(rom, m).map(|s| (m, s)))
             // The first of the best: LoROM wins a tie.
@@ -166,7 +183,12 @@ impl Cartridge {
                 _ => Some((m, s)),
             })
             .ok_or(CartError::NoHeader)?;
-        let header = parse_header(rom, map);
+        let mut header = parse_header(rom, map);
+        if matches!(map, MapMode::LoRom | MapMode::Sa1) {
+            // The SA-1 maps the board whose chipset names it, whatever map mode the header
+            // gives; and only such a board.
+            header.map = if is_sa1(&header) { MapMode::Sa1 } else { MapMode::LoRom };
+        }
         if let Some(chip) = coprocessor(&header) {
             return Err(CartError::Coprocessor(chip));
         }
@@ -193,7 +215,13 @@ impl Cartridge {
     }
 
     pub fn board(&self) -> Board {
-        Board { map: self.header.map, rom_size: self.rom.len(), sram_size: self.header.sram_size }
+        Board {
+            map: self.header.map,
+            rom_size: self.rom.len(),
+            sram_size: self.header.sram_size,
+            banks: SA1_BANKS,
+            bw_block: 0,
+        }
     }
 
     /// See [`Board::target`].
@@ -230,6 +258,21 @@ impl Board {
                     rom(b * 0x8000 + a)
                 }
             }
+            MapMode::Sa1 => {
+                if system {
+                    if (0x6000..0x8000).contains(&a) {
+                        sram(usize::from(self.bw_block & 0x1F) * 0x2000 + (a - 0x6000))
+                    } else {
+                        None
+                    }
+                } else if bank & 0x40 == 0 || bank >= 0xC0 {
+                    rom(sa1_rom_offset(addr, self.banks))
+                } else if bank < 0x50 {
+                    sram((bank & 0x0F) << 16 | a)
+                } else {
+                    None
+                }
+            }
             MapMode::HiRom | MapMode::ExHiRom => {
                 let ex = self.map == MapMode::ExHiRom;
                 // ExHiROM: the first 4 MiB in banks $80-$FF, the rest in $00-$7D.
@@ -247,6 +290,24 @@ impl Board {
                 }
             }
         }
+    }
+}
+
+/// The offset in ROM, before [`mirror`], that the SA-1's Super MMC gives ROM address `addr`
+/// (of banks $00-$3F and $80-$BF at $8000-$FFFF, or of banks $C0-$FF) with its registers
+/// `banks` (CXB to FXB). Banks $C0-$CF show bank C's 1 MiB block (bits 0-2), $D0-$DF D's and
+/// so on, 64 KiB a bank; banks $00-$1F show bank C's block too if its bit 7 is set, else
+/// block 0, 32 KiB a bank in their upper halves, $20-$3F D's or block 1, $80-$9F E's or block
+/// 2, $A0-$BF F's or block 3.
+pub fn sa1_rom_offset(addr: u32, banks: [u8; 4]) -> usize {
+    let bank = (addr >> 16) as usize & 0xFF;
+    let a = addr as usize & 0xFFFF;
+    if bank >= 0xC0 {
+        usize::from(banks[(bank >> 4) & 3] & 7) << 20 | (bank & 0x0F) << 16 | a
+    } else {
+        let i = (bank >> 5) & 1 | (bank >> 6) & 2;
+        let block = if banks[i] & 0x80 != 0 { usize::from(banks[i] & 7) } else { i };
+        block << 20 | (bank & 0x1F) << 15 | (a & 0x7FFF)
     }
 }
 
@@ -293,9 +354,14 @@ fn parse_header(rom: &[u8], map: MapMode) -> Header {
     }
 }
 
-/// The enhancement chip that the header asks for, if any.
+/// The chipset byte names an SA-1 (high nibble 3) with the ROM (low nibble 3 or more).
+fn is_sa1(h: &Header) -> bool {
+    h.chipset >> 4 == 3 && h.chipset & 0x0F >= 3
+}
+
+/// The enhancement chip that the header asks for, if it is one oksfc does not emulate.
 fn coprocessor(h: &Header) -> Option<&'static str> {
-    if h.chipset & 0x0F < 3 {
+    if h.chipset & 0x0F < 3 || h.map == MapMode::Sa1 && is_sa1(h) {
         return None;
     }
     Some(match h.chipset >> 4 {
@@ -347,7 +413,7 @@ fn score(rom: &[u8], map: MapMode) -> Option<i32> {
     }
     // The first instruction at the reset vector, in this mode's ROM at bank $00.
     let offset = match map {
-        MapMode::LoRom => usize::from(reset) - 0x8000,
+        MapMode::LoRom | MapMode::Sa1 => usize::from(reset) - 0x8000,
         MapMode::HiRom => usize::from(reset),
         MapMode::ExHiRom => 0x40_0000 + usize::from(reset),
     };
@@ -384,7 +450,7 @@ mod tests {
         rom[at + 0x1C..at + 0x20].copy_from_slice(&[0x34, 0x12, 0xCB, 0xED]);
         rom[at + 0x3C..at + 0x3E].copy_from_slice(&[0x00, 0x80]);
         let code = match map {
-            MapMode::LoRom => 0,
+            MapMode::LoRom | MapMode::Sa1 => 0,
             MapMode::HiRom => 0x8000,
             MapMode::ExHiRom => 0x40_8000,
         };
@@ -449,6 +515,40 @@ mod tests {
         assert_eq!(ex.target(0x40_0000), Some(CartTarget::Rom(0x40_0000)));
         assert_eq!(ex.target(0x00_FFC0), Some(CartTarget::Rom(0x40_FFC0)));
         assert_eq!(ex.target(0x80_FFC0), Some(CartTarget::Rom(0xFFC0)));
+    }
+
+    #[test]
+    fn an_sa1_chipset_makes_an_sa1_board() {
+        let cart = Cartridge::from_bytes(&image(MapMode::Sa1, 0x40_0000, 0x35, 0x05)).unwrap();
+        assert_eq!(cart.header.map, MapMode::Sa1);
+        assert_eq!(cart.header.sram_size, 32 * 1024);
+        assert!(cart.header.battery);
+        // A LoROM header with the SA-1's chipset, and the SA-1's map mode without it.
+        let mut rom = image(MapMode::LoRom, 0x8_0000, 0x34, 0x03);
+        assert_eq!(Cartridge::from_bytes(&rom).unwrap().header.map, MapMode::Sa1);
+        rom[0x7FD6] = 0x02;
+        rom[0x7FD5] = 0x23;
+        assert_eq!(Cartridge::from_bytes(&rom).unwrap().header.map, MapMode::LoRom);
+    }
+
+    #[test]
+    fn the_super_mmc_maps_blocks_of_1_mib() {
+        let mut board = Cartridge::from_bytes(&image(MapMode::Sa1, 0x40_0000, 0x35, 0x05)).unwrap().board();
+        assert_eq!(board.target(0x00_8000), Some(CartTarget::Rom(0)));
+        assert_eq!(board.target(0x21_8000), Some(CartTarget::Rom(0x10_8000)), "bank D: block 1");
+        assert_eq!(board.target(0x9F_FFFF), Some(CartTarget::Rom(0x2F_FFFF)), "bank E: block 2");
+        assert_eq!(board.target(0xF1_0000), Some(CartTarget::Rom(0x31_0000)), "bank F at $F0: block 3");
+        board.banks = [0x83, 0x00, 0x02, 0x03];
+        assert_eq!(board.target(0x00_8000), Some(CartTarget::Rom(0x30_0000)), "bit 7: CXB's block");
+        assert_eq!(board.target(0xC0_0000), Some(CartTarget::Rom(0x30_0000)));
+        assert_eq!(board.target(0x20_8000), Some(CartTarget::Rom(0x10_0000)), "bit 7 clear: block 1");
+        assert_eq!(board.target(0xD0_0000), Some(CartTarget::Rom(0)));
+        assert_eq!(board.target(0x40_1234), Some(CartTarget::Sram(0x1234)), "BW-RAM");
+        assert_eq!(board.target(0x00_6010), Some(CartTarget::Sram(0x10)));
+        board.bw_block = 3;
+        assert_eq!(board.target(0x80_7FFF), Some(CartTarget::Sram(0x7FFF)), "BMAPS's block");
+        assert_eq!(board.target(0x00_3000), None, "I-RAM is the chip's");
+        assert_eq!(board.target(0x60_0000), None, "the bitmap view is the SA-1's");
     }
 
     #[test]
