@@ -14,7 +14,8 @@ Command line (the options may also follow the command):
 `start` runs a headless ok-emu of your own (port 6503 by default, as 6502 is normally the
 user's window) and `stop` ends it. While one runs, a call without a port is refused rather
 than sent to 6502. The ROM's file name chooses the core, whose tools the instance then
-serves; `--core` names it for an instance without a ROM.
+serves; `--core` names it for an instance without a ROM. It runs target/debug/ok-emu, the
+build of code being changed (`cargo build`), unless `--ok-emu` names another.
 
 Values are read by the type of their parameter (see `parse_args`): addresses and register
 values are hex (`address=6000` is $6000; the shell expands a `$` outside single quotes, so
@@ -62,7 +63,7 @@ IMAGE_DIR = REPO / "target" / "ok-emu-mcp"
 # states), apart from the window's, whose per-ROM cheat lists it would otherwise change.
 RUN_DIR = IMAGE_DIR
 OWN_PORT = 6503
-OK_EMU = REPO / "target" / "release" / "ok-emu"
+OK_EMU = REPO / "target" / "debug" / "ok-emu"
 
 
 class McpError(Exception):
@@ -310,7 +311,7 @@ def start_instance(
     does (`save_file`).
     """
     if not os.access(ok_emu, os.X_OK):
-        raise McpError(f"{ok_emu} is not an executable; build it with `cargo build --release`")
+        raise McpError(f"{ok_emu} is not an executable; build it with `cargo build`")
     replaced = stop_instance(port)
     if _accepts(port):
         raise McpError(

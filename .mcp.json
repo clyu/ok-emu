@@ -6,12 +6,12 @@
     },
     "ok-emu-headless": {
       "type": "stdio",
-      "command": "./target/release/ok-emu",
+      "command": "./target/debug/ok-emu",
       "args": ["--core", "okfc", "run", "--headless", "--mcp", "stdio"]
     },
     "ok-emu-sfc-headless": {
       "type": "stdio",
-      "command": "./target/release/ok-emu",
+      "command": "./target/debug/ok-emu",
       "args": ["--core", "oksfc", "run", "--headless", "--mcp", "stdio"]
     }
   }

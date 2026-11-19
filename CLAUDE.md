@@ -113,7 +113,7 @@ Which instance to use:
   playing it (see below). If nothing listens there, ask the user to start it rather than
   opening a window on their desktop yourself.
 - For anything that does not need the user's game, start a headless instance of your own
-  (after `cargo build --release`) with `scripts/ok_emu_mcp.py start [<rom>]` and pass
+  (after `cargo build`) with `scripts/ok_emu_mcp.py start [<rom>]` and pass
   `--port 6503`; `ok_emu_mcp.py stop` ends it. It keeps its own cheats and saved states, but
   shares the `.sav` files next to the ROM with the window (see below).
 - To examine something the user saw in their game, ask them to record it (F6 starts and stops;
