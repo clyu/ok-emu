@@ -242,8 +242,12 @@ impl Emulator {
         Ok(())
     }
 
-    pub fn read_memory(&self, space: MemSpace, addr: u32, len: usize) -> Result<Vec<u8>, EmuError> {
+    /// Read memory as it is at the S-CPU's moment: the SA-1, which runs behind, catches up
+    /// first (without taking the IRQ it requests, which the S-CPU takes when it would have
+    /// anyway).
+    pub fn read_memory(&mut self, space: MemSpace, addr: u32, len: usize) -> Result<Vec<u8>, EmuError> {
         self.check_range(space, addr, len)?;
+        self.snes.bus.catch_up_sa1();
         Ok((0..len).map(|i| memory::peek(&self.snes, space, addr as usize + i)).collect())
     }
 

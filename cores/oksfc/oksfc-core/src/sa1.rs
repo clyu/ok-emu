@@ -20,9 +20,10 @@
 //! which bounds how late an IRQ that the SA-1 requests reaches the S-CPU (which takes it as
 //! of the end of an instruction, [`SysBus::cart_irq`]). Until it catches up, nothing changes
 //! what it sees, so it runs whole instructions, the last ending at most an instruction past
-//! the S-CPU's moment. Compiled code and the interpreter of the S-CPU meet it at the same
-//! cycles: its accesses go the slow way, which the interpreter takes, and events come at the
-//! same cycles in both. A save state keeps the SA-1's state after the console's
+//! the S-CPU's moment. A debugger that reads its memories catches it up without taking its
+//! IRQ ([`SysBus::catch_up_sa1`]). Compiled code and the interpreter of the S-CPU meet it at
+//! the same cycles: its accesses go the slow way, which the interpreter takes, and events come
+//! at the same cycles in both. A save state keeps the SA-1's state after the console's
 //! ([`Sa1State`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
@@ -997,12 +998,24 @@ impl SysBus {
     /// Run the SA-1, if the cartridge has one, up to the S-CPU's moment, and take the IRQ it
     /// requests of the S-CPU.
     pub fn sync_sa1(&mut self) {
+        self.catch_up_sa1();
+        if let Some(sa1) = self.sa1.as_deref() {
+            self.cart_irq = sa1.r.cpu_irq_line();
+        }
+    }
+
+    /// Run the SA-1, if the cartridge has one, up to the S-CPU's moment, without taking the
+    /// IRQ it requests of the S-CPU: for a debugger, which reads its memories as they are
+    /// now without changing what the game does. The S-CPU takes that IRQ at the next
+    /// [`SysBus::sync_sa1`], as it would have anyway: the SA-1 runs the same instructions
+    /// whether it catches up at once or in several steps, as nothing it sees changes before
+    /// that sync.
+    pub fn catch_up_sa1(&mut self) {
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
         if sa1.r.clock < self.clock {
             let (rom, bwram) = self.arena.rom_and_sram();
             sa1.run_until(self.clock, rom, bwram);
         }
-        self.cart_irq = sa1.r.cpu_irq_line();
     }
 
     /// Where the S-CPU's access to `addr`, which is the SA-1's, goes: BW-RAM at an offset, or
