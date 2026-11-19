@@ -618,31 +618,29 @@ impl Ppu {
         // sprites, by field: they look half as tall.
         let obj_interlace = self.interlace_frame && self.r.setini & 0x02 != 0;
         let first = if self.oam_priority { usize::from(self.oam_addr >> 2) & 0x7F } else { 0 };
+        let form = self.r.obsel >> 5 | u8::from(obj_interlace) << 3;
+        if self.sprite_lines.form != form || self.sprite_lines.oam != *self.oam {
+            self.sprite_lines.make(&self.oam, form);
+        }
+        // The sprites on the line, a bit each, from the first.
+        let mut on = self.sprite_lines.lines[usize::from(v)].rotate_right(first as u32);
         let mut range = [0usize; OBJ_RANGE];
         let mut n = 0;
-        for i in 0..128 {
-            let s = (first + i) & 0x7F;
-            let (x, y, (w, h)) = self.sprite_place(s, sizes);
-            // Sprites show a line below their Y.
-            let dy = v.wrapping_sub(1).wrapping_sub(y) & 0xFF;
-            // Entirely off the left of the screen, but for X = -256, which counts.
-            let off_left = x > 256 && x + w - 1 < 512;
-            if dy >= h >> u8::from(obj_interlace) || off_left {
-                continue;
-            }
+        while on != 0 {
             if n == OBJ_RANGE {
                 self.range_over = true;
                 break;
             }
-            range[n] = s;
+            range[n] = (first + on.trailing_zeros() as usize) & 0x7F;
+            on &= on - 1;
             n += 1;
         }
         let base = u16::from(self.r.obsel & 7) << 13;
         let gap = (u16::from(self.r.obsel >> 3 & 3) + 1) << 12;
         let mut tiles = 0;
         'sprites: for &s in range[..n].iter().rev() {
-            let (x, y, (w, h)) = self.sprite_place(s, sizes);
-            let [_, _, name, attr] = self.oam_entry(s);
+            let (x, y, (w, h)) = sprite_place(&self.oam, s, sizes);
+            let [_, _, name, attr] = oam_entry(&self.oam, s);
             let (hflip, vflip) = (attr & 0x40 != 0, attr & 0x80 != 0);
             let mut dy = v.wrapping_sub(1).wrapping_sub(y) & 0xFF;
             if obj_interlace {
@@ -684,19 +682,71 @@ impl Ppu {
             }
         }
     }
+}
 
-    /// Sprite `s`'s 4 bytes in the low table.
-    fn oam_entry(&self, s: usize) -> [u8; 4] {
-        let o = &self.oam[s * 4..s * 4 + 4];
-        [o[0], o[1], o[2], o[3]]
-    }
+/// The sprites on each line, as OAM and the sprite sizes place them, worked out again when
+/// one of these has changed since, usually once a frame: looking at each of the 128 sprites
+/// for each line made games about 6% slower. Not part of the PPU's state, which OAM and the
+/// registers are: PPUs in the same state are equal whatever they have worked out.
+#[derive(Debug, Clone)]
+pub(super) struct SpriteLines {
+    /// OAM, and the sizes (OBSEL bits 5-7) with OBJ interlace (bit 3), as they were when
+    /// `lines` was made; `form` is 0xFF before the first time.
+    oam: [u8; 544],
+    form: u8,
+    /// By line, a bit for each sprite on it.
+    lines: [u128; HEIGHT],
+}
 
-    /// Sprite `s`'s X (9 bits), Y and size.
-    fn sprite_place(&self, s: usize, sizes: [(u16, u16); 2]) -> (u16, u16, (u16, u16)) {
-        let [x, y, ..] = self.oam_entry(s);
-        let high = self.oam[0x200 + s / 4] >> (2 * (s % 4));
-        (u16::from(x) | u16::from(high & 1) << 8, u16::from(y), sizes[usize::from(high >> 1 & 1)])
+impl Default for SpriteLines {
+    fn default() -> Self {
+        Self { oam: [0; 544], form: 0xFF, lines: [0; HEIGHT] }
     }
+}
+
+impl PartialEq for SpriteLines {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SpriteLines {}
+
+impl SpriteLines {
+    /// Work the lines out for OAM `oam` and `form`.
+    fn make(&mut self, oam: &[u8; 544], form: u8) {
+        let sizes = OBJ_SIZES[usize::from(form & 7)];
+        let obj_interlace = form & 8 != 0;
+        self.oam = *oam;
+        self.form = form;
+        self.lines = [0; HEIGHT];
+        for s in 0..128 {
+            let (x, y, (w, h)) = sprite_place(oam, s, sizes);
+            // Entirely off the left of the screen, but for X = -256, which counts.
+            if x > 256 && x + w - 1 < 512 {
+                continue;
+            }
+            // Sprites show a line below their Y, line 0 after line 255.
+            for dy in 0..h >> u8::from(obj_interlace) {
+                if let Some(line) = self.lines.get_mut(usize::from((y + 1 + dy) & 0xFF)) {
+                    *line |= 1 << s;
+                }
+            }
+        }
+    }
+}
+
+/// Sprite `s`'s 4 bytes in the low table of OAM `oam`.
+fn oam_entry(oam: &[u8; 544], s: usize) -> [u8; 4] {
+    let o = &oam[s * 4..s * 4 + 4];
+    [o[0], o[1], o[2], o[3]]
+}
+
+/// Sprite `s`'s X (9 bits), Y and size.
+fn sprite_place(oam: &[u8; 544], s: usize, sizes: [(u16, u16); 2]) -> (u16, u16, (u16, u16)) {
+    let [x, y, ..] = oam_entry(oam, s);
+    let high = oam[0x200 + s / 4] >> (2 * (s % 4));
+    (u16::from(x) | u16::from(high & 1) << 8, u16::from(y), sizes[usize::from(high >> 1 & 1)])
 }
 
 /// The word address of the entry of a tilemap at `map` for tile column `tx` and row `ty`: a
@@ -1029,6 +1079,33 @@ mod tests {
         // The slivers load from the last sprite's on: the first sprites lose theirs.
         assert_eq!(l[255], 0x7C00);
         assert_eq!(l[0], 0, "sprite 0's slivers did not load");
+    }
+
+    #[test]
+    fn a_line_has_the_sprites_that_oam_and_the_sizes_place_there_as_it_is_drawn() {
+        let mut p = one_sprite();
+        // A column of tiles from top to bottom: a sprite on a line shows there, at any row.
+        for row in 1..16 {
+            tile4(&mut p, 0x4000, 16 * row, |_, _| 1);
+        }
+        (p.r.tm, p.cgram[129]) = (0x10, 0x0010);
+        let first_dot = |p: &mut Ppu, v: u16| {
+            p.render_line(v);
+            p.lines[p.row(v) * LINE_STRIDE]
+        };
+        assert_eq!(first_dot(&mut p, 1), 0x0010, "8×8 at Y 0");
+        assert_eq!(first_dot(&mut p, 20), 0, "8×8 at Y 0");
+        // Sizes 16×32 and 32×64.
+        p.r.obsel = 0xC2;
+        assert_eq!(first_dot(&mut p, 20), 0x0010, "16×32 at Y 0");
+        assert_eq!(first_dot(&mut p, 40), 0, "16×32 at Y 0");
+        p.oam[0x200] = 0x02;
+        assert_eq!(first_dot(&mut p, 40), 0x0010, "32×64 at Y 0");
+        p.oam[1] = 40;
+        assert_eq!(first_dot(&mut p, 40), 0, "32×64 at Y 40");
+        // OBJ interlace in an interlaced frame: half as tall.
+        (p.oam[1], p.interlace_frame, p.r.setini) = (0, true, 0x02);
+        assert_eq!(first_dot(&mut p, 40), 0, "32×64 at Y 0, interlaced");
     }
 
     /// Store tile `n` of 8 bits per dot at `chr`, every dot `c`.

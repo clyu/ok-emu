@@ -133,6 +133,9 @@ pub struct Ppu {
     pub frame: Box<[u16]>,
     pub frame_width: usize,
     pub frame_height: usize,
+    /// The sprites on each line, as OAM places them ([`render::SpriteLines`]).
+    #[serde(skip)]
+    sprite_lines: Box<render::SpriteLines>,
 }
 
 impl Ppu {
@@ -174,6 +177,7 @@ impl Ppu {
             frame: vec![0; render::LINE_STRIDE * render::MAX_ROWS].into_boxed_slice(),
             frame_width: WIDTH,
             frame_height: HEIGHT,
+            sprite_lines: Box::default(),
         }
     }
 
