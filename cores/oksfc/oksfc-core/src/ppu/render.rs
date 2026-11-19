@@ -52,7 +52,7 @@ const BACKDROP: u8 = 6;
 const COLOUR_WINDOW: usize = 5;
 
 /// A dot of a BG's line: its colour (bits 0-14), whether there is one (bit 15) and the
-/// priority of its tile (bit 16).
+/// priority of its tile (bit 16), which a dot without a colour may have too.
 const OPAQUE: u32 = 1 << 15;
 const PRIORITY: u32 = 1 << 16;
 
@@ -360,9 +360,10 @@ impl Ppu {
     fn bg_line(&self, bg: usize, bpp: u16, palette: u16, direct: bool, hires: bool, v: u16, line: &mut [u32]) {
         let mode = self.r.bgmode & 7;
         let (hofs, vofs) = (self.r.hofs[bg], self.r.vofs[bg]);
+        let colours = self.colour_table(bpp);
         if !matches!(mode, 2 | 4 | 6) {
             let width = if hires { LINE_STRIDE } else { WIDTH };
-            self.bg_span(bg, bpp, palette, direct, hires, v, hofs, vofs, 0..width, line);
+            self.bg_span(bg, bpp, palette, direct, &colours, hires, v, hofs, vofs, 0..width, line);
             return;
         }
         // Column 0, the one the fine scroll cuts, keeps the BG's scroll; column n takes the
@@ -400,7 +401,7 @@ impl Ppu {
                     }
                 }
             }
-            self.bg_span(bg, bpp, palette, direct, hires, v, h, vv, first * k..last * k, line);
+            self.bg_span(bg, bpp, palette, direct, &colours, hires, v, h, vv, first * k..last * k, line);
         }
     }
 
@@ -495,7 +496,8 @@ impl Ppu {
         (u16::from(sc & 0xFC) << 8, sc & 1 != 0, sc & 2 != 0)
     }
 
-    /// Dots `span` of BG `bg`'s line at `v` with scroll `hofs`, `vofs`.
+    /// Dots `span` of BG `bg`'s line at `v` with scroll `hofs`, `vofs`, their colours those
+    /// of `colours`, the [`Self::colour_table`] of `bpp`, unless `direct`.
     #[allow(clippy::too_many_arguments)]
     fn bg_span(
         &self,
@@ -503,6 +505,7 @@ impl Ppu {
         bpp: u16,
         palette: u16,
         direct: bool,
+        colours: &[u32; 256],
         hires: bool,
         v: u16,
         hofs: u16,
@@ -541,30 +544,55 @@ impl Ppu {
             }
             let row = if vflip { 7 - (y & 7) } else { y & 7 };
             let addr = chr.wrapping_add(tile.wrapping_mul(tile_words)).wrapping_add(row);
-            let mut pixels = self.sliver(addr, bpp);
+            // A byte a dot, the first in the low one.
+            let mut pixels = u64::from_le_bytes(self.sliver(addr, bpp));
             if hflip {
-                pixels.reverse();
+                pixels = pixels.swap_bytes();
             }
             let pal = entry >> 10 & 7;
-            let colours = palette + pal * (1 << bpp);
             let priority = if entry & 0x2000 != 0 { PRIORITY } else { 0 };
-            for &c in &pixels[(bx & 7) as usize..] {
-                if x == span.end {
-                    break;
+            // The tile's dots from the one at `x`, up to the end of the span.
+            let first = (bx & 7) as usize;
+            let n = (8 - first).min(span.end - x);
+            let out = &mut line[x..x + n];
+            let pixels = pixels >> (8 * first);
+            if direct {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let c = (pixels >> (8 * i)) as u8;
+                    *o = if c == 0 { 0 } else { u32::from(direct_colour(u16::from(c), pal)) | OPAQUE | priority };
                 }
-                line[x] = if c == 0 {
-                    0
+            } else {
+                // Each dot's CGRAM index, the palette's first one with the dot's bits: as the
+                // first is a multiple of the palette's size, they have no bit in common.
+                let first_colour = (palette + pal * (1 << bpp)) & 0xFF;
+                let indices = pixels | (u64::from(first_colour) * 0x0101_0101_0101_0101);
+                let dot = |i: usize| colours[usize::from((indices >> (8 * i)) as u8)] | priority;
+                // A tile wholly in the span, the usual case, apart: with the number of dots
+                // known, the compiler unrolls the loop and does the lookups side by side, which
+                // makes games about 2% faster than one loop for any number.
+                if let Ok(out) = <&mut [u32; 8]>::try_from(&mut *out) {
+                    *out = std::array::from_fn(dot);
                 } else {
-                    let colour = if direct {
-                        direct_colour(u16::from(c), pal)
-                    } else {
-                        self.cgram[usize::from(colours + u16::from(c)) & 0xFF]
-                    };
-                    u32::from(colour) | OPAQUE | priority
-                };
-                x += 1;
+                    for (i, o) in out.iter_mut().enumerate() {
+                        *o = dot(i);
+                    }
+                }
             }
+            x += n;
         }
+    }
+
+    /// CGRAM's colours as dots of a BG's line of `bpp`-bit tiles, by CGRAM index: none for
+    /// the first colour of each palette, which is transparent. A dot of a tile is then one
+    /// lookup, without a test of whether it has a colour. Made for each line: copied whole,
+    /// then with the first colours taken out, it takes a few dozen vector instructions, where
+    /// a test of each entry made games about 2% slower.
+    fn colour_table(&self, bpp: u16) -> [u32; 256] {
+        let mut table = self.cgram.map(|c| u32::from(c) | OPAQUE);
+        for first in table.iter_mut().step_by(1 << bpp) {
+            *first = 0;
+        }
+        table
     }
 
     /// The 8 dots of a row of a tile of `bpp` bits whose first word is at `addr`: pairs of
