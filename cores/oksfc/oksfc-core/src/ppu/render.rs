@@ -313,11 +313,10 @@ impl Ppu {
         }
         let wide = hires || before;
         if brightness == 0x0F {
-            // At full brightness every intensity is its own, as `brightness_table(15)` gives.
+            // At full brightness every intensity is its own, as `apply_brightness` gives.
             put_span(out, span, wide, hires, main, sub, |c| c & 0x7FFF);
         } else {
-            let scale = brightness_table(brightness);
-            put_span(out, span, wide, hires, main, sub, |c| apply_brightness(c, &scale));
+            put_span(out, span, wide, hires, main, sub, |c| apply_brightness(c, brightness));
         }
         self.line_hires[row] = wide;
         self.frame_hires |= wide;
@@ -883,14 +882,15 @@ fn put_span(
     }
 }
 
-/// Each 5-bit intensity at brightness `b` (0-15): `b + 1` sixteenths of it.
-fn brightness_table(b: u8) -> [u8; 32] {
-    std::array::from_fn(|c| (c as u16 * (u16::from(b) + 1) / 16) as u8)
-}
-
-fn apply_brightness(colour: u16, scale: &[u8; 32]) -> u16 {
-    let c = |shift: u16| u16::from(scale[usize::from(colour >> shift & 0x1F)]) << shift;
-    c(0) | c(5) | c(10)
+/// Each 5-bit intensity of `colour` at brightness `b` (0-15): `b + 1` sixteenths of it,
+/// rounded down. One multiply scales all three, as blue stays in bits 0-4, red in 10-14 and
+/// green moves to 21-25: a product, at most 31 * 16, takes 9 bits and so stays clear of the
+/// next intensity. Being arithmetic, the loops of `put_span` do it for many dots at once.
+#[inline]
+fn apply_brightness(colour: u16, b: u8) -> u16 {
+    let c = u32::from(colour);
+    let scaled = (((c & 0x7C1F) | (c & 0x03E0) << 16) * (u32::from(b) + 1)) >> 4;
+    (scaled & 0x7C1F | scaled >> 16 & 0x03E0) as u16
 }
 
 #[cfg(test)]
@@ -910,10 +910,20 @@ mod tests {
     }
 
     #[test]
+    fn brightness_takes_b_plus_1_sixteenths_of_each_intensity() {
+        for b in 0..16 {
+            for c in 0..=u16::MAX {
+                let part = |shift: u16| ((c >> shift & 0x1F) * (u16::from(b) + 1) / 16) << shift;
+                let want = part(0) | part(5) | part(10);
+                assert_eq!(apply_brightness(c, b), want, "colour {c:04X} at brightness {b}");
+            }
+        }
+    }
+
+    #[test]
     fn full_brightness_keeps_each_colour() {
-        let scale = brightness_table(15);
         for c in 0..=u16::MAX {
-            assert_eq!(apply_brightness(c, &scale), c & 0x7FFF, "colour {c:04X}");
+            assert_eq!(apply_brightness(c, 15), c & 0x7FFF, "colour {c:04X}");
         }
     }
 
