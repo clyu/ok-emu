@@ -333,7 +333,7 @@ fn status_json(s: &Session) -> Value {
         "last_stop": s.last_stop.clone().map(|out| outcome_json(&out.into())),
         "breakpoints": emu.debugger.list().len(),
         "tracing": emu.debugger.tracing(),
-        "watches": emu.watches().len(),
+        "watches": emu.watch_count(),
         "cheats": emu.cheats().len(),
         // The battery's SRAM is written here about a second after the game changes it.
         "save_file": s.battery_path(),
@@ -369,14 +369,14 @@ fn cheat_json(c: &oksfc_emu::Cheat) -> Value {
     })
 }
 
-fn search_results(emu: &Emulator, limit: usize) -> Value {
+fn search_results(emu: &mut Emulator, limit: usize) -> Value {
     emu.search_results(limit)
         .into_iter()
         .map(|c| json!({ "addr": hex24(c.addr), "value": c.value, "previous": c.previous }))
         .collect()
 }
 
-fn watches_json(emu: &Emulator) -> Value {
+fn watches_json(emu: &mut Emulator) -> Value {
     emu.watches()
         .into_iter()
         .map(|(w, v)| {
@@ -638,7 +638,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, every quarter line, and before read_memory; this does not make it catch up), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
+        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, every quarter line, and before memory is read: read_memory, memsearch, watches; this does not make it catch up), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
     )]
     async fn get_sa1_state(&self) -> ToolResult {
         self.emu(|emu| Ok(sa1_json(emu))).await

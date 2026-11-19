@@ -135,19 +135,33 @@ fn iram_caught_up(emu: &Emulator, addr: usize) -> u8 {
     copy.snes.bus.sa1.as_ref().unwrap().iram[addr]
 }
 
-/// The SA-1 runs behind the S-CPU; reads show what it has written by the S-CPU's moment, in
-/// the iram space and at $3000-$37FF of the cpu space.
+/// The SA-1 runs behind the S-CPU; reads, searches and watches show what it has written by
+/// the S-CPU's moment, in the iram space and at $3000-$37FF of the cpu space.
 #[test]
 fn reads_see_the_sa1_caught_up_with_the_s_cpu() {
-    let mut emu = sa1_emulator();
+    // A console for each way of reading, so that no other read has caught the SA-1 up.
+    let [mut iram, mut cpu, mut watch, mut start, mut results, mut filter] = std::array::from_fn(|_| sa1_emulator());
+    watch.add_watch("count", MemSpace::Iram, 0x10, ValueType::U8, None);
+    let count = Some((0x00_3010, 0x00_3010));
+    results.search_start(MemSpace::Cpu, ValueType::U8, count);
+    filter.search_start(MemSpace::Cpu, ValueType::U8, count);
     for (frames, steps) in [(1, 0), (0, 1), (0, 5), (1, 0), (0, 40)] {
-        for _ in 0..frames {
-            emu.run_frame();
+        for emu in [&mut iram, &mut cpu, &mut watch, &mut start, &mut results, &mut filter] {
+            for _ in 0..frames {
+                emu.run_frame();
+            }
+            emu.step(steps);
         }
-        emu.step(steps);
-        let want = iram_caught_up(&emu, 0x10);
-        assert_eq!(emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap(), [want], "after {frames} frames, {steps} steps");
-        assert_eq!(emu.read_memory(MemSpace::Cpu, 0x00_3010, 1).unwrap(), [want]);
+        let want = iram_caught_up(&iram, 0x10);
+        let at = format!("after {frames} frames, {steps} steps");
+        assert_eq!(iram.read_memory(MemSpace::Iram, 0x10, 1).unwrap(), [want], "{at}");
+        assert_eq!(cpu.read_memory(MemSpace::Cpu, 0x00_3010, 1).unwrap(), [want], "{at}");
+        let want = i64::from(want);
+        assert_eq!(watch.watches()[0].1, want, "watch {at}");
+        start.search_start(MemSpace::Cpu, ValueType::U8, count);
+        assert_eq!(start.search_results(1)[0].previous, want, "the values a search starts from, {at}");
+        assert_eq!(results.search_results(1)[0].value, want, "search results {at}");
+        assert_eq!(filter.search_filter(Filter::Eq(want)).unwrap(), 1, "search filter {at}");
     }
 }
 

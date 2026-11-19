@@ -242,12 +242,17 @@ impl Emulator {
         Ok(())
     }
 
-    /// Read memory as it is at the S-CPU's moment: the SA-1, which runs behind, catches up
-    /// first (without taking the IRQ it requests, which the S-CPU takes when it would have
-    /// anyway).
+    /// Have what runs behind the S-CPU catch up with it, so that its memories read as they are
+    /// at the S-CPU's moment: the SA-1, without taking the IRQ it requests, which the S-CPU
+    /// takes when it would have anyway. Reads, searches and watches do so first.
+    fn catch_up(&mut self) {
+        self.snes.bus.catch_up_sa1();
+    }
+
+    /// Read memory as it is at the S-CPU's moment ([`Self::catch_up`]).
     pub fn read_memory(&mut self, space: MemSpace, addr: u32, len: usize) -> Result<Vec<u8>, EmuError> {
         self.check_range(space, addr, len)?;
-        self.snes.bus.catch_up_sa1();
+        self.catch_up();
         Ok((0..len).map(|i| memory::peek(&self.snes, space, addr as usize + i)).collect())
     }
 
@@ -267,6 +272,7 @@ impl Emulator {
     /// Start a search of the values of type `ty` in `space`, over `range` or the space's
     /// usual one ([`memory::search_ranges`]); how many candidates it has.
     pub fn search_start(&mut self, space: MemSpace, ty: ValueType, range: Option<(u32, u32)>) -> usize {
+        self.catch_up();
         let ranges = range.map_or_else(|| memory::search_ranges(&self.snes, space), |r| vec![r]);
         let s = MemSearch::start(space, &Space(&self.snes, space), ty, &ranges);
         let n = s.count();
@@ -275,13 +281,15 @@ impl Emulator {
     }
 
     pub fn search_filter(&mut self, filter: Filter) -> Result<usize, EmuError> {
+        self.catch_up();
         let s = self.search.as_mut().ok_or_else(|| EmuError::Invalid("no search in progress".into()))?;
         s.filter(&Space(&self.snes, s.space), filter);
         Ok(s.count())
     }
 
     /// Up to `limit` candidates of the search, with their values now and at the last step.
-    pub fn search_results(&self, limit: usize) -> Vec<Candidate> {
+    pub fn search_results(&mut self, limit: usize) -> Vec<Candidate> {
+        self.catch_up();
         self.search.as_ref().map_or_else(Vec::new, |s| s.results(&Space(&self.snes, s.space), limit))
     }
 
@@ -298,8 +306,13 @@ impl Emulator {
         n != self.watches.len()
     }
 
+    pub fn watch_count(&self) -> usize {
+        self.watches.len()
+    }
+
     /// The watches with their values now.
-    pub fn watches(&self) -> Vec<(Watch, i64)> {
+    pub fn watches(&mut self) -> Vec<(Watch, i64)> {
+        self.catch_up();
         self.watches.iter().map(|w| (w.clone(), w.ty.read(&Space(&self.snes, w.space), w.addr as usize))).collect()
     }
 
