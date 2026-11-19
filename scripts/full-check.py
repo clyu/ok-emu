@@ -2,15 +2,22 @@
 """Run the full check once, keep each step's whole output and print a summary.
 
 Usage:
-    full-check.py [--steps STEP,...] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
+    full-check.py [--steps STEP,...] [--workspace] [--log-dir DIR] [-- CARGO_TEST_ARGS...]
 
 The steps, all but `test` by default (`--steps fmt,clippy,clippy-release,test-dev`):
   fmt             cargo fmt --all --check
   clippy          cargo clippy --workspace --all-targets -- -D warnings
   clippy-release  cargo clippy --profile quick --workspace --all-targets -- -D warnings
-  test            cargo test --release --no-fail-fast --workspace -- --show-output
-  test-dev        cargo test --no-fail-fast --workspace -- --show-output
-Arguments after `--` take the place of --workspace in both test steps, to run some of the
+  test            cargo test --release --no-fail-fast -p PACKAGE... -- --show-output
+  test-dev        cargo test --no-fail-fast -p PACKAGE... -- --show-output
+The test steps test the packages that the working tree's changes against HEAD (untracked
+files included) can reach: those holding a changed file and those that depend on them, tests
+included. A change to a workspace file (Cargo.toml, Cargo.lock, .cargo/ and the like) or to
+a file under crates/ or cores/ outside every package (test ROMs) reaches them all, as does
+`--workspace`, and so does a tree without changes, which tests HEAD. Changes elsewhere
+(scripts/, documents) reach none, and the test steps then do not run. A line before the
+steps names the changed packages and counts those tested.
+Arguments after `--` take the place of the packages in both test steps, to run some of the
 tests the same way: `full-check.py --steps test-dev -- -p okfc-jit --test differential h3001`.
 When fmt or a clippy step fails, the test steps after it do not run; `--steps test-dev` runs
 them regardless.
@@ -20,9 +27,9 @@ by the next run). The summary gives every step's result and time, the compiler's
 warnings, the files rustfmt would change, each failed test with its output (the panic
 message, a proptest's minimal input), test binaries that crashed, and the tests that printed
 "skipping". It exits with status 1 if a step failed. The last line gives the steps that
-failed, those that did not run, and the exit status again, for a reader that keeps only the
-end of the output or pipes it: the failures' details come after the steps' results, and a
-pipeline's status is its last command's.
+failed, those that did not run, how many packages the tests covered and the exit status
+again, for a reader that keeps only the end of the output or pipes it: the failures'
+details come after the steps' results, and a pipeline's status is its last command's.
 
 It also compares the working tree (every file git does not ignore, except patches/, which no
 step reads) as it was when the check started with the tree at its end. If a file changed in
@@ -57,12 +64,19 @@ Why it runs this way:
     counters), clippy-release checks, with the quick profile, which has release's
     configuration and needs no code generated. ok-emu as played is checked by
     scripts/check-regression.py, which compares its release build on every ROM and movie.
+  * The cores' packages do not depend on each other, and a change to oksfc's alone reached
+    the tests of okfc's packages only to run them: 115 s of the 137 s that the tests took in
+    release, 174 s of 204 in dev. Cargo links and runs the tests of the packages it is given,
+    and builds what those depend on, so the tests of the packages a change reaches are those
+    whose results it can change. clippy runs on the whole workspace: cargo checks again only
+    the packages a change reaches, which takes seconds.
   * clippy-release repeats the warnings of clippy for code both configurations compile; its
     summary leaves those out and gives only how many there were.
 """
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -127,6 +141,79 @@ def tree_state():
         except OSError:  # in the index but deleted, or a directory (a submodule)
             state[name] = None
     return state
+
+
+# Files whose change reaches the build of every package. Changes elsewhere outside the
+# packages, but under crates/ or cores/ (test ROMs that tests reach through
+# CARGO_MANIFEST_DIR), also count for every package; other files (scripts, documents) no
+# build or test reads.
+WORKSPACE_FILES = (
+    "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml",
+    ".rustfmt.toml", "clippy.toml", ".clippy.toml",
+)
+WORKSPACE_DIRS = (".cargo/", "crates/", "cores/")
+WHOLE = "the whole workspace"
+
+
+def git_paths(*args):
+    out = subprocess.run(["git", *args, "-z"], cwd=ROOT, stdout=subprocess.PIPE, check=True).stdout
+    return {os.fsdecode(raw) for raw in out.split(b"\0") if raw}
+
+
+def workspace_packages():
+    """Package name -> (its directory relative to ROOT, the workspace packages it depends on,
+    tests and build scripts included)."""
+    out = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+        cwd=ROOT, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    meta = json.loads(out)
+    names = {p["name"] for p in meta["packages"]}
+    return {
+        p["name"]: (
+            Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(),
+            {d["name"] for d in p["dependencies"] if d["name"] in names},
+        )
+        for p in meta["packages"]
+    }
+
+
+def test_scope():
+    """The packages whose tests the changes against HEAD can reach (None: the whole
+    workspace), how many in a few words, and a line that says why."""
+    changed = git_paths("diff", "HEAD", "--name-only", "--no-renames")
+    changed |= git_paths("ls-files", "--others", "--exclude-standard")
+    changed = {p for p in changed if not p.startswith("patches/")}
+    if not changed:
+        return None, WHOLE, f"{WHOLE}, as the working tree has no changes against HEAD"
+    packages = workspace_packages()
+    owners = {}
+    for path in sorted(changed):
+        owner = max(
+            (name for name, (d, _) in packages.items() if path.startswith(d + "/")),
+            key=lambda name: len(packages[name][0]),
+            default=None,
+        )
+        if owner:
+            owners.setdefault(owner, path)
+        elif path in WORKSPACE_FILES or path.startswith(WORKSPACE_DIRS):
+            return None, WHOLE, f"{WHOLE}, as {path} changed, which no package holds"
+    if not owners:
+        return [], "no package", "none, as the changes against HEAD reach no package"
+    reached, todo = set(owners), list(owners)
+    while todo:
+        name = todo.pop()
+        for other, (_, deps) in packages.items():
+            if name in deps and other not in reached:
+                reached.add(other)
+                todo.append(other)
+    tested = sorted(reached, key=lambda n: packages[n][0])
+    short = f"{len(tested)} of {len(packages)} packages, those the changes reach"
+    why = f"{len(tested)} of {len(packages)} packages: {listed(sorted(owners))} changed"
+    if len(tested) > len(owners):
+        why += f", and the rest depend on {'it' if len(owners) == 1 else 'them'}"
+    left = len(packages) - len(tested)
+    return tested, short, f"{why}; {left} that no change reaches are not tested" if left else why
 
 
 def changed_files(before, after):
@@ -294,6 +381,8 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--steps", default=",".join(DEFAULT_STEPS), help="default: %(default)s")
+    parser.add_argument("--workspace", action="store_true",
+                        help="test the whole workspace, whatever the changes reach")
     parser.add_argument("--log-dir", type=Path, default=ROOT / "target" / "full-check")
     opts = parser.parse_args(argv)
     steps, log_dir = opts.steps.split(","), opts.log_dir
@@ -302,8 +391,17 @@ def main():
 
     log_dir.mkdir(parents=True, exist_ok=True)
     tree_before = tree_state()
+    # The packages the test steps test (None: the whole workspace), unless `--` names them.
+    tested, scope = None, ""
+    if test_args is None and any(s in TESTS for s in steps):
+        if opts.workspace:
+            scope, why = WHOLE, f"{WHOLE} (--workspace)"
+        else:
+            tested, scope, why = test_scope()
+        print(f"tests: {why}", flush=True)
     env = {**os.environ, "CARGO_TERM_COLOR": "never"}
     failed, not_run, sections = [], [], []
+    unreached = []  # the test steps not run, as no change reaches a package
     clippy_found = []  # clippy's diagnostics, which clippy-release repeats
     for step in steps:
         log = log_dir / f"{step}.log"
@@ -314,9 +412,19 @@ def main():
             not_run.append(step)
             print(f"{step:14} {'not run':16} {'':6}  {listed(lints_failed)} failed", flush=True)
             continue
+        if step in TESTS and tested == []:
+            log.write_text("not run: the changes reach no package\n")
+            unreached.append(step)
+            print(f"{step:14} {'not run':16} {'':6}  the changes reach no package", flush=True)
+            continue
         cmd = list(COMMANDS[step])
         if step in TESTS:
-            args = ["--workspace"] if test_args is None else list(test_args)
+            if test_args is not None:
+                args = list(test_args)
+            elif tested is None:
+                args = ["--workspace"]
+            else:
+                args = [a for name in tested for a in ("-p", name)]
             if "--" in args:
                 args.insert(args.index("--") + 1, "--show-output")
             else:
@@ -371,7 +479,7 @@ def main():
         if details:
             sections.append((step, details))
 
-    ran = [s for s in steps if s not in not_run]
+    ran = [s for s in steps if s not in not_run and s not in unreached]
     names = ran[0] if len(ran) == 1 else f"{{{','.join(ran)}}}"
     print(f"logs: {relative(str(log_dir))}/{names}.log (each step's whole output; running the"
           " check again without a change gives the same)")
@@ -391,6 +499,10 @@ def main():
         lints_failed = listed([s for s in failed if s in LINTS])
         outcome += (f"; {', '.join(not_run)} not run, as fixing what {lints_failed} found"
                     " changes the tree they would test")
+    if unreached:
+        outcome += f"; {', '.join(unreached)} not run, as the changes reach no package"
+    elif scope and any(s in TESTS for s in ran):
+        outcome += f"; tests of {scope}"
     if changed:
         outcome += f"; {count(len(changed), 'file')} changed during the run, so run it again"
     print(f"\nfull-check: {outcome}; exit status {exit_status}")

@@ -43,9 +43,10 @@ and output are in their `--help` and docstrings.
 - Run `scripts/fetch-test-roms.sh` once after cloning; tests whose third-party ROMs are
   missing print "skipping" and pass.
 - Full check: `scripts/full-check.py` (fmt, clippy in dev's and in release's configuration,
-  then, only when they pass, `cargo test --workspace` in dev, whose overflow checks and debug
-  assertions catch what the tests in release would). It takes minutes, summarizes failures,
-  diagnostics and skipped tests, and keeps every step's whole output in `target/full-check/`.
+  then, only when they pass, the tests in dev, whose overflow checks and debug assertions
+  catch what the tests in release would, of the packages that the working tree's changes
+  reach). It takes minutes, summarizes failures, diagnostics and skipped tests, and keeps
+  every step's whole output in `target/full-check/`.
 - `cargo build --profile quick` builds `target/quick/ok-emu`, and `cargo test --profile quick`
   runs the tests with it: after a change to okfc-core it rebuilds in seconds where release takes about two
   minutes. Like release, it has no overflow checks or debug assertions; plain `cargo test`
