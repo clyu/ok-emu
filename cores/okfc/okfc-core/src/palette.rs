@@ -16,13 +16,16 @@ pub struct PaletteParams {
     pub hue: f32,
     pub contrast: f32,
     pub brightness: f32,
-    /// Display gamma assumed by the source signal.
+    /// Gamma of the display the palette is made for. The composite signal is made for a
+    /// receiver gamma of 2.2, as NTSC has it, so 2.2 keeps the decoded values as they are,
+    /// which is what an sRGB display (the window's, a PNG's) needs; less darkens the middle
+    /// tones.
     pub gamma: f32,
 }
 
 impl Default for PaletteParams {
     fn default() -> Self {
-        Self { saturation: 1.0, hue: 0.0, contrast: 1.0, brightness: 1.0, gamma: 1.8 }
+        Self { saturation: 1.0, hue: 0.0, contrast: 1.0, brightness: 1.0, gamma: 2.2 }
     }
 }
 
@@ -100,6 +103,8 @@ mod tests {
         assert!(g > r && g > b);
         let [r, g, b] = pal[0x12];
         assert!(b > r && b > g);
+        // Greys keep their luma: $00 is (1.094 - 0.518) / (1.962 - 0.518) of white.
+        assert_eq!(pal[0x00], [102, 102, 102]);
         // Emphasis darkens.
         let sum = |c: [u8; 3]| c.iter().map(|&v| u32::from(v)).sum::<u32>();
         assert!(sum(pal[0x30 | 0x1C0]) < sum(pal[0x30]));
