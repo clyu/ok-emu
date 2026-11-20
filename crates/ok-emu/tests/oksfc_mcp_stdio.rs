@@ -257,5 +257,11 @@ fn stdio_session() {
         assert!(block.contains("00:800A  80 FE        BRA $800A"), "{block}");
     }
     c.text("jit_flush", json!({}));
+
+    // Registers as the processor can hold them: emulation mode keeps M and X set, which
+    // leaves X and Y 8 bits wide, and the stack in page 1.
+    let cpu = c.json("set_cpu_registers", json!({ "x": "1234", "s": "1FF0", "p": "00" }));
+    let regs = [&cpu["x"], &cpu["s"], &cpu["p"]].map(|v| v.as_str().unwrap_or_default().to_owned());
+    assert_eq!(regs, ["$0034", "$01F0", "$30"], "{cpu}");
     c.finish();
 }

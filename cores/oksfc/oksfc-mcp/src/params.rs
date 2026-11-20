@@ -61,13 +61,14 @@ pub struct SetCpu {
     pub a: Option<Num>,
     pub x: Option<Num>,
     pub y: Option<Num>,
-    /// Stack pointer.
+    /// Stack pointer (in emulation mode, in page 1).
     pub s: Option<Num>,
     /// Direct page register.
     pub d: Option<Num>,
     /// Data bank register.
     pub db: Option<Num>,
-    /// Status register (in emulation mode M and X stay set).
+    /// Status register (in emulation mode M and X stay set); with X set, X and Y keep only
+    /// their low bytes.
     pub p: Option<Num>,
 }
 

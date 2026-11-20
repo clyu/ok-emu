@@ -7,7 +7,6 @@ use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use ok_run::media::picture_to_png;
 use oksfc_core::bus::SysBus;
 use oksfc_core::cpu::disasm::Decoded;
-use oksfc_core::cpu::flags;
 use oksfc_core::io::buttons;
 use oksfc_core::sa1::Sa1;
 use oksfc_emu::machine::parse_buttons as parse_button_list;
@@ -646,8 +645,10 @@ impl OksfcServer {
                 c.db = v.u8()?;
             }
             if let Some(v) = p.p {
-                c.p = v.u8()? | if c.e { flags::M | flags::X } else { 0 };
+                c.p = v.u8()?;
             }
+            // What emulation mode and 8-bit index registers require.
+            c.fix_modes();
             Ok(cpu_json(emu))
         })
         .await
