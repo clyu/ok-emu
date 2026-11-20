@@ -11,6 +11,7 @@ pub const ENTRIES: usize = 512;
 /// Decoder settings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaletteParams {
+    /// Factor on the chroma as a TV decodes it.
     pub saturation: f32,
     /// Hue rotation in degrees.
     pub hue: f32,
@@ -35,6 +36,10 @@ pub fn generate(params: &PaletteParams) -> Vec<[u8; 3]> {
     const WHITE: f32 = 1.962;
     const ATTENUATION: f32 = 0.746;
     const LEVELS: [f32; 8] = [0.350, 0.518, 0.962, 1.550, 1.094, 1.506, 1.962, 1.962];
+    // The sums below give half the chroma's amplitude, as the mean of cos² is 1/2; and a TV
+    // scales chroma so that the colour burst has the 40 IRE peak to peak of SMPTE 170M, where
+    // the 2C02's swings from -23 to 30 IRE (nesdev wiki, "NTSC video").
+    const CHROMA_GAIN: f32 = 2.0 * 40.0 / (30.0 - -23.0);
     let wave = |phase: i32, color: i32| (color + phase + 8) % 12 < 6;
     let hue = params.hue.to_radians();
 
@@ -62,8 +67,8 @@ pub fn generate(params: &PaletteParams) -> Vec<[u8; 3]> {
                 i += v * angle.cos();
                 q += v * angle.sin();
             }
-            i *= params.saturation;
-            q *= params.saturation;
+            i *= CHROMA_GAIN * params.saturation;
+            q *= CHROMA_GAIN * params.saturation;
             y = y * params.contrast + (params.brightness - 1.0);
             let gamma_fix = |f: f32| if f <= 0.0 { 0.0 } else { f.powf(2.2 / params.gamma) };
             let to_u8 = |f: f32| (255.95 * gamma_fix(f)).clamp(0.0, 255.0) as u8;
@@ -105,6 +110,18 @@ mod tests {
         assert!(b > r && b > g);
         // Greys keep their luma: $00 is (1.094 - 0.518) / (1.962 - 0.518) of white.
         assert_eq!(pal[0x00], [102, 102, 102]);
+        // Saturated colours come out as in the 2C02G palette that the nesdev wiki decodes
+        // ("PPU palettes", without setup), which adds a hue shift growing with the row.
+        for (index, wiki) in [
+            (0x02, [0x19, 0x04, 0xAC]),
+            (0x16, [0xA9, 0x27, 0x04]),
+            (0x1A, [0x00, 0x89, 0x00]),
+            (0x21, [0x57, 0xA5, 0xFF]),
+            (0x2A, [0x56, 0xD5, 0x22]),
+        ] {
+            let off = pal[index].iter().zip(wiki).map(|(&a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(off <= 32, "${index:02X}: {:?}, wiki {wiki:?}", pal[index]);
+        }
         // Emphasis darkens.
         let sum = |c: [u8; 3]| c.iter().map(|&v| u32::from(v)).sum::<u32>();
         assert!(sum(pal[0x30 | 0x1C0]) < sum(pal[0x30]));

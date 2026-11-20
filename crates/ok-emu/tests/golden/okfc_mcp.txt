@@ -1314,19 +1314,19 @@ error
 unknown button 'jump'
 
 > screenshot {}
-image "image/png" 5200 bytes, hash e88b034ed64934a2
+image "image/png" 5200 bytes, hash a7c05cbc2b21db5a
 frame 16
 
 > screenshot {"scale":2}
-image "image/png" 8332 bytes, hash a31296f628284a3a
+image "image/png" 8332 bytes, hash 3fdb91a450379751
 frame 16
 
 > render_nametables {}
-image "image/png" 8888 bytes, hash 10981e525f3f9764
+image "image/png" 8888 bytes, hash 4b37b1eac35f627c
 scroll {"x":0,"y":0} mirroring "Horizontal"
 
 > render_pattern_tables {"palette":1}
-image "image/png" 4104 bytes, hash a9392589c931191b
+image "image/png" 4104 bytes, hash 9d4ac4298ca53266
 pattern tables, palette 1
 
 > save_state {"path":"<data>/golden.okst"}
