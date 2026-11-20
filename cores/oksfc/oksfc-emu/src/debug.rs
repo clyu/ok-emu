@@ -208,9 +208,14 @@ impl Debugger {
         all
     }
 
-    /// Forget the PC that the S-CPU resumes from, where an exec breakpoint would not stop.
-    pub fn forget_resume(&mut self) {
-        self.breakpoints.resume_pc = None;
+    /// Forget the PC that `processor` resumes from, where an exec breakpoint would not stop.
+    /// The S-CPU's is forgotten at its next instruction anyway; the SA-1's only at its next
+    /// breakpoint, as only those are checked.
+    pub fn forget_resume(&mut self, processor: Processor) {
+        match processor {
+            Processor::Cpu => self.breakpoints.resume_pc = None,
+            Processor::Sa1 => self.sa1_breakpoints.resume_pc = None,
+        }
     }
 
     /// What the bus is to watch for the enabled read and write breakpoints.

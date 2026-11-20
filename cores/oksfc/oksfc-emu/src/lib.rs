@@ -226,7 +226,7 @@ impl Emulator {
             }
         }
         self.debugger.remove(id);
-        self.debugger.forget_resume();
+        self.debugger.forget_resume(Processor::Cpu);
         out
     }
 
@@ -616,14 +616,14 @@ impl Emulator {
     /// Press the reset button.
     pub fn reset(&mut self) {
         self.snes.reset();
-        self.sa1_stays = false;
+        self.sa1_moved();
     }
 
     /// Switch the console off and on: everything starts over but what the battery keeps.
     pub fn power_cycle(&mut self) -> Result<(), EmuError> {
         let battery = self.battery();
         self.snes = Snes::new(&self.cart, self.region)?;
-        self.sa1_stays = false;
+        self.sa1_moved();
         self.load_battery(&battery);
         self.sync_sa1_trace();
         self.sync_watch()?;
@@ -636,9 +636,16 @@ impl Emulator {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), EmuError> {
         self.snes.load_state(data)?;
-        self.sa1_stays = false;
+        self.sa1_moved();
         self.engine.flush();
         Ok(())
+    }
+
+    /// The SA-1 no longer is where it stopped, if it did: it does not stay there, and does not
+    /// go on from a breakpoint there.
+    fn sa1_moved(&mut self) {
+        self.sa1_stays = false;
+        self.debugger.forget_resume(Processor::Sa1);
     }
 
     /// The SRAM, if a battery keeps it.

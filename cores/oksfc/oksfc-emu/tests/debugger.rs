@@ -451,3 +451,25 @@ fn sa1_steps_stop_at_breakpoints_and_give_up_on_an_sa1_held_in_reset() {
     assert!((frame + 1..=frame + 2).contains(&emu.snes.bus.frame), "from {frame} to {}", emu.snes.bus.frame);
     assert_eq!(emulator().step_sa1(1).unwrap_err().to_string(), "the cartridge has no SA-1");
 }
+
+/// After a state loaded or a reset, the SA-1 is no longer at the breakpoint it stopped at,
+/// and stops there when it next gets there.
+#[test]
+fn sa1_breakpoints_stop_it_after_a_state_loaded_or_a_reset() {
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    let state = emu.save_state();
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C008, 0x00_C008, None).unwrap();
+    next_stop(&mut emu);
+    let first = sa1_at(&emu);
+    next_stop(&mut emu);
+    emu.load_state(&state).unwrap();
+    next_stop(&mut emu);
+    assert_eq!(sa1_at(&emu), first, "after the state loaded");
+
+    let count = emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];
+    emu.reset();
+    next_stop(&mut emu);
+    let after = emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];
+    assert_eq!(after, count.wrapping_add(64), "after the reset, the loop counted 64 more");
+}
