@@ -12,7 +12,7 @@ use oksfc_core::ppu::{HEIGHT, WIDTH};
 use crate::movie::{self, FrameInput};
 use crate::views::rgb;
 use crate::work::Work;
-use crate::{BreakInfo, Cheat, Config, EmuError, Emulator, RunOutcome};
+use crate::{BreakInfo, Cheat, Config, EmuError, Emulator, Processor, RunOutcome};
 
 /// Why a frame stopped before its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +24,10 @@ pub enum Stop {
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Stop::Break(b) => write!(f, "breakpoint #{} at ${:02X}:{:04X}", b.breakpoint, b.pc >> 16, b.pc & 0xFFFF),
+            Stop::Break(b) => {
+                let of = if b.processor == Processor::Sa1 { "the SA-1's " } else { "" };
+                write!(f, "{of}breakpoint #{} at ${:02X}:{:04X}", b.breakpoint, b.pc >> 16, b.pc & 0xFFFF)
+            }
         }
     }
 }

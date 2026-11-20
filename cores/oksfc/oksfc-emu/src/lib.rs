@@ -3,9 +3,15 @@
 //! adds a debugger ([`debug`]), the reading, writing, searching and watching of its memories
 //! ([`memory`]) and cheats ([`cheat`]). While breakpoints or a trace are on, frames run an
 //! instruction at a time in the interpreter; otherwise on the engine at full speed. While the
-//! SA-1 is traced, it catches up with the S-CPU before each instruction (without taking its
-//! IRQ, which leaves the game as it runs: [`oksfc_core::bus::SysBus::catch_up_sa1`]), so that
-//! the trace has the instructions of the two in the order in which they started.
+//! SA-1 is traced or has breakpoints, it catches up with the S-CPU before each instruction
+//! (without taking its IRQ, which leaves the game as it runs:
+//! [`oksfc_core::bus::SysBus::catch_up_sa1`]), so that the trace has the instructions of the
+//! two in the order in which they started, and a breakpoint stops it there. With breakpoints,
+//! it then runs ahead of the S-CPU up to where the S-CPU's next instruction may have it catch
+//! up ([`oksfc_core::bus::SysBus::earliest_sa1_sync`]), stopping there too. Within an
+//! instruction of the S-CPU, which may have it catch up and runs to its end, it meets
+//! breakpoints without stopping: execution stops after that instruction, the SA-1 where the
+//! instruction left it ([`BreakInfo::ran_on`]).
 
 pub mod cheat;
 pub mod debug;
@@ -25,7 +31,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 pub use cheat::{Cheat, CheatEffect};
-pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger, Traced};
+pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger, Processor, Traced};
 pub use engine::{Engine, EngineKind};
 pub use machine::{SnesShared, Stop};
 pub use memory::{MemSearch, MemSpace, Space, Watch};
@@ -93,6 +99,9 @@ pub struct Emulator {
     watches: Vec<Watch>,
     cheats: Vec<Cheat>,
     next_id: u32,
+    /// The S-CPU's next step, at its master cycle and address, checked for breakpoints and
+    /// traced: the SA-1 stopped at a breakpoint as it ran ahead of it.
+    checked: Option<(u64, u32)>,
     /// What a power cycle builds the console from again.
     cart: Cartridge,
     region: Option<Region>,
@@ -108,6 +117,7 @@ impl Emulator {
             watches: Vec::new(),
             cheats: Vec::new(),
             next_id: 0,
+            checked: None,
             cart,
             region: config.region,
         })
@@ -158,7 +168,7 @@ impl Emulator {
     /// Run until the next instruction is at `addr` (24 bits), a breakpoint stops it, or
     /// `max_frames` frames have passed.
     pub fn run_to(&mut self, addr: u32, max_frames: u64) -> RunOutcome {
-        let id = self.debugger.add(BreakKind::Exec, addr, addr, None).expect("a valid breakpoint");
+        let id = self.debugger.add(Processor::Cpu, BreakKind::Exec, addr, addr, None).expect("a valid breakpoint");
         let mut out = RunOutcome::Frame;
         for _ in 0..max_frames.max(1) {
             out = self.run_debug(None);
@@ -172,36 +182,66 @@ impl Emulator {
     }
 
     /// Run an instruction at a time, checking breakpoints, until the frame's picture is done
-    /// or `limit` instructions have run. While the SA-1 is traced, it catches up before each
-    /// instruction and at the end ([`Self::trace_sa1`]).
+    /// or `limit` instructions have run. While the SA-1 is traced or has breakpoints, it
+    /// catches up before each instruction ([`Self::run_sa1`]); traced, at the end too
+    /// ([`Self::trace_sa1`]), but not with breakpoints, which have it run only where they are
+    /// checked: then the trace takes what it ran within the S-CPU's last instruction.
     fn run_debug(&mut self, limit: Option<u64>) -> RunOutcome {
-        let sa1 = self.debugger.traced().is_some_and(Traced::sa1);
+        let bus = &mut self.snes.bus;
+        let sa1 = bus.sa1_trace.is_some() || bus.sa1_watch.is_some();
+        if let Some(w) = bus.sa1_watch.as_deref_mut() {
+            // Met where nothing checked them, as a reset had the SA-1 catch up.
+            w.passed.clear();
+        }
         let out = self.run_instructions(limit, sa1);
-        if sa1 {
-            self.trace_sa1();
+        if self.snes.bus.sa1_watch.is_none() {
+            if self.snes.bus.sa1_trace.is_some() {
+                self.trace_sa1();
+            }
+        } else {
+            self.record_sa1();
         }
         out
     }
 
-    fn run_instructions(&mut self, limit: Option<u64>, trace_sa1: bool) -> RunOutcome {
+    fn run_instructions(&mut self, limit: Option<u64>, sa1: bool) -> RunOutcome {
         self.snes.bus.frame_done = false;
         let trace_cpu = self.debugger.traced().is_some_and(Traced::cpu);
         let mut done = 0u64;
         loop {
-            if let Some(b) = self.debugger.check_exec(&self.snes) {
-                return RunOutcome::Break(b);
+            if sa1 {
+                // Waiting, the S-CPU idles up to the next event, where the SA-1 would catch up
+                // within its step: it catches up to there first, where it can stop.
+                self.snes.idle();
             }
-            if trace_sa1 {
-                self.trace_sa1();
+            let at = (self.snes.bus.clock, self.snes.cpu.pc24());
+            if self.checked.take() != Some(at) {
+                if sa1 && let Some(b) = self.run_sa1(self.snes.bus.clock) {
+                    return RunOutcome::Break(b);
+                }
+                if let Some(b) = self.debugger.check_exec(&self.snes) {
+                    return RunOutcome::Break(b);
+                }
+                if trace_cpu {
+                    self.debugger.record(&self.snes);
+                }
             }
-            if trace_cpu {
-                self.debugger.record(&self.snes);
+            if self.snes.bus.sa1_watch.is_some() {
+                // Ahead, up to where the step may have it catch up, where it cannot stop.
+                let until = self.snes.bus.earliest_sa1_sync(&self.snes.cpu);
+                if let Some(b) = self.run_sa1(until) {
+                    self.checked = Some(at);
+                    return RunOutcome::Break(b);
+                }
             }
             self.snes.step();
             done += 1;
             if let Some(hit) = self.snes.bus.watch.as_mut().and_then(|w| w.hit.take())
                 && let Some(b) = self.debugger.check_access(&self.snes, hit)
             {
+                return RunOutcome::Break(b);
+            }
+            if sa1 && let Some(b) = self.sa1_passed() {
                 return RunOutcome::Break(b);
             }
             match limit {
@@ -238,20 +278,56 @@ impl Emulator {
     /// next instruction come before it.
     fn trace_sa1(&mut self) {
         self.snes.bus.catch_up_sa1();
+        self.record_sa1();
+    }
+
+    fn record_sa1(&mut self) {
         if let Some(steps) = self.snes.bus.sa1_trace.as_mut() {
             self.debugger.record_sa1(steps.drain(..));
         }
     }
 
-    /// Add a breakpoint on the 24-bit addresses `start` to `end`.
+    /// [`Self::trace_sa1`] up to master cycle `until`, stopping at the SA-1's first breakpoint
+    /// whose condition holds.
+    fn run_sa1(&mut self, until: u64) -> Option<BreakInfo> {
+        let mut skip_exec = false;
+        let stop = loop {
+            let Some(hit) = self.snes.bus.catch_up_sa1_to_hit(until, skip_exec) else { break None };
+            if let Some(b) = self.debugger.check_sa1(&self.snes, &hit, false) {
+                break Some(b);
+            }
+            // No breakpoint's condition holds: past it.
+            skip_exec = hit.access.is_none();
+        };
+        self.record_sa1();
+        stop
+    }
+
+    /// The first breakpoint whose condition holds of those that the SA-1 met within the
+    /// S-CPU's last instruction, which had it catch up and needed it to run on; the condition
+    /// reads its memory as it is now.
+    fn sa1_passed(&mut self) -> Option<BreakInfo> {
+        let w = self.snes.bus.sa1_watch.as_deref_mut()?;
+        if w.passed.is_empty() {
+            return None;
+        }
+        let passed = std::mem::take(&mut w.passed);
+        passed.iter().find_map(|hit| self.debugger.check_sa1(&self.snes, hit, true))
+    }
+
+    /// Add a breakpoint on the 24-bit addresses `start` to `end` of `processor`.
     pub fn add_breakpoint(
         &mut self,
+        processor: Processor,
         kind: BreakKind,
         start: u32,
         end: u32,
         condition: Option<&str>,
     ) -> Result<u32, EmuError> {
-        let id = self.debugger.add(kind, start, end, condition).map_err(EmuError::Invalid)?;
+        if processor == Processor::Sa1 && self.snes.bus.sa1.is_none() {
+            return Err(EmuError::Invalid("the cartridge has no SA-1".into()));
+        }
+        let id = self.debugger.add(processor, kind, start, end, condition).map_err(EmuError::Invalid)?;
         self.sync_watch()?;
         Ok(id)
     }
@@ -268,9 +344,11 @@ impl Emulator {
         Ok(found)
     }
 
-    /// Have the bus watch what the read and write breakpoints need.
+    /// Have the bus watch what the S-CPU's read and write breakpoints need, and the SA-1 what
+    /// its breakpoints do.
     fn sync_watch(&mut self) -> Result<(), EmuError> {
         self.snes.bus.set_watch(self.debugger.bus_watch())?;
+        self.snes.bus.sa1_watch = self.debugger.sa1_watch().map(Box::new);
         self.engine.flush();
         Ok(())
     }
@@ -289,10 +367,13 @@ impl Emulator {
     /// Have what runs behind the S-CPU catch up with it, so that its memories read as they are
     /// at the S-CPU's moment, and writes land there rather than in its past: the S-SMP, and the
     /// SA-1 without taking the IRQ it requests, which the S-CPU takes when it would have
-    /// anyway. Reads, writes, searches, watches and freezes do so first.
+    /// anyway; but not an SA-1 with breakpoints, which runs only where they are checked and
+    /// stays where it stopped. Reads, writes, searches, watches and freezes do so first.
     fn catch_up(&mut self) {
         self.snes.bus.sync_apu();
-        self.snes.bus.catch_up_sa1();
+        if self.snes.bus.sa1_watch.is_none() {
+            self.snes.bus.catch_up_sa1();
+        }
     }
 
     /// Read memory as it is at the S-CPU's moment ([`Self::catch_up`]).

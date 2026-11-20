@@ -6,7 +6,7 @@ mod common;
 use common::sa1_cart;
 use ok_api::Machine;
 use oksfc_core::cart::Cartridge;
-use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, MemSpace, RunOutcome, Stop, Traced};
+use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, MemSpace, Processor, RunOutcome, Stop, Traced};
 
 /// A console whose program counts up in A and stores it at $0010 (WRAM, through the system
 /// bank's mirror), in native mode with 8-bit A: the loop is at $8008.
@@ -40,12 +40,12 @@ fn stop(out: RunOutcome) -> oksfc_emu::BreakInfo {
 #[test]
 fn a_write_through_a_mirror_stops_after_its_instruction() {
     let mut emu = emulator();
-    let id = emu.add_breakpoint(BreakKind::Write, 0x7E_0010, 0x7E_0010, None).unwrap();
+    let id = emu.add_breakpoint(Processor::Cpu, BreakKind::Write, 0x7E_0010, 0x7E_0010, None).unwrap();
     let b = stop(emu.run_frame());
     assert_eq!((b.breakpoint, b.pc, b.addr, b.value), (id, 0x00_800C, Some(0x00_0010), Some(1)));
     // The next write, with a condition on the value written.
     emu.remove_breakpoint(id).unwrap();
-    emu.add_breakpoint(BreakKind::Write, 0x00_0010, 0x00_0010, Some("[$7E0010] == 5")).unwrap();
+    emu.add_breakpoint(Processor::Cpu, BreakKind::Write, 0x00_0010, 0x00_0010, Some("[$7E0010] == 5")).unwrap();
     assert_eq!(stop(emu.run_frame()).value, Some(5));
     assert_eq!(
         Machine::run_frame(&mut emu).unwrap_err().to_string(),
@@ -57,11 +57,11 @@ fn a_write_through_a_mirror_stops_after_its_instruction() {
 #[test]
 fn exec_breakpoints_stop_before_the_instruction_when_their_condition_holds() {
     let mut emu = emulator();
-    emu.add_breakpoint(BreakKind::Exec, 0x00_8009, 0x00_8009, Some("A == 3")).unwrap();
+    emu.add_breakpoint(Processor::Cpu, BreakKind::Exec, 0x00_8009, 0x00_8009, Some("A == 3")).unwrap();
     let b = stop(emu.run_frame());
     assert_eq!((b.pc, emu.snes.cpu.a & 0xFF), (0x00_8009, 3));
     assert_eq!(emu.snes.bus.peek(0x7E_0010), 2, "the store has not run");
-    assert!(emu.add_breakpoint(BreakKind::Exec, 0x00_8000, 0x00_8000, Some("Q == 1")).is_err());
+    assert!(emu.add_breakpoint(Processor::Cpu, BreakKind::Exec, 0x00_8000, 0x00_8000, Some("Q == 1")).is_err());
 }
 
 #[test]
@@ -145,4 +145,193 @@ fn tracing_the_sa1_leaves_the_game_as_it_runs() {
     assert_eq!(trace.len(), 10);
     assert!(trace.iter().all(|l| l.starts_with("sa1 ")), "{trace:?}");
     assert!(emulator().set_trace(10, Traced::Both).is_err());
+}
+
+/// Run until `frames` frames are done, going on after each stop; the stops.
+fn run_through(emu: &mut Emulator, frames: usize) -> Vec<oksfc_emu::BreakInfo> {
+    let (mut stops, mut done) = (Vec::new(), 0);
+    while done < frames {
+        match emu.run_frame() {
+            RunOutcome::Frame => done += 1,
+            out => stops.push(stop(out)),
+        }
+    }
+    stops
+}
+
+/// The next stop, over the ends of frames.
+fn next_stop(emu: &mut Emulator) -> oksfc_emu::BreakInfo {
+    loop {
+        match emu.run_frame() {
+            RunOutcome::Frame => {}
+            out => return stop(out),
+        }
+    }
+}
+
+/// The SA-1's next instruction and its master cycle.
+fn sa1_at(emu: &Emulator) -> (u32, u64) {
+    let sa1 = emu.snes.bus.sa1.as_deref().unwrap();
+    (sa1.cpu.pc24(), sa1.r.clock)
+}
+
+/// The game is where `plain`, which ran as many frames without breakpoints, is.
+fn assert_runs_as(emu: &mut Emulator, plain: &mut Emulator) {
+    let wram = |emu: &mut Emulator| emu.read_memory(MemSpace::Wram, 0, 3).unwrap();
+    assert_eq!(wram(emu), wram(plain), "the counts, and the S-CPU's when the SA-1's last IRQ came");
+    assert_eq!((emu.snes.bus.clock, emu.snes.cpu.pc24()), (plain.snes.bus.clock, plain.snes.cpu.pc24()));
+    for (processor, id) in emu.debugger.list().into_iter().map(|(p, b)| (p, b.id)).collect::<Vec<_>>() {
+        assert_eq!(processor, Processor::Sa1);
+        emu.remove_breakpoint(id).unwrap();
+    }
+    let iram = |emu: &mut Emulator| emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap();
+    assert_eq!(iram(emu), iram(plain), "without breakpoints, the SA-1 catches up for reads");
+}
+
+/// An exec breakpoint of the SA-1, on the instruction of its loop that comes once every 64
+/// counts, stops it before the instruction, before the S-CPU's next step would have it catch
+/// up, and it stays there while its memory is read. The game runs as without it.
+#[test]
+fn sa1_exec_breakpoints_stop_it_before_the_instruction() {
+    let mut emu = sa1_emulator();
+    let id = emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C008, 0x00_C008, None).unwrap();
+    emu.set_trace(4, Traced::Sa1).unwrap();
+    for _ in 0..200 {
+        let b = next_stop(&mut emu);
+        assert_eq!((b.breakpoint, b.kind, b.processor, b.pc), (id, BreakKind::Exec, Processor::Sa1, 0x00_C008));
+        // The S-CPU's loop in WRAM never reaches it, and its IRQ handler and the periodic
+        // catching up only at an access, before which it ran ahead.
+        assert!(!b.ran_on);
+        let at = sa1_at(&emu);
+        let sync = emu.snes.bus.earliest_sa1_sync(&emu.snes.cpu);
+        assert!(at.0 == 0x00_C008 && at.1 < sync, "{at:?}, the S-CPU's step reaching it at {sync}");
+        let count = emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];
+        assert_eq!(count % 64, 0, "the loop counted 64 more: {count}");
+        assert_eq!(sa1_at(&emu), at, "reading its memory leaves it where it stopped");
+        let last = emu.debugger.trace(1);
+        assert!(last[0].starts_with("sa1 00:C006  D0 F8       BNE"), "the last traced: {last:?}");
+    }
+    assert_eq!(emu.debugger.list()[0].1.hits, 200);
+
+    let mut emu = sa1_emulator();
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C008, 0x00_C008, None).unwrap();
+    let mut plain = sa1_emulator();
+    run_through(&mut emu, 3);
+    run_through(&mut plain, 3);
+    assert_runs_as(&mut emu, &mut plain);
+}
+
+/// A write breakpoint of the SA-1 on I-RAM stops it after the instruction that wrote it,
+/// through another of I-RAM's addresses: after each stop there, the next is at the loop's
+/// next count. An access breakpoint's condition reads the SA-1's registers and its memory.
+/// The game runs as without them.
+#[test]
+fn sa1_write_breakpoints_stop_it_after_the_instruction() {
+    let mut emu = sa1_emulator();
+    let id = emu.add_breakpoint(Processor::Sa1, BreakKind::Write, 0x00_3010, 0x00_3010, None).unwrap();
+    let mut last = None;
+    for _ in 0..300 {
+        let b = next_stop(&mut emu);
+        assert_eq!((b.breakpoint, b.kind, b.pc, b.addr), (id, BreakKind::Write, 0x00_C002, Some(0x00_0010)));
+        let value = b.value.unwrap();
+        if let Some(last) = last {
+            assert_eq!(value, u8::wrapping_add(last, 1), "the next count after a stop at the last");
+        }
+        last = (!b.ran_on).then_some(value);
+        if !b.ran_on {
+            assert_eq!(sa1_at(&emu).0, 0x00_C002);
+            assert_eq!(emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0], value);
+        }
+    }
+    emu.remove_breakpoint(id).unwrap();
+    // After INC $10 the loop's A has the last count's low six bits; after LDA $10, the count.
+    let condition = Some("[$3010] == $80 && A == $3F");
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Access, 0x00_0010, 0x00_0010, condition).unwrap();
+    let b = next_stop(&mut emu);
+    assert_eq!((b.kind, b.pc, b.addr, b.value), (BreakKind::Access, 0x00_C002, Some(0x00_0010), Some(0x80)));
+
+    let mut plain = sa1_emulator();
+    let mut emu = sa1_emulator();
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Write, 0x00_0010, 0x00_0010, Some("[$10] & 7 == 0")).unwrap();
+    run_through(&mut emu, 3);
+    run_through(&mut plain, 3);
+    assert_runs_as(&mut emu, &mut plain);
+}
+
+/// Have the S-CPU loop on `LDX $3010`, which reads two bytes of I-RAM: each has the SA-1 catch
+/// up, which then runs on to the second.
+fn read_iram_twice(emu: &mut Emulator) {
+    emu.write_memory(MemSpace::Wram, 0x1000, &[0xAE, 0x10, 0x30, 0x80, 0xFB]).unwrap();
+    (emu.snes.cpu.pb, emu.snes.cpu.pc) = (0x00, 0x1000);
+}
+
+/// Met as an instruction of the S-CPU had the SA-1 catch up, as between its two reads of
+/// I-RAM, a breakpoint of the SA-1 stops execution after that instruction, the SA-1 where it
+/// left it: the stop says where it met the breakpoint, and the trace has what it ran on. The
+/// game runs as without it.
+#[test]
+fn an_sa1_breakpoint_met_within_an_s_cpu_instruction_stops_after_it() {
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    read_iram_twice(&mut emu);
+    emu.set_trace(64, Traced::Both).unwrap();
+    let id = emu.add_breakpoint(Processor::Sa1, BreakKind::Write, 0x00_3010, 0x00_3010, None).unwrap();
+    let (mut exact, mut ran_on, mut last) = (0, 0, None);
+    for _ in 0..300 {
+        let b = next_stop(&mut emu);
+        assert_eq!((b.breakpoint, b.pc, b.addr), (id, 0x00_C002, Some(0x00_0010)));
+        let value = b.value.unwrap();
+        if let Some(last) = last {
+            assert_eq!(value, u8::wrapping_add(last, 1), "the next count after a stop at the last");
+        }
+        last = (!b.ran_on).then_some(value);
+        if !b.ran_on {
+            exact += 1;
+            continue;
+        }
+        ran_on += 1;
+        // The instruction that wrote, and those it ran on, came within the S-CPU's last.
+        let trace = emu.debugger.trace(64);
+        let cpu = trace.iter().rposition(|l| l.starts_with("cpu ")).unwrap();
+        let ran = &trace[cpu + 1..];
+        assert!(ran.iter().any(|l| l.starts_with("sa1 00:C000  E6 10       INC $10")), "{trace:?}");
+    }
+    assert!(exact > 100 && ran_on > 10, "{exact} stops after the SA-1's instruction, {ran_on} after the S-CPU's");
+
+    let mut emu = sa1_emulator();
+    let mut plain = sa1_emulator();
+    for emu in [&mut emu, &mut plain] {
+        emu.run_frame();
+        read_iram_twice(emu);
+    }
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Write, 0x00_3010, 0x00_3010, None).unwrap();
+    run_through(&mut emu, 3);
+    run_through(&mut plain, 3);
+    assert_runs_as(&mut emu, &mut plain);
+}
+
+/// The two processors' breakpoints are numbered together; a cartridge without an SA-1 has
+/// none for it.
+#[test]
+fn breakpoints_of_the_two_processors_are_numbered_together() {
+    let mut emu = sa1_emulator();
+    let cpu = emu.add_breakpoint(Processor::Cpu, BreakKind::Exec, 0x00_8000, 0x00_8000, None).unwrap();
+    let sa1 = emu.add_breakpoint(Processor::Sa1, BreakKind::Read, 0x00_0000, 0x00_07FF, None).unwrap();
+    let cpu2 = emu.add_breakpoint(Processor::Cpu, BreakKind::Write, 0x00_0000, 0x00_0000, None).unwrap();
+    let list: Vec<_> = emu.debugger.list().into_iter().map(|(p, b)| (p, b.id, b.start, b.end)).collect();
+    assert_eq!(
+        list,
+        [
+            (Processor::Cpu, cpu, 0x00_8000, 0x00_8000),
+            (Processor::Sa1, sa1, 0x00_3000, 0x00_37FF),
+            (Processor::Cpu, cpu2, 0x7E_0000, 0x7E_0000)
+        ]
+    );
+    assert_eq!((cpu, sa1, cpu2), (1, 2, 3));
+    assert!(emu.snes.bus.sa1_watch.is_some());
+    assert!(emu.set_breakpoint_enabled(sa1, false).unwrap());
+    assert!(emu.snes.bus.sa1_watch.is_none());
+    assert!(emu.remove_breakpoint(sa1).unwrap() && !emu.remove_breakpoint(sa1).unwrap());
+    let err = emulator().add_breakpoint(Processor::Sa1, BreakKind::Exec, 0, 0, None).unwrap_err();
+    assert_eq!(err.to_string(), "the cartridge has no SA-1");
 }

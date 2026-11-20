@@ -4,7 +4,7 @@
 
 use ok_run::{Error, Outcome};
 
-use crate::{BreakKind, Emulator, EngineKind, RunOutcome, Stop};
+use crate::{BreakKind, Emulator, EngineKind, Processor, RunOutcome, Stop};
 
 /// An emulation session of OK-SFC.
 pub type Session = ok_run::Session<Emulator>;
@@ -97,9 +97,11 @@ impl SessionExt for Session {
     fn run_until(&mut self, until: Until, max_frames: u64) -> Result<RunOutcome, Error> {
         self.paused = true;
         let temp = match until {
-            Until::Pc(pc) => {
-                Some(self.machine()?.add_breakpoint(BreakKind::Exec, pc, pc, None).map_err(Error::machine)?)
-            }
+            Until::Pc(pc) => Some(
+                self.machine()?
+                    .add_breakpoint(Processor::Cpu, BreakKind::Exec, pc, pc, None)
+                    .map_err(Error::machine)?,
+            ),
             _ => None,
         };
         let result = run_until_inner(self, until, max_frames, temp);

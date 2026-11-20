@@ -91,6 +91,12 @@ impl Breakpoints {
         Ok(self.next_id)
     }
 
+    /// Number the breakpoints added from now on after `id`: a core whose processors each have
+    /// a list, so that a number names one breakpoint of them all.
+    pub fn number_after(&mut self, id: u32) {
+        self.next_id = self.next_id.max(id);
+    }
+
     pub fn remove(&mut self, id: u32) -> bool {
         let before = self.list.len();
         self.list.retain(|b| b.id != id);
@@ -204,6 +210,10 @@ mod tests {
         assert!(b.hit_access(0x7E_0010, false, &Env(0)).is_none());
         assert!(b.hit_access(0x7E_0010, true, &Env(0)).is_some());
         assert!(b.add(BreakKind::Read, 2, 1, None, &NAMES).is_err());
+        b.number_after(7);
+        assert_eq!(b.add(BreakKind::Read, 1, 2, None, &NAMES), Ok(8));
+        b.number_after(3);
+        assert_eq!(b.add(BreakKind::Read, 1, 2, None, &NAMES), Ok(9));
     }
 
     #[test]

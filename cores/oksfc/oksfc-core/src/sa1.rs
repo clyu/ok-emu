@@ -22,10 +22,12 @@
 //! what it sees, so it runs whole instructions, the last ending at most an instruction past
 //! the S-CPU's moment. A debugger that reads its memories catches it up without taking its
 //! IRQ ([`SysBus::catch_up_sa1`]); one that traces it has it note each instruction it runs
-//! in [`SysBus::sa1_trace`]. Compiled code and the interpreter of the S-CPU meet it at the
-//! same cycles: its accesses go the slow way, which the interpreter takes, and events come at
-//! the same cycles in both. A save state keeps the SA-1's state after the console's
-//! ([`Sa1State`]).
+//! in [`SysBus::sa1_trace`]; one with breakpoints on it has it watch for them
+//! ([`SysBus::sa1_watch`]), and stop at them where it catches up between two instructions of
+//! the S-CPU ([`SysBus::catch_up_sa1_to_hit`]). Compiled code and the interpreter of the
+//! S-CPU meet it at the same cycles: its accesses go the slow way, which the interpreter
+//! takes, and events come at the same cycles in both. A save state keeps the SA-1's state
+//! after the console's ([`Sa1State`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
@@ -43,7 +45,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::arena::{PAGE_SHIFT, PAGE_SIZE, PAGES, Region};
-use crate::bus::SysBus;
+use crate::bus::{FAST, SysBus};
 use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
 use crate::clock::LINE_CYCLES;
 use crate::cpu::disasm::Decoded;
@@ -335,6 +337,81 @@ pub struct Sa1Step {
     pub h: u64,
 }
 
+/// What the SA-1 met that a debugger's breakpoint stops at, if its condition holds
+/// ([`Sa1Watch`]): an instruction at an address watched for execution, about to run, or an
+/// access watched, the instruction that made it done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sa1Hit {
+    /// The processor's registers: before the instruction, or after the one that made the
+    /// access.
+    pub cpu: Cpu,
+    /// The access; none for an instruction.
+    pub access: Option<Sa1Access>,
+    /// The master cycle since power-on at which the instruction started, or the access was
+    /// made, and where the picture was then: the line, and the master cycle in it.
+    pub clock: u64,
+    pub v: u16,
+    pub h: u64,
+}
+
+/// A read or write of the SA-1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sa1Access {
+    /// The address on its bus.
+    pub addr: u32,
+    pub value: u8,
+    pub write: bool,
+}
+
+/// `addr` of the SA-1's space with an address of I-RAM ($0000-$07FF and $3000-$37FF of banks
+/// $00-$3F and $80-$BF) moved to $00:3000-$37FF: a watch of any sees the accesses and the
+/// instructions through the others.
+pub fn canonical(addr: u32) -> u32 {
+    let a = addr & 0xFFFF;
+    if addr & 0x40_0000 == 0 && (a < 0x800 || (0x3000..0x3800).contains(&a)) { 0x3000 | a & 0x7FF } else { addr }
+}
+
+/// The ranges of the SA-1's addresses whose instructions, reads or writes a debugger's
+/// breakpoints are on, and what the SA-1 met of them where it could not stop.
+#[derive(Debug, Clone, Default)]
+pub struct Sa1Watch {
+    /// First and last address (canonical) of instructions.
+    exec: Vec<(u32, u32)>,
+    /// First and last address (canonical) of accesses, reads, writes.
+    access: Vec<(u32, u32, bool, bool)>,
+    /// The last access watched of the instruction running, and its master cycle.
+    seen: Option<(Sa1Access, u64)>,
+    /// What the SA-1 met, in order, as it caught up within an instruction of the S-CPU, which
+    /// needed it to run on ([`SysBus::catch_up_sa1`]).
+    pub passed: Vec<Sa1Hit>,
+}
+
+impl Sa1Watch {
+    /// Watch the instructions at `[first, last]` (24-bit addresses).
+    pub fn add_exec(&mut self, first: u32, last: u32) {
+        self.exec.push((canonical(first), canonical(last)));
+    }
+
+    /// Watch `[first, last]` for reads and/or writes.
+    pub fn add_access(&mut self, first: u32, last: u32, read: bool, write: bool) {
+        self.access.push((canonical(first), canonical(last), read, write));
+    }
+
+    fn executes(&self, pc: u32) -> bool {
+        let a = canonical(pc);
+        self.exec.iter().any(|&(first, last)| (first..=last).contains(&a))
+    }
+
+    /// Keep `access`, made at master cycle `clock`, if it is watched.
+    fn note(&mut self, access: Sa1Access, clock: u64) {
+        let a = canonical(access.addr);
+        let write = access.write;
+        if self.access.iter().any(|&(first, last, r, w)| (first..=last).contains(&a) && if write { w } else { r }) {
+            self.seen = Some((access, clock));
+        }
+    }
+}
+
 /// What a save state keeps of the SA-1: the chip, the IRQ it requested of the S-CPU as of its
 /// last catching up, and when it catches up next.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,14 +498,27 @@ impl Sa1 {
         }
     }
 
-    /// [`Sa1::run_until`], noting each instruction in `trace` (where the picture was is left
-    /// at 0): it runs the instructions one at a time, so that the loop that runs them is the
-    /// same with a trace and without. Up to the next instruction, it lets `run_until` do in one
-    /// go what it does before running one: idle while held, halted, stopped or waiting (until
-    /// the timer may end the wait), or reset the processor.
+    /// [`Sa1::run_until`] for a debugger, an instruction at a time, so that the loop that runs
+    /// them is the same as without one: it notes each instruction in `trace`, and meets what
+    /// `watch` watches (where the picture was is left at 0). With `stop`, it returns the
+    /// first hit, before the instruction or after the one that made the access (with
+    /// `skip_exec`, the next instruction is not one); without, it keeps them in
+    /// [`Sa1Watch::passed`] and runs on. Up to the next instruction, it lets `run_until` do
+    /// in one go what it does before running one: idle while held, halted, stopped or waiting
+    /// (until the timer may end the wait), or reset the processor.
     #[cold]
     #[inline(never)]
-    pub fn run_until_traced(&mut self, target: u64, rom: &[u8], bwram: &mut [u8], trace: &mut Vec<Sa1Step>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_until_debug(
+        &mut self,
+        target: u64,
+        rom: &[u8],
+        bwram: &mut [u8],
+        mut trace: Option<&mut Vec<Sa1Step>>,
+        mut watch: Option<&mut Sa1Watch>,
+        stop: bool,
+        mut skip_exec: bool,
+    ) -> Option<Sa1Hit> {
         while self.r.clock < target {
             let (r, cpu) = (&self.r, &self.cpu);
             // The cases of `run_until`'s loop, in its order.
@@ -441,14 +531,53 @@ impl Sa1 {
             } else if cpu.waiting && !(r.nmi_due || r.irq_line()) {
                 target.min(r.timer_next).max(r.clock + 1)
             } else {
-                // Ending a WAI, the step only idles.
-                if !cpu.waiting {
+                // An instruction, or an interrupt taken before it; ending a WAI, the step only
+                // idles.
+                if !cpu.waiting
+                    && cpu.pending.is_none()
+                    && !std::mem::take(&mut skip_exec)
+                    && let Some(w) = watch.as_deref_mut()
+                    && w.executes(cpu.pc24())
+                {
+                    let hit = Sa1Hit { cpu: cpu.clone(), access: None, clock: r.clock, v: 0, h: 0 };
+                    if stop {
+                        return Some(hit);
+                    }
+                    w.passed.push(hit);
+                }
+                if !cpu.waiting
+                    && let Some(trace) = trace.as_deref_mut()
+                {
                     let op = Decoded::decode(cpu.pc24(), cpu.m8(), cpu.x8(), |a| self.peek(a, rom, bwram));
                     trace.push(Sa1Step { cpu: cpu.clone(), op, clock: r.clock, v: 0, h: 0 });
                 }
                 r.clock + 1
             };
-            self.run_until(next, rom, bwram);
+            let Some(w) = watch.as_deref_mut().filter(|_| next == self.r.clock + 1 && !self.r.reset_due) else {
+                self.run_until(next, rom, bwram);
+                continue;
+            };
+            self.step_watched(rom, bwram, w);
+            if let Some((access, clock)) = w.seen.take() {
+                let hit = Sa1Hit { cpu: self.cpu.clone(), access: Some(access), clock, v: 0, h: 0 };
+                if stop {
+                    return Some(hit);
+                }
+                w.passed.push(hit);
+            }
+        }
+        None
+    }
+
+    /// The step that [`Sa1::run_until`] takes from where it would run an instruction (or take
+    /// an interrupt), its accesses noted in `watch`: a bus of its own, so that the loop of
+    /// `run_until` stays as it is without a watch.
+    fn step_watched(&mut self, rom: &[u8], bwram: &mut [u8], watch: &mut Sa1Watch) {
+        let (cpu, chip) = self.chip(rom, bwram);
+        let mut bus = Watched { chip, watch };
+        cpu.step(&mut bus);
+        if bus.chip.r.clock >= bus.chip.r.timer_next {
+            bus.chip.timer_matched();
         }
     }
 
@@ -1041,7 +1170,97 @@ impl cpu::Bus for Chip<'_> {
     }
 }
 
+/// The SA-1's bus with a debugger's watch, which notes its accesses (a vector's fetch as a
+/// read of its address).
+struct Watched<'a, 'w> {
+    chip: Chip<'a>,
+    watch: &'w mut Sa1Watch,
+}
+
+impl Watched<'_, '_> {
+    fn note(&mut self, clock: u64, addr: u32, value: u8, write: bool) -> u8 {
+        self.watch.note(Sa1Access { addr, value, write }, clock);
+        value
+    }
+}
+
+impl cpu::Bus for Watched<'_, '_> {
+    fn read(&mut self, addr: u32) -> u8 {
+        let clock = self.chip.r.clock;
+        let v = self.chip.read(addr);
+        self.note(clock, addr, v, false)
+    }
+
+    fn write(&mut self, addr: u32, value: u8) {
+        let clock = self.chip.r.clock;
+        self.chip.write(addr, value);
+        self.note(clock, addr, value, true);
+    }
+
+    fn idle(&mut self) {
+        self.chip.idle();
+    }
+
+    fn vector(&mut self, addr: u32) -> u8 {
+        let clock = self.chip.r.clock;
+        let v = self.chip.vector(addr);
+        self.note(clock, addr, v, false)
+    }
+
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        self.chip.interrupt()
+    }
+}
+
 // ---------------------------------------------------------------------- the S-CPU's side
+
+/// A step of the S-CPU run for [`SysBus::earliest_sa1_sync`]: it reads memory without effects
+/// and times its cycles by their speed alone, which DMA, HDMA, the DRAM's refresh and events
+/// only add to, and notes the first master cycle at which it has the SA-1 catch up: an access
+/// to the chip's registers, I-RAM or BW-RAM (a read 4 master cycles before its cycle's end, a
+/// write at the end), the fetch of a vector that the chip may supply (after it), or the cycle
+/// after a write of $420B, which starts DMA.
+struct Reach<'a> {
+    bus: &'a SysBus,
+    clock: u64,
+    first: Option<u64>,
+}
+
+impl Reach<'_> {
+    /// A cycle accessing `addr`, which has the SA-1 catch up `before` its end if it `reaches`
+    /// it.
+    fn cycle(&mut self, addr: u32, reaches: bool, before: u64) {
+        self.clock += self.bus.speed(addr);
+        if reaches {
+            self.first.get_or_insert(self.clock - before);
+        }
+    }
+}
+
+impl cpu::Bus for Reach<'_> {
+    fn read(&mut self, addr: u32) -> u8 {
+        self.cycle(addr, self.bus.reaches_sa1(addr), 4);
+        self.bus.peek(addr)
+    }
+
+    fn write(&mut self, addr: u32, _: u8) {
+        let dma = addr & 0x40_0000 == 0 && addr & 0xFFFF == 0x420B;
+        self.cycle(addr, dma || self.bus.reaches_sa1(addr), 0);
+    }
+
+    fn idle(&mut self) {
+        self.clock += FAST;
+    }
+
+    fn vector(&mut self, addr: u32) -> u8 {
+        self.cycle(addr, matches!(addr, 0xFFEA | 0xFFEB | 0xFFEE | 0xFFEF), 0);
+        self.bus.peek(addr)
+    }
+
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        None
+    }
+}
 
 impl SysBus {
     /// Run the SA-1, if the cartridge has one, up to the S-CPU's moment, and take the IRQ it
@@ -1058,31 +1277,79 @@ impl SysBus {
     /// now, or writes them, without changing anything else the game does. The S-CPU takes
     /// that IRQ at the next [`SysBus::sync_sa1`], as it would have anyway: the SA-1 runs the
     /// same instructions whether it catches up at once or in several steps, as nothing it
-    /// sees changes before that sync.
+    /// sees changes before that sync. What its watch watches it meets without stopping
+    /// ([`Sa1Watch::passed`]).
     pub fn catch_up_sa1(&mut self) {
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
         if sa1.r.clock < self.clock {
-            let (rom, bwram) = self.arena.rom_and_sram();
-            if let Some(trace) = self.sa1_trace.as_mut() {
-                let from = trace.len();
-                sa1.run_until_traced(self.clock, rom, bwram, trace);
-                self.place_sa1_trace(from);
+            if self.sa1_trace.is_some() || self.sa1_watch.is_some() {
+                self.debug_sa1(self.clock, false, false);
             } else {
+                let (rom, bwram) = self.arena.rom_and_sram();
                 sa1.run_until(self.clock, rom, bwram);
             }
         }
     }
 
-    /// Note where the picture was as the SA-1's traced instructions from the `from`th on
-    /// started.
+    /// [`SysBus::catch_up_sa1`] between two steps of the S-CPU, for a debugger with breakpoints
+    /// on the SA-1, up to master cycle `until`: the S-CPU's moment, or as far ahead of it as
+    /// the S-CPU's next step leaves the SA-1 alone ([`SysBus::earliest_sa1_sync`]). It stops
+    /// at the first hit of its watch, which it returns (with `skip_exec`, the next instruction
+    /// is not one).
+    pub fn catch_up_sa1_to_hit(&mut self, until: u64, skip_exec: bool) -> Option<Sa1Hit> {
+        let behind = self.sa1.as_deref().is_some_and(|sa1| sa1.r.clock < until);
+        if behind { self.debug_sa1(until, true, skip_exec) } else { None }
+    }
+
+    /// The master cycle at which the S-CPU's next step, by `cpu`, has the SA-1 catch up first,
+    /// at the earliest, or at which it ends: up to there, nothing the S-CPU does reaches the
+    /// SA-1, which may run that far ahead of it and then runs as it would have. The step runs
+    /// on a copy of `cpu` against memory read without effects ([`Reach`]); an event may come
+    /// first ([`SysBus::next_sa1_event`]), and where DMA or HDMA is due, the step may have it
+    /// catch up at once.
+    pub fn earliest_sa1_sync(&self, cpu: &Cpu) -> u64 {
+        if self.dma_due() {
+            return self.clock;
+        }
+        let mut reach = Reach { bus: self, clock: self.clock, first: None };
+        cpu.clone().step(&mut reach);
+        reach.first.unwrap_or(reach.clock).min(self.next_sa1_event())
+    }
+
+    /// Whether the S-CPU's access to `addr` goes to the chip's registers, I-RAM or BW-RAM,
+    /// having the SA-1 catch up.
+    fn reaches_sa1(&self, addr: u32) -> bool {
+        let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x2200..=0x23FF | 0x3000..=0x37FF);
+        system || self.sa1_place(addr).is_some()
+    }
+
+    /// [`Sa1::run_until_debug`] up to master cycle `until`, then where the picture was at what
+    /// it noted.
     #[cold]
-    fn place_sa1_trace(&mut self, from: usize) {
+    #[inline(never)]
+    fn debug_sa1(&mut self, until: u64, stop: bool, skip_exec: bool) -> Option<Sa1Hit> {
+        let sa1 = self.sa1.as_deref_mut()?;
+        let (rom, bwram) = self.arena.rom_and_sram();
+        let traced = self.sa1_trace.as_ref().map_or(0, Vec::len);
+        let passed = self.sa1_watch.as_ref().map_or(0, |w| w.passed.len());
+        let (trace, watch) = (self.sa1_trace.as_mut(), self.sa1_watch.as_deref_mut());
+        let mut hit = sa1.run_until_debug(until, rom, bwram, trace, watch, stop, skip_exec);
         if let Some(mut trace) = self.sa1_trace.take() {
-            for s in &mut trace[from..] {
+            for s in &mut trace[traced..] {
                 (s.v, s.h) = self.position(s.clock);
             }
             self.sa1_trace = Some(trace);
         }
+        if let Some(mut watch) = self.sa1_watch.take() {
+            for h in &mut watch.passed[passed..] {
+                (h.v, h.h) = self.position(h.clock);
+            }
+            self.sa1_watch = Some(watch);
+        }
+        if let Some(h) = &mut hit {
+            (h.v, h.h) = self.position(h.clock);
+        }
+        hit
     }
 
     /// Where the S-CPU's access to `addr`, which is the SA-1's, goes: BW-RAM at an offset, or

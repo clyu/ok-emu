@@ -4,7 +4,7 @@
 //! step_frame's `count`, would otherwise be dropped and the tool run with its default.
 
 pub use ok_mcp::tools::{Bytes, Num};
-use oksfc_emu::{BreakKind, EngineKind, MemSpace, Traced, ValueType};
+use oksfc_emu::{BreakKind, EngineKind, MemSpace, Processor, Traced, ValueType};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -182,15 +182,19 @@ pub struct Id {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BreakpointAdd {
-    /// exec: an instruction at the address; read/write/access: the S-CPU's and DMA's
-    /// accesses.
+    /// exec: an instruction at the address; read/write/access: the processor's accesses (the
+    /// S-CPU's DMA's too, not the SA-1's).
     pub kind: BreakKind,
     /// First address of the range, 24 bits.
     pub address: Num,
     /// Last address of the range (default: `address`).
     pub end: Option<Num>,
-    /// Stop only when this holds, e.g. `A == $10 && [$7E0300] > 5`. Registers A X Y S D DB
-    /// PB PC P E V H CYCLES, memory `[addr]`, operators `== != < <= > >= && || ! & | ^ + -`.
+    /// Whose (default cpu, the S-CPU's): sa1, of the SA-1's space, on a cartridge with one.
+    /// I-RAM at $0000-$07FF and $3000-$37FF of its banks $00-$3F and $80-$BF is one address.
+    pub processor: Option<Processor>,
+    /// Stop only when this holds, e.g. `A == $10 && [$7E0300] > 5`. The processor's registers
+    /// A X Y S D DB PB PC P E, V H CYCLES, memory `[addr]` of its space, operators
+    /// `== != < <= > >= && || ! & | ^ + -`.
     pub condition: Option<String>,
 }
 

@@ -5,7 +5,7 @@ mod common;
 
 use common::sa1_cart;
 use oksfc_core::cart::Cartridge;
-use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, Filter, MemSpace, RunOutcome, ValueType};
+use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, Filter, MemSpace, Processor, RunOutcome, ValueType};
 
 /// A console whose NMI handler counts frames at $7E:0020.
 fn emulator() -> Emulator {
@@ -151,7 +151,7 @@ fn reads_leave_the_s_smp_as_it_runs() {
 /// values.
 fn apply_freezes(emu: &mut Emulator) {
     let pc = emu.snes.cpu.pc24();
-    let next = emu.add_breakpoint(BreakKind::Exec, pc, pc, None).unwrap();
+    let next = emu.add_breakpoint(Processor::Cpu, BreakKind::Exec, pc, pc, None).unwrap();
     assert!(matches!(emu.run_frame(), RunOutcome::Break(_)), "a frame that stops at once");
     emu.remove_breakpoint(next).unwrap();
 }

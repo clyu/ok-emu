@@ -45,13 +45,23 @@ impl Snes {
     }
 
     /// Run one instruction (or take an interrupt). A processor that waits for an interrupt
-    /// (WAI) or has stopped (STP) idles up to the cycle in which the next event comes.
+    /// (WAI) or has stopped (STP) idles up to the cycle in which the next event comes
+    /// ([`Snes::idle`]).
     pub fn step(&mut self) {
+        self.idle();
+        self.cpu.step(&mut self.bus);
+    }
+
+    /// What [`Snes::step`] does first: a processor that waits for an interrupt or has stopped
+    /// idles up to the cycle in which the next event comes, if only an event can change what
+    /// it does ([`SysBus::skip_idle`]). Nothing else changes until then: a debugger has what
+    /// runs behind the S-CPU catch up to there before the step.
+    #[inline]
+    pub fn idle(&mut self) {
         let c = &self.cpu;
         if c.stopped || c.waiting && c.pending.is_none() {
             self.bus.skip_idle(c.stopped);
         }
-        self.cpu.step(&mut self.bus);
     }
 
     /// A line of a trace: the next instruction, the registers and where the picture is (the

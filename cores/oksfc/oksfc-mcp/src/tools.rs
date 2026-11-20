@@ -9,7 +9,9 @@ use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::cpu::flags;
 use oksfc_core::io::buttons;
 use oksfc_emu::machine::parse_buttons as parse_button_list;
-use oksfc_emu::{CheatEffect, Dispatched, Emulator, Filter, MemSpace, RunOutcome, Session, SessionExt, Until, views};
+use oksfc_emu::{
+    CheatEffect, Dispatched, Emulator, Filter, MemSpace, Processor, RunOutcome, Session, SessionExt, Until, views,
+};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
@@ -64,16 +66,23 @@ fn outcome_json(out: &RunOutcome) -> Value {
         RunOutcome::Stepped => json!({ "stop": "stepped" }),
         RunOutcome::Reached => json!({ "stop": "reached" }),
         RunOutcome::MovieEnd => json!({ "stop": "movie_end" }),
-        RunOutcome::Break(b) => json!({
-            "stop": "breakpoint",
-            "breakpoint": b.breakpoint,
-            "kind": b.kind,
-            "pc": hex24(b.pc),
-            "addr": b.addr.map(hex24),
-            "value": b.value.map(hex8),
-            "v": b.v,
-            "h": b.h,
-        }),
+        RunOutcome::Break(b) => {
+            let mut stop = json!({
+                "stop": "breakpoint",
+                "breakpoint": b.breakpoint,
+                "kind": b.kind,
+                "processor": b.processor,
+                "pc": hex24(b.pc),
+                "addr": b.addr.map(hex24),
+                "value": b.value.map(hex8),
+                "v": b.v,
+                "h": b.h,
+            });
+            if b.processor == Processor::Sa1 {
+                stop["ran_on"] = b.ran_on.into();
+            }
+            stop
+        }
     }
 }
 
@@ -388,11 +397,12 @@ fn watches_json(emu: &mut Emulator) -> Value {
 fn breakpoints_json(emu: &Emulator) -> Value {
     emu.debugger
         .list()
-        .iter()
-        .map(|b| {
+        .into_iter()
+        .map(|(processor, b)| {
             json!({
                 "id": b.id,
                 "kind": b.kind,
+                "processor": processor,
                 "start": hex24(b.start),
                 "end": hex24(b.end),
                 "condition": b.condition.as_ref().map(|c| c.to_string()),
@@ -647,7 +657,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ memory
 
     #[tool(
-        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that their memories read as they are now; the game runs as it would have."
+        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that their memories read as they are now (not an SA-1 with breakpoints, which stays where it stopped); the game runs as it would have."
     )]
     async fn read_memory(&self, Parameters(p): Parameters<ReadMemory>) -> ToolResult {
         self.emu(move |emu| {
@@ -661,7 +671,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that they see the bytes from now on."
+        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that they see the bytes from now on (not an SA-1 with breakpoints, which sees them from where it stopped)."
     )]
     async fn write_memory(&self, Parameters(p): Parameters<WriteMemory>) -> ToolResult {
         self.emu(move |emu| {
@@ -797,7 +807,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ debugger
 
     #[tool(
-        description = "Add a breakpoint on a range of the S-CPU's 24-bit addresses. While any breakpoint is enabled, frames run in the interpreter an instruction at a time. A read or write breakpoint (DMA's accesses too) stops after the instruction that made the access (or started the DMA); the stop's v and h are where the picture was at the access."
+        description = "Add a breakpoint on a range of the S-CPU's 24-bit addresses, or of the SA-1's (processor sa1). While any breakpoint is enabled, frames run in the interpreter an instruction at a time. A read or write breakpoint stops after the instruction that made the access (of the S-CPU, or the DMA it started); the stop's v and h are where the picture was at the access. The SA-1, which runs behind the S-CPU, runs before each instruction of the S-CPU up to where that instruction may have it catch up, and stops there; it then stays where it stopped (memory tools leave it there while it has breakpoints; get_sa1_state shows it). When it meets one as an instruction of the S-CPU has it catch up (an access to its registers or memories, DMA, its periodic catching up; a few in a hundred), that instruction needs it to run on: execution stops after the instruction, with ran_on true; pc, v, h and the registers that the condition read are where the SA-1 met the breakpoint, memory is as after the instruction."
     )]
     async fn breakpoint_add(&self, Parameters(p): Parameters<BreakpointAdd>) -> ToolResult {
         self.emu(move |emu| {
@@ -809,7 +819,8 @@ impl OksfcServer {
             if start > 0xFF_FFFF || end > 0xFF_FFFF {
                 return Err("addresses have 24 bits".into());
             }
-            let id = emu.add_breakpoint(p.kind, start, end, p.condition.as_deref()).msg()?;
+            let processor = p.processor.unwrap_or_default();
+            let id = emu.add_breakpoint(processor, p.kind, start, end, p.condition.as_deref()).msg()?;
             Ok(json!({ "id": id, "breakpoints": breakpoints_json(emu) }))
         })
         .await

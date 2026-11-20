@@ -19,7 +19,7 @@ use crate::dma::{Channel, a_bus_reachable};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
-use crate::sa1::{self, Sa1, Sa1Step};
+use crate::sa1::{self, Sa1, Sa1Step, Sa1Watch};
 use crate::watch::{BusWatch, WatchHit};
 
 /// Master cycles of an access, by region.
@@ -134,6 +134,8 @@ pub struct SysBus {
     /// The instructions that the SA-1 has run since a debugger last took them, while it
     /// traces them; `None` when it does not.
     pub sa1_trace: Option<Vec<Sa1Step>>,
+    /// What a debugger's breakpoints on the SA-1 watch for, while it has any.
+    pub sa1_watch: Option<Box<Sa1Watch>>,
     /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
     pub cart_irq: bool,
     /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
@@ -207,6 +209,7 @@ impl SysBus {
             sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
             sa1,
             sa1_trace: None,
+            sa1_watch: None,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -250,6 +253,7 @@ impl SysBus {
             // consoles without one are as before.
             sa1: _,
             sa1_trace: _,
+            sa1_watch: _,
             cart_irq: _,
             sa1_sync: _,
             frame_done: _,
@@ -380,6 +384,12 @@ impl SysBus {
     /// Master cycle of the next event: compiled code runs only up to before it.
     pub fn next_event(&self) -> u64 {
         self.next_event
+    }
+
+    /// Master cycle of the next event that may have the SA-1 catch up: its periodic catching
+    /// up, or HDMA's table loads and transfers, which may read its memories.
+    pub(crate) fn next_sa1_event(&self) -> u64 {
+        self.sa1_sync.min(self.hdma_init).min(self.hblank)
     }
 
     /// Go past the idle cycles of a processor that waits for an interrupt, or with `stopped`

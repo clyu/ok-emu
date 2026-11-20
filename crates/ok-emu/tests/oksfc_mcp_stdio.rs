@@ -210,10 +210,13 @@ fn stdio_session() {
     let out = c.json("step_frame", json!({}));
     assert_eq!(out["outcome"]["stop"], "breakpoint", "{out}");
     assert_eq!((out["outcome"]["pc"].as_str(), out["outcome"]["value"].as_str()), (Some("$009003"), Some("$04")));
+    assert_eq!(out["outcome"]["processor"], "cpu", "{out}");
     c.json("breakpoint_remove", json!({ "id": id }));
     let dis = c.text("disassemble", json!({ "count": 2 }));
     assert!(dis.starts_with(">00:9003  AD 10 42    LDA $4210"), "{dis}");
     let (err, msg) = c.call("get_trace", json!({ "enable": 10, "processors": "sa1" }));
+    assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("no SA-1")), "{msg:?}");
+    let (err, msg) = c.call("breakpoint_add", json!({ "kind": "exec", "address": "C000", "processor": "sa1" }));
     assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("no SA-1")), "{msg:?}");
 
     // Memory, a cheat, a state.
