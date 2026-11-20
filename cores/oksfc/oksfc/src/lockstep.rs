@@ -12,7 +12,6 @@ use anyhow::bail;
 use ok_api::FrameCommand;
 use ok_run::movie::MovieHeader;
 use oksfc_core::Snes;
-use oksfc_core::arena::Region;
 use oksfc_core::cart::Cartridge;
 use oksfc_core::io::buttons;
 use oksfc_emu::Emulator;
@@ -74,13 +73,7 @@ impl Console {
     }
 
     fn run_frame(&mut self, cart: &Cartridge, input: FrameInput) -> anyhow::Result<()> {
-        begin_frame(&mut self.snes, cart, input)?;
-        if input.command == FrameCommand::PowerCycle
-            && let Some(jit) = &mut self.jit
-        {
-            // A new console, whose memory is elsewhere.
-            jit.flush();
-        }
+        begin_frame(&mut self.snes, cart, input, self.jit.as_mut())?;
         match &mut self.jit {
             Some(jit) => jit.run_frame(&mut self.snes),
             None => self.snes.run_frame(),
@@ -89,17 +82,16 @@ impl Console {
     }
 }
 
-/// Perform the frame's console command and set its input, as movie playback does.
-fn begin_frame(snes: &mut Snes, cart: &Cartridge, input: FrameInput) -> anyhow::Result<()> {
+/// Perform the frame's console command and set its input, as movie playback does. A power
+/// cycle discards what `jit` compiled for the console it replaces.
+fn begin_frame(snes: &mut Snes, cart: &Cartridge, input: FrameInput, jit: Option<&mut Jit>) -> anyhow::Result<()> {
     match input.command {
         FrameCommand::None => {}
         FrameCommand::Reset => snes.reset(),
         FrameCommand::PowerCycle => {
-            // What the battery keeps stays.
-            let sram = snes.bus.arena.region(Region::Sram).to_vec();
-            *snes = Snes::new(cart, Some(snes.bus.timing.region))?;
-            if cart.header.battery {
-                snes.bus.arena.region_mut(Region::Sram).copy_from_slice(&sram);
+            snes.power_cycle(cart)?;
+            if let Some(jit) = jit {
+                jit.flush();
             }
         }
     }
@@ -284,7 +276,7 @@ fn locate_in_jit(
     let at_frame_start = || -> anyhow::Result<Snes> {
         let mut snes = Snes::new(cart, None)?;
         snes.load_state(frame_start)?;
-        begin_frame(&mut snes, cart, input.get(frame).expect("frames run so far have input"))?;
+        begin_frame(&mut snes, cart, input.get(frame).expect("frames run so far have input"), None)?;
         Ok(snes)
     };
     // From the start of the frame, with all code compiled anew: quick, and enough unless the
@@ -302,10 +294,7 @@ fn locate_in_jit(
         return Ok("the JIT without links differs from the interpreter before this frame".to_owned());
     }
     let mut jit = console.jit.take().expect("the console has a JIT");
-    begin_frame(&mut console.snes, cart, input.get(frame).expect("frames run so far have input"))?;
-    if input.get(frame).is_some_and(|i| i.command == FrameCommand::PowerCycle) {
-        jit.flush();
-    }
+    begin_frame(&mut console.snes, cart, input.get(frame).expect("frames run so far have input"), Some(&mut jit))?;
     Ok(match lockstep::run_frame_compared(&mut at_frame_start()?, &mut console.snes, &mut jit) {
         Err(detail) => format!("with the code compiled since the start of the run, {detail}"),
         Ok(()) => lockstep::NOT_FOUND.to_owned(),

@@ -39,6 +39,19 @@ impl Snes {
         self.cpu.reset(&mut self.bus);
     }
 
+    /// Switch the power off and on: the console that [`Snes::new`] builds with `cart`, of
+    /// this one's region, with the SRAM if the cartridge's battery keeps it. Its memory is
+    /// mapped elsewhere, so code compiled for this one no longer runs.
+    pub fn power_cycle(&mut self, cart: &Cartridge) -> Result<(), SnesError> {
+        let mut snes = Self::new(cart, Some(self.bus.timing.region))?;
+        if cart.header.battery {
+            let sram = crate::arena::Region::Sram;
+            snes.bus.arena.region_mut(sram).copy_from_slice(self.bus.arena.region(sram));
+        }
+        *self = snes;
+        Ok(())
+    }
+
     /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
     pub fn set_pads(&mut self, pads: [u16; 2]) {
         self.bus.pads = pads;

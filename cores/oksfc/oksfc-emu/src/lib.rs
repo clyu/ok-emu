@@ -132,7 +132,6 @@ pub struct Emulator {
     sa1_stays: bool,
     /// What a power cycle builds the console from again.
     cart: Cartridge,
-    region: Option<Region>,
     /// What the master and S-SMP cycles emulated since the emulator was built exceed the
     /// console's clocks by, wrapping: power cycles set the clocks back to 0, state loads to
     /// the state's.
@@ -152,7 +151,6 @@ impl Emulator {
             checked: None,
             sa1_stays: false,
             cart,
-            region: config.region,
             clock_offsets: [0; 2],
         })
     }
@@ -670,11 +668,8 @@ impl Emulator {
 
     /// Switch the console off and on: everything starts over but what the battery keeps.
     pub fn power_cycle(&mut self) -> Result<(), EmuError> {
-        let battery = self.battery();
-        let snes = Snes::new(&self.cart, self.region)?;
-        self.keep_cycles_run(|emu| emu.snes = snes);
+        self.keep_cycles_run(|emu| emu.snes.power_cycle(&emu.cart))?;
         self.sa1_moved();
-        self.load_battery(&battery);
         self.sync_sa1_trace();
         self.sync_watch()?;
         self.sync_cheats()
