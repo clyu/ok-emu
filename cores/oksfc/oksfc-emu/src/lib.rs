@@ -2,7 +2,10 @@
 //! console and the engine that runs its S-CPU, powers it on again with its cartridge, and
 //! adds a debugger ([`debug`]), the reading, writing, searching and watching of its memories
 //! ([`memory`]) and cheats ([`cheat`]). While breakpoints or a trace are on, frames run an
-//! instruction at a time in the interpreter; otherwise on the engine at full speed.
+//! instruction at a time in the interpreter; otherwise on the engine at full speed. While the
+//! SA-1 is traced, it catches up with the S-CPU before each instruction (without taking its
+//! IRQ, which leaves the game as it runs: [`oksfc_core::bus::SysBus::catch_up_sa1`]), so that
+//! the trace has the instructions of the two in the order in which they started.
 
 pub mod cheat;
 pub mod debug;
@@ -22,7 +25,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 pub use cheat::{Cheat, CheatEffect};
-pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger};
+pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger, Traced};
 pub use engine::{Engine, EngineKind};
 pub use machine::{SnesShared, Stop};
 pub use memory::{MemSearch, MemSpace, Space, Watch};
@@ -169,17 +172,30 @@ impl Emulator {
     }
 
     /// Run an instruction at a time, checking breakpoints, until the frame's picture is done
-    /// or `limit` instructions have run.
+    /// or `limit` instructions have run. While the SA-1 is traced, it catches up before each
+    /// instruction and at the end ([`Self::trace_sa1`]).
     fn run_debug(&mut self, limit: Option<u64>) -> RunOutcome {
+        let sa1 = self.debugger.traced().is_some_and(Traced::sa1);
+        let out = self.run_instructions(limit, sa1);
+        if sa1 {
+            self.trace_sa1();
+        }
+        out
+    }
+
+    fn run_instructions(&mut self, limit: Option<u64>, trace_sa1: bool) -> RunOutcome {
         self.snes.bus.frame_done = false;
+        let trace_cpu = self.debugger.traced().is_some_and(Traced::cpu);
         let mut done = 0u64;
         loop {
             if let Some(b) = self.debugger.check_exec(&self.snes) {
                 return RunOutcome::Break(b);
             }
-            if self.debugger.tracing() {
-                let line = self.snes.trace_line();
-                self.debugger.record(line);
+            if trace_sa1 {
+                self.trace_sa1();
+            }
+            if trace_cpu {
+                self.debugger.record(&self.snes);
             }
             self.snes.step();
             done += 1;
@@ -196,6 +212,34 @@ impl Emulator {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Trace the last `capacity` instructions of the processors `traced` names (0: none).
+    pub fn set_trace(&mut self, capacity: usize, traced: Traced) -> Result<(), EmuError> {
+        if capacity > 0 && traced.sa1() && self.snes.bus.sa1.is_none() {
+            return Err(EmuError::Invalid("the cartridge has no SA-1".into()));
+        }
+        self.debugger.set_trace(capacity, traced);
+        self.sync_sa1_trace();
+        Ok(())
+    }
+
+    /// Have the SA-1 note its instructions while the debugger traces them.
+    fn sync_sa1_trace(&mut self) {
+        let on = self.debugger.traced().is_some_and(Traced::sa1);
+        if on != self.snes.bus.sa1_trace.is_some() {
+            self.snes.bus.sa1_trace = on.then(Vec::new);
+        }
+    }
+
+    /// Have the SA-1 catch up with the S-CPU, without taking its IRQ ([`Self::catch_up`]),
+    /// and move the instructions it noted to the trace: those that started before the S-CPU's
+    /// next instruction come before it.
+    fn trace_sa1(&mut self) {
+        self.snes.bus.catch_up_sa1();
+        if let Some(steps) = self.snes.bus.sa1_trace.as_mut() {
+            self.debugger.record_sa1(steps.drain(..));
         }
     }
 
@@ -416,6 +460,7 @@ impl Emulator {
         let battery = self.battery();
         self.snes = Snes::new(&self.cart, self.region)?;
         self.load_battery(&battery);
+        self.sync_sa1_trace();
         self.sync_watch()?;
         self.sync_cheats()
     }

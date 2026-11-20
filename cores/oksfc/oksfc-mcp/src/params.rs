@@ -4,7 +4,7 @@
 //! step_frame's `count`, would otherwise be dropped and the tool run with its default.
 
 pub use ok_mcp::tools::{Bytes, Num};
-use oksfc_emu::{BreakKind, EngineKind, MemSpace, ValueType};
+use oksfc_emu::{BreakKind, EngineKind, MemSpace, Traced, ValueType};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -202,6 +202,10 @@ pub struct Trace {
     /// Start tracing the last N instructions (0 stops). Tracing runs the interpreter an
     /// instruction at a time, which is slower.
     pub enable: Option<usize>,
+    /// With enable: whose instructions to trace (default cpu, the S-CPU's). While the SA-1's
+    /// are traced, each line starts with the processor's name, cpu or sa1, and the SA-1's V
+    /// and H are where the picture was as its instruction started (it runs behind the S-CPU).
+    pub processors: Option<Traced>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

@@ -100,6 +100,36 @@ fn waiting_and_stopped_processors_skip_to_the_next_event() {
     assert_eq!(skipping.bus.peek(0x7E_0000), 4, "NMIs taken");
 }
 
+/// The position in the picture of a master cycle near the S-CPU's, in lines before or after
+/// its own, of this frame or the one before.
+#[test]
+fn positions_of_master_cycles_near_the_s_cpus() {
+    let mut snes = native(&[0x80, 0xFE], &[], &[]);
+    while snes.bus.v != 3 {
+        snes.step();
+    }
+    let b = &snes.bus;
+    assert_eq!(b.position(b.clock), (3, b.hcycle()));
+    assert_eq!(b.position(b.line_start - 1), (2, 1363));
+    assert_eq!(b.position(b.line_start - 1364 - 10), (1, 1354));
+    assert_eq!(b.position(b.line_start + 1364 + 5), (4, 5));
+    while snes.bus.v != 0 {
+        snes.step();
+    }
+    let b = &snes.bus;
+    assert_eq!(b.position(b.line_start - 1), (261, 1363), "the last line of the frame before");
+    assert_eq!(b.position(b.line_start - 22 * 1364), (240, 0));
+    // The next frame: line 240 of this one, whose field bit is set, is 4 master cycles short.
+    while snes.bus.v == 0 {
+        snes.step();
+    }
+    while snes.bus.v != 0 {
+        snes.step();
+    }
+    let b = &snes.bus;
+    assert_eq!(b.position(b.line_start - 22 * 1364), (239, 1360));
+}
+
 /// A trace line names the instruction about to run and the registers.
 #[test]
 fn trace_lines_show_the_next_instruction() {

@@ -19,7 +19,7 @@ use crate::dma::{Channel, a_bus_reachable};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
-use crate::sa1::{self, Sa1};
+use crate::sa1::{self, Sa1, Sa1Step};
 use crate::watch::{BusWatch, WatchHit};
 
 /// Master cycles of an access, by region.
@@ -131,6 +131,9 @@ pub struct SysBus {
     pub(crate) rom_patches: Vec<RomPatch>,
     /// The SA-1, on a cartridge that has one.
     pub sa1: Option<Box<Sa1>>,
+    /// The instructions that the SA-1 has run since a debugger last took them, while it
+    /// traces them; `None` when it does not.
+    pub sa1_trace: Option<Vec<Sa1Step>>,
     /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
     pub cart_irq: bool,
     /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
@@ -203,6 +206,7 @@ impl SysBus {
             rom_patches: Vec::new(),
             sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
             sa1,
+            sa1_trace: None,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -245,6 +249,7 @@ impl SysBus {
             // The SA-1's own state keeps these ([`SysBus::sa1_state`]), so that the states of
             // consoles without one are as before.
             sa1: _,
+            sa1_trace: _,
             cart_irq: _,
             sa1_sync: _,
             frame_done: _,
@@ -410,6 +415,31 @@ impl SysBus {
     /// Master cycles since the line started.
     pub fn hcycle(&self) -> u64 {
         self.clock - self.line_start
+    }
+
+    /// Where the picture is at master cycle `t`, in this line or one near it: the line, and
+    /// the master cycle in it. For what runs behind the S-CPU or a little past it; lines of
+    /// another frame are taken to be interlaced as this one is.
+    pub fn position(&self, t: u64) -> (u16, u64) {
+        let (mut v, mut start, mut cycles, mut field) = (self.v, self.line_start, self.line_cycles, self.field);
+        let interlace = self.interlace;
+        while t >= start + cycles {
+            start += cycles;
+            v += 1;
+            if v == self.timing.lines(interlace, field) {
+                (v, field) = (0, !field);
+            }
+            cycles = self.timing.line_cycles(v, interlace, field);
+        }
+        while t < start {
+            if v == 0 {
+                field = !field;
+                v = self.timing.lines(interlace, field);
+            }
+            v -= 1;
+            start = start.saturating_sub(self.timing.line_cycles(v, interlace, field));
+        }
+        (v, t - start)
     }
 
     /// Master cycles that an access to `addr` takes.

@@ -21,9 +21,10 @@
 //! of the end of an instruction, [`SysBus::cart_irq`]). Until it catches up, nothing changes
 //! what it sees, so it runs whole instructions, the last ending at most an instruction past
 //! the S-CPU's moment. A debugger that reads its memories catches it up without taking its
-//! IRQ ([`SysBus::catch_up_sa1`]). Compiled code and the interpreter of the S-CPU meet it at
-//! the same cycles: its accesses go the slow way, which the interpreter takes, and events come
-//! at the same cycles in both. A save state keeps the SA-1's state after the console's
+//! IRQ ([`SysBus::catch_up_sa1`]); one that traces it has it note each instruction it runs
+//! in [`SysBus::sa1_trace`]. Compiled code and the interpreter of the S-CPU meet it at the
+//! same cycles: its accesses go the slow way, which the interpreter takes, and events come at
+//! the same cycles in both. A save state keeps the SA-1's state after the console's
 //! ([`Sa1State`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
@@ -45,6 +46,7 @@ use crate::arena::{PAGE_SHIFT, PAGE_SIZE, PAGES, Region};
 use crate::bus::SysBus;
 use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
 use crate::clock::LINE_CYCLES;
+use crate::cpu::disasm::Decoded;
 use crate::cpu::{self, Cpu, Interrupt};
 use crate::savestate::bytes;
 
@@ -317,6 +319,22 @@ impl Regs {
     }
 }
 
+/// An instruction of the SA-1 as it was about to run, for a debugger's trace
+/// ([`SysBus::sa1_trace`]); or an interrupt it was about to take, before the instruction at
+/// its program counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sa1Step {
+    /// The processor's registers before it.
+    pub cpu: Cpu,
+    /// The instruction at the program counter.
+    pub op: Decoded,
+    /// The master cycle since power-on at which it started, and where the picture was then:
+    /// the line, and the master cycle in it.
+    pub clock: u64,
+    pub v: u16,
+    pub h: u64,
+}
+
 /// What a save state keeps of the SA-1: the chip, the IRQ it requested of the S-CPU as of its
 /// last catching up, and when it catches up next.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +418,37 @@ impl Sa1 {
             if chip.r.clock >= chip.r.timer_next {
                 chip.timer_matched();
             }
+        }
+    }
+
+    /// [`Sa1::run_until`], noting each instruction in `trace` (where the picture was is left
+    /// at 0): it runs the instructions one at a time, so that the loop that runs them is the
+    /// same with a trace and without. Up to the next instruction, it lets `run_until` do in one
+    /// go what it does before running one: idle while held, halted, stopped or waiting (until
+    /// the timer may end the wait), or reset the processor.
+    #[cold]
+    #[inline(never)]
+    pub fn run_until_traced(&mut self, target: u64, rom: &[u8], bwram: &mut [u8], trace: &mut Vec<Sa1Step>) {
+        while self.r.clock < target {
+            let (r, cpu) = (&self.r, &self.cpu);
+            // The cases of `run_until`'s loop, in its order.
+            let next = if r.held || r.waiting {
+                target
+            } else if r.reset_due {
+                r.clock + 1
+            } else if cpu.stopped {
+                target
+            } else if cpu.waiting && !(r.nmi_due || r.irq_line()) {
+                target.min(r.timer_next).max(r.clock + 1)
+            } else {
+                // Ending a WAI, the step only idles.
+                if !cpu.waiting {
+                    let op = Decoded::decode(cpu.pc24(), cpu.m8(), cpu.x8(), |a| self.peek(a, rom, bwram));
+                    trace.push(Sa1Step { cpu: cpu.clone(), op, clock: r.clock, v: 0, h: 0 });
+                }
+                r.clock + 1
+            };
+            self.run_until(next, rom, bwram);
         }
     }
 
@@ -1014,7 +1063,25 @@ impl SysBus {
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
         if sa1.r.clock < self.clock {
             let (rom, bwram) = self.arena.rom_and_sram();
-            sa1.run_until(self.clock, rom, bwram);
+            if let Some(trace) = self.sa1_trace.as_mut() {
+                let from = trace.len();
+                sa1.run_until_traced(self.clock, rom, bwram, trace);
+                self.place_sa1_trace(from);
+            } else {
+                sa1.run_until(self.clock, rom, bwram);
+            }
+        }
+    }
+
+    /// Note where the picture was as the SA-1's traced instructions from the `from`th on
+    /// started.
+    #[cold]
+    fn place_sa1_trace(&mut self, from: usize) {
+        if let Some(mut trace) = self.sa1_trace.take() {
+            for s in &mut trace[from..] {
+                (s.v, s.h) = self.position(s.clock);
+            }
+            self.sa1_trace = Some(trace);
         }
     }
 

@@ -832,12 +832,14 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "Instruction trace: per instruction its address, bytes and text, the registers, and the line (V) and master cycle in it (H). Pass enable=N to start recording the last N instructions, enable=0 to stop."
+        description = "Instruction trace: per instruction its address, bytes and text, the registers, and the line (V) and master cycle in it (H). Pass enable=N to start recording the last N instructions, enable=0 to stop; with processors, of the SA-1 or of both processors interleaved."
     )]
     async fn get_trace(&self, Parameters(p): Parameters<Trace>) -> ToolResult {
         self.emu(move |emu| {
-            if let Some(n) = p.enable {
-                emu.debugger.set_trace(n.min(1_000_000));
+            match (p.enable, p.processors) {
+                (Some(n), traced) => emu.set_trace(n.min(1_000_000), traced.unwrap_or_default()).msg()?,
+                (None, Some(_)) => return Err("processors goes with enable".into()),
+                (None, None) => {}
             }
             if !emu.debugger.tracing() {
                 return Ok(Value::String("tracing is off; call get_trace with enable=N to start".into()));

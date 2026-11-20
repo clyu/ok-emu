@@ -213,6 +213,8 @@ fn stdio_session() {
     c.json("breakpoint_remove", json!({ "id": id }));
     let dis = c.text("disassemble", json!({ "count": 2 }));
     assert!(dis.starts_with(">00:9003  AD 10 42    LDA $4210"), "{dis}");
+    let (err, msg) = c.call("get_trace", json!({ "enable": 10, "processors": "sa1" }));
+    assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("no SA-1")), "{msg:?}");
 
     // Memory, a cheat, a state.
     c.text("write_memory", json!({ "space": "wram", "address": "20", "data": "10" }));
