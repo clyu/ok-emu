@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ok-api.workspace = true
 ok-mcp.workspace = true
 ok-run.workspace = true
 okfc-core.workspace = true

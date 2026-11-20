@@ -1215,6 +1215,7 @@ name = "okfc-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ok-api",
  "ok-mcp",
  "ok-run",
  "okfc-core",

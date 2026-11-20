@@ -177,6 +177,7 @@ fn stdio_session() {
         "cheat_list",
         "cheat_remove",
         "cheat_toggle",
+        "get_counters",
         "jit_stats",
         "jit_block_info",
         "jit_flush",
@@ -201,6 +202,21 @@ fn stdio_session() {
     let frames = c.json("step_frame", json!({ "count": 20 }));
     assert_eq!(frames["frames_run"], 20);
     assert_eq!(frames["frame"], 20);
+
+    // Counters: the difference of two calls is the work in between.
+    let before = c.json("get_counters", json!({}));
+    c.json("step_frame", json!({}));
+    let after = c.json("get_counters", json!({}));
+    let delta = |name: &str| after["counts"][name].as_u64().unwrap() - before["counts"][name].as_u64().unwrap();
+    // About a frame: step_frame stops between instructions, and an OAM DMA takes 513 cycles.
+    assert!((29_780 - 600..=29_781 + 600).contains(&delta("cycles")), "{before}\n{after}");
+    assert_eq!(after["frame"], 21);
+    if after["counters_kept"] == true {
+        assert!(delta("catch_ups") > 0, "{before}\n{after}");
+    } else {
+        assert!(after["counts"].get("catch_ups").is_none(), "{after}");
+        assert!(after["note"].is_string(), "{after}");
+    }
 
     // Memory: hex strings and decimal numbers both work as addresses.
     c.text("write_memory", json!({ "address": "$0300", "data": "DE AD BE EF" }));

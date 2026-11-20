@@ -2,11 +2,13 @@
 
 use std::fmt::Write as _;
 
+use ok_api::Work as _;
 use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use okfc_core::apu::namco163::Mixing;
 use okfc_core::apu::vrc7::Operator;
 use okfc_core::arena::Access;
 use okfc_core::cart::Mirroring;
+use okfc_core::counters;
 use okfc_core::input::buttons;
 use okfc_core::mapper::eeprom::Eeprom;
 use okfc_core::mapper::fme7::{self, LowWindow};
@@ -19,6 +21,7 @@ use okfc_core::mapper::vrc3;
 use okfc_core::mapper::vrc4::SerialInput;
 use okfc_core::mapper::{Mapper, Mmc5, Nametable, PpuPage};
 use okfc_emu::views::{self, Image};
+use okfc_emu::work::Work;
 use okfc_emu::{CheatEffect, Emulator, Filter, MemSpace, RunOutcome, Session, SessionExt, Until};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -1494,6 +1497,32 @@ impl OkfcServer {
             let list: Value = emu.cheats().iter().map(cheat_json).collect();
             s.save_cheats().msg()?;
             Ok(list)
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ counters
+
+    #[tool(
+        description = "The counts of the work emulation took that `ok-emu bench` reports, added up since the ROM was loaded and named as the columns of bench's --frame-log (documented in okfc-core's counters.rs and okfc-jit's JitStats): CPU cycles, the PPU's catch-ups and the paths of its dots, $2002 and A12 IRQ forecasts, PPU register and board accesses, fastmem remaps, the JIT's. Subtract two calls for the work in between, such as a step_frame, but not across a load_state, which sets the cycles back, or a hard reset, which also zeroes the PPU's counts. Builds without counters (counters_kept false: release builds without --features counters) keep only the cycles, the remaps and the JIT's counts but its cycles."
+    )]
+    async fn get_counters(&self) -> ToolResult {
+        self.emu(|emu| {
+            let counts: serde_json::Map<String, Value> =
+                Work::of(emu).fields().into_iter().map(|(name, count)| (name.to_owned(), count.into())).collect();
+            let mut out = json!({
+                "frame": emu.nes.bus.ppu.frame,
+                "engine": emu.engine().name(),
+                "counters_kept": counters::ENABLED,
+                "counts": counts,
+            });
+            if !counters::ENABLED {
+                out["note"] = "this build keeps no counts of the PPU and the bus but remaps, nor the JIT's cycles: \
+                               a dev build (`cargo build`, target/debug/ok-emu) or one with `--features counters` \
+                               keeps them"
+                    .into();
+            }
+            Ok(out)
         })
         .await
     }
