@@ -3,7 +3,8 @@
 //! The cartridge and how it maps onto the S-CPU's bus ([`cart`]), the 65816 ([`cpu`]), the
 //! bus with its timing ([`bus`], [`clock`]) and the fastmem arena that the JIT shares
 //! ([`arena`]), the S-SMP ([`smp`], [`apu`]) and the S-DSP ([`dsp`]), the S-CPU's registers ([`io`]) and DMA
-//! ([`dma`]), the PPU ([`ppu`]), the SA-1 on cartridges that have one ([`sa1`]), the console
+//! ([`dma`]), the PPU ([`ppu`]), the SA-1 on cartridges that have one ([`sa1`]), the NEC µPD77C25 of the DSP-1 cartridges
+//! ([`upd77c25`]), the console
 //! ([`system`]), its save states ([`savestate`]), the accesses a debugger watches ([`watch`]),
 //! the bytes of ROM that cheats change ([`patch`]) and the counts of the work behind emulation
 //! ([`counters`]).
@@ -24,6 +25,7 @@ pub mod sa1;
 pub mod savestate;
 pub mod smp;
 pub mod system;
+pub mod upd77c25;
 pub mod watch;
 
 pub use system::{Snes, SnesError};
