@@ -3,6 +3,7 @@
 
 use ok_api::Work as _;
 use oksfc_core::cart::Cartridge;
+use oksfc_core::counters;
 use oksfc_emu::work::Work;
 use oksfc_emu::{Config, Emulator, EngineKind};
 
@@ -45,8 +46,13 @@ fn power_cycles_and_state_loads_set_no_count_back() {
             let work = frame_after(&mut emu, change);
             // A frame from power-on ends at the first vblank, before a whole frame's cycles.
             assert!(work.cycles() > 200_000 && work.cycles() <= usual.cycles(), "{engine:?}, {what}: {work:?}");
-            let smp_cycles = work.fields().into_iter().find(|f| f.0 == "smp_cycles").unwrap().1;
-            assert!(smp_cycles > 10_000, "{engine:?}, {what}: {work:?}");
+            let field = |work: &Work, name| work.fields().into_iter().find(|f| f.0 == name).map(|f| f.1);
+            assert!(field(&work, "smp_cycles").unwrap() > 10_000, "{engine:?}, {what}: {work:?}");
+            // The PPU's counts, in builds that keep them: lines 1-224, in forced blank.
+            if counters::ENABLED {
+                assert_eq!(field(&work, "lines"), Some(224), "{engine:?}, {what}: {work:?}");
+                assert_eq!(field(&work, "blank_draws"), field(&usual, "blank_draws"), "{engine:?}, {what}");
+            }
         }
     }
 }

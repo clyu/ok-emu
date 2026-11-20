@@ -143,7 +143,9 @@ impl Snes {
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
         b.arena.region_mut(Region::Sram).copy_from_slice(&state.sram);
         b.apu = state.apu;
+        crate::count!(let counters = b.ppu.counters);
         b.ppu = state.ppu;
+        crate::count!(b.ppu.counters = counters);
         if let Some(sa1) = sa1 {
             b.restore_sa1(sa1).map_err(|_| SaveStateError::Layout("the SA-1's ROM cannot be mapped"))?;
         }

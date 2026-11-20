@@ -4,14 +4,16 @@
 //! bus with its timing ([`bus`], [`clock`]) and the fastmem arena that the JIT shares
 //! ([`arena`]), the S-SMP ([`smp`], [`apu`]) and the S-DSP ([`dsp`]), the S-CPU's registers ([`io`]) and DMA
 //! ([`dma`]), the PPU ([`ppu`]), the SA-1 on cartridges that have one ([`sa1`]), the console
-//! ([`system`]), its save states ([`savestate`]), the accesses a debugger watches ([`watch`])
-//! and the bytes of ROM that cheats change ([`patch`]).
+//! ([`system`]), its save states ([`savestate`]), the accesses a debugger watches ([`watch`]),
+//! the bytes of ROM that cheats change ([`patch`]) and the counts of the work behind emulation
+//! ([`counters`]).
 
 pub mod apu;
 pub mod arena;
 pub mod bus;
 pub mod cart;
 pub mod clock;
+pub mod counters;
 pub mod cpu;
 pub mod dma;
 pub mod dsp;

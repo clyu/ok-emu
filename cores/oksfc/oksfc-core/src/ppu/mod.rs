@@ -9,6 +9,9 @@ pub mod render;
 use serde::{Deserialize, Serialize};
 
 use crate::clock::LINE_CYCLES;
+use crate::counters::PpuCounters;
+#[cfg(any(feature = "counters", debug_assertions))]
+use crate::counters::Uncompared;
 use crate::savestate::{bytes, words};
 
 /// Width and lines of the picture: 256 dots, lines 0-239 (line 0 is never drawn).
@@ -136,6 +139,11 @@ pub struct Ppu {
     /// The sprites on each line, as OAM places them ([`render::SpriteLines`]).
     #[serde(skip)]
     sprite_lines: Box<render::SpriteLines>,
+    /// What the PPU did since the emulator was built, in builds that keep counters (kept
+    /// across state loads and power cycles).
+    #[cfg(any(feature = "counters", debug_assertions))]
+    #[serde(skip)]
+    pub counters: Uncompared<PpuCounters>,
 }
 
 impl Ppu {
@@ -178,7 +186,19 @@ impl Ppu {
             frame_width: WIDTH,
             frame_height: HEIGHT,
             sprite_lines: Box::default(),
+            #[cfg(any(feature = "counters", debug_assertions))]
+            counters: Uncompared::default(),
         }
+    }
+
+    /// What the PPU did since the emulator was built, all 0 in builds that keep no counters
+    /// ([`crate::counters::ENABLED`]).
+    pub fn counters(&self) -> PpuCounters {
+        #[cfg(any(feature = "counters", debug_assertions))]
+        let counters = *self.counters;
+        #[cfg(not(any(feature = "counters", debug_assertions)))]
+        let counters = PpuCounters::default();
+        counters
     }
 
     pub fn forced_blank(&self) -> bool {

@@ -41,13 +41,15 @@ impl Snes {
 
     /// Switch the power off and on: the console that [`Snes::new`] builds with `cart`, of
     /// this one's region, with the SRAM if the cartridge's battery keeps it. Its memory is
-    /// mapped elsewhere, so code compiled for this one no longer runs.
+    /// mapped elsewhere, so code compiled for this one no longer runs. The counts of the
+    /// PPU's work ([`crate::counters`]) go on.
     pub fn power_cycle(&mut self, cart: &Cartridge) -> Result<(), SnesError> {
         let mut snes = Self::new(cart, Some(self.bus.timing.region))?;
         if cart.header.battery {
             let sram = crate::arena::Region::Sram;
             snes.bus.arena.region_mut(sram).copy_from_slice(self.bus.arena.region(sram));
         }
+        crate::count!(snes.bus.ppu.counters = self.bus.ppu.counters);
         *self = snes;
         Ok(())
     }

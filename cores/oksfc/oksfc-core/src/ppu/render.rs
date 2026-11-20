@@ -141,13 +141,17 @@ impl Ppu {
             return;
         }
         self.drawn = to as u16;
+        crate::count!(if to == WIDTH { self.counters.lines += 1 } else { self.counters.line_parts += 1 });
         if self.forced_blank() {
+            crate::count!(self.counters.blank_draws += 1);
             self.put_dots(v, from..to, false, &[0; WIDTH], &[0; WIDTH]);
             return;
         }
         let mode = self.r.bgmode & 7;
         let true_hires = mode == 5 || mode == 6;
         let hires = true_hires || self.r.setini & 0x08 != 0;
+        crate::count!(*self.counters.mode_draws(mode) += 1);
+        crate::count!(self.counters.hires_draws += u64::from(hires));
         let order = match mode {
             0 => &MODE0,
             1 if self.r.bgmode & 0x08 != 0 => &MODE1_BG3,
@@ -168,6 +172,8 @@ impl Ppu {
             Some(mask) if on & 1 << layer != 0 => mask,
             _ => &[false; WIDTH],
         };
+        // The layers drawn, whose window masks a screen may look at.
+        crate::count!(let mut drawn = 0u8);
         let mut line = [0u32; LINE_STRIDE];
         for bg in 0..4 {
             // Mode 7's BG1, and with EXTBG its BG2.
@@ -180,6 +186,8 @@ impl Ppu {
             if (tm | ts) & 1 << bg == 0 {
                 continue;
             }
+            crate::count!(drawn |= 1 << bg);
+            crate::count!(self.counters.bg_lines += 1);
             let direct = bpp == 8 && self.r.cgwsel & 1 != 0;
             // Mosaic: the BG's line of the first line of the block, its first dot's colour
             // over the block (`size` dots of the BG's line: of 256, or of 512 in hi-res), blocks
@@ -229,6 +237,7 @@ impl Ppu {
             }
         }
         if (tm | ts) & 0x10 != 0 {
+            crate::count!(drawn |= 0x10);
             let mut obj = [Dot(0); WIDTH];
             self.draw_sprites(v, order.obj, &mut obj);
             if tm & 0x10 != 0 {
@@ -242,12 +251,20 @@ impl Ppu {
         let inside = masks[COLOUR_WINDOW].unwrap_or([false; WIDTH]);
         let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
         let subtract = self.r.cgadsub & 0x80 != 0;
+        // A layer's mask is looked at where a screen draws the layer with its window; the
+        // colour window's, where clipping or colour math depends on it.
+        crate::count!(
+            let looked_at = drawn & (tm & self.r.tmw | ts & self.r.tsw)
+                | u8::from(matches!(clip, 1 | 2) || (math && matches!(no_math, 1 | 2))) << COLOUR_WINDOW
+        );
+        crate::count!(self.count_windows(&masks, looked_at));
         // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
         let colour0 = self.cgram[0];
         let sub_dot = |x: usize| if sub[x].layer() == BACKDROP { colour0 } else { sub[x].colour() };
         let mut main_out = [0u16; WIDTH];
         let mut sub_out = [0u16; WIDTH];
         if clip != 0 || math {
+            crate::count!(self.counters.math_draws += 1);
             // What colour math does to a main screen dot depends on its layer, whether the
             // colour window covers it and whether the sub screen has nothing there: worked out
             // for each of these before the line's dots.
@@ -317,9 +334,21 @@ impl Ppu {
             put_span(out, span, wide, hires, main, sub, |c| c & 0x7FFF);
         } else {
             put_span(out, span, wide, hires, main, sub, |c| apply_brightness(c, brightness));
+            crate::count!(self.counters.dim_draws += 1);
         }
         self.line_hires[row] = wide;
         self.frame_hires |= wide;
+    }
+
+    /// Count the window masks of a draw, of which a screen, clipping or colour math looks at
+    /// those of the layers in `looked_at` (bits 0-5).
+    #[cfg(any(feature = "counters", debug_assertions))]
+    fn count_windows(&mut self, masks: &[Option<[bool; WIDTH]>; 6], looked_at: u8) {
+        let worked_out = (0..6).filter(|&layer| masks[layer].is_some()).fold(0u8, |set, layer| set | 1 << layer);
+        let c = &mut self.counters;
+        c.window_draws += u64::from(worked_out != 0);
+        c.window_masks += u64::from(worked_out.count_ones());
+        c.unused_masks += u64::from((worked_out & !looked_at).count_ones());
     }
 
     /// The frame ends as vblank starts at line `vblank`: its picture, from the lines drawn
@@ -356,7 +385,7 @@ impl Ppu {
     /// index `palette` on (or `direct` colour), 512 dots wide for the hi-res modes. Modes 2,
     /// 4 and 6 take each column's scroll from BG3's tilemap (offset-per-tile).
     #[allow(clippy::too_many_arguments)]
-    fn bg_line(&self, bg: usize, bpp: u16, palette: u16, direct: bool, hires: bool, v: u16, line: &mut [u32]) {
+    fn bg_line(&mut self, bg: usize, bpp: u16, palette: u16, direct: bool, hires: bool, v: u16, line: &mut [u32]) {
         let mode = self.r.bgmode & 7;
         let (hofs, vofs) = (self.r.hofs[bg], self.r.vofs[bg]);
         let colours = self.colour_table(bpp);
@@ -499,7 +528,7 @@ impl Ppu {
     /// of `colours`, the [`Self::colour_table`] of `bpp`, unless `direct`.
     #[allow(clippy::too_many_arguments)]
     fn bg_span(
-        &self,
+        &mut self,
         bg: usize,
         bpp: u16,
         palette: u16,
@@ -526,6 +555,11 @@ impl Ppu {
             v.wrapping_add(vofs)
         } & 0x3FF;
         let h = if hires { u32::from(hofs) * 2 } else { u32::from(hofs) };
+        // A sliver for each run of 8 dots of the BG that the span reaches into.
+        crate::count!(
+            self.counters.bg_slivers +=
+                u64::from(((span.end as u32 + h).saturating_sub(1) >> 3) + 1 - ((span.start as u32 + h) >> 3))
+        );
         let ty = y >> y_shift;
         let tile_words = bpp * 4;
         let mut x = span.start;
@@ -620,6 +654,7 @@ impl Ppu {
         let form = self.r.obsel >> 5 | u8::from(obj_interlace) << 3;
         if self.sprite_lines.form != form || self.sprite_lines.oam != *self.oam {
             self.sprite_lines.make(&self.oam, form);
+            crate::count!(self.counters.sprite_layouts += 1);
         }
         // The sprites on the line, a bit each, from the first.
         let mut on = self.sprite_lines.lines[usize::from(v)].rotate_right(first as u32);
@@ -634,6 +669,8 @@ impl Ppu {
             on &= on - 1;
             n += 1;
         }
+        crate::count!(self.counters.obj_draws += 1);
+        crate::count!(self.counters.sprites += n as u64);
         let base = u16::from(self.r.obsel & 7) << 13;
         let gap = (u16::from(self.r.obsel >> 3 & 3) + 1) << 12;
         let mut tiles = 0;
@@ -680,6 +717,7 @@ impl Ppu {
                 }
             }
         }
+        crate::count!(self.counters.obj_slivers += tiles as u64);
     }
 }
 
@@ -1556,5 +1594,56 @@ mod tests {
         p.r.inidisp = 0x8F;
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 0);
+    }
+
+    #[cfg(any(feature = "counters", debug_assertions))]
+    #[test]
+    fn counters_count_each_draw_and_what_it_works_out() {
+        let mut p = striped();
+        p.r.hofs[0] = 3;
+        // Line 1 in two draws: up to a register written at dot 100, then the rest; asked
+        // again for dots drawn already, no draw.
+        p.render_until(1, 100);
+        p.render_until(1, 100);
+        p.render_line(1);
+        p.r.setini = 0x08;
+        p.render_line(2);
+        p.r.inidisp = 0x87;
+        p.render_line(3);
+        let c = *p.counters;
+        assert_eq!((c.lines, c.line_parts, c.blank_draws, c.mode1_draws, c.hires_draws), (3, 1, 1, 3, 1), "{c:?}");
+        assert_eq!((c.dim_draws, c.math_draws, c.window_draws, c.obj_draws), (1, 0, 0, 0), "{c:?}");
+        // Scrolled by 3, BG1's line reaches into 33 runs of 8 dots, pseudo-hires too.
+        assert_eq!((c.bg_lines, c.bg_slivers), (3, 3 * 33), "{c:?}");
+    }
+
+    #[cfg(any(feature = "counters", debug_assertions))]
+    #[test]
+    fn counters_tell_the_window_masks_that_nothing_looks_at() {
+        let mut p = striped();
+        // Window 1 masks BG1 and the sprites on the main screen, which has no sprites.
+        (p.r.w12sel, p.r.wobjsel, p.r.wh[0], p.r.wh[1], p.r.tmw) = (0x02, 0x02, 10, 19, 0x11);
+        p.render_line(1);
+        // The colour window, without clipping or colour math, then with clipping outside it.
+        p.r.wobjsel = 0x20;
+        p.render_line(2);
+        p.r.cgwsel = 0x40;
+        p.render_line(3);
+        let c = *p.counters;
+        assert_eq!((c.window_draws, c.window_masks, c.unused_masks, c.math_draws), (3, 6, 2, 1), "{c:?}");
+    }
+
+    #[cfg(any(feature = "counters", debug_assertions))]
+    #[test]
+    fn counters_count_the_sprites_and_their_layouts() {
+        // An 8 × 8 sprite at Y 0, on lines 1-8.
+        let mut p = one_sprite();
+        p.r.tm = 0x10;
+        p.render_line(1);
+        p.render_line(2);
+        p.oam[0] = 8;
+        p.render_line(3);
+        let c = *p.counters;
+        assert_eq!((c.obj_draws, c.sprites, c.obj_slivers, c.sprite_layouts), (3, 3, 3, 2), "{c:?}");
     }
 }
