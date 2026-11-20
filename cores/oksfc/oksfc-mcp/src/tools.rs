@@ -69,6 +69,9 @@ fn outcome_json(out: &RunOutcome) -> Value {
             json!({ "stop": "stepped", "processor": Processor::Sa1, "instructions": instructions, "ran_on": ran_on })
         }
         RunOutcome::Reached => json!({ "stop": "reached" }),
+        RunOutcome::Sa1Reached { ran_on } => {
+            json!({ "stop": "reached", "processor": Processor::Sa1, "ran_on": ran_on })
+        }
         RunOutcome::MovieEnd => json!({ "stop": "movie_end" }),
         RunOutcome::Break(b) => {
             let mut stop = json!({
@@ -148,6 +151,20 @@ fn sa1_cpu_json(sa1: &Sa1, b: &SysBus) -> Value {
 /// How many master cycles the SA-1, at `clock`, is behind the S-CPU: fewer than 0 ahead of it.
 fn behind_s_cpu(b: &SysBus, clock: u64) -> i64 {
     b.clock as i64 - clock as i64
+}
+
+/// Where a run of the SA-1's left it: its registers and next instruction, its master cycle,
+/// where the picture is then and how far it is behind the S-CPU.
+fn sa1_stop_json(emu: &Emulator) -> Result<Value, String> {
+    let b = &emu.snes.bus;
+    let sa1 = b.sa1.as_deref().ok_or("the cartridge has no SA-1")?;
+    let (v, h) = b.position(sa1.r.clock);
+    let mut state = sa1_cpu_json(sa1, b);
+    state["master_cycles"] = sa1.r.clock.into();
+    state["v"] = v.into();
+    state["h"] = h.into();
+    state["behind_s_cpu"] = behind_s_cpu(b, sa1.r.clock).into();
+    Ok(state)
 }
 
 /// The SA-1, which runs behind the S-CPU: its processor, where it is in time, and its
@@ -550,15 +567,7 @@ impl OksfcServer {
             }
             let out = s.step_sa1(n).msg()?;
             let emu = s.machine().msg()?;
-            let b = &emu.snes.bus;
-            let sa1 = b.sa1.as_deref().ok_or("the cartridge has no SA-1")?;
-            let (v, h) = b.position(sa1.r.clock);
-            let mut state = sa1_cpu_json(sa1, b);
-            state["master_cycles"] = sa1.r.clock.into();
-            state["v"] = v.into();
-            state["h"] = h.into();
-            state["behind_s_cpu"] = behind_s_cpu(b, sa1.r.clock).into();
-            Ok(json!({ "outcome": outcome_json(&out), "sa1": state, "cpu": cpu_json(emu) }))
+            Ok(json!({ "outcome": outcome_json(&out), "sa1": sa1_stop_json(emu)?, "cpu": cpu_json(emu) }))
         })
         .await
     }
@@ -594,20 +603,25 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "Pause and run until the next instruction is at `pc` or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass (default 600, at most 36000). outcome.stop is \"reached\", \"breakpoint\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up after `max_frames` frames without reaching the target)."
+        description = "Pause and run until the next instruction is at `pc` (the S-CPU's, or with processor sa1 the SA-1's) or the frame counter reaches `frame` (give one; none = until a breakpoint), or `max_frames` frames pass (default 600, at most 36000). outcome.stop is \"reached\", \"breakpoint\", \"movie_end\" (the movie being played ended) or \"frame\" (gave up after `max_frames` frames without reaching the target). The SA-1 reaches `pc` as it meets an exec breakpoint (breakpoint_add): it runs ahead of the S-CPU and stays where it stopped; where it met `pc` as an instruction of the S-CPU had it catch up (a few times in a hundred), it ran on to that instruction's end, past `pc`, and outcome.ran_on is true. With sa1, the result has the SA-1's state as step_instruction gives it."
     )]
     async fn run_until(&self, Parameters(p): Parameters<RunUntil>) -> ToolResult {
         self.session(move |s| {
             let until = match (p.pc, p.frame) {
-                (Some(pc), None) => Until::Pc(pc.u32()? & 0xFF_FFFF),
+                (Some(_), Some(_)) => return Err("give at most one of pc, frame".into()),
+                (Some(pc), None) => Until::Pc(p.processor.unwrap_or_default(), pc.u32()? & 0xFF_FFFF),
+                _ if p.processor.is_some() => return Err("processor goes with pc".into()),
                 (None, Some(f)) => Until::Frame(f),
                 (None, None) => Until::Break,
-                _ => return Err("give at most one of pc, frame".into()),
             };
             let max = p.max_frames.unwrap_or(600).min(36_000);
             let out = s.run_until(until, max).msg()?;
             let emu = s.machine().msg()?;
-            Ok(json!({ "outcome": outcome_json(&out), "frame": emu.frame_count(), "cpu": cpu_json(emu) }))
+            let mut result = json!({ "outcome": outcome_json(&out), "frame": emu.frame_count(), "cpu": cpu_json(emu) });
+            if let Until::Pc(Processor::Sa1, _) = until {
+                result["sa1"] = sa1_stop_json(emu)?;
+            }
+            Ok(result)
         })
         .await
     }

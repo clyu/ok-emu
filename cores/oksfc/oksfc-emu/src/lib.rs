@@ -74,6 +74,10 @@ pub enum RunOutcome {
     Break(BreakInfo),
     /// What a run-until asked for happened.
     Reached,
+    /// The SA-1 reached the address that a run-until asked for, stopped as at a breakpoint;
+    /// `ran_on`: as an instruction of the S-CPU had it catch up, which needed it to run on to
+    /// the instruction's end ([`BreakInfo::ran_on`]).
+    Sa1Reached { ran_on: bool },
     /// The movie being played has no more frames; nothing ran and execution paused. Input
     /// comes from the controllers again.
     MovieEnd,

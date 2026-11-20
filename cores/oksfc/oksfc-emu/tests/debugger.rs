@@ -6,7 +6,9 @@ mod common;
 use common::sa1_cart;
 use ok_api::Machine;
 use oksfc_core::cart::Cartridge;
-use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, MemSpace, Processor, RunOutcome, Stop, Traced};
+use oksfc_emu::{
+    BreakKind, Config, Emulator, EngineKind, MemSpace, Processor, RunOutcome, Session, SessionExt, Stop, Traced, Until,
+};
 
 /// A console whose program counts up in A and stores it at $0010 (WRAM, through the system
 /// bank's mirror), in native mode with 8-bit A: the loop is at $8008.
@@ -472,4 +474,68 @@ fn sa1_breakpoints_stop_it_after_a_state_loaded_or_a_reset() {
     next_stop(&mut emu);
     let after = emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];
     assert_eq!(after, count.wrapping_add(64), "after the reset, the loop counted 64 more");
+}
+
+/// A session of `emu`.
+fn session(emu: Emulator) -> Session {
+    let mut s = Session::new(Config::default(), None);
+    s.machine = Some(emu);
+    s
+}
+
+/// Run until the SA-1 is at the instruction of its loop that comes once every 64 counts `n`
+/// times, from where the last run stopped: how many runs met it within an instruction of the
+/// S-CPU, which then needed it to run on.
+fn run_sa1_until_through(s: &mut Session, n: usize) -> usize {
+    let (mut ran_on, mut last) = (0, None);
+    for _ in 0..n {
+        let out = s.run_until(Until::Pc(Processor::Sa1, 0x00_C008), 10).unwrap();
+        let RunOutcome::Sa1Reached { ran_on: on } = out else { panic!("not reached: {out:?}") };
+        assert!(s.paused && s.last_stop.is_none());
+        let emu = s.machine().unwrap();
+        let at = sa1_at(emu);
+        let count = emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];
+        assert_eq!(sa1_at(emu), at, "reading its memory leaves it where it stopped");
+        if on {
+            ran_on += 1;
+            assert_ne!(at.0, 0x00_C008, "it ran on");
+        } else {
+            assert_eq!((at.0, count % 64), (0x00_C008, 0));
+        }
+        // Running on, it has counted one more at most.
+        let met = count & !63;
+        if let Some(last) = last {
+            assert_eq!(met, u8::wrapping_add(last, 64), "the next count after a stop at the last");
+        }
+        last = Some(met);
+        assert!(emu.debugger.list().is_empty() && emu.snes.bus.sa1_watch.is_none());
+    }
+    ran_on
+}
+
+/// Run until the SA-1's next instruction is at an address, it stops there as at a breakpoint
+/// and stays while its memory is read; the next run goes on to the next time it gets there.
+/// Met within an instruction of the S-CPU, as between its two reads of I-RAM, it ran on. The
+/// game runs as without it. A cartridge without an SA-1 has none to run to.
+#[test]
+fn running_until_the_sa1_is_at_an_address() {
+    let mut s = session(sa1_emulator());
+    s.run_frame().unwrap();
+    assert_eq!(run_sa1_until_through(&mut s, 100), 0);
+    s.run_frame().unwrap();
+    let mut plain = sa1_emulator();
+    let emu = s.machine().unwrap();
+    while plain.snes.bus.frame < emu.snes.bus.frame {
+        plain.run_frame();
+    }
+    assert_runs_as(emu, &mut plain);
+
+    let mut s = session(sa1_emulator());
+    s.run_frame().unwrap();
+    read_iram_twice(s.machine().unwrap());
+    let ran_on = run_sa1_until_through(&mut s, 100);
+    assert!((1..50).contains(&ran_on), "{ran_on} of 100 met within an instruction of the S-CPU");
+
+    let err = session(emulator()).run_until(Until::Pc(Processor::Sa1, 0x00_C008), 1).unwrap_err();
+    assert!(err.to_string().contains("the cartridge has no SA-1"), "{err}");
 }

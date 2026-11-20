@@ -47,6 +47,9 @@ pub struct Step {
 pub struct RunUntil {
     /// Stop when the next instruction is at this 24-bit address.
     pub pc: Option<Num>,
+    /// Whose instruction `pc` is (default cpu, the S-CPU's): sa1, the SA-1's, of its space, on
+    /// a cartridge with one.
+    pub processor: Option<Processor>,
     /// Stop when the frame counter reaches this value.
     pub frame: Option<u64>,
     /// Give up after this many frames (default 600, at most 36000).

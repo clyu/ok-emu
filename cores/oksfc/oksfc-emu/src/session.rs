@@ -1,6 +1,6 @@
 //! A session of OK-SFC: `ok_run`'s, which every core's machine runs in, and what only this
 //! console adds to it: stepping instructions of the S-CPU or the SA-1, running to an address
-//! or a frame, buttons held on one controller.
+//! of either or a frame, buttons held on one controller.
 
 use ok_run::{Error, Outcome};
 
@@ -12,8 +12,8 @@ pub type Session = ok_run::Session<Emulator>;
 /// Where [`SessionExt::run_until`] stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Until {
-    /// The next instruction is at this address (24 bits).
-    Pc(u32),
+    /// The processor's next instruction is at this address (24 bits, of its space).
+    Pc(Processor, u32),
     /// The frame counter reaches this value.
     Frame(u64),
     /// A breakpoint stops it.
@@ -35,7 +35,8 @@ pub trait SessionExt {
     fn step_sa1(&mut self, n: u64) -> Result<RunOutcome, Error>;
 
     /// Pause and run until `until` happens, a breakpoint stops it or `max_frames` frames have
-    /// passed (then the result is [`RunOutcome::Frame`]).
+    /// passed (then the result is [`RunOutcome::Frame`]). The SA-1 reaches an address as it
+    /// meets an exec breakpoint ([`Emulator::add_breakpoint`]), and stays there.
     fn run_until(&mut self, until: Until, max_frames: u64) -> Result<RunOutcome, Error>;
 }
 
@@ -44,7 +45,11 @@ fn note_stop(session: &mut Session, out: &RunOutcome) {
     match out {
         RunOutcome::Break(b) => session.note_stop(&Outcome::Stopped(Stop::Break(b.clone()))),
         RunOutcome::MovieEnd => session.note_stop(&Outcome::MovieEnd),
-        RunOutcome::Frame | RunOutcome::Stepped | RunOutcome::Sa1Stepped { .. } | RunOutcome::Reached => {}
+        RunOutcome::Frame
+        | RunOutcome::Stepped
+        | RunOutcome::Sa1Stepped { .. }
+        | RunOutcome::Reached
+        | RunOutcome::Sa1Reached { .. } => {}
     }
 }
 
@@ -63,7 +68,10 @@ fn run_until_inner(s: &mut Session, until: Until, max_frames: u64, temp: Option<
         match s.run_frame()? {
             Outcome::Stopped(Stop::Break(b)) if Some(b.breakpoint) == temp => {
                 s.last_stop = None;
-                return Ok(RunOutcome::Reached);
+                return Ok(match b.processor {
+                    Processor::Cpu => RunOutcome::Reached,
+                    Processor::Sa1 => RunOutcome::Sa1Reached { ran_on: b.ran_on },
+                });
             }
             Outcome::Frame => {}
             other => return Ok(other.into()),
@@ -112,11 +120,9 @@ impl SessionExt for Session {
     fn run_until(&mut self, until: Until, max_frames: u64) -> Result<RunOutcome, Error> {
         self.paused = true;
         let temp = match until {
-            Until::Pc(pc) => Some(
-                self.machine()?
-                    .add_breakpoint(Processor::Cpu, BreakKind::Exec, pc, pc, None)
-                    .map_err(Error::machine)?,
-            ),
+            Until::Pc(processor, pc) => {
+                Some(self.machine()?.add_breakpoint(processor, BreakKind::Exec, pc, pc, None).map_err(Error::machine)?)
+            }
             _ => None,
         };
         let result = run_until_inner(self, until, max_frames, temp);

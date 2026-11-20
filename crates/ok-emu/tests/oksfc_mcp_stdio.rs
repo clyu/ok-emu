@@ -220,6 +220,10 @@ fn stdio_session() {
     assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("no SA-1")), "{msg:?}");
     let (err, msg) = c.call("step_instruction", json!({ "processor": "sa1" }));
     assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("no SA-1")), "{msg:?}");
+    let (err, msg) = c.call("run_until", json!({ "pc": "C000", "processor": "sa1" }));
+    assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("no SA-1")), "{msg:?}");
+    let (err, msg) = c.call("run_until", json!({ "frame": 100, "processor": "sa1" }));
+    assert!(err && msg[0]["text"].as_str().is_some_and(|t| t.contains("processor goes with pc")), "{msg:?}");
 
     // Memory, a cheat, a state.
     c.text("write_memory", json!({ "space": "wram", "address": "20", "data": "10" }));
