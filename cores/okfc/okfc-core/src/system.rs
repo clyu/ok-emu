@@ -938,7 +938,8 @@ impl Nes {
     }
 
     /// Cold boot: clear RAM, and PRG-RAM but what the battery keeps (as a new console has
-    /// them), reset all chips and the clock, run the CPU reset sequence.
+    /// them), reset all chips and the clock, run the CPU reset sequence. The counters of work
+    /// ([`Self::counters`]) go on.
     pub fn power_on(&mut self) {
         let b = &mut self.bus;
         b.mapper.power_on();
@@ -954,7 +955,9 @@ impl Nes {
         b.open_bus = 0;
         b.cpu_wrote = false;
         b.oam_dma_page = None;
+        crate::count!(let counters = b.ppu.counters);
         b.ppu = Ppu::new(&b.timing);
+        crate::count!(b.ppu.counters = counters);
         b.apu = Apu::new(b.region, b.apu.sample_rate());
         b.pads = Controllers::default();
         b.sched = Scheduler::new();

@@ -931,7 +931,7 @@ pub struct Ppu {
     #[serde(skip)]
     status_until: Option<u64>,
     /// What the PPU did since the console was built, in builds that keep counters (kept
-    /// across state loads).
+    /// across state loads and power-ons).
     #[cfg(any(feature = "counters", debug_assertions))]
     #[serde(skip)]
     pub counters: PpuCounters,

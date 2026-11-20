@@ -1504,7 +1504,7 @@ impl OkfcServer {
     // ------------------------------------------------------------------ counters
 
     #[tool(
-        description = "The counts of the work emulation took that `ok-emu bench` reports, added up since the ROM was loaded and named as the columns of bench's --frame-log (documented in okfc-core's counters.rs and okfc-jit's JitStats): CPU cycles, the PPU's catch-ups and the paths of its dots, $2002 and A12 IRQ forecasts, PPU register and board accesses, fastmem remaps, the JIT's. Subtract two calls for the work in between, such as a step_frame, but not across a load_state, which sets the cycles back, or a hard reset, which also zeroes the PPU's counts. Builds without counters (counters_kept false: release builds without --features counters) keep only the cycles, the remaps and the JIT's counts but its cycles."
+        description = "The counts of the work emulation took that `ok-emu bench` reports, added up since the ROM was loaded and named as the columns of bench's --frame-log (documented in okfc-core's counters.rs and okfc-jit's JitStats): CPU cycles, the PPU's catch-ups and the paths of its dots, $2002 and A12 IRQ forecasts, PPU register and board accesses, fastmem remaps, the JIT's. Subtract two calls for the work in between, such as a step_frame: load_state and hard resets set none of them back. Builds without counters (counters_kept false: release builds without --features counters) keep only the cycles, the remaps and the JIT's counts but its cycles."
     )]
     async fn get_counters(&self) -> ToolResult {
         self.emu(|emu| {

@@ -166,7 +166,9 @@ pub trait Machine: Sized + Send + 'static {
     /// controller (`a+right`), or an event.
     fn parse_press(what: &str) -> Result<Pressed<Self::Input, Self::Event>, String>;
 
-    /// The work done since power-on.
+    /// The work done since the machine was built. Its counts only grow, through power cycles
+    /// and state loads that set the console's clocks back: the benchmark subtracts each
+    /// frame's from the next one's.
     fn work(&self) -> Self::Work;
 
     /// Tell the window's thread about the machine, or that there is none; called when a ROM

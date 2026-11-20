@@ -21,11 +21,11 @@ pub struct Work {
 }
 
 impl Work {
-    /// The work `emu` did since power-on.
+    /// The work `emu` did since it was built.
     pub fn of(emu: &Emulator) -> Self {
         let jit = emu.engine().stats();
         Self {
-            cycles: emu.nes.cycles(),
+            cycles: emu.cycles_run(),
             counters: emu.nes.counters(),
             jit: jit.unwrap_or_default(),
             jit_on: jit.is_some(),
