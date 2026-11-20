@@ -368,7 +368,8 @@ impl X64Jit {
     /// before the next event, whose reads come before a byte read may change
     /// ([`oksfc_core::bus::SysBus::poll_steady`]). Each skipped iteration takes the time of the
     /// one that ran, as it meets no event (which could stop the processor) and runs the same
-    /// instructions on the same registers.
+    /// instructions on the same registers, and has the SA-1 catch up as that one did
+    /// ([`oksfc_core::bus::SysBus::skip_polling`]).
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
@@ -401,7 +402,7 @@ impl X64Jit {
         let period = now - start;
         let skip = ((event - 1 - now) / period).min(steady.saturating_sub(now) / period);
         if skip > 0 {
-            snes.bus.clock += skip * period;
+            snes.bus.skip_polling(skip * period, start);
             self.stats.skipped += skip * u64::from(l.insns);
             after(snes, Some((key, ExitReason::Skipped)))?;
         }

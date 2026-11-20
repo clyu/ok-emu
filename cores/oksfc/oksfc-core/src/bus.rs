@@ -142,6 +142,8 @@ pub struct SysBus {
     pub upd77c25: Option<Box<Upd77c25>>,
     /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
     pub cart_irq: bool,
+    /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
+    pub(crate) sa1_caught_up: u64,
     /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
     /// SA-1's Super MMC): code compiled from them before is stale.
     pub map_generation: u64,
@@ -214,6 +216,7 @@ impl SysBus {
             patched: Vec::new(),
             rom_patches: Vec::new(),
             sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
+            sa1_caught_up: 0,
             sa1,
             sa1_trace: None,
             sa1_watch: None,
@@ -264,6 +267,7 @@ impl SysBus {
             sa1_watch: _,
             cart_irq: _,
             sa1_sync: _,
+            sa1_caught_up: _,
             // As are the DSP-1's ([`SysBus::upd77c25_state`]).
             upd77c25: _,
             frame_done: _,
@@ -357,6 +361,7 @@ impl SysBus {
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
         (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
+        self.sa1_caught_up = 0;
         [
             self.refresh,
             self.nmi_set,
@@ -636,13 +641,20 @@ impl SysBus {
     /// The master cycle up to which reads of `addr` from master cycle `from` on read the same
     /// and change nothing, if none of them clears a flag and no event comes first: `None` where
     /// it cannot tell, and for reads that a debugger watches. The JIT skips the polling loops
-    /// that read these registers.
+    /// that read these registers, and the SA-1's registers and memories
+    /// ([`SysBus::sa1_poll_steady`]).
     ///
     /// Only events change $4210-$4212, but $4212's hblank flag, which changes at two points of
     /// each line, and the flags that reading $4210 and $4211 clears. Their bits of open bus are
     /// the byte on the bus before the read, the same for the same instruction.
     pub fn poll_steady(&self, addr: u32, from: u64) -> Option<u64> {
-        if self.watch.is_some() || addr & 0x40_0000 != 0 {
+        if self.watch.is_some() {
+            return None;
+        }
+        if self.sa1.is_some() && self.reaches_sa1(addr) {
+            return self.sa1_poll_steady(addr, from);
+        }
+        if addr & 0x40_0000 != 0 {
             return None;
         }
         match addr & 0xFFFF {
@@ -652,6 +664,17 @@ impl SysBus {
                 Some(changes.into_iter().find(|&at| at > from).unwrap_or(u64::MAX))
             }
             _ => None,
+        }
+    }
+
+    /// Go past `cycles` master cycles of iterations of a polling loop like the one that has
+    /// just run from master cycle `from`, whose reads [`SysBus::poll_steady`] forecast: where
+    /// that one had the SA-1 catch up, the last of them would have had it catch up as much
+    /// later.
+    pub fn skip_polling(&mut self, cycles: u64, from: u64) {
+        self.clock += cycles;
+        if self.sa1.is_some() && self.sa1_caught_up >= from {
+            self.sync_sa1_to(self.sa1_caught_up + cycles);
         }
     }
 

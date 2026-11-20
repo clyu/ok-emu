@@ -608,6 +608,128 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
     }
 }
 
+/// A 2 MiB SA-1 cartridge whose processors hand each other work and wait for each other in
+/// polling loops of I-RAM and of the chip's registers. The S-CPU bumps a command in I-RAM and
+/// waits for the SA-1's answers: a byte of I-RAM, the IRQ flag of $2300 (with the S-CPU's
+/// IRQ from the chip disabled), the high byte of a 16-bit word of I-RAM; then it waits for its
+/// NMI handler to set the high byte of another, and counts its rounds in WRAM. The SA-1 waits
+/// for the command to change, then answers each after a while (loops that count down), and
+/// waits again while the S-CPU waits for the NMI; its timer interrupts it 100 dots into every
+/// line, which it counts in I-RAM.
+fn sa1_polling_program() -> Cartridge {
+    let cpu: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, // REP #$10
+        0xE2, 0x20, // SEP #$20
+        0xA2, 0xFF, 0x1F, // LDX #$1FFF
+        0x9A, // TXS
+        // The SA-1's vectors: reset $C000, IRQ $C800; release it.
+        0xA9, 0x00, 0x8D, 0x03, 0x22, 0xA9, 0xC0, 0x8D, 0x04, 0x22, // CRV
+        0xA9, 0x00, 0x8D, 0x07, 0x22, 0xA9, 0xC8, 0x8D, 0x08, 0x22, // CIV
+        0x9C, 0x00, 0x22, // STZ $2200
+        0xA9, 0x80, 0x8D, 0x00, 0x42, // LDA #$80; STA $4200
+        // loop ($8027):
+        0xEE, 0x00, 0x30, // INC $3000
+        0xAD, 0x01, 0x30, 0xF0, 0xFB, // LDA $3001; BEQ
+        0x9C, 0x01, 0x30, // STZ $3001
+        0x2C, 0x00, 0x23, 0x10, 0xFB, // BIT $2300; BPL
+        0xA9, 0x80, 0x8D, 0x02, 0x22, // LDA #$80; STA $2202
+        0xC2, 0x20, // REP #$20
+        0xAD, 0x04, 0x30, 0xF0, 0xFB, // LDA $3004; BEQ
+        0x9C, 0x04, 0x30, // STZ $3004
+        0xAD, 0x06, 0x30, 0xF0, 0xFB, // LDA $3006; BEQ
+        0x9C, 0x06, 0x30, // STZ $3006
+        0xE2, 0x20, // SEP #$20
+        0xEE, 0x10, 0x00, // INC $0010
+        0x4C, 0x27, 0x80, // JMP loop
+    ];
+    let nmi: &[u8] = &[
+        0xE2, 0x20, 0x48, // SEP #$20; PHA
+        0xA9, 0x01, 0x8D, 0x07, 0x30, // LDA #$01; STA $3007
+        0xAD, 0x10, 0x42, // LDA $4210
+        0x68, 0x40, // PLA; RTI
+    ];
+    let sa1: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x07, 0x9A, // LDX #$07FF; TXS
+        // The timer's IRQ, 100 dots into each line.
+        0xA9, 0x40, 0x8D, 0x0A, 0x22, // LDA #$40; STA $220A
+        0xA9, 0x64, 0x8D, 0x12, 0x22, 0x9C, 0x13, 0x22, // LDA #100; STA $2212; STZ $2213
+        0xA9, 0x01, 0x8D, 0x10, 0x22, // LDA #$01; STA $2210
+        0x58, // CLI
+        // loop ($C01E):
+        0xAD, 0x00, 0x30, 0xCD, 0x02, 0x30, 0xF0, 0xF8, // LDA $3000; CMP $3002; BEQ loop
+        0x8D, 0x02, 0x30, // STA $3002
+        0xA2, 0x00, 0x02, 0xCA, 0xD0, 0xFD, // LDX #$0200; DEX; BNE
+        0xA9, 0x01, 0x8D, 0x01, 0x30, // LDA #$01; STA $3001
+        0xA2, 0x80, 0x01, 0xCA, 0xD0, 0xFD, // LDX #$0180; DEX; BNE
+        0xA9, 0x80, 0x8D, 0x09, 0x22, // LDA #$80; STA $2209
+        0xA2, 0x00, 0x01, 0xCA, 0xD0, 0xFD, // LDX #$0100; DEX; BNE
+        0xA9, 0x01, 0x8D, 0x05, 0x30, // LDA #$01; STA $3005
+        0x80, 0xD2, // BRA loop
+    ];
+    let sa1_irq: &[u8] = &[
+        0x48, // PHA
+        0xA9, 0x40, 0x8D, 0x0B, 0x22, // LDA #$40; STA $220B
+        0xEE, 0x10, 0x30, // INC $3010
+        0x68, // PLA
+        0x40, // RTI
+    ];
+    let mut rom = vec![0u8; 0x20_0000];
+    for (at, bytes) in [(0, cpu), (0x1800, nmi), (0x4000, sa1), (0x4800, sa1_irq)] {
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SA-1 POLL  ");
+    rom[h + 0x15] = 0x23;
+    rom[h + 0x16] = 0x34;
+    rom[h + 0x17] = 0x0B;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&0x9800u16.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn polling_loops_of_the_sa1s_memories_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = sa1_polling_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..12 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    let s = jit.stats();
+    assert!(s.skipped > 10_000, "{s:?}");
+    let rounds = jitted.bus.peek(0x7E_0010);
+    assert!(rounds >= 10, "the processors went around {rounds} times");
+    let irqs = jitted.bus.sa1.as_deref().unwrap().iram[0x10];
+    assert!(irqs > 0, "the SA-1's timer interrupted it");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+    assert!(jit.stats().skipped > 0);
+}
+
 /// A LoROM DSP-1 board of 128 KiB (DR at $30:8000, SR at $30:C000). The S-CPU, in a loop of
 /// compiled code whose accesses to the chip go to the interpreter, hands the firmware a word
 /// that changes every time and reads back two, waiting for RQM before each transfer. The

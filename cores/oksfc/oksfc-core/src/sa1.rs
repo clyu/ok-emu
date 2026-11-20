@@ -34,7 +34,9 @@
 //! written nothing, read no register and met no interrupt or match of the timer, the next ones
 //! do the same while the bytes it read hold the same values: the SA-1 goes past them at once,
 //! up to where it catches up to or the timer next matches, and catches up at once from where
-//! it was left in such a loop ([`Poll`]).
+//! it was left in such a loop ([`Poll`]). The S-CPU's own polling loops of the chip's
+//! registers and memories go by as fast while the SA-1 waits so
+//! ([`SysBus::sa1_poll_steady`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
@@ -545,6 +547,17 @@ impl Sa1 {
             }
         }
         poll.park(cpu, &chip);
+    }
+
+    /// The master cycle up to which the SA-1 leaves alone what the S-CPU reads of the chip
+    /// (its registers, I-RAM and BW-RAM), if it can tell: until the timer next matches, while
+    /// the SA-1 runs a polling loop as its last catching up left it, nothing the loop reads has
+    /// changed and no interrupt is requested ([`Poll`]). It writes nothing then.
+    pub fn quiet_until(&self, rom: &[u8], bwram: &[u8]) -> Option<u64> {
+        let r = &self.r;
+        let (l, _) = self.poll.parked(&self.cpu, r)?;
+        let calm = !(r.held || r.waiting || r.reset_due || r.nmi_due || r.irq_line());
+        (calm && l.holds(r, &self.iram, &self.rom_map, rom, bwram)).then_some(r.timer_next)
     }
 
     /// [`Sa1::run_until`] for a debugger, an instruction at a time, so that the loop that runs
@@ -1354,7 +1367,9 @@ const POLL_RETRY: u8 = 16;
 /// iteration, while the bytes the loop reads hold their values, it is parked there: from
 /// there, it runs iterations of the loop (until an interrupt or a match of the timer). The
 /// next catching up goes to its end at once, to the step where the processor would be, if the
-/// bytes still hold their values and no interrupt is requested ([`Poll::jump`]).
+/// bytes still hold their values and no interrupt is requested ([`Poll::jump`]). Until the
+/// timer matches, nothing the parked SA-1 does changes what the S-CPU sees
+/// ([`Sa1::quiet_until`]).
 #[derive(Debug, Clone, Default)]
 struct Poll {
     mark: Option<Loop>,
@@ -1676,7 +1691,12 @@ impl SysBus {
     /// Run the SA-1, if the cartridge has one, up to the S-CPU's moment, and take the IRQ it
     /// requests of the S-CPU.
     pub fn sync_sa1(&mut self) {
-        self.catch_up_sa1();
+        self.sync_sa1_to(self.clock);
+    }
+
+    /// [`SysBus::sync_sa1`] up to master cycle `until`.
+    pub(crate) fn sync_sa1_to(&mut self, until: u64) {
+        self.catch_up_sa1_to(until);
         if let Some(sa1) = self.sa1.as_deref() {
             self.cart_irq = sa1.r.cpu_irq_line();
         }
@@ -1690,15 +1710,35 @@ impl SysBus {
     /// sees changes before that sync. What its watch watches it meets without stopping
     /// ([`Sa1Watch::passed`]).
     pub fn catch_up_sa1(&mut self) {
+        self.catch_up_sa1_to(self.clock);
+    }
+
+    /// [`SysBus::catch_up_sa1`] up to master cycle `until`.
+    fn catch_up_sa1_to(&mut self, until: u64) {
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
-        if sa1.r.clock < self.clock {
+        self.sa1_caught_up = until;
+        if sa1.r.clock < until {
             if self.sa1_trace.is_some() || self.sa1_watch.is_some() {
-                self.debug_sa1(self.clock, false, false);
+                self.debug_sa1(until, false, false);
             } else {
                 let (rom, bwram) = self.arena.rom_and_sram();
-                sa1.run_until(self.clock, rom, bwram);
+                sa1.run_until(until, rom, bwram);
             }
         }
+    }
+
+    /// [`SysBus::poll_steady`] for an address that reaches the chip
+    /// ([`SysBus::reaches_sa1`]): reading it changes nothing but where the SA-1 has run to, and
+    /// reads the same while the SA-1 leaves the chip alone ([`Sa1::quiet_until`]); but reading
+    /// BW-RAM while character conversion of type 1 runs converts, and a debugger that traces or
+    /// watches the SA-1 meets it as it catches up.
+    pub(crate) fn sa1_poll_steady(&self, addr: u32, from: u64) -> Option<u64> {
+        let sa1 = self.sa1.as_deref()?;
+        if self.sa1_trace.is_some() || self.sa1_watch.is_some() || sa1.r.cc1 && self.sa1_place(addr).is_some() {
+            return None;
+        }
+        let quiet = sa1.quiet_until(self.arena.region(Region::Rom), self.arena.region(Region::Sram));
+        Some(quiet.unwrap_or(from))
     }
 
     /// [`SysBus::catch_up_sa1`] between two steps of the S-CPU, for a debugger with breakpoints
@@ -1728,7 +1768,7 @@ impl SysBus {
 
     /// Whether the S-CPU's access to `addr` goes to the chip's registers, I-RAM or BW-RAM,
     /// having the SA-1 catch up.
-    fn reaches_sa1(&self, addr: u32) -> bool {
+    pub(crate) fn reaches_sa1(&self, addr: u32) -> bool {
         let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x2200..=0x23FF | 0x3000..=0x37FF);
         system || self.sa1_place(addr).is_some()
     }
@@ -2171,6 +2211,53 @@ mod tests {
             assert!(iram[3] > 0, "and counted on");
             assert_eq!(iram[2], 2, "the timer and the S-CPU interrupted");
         }
+    }
+
+    /// An SA-1 parked at the head of a loop that waits for $3000 to be set, then clears it
+    /// and counts in $3003; its NMI and its IRQ from the S-CPU enabled, without a timer.
+    fn parked_board() -> Board {
+        // CLC, XCE, CLI; LDA $3000; BEQ back to it; STZ $3000; INC $3003; BRA back to the LDA.
+        let mut rom = vec![0xEA; 0x1010];
+        let code = [0x18, 0xFB, 0x58, 0xAD, 0x00, 0x30, 0xF0, 0xFB, 0x9C, 0x00, 0x30, 0xEE, 0x03, 0x30, 0x80, 0xF3];
+        rom[..code.len()].copy_from_slice(&code);
+        // At $9000: LDA #$80, STA $220B (the S-CPU's IRQ acknowledged), RTI.
+        rom[0x1000..0x1006].copy_from_slice(&[0xA9, 0x80, 0x8D, 0x0B, 0x22, 0x40]);
+        let mut b = Board::new(&rom);
+        let r = &mut b.sa1.r;
+        (r.held, r.reset_due, r.crv, r.cnv, r.civ) = (false, true, 0x8000, 0x9000, 0x9000);
+        r.cie = irq::CPU | irq::NMI;
+        b.sa1.run_until(10_000, &b.rom, &mut b.bwram);
+        // To the loop's head, a cycle at a time.
+        while b.sa1.cpu.pc != 0x8003 {
+            b.sa1.run_until(b.sa1.r.clock + 1, &b.rom, &mut b.bwram);
+        }
+        b
+    }
+
+    #[test]
+    fn a_parked_sa1_is_quiet_while_nothing_it_reads_changes() {
+        let quiet = |b: &Board| b.sa1.quiet_until(&b.rom, &b.bwram);
+        let mut b = parked_board();
+        assert_eq!(quiet(&b), Some(u64::MAX), "parked, without a timer");
+        b.sa1.iram[0] = 1;
+        assert_eq!(quiet(&b), None, "$3000 set");
+        b.sa1.iram[0] = 0;
+        assert_eq!(quiet(&b), Some(u64::MAX), "and cleared again");
+        b.sa1.r.cfr |= irq::CPU;
+        assert_eq!(quiet(&b), None, "an IRQ requested");
+        b.sa1.r.cfr = 0;
+        // $3000 set, the SA-1 leaves the loop and clears it (LDA, BEQ, STZ: 20 master
+        // cycles), back to what the loop read, but not to the loop: INC $3003 writes next.
+        b.sa1.iram[0] = 1;
+        b.sa1.run_until(b.sa1.r.clock + 20, &b.rom, &mut b.bwram);
+        assert_eq!((b.sa1.cpu.pc, b.sa1.iram[0]), (0x800B, 0));
+        assert_eq!(quiet(&b), None, "out of the loop");
+        // An NMI requested, which it has polled and takes next.
+        let mut b = parked_board();
+        b.sa1.r.nmi_due = true;
+        b.sa1.run_until(b.sa1.r.clock + 1, &b.rom, &mut b.bwram);
+        assert_eq!((b.sa1.cpu.pending, b.sa1.r.nmi_due), (Some(Interrupt::Nmi), false));
+        assert_eq!(quiet(&b), None, "an NMI to take");
     }
 
     #[test]
