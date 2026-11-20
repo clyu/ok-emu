@@ -28,6 +28,7 @@ pub mod work;
 use oksfc_core::Snes;
 use oksfc_core::arena::Region as Memory;
 use oksfc_core::cart::{CartTarget, Cartridge, Region};
+use oksfc_core::cpu::Cpu;
 use oksfc_core::patch::RomPatch;
 use oksfc_core::sa1::Sa1Steps;
 use serde::Serialize;
@@ -208,6 +209,23 @@ impl Emulator {
         // Back to what its breakpoints watch, if any.
         self.snes.bus.sa1_watch = self.debugger.sa1_watch().map(Box::new);
         Ok(out)
+    }
+
+    /// Change the SA-1's registers with `set`, where it is: caught up with the S-CPU
+    /// ([`Self::catch_up`]), or where its breakpoints or a step left it, whence it goes on.
+    /// They are left as a 65816 can hold them ([`Cpu::fix_modes`]). Moved to another
+    /// instruction, it does not go on from a breakpoint it stopped at.
+    pub fn set_sa1_registers(&mut self, set: impl FnOnce(&mut Cpu)) -> Result<(), EmuError> {
+        self.need_sa1()?;
+        self.catch_up();
+        let cpu = &mut self.snes.bus.sa1.as_deref_mut().expect("an SA-1").cpu;
+        let pc = cpu.pc24();
+        set(cpu);
+        cpu.fix_modes();
+        if cpu.pc24() != pc {
+            self.debugger.forget_resume(Processor::Sa1);
+        }
+        Ok(())
     }
 
     /// An error unless the cartridge has an SA-1.

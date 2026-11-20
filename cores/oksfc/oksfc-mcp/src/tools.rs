@@ -6,6 +6,7 @@ use ok_api::Machine;
 use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use ok_run::media::picture_to_png;
 use oksfc_core::bus::SysBus;
+use oksfc_core::cpu::Cpu;
 use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::io::buttons;
 use oksfc_core::sa1::Sa1;
@@ -122,6 +123,33 @@ fn cpu_json(emu: &Emulator) -> Value {
         "master_cycles": snes.bus.clock,
         "v": snes.bus.v,
         "h": snes.bus.hcycle(),
+    })
+}
+
+/// What `p` sets of a 65816's registers, all checked before any is set: the registers as
+/// the processor can hold them.
+fn set_registers(p: &SetCpu) -> Result<impl FnOnce(&mut Cpu) + use<>, String> {
+    let word = |v: Option<Num>| v.map(Num::u16).transpose();
+    let pc = p.pc.map(Num::u32).transpose()?;
+    let words = [word(p.a)?, word(p.x)?, word(p.y)?, word(p.s)?, word(p.d)?];
+    let (db, flags) = (p.db.map(Num::u8).transpose()?, p.p.map(Num::u8).transpose()?);
+    Ok(move |c: &mut Cpu| {
+        if let Some(pc) = pc {
+            (c.pb, c.pc) = ((pc >> 16) as u8, pc as u16);
+        }
+        for (reg, v) in [&mut c.a, &mut c.x, &mut c.y, &mut c.s, &mut c.d].into_iter().zip(words) {
+            if let Some(v) = v {
+                *reg = v;
+            }
+        }
+        if let Some(v) = db {
+            c.db = v;
+        }
+        if let Some(v) = flags {
+            c.p = v;
+        }
+        // What emulation mode and 8-bit index registers require.
+        c.fix_modes();
     })
 }
 
@@ -642,27 +670,17 @@ impl OksfcServer {
         self.emu(|emu| Ok(cpu_json(emu))).await
     }
 
-    #[tool(description = "Set 65816 registers (pc as 24 bits, a, x, y, s, d, db, p); omitted ones are unchanged.")]
+    #[tool(
+        description = "Set 65816 registers (pc as 24 bits, a, x, y, s, d, db, p) of the S-CPU, or with processor sa1 of the SA-1 (pc of its space); omitted ones are unchanged. The SA-1, which runs behind the S-CPU, first catches up with it, as for write_memory (not one with breakpoints, nor one stopped at a breakpoint or step of its own: it goes on from where it stopped); the result is then its state as step_instruction gives it. Held in reset, it starts from its reset vector when released anyway."
+    )]
     async fn set_cpu_registers(&self, Parameters(p): Parameters<SetCpu>) -> ToolResult {
         self.emu(move |emu| {
-            let c = &mut emu.snes.cpu;
-            if let Some(v) = p.pc {
-                let pc = v.u32()?;
-                (c.pb, c.pc) = ((pc >> 16) as u8, pc as u16);
+            let set = set_registers(&p)?;
+            if p.processor == Some(Processor::Sa1) {
+                emu.set_sa1_registers(set).msg()?;
+                return sa1_stop_json(emu);
             }
-            for (reg, v) in [(&mut c.a, p.a), (&mut c.x, p.x), (&mut c.y, p.y), (&mut c.s, p.s), (&mut c.d, p.d)] {
-                if let Some(v) = v {
-                    *reg = v.u16()?;
-                }
-            }
-            if let Some(v) = p.db {
-                c.db = v.u8()?;
-            }
-            if let Some(v) = p.p {
-                c.p = v.u8()?;
-            }
-            // What emulation mode and 8-bit index registers require.
-            c.fix_modes();
+            set(&mut emu.snes.cpu);
             Ok(cpu_json(emu))
         })
         .await

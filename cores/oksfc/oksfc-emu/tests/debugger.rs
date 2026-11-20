@@ -539,3 +539,32 @@ fn running_until_the_sa1_is_at_an_address() {
     let err = session(emulator()).run_until(Until::Pc(Processor::Sa1, 0x00_C008), 1).unwrap_err();
     assert!(err.to_string().contains("the cartridge has no SA-1"), "{err}");
 }
+
+/// The SA-1's registers change where it is: caught up with the S-CPU, or where a breakpoint
+/// stopped it. Moved back to the start of its loop from the breakpoint, it stops there again
+/// at the loop's next 64 counts; with only another register changed, it goes on from it. A
+/// cartridge without an SA-1 has none to change.
+#[test]
+fn setting_the_sa1_s_registers() {
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    let behind = sa1_at(&emu).1 < emu.snes.bus.clock;
+    emu.set_sa1_registers(|c| c.x = 0x1234).unwrap();
+    let sa1 = emu.snes.bus.sa1.as_deref().unwrap();
+    assert!(behind && sa1.r.clock >= emu.snes.bus.clock, "caught up first");
+    assert_eq!(sa1.cpu.x, 0x34, "emulation mode: 8-bit index registers");
+
+    let count = |emu: &mut Emulator| emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C008, 0x00_C008, None).unwrap();
+    next_stop(&mut emu);
+    let (at, first) = (sa1_at(&emu), count(&mut emu));
+    emu.set_sa1_registers(|c| c.pc = 0xC000).unwrap();
+    assert_eq!(sa1_at(&emu), (0x00_C000, at.1), "where it stopped");
+    next_stop(&mut emu);
+    assert_eq!((sa1_at(&emu).0, count(&mut emu)), (0x00_C008, first.wrapping_add(64)));
+    emu.set_sa1_registers(|c| c.a = 0x1234).unwrap();
+    next_stop(&mut emu);
+    assert_eq!(count(&mut emu), first.wrapping_add(128), "it went on from the breakpoint");
+
+    assert_eq!(emulator().set_sa1_registers(|_| ()).unwrap_err().to_string(), "the cartridge has no SA-1");
+}

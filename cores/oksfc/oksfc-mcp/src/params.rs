@@ -59,6 +59,8 @@ pub struct RunUntil {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetCpu {
+    /// Whose (default cpu, the S-CPU's): sa1, the SA-1's, on a cartridge with one.
+    pub processor: Option<Processor>,
     /// The next instruction's 24-bit address: sets PB and PC.
     pub pc: Option<Num>,
     pub a: Option<Num>,
