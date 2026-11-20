@@ -104,8 +104,9 @@ pub trait Machine: Sized + Send + 'static {
     /// Frames a second.
     fn frame_rate(&self) -> f64;
 
-    /// Frames finished since power-on; a power cycle starts it again from 0.
-    fn frame_count(&self) -> u64;
+    /// Frames finished since the machine was built. It only grows, through power cycles and
+    /// state loads that set the console's own count back: a movie finds its frame by it.
+    fn frames_run(&self) -> u64;
 
     /// Set the controllers for what runs next.
     fn set_input(&mut self, input: Self::Input);

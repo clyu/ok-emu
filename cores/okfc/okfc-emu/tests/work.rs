@@ -23,9 +23,10 @@ fn emulator(engine: EngineKind) -> Emulator {
 
 /// The work of one frame run after `change`, which neither runs the CPU nor counts.
 fn frame_after(emu: &mut Emulator, change: impl FnOnce(&mut Emulator)) -> Work {
-    let before = Work::of(emu);
+    let (before, frames) = (Work::of(emu), emu.frames_run());
     change(emu);
     emu.run_frame();
+    assert_eq!(emu.frames_run(), frames + 1, "the frames run, by which movies find their place, only grow");
     Work::of(emu).since(before)
 }
 

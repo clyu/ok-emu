@@ -132,10 +132,10 @@ pub struct Emulator {
     sa1_stays: bool,
     /// What a power cycle builds the console from again.
     cart: Cartridge,
-    /// What the master and S-SMP cycles emulated since the emulator was built exceed the
-    /// console's clocks by, wrapping: power cycles set the clocks back to 0, state loads to
-    /// the state's.
-    clock_offsets: [u64; 2],
+    /// What the master cycles, S-SMP cycles and frames emulated since the emulator was built
+    /// exceed the console's counts of them by, wrapping: power cycles set the counts back to
+    /// 0, state loads to the state's.
+    run_offsets: [u64; 3],
 }
 
 impl Emulator {
@@ -151,7 +151,7 @@ impl Emulator {
             checked: None,
             sa1_stays: false,
             cart,
-            clock_offsets: [0; 2],
+            run_offsets: [0; 3],
         })
     }
 
@@ -166,22 +166,34 @@ impl Emulator {
     /// Master and S-SMP cycles emulated since the emulator was built, which power cycles and
     /// state loads do not set back, unlike the console's clocks.
     pub fn cycles_run(&self) -> [u64; 2] {
-        let clocks = self.clocks();
-        [0, 1].map(|i| self.clock_offsets[i].wrapping_add(clocks[i]))
+        let [master, smp, _] = self.run();
+        [master, smp]
     }
 
-    /// The console's master and S-SMP cycles.
-    fn clocks(&self) -> [u64; 2] {
-        [self.snes.bus.clock, self.snes.bus.apu.mem.cycles]
+    /// Frames finished since the emulator was built, which power cycles and state loads do
+    /// not set back, unlike the console's count (`snes.bus.frame`).
+    pub fn frames_run(&self) -> u64 {
+        self.run()[2]
     }
 
-    /// Run `change`, which sets the console's clocks to other values, with [`Self::cycles_run`]
-    /// staying where it was.
-    fn keep_cycles_run<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
-        let before = self.cycles_run();
+    /// The master cycles, S-SMP cycles and frames emulated since the emulator was built.
+    fn run(&self) -> [u64; 3] {
+        let counts = self.counts();
+        std::array::from_fn(|i| self.run_offsets[i].wrapping_add(counts[i]))
+    }
+
+    /// The console's master cycles, S-SMP cycles and frames.
+    fn counts(&self) -> [u64; 3] {
+        [self.snes.bus.clock, self.snes.bus.apu.mem.cycles, self.snes.bus.frame]
+    }
+
+    /// Run `change`, which sets the console's counts to other values, with
+    /// [`Self::cycles_run`] and [`Self::frames_run`] staying where they were.
+    fn keep_run<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.run();
         let out = change(self);
-        let clocks = self.clocks();
-        self.clock_offsets = [0, 1].map(|i| before[i].wrapping_sub(clocks[i]));
+        let counts = self.counts();
+        self.run_offsets = std::array::from_fn(|i| before[i].wrapping_sub(counts[i]));
         out
     }
 
@@ -668,7 +680,7 @@ impl Emulator {
 
     /// Switch the console off and on: everything starts over but what the battery keeps.
     pub fn power_cycle(&mut self) -> Result<(), EmuError> {
-        self.keep_cycles_run(|emu| emu.snes.power_cycle(&emu.cart))?;
+        self.keep_run(|emu| emu.snes.power_cycle(&emu.cart))?;
         self.sa1_moved();
         self.sync_sa1_trace();
         self.sync_watch()?;
@@ -680,7 +692,7 @@ impl Emulator {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), EmuError> {
-        self.keep_cycles_run(|emu| emu.snes.load_state(data))?;
+        self.keep_run(|emu| emu.snes.load_state(data))?;
         self.sa1_moved();
         self.engine.flush();
         Ok(())

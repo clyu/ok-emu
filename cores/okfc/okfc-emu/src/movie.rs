@@ -143,9 +143,10 @@ mod tests {
         assert_eq!(swipe, None);
         // Stepping ran into frames 2 and 3 with the old input; frame 4 starts with new input.
         rec.begin(104, [4, 0], &mut none).unwrap();
-        rec.command(FrameCommand::PowerCycle, 0);
-        rec.begin(0, [5, 0], &mut none).unwrap();
-        assert_eq!(rec.status(0).frames, 6);
+        // A power cycle inside frame 4 ends it, though the machine finished no frame.
+        rec.command(FrameCommand::PowerCycle, 104);
+        rec.begin(104, [5, 0], &mut none).unwrap();
+        assert_eq!(rec.status(104).frames, 6);
         drop(rec);
         let mut data = std::fs::read(&path).unwrap();
         data.push(7);
@@ -175,8 +176,8 @@ mod tests {
         assert_eq!(begin(&mut play, 101), Begin::Run(input(3, FrameCommand::Reset, card)));
         assert_eq!(begin(&mut play, 101), run([3, 0], None));
         assert_eq!(begin(&mut play, 105), Begin::Run(input(5, FrameCommand::PowerCycle, None)));
-        assert_eq!(play.status(0).frame, 5, "the power cycle restarts the PPU frame counter");
-        assert_eq!(begin(&mut play, 1), Begin::End);
+        assert_eq!(play.status(105).frame, 5, "a power cycle sets back no frames run");
+        assert_eq!(begin(&mut play, 106), Begin::End);
     }
 
     #[test]

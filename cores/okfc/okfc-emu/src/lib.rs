@@ -102,9 +102,10 @@ pub struct Emulator {
     cheats: Vec<Cheat>,
     next_id: u32,
     palette: Vec<[u8; 3]>,
-    /// What the CPU cycles emulated since the emulator was built exceed `nes.cycles()` by,
-    /// wrapping: power cycles set the clock back to 0, state loads to the state's.
-    cycles_offset: u64,
+    /// What the CPU cycles and frames emulated since the emulator was built exceed the
+    /// console's counts of them by, wrapping: power cycles set the counts back to 0, state
+    /// loads to the state's.
+    run_offsets: [u64; 2],
 }
 
 impl Emulator {
@@ -118,7 +119,7 @@ impl Emulator {
             cheats: Vec::new(),
             next_id: 0,
             palette: palette::generate(&PaletteParams::default()),
-            cycles_offset: 0,
+            run_offsets: [0; 2],
         })
     }
 
@@ -129,7 +130,34 @@ impl Emulator {
     /// CPU cycles emulated since the emulator was built, which power cycles and state loads
     /// do not set back, unlike the console's clock (`nes.cycles()`).
     pub fn cycles_run(&self) -> u64 {
-        self.cycles_offset.wrapping_add(self.nes.cycles())
+        self.run()[0]
+    }
+
+    /// Frames finished since the emulator was built, which power cycles and state loads do
+    /// not set back, unlike the console's count (`nes.frame_count()`).
+    pub fn frames_run(&self) -> u64 {
+        self.run()[1]
+    }
+
+    /// The CPU cycles and frames emulated since the emulator was built.
+    fn run(&self) -> [u64; 2] {
+        let counts = self.counts();
+        std::array::from_fn(|i| self.run_offsets[i].wrapping_add(counts[i]))
+    }
+
+    /// The console's CPU cycles and frames.
+    fn counts(&self) -> [u64; 2] {
+        [self.nes.cycles(), self.nes.frame_count()]
+    }
+
+    /// Run `change`, which sets the console's counts to other values, with
+    /// [`Self::cycles_run`] and [`Self::frames_run`] staying where they were.
+    fn keep_run<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.run();
+        let out = change(self);
+        let counts = self.counts();
+        self.run_offsets = std::array::from_fn(|i| before[i].wrapping_sub(counts[i]));
+        out
     }
 
     /// Discard compiled code.
@@ -218,8 +246,7 @@ impl Emulator {
     }
 
     pub fn power_cycle(&mut self) {
-        self.cycles_offset = self.cycles_offset.wrapping_add(self.nes.cycles());
-        self.nes.power_on();
+        self.keep_run(|emu| emu.nes.power_on());
     }
 
     pub fn save_state(&self) -> Vec<u8> {
@@ -227,9 +254,7 @@ impl Emulator {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), EmuError> {
-        let before = self.nes.cycles();
-        self.nes.load_state(data)?;
-        self.cycles_offset = self.cycles_offset.wrapping_add(before).wrapping_sub(self.nes.cycles());
+        self.keep_run(|emu| emu.nes.load_state(data))?;
         self.engine.flush();
         Ok(())
     }

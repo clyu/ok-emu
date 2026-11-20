@@ -234,9 +234,9 @@ impl<M: Machine> Session<M> {
         }
         let machine = self.machine.as_mut().ok_or_else(no_rom)?;
         machine.reset(hard);
-        let frame_count = machine.frame_count();
+        let frames_run = machine.frames_run();
         if let Some(run) = &mut self.movie {
-            run.command(if hard { FrameCommand::PowerCycle } else { FrameCommand::Reset }, frame_count);
+            run.command(if hard { FrameCommand::PowerCycle } else { FrameCommand::Reset }, frames_run);
         }
         self.last_stop = None;
         Ok(())
@@ -280,7 +280,7 @@ impl<M: Machine> Session<M> {
     /// The movie being recorded or played, if any.
     pub fn movie_status(&self) -> Option<MovieStatus> {
         let run = self.movie.as_ref()?;
-        Some(run.status(self.machine.as_ref().map_or(0, M::frame_count)))
+        Some(run.status(self.machine.as_ref().map_or(0, M::frames_run)))
     }
 
     /// File of the movie being recorded or played.
@@ -295,7 +295,7 @@ impl<M: Machine> Session<M> {
         self.stop_movie()?;
         let machine = self.machine.as_ref().ok_or_else(no_rom)?;
         let header = MovieHeader::new::<M>(self.rom_name(), self.rom_id.clone(), machine.enabled_cheats());
-        self.movie = Some(MovieRun::record(path, &header, &machine.save_state(), machine.frame_count())?);
+        self.movie = Some(MovieRun::record(path, &header, &machine.save_state(), machine.frames_run())?);
         self.last_movie = Some(path.to_owned());
         Ok(())
     }
@@ -324,7 +324,7 @@ impl<M: Machine> Session<M> {
         machine.load_state(&movie.state).map_err(Error::machine)?;
         let cheats_match = machine.enabled_cheats() == movie.header.cheats;
         let frames = movie.frames.len() as u64;
-        self.movie = Some(MovieRun::play(path, movie.frames, machine.frame_count()));
+        self.movie = Some(MovieRun::play(path, movie.frames, machine.frames_run()));
         self.last_movie = Some(path.to_owned());
         self.last_stop = None;
         Ok(Playback { header: movie.header, frames, cheats_match })
@@ -369,7 +369,7 @@ impl<M: Machine> Session<M> {
             }
             return Ok(None);
         };
-        let begin = match run.begin(machine.frame_count(), live, &mut self.event) {
+        let begin = match run.begin(machine.frames_run(), live, &mut self.event) {
             Ok(b) => b,
             Err(e) => {
                 // A recording that cannot be written ends; the game goes on.

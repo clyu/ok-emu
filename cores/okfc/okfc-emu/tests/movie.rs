@@ -81,10 +81,18 @@ fn playback_reproduces_the_recording() {
             s.machine().unwrap().remove_breakpoint(id);
             s.local = [0xFF, 0xFF];
         }
+        if i == 50 {
+            // A power cycle inside a frame ends it: the frame from power-on is a frame of the
+            // movie of its own, one more than the loop runs.
+            let id = s.machine().unwrap().add_breakpoint(BreakKind::Exec, READ_LOOP, READ_LOOP, None).unwrap();
+            assert!(matches!(s.run_frame().unwrap(), Outcome::Stopped(Stop::Break(_))));
+            s.machine().unwrap().remove_breakpoint(id);
+            s.reset(true).unwrap();
+        }
         assert_eq!(s.run_frame().unwrap(), Outcome::Frame);
     }
     let status = s.stop_movie().unwrap().unwrap();
-    assert_eq!((status.mode, status.frames), (MovieMode::Recording, 120));
+    assert_eq!((status.mode, status.frames), (MovieMode::Recording, 121));
     let recorded = snapshot(&s);
     assert_ne!(recorded.0[0x300..0x400], [0; 0x100], "the ROM logged the input");
 
@@ -95,7 +103,7 @@ fn playback_reproduces_the_recording() {
         s.run_frame().unwrap();
     }
     let p = s.start_playback(&movie).unwrap();
-    assert_eq!(p.frames, 120);
+    assert_eq!(p.frames, 121);
     assert!(p.cheats_match);
     let mut frames = 0;
     loop {
@@ -106,7 +114,7 @@ fn playback_reproduces_the_recording() {
         }
         assert_eq!(s.movie_status().unwrap().frame, frames);
     }
-    assert_eq!(frames, 120);
+    assert_eq!(frames, 121);
     assert!(s.paused, "playback pauses at its end");
     assert_eq!(s.last_stop, Some(Outcome::MovieEnd));
     assert!(s.movie_status().is_none());

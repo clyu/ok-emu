@@ -106,8 +106,8 @@ impl Machine for Emulator {
         self.snes.bus.timing.frame_rate()
     }
 
-    fn frame_count(&self) -> u64 {
-        self.snes.bus.frame
+    fn frames_run(&self) -> u64 {
+        Emulator::frames_run(self)
     }
 
     fn set_input(&mut self, input: [u16; 2]) {

@@ -39,14 +39,15 @@ fn the_battery_keeps_the_sram_through_a_power_cycle() {
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
     Machine::run_frame(&mut emu).unwrap();
     Machine::run_frame(&mut emu).unwrap();
-    assert_eq!(emu.frame_count(), 2);
+    assert_eq!(Machine::frames_run(&emu), 2);
     let battery = Machine::battery(&emu);
     assert_eq!((battery.len(), battery[0]), (2048, 0x5A));
     let mut changed = battery.clone();
     changed[0] = 0x11;
     Machine::load_battery(&mut emu, &changed);
     Machine::reset(&mut emu, true);
-    assert_eq!(emu.frame_count(), 0, "a power cycle starts the count again");
+    let counts = (emu.snes.bus.frame, Machine::frames_run(&emu));
+    assert_eq!(counts, (0, 2), "a power cycle starts the console's count again, not the frames run");
     assert_eq!(Machine::battery(&emu)[0], 0x11, "kept, until the program writes it again");
 }
 

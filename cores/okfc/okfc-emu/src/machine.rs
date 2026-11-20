@@ -108,8 +108,8 @@ impl Machine for Emulator {
         self.nes.bus.timing.frame_rate()
     }
 
-    fn frame_count(&self) -> u64 {
-        self.nes.frame_count()
+    fn frames_run(&self) -> u64 {
+        Emulator::frames_run(self)
     }
 
     fn set_input(&mut self, input: [u8; 2]) {

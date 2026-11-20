@@ -396,7 +396,7 @@ fn status_json(s: &Session) -> Value {
         "engine": emu.engine().name(),
         "region": emu.snes.bus.timing.region.to_string(),
         "paused": s.paused,
-        "frame": emu.frame_count(),
+        "frame": emu.snes.bus.frame,
         "master_cycles": emu.snes.bus.clock,
         "pc": hex24(emu.snes.cpu.pc24()),
         "last_stop": s.last_stop.clone().map(|out| outcome_json(&out.into())),
@@ -623,7 +623,7 @@ impl OksfcServer {
             Ok(json!({
                 "outcome": outcome_json(&out),
                 "frames_run": ran,
-                "frame": emu.frame_count(),
+                "frame": emu.snes.bus.frame,
                 "pc": hex24(emu.snes.cpu.pc24()),
             }))
         })
@@ -645,7 +645,8 @@ impl OksfcServer {
             let max = p.max_frames.unwrap_or(600).min(36_000);
             let out = s.run_until(until, max).msg()?;
             let emu = s.machine().msg()?;
-            let mut result = json!({ "outcome": outcome_json(&out), "frame": emu.frame_count(), "cpu": cpu_json(emu) });
+            let mut result =
+                json!({ "outcome": outcome_json(&out), "frame": emu.snes.bus.frame, "cpu": cpu_json(emu) });
             if let Until::Pc(Processor::Sa1, _) = until {
                 result["sa1"] = sa1_stop_json(emu)?;
             }
@@ -962,7 +963,7 @@ impl OksfcServer {
                 }
                 img.scaled(k).to_png().msg()?
             };
-            Ok(tools::png_result(&png, format!("frame {}", emu.frame_count())))
+            Ok(tools::png_result(&png, format!("frame {}", emu.snes.bus.frame)))
         })
         .await
     }

@@ -13,9 +13,9 @@
 //! Records are appended while recording and flushed regularly, so the file of a recording
 //! cut short by a crash still plays up to that point; a partial last record is ignored.
 //!
-//! Frames are counted by the machine's frame counter rather than by calls, so a frame
-//! interrupted by a breakpoint and then finished counts once. A frame's input is fixed when
-//! the frame starts and applied for all of it.
+//! Frames are counted by the frames the machine has run ([`Machine::frames_run`]) rather
+//! than by calls, so a frame interrupted by a breakpoint and then finished counts once. A
+//! frame's input is fixed when the frame starts and applied for all of it.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -193,8 +193,8 @@ enum Tape<M: Machine> {
 pub struct MovieRun<M: Machine> {
     tape: Tape<M>,
     path: PathBuf,
-    /// Movie frame `base_pos` began when the machine's frame counter read `base_frame`. A
-    /// power cycle restarts the counter, so it moves the base.
+    /// Movie frame `base_pos` began when the machine had run `base_frame` frames. A power
+    /// cycle in the middle of a frame ends it, so it moves the base.
     base_frame: u64,
     base_pos: u64,
 }
@@ -209,40 +209,40 @@ impl<M: Machine> std::fmt::Debug for MovieRun<M> {
 }
 
 impl<M: Machine> MovieRun<M> {
-    /// Create `path` and write the header and start state; `frame_count` is the machine's
-    /// frame counter at the start state.
-    pub fn record(path: &Path, header: &MovieHeader, state: &[u8], frame_count: u64) -> Result<Self, Error> {
+    /// Create `path` and write the header and start state; the machine has run `frames_run`
+    /// frames at the start state.
+    pub fn record(path: &Path, header: &MovieHeader, state: &[u8], frames_run: u64) -> Result<Self, Error> {
         let out = create::<M>(path, header, state)
             .map_err(|e| Error::Invalid(format!("cannot write {}: {e}", path.display())))?;
         Ok(Self {
             tape: Tape::Recording { out, len: 0, last: Frame::<M>::default(), pending: FrameCommand::None },
             path: path.to_owned(),
-            base_frame: frame_count,
+            base_frame: frames_run,
             base_pos: 0,
         })
     }
 
-    /// Play `frames`; the start state has just been loaded and the machine's frame counter
-    /// reads `frame_count`.
-    pub fn play(path: &Path, frames: Vec<Frame<M>>, frame_count: u64) -> Self {
+    /// Play `frames`; the start state has just been loaded and the machine has run
+    /// `frames_run` frames.
+    pub fn play(path: &Path, frames: Vec<Frame<M>>, frames_run: u64) -> Self {
         Self {
             tape: Tape::Playing { frames, next_start: 0 },
             path: path.to_owned(),
-            base_frame: frame_count,
+            base_frame: frames_run,
             base_pos: 0,
         }
     }
 
-    fn pos(&self, frame_count: u64) -> u64 {
-        self.base_pos + frame_count.saturating_sub(self.base_frame)
+    fn pos(&self, frames_run: u64) -> u64 {
+        self.base_pos + frames_run.saturating_sub(self.base_frame)
     }
 
-    pub fn status(&self, frame_count: u64) -> MovieStatus {
+    pub fn status(&self, frames_run: u64) -> MovieStatus {
         let (mode, frames) = match &self.tape {
             Tape::Recording { len, .. } => (MovieMode::Recording, *len),
             Tape::Playing { frames, .. } => (MovieMode::Playing, frames.len() as u64),
         };
-        MovieStatus { mode, frame: self.pos(frame_count), frames }
+        MovieStatus { mode, frame: self.pos(frames_run), frames }
     }
 
     pub fn path(&self) -> &Path {
@@ -256,15 +256,15 @@ impl<M: Machine> MovieRun<M> {
     /// Called whenever the machine is about to run. Recording stores `live` as the input of
     /// a frame that starts now, with the event in `event`, which it takes then: an event
     /// posted in the middle of a frame waits for the next one, where playback performs it
-    /// too. Playback returns the recorded input. The caller performs the command (a power
-    /// cycle is accounted for here) and the event.
+    /// too. Playback returns the recorded input. The caller performs the command and the
+    /// event.
     pub fn begin(
         &mut self,
-        frame_count: u64,
+        frames_run: u64,
         live: M::Input,
         event: &mut Option<M::Event>,
     ) -> std::io::Result<Begin<M::Input, M::Event>> {
-        let pos = self.pos(frame_count);
+        let pos = self.pos(frames_run);
         match &mut self.tape {
             Tape::Recording { out, len, last, pending } => {
                 // Frames entered by stepping across a frame end ran with the previous input.
@@ -291,23 +291,19 @@ impl<M: Machine> MovieRun<M> {
                     return Ok(Begin::Run(FrameInput { input: input.input, ..FrameInput::default() }));
                 }
                 *next_start = pos + 1;
-                if input.command == FrameCommand::PowerCycle {
-                    // The caller powers on, which restarts the frame counter at 0.
-                    self.base_frame = 0;
-                    self.base_pos = pos;
-                }
                 Ok(Begin::Run(input))
             }
         }
     }
 
     /// Recording: the console was reset or power cycled (already performed); the command is
-    /// stored with the next frame. `frame_count` is the counter after the command.
-    pub fn command(&mut self, command: FrameCommand, frame_count: u64) {
+    /// stored with the next frame. The machine has run `frames_run` frames.
+    pub fn command(&mut self, command: FrameCommand, frames_run: u64) {
         let Tape::Recording { len, pending, .. } = &mut self.tape else { return };
-        // A power cycle while a frame was being run ends it: what follows is a new frame.
+        // A power cycle while a frame was being run ends it: what follows is a new frame,
+        // though the machine finished none.
         if command == FrameCommand::PowerCycle {
-            self.base_frame = frame_count;
+            self.base_frame = frames_run;
             self.base_pos = *len;
         }
         // A power cycle wins over a reset in the same frame: it clears everything a reset
