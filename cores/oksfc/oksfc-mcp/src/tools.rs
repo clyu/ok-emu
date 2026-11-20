@@ -2,15 +2,17 @@
 
 use std::fmt::Write as _;
 
-use ok_api::Machine;
+use ok_api::{Machine, Work as _};
 use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use ok_run::media::picture_to_png;
 use oksfc_core::bus::SysBus;
+use oksfc_core::counters;
 use oksfc_core::cpu::Cpu;
 use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::io::buttons;
 use oksfc_core::sa1::Sa1;
 use oksfc_emu::machine::parse_buttons as parse_button_list;
+use oksfc_emu::work::Work;
 use oksfc_emu::{
     CheatEffect, Dispatched, Emulator, Filter, MemSpace, Processor, RunOutcome, Session, SessionExt, Until, views,
 };
@@ -1117,6 +1119,31 @@ impl OksfcServer {
             let list: Value = emu.cheats().iter().map(cheat_json).collect();
             s.save_cheats().msg()?;
             Ok(list)
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------ counters
+
+    #[tool(
+        description = "The counts of the work emulation took that `ok-emu bench` reports, added up since the ROM was loaded and named as the columns of bench's --frame-log (documented in oksfc-core's counters.rs and oksfc-jit's JitStats): master and S-SMP cycles; the PPU's lines and parts of lines drawn, and in how many of these draws forced blank, each BG mode, hi-res, colour math, brightness below 15 and windows took part, window masks that nothing looked at, BG lines and tile slivers, sprites, their slivers and layouts; the JIT's. Subtract two calls for the work in between, such as a step_frame: load_state and power cycles set none of them back. Builds without counters (counters_kept false: release builds without --features counters) keep only the cycles and the JIT's counts."
+    )]
+    async fn get_counters(&self) -> ToolResult {
+        self.emu(|emu| {
+            let counts: serde_json::Map<String, Value> =
+                Work::of(emu).fields().into_iter().map(|(name, count)| (name.to_owned(), count.into())).collect();
+            let mut out = json!({
+                "frame": emu.snes.bus.frame,
+                "engine": emu.engine().name(),
+                "counters_kept": counters::ENABLED,
+                "counts": counts,
+            });
+            if !counters::ENABLED {
+                out["note"] = "this build keeps no counts of the PPU's work: a dev build (`cargo build`, \
+                               target/debug/ok-emu) or one with `--features counters` keeps them"
+                    .into();
+            }
+            Ok(out)
         })
         .await
     }

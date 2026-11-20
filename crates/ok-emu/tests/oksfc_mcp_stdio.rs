@@ -184,6 +184,7 @@ fn stdio_session() {
         "cheat_list",
         "cheat_remove",
         "cheat_toggle",
+        "get_counters",
         "jit_stats",
         "jit_block_info",
         "jit_flush",
@@ -205,11 +206,25 @@ fn stdio_session() {
     let found = c.json("memsearch_results", json!({}));
     assert_eq!(found["results"], json!([{ "addr": "$7E0020", "value": 3, "previous": 3 }]), "{found}");
 
+    // Counters: the difference of two calls is the work in between, a frame of lines 1-224
+    // drawn with the picture on.
+    let before = c.json("get_counters", json!({}));
+    c.json("step_frame", json!({}));
+    let after = c.json("get_counters", json!({}));
+    let delta = |name: &str| after["counts"][name].as_u64().unwrap() - before["counts"][name].as_u64().unwrap();
+    assert!((357_000..=357_400).contains(&delta("cycles")), "{before}\n{after}");
+    if after["counters_kept"] == true {
+        assert_eq!((delta("lines"), delta("blank_draws"), delta("mode0_draws")), (224, 0, 224), "{before}\n{after}");
+    } else {
+        assert!(after["counts"].get("lines").is_none(), "{after}");
+        assert!(after["note"].is_string(), "{after}");
+    }
+
     // A write breakpoint on the low mirror stops after the handler's INC.
     let id = c.json("breakpoint_add", json!({ "kind": "write", "address": "$000020" }))["id"].clone();
     let out = c.json("step_frame", json!({}));
     assert_eq!(out["outcome"]["stop"], "breakpoint", "{out}");
-    assert_eq!((out["outcome"]["pc"].as_str(), out["outcome"]["value"].as_str()), (Some("$009003"), Some("$04")));
+    assert_eq!((out["outcome"]["pc"].as_str(), out["outcome"]["value"].as_str()), (Some("$009003"), Some("$05")));
     assert_eq!(out["outcome"]["processor"], "cpu", "{out}");
     c.json("breakpoint_remove", json!({ "id": id }));
     let dis = c.text("disassemble", json!({ "count": 2 }));
