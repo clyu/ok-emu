@@ -19,15 +19,11 @@ pub struct Work {
 }
 
 impl Work {
-    /// The work `emu` did since power-on.
+    /// The work `emu` did since it was built.
     pub fn of(emu: &Emulator) -> Self {
         let jit = emu.engine().stats();
-        Self {
-            cycles: emu.snes.bus.clock,
-            smp_cycles: emu.snes.bus.apu.mem.cycles,
-            jit: jit.unwrap_or_default(),
-            jit_on: jit.is_some(),
-        }
+        let [cycles, smp_cycles] = emu.cycles_run();
+        Self { cycles, smp_cycles, jit: jit.unwrap_or_default(), jit_on: jit.is_some() }
     }
 }
 

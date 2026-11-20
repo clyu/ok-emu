@@ -133,6 +133,10 @@ pub struct Emulator {
     /// What a power cycle builds the console from again.
     cart: Cartridge,
     region: Option<Region>,
+    /// What the master and S-SMP cycles emulated since the emulator was built exceed the
+    /// console's clocks by, wrapping: power cycles set the clocks back to 0, state loads to
+    /// the state's.
+    clock_offsets: [u64; 2],
 }
 
 impl Emulator {
@@ -149,6 +153,7 @@ impl Emulator {
             sa1_stays: false,
             cart,
             region: config.region,
+            clock_offsets: [0; 2],
         })
     }
 
@@ -158,6 +163,28 @@ impl Emulator {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Master and S-SMP cycles emulated since the emulator was built, which power cycles and
+    /// state loads do not set back, unlike the console's clocks.
+    pub fn cycles_run(&self) -> [u64; 2] {
+        let clocks = self.clocks();
+        [0, 1].map(|i| self.clock_offsets[i].wrapping_add(clocks[i]))
+    }
+
+    /// The console's master and S-SMP cycles.
+    fn clocks(&self) -> [u64; 2] {
+        [self.snes.bus.clock, self.snes.bus.apu.mem.cycles]
+    }
+
+    /// Run `change`, which sets the console's clocks to other values, with [`Self::cycles_run`]
+    /// staying where it was.
+    fn keep_cycles_run<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.cycles_run();
+        let out = change(self);
+        let clocks = self.clocks();
+        self.clock_offsets = [0, 1].map(|i| before[i].wrapping_sub(clocks[i]));
+        out
     }
 
     /// Switch engines (compiled code is dropped).
@@ -644,7 +671,8 @@ impl Emulator {
     /// Switch the console off and on: everything starts over but what the battery keeps.
     pub fn power_cycle(&mut self) -> Result<(), EmuError> {
         let battery = self.battery();
-        self.snes = Snes::new(&self.cart, self.region)?;
+        let snes = Snes::new(&self.cart, self.region)?;
+        self.keep_cycles_run(|emu| emu.snes = snes);
         self.sa1_moved();
         self.load_battery(&battery);
         self.sync_sa1_trace();
@@ -657,7 +685,7 @@ impl Emulator {
     }
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), EmuError> {
-        self.snes.load_state(data)?;
+        self.keep_cycles_run(|emu| emu.snes.load_state(data))?;
         self.sa1_moved();
         self.engine.flush();
         Ok(())
