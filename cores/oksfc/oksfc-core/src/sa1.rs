@@ -33,7 +33,8 @@
 //! most of its time in some games. Once an iteration has left the processor as it was, having
 //! written nothing, read no register and met no interrupt or match of the timer, the next ones
 //! do the same while the bytes it read hold the same values: the SA-1 goes past them at once,
-//! up to where it catches up to or the timer next matches ([`Poll`]).
+//! up to where it catches up to or the timer next matches, and catches up at once from where
+//! it was left in such a loop ([`Poll`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
@@ -504,21 +505,28 @@ impl Sa1 {
     pub fn run_until(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) {
         let Sa1 { cpu, r, iram, rom_map, poll } = self;
         let mut chip = Chip { r, iram, rom_map, rom, bwram };
+        let parked = poll.parked(cpu, chip.r).map(|(_, step)| step);
+        if let Some(step) = parked
+            && poll.jump(step, cpu, &mut chip, target)
+        {
+            return;
+        }
+        poll.on_cycle = parked.is_some();
         while chip.r.clock < target {
             if chip.r.held || chip.r.waiting {
-                poll.rec = None;
+                (poll.rec, poll.on_cycle) = (None, false);
                 chip.idle_until(target);
                 break;
             }
             if chip.r.reset_due {
-                poll.rec = None;
+                (poll.rec, poll.on_cycle) = (None, false);
                 chip.r.reset_due = false;
                 cpu.reset(&mut chip);
                 continue;
             }
             // Waiting or stopped, only the timer can change anything before `target`.
             if cpu.stopped || cpu.waiting && !chip.wakes() {
-                poll.rec = None;
+                (poll.rec, poll.on_cycle) = (None, false);
                 chip.idle_until(target.min(chip.r.timer_next));
                 continue;
             }
@@ -530,11 +538,13 @@ impl Sa1 {
             cpu.step(&mut chip);
             if chip.r.clock >= chip.r.timer_next {
                 chip.timer_matched();
+                poll.on_cycle = false;
             }
             if cpu.pc24() <= pc {
                 poll.looped(cpu, &mut chip, target);
             }
         }
+        poll.park(cpu, &chip);
     }
 
     /// [`Sa1::run_until`] for a debugger, an instruction at a time, so that the loop that runs
@@ -767,6 +777,11 @@ impl Chip<'_> {
     /// The byte at `addr`, without effects, if it is memory.
     fn memory(&self, addr: u32) -> Option<u8> {
         peek(self.r, self.iram, self.rom_map, self.rom, self.bwram, addr)
+    }
+
+    /// The bytes that the polling loop `l` reads hold the values they had.
+    fn holds(&self, l: &Loop) -> bool {
+        l.holds(self.r, self.iram, self.rom_map, self.rom, self.bwram)
     }
 
     /// Read `addr` as the SA-1 does; the master cycles it takes.
@@ -1313,7 +1328,7 @@ impl cpu::Bus for Reach<'_> {
 }
 
 /// Instructions of an iteration of a polling loop, at most.
-const POLL_INSNS: u32 = 16;
+const POLL_INSNS: usize = 16;
 /// Bytes of memory that an iteration of a polling loop reads, at most.
 const POLL_READS: usize = 24;
 /// Jumps back to let go by, after an iteration that turned out not to be one of a polling
@@ -1334,12 +1349,32 @@ const POLL_RETRY: u8 = 16;
 /// byte had through it (a byte read with two values ends it), so that the bytes holding those
 /// values again later has the next iteration do the same. Two chips are alike whatever this
 /// holds: it only makes the SA-1 faster.
+///
+/// Where a catching up ends with the processor as it was at a step of the polling loop's
+/// iteration, while the bytes the loop reads hold their values, it is parked there: from
+/// there, it runs iterations of the loop (until an interrupt or a match of the timer). The
+/// next catching up goes to its end at once, to the step where the processor would be, if the
+/// bytes still hold their values and no interrupt is requested ([`Poll::jump`]).
 #[derive(Debug, Clone, Default)]
 struct Poll {
     mark: Option<Loop>,
     rec: Option<Recording>,
     /// Jumps back to let go by before recording.
     retry: u8,
+    /// Where the last catching up ended, if the processor was parked there.
+    parked: Option<Parked>,
+    /// While it runs: the processor has come to the loop's head, or started parked; else it is
+    /// not looked for among the steps where the catching up ends.
+    on_cycle: bool,
+    /// The steps of a recording that ended, to record the next into.
+    spare: Vec<Step>,
+}
+
+/// At which step of the polling loop the SA-1 was parked ([`Loop::steps`]), and when.
+#[derive(Debug, Clone)]
+struct Parked {
+    step: usize,
+    clock: u64,
 }
 
 impl PartialEq for Poll {
@@ -1350,28 +1385,92 @@ impl PartialEq for Poll {
 
 impl Eq for Poll {}
 
-/// A polling loop: the registers at its head and the byte on the bus there, the master cycles
-/// of an iteration, and the bytes of memory it reads.
+/// A polling loop: where each instruction of an iteration starts (from its head, the first),
+/// the master cycles of an iteration, and the bytes of memory it reads, by runs of addresses
+/// one after the other.
 #[derive(Debug, Clone)]
 struct Loop {
-    head: Cpu,
-    mdr: u8,
+    steps: Vec<Step>,
     period: u64,
-    reads: Reads,
+    reads: Vec<(u32, Vec<u8>)>,
 }
 
-/// An iteration being recorded: from `head`, `mdr` and master cycle `start`, where the
-/// processor and the clock were after its last instruction (anything else running the
-/// processor ends the recording), its instructions and what they read; `pure` while they have
-/// done nothing else.
+/// The processor and the byte on the bus before an instruction of an iteration, and the
+/// master cycles from the start of the iteration.
+#[derive(Debug, Clone)]
+struct Step {
+    at: u64,
+    cpu: Cpu,
+    mdr: u8,
+}
+
+impl Step {
+    fn is(&self, cpu: &Cpu, r: &Regs) -> bool {
+        *cpu == self.cpu && r.mdr == self.mdr
+    }
+}
+
+impl Loop {
+    /// The loop of an iteration that has read `reads`.
+    fn new(steps: Vec<Step>, period: u64, reads: &Reads) -> Self {
+        let mut at = reads.at[..reads.len].to_vec();
+        at.sort_unstable_by_key(|&(a, _)| a);
+        let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
+        for (a, v) in at {
+            match runs.last_mut() {
+                Some((start, bytes)) if *start + bytes.len() as u32 == a => bytes.push(v),
+                _ => runs.push((a, vec![v])),
+            }
+        }
+        Self { steps, period, reads: runs }
+    }
+
+    /// The bytes it reads hold the values they had, in the SA-1's space as `r` has it.
+    fn holds(&self, r: &Regs, iram: &[u8; IRAM_SIZE], rom_map: &[u32; CHUNKS], rom: &[u8], bwram: &[u8]) -> bool {
+        self.reads.iter().all(|(addr, bytes)| match span(r, iram, rom_map, rom, bwram, *addr, bytes.len()) {
+            Some(memory) => memory == &bytes[..],
+            None => bytes.iter().zip(*addr..).all(|(&v, a)| peek(r, iram, rom_map, rom, bwram, a) == Some(v)),
+        })
+    }
+}
+
+/// The `len` bytes of memory from `addr` on, if they lie one after the other in ROM, I-RAM or
+/// BW-RAM.
+fn span<'m>(
+    r: &Regs,
+    iram: &'m [u8; IRAM_SIZE],
+    rom_map: &[u32; CHUNKS],
+    rom: &'m [u8],
+    bwram: &'m [u8],
+    addr: u32,
+    len: usize,
+) -> Option<&'m [u8]> {
+    let last = addr + len as u32 - 1;
+    match (place(r, addr), place(r, last)) {
+        (Place::Rom, Place::Rom) if addr >> 15 == last >> 15 => {
+            let base = rom_map[(addr >> 15) as usize & (CHUNKS - 1)];
+            let i = base as usize + (addr as usize & 0x7FFF);
+            if base == NO_ROM { None } else { rom.get(i..i + len) }
+        }
+        (Place::Iram(o), Place::Iram(e)) if e == o + len - 1 => Some(&iram[o..=e]),
+        (Place::Bwram(o), Place::Bwram(e)) if e == o + len - 1 && !bwram.is_empty() => {
+            let o = o & (bwram.len() - 1);
+            bwram.get(o..o + len)
+        }
+        _ => None,
+    }
+}
+
+/// An iteration being recorded from master cycle `start`: where each instruction started
+/// (the first at the head), where the processor and the clock were after the last (anything
+/// else running the processor ends the recording), what the instructions read; `pure` while
+/// they have done nothing else.
 #[derive(Debug, Clone)]
 struct Recording {
-    head: Cpu,
-    mdr: u8,
     start: u64,
+    steps: Vec<Step>,
     cpu: Cpu,
     clock: u64,
-    insns: u32,
     reads: Reads,
     pure: bool,
 }
@@ -1412,9 +1511,9 @@ impl Poll {
     #[inline(never)]
     fn looped(&mut self, cpu: &Cpu, chip: &mut Chip, target: u64) {
         if let Some(l) = &self.mark
-            && *cpu == l.head
-            && chip.r.mdr == l.mdr
+            && l.steps[0].is(cpu, chip.r)
         {
+            self.on_cycle = true;
             let r = &*chip.r;
             // Each skipped iteration ends before the timer matches, the last no later than
             // `target`: where the loop of `Sa1::run_until` would have stopped.
@@ -1425,7 +1524,7 @@ impl Poll {
             }
             // No interrupt is requested: the processor polled them at the end of the jump, and
             // takes none. One that comes takes a write or the timer.
-            if l.reads.at[..l.reads.len].iter().all(|&(a, v)| chip.memory(a) == Some(v)) {
+            if chip.holds(l) {
                 chip.r.clock += skip * l.period;
                 return;
             }
@@ -1434,17 +1533,48 @@ impl Poll {
             self.retry -= 1;
             return;
         }
-        let (head, mdr, start) = (cpu.clone(), chip.r.mdr, chip.r.clock);
-        self.rec = Some(Recording {
-            cpu: head.clone(),
-            head,
-            mdr,
-            start,
-            clock: start,
-            insns: 0,
-            reads: Reads::new(),
-            pure: true,
-        });
+        let start = chip.r.clock;
+        let mut steps = std::mem::take(&mut self.spare);
+        steps.clear();
+        steps.push(Step { at: 0, cpu: cpu.clone(), mdr: chip.r.mdr });
+        self.rec = Some(Recording { start, steps, cpu: cpu.clone(), clock: start, reads: Reads::new(), pure: true });
+    }
+
+    /// The polling loop and the step of it where the SA-1 is parked, if it is: it has not run
+    /// since its last catching up left it there.
+    fn parked(&self, cpu: &Cpu, r: &Regs) -> Option<(&Loop, usize)> {
+        let (l, p) = (self.mark.as_ref()?, self.parked.as_ref()?);
+        (l.steps[p.step].is(cpu, r) && r.clock == p.clock).then_some((l, p.step))
+    }
+
+    /// Run the SA-1 parked at `step` up to `target` at once, if the bytes the loop reads hold
+    /// their values, no interrupt is requested and the timer does not match before: to the
+    /// first step of an iteration that starts at or after `target`, as [`Sa1::run_until`] would
+    /// have.
+    fn jump(&mut self, step: usize, cpu: &mut Cpu, chip: &mut Chip, target: u64) -> bool {
+        let Some(l) = &self.mark else { return false };
+        let r = &*chip.r;
+        let calm = !(r.held || r.waiting || r.reset_due || r.nmi_due || r.irq_line());
+        if r.clock >= target || !calm || !chip.holds(l) {
+            return false;
+        }
+        // Master cycles from the start of an iteration to `target`, and the step there.
+        let from = l.steps[step].at;
+        let to = from + (target - r.clock);
+        let (iterations, rest) = (to / l.period, to % l.period);
+        let (next, at) = match l.steps.iter().position(|s| s.at >= rest) {
+            Some(i) => (i, iterations * l.period + l.steps[i].at),
+            None => (0, (iterations + 1) * l.period),
+        };
+        let clock = r.clock + (at - from);
+        if clock >= r.timer_next {
+            return false;
+        }
+        let s = &l.steps[next];
+        cpu.clone_from(&s.cpu);
+        (chip.r.clock, chip.r.mdr) = (clock, s.mdr);
+        self.parked = Some(Parked { step: next, clock });
+        true
     }
 
     /// Run an instruction, as the loop of [`Sa1::run_until`] does, recording it; at the end of
@@ -1452,32 +1582,53 @@ impl Poll {
     fn record_step(&mut self, cpu: &mut Cpu, chip: &mut Chip, target: u64) {
         let Some(rec) = self.rec.as_mut() else { return };
         if *cpu != rec.cpu || chip.r.clock != rec.clock {
-            self.rec = None;
+            self.drop_recording(self.retry);
             return;
         }
         cpu.step(&mut Probe { chip, rec });
-        rec.insns += 1;
         if chip.r.clock >= chip.r.timer_next {
             chip.timer_matched();
             rec.pure = false;
+            self.on_cycle = false;
         }
-        if !rec.pure || cpu.waiting || cpu.stopped || rec.insns == POLL_INSNS {
-            self.rec = None;
-            self.retry = POLL_RETRY;
+        if !rec.pure || cpu.waiting || cpu.stopped || rec.steps.len() == POLL_INSNS {
+            self.drop_recording(POLL_RETRY);
             return;
         }
-        if cpu.pc24() != rec.head.pc24() {
+        if cpu.pc24() != rec.steps[0].cpu.pc24() {
             (rec.cpu, rec.clock) = (cpu.clone(), chip.r.clock);
+            rec.steps.push(Step { at: chip.r.clock - rec.start, cpu: cpu.clone(), mdr: chip.r.mdr });
+            return;
+        }
+        if !rec.steps[0].is(cpu, chip.r) {
+            self.drop_recording(POLL_RETRY);
             return;
         }
         let Some(rec) = self.rec.take() else { return };
-        if *cpu != rec.head || chip.r.mdr != rec.mdr {
-            self.retry = POLL_RETRY;
-            return;
-        }
         let period = chip.r.clock - rec.start;
-        self.mark = Some(Loop { head: rec.head, mdr: rec.mdr, period, reads: rec.reads });
+        let old = self.mark.replace(Loop::new(rec.steps, period, &rec.reads));
+        self.spare = old.map(|l| l.steps).unwrap_or_default();
         self.looped(cpu, chip, target);
+    }
+
+    /// End the recording, letting `retry` jumps back go by before the next.
+    fn drop_recording(&mut self, retry: u8) {
+        if let Some(rec) = self.rec.take() {
+            self.spare = rec.steps;
+        }
+        self.retry = retry;
+    }
+
+    /// The catching up has ended: the processor is parked if it is as at a step of the loop and
+    /// the bytes the loop reads hold their values.
+    fn park(&mut self, cpu: &Cpu, chip: &Chip) {
+        let step = self
+            .on_cycle
+            .then_some(self.mark.as_ref())
+            .flatten()
+            .filter(|l| chip.holds(l))
+            .and_then(|l| l.steps.iter().position(|s| s.is(cpu, chip.r)));
+        self.parked = step.map(|step| Parked { step, clock: chip.r.clock });
     }
 }
 
@@ -1965,6 +2116,30 @@ mod tests {
         b
     }
 
+    /// [`Sa1::run_until`] without its polling loops: an instruction at a time.
+    fn run_plain(b: &mut Board, target: u64) {
+        let (cpu, mut chip) = b.sa1.chip(&b.rom, &mut b.bwram);
+        while chip.r.clock < target {
+            if chip.r.held || chip.r.waiting {
+                chip.idle_until(target);
+                break;
+            }
+            if chip.r.reset_due {
+                chip.r.reset_due = false;
+                cpu.reset(&mut chip);
+                continue;
+            }
+            if cpu.stopped || cpu.waiting && !chip.wakes() {
+                chip.idle_until(target.min(chip.r.timer_next));
+                continue;
+            }
+            cpu.step(&mut chip);
+            if chip.r.clock >= chip.r.timer_next {
+                chip.timer_matched();
+            }
+        }
+    }
+
     #[test]
     fn polling_loops_run_alike_skipped() {
         let run = |b: &mut Board, target: u64, chunk: u64| {
@@ -1974,17 +2149,18 @@ mod tests {
             }
         };
         // What the S-CPU does at each moment: request an IRQ, set $3000; at each phase of
-        // the loop's iterations (14 master cycles).
-        for phase in (0..14).step_by(2) {
+        // the loop's iterations (14 master cycles), for catchings up longer and shorter than
+        // an iteration.
+        for (phase, chunk) in (0..14).step_by(2).flat_map(|p| [(p, 1), (p, 13), (p, 997)]) {
             let (mut fast, mut slow) = (polling_board(), polling_board());
             for (until, irq, set) in [(30_000, true, false), (60_000, false, true), (90_000, false, false)] {
-                // A cycle at a time: no iteration fits in it, so none is skipped.
-                run(&mut slow, until + phase, 1);
-                run(&mut fast, until + phase, 997);
-                assert!(fast.sa1.poll.mark.is_some(), "a polling loop found");
-                assert_eq!(fast.sa1.cpu, slow.sa1.cpu, "phase {phase}, at {until}");
-                assert_eq!(fast.sa1.r, slow.sa1.r, "phase {phase}, at {until}");
-                assert_eq!(fast.sa1.iram, slow.sa1.iram, "phase {phase}, at {until}");
+                run_plain(&mut slow, until + phase);
+                run(&mut fast, until + phase, chunk);
+                let at = format!("phase {phase}, by {chunk}, at {until}");
+                assert!(fast.sa1.poll.mark.is_some(), "a polling loop found: {at}");
+                assert_eq!(fast.sa1.cpu, slow.sa1.cpu, "{at}");
+                assert_eq!(fast.sa1.r, slow.sa1.r, "{at}");
+                assert_eq!(fast.sa1.iram, slow.sa1.iram, "{at}");
                 for b in [&mut fast, &mut slow] {
                     b.sa1.r.cfr |= if irq { irq::CPU } else { 0 };
                     b.sa1.iram[0] = if set { 7 } else { b.sa1.iram[0] };
