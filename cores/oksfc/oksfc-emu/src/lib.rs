@@ -11,7 +11,9 @@
 //! up ([`oksfc_core::bus::SysBus::earliest_sa1_sync`]), stopping there too. Within an
 //! instruction of the S-CPU, which may have it catch up and runs to its end, it meets
 //! breakpoints without stopping: execution stops after that instruction, the SA-1 where the
-//! instruction left it ([`BreakInfo::ran_on`]).
+//! instruction left it ([`BreakInfo::ran_on`]). Stepping the SA-1 runs the same way, counting
+//! its instructions ([`Emulator::step_sa1`]). Stopped at a breakpoint or step of its own, the
+//! SA-1 stays where it stopped until execution goes on ([`Emulator::catch_up`]).
 
 pub mod cheat;
 pub mod debug;
@@ -27,6 +29,7 @@ use oksfc_core::Snes;
 use oksfc_core::arena::Region as Memory;
 use oksfc_core::cart::{CartTarget, Cartridge, Region};
 use oksfc_core::patch::RomPatch;
+use oksfc_core::sa1::Sa1Steps;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -61,6 +64,11 @@ pub enum RunOutcome {
     Frame,
     /// The instructions asked for ran.
     Stepped,
+    /// The SA-1 ran `instructions` of its own ([`Emulator::step_sa1`]): those asked for, more
+    /// with `ran_on` (they ended within an instruction of the S-CPU, which had the SA-1 catch
+    /// up and needed it to run on to the instruction's end), fewer if it ran none for a whole
+    /// frame.
+    Sa1Stepped { instructions: u64, ran_on: bool },
     /// A breakpoint stopped it: before the instruction at an exec breakpoint, after the one
     /// that made the access of a read or write breakpoint.
     Break(BreakInfo),
@@ -79,6 +87,18 @@ impl From<Outcome<Stop>> for RunOutcome {
             Outcome::MovieEnd => RunOutcome::MovieEnd,
         }
     }
+}
+
+/// Where [`Emulator::run_instructions`] ends, besides at a breakpoint.
+#[derive(Debug, Clone, Copy)]
+enum Limit {
+    /// The frame's picture is done.
+    Frame,
+    /// This many instructions of the S-CPU ran.
+    Cpu(u64),
+    /// The SA-1 ran the instructions it steps ([`oksfc_core::sa1::Sa1Watch::steps`]), or a
+    /// whole frame passed without any.
+    Sa1,
 }
 
 /// How to build a console, besides its cartridge.
@@ -102,6 +122,9 @@ pub struct Emulator {
     /// The S-CPU's next step, at its master cycle and address, checked for breakpoints and
     /// traced: the SA-1 stopped at a breakpoint as it ran ahead of it.
     checked: Option<(u64, u32)>,
+    /// The SA-1 stopped at a breakpoint or step of its own, and stays there until execution
+    /// goes on ([`Self::catch_up`]).
+    sa1_stays: bool,
     /// What a power cycle builds the console from again.
     cart: Cartridge,
     region: Option<Region>,
@@ -118,6 +141,7 @@ impl Emulator {
             cheats: Vec::new(),
             next_id: 0,
             checked: None,
+            sa1_stays: false,
             cart,
             region: config.region,
         })
@@ -154,15 +178,40 @@ impl Emulator {
     pub fn run_frame(&mut self) -> RunOutcome {
         self.apply_freezes();
         if self.debugger.active() {
-            return self.run_debug(None);
+            return self.run_debug(Limit::Frame);
         }
+        self.sa1_stays = false;
         self.engine.run_frame(&mut self.snes);
         RunOutcome::Frame
     }
 
     /// Run `n` instructions in the interpreter (breakpoints stop them).
     pub fn step(&mut self, n: u64) -> RunOutcome {
-        self.run_debug(Some(n))
+        self.run_debug(Limit::Cpu(n))
+    }
+
+    /// Run `n` instructions of the SA-1, and the S-CPU's as far as they take, in the
+    /// interpreter, stopping early at breakpoints. The SA-1 runs as for its breakpoints, ahead
+    /// of the S-CPU up to where the S-CPU's next instruction may have it catch up: where the
+    /// n-th ends within an instruction of the S-CPU instead, it runs on to that instruction's
+    /// end ([`RunOutcome::Sa1Stepped`]). It gives up at the end of a frame in which it ran
+    /// none, held in reset or waiting.
+    pub fn step_sa1(&mut self, n: u64) -> Result<RunOutcome, EmuError> {
+        self.need_sa1()?;
+        let watch = self.snes.bus.sa1_watch.get_or_insert_default();
+        watch.steps = Some(Sa1Steps { count: n, ran: 0 });
+        let out = self.run_debug(Limit::Sa1);
+        // Back to what its breakpoints watch, if any.
+        self.snes.bus.sa1_watch = self.debugger.sa1_watch().map(Box::new);
+        Ok(out)
+    }
+
+    /// An error unless the cartridge has an SA-1.
+    pub(crate) fn need_sa1(&self) -> Result<(), EmuError> {
+        match self.snes.bus.sa1 {
+            Some(_) => Ok(()),
+            None => Err(EmuError::Invalid("the cartridge has no SA-1".into())),
+        }
     }
 
     /// Run until the next instruction is at `addr` (24 bits), a breakpoint stops it, or
@@ -171,7 +220,7 @@ impl Emulator {
         let id = self.debugger.add(Processor::Cpu, BreakKind::Exec, addr, addr, None).expect("a valid breakpoint");
         let mut out = RunOutcome::Frame;
         for _ in 0..max_frames.max(1) {
-            out = self.run_debug(None);
+            out = self.run_debug(Limit::Frame);
             if out != RunOutcome::Frame {
                 break;
             }
@@ -181,12 +230,12 @@ impl Emulator {
         out
     }
 
-    /// Run an instruction at a time, checking breakpoints, until the frame's picture is done
-    /// or `limit` instructions have run. While the SA-1 is traced or has breakpoints, it
-    /// catches up before each instruction ([`Self::run_sa1`]); traced, at the end too
-    /// ([`Self::trace_sa1`]), but not with breakpoints, which have it run only where they are
-    /// checked: then the trace takes what it ran within the S-CPU's last instruction.
-    fn run_debug(&mut self, limit: Option<u64>) -> RunOutcome {
+    /// Run an instruction at a time, checking breakpoints, up to `limit`. While the SA-1 is
+    /// traced, has breakpoints or steps, it catches up before each instruction
+    /// ([`Self::run_sa1`]); traced, at the end too ([`Self::trace_sa1`]), but not watched,
+    /// which has it run only where the watch is checked: then the trace takes what it ran
+    /// within the S-CPU's last instruction.
+    fn run_debug(&mut self, limit: Limit) -> RunOutcome {
         let bus = &mut self.snes.bus;
         let sa1 = bus.sa1_trace.is_some() || bus.sa1_watch.is_some();
         if let Some(w) = bus.sa1_watch.as_deref_mut() {
@@ -201,13 +250,20 @@ impl Emulator {
         } else {
             self.record_sa1();
         }
+        self.sa1_stays = match &out {
+            RunOutcome::Break(b) => b.processor == Processor::Sa1,
+            RunOutcome::Sa1Stepped { .. } => true,
+            _ => false,
+        };
         out
     }
 
-    fn run_instructions(&mut self, limit: Option<u64>, sa1: bool) -> RunOutcome {
+    fn run_instructions(&mut self, limit: Limit, sa1: bool) -> RunOutcome {
         self.snes.bus.frame_done = false;
         let trace_cpu = self.debugger.traced().is_some_and(Traced::cpu);
         let mut done = 0u64;
+        // How many instructions the SA-1 had stepped as the last frame ended.
+        let mut stepped_at_frame = None;
         loop {
             if sa1 {
                 // Waiting, the S-CPU idles up to the next event, where the SA-1 would catch up
@@ -216,8 +272,8 @@ impl Emulator {
             }
             let at = (self.snes.bus.clock, self.snes.cpu.pc24());
             if self.checked.take() != Some(at) {
-                if sa1 && let Some(b) = self.run_sa1(self.snes.bus.clock) {
-                    return RunOutcome::Break(b);
+                if sa1 && let Some(out) = self.run_sa1(self.snes.bus.clock) {
+                    return out;
                 }
                 if let Some(b) = self.debugger.check_exec(&self.snes) {
                     return RunOutcome::Break(b);
@@ -229,9 +285,9 @@ impl Emulator {
             if self.snes.bus.sa1_watch.is_some() {
                 // Ahead, up to where the step may have it catch up, where it cannot stop.
                 let until = self.snes.bus.earliest_sa1_sync(&self.snes.cpu);
-                if let Some(b) = self.run_sa1(until) {
+                if let Some(out) = self.run_sa1(until) {
                     self.checked = Some(at);
-                    return RunOutcome::Break(b);
+                    return out;
                 }
             }
             self.snes.step();
@@ -241,14 +297,21 @@ impl Emulator {
             {
                 return RunOutcome::Break(b);
             }
-            if sa1 && let Some(b) = self.sa1_passed() {
-                return RunOutcome::Break(b);
+            if sa1 && let Some(out) = self.sa1_passed() {
+                return out;
             }
             match limit {
-                Some(n) if done >= n => return RunOutcome::Stepped,
-                None if self.snes.bus.frame_done => {
+                Limit::Cpu(n) if done >= n => return RunOutcome::Stepped,
+                Limit::Frame if self.snes.bus.frame_done => {
                     self.snes.bus.sync_apu();
                     return RunOutcome::Frame;
+                }
+                Limit::Sa1 if self.snes.bus.frame_done => {
+                    self.snes.bus.frame_done = false;
+                    let ran = self.sa1_steps().ran;
+                    if stepped_at_frame.replace(ran) == Some(ran) {
+                        return self.sa1_stepped(false);
+                    }
                 }
                 _ => {}
             }
@@ -257,8 +320,8 @@ impl Emulator {
 
     /// Trace the last `capacity` instructions of the processors `traced` names (0: none).
     pub fn set_trace(&mut self, capacity: usize, traced: Traced) -> Result<(), EmuError> {
-        if capacity > 0 && traced.sa1() && self.snes.bus.sa1.is_none() {
-            return Err(EmuError::Invalid("the cartridge has no SA-1".into()));
+        if capacity > 0 && traced.sa1() {
+            self.need_sa1()?;
         }
         self.debugger.set_trace(capacity, traced);
         self.sync_sa1_trace();
@@ -288,13 +351,16 @@ impl Emulator {
     }
 
     /// [`Self::trace_sa1`] up to master cycle `until`, stopping at the SA-1's first breakpoint
-    /// whose condition holds.
-    fn run_sa1(&mut self, until: u64) -> Option<BreakInfo> {
+    /// whose condition holds, or where the instructions it steps end.
+    fn run_sa1(&mut self, until: u64) -> Option<RunOutcome> {
         let mut skip_exec = false;
         let stop = loop {
             let Some(hit) = self.snes.bus.catch_up_sa1_to_hit(until, skip_exec) else { break None };
+            if hit.stepped {
+                break Some(self.sa1_stepped(false));
+            }
             if let Some(b) = self.debugger.check_sa1(&self.snes, &hit, false) {
-                break Some(b);
+                break Some(RunOutcome::Break(b));
             }
             // No breakpoint's condition holds: past it.
             skip_exec = hit.access.is_none();
@@ -304,15 +370,30 @@ impl Emulator {
     }
 
     /// The first breakpoint whose condition holds of those that the SA-1 met within the
-    /// S-CPU's last instruction, which had it catch up and needed it to run on; the condition
-    /// reads its memory as it is now.
-    fn sa1_passed(&mut self) -> Option<BreakInfo> {
+    /// S-CPU's last instruction, which had it catch up and needed it to run on (the condition
+    /// reads its memory as it is now), or the end of the instructions it steps if it came
+    /// first.
+    fn sa1_passed(&mut self) -> Option<RunOutcome> {
         let w = self.snes.bus.sa1_watch.as_deref_mut()?;
         if w.passed.is_empty() {
             return None;
         }
         let passed = std::mem::take(&mut w.passed);
-        passed.iter().find_map(|hit| self.debugger.check_sa1(&self.snes, hit, true))
+        passed.iter().find_map(|hit| {
+            if hit.stepped {
+                return Some(self.sa1_stepped(true));
+            }
+            self.debugger.check_sa1(&self.snes, hit, true).map(RunOutcome::Break)
+        })
+    }
+
+    /// What the SA-1 steps.
+    fn sa1_steps(&self) -> Sa1Steps {
+        self.snes.bus.sa1_watch.as_ref().and_then(|w| w.steps).expect("stepping the SA-1")
+    }
+
+    fn sa1_stepped(&self, ran_on: bool) -> RunOutcome {
+        RunOutcome::Sa1Stepped { instructions: self.sa1_steps().ran, ran_on }
     }
 
     /// Add a breakpoint on the 24-bit addresses `start` to `end` of `processor`.
@@ -324,8 +405,8 @@ impl Emulator {
         end: u32,
         condition: Option<&str>,
     ) -> Result<u32, EmuError> {
-        if processor == Processor::Sa1 && self.snes.bus.sa1.is_none() {
-            return Err(EmuError::Invalid("the cartridge has no SA-1".into()));
+        if processor == Processor::Sa1 {
+            self.need_sa1()?;
         }
         let id = self.debugger.add(processor, kind, start, end, condition).map_err(EmuError::Invalid)?;
         self.sync_watch()?;
@@ -367,11 +448,12 @@ impl Emulator {
     /// Have what runs behind the S-CPU catch up with it, so that its memories read as they are
     /// at the S-CPU's moment, and writes land there rather than in its past: the S-SMP, and the
     /// SA-1 without taking the IRQ it requests, which the S-CPU takes when it would have
-    /// anyway; but not an SA-1 with breakpoints, which runs only where they are checked and
-    /// stays where it stopped. Reads, writes, searches, watches and freezes do so first.
+    /// anyway; but not an SA-1 with breakpoints, which runs only where they are checked, nor
+    /// one stopped at a breakpoint or step of its own: either stays where it stopped. Reads,
+    /// writes, searches, watches and freezes do so first.
     fn catch_up(&mut self) {
         self.snes.bus.sync_apu();
-        if self.snes.bus.sa1_watch.is_none() {
+        if self.snes.bus.sa1_watch.is_none() && !self.sa1_stays {
             self.snes.bus.catch_up_sa1();
         }
     }
@@ -534,12 +616,14 @@ impl Emulator {
     /// Press the reset button.
     pub fn reset(&mut self) {
         self.snes.reset();
+        self.sa1_stays = false;
     }
 
     /// Switch the console off and on: everything starts over but what the battery keeps.
     pub fn power_cycle(&mut self) -> Result<(), EmuError> {
         let battery = self.battery();
         self.snes = Snes::new(&self.cart, self.region)?;
+        self.sa1_stays = false;
         self.load_battery(&battery);
         self.sync_sa1_trace();
         self.sync_watch()?;
@@ -552,6 +636,7 @@ impl Emulator {
 
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), EmuError> {
         self.snes.load_state(data)?;
+        self.sa1_stays = false;
         self.engine.flush();
         Ok(())
     }

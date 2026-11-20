@@ -34,6 +34,16 @@ pub struct Count {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Step {
+    /// How many (default 1).
+    pub count: Option<u64>,
+    /// Whose instructions (default cpu, the S-CPU's): sa1, the SA-1's, on a cartridge with
+    /// one; the S-CPU's run as far as they take.
+    pub processor: Option<Processor>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunUntil {
     /// Stop when the next instruction is at this 24-bit address.
     pub pc: Option<Num>,

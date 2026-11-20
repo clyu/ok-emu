@@ -22,12 +22,12 @@
 //! what it sees, so it runs whole instructions, the last ending at most an instruction past
 //! the S-CPU's moment. A debugger that reads its memories catches it up without taking its
 //! IRQ ([`SysBus::catch_up_sa1`]); one that traces it has it note each instruction it runs
-//! in [`SysBus::sa1_trace`]; one with breakpoints on it has it watch for them
-//! ([`SysBus::sa1_watch`]), and stop at them where it catches up between two instructions of
-//! the S-CPU ([`SysBus::catch_up_sa1_to_hit`]). Compiled code and the interpreter of the
-//! S-CPU meet it at the same cycles: its accesses go the slow way, which the interpreter
-//! takes, and events come at the same cycles in both. A save state keeps the SA-1's state
-//! after the console's ([`Sa1State`]).
+//! in [`SysBus::sa1_trace`]; one with breakpoints on it, or stepping it, has it watch for
+//! them, or count its instructions ([`SysBus::sa1_watch`]), and stop at them where it catches
+//! up between two instructions of the S-CPU ([`SysBus::catch_up_sa1_to_hit`]). Compiled code
+//! and the interpreter of the S-CPU meet it at the same cycles: its accesses go the slow way,
+//! which the interpreter takes, and events come at the same cycles in both. A save state
+//! keeps the SA-1's state after the console's ([`Sa1State`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
@@ -337,9 +337,10 @@ pub struct Sa1Step {
     pub h: u64,
 }
 
-/// What the SA-1 met that a debugger's breakpoint stops at, if its condition holds
-/// ([`Sa1Watch`]): an instruction at an address watched for execution, about to run, or an
-/// access watched, the instruction that made it done.
+/// What the SA-1 met that a debugger stops at ([`Sa1Watch`]): an instruction at an address
+/// watched for execution, or after the instructions stepped, about to run; or an access
+/// watched, the instruction that made it done. A breakpoint stops there if its condition
+/// holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sa1Hit {
     /// The processor's registers: before the instruction, or after the one that made the
@@ -347,6 +348,8 @@ pub struct Sa1Hit {
     pub cpu: Cpu,
     /// The access; none for an instruction.
     pub access: Option<Sa1Access>,
+    /// The instructions stepped ran ([`Sa1Watch::steps`]): this one is the next.
+    pub stepped: bool,
     /// The master cycle since power-on at which the instruction started, or the access was
     /// made, and where the picture was then: the line, and the master cycle in it.
     pub clock: u64,
@@ -372,9 +375,12 @@ pub fn canonical(addr: u32) -> u32 {
 }
 
 /// The ranges of the SA-1's addresses whose instructions, reads or writes a debugger's
-/// breakpoints are on, and what the SA-1 met of them where it could not stop.
+/// breakpoints are on, the instructions it steps, and what the SA-1 met of them where it could
+/// not stop.
 #[derive(Debug, Clone, Default)]
 pub struct Sa1Watch {
+    /// While a debugger steps it, how many instructions it is to run and how many it ran.
+    pub steps: Option<Sa1Steps>,
     /// First and last address (canonical) of instructions.
     exec: Vec<(u32, u32)>,
     /// First and last address (canonical) of accesses, reads, writes.
@@ -384,6 +390,14 @@ pub struct Sa1Watch {
     /// What the SA-1 met, in order, as it caught up within an instruction of the S-CPU, which
     /// needed it to run on ([`SysBus::catch_up_sa1`]).
     pub passed: Vec<Sa1Hit>,
+}
+
+/// The instructions that the SA-1 steps: it stops before the next once `ran` reaches `count`
+/// ([`Sa1Hit::stepped`]), and counts on where it could not stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sa1Steps {
+    pub count: u64,
+    pub ran: u64,
 }
 
 impl Sa1Watch {
@@ -500,12 +514,12 @@ impl Sa1 {
 
     /// [`Sa1::run_until`] for a debugger, an instruction at a time, so that the loop that runs
     /// them is the same as without one: it notes each instruction in `trace`, and meets what
-    /// `watch` watches (where the picture was is left at 0). With `stop`, it returns the
-    /// first hit, before the instruction or after the one that made the access (with
-    /// `skip_exec`, the next instruction is not one); without, it keeps them in
-    /// [`Sa1Watch::passed`] and runs on. Up to the next instruction, it lets `run_until` do
-    /// in one go what it does before running one: idle while held, halted, stopped or waiting
-    /// (until the timer may end the wait), or reset the processor.
+    /// `watch` watches and the end of the instructions it steps (where the picture was is left
+    /// at 0). With `stop`, it returns the first hit, before the instruction or after the one
+    /// that made the access (with `skip_exec`, the next instruction is not one); without, it
+    /// keeps them in [`Sa1Watch::passed`] and runs on. Up to the next instruction, it lets
+    /// `run_until` do in one go what it does before running one: idle while held, halted,
+    /// stopped or waiting (until the timer may end the wait), or reset the processor.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -535,15 +549,21 @@ impl Sa1 {
                 // idles.
                 if !cpu.waiting
                     && cpu.pending.is_none()
-                    && !std::mem::take(&mut skip_exec)
                     && let Some(w) = watch.as_deref_mut()
-                    && w.executes(cpu.pc24())
                 {
-                    let hit = Sa1Hit { cpu: cpu.clone(), access: None, clock: r.clock, v: 0, h: 0 };
-                    if stop {
-                        return Some(hit);
+                    if !std::mem::take(&mut skip_exec) {
+                        let stepped = w.steps.is_some_and(|s| s.ran == s.count);
+                        if stepped || w.executes(cpu.pc24()) {
+                            let hit = Sa1Hit { cpu: cpu.clone(), access: None, stepped, clock: r.clock, v: 0, h: 0 };
+                            if stop {
+                                return Some(hit);
+                            }
+                            w.passed.push(hit);
+                        }
                     }
-                    w.passed.push(hit);
+                    if let Some(s) = &mut w.steps {
+                        s.ran += 1;
+                    }
                 }
                 if !cpu.waiting
                     && let Some(trace) = trace.as_deref_mut()
@@ -559,7 +579,7 @@ impl Sa1 {
             };
             self.step_watched(rom, bwram, w);
             if let Some((access, clock)) = w.seen.take() {
-                let hit = Sa1Hit { cpu: self.cpu.clone(), access: Some(access), clock, v: 0, h: 0 };
+                let hit = Sa1Hit { cpu: self.cpu.clone(), access: Some(access), stepped: false, clock, v: 0, h: 0 };
                 if stop {
                     return Some(hit);
                 }

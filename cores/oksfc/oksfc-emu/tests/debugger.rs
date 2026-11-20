@@ -335,3 +335,119 @@ fn breakpoints_of_the_two_processors_are_numbered_together() {
     let err = emulator().add_breakpoint(Processor::Sa1, BreakKind::Exec, 0, 0, None).unwrap_err();
     assert_eq!(err.to_string(), "the cartridge has no SA-1");
 }
+
+/// Where the SA-1's loop goes on from the instruction at `pc`.
+fn sa1_next(pc: u32) -> &'static [u32] {
+    match pc {
+        0x00_C000 => &[0x00_C002],
+        0x00_C002 => &[0x00_C004],
+        0x00_C004 => &[0x00_C006],
+        0x00_C006 => &[0x00_C000, 0x00_C008],
+        0x00_C008 => &[0x00_C00A],
+        0x00_C00A => &[0x00_C00D],
+        0x00_C00D => &[0x00_C000],
+        _ => panic!("the SA-1 at {pc:06X}"),
+    }
+}
+
+/// Step the SA-1 `steps` times by `n` instructions, checking each step against the trace,
+/// which has every instruction it ran: the next it runs is where the step left it. How many
+/// steps ended within an instruction of the S-CPU.
+fn step_sa1_through(emu: &mut Emulator, steps: usize, n: u64) -> usize {
+    emu.set_trace(1_000_000, Traced::Sa1).unwrap();
+    let (mut ran, mut ran_on, mut after) = (0, 0, Vec::new());
+    for _ in 0..steps {
+        let before = sa1_at(emu);
+        let RunOutcome::Sa1Stepped { instructions, ran_on: on } = emu.step_sa1(n).unwrap() else { panic!("no step") };
+        let at = sa1_at(emu);
+        if on {
+            assert!(instructions > n);
+            ran_on += 1;
+        } else {
+            assert_eq!(instructions, n);
+            let sync = emu.snes.bus.earliest_sa1_sync(&emu.snes.cpu);
+            assert!(
+                at.1 < sync.max(emu.snes.bus.clock),
+                "{at:?}, the S-CPU at {}, reaching it at {sync}",
+                emu.snes.bus.clock
+            );
+            if n == 1 {
+                assert!(sa1_next(before.0).contains(&at.0), "{before:?} to {at:?}");
+            }
+        }
+        assert_eq!(emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap().len(), 1);
+        assert_eq!(sa1_at(emu), at, "reading its memory leaves it where it stopped");
+        ran += instructions as usize;
+        after.push((ran, at.0));
+    }
+    let trace = emu.debugger.trace(usize::MAX);
+    assert!(trace.len() >= ran, "{} traced, {ran} stepped", trace.len());
+    for (ran, pc) in after {
+        if let Some(next) = trace.get(ran) {
+            assert!(next.starts_with(&format!("sa1 00:{:04X}", pc & 0xFFFF)), "after {ran}: {pc:06X}, then {next}");
+        }
+    }
+    emu.set_trace(0, Traced::Sa1).unwrap();
+    ran_on
+}
+
+/// Stepped, the SA-1 runs the instructions asked for, ahead of the S-CPU up to where its next
+/// instruction may have it catch up, and stays where it stopped. The game runs as without it.
+#[test]
+fn stepping_the_sa1_runs_its_instructions() {
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    let ran_on = step_sa1_through(&mut emu, 3000, 1);
+    assert!(ran_on < 60, "{ran_on} of 3000 steps ended within an instruction of the S-CPU");
+    step_sa1_through(&mut emu, 50, 100);
+
+    let mut plain = sa1_emulator();
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    for n in [1, 7, 1000, 1] {
+        emu.step_sa1(n).unwrap();
+    }
+    emu.step(5);
+    emu.run_frame();
+    while plain.snes.bus.frame < emu.snes.bus.frame {
+        plain.run_frame();
+    }
+    assert_runs_as(&mut emu, &mut plain);
+}
+
+/// Steps of the SA-1 that end within an instruction of the S-CPU, between its two reads of
+/// I-RAM, run on to its end: the trace has every instruction the steps count.
+#[test]
+fn sa1_steps_ending_within_an_s_cpu_instruction_run_on() {
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    read_iram_twice(&mut emu);
+    let ran_on = step_sa1_through(&mut emu, 3000, 1);
+    assert!(ran_on > 10, "{ran_on} of 3000 steps ended within an instruction of the S-CPU");
+}
+
+/// A breakpoint stops the steps of the SA-1, and the next step goes on from it; one whose
+/// condition does not hold leaves the count as it is. Held in reset, the SA-1 runs none for a
+/// whole frame and the step gives up. A cartridge without one has none to step.
+#[test]
+fn sa1_steps_stop_at_breakpoints_and_give_up_on_an_sa1_held_in_reset() {
+    let mut emu = sa1_emulator();
+    emu.run_frame();
+    let id = emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C008, 0x00_C008, None).unwrap();
+    let b = stop(emu.step_sa1(1000).unwrap());
+    assert_eq!((b.breakpoint, b.pc), (id, 0x00_C008));
+    assert_eq!(emu.step_sa1(1).unwrap(), RunOutcome::Sa1Stepped { instructions: 1, ran_on: false });
+    assert_eq!(sa1_at(&emu).0, 0x00_C00A);
+    emu.remove_breakpoint(id).unwrap();
+    let id = emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C000, 0x00_C00F, Some("A == $1234")).unwrap();
+    step_sa1_through(&mut emu, 300, 1);
+    step_sa1_through(&mut emu, 30, 10);
+    assert!(emu.debugger.list()[0].1.hits == 0);
+    emu.remove_breakpoint(id).unwrap();
+
+    emu.write_memory(MemSpace::Cpu, 0x2200, &[0x20]).unwrap();
+    let frame = emu.snes.bus.frame;
+    assert_eq!(emu.step_sa1(1).unwrap(), RunOutcome::Sa1Stepped { instructions: 0, ran_on: false });
+    assert!((frame + 1..=frame + 2).contains(&emu.snes.bus.frame), "from {frame} to {}", emu.snes.bus.frame);
+    assert_eq!(emulator().step_sa1(1).unwrap_err().to_string(), "the cartridge has no SA-1");
+}

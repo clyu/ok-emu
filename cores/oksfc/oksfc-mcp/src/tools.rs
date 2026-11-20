@@ -5,9 +5,11 @@ use std::fmt::Write as _;
 use ok_api::Machine;
 use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use ok_run::media::picture_to_png;
+use oksfc_core::bus::SysBus;
 use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::cpu::flags;
 use oksfc_core::io::buttons;
+use oksfc_core::sa1::Sa1;
 use oksfc_emu::machine::parse_buttons as parse_button_list;
 use oksfc_emu::{
     CheatEffect, Dispatched, Emulator, Filter, MemSpace, Processor, RunOutcome, Session, SessionExt, Until, views,
@@ -64,6 +66,9 @@ fn outcome_json(out: &RunOutcome) -> Value {
     match out {
         RunOutcome::Frame => json!({ "stop": "frame" }),
         RunOutcome::Stepped => json!({ "stop": "stepped" }),
+        RunOutcome::Sa1Stepped { instructions, ran_on } => {
+            json!({ "stop": "stepped", "processor": Processor::Sa1, "instructions": instructions, "ran_on": ran_on })
+        }
         RunOutcome::Reached => json!({ "stop": "reached" }),
         RunOutcome::MovieEnd => json!({ "stop": "movie_end" }),
         RunOutcome::Break(b) => {
@@ -118,34 +123,45 @@ fn cpu_json(emu: &Emulator) -> Value {
     })
 }
 
+/// The SA-1's 65816: its registers and next instruction.
+fn sa1_cpu_json(sa1: &Sa1, b: &SysBus) -> Value {
+    let c = &sa1.cpu;
+    let next = Decoded::decode(c.pc24(), c.m8(), c.x8(), |a| b.sa1_space_peek(a).unwrap_or(0)).text(c.pc24());
+    json!({
+        "pc": hex24(c.pc24()),
+        "a": hex16(c.a),
+        "x": hex16(c.x),
+        "y": hex16(c.y),
+        "s": hex16(c.s),
+        "d": hex16(c.d),
+        "db": hex8(c.db),
+        "p": hex8(c.p),
+        "flags": flags_text(c.p, c.e),
+        "emulation": c.e,
+        "m": if c.m8() { 8 } else { 16 },
+        "x_width": if c.x8() { 8 } else { 16 },
+        "waiting": c.waiting,
+        "stopped": c.stopped,
+        "next": next,
+    })
+}
+
+/// How many master cycles the SA-1, at `clock`, is behind the S-CPU: fewer than 0 ahead of it.
+fn behind_s_cpu(b: &SysBus, clock: u64) -> i64 {
+    b.clock as i64 - clock as i64
+}
+
 /// The SA-1, which runs behind the S-CPU: its processor, where it is in time, and its
 /// registers.
 fn sa1_json(emu: &Emulator) -> Value {
     let b = &emu.snes.bus;
     let Some(s) = b.sa1.as_deref() else { return Value::Null };
-    let (c, r) = (&s.cpu, &s.r);
-    let next = Decoded::decode(c.pc24(), c.m8(), c.x8(), |a| b.sa1_space_peek(a).unwrap_or(0)).text(c.pc24());
+    let r = &s.r;
     let mode = ["multiply", "divide", "sum", "sum"][usize::from(r.mcnt & 3)];
     json!({
-        "cpu": {
-            "pc": hex24(c.pc24()),
-            "a": hex16(c.a),
-            "x": hex16(c.x),
-            "y": hex16(c.y),
-            "s": hex16(c.s),
-            "d": hex16(c.d),
-            "db": hex8(c.db),
-            "p": hex8(c.p),
-            "flags": flags_text(c.p, c.e),
-            "emulation": c.e,
-            "m": if c.m8() { 8 } else { 16 },
-            "x_width": if c.x8() { 8 } else { 16 },
-            "waiting": c.waiting,
-            "stopped": c.stopped,
-            "next": next,
-        },
+        "cpu": sa1_cpu_json(s, b),
         "master_cycles": r.clock,
-        "behind_s_cpu": b.clock.saturating_sub(r.clock),
+        "behind_s_cpu": behind_s_cpu(b, r.clock),
         "held_in_reset": r.held,
         "halted": r.waiting,
         "message_to_sa1": r.smeg,
@@ -523,14 +539,27 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "Pause and run instructions of the S-CPU one at a time (default 1, at most 1000000), stopping early on breakpoints. Returns the CPU state."
+        description = "Pause and run instructions one at a time (default 1, at most 1000000), stopping early on breakpoints: the S-CPU's, or with processor sa1 the SA-1's, the S-CPU's running as far as they take. Returns the S-CPU's state, and with sa1 the SA-1's: its registers and next instruction, its master cycle, where the picture is then (v, h) and how far it is behind the S-CPU (below 0: ahead). The SA-1 runs ahead of the S-CPU up to where the S-CPU's next instruction may have it catch up, and stops there; it then stays where it stopped (memory tools leave it there until execution goes on). Where its last instruction ends within an instruction of the S-CPU instead (an access to its registers or memories, its periodic catching up, DMA; a few steps in a hundred), that instruction needs it to run on to the instruction's end: outcome.instructions then counts more (usually a few; within DMA, hundreds), with ran_on true; the trace has them. If it runs none for a whole frame (held in reset, or waiting), it gives up at that frame's end with fewer."
     )]
-    async fn step_instruction(&self, Parameters(p): Parameters<Count>) -> ToolResult {
+    async fn step_instruction(&self, Parameters(p): Parameters<Step>) -> ToolResult {
         self.session(move |s| {
             let n = p.count.unwrap_or(1).clamp(1, 1_000_000);
-            let out = s.step(n).msg()?;
+            if p.processor != Some(Processor::Sa1) {
+                let out = s.step(n).msg()?;
+                let emu = s.machine().msg()?;
+                return Ok(json!({ "outcome": outcome_json(&out), "cpu": cpu_json(emu) }));
+            }
+            let out = s.step_sa1(n).msg()?;
             let emu = s.machine().msg()?;
-            Ok(json!({ "outcome": outcome_json(&out), "cpu": cpu_json(emu) }))
+            let b = &emu.snes.bus;
+            let sa1 = b.sa1.as_deref().ok_or("the cartridge has no SA-1")?;
+            let (v, h) = b.position(sa1.r.clock);
+            let mut state = sa1_cpu_json(sa1, b);
+            state["master_cycles"] = sa1.r.clock.into();
+            state["v"] = v.into();
+            state["h"] = h.into();
+            state["behind_s_cpu"] = behind_s_cpu(b, sa1.r.clock).into();
+            Ok(json!({ "outcome": outcome_json(&out), "sa1": state, "cpu": cpu_json(emu) }))
         })
         .await
     }
@@ -648,7 +677,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, every quarter line, and before memory is read or written: read_memory, write_memory, memsearch, watches, frozen values; this does not make it catch up), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
+        description = "The SA-1, on a cartridge with one (else null): its 65816's registers and next instruction, its master cycle (it runs behind the S-CPU, catching up at the S-CPU's accesses to the chip, I-RAM and BW-RAM, every quarter line, and before memory is read or written: read_memory, write_memory, memsearch, watches, frozen values; this does not make it catch up; behind_s_cpu is below 0 while a breakpoint or step of its own leaves it ahead), messages, vectors, interrupts of both processors, the Super MMC's banks and BW-RAM blocks, DMA, the arithmetic unit, the timer and the bit field reader."
     )]
     async fn get_sa1_state(&self) -> ToolResult {
         self.emu(|emu| Ok(sa1_json(emu))).await
@@ -657,7 +686,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ memory
 
     #[tool(
-        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that their memories read as they are now (not an SA-1 with breakpoints, which stays where it stopped); the game runs as it would have."
+        description = "Hex dump of memory. The cpu space reads without effects: the registers read as the open bus there; read them with the vram, cgram, oam spaces and get_*_state. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that their memories read as they are now (not an SA-1 with breakpoints, nor one stopped at a breakpoint or step of its own: either stays where it stopped); the game runs as it would have."
     )]
     async fn read_memory(&self, Parameters(p): Parameters<ReadMemory>) -> ToolResult {
         self.emu(move |emu| {
@@ -671,7 +700,7 @@ impl OksfcServer {
     }
 
     #[tool(
-        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that they see the bytes from now on (not an SA-1 with breakpoints, which sees them from where it stopped)."
+        description = "Write bytes. cpu space: memory directly (ROM too, which drops compiled code), registers get the S-CPU's writes. The S-SMP and the SA-1, which run behind the S-CPU, first catch up with it, so that they see the bytes from now on (not an SA-1 with breakpoints, nor one stopped at a breakpoint or step of its own: either sees them from where it stopped)."
     )]
     async fn write_memory(&self, Parameters(p): Parameters<WriteMemory>) -> ToolResult {
         self.emu(move |emu| {
@@ -807,7 +836,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ debugger
 
     #[tool(
-        description = "Add a breakpoint on a range of the S-CPU's 24-bit addresses, or of the SA-1's (processor sa1). While any breakpoint is enabled, frames run in the interpreter an instruction at a time. A read or write breakpoint stops after the instruction that made the access (of the S-CPU, or the DMA it started); the stop's v and h are where the picture was at the access. The SA-1, which runs behind the S-CPU, runs before each instruction of the S-CPU up to where that instruction may have it catch up, and stops there; it then stays where it stopped (memory tools leave it there while it has breakpoints; get_sa1_state shows it). When it meets one as an instruction of the S-CPU has it catch up (an access to its registers or memories, DMA, its periodic catching up; a few in a hundred), that instruction needs it to run on: execution stops after the instruction, with ran_on true; pc, v, h and the registers that the condition read are where the SA-1 met the breakpoint, memory is as after the instruction."
+        description = "Add a breakpoint on a range of the S-CPU's 24-bit addresses, or of the SA-1's (processor sa1). While any breakpoint is enabled, frames run in the interpreter an instruction at a time. A read or write breakpoint stops after the instruction that made the access (of the S-CPU, or the DMA it started); the stop's v and h are where the picture was at the access. The SA-1, which runs behind the S-CPU, runs before each instruction of the S-CPU up to where that instruction may have it catch up, and stops there; it then stays where it stopped (memory tools leave it there while it has breakpoints, and after it stops at one until execution goes on; get_sa1_state shows it). When it meets one as an instruction of the S-CPU has it catch up (an access to its registers or memories, DMA, its periodic catching up; a few in a hundred), that instruction needs it to run on: execution stops after the instruction, with ran_on true; pc, v, h and the registers that the condition read are where the SA-1 met the breakpoint, memory is as after the instruction."
     )]
     async fn breakpoint_add(&self, Parameters(p): Parameters<BreakpointAdd>) -> ToolResult {
         self.emu(move |emu| {

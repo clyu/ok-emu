@@ -1,6 +1,6 @@
 //! A session of OK-SFC: `ok_run`'s, which every core's machine runs in, and what only this
-//! console adds to it: stepping instructions, running to an address or a frame, buttons held
-//! on one controller.
+//! console adds to it: stepping instructions of the S-CPU or the SA-1, running to an address
+//! or a frame, buttons held on one controller.
 
 use ok_run::{Error, Outcome};
 
@@ -31,6 +31,9 @@ pub trait SessionExt {
     /// Pause and run `n` instructions.
     fn step(&mut self, n: u64) -> Result<RunOutcome, Error>;
 
+    /// Pause and run `n` instructions of the SA-1 ([`Emulator::step_sa1`]).
+    fn step_sa1(&mut self, n: u64) -> Result<RunOutcome, Error>;
+
     /// Pause and run until `until` happens, a breakpoint stops it or `max_frames` frames have
     /// passed (then the result is [`RunOutcome::Frame`]).
     fn run_until(&mut self, until: Until, max_frames: u64) -> Result<RunOutcome, Error>;
@@ -41,7 +44,7 @@ fn note_stop(session: &mut Session, out: &RunOutcome) {
     match out {
         RunOutcome::Break(b) => session.note_stop(&Outcome::Stopped(Stop::Break(b.clone()))),
         RunOutcome::MovieEnd => session.note_stop(&Outcome::MovieEnd),
-        RunOutcome::Frame | RunOutcome::Stepped | RunOutcome::Reached => {}
+        RunOutcome::Frame | RunOutcome::Stepped | RunOutcome::Sa1Stepped { .. } | RunOutcome::Reached => {}
     }
 }
 
@@ -90,6 +93,18 @@ impl SessionExt for Session {
         }
         self.apply_input();
         let out = self.machine()?.step(n);
+        note_stop(self, &out);
+        Ok(out)
+    }
+
+    fn step_sa1(&mut self, n: u64) -> Result<RunOutcome, Error> {
+        self.machine()?.need_sa1().map_err(Error::machine)?;
+        self.paused = true;
+        if let Some(end) = self.begin_frame()? {
+            return Ok(end.into());
+        }
+        self.apply_input();
+        let out = self.machine()?.step_sa1(n).map_err(Error::machine)?;
         note_stop(self, &out);
         Ok(out)
     }
