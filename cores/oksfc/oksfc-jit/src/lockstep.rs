@@ -113,6 +113,15 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             if x.iram != y.iram { ", and its I-RAM" } else { "" }
         ));
     }
+    if let (Some(x), Some(y)) = (a.bus.upd77c25.as_deref(), b.bus.upd77c25.as_deref())
+        && x != y
+    {
+        let (p, q) = (&x.r, &y.r);
+        out.push(format!(
+            "the DSP-1: PC ${:03X} A:{:04X} B:{:04X} at its cycle {} vs PC ${:03X} A:{:04X} B:{:04X} at {}",
+            p.pc, p.a, p.b, p.cycles, q.pc, q.a, q.b, q.cycles
+        ));
+    }
     if a.bus.cart_irq != b.bus.cart_irq {
         out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));
     }

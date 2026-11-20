@@ -159,6 +159,14 @@ fn info(rom: &Path) -> anyhow::Result<()> {
     let ram = if h.map == MapMode::Sa1 { "BW-RAM" } else { "SRAM  " };
     println!("{ram}    : {}{}", kib(h.sram_size), if h.battery { " with a battery" } else { "" });
     println!("Chipset   : ${:02X}", h.chipset);
+    if let Some(dsp) = &cart.dsp {
+        let firmware = match &dsp.firmware {
+            Some((chip, _)) if *chip == dsp.chip => format!("{}.bin", chip.file_stem()),
+            Some((chip, _)) => format!("the {chip}'s, as {}.bin is missing", dsp.chip.file_stem()),
+            None => "not found".to_owned(),
+        };
+        println!("DSP       : {} (firmware: {firmware})", dsp.chip);
+    }
     println!("Region    : {} (country ${:02X})", cart.region(), h.country);
     println!("Version   : 1.{}", h.version);
     println!("Checksum  : ${:04X}, complement ${:04X} (the bytes add up to ${sum:04X})", h.checksum, h.complement);

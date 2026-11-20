@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use crate::bus::SysBus;
-use crate::cart::{Cartridge, Region};
+use crate::cart::{Cartridge, DspChip, Region};
 use crate::cpu::Cpu;
 use crate::cpu::disasm::Decoded;
 
@@ -12,6 +12,13 @@ use crate::cpu::disasm::Decoded;
 pub enum SnesError {
     #[error("cannot map the console's memory: {0}")]
     Memory(#[from] std::io::Error),
+    #[error(
+        "the cartridge has a {0}, whose firmware is not next to the ROM: {this}.bin (8 KiB, its program then \
+         its data) or {that}.bin, the other revision's",
+        this = .0.file_stem(),
+        that = .0.other().file_stem()
+    )]
+    NoFirmware(DspChip),
 }
 
 /// A SNES with a cartridge in it.
@@ -27,6 +34,11 @@ impl Snes {
     /// Power the console on with `cart`, with the timing of `region` (by default the one the
     /// cartridge's header asks for).
     pub fn new(cart: &Cartridge, region: Option<Region>) -> Result<Self, SnesError> {
+        if let Some(dsp) = &cart.dsp
+            && dsp.firmware.is_none()
+        {
+            return Err(SnesError::NoFirmware(dsp.chip));
+        }
         let bus = SysBus::new(cart, region.unwrap_or_else(|| cart.region()))?;
         let mut snes = Self { cpu: Cpu::default(), bus, rom_sha1: cart.sha1 };
         snes.cpu.reset(&mut snes.bus);

@@ -1,6 +1,7 @@
 //! The clocks: the S-CPU and the PPUs run on the master clock, the S-SMP and the S-DSP on the
-//! APU's own oscillator. Times are counted in master cycles since power-on; the S-SMP's in
-//! its own cycles, which [`Timing::smp_cycles`] converts to.
+//! APU's own oscillator, the µPD77C25 of a DSP-1 cartridge on the board's. Times are counted
+//! in master cycles since power-on; the S-SMP's and the µPD77C25's in their own cycles, which
+//! [`Timing::smp_cycles`] and [`Timing::upd77c25_cycles`] convert to.
 
 use crate::cart::Region;
 
@@ -15,6 +16,9 @@ pub const APU_HZ: u32 = 32_040 * 768;
 pub const SMP_HZ: u32 = APU_HZ / 24;
 /// Samples a second of the S-DSP: one every 32 S-SMP cycles.
 pub const DSP_RATE: u32 = SMP_HZ / 32;
+
+/// The oscillator of the boards with a µPD77C25 (DSP-1), which runs an instruction a cycle.
+pub const UPD77C25_HZ: u32 = 7_600_000;
 
 /// Master cycles of a line, but for the short and long lines (see [`Timing::line_cycles`]).
 pub const LINE_CYCLES: u64 = 1364;
@@ -79,6 +83,18 @@ impl Timing {
         (u128::from(smp) * u128::from(den)).div_ceil(u128::from(num)) as u64
     }
 
+    /// Cycles of a DSP-1 board's µPD77C25 in the first `master` master cycles: their ratio of
+    /// clocks, reduced (NTSC 1672/4725, PAL 760000/2128137), rounded down.
+    pub fn upd77c25_cycles(self, master: u64) -> u64 {
+        let (num, den) = match self.region {
+            // 7600000 / (236250000 / 11)
+            Region::Ntsc => (1_672, 4_725),
+            // 7600000 / 21281370
+            Region::Pal => (760_000, 2_128_137),
+        };
+        (u128::from(master) * num / den) as u64
+    }
+
     fn smp_ratio(self) -> (u64, u64) {
         match self.region {
             // 1025280 / (236250000 / 11)
@@ -118,6 +134,15 @@ mod tests {
                 let m = t.master_of_smp(n);
                 assert!(t.smp_cycles(m) >= n && (m == 0 || t.smp_cycles(m - 1) < n), "{region} {n}");
             }
+        }
+    }
+
+    #[test]
+    fn the_upd77c25_clock_keeps_its_ratio() {
+        for region in [Region::Ntsc, Region::Pal] {
+            let t = Timing::new(region);
+            let cycles = t.upd77c25_cycles(t.master_hz().round() as u64);
+            assert!(cycles.abs_diff(u64::from(UPD77C25_HZ)) <= 1, "{region}: {cycles} cycles a second");
         }
     }
 }

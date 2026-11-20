@@ -2,11 +2,11 @@
 //!
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then a postcard
 //! record of the whole console but what the cartridge gives (its ROM, the board, the arena's
-//! mappings), and on a cartridge with an SA-1 a second record of the SA-1's state: the states
-//! of consoles without one are what they were before the SA-1 was emulated, and the movies
-//! that start from them still play. Memories are byte strings, which postcard copies as they
-//! are: as sequences of integers it would encode them one by one, making a save slower than a
-//! frame.
+//! mappings, the DSP-1's firmware), and on a cartridge with a coprocessor a second record of
+//! its state, the SA-1's or the DSP-1's µPD77C25's: the states of consoles without one are
+//! what they were before coprocessors were emulated, and the movies that start from them
+//! still play. Memories are byte strings, which postcard copies as they are: as sequences of
+//! integers it would encode them one by one, making a save slower than a frame.
 
 use serde::de::{Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -20,6 +20,7 @@ use crate::cpu::Cpu;
 use crate::ppu::Ppu;
 use crate::sa1::Sa1State;
 use crate::system::Snes;
+use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
@@ -69,12 +70,13 @@ struct State {
     ppu: Ppu,
 }
 
-/// What [`Snes::state_contents`] gives: the state and the SA-1's.
+/// What [`Snes::state_contents`] gives: the state and the coprocessor's.
 #[derive(Debug, Serialize)]
 struct Contents {
     #[serde(flatten)]
     state: State,
     sa1: Option<Sa1State>,
+    upd77c25: Option<Upd77c25State>,
 }
 
 impl Snes {
@@ -87,6 +89,9 @@ impl Snes {
         if let Some(sa1) = self.bus.sa1_state() {
             out = postcard::to_extend(&sa1, out).expect("serializing into a Vec cannot fail");
         }
+        if let Some(dsp) = self.bus.upd77c25_state() {
+            out = postcard::to_extend(&dsp, out).expect("serializing into a Vec cannot fail");
+        }
         out
     }
 
@@ -94,7 +99,7 @@ impl Snes {
     /// as JSON, it names the fields in which two consoles differ, where the save states only
     /// show that they do.
     pub fn state_contents(&self) -> impl Serialize + use<> {
-        Contents { state: self.machine_state(), sa1: self.bus.sa1_state() }
+        Contents { state: self.machine_state(), sa1: self.bus.sa1_state(), upd77c25: self.bus.upd77c25_state() }
     }
 
     fn machine_state(&self) -> State {
@@ -120,11 +125,17 @@ impl Snes {
             return Err(SaveStateError::Version { found, expected: VERSION });
         }
         let (state, rest): (State, &[u8]) = postcard::take_from_bytes(payload)?;
-        let sa1: Option<Sa1State> = if rest.is_empty() { None } else { Some(postcard::from_bytes(rest)?) };
         if state.rom_sha1 != self.rom_sha1 {
             return Err(SaveStateError::RomMismatch);
         }
         let b = &mut self.bus;
+        // The ROM's cartridge has one coprocessor at most, whose state follows.
+        let (sa1, dsp): (Option<Sa1State>, Option<Upd77c25State>) = match (b.sa1.is_some(), b.upd77c25.is_some()) {
+            _ if rest.is_empty() => (None, None),
+            (true, _) => (Some(postcard::from_bytes(rest)?), None),
+            (_, true) => (None, Some(postcard::from_bytes(rest)?)),
+            _ => return Err(SaveStateError::Layout("it has a coprocessor, the console not")),
+        };
         if state.region != b.timing.region {
             return Err(SaveStateError::Layout("it is of a console of the other region"));
         }
@@ -138,6 +149,9 @@ impl Snes {
         if sa1.is_some() != b.sa1.is_some() {
             return Err(SaveStateError::Layout("one has an SA-1, the other not"));
         }
+        if dsp.is_some() != b.upd77c25.is_some() {
+            return Err(SaveStateError::Layout("one has a DSP-1, the other not"));
+        }
         self.cpu = state.cpu;
         b.restore(state.bus);
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
@@ -148,6 +162,9 @@ impl Snes {
         crate::count!(b.ppu.counters = counters);
         if let Some(sa1) = sa1 {
             b.restore_sa1(sa1).map_err(|_| SaveStateError::Layout("the SA-1's ROM cannot be mapped"))?;
+        }
+        if let (Some(r), Some(chip)) = (dsp, b.upd77c25.as_deref_mut()) {
+            chip.r = r;
         }
         Ok(())
     }

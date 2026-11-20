@@ -20,6 +20,7 @@ use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELA
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, Sa1, Sa1Step, Sa1Watch};
+use crate::upd77c25::Upd77c25;
 use crate::watch::{BusWatch, WatchHit};
 
 /// Master cycles of an access, by region.
@@ -136,6 +137,9 @@ pub struct SysBus {
     pub sa1_trace: Option<Vec<Sa1Step>>,
     /// What a debugger's breakpoints on the SA-1 watch for, while it has any.
     pub sa1_watch: Option<Box<Sa1Watch>>,
+    /// The µPD77C25 of a DSP-1 cartridge. It runs behind the S-CPU and catches up with it as
+    /// the S-CPU reaches its registers, the only way either sees the other.
+    pub upd77c25: Option<Box<Upd77c25>>,
     /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
     pub cart_irq: bool,
     /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
@@ -181,6 +185,8 @@ impl SysBus {
         map_memories(&mut arena, &board)?;
         let timing = Timing::new(region);
         let sa1 = (board.map == MapMode::Sa1).then(|| Box::new(Sa1::new(cart.rom.len(), timing.lines(false, false))));
+        let upd77c25 =
+            cart.dsp.as_ref().and_then(|d| d.firmware.as_ref()).map(|(_, fw)| Box::new(Upd77c25::new(fw.clone())));
         let mut bus = Self {
             timing,
             board,
@@ -210,6 +216,7 @@ impl SysBus {
             sa1,
             sa1_trace: None,
             sa1_watch: None,
+            upd77c25,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -256,6 +263,8 @@ impl SysBus {
             sa1_watch: _,
             cart_irq: _,
             sa1_sync: _,
+            // As are the DSP-1's ([`SysBus::upd77c25_state`]).
+            upd77c25: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -371,6 +380,9 @@ impl SysBus {
         self.sync_apu();
         self.apu.reset();
         self.reset_sa1();
+        if let Some(dsp) = self.catch_up_upd77c25() {
+            dsp.reset();
+        }
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
         self.update_next_event();
@@ -758,6 +770,10 @@ impl SysBus {
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
             // SRAM too small to fill a page.
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
+            Some(CartTarget::Dsp(port)) => match self.catch_up_upd77c25() {
+                Some(dsp) => dsp.read(port),
+                None => self.mdr,
+            },
             None => self.mdr,
         }
     }
@@ -835,13 +851,29 @@ impl SysBus {
             }
             return;
         }
-        if let Some(CartTarget::Sram(o)) = self.board.target(addr) {
-            if self.sa1.is_some() {
-                self.sa1_write(addr, value);
-            } else {
-                self.arena.region_mut(Region::Sram)[o] = value;
+        match self.board.target(addr) {
+            Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_write(addr, value),
+            Some(CartTarget::Sram(o)) => self.arena.region_mut(Region::Sram)[o] = value,
+            Some(CartTarget::Dsp(port)) => {
+                if let Some(dsp) = self.catch_up_upd77c25() {
+                    dsp.write(port, value);
+                }
             }
+            _ => {}
         }
+    }
+
+    /// Run the DSP-1's µPD77C25, if the cartridge has one, up to the S-CPU's moment.
+    pub fn catch_up_upd77c25(&mut self) -> Option<&mut Upd77c25> {
+        let cycles = self.timing.upd77c25_cycles(self.clock);
+        let dsp = self.upd77c25.as_deref_mut()?;
+        dsp.run_until(cycles);
+        Some(dsp)
+    }
+
+    /// What a save state keeps of the DSP-1's µPD77C25, if the cartridge has one.
+    pub(crate) fn upd77c25_state(&self) -> Option<crate::upd77c25::Regs> {
+        Some(self.upd77c25.as_deref()?.r.clone())
     }
 
     /// Run the S-SMP up to the S-CPU's moment.
@@ -1106,7 +1138,7 @@ impl SysBus {
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
-            None => self.mdr,
+            Some(CartTarget::Dsp(_)) | None => self.mdr,
         }
     }
 }

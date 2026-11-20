@@ -5,7 +5,9 @@
 //! They run from ROM, or from WRAM, where they also change their own code.
 
 use oksfc_core::Snes;
-use oksfc_core::cart::Cartridge;
+use oksfc_core::cart::{Cartridge, DspChip};
+use oksfc_core::upd77c25::Firmware;
+use oksfc_core::upd77c25::asm::{alu, brch, dst, jp, mov, op, p, src};
 use oksfc_jit::{Jit, JitConfig, lockstep};
 
 /// xorshift64*.
@@ -597,6 +599,115 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
+/// A LoROM DSP-1 board of 128 KiB (DR at $30:8000, SR at $30:C000). The S-CPU, in a loop of
+/// compiled code whose accesses to the chip go to the interpreter, hands the firmware a word
+/// that changes every time and reads back two, waiting for RQM before each transfer. The
+/// firmware adds the words it takes in its accumulator A, overflowing now and then, and hands
+/// back the sum and SGN.
+fn dsp1_program() -> Cartridge {
+    let wait: &[u8] = &[
+        0xAF, 0x00, 0xC0, 0x30, // LDA $30:C000
+        0x10, 0xFA, // BPL wait
+    ];
+    let body = [
+        wait,
+        &[
+            0xC2, 0x20, // REP #$20
+            0xA5, 0x10, // LDA $10
+            0x18, 0x69, 0x57, 0x13, // CLC; ADC #$1357
+            0x85, 0x10, // STA $10
+            0x8F, 0x00, 0x80, 0x30, // STA $30:8000
+            0xE2, 0x20, // SEP #$20
+        ],
+        wait,
+        &[
+            0xC2, 0x20, // REP #$20
+            0xAF, 0x00, 0x80, 0x30, // LDA $30:8000
+            0x85, 0x12, // STA $12
+            0xE2, 0x20, // SEP #$20
+        ],
+        wait,
+        &[
+            0xC2, 0x20, // REP #$20
+            0xAF, 0x00, 0x80, 0x30, // LDA $30:8000
+            0x85, 0x14, // STA $14
+            0xE2, 0x20, // SEP #$20
+            0xE6, 0x16, // INC $16
+        ],
+    ]
+    .concat();
+    let mut code = vec![
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x1F, 0x9A, // LDX #$1FFF; TXS
+    ];
+    code.extend_from_slice(&body);
+    code.extend_from_slice(&[0x80, (-(body.len() as i8 + 2)) as u8]); // BRA to the loop's start
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..code.len()].copy_from_slice(&code);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT DSP-1      ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x16] = 0x03;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    let firmware = Firmware::new(
+        &[
+            mov(src::DR, dst::NON),
+            jp(brch::JRQM, 1),
+            op(alu::ADD, p::IDB, false, src::DRNF, dst::B),
+            mov(src::A, dst::DR),
+            jp(brch::JRQM, 4),
+            mov(src::SGN, dst::DR),
+            jp(brch::JRQM, 6),
+            jp(brch::JMP, 0),
+        ],
+        &[],
+    );
+    let mut cart = Cartridge::from_bytes(&rom).unwrap();
+    cart.dsp.as_mut().unwrap().firmware = Some((DspChip::Dsp1b, firmware));
+    cart
+}
+
+#[test]
+fn programs_with_a_dsp1_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = dsp1_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..6 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {} DSP {:?}\n  JIT:         {:?} clock {} DSP {:?}",
+            interp.cpu,
+            interp.bus.clock,
+            interp.bus.upd77c25.as_deref().map(|d| (d.r.pc, d.r.cycles)),
+            jitted.cpu,
+            jitted.bus.clock,
+            jitted.bus.upd77c25.as_deref().map(|d| (d.r.pc, d.r.cycles)),
+        );
+    }
+    let rounds = jitted.bus.peek(0x7E_0016);
+    assert!(rounds > 100, "{rounds} rounds");
+    let dsp = jitted.bus.upd77c25.as_deref().unwrap();
+    assert!(dsp.r.flags[0].ov1 || dsp.r.flags[0].s1, "the sum overflowed: {:?}", dsp.r.flags[0]);
+    assert!(jit.stats().dispatches > 100, "{:?}", jit.stats());
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
         }
