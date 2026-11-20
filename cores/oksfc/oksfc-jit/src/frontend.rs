@@ -457,6 +457,8 @@ pub struct PollLoop {
     /// The address read: 24 bits if `long`, else 16 in the data bank.
     pub addr: u32,
     pub long: bool,
+    /// The read is of 16 bits: of the byte at the address and of the next.
+    pub wide: bool,
 }
 
 impl PollLoop {
@@ -464,20 +466,27 @@ impl PollLoop {
     pub fn addr(&self, db: u8) -> u32 {
         if self.long { self.addr } else { u32::from(db) << 16 | self.addr }
     }
+
+    /// The 24-bit addresses of the bytes read with the data bank `db`; the second of a 16-bit
+    /// read is in the next bank after $FFFF.
+    pub fn addrs(&self, db: u8) -> impl Iterator<Item = u32> {
+        let addr = self.addr(db);
+        (0..1 + u32::from(self.wide)).map(move |i| (addr + i) & 0xFF_FFFF)
+    }
 }
 
 /// Instructions in a polling loop, at most.
 const MAX_POLL_INSNS: usize = 4;
 
-/// The polling loop that `block` is, if it is one: in ROM, a read of a byte at an absolute or
-/// long address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
+/// The polling loop that `block` is, if it is one: in ROM, a read of 8 or 16 bits at an
+/// absolute or long address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
 /// instructions that use only the registers and immediate operands, and a conditional branch
 /// back to the read. Programs wait this way for the NMI flag ($4210), for vblank, hblank or the
 /// automatic controller read to start or end ($4212), some of them for most of a frame.
 ///
 /// Once an iteration has left the processor as it was, the next ones do the same as long as
-/// the value read stays the same and reading it changes nothing: the dispatcher runs such an
-/// iteration, then skips those that follow it as far as the bus can tell
+/// the bytes read stay the same and reading them changes nothing: the dispatcher runs such an
+/// iteration, then skips those that follow it as far as the bus can tell for each byte
 /// ([`oksfc_core::bus::SysBus::poll_steady`]). Compiled, the loop would leave every read to
 /// the interpreter.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
@@ -523,10 +532,11 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
     });
     let back = matches!(last.kind, Kind::Branch(c) if c != Cond::Always) && last.branch_target() == block.key.pc;
     let rom = block.check.is_none();
-    (byte && registers_only && back && rom && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
+    (registers_only && back && rom && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
         insns: block.insns.len() as u8,
         addr: first.operand(),
         long,
+        wide: !byte,
     })
 }
 
@@ -602,19 +612,22 @@ mod tests {
     }
 
     #[test]
-    fn polling_loops_read_a_byte_and_branch_back() {
-        let found = |code: &[u8], m8, x8| poll_loop(&block(code, m8, x8)).map(|l| (l.insns, l.addr, l.long));
+    fn polling_loops_read_and_branch_back() {
+        let found = |code: &[u8], m8, x8| poll_loop(&block(code, m8, x8)).map(|l| (l.insns, l.addr, l.long, l.wide));
         // BIT $4210; BPL.
-        assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], true, true), Some((2, 0x4210, false)));
+        assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], true, true), Some((2, 0x4210, false, false)));
         // LDA $004212; LSR; AND #$01; BNE.
         let code = [0xAF, 0x12, 0x42, 0x00, 0x4A, 0x29, 0x01, 0xD0, 0xF7];
-        assert_eq!(found(&code, true, false), Some((4, 0x00_4212, true)));
-        // LDY $4212; CPY #$40; BCC: with 8-bit index registers only.
+        assert_eq!(found(&code, true, false), Some((4, 0x00_4212, true, false)));
+        // LDY $4212; CPY #$40; BCC; the immediate is of 16 bits with 16-bit index registers.
         let code = [0xAC, 0x12, 0x42, 0xC0, 0x40, 0x90, 0xF9];
-        assert_eq!(found(&code, false, true), Some((3, 0x4212, false)));
-        assert_eq!(found(&[0xAC, 0x12, 0x42, 0xC0, 0x40, 0x00, 0x90, 0xF8], true, false), None);
-        // A 16-bit read, which reads two registers.
-        assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], false, true), None);
+        assert_eq!(found(&code, false, true), Some((3, 0x4212, false, false)));
+        let code = [0xAC, 0x12, 0x42, 0xC0, 0x40, 0x00, 0x90, 0xF8];
+        assert_eq!(found(&code, true, false), Some((3, 0x4212, false, true)));
+        // A 16-bit read, of two registers.
+        assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], false, true), Some((2, 0x4210, false, true)));
+        let l = poll_loop(&block(&[0xAF, 0xFF, 0xFF, 0x12, 0xF0, 0xFA], false, true)).unwrap();
+        assert_eq!(l.addrs(0).collect::<Vec<_>>(), [0x12_FFFF, 0x13_0000], "across banks");
         for code in [
             // BRA, a branch elsewhere.
             &[0x2C, 0x10, 0x42, 0x80, 0xFB][..],

@@ -10,7 +10,7 @@ use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
 use oksfc_core::arena::PAGE_SHIFT;
-use oksfc_core::bus::speed;
+use oksfc_core::bus::{SysBus, speed};
 use oksfc_core::cpu::flags;
 
 use crate::ctx::{ExitReason, JitCtx};
@@ -251,8 +251,8 @@ impl X64Jit {
                 }
             }
         }
-        // A polling loop of a register whose reads the bus forecasts runs in `poll`.
-        if let Some(l) = poll_loop(&block).filter(|l| bus.poll_steady(l.addr(snes.cpu.db), bus.clock).is_some()) {
+        // A polling loop of registers whose reads the bus forecasts runs in `poll`.
+        if let Some(l) = poll_loop(&block).filter(|l| steady(bus, l, snes.cpu.db, bus.clock).is_some()) {
             return Entry::Poll(l, pages);
         }
         let env = Env { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize, exit: self.exit };
@@ -365,14 +365,14 @@ impl X64Jit {
 
     /// Run an iteration of the polling loop `l` at `key` in the interpreter, and if it changed
     /// nothing but the clock, skip the iterations that would follow it alike: those that end
-    /// before the next event, whose reads come before the value read may change
+    /// before the next event, whose reads come before a byte read may change
     /// ([`oksfc_core::bus::SysBus::poll_steady`]). Each skipped iteration takes the time of the
     /// one that ran, as it meets no event (which could stop the processor) and runs the same
     /// instructions on the same registers.
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
-    /// The loop reads nothing but the register and its own code, and writes nothing
+    /// The loop reads nothing but the registers and its own code, and writes nothing
     /// ([`poll_loop`]), so all that an iteration changes is in the processor's registers and
     /// [`oksfc_core::bus::SysBus::poll_mark`].
     fn poll<E>(
@@ -397,7 +397,7 @@ impl X64Jit {
         if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event {
             return Ok(());
         }
-        let Some(steady) = snes.bus.poll_steady(l.addr(snes.cpu.db), start) else { return Ok(()) };
+        let Some(steady) = steady(&snes.bus, &l, snes.cpu.db, start) else { return Ok(()) };
         let period = now - start;
         let skip = ((event - 1 - now) / period).min(steady.saturating_sub(now) / period);
         if skip > 0 {
@@ -434,4 +434,11 @@ impl X64Jit {
             _ => ExitReason::Modified,
         }
     }
+}
+
+/// The master cycle up to which the reads of the polling loop `l`, with the data bank `db`,
+/// read the same bytes from master cycle `from` on ([`oksfc_core::bus::SysBus::poll_steady`]
+/// of each), if the bus can tell for all of them.
+fn steady(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> Option<u64> {
+    l.addrs(db).map(|addr| bus.poll_steady(addr, from)).try_fold(u64::MAX, |m, s| Some(m.min(s?)))
 }

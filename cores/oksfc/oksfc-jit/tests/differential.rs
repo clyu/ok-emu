@@ -425,8 +425,9 @@ fn polling_program() -> Cartridge {
     c.op(&[0xE2, 0x10]);
     c.poll(&[&[0xAC, 0x12, 0x42], &[0xC0, 0x40]], BCC);
     c.op(&[0xC2, 0x10]);
-    // 8 lines with the timer's IRQ taken: hblank's end and start; then 16-bit reads of
-    // $4212, which are compiled.
+    // 8 lines with the timer's IRQ taken: hblank's end and start; then 16-bit reads: of $4212
+    // and $4213, which the bus cannot forecast (compiled), for hblank's end; of $4211 and
+    // $4212 for its start; of $4210 and $4211 for the timer's flag.
     c.op(&[0x58, 0xA2, 0x08, 0x00]);
     let lines = c.here();
     c.poll(&[&[0x2C, 0x12, 0x42]], BVS);
@@ -435,6 +436,8 @@ fn polling_program() -> Cartridge {
     c.branch(BNE, lines);
     c.op(&[0x78, 0xC2, 0x20]);
     c.poll(&[&[0xAD, 0x12, 0x42], &[0x29, 0x40, 0x00]], BNE);
+    c.poll(&[&[0xAD, 0x11, 0x42], &[0x29, 0x00, 0x40]], BEQ);
+    c.poll(&[&[0x2C, 0x10, 0x42]], BPL);
     c.op(&[0xE2, 0x20]);
     // Around again, in bank $80 every other time.
     c.op(&[0xE6, 0x10, 0xA5, 0x10, 0x4A]);
