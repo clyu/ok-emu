@@ -29,6 +29,15 @@ const MAPPED_PAGES: usize = PAGES + 0x1_0000 / PAGE_SIZE;
 
 /// WRAM: 128 KiB.
 pub const WRAM_SIZE: usize = 0x2_0000;
+/// What every byte of WRAM holds at power-on; the reset button leaves WRAM as it is. WRAM is
+/// DRAM, and nothing sets what it holds at power-on: it differs from one console to another
+/// and from one power-on to the next. A fixed value keeps runs reproducible (input movies,
+/// `--hash`, `lockstep`). Games that keep values in WRAM across a reset check them and fall
+/// back to defaults when they are out of range, as garbage almost always is. Zeros are often
+/// in range: Super Mario Kart's title menu then starts on 2P GAME rather than 1P GAME (it
+/// keeps the choice in the word at $2E, $0000 for 2P GAME, and puts 1P GAME's $0002 there
+/// only when the word is above $0005). 0x55 in every byte seldom is.
+pub const WRAM_POWER_ON: u8 = 0x55;
 /// Copies of ROM pages that cheats patch, at most.
 pub const PATCH_PAGES: usize = 64;
 

@@ -147,6 +147,8 @@ fn the_sa1_interrupts_the_s_cpu_through_its_vector() {
     rom_irq.extend_from_slice(&second);
     let mut snes = console(&Code {
         cpu: &[
+            0x9C, 0x00, 0x00, // STZ $0000
+            0x9C, 0x01, 0x00, // STZ $0001
             0xA9, 0x80, // LDA #$80
             0x8D, 0x01, 0x22, // STA $2201
             0x58, // CLI

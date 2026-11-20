@@ -9,6 +9,7 @@ use common::native;
 fn the_nmi_handler_runs_once_a_frame() {
     let mut snes = native(
         &[
+            0x9C, 0x00, 0x00, // STZ $0000
             0xA9, 0x80, // LDA #$80
             0x8D, 0x00, 0x42, // STA $4200
             0x80, 0xFE, // BRA *
@@ -63,6 +64,7 @@ fn the_h_timer_interrupts_every_line() {
 #[test]
 fn waiting_and_stopped_processors_skip_to_the_next_event() {
     let code = [
+        0x9C, 0x00, 0x00, // STZ $0000
         0xA9, 200, // LDA #200
         0x8D, 0x07, 0x42, // STA $4207
         0xA9, 0x91, // LDA #$91

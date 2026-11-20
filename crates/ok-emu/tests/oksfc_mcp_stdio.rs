@@ -26,11 +26,12 @@ impl Drop for TempDir {
     }
 }
 
-/// A LoROM image whose program turns the picture on and enables the NMI, whose handler counts
-/// frames at $0020 (WRAM $7E:0020).
+/// A LoROM image whose program clears $0020 (WRAM $7E:0020), turns the picture on and
+/// enables the NMI, whose handler counts frames there.
 fn write_rom(dir: &Path) -> PathBuf {
     let mut rom = vec![0u8; 0x2_0000];
-    rom[..12].copy_from_slice(&[
+    rom[..14].copy_from_slice(&[
+        0x64, 0x20, // STZ $20
         0xA9, 0x0F, // LDA #$0F
         0x8D, 0x00, 0x21, // STA $2100
         0xA9, 0x80, // LDA #$80
@@ -274,8 +275,8 @@ fn stdio_session() {
     if stats["engine"] == "jit" {
         assert_eq!(stats["blocks_compiled"], 0, "{stats}");
         let block = c.text("jit_block_info", json!({ "address": "$008000" }));
-        assert!(block.starts_with("block $008000 (8-bit A, 8-bit X and Y): 5 instructions, not run yet"), "{block}");
-        assert!(block.contains("00:800A  80 FE        BRA $800A"), "{block}");
+        assert!(block.starts_with("block $008000 (8-bit A, 8-bit X and Y): 6 instructions, not run yet"), "{block}");
+        assert!(block.contains("00:800C  80 FE        BRA $800C"), "{block}");
     }
     c.text("jit_flush", json!({}));
 

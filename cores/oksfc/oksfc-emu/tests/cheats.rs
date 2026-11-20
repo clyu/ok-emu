@@ -6,11 +6,11 @@ use oksfc_core::cart::Cartridge;
 use oksfc_emu::cheat::encode_game_genie;
 use oksfc_emu::{CheatEffect, Config, Emulator, MemSpace};
 
-/// A console whose program enables the NMI ($8000: LDA #$80, STA $4200), whose handler
-/// counts frames at $7E:0020.
+/// A console whose program clears $7E:0020 and enables the NMI ($8000: STZ $20, LDA #$80,
+/// STA $4200), whose handler counts frames there.
 fn emulator() -> Emulator {
     let mut rom = vec![0u8; 0x2_0000];
-    rom[..7].copy_from_slice(&[0xA9, 0x80, 0x8D, 0x00, 0x42, 0x80, 0xFE]);
+    rom[..9].copy_from_slice(&[0x64, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x42, 0x80, 0xFE]);
     rom[0x1000..0x1007].copy_from_slice(&[0xEE, 0x20, 0x00, 0xAD, 0x10, 0x42, 0x40]);
     let h = 0x7FC0;
     rom[h..h + 21].copy_from_slice(b"OKSFC CHEAT TEST     ");
@@ -33,11 +33,11 @@ fn frames(emu: &mut Emulator, n: usize) -> u8 {
 fn a_rom_code_changes_what_the_program_reads() {
     let mut emu = emulator();
     // LDA #$00: the NMI stays off.
-    let code = encode_game_genie(0x00_8001, 0x00);
+    let code = encode_game_genie(0x00_8003, 0x00);
     let id = emu.add_cheat(&code, "no NMI").unwrap();
-    assert!(matches!(emu.cheats()[0].effect, CheatEffect::RomPatch { addr: 0x00_8001, value: 0, .. }));
+    assert!(matches!(emu.cheats()[0].effect, CheatEffect::RomPatch { addr: 0x00_8003, value: 0, .. }));
     assert_eq!(frames(&mut emu, 5), 0);
-    assert_eq!(emu.read_memory(MemSpace::Rom, 1, 1).unwrap(), [0x80], "the ROM keeps its byte");
+    assert_eq!(emu.read_memory(MemSpace::Rom, 3, 1).unwrap(), [0x80], "the ROM keeps its byte");
     emu.set_cheat_enabled(id, false).unwrap();
     Machine::reset(&mut emu, true);
     assert_eq!(frames(&mut emu, 5), 4);

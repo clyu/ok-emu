@@ -646,6 +646,7 @@ fn dsp1_program() -> Cartridge {
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
         0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
         0xA2, 0xFF, 0x1F, 0x9A, // LDX #$1FFF; TXS
+        0x64, 0x10, 0x64, 0x11, 0x64, 0x16, // STZ $10; STZ $11; STZ $16
     ];
     code.extend_from_slice(&body);
     code.extend_from_slice(&[0x80, (-(body.len() as i8 + 2)) as u8]); // BRA to the loop's start

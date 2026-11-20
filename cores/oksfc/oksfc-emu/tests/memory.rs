@@ -10,7 +10,8 @@ use oksfc_emu::{BreakKind, Config, Emulator, EngineKind, Filter, MemSpace, Proce
 /// A console whose NMI handler counts frames at $7E:0020.
 fn emulator() -> Emulator {
     let mut rom = vec![0u8; 0x2_0000];
-    rom[..7].copy_from_slice(&[
+    rom[..9].copy_from_slice(&[
+        0x64, 0x20, // STZ $20
         0xA9, 0x80, // LDA #$80
         0x8D, 0x00, 0x42, // STA $4200
         0x80, 0xFE, // BRA *

@@ -181,6 +181,7 @@ impl SysBus {
     pub fn new(cart: &Cartridge, region: VideoRegion) -> std::io::Result<Self> {
         let board = cart.board();
         let mut arena = Arena::new(cart.rom.len(), board.sram_size)?;
+        arena.region_mut(Region::Wram).fill(crate::arena::WRAM_POWER_ON);
         arena.region_mut(Region::Rom).copy_from_slice(&cart.rom);
         map_memories(&mut arena, &board)?;
         let timing = Timing::new(region);
@@ -1543,7 +1544,8 @@ mod tests {
         let wram = bus.arena.region(Region::Wram);
         // Line 0: $11, line 1: nothing (the count was 2 without the repeat bit), lines 2-4:
         // $21-$23, then the table ends.
-        assert_eq!(&wram[0x2000..0x2006], [0x11, 0x21, 0x22, 0x23, 0x00, 0x00]);
+        let untouched = crate::arena::WRAM_POWER_ON;
+        assert_eq!(&wram[0x2000..0x2006], [0x11, 0x21, 0x22, 0x23, untouched, untouched]);
         assert_eq!(bus.wram_port, 0x2004);
     }
 
@@ -1601,15 +1603,15 @@ mod tests {
         w.add(0x00_4212, 0x00_4212, true, false);
         bus.set_watch(Some(w)).unwrap();
         assert_eq!(bus.arena.read(0x80_0010), None, "the mirror's page goes the slow way");
-        bus.write(0x80_0010, 0x55);
+        bus.write(0x80_0010, 0x66);
         let hit = bus.watch.as_mut().unwrap().hit.take().unwrap();
-        assert_eq!((hit.addr, hit.value, hit.write), (0x80_0010, 0x55, true));
-        assert_eq!(bus.peek(0x7E_0010), 0x55);
+        assert_eq!((hit.addr, hit.value, hit.write), (0x80_0010, 0x66, true));
+        assert_eq!(bus.peek(0x7E_0010), 0x66);
         bus.read(0x7E_0010);
         bus.read(0x00_4212);
         assert_eq!(bus.watch.as_mut().unwrap().hit.take().map(|h| h.addr), Some(0x00_4212));
         bus.set_watch(None).unwrap();
-        assert_eq!(bus.arena.read(0x80_0010), Some(0x55), "the fast way again");
+        assert_eq!(bus.arena.read(0x80_0010), Some(0x66), "the fast way again");
     }
 
     #[test]
@@ -1622,7 +1624,7 @@ mod tests {
         assert_eq!(bus.read(0x00_8010), 0x99);
         assert_eq!(bus.read(0x80_8010), 0x10, "the mirror in bank $80 keeps the ROM's byte");
         assert_eq!(bus.read(0x00_8011), 0x11, "the ROM does not hold the compare value");
-        assert_eq!(bus.peek(0x7E_0000), 0, "not ROM: left out");
+        assert_eq!(bus.peek(0x7E_0000), crate::arena::WRAM_POWER_ON, "not ROM: left out");
         assert_eq!(bus.arena.region(Region::Rom)[0x10], 0x10, "the ROM itself is kept");
         bus.set_rom_patches(&[]).unwrap();
         assert_eq!(bus.read(0x00_8010), 0x10);
