@@ -1,7 +1,6 @@
 //! Cycle-exact 6502 interpreter.
 //!
-//! Bus access sequences follow "6502_cpu.txt" (John West & Marko Mäkelä) and the nesdev wiki;
-//! interrupt polling follows the model used by Mesen.
+//! Bus access sequences follow "6502_cpu.txt" (John West & Marko Mäkelä) and the nesdev wiki.
 
 use super::opcodes::{Access, AddrMode, Mnemonic, OPCODES};
 use super::{Cpu, CpuBus, FLAG_C, FLAG_D, FLAG_I, FLAG_N, FLAG_V, FLAG_Z, VECTOR_IRQ, VECTOR_NMI};
@@ -58,22 +57,30 @@ impl Cpu {
 
     /// Hardware interrupt sequence (NMI or IRQ), 7 cycles.
     pub fn interrupt<B: CpuBus>(&mut self, bus: &mut B) {
+        // The opcode fetch and the operand read, with the PC increments suppressed.
         self.dummy_read_pc(bus);
         self.dummy_read_pc(bus);
+        self.enter_handler(bus, false);
+    }
+
+    /// Cycles 3 to 7 of BRK and of the hardware interrupts, which only differ in the B bit
+    /// pushed. The vector is chosen after the push of PCL, so an NMI detected by then hijacks
+    /// a BRK or an IRQ (nesdev, "Interrupt hijacking"; cpu_interrupts_v2, 2-nmi_and_brk and
+    /// 3-nmi_and_irq). An IRQ polled before the hijack is forgotten with the poll.
+    fn enter_handler<B: CpuBus>(&mut self, bus: &mut B, brk: bool) {
         self.push(bus, (self.pc >> 8) as u8);
         self.push(bus, self.pc as u8);
-        // The vector is chosen after the PC push, so a late NMI hijacks an IRQ.
-        let nmi = self.nmi_pending;
-        if nmi {
-            self.nmi_pending = false;
+        let vector = if self.nmi_detected { VECTOR_NMI } else { VECTOR_IRQ };
+        if vector == VECTOR_NMI {
+            self.nmi_detected = false;
         }
-        let p = self.p_for_push(false);
+        let p = self.p_for_push(brk);
         self.push(bus, p);
         self.p |= FLAG_I;
-        let vector = if nmi { VECTOR_NMI } else { VECTOR_IRQ };
         let lo = self.read_vector(bus, vector);
         let hi = self.read_vector(bus, vector + 1);
         self.pc = u16::from_le_bytes([lo, hi]);
+        self.forget_polls();
     }
 
     // ---------------------------------------------------------------- fetch helpers
@@ -449,19 +456,22 @@ impl Cpu {
         if !taken {
             return;
         }
-        // A taken branch polls before its operand fetch, not before its third cycle and, if it
-        // crosses a page, again before the fixup cycle. An interrupt seen at either poll is
-        // taken (nesdev wiki, "CPU interrupts").
-        let (nmi_polled, irq_polled) = (self.prev_nmi_pending, self.prev_irq_ready);
+        // Polled before the operand fetch, "but not before the third CPU cycle on a taken
+        // branch", and again before a PCH fixup; "either of these polling points (including
+        // only being detected at the first one)" triggers the interrupt (nesdev, "Branch
+        // instructions and interrupts"; cpu_interrupts_v2, 5-branch_delays_irq).
+        let (nmi, irq) = (self.nmi_polled, self.irq_polled);
         self.dummy_read_pc(bus);
         let target = self.pc.wrapping_add_signed(i16::from(offset));
-        let crossed = page_crossed(self.pc, target);
-        if crossed {
+        if page_crossed(self.pc, target) {
             self.read(bus, (self.pc & 0xFF00) | (target & 0x00FF));
+            self.nmi_polled |= nmi;
+            self.irq_polled |= irq;
+        } else {
+            self.nmi_polled = nmi;
+            self.irq_polled = irq;
         }
         self.pc = target;
-        self.prev_nmi_pending = nmi_polled || (crossed && self.prev_nmi_pending);
-        self.prev_irq_ready = irq_polled || (crossed && self.prev_irq_ready);
     }
 
     fn exec_other<B: CpuBus>(&mut self, bus: &mut B, m: Mnemonic, mode: AddrMode) {
@@ -513,22 +523,9 @@ impl Cpu {
                 self.pc = u16::from_le_bytes([lo, hi]);
             }
             BRK => {
-                self.fetch(bus); // padding byte
-                self.push(bus, (self.pc >> 8) as u8);
-                self.push(bus, self.pc as u8);
-                let nmi = self.nmi_pending;
-                if nmi {
-                    self.nmi_pending = false;
-                }
-                let p = self.p_for_push(true);
-                self.push(bus, p);
-                self.p |= FLAG_I;
-                let vector = if nmi { VECTOR_NMI } else { VECTOR_IRQ };
-                let lo = self.read_vector(bus, vector);
-                let hi = self.read_vector(bus, vector + 1);
-                self.pc = u16::from_le_bytes([lo, hi]);
-                // The first handler instruction always runs before another NMI is taken.
-                self.prev_nmi_pending = false;
+                // The padding byte is read and skipped.
+                self.fetch(bus);
+                self.enter_handler(bus, true);
             }
             PHA => {
                 self.dummy_read_pc(bus);

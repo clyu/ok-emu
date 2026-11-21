@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use okfc_core::Nes;
 use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
-use okfc_core::cpu::CpuBus;
+use okfc_core::cpu::{CpuBus, FLAG_I};
 
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, STATUS_READ_CYCLE, build_block, poll_loop};
@@ -208,15 +208,13 @@ impl X64Jit {
         // Interrupts are the interpreter's business: pending latches, but also inputs that will
         // latch during the next instruction (an asserted IRQ with I clear, e.g. right after CLI,
         // or a fresh NMI edge). Compiled code relies on the latches staying clear.
-        let irq_coming = nes.bus.irq_line() && cpu.p & okfc_core::cpu::FLAG_I == 0;
-        let nmi_coming = nes.bus.nmi_line() && !cpu.prev_nmi_line;
         if cpu.jammed
-            || cpu.nmi_pending
-            || cpu.prev_nmi_pending
-            || cpu.irq_ready
-            || cpu.prev_irq_ready
-            || irq_coming
-            || nmi_coming
+            || cpu.nmi_detected
+            || cpu.nmi_polled
+            || cpu.irq_asserted
+            || cpu.irq_polled
+            || (nes.bus.nmi_line() && !cpu.nmi_level)
+            || (!cpu.flag(FLAG_I) && nes.bus.irq_line())
         {
             return self.interpret(nes);
         }

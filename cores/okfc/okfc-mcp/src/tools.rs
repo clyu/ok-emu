@@ -99,8 +99,8 @@ fn cpu_json(emu: &Emulator) -> Value {
         "cycles": emu.nes.cycles(),
         "next": next,
         "jammed": c.jammed,
-        "nmi_pending": c.nmi_pending,
-        "irq_ready": c.irq_ready,
+        "nmi_pending": c.nmi_detected, // an NMI edge was detected and not serviced
+        "irq_ready": c.irq_asserted, // IRQ asserted and unmasked at the end of the last cycle
     })
 }
 

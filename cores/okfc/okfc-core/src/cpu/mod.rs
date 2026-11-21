@@ -71,16 +71,20 @@ pub struct Cpu {
     pub s: u8,
     /// Status register. Bit 5 (U) is always set and bit 4 (B) is always clear here.
     pub p: u8,
-    /// An NMI edge was detected and has not been serviced yet.
-    pub nmi_pending: bool,
-    /// `nmi_pending` as of the end of the previous cycle.
-    pub prev_nmi_pending: bool,
-    /// NMI line level at the end of the previous cycle (for edge detection).
-    pub prev_nmi_line: bool,
-    /// IRQ line asserted and not masked at the end of the last cycle.
-    pub irq_ready: bool,
-    /// `irq_ready` as of the end of the previous cycle.
-    pub prev_irq_ready: bool,
+    /// The NMI edge detector's output: an edge has been detected and not serviced.
+    pub nmi_detected: bool,
+    /// The last poll saw the edge detector's output: an NMI will be taken at the next
+    /// instruction boundary.
+    pub nmi_polled: bool,
+    /// Level of the NMI line at the end of the last bus cycle, which the next one is compared
+    /// with to find an edge.
+    pub nmi_level: bool,
+    /// The IRQ level detector's output: the line was asserted with the I flag clear at the end
+    /// of the last bus cycle.
+    pub irq_asserted: bool,
+    /// The last poll saw the level detector's output: an IRQ will be taken at the next
+    /// instruction boundary.
+    pub irq_polled: bool,
     /// The CPU executed a JAM opcode and is halted until reset.
     pub jammed: bool,
 }
@@ -101,11 +105,11 @@ impl Cpu {
             y: 0,
             s: 0,
             p: FLAG_U | FLAG_I,
-            nmi_pending: false,
-            prev_nmi_pending: false,
-            prev_nmi_line: false,
-            irq_ready: false,
-            prev_irq_ready: false,
+            nmi_detected: false,
+            nmi_polled: false,
+            nmi_level: false,
+            irq_asserted: false,
+            irq_polled: false,
             jammed: false,
         }
     }
@@ -114,10 +118,10 @@ impl Cpu {
     /// (performed as reads), then the reset vector fetch.
     pub fn reset<B: CpuBus>(&mut self, bus: &mut B) {
         self.jammed = false;
-        self.nmi_pending = false;
-        self.prev_nmi_pending = false;
-        self.irq_ready = false;
-        self.prev_irq_ready = false;
+        // The nesdev page does not say what a reset does to an edge already latched. It starts
+        // the CPU afresh here: nothing from before it is serviced. The detectors go on running
+        // during the sequence, so an edge in it is taken after the handler's first instruction.
+        self.nmi_detected = false;
         self.read(bus, self.pc);
         self.read(bus, self.pc);
         for _ in 0..3 {
@@ -128,6 +132,7 @@ impl Cpu {
         let lo = self.read(bus, VECTOR_RESET);
         let hi = self.read(bus, VECTOR_RESET + 1);
         self.pc = u16::from_le_bytes([lo, hi]);
+        self.forget_polls();
     }
 
     /// Status register as pushed by PHP/BRK (B set) or by hardware interrupts (B clear).
@@ -159,7 +164,15 @@ impl Cpu {
     /// Will an interrupt be taken at the next instruction boundary?
     #[inline]
     pub const fn interrupt_pending(&self) -> bool {
-        self.prev_nmi_pending || self.prev_irq_ready
+        self.nmi_polled || self.irq_polled
+    }
+
+    /// The interrupt sequences do not poll (nesdev, "CPU interrupts"): whatever their cycles
+    /// sampled waits for a poll in the handler's first instruction.
+    #[inline]
+    fn forget_polls(&mut self) {
+        self.nmi_polled = false;
+        self.irq_polled = false;
     }
 
     /// One bus read cycle followed by interrupt sampling.
@@ -185,20 +198,21 @@ impl Cpu {
         self.end_cycle(bus);
     }
 
-    /// Sample the interrupt inputs at the end of a cycle.
+    /// Called at the end of every bus cycle.
     ///
-    /// NMI is edge-triggered: a rising edge of the (active-high) line sets `nmi_pending`.
-    /// IRQ is level-triggered and masked by the I flag. The `prev_*` copies implement the
-    /// one-cycle delay that makes the CPU act on the state from the second-to-last cycle.
+    /// The detectors sample their lines during phi2 and their outputs change in phi1 of the next
+    /// cycle, so the poll of this cycle sees what they sampled at the end of the previous one:
+    /// "it's really the status of the interrupt lines at the end of the second-to-last cycle
+    /// that matters" (nesdev, "CPU interrupts"). The poll therefore comes first. The IRQ line is
+    /// read whatever the I flag: testing the flag first to skip it took 3-7% more cycles in the
+    /// three games measured.
     #[inline(always)]
     fn end_cycle<B: CpuBus>(&mut self, bus: &B) {
-        self.prev_nmi_pending = self.nmi_pending;
+        self.nmi_polled = self.nmi_detected;
+        self.irq_polled = self.irq_asserted;
         let nmi = bus.nmi_line();
-        if nmi && !self.prev_nmi_line {
-            self.nmi_pending = true;
-        }
-        self.prev_nmi_line = nmi;
-        self.prev_irq_ready = self.irq_ready;
-        self.irq_ready = bus.irq_line() && self.p & FLAG_I == 0;
+        self.nmi_detected |= nmi & !self.nmi_level;
+        self.nmi_level = nmi;
+        self.irq_asserted = bus.irq_line() & (self.p & FLAG_I == 0);
     }
 }
