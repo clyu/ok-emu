@@ -3,7 +3,7 @@
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then a postcard
 //! record of the whole console but what the cartridge gives (its ROM, the board, the arena's
 //! mappings, the DSP-1's firmware), and on a cartridge with a coprocessor a second record of
-//! its state, the SA-1's or the DSP-1's µPD77C25's: the states of consoles without one are
+//! its state, the SA-1's, the DSP-1's µPD77C25's or the SPC7110's: the states of consoles without one are
 //! what they were before coprocessors were emulated, and the movies that start from them
 //! still play. Memories are byte strings, which postcard copies as they are: as sequences of
 //! integers it would encode them one by one, making a save slower than a frame.
@@ -19,6 +19,7 @@ use crate::cart::Region as VideoRegion;
 use crate::cpu::Cpu;
 use crate::ppu::Ppu;
 use crate::sa1::Sa1State;
+use crate::spc7110::Spc7110;
 use crate::system::Snes;
 use crate::upd77c25::Regs as Upd77c25State;
 
@@ -77,6 +78,7 @@ struct Contents {
     state: State,
     sa1: Option<Sa1State>,
     upd77c25: Option<Upd77c25State>,
+    spc7110: Option<Spc7110>,
 }
 
 impl Snes {
@@ -92,6 +94,9 @@ impl Snes {
         if let Some(dsp) = self.bus.upd77c25_state() {
             out = postcard::to_extend(&dsp, out).expect("serializing into a Vec cannot fail");
         }
+        if let Some(chip) = self.bus.spc7110_state() {
+            out = postcard::to_extend(&chip, out).expect("serializing into a Vec cannot fail");
+        }
         out
     }
 
@@ -99,7 +104,12 @@ impl Snes {
     /// as JSON, it names the fields in which two consoles differ, where the save states only
     /// show that they do.
     pub fn state_contents(&self) -> impl Serialize + use<> {
-        Contents { state: self.machine_state(), sa1: self.bus.sa1_state(), upd77c25: self.bus.upd77c25_state() }
+        Contents {
+            state: self.machine_state(),
+            sa1: self.bus.sa1_state(),
+            upd77c25: self.bus.upd77c25_state(),
+            spc7110: self.bus.spc7110_state(),
+        }
     }
 
     fn machine_state(&self) -> State {
@@ -130,12 +140,19 @@ impl Snes {
         }
         let b = &mut self.bus;
         // The ROM's cartridge has one coprocessor at most, whose state follows.
-        let (sa1, dsp): (Option<Sa1State>, Option<Upd77c25State>) = match (b.sa1.is_some(), b.upd77c25.is_some()) {
-            _ if rest.is_empty() => (None, None),
-            (true, _) => (Some(postcard::from_bytes(rest)?), None),
-            (_, true) => (None, Some(postcard::from_bytes(rest)?)),
-            _ => return Err(SaveStateError::Layout("it has a coprocessor, the console not")),
-        };
+        let (mut sa1, mut dsp, mut spc7110): (Option<Sa1State>, Option<Upd77c25State>, Option<Spc7110>) =
+            (None, None, None);
+        if !rest.is_empty() {
+            if b.sa1.is_some() {
+                sa1 = Some(postcard::from_bytes(rest)?);
+            } else if b.upd77c25.is_some() {
+                dsp = Some(postcard::from_bytes(rest)?);
+            } else if b.spc7110.is_some() {
+                spc7110 = Some(postcard::from_bytes(rest)?);
+            } else {
+                return Err(SaveStateError::Layout("it has a coprocessor, the console not"));
+            }
+        }
         if state.region != b.timing.region {
             return Err(SaveStateError::Layout("it is of a console of the other region"));
         }
@@ -152,6 +169,9 @@ impl Snes {
         if dsp.is_some() != b.upd77c25.is_some() {
             return Err(SaveStateError::Layout("one has a DSP-1, the other not"));
         }
+        if spc7110.is_some() != b.spc7110.is_some() {
+            return Err(SaveStateError::Layout("one has an SPC7110, the other not"));
+        }
         self.cpu = state.cpu;
         b.restore(state.bus);
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
@@ -165,6 +185,9 @@ impl Snes {
         }
         if let (Some(r), Some(chip)) = (dsp, b.upd77c25.as_deref_mut()) {
             chip.r = r;
+        }
+        if let Some(chip) = spc7110 {
+            b.restore_spc7110(chip).map_err(|_| SaveStateError::Layout("the SPC7110's ROM cannot be mapped"))?;
         }
         Ok(())
     }

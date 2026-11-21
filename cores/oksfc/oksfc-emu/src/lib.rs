@@ -707,7 +707,15 @@ impl Emulator {
 
     /// The SRAM, if a battery keeps it.
     pub fn battery(&self) -> Vec<u8> {
-        if self.cart.header.battery { self.snes.bus.arena.region(Memory::Sram).to_vec() } else { Vec::new() }
+        if !self.cart.header.battery {
+            return Vec::new();
+        }
+        let mut data = self.snes.bus.arena.region(Memory::Sram).to_vec();
+        // The clock of an SPC7110 board follows the SRAM in the file.
+        if let Some(clock) = self.snes.bus.rtc_battery() {
+            data.extend_from_slice(&clock);
+        }
+        data
     }
 
     /// Restore the SRAM that a battery keeps, as far as `data` fits it.
@@ -718,5 +726,8 @@ impl Emulator {
         let sram = self.snes.bus.arena.region_mut(Memory::Sram);
         let n = sram.len().min(data.len());
         sram[..n].copy_from_slice(&data[..n]);
+        if let Some(clock) = data[n..].first_chunk() {
+            self.snes.bus.load_rtc_battery(clock);
+        }
     }
 }

@@ -122,6 +122,11 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             p.pc, p.a, p.b, p.cycles, q.pc, q.a, q.b, q.cycles
         ));
     }
+    if let (Some(x), Some(y)) = (a.bus.spc7110.as_deref(), b.bus.spc7110.as_deref())
+        && x != y
+    {
+        out.push(format!("the SPC7110's registers: {x:?} vs {y:?}"));
+    }
     if a.bus.cart_irq != b.bus.cart_irq {
         out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));
     }

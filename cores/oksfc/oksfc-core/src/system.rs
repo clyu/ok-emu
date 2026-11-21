@@ -60,6 +60,7 @@ impl Snes {
         if cart.header.battery {
             let sram = crate::arena::Region::Sram;
             snes.bus.arena.region_mut(sram).copy_from_slice(self.bus.arena.region(sram));
+            snes.bus.keep_rtc(&self.bus);
         }
         crate::count!(snes.bus.ppu.counters = self.bus.ppu.counters);
         *self = snes;

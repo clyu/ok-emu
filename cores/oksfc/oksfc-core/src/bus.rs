@@ -20,6 +20,7 @@ use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELA
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, Sa1, Sa1Step, Sa1Watch};
+use crate::spc7110::Spc7110;
 use crate::upd77c25::Upd77c25;
 use crate::watch::{BusWatch, WatchHit};
 
@@ -140,6 +141,8 @@ pub struct SysBus {
     /// The µPD77C25 of a DSP-1 cartridge. It runs behind the S-CPU and catches up with it as
     /// the S-CPU reaches its registers, the only way either sees the other.
     pub upd77c25: Option<Box<Upd77c25>>,
+    /// The SPC7110, on a cartridge that has one.
+    pub spc7110: Option<Box<Spc7110>>,
     /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
@@ -190,6 +193,7 @@ impl SysBus {
         let sa1 = (board.map == MapMode::Sa1).then(|| Box::new(Sa1::new(cart.rom.len(), timing.lines(false, false))));
         let upd77c25 =
             cart.dsp.as_ref().and_then(|d| d.firmware.as_ref()).map(|(_, fw)| Box::new(Upd77c25::new(fw.clone())));
+        let spc7110 = (board.map == MapMode::Spc7110).then(|| Box::new(Spc7110::new(cart.header.chipset & 0x0F == 9)));
         let mut bus = Self {
             timing,
             board,
@@ -221,6 +225,7 @@ impl SysBus {
             sa1_trace: None,
             sa1_watch: None,
             upd77c25,
+            spc7110,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -270,6 +275,8 @@ impl SysBus {
             sa1_caught_up: _,
             // As are the DSP-1's ([`SysBus::upd77c25_state`]).
             upd77c25: _,
+            // And the SPC7110's ([`SysBus::spc7110_state`]).
+            spc7110: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -388,6 +395,10 @@ impl SysBus {
         self.reset_sa1();
         if let Some(dsp) = self.catch_up_upd77c25() {
             dsp.reset();
+        }
+        if let Some(mut chip) = self.spc7110_state() {
+            chip.reset();
+            self.restore_spc7110(chip).expect("mapping the SPC7110's windows");
         }
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
@@ -786,18 +797,21 @@ impl SysBus {
                 }
                 // The SA-1's registers and I-RAM.
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_read(addr),
+                0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_read(a as u16),
                 _ => self.mdr,
             };
         }
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
+            Some(CartTarget::Sram(_)) if self.spc7110.as_deref().is_some_and(|c| !c.sram_enabled()) => self.mdr,
             // SRAM too small to fill a page.
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
             Some(CartTarget::Dsp(port)) => match self.catch_up_upd77c25() {
                 Some(dsp) => dsp.read(port),
                 None => self.mdr,
             },
+            Some(CartTarget::Spc7110Data) => self.spc7110_read(0x4800),
             None => self.mdr,
         }
     }
@@ -871,12 +885,14 @@ impl SysBus {
                 }
                 0x420D => self.memsel = value & 1 != 0,
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_write(addr, value),
+                0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_write(a as u16, value),
                 _ => {}
             }
             return;
         }
         match self.board.target(addr) {
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_write(addr, value),
+            Some(CartTarget::Sram(_)) if self.spc7110.as_deref().is_some_and(|c| !c.sram_enabled()) => {}
             Some(CartTarget::Sram(o)) => self.arena.region_mut(Region::Sram)[o] = value,
             Some(CartTarget::Dsp(port)) => {
                 if let Some(dsp) = self.catch_up_upd77c25() {
@@ -930,6 +946,74 @@ impl SysBus {
     /// What a save state keeps of the DSP-1's µPD77C25, if the cartridge has one.
     pub(crate) fn upd77c25_state(&self) -> Option<crate::upd77c25::Regs> {
         Some(self.upd77c25.as_deref()?.r.clone())
+    }
+
+    /// Read a register of the SPC7110, or open bus where it has none.
+    fn spc7110_read(&mut self, reg: u16) -> u8 {
+        let (now, hz) = (self.clock, self.timing.master_hz().round() as u64);
+        let Some(chip) = self.spc7110.as_deref_mut() else { return self.mdr };
+        if (0x4840..=0x4842).contains(&reg) {
+            return chip.rtc.as_mut().map_or(self.mdr, |rtc| {
+                rtc.catch_up(now, hz);
+                rtc.read(reg)
+            });
+        }
+        chip.read(reg, self.arena.region(Region::Rom)).unwrap_or(self.mdr)
+    }
+
+    /// Write a register of the SPC7110; ROM is mapped anew if a window changed.
+    fn spc7110_write(&mut self, reg: u16, value: u8) {
+        let (now, hz) = (self.clock, self.timing.master_hz().round() as u64);
+        let Some(chip) = self.spc7110.as_deref_mut() else { return };
+        if (0x4840..=0x4842).contains(&reg) {
+            if let Some(rtc) = &mut chip.rtc {
+                rtc.catch_up(now, hz);
+                rtc.write(reg, value);
+            }
+            return;
+        }
+        if chip.write(reg, value, self.arena.region(Region::Rom)) {
+            self.board.data_banks = chip.banks;
+            self.remap_rom().expect("mapping the SPC7110's windows");
+        }
+    }
+
+    /// What the battery keeps of the SPC7110's clock, if the board has one.
+    pub fn rtc_battery(&self) -> Option<[u8; crate::spc7110::rtc::IMAGE_SIZE]> {
+        let rtc = self.spc7110.as_deref()?.rtc.as_ref()?;
+        Some(rtc.battery_image(self.clock, self.timing.master_hz().round() as u64))
+    }
+
+    /// Take over the clock of `before`, this console before a power cycle: its battery keeps
+    /// it running.
+    pub(crate) fn keep_rtc(&mut self, before: &SysBus) {
+        let hz = before.timing.master_hz().round() as u64;
+        let old = before.spc7110.as_deref().and_then(|c| c.rtc.as_ref());
+        if let (Some(old), Some(chip)) = (old, self.spc7110.as_deref_mut()) {
+            let mut rtc = old.clone();
+            rtc.power_cycle(before.clock, hz);
+            chip.rtc = Some(rtc);
+        }
+    }
+
+    /// Set the SPC7110's clock from what its battery kept.
+    pub fn load_rtc_battery(&mut self, image: &[u8; crate::spc7110::rtc::IMAGE_SIZE]) {
+        let now = self.clock;
+        if let Some(rtc) = self.spc7110.as_deref_mut().and_then(|c| c.rtc.as_mut()) {
+            rtc.load_battery_image(image, now);
+        }
+    }
+
+    /// What a save state keeps of the SPC7110, if the cartridge has one.
+    pub(crate) fn spc7110_state(&self) -> Option<Spc7110> {
+        self.spc7110.as_deref().cloned()
+    }
+
+    /// Give the SPC7110 `state`, and map its windows.
+    pub(crate) fn restore_spc7110(&mut self, state: Spc7110) -> std::io::Result<()> {
+        self.board.data_banks = state.banks;
+        self.spc7110 = Some(Box::new(state));
+        self.remap_rom()
     }
 
     /// Run the S-SMP up to the S-CPU's moment.
@@ -1194,7 +1278,7 @@ impl SysBus {
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
-            Some(CartTarget::Dsp(_)) | None => self.mdr,
+            Some(CartTarget::Dsp(_) | CartTarget::Spc7110Data) | None => self.mdr,
         }
     }
 }
@@ -1317,9 +1401,10 @@ fn map_memories(arena: &mut Arena, board: &Board) -> std::io::Result<()> {
                 (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) if e == o + PAGE_SIZE - 1 => {
                     Some((Region::Rom, o, false))
                 }
-                // The SA-1's BW-RAM goes the slow way, where the SA-1 catches up first.
+                // The SA-1's BW-RAM goes the slow way, where the SA-1 catches up first, and the
+                // SPC7110's SRAM, which its register enables.
                 (Some(CartTarget::Sram(o)), Some(CartTarget::Sram(e)))
-                    if e == o + PAGE_SIZE - 1 && board.map != MapMode::Sa1 =>
+                    if e == o + PAGE_SIZE - 1 && !matches!(board.map, MapMode::Sa1 | MapMode::Spc7110) =>
                 {
                     Some((Region::Sram, o, true))
                 }
