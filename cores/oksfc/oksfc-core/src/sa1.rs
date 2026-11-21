@@ -53,7 +53,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::arena::{PAGE_SHIFT, PAGE_SIZE, PAGES, Region};
+use crate::arena::Region;
 use crate::bus::{FAST, SysBus};
 use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
 use crate::clock::LINE_CYCLES;
@@ -1852,7 +1852,7 @@ impl SysBus {
         if banks {
             self.board.banks = sa1.r.banks;
             sa1.map_rom(rom_size);
-            self.map_sa1_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
+            self.remap_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
         }
     }
 
@@ -1925,7 +1925,7 @@ impl SysBus {
         sa1.reset(rom_size);
         self.cart_irq = false;
         (self.board.banks, self.board.bw_block) = (SA1_BANKS, 0);
-        self.map_sa1_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
+        self.remap_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
     }
 
     /// What a save state keeps of the SA-1, if the cartridge has one.
@@ -1942,48 +1942,7 @@ impl SysBus {
         (self.cart_irq, self.sa1_sync) = (cart_irq, sync_at);
         self.sa1 = Some(Box::new(sa1));
         self.update_next_event();
-        self.map_sa1_rom()
-    }
-
-    /// Map the pages of ROM in the S-CPU's space as the Super MMC's banks now have them, if
-    /// any changed: the pages that cheats patch are patched again, and those of a watch's
-    /// ranges go the slow way again. Compiled code of the S-CPU is stale then
-    /// ([`SysBus::map_generation`]).
-    pub(crate) fn map_sa1_rom(&mut self) -> std::io::Result<()> {
-        // What each page showed before the cheats patched it.
-        let unpatched = |bus: &SysBus, page: usize| {
-            bus.patched.iter().find(|&&(p, _)| p == page).map_or(bus.arena.page(page).target, |&(_, t)| Some(t))
-        };
-        let changed: Vec<(usize, (Region, usize))> = (0..PAGES)
-            .filter_map(|page| {
-                let addr = (page << PAGE_SHIFT) as u32;
-                let rom = addr >> 16 >= 0xC0 || addr & 0x40_0000 == 0 && addr & 0x8000 != 0;
-                let target = rom.then(|| rom_page(&self.board, addr)).flatten()?;
-                (unpatched(self, page) != Some(target)).then_some((page, target))
-            })
-            .collect();
-        if changed.is_empty() {
-            return Ok(());
-        }
-        let patches = std::mem::take(&mut self.rom_patches);
-        self.set_rom_patches(&[])?;
-        for &(page, target) in &changed {
-            self.arena.map(page, Some(target), false)?;
-        }
-        self.set_rom_patches(&patches)?;
-        let watch = self.watch.take().map(|w| *w);
-        self.set_watch(watch)?;
-        self.map_generation += 1;
-        Ok(())
-    }
-}
-
-/// What a page of ROM at `addr` shows, if its bytes are one page of ROM.
-fn rom_page(board: &crate::cart::Board, addr: u32) -> Option<(Region, usize)> {
-    let last = addr + PAGE_SIZE as u32 - 1;
-    match (board.target(addr), board.target(last)) {
-        (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) if e == o + PAGE_SIZE - 1 => Some((Region::Rom, o)),
-        _ => None,
+        self.remap_rom()
     }
 }
 

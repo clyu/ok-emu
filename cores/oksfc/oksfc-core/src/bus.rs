@@ -887,6 +887,38 @@ impl SysBus {
         }
     }
 
+    /// Map the pages of ROM in the S-CPU's space as the board's registers now have them, if
+    /// any changed: the pages that cheats patch are patched again, and those of a watch's
+    /// ranges go the slow way again. Compiled code of the S-CPU is stale then
+    /// ([`SysBus::map_generation`]).
+    pub(crate) fn remap_rom(&mut self) -> std::io::Result<()> {
+        // What each page showed before the cheats patched it.
+        let unpatched = |bus: &SysBus, page: usize| {
+            bus.patched.iter().find(|&&(p, _)| p == page).map_or(bus.arena.page(page).target, |&(_, t)| Some(t))
+        };
+        let changed: Vec<(usize, (Region, usize))> = (0..PAGES)
+            .filter_map(|page| {
+                let addr = (page << PAGE_SHIFT) as u32;
+                let rom = addr >> 16 >= 0xC0 || addr & 0x40_0000 == 0 && addr & 0x8000 != 0;
+                let target = rom.then(|| rom_page(&self.board, addr)).flatten()?;
+                (unpatched(self, page) != Some(target)).then_some((page, target))
+            })
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let patches = std::mem::take(&mut self.rom_patches);
+        self.set_rom_patches(&[])?;
+        for &(page, target) in &changed {
+            self.arena.map(page, Some(target), false)?;
+        }
+        self.set_rom_patches(&patches)?;
+        let watch = self.watch.take().map(|w| *w);
+        self.set_watch(watch)?;
+        self.map_generation += 1;
+        Ok(())
+    }
+
     /// Run the DSP-1's µPD77C25, if the cartridge has one, up to the S-CPU's moment.
     pub fn catch_up_upd77c25(&mut self) -> Option<&mut Upd77c25> {
         let cycles = self.timing.upd77c25_cycles(self.clock);
@@ -1253,6 +1285,15 @@ pub fn speed(addr: u32, memsel: bool) -> u64 {
         0x4200..=0x5FFF => FAST,
         0x6000..=0x7FFF => SLOW,
         _ => rom,
+    }
+}
+
+/// What a page of ROM at `addr` shows, if its bytes are one page of ROM.
+fn rom_page(board: &Board, addr: u32) -> Option<(Region, usize)> {
+    let last = addr + PAGE_SIZE as u32 - 1;
+    match (board.target(addr), board.target(last)) {
+        (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) if e == o + PAGE_SIZE - 1 => Some((Region::Rom, o)),
+        _ => None,
     }
 }
 
