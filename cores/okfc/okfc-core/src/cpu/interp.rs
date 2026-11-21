@@ -449,17 +449,19 @@ impl Cpu {
         if !taken {
             return;
         }
-        // A taken branch that does not cross a page does not poll interrupts on its last
-        // cycle, so an IRQ that became ready during it is delayed by one instruction.
-        if self.irq_ready && !self.prev_irq_ready {
-            self.irq_ready = false;
-        }
+        // A taken branch polls before its operand fetch, not before its third cycle and, if it
+        // crosses a page, again before the fixup cycle. An interrupt seen at either poll is
+        // taken (nesdev wiki, "CPU interrupts").
+        let (nmi_polled, irq_polled) = (self.prev_nmi_pending, self.prev_irq_ready);
         self.dummy_read_pc(bus);
         let target = self.pc.wrapping_add_signed(i16::from(offset));
-        if page_crossed(self.pc, target) {
+        let crossed = page_crossed(self.pc, target);
+        if crossed {
             self.read(bus, (self.pc & 0xFF00) | (target & 0x00FF));
         }
         self.pc = target;
+        self.prev_nmi_pending = nmi_polled || (crossed && self.prev_nmi_pending);
+        self.prev_irq_ready = irq_polled || (crossed && self.prev_irq_ready);
     }
 
     fn exec_other<B: CpuBus>(&mut self, bus: &mut B, m: Mnemonic, mode: AddrMode) {
@@ -622,6 +624,8 @@ fn sh_store(eff: u16, base: u16, reg: u8) -> (u16, u8) {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use super::super::{Cpu, CpuBus, FLAG_I};
 
     /// 64 KiB flat RAM that records every bus cycle.
@@ -630,13 +634,17 @@ mod tests {
         log: Vec<(char, u16, u8)>,
         nmi: bool,
         irq: bool,
+        /// The NMI line is also high from the end of this bus cycle (counted from 1) on.
+        nmi_from: usize,
+        /// The IRQ line is also high at the end of these bus cycles.
+        irq_during: Range<usize>,
     }
 
     impl LogBus {
         fn new(program_at: u16, program: &[u8]) -> Self {
             let mut mem = vec![0u8; 0x10000];
             mem[usize::from(program_at)..usize::from(program_at) + program.len()].copy_from_slice(program);
-            Self { mem, log: Vec::new(), nmi: false, irq: false }
+            Self { mem, log: Vec::new(), nmi: false, irq: false, nmi_from: usize::MAX, irq_during: 0..0 }
         }
     }
 
@@ -654,15 +662,56 @@ mod tests {
             self.mem[usize::from(addr)]
         }
         fn nmi_line(&self) -> bool {
-            self.nmi
+            self.nmi || self.log.len() >= self.nmi_from
         }
         fn irq_line(&self) -> bool {
-            self.irq
+            self.irq || self.irq_during.contains(&self.log.len())
         }
     }
 
     fn cpu_at(pc: u16) -> Cpu {
         Cpu { pc, s: 0xFD, ..Cpu::new() }
+    }
+
+    const NMI_HANDLER: u16 = 0x9000;
+    const IRQ_HANDLER: u16 = 0xA000;
+    /// A BNE at $8000 taken to $8012, in its page.
+    const SAME_PAGE: (u16, u16) = (0x8000, 0x8012);
+    /// A BNE at $80FC taken to $810E, over a page.
+    const OVER_A_PAGE: (u16, u16) = (0x80FC, 0x810E);
+
+    /// The PC after one [`Cpu::step`] of a taken branch, with the lines raised as given.
+    fn pc_after_branch((at, _): (u16, u16), nmi_from: usize, irq_during: Range<usize>) -> u16 {
+        let mut bus = LogBus::new(at, &[0xD0, 0x10]);
+        bus.mem[0xFFFA..=0xFFFB].copy_from_slice(&NMI_HANDLER.to_le_bytes());
+        bus.mem[0xFFFE..=0xFFFF].copy_from_slice(&IRQ_HANDLER.to_le_bytes());
+        bus.nmi_from = nmi_from;
+        bus.irq_during = irq_during;
+        let mut cpu = Cpu { p: 0x20, ..cpu_at(at) };
+        cpu.step(&mut bus);
+        cpu.pc
+    }
+
+    #[test]
+    fn a_branch_in_its_page_polls_only_before_its_operand() {
+        let (never, none) = (usize::MAX, 0..0);
+        assert_eq!(pc_after_branch(SAME_PAGE, never, none.clone()), SAME_PAGE.1);
+        assert_eq!(pc_after_branch(SAME_PAGE, 1, none.clone()), NMI_HANDLER);
+        assert_eq!(pc_after_branch(SAME_PAGE, 2, none), SAME_PAGE.1);
+        assert_eq!(pc_after_branch(SAME_PAGE, never, 1..2), IRQ_HANDLER);
+        assert_eq!(pc_after_branch(SAME_PAGE, never, 2..4), SAME_PAGE.1);
+    }
+
+    #[test]
+    fn a_branch_over_a_page_polls_again_before_the_fixup() {
+        let (never, none) = (usize::MAX, 0..0);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, 1, none.clone()), NMI_HANDLER);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, 3, none.clone()), NMI_HANDLER);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, 4, none), OVER_A_PAGE.1);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, never, 1..2), IRQ_HANDLER);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, never, 2..3), OVER_A_PAGE.1);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, never, 3..4), IRQ_HANDLER);
+        assert_eq!(pc_after_branch(OVER_A_PAGE, never, 4..5), OVER_A_PAGE.1);
     }
 
     #[test]

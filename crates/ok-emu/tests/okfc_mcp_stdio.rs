@@ -334,6 +334,10 @@ fn replies_match_the_golden_transcript() {
         ("breakpoint_remove", json!({ "id": 2 })),
         ("breakpoint_list", json!({})),
         ("run_until", json!({ "pc": "$C003" })),
+        // JAM in RAM, so that the stop below does not depend on the program's timing, followed by
+        // an instruction for `jit_block_info` to show as a block in writable memory.
+        ("write_memory", json!({ "address": "$0400", "data": "02 85 10" })),
+        ("set_cpu_registers", json!({ "pc": "0400" })),
         ("run_until", json!({ "frame": 20 })),
         ("run_until", json!({ "pc": 1, "frame": 2 })),
         ("get_trace", json!({ "enable": 16 })),

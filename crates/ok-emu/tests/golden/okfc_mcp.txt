@@ -1252,7 +1252,7 @@ wrote 2 bytes at $0300 (Cpu)
 [{"addr":"$0300","freeze":null,"id":1,"label":"w","space":"cpu","type":"u16","value":256},{"addr":"$0302","freeze":7,"id":2,"label":"","space":"cpu","type":"u8","value":190}]
 
 > step_frame {}
-{"frame":11,"frames_run":1,"outcome":{"stop":"frame"},"pc":"$C5AF"}
+{"frame":11,"frames_run":1,"outcome":{"stop":"frame"},"pc":"$C28F"}
 
 > watch_remove {"id":1}
 [{"addr":"$0302","freeze":7,"id":2,"label":"","space":"cpu","type":"u8","value":7}]
@@ -1273,10 +1273,10 @@ wrote 2 bytes at $0300 (Cpu)
 wrote 3 bytes at $C000 (Cpu)
 
 > set_cpu_registers {"pc":"C000"}
-{"a":"$07","cycles":325208,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"STA $0300","nmi_pending":false,"p":"$27","pc":"$C000","s":"$FA","x":"$00","y":"$F2"}
+{"a":"$07","cycles":325201,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"STA $0300","nmi_pending":true,"p":"$27","pc":"$C000","s":"$FD","x":"$00","y":"$F2"}
 
 > step_frame {"count":2}
-{"frame":11,"frames_run":1,"outcome":{"addr":"$0300","breakpoint":1,"kind":"write","pc":"$C003","ppu":{"dot":37,"frame":11,"scanline":241},"stop":"breakpoint","value":"$07"},"pc":"$C003"}
+{"frame":11,"frames_run":1,"outcome":{"addr":"$0300","breakpoint":1,"kind":"write","pc":"$C5AF","ppu":{"dot":16,"frame":11,"scanline":241},"stop":"breakpoint","value":"$07"},"pc":"$C5AF"}
 
 > breakpoint_remove {"id":1}
 [{"condition":"a == 1 && x > 2","enabled":true,"end":"$C000","hits":0,"id":2,"kind":"exec","start":"$C000"}]
@@ -1288,10 +1288,16 @@ wrote 3 bytes at $C000 (Cpu)
 []
 
 > run_until {"pc":"$C003"}
-{"cpu":{"a":"$07","cycles":325212,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"RTS","nmi_pending":false,"p":"$27","pc":"$C003","s":"$FA","x":"$00","y":"$F2"},"frame":11,"outcome":{"stop":"reached"}}
+{"cpu":{"a":"$07","cycles":325435,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"RTS","nmi_pending":false,"p":"$27","pc":"$C003","s":"$FD","x":"$00","y":"$F2"},"frame":11,"outcome":{"stop":"reached"}}
+
+> write_memory {"address":"$0400","data":"02 85 10"}
+wrote 3 bytes at $0400 (Cpu)
+
+> set_cpu_registers {"pc":"0400"}
+{"a":"$07","cycles":325435,"flags":"nv-bdIZC","irq_ready":false,"jammed":false,"next":"JAM","nmi_pending":false,"p":"$27","pc":"$0400","s":"$FD","x":"$00","y":"$F2"}
 
 > run_until {"frame":20}
-{"cpu":{"a":"$0A","cycles":474103,"flags":"nv-bdIZc","irq_ready":false,"jammed":true,"next":"SAX ($FE,X)","nmi_pending":false,"p":"$26","pc":"$01C8","s":"$C4","x":"$4D","y":"$00"},"frame":16,"outcome":{"stop":"jammed"}}
+{"cpu":{"a":"$07","cycles":354981,"flags":"nv-bdIZC","irq_ready":false,"jammed":true,"next":"STA $10","nmi_pending":false,"p":"$27","pc":"$0401","s":"$FD","x":"$00","y":"$F2"},"frame":12,"outcome":{"stop":"jammed"}}
 
 > run_until {"frame":2,"pc":1}
 error
@@ -1301,10 +1307,10 @@ give at most one of pc, cycle, frame
 tracing is on; no instructions recorded yet
 
 > step_instruction {"count":5}
-{"cpu":{"a":"$0A","cycles":474104,"flags":"nv-bdIZc","irq_ready":false,"jammed":true,"next":"SAX ($FE,X)","nmi_pending":false,"p":"$26","pc":"$01C8","s":"$C4","x":"$4D","y":"$00"},"outcome":{"stop":"jammed"}}
+{"cpu":{"a":"$07","cycles":354982,"flags":"nv-bdIZC","irq_ready":false,"jammed":true,"next":"STA $10","nmi_pending":false,"p":"$27","pc":"$0401","s":"$FD","x":"$00","y":"$F2"},"outcome":{"stop":"jammed"}}
 
 > get_trace {"count":5}
-01C8  83 FE    *SAX ($FE,X) @ 4B = 0000 = 2A    A:0A X:4D Y:00 P:26 SP:C4 PPU:241,  4 CYC:474103
+0401  85 10     STA $10 = 00                    A:07 X:00 Y:F2 P:27 SP:FD PPU:241,  4 CYC:354981
 
 > set_input {"buttons":["a","start"],"frames":2}
 [{"buttons":["a","start"],"frames_left":2,"port":1}]
@@ -1315,11 +1321,11 @@ unknown button 'jump'
 
 > screenshot {}
 image "image/png" 5200 bytes, hash a7c05cbc2b21db5a
-frame 16
+frame 12
 
 > screenshot {"scale":2}
 image "image/png" 8332 bytes, hash 3fdb91a450379751
-frame 16
+frame 12
 
 > render_nametables {}
 image "image/png" 8888 bytes, hash 4b37b1eac35f627c
@@ -1330,16 +1336,16 @@ image "image/png" 4104 bytes, hash 9d4ac4298ca53266
 pattern tables, palette 1
 
 > save_state {"path":"<data>/golden.okst"}
-{"bytes":84081,"path":"<data>/golden.okst"}
+{"bytes":84083,"path":"<data>/golden.okst"}
 
 > step_frame {"count":3}
-{"frame":16,"frames_run":1,"outcome":{"stop":"jammed"},"pc":"$01C8"}
+{"frame":12,"frames_run":1,"outcome":{"stop":"jammed"},"pc":"$0401"}
 
 > load_state {"path":"<data>/golden.okst"}
-{"breakpoints":0,"cheats":0,"cpu_cycles":474104,"display":null,"engine":"jit","frame":16,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$01C8","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+{"breakpoints":0,"cheats":0,"cpu_cycles":354982,"display":null,"engine":"jit","frame":12,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$0401","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
 
 > get_status {}
-{"breakpoints":0,"cheats":0,"cpu_cycles":474104,"display":null,"engine":"jit","frame":16,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$01C8","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+{"breakpoints":0,"cheats":0,"cpu_cycles":354982,"display":null,"engine":"jit","frame":12,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$0401","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
 
 > cheat_add {"code":"0300:42","description":"freeze"}
 {"addr":"$0300","code":"0300:42","compare":null,"description":"freeze","effect":"freeze","enabled":true,"id":3,"value":"$42"}
@@ -1370,11 +1376,11 @@ error
 the board has no barcode reader (only the Datach, mapper 157, has one)
 
 > jit_stats {}
-{"blocks_compiled":147,"code_bytes":35669,"dispatches":6094,"engine":"jit","fastmem_faults":1,"flushes":2,"interpreted_instructions":52003,"links":55,"self_modified":2}
+{"blocks_compiled":77,"code_bytes":15785,"dispatches":5932,"engine":"jit","fastmem_faults":0,"flushes":2,"interpreted_instructions":35489,"links":37,"self_modified":0}
 
 > jit_block_info {}
-block $01C8: 1 instructions, max 6 cycles, self-checking (writable memory)
-01C8  83 FE     SAX ($FE,X)  ; Fastmem
+block $0401: 1 instructions, max 3 cycles, self-checking (writable memory)
+0401  85 10     STA $10  ; Ram
 
 not compiled yet (run the code first)
 
@@ -1382,7 +1388,7 @@ not compiled yet (run the code first)
 compiled code discarded
 
 > reset {}
-{"breakpoints":0,"cheats":3,"cpu_cycles":474111,"display":null,"engine":"jit","frame":16,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
+{"breakpoints":0,"cheats":3,"cpu_cycles":354989,"display":null,"engine":"jit","frame":12,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
 
 > reset {"hard":true}
 {"breakpoints":0,"cheats":3,"cpu_cycles":7,"display":null,"engine":"jit","frame":0,"held_input":[{"buttons":["a","start"],"frames_left":1,"port":1}],"last_stop":null,"mapper":{"irq_line":false,"mirroring":"Horizontal","name":"NROM","number":0},"movie":null,"paused":true,"pc":"$C004","pending_card":null,"rom":"<rom>","save_file":null,"search_candidates":2,"sha1":"4131307f0f69f2a5c54b7d438328c5b2a5ed0820","tracing":true,"watches":1}
