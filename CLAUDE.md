@@ -80,9 +80,10 @@ and output are in their `--help` and docstrings.
 - After a change to a mapper, the PPU or rendering, check that the affected games look right:
   have `game-check` agents play them, and one `screen-debug` per game examine each doubt they
   report, so that no screenshot is read and no trace or breakpoint investigation runs in the
-  main conversation. Meanwhile, carry on with the checks above. The movies they record go to
-  `check-regression.py --movie`, which shows that a later build still draws what they looked
-  at. Say in the summary what the games did not reach: a movie recorded with F6 gets the
+  main conversation. Meanwhile, carry on with the checks above, `check-regression.py` with
+  `--no-bench`, as their emulators would disturb its timing; measure speed once they end. The
+  movies they record go to `check-regression.py --movie`, which shows that a later build still
+  draws what they looked at. Say in the summary what the games did not reach: a movie recorded with F6 gets the
   agents there.
 - A later doubt, or any follow-up to a `game-check`, `screen-debug` or `profile-hotspot` agent,
   goes to a new agent, given the movie and the lines or figures of the old report that bear on
