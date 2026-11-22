@@ -1,9 +1,8 @@
 //! The S-CPU's own registers ($4016-$4017, $4200-$421F, but DMA's): interrupts and their
 //! timer, the multiplier and divider, the controller ports.
 //!
-//! References: fullsnes ("SNES I/O Map", "SNES Controllers"), the SNESdev wiki
-//! ("MMIO registers"), and for the multiplier and divider, which shift one bit a CPU cycle,
-//! the multiplier test on the nesdev forum (t=24087).
+//! References: fullsnes ("SNES I/O Map", "SNES Maths Multiply/Divide", "SNES Controllers"),
+//! the SNESdev wiki ("MMIO registers", "Multiplication", "Division").
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +34,10 @@ pub const AUTO_JOYPAD_AT: u64 = 256;
 pub const IRQ_DELAY: u64 = 10;
 /// Master cycles into the first vblank line at which the NMI flag is set.
 pub const NMI_AT: u64 = 2;
+/// CPU cycles of a multiplication's steps, one per bit of WRMPYA.
+const MUL_STEPS: u8 = 8;
+/// CPU cycles of a division's steps, one per bit of the quotient.
+const DIV_STEPS: u8 = 16;
 
 /// The registers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,22 +48,24 @@ pub struct CpuIo {
     /// $4201: the programmable I/O port.
     pub wrio: u8,
     pub wrmpya: u8,
+    /// $4203 as last loaded: a write during an operation's steps does not load it.
     pub wrmpyb: u8,
     /// $4204-$4205.
     pub wrdiva: u16,
+    /// $4206 as last loaded, like `wrmpyb`.
     pub wrdivb: u8,
     /// $4207-$4208, $4209-$420A: 9 bits each.
     pub htime: u16,
     pub vtime: u16,
-    /// $4214-$4215: the quotient, or the multiplier's partial product's other operand.
+    /// $4214-$4215.
     pub rddiv: u16,
-    /// $4216-$4217: the product or the remainder.
+    /// $4216-$4217.
     pub rdmpy: u16,
-    /// CPU cycles left of a multiplication or division, and the shifted operand. The last of
-    /// them shifts nothing: the unit has its result but is not ready for another start.
-    pub mul_left: u8,
-    pub div_left: u8,
-    pub alu_shift: u32,
+    /// CPU cycles until the multiplier and divider are free: the steps left, plus the one
+    /// cycle after the last step in which a write still starts nothing. 0 when idle.
+    alu_left: u8,
+    /// The operation under way is a division.
+    alu_divide: bool,
     /// $4210 bit 7: vblank has started since the last read.
     pub nmi_flag: bool,
     /// An NMI to take: the flag and the enable both became set.
@@ -107,65 +112,89 @@ impl CpuIo {
         (u64::from(self.htime) + 1) * 4
     }
 
-    /// One CPU cycle of the multiplier and the divider, which shift one bit each.
+    /// Whether a multiplication or division is under way. While it is, the CPU runs one cycle
+    /// at a time and calls `alu_cycle` for each.
+    #[inline(always)]
+    pub fn alu_busy(&self) -> bool {
+        self.alu_left != 0
+    }
+
+    /// One CPU cycle of the multiplier and the divider. The CPU calls this on every cycle.
     #[inline(always)]
     pub fn alu_cycle(&mut self) {
-        if self.mul_left > 0 {
-            self.mul_left -= 1;
-            if self.mul_left > 0 {
-                if self.rddiv & 1 != 0 {
-                    self.rdmpy = self.rdmpy.wrapping_add(self.alu_shift as u16);
-                }
-                self.rddiv >>= 1;
-                self.alu_shift <<= 1;
-            }
-        }
-        if self.div_left > 0 {
-            self.div_left -= 1;
-            if self.div_left > 0 {
-                self.rddiv <<= 1;
-                self.alu_shift >>= 1;
-                if u32::from(self.rdmpy) >= self.alu_shift {
-                    self.rdmpy = (u32::from(self.rdmpy) - self.alu_shift) as u16;
-                    self.rddiv |= 1;
-                }
-            }
+        if self.alu_left != 0 {
+            self.alu_step();
         }
     }
 
-    /// $4203: start a multiplication of WRMPYA by the value, over 8 CPU cycles. On the last
-    /// cycle of a multiplication the write loads the operands but nothing runs, as hardware
-    /// tests of a second write show.
-    pub fn start_multiply(&mut self, b: u8) {
-        self.rdmpy = 0;
-        if self.mul_left == 1 {
-            self.wrmpyb = b;
-            self.rddiv = u16::from(b) << 8 | u16::from(self.wrmpya);
+    /// A cycle of the operation under way.
+    ///
+    /// A multiplication goes through RDDIV, loaded with WRMPYB:WRMPYA, from its low bit: each
+    /// step adds WRMPYB shifted to that bit's place to RDMPY and shifts RDDIV right, which
+    /// leaves WRMPYB in RDDIV (fullsnes) and the product complete once WRMPYA's highest set
+    /// bit is done (SNESdev wiki, "Multiplication").
+    ///
+    /// A division subtracts the divisor shifted by 15 down to 0 from RDMPY wherever it fits,
+    /// and shifts each outcome into RDDIV from the right. A divisor of 0 always fits, which
+    /// gives the quotient $FFFF and leaves the dividend as the remainder. That RDDIV shifts,
+    /// rather than being cleared and set bit by bit, follows from a write to $4206 leaving it
+    /// alone even on an operation's last cycle (Mul Div Test on a console).
+    #[cold]
+    #[inline(never)]
+    fn alu_step(&mut self) {
+        self.alu_left -= 1;
+        if self.alu_left == 0 {
             return;
         }
-        if self.mul_left > 1 || self.div_left > 1 {
+        if self.alu_divide {
+            let divisor = u32::from(self.wrdivb) << (self.alu_left - 1);
+            let fits = u32::from(self.rdmpy) >= divisor;
+            if fits {
+                self.rdmpy -= divisor as u16;
+            }
+            self.rddiv = self.rddiv << 1 | u16::from(fits);
+        } else {
+            if self.rddiv & 1 != 0 {
+                // Wraps only if a write to $4206 put a dividend in RDMPY during the steps.
+                let addend = u16::from(self.wrmpyb) << (MUL_STEPS - self.alu_left);
+                self.rdmpy = self.rdmpy.wrapping_add(addend);
+            }
+            self.rddiv >>= 1;
+        }
+    }
+
+    /// $4203 is written. Consoles running Mul Div Test and wrmpyb-in-flight show three cases:
+    /// - during the steps, RDMPY is cleared and nothing else changes: the operation goes on
+    ///   with its operands and adds only its remaining bits;
+    /// - right after the last step, the operand is loaded (RDDIV = WRMPYB:WRMPYA, RDMPY = 0)
+    ///   but no operation starts;
+    /// - from the cycle after that, the same load starts a multiplication.
+    pub fn start_multiply(&mut self, b: u8) {
+        self.rdmpy = 0;
+        if self.alu_left > 1 {
             return;
         }
         self.wrmpyb = b;
         self.rddiv = u16::from(b) << 8 | u16::from(self.wrmpya);
-        self.mul_left = 9;
-        self.alu_shift = u32::from(b);
+        if self.alu_left == 0 {
+            self.alu_left = MUL_STEPS + 1;
+            self.alu_divide = false;
+        }
     }
 
-    /// $4206: start a division of WRDIV by the value, over 16 CPU cycles. On the last cycle of
-    /// a division the write loads the dividend but nothing runs, as for a multiplication.
+    /// $4206 is written. As for $4203 (Mul Div Test on a console), with the dividend put back
+    /// in RDMPY in all three cases and RDDIV left alone: during the steps, the division goes
+    /// on with its divisor from the restored dividend, keeping the quotient bits it has.
     pub fn start_divide(&mut self, b: u8) {
         self.rdmpy = self.wrdiva;
-        if self.div_left == 1 {
-            self.wrdivb = b;
-            return;
-        }
-        if self.mul_left > 1 || self.div_left > 1 {
+        if self.alu_left > 1 {
             return;
         }
         self.wrdivb = b;
-        self.div_left = 17;
-        self.alu_shift = u32::from(b) << 16;
+        if self.alu_left == 0 {
+            self.alu_left = DIV_STEPS + 1;
+            self.alu_divide = true;
+        }
     }
 
     /// The controllers latch their buttons, `pads`, for $4016 and $4017 to shift out.

@@ -429,8 +429,7 @@ impl SysBus {
     pub fn skip_idle(&mut self, stopped: bool) {
         let polled = (self.poll_nmi, self.poll_irq);
         if self.edge_due
-            || self.io.mul_left > 0
-            || self.io.div_left > 0
+            || self.io.alu_busy()
             || polled != (self.io.nmi_pending, self.io.irq_flag)
             || !stopped && (polled != (false, false) || self.cart_irq)
         {

@@ -164,7 +164,7 @@ impl X64Jit {
     fn may_enter(snes: &Snes) -> bool {
         let (c, b) = (&snes.cpu, &snes.bus);
         let interrupt = c.pending.is_some() || b.io.nmi_pending || (b.irq_line() && c.p & flags::I == 0);
-        !(c.e || c.waiting || c.stopped || interrupt || b.dma_due()) && b.io.mul_left == 0 && b.io.div_left == 0
+        !(c.e || c.waiting || c.stopped || interrupt || b.dma_due() || b.io.alu_busy())
     }
 
     /// What to do at `key`: its block is compiled now if it is new or stale.
