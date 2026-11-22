@@ -35,14 +35,10 @@ base:
   edits (`git -C "$SRC" add -N` a file you create), and `git -C "$SRC" diff > $OUT/change.diff`
   is what the caller applies with `git apply`. `git -C "$SRC" checkout -- <file>` takes your
   counters out again; git writes files with the current time, so cargo rebuilds them.
-- It lies outside the repository because cargo joins the rustflags of the
-  `.cargo/config.toml` of every directory above the one it builds in.
 - A release build takes two to three minutes after a change to okfc-core (and so does the
-  first one in `$TGT`); the Bash tool stops a command after two minutes unless you pass a
-  longer timeout. A dev build (`cargo build`, binary in `$TGT/debug/ok-emu`) shares its
-  crates with `cargo test`, keeps bench's counters without `--features counters`, and
-  emulates and counts the same, but inlines differently and runs games at about 55% of
-  release's speed: profile and time release builds only.
+  first one in `$TGT`), more than the Bash tool's default timeout. A dev build (`cargo build`,
+  binary in `$TGT/debug/ok-emu`) keeps bench's counters without `--features counters` and
+  counts the same, but inlines differently: profile and time release builds only.
 - Copy every build you measure to `$OUT` under a name of its own, as the next build replaces
   the one in `$TGT`.
 
@@ -61,14 +57,12 @@ base:
   shows the master and S-SMP cycles per frame and oksfc-jit's `JitStats`. `ok-emu run <rom> --headless
   --frames N --screenshot $OUT/fN.png` shows a frame, to name the scene where the time goes.
 - The CPU is a laptop's (Intel i5-10210U, 4 cores of 2 hardware threads) whose clock follows
-  load and heat, so seconds mislead: a change that took 33% fewer cycles showed 14% fewer
-  seconds while tests ran on other cores. Count instead: `perf stat -e
-  cycles:u,instructions:u -- <command>`. Instructions repeat to within 0.01% from run to run;
-  cycles vary by a percent or two, and load on the other hardware thread of ok-emu's core doubles
-  them, so look at `uptime` before measuring and repeat when the machine was busy.
+  load and heat, so seconds mislead. Count instead: `perf stat -e cycles:u,instructions:u --
+  <command>`; look at `uptime` before measuring and repeat when the machine was busy.
+  `scripts/bench-compare.py`'s docstring tells how load and the place of the code move the
+  counts.
 - `scripts/bench-compare.py --old A --new B --rom-path DIR` compares two builds over the ROMs in
-  a directory, with the fewest cycles of several runs; for a few ROMs, make a directory of
-  symlinks in `$OUT`.
+  a directory; for a few ROMs, make a directory of symlinks in `$OUT`.
 - `perf record -o $OUT/<name>.data --call-graph lbr -- <command>`, then `perf report -i
   $OUT/<name>.data --no-children --stdio`. Release builds keep line tables (`debug = 1`) but no
   frame pointers: with `-g` the callers come out as addresses like `0xf8000000f8`, and DWARF
@@ -103,17 +97,13 @@ the board's state, which changes on every line as the PPU catches up. The foreca
 absolute time that stays valid while the PPU runs on by itself, as the `$2002` status forecast
 already relied on; dropping the board's state from the key took a third of the game's cycles.
 
-Cycles that change while instructions do not are a matter of where the code lies:
-`scripts/bench-compare.py`'s docstring tells the case of Super Mario Bros. 3, whose mispredicted
-branches were on one loop exit in `Ppu::a12_irq_time`. `perf record -e
-br_misp_retired.all_branches:upp -c 500` then `perf report --sort symoff` put the misses all on
-that branch; its code was byte for byte the same in both builds, 0x2A0 bytes further on. Runs at
-a fixed address repeat such a difference:
-`setarch -R <ok-emu> ...` loads ok-emu at the kernel's address, and `setarch -R
-/lib64/ld-linux-x86-64.so.2 <ok-emu> ...` at the loader's, a second one. `perf record -b` and
-`perf script -F brstacksym` give one branch's own rate: every taken branch, with `/M/` when
-mispredicted and `/P/` when predicted. Taking the loop out of the forecast also took 10% of
-the game's instructions.
+Cycles that change while instructions do not are a matter of where the code lies, as in the
+case that `scripts/bench-compare.py`'s docstring tells. `perf record -e
+br_misp_retired.all_branches:upp -c 500` then `perf report --sort symoff` show which branches
+are mispredicted. Runs at a fixed address repeat such a difference: `setarch -R <ok-emu> ...`
+loads ok-emu at the kernel's address, and `setarch -R /lib64/ld-linux-x86-64.so.2 <ok-emu> ...`
+at the loader's, a second one. `perf record -b` and `perf script -F brstacksym` give one
+branch's own rate: every taken branch, with `/M/` when mispredicted and `/P/` when predicted.
 
 `f() { nm -C -S "$1" | awk '$3 ~ /^[tT]$/' | cut -d' ' -f2- | grep -v ' anon\.' | sort; };
 diff <(f A) <(f B)` lists the functions whose size differs between two builds: those a change
@@ -136,12 +126,10 @@ reaches (a directory of symlinks in `$OUT`). Find what the change rests on and w
 break it: which code paths change its inputs, and which tests cover it (whether one fails
 with a safeguard taken out shows whether the case it guards against can arise).
 
-The caller applies your diff and then runs `scripts/full-check.py` (fmt, clippy, the tests
-in dev of the packages your change reaches) and `scripts/check-regression.py` (the hashes
-of every ROM in `rom/` and of every movie, with the JIT and with the interpreter, and
-bench-compare over all the ROMs). A run of yours over the same ROMs or tests is repeated
-there, with the same figures. So run only what those do not, and what you need to decide
-whether the change is right:
+The caller applies your diff and then runs `scripts/full-check.py` and
+`scripts/check-regression.py` over all of `rom/` (their docstrings tell what they cover), which
+repeat a run of yours over the same ROMs or tests. So run only what those do not, and what you
+need to decide whether the change is right:
 
 - hashes and bench-compare on the ROMs and movies you profiled and the few more, not on all
   of `rom/`;

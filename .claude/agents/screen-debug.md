@@ -31,8 +31,8 @@ look for the screen the checker described around N. If the movie does not show i
 with your own input from a state saved shortly before, and compare the result with the
 screenshot. If you cannot get it, say so instead of judging another screen.
 
-Then work on an instance of your own on the port the caller gave (CLAUDE.md describes
-`scripts/ok_emu_mcp.py`, which also runs a Python session; never use port 6502, the user's):
+Then work on an instance of your own on the port the caller gave (`scripts/ok_emu_mcp.py`,
+which also runs a Python session):
 
     scripts/ok_emu_mcp.py --port P start "<rom>" --play <movie> --ok-emu "$OK_EMU"
     scripts/ok_emu_mcp.py --port P stop          # before you answer; a follow-up starts it again
@@ -97,11 +97,9 @@ real hardware shows) rather than guess.
 
 ## Cost
 
-Every call reads the whole conversation again, so what a tool result puts into it is paid for
-by every later call: a dump of hundreds of trace lines costs more than the few lines of it
-that mattered. Print only what decides (`grep`, `head`, `tail`, or a Python session that
-prints the values it compares). If after about 40 tool calls on one doubt you have not
-decided, stop and report what you ruled out and the next step you would take; the caller
+Print only what decides (`grep`, `head`, `tail`, or a Python session that prints the values it
+compares), not a dump of hundreds of trace lines. If after about 40 tool calls on one doubt you
+have not decided, stop and report what you ruled out and the next step you would take; the caller
 carries on from your report, so name the scripts, frames and values that it would otherwise
 have to find again.
 
