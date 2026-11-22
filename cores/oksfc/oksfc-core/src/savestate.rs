@@ -25,7 +25,7 @@ use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// What keeps a state from loading.
 #[derive(Debug, Error)]
@@ -140,7 +140,7 @@ impl Snes {
         }
         let b = &mut self.bus;
         // The ROM's cartridge has one coprocessor at most, whose state follows.
-        let (mut sa1, mut dsp, mut spc7110): (Option<Sa1State>, Option<Upd77c25State>, Option<Spc7110>) =
+        let (mut sa1, mut dsp, mut spc): (Option<Sa1State>, Option<Upd77c25State>, Option<Spc7110>) =
             (None, None, None);
         if !rest.is_empty() {
             if b.sa1.is_some() {
@@ -148,7 +148,7 @@ impl Snes {
             } else if b.upd77c25.is_some() {
                 dsp = Some(postcard::from_bytes(rest)?);
             } else if b.spc7110.is_some() {
-                spc7110 = Some(postcard::from_bytes(rest)?);
+                spc = Some(postcard::from_bytes(rest)?);
             } else {
                 return Err(SaveStateError::Layout("it has a coprocessor, the console not"));
             }
@@ -169,7 +169,7 @@ impl Snes {
         if dsp.is_some() != b.upd77c25.is_some() {
             return Err(SaveStateError::Layout("one has a DSP-1, the other not"));
         }
-        if spc7110.is_some() != b.spc7110.is_some() {
+        if spc.is_some() != b.spc7110.is_some() {
             return Err(SaveStateError::Layout("one has an SPC7110, the other not"));
         }
         self.cpu = state.cpu;
@@ -186,7 +186,7 @@ impl Snes {
         if let (Some(r), Some(chip)) = (dsp, b.upd77c25.as_deref_mut()) {
             chip.r = r;
         }
-        if let Some(chip) = spc7110 {
+        if let Some(chip) = spc {
             b.restore_spc7110(chip).map_err(|_| SaveStateError::Layout("the SPC7110's ROM cannot be mapped"))?;
         }
         Ok(())

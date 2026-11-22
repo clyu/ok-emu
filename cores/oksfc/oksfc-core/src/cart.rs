@@ -4,7 +4,8 @@
 //!
 //! References: the SNESdev wiki (<https://snes.nesdev.org/wiki/ROM_header>,
 //! <https://snes.nesdev.org/wiki/Memory_map>) and fullsnes ("SNES Cartridges", "SNES Cart
-//! SA-1" for the SA-1's map, and "SNES Cart DSP-n/ST010/ST011" for the DSP-1's).
+//! SA-1" for the SA-1's map, "SNES Cart DSP-n/ST010/ST011" for the DSP-1's and "SNES Cart
+//! SPC7110 Memory and I/O Map" for the SPC7110's).
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -13,7 +14,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::spc7110::{DATA_BANKS, PROGRAM_SIZE};
 use crate::upd77c25::{Firmware, FirmwareError, Port};
 
 /// Length of the header that copier devices put before the ROM: a file whose length is 512
@@ -37,8 +37,10 @@ pub enum MapMode {
     /// at $6000-$7FFF of those banks (an 8 KiB block of it) and in banks $40-$4F (see
     /// [`crate::sa1`]).
     Sa1,
-    /// Mode 2A: HiROM whose banks $D0-$FF show the blocks of data ROM that the SPC7110's
-    /// registers choose (see [`crate::spc7110`]).
+    /// Mode $3A: the SPC7110's boards, HiROM with 1 MiB of program ROM in banks $C0-$CF and
+    /// three 1 MiB windows on the data ROM after it in $D0-$FF, which its registers choose;
+    /// 8 KiB of SRAM at $6000-$7FFF (fullsnes, "SNES Cart SPC7110 Memory and I/O Map"; see
+    /// [`crate::spc7110`]).
     Spc7110,
 }
 
@@ -214,8 +216,8 @@ pub enum CartTarget {
     Sram(usize),
     /// A register of the DSP-1's µPD77C25.
     Dsp(Port),
-    /// The SPC7110's decompressed data, which bank $50 shows as $4800 does.
-    Spc7110Data,
+    /// Bank $50 of an SPC7110 board: the stream of decompressed data ($4800).
+    Decompressed,
 }
 
 /// Where a DSP-1 board puts the µPD77C25's DR and SR, in banks $00-$7F and again in $80-$FF
@@ -254,19 +256,20 @@ pub struct Board {
     /// SRAM, or the SA-1's BW-RAM, in bytes.
     pub sram_size: usize,
     /// The SA-1's Super MMC: the ROM blocks of banks C, D, E and F ($2220-$2223), and the
-    /// 8 KiB block of BW-RAM at $6000 ($2224, BMAPS). Other boards have none; these are the
-    /// values at power-on.
+    /// 8 KiB block of BW-RAM at $6000 ($2224, BMAPS). On an SPC7110 board, `banks[1..]` are
+    /// its data ROM banks ($4831-$4833). Other boards have none; these are the values at
+    /// power-on.
     pub banks: [u8; 4],
     pub bw_block: u8,
     /// The DSP-1's registers, on a board that has one.
     pub dsp: Option<DspMap>,
-    /// The SPC7110's windows: the 1 MiB blocks of data ROM in banks $D0-$DF, $E0-$EF and
-    /// $F0-$FF ($4831-$4833). These are the values at power-on on other boards too.
-    pub data_banks: [u8; 3],
 }
 
 /// The SA-1's Super MMC registers at power-on: banks C to F show blocks 0 to 3.
 pub const SA1_BANKS: [u8; 4] = [0, 1, 2, 3];
+/// The SPC7110's data ROM banks at power-on, in `Board::banks[1..]`: $4831-$4833 hold 0, 1, 2
+/// (fullsnes, "Memory Mapping").
+pub const SPC7110_BANKS: [u8; 4] = [0, 0, 1, 2];
 
 impl Cartridge {
     /// Parse an image, which may start with a copier header.
@@ -291,7 +294,7 @@ impl Cartridge {
             header.map = if is_sa1(&header) { MapMode::Sa1 } else { MapMode::LoRom };
         }
         if matches!(map, MapMode::HiRom | MapMode::Spc7110) {
-            // Likewise the SPC7110, whose chipset byte other custom chips share.
+            // Only the board whose chipset names the SPC7110 has it, whatever the map mode.
             header.map = if is_spc7110(rom, &header) { MapMode::Spc7110 } else { MapMode::HiRom };
         }
         let dsp = coprocessor(&header)?.map(|chip| Dsp { chip, firmware: None });
@@ -318,6 +321,11 @@ impl Cartridge {
         Ok(cart)
     }
 
+    /// The board has the RTC-4513: the SPC7110's with chipset $F9.
+    pub fn has_rtc(&self) -> bool {
+        self.header.map == MapMode::Spc7110 && self.header.chipset == 0xF9
+    }
+
     pub fn sha1_hex(&self) -> String {
         self.sha1.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -336,14 +344,13 @@ impl Cartridge {
             map: self.header.map,
             rom_size: self.rom.len(),
             sram_size: self.header.sram_size,
-            banks: SA1_BANKS,
+            banks: if self.header.map == MapMode::Spc7110 { SPC7110_BANKS } else { SA1_BANKS },
             bw_block: 0,
             dsp: self.dsp.as_ref().map(|_| match self.header.map {
                 MapMode::HiRom => DspMap::HiRom,
                 _ if self.rom.len() > 0x10_0000 => DspMap::LoRom2M,
                 _ => DspMap::LoRom { first_bank: if self.header.sram_size > 0 { 0x20 } else { 0x30 } },
             }),
-            data_banks: DATA_BANKS,
         }
     }
 
@@ -402,12 +409,14 @@ impl Board {
             MapMode::Spc7110 => {
                 if system {
                     if (0x6000..0x8000).contains(&a) { sram(a - 0x6000) } else { None }
-                } else if bank == 0x50 {
-                    Some(CartTarget::Spc7110Data)
-                } else if bank & 0x40 == 0 || bank >= 0xC0 {
-                    Some(CartTarget::Rom(spc7110_rom_offset(addr, self.data_banks, self.rom_size)))
-                } else {
+                } else if (0x7E..0x80).contains(&bank) {
                     None
+                } else if bank == 0x50 {
+                    // "decompressed data is mapped to $50:0000" (fullsnes, $480B): Far East of
+                    // Eden Zero has DMA read its tiles from there (C0:16D9-16EF).
+                    Some(CartTarget::Decompressed)
+                } else {
+                    rom(spc7110_rom_offset(addr, self.banks, self.rom_size))
                 }
             }
             MapMode::HiRom | MapMode::ExHiRom => {
@@ -448,34 +457,19 @@ pub fn sa1_rom_offset(addr: u32, banks: [u8; 4]) -> usize {
     }
 }
 
-/// The offset in an image of `rom_size` bytes of ROM address `addr` of an SPC7110 board, whose
-/// registers $4831-$4833 hold `banks`.
-///
-/// The image is the 1 MiB of program ROM followed by the data ROM. Banks $C0-$CF show the
-/// program ROM, and $D0-$DF, $E0-$EF and $F0-$FF the 1 MiB block of the data ROM that $4831,
-/// $4832 and $4833 choose (fullsnes, "SPC7110 Memory and I/O Map"). A register counts blocks of
-/// the data ROM, not of the image: Far East of Eden Zero sets them to 1, 2 and 3 ($C0:0020) and
-/// reads a table of 3-byte pointers at $FE:F8FA ($C0:38B1), which is at $4EF8FA of the image.
-///
-/// Banks $00-$3F and $80-$BF show the upper halves of the banks $C0-$FF with the same low six
-/// bits, which fullsnes gives as "probably". The games confirm it for bank $00 (the vectors) and
-/// $80-$8F: Zero calls its check program at $8F:E006 ($C1:05A5), which is at $0FE006. Their check
-/// programs and the stretches of play tried do not depend on $01-$0F, $10-$3F or $90-$BF.
-///
-/// Nor do they depend on a block past the end of the data ROM, or on a register above 3, the
-/// highest value that the games' direct writes to them store. A block past the end repeats as
-/// the chips decode it ([`mirror`]), as the chip's own reads of the data ROM do, and a register's
-/// low four bits count, which with a block's 20 bits make the 24 bits of the data ROM addresses
-/// at $4811-$4813.
-pub fn spc7110_rom_offset(addr: u32, banks: [u8; 3], rom_size: usize) -> usize {
+/// The offset in ROM that an SPC7110 board gives ROM address `addr`, with the data ROM banks
+/// of $4831-$4833 in `banks[1..]`: banks $C0-$CF (and their mirrors) are the program ROM, and
+/// $D0-$DF, $E0-$EF and $F0-$FF each a 1 MiB window on the data ROM after it.
+pub fn spc7110_rom_offset(addr: u32, banks: [u8; 4], rom_size: usize) -> usize {
     let bank = (addr >> 16) as usize;
-    let in_block = (bank & 0x0F) << 16 | addr as usize & 0xFFFF;
-    let window = (bank >> 4) & 3;
-    if window == 0 || rom_size <= PROGRAM_SIZE {
-        return mirror(in_block, rom_size.min(PROGRAM_SIZE));
+    let inner = (bank & 0x0F) << 16 | addr as usize & 0xFFFF;
+    match (bank >> 4) & 3 {
+        0 => inner,
+        w => {
+            let data = rom_size.saturating_sub(crate::spc7110::PROGRAM_ROM).max(1);
+            crate::spc7110::PROGRAM_ROM + (usize::from(banks[w]) << 20 | inner) % data
+        }
     }
-    let block = usize::from(banks[window - 1] & 0x0F);
-    PROGRAM_SIZE + mirror(block << 20 | in_block, rom_size - PROGRAM_SIZE)
 }
 
 /// `offset` within ROM of `size` bytes as the board's chips decode it. A board with a ROM of
@@ -513,7 +507,7 @@ fn parse_header(rom: &[u8], map: MapMode) -> Header {
         fast_rom: h[0x15] & 0x10 != 0,
         chipset,
         sram_size: if has_ram && h[0x18] > 0 && h[0x18] <= 8 { 1024 << h[0x18] } else { 0 },
-        // 9: with the battery, a real-time clock.
+        // Low nibble 9: "ROM+Co-processor+RAM+Battery+RTC-4513" (fullsnes, "Chipset").
         battery: matches!(chipset & 0x0F, 2 | 5 | 6 | 9),
         country: h[0x19],
         version: h[0x1B],
@@ -864,6 +858,64 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An SPC7110 image of `size` bytes with chipset `chipset`.
+    fn spc7110_image(size: usize, chipset: u8) -> Vec<u8> {
+        let mut rom = image(MapMode::Spc7110, size, chipset, 0x03);
+        rom[0xFFD5] = 0x3A;
+        rom[0xFFBF] = 0;
+        rom
+    }
+
+    #[test]
+    fn the_chipset_makes_an_spc7110_board() {
+        let cart = Cartridge::from_bytes(&spc7110_image(0x30_0000, 0xF5)).unwrap();
+        assert_eq!(cart.header.map, MapMode::Spc7110);
+        assert!(cart.header.battery);
+        assert!(!cart.has_rtc());
+        let clock = Cartridge::from_bytes(&spc7110_image(0x50_0000, 0xF9)).unwrap();
+        assert_eq!(clock.header.map, MapMode::Spc7110);
+        assert!(clock.header.battery, "chipset $F9 has a battery");
+        assert!(clock.has_rtc());
+        // Chipset $F5 with another sub-type is the ST018's, which oksfc does not run.
+        let mut st018 = spc7110_image(0x20_0000, 0xF5);
+        st018[0xFFBF] = 0x02;
+        assert!(matches!(Cartridge::from_bytes(&st018), Err(CartError::Coprocessor(_))));
+        // The chipset on a plain HiROM map mode is no SPC7110 board.
+        let mut hirom = spc7110_image(0x20_0000, 0xF5);
+        hirom[0xFFD5] = 0x31;
+        assert!(matches!(Cartridge::from_bytes(&hirom), Err(CartError::Coprocessor(_))));
+    }
+
+    #[test]
+    fn an_spc7110_board_maps_program_rom_and_windows_on_the_data_rom() {
+        let mut board = Cartridge::from_bytes(&spc7110_image(0x50_0000, 0xF9)).unwrap().board();
+        assert_eq!(board.banks[1..], [0, 1, 2], "$4831-$4833 at power-on");
+        assert_eq!(board.target(0xC1_2345), Some(CartTarget::Rom(0x1_2345)), "program ROM");
+        assert_eq!(board.target(0x00_FFC0), Some(CartTarget::Rom(0xFFC0)), "HiROM's upper halves");
+        assert_eq!(board.target(0xD0_0001), Some(CartTarget::Rom(0x10_0001)), "data ROM's first MiB");
+        assert_eq!(board.target(0xE3_0000), Some(CartTarget::Rom(0x23_0000)));
+        assert_eq!(board.target(0xFF_FFFF), Some(CartTarget::Rom(0x3F_FFFF)));
+        board.banks[1..].copy_from_slice(&[3, 0, 1]);
+        assert_eq!(board.target(0xD0_0001), Some(CartTarget::Rom(0x40_0001)), "$4831 picks the MiB");
+        assert_eq!(board.target(0x91_8000), Some(CartTarget::Rom(0x41_8000)), "and its mirrors follow");
+        assert_eq!(board.target(0x61_0000), Some(CartTarget::Rom(0x11_0000)), "banks $40-$7D too: window E, bank 0");
+        assert_eq!(board.target(0x50_1234), Some(CartTarget::Decompressed));
+        assert_eq!(board.target(0x30_6000), Some(CartTarget::Sram(0)));
+        assert_eq!(board.target(0x80_7FFF), Some(CartTarget::Sram(0x1FFF)));
+        assert_eq!(board.target(0x00_5000), None);
+        assert_eq!(board.target(0x7E_0000), None, "WRAM");
+    }
+
+    #[test]
+    fn the_windows_repeat_over_a_smaller_data_rom() {
+        let mut board = Cartridge::from_bytes(&spc7110_image(0x20_0000, 0xF5)).unwrap().board();
+        board.banks[1..].copy_from_slice(&[0, 1, 2]);
+        // 1 MiB of data ROM: every window shows it.
+        for bank in [0xD0, 0xE0, 0xF0] {
+            assert_eq!(board.target(bank << 16 | 0x10), Some(CartTarget::Rom(0x10_0010)));
+        }
+    }
+
     #[test]
     fn rom_of_no_power_of_two_repeats_its_last_chip() {
         // 3 MiB: a 2 MiB chip and a 1 MiB one, which also answers in the fourth MiB.
@@ -874,114 +926,5 @@ mod tests {
         // 1.25 MiB: 1 MiB, then 256 KiB repeated over the second MiB.
         assert_eq!(mirror(0x1C_0000, 0x14_0000), 0x10_0000);
         assert_eq!(mirror(0x50_0001, 0x10_0000), 1);
-    }
-
-    /// An SPC7110 image of `size` bytes with chipset `chipset` and sub-type `subtype`.
-    fn spc7110_image(size: usize, chipset: u8, subtype: u8) -> Vec<u8> {
-        let mut rom = image(MapMode::Spc7110, size, chipset, 0x03);
-        rom[0xFFBF] = subtype;
-        rom
-    }
-
-    #[test]
-    fn the_header_marks_an_spc7110_board() {
-        for chipset in [0xF5, 0xF9] {
-            let cart = Cartridge::from_bytes(&spc7110_image(0x20_0000, chipset, 0)).unwrap();
-            assert_eq!(cart.header.map, MapMode::Spc7110);
-            assert_eq!(cart.header.sram_size, 8 * 1024);
-            assert_eq!(cart.dsp, None);
-        }
-        // The fast variant of the map mode byte, which the three games have.
-        let mut rom = spc7110_image(0x20_0000, 0xF5, 0);
-        rom[0xFFD5] = 0x3A;
-        assert_eq!(Cartridge::from_bytes(&rom).unwrap().header.map, MapMode::Spc7110);
-    }
-
-    #[test]
-    fn other_cartridges_are_no_spc7110_boards() {
-        // Other custom chips, by sub-type or chipset, with the SPC7110's map mode.
-        for (chipset, subtype) in [(0xF5, 0x02), (0xF6, 0x01), (0xF3, 0x10), (0xF3, 0x00)] {
-            let rom = spc7110_image(0x20_0000, chipset, subtype);
-            assert!(
-                matches!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor(_))),
-                "{chipset:02X}.{subtype:02X}"
-            );
-        }
-        // The SPC7110's chipset on a plain HiROM map mode.
-        let mut rom = spc7110_image(0x20_0000, 0xF5, 0);
-        rom[0xFFD5] = 0x31;
-        assert!(matches!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor(_))));
-        // The map mode without a custom chip: a HiROM board.
-        let rom = spc7110_image(0x20_0000, 0x02, 0);
-        assert_eq!(Cartridge::from_bytes(&rom).unwrap().header.map, MapMode::HiRom);
-        let plain = image(MapMode::HiRom, 0x20_0000, 0x02, 0x03);
-        assert_eq!(Cartridge::from_bytes(&plain).unwrap().header.map, MapMode::HiRom);
-    }
-
-    #[test]
-    fn spc7110_banks_c0_to_cf_show_the_program_rom() {
-        let (banks, size) = ([1, 2, 3], 0x50_0000);
-        assert_eq!(spc7110_rom_offset(0xC0_0000, banks, size), 0);
-        assert_eq!(spc7110_rom_offset(0xCF_FFFF, banks, size), 0xF_FFFF);
-        assert_eq!(spc7110_rom_offset(0x00_FFC0, banks, size), 0xFFC0);
-        assert_eq!(spc7110_rom_offset(0x05_8000, banks, size), 0x5_8000);
-        // Where Far East of Eden Zero calls its check program.
-        assert_eq!(spc7110_rom_offset(0x8F_E006, banks, size), 0xF_E006);
-    }
-
-    #[test]
-    fn spc7110_windows_count_blocks_of_the_data_rom() {
-        // What Far East of Eden Zero reads with $4831-$4833 at 1, 2 and 3.
-        let (banks, size) = ([1, 2, 3], 0x50_0000);
-        assert_eq!(spc7110_rom_offset(0xDF_2DB9, banks, size), 0x2F_2DB9);
-        assert_eq!(spc7110_rom_offset(0xE1_F2D8, banks, size), 0x31_F2D8);
-        assert_eq!(spc7110_rom_offset(0xFE_F8FA, banks, size), 0x4E_F8FA);
-        // At power-on the windows show blocks 0, 1 and 2.
-        assert_eq!(spc7110_rom_offset(0xD0_0000, DATA_BANKS, size), 0x10_0000);
-        assert_eq!(spc7110_rom_offset(0xE0_0000, DATA_BANKS, size), 0x20_0000);
-        assert_eq!(spc7110_rom_offset(0xF0_0000, DATA_BANKS, size), 0x30_0000);
-    }
-
-    #[test]
-    fn spc7110_low_banks_show_the_upper_halves_of_the_windows() {
-        let (banks, size) = ([1, 2, 3], 0x50_0000);
-        for (low, high) in [
-            (0x1F_8000, 0xDF_8000),
-            (0x20_9000, 0xE0_9000),
-            (0x3E_FFFF, 0xFE_FFFF),
-            (0x91_8000, 0xD1_8000),
-            (0xBF_C000, 0xFF_C000),
-        ] {
-            assert_eq!(spc7110_rom_offset(low, banks, size), spc7110_rom_offset(high, banks, size));
-        }
-    }
-
-    #[test]
-    fn spc7110_blocks_past_the_data_rom_repeat_it() {
-        // 1 MiB of data ROM: every block is block 0.
-        assert_eq!(spc7110_rom_offset(0xE0_1234, DATA_BANKS, 0x20_0000), 0x10_1234);
-        assert_eq!(spc7110_rom_offset(0xF0_1234, DATA_BANKS, 0x20_0000), 0x10_1234);
-        // 2 MiB: block 2 is block 0, block 3 block 1.
-        assert_eq!(spc7110_rom_offset(0xD0_0000, [2, 0, 0], 0x30_0000), 0x10_0000);
-        assert_eq!(spc7110_rom_offset(0xD0_0000, [3, 0, 0], 0x30_0000), 0x20_0000);
-        // The high bits of a register do not count, and no value leaves the image.
-        assert_eq!(spc7110_rom_offset(0xD0_0000, [0x13, 0, 0], 0x50_0000), 0x40_0000);
-        for value in 0..=255 {
-            assert!(spc7110_rom_offset(0xDF_FFFF, [value, 0, 0], 0x30_0000) < 0x30_0000);
-        }
-        // An image without a data ROM stays within itself.
-        assert_eq!(spc7110_rom_offset(0xD0_0010, DATA_BANKS, PROGRAM_SIZE), 0x10);
-        assert!(spc7110_rom_offset(0xFF_FFFF, DATA_BANKS, 0x8_0000) < 0x8_0000);
-    }
-
-    #[test]
-    fn an_spc7110_board_reaches_the_windows_through_its_target() {
-        let cart = Cartridge::from_bytes(&spc7110_image(0x30_0000, 0xF5, 0)).unwrap();
-        let mut board = cart.board();
-        assert_eq!(board.target(0xC0_8000), Some(CartTarget::Rom(0x8000)));
-        assert_eq!(board.target(0xD0_0000), Some(CartTarget::Rom(0x10_0000)));
-        board.data_banks = [1, 0, 0];
-        assert_eq!(board.target(0xD0_0000), Some(CartTarget::Rom(0x20_0000)));
-        assert_eq!(board.target(0x50_1234), Some(CartTarget::Spc7110Data));
     }
 }

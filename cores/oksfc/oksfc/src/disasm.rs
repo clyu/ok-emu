@@ -36,7 +36,7 @@ pub fn parse_start(s: &str) -> Result<Start, String> {
 fn rom_byte(cart: &Cartridge, addr: u32) -> Option<(u8, usize)> {
     match cart.target(addr)? {
         CartTarget::Rom(o) => Some((cart.rom[o], o)),
-        CartTarget::Sram(_) | CartTarget::Dsp(_) | CartTarget::Spc7110Data => None,
+        CartTarget::Sram(_) | CartTarget::Dsp(_) | CartTarget::Decompressed => None,
     }
 }
 

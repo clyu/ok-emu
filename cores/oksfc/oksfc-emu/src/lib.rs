@@ -705,20 +705,21 @@ impl Emulator {
         self.debugger.forget_resume(Processor::Sa1);
     }
 
-    /// The SRAM, if a battery keeps it.
+    /// What a battery keeps: the SRAM and then, on the board with an RTC-4513, the clock's 16
+    /// registers in index order, a byte each.
     pub fn battery(&self) -> Vec<u8> {
         if !self.cart.header.battery {
             return Vec::new();
         }
-        let mut data = self.snes.bus.arena.region(Memory::Sram).to_vec();
-        // The clock of an SPC7110 board follows the SRAM in the file.
+        let mut kept = self.snes.bus.arena.region(Memory::Sram).to_vec();
         if let Some(clock) = self.snes.bus.rtc_battery() {
-            data.extend_from_slice(&clock);
+            kept.extend_from_slice(&clock);
         }
-        data
+        kept
     }
 
-    /// Restore the SRAM that a battery keeps, as far as `data` fits it.
+    /// Restore what a battery keeps ([`Emulator::battery`]), as far as `data` fits the SRAM;
+    /// the clock's registers if all 16 follow it, or else the clock stays as it is.
     pub fn load_battery(&mut self, data: &[u8]) {
         if !self.cart.header.battery {
             return;
@@ -726,7 +727,8 @@ impl Emulator {
         let sram = self.snes.bus.arena.region_mut(Memory::Sram);
         let n = sram.len().min(data.len());
         sram[..n].copy_from_slice(&data[..n]);
-        if let Some(clock) = data[n..].first_chunk() {
+        let end = sram.len();
+        if let Some(clock) = data.get(end..).and_then(|rest| rest.first_chunk::<16>()) {
             self.snes.bus.load_rtc_battery(clock);
         }
     }

@@ -125,7 +125,18 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
     if let (Some(x), Some(y)) = (a.bus.spc7110.as_deref(), b.bus.spc7110.as_deref())
         && x != y
     {
-        out.push(format!("the SPC7110's registers: {x:?} vs {y:?}"));
+        let (p, q) = (&x.port, &y.port);
+        out.push(format!(
+            "the SPC7110: data port at ${:06X}+${:04X}, banks {:?} vs ${:06X}+${:04X}, banks {:?}{}{}",
+            p.base,
+            p.offset,
+            x.banks,
+            q.base,
+            q.offset,
+            y.banks,
+            if x.decompressor != y.decompressor { ", and its decompressor" } else { "" },
+            if x.rtc != y.rtc { ", and its clock" } else { "" }
+        ));
     }
     if a.bus.cart_irq != b.bus.cart_irq {
         out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));

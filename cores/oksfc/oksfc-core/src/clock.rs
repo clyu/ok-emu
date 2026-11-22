@@ -95,6 +95,18 @@ impl Timing {
         (u128::from(master) * num / den) as u64
     }
 
+    /// Ticks of the RTC-4513's 32.768 kHz crystal in the first `master` master cycles: their
+    /// ratio of clocks, reduced (NTSC 22528/14765625, PAL 16384/10640685), rounded down.
+    pub fn rtc_ticks(self, master: u64) -> u64 {
+        let (num, den): (u128, u128) = match self.region {
+            // 32768 / (236250000 / 11)
+            Region::Ntsc => (22_528, 14_765_625),
+            // 32768 / 21281370
+            Region::Pal => (16_384, 10_640_685),
+        };
+        (u128::from(master) * num / den) as u64
+    }
+
     fn smp_ratio(self) -> (u64, u64) {
         match self.region {
             // 1025280 / (236250000 / 11)

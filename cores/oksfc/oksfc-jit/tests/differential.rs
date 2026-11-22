@@ -839,3 +839,64 @@ fn programs_with_a_dsp1_run_alike_on_both_engines() {
         }
     }
 }
+
+/// A 3 MiB SPC7110 cartridge whose program switches the data ROM's first window between its two
+/// MiB and calls code in it: each holds a routine at $D0:1000 that returns another value.
+fn spc7110_program() -> Cartridge {
+    let mut rom = vec![0u8; 0x30_0000];
+    let code: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI / CLC / XCE
+        0xC2, 0x30, 0xA2, 0xFF, 0x1F, 0x9A, 0xE2, 0x20, // REP #$30 / LDX #$1FFF / TXS / SEP #$20
+        // loop:
+        0xA9, 0x00, 0x8D, 0x31, 0x48, // LDA #$00 / STA $4831
+        0x22, 0x00, 0x10, 0xD0, // JSL $D01000
+        0x8F, 0x10, 0x00, 0x7E, // STA $7E0010
+        0xAF, 0x01, 0x10, 0xD0, // LDA $D01001
+        0x8F, 0x12, 0x00, 0x7E, // STA $7E0012
+        0xA9, 0x01, 0x8D, 0x31, 0x48, // LDA #$01 / STA $4831
+        0x22, 0x00, 0x10, 0xD0, // JSL $D01000
+        0x8F, 0x11, 0x00, 0x7E, // STA $7E0011
+        0xE6, 0x14, // INC $14
+        0x80, 0xDA, // BRA loop
+    ];
+    rom[0x8000..0x8000 + code.len()].copy_from_slice(code);
+    rom[0x10_1000..0x10_1003].copy_from_slice(&[0xA9, 0x11, 0x6B]); // LDA #$11 / RTL
+    rom[0x20_1000..0x20_1003].copy_from_slice(&[0xA9, 0x22, 0x6B]); // LDA #$22 / RTL
+    let h = 0xFFC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SPC7110    ");
+    rom[h + 0x15] = 0x3A;
+    rom[h + 0x16] = 0xF5;
+    rom[h + 0x17] = 0x0C;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn code_in_a_window_of_the_spc7110_follows_its_bank() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = spc7110_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..6 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    assert_eq!(jitted.bus.peek(0x7E_0010), 0x11, "the routine of the first MiB");
+    assert_eq!(jitted.bus.peek(0x7E_0011), 0x22, "the routine of the second MiB");
+    assert_eq!(jitted.bus.peek(0x7E_0012), 0x11, "data read through the window");
+    assert!(jitted.bus.map_generation > 100, "the bank changed {} times", jitted.bus.map_generation);
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..2 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
