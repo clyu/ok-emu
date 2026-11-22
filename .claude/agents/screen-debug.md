@@ -46,6 +46,11 @@ Then work on an instance of your own on the port the caller gave (CLAUDE.md desc
 
 ## Deciding
 
+Screenshots are the raw 256x240 picture. On the NES, garbage in the top and bottom 8 lines while
+scrolling vertically, and in the right 8 columns while scrolling horizontally with horizontal
+mirroring (e.g. Super Mario Bros. 3), is the game's own: TVs hid it, and the window crops it. On
+the SNES, line 0 is never drawn, and games without the PPU's overscan draw lines 1-224.
+
 A screen is made from what the game wrote (nametable and attribute bytes, palette, OAM, scroll
 registers, and on which scanline) and from what the board and the PPU do with it (which CHR
 banks, nametable pages and mirroring are mapped on each scanline). Establish both for the

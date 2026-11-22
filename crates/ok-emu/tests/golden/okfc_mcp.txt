@@ -778,7 +778,7 @@
       "name": "save_state"
     },
     {
-      "description": "Screenshot of the last completed frame as a PNG image.",
+      "description": "Screenshot of the last completed frame as a PNG image: 256x240. Garbage in the top and bottom 8 lines while scrolling vertically, and in the right 8 columns while scrolling horizontally with horizontal mirroring, is the game's own: TVs hid it, and the window crops it.",
       "inputSchema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,

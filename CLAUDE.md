@@ -134,11 +134,6 @@ Which instance to use:
 - Paths given to `save_state`, `load_state` and `load_rom` are resolved by the ok-emu process
   (relative to the directory the user started it in, usually the repository root), not by
   Claude's shell.
-- `screenshot` returns the raw 256x240 picture. On the NES, garbage in the top and bottom 8
-  lines while scrolling vertically, and in the right 8 columns while scrolling horizontally
-  with horizontal mirroring (e.g. Super Mario Bros. 3), is the game's own: TVs hid it, and the
-  window crops it. On the SNES, line 0 is never drawn, and games without the PPU's overscan
-  draw lines 1-224, which the window shows.
 
 ### Finding and changing game variables
 

@@ -1380,7 +1380,9 @@ impl OkfcServer {
         .await
     }
 
-    #[tool(description = "Screenshot of the last completed frame as a PNG image.")]
+    #[tool(
+        description = "Screenshot of the last completed frame as a PNG image: 256x240. Garbage in the top and bottom 8 lines while scrolling vertically, and in the right 8 columns while scrolling horizontally with horizontal mirroring, is the game's own: TVs hid it, and the window crops it."
+    )]
     async fn screenshot(&self, Parameters(p): Parameters<Scale>) -> ToolResult {
         self.raw(move |s| {
             let k = scale_arg(p.scale, 1)?;
