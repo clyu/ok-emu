@@ -255,11 +255,21 @@ impl X64Jit {
         ctx.fastmem = nes.bus.arena.base() as u64;
         ctx.exit_insns = 0;
         ctx.open_bus = u32::from(nes.bus.open_bus);
+        let nmi_line = nes.bus.nmi_line();
         // SAFETY: `entry` is the start of a block compiled against the current arena binding;
         // generated code only accesses the arena window, the context, and the JIT's own tables,
         // all of which outlive this call.
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
         let reason = ExitReason::from_u32(reason);
+        // Only interpreted cycles update `Cpu::nmi_level`. It misses no edge because compiled
+        // code leaves the line alone and ends before the next event, which is what moves it.
+        debug_assert!(
+            nes.bus.nmi_line() == nmi_line && ctx.cycles < deadline,
+            "compiled code may have passed a change of the NMI line: line {nmi_line} -> {}, \
+             cycle {} with the next event at {deadline}",
+            nes.bus.nmi_line(),
+            ctx.cycles,
+        );
 
         okfc_core::count!(self.stats.compiled_cycles += ctx.cycles - nes.cycles());
         let cpu = &mut nes.cpu;
