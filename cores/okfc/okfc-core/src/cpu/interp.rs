@@ -550,6 +550,8 @@ impl Cpu {
             }
             JAM => {
                 self.jammed = true;
+                // The CPU never reaches another instruction boundary, where a poll is acted on.
+                self.forget_polls();
             }
             _ => {
                 // Two-cycle implied instructions: the second cycle is a dummy read of PC, and
@@ -899,6 +901,21 @@ mod tests {
         assert!(cpu.jammed);
         cpu.step(&mut bus);
         assert_eq!(cpu.pc, 0x8001);
+    }
+
+    #[test]
+    fn jam_takes_no_interrupt_polled_in_its_cycle() {
+        for latched in
+            [Cpu { nmi_detected: true, ..cpu_at(0x8000) }, Cpu { irq_asserted: true, p: 0x20, ..cpu_at(0x8000) }]
+        {
+            let mut bus = LogBus::new(0x8000, &[0x02, 0xEA]);
+            bus.mem[0xFFFA..=0xFFFB].copy_from_slice(&NMI_HANDLER.to_le_bytes());
+            bus.mem[0xFFFE..=0xFFFF].copy_from_slice(&IRQ_HANDLER.to_le_bytes());
+            let mut cpu = latched;
+            cpu.step(&mut bus);
+            assert!(cpu.jammed);
+            assert_eq!((cpu.pc, cpu.s, bus.log.len()), (0x8001, 0xFD, 1));
+        }
     }
 
     #[test]
