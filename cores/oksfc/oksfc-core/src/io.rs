@@ -56,7 +56,8 @@ pub struct CpuIo {
     pub rddiv: u16,
     /// $4216-$4217: the product or the remainder.
     pub rdmpy: u16,
-    /// CPU cycles left of a multiplication or division, and the shifted operand.
+    /// CPU cycles left of a multiplication or division, and the shifted operand. The last of
+    /// them shifts nothing: the unit has its result but is not ready for another start.
     pub mul_left: u8,
     pub div_left: u8,
     pub alu_shift: u32,
@@ -111,43 +112,59 @@ impl CpuIo {
     pub fn alu_cycle(&mut self) {
         if self.mul_left > 0 {
             self.mul_left -= 1;
-            if self.rddiv & 1 != 0 {
-                self.rdmpy = self.rdmpy.wrapping_add(self.alu_shift as u16);
+            if self.mul_left > 0 {
+                if self.rddiv & 1 != 0 {
+                    self.rdmpy = self.rdmpy.wrapping_add(self.alu_shift as u16);
+                }
+                self.rddiv >>= 1;
+                self.alu_shift <<= 1;
             }
-            self.rddiv >>= 1;
-            self.alu_shift <<= 1;
         }
         if self.div_left > 0 {
             self.div_left -= 1;
-            self.rddiv <<= 1;
-            self.alu_shift >>= 1;
-            if u32::from(self.rdmpy) >= self.alu_shift {
-                self.rdmpy = (u32::from(self.rdmpy) - self.alu_shift) as u16;
-                self.rddiv |= 1;
+            if self.div_left > 0 {
+                self.rddiv <<= 1;
+                self.alu_shift >>= 1;
+                if u32::from(self.rdmpy) >= self.alu_shift {
+                    self.rdmpy = (u32::from(self.rdmpy) - self.alu_shift) as u16;
+                    self.rddiv |= 1;
+                }
             }
         }
     }
 
-    /// $4203: start a multiplication of WRMPYA by the value, over 8 CPU cycles.
+    /// $4203: start a multiplication of WRMPYA by the value, over 8 CPU cycles. On the last
+    /// cycle of a multiplication the write loads the operands but nothing runs, as hardware
+    /// tests of a second write show.
     pub fn start_multiply(&mut self, b: u8) {
         self.rdmpy = 0;
-        if self.mul_left > 0 || self.div_left > 0 {
+        if self.mul_left == 1 {
+            self.wrmpyb = b;
+            self.rddiv = u16::from(b) << 8 | u16::from(self.wrmpya);
+            return;
+        }
+        if self.mul_left > 1 || self.div_left > 1 {
             return;
         }
         self.wrmpyb = b;
         self.rddiv = u16::from(b) << 8 | u16::from(self.wrmpya);
-        self.mul_left = 8;
+        self.mul_left = 9;
         self.alu_shift = u32::from(b);
     }
 
-    /// $4206: start a division of WRDIV by the value, over 16 CPU cycles.
+    /// $4206: start a division of WRDIV by the value, over 16 CPU cycles. On the last cycle of
+    /// a division the write loads the dividend but nothing runs, as for a multiplication.
     pub fn start_divide(&mut self, b: u8) {
         self.rdmpy = self.wrdiva;
-        if self.mul_left > 0 || self.div_left > 0 {
+        if self.div_left == 1 {
+            self.wrdivb = b;
+            return;
+        }
+        if self.mul_left > 1 || self.div_left > 1 {
             return;
         }
         self.wrdivb = b;
-        self.div_left = 16;
+        self.div_left = 17;
         self.alu_shift = u32::from(b) << 16;
     }
 
@@ -199,6 +216,35 @@ mod tests {
         io.start_divide(0);
         run(&mut io, 16);
         assert_eq!((io.rddiv, io.rdmpy), (0xFFFF, 1234), "by zero");
+    }
+
+    #[test]
+    fn a_write_on_the_last_cycle_loads_but_starts_nothing() {
+        let mut io = CpuIo { wrmpya: 0x77, ..CpuIo::default() };
+        io.start_multiply(0x70);
+        run(&mut io, 8);
+        io.start_multiply(0x80);
+        assert_eq!((io.rddiv, io.rdmpy), (0x8077, 0));
+        run(&mut io, 16);
+        assert_eq!((io.rddiv, io.rdmpy), (0x8077, 0), "nothing ran");
+
+        let mut io = CpuIo { wrdiva: 0x7622, ..CpuIo::default() };
+        io.start_divide(0xD9);
+        run(&mut io, 16);
+        let quotient = io.rddiv;
+        io.start_divide(0xFF);
+        run(&mut io, 16);
+        assert_eq!((io.rddiv, io.rdmpy), (quotient, 0x7622), "nothing ran");
+    }
+
+    #[test]
+    fn a_write_after_the_last_cycle_starts_again() {
+        let mut io = CpuIo { wrmpya: 0xFF, ..CpuIo::default() };
+        io.start_multiply(0xFF);
+        run(&mut io, 9);
+        io.start_multiply(0x80);
+        run(&mut io, 8);
+        assert_eq!(io.rdmpy, 0xFF * 0x80);
     }
 
     #[test]
