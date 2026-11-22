@@ -1,17 +1,10 @@
-//! The S-DSP: eight voices that play BRR-compressed samples from the S-SMP's RAM at their
-//! pitch, through Gaussian interpolation and an envelope, mixed with an echo of their own
-//! read back from RAM through an 8-tap FIR filter, 32040 stereo samples a second.
-//!
-//! It makes a sample at a time, every 32 S-SMP cycles, doing in order what the chip spreads
-//! over those cycles. References: fullsnes ("SNES APU DSP BRR Samples", "... BRR Pitch",
-//! "... ADSR/Gain Envelope", "... Echo Mixing", "... Volume Registers", "... Control
-//! Registers"), the SNESdev wiki ("S-DSP registers", "BRR samples", "DSP envelopes").
+//! The S-DSP: eight voices of BRR samples, noise, echo, and the stereo mix.
 
 use serde::{Deserialize, Serialize};
 
 use crate::savestate::bytes;
 
-/// Registers of each voice (at $x0-$x9) and the others.
+// Register addresses: per voice in the low nibble, the voice in the high one, or global.
 const VOLL: usize = 0x0;
 const PITCHL: usize = 0x2;
 const PITCHH: usize = 0x3;
@@ -36,50 +29,7 @@ const ESA: usize = 0x6D;
 const EDL: usize = 0x7D;
 const FIR: usize = 0x0F;
 
-/// The envelope's and the noise's rates: samples between steps (rate 0: never), and where
-/// in the count of [`COUNTER_RANGE`] the steps fall.
-const RATES: [u32; 32] = [
-    COUNTER_RANGE + 1,
-    2048,
-    1536,
-    1280,
-    1024,
-    768,
-    640,
-    512,
-    384,
-    320,
-    256,
-    192,
-    160,
-    128,
-    96,
-    80,
-    64,
-    48,
-    40,
-    32,
-    24,
-    20,
-    16,
-    12,
-    10,
-    8,
-    6,
-    5,
-    4,
-    3,
-    2,
-    1,
-];
-const OFFSETS: [u32; 32] = [
-    1, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536,
-    0, 1040, 536, 0, 1040, 536, 0,
-];
-/// The counter that the rates divide counts down from this, once a sample.
-const COUNTER_RANGE: u32 = 2048 * 5 * 3;
-
-/// The Gaussian interpolation's weights, by the position between samples.
+/// The hardware's Gaussian interpolation table.
 #[rustfmt::skip]
 const GAUSS: [i16; 512] = [
     0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000, 0x000,
@@ -126,48 +76,165 @@ pub enum EnvMode {
     Sustain,
 }
 
-/// A voice's state.
+/// One voice's state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Voice {
-    /// The last 12 samples decoded (twice their 15-bit value), twice over so that four in a
-    /// row never wrap; the next four are decoded at `buf_pos`.
-    pub buf: [i16; 24],
-    pub buf_pos: usize,
-    /// Where between the samples it is: 12 bits of fraction.
-    pub interp_pos: u32,
-    /// The BRR block being decoded and the byte in it.
-    pub brr_addr: u16,
-    pub brr_offset: u16,
-    /// Samples until a key-on is done.
-    pub kon_delay: u8,
     pub env_mode: EnvMode,
-    /// The envelope, 11 bits, and its value before the clamp.
+    /// The envelope, 11 bits.
     pub env: i32,
-    pub hidden_env: i32,
+    /// The last envelope result wrapped to 11 bits rather than clamped. Bent Increase picks its
+    /// step from this, so a result that went below 0 counts as a high level.
+    env_wrapped: i32,
+    /// Silent samples left after a key-on, before the envelope and the BRR decoder start.
+    key_on_delay: u8,
+    /// The address of the BRR block being fetched.
+    brr_addr: u16,
+    /// The block's next group of four samples (two data bytes) to fetch, 0 to 3.
+    brr_group: u8,
+    /// The low 12 bits of the pitch counter: the position between two samples.
+    fraction: u16,
+    /// A ring of decoded samples: the interpolator's four and those fetched ahead of them.
+    decoded: [i16; RING],
+    /// Where the next decoded sample goes in the ring.
+    decoded_end: u8,
+    /// How many decoded samples lie past the newest one the interpolator uses, 0 to 8. It stays
+    /// at `BRR_LEAD` or more once the lead has built up after a key-on.
+    spare: u8,
+    /// How many samples the pitch counter has yet to move to leave a block that ended without
+    /// loop, at which the voice is silenced; 0 with no such block ahead. A block has 16 samples
+    /// and the decoder is at most 12 ahead of the counter, so only one can be pending.
+    mute_in: u8,
 }
 
-/// The S-DSP.
+impl Voice {
+    /// Stores an envelope result: clamped for the volume, wrapped for Bent Increase.
+    fn set_env(&mut self, value: i32) {
+        self.env_wrapped = value & 0x7FF;
+        self.env = value.clamp(0, 0x7FF);
+    }
+
+    /// Enters Release with the envelope at 0, as a soft reset or a BRR end without loop does.
+    fn silence(&mut self) {
+        self.env_mode = EnvMode::Release;
+        self.set_env(0);
+    }
+
+    /// The four samples the interpolator is on, oldest first.
+    fn window(&self) -> [i16; 4] {
+        let oldest = usize::from(self.decoded_end) + RING - usize::from(self.spare) - 4;
+        std::array::from_fn(|i| self.decoded[(oldest + i) % RING])
+    }
+
+    /// Decodes one nibble, held in the high bits of `nibble`, with `header`'s shift and filter,
+    /// and appends the sample to the ring. The filter's previous samples are the last two
+    /// decoded, which a key-on leaves in place.
+    fn decode_nibble(&mut self, header: u8, nibble: u8) {
+        let nibble = i32::from(nibble as i8 >> 4);
+        // Shifts 13 to 15 work as 12 with the nibble reduced to its sign.
+        let shift = header >> 4;
+        let scaled = if shift <= 12 { (nibble << shift) >> 1 } else { ((nibble >> 3) << 12) >> 1 };
+        let end = usize::from(self.decoded_end);
+        let old = i32::from(self.decoded[(end + RING - 1) % RING]);
+        let older = i32::from(self.decoded[(end + RING - 2) % RING]);
+        let filtered = match header >> 2 & 3 {
+            0 => scaled,
+            1 => scaled + old + (-old >> 4),
+            2 => scaled + old * 2 + ((-old * 3) >> 5) - older + (older >> 4),
+            _ => scaled + old * 2 + ((-old * 13) >> 6) - older + ((older * 3) >> 4),
+        };
+        // Saturated to 16 bits, then kept in 15, where a value out of range changes sign.
+        self.decoded[end] = sign15(clamp16(filtered)) as i16;
+        self.decoded_end = ((end + 1) % RING) as u8;
+    }
+}
+
+/// Samples between two steps of each 5-bit envelope or noise rate. Rate 0 never steps.
+const RATE_PERIODS: [u16; 32] = [
+    0, 2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256, 192, 160, 128, 96, 80, 64, 48, 40, 32, 24, 20, 16, 12, 10,
+    8, 6, 5, 4, 3, 2, 1,
+];
+
+/// The phase of a rate's steps against the shared counter, by the rate modulo 3.
+const RATE_OFFSETS: [u16; 3] = [536, 0, 1040];
+
+/// The shared rate counter counts down from this and wraps: 30720 is a multiple of all periods.
+const RATE_COUNTER_TOP: u16 = 0x77FF;
+
+/// The samples of silence between a key-on and the start of the envelope and BRR decoding.
+const KEY_ON_DELAY: u8 = 5;
+
+/// How many decoded samples a voice keeps past the newest one the interpolator uses: a period
+/// whose advance would leave fewer fetches the next group. The documents do not give this lead.
+/// It was measured from a game's audio: the game rewrites a looping sample in RAM while a voice
+/// plays it, so when each byte is read is audible, and the waveform matches a recording of the
+/// game best at a lead of 5, in two separate stretches of play, and less well on either side.
+const BRR_LEAD: u8 = 5;
+
+/// The size of the ring of decoded samples, a power of two so that wrapping it is a mask. A fetch
+/// happens only with fewer than `BRR_LEAD` samples left past the interpolator's four, and adds
+/// four to them, which the assertion below checks that it holds.
+const RING: usize = 16;
+const _: () = assert!(RING.is_power_of_two() && RING >= 4 + (BRR_LEAD as usize - 1) + 4);
+
+/// Whether a step of `rate` falls on this value of the shared counter.
+fn rate_fires(counter: u16, rate: u8) -> bool {
+    let rate = usize::from(rate);
+    rate != 0 && (counter + RATE_OFFSETS[rate % 3]).is_multiple_of(RATE_PERIODS[rate])
+}
+
+/// Saturates to the 16 bits of the mixer's additions.
+fn clamp16(value: i32) -> i32 {
+    value.clamp(-0x8000, 0x7FFF)
+}
+
+/// The signed value of the low 15 bits.
+fn sign15(value: i32) -> i32 {
+    (value << 17) >> 17
+}
+
+/// `value` times a signed volume register, over 128. The product of -$8000 and -$80 overflows
+/// the multiplier and comes out negative, which the wrap to 16 bits gives.
+fn scale(value: i32, volume: u8) -> i32 {
+    i32::from(((value * i32::from(volume as i8)) >> 7) as i16)
+}
+
+/// The Gaussian interpolation of the four samples at a position between them, 15 bits. The
+/// table's weights can sum to $801: the third term wraps at 16 bits, which turns three samples
+/// of -$4000 into +$3FF8, and only the last one saturates.
+fn interpolate(history: &[i16; 4], fraction: u16) -> i32 {
+    let i = usize::from(fraction >> 4) & 0xFF;
+    let term = |weight: usize, sample: i16| (i32::from(GAUSS[weight]) * i32::from(sample)) >> 10;
+    let [oldest, older, old, new] = *history;
+    let sum = term(0xFF - i, oldest) + term(0x1FF - i, older);
+    let sum = i32::from((sum + term(0x100 + i, old)) as i16);
+    clamp16(sum + term(i, new)) >> 1
+}
+
+/// The S-DSP's state, saved in save states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dsp {
-    /// The registers as written, with ENVX, OUTX and ENDX as the voices leave them.
     #[serde(with = "bytes")]
     pub regs: [u8; 128],
     pub voices: [Voice; 8],
-    /// The rates' counter, the noise generator's 15 bits.
-    pub counter: u32,
+    /// The noise generator's shift register.
     pub noise: i32,
-    /// Key-on and key-off are taken every other sample: this is one.
-    pub every_other: bool,
-    /// KON as written, and the keys it turns on and KOFF as taken.
-    pub new_kon: u8,
-    pub kon: u8,
-    pub koff: u8,
-    /// The echo buffer's next entry and its length in bytes.
-    pub echo_offset: u16,
-    pub echo_length: u16,
-    /// The last 8 samples of the echo buffer read, and the newest's place.
-    pub echo_hist: [[i16; 2]; 8],
-    pub echo_hist_pos: usize,
+    /// The last value written to KON and not yet acted on. KON reads back as written, but keys
+    /// a voice on only once.
+    kon_latch: u8,
+    /// Whether this sample's end polls KON and KOFF, which happens every other sample.
+    key_poll_due: bool,
+    /// The counter shared by all envelope and noise rates.
+    rate_counter: u16,
+    /// The entry of the echo buffer that this sample reads and overwrites.
+    echo_index: u16,
+    /// The length of the echo buffer in entries, taken from EDL each time the index is 0.
+    echo_entries: u16,
+    /// ESA as read a sample ago, which is the page this sample's echo accesses use.
+    echo_page: u8,
+    /// The FIR filter's last eight inputs of each channel.
+    fir: [[i16; 8]; 2],
+    /// Where the FIR filter's newest input is.
+    fir_pos: u8,
 }
 
 impl Default for Dsp {
@@ -176,334 +243,319 @@ impl Default for Dsp {
     }
 }
 
-fn clamp16(v: i32) -> i32 {
-    v.clamp(-0x8000, 0x7FFF)
-}
-
-/// A 16-bit word of RAM.
-fn word(ram: &[u8; 0x1_0000], addr: u16) -> u16 {
-    u16::from_le_bytes([ram[usize::from(addr)], ram[usize::from(addr.wrapping_add(1))]])
-}
-
 impl Dsp {
+    /// The chip at power-on: voices keyed off, muted, echo writes off, noise stopped.
     pub fn new() -> Self {
         let mut regs = [0; 128];
         regs[FLG] = 0xE0;
         Self {
             regs,
             voices: Default::default(),
-            counter: 0,
             noise: 0x4000,
-            every_other: false,
-            new_kon: 0,
-            kon: 0,
-            koff: 0,
-            echo_offset: 0,
-            echo_length: 0,
-            echo_hist: [[0; 2]; 8],
-            echo_hist_pos: 0,
+            kon_latch: 0,
+            key_poll_due: true,
+            rate_counter: 0,
+            echo_index: 0,
+            echo_entries: 0,
+            echo_page: 0,
+            fir: [[0; 8]; 2],
+            fir_pos: 0,
         }
     }
 
-    /// The register at `addr` ($00-$7F, repeated at $80-$FF).
+    /// What the S-SMP reads from register `addr` through $F3. Addresses from $80 up read the
+    /// registers 128 below them.
     pub fn read(&self, addr: u8) -> u8 {
         self.regs[usize::from(addr & 0x7F)]
     }
 
-    /// Write the register at `addr`; $80-$FF cannot be written.
+    /// The S-SMP writes register `addr` through $F3. An address with bit 7 set writes nothing.
     pub fn write(&mut self, addr: u8, value: u8) {
-        let a = usize::from(addr);
-        if a >= 0x80 {
+        if addr >= 0x80 {
             return;
         }
-        match a {
-            KON => self.new_kon = value,
-            // Any write clears every voice's end flag.
-            ENDX => {
-                self.regs[ENDX] = 0;
-                return;
+        match usize::from(addr) {
+            // A second write before the poll replaces the first, whose key-on is then lost.
+            KON => {
+                self.kon_latch = value;
+                self.regs[KON] = value;
             }
-            _ => {}
+            // Any write clears all the end flags.
+            ENDX => self.regs[ENDX] = 0,
+            reg => self.regs[reg] = value,
         }
-        self.regs[a] = value;
     }
 
-    /// Whether the counter makes a step of `rate` in this sample.
-    fn step(&self, rate: u8) -> bool {
-        let r = usize::from(rate & 0x1F);
-        (self.counter + OFFSETS[r]).is_multiple_of(RATES[r])
-    }
-
-    /// Make a stereo sample, with the S-SMP's RAM as it is.
+    /// One 32 kHz output sample, [left, right]; called every 32 S-SMP cycles. The work follows
+    /// the chip's order within the sample: the voices, the echo read and FIR filter, the mix,
+    /// the echo write, then the noise and the key poll.
     pub fn sample(&mut self, ram: &mut [u8; 0x1_0000]) -> [i16; 2] {
-        self.every_other = !self.every_other;
-        if self.every_other {
-            self.new_kon &= !self.kon;
-            self.kon = self.new_kon;
-            self.koff = self.regs[KOFF];
-        }
-        self.counter = if self.counter == 0 { COUNTER_RANGE - 1 } else { self.counter - 1 };
-        if self.step(self.regs[FLG] & 0x1F) {
-            let feedback = (self.noise << 13) ^ (self.noise << 14);
-            self.noise = (feedback & 0x4000) ^ (self.noise >> 1);
-        }
-        let mut main = [0i32; 2];
-        let mut echo = [0i32; 2];
-        let mut previous = 0;
-        for x in 0..8 {
-            let output = self.voice(x, ram, previous);
-            previous = output;
-            let base = x * 0x10;
-            for ch in 0..2 {
-                let amp = (output * i32::from(self.regs[base + VOLL + ch] as i8)) >> 7;
-                main[ch] = clamp16(main[ch] + amp);
-                if self.regs[EON] & 1 << x != 0 {
-                    echo[ch] = clamp16(echo[ch] + amp);
-                }
-            }
-        }
-        let fir = self.echo_fir(ram);
-        let mut out = [0i16; 2];
-        for ch in 0..2 {
-            let m = i32::from(((main[ch] * i32::from(self.regs[MVOLL + 0x10 * ch] as i8)) >> 7) as i16);
-            let e = i32::from(((fir[ch] * i32::from(self.regs[EVOLL + 0x10 * ch] as i8)) >> 7) as i16);
-            out[ch] = if self.regs[FLG] & 0x40 != 0 { 0 } else { clamp16(m + e) as i16 };
-        }
-        self.echo_write(ram, echo, fir);
-        out
-    }
+        self.rate_counter = self.rate_counter.checked_sub(1).unwrap_or(RATE_COUNTER_TOP);
 
-    /// Voice `x`'s sample, `previous` the one before's (which pitch modulation takes).
-    fn voice(&mut self, x: usize, ram: &mut [u8; 0x1_0000], previous: i32) -> i32 {
-        let bit = 1u8 << x;
-        let base = x * 0x10;
-        let entry = (u16::from(self.regs[DIR]) << 8).wrapping_add(u16::from(self.regs[base + SRCN]) * 4);
-        let (start, loop_addr) = (word(ram, entry), word(ram, entry.wrapping_add(2)));
-        let mut pitch = i32::from(u16::from_le_bytes([self.regs[base + PITCHL], self.regs[base + PITCHH] & 0x3F]));
-        if x > 0 && self.regs[PMON] & bit != 0 {
-            pitch += ((previous >> 5) * pitch) >> 10;
-        }
-        let v = &mut self.voices[x];
-        let mut header = ram[usize::from(v.brr_addr)];
-        if v.kon_delay > 0 {
-            if v.kon_delay == 5 {
-                v.brr_addr = start;
-                v.brr_offset = 1;
-                v.buf_pos = 0;
-                // The block's header is not read in this sample.
-                header = 0;
-            }
-            v.env = 0;
-            v.hidden_env = 0;
-            v.interp_pos = 0;
-            v.kon_delay -= 1;
-            if v.kon_delay & 3 != 0 {
-                v.interp_pos = 0x4000;
-            }
-            pitch = 0;
-        }
-        let sample = if self.regs[NON] & bit != 0 { i32::from((self.noise * 2) as i16) } else { interpolate(v) };
-        let output = ((sample * v.env) >> 11) & !1;
-        self.regs[base + ENVX] = (v.env >> 4) as u8;
-        // A block that ends without looping, and a soft reset, silence the voice.
-        if self.regs[FLG] & 0x80 != 0 || header & 3 == 1 {
-            v.env_mode = EnvMode::Release;
-            v.env = 0;
-        }
-        if self.every_other {
-            if self.koff & bit != 0 {
-                v.env_mode = EnvMode::Release;
-            }
-            if self.kon & bit != 0 {
-                v.kon_delay = 5;
-                v.env_mode = EnvMode::Attack;
-            }
-        }
-        if v.kon_delay == 0 {
-            let regs = [self.regs[base + ADSR1], self.regs[base + ADSR2], self.regs[base + GAIN]];
-            let step = |rate: u8| {
-                let r = usize::from(rate & 0x1F);
-                (self.counter + OFFSETS[r]).is_multiple_of(RATES[r])
-            };
-            envelope(&mut self.voices[x], regs, step);
-        }
-        let v = &mut self.voices[x];
-        let mut looped = false;
-        if v.interp_pos >= 0x4000 {
-            decode(v, ram, header);
-            v.brr_offset += 2;
-            if v.brr_offset >= 9 {
-                v.brr_addr = v.brr_addr.wrapping_add(9);
-                if header & 1 != 0 {
-                    v.brr_addr = loop_addr;
-                    looped = true;
+        let mut dry = [0; 2];
+        let mut wet = [0; 2];
+        let mut out = 0;
+        for n in 0..8 {
+            // Each voice's pitch modulation takes the output of the voice before it.
+            out = self.run_voice(n, out, ram);
+            for c in 0..2 {
+                let level = (out * i32::from(self.regs[n << 4 | (VOLL + c)] as i8)) >> 6;
+                dry[c] = clamp16(dry[c] + level);
+                if self.regs[EON] >> n & 1 != 0 {
+                    wet[c] = clamp16(wet[c] + level);
                 }
-                v.brr_offset = 1;
             }
         }
-        v.interp_pos = ((v.interp_pos & 0x3FFF) + pitch as u32).min(0x7FFF);
-        self.regs[base + OUTX] = (output >> 8) as u8;
-        let mut endx = self.regs[ENDX] | if looped { bit } else { 0 };
-        if v.kon_delay == 5 {
-            endx &= !bit;
-        }
-        self.regs[ENDX] = endx;
+
+        let echo_addr = u16::from(self.echo_page) << 8;
+        let echo_addr = echo_addr.wrapping_add(self.echo_index.wrapping_mul(4));
+        let filtered = [self.filter_echo(0, echo_addr, ram), self.filter_echo(1, echo_addr.wrapping_add(2), ram)];
+
+        let output = [0, 1].map(|c| {
+            if self.regs[FLG] & 0x40 != 0 {
+                return 0;
+            }
+            let main = scale(dry[c], self.regs[MVOLL + (c << 4)]);
+            clamp16(main + scale(filtered[c], self.regs[EVOLL + (c << 4)])) as i16
+        });
+
+        self.write_echo(echo_addr, wet, filtered, ram);
+        self.step_noise();
+        self.poll_keys(ram);
         output
     }
 
-    /// The echo buffer's entry of this sample through the FIR filter: tap 0 on the oldest of
-    /// the last 8 entries, tap 7 on this one.
-    fn echo_fir(&mut self, ram: &[u8; 0x1_0000]) -> [i32; 2] {
-        let addr = (u16::from(self.regs[ESA]) << 8).wrapping_add(self.echo_offset);
-        self.echo_hist_pos = (self.echo_hist_pos + 1) & 7;
-        self.echo_hist[self.echo_hist_pos] =
-            [(word(ram, addr) as i16) >> 1, (word(ram, addr.wrapping_add(2)) as i16) >> 1];
-        let mut out = [0; 2];
-        for (ch, o) in out.iter_mut().enumerate() {
-            let tap = |i: usize| {
-                let s = i32::from(self.echo_hist[(self.echo_hist_pos + 1 + i) & 7][ch]);
-                (s * i32::from(self.regs[FIR + 0x10 * i] as i8)) >> 6
-            };
-            let mut sum = (0..7).map(tap).sum::<i32>();
-            sum = i32::from(sum as i16) + i32::from(tap(7) as i16);
-            *o = clamp16(sum) & !1;
+    /// Runs voice `n` for one sample and returns its output after the envelope, 15 bits.
+    fn run_voice(&mut self, n: usize, previous_out: i32, ram: &[u8; 0x1_0000]) -> i32 {
+        let base = n << 4;
+        let bit = 1u8 << n;
+        // Unlike KOFF, the soft reset is looked at for each voice in every sample.
+        if self.regs[FLG] & 0x80 != 0 {
+            self.voices[n].silence();
+        }
+        if self.voices[n].key_on_delay > 0 {
+            self.voices[n].key_on_delay -= 1;
+            if self.voices[n].key_on_delay == 0 {
+                // Playback starts with the interpolator on the block's second sample: the last
+                // empty sample's fetch gives it the block's first four, with nothing past them.
+                // The lead builds up from here at one fetch a period, each gaining four samples
+                // less the period's advance: two periods at pitches up to $1000, and longer
+                // above, where a pitch that uses up a group every period gains nothing and
+                // plays on from each period's fetch.
+                self.fetch_brr(n, ram);
+                self.voices[n].spare = 0;
+            }
+            self.regs[base | ENVX] = 0;
+            self.regs[base | OUTX] = 0;
+            return 0;
+        }
+
+        self.step_envelope(n);
+        let v = &self.voices[n];
+        let input = if self.regs[NON] & bit != 0 { sign15(self.noise) } else { interpolate(&v.window(), v.fraction) };
+        let out = (input * v.env) >> 11;
+        self.regs[base | ENVX] = (v.env >> 4) as u8;
+        self.regs[base | OUTX] = (out >> 7) as u8;
+
+        // The decoder keeps running under noise and in Release.
+        let pitch = u16::from_le_bytes([self.regs[base | PITCHL], self.regs[base | PITCHH]]) & 0x3FFF;
+        let pitch = i32::from(pitch);
+        let step = if n > 0 && self.regs[PMON] & bit != 0 {
+            ((pitch * ((previous_out >> 4) + 0x400)) >> 10).min(0x3FFF)
+        } else {
+            pitch
+        };
+        let position = i32::from(self.voices[n].fraction) + step;
+        self.voices[n].fraction = (position & 0xFFF) as u16;
+        // The step is below $4000 and the fraction below $1000, so the interpolator moves at most
+        // four samples: the one fetch of a sample period always keeps up with it.
+        let advance = (position >> 12) as u8;
+        if self.voices[n].spare < advance + BRR_LEAD {
+            self.fetch_brr(n, ram);
+        }
+        let v = &mut self.voices[n];
+        v.spare -= advance;
+        // The counter has carried out of a block that ended without loop: none of its samples
+        // is left in the interpolator for the next period.
+        if v.mute_in > 0 {
+            v.mute_in = v.mute_in.saturating_sub(advance);
+            if v.mute_in == 0 {
+                v.silence();
+            }
         }
         out
     }
 
-    /// Write the echo voices and the filtered echo's feedback to the buffer (unless FLG bit
-    /// 5 forbids it), and move to the next entry.
-    fn echo_write(&mut self, ram: &mut [u8; 0x1_0000], echo: [i32; 2], fir: [i32; 2]) {
-        let addr = (u16::from(self.regs[ESA]) << 8).wrapping_add(self.echo_offset);
-        if self.regs[FLG] & 0x20 == 0 {
-            for ch in 0..2 {
-                let feedback = i32::from(((fir[ch] * i32::from(self.regs[EFB] as i8)) >> 7) as i16);
-                let e = (clamp16(echo[ch] + feedback) & !1) as u16;
-                let a = addr.wrapping_add(2 * ch as u16);
-                ram[usize::from(a)] = e as u8;
-                ram[usize::from(a.wrapping_add(1))] = (e >> 8) as u8;
-            }
+    /// Applies one sample of voice `n`'s envelope: its step if its rate falls now, then the move
+    /// between phases, which goes on under GAIN as well as under ADSR.
+    fn step_envelope(&mut self, n: usize) {
+        let base = n << 4;
+        let (adsr1, adsr2, gain) = (self.regs[base | ADSR1], self.regs[base | ADSR2], self.regs[base | GAIN]);
+        let counter = self.rate_counter;
+        let v = &mut self.voices[n];
+        let env = v.env;
+        let exponential = env - (((env - 1) >> 8) + 1);
+        let use_adsr = adsr1 & 0x80 != 0;
+        let (rate, next) = match v.env_mode {
+            EnvMode::Release => (31, env - 8),
+            EnvMode::Attack if use_adsr => match adsr1 & 0x0F {
+                0x0F => (31, env + 0x400),
+                attack => (attack * 2 + 1, env + 32),
+            },
+            EnvMode::Decay if use_adsr => ((adsr1 >> 4 & 7) * 2 + 16, exponential),
+            EnvMode::Sustain if use_adsr => (adsr2 & 0x1F, exponential),
+            // Direct gain holds the level it sets, every sample.
+            _ if gain & 0x80 == 0 => (31, i32::from(gain & 0x7F) * 16),
+            _ => (
+                gain & 0x1F,
+                match gain >> 5 & 3 {
+                    0 => env - 32,
+                    1 => exponential,
+                    2 => env + 32,
+                    _ => env + if v.env_wrapped < 0x600 { 32 } else { 8 },
+                },
+            ),
+        };
+        if rate_fires(counter, rate) {
+            v.set_env(next);
         }
-        if self.echo_offset == 0 {
-            self.echo_length = u16::from(self.regs[EDL] & 0x0F) * 0x800;
-        }
-        self.echo_offset = self.echo_offset.wrapping_add(4);
-        if self.echo_offset >= self.echo_length {
-            self.echo_offset = 0;
-        }
-    }
-}
-
-/// The voice's sample where it is between the four samples from there on: their sum weighted
-/// by the Gaussian table.
-fn interpolate(v: &Voice) -> i32 {
-    let i = (v.interp_pos >> 4 & 0xFF) as usize;
-    let at = (v.interp_pos >> 12) as usize + v.buf_pos;
-    let s = |k: usize| i32::from(v.buf[at + k]);
-    let g = |k: usize| i32::from(GAUSS[k]);
-    let mut out = (g(255 - i) * s(0)) >> 11;
-    out += (g(511 - i) * s(1)) >> 11;
-    out += (g(256 + i) * s(2)) >> 11;
-    out = i32::from(out as i16);
-    out += (g(i) * s(3)) >> 11;
-    clamp16(out) & !1
-}
-
-/// Decode the next four samples of the voice's BRR block, whose header is `header`.
-fn decode(v: &mut Voice, ram: &[u8; 0x1_0000], header: u8) {
-    let at = v.brr_addr.wrapping_add(v.brr_offset);
-    let mut nibbles = u16::from_be_bytes([ram[usize::from(at)], ram[usize::from(at.wrapping_add(1))]]);
-    let (shift, filter) = (header >> 4, header >> 2 & 3);
-    let pos = v.buf_pos;
-    v.buf_pos = if pos + 4 >= 12 { 0 } else { pos + 4 };
-    for p in pos..pos + 4 {
-        let mut s = i32::from(nibbles as i16 >> 12);
-        nibbles <<= 4;
-        s = (s << shift) >> 1;
-        if shift >= 0xD {
-            // Shifts past 12 give the nibble's sign alone.
-            s = if s < 0 { -0x800 } else { 0 };
-        }
-        // The two before, from the copy that follows the buffer.
-        let p1 = i32::from(v.buf[p + 12 - 1]);
-        let p2 = i32::from(v.buf[p + 12 - 2]) >> 1;
-        match filter {
-            1 => {
-                s += p1 >> 1;
-                s += (-p1) >> 5;
-            }
-            2 => {
-                s += p1;
-                s -= p2;
-                s += p2 >> 4;
-                s += (p1 * -3) >> 6;
-            }
-            3 => {
-                s += p1;
-                s -= p2;
-                s += (p1 * -13) >> 7;
-                s += (p2 * 3) >> 4;
-            }
+        // Under GAIN the hardware reads the sustain level from the GAIN register by accident.
+        let boundary = (i32::from((if use_adsr { adsr2 } else { gain }) >> 5) + 1) * 0x100;
+        match v.env_mode {
+            EnvMode::Attack if v.env >= 0x7E0 => v.env_mode = EnvMode::Decay,
+            EnvMode::Decay if v.env <= boundary => v.env_mode = EnvMode::Sustain,
             _ => {}
         }
-        let s = (clamp16(s) * 2) as i16;
-        v.buf[p] = s;
-        v.buf[p + 12] = s;
     }
-}
 
-/// Run the voice's envelope a sample, by ADSR1, ADSR2 and GAIN; `step(rate)` tells whether
-/// a rate makes its step in this sample.
-fn envelope(v: &mut Voice, [adsr1, adsr2, gain]: [u8; 3], step: impl Fn(u8) -> bool) {
-    let mut env = v.env;
-    if v.env_mode == EnvMode::Release {
-        v.env = (env - 8).max(0);
-        return;
+    /// Reads field `offset` (0 start, 2 loop) of voice `n`'s entry in the sample directory.
+    fn directory_entry(&self, n: usize, offset: u16, ram: &[u8; 0x1_0000]) -> u16 {
+        let entry =
+            (u16::from(self.regs[DIR]) << 8).wrapping_add(u16::from(self.regs[n << 4 | SRCN]) * 4).wrapping_add(offset);
+        u16::from_le_bytes([ram[usize::from(entry)], ram[usize::from(entry.wrapping_add(1))]])
     }
-    let rate;
-    // The register whose bits 5-7 are the sustain level.
-    let mut level_reg = adsr2;
-    if adsr1 & 0x80 != 0 {
-        if v.env_mode == EnvMode::Attack {
-            rate = (adsr1 & 0x0F) * 2 + 1;
-            env += if rate < 31 { 0x20 } else { 0x400 };
-        } else {
-            env -= 1;
-            env -= env >> 8;
-            rate = if v.env_mode == EnvMode::Decay { (adsr1 >> 3 & 0x0E) + 0x10 } else { adsr2 & 0x1F };
+
+    /// Voice `n`'s BRR fetch: the header and two data bytes, which are four samples, read
+    /// together. A voice makes these accesses in every sample period, needed or not; only the
+    /// periods whose lead has run short use them, so only those read RAM here. The samples are
+    /// heard from the next period on at the earliest, since the second data byte is read as the
+    /// voice's output goes to its volume.
+    ///
+    /// The header is the one read with this group's data, so a rewrite takes effect at the next
+    /// group. A block's end flags act at three moments:
+    /// - ENDX goes up at the fetch of the block's first group, as it is set at the start of
+    ///   decoding a block and not at its end. It therefore runs ahead of what is heard.
+    /// - The jump to the loop address is the decoder's own step: the fetch of the last group
+    ///   takes it, with that group's header and the directory entry as it is then, since the
+    ///   chart has one header read a period and the next fetch needs the address.
+    /// - The mute of an end without loop comes when the block finishes being played, which is
+    ///   when the pitch counter carries out of its 16 samples into the next block. The counter
+    ///   starts at 0 with the block's first sample as the oldest of the interpolator's four, so
+    ///   at the carry the last of them has left the interpolator and nothing of the block is
+    ///   cut. The samples that follow it in the interpolator until then are the loop address's,
+    ///   where the decoder has gone on.
+    fn fetch_brr(&mut self, n: usize, ram: &[u8; 0x1_0000]) {
+        let (addr, group) = (self.voices[n].brr_addr, self.voices[n].brr_group);
+        let header = ram[usize::from(addr)];
+        let data = addr.wrapping_add(1 + u16::from(group) * 2);
+        let (first, second) = (ram[usize::from(data)], ram[usize::from(data.wrapping_add(1))]);
+        // ENDX goes up when a block with the end flag starts, not when it finishes.
+        if group == 0 && header & 1 != 0 {
+            self.regs[ENDX] |= 1 << n;
         }
-    } else {
-        level_reg = gain;
-        if gain & 0x80 == 0 {
-            // Direct: the level itself.
-            env = i32::from(gain & 0x7F) * 0x10;
-            rate = 31;
-        } else {
-            rate = gain & 0x1F;
-            match gain >> 5 & 3 {
-                0 => env -= 0x20,
-                1 => {
-                    env -= 1;
-                    env -= env >> 8;
-                }
-                2 => env += 0x20,
-                // Bent: slower from 0x600 up.
-                _ => env += if (v.hidden_env as u32) < 0x600 { 0x20 } else { 0x08 },
+        let v = &mut self.voices[n];
+        for nibble in [first & 0xF0, first << 4, second & 0xF0, second << 4] {
+            v.decode_nibble(header, nibble);
+        }
+        v.spare += 4;
+        v.brr_group = (group + 1) & 3;
+        if group == 3 {
+            let next = if header & 1 != 0 { self.directory_entry(n, 2, ram) } else { addr.wrapping_add(9) };
+            let v = &mut self.voices[n];
+            v.brr_addr = next;
+            // End without loop: the decoder goes on from the loop address, and the voice is
+            // silenced once the counter has moved past the samples decoded so far, which are
+            // the interpolator's four and those past them.
+            if header & 3 == 1 {
+                v.mute_in = v.spare + 4;
             }
         }
     }
-    if env >> 8 == i32::from(level_reg >> 5) && v.env_mode == EnvMode::Decay {
-        v.env_mode = EnvMode::Sustain;
+
+    /// Reads channel `c`'s entry of the echo buffer into the FIR filter and returns its output.
+    /// FIR0 weighs the oldest input and FIR7 the newest. The first seven terms wrap at 16 bits
+    /// and only the last addition saturates.
+    fn filter_echo(&mut self, c: usize, addr: u16, ram: &[u8; 0x1_0000]) -> i32 {
+        let raw = i16::from_le_bytes([ram[usize::from(addr)], ram[usize::from(addr.wrapping_add(1))]]);
+        let pos = usize::from(self.fir_pos);
+        self.fir[c][pos] = raw >> 1;
+        let tap = |t: usize| {
+            let input = i32::from(self.fir[c][(pos + 1 + t) & 7]);
+            (input * i32::from(self.regs[t << 4 | FIR] as i8)) >> 6
+        };
+        let sum = i32::from((0..7).map(tap).sum::<i32>() as i16);
+        clamp16(sum + tap(7))
     }
-    v.hidden_env = env;
-    if !(0..=0x7FF).contains(&env) {
-        env = if env < 0 { 0 } else { 0x7FF };
-        if v.env_mode == EnvMode::Attack {
-            v.env_mode = EnvMode::Decay;
+
+    /// Writes the new entry of the echo buffer unless FLG disables it, and advances the buffer.
+    fn write_echo(&mut self, addr: u16, wet: [i32; 2], filtered: [i32; 2], ram: &mut [u8; 0x1_0000]) {
+        if self.regs[FLG] & 0x20 == 0 {
+            for c in 0..2 {
+                let input = clamp16(wet[c] + scale(filtered[c], self.regs[EFB])) & !1;
+                let [low, high] = (input as i16).to_le_bytes();
+                let at = addr.wrapping_add(c as u16 * 2);
+                ram[usize::from(at)] = low;
+                ram[usize::from(at.wrapping_add(1))] = high;
+            }
+        }
+        // A new EDL counts only when the index passes through 0.
+        if self.echo_index == 0 {
+            self.echo_entries = u16::from(self.regs[EDL] & 0x0F) * 512;
+        }
+        self.echo_index += 1;
+        if self.echo_index >= self.echo_entries {
+            self.echo_index = 0;
+        }
+        // The next sample's accesses use ESA as it is now.
+        self.echo_page = self.regs[ESA];
+        self.fir_pos = (self.fir_pos + 1) & 7;
+    }
+
+    /// Shifts the noise generator if its rate, FLG's low 5 bits, falls on this sample.
+    fn step_noise(&mut self) {
+        if rate_fires(self.rate_counter, self.regs[FLG] & 0x1F) {
+            let feedback = (self.noise ^ (self.noise >> 1)) & 1;
+            self.noise = ((self.noise >> 1) & 0x3FFF) | (feedback << 14);
         }
     }
-    if step(rate) {
-        v.env = env;
+
+    /// Every other sample: KOFF puts its voices in Release, then a pending KON starts its voices,
+    /// so a voice with both set starts and is released again at the next poll.
+    fn poll_keys(&mut self, ram: &[u8; 0x1_0000]) {
+        self.key_poll_due = !self.key_poll_due;
+        if self.key_poll_due {
+            return;
+        }
+        for n in 0..8 {
+            let bit = 1u8 << n;
+            if self.regs[KOFF] & bit != 0 {
+                self.voices[n].env_mode = EnvMode::Release;
+            }
+            if self.kon_latch & bit != 0 {
+                let start = self.directory_entry(n, 0, ram);
+                let v = &mut self.voices[n];
+                v.env_mode = EnvMode::Attack;
+                v.set_env(0);
+                v.key_on_delay = KEY_ON_DELAY;
+                v.brr_addr = start;
+                v.brr_group = 0;
+                v.fraction = 0;
+                // The end of the sample this key-on interrupts is no longer to come.
+                v.mute_in = 0;
+                self.regs[ENDX] &= !bit;
+            }
+        }
+        self.kon_latch = 0;
     }
 }
 
