@@ -103,6 +103,12 @@ have not decided, stop and report what you ruled out and the next step you would
 carries on from your report, so name the scripts, frames and values that it would otherwise
 have to find again.
 
+A Bash call moves to the background after 180 s, or sooner at its `timeout` (120000 ms unless
+set), and runs on there, so give one that can take minutes `timeout: 180000`. A command in the
+background notifies you when it exits, and that notice starts your next turn. To wait for it,
+end your turn with no tool call: only SubagentHandback ends your run, and each call made to pass
+the time rereads the whole conversation.
+
 ## Report
 
 The caller reads it in the middle of a larger task. For each screen:

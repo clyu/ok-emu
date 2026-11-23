@@ -42,13 +42,12 @@ an SNES game): once a run takes more than a few seconds, go on from a save state
   saves, as a cartridge does, so a save made earlier in the run shows after it (a continue
   option on the title, the game resumed where it was saved). `--press reset@N` presses the
   reset button. `--record` records both.
-- A Bash call that outlasts its `timeout` (120000 ms unless set) moves to the background. A
-  loop of screenshots deep into a game, or `lockstep` (70 to 100 SNES frames a second), can
-  take minutes, so give them `timeout: 600000`: the call blocks until they end and costs
-  nothing meanwhile, while each call made to pass the time rereads the whole conversation.
-- A command in the background, for what takes longer than that, notifies you when it exits,
-  and that notice starts your next turn. To wait for it, end your turn with no tool call: only
-  SubagentHandback ends your run.
+- A Bash call moves to the background after 180 s, or sooner at its `timeout` (120000 ms unless
+  set), and runs on there. `lockstep` (70 to 100 SNES frames a second) can take minutes, so give
+  it `timeout: 180000`.
+- A command in the background notifies you when it exits, and that notice starts your next
+  turn. To wait for it, end your turn with no tool call: only SubagentHandback ends your run,
+  and each call made to pass the time rereads the whole conversation.
 
 ### Going on from a save state
 

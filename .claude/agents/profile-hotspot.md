@@ -36,9 +36,14 @@ base:
   is what the caller applies with `git apply`. `git -C "$SRC" checkout -- <file>` takes your
   counters out again; git writes files with the current time, so cargo rebuilds them.
 - A release build takes two to three minutes after a change to okfc-core (and so does the
-  first one in `$TGT`), more than the Bash tool's default timeout. A dev build (`cargo build`,
-  binary in `$TGT/debug/ok-emu`) keeps bench's counters without `--features counters` and
-  counts the same, but inlines differently: profile and time release builds only.
+  first one in `$TGT`). A dev build (`cargo build`, binary in `$TGT/debug/ok-emu`) keeps bench's
+  counters without `--features counters` and counts the same, but inlines differently: profile
+  and time release builds only.
+- A Bash call moves to the background after 180 s, or sooner at its `timeout` (120000 ms unless
+  set), and runs on there, so give a build `timeout: 180000`. A command in the background
+  notifies you when it exits, and that notice starts your next turn. To wait for it, end your
+  turn with no tool call: only SubagentHandback ends your run, each call made to pass the time
+  rereads the whole conversation, and what you measure meanwhile counts the build's load too.
 - Copy every build you measure to `$OUT` under a name of its own, as the next build replaces
   the one in `$TGT`.
 
