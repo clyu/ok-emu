@@ -1136,39 +1136,44 @@ impl Chip<'_> {
         8 >> (self.r.cdma & 3).min(2)
     }
 
-    /// Character conversion of type 1, as the S-CPU reads BW-RAM at `offset`: the bitmap at
-    /// SDA, CDMA's characters wide, read as characters one after the other, which the chip
-    /// converts into the two halves of a buffer in I-RAM at DDA in turn, each as the S-CPU
-    /// reads its first byte.
+    /// The byte the S-CPU reads at `offset` of BW-RAM while character conversion of type 1 runs.
+    ///
+    /// The addresses from SDA upward stand for the bitmap as characters, left to right and then
+    /// top to bottom. In the bitmap a line of 8 dots takes as many bytes as a dot has bits, the
+    /// first dot in the lowest bits, and a line of the bitmap holds CDMA's width of characters.
+    /// Reading a character's first byte converts it into the half of the I-RAM buffer that the
+    /// previous character did not go to; its other bytes come from that half. Without BW-RAM
+    /// the read is open bus.
     fn cc1_read(&mut self, offset: usize) -> u8 {
         if self.bwram.is_empty() {
             return self.r.mdr;
         }
         let depth = self.cc_depth();
         let char_bytes = 8 * depth;
-        let rel = offset.wrapping_sub(self.r.sda as usize) & (self.bwram.len() - 1);
-        let (tile, byte) = (rel / char_bytes, rel % char_bytes);
-        let half = (tile & 1) * char_bytes;
-        let buffer = self.r.dda as usize;
-        if byte == 0 {
-            let width = 1usize << ((self.r.cdma >> 2) & 7).min(5);
-            let line_bytes = width * depth;
-            let mut at = self.r.sda as usize + (tile / width) * 8 * line_bytes + (tile % width) * depth;
+        let sda = self.r.sda as usize;
+        let wrap = self.bwram.len() - 1;
+        let pos = offset.wrapping_sub(sda) & wrap;
+        let (n, byte) = (pos / char_bytes, pos % char_bytes);
+        let half = if byte == 0 {
+            let half = self.r.cc1_chars as usize & 1;
+            // Widths 6 and 7 are reserved: taken as the largest, 32 characters.
+            let width = 1usize << (self.r.cdma >> 2 & 7).min(5);
+            let top_left = sda + (n / width) * 8 * width * depth + (n % width) * depth;
             for y in 0..8 {
-                let mut dots = 0u64;
-                for i in 0..depth {
-                    let o = bw_offset(self.bwram, at + i).expect("BW-RAM is there");
-                    dots |= u64::from(self.bwram[o]) << (8 * i);
-                }
-                at += line_bytes;
-                let planes = planar(dots, depth);
-                for (p, &plane) in planes[..depth].iter().enumerate() {
-                    self.iram[(buffer + half + 2 * y + ((p & 6) << 3) + (p & 1)) & (IRAM_SIZE - 1)] = plane;
+                let line = top_left + y * width * depth;
+                let dots = (0..depth).fold(0u64, |acc, i| acc | u64::from(self.bwram[(line + i) & wrap]) << (8 * i));
+                for (p, &plane) in planar(dots, depth).iter().enumerate().take(depth) {
+                    // Planes go in pairs of 16 bytes, a line's two bytes next to each other.
+                    let index = p / 2 * 16 + y * 2 + p % 2;
+                    self.iram[cc_buffer_slot(self.r.dda, char_bytes, half, index)] = plane;
                 }
             }
             self.r.cc1_chars = self.r.cc1_chars.wrapping_add(1);
-        }
-        self.iram[(buffer + half + byte) & (IRAM_SIZE - 1)]
+            half
+        } else {
+            self.r.cc1_chars.wrapping_sub(1) as usize & 1
+        };
+        self.iram[cc_buffer_slot(self.r.dda, char_bytes, half, byte)]
     }
 
     /// Character conversion of type 2: the line of 8 dots in BRF's half just written goes
@@ -1192,14 +1197,23 @@ impl Chip<'_> {
 /// The planes of a line of 8 dots of `depth` bits each, the first dot in the lowest bits of
 /// `dots`: plane p has bit p of each dot, the first dot in bit 7.
 fn planar(dots: u64, depth: usize) -> [u8; 8] {
-    let mut planes = [0u8; 8];
+    let mut planes = [0; 8];
     for x in 0..8 {
         let dot = dots >> (x * depth);
-        for (p, plane) in planes[..depth].iter_mut().enumerate() {
-            *plane |= ((dot >> p) as u8 & 1) << (7 - x);
+        for (p, plane) in planes.iter_mut().enumerate().take(depth) {
+            *plane |= ((dot >> p & 1) as u8) << (7 - x);
         }
     }
     planes
+}
+
+/// Where byte `index` of half `half` of the character conversion buffer is in I-RAM. The buffer
+/// holds two characters of `char_bytes` from DDA; only DDA's low bits count, so that a buffer
+/// not aligned to its size wraps inside its block.
+fn cc_buffer_slot(dda: u32, char_bytes: usize, half: usize, index: usize) -> usize {
+    let dda = dda as usize;
+    let mask = 2 * char_bytes - 1;
+    (dda & !mask | (dda + half * char_bytes + index) & mask) & (IRAM_SIZE - 1)
 }
 
 impl cpu::Bus for Chip<'_> {
