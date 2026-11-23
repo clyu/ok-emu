@@ -480,14 +480,8 @@ impl Ppu {
     /// bit 7 of a dot as its priority and the rest as its colour.
     fn mode7_line(&self, v: u16, extbg: bool, line: &mut [u32]) {
         let r = &self.r;
-        // The scroll and the centre are 13-bit, their difference taken as 10-bit.
-        let clip = |n: i32| if n & 0x2000 != 0 { n | !0x3FF } else { n & 0x3FF };
-        let [a, b, c, d] = r.m7.map(i32::from);
-        let (x0, y0) = (i32::from(r.m7x), i32::from(r.m7y));
-        let (dx, dy) = (clip(i32::from(r.m7hofs) - x0), clip(i32::from(r.m7vofs) - y0));
-        let y = if r.m7sel & 2 != 0 { 255 - i32::from(v) } else { i32::from(v) };
-        let start_x = ((a * dx) & !63) + ((b * dy) & !63) + ((b * y) & !63) + (x0 << 8);
-        let start_y = ((c * dx) & !63) + ((d * dy) & !63) + ((d * y) & !63) + (y0 << 8);
+        let [a, _, c, _] = r.m7.map(i32::from);
+        let (start_x, start_y) = self.mode7_origin(v);
         let outside = r.m7sel >> 6;
         let direct = !extbg && r.cgwsel & 1 != 0;
         for (x, out) in line[..WIDTH].iter_mut().enumerate() {
@@ -516,6 +510,29 @@ impl Ppu {
                 u32::from(self.cgram[usize::from(dot)]) | OPAQUE
             };
         }
+    }
+
+    /// Where line `v` of the screen starts in Mode 7's field: (VRAM.X, VRAM.Y) in 1/256 dots
+    /// for the dot whose SCREEN.X is 0, before [`Self::mode7_line`] adds M7A and M7C × SCREEN.X.
+    fn mode7_origin(&self, v: u16) -> (i32, i32) {
+        let r = &self.r;
+        let [a, b, c, d] = r.m7.map(i32::from);
+        // The scroll's distance from the centre, of up to 14 bits, keeps its sign and its low
+        // 10 bits: bits 10-12 become copies of the sign.
+        let origin = |scroll: i16, centre: i16| {
+            let distance = i32::from(scroll) - i32::from(centre);
+            if distance < 0 { distance | 0x1C00 } else { distance & !0x1C00 }
+        };
+        let (org_x, org_y) = (origin(r.m7hofs, r.m7x), origin(r.m7vofs, r.m7y));
+        // The flip applies to the line that mosaic has already chosen.
+        let screen_y = i32::from(if r.m7sel & 2 != 0 { v ^ 0xFF } else { v });
+        // The multiplier drops each product's low 6 bits before they are summed, so the origin
+        // and the line cannot be added together first.
+        let product = |factor: i32, coordinate: i32| (factor * coordinate) & !0x3F;
+        (
+            product(a, org_x) + product(b, org_y) + product(b, screen_y) + i32::from(r.m7x) * 0x100,
+            product(c, org_x) + product(d, org_y) + product(d, screen_y) + i32::from(r.m7y) * 0x100,
+        )
     }
 
     /// BG `bg`'s tilemap: its address, and whether it is two screens wide and two high.
