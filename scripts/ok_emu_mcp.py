@@ -10,12 +10,23 @@ Command line (the options may also follow the command):
     ok_emu_mcp.py [--port N] start [ROM] [--core NAME] [--play MOVIE] [--engine E]
                   [--ok-emu PATH]
     ok_emu_mcp.py [--port N] stop
+    ok_emu_mcp.py batch ROM STEP... [--core NAME] [--play MOVIE] [--engine E] [--ok-emu PATH]
 
 `start` runs a headless ok-emu of your own (port 6503 by default, as 6502 is normally the
 user's window) and `stop` ends it. While one runs, a call without a port is refused rather
 than sent to 6502. The ROM's file name chooses the core, whose tools the instance then
 serves; `--core` names it for an instance without a ROM. It runs target/debug/ok-emu, the
 build of code being changed (`cargo build`), unless `--ok-emu` names another.
+
+`batch` runs an ok-emu of its own over stdio for its steps and ends it, so it uses no port and
+any number can run side by side. It starts paused at power-on, with a new cartridge's saves
+whatever lies next to the ROM, and leaves that file alone: only a state it saves outlasts it.
+Each STEP is one argument, a tool and its arguments as for `call`, plus `to=PATH` to write the
+result's image there. The steps stop at the first error, and the last line of the output gives
+how many ran and the exit status:
+
+    ok_emu_mcp.py batch game.sfc 'load_state path=a.state' 'set_input buttons=a frames=5' \\
+        'step_frame count=60' 'screenshot to=f.png' 'save_state path=b.state'
 
 Values are read by the type of their parameter (see `parse_args`): addresses and register
 values are hex (`address=6000` is $6000; the shell expands a `$` outside single quotes, so
@@ -43,11 +54,13 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -230,6 +243,107 @@ class Client:
         messages = _sse_messages(body) if "text/event-stream" in ctype else [json.loads(body)]
         # Skip server-initiated notifications/requests; keep the response to this request.
         return next((m for m in messages if m.get("id") == rid), None)
+
+
+class StdioClient(Client):
+    """One MCP session with an ok-emu of its own over stdio, which ends with the session.
+
+    The ROM is loaded through a symlink in a private directory, where the instance looks for
+    its battery save and writes it, and which goes with the session.
+    """
+
+    def __init__(
+        self,
+        rom: str | Path,
+        play: str | None = None,
+        engine: str | None = None,
+        ok_emu: Path = OK_EMU,
+        core: str | None = None,
+        timeout: float = 600,
+        image_dir: Path = IMAGE_DIR,
+    ):
+        if not os.access(ok_emu, os.X_OK):
+            raise McpError(f"{ok_emu} is not an executable; build it with `cargo build`")
+        rom = Path(rom).resolve()
+        if not rom.is_file():
+            raise McpError(f"{rom}: no such file")
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        self._dir = tempfile.TemporaryDirectory(prefix="stdio-", dir=RUN_DIR)
+        link = Path(self._dir.name) / rom.name
+        link.symlink_to(rom)
+        cmd = [str(ok_emu)] + (["--core", core] if core else [])
+        cmd += ["run", "--headless", "--mcp", "stdio"]
+        cmd += ["--play", play] if play else []
+        cmd += ["--engine", engine] if engine else []
+        cmd += [str(link)]
+        env = {**os.environ, "XDG_DATA_HOME": str(RUN_DIR / "xdg")}
+        self._stderr = tempfile.TemporaryFile()
+        self._received = b""
+        # A socket rather than pipes: `main` leaves SIGPIPE at its default, which would end this
+        # process without a word when writing to an ok-emu that has died.
+        self._sock, theirs = socket.socketpair()
+        self._proc: subprocess.Popen | None = subprocess.Popen(
+            cmd, stdin=theirs, stdout=theirs, stderr=self._stderr, env=env
+        )
+        theirs.close()
+        try:
+            super().__init__(url=f"stdio of {ok_emu}", timeout=timeout, image_dir=image_dir)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Close its input, on which it exits, and remove the private directory."""
+        if self._proc is None:
+            return
+        proc, self._proc = self._proc, None
+        try:
+            self._sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass  # it has already exited
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        self._sock.close()
+        self._stderr.close()
+        self._dir.cleanup()
+
+    def _post(self, msg: dict, rid: int | None = None) -> dict | None:
+        deadline = time.monotonic() + self.timeout
+        try:
+            self._sock.settimeout(self.timeout)
+            self._sock.sendall(json.dumps(msg).encode() + b"\n", getattr(socket, "MSG_NOSIGNAL", 0))
+            while rid is not None:
+                reply = json.loads(self._line(deadline))
+                # Skip server-initiated notifications/requests, as over HTTP.
+                if reply.get("id") == rid:
+                    return reply
+        except socket.timeout:
+            raise McpError(f"ok-emu did not answer within {self.timeout} s") from None
+        except OSError:
+            raise self._exited() from None
+        return None
+
+    def _line(self, deadline: float) -> bytes:
+        while (end := self._received.find(b"\n")) < 0:
+            self._sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            chunk = self._sock.recv(1 << 16)
+            if not chunk:
+                raise self._exited()
+            self._received += chunk
+        line, self._received = self._received[:end], self._received[end + 1 :]
+        return line
+
+    def _exited(self) -> McpError:
+        try:
+            status = self._proc.wait(5)
+        except subprocess.TimeoutExpired:
+            status = "unknown"
+        self._stderr.seek(0)
+        tail = self._stderr.read()[-2000:].decode(errors="replace").strip()
+        return McpError(f"ok-emu exited with status {status}: {tail}")
 
 
 def _default_port() -> int:
@@ -576,6 +690,47 @@ def describe(tool: dict) -> str:
     return f"{tool['name']}({', '.join(params)})\n    {summary}"
 
 
+def _move_images(content: list[dict], path: Path) -> None:
+    """Move the images of a result to `path` (`path-0`, `path-1`... if it has several)."""
+    images = [b for b in content if b.get("type") == "image"]
+    if not images:
+        raise ToolError(f"to={path}: the result has no image")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for i, block in enumerate(images):
+        target = path if len(images) == 1 else path.with_stem(f"{path.stem}-{i}")
+        shutil.move(block["path"], target)
+        block["path"] = str(target)
+
+
+def run_batch(steps: list[str], **instance) -> int:
+    """Run `steps` on a `StdioClient(**instance)`, printing what each returns, and end with a
+    line giving how many ran and the exit status (0, 1 for a step that failed, 2 for ok-emu)."""
+    done, status, why, step = 0, 0, "", "the start of ok-emu"
+    try:
+        with StdioClient(**instance) as client:
+            for step in steps:
+                tool, *items = shlex.split(step)
+                to = [i.removeprefix("to=") for i in items if i.startswith("to=")]
+                items = [i for i in items if not i.startswith("to=")]
+                content = client.call(tool, parse_args(items, client.tool(tool).get("inputSchema")))
+                if to:
+                    _move_images(content, Path(to[-1]))
+                print(f"> {step}")
+                text = _joined_text(content).rstrip("\n")
+                if text:
+                    print(text)
+                for block in content:
+                    if block.get("type") == "image":
+                        print(f"image: {block['path']}")
+                done += 1
+    except McpError as e:
+        status, why = 2, f", stopped at `{step}`: {e}"
+    except (ToolError, SystemExit, ValueError, OSError) as e:  # SystemExit: from parse_args
+        status, why = 1, f", stopped at `{step}`: {e}"
+    print(f"batch: {done} of {len(steps)} steps done{why}; exit status {status}")
+    return status
+
+
 def main() -> int:
     # `ok_emu_mcp.py call ... | head` closes the pipe early; that is not an error.
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -617,14 +772,35 @@ def main() -> int:
         help="start a headless ok-emu of your own, replacing the one started before on its port",
     )
     s.add_argument("rom", nargs="?", help="ROM to load (else load one with load_rom)")
-    s.add_argument("--play", metavar="MOVIE", help="input movie to play from its start state")
-    s.add_argument("--engine", help="the core's --engine option")
-    s.add_argument("--ok-emu", type=Path, default=OK_EMU, help="binary (default %(default)s)")
-    s.add_argument("--core", help="core whose tools to serve (default: the one that takes the ROM)")
     sub.add_parser("stop", parents=[common], help="stop the ok-emu that start started")
+    b = sub.add_parser(
+        "batch", parents=[common], help="run tool calls on an ok-emu of their own, over stdio"
+    )
+    b.add_argument("rom", help="ROM to load")
+    b.add_argument("steps", nargs="+", metavar="STEP", help="'tool key=value ... [to=PATH]'")
+    for p in (s, b):
+        p.add_argument("--play", metavar="MOVIE", help="input movie to play from its start state")
+        p.add_argument("--engine", help="the core's --engine option")
+        p.add_argument("--ok-emu", type=Path, default=OK_EMU, help="binary (default %(default)s)")
+        p.add_argument(
+            "--core", help="core whose tools to serve (default: the one that takes the ROM)"
+        )
     opts = vars(ap.parse_args())
 
     try:
+        if opts["cmd"] == "batch":
+            if "port" in opts or "url" in opts:
+                ap.error("batch runs an ok-emu of its own over stdio: it takes no --port or --url")
+            return run_batch(
+                opts["steps"],
+                rom=opts["rom"],
+                play=opts["play"],
+                engine=opts["engine"],
+                ok_emu=opts["ok_emu"],
+                core=opts["core"],
+                timeout=opts.get("timeout", 600),
+                image_dir=opts.get("image_dir", IMAGE_DIR),
+            )
         if opts["cmd"] in ("start", "stop"):
             if "url" in opts:
                 ap.error(f"{opts['cmd']} takes --port, not --url")
