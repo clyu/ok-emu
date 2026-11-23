@@ -661,14 +661,11 @@ impl Cpu {
             Alu::Ora => self.logic(self.a | v, wide),
             Alu::And => self.logic(self.a & v, wide),
             Alu::Eor => self.logic(self.a ^ v, wide),
-            Alu::Adc => {
-                let r = if wide { self.adc16(self.a, v) } else { u16::from(self.adc8(self.a as u8, v as u8)) };
-                self.set_a(r);
-            }
-            Alu::Sbc => {
-                let r = if wide { self.sbc16(self.a, v) } else { u16::from(self.sbc8(self.a as u8, v as u8)) };
-                self.set_a(r);
-            }
+            Alu::Adc if self.flag(D) => self.decimal(v, wide, adc_bcd_byte),
+            Alu::Sbc if self.flag(D) => self.decimal(v, wide, sbc_bcd_byte),
+            Alu::Adc => self.add_binary(v, wide),
+            // In binary, A - v - (1 - C) is A + !v + C, in A, N, V, Z and C alike.
+            Alu::Sbc => self.add_binary(!v, wide),
             Alu::Lda => {
                 self.set_a(v);
                 self.nz(v, wide);
@@ -676,6 +673,41 @@ impl Cpu {
             Alu::Cmp => self.compare(self.a, v, wide),
             Alu::Sta => unreachable!("stores take no operand"),
         }
+    }
+
+    /// A + `v` + C in binary.
+    #[inline]
+    fn add_binary(&mut self, v: u16, wide: bool) {
+        let m = u32::from(mask(wide));
+        let (a, v) = (u32::from(self.a) & m, u32::from(v) & m);
+        let sum = a + v + u32::from(self.p & C);
+        let sign = (m + 1) >> 1;
+        self.finish_arith((sum & m) as u16, (a ^ sum) & (v ^ sum) & sign != 0, sum > m, wide);
+    }
+
+    /// ADC or SBC in decimal mode, one byte at a time from the low one with the carry passed
+    /// on: 16 bits are two 8-bit operations, with N and V from the high byte and Z from both
+    /// (the "Decimal Mode" tutorial on 6502.org, Appendix C).
+    #[cold]
+    #[inline(never)]
+    fn decimal(&mut self, v: u16, wide: bool, byte: fn(u8, u8, bool) -> BcdByte) {
+        let low = byte(self.a as u8, v as u8, self.flag(C));
+        if wide {
+            let high = byte((self.a >> 8) as u8, (v >> 8) as u8, low.carry);
+            self.finish_arith(u16::from_le_bytes([low.value, high.value]), high.overflow, high.carry, true);
+        } else {
+            self.finish_arith(u16::from(low.value), low.overflow, low.carry, false);
+        }
+    }
+
+    /// Store the result of ADC or SBC, `r` being as wide as the accumulator, and set N, V, Z
+    /// and C. With an 8-bit accumulator its high byte stays.
+    #[inline]
+    fn finish_arith(&mut self, r: u16, overflow: bool, carry: bool, wide: bool) {
+        let n = (if wide { r >> 8 } else { r }) as u8 & N;
+        let flags = n | (u8::from(overflow) * V) | (u8::from(r == 0) * Z) | (u8::from(carry) * C);
+        self.p = (self.p & !(N | V | Z | C)) | flags;
+        self.a = if wide { r } else { (self.a & 0xFF00) | r };
     }
 
     fn logic(&mut self, r: u16, wide: bool) {
@@ -687,123 +719,6 @@ impl Cpu {
         let (reg, v) = (reg & mask(wide), v & mask(wide));
         self.set_flag(C, reg >= v);
         self.nz(reg.wrapping_sub(v), wide);
-    }
-
-    /// Add with carry, binary or decimal, of 8 bits.
-    fn adc8(&mut self, a: u8, v: u8) -> u8 {
-        let (a, v, c) = (i32::from(a), i32::from(v), i32::from(self.flag(C)));
-        let mut r;
-        if self.flag(D) {
-            r = (a & 0x0F) + (v & 0x0F) + c;
-            if r > 0x09 {
-                r += 0x06;
-            }
-            let c1 = i32::from(r > 0x0F) << 4;
-            r = (a & 0xF0) + (v & 0xF0) + c1 + (r & 0x0F);
-        } else {
-            r = a + v + c;
-        }
-        self.set_flag(V, !(a ^ v) & (a ^ r) & 0x80 != 0);
-        if self.flag(D) && r > 0x9F {
-            r += 0x60;
-        }
-        self.set_flag(C, r > 0xFF);
-        let r = r as u8;
-        self.nz8(r);
-        r
-    }
-
-    /// Subtract with borrow (carry clear), binary or decimal, of 8 bits.
-    fn sbc8(&mut self, a: u8, v: u8) -> u8 {
-        let (a, v, c) = (i32::from(a), i32::from(!v), i32::from(self.flag(C)));
-        let mut r;
-        if self.flag(D) {
-            r = (a & 0x0F) + (v & 0x0F) + c;
-            if r <= 0x0F {
-                r -= 0x06;
-            }
-            let c1 = i32::from(r > 0x0F) << 4;
-            r = (a & 0xF0) + (v & 0xF0) + c1 + (r & 0x0F);
-        } else {
-            r = a + v + c;
-        }
-        self.set_flag(V, !(a ^ v) & (a ^ r) & 0x80 != 0);
-        if self.flag(D) && r <= 0xFF {
-            r -= 0x60;
-        }
-        self.set_flag(C, r > 0xFF);
-        let r = r as u8;
-        self.nz8(r);
-        r
-    }
-
-    /// Add with carry of 16 bits; in decimal mode, digit by digit.
-    fn adc16(&mut self, a: u16, v: u16) -> u16 {
-        let (a, v, c) = (i32::from(a), i32::from(v), i32::from(self.flag(C)));
-        let mut r;
-        if self.flag(D) {
-            // Each digit: past 9, add 6; its carry goes into the next.
-            r = (a & 0x000F) + (v & 0x000F) + c;
-            if r > 0x0009 {
-                r += 0x0006;
-            }
-            let c1 = i32::from(r > 0x000F) << 4;
-            r = (a & 0x00F0) + (v & 0x00F0) + c1 + (r & 0x000F);
-            if r > 0x009F {
-                r += 0x0060;
-            }
-            let c2 = i32::from(r > 0x00FF) << 8;
-            r = (a & 0x0F00) + (v & 0x0F00) + c2 + (r & 0x00FF);
-            if r > 0x09FF {
-                r += 0x0600;
-            }
-            let c3 = i32::from(r > 0x0FFF) << 12;
-            r = (a & 0xF000) + (v & 0xF000) + c3 + (r & 0x0FFF);
-        } else {
-            r = a + v + c;
-        }
-        self.set_flag(V, !(a ^ v) & (a ^ r) & 0x8000 != 0);
-        if self.flag(D) && r > 0x9FFF {
-            r += 0x6000;
-        }
-        self.set_flag(C, r > 0xFFFF);
-        let r = r as u16;
-        self.nz16(r);
-        r
-    }
-
-    /// Subtract with borrow of 16 bits; in decimal mode, digit by digit.
-    fn sbc16(&mut self, a: u16, v: u16) -> u16 {
-        let (a, v, c) = (i32::from(a), i32::from(!v), i32::from(self.flag(C)));
-        let mut r;
-        if self.flag(D) {
-            r = (a & 0x000F) + (v & 0x000F) + c;
-            if r <= 0x000F {
-                r -= 0x0006;
-            }
-            let c1 = i32::from(r > 0x000F) << 4;
-            r = (a & 0x00F0) + (v & 0x00F0) + c1 + (r & 0x000F);
-            if r <= 0x00FF {
-                r -= 0x0060;
-            }
-            let c2 = i32::from(r > 0x00FF) << 8;
-            r = (a & 0x0F00) + (v & 0x0F00) + c2 + (r & 0x00FF);
-            if r <= 0x0FFF {
-                r -= 0x0600;
-            }
-            let c3 = i32::from(r > 0x0FFF) << 12;
-            r = (a & 0xF000) + (v & 0xF000) + c3 + (r & 0x0FFF);
-        } else {
-            r = a + v + c;
-        }
-        self.set_flag(V, !(a ^ v) & (a ^ r) & 0x8000 != 0);
-        if self.flag(D) && r <= 0xFFFF {
-            r -= 0x6000;
-        }
-        self.set_flag(C, r > 0xFFFF);
-        let r = r as u16;
-        self.nz16(r);
-        r
     }
 
     fn asl(&mut self, v: u16, wide: bool) -> u16 {
@@ -862,6 +777,47 @@ impl Cpu {
 
 fn mask(wide: bool) -> u16 {
     if wide { 0xFFFF } else { 0xFF }
+}
+
+/// What a decimal ADC or SBC makes of one byte.
+struct BcdByte {
+    value: u8,
+    carry: bool,
+    overflow: bool,
+}
+
+/// Decimal ADC of one byte, for valid and invalid BCD alike, after Appendix A of the "Decimal
+/// Mode" tutorial on 6502.org: Seq. 1 for the value and C, Seq. 2 for V, which is taken before
+/// the high digit's correction. (Seq. 2's signed range test is the usual test on the sign bits
+/// of that sum.)
+fn adc_bcd_byte(a: u8, b: u8, carry: bool) -> BcdByte {
+    let (a, b) = (u16::from(a), u16::from(b));
+    let mut low = (a & 0x0F) + (b & 0x0F) + u16::from(carry);
+    if low >= 0x0A {
+        low = ((low + 0x06) & 0x0F) + 0x10;
+    }
+    let mut sum = (a & 0xF0) + (b & 0xF0) + low;
+    let overflow = (a ^ sum) & (b ^ sum) & 0x80 != 0;
+    if sum >= 0xA0 {
+        sum += 0x60;
+    }
+    BcdByte { value: sum as u8, carry: sum >= 0x100, overflow }
+}
+
+/// Decimal SBC of one byte, for valid and invalid BCD alike, after the same appendix: Seq. 3
+/// for the value (the 65816's column), with C and V those of the binary subtraction.
+fn sbc_bcd_byte(a: u8, b: u8, carry: bool) -> BcdByte {
+    let (a, b, borrow) = (i16::from(a), i16::from(b), i16::from(!carry));
+    let binary = a - b - borrow;
+    let mut low = (a & 0x0F) - (b & 0x0F) - borrow;
+    if low < 0 {
+        low = ((low - 0x06) & 0x0F) - 0x10;
+    }
+    let mut r = (a & 0xF0) - (b & 0xF0) + low;
+    if r < 0 {
+        r -= 0x60;
+    }
+    BcdByte { value: r as u8, carry: binary >= 0, overflow: (a ^ b) & (a ^ binary) & 0x80 != 0 }
 }
 
 /// The mode of the ALU instructions (ORA, AND, EOR, ADC, STA, LDA, CMP, SBC) by the low five
