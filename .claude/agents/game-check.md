@@ -13,10 +13,11 @@ registers: it knows what changed, and what it lacks is your observations.
 
 ## Running the game
 
-Every run starts from power-on, is deterministic and takes a second or less for a few thousand
-NES frames and a few seconds for SNES ones, so explore by running again with more input rather
-than keeping an emulator running. Use the command line, not an MCP instance (which CLAUDE.md
-describes for other work).
+A run of `ok-emu run` starts from power-on and is deterministic. It takes a second or less for a
+few thousand NES frames and a few seconds for SNES ones, so near the start of a game explore by
+running again with more input. Its time grows with the frame it reaches (43 s to frame 28000 of
+an SNES game): once a run takes more than a few seconds, go on from a save state (below). Leave
+`ok_emu_mcp.py start` alone: its instance takes a port and writes the ROM's save file.
 
     OK_EMU=./target/debug/ok-emu      # or the binary the caller names
     OUT=target/game-check/<game>      # or the directory the caller names
@@ -48,6 +49,30 @@ describes for other work).
 - A command in the background, for what takes longer than that, notifies you when it exits,
   and that notice starts your next turn. To wait for it, end your turn with no tool call: only
   SubagentHandback ends your run.
+
+### Going on from a save state
+
+`scripts/ok_emu_mcp.py batch` runs MCP tools on an emulator of its own and ends it, in about
+0.15 s wherever the game is. Only the states it saves outlast it, and its last line gives the
+result and any error:
+
+    # The first state, from the presses so far (or straight from the caller's movie):
+    "$OK_EMU" run "<rom>" --headless --frames 6000 <every --press> --record $OUT/so-far.okmv
+    scripts/ok_emu_mcp.py batch "<rom>" --ok-emu "$OK_EMU" --play $OUT/so-far.okmv \
+        'run_until frame=6000 max_frames=36000' "save_state path=$OUT/6000.state" | tail -1
+    # From a state: press, run, look, and save the state to go on from.
+    scripts/ok_emu_mcp.py batch "<rom>" --ok-emu "$OK_EMU" "load_state path=$OUT/6000.state" \
+        'set_input buttons=a frames=5' 'step_frame count=40' "screenshot to=$OUT/f6040.png" \
+        "save_state path=$OUT/6040.state" | tail -1
+
+- `run_until` stops after 600 frames unless `max_frames` (at most 36000) says otherwise.
+- A state keeps the frame number, so these are the frames of `--press`: at frame F,
+  `set_input buttons=a frames=5` is `--press a@F-(F+4)`, `reset` is `--press reset@F` and
+  `reset hard=true` is `--press power@F`. After a power cycle at frame P the tools count from 0
+  again, so their frame F is frame P+F of `--press`.
+- Add each input you keep to your list of presses, without what you tried from a state you
+  then went back on: the movie of the report is recorded from that list.
+- The cartridge's battery saves are in the state; a batch reads and writes no `.sav` file.
 
 ## What to look at
 
