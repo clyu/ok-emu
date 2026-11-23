@@ -27,7 +27,8 @@ an SNES game): once a run takes more than a few seconds, go on from a save state
 
 - `--frames N` runs N frames (60 a second, 50 for PAL games) and `--screenshot` saves the last
   one (256x240).
-  For several screenshots, run once per frame number in a shell loop.
+  For several screenshots near the start, run once per frame number in a shell loop; deeper
+  into a game, take them from a movie in one pass (below).
 - `--press BUTTONS@FIRST-LAST` holds buttons (`a`, `b`, `select`, `start`, `up`, `down`,
   `left`, `right`, and on the SNES `x`, `y`, `l`, `r`, joined by `+`) from frame FIRST to LAST; `start@400` is a five-frame tap,
   which is what menus expect. Keep every press of the run so far and add new ones after the
@@ -63,6 +64,10 @@ result and any error:
     scripts/ok_emu_mcp.py batch "<rom>" --ok-emu "$OK_EMU" "load_state path=$OUT/6000.state" \
         'set_input buttons=a frames=5' 'step_frame count=40' "screenshot to=$OUT/f6040.png" \
         "save_state path=$OUT/6040.state" | tail -1
+    # Several frames of a movie in one pass, the same pictures as a run to each of them:
+    scripts/ok_emu_mcp.py batch "<rom>" --ok-emu "$OK_EMU" --play $OUT/so-far.okmv \
+        'run_until frame=3000 max_frames=36000' "screenshot to=$OUT/f3000.png" \
+        'run_until frame=5000 max_frames=36000' "screenshot to=$OUT/f5000.png" | tail -1
 
 - `run_until` stops after 600 frames unless `max_frames` (at most 36000) says otherwise.
 - A state keeps the frame number, so these are the frames of `--press`: at frame F,

@@ -31,6 +31,14 @@ look for the screen the checker described around N. If the movie does not show i
 with your own input from a state saved shortly before, and compare the result with the
 screenshot. If you cannot get it, say so instead of judging another screen.
 
+Each such run replays from power-on, which takes up to a minute deep into an SNES game. `batch`
+takes several frames of a movie in one pass, the same pictures as a run to each of them, on an
+emulator that it ends (no port, no `.sav`); its last line gives the result and any error:
+
+    scripts/ok_emu_mcp.py batch "<rom>" --ok-emu "$OK_EMU" --play <movie> \
+        'run_until frame=N max_frames=36000' "screenshot to=$OUT/fN.png" \
+        'run_until frame=M max_frames=36000' "screenshot to=$OUT/fM.png" | tail -1
+
 Then work on an instance of your own on the port the caller gave (`scripts/ok_emu_mcp.py`,
 which also runs a Python session):
 
