@@ -675,11 +675,11 @@ impl SysBus {
 
     /// Go past `cycles` master cycles of iterations of a polling loop like the one that has
     /// just run from master cycle `from`, whose reads [`SysBus::poll_steady`] forecast: where
-    /// that one had the SA-1 catch up, the last of them would have had it catch up as much
-    /// later.
+    /// that one had the SA-1 catch up, which a read does some cycles after `from`, the last of
+    /// them would have had it catch up as much later.
     pub fn skip_polling(&mut self, cycles: u64, from: u64) {
         self.clock += cycles;
-        if self.sa1.is_some() && self.sa1_caught_up >= from {
+        if self.sa1.is_some() && self.sa1_caught_up > from {
             self.sync_sa1_to(self.sa1_caught_up + cycles);
         }
     }
