@@ -41,6 +41,13 @@ describes for other work).
   saves, as a cartridge does, so a save made earlier in the run shows after it (a continue
   option on the title, the game resumed where it was saved). `--press reset@N` presses the
   reset button. `--record` records both.
+- A Bash call that outlasts its `timeout` (120000 ms unless set) moves to the background. A
+  loop of screenshots deep into a game, or `lockstep` (70 to 100 SNES frames a second), can
+  take minutes, so give them `timeout: 600000`: the call blocks until they end and costs
+  nothing meanwhile, while each call made to pass the time rereads the whole conversation.
+- A command in the background, for what takes longer than that, notifies you when it exits,
+  and that notice starts your next turn. To wait for it, end your turn with no tool call: only
+  SubagentHandback ends your run.
 
 ## What to look at
 
