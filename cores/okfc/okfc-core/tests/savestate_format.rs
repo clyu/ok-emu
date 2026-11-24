@@ -56,7 +56,7 @@ const BOARDS: &[(u16, usize, u64)] = &[
     (78, 3, 0x7537b818c45f17bd),     // Irem74161
     (80, 143, 0x931ecea6e0e79946),   // X1005
     (82, 5138, 0x6bebb60ca27af6bd),  // X1017
-    (85, 136, 0xcb6bb55913a82e43),   // Vrc7
+    (85, 124, 0xf5bf17fbf3dac36b),   // Vrc7
     (86, 4, 0xad002ab9f9463bec),     // Gxrom
     (87, 3, 0xa0871f18dce71114),     // J87
     (88, 11, 0x8ab6aae5f6f6703e),    // Namco108

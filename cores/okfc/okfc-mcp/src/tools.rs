@@ -898,7 +898,7 @@ fn mapper_json(m: &Mapper, cycles: u64) -> Value {
             });
             let a = &s.audio;
             let operator =
-                |o: &Operator| json!({ "envelope": format!("{:?}", o.envelope).to_lowercase(), "level": o.level });
+                |o: &Operator| json!({ "envelope": format!("{:?}", o.stage).to_lowercase(), "level": o.level });
             v["audio"] = json!({
                 "reset": a.reset,
                 "address": hex8(a.address),

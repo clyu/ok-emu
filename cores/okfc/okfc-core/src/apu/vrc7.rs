@@ -14,44 +14,99 @@
 //! * $10-$15: bits 0-7 of each channel's 9-bit F-number.
 //! * $20-$25: bit 0 F-number bit 8, bits 1-3 the block (octave), bit 4 the key, bit 5 sustain.
 //! * $30-$35: bits 4-7 the instrument, bits 0-3 the volume (attenuation in 3 dB steps).
-//! * $0F: test bits ([`TEST_EG_ZERO`] and the others).
+//! * $0F: the test register.
 //!
 //! The YM2413's rhythm channels and its other three melodic channels are missing.
 //!
 //! # Synthesis
 //!
-//! The chip runs off a 3.58 MHz resonator of its own and computes a sample every 72 of its
-//! clocks, 49716 Hz: every 36 CPU cycles on an NTSC console. In each sample, each channel
-//! steps its two operators:
+//! Sources, cited by these tags:
+//! * \[AM\]: the YM2413 Application Manual, as transcribed at
+//!   <https://www.smspower.org/maxim/Documents/YM2413ApplicationManual>.
+//! * \[RE date\]: measurements of a YM2413's digital output, "YM2413 Reverse Engineering
+//!   Notes" of that date on SMS Power, e.g.
+//!   <https://www.smspower.org/Development/YM2413ReverseEngineeringNotes2015-03-16>.
+//! * \[DECAP\]: "OPLx decapsulated" by M. Gambrell and O. Niemitalo, the ROMs read from a
+//!   YM3812 die: <https://docs.google.com/document/d/18IGx18NQY_Q1PJVZ-bHywao9bhsDoAqoIn1rIm42nwo>.
+//!   The OPLL's die shows ROMs of the same structure and bit pattern \[RE 2015-04-09\], and the
+//!   OPLL's output matches them \[RE 2015-04-09, 2015-12-03\].
+//! * \[WIKI\]: <https://www.nesdev.org/wiki/VRC7_audio>, with the tests on a VRC7 it cites:
+//!   the reset bit (<https://forums.nesdev.org/viewtopic.php?p=224897>) and the test register
+//!   (<https://forums.nesdev.org/viewtopic.php?p=236371>).
 //!
-//! * The phase generator adds ((2 F + PM) × 2 MULT) << block >> 2 to a 19-bit phase, a sine
-//!   period: a note of F × 49716 Hz × 2^block / 2^19 at a multiplier of 1. PM is the vibrato,
-//!   ±(F >> 6) at most, in eight steps over 8192 samples (6.1 Hz).
-//! * The envelope generator attenuates in 0.375 dB steps, 0 to 127; above 123 the operator is
-//!   silent. A key-on first damps both operators (rate 12) to that point, where each starts
-//!   its attack; when the carrier does, both phases start over. The attack approaches 0
-//!   exponentially, then the level decays to the sustain level, where a sustained envelope
-//!   holds until key-off; otherwise it decays further at the release rate. Key-off releases
-//!   the carrier: at rate 5 with the channel's sustain bit, otherwise at the release rate
-//!   (sustained envelopes) or rate 7. The modulator ignores key-off. A rate R moves the level
-//!   on samples picked by a sample counter, twice as often for each 4 of 4 R plus the key
-//!   scale rate.
-//! * The output looks up a log-sine table (a quarter wave, mirrored), adds the attenuation
-//!   (envelope, total level or volume, key scale level, tremolo) and converts back through an
-//!   exponent table. The modulator's output offsets the carrier's phase, and the sum of its
-//!   last two outputs, scaled by the feedback, its own.
+//! Each sample, every operator makes one output value:
+//!
+//! * **Phase.** A 19-bit counter per operator, whose top 10 bits are the position in a sine of
+//!   1024 steps \[RE 2015-03-11, 2015-03-16\]. Each sample it goes on by
+//!   `((2 F + v) M << B) >> 2`: F the F-number, B the block, M the doubled multiplier and v
+//!   the vibrato \[RE 2015-03-16, 2015-12-01\]. An operator's attack restarts it from 0
+//!   \[RE 2015-12-03, 2017-01-26\].
+//! * **Vibrato.** v steps through 0, +F/2, +F, +F/2, 0, -F/2, -F, -F/2 (F here the top 3 bits of
+//!   the F-number, rounded down) every 1024 samples: 6.07 Hz and about 14 cents. \[AM\] says
+//!   6.4 Hz; the measured period is 8192 samples, the values were measured for F = 7
+//!   \[RE 2015-12-01\].
+//! * **Tremolo.** An attenuation of 0-13 envelope steps (0-4.875 dB; \[AM\] gives 3.7 Hz, the
+//!   manuals of the related chips 4.8 dB) moving one step every 64 samples: 15 steps at 0, 8
+//!   at each of 1-12, 3 at 13, 8 at each of 12-1 again, 13440 samples (3.70 Hz) in all
+//!   \[RE 2015-11-28\].
+//! * **Output.** The attenuation in envelope steps (0.375 dB) is the envelope's level, plus the
+//!   modulator's total level (2 steps per unit) or the carrier's volume (8 per unit), plus
+//!   the key scale level and the tremolo, at most 127 \[RE 2015-04-09, 2015-11-28,
+//!   2016-07-16\]. The log-sine ROM gives the sine's attenuation in 1/256 octave, 16 per
+//!   envelope step is added, and the exponent ROM turns the sum into a 12-bit magnitude (at
+//!   most 4084) with a sign, negative values in ones' complement \[DECAP, RE 2015-04-09\]. The
+//!   half-wave rectified sine gives its negative half the largest attenuation and keeps the
+//!   sign, a -0 \[RE 2016-07-16\]. From an envelope level of 124 on, the output is +0
+//!   \[RE 2016-07-16\].
+//! * **Modulation.** The modulator's output, halved, is doubled and added to the carrier's 10-bit
+//!   phase (up to ±8π) \[RE 2015-12-03\]. The carrier takes the modulator's output of the
+//!   sample before: measured, the modulator lags one sample behind \[RE 2015-12-03\]. With
+//!   feedback FB, the sum of the modulator's last two outputs shifted right by 8 - FB is added
+//!   to its own phase \[RE 2015-12-12\] (π/16 to 4π, \[AM\] Table III-6).
+//! * **DAC.** The carrier's output shifted right by 4: ±255 in sign and magnitude, the two zeros
+//!   at the same level \[RE 2015-03-05, 2015-04-09\].
+//! * **Key scale level.** \[AM\] Table III-5, in envelope steps, at 1.5, 3 and 6 dB per octave
+//!   for the values 1-3 as measured \[RE 2015-12-16\] (\[AM\] Table III-4 has 1 and 2 the other
+//!   way round, as the other OPL chips have them).
+//! * **Envelope.** A 7-bit level (0-47.625 dB) \[RE 2015-03-20\] in one of five stages: damp,
+//!   attack, decay, sustain and release (\[AM\] Fig. III-1, \[RE 2015-12-31\]). A stage's rate R
+//!   becomes `4 R + Rks` (at most 63, 0 for R = 0) with Rks from the block and F-number bit 8,
+//!   their top 2 bits without the key scale rate bit (\[AM\] Table III-2, \[RE 2015-12-24\]). A
+//!   counter shared by all operators goes on every sample; at rates 4-51 the level moves
+//!   when the counter's low `13 - rate / 4` bits are 0, if the next 3 bits select a 1 from
+//!   the rate's pattern of 4, 5, 6 or 7 ones in 8 \[RE 2015-03-20, 2016-02-10\]. The decay
+//!   adds 1 there; faster decays add 1 or 2 every one or two samples \[RE 2015-03-20,
+//!   2017-01-26\]. The attack moves at 4 consecutive samples where the decay moves at one,
+//!   to `x - (x >> 4) - 1`; at rates 48-59 every sample, with shifts 1-4
+//!   \[RE 2017-01-26\]. A key-on starts the damp (rate 12), which falls to level 124 and starts
+//!   the attack there; an attack at rate 60-63 goes to 0 at once, and pauses an attack under
+//!   way \[RE 2015-12-31, 2017-01-26\]. The decay ends when the level divided by 8 is the
+//!   sustain level \[RE 2015-12-24, 2015-12-31\]. The sustain holds with a sustained envelope
+//!   and falls at the release rate without one. A key-off sends the carrier to the release, at
+//!   rate 5 with the channel's sustain bit, at its release rate with a sustained envelope and
+//!   at 7 otherwise; the modulator ignores it \[RE 2015-12-31\], \[WIKI\].
+//! * **Test register** \[WIKI\]: bit 0 sends the operators no attenuation at all (the envelopes
+//!   go on); bit 1 holds tremolo and vibrato at their start; bit 2 holds the phases at 0; bit 3
+//!   moves tremolo and vibrato every sample and stops the envelopes.
+//!
+//! The documentation leaves open, so chosen here: where the tremolo's cycle starts (at its
+//! 15 steps of 0); how the envelope counter, the stage changes and the steps of one sample
+//! line up (stage changes first, then the step of the new stage); the start of the 16-sample
+//! patterns of the decays and attacks at rates 52-59 (measured only as the order of their
+//! steps); what bit 0 of the test register does to total level, volume and key scale level
+//! (all left out: "zero attenuation value is sent to operator unit"); and whether time goes on
+//! for the chip in reset (not: the envelope counter and the vibrato stand still).
 //!
 //! The channels take turns on a 9-bit DAC; their sum is what the console hears. A full-volume
 //! channel is about 11 dB louder than an APU pulse at volume 15 (measured on Lagrange Point
 //! with a pseudo-square, see [`GAIN`]). Not emulated: the amplifier on the board, which clips
 //! sums above about twice a full-volume channel.
 //!
-//! The envelope timing and the tables follow emu2413 (Mitsutaka Okazaki), whose later versions
-//! were checked against YM2413 and VRC7 recordings; the patch ROM is the one dumped from a
-//! VRC7.
+//! The patch ROM is the one dumped from a VRC7.
 //!
-//! References: <https://www.nesdev.org/wiki/VRC7_audio>,
-//! <https://github.com/digital-sound-antiques/emu2413>
+//! References: <https://www.nesdev.org/wiki/VRC7_audio>
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,15 +135,6 @@ pub const PATCHES: [[u8; 8]; 15] = [
 /// Number of channels.
 pub const CHANNELS: usize = 6;
 
-/// $0F bit 0: the envelopes output 0 (full volume), while they keep running.
-pub const TEST_EG_ZERO: u8 = 0x01;
-/// $0F bit 1: both LFOs are held at the start of their period.
-pub const TEST_LFO_RESET: u8 = 0x02;
-/// $0F bit 2: the phases are held at 0.
-pub const TEST_PHASE_RESET: u8 = 0x04;
-/// $0F bit 3: the LFOs advance 64 (tremolo) and 1024 (vibrato) times as fast.
-pub const TEST_LFO_FAST: u8 = 0x08;
-
 /// Mixer units per unit of the DAC sum: a full-volume pseudo-square (the patch of
 /// `db_vrc7`, from bbbradsmith's nes-audio-tests) 11.1 dB louder than an APU pulse at volume
 /// 15, the average of two measurements on Lagrange Point (11.3 and 10.9 dB).
@@ -99,66 +145,13 @@ const CHIP_HZ: f64 = 315e6 / 88.0;
 /// Chip clocks per sample.
 const CLOCKS_PER_SAMPLE: f64 = 72.0;
 
-/// Mask of the 19-bit phase.
-const PHASE_MASK: u32 = (1 << 19) - 1;
-/// Envelope level of silence.
-const EG_MUTE: u8 = 127;
-/// Damping ends, and operators fall silent, above this level.
-const EG_MAX: u8 = EG_MUTE - 4;
-/// The rate of the damping before an attack.
-const DAMP_RATE: u8 = 12;
-
-/// Tremolo period in samples: 210 steps of 64 (3.7 Hz).
-const AM_PERIOD: u16 = 210 * 64;
-/// Vibrato period in samples: 8 steps of 1024 (6.1 Hz).
-const PM_PERIOD: u16 = 8 * 1024;
-
 /// Frequency multipliers, doubled (0 is 1/2).
 const MULTIPLIERS: [u32; 16] = [1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30];
 
-/// Key scale level at block 7 by the top 4 bits of the F-number, 8 more than the attenuation
-/// in 0.375 dB steps at 3 dB per octave: 0, 9, 12, 13.875, ... 21 dB.
-const KEY_SCALE: [u8; 16] = [0, 32, 40, 45, 48, 51, 53, 55, 56, 58, 59, 60, 61, 62, 63, 64];
-
-/// Tremolo attenuation (0.375 dB steps, up to 4.875 dB) over its period, in steps of 64
-/// samples.
-const AM_TABLE: [u8; 210] = {
-    let mut t = [0u8; 210];
-    let mut i = 0;
-    while i < 210 {
-        t[i] = if i < 104 {
-            (i / 8) as u8
-        } else if i < 107 {
-            13
-        } else if i < 203 {
-            12 - ((i - 107) / 8) as u8
-        } else {
-            0
-        };
-        i += 1;
-    }
-    t
-};
-
-/// Vibrato offsets of 2 F by the top 3 bits of the F-number, over the 8 steps of its period.
-const PM_TABLE: [[i8; 8]; 8] = [
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 1, 0, 0, 0, -1, 0],
-    [0, 1, 2, 1, 0, -1, -2, -1],
-    [0, 1, 3, 1, 0, -1, -3, -1],
-    [0, 2, 4, 2, 0, -2, -4, -2],
-    [0, 2, 5, 2, 0, -2, -5, -2],
-    [0, 3, 6, 3, 0, -3, -6, -3],
-    [0, 3, 7, 3, 0, -3, -7, -3],
-];
-
-/// Which samples of 8 advance an envelope, by the low 2 bits of its rate.
-const EG_STEPS: [[u8; 8]; 4] =
-    [[0, 1, 0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 1, 1, 0, 1], [0, 1, 1, 1, 0, 1, 1, 1], [0, 1, 1, 1, 1, 1, 1, 1]];
-
-/// -log2(sin((i + 0.5) π / 512)) × 256, rounded: the first quarter of a sine as attenuation.
+/// The log-sine ROM: the first quarter of a sine, `-log2(sin((i + 0.5) / 256 * π / 2))` in 1/256
+/// octave, rounded \[DECAP\] (checked by a test).
 #[rustfmt::skip]
-const LOG_SIN: [u16; 256] = [
+const LOGSIN: [u16; 256] = [
     2137, 1731, 1543, 1419, 1326, 1252, 1190, 1137, 1091, 1050, 1013, 979, 949, 920, 894, 869,
     846, 825, 804, 785, 767, 749, 732, 717, 701, 687, 672, 659, 646, 633, 621, 609,
     598, 587, 576, 566, 556, 546, 536, 527, 518, 509, 501, 492, 484, 476, 468, 461,
@@ -177,7 +170,7 @@ const LOG_SIN: [u16; 256] = [
     2, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// (2^(i / 256) - 1) × 1024, rounded: the fraction of the attenuation back to a level.
+/// The exponent ROM: `(2^(i / 256) - 1) * 1024`, rounded \[DECAP\] (checked by a test).
 #[rustfmt::skip]
 const EXP: [u16; 256] = [
     0, 3, 6, 8, 11, 14, 17, 20, 22, 25, 28, 31, 34, 37, 40, 42,
@@ -198,32 +191,91 @@ const EXP: [u16; 256] = [
     937, 942, 948, 953, 959, 964, 969, 975, 980, 986, 991, 996, 1002, 1007, 1013, 1018,
 ];
 
-/// [`LOG_SIN`] over a whole period of 10-bit phases, for the sine and the half-wave rectified
-/// sine: bit 15 marks the negative half, which the half sine replaces with an attenuation
-/// that leaves nothing.
-const WAVES: [[u16; 1024]; 2] = {
-    let mut w = [[0u16; 1024]; 2];
-    let mut phase = 0;
-    while phase < 1024 {
-        let index = if phase & 0x100 != 0 { !phase & 0xFF } else { phase & 0xFF };
-        let negative = phase & 0x200 != 0;
-        w[0][phase] = LOG_SIN[index] | if negative { 0x8000 } else { 0 };
-        w[1][phase] = if negative { 0xFFF } else { LOG_SIN[index] };
-        phase += 1;
-    }
-    w
-};
-
-/// [`EXP`] in the order that attenuations look it up, plus the implicit 1024.
-const EXP_LEVELS: [u16; 256] = {
-    let mut t = [0u16; 256];
+/// `2^(-i / 256)` as 12 bits, the exponent ROM as the operator reads it: backwards (the
+/// log-sine ROM holds negated logarithms), with its implied top bit and doubled
+/// \[RE 2015-04-09, 2015-12-03\]; the integer part of the attenuation shifts it right.
+static POW2: [u16; 256] = {
+    let mut t = [0; 256];
     let mut i = 0;
     while i < 256 {
-        t[i] = EXP[i ^ 0xFF] + 1024;
+        t[i] = EXP[i ^ 0xFF] << 1 | 0x800;
         i += 1;
     }
     t
 };
+
+/// The sines as the operator reads them, by 10-bit phase: the log-sine ROM's attenuation, the
+/// first quarter mirrored in the second, and bit 15 the sign of the second half. The
+/// half-wave rectified sine (1) gives its second half the largest attenuation and keeps the
+/// sign \[RE 2015-04-09, 2016-07-16\].
+static SINES: [[u16; 1024]; 2] = {
+    let mut t = [[0; 1024]; 2];
+    let mut p = 0;
+    while p < 1024 {
+        let log = LOGSIN[if p & 0x100 != 0 { !p & 0xFF } else { p & 0xFF }];
+        let sign = if p & 0x200 != 0 { 0x8000 } else { 0 };
+        t[0][p] = log | sign;
+        t[1][p] = if sign != 0 { 0xFFF | sign } else { log };
+        p += 1;
+    }
+    t
+};
+
+/// Key scale level at 3 dB per octave in block 7, by the top 4 bits of the F-number, in
+/// envelope steps: \[AM\] Table III-5 divided by 0.375 dB. Each block lower takes off 3 dB.
+static KSL_BLOCK_7: [u8; 16] = [0, 24, 32, 37, 40, 43, 45, 47, 48, 50, 51, 52, 53, 54, 55, 56];
+
+/// Which of 8 steps of a rate move the envelope, by the rate's low 2 bits: 4, 5, 6 or 7 ones
+/// in 8, bit `i` for step `i` (measured, \[RE 2016-02-10\]).
+static RATE_PATTERNS: [u8; 4] = [0b1010_1010, 0b1011_1010, 0b1110_1110, 0b1111_1110];
+
+/// What a stage's rate does each sample ([`rate_code`]): 0-12 move the envelope when that
+/// many low bits of the envelope counter are 0 (for the attack, all but the lowest 2) and the
+/// rate's pattern says so; `STILL` never; `FAST` every sample, by a pattern of 16; `FASTEST` (a
+/// decay) by 2 every sample.
+const STILL: u8 = 13;
+const FAST: u8 = 14;
+const FASTEST: u8 = 15;
+
+/// Envelope levels from which the output is +0 (the top 5 bits all ones) \[RE 2016-07-16\];
+/// the damp ends there.
+const SILENT: u8 = 124;
+/// The largest attenuation, envelope level and total, in envelope steps.
+const MAX_LEVEL: u8 = 127;
+
+/// Samples per tremolo step and steps of its cycle \[RE 2015-11-28\].
+const TREMOLO_STEP: u16 = 64;
+const TREMOLO_PERIOD: u16 = 210 * TREMOLO_STEP;
+/// The tremolo's attenuation in envelope steps at each step of its cycle (see the module
+/// documentation).
+static TREMOLO: [u8; 210] = {
+    let mut t = [0; 210];
+    let mut i = 0;
+    while i < 210 {
+        t[i] = match i {
+            0..15 => 0,
+            15..111 => 1 + (i as u8 - 15) / 8,
+            111..114 => 13,
+            _ => 12 - (i as u8 - 114) / 8,
+        };
+        i += 1;
+    }
+    t
+};
+/// Samples per vibrato step; the vibrato counter's top 3 bits are the step \[RE 2015-12-01\].
+const VIBRATO_STEP: u16 = 1024;
+const VIBRATO_PERIOD: u16 = 8 * VIBRATO_STEP;
+
+/// Test register bits \[WIKI\].
+const TEST_NO_ATTENUATION: u8 = 0x01;
+const TEST_LFO_HOLD: u8 = 0x02;
+const TEST_PHASE_HOLD: u8 = 0x04;
+const TEST_LFO_FAST: u8 = 0x08;
+
+/// The phase counters' width.
+const PHASE_MASK: u32 = (1 << 19) - 1;
+/// The range of the modulator's outputs (halved, ones' complement for negative values).
+const MODULATOR_OUT: std::ops::RangeInclusive<i16> = -2043..=2042;
 
 /// CPU cycles per sample in `region`, in 1/65536 cycles.
 pub fn sample_period(region: ConsoleRegion) -> u64 {
@@ -272,252 +324,28 @@ impl OperatorPatch {
     }
 }
 
-/// Where an operator's envelope is.
+/// An envelope's stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Envelope {
-    /// Fading out quickly after a key-on, before the attack.
+pub enum Stage {
+    /// After a key-on: falls to silence before the attack.
     Damp = 0,
     Attack = 1,
+    /// Falls to the sustain level.
     Decay = 2,
-    /// At the sustain level (or below it, for envelopes that are not sustained).
+    /// Holds, or falls at the release rate without a sustained envelope.
     Sustain = 3,
+    /// After a key-off (the carrier only).
     Release = 4,
 }
 
-/// An operator's running state.
+/// One operator's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operator {
-    /// 19-bit phase: a sine period.
+    /// 19 bits; the top 10 are the position in the sine.
     pub phase: u32,
-    /// Envelope attenuation in 0.375 dB steps (0-127).
+    pub stage: Stage,
+    /// The envelope's attenuation, 0-127 in steps of 0.375 dB.
     pub level: u8,
-    pub envelope: Envelope,
-    /// The last two outputs (the modulator feeds them back).
-    pub output: [i16; 2],
-}
-
-impl Operator {
-    const fn new() -> Self {
-        Self { phase: 0, level: EG_MUTE, envelope: Envelope::Release, output: [0; 2] }
-    }
-
-    /// Is the operator silent, with nothing but its phase to change until a register write:
-    /// fully attenuated, in an envelope that cannot lower the attenuation, and with no output
-    /// to feed back?
-    fn is_idle(&self, s: &OperatorSetup) -> bool {
-        self.level == EG_MUTE
-            && self.output == [0, 0]
-            && match self.envelope {
-                Envelope::Damp => false,
-                Envelope::Attack => s.rates[Envelope::Attack as usize].high == 0,
-                // At this level, only sustain level 15 ends the decay (in the next sample).
-                Envelope::Decay => s.sustain_level != 15,
-                Envelope::Sustain | Envelope::Release => true,
-            }
-    }
-
-    /// Advance the phase by `inc`; returns the 10-bit phase that the sample looks up.
-    #[inline]
-    fn step_phase(&mut self, inc: u32, test: u8) -> u32 {
-        if test & TEST_PHASE_RESET != 0 {
-            self.phase = 0;
-        }
-        self.phase = (self.phase + inc) & PHASE_MASK;
-        self.phase >> 9
-    }
-
-    /// Advance the envelope by sample `counter`. Returns whether the damping ended, which for
-    /// a carrier restarts the phases.
-    #[inline]
-    fn step_envelope(&mut self, s: &OperatorSetup, counter: u32) -> bool {
-        let r = s.rates[self.envelope as usize];
-        let steps = &EG_STEPS[usize::from(r.low)];
-        let due = counter & r.mask == 0;
-        if self.envelope == Envelope::Attack {
-            // An attack of a rate below 12 advances in 4 samples in a row each time.
-            if self.level > 0 && r.high > 0 && counter & r.mask & !3 == 0 {
-                let quarter = ((counter & 0x0C) >> 1) as usize;
-                let s = match r.high {
-                    12..=14 => 16 - r.high - steps[quarter],
-                    // Only a change of the rate mid-attack gets here; it goes all the way.
-                    15 => 0,
-                    _ if steps[(counter >> r.shift & 7) as usize] != 0 => 4,
-                    _ => 0,
-                };
-                if r.high == 15 {
-                    self.level = 0;
-                } else if s > 0 {
-                    self.level -= (self.level >> s) + 1;
-                }
-            }
-        } else if r.high > 0 && due && self.level < EG_MUTE {
-            let quarter = ((counter & 0x0C) >> 1) as usize;
-            let step = match r.high {
-                13 => steps[quarter | (counter & 1) as usize],
-                14 => steps[quarter] + 1,
-                15 => 2,
-                _ => steps[(counter >> r.shift & 7) as usize],
-            };
-            self.level = (self.level + step).min(EG_MUTE);
-        }
-        match self.envelope {
-            Envelope::Damp if self.level >= EG_MAX && due => {
-                // At once at level 0 for the fastest attack rate.
-                if s.instant_attack {
-                    self.envelope = Envelope::Decay;
-                    self.level = 0;
-                } else {
-                    self.envelope = Envelope::Attack;
-                }
-                return true;
-            }
-            Envelope::Attack if self.level == 0 => self.envelope = Envelope::Decay,
-            Envelope::Decay if self.level >> 3 == s.sustain_level => self.envelope = Envelope::Sustain,
-            _ => {}
-        }
-        false
-    }
-}
-
-/// An envelope rate as the generator applies it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Rate {
-    /// The rate plus the top 2 bits of the key scale rate, at most 15 (0: the level holds).
-    high: u8,
-    /// The low 2 bits of the key scale rate: which of [`EG_STEPS`].
-    low: u8,
-    /// Rates below 12 (13 out of attacks) advance once in 2^shift samples...
-    shift: u8,
-    /// ...those whose counter has these bits clear.
-    mask: u32,
-}
-
-impl Rate {
-    fn new(rate: u8, rks: u8, attack: bool) -> Self {
-        let (high, low) = if rate == 0 { (0, 0) } else { ((rate + (rks >> 2)).min(15), rks & 3) };
-        let shift = match high {
-            1..12 if attack => 13 - high,
-            _ if attack => 0,
-            _ => 13u8.saturating_sub(high),
-        };
-        Self { high, low, shift, mask: (1 << shift) - 1 }
-    }
-}
-
-/// What an operator's instrument and its channel's registers make of each sample.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct OperatorSetup {
-    /// Phase increment at each step of the vibrato.
-    inc: [u32; 8],
-    /// Total level (modulator) or volume (carrier), plus the key scale level, in 0.375 dB
-    /// steps.
-    attenuation: u32,
-    tremolo: bool,
-    half_sine: bool,
-    sustain_level: u8,
-    /// Damping goes straight to the decay.
-    instant_attack: bool,
-    /// The rate of each [`Envelope`].
-    rates: [Rate; 5],
-}
-
-impl OperatorSetup {
-    /// Operator `op` (0: modulator, 1: carrier) of channel `c` playing instrument bytes `patch`.
-    fn new(c: &Channel, patch: &[u8; 8], op: usize) -> Self {
-        let p = OperatorPatch::decode(patch, op);
-        let key_code = c.block << 1 | (c.fnum >> 8) as u8;
-        let rks = if p.key_scale_rate { key_code } else { key_code >> 2 };
-        let inc = std::array::from_fn(|step| {
-            let pm = if p.vibrato { PM_TABLE[usize::from(c.fnum >> 6)][step] } else { 0 };
-            ((u32::from(c.fnum) * 2).wrapping_add_signed(i32::from(pm)) * p.multiplier) << c.block >> 2
-        });
-        let level = if op == 0 { u32::from(patch[2] & 0x3F) * 2 } else { u32::from(c.volume) * 8 };
-        let release = if op == 1 && c.sustain {
-            5
-        } else if p.sustained {
-            p.release
-        } else {
-            7
-        };
-        let rate = |rate| Rate::new(rate, rks, false);
-        Self {
-            inc,
-            attenuation: level + key_scale_attenuation(p.key_scale_level, c.fnum, c.block),
-            tremolo: p.tremolo,
-            half_sine: p.half_sine,
-            sustain_level: p.sustain_level,
-            instant_attack: (p.attack + (rks >> 2)).min(15) == 15,
-            rates: [
-                rate(DAMP_RATE),
-                Rate::new(p.attack, rks, true),
-                rate(p.decay),
-                rate(if p.sustained { 0 } else { p.release }),
-                rate(release),
-            ],
-        }
-    }
-}
-
-/// What a channel's registers make of each sample.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ChannelSetup {
-    modulator: OperatorSetup,
-    carrier: OperatorSetup,
-    /// Right shift of the sum of the modulator's last two outputs that feeds back (0: none).
-    feedback: u8,
-}
-
-/// What the registers make of each sample, which [`Vrc7Audio`] rebuilds when they change. Not
-/// part of the state: not saved, and not compared.
-#[derive(Clone, Default)]
-struct Setup([ChannelSetup; CHANNELS]);
-
-impl PartialEq for Setup {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for Setup {}
-
-impl std::fmt::Debug for Setup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Setup")
-    }
-}
-
-/// The output of an operator at 10-bit phase `phase` and envelope level `level`, attenuated
-/// by `attenuation` more (0.375 dB steps): ±2 × (0-1021), the negative half one less.
-#[inline]
-fn operator_output(phase: u32, level: u8, attenuation: u32, half_sine: bool) -> i16 {
-    if level > EG_MAX {
-        return 0;
-    }
-    let wave = WAVES[usize::from(half_sine)][(phase & 0x3FF) as usize];
-    let att = (u32::from(level) + attenuation).min(u32::from(EG_MUTE)) << 4;
-    let total = u32::from(wave & 0x7FFF) + att;
-    // At most (4095 + 2032) >> 8 = 23: the shift empties the value rather than overflowing.
-    let value = (u32::from(EXP_LEVELS[(total & 0xFF) as usize]) >> (total >> 8)) as i16;
-    // The chip negates by inverting the bits.
-    let sign = wave as i16 >> 15;
-    (value ^ sign) << 1
-}
-
-/// What the DAC makes of a carrier's output: 9 bits, sign and magnitude.
-#[inline]
-fn dac(output: i16) -> i32 {
-    if output >= 0 { i32::from(output >> 4) } else { -i32::from(!output >> 4) }
-}
-
-/// The attenuation of the key scale level `ksl` (0-3) for an F-number and block, in 0.375 dB
-/// steps.
-#[inline]
-fn key_scale_attenuation(ksl: u8, fnum: u16, block: u8) -> u32 {
-    if ksl == 0 {
-        return 0;
-    }
-    let level = i32::from(KEY_SCALE[usize::from(fnum >> 5)]) - (i32::from(8 - block) << 3);
-    if level <= 0 { 0 } else { (level as u32) << 1 >> (3 - ksl) }
 }
 
 /// A channel's registers and operators.
@@ -529,7 +357,7 @@ pub struct Channel {
     pub block: u8,
     /// $2x bit 4.
     pub key: bool,
-    /// $2x bit 5: key-off releases at rate 5.
+    /// $2x bit 5.
     pub sustain: bool,
     /// $3x bits 4-7 (0: the custom instrument).
     pub instrument: u8,
@@ -537,10 +365,14 @@ pub struct Channel {
     pub volume: u8,
     pub modulator: Operator,
     pub carrier: Operator,
+    /// The modulator's last two outputs, halved (-2043 to 2042): the carrier's modulation and
+    /// the feedback.
+    pub modulator_out: [i16; 2],
 }
 
 impl Channel {
-    const fn new() -> Self {
+    /// Power-on state: registers 0, silent.
+    pub const fn new() -> Self {
         Self {
             fnum: 0,
             block: 0,
@@ -550,12 +382,68 @@ impl Channel {
             volume: 0,
             modulator: Operator::new(),
             carrier: Operator::new(),
+            modulator_out: [0; 2],
         }
     }
 
     /// The note's frequency in Hz at a multiplier of 1.
     pub fn frequency(&self) -> f64 {
         f64::from(self.fnum) * CHIP_HZ / CLOCKS_PER_SAMPLE * f64::from(1u32 << self.block) / f64::from(1u32 << 19)
+    }
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What the registers make of an operator.
+#[derive(Debug, Clone, Copy, Default)]
+struct OperatorSetup {
+    /// Phase increments at the 8 steps of the vibrato.
+    steps: [u32; 8],
+    /// Attenuation by total level or volume, and key scale level, in envelope steps.
+    base: u16,
+    /// 0xFF with tremolo, else 0.
+    tremolo: u8,
+    /// Index in [`SINES`]: 1 for the half-wave rectified sine.
+    wave: u8,
+    /// Rates of the stages, indexed by [`Stage`], with the key scale rate (0-63).
+    rates: [u8; 5],
+    /// What the rates do ([`rate_code`]).
+    codes: [u8; 5],
+    /// The level at which the decay ends, divided by 8.
+    sustain_level: u8,
+}
+
+/// What the registers make of a channel.
+#[derive(Debug, Clone, Copy, Default)]
+struct ChannelSetup {
+    /// Modulator and carrier.
+    ops: [OperatorSetup; 2],
+    /// Feedback: the modulator's last two outputs are summed, shifted right by
+    /// `feedback_shift` (8 - FB) and masked with `feedback_mask` (0 for FB 0).
+    feedback_shift: u8,
+    feedback_mask: i32,
+}
+
+/// The setups of the channels: derived from the registers, rebuilt when they change, not
+/// saved. Equal whatever they hold, as the registers they come from are compared.
+#[derive(Clone, Default)]
+struct Setups([ChannelSetup; CHANNELS]);
+
+impl PartialEq for Setups {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Setups {}
+
+impl fmt::Debug for Setups {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Setups")
     }
 }
 
@@ -571,11 +459,14 @@ pub struct Vrc7Audio {
     pub address: u8,
     /// $E000 bit 6: held in reset.
     pub reset: bool,
-    /// Samples counted by the envelopes.
-    counter: u32,
-    /// Tremolo and vibrato positions in their periods.
-    am_phase: u16,
-    pm_phase: u16,
+    /// The counter that times the envelopes, one step per sample.
+    envelope_counter: u16,
+    /// Samples into the tremolo's cycle (0 to 13439).
+    tremolo: u16,
+    /// Samples into the vibrato's cycle (0 to 8191).
+    vibrato: u16,
+    #[serde(skip)]
+    setups: Setups,
     /// CPU cycle in which the next sample is computed, and its fraction in 1/65536 cycles.
     next_sample: u64,
     next_fraction: u16,
@@ -585,14 +476,181 @@ pub struct Vrc7Audio {
     /// current level, so this is reset to the current output.
     #[serde(skip)]
     last: i32,
-    #[serde(skip)]
-    setup: Setup,
 }
 
 impl Default for Vrc7Audio {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The phase increment at vibrato step `step` \[RE 2015-03-16, 2015-12-01\].
+fn phase_step(fnum: u16, block: u8, multiplier: u32, vibrato: bool, step: usize) -> u32 {
+    // The top 3 bits of the F-number, and half of them.
+    let (f, half) = (i32::from(fnum >> 6), i32::from(fnum >> 7));
+    let v = match step & 7 {
+        _ if !vibrato => 0,
+        1 | 3 => half,
+        2 => f,
+        5 | 7 => -half,
+        6 => -f,
+        _ => 0,
+    };
+    // 2 F + v cannot be negative: |v| <= F / 64.
+    (((2 * i32::from(fnum) + v) as u32 * multiplier) << block) >> 2
+}
+
+/// Key scale level in envelope steps; `ksl` 1-3 for 1.5, 3 and 6 dB per octave.
+fn key_scale_level(ksl: u8, fnum: u16, block: u8) -> u16 {
+    if ksl == 0 {
+        return 0;
+    }
+    // At 6 dB per octave: twice Table III-5, 16 steps per block. Halved and quartered,
+    // rounded down, as measured at 3 and 1.5 dB per octave \[RE 2015-12-16\].
+    let six = 2 * i32::from(KSL_BLOCK_7[usize::from(fnum >> 5)]) - 16 * (7 - i32::from(block));
+    (six.max(0) >> (3 - ksl)) as u16
+}
+
+/// Is pattern bit `i` of rate `rate` set?
+#[inline(always)]
+fn pattern(rate: u8, i: u16) -> bool {
+    RATE_PATTERNS[usize::from(rate & 3)] >> (i & 7) & 1 != 0
+}
+
+/// What `rate` does each sample, in an attack or another stage (see [`STILL`]).
+fn rate_code(rate: u8, attack: bool) -> u8 {
+    match rate {
+        // Rates 60-63 only act as the attack starts.
+        0..=3 => STILL,
+        60.. if attack => STILL,
+        60.. => FASTEST,
+        48.. if attack => FAST,
+        52.. => FAST,
+        // Every 2^(13 - rate / 4) samples, the steps of the pattern [RE 2015-03-20]. Where
+        // a fall at the rate moves once, the attack moves on 4 samples in a row: the
+        // counter's 2 low bits do not count [RE 2017-01-26].
+        _ => 13 - rate / 4,
+    }
+}
+
+impl Operator {
+    /// Silent, as at power-on.
+    const fn new() -> Self {
+        Self { phase: 0, stage: Stage::Release, level: MAX_LEVEL }
+    }
+
+    /// The output for 10-bit phase `phase`, in ones' complement: 12-bit magnitude (0-4084) and
+    /// sign.
+    #[inline(always)]
+    fn output(&self, s: &OperatorSetup, phase: i32, tremolo: u8, test: u8) -> i32 {
+        let attenuation = if test & TEST_NO_ATTENUATION != 0 {
+            0
+        } else if self.level >= SILENT {
+            return 0;
+        } else {
+            (u16::from(self.level) + s.base + u16::from(tremolo & s.tremolo)).min(u16::from(MAX_LEVEL))
+        };
+        let sine = SINES[usize::from(s.wave)][phase as usize & 0x3FF];
+        let x = u32::from(sine & 0x7FFF) + 16 * u32::from(attenuation);
+        let magnitude = (u32::from(POW2[x as usize & 0xFF]) >> (x >> 8)) as i32;
+        // Ones' complement: all bits flipped for a negative sign.
+        magnitude ^ -i32::from(sine >> 15)
+    }
+
+    /// One sample of the envelope: the stage changes its level calls for, then its step if
+    /// the envelope runs. `zeros` are the trailing zero bits of the envelope counter, and of
+    /// all but its lowest 2 bits plus 2.
+    #[inline(always)]
+    fn envelope(&mut self, s: &OperatorSetup, counter: u16, zeros: [u32; 2], runs: bool) {
+        if self.stage == Stage::Damp && self.level >= SILENT {
+            // The attack starts, and the phase with it.
+            self.phase = 0;
+            if s.rates[Stage::Attack as usize] >= 60 {
+                self.level = 0;
+                self.stage = Stage::Decay;
+            } else {
+                self.stage = Stage::Attack;
+            }
+        }
+        if self.stage == Stage::Attack && self.level == 0 {
+            self.stage = Stage::Decay;
+        }
+        // The lowest 3 bits do not count, so that a decay by 2 cannot skip the sustain level
+        // [RE 2015-12-31].
+        if self.stage == Stage::Decay && self.level >> 3 == s.sustain_level {
+            self.stage = Stage::Sustain;
+        }
+        if !runs {
+            return;
+        }
+        let attack = self.stage == Stage::Attack;
+        let (rate, code) = (s.rates[self.stage as usize], s.codes[self.stage as usize]);
+        if code < STILL {
+            if zeros[usize::from(attack)] >= u32::from(code) && pattern(rate, counter >> code) {
+                self.level = if attack {
+                    self.level.saturating_sub((self.level >> 4) + 1)
+                } else {
+                    (self.level + 1).min(MAX_LEVEL)
+                };
+            }
+        } else if code == FAST {
+            // In 16 samples: the pattern's even bits pick quarters with a larger step
+            // [RE 2015-03-20, 2017-01-26]. Where the quarters fall in the counter is not
+            // measured.
+            let quarter = u8::from(pattern(rate, counter >> 1 & 6));
+            self.level = if attack {
+                // x - (x >> n) - 1, n from 4 at rate 48 down to 1.
+                let shift = 16 - rate / 4 - quarter;
+                self.level.saturating_sub((self.level >> shift) + 1)
+            } else {
+                // Rates 52-55 move every other sample, 56-59 every sample.
+                let step = if rate < 56 { quarter | (counter & 1) as u8 } else { 1 + quarter };
+                (self.level + step).min(MAX_LEVEL)
+            };
+        } else if code == FASTEST {
+            self.level = (self.level + 2).min(MAX_LEVEL);
+        }
+    }
+
+    /// Silent until a register write, with every sample leaving the envelope as it is?
+    fn is_frozen(&self, s: &OperatorSetup) -> bool {
+        let still = |stage: Stage| self.level == MAX_LEVEL || s.rates[stage as usize] < 4;
+        self.level >= SILENT
+            && match self.stage {
+                Stage::Damp => false,
+                Stage::Attack => !(4..60).contains(&s.rates[Stage::Attack as usize]),
+                Stage::Decay => self.level >> 3 != s.sustain_level && still(Stage::Decay),
+                stage => still(stage),
+            }
+    }
+}
+
+/// The sum of the phase increments `steps` over `n` samples from vibrato counter `vibrato`,
+/// which moves `speed` per sample.
+fn phase_sum(steps: &[u32; 8], vibrato: u16, speed: u16, n: u64) -> u64 {
+    if speed == 0 {
+        return u64::from(steps[usize::from(vibrato / VIBRATO_STEP)]).wrapping_mul(n);
+    }
+    // Samples per vibrato step, and how many of the first one are left.
+    let per = u64::from(VIBRATO_STEP / speed);
+    let mut run = per - u64::from(vibrato % VIBRATO_STEP) / u64::from(speed);
+    let cycle: u64 = steps.iter().map(|&s| u64::from(s) * per).sum();
+    let mut step = usize::from(vibrato / VIBRATO_STEP);
+    let mut left = n;
+    let mut sum = 0u64;
+    while left > 0 {
+        let k = run.min(left);
+        sum = sum.wrapping_add(u64::from(steps[step & 7]) * k);
+        left -= k;
+        step += 1;
+        run = per;
+        if step & 7 == usize::from(vibrato / VIBRATO_STEP) {
+            // Whole cycles at once.
+            sum = sum.wrapping_add((left / (8 * per)).wrapping_mul(cycle));
+            left %= 8 * per;
+        }
+    }
+    sum
 }
 
 impl Vrc7Audio {
@@ -604,52 +662,29 @@ impl Vrc7Audio {
             test: 0,
             address: 0,
             reset: false,
-            counter: 0,
-            am_phase: 0,
-            pm_phase: 0,
+            envelope_counter: 0,
+            tremolo: 0,
+            vibrato: 0,
+            setups: Setups::default(),
             next_sample: 0,
             next_fraction: 0,
             output: 0,
             last: 0,
-            setup: Setup::default(),
         };
-        a.refresh_all();
+        a.setup_all();
         a
-    }
-
-    /// Rebuild what channel `ch`'s registers make of each sample.
-    fn refresh(&mut self, ch: usize) {
-        let patch = self.patch(ch);
-        let c = &self.channels[ch];
-        self.setup.0[ch] = ChannelSetup {
-            modulator: OperatorSetup::new(c, &patch, 0),
-            carrier: OperatorSetup::new(c, &patch, 1),
-            feedback: match patch[3] & 7 {
-                0 => 0,
-                fb => 9 - fb,
-            },
-        };
-    }
-
-    fn refresh_all(&mut self) {
-        for ch in 0..CHANNELS {
-            self.refresh(ch);
-        }
     }
 
     /// Is the state one that the chip can be in (after deserializing)?
     pub fn is_consistent(&self) -> bool {
-        let operator = |o: &Operator| o.phase <= PHASE_MASK && o.level <= EG_MUTE;
-        self.channels.iter().all(|c| {
-            c.fnum < 0x200
-                && c.block < 8
-                && c.instrument < 16
-                && c.volume < 16
-                && operator(&c.modulator)
-                && operator(&c.carrier)
-        }) && self.am_phase < AM_PERIOD
-            && self.pm_phase < PM_PERIOD
+        self.channels.iter().all(|c| c.fnum < 0x200 && c.block < 8 && c.instrument < 16 && c.volume < 16)
             && self.output.unsigned_abs() <= 255 * CHANNELS as u32
+            && self.channels.iter().all(|c| {
+                [c.modulator, c.carrier].iter().all(|o| o.phase <= PHASE_MASK && o.level <= MAX_LEVEL)
+                    && c.modulator_out.iter().all(|m| MODULATOR_OUT.contains(m))
+            })
+            && self.tremolo < TREMOLO_PERIOD
+            && self.vibrato < VIBRATO_PERIOD
     }
 
     /// The instrument bytes that channel `ch` plays.
@@ -678,104 +713,163 @@ impl Vrc7Audio {
     }
 
     /// Forget the reported output: the APU's synthesis was restarted at the current level
-    /// (save state load). Also rebuilds what the registers make of each sample, which is not
-    /// saved.
+    /// (save state load).
     pub fn resync(&mut self) {
         self.last = self.output;
-        self.refresh_all();
+        self.setup_all();
     }
 
-    /// Count a sample and advance the LFOs; returns the tremolo's attenuation and the
-    /// vibrato's step.
-    fn tick(&mut self) -> (u32, usize) {
-        let test = self.test;
-        self.counter = self.counter.wrapping_add(1);
-        if test & TEST_LFO_RESET != 0 {
-            self.am_phase = 0;
-            self.pm_phase = 0;
-        } else {
-            let (am, pm) = if test & TEST_LFO_FAST != 0 { (64, 1024) } else { (1, 1) };
-            self.am_phase = (self.am_phase + am) % AM_PERIOD;
-            self.pm_phase = (self.pm_phase + pm) % PM_PERIOD;
+    /// Work out what the registers make of channel `ch`.
+    fn setup(&mut self, ch: usize) {
+        let c = &self.channels[ch];
+        let p = self.patch(ch);
+        let feedback = p[3] & 7;
+        let mut setup = ChannelSetup {
+            feedback_shift: 8 - feedback,
+            feedback_mask: if feedback == 0 { 0 } else { -1 },
+            ..ChannelSetup::default()
+        };
+        for (op, s) in setup.ops.iter_mut().enumerate() {
+            let o = OperatorPatch::decode(&p, op);
+            let rks = if o.key_scale_rate { c.block << 1 | (c.fnum >> 8) as u8 } else { c.block >> 1 };
+            let rate = |r: u8| if r == 0 { 0 } else { (4 * r + rks).min(63) };
+            let attenuation = if op == 0 { 2 * u16::from(p[2] & 0x3F) } else { 8 * u16::from(c.volume) };
+            // A sustained envelope holds; the other falls at the release rate.
+            let sustain = if o.sustained { 0 } else { o.release };
+            // [RE 2015-12-31]; [AM] for the channel's sustain bit.
+            let release = if c.sustain {
+                5
+            } else if o.sustained {
+                o.release
+            } else {
+                7
+            };
+            let rates = [rate(12), rate(o.attack), rate(o.decay), rate(sustain), rate(release)];
+            *s = OperatorSetup {
+                steps: std::array::from_fn(|i| phase_step(c.fnum, c.block, o.multiplier, o.vibrato, i)),
+                base: attenuation + key_scale_level(o.key_scale_level, c.fnum, c.block),
+                tremolo: if o.tremolo { 0xFF } else { 0 },
+                wave: u8::from(o.half_sine),
+                rates,
+                codes: std::array::from_fn(|i| rate_code(rates[i], i == Stage::Attack as usize)),
+                sustain_level: o.sustain_level,
+            };
         }
-        (u32::from(AM_TABLE[usize::from(self.am_phase >> 6)]), usize::from(self.pm_phase >> 10))
+        self.setups.0[ch] = setup;
+    }
+
+    fn setup_all(&mut self) {
+        for ch in 0..CHANNELS {
+            self.setup(ch);
+        }
     }
 
     /// Compute one sample; returns the DAC sum.
     fn sample(&mut self) -> i32 {
-        let (am, pm_step) = self.tick();
-        let (test, counter) = (self.test, self.counter);
-        let tremolo = |o: &OperatorSetup| if o.tremolo { am } else { 0 };
-        let level = |o: &Operator| if test & TEST_EG_ZERO != 0 { 0 } else { o.level };
+        // Without the test bits, their checks fold away.
+        if self.test == 0 { self.sample_with::<false>() } else { self.sample_with::<true>() }
+    }
+
+    #[inline(always)]
+    fn sample_with<const TEST: bool>(&mut self) -> i32 {
+        let test = if TEST { self.test } else { 0 };
+        if test & TEST_LFO_HOLD != 0 {
+            self.tremolo = 0;
+            self.vibrato = 0;
+        }
+        let tremolo = TREMOLO[usize::from(self.tremolo / TREMOLO_STEP)];
+        let vibrato = usize::from(self.vibrato / VIBRATO_STEP);
+        let counter = self.envelope_counter;
+        let zeros = [counter.trailing_zeros(), (counter >> 2).trailing_zeros() + 2];
+        let runs = test & TEST_LFO_FAST == 0;
         let mut sum = 0;
-        for (c, s) in self.channels.iter_mut().zip(&self.setup.0) {
-            let (ms, cs) = (&s.modulator, &s.carrier);
-            let m_phase = c.modulator.step_phase(ms.inc[pm_step], test);
-            c.modulator.step_envelope(ms, counter);
-            let c_phase = c.carrier.step_phase(cs.inc[pm_step], test);
-            if c.carrier.step_envelope(cs, counter) {
+        for (c, s) in self.channels.iter_mut().zip(&self.setups.0) {
+            if test & TEST_PHASE_HOLD != 0 {
                 c.modulator.phase = 0;
                 c.carrier.phase = 0;
             }
-
-            let m = &mut c.modulator;
-            let feedback = match s.feedback {
-                0 => 0,
-                shift => (i32::from(m.output[0]) + i32::from(m.output[1])) >> shift,
-            };
-            let phase = (m_phase as i32 + feedback) as u32 & 0x3FF;
-            let modulation = operator_output(phase, level(m), ms.attenuation + tremolo(ms), ms.half_sine);
-            m.output = [modulation, m.output[0]];
-
-            let k = &mut c.carrier;
-            let phase = (c_phase as i32 + i32::from(modulation)) as u32 & 0x3FF;
-            let out = operator_output(phase, level(k), cs.attenuation + tremolo(cs), cs.half_sine);
-            k.output = [out, k.output[0]];
-            sum += dac(out);
+            let [m1, m2] = c.modulator_out.map(i32::from);
+            let carrier = c.carrier.output(&s.ops[1], (c.carrier.phase >> 9) as i32 + 2 * m1, tremolo, test);
+            let feedback = (m1 + m2) >> s.feedback_shift & s.feedback_mask;
+            let modulator =
+                c.modulator.output(&s.ops[0], (c.modulator.phase >> 9) as i32 + feedback, tremolo, test) >> 1;
+            c.modulator_out = [modulator as i16, m1 as i16];
+            // Sign and magnitude on the DAC: the top 8 bits of the magnitude, both zeros 0.
+            let sign = carrier >> 31;
+            sum += ((carrier ^ sign) >> 4 ^ sign) - sign;
+            if test & TEST_PHASE_HOLD == 0 {
+                c.modulator.phase = (c.modulator.phase + s.ops[0].steps[vibrato]) & PHASE_MASK;
+                c.carrier.phase = (c.carrier.phase + s.ops[1].steps[vibrato]) & PHASE_MASK;
+            }
+            c.modulator.envelope(&s.ops[0], counter, zeros, runs);
+            c.carrier.envelope(&s.ops[1], counter, zeros, runs);
+        }
+        if runs {
+            self.envelope_counter = counter.wrapping_add(1);
+        }
+        if test & TEST_LFO_HOLD == 0 {
+            let fast = test & TEST_LFO_FAST != 0;
+            self.tremolo += if fast { TREMOLO_STEP } else { 1 };
+            if self.tremolo >= TREMOLO_PERIOD {
+                self.tremolo -= TREMOLO_PERIOD;
+            }
+            self.vibrato = (self.vibrato + if fast { VIBRATO_STEP } else { 1 }) % VIBRATO_PERIOD;
         }
         sum
     }
 
-    /// Is every operator idle ([`Operator::is_idle`]), with the test bits clear? Then the
-    /// chip stays silent until a register write, and samples only advance the counters and the
-    /// phases.
+    /// Move the envelope counter and the LFOs on by `n` samples.
+    fn advance_timers(&mut self, n: u64) {
+        let test = self.test;
+        if test & TEST_LFO_FAST == 0 {
+            self.envelope_counter = self.envelope_counter.wrapping_add(n as u16);
+        }
+        if test & TEST_LFO_HOLD == 0 {
+            let (t, v) = if test & TEST_LFO_FAST != 0 { (TREMOLO_STEP, VIBRATO_STEP) } else { (1, 1) };
+            let advance = |at: u16, by: u16, period: u16| {
+                ((u64::from(at) + u64::from(by) * (n % u64::from(period))) % u64::from(period)) as u16
+            };
+            self.tremolo = advance(self.tremolo, t, TREMOLO_PERIOD);
+            self.vibrato = advance(self.vibrato, v, VIBRATO_PERIOD);
+        }
+    }
+
+    /// Is the chip silent until a register write, with samples changing nothing that can be
+    /// heard later except in ways [`Self::skip_idle`] can apply at once?
     fn is_idle(&self) -> bool {
-        self.test == 0
-            && self.output == 0
+        self.test & TEST_NO_ATTENUATION == 0
             && self
                 .channels
                 .iter()
-                .zip(&self.setup.0)
-                .all(|(c, s)| c.modulator.is_idle(&s.modulator) && c.carrier.is_idle(&s.carrier))
+                .zip(&self.setups.0)
+                .all(|(c, s)| c.modulator.is_frozen(&s.ops[0]) && c.carrier.is_frozen(&s.ops[1]))
     }
 
     /// What `n` samples of an idle chip do.
     fn skip_idle(&mut self, n: u64) {
-        // How many of the samples see each step of the vibrato, which lasts 1024 samples.
-        let period = u64::from(PM_PERIOD);
-        let mut at_step = [n / period * 1024; 8];
-        let (mut pm, mut left) = (u64::from(self.pm_phase), n % period);
-        while left > 0 {
-            // The next sample advances the vibrato first.
-            let next = (pm + 1) % period;
-            let run = left.min(1024 - (next & 1023));
-            at_step[(next >> 10) as usize] += run;
-            pm = (pm + run) % period;
-            left -= run;
+        let test = self.test;
+        if test & TEST_LFO_HOLD != 0 {
+            self.tremolo = 0;
+            self.vibrato = 0;
         }
-        self.pm_phase = pm as u16;
-        self.am_phase = ((u64::from(self.am_phase) + n) % u64::from(AM_PERIOD)) as u16;
-        // The counter and the phases wrap at powers of two that divide 2^32.
-        self.counter = self.counter.wrapping_add(n as u32);
-        for (c, s) in self.channels.iter_mut().zip(&self.setup.0) {
-            for (o, setup) in [(&mut c.modulator, &s.modulator), (&mut c.carrier, &s.carrier)] {
-                let advance = at_step
-                    .iter()
-                    .zip(setup.inc)
-                    .fold(0u32, |sum, (&k, inc)| sum.wrapping_add((k as u32).wrapping_mul(inc)));
-                o.phase = o.phase.wrapping_add(advance) & PHASE_MASK;
+        let speed = match test & (TEST_LFO_HOLD | TEST_LFO_FAST) {
+            0 => 1,
+            TEST_LFO_FAST => VIBRATO_STEP,
+            _ => 0,
+        };
+        for (c, s) in self.channels.iter_mut().zip(&self.setups.0) {
+            for (o, s) in [&mut c.modulator, &mut c.carrier].into_iter().zip(&s.ops) {
+                o.phase = if test & TEST_PHASE_HOLD != 0 {
+                    0
+                } else {
+                    (u64::from(o.phase).wrapping_add(phase_sum(&s.steps, self.vibrato, speed, n))
+                        & u64::from(PHASE_MASK)) as u32
+                };
             }
+            // A silent modulator puts out +0.
+            c.modulator_out = if n >= 2 { [0, 0] } else { [0, c.modulator_out[0]] };
         }
+        self.advance_timers(n);
     }
 
     /// Process the CPU cycles before `target`.
@@ -808,18 +902,19 @@ impl Vrc7Audio {
     }
 
     /// $E000 bit 6 (the chip must be run up to the write first): while set, the chip is
-    /// silent from the next sample on and its registers are cleared (the vibrato's position
-    /// stays).
+    /// silent from the next sample on and its registers are cleared; the ports ignore writes.
     pub fn set_reset(&mut self, on: bool) {
         self.reset = on;
         if on {
             *self = Self {
-                pm_phase: self.pm_phase,
-                counter: self.counter,
                 next_sample: self.next_sample,
                 next_fraction: self.next_fraction,
                 reset: true,
                 last: self.last,
+                // The reset restarts the tremolo but not the vibrato [WIKI]. The envelope
+                // counter is taken to be kept like the vibrato's.
+                vibrato: self.vibrato,
+                envelope_counter: self.envelope_counter,
                 ..Self::new()
             };
         }
@@ -843,13 +938,13 @@ impl Vrc7Audio {
                 self.custom[reg] = value;
                 for ch in 0..CHANNELS {
                     if self.channels[ch].instrument == 0 {
-                        self.refresh(ch);
+                        self.setup(ch);
                     }
                 }
                 return;
             }
             0x0F => {
-                self.test = value & 0x0F;
+                self.test = value;
                 return;
             }
             0x10..=0x15 => {
@@ -863,10 +958,11 @@ impl Vrc7Audio {
                 c.sustain = value & 0x20 != 0;
                 let key = value & 0x10 != 0;
                 if key && !c.key {
-                    c.modulator.envelope = Envelope::Damp;
-                    c.carrier.envelope = Envelope::Damp;
+                    c.modulator.stage = Stage::Damp;
+                    c.carrier.stage = Stage::Damp;
                 } else if !key && c.key {
-                    c.carrier.envelope = Envelope::Release;
+                    // The modulator goes on as if the key were still down.
+                    c.carrier.stage = Stage::Release;
                 }
                 c.key = key;
             }
@@ -878,7 +974,7 @@ impl Vrc7Audio {
             // $0E (rhythm) and the registers of the YM2413's other channels.
             _ => return,
         }
-        self.refresh(reg & 0x0F);
+        self.setup(reg & 0x0F);
     }
 }
 
@@ -893,129 +989,9 @@ mod tests {
     }
 
     #[test]
-    fn tables() {
-        assert_eq!(AM_TABLE.iter().copied().max(), Some(13));
-        assert_eq!(&AM_TABLE[100..112], &[12, 12, 12, 12, 13, 13, 13, 12, 12, 12, 12, 12]);
-        assert_eq!(&AM_TABLE[200..], &[1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
-        // The OPL2's log-sine ROM starts with these.
-        assert_eq!(LOG_SIN[..4], [2137, 1731, 1543, 1419]);
+    fn sample_period_is_36_cycles_on_ntsc() {
         assert_eq!(sample_period(ConsoleRegion::Ntsc), 36 << 16);
         assert_eq!(sample_period(ConsoleRegion::Pal) >> 16, 33);
-    }
-
-    #[test]
-    fn phase_steps_by_fnum_and_block() {
-        // Wurly: multipliers of 1, no vibrato.
-        let c = Channel { fnum: 0x123, block: 4, ..Channel::new() };
-        let setup = OperatorSetup::new(&c, &PATCHES[2], 0);
-        assert_eq!(setup.inc, [0x123 << 4; 8]);
-        let mut o = Operator::new();
-        o.step_phase(setup.inc[0], 0);
-        assert_eq!(o.phase, 0x123 << 4);
-        // A multiplier of 1/2, and the wrap-around of the 19 bits.
-        let c = Channel { fnum: 0x1FF, block: 7, ..Channel::new() };
-        let setup = OperatorSetup::new(&c, &[0x00, 0x00, 0, 0, 0, 0, 0, 0], 0);
-        o.phase = PHASE_MASK;
-        o.step_phase(setup.inc[0], 0);
-        assert_eq!(o.phase, (PHASE_MASK + (0x1FF << 6)) & PHASE_MASK);
-        // The vibrato: F-number $1FF moves by up to 7 / 1024 in eight steps.
-        let setup = OperatorSetup::new(&c, &[0x41, 0x00, 0, 0, 0, 0, 0, 0], 0);
-        let base = 0x1FF << 7;
-        assert_eq!(setup.inc.map(|i| (i as i32 - base) >> 6), [0, 3, 7, 3, 0, -3, -7, -3]);
-        // A4 at block 4, F-number 290.
-        let c = Channel { fnum: 290, block: 4, ..Channel::new() };
-        assert!((c.frequency() - 440.0).abs() < 1.0, "{}", c.frequency());
-    }
-
-    #[test]
-    fn operator_output_follows_the_sine() {
-        // Full level, no attenuation: the peak at a quarter period.
-        assert_eq!(operator_output(0x100, 0, 0, false), 2 * 2042);
-        assert_eq!(operator_output(0x300, 0, 0, false), !2042i16 << 1);
-        assert_eq!(dac(operator_output(0x100, 0, 0, false)), 255);
-        assert_eq!(dac(operator_output(0x300, 0, 0, false)), -255);
-        // The rectified sine is 0 in the negative half.
-        assert_eq!(operator_output(0x300, 0, 0, true), 0);
-        // 6 dB (16 steps) halves it; silent beyond the last levels.
-        assert_eq!(operator_output(0x100, 16, 0, false), 2 * 1021);
-        assert_eq!(operator_output(0x100, 0, 16, false), 2 * 1021);
-        assert_eq!(operator_output(0x100, EG_MAX + 1, 0, false), 0);
-        // Key scaling: none at block 0, 3 dB per octave (8 steps) at setting 2.
-        assert_eq!(key_scale_attenuation(2, 0x1FF, 0), 0);
-        assert_eq!(key_scale_attenuation(2, 0x1FF, 7) - key_scale_attenuation(2, 0x1FF, 6), 8);
-        assert_eq!(key_scale_attenuation(3, 0x1FF, 7), 2 * key_scale_attenuation(2, 0x1FF, 7));
-    }
-
-    /// Samples until the carrier of channel 0 is in `envelope`.
-    fn samples_until(a: &mut Vrc7Audio, envelope: Envelope, limit: usize) -> Option<usize> {
-        (1..=limit).find(|_| {
-            a.sample();
-            a.channels[0].carrier.envelope == envelope
-        })
-    }
-
-    #[test]
-    fn envelope_goes_through_its_phases() {
-        let mut a = Vrc7Audio::new();
-        // Custom: carrier sustained, attack 10, decay 12, sustain level 2, release 12.
-        for (reg, v) in [(0x01u8, 0x21u8), (0x05, 0xAC), (0x07, 0x2C), (0x30, 0x00), (0x10, 0x80)] {
-            poke(&mut a, reg, v);
-        }
-        poke(&mut a, 0x20, 0x10);
-        assert_eq!(a.channels[0].carrier.envelope, Envelope::Damp);
-        // From silence, damping ends at once.
-        assert_eq!(samples_until(&mut a, Envelope::Attack, 4), Some(2));
-        // Attack 10 takes 42 steps from silence, 4 in every 16 samples.
-        let attack = samples_until(&mut a, Envelope::Decay, 2000).unwrap();
-        assert!((160..=176).contains(&attack), "{attack}");
-        assert_eq!(a.channels[0].carrier.level, 0);
-        // Decay 12 adds a step every 4 samples: 16 steps to sustain level 2.
-        let decay = samples_until(&mut a, Envelope::Sustain, 2000).unwrap();
-        assert!((60..=68).contains(&decay), "{decay}");
-        // Sustained: it holds.
-        for _ in 0..1000 {
-            a.sample();
-        }
-        assert_eq!(a.channels[0].carrier.level, 16);
-        // Key-off: release 12, to silence.
-        poke(&mut a, 0x20, 0x00);
-        let release = samples_until(&mut a, Envelope::Release, 1).unwrap();
-        assert_eq!(release, 1);
-        for _ in 0..(127 - 16) * 4 + 8 {
-            a.sample();
-        }
-        assert_eq!(a.channels[0].carrier.level, EG_MUTE);
-        assert_eq!(a.output, 0);
-        // The modulator never released.
-        assert_ne!(a.channels[0].modulator.envelope, Envelope::Release);
-        // The channel's sustain bit releases at rate 5 instead: far slower.
-        poke(&mut a, 0x20, 0x30);
-        samples_until(&mut a, Envelope::Sustain, 5000).unwrap();
-        poke(&mut a, 0x20, 0x20);
-        for _ in 0..1000 {
-            a.sample();
-        }
-        assert!(a.channels[0].carrier.level < 24, "{}", a.channels[0].carrier.level);
-    }
-
-    #[test]
-    fn key_on_damps_a_sounding_note_and_restarts_the_phases() {
-        let mut a = Vrc7Audio::new();
-        poke(&mut a, 0x30, 0x30); // wurly, loudest
-        poke(&mut a, 0x10, 0xAC);
-        poke(&mut a, 0x20, 0x18);
-        for _ in 0..3000 {
-            a.sample();
-        }
-        assert!(a.channels[0].carrier.level < 40);
-        // Key-off and on again in the same sample: the note fades, then starts over.
-        poke(&mut a, 0x20, 0x08);
-        poke(&mut a, 0x20, 0x18);
-        assert_eq!(a.channels[0].carrier.envelope, Envelope::Damp);
-        let damping = samples_until(&mut a, Envelope::Attack, 2000).unwrap();
-        assert!(damping > 100, "{damping}");
-        assert_eq!(a.channels[0].carrier.phase, 0);
-        assert_eq!(a.channels[0].modulator.phase, 0);
     }
 
     #[test]
@@ -1032,9 +1008,8 @@ mod tests {
         poke(&mut a, 0x10, 0x55);
         assert_eq!(a.channels[0].fnum, 0);
         // Time goes on without samples.
-        let pm = a.pm_phase;
         a.run_until(36 * 3000, &mut apu);
-        assert_eq!((a.output, a.pm_phase, a.next_sample), (0, pm, 36 * 3000));
+        assert_eq!((a.output, a.next_sample), (0, 36 * 3000));
         a.set_reset(false);
         poke(&mut a, 0x10, 0x55);
         assert_eq!(a.channels[0].fnum, 0x55);
@@ -1104,153 +1079,6 @@ mod tests {
         assert!(heard >= 10, "only {heard} of 12 rounds made a sound");
     }
 
-    // ------------------------------------------------------------------ reference
-
-    /// The rate where the envelope is, from the instrument and the channel's sustain bit.
-    fn reference_rate(o: &Operator, p: &OperatorPatch, channel_sustain: bool) -> u8 {
-        match o.envelope {
-            Envelope::Damp => DAMP_RATE,
-            Envelope::Attack => p.attack,
-            Envelope::Decay => p.decay,
-            Envelope::Sustain if p.sustained => 0,
-            Envelope::Sustain => p.release,
-            Envelope::Release if channel_sustain => 5,
-            Envelope::Release if p.sustained => p.release,
-            Envelope::Release => 7,
-        }
-    }
-
-    /// [`Operator::step_envelope`] from the registers.
-    fn reference_envelope(o: &mut Operator, p: &OperatorPatch, rks: u8, counter: u32, channel_sustain: bool) -> bool {
-        let rate = reference_rate(o, p, channel_sustain);
-        let (high, low) = if rate == 0 { (0, 0) } else { ((rate + (rks >> 2)).min(15), usize::from(rks & 3)) };
-        let steps = &EG_STEPS[low];
-        let attack = o.envelope == Envelope::Attack;
-        let shift =
-            if attack { if (1..12).contains(&high) { 13 - high } else { 0 } } else { 13u8.saturating_sub(high) };
-        let mask = (1u32 << shift) - 1;
-        let due = counter & mask == 0;
-        let quarter = ((counter & 0x0C) >> 1) as usize;
-        if attack {
-            if o.level > 0 && high > 0 && counter & mask & !3 == 0 {
-                if high == 15 {
-                    o.level = 0;
-                } else {
-                    let s = match high {
-                        12..=14 => 16 - high - steps[quarter],
-                        _ if steps[(counter >> shift & 7) as usize] != 0 => 4,
-                        _ => 0,
-                    };
-                    if s > 0 {
-                        o.level = o.level.saturating_sub((o.level >> s) + 1);
-                    }
-                }
-            }
-        } else if high > 0 && due {
-            let step = match high {
-                13 => steps[quarter | (counter & 1) as usize],
-                14 => steps[quarter] + 1,
-                15 => 2,
-                _ => steps[(counter >> shift & 7) as usize],
-            };
-            o.level = (o.level + step).min(EG_MUTE);
-        }
-        match o.envelope {
-            Envelope::Damp if o.level >= EG_MAX && due => {
-                if (p.attack + (rks >> 2)).min(15) == 15 {
-                    o.envelope = Envelope::Decay;
-                    o.level = 0;
-                } else {
-                    o.envelope = Envelope::Attack;
-                }
-                return true;
-            }
-            Envelope::Attack if o.level == 0 => o.envelope = Envelope::Decay,
-            Envelope::Decay if o.level >> 3 == p.sustain_level => o.envelope = Envelope::Sustain,
-            _ => {}
-        }
-        false
-    }
-
-    /// [`Vrc7Audio::sample`] from the registers, without the setup that their writes rebuild.
-    fn reference_sample(a: &mut Vrc7Audio) -> i32 {
-        let (am, pm_step) = a.tick();
-        let (test, counter) = (a.test, a.counter);
-        let mut sum = 0;
-        for ch in 0..CHANNELS {
-            let patch = a.patch(ch);
-            let c = &mut a.channels[ch];
-            let (fnum, block) = (c.fnum, c.block);
-            let key_code = block << 1 | (fnum >> 8) as u8;
-            let mut phases = [0; 2];
-            let mut restart = false;
-            for (op, o) in [&mut c.modulator, &mut c.carrier].into_iter().enumerate() {
-                let p = OperatorPatch::decode(&patch, op);
-                let pm = if p.vibrato { PM_TABLE[usize::from(fnum >> 6)][pm_step] } else { 0 };
-                if test & TEST_PHASE_RESET != 0 {
-                    o.phase = 0;
-                }
-                let inc = ((u32::from(fnum) * 2).wrapping_add_signed(i32::from(pm)) * p.multiplier) << block >> 2;
-                o.phase = (o.phase + inc) & PHASE_MASK;
-                phases[op] = o.phase >> 9;
-                let rks = if p.key_scale_rate { key_code } else { key_code >> 2 };
-                restart = reference_envelope(o, &p, rks, counter, op == 1 && c.sustain) && op == 1;
-            }
-            if restart {
-                c.modulator.phase = 0;
-                c.carrier.phase = 0;
-            }
-            let mut modulation = 0;
-            for (op, o) in [&mut c.modulator, &mut c.carrier].into_iter().enumerate() {
-                let p = OperatorPatch::decode(&patch, op);
-                let level = if test & TEST_EG_ZERO != 0 { 0 } else { o.level };
-                let total = if op == 0 { u32::from(patch[2] & 0x3F) * 2 } else { u32::from(c.volume) * 8 };
-                let tremolo = if p.tremolo { am } else { 0 };
-                let attenuation = total + key_scale_attenuation(p.key_scale_level, fnum, block) + tremolo;
-                let offset = match (op, patch[3] & 7) {
-                    (0, 0) => 0,
-                    (0, fb) => (i32::from(o.output[0]) + i32::from(o.output[1])) >> (9 - fb),
-                    _ => i32::from(modulation),
-                };
-                let out = operator_output((phases[op] as i32 + offset) as u32 & 0x3FF, level, attenuation, p.half_sine);
-                o.output = [out, o.output[0]];
-                modulation = out;
-            }
-            sum += dac(modulation);
-        }
-        sum
-    }
-
-    #[test]
-    fn setup_matches_the_registers() {
-        let mut rand = rng(0x5E70_0F07);
-        let (mut fast, mut slow) = (Vrc7Audio::new(), Vrc7Audio::new());
-        let mut heard = 0;
-        for i in 0..200_000 {
-            let (a, b) = (fast.sample(), reference_sample(&mut slow));
-            assert_eq!(a, b, "sample {i}");
-            heard += usize::from(a != 0);
-            if rand().is_multiple_of(16) {
-                let r = rand();
-                let (ch, v) = ((r >> 8) as u8 % 6, (r >> 16) as u8);
-                let (reg, v) = match r % 16 {
-                    0..=2 => (0x30 + ch, v),
-                    3..=6 => (0x20 + ch, v),
-                    7..=9 => (0x10 + ch, v),
-                    10..=13 => ((r >> 12) as u8 & 7, v),
-                    14 if r & 0xF000 == 0 => (0x0F, v),
-                    _ => (0x0F, 0),
-                };
-                poke(&mut fast, reg, v);
-                poke(&mut slow, reg, v);
-            }
-            if i % 1000 == 0 {
-                assert_eq!(fast, slow, "sample {i}");
-            }
-        }
-        assert!(heard > 100_000, "{heard}");
-    }
-
     /// [`Vrc7Audio::run_until`] without skipping the silence.
     fn run_sample_by_sample(a: &mut Vrc7Audio, target: u64, apu: &mut Apu) {
         let period = sample_period(apu.region());
@@ -1274,10 +1102,8 @@ mod tests {
             let (mut fast, mut slow) = (Vrc7Audio::new(), Vrc7Audio::new());
             let mut apu_fast = Apu::new(region, 48_000);
             let mut apu_slow = Apu::new(region, 48_000);
-            // A custom instrument with vibrato on both operators, which fall silent after
-            // key-off: the modulator ignores it, so it must not be sustained and release
-            // quickly. (Most ROM instruments sustain the modulator, which then never falls
-            // silent.)
+            // A custom instrument with vibrato on both operators, neither sustained, with fast
+            // attacks, decays and releases.
             let r = rand();
             let patch = [
                 0x40 | r as u8 & 0x9F,
@@ -1331,5 +1157,431 @@ mod tests {
             assert_eq!(apu_fast.take_samples(), apu_slow.take_samples(), "round {round}: audio differs");
         }
         assert!(idle > 100, "only {idle} silences");
+    }
+
+    // ------------------------------------------------------------------ documented behaviour
+
+    /// Samples per second.
+    const RATE: f64 = CHIP_HZ / CLOCKS_PER_SAMPLE;
+
+    /// A carrier alone: the modulator never attacks (AR 0); the carrier attacks at once, holds
+    /// at full level (sustained, DR 0, SL 0) and releases fast.
+    const SINE: [u8; 8] = [0x20, 0x21, 0x3F, 0x00, 0x00, 0xF0, 0x00, 0x0F];
+
+    /// \[AM\] Table III-7, decay and attack times (0-100%) in ms at rates 4 R + 0, R 1-15, as
+    /// read in \[RE 2015-03-20, 2015-03-27\] (the transcription's 40.07, 865.88, 54.87 and 3.30
+    /// are misreadings).
+    const DECAY_MS: [f64; 15] = [
+        20926.6, 10463.3, 5231.64, 2615.82, 1307.91, 653.95, 326.98, 163.49, 81.74, 40.87, 20.44, 10.22, 5.11, 2.55,
+        1.27,
+    ];
+    const ATTACK_MS: [f64; 14] =
+        [1730.15, 865.08, 432.54, 216.27, 108.13, 54.07, 27.03, 13.52, 6.76, 3.38, 1.69, 0.84, 0.50, 0.28];
+
+    /// A chip with instrument bytes `patch` as the custom instrument, which channel 0 plays at
+    /// full volume.
+    fn chip(patch: [u8; 8]) -> Vrc7Audio {
+        let mut a = Vrc7Audio::new();
+        for (reg, v) in patch.into_iter().enumerate() {
+            poke(&mut a, reg as u8, v);
+        }
+        a
+    }
+
+    /// Key channel 0 on.
+    fn key_on(a: &mut Vrc7Audio, fnum: u16, block: u8) {
+        poke(a, 0x10, fnum as u8);
+        poke(a, 0x20, 0x10 | block << 1 | (fnum >> 8) as u8);
+    }
+
+    fn run(a: &mut Vrc7Audio, n: usize) -> Vec<i32> {
+        (0..n).map(|_| a.sample()).collect()
+    }
+
+    /// The largest output in 2048 samples (a period at F-number 256 in block 0).
+    fn peak(a: &mut Vrc7Audio) -> i32 {
+        run(a, 2048).into_iter().max().unwrap()
+    }
+
+    /// Samples until channel 0's carrier satisfies `done`.
+    fn samples_until(a: &mut Vrc7Audio, done: impl Fn(&Operator) -> bool) -> usize {
+        let mut n = 0;
+        while !done(&a.channels[0].carrier) {
+            a.sample();
+            n += 1;
+            assert!(n < 2_000_000, "never");
+        }
+        n
+    }
+
+    fn ms(samples: usize) -> f64 {
+        samples as f64 / RATE * 1000.0
+    }
+
+    #[test]
+    fn roms_follow_the_formulas_read_off_the_die() {
+        // [DECAP]: round(-log2(sin((x + 0.5) * π / 256 / 2)) * 256) and
+        // round((2^(x / 256) - 1) * 1024), and the ends of its printed tables.
+        for (i, (&logsin, &exp)) in LOGSIN.iter().zip(&EXP).enumerate() {
+            let x = i as f64;
+            let want = -((x + 0.5) * std::f64::consts::PI / 512.0).sin().log2() * 256.0;
+            assert_eq!(logsin, want.round() as u16, "log-sine {i}");
+            assert_eq!(exp, ((2f64.powf(x / 256.0) - 1.0) * 1024.0).round() as u16, "exponent {i}");
+        }
+        assert_eq!((LOGSIN[0], LOGSIN[255], EXP[0], EXP[255]), (2137, 0, 0, 1018));
+    }
+
+    /// The carrier's phase increment per sample once its attack has started.
+    fn carrier_step(multiplier: u8, fnum: u16, block: u8) -> u32 {
+        let mut patch = SINE;
+        patch[1] = 0x20 | multiplier;
+        let mut a = chip(patch);
+        key_on(&mut a, fnum, block);
+        run(&mut a, 4);
+        let before = a.channels[0].carrier.phase;
+        run(&mut a, 1);
+        a.channels[0].carrier.phase.wrapping_sub(before) & PHASE_MASK
+    }
+
+    #[test]
+    fn phase_steps_match_the_measured_periods() {
+        // [RE 2015-03-16]: samples per entry of the sine (a 1024th of a period), and periods.
+        let repeats = |ml, fnum, block| 512.0 / f64::from(carrier_step(ml, fnum, block));
+        let period = |ml, fnum, block| f64::from(1 << 19) / f64::from(carrier_step(ml, fnum, block));
+        assert_eq!(carrier_step(0, 0, 0), 0);
+        assert_eq!(carrier_step(0, 1, 0), 0, "a bit lost");
+        assert_eq!(repeats(0, 2, 0), 512.0);
+        assert_eq!(repeats(0, 3, 0), 512.0, "a bit lost");
+        assert!((repeats(0, 3, 1) - 170.67).abs() < 0.01);
+        assert!((repeats(1, 3, 1) - 85.33).abs() < 0.01);
+        assert_eq!(repeats(1, 8, 1), 32.0);
+        assert_eq!(period(0, 256, 0), 4096.0);
+        assert_eq!(period(1, 256, 7), 16.0);
+        assert!((period(5, 256, 7) - 3.2).abs() < 1e-9);
+        assert_eq!(period(8, 256, 7), 2.0);
+        // 0xEF880 does not fit the counter.
+        assert_eq!(carrier_step(15, 511, 7), 0x6F880);
+    }
+
+    #[test]
+    fn a_440_has_the_documented_frequency() {
+        // [WIKI]: 49716 Hz * F-number / 2^(19 - block).
+        let mut a = chip(SINE);
+        key_on(&mut a, 290, 4);
+        let out = run(&mut a, RATE as usize);
+        let periods = out.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count();
+        assert!(periods.abs_diff(440) <= 1, "{periods} periods in a second");
+    }
+
+    #[test]
+    fn volumes_and_envelope_levels_give_the_measured_amplitudes() {
+        // [RE 2015-03-11, 2015-04-09]: the peak of a sine at volumes 0-15.
+        let volumes = [255, 180, 127, 90, 63, 45, 31, 22, 15, 11, 7, 5, 3, 2, 1, 1];
+        for (volume, want) in volumes.into_iter().enumerate() {
+            let mut a = chip(SINE);
+            poke(&mut a, 0x30, volume as u8);
+            key_on(&mut a, 256, 0);
+            run(&mut a, 8);
+            assert_eq!(peak(&mut a), want, "volume {volume}");
+        }
+        // [RE 2015-03-27, 2016-07-16]: at envelope levels, silent from 124 on.
+        let levels =
+            [(0, 255), (1, 244), (16, 127), (32, 63), (64, 15), (111, 2), (112, 1), (123, 1), (124, 0), (127, 0)];
+        for (level, want) in levels {
+            let mut a = chip(SINE);
+            key_on(&mut a, 256, 0);
+            run(&mut a, 8);
+            a.channels[0].carrier.level = level;
+            assert_eq!(peak(&mut a), want, "level {level}");
+        }
+    }
+
+    #[test]
+    fn the_half_sine_is_silent_in_its_second_half() {
+        // [AM] $03 bit 4, [RE 2015-12-16].
+        let mut a = chip([0x20, 0x21, 0x3F, 0x10, 0x00, 0xF0, 0x00, 0x0F]);
+        key_on(&mut a, 256, 0);
+        // The attack starts and resets the phase.
+        run(&mut a, 1);
+        let out = run(&mut a, 2048);
+        assert_eq!((out[..1024].iter().min(), out[..1024].iter().max()), (Some(&0), Some(&255)));
+        assert!(out[1024..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn key_scale_levels_match_the_manual_and_the_measurements() {
+        // [AM] Table III-5 (3 dB per octave) in block 7 in 0.375 dB steps; [RE 2015-12-16] at
+        // 1.5 and 6 dB per octave.
+        let block_7 = |ksl| (0..16).map(|f| key_scale_level(ksl, f << 5, 7)).collect::<Vec<_>>();
+        assert_eq!(block_7(0), [0; 16]);
+        assert_eq!(block_7(1), [0, 12, 16, 18, 20, 21, 22, 23, 24, 25, 25, 26, 26, 27, 27, 28]);
+        assert_eq!(block_7(2), [0, 24, 32, 37, 40, 43, 45, 47, 48, 50, 51, 52, 53, 54, 55, 56]);
+        assert_eq!(block_7(3), [0, 48, 64, 74, 80, 86, 90, 94, 96, 100, 102, 104, 106, 108, 110, 112]);
+        // 3 dB less per block: in block 1, 0.75 dB at the top bits 9 and 3 dB at 15 [AM].
+        assert_eq!([8, 9, 15].map(|f| key_scale_level(2, f << 5, 1)), [0, 2, 8]);
+        // Measured at 6 dB per octave [RE 2015-12-16].
+        assert_eq!([(13, 4), (1, 5), (9, 3), (2, 4)].map(|(f, b)| key_scale_level(3, f << 5, b)), [60, 16, 36, 16]);
+    }
+
+    #[test]
+    fn decay_and_attack_times_match_the_datasheet() {
+        for r in 1..=15u8 {
+            // Release from level 0 at rate 4 R (sustained, no key scale rate in block 0).
+            let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, 0xF0, 0x00, r]);
+            key_on(&mut a, 256, 0);
+            run(&mut a, 2);
+            poke(&mut a, 0x20, 0x01);
+            let t = ms(samples_until(&mut a, |c| c.level == MAX_LEVEL));
+            // The first step comes up to two periods of the rate early.
+            let slack = ms(1 << (14 - r.min(13))) + DECAY_MS[usize::from(r) - 1] * 0.01;
+            assert!((t - DECAY_MS[usize::from(r) - 1]).abs() <= slack, "release rate {r}: {t} ms");
+        }
+        for r in 1..=14u8 {
+            // An attack from silence.
+            let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, r << 4, 0x00, 0x0F]);
+            key_on(&mut a, 256, 0);
+            let t = ms(samples_until(&mut a, |c| c.level == 0));
+            let slack = ms(1 << (14 - r.min(12))) + ATTACK_MS[usize::from(r) - 1] * 0.02;
+            assert!((t - ATTACK_MS[usize::from(r) - 1]).abs() <= slack, "attack rate {r}: {t} ms");
+        }
+        // Rates 60-63: at once.
+        let mut a = chip(SINE);
+        key_on(&mut a, 256, 0);
+        assert_eq!(samples_until(&mut a, |c| c.level == 0), 1);
+    }
+
+    /// Channel 0's carrier levels, one per sample, until it reaches level 0.
+    fn attack_levels(a: &mut Vrc7Audio) -> Vec<u8> {
+        let mut levels = vec![a.channels[0].carrier.level];
+        while levels.last() != Some(&0) {
+            a.sample();
+            levels.push(a.channels[0].carrier.level);
+            assert!(levels.len() < 1 << 20);
+        }
+        levels
+    }
+
+    #[test]
+    fn attacks_visit_the_measured_levels() {
+        // [RE 2017-01-26]: from silence, x - (x >> 4) - 1, on 4 samples in a row where a decay
+        // at the same rate would move once.
+        let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, 0x70, 0x00, 0x0F]);
+        key_on(&mut a, 256, 0);
+        let levels = attack_levels(&mut a);
+        let mut visited = levels.clone();
+        visited.dedup();
+        let want = [
+            127, 119, 111, 104, 97, 90, 84, 78, 73, 68, 63, 59, 55, 51, 47, 44, 41, 38, 35, 32, 29, 27, 25, 23, 21, 19,
+            17, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        ];
+        assert_eq!(visited, want);
+        // Rate 28: 3 levels for a sample each, then one for 125.
+        let lengths: Vec<usize> = levels.chunk_by(|a, b| a == b).map(<[u8]>::len).collect();
+        let inner = &lengths[1..lengths.len() - 1];
+        assert!(
+            inner.chunks(4).all(|c| c[..c.len().min(3)].iter().all(|&l| l == 1) && c.get(3).is_none_or(|&l| l == 125))
+        );
+        // Rate 48 moves every sample, rate 59 mostly by x - (x >> 1) - 1 (the counter decides
+        // where the quarter of other steps falls).
+        let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, 0xC0, 0x00, 0x0F]);
+        key_on(&mut a, 256, 0);
+        assert_eq!(attack_levels(&mut a), want);
+        let fastest = (0..16).any(|counter| {
+            let mut a = chip([0x20, 0x31, 0x3F, 0x00, 0x00, 0xE0, 0x00, 0x0F]);
+            a.envelope_counter = counter;
+            key_on(&mut a, 0x100, 1);
+            attack_levels(&mut a) == [127, 63, 31, 15, 7, 3, 1, 0]
+        });
+        assert!(fastest);
+    }
+
+    /// How much channel 0's carrier level moves at each sample of a release from level 0 at
+    /// rate `rr` (sustained), until it is silent.
+    fn release_increments(rr: u8, key_scale_rate: bool, fnum: u16, block: u8) -> Vec<u8> {
+        let mut a = chip([0x20, 0x21 | u8::from(key_scale_rate) << 4, 0x3F, 0x00, 0x00, 0xF0, 0x00, rr]);
+        key_on(&mut a, fnum, block);
+        run(&mut a, 2);
+        poke(&mut a, 0x20, block << 1 | (fnum >> 8) as u8);
+        let mut steps = vec![];
+        while a.channels[0].carrier.level < MAX_LEVEL {
+            let before = a.channels[0].carrier.level;
+            a.sample();
+            steps.push(a.channels[0].carrier.level - before);
+        }
+        steps
+    }
+
+    /// Is `seq` `pattern` repeated, starting anywhere in it?
+    fn repeats<T: PartialEq>(seq: &[T], pattern: &[T]) -> bool {
+        (0..pattern.len()).any(|r| seq.iter().enumerate().all(|(i, s)| *s == pattern[(i + r) % pattern.len()]))
+    }
+
+    #[test]
+    fn decays_step_as_measured() {
+        // [RE 2015-03-20]: rate 14 waits 2048, 1024 and 1024 samples between steps.
+        let steps = release_increments(3, false, 0, 4);
+        let at: Vec<usize> = steps.iter().enumerate().filter(|&(_, &s)| s != 0).map(|(i, _)| i).collect();
+        let gaps: Vec<usize> = at.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(repeats(&gaps, &[2048, 1024, 1024]), "{gaps:?}");
+        // [RE 2015-03-20, 2017-01-26]: rates 53, 54 and 57 in 16 samples (1 or 2 levels at a
+        // time); rate 60 by 2 every sample.
+        let cut = |s: Vec<u8>| s[..s.len() - 4].to_vec();
+        let rate_53 = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 1];
+        assert!(repeats(&cut(release_increments(13, true, 0x100, 0)), &rate_53));
+        let rate_54 = [0, 1, 0, 1, 1, 1, 1, 1];
+        assert!(repeats(&cut(release_increments(13, true, 0, 1)), &rate_54));
+        let rate_57 = [2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        assert!(repeats(&cut(release_increments(14, true, 0x100, 0)), &rate_57));
+        assert!(cut(release_increments(15, false, 0, 0)).iter().all(|&s| s == 2));
+    }
+
+    #[test]
+    fn a_key_on_damps_for_10_ms_then_attacks_from_level_124() {
+        // [AM] (the damp takes 10 ms), [RE 2015-12-31] (at rate 12), [RE 2017-01-26] (124).
+        // A note whose release does not move (RR 0).
+        let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, 0x70, 0x00, 0x00]);
+        key_on(&mut a, 256, 0);
+        samples_until(&mut a, |c| c.level == 0);
+        poke(&mut a, 0x20, 0x01);
+        run(&mut a, 1000);
+        assert_eq!(a.channels[0].carrier.level, 0);
+        poke(&mut a, 0x20, 0x11);
+        let t = ms(samples_until(&mut a, |c| c.stage == Stage::Attack));
+        assert!((t - 10.0).abs() < 0.2, "{t} ms");
+        let mut visited = attack_levels(&mut a);
+        visited.dedup();
+        assert_eq!(visited[..5], [124, 116, 108, 101, 94]);
+    }
+
+    #[test]
+    fn sustain_and_release_follow_the_envelope_type_and_the_sustain_bit() {
+        // [AM] Fig. III-1, [RE 2015-12-31]. Sustained: the decay holds at 8 times SL.
+        let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, 0xFF, 0x00, 0x2F]);
+        key_on(&mut a, 256, 0);
+        run(&mut a, 5000);
+        assert_eq!((a.channels[0].carrier.stage, a.channels[0].carrier.level), (Stage::Sustain, 16));
+        // Not sustained: on at the release rate.
+        let mut a = chip([0x20, 0x01, 0x3F, 0x00, 0x00, 0xFF, 0x00, 0x2F]);
+        key_on(&mut a, 256, 0);
+        run(&mut a, 5000);
+        assert_eq!(a.channels[0].carrier.level, MAX_LEVEL);
+        // After a key-off: rate 5 with the channel's sustain bit, RR with a sustained envelope,
+        // 7 without.
+        let release = |carrier: u8, rr: u8, sustain: bool| {
+            let mut a = chip([0x20, carrier, 0x3F, 0x00, 0x00, 0xF0, 0x00, rr]);
+            key_on(&mut a, 256, 0);
+            run(&mut a, 4);
+            assert_eq!(a.channels[0].carrier.level, 0);
+            poke(&mut a, 0x20, if sustain { 0x21 } else { 0x01 });
+            ms(samples_until(&mut a, |c| c.level == MAX_LEVEL))
+        };
+        let near = |t: f64, r: usize| (t - DECAY_MS[r - 1]).abs() <= ms(1 << (14 - r)) + DECAY_MS[r - 1] * 0.01;
+        assert!(near(release(0x01, 0, false), 7));
+        assert!(near(release(0x01, 0, true), 5));
+        assert!(near(release(0x21, 9, false), 9));
+        assert!(near(release(0x21, 9, true), 5));
+        // The modulator goes on as if the key were down.
+        let mut a = chip([0x21, 0x21, 0x00, 0x00, 0xF0, 0xF0, 0x0F, 0x0F]);
+        key_on(&mut a, 256, 0);
+        run(&mut a, 10);
+        poke(&mut a, 0x20, 0x01);
+        run(&mut a, 5000);
+        let c = &a.channels[0];
+        assert_eq!(
+            [(c.modulator.stage, c.modulator.level), (c.carrier.stage, c.carrier.level)],
+            [(Stage::Sustain, 0), (Stage::Release, MAX_LEVEL)]
+        );
+    }
+
+    /// The largest output of each 64 samples, `n` times.
+    fn peaks(a: &mut Vrc7Audio, n: usize) -> Vec<i32> {
+        (0..n).map(|_| run(a, 64).into_iter().max().unwrap()).collect()
+    }
+
+    /// The period of `seq` in elements.
+    fn period(seq: &[i32]) -> usize {
+        (1..seq.len() / 2).find(|&p| seq[p..] == seq[..seq.len() - p]).unwrap()
+    }
+
+    #[test]
+    fn tremolo_has_the_documented_rate_and_depth() {
+        // [AM]: 3.7 Hz; 4.8 dB in the manuals of the related chips.
+        let mut a = chip([0x20, 0xA1, 0x3F, 0x00, 0x00, 0xF0, 0x00, 0x0F]);
+        // Periods of 16 samples.
+        key_on(&mut a, 256, 7);
+        run(&mut a, 8);
+        let p = peaks(&mut a, 3 * 210);
+        let hz = RATE / (64 * period(&p)) as f64;
+        assert!((hz - 3.7).abs() < 0.01, "{hz} Hz");
+        let db = 20.0 * (f64::from(*p.iter().max().unwrap()) / f64::from(*p.iter().min().unwrap())).log10();
+        assert!((db - 4.8).abs() < 0.2, "{db} dB");
+    }
+
+    #[test]
+    fn vibrato_has_the_measured_steps() {
+        // [RE 2015-12-01]: F-number 0x1C0 in block 6 at ML 1 steps by these for 1024 samples
+        // each: 8192 samples (6.07 Hz; [AM] says 6.4 Hz), about 14 cents.
+        let mut a = chip([0x20, 0x61, 0x3F, 0x00, 0x00, 0xF0, 0x00, 0x0F]);
+        key_on(&mut a, 0x1C0, 6);
+        run(&mut a, 4);
+        let steps: Vec<u32> = (0..9 * 1024)
+            .map(|_| {
+                let before = a.channels[0].carrier.phase;
+                a.sample();
+                a.channels[0].carrier.phase.wrapping_sub(before) & PHASE_MASK
+            })
+            .collect();
+        let runs: Vec<(u32, usize)> = steps.chunk_by(|a, b| a == b).map(|r| (r[0], r.len())).collect();
+        let want = [28672, 28768, 28896, 28768, 28672, 28576, 28448, 28576, 28672, 28768];
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), want);
+        assert!(runs[1..8].iter().all(|r| r.1 == 1024));
+        let cents = 1200.0 * (28896.0f64 / 28672.0).log2();
+        assert!((cents - 14.0).abs() < 1.0, "{cents} cents");
+    }
+
+    #[test]
+    fn test_register_bits_do_what_they_did_on_a_vrc7() {
+        // [WIKI]. Bit 0: full volume, whatever the envelope and the volume say (the other
+        // channels, whose phases stand still, add a constant).
+        let mut a = chip(SINE);
+        poke(&mut a, 0x30, 0x0F);
+        key_on(&mut a, 256, 0);
+        run(&mut a, 8);
+        a.channels[0].carrier.level = MAX_LEVEL;
+        assert_eq!(peak(&mut a), 0);
+        poke(&mut a, 0x0F, TEST_NO_ATTENUATION);
+        let out = run(&mut a, 2048);
+        assert_eq!(out.iter().max().unwrap() - out.iter().min().unwrap(), 2 * 255);
+        // Bit 2: the phases stand at 0 (a constant output), the envelope goes on.
+        let mut a = chip([0x20, 0x21, 0x3F, 0x00, 0x00, 0xF8, 0x00, 0xF0]);
+        key_on(&mut a, 256, 0);
+        run(&mut a, 8);
+        poke(&mut a, 0x0F, TEST_PHASE_HOLD);
+        let out = run(&mut a, 1000);
+        assert!(out.iter().all(|&v| v == out[0]) && a.channels[0].carrier.level > 0);
+        // Bit 3: tremolo 64 times as fast (and vibrato 1024 times), envelopes stopped.
+        let mut a = chip([0x20, 0xA1, 0x3F, 0x00, 0x00, 0xF8, 0x00, 0xF0]);
+        key_on(&mut a, 256, 7);
+        run(&mut a, 8);
+        poke(&mut a, 0x0F, TEST_LFO_FAST);
+        let level = a.channels[0].carrier.level;
+        // The output repeats after 1680 samples: 16-sample periods, a 210-sample tremolo.
+        let out = run(&mut a, 3 * 1680);
+        assert_eq!((period(&out), a.channels[0].carrier.level), (1680, level));
+        // Bit 1: tremolo and vibrato held at their start, with no attenuation.
+        poke(&mut a, 0x0F, TEST_LFO_HOLD);
+        a.channels[0].carrier.level = 0;
+        a.channels[0].carrier.stage = Stage::Sustain;
+        assert!(peaks(&mut a, 300).iter().all(|&p| p == 255));
+    }
+
+    #[test]
+    fn reset_restarts_the_tremolo_but_not_the_vibrato() {
+        // [WIKI].
+        let mut a = chip(SINE);
+        run(&mut a, 5000);
+        let vibrato = a.vibrato;
+        a.set_reset(true);
+        assert_eq!((a.tremolo, a.vibrato), (0, vibrato));
     }
 }
