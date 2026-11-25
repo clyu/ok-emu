@@ -66,7 +66,7 @@ impl CpuBus for SimpleBus {
     }
 
     fn peek(&self, addr: u16) -> u8 {
-        // Registers are shown as $FF, matching the Nintendulator log of nestest.
+        // Registers are shown as $FF, matching the nestest.log reference.
         self.mapped(addr).unwrap_or(0xFF)
     }
 }

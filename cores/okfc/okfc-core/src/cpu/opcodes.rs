@@ -154,7 +154,7 @@ pub enum Mnemonic {
 }
 
 impl Mnemonic {
-    /// Mnemonic text as printed by Nintendulator / nestest.log.
+    /// Mnemonic text as printed in nestest.log.
     pub const fn as_str(self) -> &'static str {
         use Mnemonic::*;
         match self {

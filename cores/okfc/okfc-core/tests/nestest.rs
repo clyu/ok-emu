@@ -1,5 +1,5 @@
 //! Runs nestest.nes in automation mode ($C000) and compares every instruction against the
-//! golden Nintendulator log as full text, both on the reference bus and on the full system
+//! golden nestest.log as full text, both on the reference bus and on the full system
 //! (fastmem arena) bus.
 
 use okfc_core::Nes;

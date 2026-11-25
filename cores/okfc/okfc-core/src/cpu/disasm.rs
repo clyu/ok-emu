@@ -1,4 +1,4 @@
-//! 6502 disassembler and Nintendulator/nestest-compatible trace formatter.
+//! 6502 disassembler and nestest-compatible trace formatter.
 
 use std::fmt::Write as _;
 
@@ -76,7 +76,7 @@ impl Decoded {
     }
 
     /// Disassembly annotated with effective addresses and memory contents in the
-    /// Nintendulator style used by nestest.log (e.g. `LDA ($89),Y = 0300 @ 0300 = 89`).
+    /// nestest.log style (e.g. `LDA ($89),Y = 0300 @ 0300 = 89`).
     pub fn annotated_text(&self, cpu: &Cpu, peek: impl Fn(u16) -> u8) -> String {
         let m = self.info.mnemonic;
         let mut s = self.text();

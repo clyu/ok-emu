@@ -1100,7 +1100,7 @@ impl Nes {
 
     /// nestest-format trace line for the next instruction.
     ///
-    /// Register addresses are shown as `$FF`, as in Nintendulator's log: tracing must not
+    /// Register addresses are shown as `$FF`, as in nestest.log: tracing must not
     /// depend on (or disturb) I/O state.
     pub fn trace_line(&mut self) -> String {
         self.bus.sync_ppu();
