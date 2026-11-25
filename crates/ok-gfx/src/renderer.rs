@@ -1270,12 +1270,12 @@ fn pick_device(
             ok && present
         });
         let Some(family) = family else { continue };
-        let score = match props.device_type {
-            vk::PhysicalDeviceType::DISCRETE_GPU => 4,
-            vk::PhysicalDeviceType::INTEGRATED_GPU => 3,
-            vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
-            _ => 1,
-        };
+        // The first GPU that the system lists: Mesa's device selection layer lists the one
+        // the compositor draws with first, unless DRI_PRIME or MESA_VK_DEVICE_SELECT name
+        // another. In a laptop that is the integrated GPU, which drives the screen: a
+        // discrete one would copy every picture to it, and be kept powered for that. A
+        // CPU implementation only when there is nothing else.
+        let score = u32::from(props.device_type != vk::PhysicalDeviceType::CPU);
         if best.is_none_or(|(s, _, _)| score > s) {
             best = Some((score, pdev, family as u32));
         }
