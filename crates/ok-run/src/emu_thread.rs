@@ -201,6 +201,7 @@ impl<M: Machine> EmuThread<M> {
             // Commands. With no frames to run, sleep until one comes, or until the save is
             // due if something is unsaved.
             let idle = self.session.paused || pacing.held || self.session.machine.is_none();
+            self.set_playing(!idle);
             let cmd = if !idle {
                 self.commands.try_recv().ok()
             } else if unsaved {
@@ -303,6 +304,16 @@ impl<M: Machine> EmuThread<M> {
     fn save_battery(&mut self) {
         if let Err(e) = self.session.save_battery() {
             self.shared.notify(format!("battery save failed: {e}"));
+        }
+    }
+
+    /// Start the audio output, or stop it while no frames run: it would only play silence,
+    /// which keeps the system's audio threads waking.
+    fn set_playing(&mut self, on: bool) {
+        if let Some(audio) = &mut self.audio
+            && let Err(e) = audio.set_playing(on)
+        {
+            tracing::warn!("no audio: {e}");
         }
     }
 

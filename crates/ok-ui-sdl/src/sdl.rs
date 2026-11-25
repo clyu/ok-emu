@@ -337,33 +337,51 @@ impl Drop for Gamepad {
     }
 }
 
-/// An f32 playback stream on the default device. SDL audio streams are internally locked, so
-/// this handle can be used from another thread than the window's.
+/// An f32 playback stream on the default device. SDL audio streams are internally locked, and
+/// the device functions may be called from any thread, so this handle can be used from another
+/// thread than the window's.
 #[derive(Debug)]
 pub struct AudioOut {
     stream: *mut SDL_AudioStream,
+    /// The logical device the stream is bound to while it plays.
+    device: Option<SDL_AudioDeviceID>,
+    /// Playing was asked for last, whether or not the device opened.
+    playing: bool,
     sample_rate: u32,
     channels: u32,
 }
 
-// SAFETY: SDL_AudioStream functions are thread-safe (each stream has its own lock).
+// SAFETY: SDL_AudioStream functions are thread-safe (each stream has its own lock), and so are
+// those that open, bind and close devices.
 unsafe impl Send for AudioOut {}
 // SAFETY: as above.
 unsafe impl Sync for AudioOut {}
 
 impl AudioOut {
-    /// Open a stream; SDL's audio must be initialized, as it is while a window exists.
+    /// Open a stream and start playing it; SDL's audio must be initialized, as it is while a
+    /// window exists.
     fn open(sample_rate: u32, channels: u32) -> anyhow::Result<Self> {
-        let spec = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: channels as i32, freq: sample_rate as i32 };
-        // SAFETY: valid spec; no callback (push mode).
-        let stream =
-            unsafe { SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, None, std::ptr::null_mut()) };
+        let spec = Self::spec(sample_rate, channels);
+        // SAFETY: valid specs. Binding the stream to a device sets its output format.
+        let stream = unsafe { SDL_CreateAudioStream(&spec, &spec) };
         if stream.is_null() {
-            anyhow::bail!("SDL_OpenAudioDeviceStream failed: {}", error());
+            anyhow::bail!("SDL_CreateAudioStream failed: {}", error());
         }
-        // SAFETY: valid stream.
-        unsafe { SDL_ResumeAudioStreamDevice(stream) };
-        Ok(Self { stream, sample_rate, channels })
+        let mut out = Self { stream, device: None, playing: false, sample_rate, channels };
+        ok_ui::AudioOut::set_playing(&mut out, true)?;
+        Ok(out)
+    }
+
+    fn spec(sample_rate: u32, channels: u32) -> SDL_AudioSpec {
+        SDL_AudioSpec { format: SDL_AUDIO_F32, channels: channels as i32, freq: sample_rate as i32 }
+    }
+
+    fn close_device(&mut self) {
+        if let Some(device) = self.device.take() {
+            // SAFETY: the logical device was opened by self; closing it unbinds the stream,
+            // and closing the last one on its physical device closes that, ending its thread.
+            unsafe { SDL_CloseAudioDevice(device) };
+        }
     }
 }
 
@@ -373,7 +391,8 @@ impl ok_ui::AudioOut for AudioOut {
     }
 
     fn push(&self, samples: &[f32]) {
-        if samples.is_empty() {
+        // Nothing would take samples from an unbound stream.
+        if samples.is_empty() || self.device.is_none() {
             return;
         }
         // SAFETY: valid stream; the slice is valid for the given byte length.
@@ -395,11 +414,38 @@ impl ok_ui::AudioOut for AudioOut {
         // SAFETY: valid stream.
         unsafe { SDL_ClearAudioStream(self.stream) };
     }
+
+    fn set_playing(&mut self, on: bool) -> anyhow::Result<()> {
+        if on == self.playing {
+            return Ok(());
+        }
+        self.playing = on;
+        if !on {
+            self.close_device();
+            return Ok(());
+        }
+        let spec = Self::spec(self.sample_rate, self.channels);
+        // SAFETY: valid spec, a hint for the format of the physical device if it opens now.
+        // A logical device opened so starts unpaused.
+        let device = unsafe { SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec) };
+        if device == 0 {
+            anyhow::bail!("SDL_OpenAudioDevice failed: {}", error());
+        }
+        self.device = Some(device);
+        // SAFETY: valid device and stream, which no device holds.
+        if !unsafe { SDL_BindAudioStream(device, self.stream) } {
+            let e = error();
+            self.close_device();
+            anyhow::bail!("SDL_BindAudioStream failed: {e}");
+        }
+        Ok(())
+    }
 }
 
 impl Drop for AudioOut {
     fn drop(&mut self) {
-        // SAFETY: the stream (and its device) are owned by self.
+        self.close_device();
+        // SAFETY: the stream is owned by self.
         unsafe { SDL_DestroyAudioStream(self.stream) };
     }
 }

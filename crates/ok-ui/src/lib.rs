@@ -114,6 +114,14 @@ pub trait AudioOut: Send {
 
     /// Drop queued audio.
     fn clear(&self);
+
+    /// Play, or stop playing and let go of the device until asked to play again: an output
+    /// that plays silence still wakes the audio thread of the window system, and a sound
+    /// server, for every period of the device. A stopped output keeps what is queued and drops
+    /// what is pushed. Starting opens the device anew, which may take some milliseconds; when
+    /// that fails, the output drops what is pushed until it is stopped and started again.
+    /// Asking for what it already does does nothing, so a caller may ask before every push.
+    fn set_playing(&mut self, on: bool) -> anyhow::Result<()>;
 }
 
 /// What runs in a window.
