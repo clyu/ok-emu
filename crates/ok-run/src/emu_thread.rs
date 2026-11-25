@@ -3,7 +3,7 @@
 //! publishes finished frames and feeds the audio stream with dynamic rate control.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,8 +143,8 @@ const AUDIO_TARGET_SECS: f64 = 0.05;
 /// Maximum playback-rate adjustment for dynamic rate control.
 const MAX_RATE_ADJUST: f64 = 0.005;
 /// How often changed battery-backed RAM is written to the save file and a recording to its
-/// movie file. Games save the moment they write it, so this bounds what a crash or a killed
-/// process can lose.
+/// movie file, also while no frames run. Games save the moment they write it, so this bounds
+/// what a crash or a killed process can lose.
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct EmuThread<M: Machine> {
@@ -185,27 +185,38 @@ impl<M: Machine> EmuThread<M> {
         self.sync(&mut pacing);
         let mut count = 0u64;
         let mut saved_at = Instant::now();
+        // A frame or a command has run since the last save, which may have changed what it
+        // writes.
+        let mut unsaved = false;
         while self.shared.running.load(Ordering::Relaxed) {
-            if saved_at.elapsed() >= SAVE_INTERVAL {
+            if unsaved && saved_at.elapsed() >= SAVE_INTERVAL {
                 saved_at = Instant::now();
+                unsaved = false;
                 self.save_battery();
                 if let Err(e) = self.session.flush_movie() {
                     self.shared.notify(e.to_string());
                 }
             }
 
-            // Commands.
+            // Commands. With no frames to run, sleep until one comes, or until the save is
+            // due if something is unsaved.
             let idle = self.session.paused || pacing.held || self.session.machine.is_none();
-            let cmd = if idle {
-                match self.commands.recv_timeout(Duration::from_millis(50)) {
+            let cmd = if !idle {
+                self.commands.try_recv().ok()
+            } else if unsaved {
+                match self.commands.recv_timeout((saved_at + SAVE_INTERVAL).saturating_duration_since(Instant::now())) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             } else {
-                self.commands.try_recv().ok()
+                match self.commands.recv() {
+                    Ok(c) => Some(c),
+                    Err(RecvError) => break,
+                }
             };
             if let Some(cmd) = cmd {
+                unsaved = true;
                 if !self.handle(cmd, &mut pacing) {
                     break;
                 }
@@ -218,6 +229,7 @@ impl<M: Machine> EmuThread<M> {
             // One frame.
             self.session.local = *self.shared.input.lock().unwrap();
             let result = self.session.run_frame();
+            unsaved = true;
             self.publish_movie();
             let out = match result {
                 Ok(Outcome::MovieEnd) => {
