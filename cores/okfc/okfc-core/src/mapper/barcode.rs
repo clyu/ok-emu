@@ -5,37 +5,81 @@
 //! while it sees a bar, and 0 without a card in front of it (NESdev wiki, "INES Mapper 157": the
 //! reader "just returns a sequence of light and dark periods").
 //!
-//! The games time the periods themselves: they poll the sensor, four reads per poll, count the
-//! polls of each period until the level changes or 256 polls pass without a change, which ends
-//! the barcode, and then scale the periods to 95 or 67 modules (Dragon Ball Z: Gekitou
-//! Tenkaichi Budoukai, at $EDC2 and $EECA in its last bank). Those are the widths of EAN-13
-//! and EAN-8 barcodes, which the cards carry (GS1 General Specifications, section 5.2):
+//! The cards carry EAN-13 or EAN-8 barcodes (GS1 General Specifications, section 5.2):
 //!
 //! * a start guard (bar, space, bar), the digits of the left half, a centre guard (space, bar,
 //!   space, bar, space), those of the right half and an end guard, each digit 7 modules wide
-//!   in two bars and two spaces;
+//!   in two bars and two spaces, 95 modules in all for EAN-13 and 67 for EAN-8;
 //! * EAN-13 has six digits per half: the first digit of the number has no bars of its own,
 //!   but chooses which of the left digits use the even-parity (G) patterns instead of the
 //!   odd-parity (L) ones; EAN-8 has four per half, all L on the left;
 //! * the last digit is a check digit: weighted 3, 1, 3, ... from the digit before it towards
 //!   the first, the digits add up to a multiple of 10.
 //!
-//! How fast a hand swipes a card is not set: here the card moves by a module every
-//! [`MODULE_CYCLES`] CPU cycles (0.56 ms, 0.6 m/s for the standard 0.33 mm module), at which a
-//! poll of the games (73 cycles) samples every module more than ten times. The card's white
-//! margin before the first bar lasts longer than a frame, so that a game that looks for a
-//! card once per frame finds it before the bars arrive; the margin after the last bar lasts
-//! longer than the 256 polls after which the games take the barcode as complete.
+//! # How the games read a card
+//!
+//! SD Gundam: Gundam Wars (from $E701 in its last bank) and Dragon Ball Z: Gekitou Tenkaichi
+//! Budoukai (from $AD17 in bank 14) time the periods themselves, with the same routine. A poll
+//! ($E820 and $E831, $AE13 and $AE24) is four reads within 34 cycles, ANDed while the game
+//! waits for white and ORed while it waits for a bar, so a new level counts once all four reads
+//! see it; the counting loops ($E7CF, $ADC2) poll every 73 cycles.
+//!
+//! * Once per frame the game polls once ($E701, $AD17). On white it turns off NMI and sound and,
+//!   after some 1,400 cycles, waits for white (at most 256 polls), then for the first bar
+//!   without limit.
+//! * It counts the polls of each bar and space; 256 polls without a change end the barcode,
+//!   whose 59 bars and spaces make EAN-13 and 43 EAN-8.
+//! * It scales the counts to 224 for the widest, corrects a steady change of speed from how
+//!   the first bar and space differ from the last, and sorts the bars, then the spaces, into
+//!   groups of counts within 10 of each other. Neighbouring groups no further apart than half
+//!   the widest gap merge, and the groups are named 1 to 4 modules: four groups are 1-4; three
+//!   are 1-2-3 if their two gaps are about equal, else 1-2-4 or 1-3-4; Gundam Wars also takes
+//!   two groups, the wider within 16 of 2, 3 or 4 times the narrower, where Dragon Ball Z
+//!   refuses the number. The modules must add up to 95 or 67, and the check digit must hold.
+//!
+//! # What they need
+//!
+//! Swipes at 100 to 10,000 cycles per module of some 150 numbers of every mix of bar and space
+//! widths and of the 76 on Gundam Wars' cards, at up to eight phases of the polls against the
+//! module edges, decode as follows in both games:
+//!
+//! * A bar or space of 4 modules must last under 256 polls: at most 4,676 cycles per module.
+//! * Each count comes out about 1.3 polls short (the poll that sees the change is not counted),
+//!   which skews the ratios at speed. Numbers whose bars and spaces have three or four widths
+//!   decode from a few hundred cycles per module (390 at most); Gundam Wars needs 1,530 for
+//!   bars and spaces of widths 1 and 2 only and 1,954 for bars of widths 1 and 4 only.
+//! * Bars or spaces of widths 1, 2 and 4 or 1, 3 and 4 tie in the merging: such numbers, one of
+//!   the 76 cards among them, decode at scattered speeds only.
+//! * The white before the bars must cover the time to the next poll for a card and the
+//!   1,400 cycles after it: 31,400 cycles at the worst phase in both games.
+//! * The white after the bars must last 256 polls: 18,780 cycles at most.
+//!
+//! # The card and the hand
+//!
+//! Gundam Wars' cards (an archived scan at 1,200 dpi) are 85.5 by 59.1 mm, with an EAN-13
+//! barcode centred on each long edge at 0.393 mm per module (GS1 allows 0.264 to 0.66 mm) and
+//! 61 modules of white card on either side. Barcode slot readers are specified for swipes of 3
+//! to 60 in/s (7.6 to 152 cm/s): 9,231 to 461 cycles per module of these cards at the NTSC
+//! Famicom's 1,789,773 Hz, a range that holds the games' 1,954 to 4,676 (36 to 15 cm/s).
+//!
+//! # The model
+//!
+//! The card moves at a steady speed by one module every [`MODULE_CYCLES`], the geometric mean
+//! of the window both games read in, so that a hand may be 1.55 times faster or slower before
+//! either fails. Its white margins are the card's own [`MARGIN_MODULES`], which outlast the
+//! games' needs at any speed in the window. A swipe of an EAN-13 card takes 655,991 cycles,
+//! 22 frames, and one of EAN-8 571,347 cycles, 19 frames.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// CPU cycles in which the card moves by one module past the sensor.
-pub const MODULE_CYCLES: u64 = 1000;
-/// Modules of white margin before the first bar: 33,000 cycles, more than a frame (29,781).
-const LEAD_MODULES: usize = 33;
-/// Modules of white margin after the last bar: 32,000 cycles, more than 256 polls (18,700).
-const TRAIL_MODULES: usize = 32;
+/// CPU cycles in which the card moves by one module past the sensor: 3,023, the geometric mean
+/// of 1,954 and 4,676 (see the module documentation), 1.69 ms or 23 cm/s for the cards' 0.393
+/// mm modules.
+pub const MODULE_CYCLES: u64 = 3023;
+/// Modules of white card before the first bar and after the last, as measured on Gundam Wars'
+/// cards: 184,403 cycles, beyond the 31,400 and 18,780 the games need before and after the bars.
+pub const MARGIN_MODULES: usize = 61;
 
 /// Odd-parity (L) patterns of the digits 0-9, the leftmost module in bit 6; a 1 is a bar.
 /// The right half uses their complements (R), and the even-parity (G) patterns are the R
@@ -166,9 +210,9 @@ fn modules(code: &str) -> Vec<bool> {
         put(!L_PATTERNS[usize::from(d)] & 0x7F, 7);
     }
     put(0b101, 3);
-    let mut out = vec![true; LEAD_MODULES];
+    let mut out = vec![true; MARGIN_MODULES];
     out.extend(bars.iter().map(|&bar| !bar));
-    out.extend(std::iter::repeat_n(true, TRAIL_MODULES));
+    out.extend(std::iter::repeat_n(true, MARGIN_MODULES));
     out
 }
 
@@ -179,8 +223,8 @@ mod tests {
     /// The bars between the margins, as the 1s and 0s of the GS1 tables (1 for a bar).
     fn bars(code: &str) -> String {
         let m = modules(code);
-        assert!(m[..LEAD_MODULES].iter().all(|&w| w) && m[m.len() - TRAIL_MODULES..].iter().all(|&w| w));
-        m[LEAD_MODULES..m.len() - TRAIL_MODULES].iter().map(|&w| if w { '0' } else { '1' }).collect()
+        assert!(m[..MARGIN_MODULES].iter().all(|&w| w) && m[m.len() - MARGIN_MODULES..].iter().all(|&w| w));
+        m[MARGIN_MODULES..m.len() - MARGIN_MODULES].iter().map(|&w| if w { '0' } else { '1' }).collect()
     }
 
     /// Read the digits back from the bars as a scanner does, by the patterns' table.
@@ -258,11 +302,12 @@ mod tests {
         let start = 5000;
         r.swipe("73513537", start).unwrap();
         assert!(!r.output(start - 1));
-        assert!(r.output(start) && r.output(start + LEAD_MODULES as u64 * MODULE_CYCLES - 1), "margin");
-        let first_bar = start + LEAD_MODULES as u64 * MODULE_CYCLES;
+        let margin = MARGIN_MODULES as u64 * MODULE_CYCLES;
+        assert!(r.output(start) && r.output(start + margin - 1), "margin");
+        let first_bar = start + margin;
         assert!(!r.output(first_bar) && !r.output(first_bar + MODULE_CYCLES - 1), "start guard bar");
         assert!(r.output(first_bar + MODULE_CYCLES), "start guard space");
-        let end = start + (LEAD_MODULES + 67 + TRAIL_MODULES) as u64 * MODULE_CYCLES;
+        let end = first_bar + 67 * MODULE_CYCLES + margin;
         assert!(r.output(end - 1) && r.is_reading(end - 1), "margin after the bars");
         assert!(!r.output(end) && !r.is_reading(end), "card gone");
         // Save states keep the swipe.

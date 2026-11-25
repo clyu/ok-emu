@@ -10,6 +10,7 @@ use okfc_core::Nes;
 use okfc_core::arena::Region;
 use okfc_core::cart::{Cartridge, Mirroring};
 use okfc_core::mapper::bandai::Bandai;
+use okfc_core::mapper::barcode::{MARGIN_MODULES, MODULE_CYCLES};
 use okfc_core::mapper::{Mapper, MapperSnapshot};
 
 /// 16 KiB PRG-ROM banks of the test board (128 KiB).
@@ -1040,8 +1041,9 @@ fn barcode_reader_answers_in_bit_3() {
     let swipe = nes.swipe_barcode("7351353").unwrap();
     assert_eq!((swipe.code.as_str(), swipe.start), ("73513537", nes.cycles()));
     // The level of every cycle, as runs of light and dark.
+    let (module, margin) = (MODULE_CYCLES, MARGIN_MODULES as u64);
     let mut runs: Vec<(bool, u64)> = Vec::new();
-    for _ in 0..140_000 {
+    for _ in 0..(2 * margin + 67 + 4) * module {
         let l = light(&mut nes);
         match runs.last_mut() {
             Some((level, n)) if *level == l => *n += 1,
@@ -1049,16 +1051,16 @@ fn barcode_reader_answers_in_bit_3() {
         }
         nes.bus.end_cycle();
     }
-    // The margin, the start guard (bar, space, bar) and the 7 of 73513537 (L: 0111011), a
-    // module being 1000 cycles; a read sees the level at the end of its cycle.
-    let modules: Vec<(bool, u64)> = runs[..7].iter().map(|&(l, n)| (l, n.div_ceil(1000))).collect();
-    assert_eq!(modules, [(true, 33), (false, 1), (true, 1), (false, 1), (true, 1), (false, 3), (true, 1)]);
-    assert_eq!(runs[0].1, 33_000 - 1, "the read in the swipe's first cycle sees its second");
+    // The margin, the start guard (bar, space, bar) and the 7 of 73513537 (L: 0111011), in
+    // modules; a read sees the level at the end of its cycle.
+    let modules: Vec<(bool, u64)> = runs[..7].iter().map(|&(l, n)| (l, n.div_ceil(module))).collect();
+    assert_eq!(modules, [(true, margin), (false, 1), (true, 1), (false, 1), (true, 1), (false, 3), (true, 1)]);
+    assert_eq!(runs[0].1, margin * module - 1, "the read in the swipe's first cycle sees its second");
     // EAN-8: 22 bars and 21 spaces between the margins; then dark, the card gone.
     assert_eq!(runs.len(), 1 + 43 + 1 + 1, "{runs:?}");
     let total: u64 = runs[1..44].iter().map(|r| r.1).sum();
-    assert_eq!(total, 67_000, "67 modules");
-    assert_eq!(runs[44], (true, 32_000));
+    assert_eq!(total, 67 * module, "67 modules");
+    assert_eq!(runs[44], (true, margin * module));
     assert!(!runs[45].0, "dark after the card");
     // Other boards have no reader.
     assert!(console(Board::Lz93d50 { eeprom: true }).swipe_barcode("7351353").is_err());
@@ -1074,7 +1076,8 @@ fn datach_save_states() {
     assert!(m.send_lsb_first(0x10) && m.send_lsb_first(0x99));
     m.stop();
     nes.swipe_barcode("4006381333931").unwrap();
-    for _ in 0..40_000 {
+    // Into the bars, which the levels below then cross.
+    for _ in 0..(MARGIN_MODULES as u64 + 20) * MODULE_CYCLES {
         nes.bus.end_cycle();
     }
     let state = nes.save_state();
@@ -1084,7 +1087,7 @@ fn datach_save_states() {
     assert!(datach.cart_eeprom.is_some());
     assert_eq!(datach.swipe.map(|s| s.code).as_deref(), Some("4006381333931"));
     let levels = |nes: &mut Nes| {
-        (0..100_000)
+        (0..40 * MODULE_CYCLES)
             .map(|_| {
                 nes.bus.end_cycle();
                 nes.bus.read_access(0x6000) & 0x08
@@ -1092,6 +1095,7 @@ fn datach_save_states() {
             .collect::<Vec<_>>()
     };
     let after = levels(&mut nes);
+    assert!(after.contains(&0) && after.contains(&0x08), "bars and spaces");
     write(&mut nes, 0x8008, 0);
     nes.load_battery_ram(&[0; 384]);
     nes.load_state(&state).unwrap();

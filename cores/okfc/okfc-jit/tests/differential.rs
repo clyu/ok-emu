@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
 use okfc_core::input::buttons;
+use okfc_core::mapper::barcode::{MARGIN_MODULES, MODULE_CYCLES};
 use okfc_jit::{Jit, JitConfig, lockstep};
 use proptest::prelude::*;
 
@@ -426,12 +427,19 @@ fn datach_cart(prg: &[u8]) -> Cartridge {
     Cartridge::from_bytes(&img).unwrap()
 }
 
-/// Swipe a card past the Datach's barcode reader before frame 1, and another before frame 5,
-/// while the previous one is still passing.
+/// Frames of white card that a swipe takes to bring its bars to the reader.
+const CARD_LEAD_FRAMES: u64 = MARGIN_MODULES as u64 * MODULE_CYCLES / 29_781 + 1;
+/// The frame of the second swipe: five frames into the bars of the first, which last longer.
+const SECOND_SWIPE: u64 = 1 + CARD_LEAD_FRAMES + 5;
+/// Frames that run the bars of the second card, the shorter one, to their end.
+const CARD_FRAMES: u64 = SECOND_SWIPE + CARD_LEAD_FRAMES + 8;
+
+/// Swipe a card past the Datach's barcode reader before frame 1, and another before frame
+/// [`SECOND_SWIPE`], while the previous one is still passing.
 fn swipe_cards(frame: u64, nes: &mut Nes) {
     let code = match frame {
         1 => "4006381333931",
-        5 => "7351353",
+        SECOND_SWIPE => "7351353",
         _ => return,
     };
     nes.swipe_barcode(code).unwrap();
@@ -1726,7 +1734,8 @@ fn datach_barcode_reads_in_compiled_code() {
         0x99, 0x00, 0x03, 0xC8,           // C032 STA $0300,Y INY
         0x4C, 0x1B, 0xC0,                 // C036 JMP $C01B
         // C039: IRQ handler
-        0x48, 0xE6, 0x11,                 // PHA INC $11
+        0x48, 0xE6, 0x11, 0xD0, 0x02,     // PHA INC $11 BNE
+        0xE6, 0x12,                       // INC $12                   ; the count's high byte
         0x8D, 0x0A, 0x80,                 // STA $800A                 ; acknowledge, go on
         0x68, 0x40,                       // PLA RTI
     ];
@@ -1735,17 +1744,18 @@ fn datach_barcode_reads_in_compiled_code() {
     let end = prg.len();
     prg[end - 6..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x39, 0xC0]);
     let cart = datach_cart(&prg);
-    let s = lockstep_doing(JitConfig::default(), &cart, 10, |_| 0, swipe_cards, "Datach barcode polls");
+    let s = lockstep_doing(JitConfig::default(), &cart, CARD_FRAMES, |_| 0, swipe_cards, "Datach barcode polls");
     assert!(s.dispatches > 1000, "{s:?}");
     // The log saw the bars of both cards: the second cut the first short.
     let mut nes = Nes::new(&cart).unwrap();
-    for frame in 0..10 {
+    for frame in 0..CARD_FRAMES {
         swipe_cards(frame, &mut nes);
         nes.run_frame();
     }
     let logged = (0..256u16).filter(|&i| nes.bus.peek(0x0300 + i) != 0).count();
     assert!(logged >= 60, "{logged} runs logged");
-    assert!(nes.bus.peek(0x11) > 100, "IRQs");
+    let irqs = u16::from(nes.bus.peek(0x12)) << 8 | u16::from(nes.bus.peek(0x11));
+    assert!(irqs > 100, "{irqs} IRQs");
 }
 
 /// The CPU-cycle IRQ of the Namco 163 interrupts compiled code: the handler logs where each

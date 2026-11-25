@@ -1022,7 +1022,7 @@ impl OkfcServer {
     }
 
     #[tool(
-        description = "Swipe a barcode card past the reader of the Bandai Datach (mapper 157). The card reaches the reader when the next frame starts and takes 160,000 CPU cycles (about 5.4 frames) to pass, so the game must be asking for a card then: run frames afterwards. A movie being recorded stores the swipe; one being played stops. get_status shows the card under mapper.barcode once swiped (reading: still passing), and under pending_card until then. Returns the number with its check digit, and the status."
+        description = "Swipe a barcode card past the reader of the Bandai Datach (mapper 157). The card reaches the reader when the next frame starts and takes some 656,000 CPU cycles (22 frames; 19 for EAN-8) to pass, so the game must be asking for a card then: run frames afterwards. A movie being recorded stores the swipe; one being played stops. get_status shows the card under mapper.barcode once swiped (reading: still passing), and under pending_card until then. Returns the number with its check digit, and the status."
     )]
     async fn swipe_barcode(&self, Parameters(p): Parameters<SwipeBarcode>) -> ToolResult {
         self.session(move |s| {
