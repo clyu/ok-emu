@@ -25,10 +25,19 @@ pub const RAM_SIZE: usize = 0x800;
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 /// CPU cycles stolen by a DMC sample fetch.
 const DMC_DMA_STALL: u64 = 4;
-/// Phase of the PPU clock relative to the CPU clock, in master ticks: the PPU sees time
-/// `master - PPU_OFFSET`. With 1 tick, the third PPU dot of a CPU cycle completes just after
-/// the CPU samples its NMI input, which reproduces the hardware's NMI timing and suppression
-/// windows.
+/// Phase of the PPU clock against the CPU clock, in master ticks: the PPU sees time
+/// `master - PPU_OFFSET`, so its dot edges fall 1, 5 and 9 ticks into an NTSC CPU cycle (1, 6
+/// and 11 on Dendy; on PAL, at 3.2 dots per cycle, a tick earlier in each cycle).
+///
+/// On hardware the phase is random at power-on and reset: blargg counted 4 alignments on NTSC
+/// and 8 on PAL (nesdev forum, "CPU - PPU clock alignment"), and his test ROMs assume the NTSC
+/// one with the fewest special cases, in which a read sees a flag change if and only if it
+/// starts at or after the PPU tick that makes it (nesdev wiki, PPU frame timing). The CPU only
+/// tells which edges its reads, writes and interrupt samples meet (see [`SysBus`]): with reads
+/// at tick 5, the tests need an edge on that tick, which leaves 1, 5 or 9 (Dendy, with reads at
+/// 6: 1, 6 or 11). These differ only in where the PPU stands at power-on, by whole dots, which
+/// games' hashes show; the CPU and PPU of an NTSC NES leave reset together (nesdev wiki, PPU
+/// power up state), so the smallest. On PAL any offset is one of its 8 alignments: 1 as well.
 const PPU_OFFSET: u64 = 1;
 
 /// Errors creating a console.
@@ -145,9 +154,35 @@ impl Default for NesConfig {
 /// ([`SysBus::read_access`], [`SysBus::write_access`]) so the JIT can call the slow paths
 /// after advancing the clock in bulk.
 ///
-/// Within a CPU cycle, reads observe the PPU at master offset `cpu_divider/2 - 1` and writes
-/// land at `cpu_divider/2 + 1` (NTSC: +5 and +7 of 12), i.e. after the first PPU dot of the
-/// cycle.
+/// Within a CPU cycle, reads meet the PPU `read_offset` master ticks after its start and writes
+/// `write_offset` ticks after it (NTSC 5 and 8 of 12, PAL 7 and 10 of 16, Dendy 6 and 9 of 15);
+/// the interrupt lines are sampled at its end. Of the PPU's dot edges e1 < e2 < e3 in an NTSC
+/// cycle (see [`PPU_OFFSET`]), ppu_vbl_nmi's 05 to 08, mmc3_test_2's 4-scanline_timing and
+/// cpu_interrupts_v2's 2-nmi_and_brk and 3-nmi_and_irq pass only if reads meet e2 but not e3.
+/// A $2002 read in the cycle whose sample first sees the vblank flag then meets the flag's dot
+/// one dot early, on it or one dot late, as the frame phase moves, which the hardware's
+/// suppression rules tell apart (nesdev wiki, PPU frame timing). 10-even_odd_timing ($2001
+/// writes against the odd-frame skip) passes only if writes meet the same edges. Of the 12^3
+/// combinations of the three offsets on NTSC, against the 69 single test ROMs, the 192 that do
+/// both pass all and no other does; games hash the same with all of them that keep
+/// `PPU_OFFSET` rounded up to whole dots, the PPU's power-on position.
+///
+/// - `read_offset`: the first whole tick at or after M2 rises, when the PPU's /CS asserts and it
+///   holds the value it returns (a read gets the vblank flag as it is when M2's high phase
+///   starts: Visual 2C02, nesdev forum "CPU/PPU timing"). M2 is high for 15/24 of the cycle on
+///   the 2A03G and 19/32 on the 2A07 (nesdev wiki, CPU pinout), so it rises 4.5 ticks into an
+///   NTSC cycle and 6.5 into a PAL one; Dendy's UA6527P, whose duty is undocumented, takes the
+///   same `cpu_divider / 2 - 1`. No phase lets an NTSC read meet e2 earlier than tick 5.
+/// - `write_offset`: 3 ticks after the read. Writes put their data on the bus from the start of
+///   φ2, half the cycle, "and no sooner" (CPU pinout), and NTSC needs them before e3: ticks 6
+///   to 8, all alike. On PAL the edges move a tick per cycle, so each tick counts: nmi_sync's
+///   demo_pal, whose readme gives the pixel of its timed $2001 write on hardware as
+///   `(N*16 - 1444 + extra) / 5` (`extra` random from 0 to 7 at reset, 8 more on alternate
+///   frames), draws those pixels over the 16 values of `PPU_OFFSET`, shifted by whole pixels,
+///   only if writes follow reads by 3 ticks modulo 5 (by 3: one pixel to the right). 3 is the
+///   one distance that both allow; Dendy, like NTSC, allows 2 to 4. (demo_ntsc draws two dots
+///   to the right with every offset that passes the tests: the PPU's own delays for $2001
+///   account for that pixel or two.)
 #[derive(Debug)]
 pub struct SysBus {
     pub arena: Arena,
@@ -848,7 +883,8 @@ impl Nes {
         }
         let region = config.region.unwrap_or_else(|| ConsoleRegion::from_timing(cart.header.timing));
         let timing = region.params();
-        let half = timing.cpu_divider / 2;
+        // Where accesses meet the PPU in a CPU cycle (see `SysBus`).
+        let read_offset = timing.cpu_divider / 2 - 1;
         let mut nes = Self {
             cpu: Cpu::new(),
             bus: SysBus {
@@ -866,8 +902,8 @@ impl Nes {
                 frame_done: false,
                 next_event_cycle: u64::MAX,
                 oam_dma_page: None,
-                read_offset: half - 1,
-                write_offset: half + 1,
+                read_offset,
+                write_offset: read_offset + 3,
                 cart_sha1: cart.sha1,
                 battery_ram,
                 watch: None,

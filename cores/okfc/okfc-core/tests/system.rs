@@ -2,7 +2,9 @@
 
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
+use okfc_core::cpu::CpuBus;
 use okfc_core::savestate::SaveStateError;
+use okfc_core::system::BusWatch;
 
 /// nestest.nes from the third-party test ROM set (see scripts/fetch-test-roms.sh).
 const NESTEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/roms/external/visual/other/nestest.nes");
@@ -79,7 +81,6 @@ fn frames_have_ntsc_length() {
 
 #[test]
 fn rom_is_write_protected_and_ram_is_mirrored() {
-    use okfc_core::cpu::CpuBus;
     let Some(mut nes) = nestest() else { return };
     let before = nes.bus.peek(0xC000);
     nes.bus.write(0xC000, !before);
@@ -158,4 +159,98 @@ fn cold_boot_clears_chr_ram_and_keeps_chr_rom() {
     eprintln!("CHR-RAM checked on mappers {boards:?}, after CHR-ROM on {both:?}");
     assert!(boards.len() > 30, "only {} boards took a CHR-RAM cartridge", boards.len());
     assert_eq!(both, [119], "boards with CHR-ROM and CHR-RAM");
+}
+
+/// A console with NROM whose CPU does not run: the tests drive its bus.
+fn idle_console() -> Nes {
+    Nes::new(&chr_ram_cart(0, 2, 0x2000)).unwrap()
+}
+
+/// Spend cycles reading RAM until `cycle` begins.
+fn idle_until(nes: &mut Nes, cycle: u64) {
+    while nes.cycles() < cycle {
+        nes.bus.read(0x0000);
+    }
+}
+
+/// With NMI enabled in cycle 10 and rendering off, the cycle at whose end the interrupt sample
+/// first sees the NMI output of the `n`th vblank (from 1).
+fn first_nmi_sample(n: usize) -> u64 {
+    let mut nes = idle_console();
+    idle_until(&mut nes, 10);
+    nes.bus.write(0x2000, 0x80);
+    let (mut seen, mut before) = (0, nes.bus.nmi_line());
+    loop {
+        nes.bus.read(0x0000);
+        let now = nes.bus.nmi_line();
+        if now && !before {
+            seen += 1;
+            if seen == n {
+                return nes.cycles() - 1;
+            }
+        }
+        before = now;
+    }
+}
+
+/// Read $2002 in the cycle `delta` cycles from the one at whose end the interrupt sample first
+/// sees the NMI output of the `n`th vblank: whether the read sees the vblank flag, and whether a
+/// sample sees the NMI output of that vblank.
+fn read_status_near_vblank(n: usize, delta: i64) -> (bool, bool) {
+    let first = first_nmi_sample(n);
+    let mut nes = idle_console();
+    idle_until(&mut nes, 10);
+    nes.bus.write(0x2000, 0x80);
+    let mut nmi = false;
+    while nes.cycles() < first.checked_add_signed(delta).unwrap() {
+        nes.bus.read(0x0000);
+        nmi |= nes.cycles() > first - 10 && nes.bus.nmi_line();
+    }
+    let flag = nes.bus.read(0x2002) & 0x80 != 0;
+    for _ in 0..30 {
+        nmi |= nes.bus.nmi_line();
+        nes.bus.read(0x0000);
+    }
+    (flag, nmi)
+}
+
+/// Reads meet the PPU two dots after the interrupt sample before them (see `SysBus`). With
+/// rendering off a frame is 89342 dots, 2 modulo 3, so over three vblanks the read in the cycle
+/// whose sample first sees the vblank flag meets the dot that sets it one dot early, on it and
+/// one dot late. The hardware reads the flag clear and suppresses flag and NMI one dot early,
+/// reads it set and suppresses the NMI on it or one dot late, and behaves normally further away
+/// (nesdev wiki, PPU frame timing). Reads a dot earlier or later fail this, as they fail
+/// ppu_vbl_nmi's 06-suppression.
+#[test]
+fn status_read_near_vblank_suppresses_as_on_hardware() {
+    let mut at = Vec::new();
+    for n in 1..=3 {
+        assert_eq!(read_status_near_vblank(n, -1), (false, true), "vblank {n}, read one cycle early");
+        at.push(read_status_near_vblank(n, 0));
+        assert_eq!(read_status_near_vblank(n, 1), (true, true), "vblank {n}, read one cycle late");
+    }
+    at.sort();
+    assert_eq!(at, [(false, false), (true, false), (true, false)], "reads in the cycle of the first sample");
+}
+
+/// Writes meet the PPU in the same dot of their CPU cycle as reads (see `SysBus`); with any
+/// other, ppu_vbl_nmi's 10-even_odd_timing fails.
+#[test]
+fn reads_and_writes_meet_the_ppu_in_the_same_dot_of_a_cycle() {
+    let mut nes = idle_console();
+    let mut watch = BusWatch::default();
+    watch.add(0x2002, 0x2002, true, false);
+    watch.add(0x2006, 0x2006, false, true);
+    nes.set_watch(Some(watch));
+    let dot = |nes: &Nes| {
+        let p = nes.bus.watch.as_ref().unwrap().hit.unwrap().ppu;
+        (p.frame, u64::from(p.scanline) * 341 + u64::from(p.dot))
+    };
+    for cycle in 100..103 {
+        idle_until(&mut nes, cycle);
+        nes.bus.read(0x2002);
+        let (frame, read) = dot(&nes);
+        nes.bus.write(0x2006, 0x00);
+        assert_eq!(dot(&nes), (frame, read + 3), "read in cycle {cycle}, write in the next");
+    }
 }
