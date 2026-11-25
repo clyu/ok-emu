@@ -12,6 +12,8 @@
 //! [`App::update`] from its own timer, also while a menu or a dialog of its own is open.
 
 use std::ffi::c_char;
+use std::sync::Arc;
+use std::time::Instant;
 
 pub use ash::vk;
 
@@ -65,6 +67,36 @@ pub trait Window {
     /// Open an audio output on the default device, for interleaved samples of `channels`
     /// channels.
     fn open_audio(&self, sample_rate: u32, channels: u32) -> anyhow::Result<Box<dyn AudioOut>>;
+
+    /// What wakes the loop of this window from other threads.
+    fn waker(&self) -> Waker;
+}
+
+/// Makes the backend's loop call [`App::update`] soon. It may be called from any thread, also
+/// after the window closed, when it does nothing; the wakes that come before the loop runs
+/// again count as one.
+///
+/// The loop sleeps while the app has nothing new to show (see [`Flow::Wait`]), so a thread
+/// that changes what the app shows wakes it. A backend may read gamepads only when its loop
+/// wakes, as they cannot wake it (SDL on Linux reads them so): an app that needs their state
+/// at a moment wakes the loop shortly before.
+#[derive(Clone)]
+pub struct Waker(Arc<dyn Fn() + Send + Sync>);
+
+impl Waker {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wake))
+    }
+
+    pub fn wake(&self) {
+        (self.0)();
+    }
+}
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waker")
+    }
 }
 
 /// An audio output that samples are pushed into. Other threads than the window's may use it.
@@ -89,8 +121,8 @@ pub trait App {
     /// An event of the window or of an input device.
     fn event(&mut self, window: &dyn Window, event: Event);
 
-    /// Called after the events that were waiting, again and again: draw if there is
-    /// something new to show.
+    /// Called after the events that were waiting, each time the loop goes round: draw if
+    /// there is something new to show.
     fn update(&mut self, window: &dyn Window) -> anyhow::Result<Flow>;
 }
 
@@ -99,8 +131,10 @@ pub trait App {
 pub enum Flow {
     /// Go on at once: the app drew, which may have waited for the display.
     Continue,
-    /// The app had nothing to draw: the backend may wait a moment (a millisecond) for events.
-    Idle,
+    /// The app has nothing new to show until an event, a [`Waker::wake`] or the instant, if
+    /// there is one (when what it shows changes by itself): the backend sleeps until the
+    /// first of them.
+    Wait(Option<Instant>),
     /// Close the window.
     Exit,
 }

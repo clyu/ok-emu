@@ -99,7 +99,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 }
             };
 
-            let shared = Shared::new();
+            let shared = Shared::with_waker(window.waker());
             let (tx, emu) = emu_thread::spawn(session, audio, &shared, opts.exit_after)?;
             if let Some(transport) = opts.mcp {
                 let handle = emu_thread::mcp_handle(&tx);
@@ -126,8 +126,11 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 seq: 0,
                 redraw: Cell::new(true),
                 quit: false,
+                title: String::new(),
                 title_at: Instant::now(),
                 frames_at_title: 0,
+                fps: None,
+                shown: TitleState::default(),
             }))
         }),
     )
@@ -151,9 +154,30 @@ struct WindowApp<C: Console> {
     redraw: Cell<bool>,
     /// The user asked to close the window.
     quit: bool,
+    /// The window's title, and when the speed in it was measured.
+    title: String,
     title_at: Instant,
     frames_at_title: u64,
+    /// None until measured.
+    fps: Option<f64>,
+    shown: TitleState,
 }
+
+/// What the title shows besides the speed and the frame of a movie.
+#[derive(Debug, Default, PartialEq)]
+struct TitleState {
+    /// ROM and engine.
+    rom: String,
+    paused: bool,
+    movie: Option<MovieMode>,
+    /// A message and when it came, until it goes.
+    message: Option<(String, Instant)>,
+}
+
+/// How often the title shows the speed and the frame of a movie anew while the game runs.
+const TITLE_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a message stays in the title.
+const MESSAGE_TIME: Duration = Duration::from_secs(3);
 
 impl<C: Console> WindowApp<C> {
     fn send(&self, command: Command<C::Machine>) {
@@ -199,6 +223,60 @@ impl<C: Console> WindowApp<C> {
             None => Ok(()),
         }
     }
+
+    /// Show the ROM, the engine, the emulation speed or that the game is paused, the movie and
+    /// a message in the title. Returns when the message goes.
+    fn show_title(&mut self, window: &dyn Window) -> Option<Instant> {
+        let shared = &self.shared;
+        let now = Instant::now();
+        let movie = *shared.movie.lock().unwrap();
+        let state = TitleState {
+            rom: shared.title.lock().unwrap().clone(),
+            paused: shared.paused.load(Ordering::Relaxed),
+            movie: movie.map(|m| m.mode),
+            message: shared.message.lock().unwrap().clone().filter(|(_, at)| now < *at + MESSAGE_TIME),
+        };
+        let message_ends = state.message.as_ref().map(|(_, at)| *at + MESSAGE_TIME);
+        // The speed and the movie's frame change with every frame, which wakes the window:
+        // every half second is enough. What else changes shows at once, as the window may not
+        // wake again until there is something else to show.
+        let due = now >= self.title_at + TITLE_INTERVAL;
+        if !due && state == self.shown {
+            return message_ends;
+        }
+        let frames = self.shared.frames.load(Ordering::Relaxed);
+        if state.paused || self.shown.paused {
+            // The count starts again when the game goes on.
+            (self.title_at, self.frames_at_title) = (now, frames);
+        } else if due {
+            self.fps = Some((frames - self.frames_at_title) as f64 / (now - self.title_at).as_secs_f64());
+            (self.title_at, self.frames_at_title) = (now, frames);
+        }
+        let mut title = format!("ok-emu - {}", state.rom);
+        if let Some(fps) = self.fps
+            && !state.paused
+        {
+            title.push_str(&format!(" - {fps:.1} fps"));
+        }
+        match movie {
+            Some(m) if m.mode == MovieMode::Recording => title.push_str(&format!(" - REC {}", m.frames)),
+            Some(m) => title.push_str(&format!(" - REPLAY {}/{}", m.frame, m.frames)),
+            None => {}
+        }
+        if state.paused {
+            title.push_str(" - paused");
+        }
+        if let Some((msg, _)) = &state.message {
+            title.push_str(" - ");
+            title.push_str(msg);
+        }
+        self.shown = state;
+        if title != self.title {
+            window.set_title(&title);
+            self.title = title;
+        }
+        message_ends
+    }
 }
 
 impl<C: Console> App for WindowApp<C> {
@@ -233,7 +311,8 @@ impl<C: Console> App for WindowApp<C> {
                 self.redraw.set(true);
             }
         }
-        let flow = if self.redraw.get() {
+        let drew = self.redraw.get();
+        if drew {
             let (w, h) = self.size;
             let picture = if self.ui.overlay() {
                 self.overlaid.clear();
@@ -249,36 +328,12 @@ impl<C: Console> App for WindowApp<C> {
                 self.present_mode = self.renderer.present_mode();
                 self.send(Command::Display(display_info(&self.renderer)));
             }
-            Flow::Continue
-        } else {
-            Flow::Idle
-        };
-
-        // Title: ROM, engine, emulation speed, status messages.
-        if self.title_at.elapsed() >= Duration::from_millis(500) {
-            let shared = &self.shared;
-            let frames = shared.frames.load(Ordering::Relaxed);
-            let fps = (frames - self.frames_at_title) as f64 / self.title_at.elapsed().as_secs_f64();
-            self.frames_at_title = frames;
-            self.title_at = Instant::now();
-            let mut title = format!("ok-emu - {} - {fps:.1} fps", shared.title.lock().unwrap());
-            match *shared.movie.lock().unwrap() {
-                Some(m) if m.mode == MovieMode::Recording => title.push_str(&format!(" - REC {}", m.frames)),
-                Some(m) => title.push_str(&format!(" - REPLAY {}/{}", m.frame, m.frames)),
-                None => {}
-            }
-            if shared.paused.load(Ordering::Relaxed) {
-                title.push_str(" - paused");
-            }
-            if let Some((msg, at)) = shared.message.lock().unwrap().as_ref()
-                && at.elapsed() < Duration::from_secs(3)
-            {
-                title.push_str(" - ");
-                title.push_str(msg);
-            }
-            window.set_title(&title);
         }
-        Ok(flow)
+        let message_ends = self.show_title(window);
+        // Nothing new to show until an event, the emulation thread wakes the window (with a
+        // frame, for the gamepads before a frame, or with what else it shows), or the message
+        // in the title goes.
+        Ok(if drew { Flow::Continue } else { Flow::Wait(message_ends) })
     }
 }
 

@@ -9,7 +9,6 @@ mod gamepad_db;
 mod sdl;
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use ok_ui::{Backend, Event, Flow, Key, KeyEvent, PadAxis, PadButton, PadEvent, Start, Window as _, WindowOptions};
 use sdl3_sys::events::*;
@@ -55,15 +54,22 @@ impl Backend for SdlBackend {
         let mut app = start(&window)?;
         let mut pads: Vec<Gamepad> = Vec::new();
         let mut gamepad_db = GamepadDb::new(&self.config_dir);
+        // The event that ended a wait.
+        let mut woken = None;
         loop {
-            while let Some(ev) = sdl.poll_event() {
+            // The gamepads are read here only (see `Sdl::init`).
+            sdl.update_joysticks();
+            while let Some(ev) = woken.take().or_else(|| sdl.poll_event()) {
+                if sdl.is_wake(&ev) {
+                    continue;
+                }
                 if let Some(event) = translate(&ev, &mut pads, &mut gamepad_db) {
                     app.event(&window, event);
                 }
             }
             match app.update(&window)? {
                 Flow::Continue => {}
-                Flow::Idle => std::thread::sleep(Duration::from_millis(1)),
+                Flow::Wait(until) => woken = sdl.wait_event(until),
                 Flow::Exit => break,
             }
         }

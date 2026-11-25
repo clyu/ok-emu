@@ -1,15 +1,21 @@
 //! Thin safe wrapper over the parts of SDL3 the backend uses: initialization, one window,
 //! events, gamepads, an audio output stream and Vulkan surface creation.
 //!
-//! All functions except the audio stream methods must be called on the main thread.
+//! All functions except the audio stream methods and the waker must be called on the main
+//! thread.
 
 use std::ffi::{CStr, CString, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ash::vk;
 use sdl3_sys::audio::*;
 use sdl3_sys::clipboard::SDL_GetClipboardText;
 use sdl3_sys::error::SDL_GetError;
-use sdl3_sys::events::{SDL_Event, SDL_PollEvent};
+use sdl3_sys::events::{
+    SDL_Event, SDL_PollEvent, SDL_PushEvent, SDL_RegisterEvents, SDL_UserEvent, SDL_WaitEvent, SDL_WaitEventTimeout,
+};
 use sdl3_sys::gamepad::{
     SDL_AddGamepadMapping, SDL_CloseGamepad, SDL_Gamepad, SDL_GetGamepadMappingForGUID, SDL_GetGamepadMappingForID,
     SDL_GetGamepadName, SDL_OpenGamepad,
@@ -17,7 +23,7 @@ use sdl3_sys::gamepad::{
 use sdl3_sys::guid::SDL_GUID;
 use sdl3_sys::hints::{SDL_GetHint, SDL_SetHint};
 use sdl3_sys::init::*;
-use sdl3_sys::joystick::{SDL_GetJoystickGUIDForID, SDL_GetJoystickNameForID, SDL_JoystickID};
+use sdl3_sys::joystick::{SDL_GetJoystickGUIDForID, SDL_GetJoystickNameForID, SDL_JoystickID, SDL_UpdateJoysticks};
 use sdl3_sys::platform::SDL_GetPlatform;
 use sdl3_sys::stdinc::SDL_free;
 use sdl3_sys::video::*;
@@ -43,6 +49,7 @@ pub fn error() -> String {
 /// Initialized SDL subsystems; `SDL_Quit` on drop.
 #[derive(Debug)]
 pub struct Sdl {
+    wake: Arc<Wake>,
     _not_send: std::marker::PhantomData<*const ()>,
 }
 
@@ -57,6 +64,10 @@ impl Sdl {
                 SDL_SetHint(sdl3_sys::hints::SDL_HINT_VIDEO_DRIVER, c"wayland,x11".as_ptr());
             }
             SDL_SetHint(sdl3_sys::hints::SDL_HINT_APP_ID, c"ok-emu".as_ptr());
+            // SDL reads the gamepads, which nothing tells of a change, as it waits for events:
+            // with one open it would wake every millisecond. They are read when the loop
+            // wakes instead (see `update_joysticks`).
+            SDL_SetHint(sdl3_sys::hints::SDL_HINT_AUTO_UPDATE_JOYSTICKS, c"0".as_ptr());
             if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS) {
                 anyhow::bail!("SDL_Init (video) failed: {}", error());
             }
@@ -65,7 +76,13 @@ impl Sdl {
                 tracing::warn!("SDL audio unavailable: {}", error());
             }
         }
-        Ok(Self { _not_send: std::marker::PhantomData })
+        // SAFETY: SDL is initialized.
+        let event = unsafe { SDL_RegisterEvents(1) };
+        if event == 0 {
+            anyhow::bail!("SDL_RegisterEvents failed: {}", error());
+        }
+        let wake = Arc::new(Wake { event, pending: AtomicBool::new(false), open: Mutex::new(true) });
+        Ok(Self { wake, _not_send: std::marker::PhantomData })
     }
 
     /// Name of the active video driver (e.g. "wayland").
@@ -81,12 +98,73 @@ impl Sdl {
         // SAFETY: SDL_PollEvent fully initializes the event when it returns true.
         unsafe { SDL_PollEvent(ev.as_mut_ptr()).then(|| ev.assume_init()) }
     }
+
+    /// Wait for the next event, until `until` if given (`None` then if none came).
+    pub fn wait_event(&self, until: Option<Instant>) -> Option<SDL_Event> {
+        let mut ev = std::mem::MaybeUninit::<SDL_Event>::uninit();
+        // SAFETY: both fully initialize the event when they return true.
+        unsafe {
+            let got = match until {
+                None => SDL_WaitEvent(ev.as_mut_ptr()),
+                Some(until) => {
+                    // Rounded up: waking before `until` would only wait again.
+                    let nanos = until.saturating_duration_since(Instant::now()).as_nanos();
+                    let millis = i32::try_from(nanos.div_ceil(1_000_000)).unwrap_or(i32::MAX);
+                    SDL_WaitEventTimeout(ev.as_mut_ptr(), millis)
+                }
+            };
+            got.then(|| ev.assume_init())
+        }
+    }
+
+    /// Read the gamepads, queueing events for what changed.
+    pub fn update_joysticks(&self) {
+        // SAFETY: SDL is initialized.
+        unsafe { SDL_UpdateJoysticks() };
+    }
+
+    /// Whether `ev` is the event of a [`Wake`]; the next wake then sends one again.
+    pub fn is_wake(&self, ev: &SDL_Event) -> bool {
+        // SAFETY: every SDL_Event variant starts with the 32-bit event type.
+        let ours = unsafe { ev.r#type } == self.wake.event;
+        if ours {
+            self.wake.pending.swap(false, Ordering::AcqRel);
+        }
+        ours
+    }
 }
 
 impl Drop for Sdl {
     fn drop(&mut self) {
+        *self.wake.open.lock().unwrap() = false;
         // SAFETY: all SDL objects owned by the backend and the app are dropped before `Sdl`.
         unsafe { SDL_Quit() };
+    }
+}
+
+/// Ends [`Sdl::wait_event`] from another thread with an event of its own type.
+#[derive(Debug)]
+struct Wake {
+    event: u32,
+    /// An event of this wake is queued and not taken yet (see [`Sdl::is_wake`]): what has
+    /// changed before is seen when it is.
+    pending: AtomicBool,
+    /// SDL has not shut down.
+    open: Mutex<bool>,
+}
+
+impl Wake {
+    fn wake(&self) {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let open = self.open.lock().unwrap();
+        let mut ev = SDL_Event { user: SDL_UserEvent { r#type: self.event, ..Default::default() } };
+        // SAFETY: SDL is initialized while `open` holds; SDL_PushEvent may be called from any
+        // thread, and it ends a wait on the main thread.
+        if !*open || !unsafe { SDL_PushEvent(&mut ev) } {
+            self.pending.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -94,10 +172,11 @@ impl Drop for Sdl {
 #[derive(Debug)]
 pub struct Window {
     raw: *mut SDL_Window,
+    wake: Arc<Wake>,
 }
 
 impl Window {
-    pub fn new(_sdl: &Sdl, title: &str, width: u32, height: u32) -> anyhow::Result<Self> {
+    pub fn new(sdl: &Sdl, title: &str, width: u32, height: u32) -> anyhow::Result<Self> {
         let title = CString::new(title)?;
         let flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
         // SAFETY: valid title string; SDL is initialized.
@@ -105,7 +184,7 @@ impl Window {
         if raw.is_null() {
             anyhow::bail!("SDL_CreateWindow failed: {}", error());
         }
-        Ok(Self { raw })
+        Ok(Self { raw, wake: sdl.wake.clone() })
     }
 }
 
@@ -159,6 +238,11 @@ impl ok_ui::Window for Window {
 
     fn open_audio(&self, sample_rate: u32, channels: u32) -> anyhow::Result<Box<dyn ok_ui::AudioOut>> {
         Ok(Box::new(AudioOut::open(sample_rate, channels)?))
+    }
+
+    fn waker(&self) -> ok_ui::Waker {
+        let wake = self.wake.clone();
+        ok_ui::Waker::new(move || wake.wake())
     }
 }
 

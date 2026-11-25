@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ok_api::Machine;
-use ok_ui::AudioOut;
+use ok_ui::{AudioOut, Waker};
 
 use crate::movie::{MovieMode, MovieStatus};
 use crate::session::{DisplayInfo, Outcome, Session};
@@ -67,7 +67,8 @@ pub struct FrameSlot {
     pub height: u32,
 }
 
-/// State shared between the UI and the emulation thread.
+/// State shared between the UI and the emulation thread. The emulation thread wakes the
+/// window ([`Shared::wake`]) when it changes what the window shows.
 #[derive(Debug)]
 pub struct Shared<M: Machine> {
     /// What the local controllers hold.
@@ -85,10 +86,22 @@ pub struct Shared<M: Machine> {
     pub movie: Mutex<Option<MovieStatus>>,
     /// What the core tells its window code about the machine.
     pub core: M::Shared,
+    /// Wakes the window's thread, if there is a window.
+    waker: Option<Waker>,
 }
 
 impl<M: Machine> Shared<M> {
+    /// For a run without a window.
     pub fn new() -> Arc<Self> {
+        Self::build(None)
+    }
+
+    /// For the window that `waker` wakes.
+    pub fn with_waker(waker: Waker) -> Arc<Self> {
+        Self::build(Some(waker))
+    }
+
+    fn build(waker: Option<Waker>) -> Arc<Self> {
         let video = M::video();
         Arc::new(Self {
             input: Mutex::new(M::Input::default()),
@@ -105,6 +118,7 @@ impl<M: Machine> Shared<M> {
             title: Mutex::new(String::new()),
             movie: Mutex::new(None),
             core: M::Shared::default(),
+            waker,
         })
     }
 
@@ -113,6 +127,14 @@ impl<M: Machine> Shared<M> {
         let msg = msg.into();
         tracing::info!("{msg}");
         *self.message.lock().unwrap() = Some((msg, Instant::now()));
+        self.wake();
+    }
+
+    /// Make the window look at what changed: it sleeps until an event of its own or this.
+    pub fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
     }
 }
 
@@ -245,6 +267,9 @@ impl<M: Machine> EmuThread<M> {
                 if wait > Duration::from_millis(2) {
                     std::thread::sleep(wait - Duration::from_millis(1));
                 }
+                // The window reads the gamepads when it wakes, which they cannot make it do:
+                // now, so that the frame gets what they hold.
+                self.shared.wake();
                 while Instant::now() < pacing.next {
                     std::thread::yield_now();
                 }
@@ -259,6 +284,7 @@ impl<M: Machine> EmuThread<M> {
             Err(e) => tracing::error!("{e}"),
         }
         self.shared.running.store(false, Ordering::Relaxed);
+        self.shared.wake();
     }
 
     /// Write changed battery-backed RAM to the save file; failures show in the window title.
@@ -388,6 +414,7 @@ impl<M: Machine> EmuThread<M> {
         }
         self.shared.paused.store(self.session.paused, Ordering::Relaxed);
         self.publish_movie();
+        self.shared.wake();
         true
     }
 
@@ -411,6 +438,7 @@ impl<M: Machine> EmuThread<M> {
                 if rom.is_empty() { "no ROM".into() } else { format!("{rom} [{engine}]") };
             M::publish(machine, &self.shared.core);
         }
+        self.shared.wake();
     }
 
     fn publish_frame(&self) {
@@ -421,6 +449,8 @@ impl<M: Machine> EmuThread<M> {
             slot.pixels.extend_from_slice(picture.pixels);
             (slot.width, slot.height) = (picture.width, picture.height);
             slot.seq += 1;
+            drop(slot);
+            self.shared.wake();
         }
     }
 }
