@@ -1,13 +1,14 @@
 //! A running emulation session shared by the frontends (window loop, MCP server): the
 //! machine (if a ROM is loaded) plus run state, remote-controlled input and persistence.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ok_api::{FrameCommand, Input, Machine};
 use serde::Serialize;
 
 use crate::movie::{Begin, Movie, MovieHeader, MovieRun, MovieStatus};
-use crate::{Error, paths};
+use crate::{Error, media, paths};
 
 /// How running a frame ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,6 +433,42 @@ impl<M: Machine> Session<M> {
         tracing::debug!("battery RAM saved to {}", path.display());
         self.battery_saved = ram;
         Ok(true)
+    }
+
+    /// Save the machine's picture, all of it, as a PNG image in the data directory, named
+    /// after the loaded ROM and the local time now ([`paths::screenshot_path`]). Returns the
+    /// file, which is new: no earlier screenshot is replaced.
+    pub fn save_screenshot(&self) -> Result<PathBuf, Error> {
+        self.save_screenshot_at(&paths::local_stamp())
+    }
+
+    /// [`Session::save_screenshot`] with `stamp` (`YYYYMMDD-HHMMSS`) for the time. A file of
+    /// that name makes it take the next number ([`paths::screenshot_path`]).
+    pub fn save_screenshot_at(&self, stamp: &str) -> Result<PathBuf, Error> {
+        let machine = self.machine_ref()?;
+        let dir = self
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("there is no data directory to keep screenshots in".into()))?;
+        let png = media::picture_to_png(&M::video(), machine.picture())?;
+        let name = self.rom_name();
+        std::fs::create_dir_all(paths::screenshot_dir(dir))?;
+        let mut n = 1;
+        loop {
+            let path = paths::screenshot_path(dir, &name, stamp, n);
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    if let Err(e) = file.write_all(&png) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e.into());
+                    }
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Write the cheat list of the loaded ROM to the data directory.

@@ -50,7 +50,7 @@ fn display_info(renderer: &Renderer) -> DisplayInfo {
 fn help<M: Machine, U: CoreUi<M>>() -> String {
     format!(
         "keys: {} = pad, P pause, Tab fast-forward, Ctrl+R reset, Ctrl+Shift+R power cycle, F5 save, F8 load, F6 \
-         record input/stop, F7 replay/stop, {}F11/Alt+Enter fullscreen; close the window to quit",
+         record input/stop, F7 replay/stop, Ctrl+S screenshot, {}F11/Alt+Enter fullscreen; close the window to quit",
         U::PAD_KEYS,
         U::OTHER_KEYS
     )
@@ -179,6 +179,7 @@ impl<C: Console> WindowApp<C> {
             Key::P | Key::Pause => self.send(Command::TogglePause),
             Key::R if k.ctrl && k.shift => self.send(Command::PowerCycle),
             Key::R if k.ctrl => self.send(Command::Reset),
+            Key::S if k.ctrl => self.send(Command::Screenshot),
             Key::F5 => self.send(Command::SaveState),
             Key::F6 => self.send(Command::ToggleRecord),
             Key::F7 => self.send(Command::TogglePlay),

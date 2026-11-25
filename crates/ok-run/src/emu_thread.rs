@@ -25,6 +25,8 @@ pub enum Command<M: Machine> {
     ToggleRecord,
     /// Play the last movie (else the ROM's slot), or stop playing.
     TogglePlay,
+    /// Save the picture as a PNG image in the data directory ([`Session::save_screenshot`]).
+    Screenshot,
     /// The window takes keys in a box over the picture: run no frames until `Hold(false)`.
     Hold(bool),
     FastForward(bool),
@@ -46,6 +48,7 @@ impl<M: Machine> std::fmt::Debug for Command<M> {
             Command::LoadState => f.write_str("LoadState"),
             Command::ToggleRecord => f.write_str("ToggleRecord"),
             Command::TogglePlay => f.write_str("TogglePlay"),
+            Command::Screenshot => f.write_str("Screenshot"),
             Command::Hold(on) => write!(f, "Hold({on})"),
             Command::FastForward(on) => write!(f, "FastForward({on})"),
             Command::Display(d) => write!(f, "Display({d:?})"),
@@ -358,6 +361,10 @@ impl<M: Machine> EmuThread<M> {
                     }
                 }
             }
+            Command::Screenshot => match s.save_screenshot() {
+                Ok(path) => self.shared.notify(format!("screenshot saved to {}", path.display())),
+                Err(e) => self.shared.notify(format!("screenshot failed: {e}")),
+            },
             Command::Hold(on) => {
                 pacing.held = on;
                 pacing.next = Instant::now();

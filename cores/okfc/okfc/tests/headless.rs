@@ -75,3 +75,37 @@ fn a_card_needs_a_reader() {
     assert!(run(&mut session, &opts).is_err(), "the run stops at the card nothing can read");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn screenshots_are_new_files() {
+    let dir = std::env::temp_dir().join(format!("okfc-test-shot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // NROM full of NOPs.
+    let mut img = b"NES\x1A\x01\x01\x00\x00".to_vec();
+    img.resize(16, 0);
+    img.resize(16 + 0x4000, 0xEA);
+    img.resize(16 + 0x6000, 0);
+    let rom = dir.join("nops.nes");
+    std::fs::write(&rom, img).unwrap();
+    let data = dir.join("data");
+
+    let mut session = Session::new(EngineKind::Jit, Some(data.clone()));
+    assert!(session.save_screenshot_at("20261125-143502").is_err(), "no ROM, no picture");
+    session.load_rom(&rom).unwrap();
+    let first = session.save_screenshot_at("20261125-143502").unwrap();
+    let second = session.save_screenshot_at("20261125-143502").unwrap();
+    let later = session.save_screenshot().unwrap();
+    assert_eq!(first, data.join("screenshots/nops-20261125-143502.png"));
+    assert_eq!(second, data.join("screenshots/nops-20261125-143502-2.png"), "the first is kept");
+    assert!(later.starts_with(data.join("screenshots")) && later.to_string_lossy().ends_with(".png"));
+    for path in [&first, &second, &later] {
+        let png = std::fs::read(path).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{}", path.display());
+        assert_eq!(&png[16..24], [0, 0, 1, 0, 0, 0, 0, 0xF0], "256x240, the whole picture");
+    }
+
+    let mut none = Session::new(EngineKind::Jit, None);
+    none.load_rom(&rom).unwrap();
+    assert!(none.save_screenshot().is_err(), "nowhere to keep it");
+    std::fs::remove_dir_all(&dir).ok();
+}
