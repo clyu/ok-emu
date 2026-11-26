@@ -520,8 +520,13 @@ impl SysBus {
             }
             if self.clock >= self.hdma_init {
                 self.hdma_init = u64::MAX;
+                // A channel enabled later in the frame runs from the table address and the
+                // line counter its registers hold, without a transfer at its first line.
+                // (fullsnes reports one there when another channel already ran in the frame,
+                // a case it leaves to more research.)
                 for c in &mut self.dma {
-                    c.hdma_done = true;
+                    c.hdma_done = false;
+                    c.do_transfer = false;
                 }
                 if self.hdma_enable != 0 {
                     self.hdma_init_due = true;
@@ -1724,10 +1729,10 @@ mod tests {
         for (reg, v) in [(0x4300, 0x00), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
             bus.write(reg, v);
         }
+        // Enabled in vertical blanking: the tables load as the next frame starts.
+        idle_until(&mut bus, |b| b.v == 225);
         bus.write(0x420C, 0x01);
         wram_port(&mut bus, 0x2000);
-        // The tables load as a frame starts.
-        idle_until(&mut bus, |b| b.v == 225);
         idle_until(&mut bus, |b| b.v == 10);
         let wram = bus.arena.region(Region::Wram);
         // Line 0: $11, line 1: nothing (the count was 2 without the repeat bit), lines 2-4:
@@ -1735,6 +1740,33 @@ mod tests {
         let untouched = crate::arena::WRAM_POWER_ON;
         assert_eq!(&wram[0x2000..0x2006], [0x11, 0x21, 0x22, 0x23, untouched, untouched]);
         assert_eq!(bus.wram_port, 0x2004);
+    }
+
+    #[test]
+    fn hdma_enabled_mid_frame_runs_from_its_registers() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // The table in SRAM: 2 lines without the repeat bit (2 bytes sent once), then the end.
+        for (i, &v) in [0x02, 0x77, 0x66, 0x00].iter().enumerate() {
+            bus.write(0x70_0100 + i as u32, v);
+        }
+        idle_until(&mut bus, |b| b.v == 225);
+        // Two bytes to the WRAM port; the table's start says nothing: the game sets the
+        // current address and the line counter itself, 1 so that the entry loads at once.
+        for (reg, v) in [(0x4300, 0x02), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x08), (0x4304, 0x70)] {
+            bus.write(reg, v);
+        }
+        for (reg, v) in [(0x4308, 0x00), (0x4309, 0x01), (0x430A, 0x01)] {
+            bus.write(reg, v);
+        }
+        wram_port(&mut bus, 0x2000);
+        idle_until(&mut bus, |b| b.v == 100);
+        bus.write(0x420C, 0x01);
+        idle_until(&mut bus, |b| b.v == 110);
+        let wram = bus.arena.region(Region::Wram);
+        let untouched = crate::arena::WRAM_POWER_ON;
+        assert_eq!(&wram[0x2000..0x2003], [0x77, 0x66, untouched]);
+        assert_eq!(bus.wram_port, 0x2002);
+        assert_eq!(bus.dma[0].line_counter, 0x00, "the table ended");
     }
 
     /// The S-CPU's side of the IPL ROM's protocol: upload `code` to `at` in the S-SMP's RAM
