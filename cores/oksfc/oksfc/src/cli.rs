@@ -156,7 +156,11 @@ fn info(rom: &Path) -> anyhow::Result<()> {
     println!("Title     : {}", h.title);
     println!("Map       : {}{}", h.map, if h.fast_rom { " (FastROM)" } else { "" });
     println!("ROM       : {}", kib(cart.rom.len()));
-    let ram = if h.map == MapMode::Sa1 { "BW-RAM" } else { "SRAM  " };
+    let ram = match h.map {
+        MapMode::Sa1 => "BW-RAM",
+        MapMode::SuperFx => "RAM   ",
+        _ => "SRAM  ",
+    };
     println!("{ram}    : {}{}", kib(h.sram_size), if h.battery { " with a battery" } else { "" });
     println!("Chipset   : ${:02X}", h.chipset);
     if let Some(dsp) = &cart.dsp {
@@ -166,6 +170,10 @@ fn info(rom: &Path) -> anyhow::Result<()> {
             None => "not found".to_owned(),
         };
         println!("DSP       : {} (firmware: {firmware})", dsp.chip);
+    }
+    if h.map == MapMode::SuperFx {
+        let mc1 = cart.gsu_version() == oksfc_core::gsu::MC1;
+        println!("GSU       : {}", if mc1 { "MC1 (Star Fox's board)" } else { "GSU-2" });
     }
     println!("Region    : {} (country ${:02X})", cart.region(), h.country);
     println!("Version   : 1.{}", h.version);

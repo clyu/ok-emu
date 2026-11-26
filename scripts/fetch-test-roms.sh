@@ -157,6 +157,12 @@ for t in ADC AND DEC EOR INC ORA SBC; do
 done
 echo "Downloading PeterLemon/SNES CPUTest"
 curl -sSf --parallel --parallel-max 16 -K "$config"
+# paulb-nl/sfx_speed_test (no license stated: fetched, never committed): the Super FX's
+# instructions timed by the S-CPU, each count shown in hex on BG1.
+echo "Downloading paulb-nl/sfx_speed_test"
+mkdir -p "$DEST/superfx"
+curl -sSf -o "$DEST/superfx/SuperFX.sfc" \
+  https://raw.githubusercontent.com/paulb-nl/sfx_speed_test/b9df23f310ca94346f6720ff4729832d4f336ea5/SuperFX.sfc
 echo "oksfc: installed $(find "$DEST" -type f | wc -l) files into $DEST"
 }
 

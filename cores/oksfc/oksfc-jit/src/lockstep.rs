@@ -138,6 +138,22 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             if x.rtc != y.rtc { ", and its clock" } else { "" }
         ));
     }
+    if let (Some(x), Some(y)) = (a.bus.gsu.as_deref(), b.bus.gsu.as_deref())
+        && x != y
+    {
+        out.push(format!(
+            "the GSU: R15 ${:02X}:{:04X} SFR ${:04X} at master cycle {} vs R15 ${:02X}:{:04X} SFR ${:04X} at {}{}",
+            x.pbr,
+            x.r[15],
+            x.sfr,
+            x.clock,
+            y.pbr,
+            y.r[15],
+            y.sfr,
+            y.clock,
+            if x.r != y.r { ", and its registers" } else { "" }
+        ));
+    }
     if a.bus.cart_irq != b.bus.cart_irq {
         out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));
     }

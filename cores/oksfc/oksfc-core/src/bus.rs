@@ -16,6 +16,7 @@ use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
+use crate::gsu::Gsu;
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
@@ -143,7 +144,9 @@ pub struct SysBus {
     pub upd77c25: Option<Box<Upd77c25>>,
     /// The SPC7110, on a cartridge that has one.
     pub spc7110: Option<Box<Spc7110>>,
-    /// The IRQ line from the cartridge (the SA-1's), as of its last catching up.
+    /// The Super FX's GSU, on a cartridge that has one.
+    pub gsu: Option<Box<Gsu>>,
+    /// The IRQ line from the cartridge (the SA-1's or the GSU's), as of its last catching up.
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
     pub(crate) sa1_caught_up: u64,
@@ -166,8 +169,8 @@ pub struct SysBus {
     /// Master cycles of the events of the line still to come, `u64::MAX` for none: the DRAM
     /// refresh, the NMI flag set and cleared, HDMA's table loads, the line drawn by the PPU
     /// and HDMA's transfers in its horizontal blanking, the counters matching the timer's and
-    /// the IRQ that follows, the automatic controller read's start and end, the SA-1's
-    /// catching up.
+    /// the IRQ that follows, the automatic controller read's start and end, the SA-1's and the
+    /// GSU's catching up.
     refresh: u64,
     nmi_set: u64,
     nmi_clear: u64,
@@ -178,6 +181,7 @@ pub struct SysBus {
     joy_start: u64,
     joy_end: u64,
     pub(crate) sa1_sync: u64,
+    pub(crate) gsu_sync: u64,
     /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
 }
@@ -225,6 +229,8 @@ impl SysBus {
             sa1_watch: None,
             upd77c25,
             spc7110: (board.map == MapMode::Spc7110).then(|| Box::new(Spc7110::new(cart.has_rtc()))),
+            gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
+            gsu_sync: u64::MAX,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -272,10 +278,12 @@ impl SysBus {
             cart_irq: _,
             sa1_sync: _,
             sa1_caught_up: _,
-            // As are the DSP-1's ([`SysBus::upd77c25_state`]) and the SPC7110's
-            // ([`SysBus::spc7110_state`]).
+            // As are the DSP-1's ([`SysBus::upd77c25_state`]), the SPC7110's
+            // ([`SysBus::spc7110_state`]) and the GSU's ([`SysBus::gsu_state`]).
             upd77c25: _,
             spc7110: _,
+            gsu: _,
+            gsu_sync: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -396,6 +404,7 @@ impl SysBus {
             dsp.reset();
         }
         self.reset_spc7110();
+        self.reset_gsu();
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
         self.update_next_event();
@@ -557,6 +566,10 @@ impl SysBus {
                 self.sa1_sync = self.clock + sa1::SYNC_PERIOD;
                 self.sync_sa1();
             }
+            if self.clock >= self.gsu_sync {
+                self.sync_gsu();
+                self.schedule_gsu_sync();
+            }
             if self.clock >= self.line_start + self.line_cycles {
                 self.next_line();
                 continue;
@@ -631,6 +644,7 @@ impl SysBus {
             self.joy_start,
             self.joy_end,
             self.sa1_sync,
+            self.gsu_sync,
             self.line_start + self.line_cycles,
         ]
         .into_iter()
@@ -792,6 +806,7 @@ impl SysBus {
                 }
                 // The SA-1's registers and I-RAM.
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_read(addr),
+                0x3000..=0x34FF if self.gsu.is_some() => self.gsu_read(addr),
                 0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_read(a as u16),
                 _ => self.mdr,
             };
@@ -799,6 +814,10 @@ impl SysBus {
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
+            Some(CartTarget::Sram(o)) if self.gsu.is_some() => {
+                self.sync_gsu();
+                self.arena.region(Region::Sram)[o]
+            }
             // Its chip enable ($4830 bit 7) off, the SPC7110's SRAM leaves the bus open.
             Some(CartTarget::Sram(_)) if self.sram_disabled() => self.mdr,
             // SRAM too small to fill a page.
@@ -882,6 +901,7 @@ impl SysBus {
                 }
                 0x420D => self.memsel = value & 1 != 0,
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_write(addr, value),
+                0x3000..=0x34FF if self.gsu.is_some() => self.gsu_write(addr, value),
                 0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_write(a as u16, value),
                 _ => {}
             }
@@ -889,6 +909,10 @@ impl SysBus {
         }
         match self.board.target(addr) {
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_write(addr, value),
+            Some(CartTarget::Sram(o)) if self.gsu.is_some() => {
+                self.sync_gsu();
+                self.arena.region_mut(Region::Sram)[o] = value;
+            }
             Some(CartTarget::Sram(_)) if self.sram_disabled() => {}
             Some(CartTarget::Sram(o)) => self.arena.region_mut(Region::Sram)[o] = value,
             Some(CartTarget::Dsp(port)) => {
@@ -1339,12 +1363,18 @@ impl cpu::Bus for SysBus {
         self.io.alu_cycle();
     }
 
-    /// The SA-1 may supply the NMI and IRQ vectors.
+    /// The SA-1 may supply the NMI and IRQ vectors, and the GSU puts its own where the S-CPU
+    /// fetches them while it has ROM.
     fn vector(&mut self, addr: u32) -> u8 {
         let v = self.read(addr);
-        if self.sa1.is_some()
-            && let Some(v) = self.sa1_vector(addr)
-        {
+        let chip = if self.sa1.is_some() {
+            self.sa1_vector(addr)
+        } else if self.gsu.is_some() {
+            self.gsu_vector(addr)
+        } else {
+            None
+        };
+        if let Some(v) = chip {
             self.mdr = v;
             return v;
         }
@@ -1409,10 +1439,11 @@ fn map_memories(arena: &mut Arena, board: &Board) -> std::io::Result<()> {
                 (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) if e == o + PAGE_SIZE - 1 => {
                     Some((Region::Rom, o, false))
                 }
-                // The SA-1's BW-RAM goes the slow way, where the SA-1 catches up first, and the
-                // SPC7110's SRAM, which its register $4830 turns on and off.
+                // The SA-1's BW-RAM and the GSU's RAM go the slow way, where the chip catches up
+                // first, and the SPC7110's SRAM, which its register $4830 turns on and off.
                 (Some(CartTarget::Sram(o)), Some(CartTarget::Sram(e)))
-                    if e == o + PAGE_SIZE - 1 && !matches!(board.map, MapMode::Sa1 | MapMode::Spc7110) =>
+                    if e == o + PAGE_SIZE - 1
+                        && !matches!(board.map, MapMode::Sa1 | MapMode::Spc7110 | MapMode::SuperFx) =>
                 {
                     Some((Region::Sram, o, true))
                 }

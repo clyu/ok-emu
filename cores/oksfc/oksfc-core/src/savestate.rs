@@ -3,7 +3,7 @@
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then a postcard
 //! record of the whole console but what the cartridge gives (its ROM, the board, the arena's
 //! mappings, the DSP-1's firmware), and on a cartridge with a coprocessor a second record of
-//! its state, the SA-1's, the DSP-1's µPD77C25's or the SPC7110's: the states of consoles without one are
+//! its state, the SA-1's, the DSP-1's µPD77C25's, the SPC7110's or the GSU's: the states of consoles without one are
 //! what they were before coprocessors were emulated, and the movies that start from them
 //! still play. Memories are byte strings, which postcard copies as they are: as sequences of
 //! integers it would encode them one by one, making a save slower than a frame.
@@ -17,6 +17,7 @@ use crate::arena::Region;
 use crate::bus::BusState;
 use crate::cart::Region as VideoRegion;
 use crate::cpu::Cpu;
+use crate::gsu::GsuState;
 use crate::ppu::Ppu;
 use crate::sa1::Sa1State;
 use crate::spc7110::Spc7110;
@@ -79,6 +80,7 @@ struct Contents {
     sa1: Option<Sa1State>,
     upd77c25: Option<Upd77c25State>,
     spc7110: Option<Spc7110>,
+    gsu: Option<GsuState>,
 }
 
 impl Snes {
@@ -97,6 +99,9 @@ impl Snes {
         if let Some(chip) = self.bus.spc7110_state() {
             out = postcard::to_extend(&chip, out).expect("serializing into a Vec cannot fail");
         }
+        if let Some(gsu) = self.bus.gsu_state() {
+            out = postcard::to_extend(&gsu, out).expect("serializing into a Vec cannot fail");
+        }
         out
     }
 
@@ -109,6 +114,7 @@ impl Snes {
             sa1: self.bus.sa1_state(),
             upd77c25: self.bus.upd77c25_state(),
             spc7110: self.bus.spc7110_state(),
+            gsu: self.bus.gsu_state(),
         }
     }
 
@@ -142,6 +148,7 @@ impl Snes {
         // The ROM's cartridge has one coprocessor at most, whose state follows.
         let (mut sa1, mut dsp, mut spc): (Option<Sa1State>, Option<Upd77c25State>, Option<Spc7110>) =
             (None, None, None);
+        let mut gsu: Option<GsuState> = None;
         if !rest.is_empty() {
             if b.sa1.is_some() {
                 sa1 = Some(postcard::from_bytes(rest)?);
@@ -149,6 +156,8 @@ impl Snes {
                 dsp = Some(postcard::from_bytes(rest)?);
             } else if b.spc7110.is_some() {
                 spc = Some(postcard::from_bytes(rest)?);
+            } else if b.gsu.is_some() {
+                gsu = Some(postcard::from_bytes(rest)?);
             } else {
                 return Err(SaveStateError::Layout("it has a coprocessor, the console not"));
             }
@@ -172,6 +181,9 @@ impl Snes {
         if spc.is_some() != b.spc7110.is_some() {
             return Err(SaveStateError::Layout("one has an SPC7110, the other not"));
         }
+        if gsu.is_some() != b.gsu.is_some() {
+            return Err(SaveStateError::Layout("one has a Super FX, the other not"));
+        }
         self.cpu = state.cpu;
         b.restore(state.bus);
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
@@ -188,6 +200,9 @@ impl Snes {
         }
         if let Some(chip) = spc {
             b.restore_spc7110(chip).map_err(|_| SaveStateError::Layout("the SPC7110's ROM cannot be mapped"))?;
+        }
+        if let Some(state) = gsu {
+            b.restore_gsu(state);
         }
         Ok(())
     }
