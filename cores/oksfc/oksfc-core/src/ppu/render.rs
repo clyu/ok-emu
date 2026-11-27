@@ -530,8 +530,11 @@ impl Ppu {
     }
 
     /// Dots `span` of BG `bg`'s line at `v` with scroll `hofs`, `vofs`: those of `z` by
-    /// priority with their colours, of `colours` unless `direct`, 0 for none.
+    /// priority with their colours, of `colours` unless `direct`, 0 for none. Inlined, as
+    /// offset-per-tile draws a span for each column of 8 dots, and a call for each made games
+    /// in its modes up to 6% slower.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn bg_span(
         &mut self,
         bg: usize,
