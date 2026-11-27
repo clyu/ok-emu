@@ -178,7 +178,8 @@ pub enum Flow {
     /// It writes R15: a jump, after the next instruction, to the value written, which is
     /// `target` if known.
     Jump { target: Option<u16> },
-    /// The interpreter runs it (STOP, CACHE, LJMP), and compiled code stops after it.
+    /// The interpreter runs it (CACHE, LJMP), and compiled code stops after it. (Blocks end
+    /// before STOP.)
     Interpreted,
 }
 
@@ -348,6 +349,10 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
             break BlockEnd::Next(addr, prefix);
         }
         if !read(bytes, next) {
+            break BlockEnd::Interpret(addr, prefix);
+        }
+        // STOP is the interpreter's step, which a run can stop before ([`Gsu::run_before_stop`]).
+        if op == 0x00 {
             break BlockEnd::Interpret(addr, prefix);
         }
         if key.mode.rom

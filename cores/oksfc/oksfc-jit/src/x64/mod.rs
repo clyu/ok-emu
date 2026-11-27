@@ -78,8 +78,9 @@ struct Compiled {
 #[derive(Debug)]
 enum Entry {
     Compiled(Compiled),
-    /// A polling loop in the pages given with their tags, which [`X64Jit::poll`] runs.
-    Poll(PollLoop, Vec<(usize, u32)>),
+    /// A polling loop in the pages given with their tags, which [`X64Jit::poll`] runs; in RAM,
+    /// as long as its bytes are still these.
+    Poll(PollLoop, Vec<(usize, u32)>, Option<Vec<u8>>),
     /// The interpreter runs the code, as it was in the pages given with their tags (none for
     /// code in RAM that changed too often).
     Interpret(Vec<(usize, u32)>),
@@ -90,7 +91,7 @@ impl Entry {
     fn pages(&self) -> &[(usize, u32)] {
         match self {
             Entry::Compiled(b) => &b.pages,
-            Entry::Poll(_, pages) | Entry::Interpret(pages) => pages,
+            Entry::Poll(_, pages, _) | Entry::Interpret(pages) => pages,
         }
     }
 }
@@ -234,7 +235,11 @@ impl X64Jit {
             // Remaps drop those that are stale ([`X64Jit::drop_stale`]).
             Some(Entry::Interpret(_)) => return Dispatch::Interpret,
             Some(Entry::Compiled(b)) if fresh(&snes.bus.arena, &b.pages) => return Dispatch::Run(b.entry),
-            Some(&Entry::Poll(l, ref pages)) if fresh(&snes.bus.arena, pages) => return Dispatch::Poll(l),
+            Some(&Entry::Poll(l, ref pages, ref check))
+                if fresh(&snes.bus.arena, pages) && intact(snes, key.pc, check) =>
+            {
+                return Dispatch::Poll(l);
+            }
             Some(_) => self.invalidate(key),
             None => {}
         }
@@ -245,7 +250,7 @@ impl X64Jit {
         }
         let found = match &entry {
             Entry::Compiled(b) => Dispatch::Run(b.entry),
-            &Entry::Poll(l, _) => Dispatch::Poll(l),
+            &Entry::Poll(l, _, _) => Dispatch::Poll(l),
             Entry::Interpret(_) => Dispatch::Interpret,
         };
         self.blocks.insert(key, entry);
@@ -264,7 +269,9 @@ impl X64Jit {
         match self.blocks.get(&key) {
             None => (Dispatched::Nothing, None),
             Some(Entry::Interpret(pages)) if fresh(pages) => (Dispatched::Interpreter, None),
-            Some(Entry::Poll(_, pages)) if fresh(pages) => (Dispatched::PollLoop, None),
+            Some(Entry::Poll(_, pages, check)) if fresh(pages) && intact(snes, key.pc, check) => {
+                (Dispatched::PollLoop, None)
+            }
             Some(Entry::Compiled(b)) if fresh(&b.pages) => {
                 // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the
                 // mapped, readable view of the code cache.
@@ -320,9 +327,16 @@ impl X64Jit {
         for insn in &block.insns {
             add(insn.pc, insn.d.len);
         }
-        // A polling loop of registers whose reads the bus forecasts runs in `poll`.
-        if let Some(l) = poll_loop(&block).filter(|l| steady(bus, l, snes.cpu.db, bus.clock).is_some()) {
-            return Entry::Poll(l, pages);
+        // A polling loop of registers whose reads the bus forecasts runs in `poll`; in RAM,
+        // only one that waits for the GSU (Star Fox's runs from WRAM while the GSU has ROM):
+        // others there ran as fast compiled (Kirby Super Deluxe's, which wait for the SA-1,
+        // ran 3% slower as polling loops).
+        let db = snes.cpu.db;
+        let taken = |l: &PollLoop| {
+            if block.check.is_some() { gsu_polled(bus, l, db) } else { forecast(bus, l, db, bus.clock) }
+        };
+        if let Some(l) = poll_loop(&block).filter(taken) {
+            return Entry::Poll(l, pages, block.check);
         }
         let env = Env { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
@@ -453,16 +467,17 @@ impl X64Jit {
     /// Run an iteration of the polling loop `l` at `key` in the interpreter, and if it changed
     /// nothing but the clock, skip the iterations that would follow it alike: those that end
     /// before the next event, whose reads come before a byte read may change
-    /// ([`oksfc_core::bus::SysBus::poll_steady`]). Each skipped iteration takes the time of the
-    /// one that ran, as it meets no event (which could stop the processor) and runs the same
-    /// instructions on the same registers, and has the SA-1 catch up as that one did
-    /// ([`oksfc_core::bus::SysBus::skip_polling`]).
+    /// ([`oksfc_core::bus::SysBus::poll_steady`]), or for GSU's SFR, before GO does, which the
+    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::poll_gsu`]). Each skipped iteration
+    /// takes the time of the one that ran, as it meets no event (which could stop the
+    /// processor) and runs the same instructions on the same registers, and has the SA-1
+    /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]).
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
-    /// The loop reads nothing but the registers and its own code, and writes nothing
-    /// ([`poll_loop`]), so all that an iteration changes is in the processor's registers and
-    /// [`oksfc_core::bus::SysBus::poll_mark`].
+    /// The loop reads nothing but the registers and its own code, which the dispatcher has
+    /// found unchanged, and writes nothing ([`poll_loop`]), so all that an iteration changes is
+    /// in the processor's registers and [`oksfc_core::bus::SysBus::poll_mark`].
     fn poll<E>(
         &mut self,
         snes: &mut Snes,
@@ -485,9 +500,15 @@ impl X64Jit {
         if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event {
             return Ok(());
         }
-        let Some(steady) = steady(&snes.bus, &l, snes.cpu.db, start) else { return Ok(()) };
         let period = now - start;
-        let skip = ((event - 1 - now) / period).min(steady.saturating_sub(now) / period);
+        let room = (event - 1 - now) / period;
+        let db = snes.cpu.db;
+        let skip = if gsu_polled(&snes.bus, &l, db) {
+            snes.bus.poll_gsu(room, period, start)
+        } else {
+            let Some(steady) = steady(&snes.bus, &l, db, start) else { return Ok(()) };
+            room.min(steady.saturating_sub(now) / period)
+        };
         if skip > 0 {
             snes.bus.skip_polling(skip * period, start);
             self.stats.skipped += skip * u64::from(l.insns);
@@ -529,4 +550,23 @@ impl X64Jit {
 /// of each), if the bus can tell for all of them.
 fn steady(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> Option<u64> {
     l.addrs(db).map(|addr| bus.poll_steady(addr, from)).try_fold(u64::MAX, |m, s| Some(m.min(s?)))
+}
+
+/// The polling loop `l` reads, with the data bank `db`, a byte of the GSU's that the bus
+/// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::poll_gsu`]).
+fn gsu_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
+    !l.wide && bus.gsu_polled(l.addr(db), l.mask)
+}
+
+/// The bus forecasts the reads of the polling loop `l` with the data bank `db`, from master
+/// cycle `from` on.
+fn forecast(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> bool {
+    gsu_polled(bus, l, db) || steady(bus, l, db, from).is_some()
+}
+
+/// The bytes of code at `pc` are still `check`, if it holds those of code in RAM.
+fn intact(snes: &Snes, pc: u32, check: &Option<Vec<u8>>) -> bool {
+    check
+        .as_deref()
+        .is_none_or(|bytes| bytes.iter().zip(0..).all(|(&b, i)| snes.bus.peek(pc & 0xFF_0000 | (pc + i) & 0xFFFF) == b))
 }

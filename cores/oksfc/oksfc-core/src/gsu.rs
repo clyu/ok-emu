@@ -28,7 +28,9 @@
 //! access of the S-CPU to the chip or to RAM, and while it runs with its IRQ enabled, at an
 //! event of the bus every [`SYNC_PERIOD`] master cycles, which bounds how late its IRQ reaches
 //! the S-CPU. It runs whole instructions, the last ending at most an instruction past the
-//! S-CPU's moment. A save state keeps it after the console's ([`GsuState`]).
+//! S-CPU's moment; the JIT, skipping the iterations of a loop of the S-CPU that waits for GO
+//! to clear, has it run up to the last of their reads first ([`SysBus::poll_gsu`]). A save
+//! state keeps it after the console's ([`GsuState`]).
 //!
 //! Its cycles are those that the Super FX speed test ROM (paulb-nl/sfx_speed_test) measures
 //! on a GSU-2 (Super Mario World 2: Yoshi's Island's board), in units of `A`: 5 cycles at
@@ -378,20 +380,44 @@ impl Gsu {
     /// Run the GSU until its clock reaches master cycle `target`, in whole instructions. A
     /// stopped GSU, or one that waits for the S-CPU to give it ROM or RAM, idles up to there.
     pub fn run_until(&mut self, target: u64, rom: &[u8], ram: &mut [u8]) {
-        self.run(target, rom, ram, None);
+        self.run(target, rom, ram, None, false);
     }
 
     /// [`Gsu::run_until`], with `engine` running the instructions that its compiled code can
     /// ([`Gsu::compiled_may_run`]) and the interpreter the others.
     pub fn run_compiled(&mut self, target: u64, rom: &[u8], ram: &mut [u8], engine: &mut dyn GsuEngine) {
-        self.run(target, rom, ram, Some(engine));
+        self.run(target, rom, ram, Some(engine), false);
     }
 
-    fn run(&mut self, target: u64, rom: &[u8], ram: &mut [u8], mut engine: Option<&mut dyn GsuEngine>) {
+    /// [`Gsu::run_compiled`] (with the interpreter alone without `engine`), but stopping before
+    /// a STOP that it would run: the master cycle at which the STOP is next, if it stopped
+    /// there. Runs up to that cycle leave it, runs up to a later one run it. (Compiled code
+    /// leaves STOP to the interpreter's step.)
+    pub fn run_before_stop(
+        &mut self,
+        target: u64,
+        rom: &[u8],
+        ram: &mut [u8],
+        engine: Option<&mut dyn GsuEngine>,
+    ) -> Option<u64> {
+        self.run(target, rom, ram, engine, true)
+    }
+
+    fn run(
+        &mut self,
+        target: u64,
+        rom: &[u8],
+        ram: &mut [u8],
+        mut engine: Option<&mut dyn GsuEngine>,
+        before_stop: bool,
+    ) -> Option<u64> {
         while self.clock < target {
             if !self.running() || !self.granted() {
                 self.clock = target;
                 break;
+            }
+            if before_stop && self.pipe == 0x00 {
+                return Some(self.clock);
             }
             if let Some(e) = engine.as_deref_mut()
                 && self.compiled_may_run(rom)
@@ -401,6 +427,7 @@ impl Gsu {
             }
             self.step(&mut Mem { rom, ram });
         }
+        None
     }
 
     /// Whether compiled code may run the instruction in the pipeline: ROM and RAM are both
@@ -1560,6 +1587,7 @@ impl SysBus {
     /// requests of the S-CPU.
     pub fn sync_gsu(&mut self) {
         let Some(gsu) = self.gsu.as_deref_mut() else { return };
+        self.gsu_caught_up = self.clock;
         if gsu.clock < self.clock {
             let (rom, ram) = self.arena.rom_and_sram();
             match self.gsu_engine.as_deref_mut() {
@@ -1568,6 +1596,48 @@ impl SysBus {
             }
         }
         self.cart_irq = gsu.irq_line();
+    }
+
+    /// Whether a polling loop's read of the byte at `addr`, of whose bits the loop uses those
+    /// in `mask`, is one that [`SysBus::poll_gsu`] forecasts: of SFR's low byte, for GO alone.
+    /// Nothing else changes as the S-CPU reads it ($3031, which clears the IRQ flag, is not
+    /// read). Not for reads that a debugger watches.
+    pub fn gsu_polled(&self, addr: u32, mask: u16) -> bool {
+        self.gsu.is_some()
+            && self.watch.is_none()
+            && addr & 0x40_0000 == 0
+            && addr & 0xFFFF == 0x3030
+            && mask & !sfr::GO == 0
+    }
+
+    /// The iterations, of the `count` that would follow a polling loop's that has just run from
+    /// master cycle `from` and read SFR ([`SysBus::gsu_polled`]), every `period` cycles, whose
+    /// reads would see GO as that one did; the GSU runs up to the last of those reads, as they
+    /// would have had it catch up.
+    ///
+    /// That read had the GSU catch up to its moment. Running up to the moment of the last of
+    /// the `count` reads, it stops before a STOP ([`Gsu::run_before_stop`]): the reads up to
+    /// the STOP's moment would not have run it, and see GO set; the next one, made as the
+    /// S-CPU runs on, has it run. Until then, the GSU is ahead of where those reads would have
+    /// left it, which nothing sees: the reads are of GO alone, and the S-CPU reaches nothing
+    /// else of the chip before.
+    pub fn poll_gsu(&mut self, count: u64, period: u64, from: u64) -> u64 {
+        let first = self.gsu_caught_up;
+        let Some(gsu) = self.gsu.as_deref_mut() else { return 0 };
+        if first < from || count == 0 {
+            return 0;
+        }
+        let last = first + count * period;
+        let (rom, ram) = self.arena.rom_and_sram();
+        let stop = gsu.run_before_stop(last, rom, ram, self.gsu_engine.as_deref_mut());
+        self.cart_irq = gsu.irq_line();
+        match stop {
+            Some(at) => at.saturating_sub(first) / period,
+            None => {
+                self.gsu_caught_up = last;
+                count
+            }
+        }
     }
 
     /// The periodic catching up, while the GSU runs with its IRQ enabled.
@@ -1671,6 +1741,35 @@ mod tests {
         // CFGR's bit 7 masks it.
         let (gsu, _) = run(&[0x00, 0x01], &[(0x3037, 0x80)]);
         assert!(!gsu.irq_line() && gsu.sfr & sfr::IRQ != 0);
+    }
+
+    #[test]
+    fn a_run_before_stop_stops_where_runs_up_to_there_leave_the_stop() {
+        let (rom, mut ram) = (vec![0u8; 0x8000], vec![0u8; 0x20000]);
+        ram[..6].copy_from_slice(&[
+            0xA1, 0x12, // IBT R1, #$12
+            0xD1, 0xD1, // INC R1, INC R1
+            0x00, 0x01, // STOP, NOP
+        ]);
+        let mut gsu = Gsu::new(GSU2);
+        for (addr, value) in [(0x3034, 0x70), (0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x00)] {
+            gsu.write(addr, value, &rom, &mut ram);
+        }
+        let start = gsu.clone();
+        let mut ahead = gsu.clone();
+        let at = ahead.run_before_stop(1_000_000, &rom, &mut ram, None).expect("a STOP");
+        assert!(ahead.running() && ahead.r[1] == 0x14 && ahead.clock == at);
+        // Up to that cycle, the same; a cycle later, the STOP has run.
+        let mut upto = start.clone();
+        upto.run_until(at, &rom, &mut ram);
+        assert_eq!(upto, ahead);
+        upto.run_until(at + 1, &rom, &mut ram);
+        assert!(!upto.running());
+        // A target before the STOP: as a run up to there.
+        let (mut a, mut b) = (start.clone(), start);
+        assert_eq!(a.run_before_stop(at - 1, &rom, &mut ram, None), None);
+        b.run_until(at - 1, &rom, &mut ram);
+        assert_eq!(a, b);
     }
 
     #[test]

@@ -188,6 +188,8 @@ pub struct SysBus {
     joy_end: u64,
     pub(crate) sa1_sync: u64,
     pub(crate) gsu_sync: u64,
+    /// The master cycle the GSU last caught up to (0 after a state is loaded).
+    pub(crate) gsu_caught_up: u64,
     /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
 }
@@ -239,6 +241,7 @@ impl SysBus {
             gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
             gsu_engine: None,
             gsu_sync: u64::MAX,
+            gsu_caught_up: 0,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -295,6 +298,7 @@ impl SysBus {
             gsu: _,
             gsu_engine: _,
             gsu_sync: _,
+            gsu_caught_up: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -386,7 +390,7 @@ impl SysBus {
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
         (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
-        self.sa1_caught_up = 0;
+        (self.sa1_caught_up, self.gsu_caught_up) = (0, 0);
         [
             self.refresh,
             self.nmi_set,

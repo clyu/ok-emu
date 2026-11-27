@@ -459,6 +459,9 @@ pub struct PollLoop {
     pub long: bool,
     /// The read is of 16 bits: of the byte at the address and of the next.
     pub wide: bool,
+    /// The bits of the value read that the iteration uses: those of the immediate of an AND
+    /// right after an LDA, all otherwise.
+    pub mask: u16,
 }
 
 impl PollLoop {
@@ -478,17 +481,19 @@ impl PollLoop {
 /// Instructions in a polling loop, at most.
 const MAX_POLL_INSNS: usize = 4;
 
-/// The polling loop that `block` is, if it is one: in ROM, a read of 8 or 16 bits at an
-/// absolute or long address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
+/// The polling loop that `block` is, if it is one: a read of 8 or 16 bits at an absolute or
+/// long address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
 /// instructions that use only the registers and immediate operands, and a conditional branch
 /// back to the read. Programs wait this way for the NMI flag ($4210), for vblank, hblank or the
-/// automatic controller read to start or end ($4212), some of them for most of a frame.
+/// automatic controller read to start or end ($4212), some of them for most of a frame, and
+/// for the Super FX's GSU to stop ($3030), often from WRAM while the GSU has ROM. A loop in
+/// RAM is one as long as its bytes ([`Block::check`]) stay the same.
 ///
 /// Once an iteration has left the processor as it was, the next ones do the same as long as
-/// the bytes read stay the same and reading them changes nothing: the dispatcher runs such an
-/// iteration, then skips those that follow it as far as the bus can tell for each byte
-/// ([`oksfc_core::bus::SysBus::poll_steady`]). Compiled, the loop would leave every read to
-/// the interpreter.
+/// the bits read that they use stay the same and reading them changes nothing: the dispatcher
+/// runs such an iteration, then skips those that follow it as far as the bus can tell for each
+/// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::poll_gsu`]).
+/// Compiled, the loop would leave every read to the interpreter.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
     let (first, rest) = block.insns.split_first()?;
     let (last, body) = rest.split_last()?;
@@ -531,12 +536,17 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
         )
     });
     let back = matches!(last.kind, Kind::Branch(c) if c != Cond::Always) && last.branch_target() == block.key.pc;
-    let rom = block.check.is_none();
-    (registers_only && back && rom && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
+    // A value loaded and masked at once: the iteration uses only the bits kept.
+    let mask = match (first.kind, body.first().map(|i| i.kind)) {
+        (Kind::Alu(Alu::Lda, _), Some(Kind::Alu(Alu::And, Operand::Imm))) => body[0].operand() as u16,
+        _ => u16::MAX,
+    };
+    (registers_only && back && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
         insns: block.insns.len() as u8,
         addr: first.operand(),
         long,
         wide: !byte,
+        mask,
     })
 }
 
@@ -642,8 +652,15 @@ mod tests {
         ] {
             assert_eq!(found(code, true, true), None, "{code:02X?}");
         }
-        // In RAM.
-        assert_eq!(poll_loop(&ram_block(&[0x2C, 0x10, 0x42, 0x10, 0xFB])), None);
+        // In RAM, with its bytes to check.
+        let b = ram_block(&[0x2C, 0x10, 0x42, 0x10, 0xFB]);
+        assert_eq!(poll_loop(&b).map(|l| l.insns), Some(2));
+        assert_eq!(b.check.as_deref(), Some(&[0x2C, 0x10, 0x42, 0x10, 0xFB][..]));
+        // LDA $3030; AND #$20; BNE uses bit 5 alone; with an instruction between, all bits.
+        let mask = |code: &[u8]| poll_loop(&ram_block(code)).map(|l| l.mask);
+        assert_eq!(mask(&[0xAD, 0x30, 0x30, 0x29, 0x20, 0xD0, 0xF9]), Some(0x20));
+        assert_eq!(mask(&[0xAD, 0x30, 0x30, 0xEA, 0x29, 0x20, 0xD0, 0xF8]), Some(0xFFFF));
+        assert_eq!(mask(&[0x2C, 0x30, 0x30, 0x29, 0x20, 0xD0, 0xF9]), Some(0xFFFF));
     }
 
     #[test]
