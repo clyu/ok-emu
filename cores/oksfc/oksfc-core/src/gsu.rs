@@ -810,16 +810,15 @@ impl Gsu {
     /// Write `row`'s plotted pixels into RAM; whether all 8 were.
     fn write_row(&self, row: &Row, mem: &mut Mem) -> bool {
         let addr = self.row_addr(row.x, row.y);
+        // Pixel i is bit 7 - i of a bitplane's byte.
+        let plotted = row.flags.reverse_bits();
+        let colors = u64::from_le_bytes(row.colors);
         for p in 0..self.planes() {
+            // Bit p of each pixel's colour, gathered into a byte: the multiplier moves byte i's
+            // bit 0 to bit 63 - i, with no two of the products overlapping.
+            let bits = (((colors >> p) & 0x0101_0101_0101_0101).wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8;
             let a = Self::plane_addr(addr, p);
-            let mut byte = mem.pixel_byte(a);
-            for i in 0..8 {
-                if row.flags & 1 << i != 0 {
-                    let bit = 0x80 >> i;
-                    byte = if row.colors[i] >> p & 1 != 0 { byte | bit } else { byte & !bit };
-                }
-            }
-            mem.set_pixel_byte(a, byte);
+            mem.set_pixel_byte(a, mem.pixel_byte(a) & !plotted | bits & plotted);
         }
         row.flags == 0xFF
     }
