@@ -19,8 +19,8 @@ pub const MAX_ROWS: usize = 2 * HEIGHT;
 
 /// A dot of a screen as the layers drawn so far cover it: the colour of the frontmost, BGR555
 /// (the low 16 bits), its layer (bits 16-23) and depth (bits 24-31, 0 for the backdrop). Also a
-/// dot of the line's sprites, 0 for none. In a word, so that `merge` does the same few
-/// operations on each, which the compiler does for several dots at once.
+/// dot of a BG's line or of the line's sprites, 0 for none. In a word, so that `merge` does the
+/// same few operations on each, which the compiler does for several dots at once.
 #[derive(Debug, Clone, Copy, Default)]
 struct Dot(u32);
 
@@ -51,10 +51,16 @@ const BACKDROP: u8 = 6;
 /// The windows' layers in their registers: BG1-BG4, OBJ, then the colour window.
 const COLOUR_WINDOW: usize = 5;
 
-/// A dot of a BG's line: its colour (bits 0-14), whether there is one (bit 15) and the
-/// priority of its tile (bit 16), which a dot without a colour may have too.
-const OPAQUE: u32 = 1 << 15;
-const PRIORITY: u32 = 1 << 16;
+/// The colour bits of a `Dot`.
+const COLOUR: u32 = 0x7FFF;
+
+/// CGRAM's colour `c` as the dots of BGs take it: with all the bits above its 15 set, so that
+/// ANDed with a `Dot` of a layer and depth and the `COLOUR` bits it gives the `Dot` of the
+/// colour there. Their tables of colours have 0 for the first colour of each palette, which is
+/// transparent, and so gives 0.
+fn opaque(c: u16) -> u32 {
+    u32::from(c) & COLOUR | !COLOUR
+}
 
 /// The depths of the layers in a BG mode (larger is in front), 0 for a layer the mode does
 /// not have: each BG's tiles of priority 0 and 1, the sprites of priorities 0-3.
@@ -168,13 +174,10 @@ impl Ppu {
         let (tm, ts) = (self.r.tm, if hires || math_of_sub { self.r.ts } else { 0 });
         let masks: [Option<[bool; WIDTH]>; 6] = std::array::from_fn(|layer| self.window(layer));
         // Where the windows mask a layer on a screen (TMW, TSW).
-        let masked = |layer: usize, on: u8| match &masks[layer] {
-            Some(mask) if on & 1 << layer != 0 => mask,
-            _ => &[false; WIDTH],
-        };
+        let masked = |layer: usize, on: u8| masks[layer].as_ref().filter(|_| on & 1 << layer != 0);
         // The layers drawn, whose window masks a screen may look at.
         crate::count!(let mut drawn = 0u8);
-        let mut line = [0u32; LINE_STRIDE];
+        let mut line = [Dot(0); LINE_STRIDE];
         for bg in 0..4 {
             // Mode 7's BG1, and with EXTBG its BG2.
             let format = if mode == 7 {
@@ -195,10 +198,12 @@ impl Ppu {
             let size = u16::from(self.r.mosaic >> 4) + 1;
             let mosaic = size > 1 && self.r.mosaic & 1 << bg != 0;
             let v_bg = if mosaic { v - (v - 1) % size } else { v };
+            // The `Dot`s of the BG's tiles of priority 0 and 1, but for their colours.
+            let z = order.bg[bg].map(|z| Dot::new(z, 0, bg as u8).0);
             if mode == 7 {
-                self.mode7_line(v_bg, bg == 1, &mut line);
+                self.mode7_line(v_bg, bg == 1, z, &mut line);
             } else {
-                self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, &mut line);
+                self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, z, &mut line);
             }
             if mosaic {
                 // In hi-res a block is `size` dots of the 512, not two of them per unit: the
@@ -211,29 +216,19 @@ impl Ppu {
             }
             // In the hi-res modes, the BG's even dots go to the sub screen and its odd ones to
             // the main screen.
-            let halves: [[u32; WIDTH]; 2];
-            let (of_main, of_sub): (&[u32; WIDTH], &[u32; WIDTH]) = if true_hires {
+            let halves: [[Dot; WIDTH]; 2];
+            let (of_main, of_sub): (&[Dot; WIDTH], &[Dot; WIDTH]) = if true_hires {
                 halves = [std::array::from_fn(|x| line[2 * x + 1]), std::array::from_fn(|x| line[2 * x])];
                 (&halves[0], &halves[1])
             } else {
                 let dots = line[..WIDTH].try_into().unwrap();
                 (dots, dots)
             };
-            // A dot of the line as a `Dot` of the BG at the depth of its tile's priority, 0
-            // where it has none.
-            let [low, high] = order.bg[bg].map(|z| Dot::new(z, 0, bg as u8).0);
-            let dot = |p: u32| {
-                // `high` for a tile of priority 1, worked out rather than chosen: the compiler
-                // makes a choice of two values a lookup in memory, which `merge` cannot do for
-                // several dots at once.
-                let at = low ^ ((low ^ high) * (p >> 16 & 1));
-                Dot(if p & OPAQUE != 0 { at | p & 0x7FFF } else { 0 })
-            };
             if tm & 1 << bg != 0 {
-                merge(&mut main, of_main, dot, masked(bg, self.r.tmw));
+                merge(&mut main, of_main, masked(bg, self.r.tmw));
             }
             if ts & 1 << bg != 0 {
-                merge(&mut sub, of_sub, dot, masked(bg, self.r.tsw));
+                merge(&mut sub, of_sub, masked(bg, self.r.tsw));
             }
         }
         if (tm | ts) & 0x10 != 0 {
@@ -241,10 +236,10 @@ impl Ppu {
             let mut obj = [Dot(0); WIDTH];
             self.draw_sprites(v, order.obj, &mut obj);
             if tm & 0x10 != 0 {
-                merge(&mut main, &obj, |d| d, masked(4, self.r.tmw));
+                merge(&mut main, &obj, masked(4, self.r.tmw));
             }
             if ts & 0x10 != 0 {
-                merge(&mut sub, &obj, |d| d, masked(4, self.r.tsw));
+                merge(&mut sub, &obj, masked(4, self.r.tsw));
             }
         }
         // Colour math, and the main screen's dots made black, where the colour window says.
@@ -382,10 +377,21 @@ impl Ppu {
     }
 
     /// Draw BG `bg`'s line at `v` into `line`: tiles of `bpp` bits with colours from CGRAM
-    /// index `palette` on (or `direct` colour), 512 dots wide for the hi-res modes. Modes 2,
-    /// 4 and 6 take each column's scroll from BG3's tilemap (offset-per-tile).
+    /// index `palette` on (or `direct` colour), 512 dots wide for the hi-res modes, their dots
+    /// those of `z` by priority with their colours, 0 for none. Modes 2, 4 and 6 take each
+    /// column's scroll from BG3's tilemap (offset-per-tile).
     #[allow(clippy::too_many_arguments)]
-    fn bg_line(&mut self, bg: usize, bpp: u16, palette: u16, direct: bool, hires: bool, v: u16, line: &mut [u32]) {
+    fn bg_line(
+        &mut self,
+        bg: usize,
+        bpp: u16,
+        palette: u16,
+        direct: bool,
+        hires: bool,
+        v: u16,
+        z: [u32; 2],
+        line: &mut [Dot],
+    ) {
         let mode = self.r.bgmode & 7;
         let (hofs, vofs) = (self.r.hofs[bg], self.r.vofs[bg]);
         let (split, table);
@@ -398,7 +404,7 @@ impl Ppu {
         };
         if !matches!(mode, 2 | 4 | 6) {
             let width = if hires { LINE_STRIDE } else { WIDTH };
-            self.bg_span(bg, bpp, palette, direct, &colours, hires, v, hofs, vofs, 0..width, line);
+            self.bg_span(bg, bpp, palette, direct, &colours, hires, v, hofs, vofs, z, 0..width, line);
             return;
         }
         // Column 0, the one the fine scroll cuts, keeps the BG's scroll; column n takes the
@@ -436,7 +442,7 @@ impl Ppu {
                     }
                 }
             }
-            self.bg_span(bg, bpp, palette, direct, &colours, hires, v, h, vv, first * k..last * k, line);
+            self.bg_span(bg, bpp, palette, direct, &colours, hires, v, h, vv, z, first * k..last * k, line);
         }
     }
 
@@ -484,8 +490,9 @@ impl Ppu {
     /// M7Y) and the scroll take it to. The field's tilemap is the low bytes of VRAM's first
     /// 16K words, 128 × 128 tiles, and its 256 tiles of 8-bit dots the high bytes. Outside
     /// the field, M7SEL repeats it, leaves the dots transparent or shows tile 0. BG2 takes
-    /// bit 7 of a dot as its priority and the rest as its colour.
-    fn mode7_line(&self, v: u16, extbg: bool, line: &mut [u32]) {
+    /// bit 7 of a dot as its priority and the rest as its colour. Each dot that of `z` by
+    /// priority with its colour, 0 for none.
+    fn mode7_line(&self, v: u16, extbg: bool, z: [u32; 2], line: &mut [Dot]) {
         let r = &self.r;
         let [a, _, c, _] = r.m7.map(i32::from);
         let (start_x, start_y) = self.mode7_origin(v);
@@ -497,25 +504,25 @@ impl Ppu {
             let in_field = (0..1024).contains(&px) && (0..1024).contains(&py);
             let tile = match outside {
                 2 if !in_field => {
-                    *out = 0;
+                    *out = Dot(0);
                     continue;
                 }
                 3 if !in_field => 0,
                 _ => usize::from(self.vram[((py >> 3 & 127) * 128 + (px >> 3 & 127)) as usize] as u8),
             };
             let dot = (self.vram[tile * 64 + ((py & 7) * 8 + (px & 7)) as usize] >> 8) as u8;
-            *out = if extbg {
+            *out = Dot(if extbg {
                 match dot & 0x7F {
                     0 => 0,
-                    c => u32::from(self.cgram[usize::from(c)]) | OPAQUE | if dot & 0x80 != 0 { PRIORITY } else { 0 },
+                    c => z[usize::from(dot >> 7)] | u32::from(self.cgram[usize::from(c)]) & COLOUR,
                 }
             } else if dot == 0 {
                 0
             } else if direct {
-                u32::from(direct_colour(u16::from(dot), 0)) | OPAQUE
+                z[0] | u32::from(direct_colour(u16::from(dot), 0))
             } else {
-                u32::from(self.cgram[usize::from(dot)]) | OPAQUE
-            };
+                z[0] | u32::from(self.cgram[usize::from(dot)]) & COLOUR
+            });
         }
     }
 
@@ -548,8 +555,8 @@ impl Ppu {
         (u16::from(sc & 0xFC) << 8, sc & 1 != 0, sc & 2 != 0)
     }
 
-    /// Dots `span` of BG `bg`'s line at `v` with scroll `hofs`, `vofs`, their colours those
-    /// of `colours` unless `direct`.
+    /// Dots `span` of BG `bg`'s line at `v` with scroll `hofs`, `vofs`: those of `z` by
+    /// priority with their colours, of `colours` unless `direct`, 0 for none.
     #[allow(clippy::too_many_arguments)]
     fn bg_span(
         &mut self,
@@ -562,8 +569,9 @@ impl Ppu {
         v: u16,
         hofs: u16,
         vofs: u16,
+        z: [u32; 2],
         span: std::ops::Range<usize>,
-        line: &mut [u32],
+        line: &mut [Dot],
     ) {
         let (map, wide, tall) = self.tilemap(bg);
         let chr = u16::from(self.r.nba[bg / 2] >> (4 * (bg & 1)) & 0x0F) << 12;
@@ -607,7 +615,8 @@ impl Ppu {
                 pixels = pixels.swap_bytes();
             }
             let pal = entry >> 10 & 7;
-            let priority = if entry & 0x2000 != 0 { PRIORITY } else { 0 };
+            // The tile's `Dot` with its colour bits set, to be ANDed with them.
+            let keep = z[usize::from(entry >> 13 & 1)] | COLOUR;
             // The tile's dots from the one at `x`, up to the end of the span.
             let first = (bx & 7) as usize;
             let n = (8 - first).min(span.end - x);
@@ -616,16 +625,16 @@ impl Ppu {
             if direct {
                 for (i, o) in out.iter_mut().enumerate() {
                     let c = (pixels >> (8 * i)) as u8;
-                    *o = if c == 0 { 0 } else { u32::from(direct_colour(u16::from(c), pal)) | OPAQUE | priority };
+                    *o = Dot(if c == 0 { 0 } else { keep & (u32::from(direct_colour(u16::from(c), pal)) | !COLOUR) });
                 }
             } else {
                 match colours {
                     Colours::Split(split) => {
-                        if let Ok(out) = <&mut [u32; 8]>::try_from(&mut *out) {
-                            *out = split.look_up_8(usize::from(pal), pixels, priority);
+                        if let Ok(out) = <&mut [Dot; 8]>::try_from(&mut *out) {
+                            *out = split.look_up_8(usize::from(pal), pixels, keep);
                         } else {
                             for (i, o) in out.iter_mut().enumerate() {
-                                *o = split.look_up(usize::from(pal), (pixels >> (8 * i)) as u8) | priority;
+                                *o = Dot(split.look_up(usize::from(pal), (pixels >> (8 * i)) as u8) & keep);
                             }
                         }
                     }
@@ -635,12 +644,12 @@ impl Ppu {
                         // common.
                         let first_colour = (palette + pal * (1 << bpp)) & 0xFF;
                         let indices = pixels | (u64::from(first_colour) * 0x0101_0101_0101_0101);
-                        let dot = |i: usize| table[usize::from((indices >> (8 * i)) as u8)] | priority;
+                        let dot = |i: usize| Dot(table[usize::from((indices >> (8 * i)) as u8)] & keep);
                         // A tile wholly in the span, the usual case, apart: with the number of
                         // dots known, the compiler unrolls the loop and does the lookups side
                         // by side, which makes games about 2% faster than one loop for any
                         // number.
-                        if let Ok(out) = <&mut [u32; 8]>::try_from(&mut *out) {
+                        if let Ok(out) = <&mut [Dot; 8]>::try_from(&mut *out) {
                             *out = std::array::from_fn(dot);
                         } else {
                             for (i, o) in out.iter_mut().enumerate() {
@@ -654,13 +663,13 @@ impl Ppu {
         }
     }
 
-    /// CGRAM's colours as dots of a BG's line of `bpp`-bit tiles, by CGRAM index: none for
-    /// the first colour of each palette, which is transparent. A dot of a tile is then one
-    /// lookup, without a test of whether it has a colour. Made for each line of a BG of 8-bit
-    /// tiles: copied whole, then with the first colours taken out, it takes a few dozen vector
-    /// instructions, where a test of each entry made games about 2% slower.
+    /// CGRAM's colours as dots of BGs take them ([`opaque`]) for a BG of `bpp`-bit tiles, by
+    /// CGRAM index: 0 for the first colour of each palette, which is transparent. A dot of a
+    /// tile is then one lookup, without a test of whether it has a colour. Made for each line
+    /// of a BG of 8-bit tiles: copied whole, then with the first colours taken out, it takes a
+    /// few dozen vector instructions, where a test of each entry made games about 2% slower.
     fn colour_table(&self, bpp: u16) -> [u32; 256] {
-        let mut table = self.cgram.map(|c| u32::from(c) | OPAQUE);
+        let mut table = self.cgram.map(opaque);
         for first in table.iter_mut().step_by(1 << bpp) {
             *first = 0;
         }
@@ -883,13 +892,21 @@ pub fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
     addr & 0x7FFF
 }
 
-/// Put a layer's dots, `dot` of each of `dots`, into `screen` where they are nearer than what
-/// is there and `mask` does not cover them. The same operations on every dot, choosing rather
-/// than branching, so that they are done on several at once.
-fn merge<T: Copy>(screen: &mut [Dot; WIDTH], dots: &[T; WIDTH], dot: impl Fn(T) -> Dot, mask: &[bool; WIDTH]) {
-    for ((d, &p), &hidden) in screen.iter_mut().zip(dots).zip(mask) {
-        let p = dot(p);
-        *d = if p.z() > d.z() && !hidden { p } else { *d };
+/// Put a layer's dots into `screen` where they are nearer than what is there and the window
+/// `mask`, if any, does not cover them. The same operations on every dot, choosing rather than
+/// branching, so that they are done on several at once.
+fn merge(screen: &mut [Dot; WIDTH], dots: &[Dot; WIDTH], mask: Option<&[bool; WIDTH]>) {
+    match mask {
+        Some(mask) => {
+            for ((d, &p), &hidden) in screen.iter_mut().zip(dots).zip(mask) {
+                *d = if p.z() > d.z() && !hidden { p } else { *d };
+            }
+        }
+        None => {
+            for (d, &p) in screen.iter_mut().zip(dots) {
+                *d = if p.z() > d.z() { p } else { *d };
+            }
+        }
     }
 }
 
@@ -987,10 +1004,11 @@ enum Colours<'a> {
     Table(&'a [u32; 256]),
 }
 
-/// The 8 palettes of a BG of tiles of 2 or 4 bits as dots of its line, none for each first
-/// colour, which is transparent: the low bytes and the high bytes of each palette's colours
-/// (up to 16), so that a byte shuffle looks up the 8 dots of a sliver at once, without reading
-/// memory a dot at a time.
+/// The 8 palettes of a BG of tiles of 2 or 4 bits, the low 16 bits of each colour as dots of
+/// BGs take it ([`opaque`]), 0 for each first colour, which is transparent: the low bytes and
+/// the high bytes of each palette's colours (up to 16), so that a byte shuffle looks up the 8
+/// dots of a sliver at once, without reading memory a dot at a time. Bit 15 of a colour stands
+/// for the bits above it.
 #[derive(Debug, Clone, Copy)]
 struct SplitPalettes {
     low: [[u8; 16]; 8],
@@ -1004,7 +1022,7 @@ impl SplitPalettes {
         let mut s = SplitPalettes { low: [[0; 16]; 8], high: [[0; 16]; 8] };
         for pal in 0..8 {
             for i in 1..colours {
-                let c = u32::from(cgram[first + pal * colours + i]) | OPAQUE;
+                let c = opaque(cgram[first + pal * colours + i]);
                 s.low[pal][i] = c as u8;
                 s.high[pal][i] = (c >> 8) as u8;
             }
@@ -1012,37 +1030,38 @@ impl SplitPalettes {
         s
     }
 
-    /// The dot of colour `c` of palette `pal`.
+    /// Colour `c` of palette `pal`, as dots of BGs take it ([`opaque`]).
     #[inline(always)]
     fn look_up(&self, pal: usize, c: u8) -> u32 {
         let c = usize::from(c & 15);
-        u32::from(self.low[pal][c]) | u32::from(self.high[pal][c]) << 8
+        // Bit 15 copied into the bits above.
+        i32::from(i16::from_le_bytes([self.low[pal][c], self.high[pal][c]])) as u32
     }
 
-    /// The colours of palette `pal` at the 8 indices in the bytes of `pixels` (the first in
-    /// the low byte), each with the bits of `or`.
+    /// The dots of palette `pal` at the 8 indices in the bytes of `pixels` (the first in the
+    /// low byte): their colours ANDed with `keep`, a `Dot` with the colour bits set.
     #[inline(always)]
-    fn look_up_8(&self, pal: usize, pixels: u64, or: u32) -> [u32; 8] {
+    fn look_up_8(&self, pal: usize, pixels: u64, keep: u32) -> [Dot; 8] {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::{
-                _mm_cvtsi64_si128, _mm_loadu_si128, _mm_shuffle_epi8, _mm_unpacklo_epi8, _mm256_cvtepu16_epi32,
-                _mm256_or_si256, _mm256_set1_epi32, _mm256_storeu_si256,
+                _mm_cvtsi64_si128, _mm_loadu_si128, _mm_shuffle_epi8, _mm_unpacklo_epi8, _mm256_and_si256,
+                _mm256_cvtepi16_epi32, _mm256_set1_epi32, _mm256_storeu_si256,
             };
-            let mut out = [0u32; 8];
+            let mut out = [Dot(0); 8];
             // SAFETY: the build enables AVX2 (see the cfg above); the loads read 16 bytes of
             // the arrays, the store writes the 32 of `out`, with no alignment.
             unsafe {
                 let at = _mm_cvtsi64_si128(pixels as i64);
                 let low = _mm_shuffle_epi8(_mm_loadu_si128(self.low[pal].as_ptr().cast()), at);
                 let high = _mm_shuffle_epi8(_mm_loadu_si128(self.high[pal].as_ptr().cast()), at);
-                let dots = _mm256_cvtepu16_epi32(_mm_unpacklo_epi8(low, high));
-                _mm256_storeu_si256(out.as_mut_ptr().cast(), _mm256_or_si256(dots, _mm256_set1_epi32(or as i32)));
+                let colours = _mm256_cvtepi16_epi32(_mm_unpacklo_epi8(low, high));
+                _mm256_storeu_si256(out.as_mut_ptr().cast(), _mm256_and_si256(colours, _mm256_set1_epi32(keep as i32)));
             }
             out
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        std::array::from_fn(|i| self.look_up(pal, (pixels >> (8 * i)) as u8) | or)
+        std::array::from_fn(|i| Dot(self.look_up(pal, (pixels >> (8 * i)) as u8) & keep))
     }
 }
 
@@ -1191,9 +1210,10 @@ mod tests {
                     assert_eq!(split.look_up(usize::from(pal), c as u8), want, "{bpp} bits, palette {pal}, colour {c}");
                 }
                 let pixels = 0x0703_0201_0005_0300 & (0x0101_0101_0101_0101 * ((1 << bpp) - 1));
-                let eight = split.look_up_8(usize::from(pal), pixels, PRIORITY);
-                let each =
-                    std::array::from_fn(|i| split.look_up(usize::from(pal), (pixels >> (8 * i)) as u8) | PRIORITY);
+                let keep = Dot::new(5, 0, 1).0 | COLOUR;
+                let eight = split.look_up_8(usize::from(pal), pixels, keep).map(|d| d.0);
+                let each: [u32; 8] =
+                    std::array::from_fn(|i| split.look_up(usize::from(pal), (pixels >> (8 * i)) as u8) & keep);
                 assert_eq!(eight, each, "{bpp} bits, palette {pal}");
             }
         }
