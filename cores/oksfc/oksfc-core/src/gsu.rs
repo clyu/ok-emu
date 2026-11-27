@@ -547,15 +547,20 @@ impl Gsu {
         usize::from(addr.wrapping_sub(self.cbr)) < CACHE_SIZE
     }
 
-    /// Load the byte at `addr` into the cache, if it is not there: whether it was not.
-    fn load(&mut self, addr: u16, mem: &Mem) -> bool {
-        let (line, bit) = (usize::from(addr >> 4) % LINES, 1 << (addr & 15));
-        if self.loaded[line] & bit != 0 {
-            return false;
+    /// Load the bytes `first..=last` of a line into the cache, those that are not there: how
+    /// many were not.
+    fn load(&mut self, first: u16, last: u16, mem: &Mem) -> u8 {
+        let line = usize::from(first >> 4) % LINES;
+        let run = (0xFFFF >> (15 - (last & 15))) & (0xFFFF << (first & 15));
+        let mut missing = run & !self.loaded[line];
+        let n = missing.count_ones() as u8;
+        self.loaded[line] |= missing;
+        while missing != 0 {
+            let addr = first & !15 | missing.trailing_zeros() as u16;
+            self.cache[usize::from(addr) % CACHE_SIZE] = mem.read(self.pbr, addr);
+            missing &= missing - 1;
         }
-        self.cache[usize::from(addr) % CACHE_SIZE] = mem.read(self.pbr, addr);
-        self.loaded[line] |= bit;
-        true
+        n
     }
 
     /// Read the byte of code at `addr` into the pipeline. After a jump, the cache loads the
@@ -593,21 +598,17 @@ impl Gsu {
             if self.origin != NO_ORIGIN {
                 let from = self.origin as u16;
                 if self.cached(from) && from & 15 != 15 {
-                    for a in from.wrapping_add(1)..=(from | 15) {
-                        loads += u8::from(self.load(a, mem));
-                    }
+                    loads += self.load(from.wrapping_add(1), from | 15, mem);
                 }
             }
-            if self.cached(addr) {
-                for a in (addr & !15)..addr {
-                    loads += u8::from(self.load(a, mem));
-                }
+            if self.cached(addr) && addr & 15 != 0 {
+                loads += self.load(addr & !15, addr - 1, mem);
             }
         }
         self.origin = u32::from(addr);
         let src = place(self.pbr);
         if self.cached(addr) {
-            let fresh = self.load(addr, mem);
+            let fresh = self.load(addr, addr, mem) != 0;
             self.pipe = self.cache[usize::from(addr) % CACHE_SIZE];
             self.fetch = Fetch { src, loads: loads + u8::from(fresh), cached: !fresh, ..Fetch::default() };
         } else {
