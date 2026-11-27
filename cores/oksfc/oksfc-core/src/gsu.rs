@@ -684,8 +684,9 @@ impl Gsu {
 
     // ------------------------------------------------------------------ registers
 
+    #[inline]
     fn write_reg(&mut self, n: u8, v: u16) {
-        self.r[usize::from(n)] = v;
+        self.r[usize::from(n & 15)] = v;
         match n {
             14 => self.rom_due = true,
             15 => self.jumped = true,
@@ -694,7 +695,7 @@ impl Gsu {
     }
 
     fn src(&self) -> u16 {
-        self.r[usize::from(self.sreg)]
+        self.r[usize::from(self.sreg & 15)]
     }
 
     fn set_flag(&mut self, flag: u16, on: bool) {
@@ -710,12 +711,14 @@ impl Gsu {
     }
 
     /// S and Z of a 16-bit result.
+    #[inline]
     fn sz(&mut self, v: u16) {
         self.set_flag(sfr::S, v & 0x8000 != 0);
         self.set_flag(sfr::Z, v == 0);
     }
 
     /// Write a result to the destination register, with S and Z.
+    #[inline]
     fn result(&mut self, v: u16) {
         self.sz(v);
         self.write_reg(self.dreg, v);
