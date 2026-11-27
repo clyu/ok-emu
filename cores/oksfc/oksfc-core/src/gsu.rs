@@ -371,14 +371,23 @@ impl Gsu {
     pub fn run_until(&mut self, target: u64, rom: &[u8], ram: &mut [u8]) {
         let mut mem = Mem { rom, ram };
         while self.clock < target {
-            let (rom, ram) = self.needs();
-            let granted = (!rom || self.scmr & scmr::RON != 0) && (!ram || self.scmr & scmr::RAN != 0);
-            if !self.running() || !granted {
+            if !self.running() || !self.granted() {
                 self.clock = target;
                 break;
             }
             self.step(&mut mem);
         }
+    }
+
+    /// Whether the instruction in the pipeline can run: it needs no ROM or RAM that the S-CPU
+    /// keeps. With both given to the GSU, as they mostly are while it runs, any can.
+    fn granted(&self) -> bool {
+        let both = scmr::RON | scmr::RAN;
+        if self.scmr & both == both {
+            return true;
+        }
+        let (rom, ram) = self.needs();
+        (!rom || self.scmr & scmr::RON != 0) && (!ram || self.scmr & scmr::RAN != 0)
     }
 
     /// Whether the instruction in the pipeline needs ROM, and RAM: to fetch it or the bytes of
