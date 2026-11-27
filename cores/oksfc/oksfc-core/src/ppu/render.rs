@@ -256,27 +256,7 @@ impl Ppu {
         let mut sub_out = [0u16; WIDTH];
         if clip != 0 || math {
             crate::count!(self.counters.math_draws += 1);
-            // What colour math does to a main screen dot depends on its layer, whether the
-            // colour window covers it and whether the sub screen has nothing there: worked out
-            // for each of these before the line's dots.
-            let mut rules = MathRules::default();
-            for case in 0..4 * (u32::from(BACKDROP) + 1) {
-                let (layer, inside, transparent) = ((case >> 2) as u8, case & 2 != 0, case & 1 != 0);
-                let layer_math = match layer {
-                    OBJ_NO_MATH => false,
-                    OBJ => self.r.cgadsub & 0x10 != 0,
-                    BACKDROP => self.r.cgadsub & 0x20 != 0,
-                    bg => self.r.cgadsub & 1 << bg != 0,
-                };
-                let black = region(clip, inside);
-                let holds = |b: bool| u32::from(b) << case;
-                rules.on |= holds(math && layer_math && !region(no_math, inside));
-                rules.black |= holds(black);
-                // The sub screen's dot, or the fixed colour; a sub screen with nothing there
-                // gives the fixed colour, not halved.
-                rules.of_sub |= holds(math_of_sub && !transparent);
-                rules.halve |= holds(self.r.cgadsub & 0x40 != 0 && !(math_of_sub && transparent) && !black);
-            }
+            let rules = MathRules::new(self.r.cgwsel, self.r.cgadsub);
             let fixed = self.r.coldata;
             let case = |x: usize| {
                 u32::from(main[x].layer()) << 2 | u32::from(inside[x]) << 1 | u32::from(sub[x].layer() == BACKDROP)
@@ -920,7 +900,37 @@ struct MathRules {
     halve: u32,
 }
 
+/// The cases of [`MathRules`], and those inside the colour window and with nothing on the sub
+/// screen: bits 1 and 0 of each.
+const CASES: u32 = (1 << (4 * (BACKDROP as u32 + 1))) - 1;
+const INSIDE: u32 = CASES / 0xF * 0b1100;
+const TRANSPARENT: u32 = CASES / 0xF * 0b1010;
+
 impl MathRules {
+    /// The rules of CGWSEL `cgwsel` and CGADSUB `cgadsub`, each case's bit worked out for all
+    /// of them at once: a loop over the cases made games up to 2.5% slower.
+    fn new(cgwsel: u8, cgadsub: u8) -> MathRules {
+        let math = cgadsub & 0x3F != 0 && cgwsel & 0x30 != 0x30;
+        let math_of_sub = math && cgwsel & 0x02 != 0;
+        // Where a region setting of CGWSEL (bits 6-7, bits 4-5) holds: nowhere, outside the
+        // colour window, inside it, everywhere.
+        let region = |setting: u8| [0, CASES & !INSIDE, INSIDE, CASES][usize::from(setting & 3)];
+        // The layers that CGADSUB puts in colour math: BG1-BG4, OBJ (of palettes 4-7) and
+        // the backdrop, by bits 0-5; then their cases.
+        let layers = u32::from(cgadsub & 0x1F) | u32::from(cgadsub & 0x20) << (BACKDROP - 5);
+        let of_layers =
+            (0..=u32::from(BACKDROP)).fold(0, |set, layer| set | ((layers >> layer & 1) * (0xF << (4 * layer))));
+        let black = region(cgwsel >> 6);
+        // A sub screen with nothing there gives the fixed colour, not halved.
+        let transparent_sub = if math_of_sub { TRANSPARENT } else { 0 };
+        MathRules {
+            on: if math { of_layers & !region(cgwsel >> 4) } else { 0 },
+            black,
+            of_sub: if math_of_sub { CASES & !TRANSPARENT } else { 0 },
+            halve: if cgadsub & 0x40 != 0 { CASES & !transparent_sub & !black } else { 0 },
+        }
+    }
+
     /// The dot of colour `colour` in `case` after colour math, with `other` the other
     /// screen's dot it goes with and `fixed` the fixed colour.
     #[inline(always)]
@@ -930,17 +940,6 @@ impl MathRules {
         let operand = if holds(self.of_sub) { other } else { fixed };
         let mixed = colour_math(colour, operand, subtract, holds(self.halve));
         if holds(self.on) { mixed } else { colour }
-    }
-}
-
-/// Where a region setting of CGWSEL (bits 6-7, bits 4-5) holds, `inside` the colour window
-/// or not: 0 nowhere, 1 outside, 2 inside, 3 everywhere.
-fn region(setting: u8, inside: bool) -> bool {
-    match setting & 3 {
-        0 => false,
-        1 => !inside,
-        2 => inside,
-        _ => true,
     }
 }
 
@@ -1832,6 +1831,39 @@ mod tests {
         p.render_line(3);
         let c = *p.counters;
         assert_eq!((c.window_draws, c.window_masks, c.math_draws), (3, 4, 1), "{c:?}");
+    }
+
+    #[test]
+    fn math_rules_hold_in_the_cases_their_registers_say() {
+        for (cgwsel, cgadsub) in (0..=255u8).flat_map(|w| (0..=255u8).map(move |a| (w, a))) {
+            let rules = MathRules::new(cgwsel, cgadsub);
+            let math = cgadsub & 0x3F != 0 && cgwsel & 0x30 != 0x30;
+            let math_of_sub = math && cgwsel & 0x02 != 0;
+            let region = |setting: u8, inside: bool| match setting & 3 {
+                0 => false,
+                1 => !inside,
+                2 => inside,
+                _ => true,
+            };
+            for case in 0..4 * (u32::from(BACKDROP) + 1) {
+                let (layer, inside, transparent) = ((case >> 2) as u8, case & 2 != 0, case & 1 != 0);
+                let layer_math = match layer {
+                    OBJ_NO_MATH => false,
+                    OBJ => cgadsub & 0x10 != 0,
+                    BACKDROP => cgadsub & 0x20 != 0,
+                    bg => cgadsub & 1 << bg != 0,
+                };
+                let black = region(cgwsel >> 6, inside);
+                let want = [
+                    math && layer_math && !region(cgwsel >> 4, inside),
+                    black,
+                    math_of_sub && !transparent,
+                    cgadsub & 0x40 != 0 && !(math_of_sub && transparent) && !black,
+                ];
+                let got = [rules.on, rules.black, rules.of_sub, rules.halve].map(|set| set >> case & 1 != 0);
+                assert_eq!(got, want, "CGWSEL {cgwsel:02X}, CGADSUB {cgadsub:02X}, case {case}");
+            }
+        }
     }
 
     #[cfg(any(feature = "counters", debug_assertions))]
