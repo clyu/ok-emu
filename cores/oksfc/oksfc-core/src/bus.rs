@@ -964,8 +964,13 @@ impl SysBus {
         }
         let patches = std::mem::take(&mut self.rom_patches);
         self.set_rom_patches(&[])?;
-        for &(page, target) in &changed {
-            self.arena.map(page, Some(target), false)?;
+        // A mapping for each run of pages that show the ROM's pages that follow each other.
+        let follows = |&(p, (r, o)): &(usize, (Region, usize)), &(q, (s, u)): &(usize, (Region, usize))| {
+            q == p + 1 && s == r && u == o + PAGE_SIZE
+        };
+        for run in changed.chunk_by(follows) {
+            let (first, target) = run[0];
+            self.arena.map_run(first, run.len(), Some(target), false)?;
         }
         self.set_rom_patches(&patches)?;
         let watch = self.watch.take().map(|w| *w);

@@ -10,10 +10,11 @@
 //! `ok_jit_x64::fault`). Bank $00 is mapped again after the 16 MiB, where an indexed address
 //! past $FF:FFFF wraps.
 //!
-//! A cartridge never changes how its memories are mapped, so the layout is built once. A page
-//! changes for a debugger watchpoint or a frozen value (it goes the slow way) and for a cheat
-//! that patches ROM (the page maps a patched copy); its tag ([`Arena::tag`]) changes with it,
-//! so that code compiled from the old one is no longer used.
+//! The layout is built once, and pages change where the cartridge maps banks of ROM otherwise
+//! (the SA-1's Super MMC, the SPC7110's and the S-DD1's banks), for a debugger watchpoint or a
+//! frozen value (the page goes the slow way) and for a cheat that patches ROM (the page maps a
+//! patched copy); a page's tag ([`Arena::tag`]) changes with it, so that code compiled from the
+//! old one is no longer used.
 
 use std::io;
 
@@ -129,17 +130,38 @@ impl Arena {
 
     /// Show `page` of the address space as `target`; `None` sends its accesses the slow way.
     pub fn map(&mut self, page: usize, target: Option<(Region, usize)>, writable: bool) -> io::Result<()> {
+        self.map_run(page, 1, target, writable)
+    }
+
+    /// Show the `count` pages from `first` on as the pages of `target` that follow each other
+    /// from its offset on (`None` sends their accesses the slow way), a mapping for each run of
+    /// pages that go the slow way or not: a mapping a page made a game that switches banks of
+    /// ROM four times a frame (Star Ocean) spend half of its time in the kernel.
+    pub fn map_run(
+        &mut self,
+        first: usize,
+        count: usize,
+        target: Option<(Region, usize)>,
+        writable: bool,
+    ) -> io::Result<()> {
         if let Some((region, offset)) = target {
             assert!(
                 offset.is_multiple_of(PAGE_SIZE)
-                    && offset + PAGE_SIZE <= self.sizes[region as usize].next_multiple_of(PAGE_SIZE)
+                    && offset + count * PAGE_SIZE <= self.sizes[region as usize].next_multiple_of(PAGE_SIZE)
             );
         }
-        let slow = self.pages[page].slow;
-        self.set(page, Page { target, writable, slow })?;
-        // Bank $00 again after the end.
-        if page < MAPPED_PAGES - PAGES {
-            self.set(PAGES + page, Page { target, writable, slow })?;
+        let mut i = 0;
+        while i < count {
+            let slow = self.pages[first + i].slow;
+            let n = (i..count).take_while(|&j| self.pages[first + j].slow == slow).count();
+            let p = Page { target: target.map(|(r, o)| (r, o + i * PAGE_SIZE)), writable, slow };
+            self.set(first + i, n, p)?;
+            // Bank $00 again after the end.
+            let mirrored = (MAPPED_PAGES - PAGES).saturating_sub(first + i).min(n);
+            if mirrored > 0 {
+                self.set(PAGES + first + i, mirrored, p)?;
+            }
+            i += n;
         }
         Ok(())
     }
@@ -147,25 +169,30 @@ impl Arena {
     /// Send the accesses to `page` the slow way even if it is memory, or not.
     pub fn set_slow(&mut self, page: usize, slow: bool) -> io::Result<()> {
         let p = Page { slow, ..self.pages[page] };
-        self.set(page, p)?;
+        self.set(page, 1, p)?;
         if page < MAPPED_PAGES - PAGES {
-            self.set(PAGES + page, p)?;
+            self.set(PAGES + page, 1, p)?;
         }
         Ok(())
     }
 
-    fn set(&mut self, page: usize, p: Page) -> io::Result<()> {
-        let at = page * PAGE_SIZE;
+    /// Map the `n` pages from `page` on with one call to the kernel: the first as `p` shows,
+    /// and each of the others as the page of its memory that follows the last one's.
+    fn set(&mut self, page: usize, n: usize, p: Page) -> io::Result<()> {
+        let (at, len) = (page * PAGE_SIZE, n * PAGE_SIZE);
         match p.target {
             Some((region, offset)) if !p.slow => {
                 let prot = if p.writable { Prot::ReadWrite } else { Prot::Read };
-                self.space.map_shared(at, &self._mem, self.offsets[region as usize] + offset, PAGE_SIZE, prot)?;
+                self.space.map_shared(at, &self._mem, self.offsets[region as usize] + offset, len, prot)?;
             }
-            _ => self.space.map_inaccessible(at, PAGE_SIZE)?,
+            _ => self.space.map_inaccessible(at, len)?,
         }
-        self.pages[page] = p;
-        self.attrs[page] = p.attr();
-        self.tags[page] = p.tag();
+        for i in 0..n {
+            let q = Page { target: p.target.map(|(r, o)| (r, o + i * PAGE_SIZE)), ..p };
+            self.pages[page + i] = q;
+            self.attrs[page + i] = q.attr();
+            self.tags[page + i] = q.tag();
+        }
         Ok(())
     }
 
@@ -287,5 +314,33 @@ mod tests {
         assert_eq!(a.tag(0x7E0), tag);
         a.map(0x7E0, Some((Region::Wram, PAGE_SIZE)), true).unwrap();
         assert_ne!(a.tag(0x7E0), tag);
+    }
+
+    #[test]
+    fn a_run_maps_the_pages_that_follow_and_keeps_slow_ones_slow() {
+        let mut a = Arena::new(0x8000, 0).unwrap();
+        for (i, b) in a.region_mut(Region::Rom).chunks_mut(PAGE_SIZE).enumerate() {
+            b.fill(i as u8);
+        }
+        a.map(0x00E, Some((Region::Rom, 0)), false).unwrap();
+        a.set_slow(0x00F, true).unwrap();
+        let slow_tag = a.tag(0x00F);
+        a.map_run(0x00E, 4, Some((Region::Rom, 2 * PAGE_SIZE)), false).unwrap();
+        assert_eq!(a.read(0x00_E010), Some(2));
+        assert_eq!(a.read(0x00_F010), None, "a watched page stays slow");
+        assert_eq!(a.resolve(0x00_F010), Some((Region::Rom, 3 * PAGE_SIZE + 0x10)));
+        assert_ne!(a.tag(0x00F), slow_tag, "its tag follows its new target");
+        assert_eq!(a.read(0x01_0010), Some(4));
+        assert_eq!(a.read(0x01_1010), Some(5));
+        a.set_slow(0x00F, false).unwrap();
+        assert_eq!(a.read(0x00_F010), Some(3));
+        // SAFETY: bank $00 is mapped again past the end.
+        let again = unsafe { [a.base().add(0x100_E010).read(), a.base().add(0x100_F010).read()] };
+        assert_eq!(again, [2, 3], "bank $00's pages again");
+        let mut b = Arena::new(0x8000, 0).unwrap();
+        for p in 0..4 {
+            b.map(0x00E + p, Some((Region::Rom, (2 + p) * PAGE_SIZE)), false).unwrap();
+        }
+        assert!((0x00E..0x012).all(|p| b.tag(p) == a.tag(p)), "tags as if mapped a page at a time");
     }
 }
