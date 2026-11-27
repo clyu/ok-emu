@@ -21,6 +21,7 @@ use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELA
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, Sa1, Sa1Step, Sa1Watch};
+use crate::sdd1::{Decompressor, Sdd1};
 use crate::spc7110::{PROGRAM_ROM, Rtc4513, Spc7110};
 use crate::upd77c25::Upd77c25;
 use crate::watch::{BusWatch, WatchHit};
@@ -144,6 +145,8 @@ pub struct SysBus {
     pub upd77c25: Option<Box<Upd77c25>>,
     /// The SPC7110, on a cartridge that has one.
     pub spc7110: Option<Box<Spc7110>>,
+    /// The S-DD1, on a cartridge that has one.
+    pub sdd1: Option<Box<Sdd1>>,
     /// The Super FX's GSU, on a cartridge that has one.
     pub gsu: Option<Box<Gsu>>,
     /// The IRQ line from the cartridge (the SA-1's or the GSU's), as of its last catching up.
@@ -151,7 +154,8 @@ pub struct SysBus {
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
     pub(crate) sa1_caught_up: u64,
     /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
-    /// SA-1's Super MMC or the SPC7110's banks): code compiled from them before is stale.
+    /// SA-1's Super MMC, the SPC7110's banks or the S-DD1's): code compiled from them before is
+    /// stale.
     pub map_generation: u64,
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
@@ -229,6 +233,7 @@ impl SysBus {
             sa1_watch: None,
             upd77c25,
             spc7110: (board.map == MapMode::Spc7110).then(|| Box::new(Spc7110::new(cart.has_rtc()))),
+            sdd1: (board.map == MapMode::Sdd1).then(|| Box::new(Sdd1::default())),
             gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
             gsu_sync: u64::MAX,
             cart_irq: false,
@@ -279,9 +284,11 @@ impl SysBus {
             sa1_sync: _,
             sa1_caught_up: _,
             // As are the DSP-1's ([`SysBus::upd77c25_state`]), the SPC7110's
-            // ([`SysBus::spc7110_state`]) and the GSU's ([`SysBus::gsu_state`]).
+            // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]) and the GSU's
+            // ([`SysBus::gsu_state`]).
             upd77c25: _,
             spc7110: _,
+            sdd1: _,
             gsu: _,
             gsu_sync: _,
             frame_done: _,
@@ -404,6 +411,7 @@ impl SysBus {
             dsp.reset();
         }
         self.reset_spc7110();
+        self.reset_sdd1();
         self.reset_gsu();
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock);
@@ -813,6 +821,7 @@ impl SysBus {
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_read(addr),
                 0x3000..=0x34FF if self.gsu.is_some() => self.gsu_read(addr),
                 0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_read(a as u16),
+                0x4800..=0x480F if self.sdd1.is_some() => self.sdd1_read(addr),
                 _ => self.mdr,
             };
         }
@@ -908,6 +917,7 @@ impl SysBus {
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_write(addr, value),
                 0x3000..=0x34FF if self.gsu.is_some() => self.gsu_write(addr, value),
                 0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_write(a as u16, value),
+                0x4800..=0x480F if self.sdd1.is_some() => self.sdd1_write(a as u16, value),
                 _ => {}
             }
             return;
@@ -1040,6 +1050,65 @@ impl SysBus {
         self.remap_rom()
     }
 
+    /// Read register $48xx of the S-DD1 at `addr`; the addresses of $4800-$480F that hold none
+    /// give the ROM's byte at `addr` with A15 set.
+    fn sdd1_read(&self, addr: u32) -> u8 {
+        let chip = self.sdd1.as_deref().expect("an S-DD1");
+        chip.read(addr as u16).unwrap_or_else(|| match self.board.target(addr | 0x8000) {
+            Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
+            _ => self.mdr,
+        })
+    }
+
+    /// Write register `reg` of the S-DD1. Its banks change what the pages of banks $C0-$FF
+    /// show, and bit 7 of $4805 and $4807 what those of $20-$3F and $A0-$BF do.
+    fn sdd1_write(&mut self, reg: u16, value: u8) {
+        let chip = self.sdd1.as_deref_mut().expect("an S-DD1");
+        chip.write(reg, value);
+        let banks = chip.banks;
+        self.set_sdd1_banks(banks);
+    }
+
+    /// Map ROM as the S-DD1's `banks` choose.
+    fn set_sdd1_banks(&mut self, banks: [u8; 4]) {
+        if self.board.banks != banks {
+            self.board.banks = banks;
+            self.remap_rom().expect("the ROM's pages can be mapped");
+        }
+    }
+
+    /// The reset button, on the S-DD1: its registers and so its banks go back to power-on's.
+    fn reset_sdd1(&mut self) {
+        if let Some(chip) = self.sdd1.as_deref_mut() {
+            *chip = Sdd1::default();
+            let banks = chip.banks;
+            self.set_sdd1_banks(banks);
+        }
+    }
+
+    /// What a save state keeps of the S-DD1, if the cartridge has one.
+    pub(crate) fn sdd1_state(&self) -> Option<Sdd1> {
+        self.sdd1.as_deref().cloned()
+    }
+
+    /// Go back to the S-DD1's `state`, with the banks of ROM that it maps.
+    pub(crate) fn restore_sdd1(&mut self, state: Sdd1) -> std::io::Result<()> {
+        self.board.banks = state.banks;
+        self.sdd1 = Some(Box::new(state));
+        self.remap_rom()
+    }
+
+    /// The S-DD1's unpacking of channel `ch`'s transfer about to start, if it unpacks it: of
+    /// the data at the channel's A-bus address.
+    fn sdd1_unpacking(&self, ch: usize) -> Option<Decompressor> {
+        if !self.sdd1.as_deref()?.unpacks(ch) {
+            return None;
+        }
+        let c = &self.dma[ch];
+        let (board, rom) = (&self.board, self.arena.region(Region::Rom));
+        Some(Decompressor::new(u32::from(c.a_bank) << 16 | u32::from(c.a_addr), |a| sdd1_fetch(board, rom, a)))
+    }
+
     /// Run the DSP-1's µPD77C25, if the cartridge has one, up to the S-CPU's moment.
     pub fn catch_up_upd77c25(&mut self) -> Option<&mut Upd77c25> {
         let cycles = self.timing.upd77c25_cycles(self.clock);
@@ -1154,9 +1223,11 @@ impl SysBus {
         self.tick(speed - took % speed);
     }
 
-    /// One channel's general DMA, all its bytes but where HDMA comes in between.
+    /// One channel's general DMA, all its bytes but where HDMA comes in between. The S-DD1 may
+    /// give the bytes it reads from ROM.
     fn run_dma(&mut self, ch: usize) {
         self.tick(DMA_CHANNEL);
+        let mut unpacking = self.sdd1_unpacking(ch);
         let mut index = 0;
         loop {
             if self.hdma_init_due || self.hdma_line_due {
@@ -1164,7 +1235,7 @@ impl SysBus {
             }
             let c = self.dma[ch];
             let b = c.b_addr.wrapping_add(c.pattern()[index % c.pattern().len()]);
-            self.transfer(u32::from(c.a_bank) << 16 | u32::from(c.a_addr), b, c.b_to_a());
+            self.transfer(u32::from(c.a_bank) << 16 | u32::from(c.a_addr), b, c.b_to_a(), unpacking.as_mut());
             let c = &mut self.dma[ch];
             c.step_a();
             c.count = c.count.wrapping_sub(1);
@@ -1173,10 +1244,16 @@ impl SysBus {
                 break;
             }
         }
+        if unpacking.is_some()
+            && let Some(chip) = self.sdd1.as_deref_mut()
+        {
+            chip.transfer_done(ch);
+        }
     }
 
-    /// Move a byte between the A-bus at `a` and the B-bus at $21`b`.
-    fn transfer(&mut self, a: u32, b: u8, b_to_a: bool) {
+    /// Move a byte between the A-bus at `a` and the B-bus at $21`b`; from ROM, the next byte
+    /// of `unpacking` if the S-DD1 unpacks the transfer.
+    fn transfer(&mut self, a: u32, b: u8, b_to_a: bool, unpacking: Option<&mut Decompressor>) {
         // WRAM cannot go to WRAM through the WRAM port.
         let wram = (a & 0xFE_0000) == 0x7E_0000 || (a & 0x40_E000) == 0;
         let valid = b != 0x80 || !wram;
@@ -1189,13 +1266,28 @@ impl SysBus {
                 self.write_access(a, v);
             }
         } else {
-            let v = if a_bus_reachable(a) { self.read_access(a) } else { self.mdr };
+            let v = match unpacking {
+                Some(d) if matches!(self.board.target(a), Some(CartTarget::Rom(_))) => self.sdd1_byte(a, d),
+                _ if a_bus_reachable(a) => self.read_access(a),
+                _ => self.mdr,
+            };
             self.mdr = v;
             self.tick(DMA_BYTE / 2);
             if valid {
                 self.b_write(b, v);
             }
         }
+    }
+
+    /// The next byte that `unpacking` gives, for a read of ROM at `a`.
+    #[cold]
+    fn sdd1_byte(&mut self, a: u32, unpacking: &mut Decompressor) -> u8 {
+        let (board, rom) = (&self.board, self.arena.region(Region::Rom));
+        let v = unpacking.next(|addr| sdd1_fetch(board, rom, addr));
+        if self.watch.is_some() {
+            self.note_watched(a, v, false);
+        }
+        v
     }
 
     /// HDMA's table loads at the start of a frame and its transfers of a line, if due.
@@ -1278,7 +1370,7 @@ impl SysBus {
                     } else {
                         u32::from(c.a_bank) << 16 | u32::from(c.table.wrapping_add(i as u16))
                     };
-                    self.transfer(a, c.b_addr.wrapping_add(offset), c.b_to_a());
+                    self.transfer(a, c.b_addr.wrapping_add(offset), c.b_to_a(), None);
                 }
                 let n = c.pattern().len() as u16;
                 let c = &mut self.dma[ch];
@@ -1412,6 +1504,15 @@ pub fn speed(addr: u32, memsel: bool) -> u64 {
         0x4200..=0x5FFF => FAST,
         0x6000..=0x7FFF => SLOW,
         _ => rom,
+    }
+}
+
+/// The byte of compressed data that the S-DD1 reads at `addr` of the A-bus, through its map;
+/// 0 where its map has no ROM, where no game points it.
+fn sdd1_fetch(board: &Board, rom: &[u8], addr: u32) -> u8 {
+    match board.target(addr) {
+        Some(CartTarget::Rom(o)) => rom[o],
+        _ => 0,
     }
 }
 

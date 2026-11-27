@@ -138,6 +138,14 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             if x.rtc != y.rtc { ", and its clock" } else { "" }
         ));
     }
+    if let (Some(x), Some(y)) = (a.bus.sdd1.as_deref(), b.bus.sdd1.as_deref())
+        && x != y
+    {
+        out.push(format!(
+            "the S-DD1: $4800 ${:02X} $4801 ${:02X} banks {:02X?} vs $4800 ${:02X} $4801 ${:02X} banks {:02X?}",
+            x.dma_enable, x.dma_next, x.banks, y.dma_enable, y.dma_next, y.banks
+        ));
+    }
     if let (Some(x), Some(y)) = (a.bus.gsu.as_deref(), b.bus.gsu.as_deref())
         && x != y
     {

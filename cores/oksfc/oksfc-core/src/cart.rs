@@ -6,7 +6,8 @@
 //! <https://snes.nesdev.org/wiki/Memory_map>) and fullsnes ("SNES Cartridges", "SNES Cart
 //! SA-1" for the SA-1's map, "SNES Cart DSP-n/ST010/ST011" for the DSP-1's, "SNES Cart
 //! SPC7110 Memory and I/O Map" for the SPC7110's and "SNES Cart GSU-n Memory Map" for the
-//! Super FX's).
+//! Super FX's); for the S-DD1's map, tests on the hardware reported in the nesdev forum's thread
+//! "SDD1 mapping" (2016).
 
 use std::fmt;
 use std::io::ErrorKind;
@@ -48,13 +49,19 @@ pub enum MapMode {
     /// $70-$71 and $F0-$F1, its first 8 KiB at $6000-$7FFF of the system banks (fullsnes,
     /// "SNES Cart GSU-n Memory Map", GSU1's; see [`crate::gsu`]).
     SuperFx,
+    /// Mode 22: the S-DD1's boards. The first 2 MiB of ROM in LoROM fashion in banks $00-$3F
+    /// and $80-$BF, but for banks $20-$3F and $A0-$BF, which show what $00-$1F and $80-$9F do
+    /// while bit 7 of $4805 or of $4807 is set; 1 MiB blocks of ROM, which $4804-$4807 choose,
+    /// 64 KiB a bank in $C0-$CF, $D0-$DF, $E0-$EF and $F0-$FF; no ROM in $40-$7D. SRAM at
+    /// $6000-$7FFF of the system banks and in banks $70-$73 (see [`crate::sdd1`]).
+    Sdd1,
 }
 
 impl MapMode {
     /// File offset of the header at $00:FFC0 of the bus.
     fn header_offset(self) -> usize {
         match self {
-            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx => 0x7FC0,
+            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 => 0x7FC0,
             MapMode::HiRom | MapMode::Spc7110 => 0xFFC0,
             MapMode::ExHiRom => 0x40_FFC0,
         }
@@ -65,6 +72,7 @@ impl MapMode {
         match self {
             MapMode::LoRom | MapMode::SuperFx => 0,
             MapMode::HiRom => 1,
+            MapMode::Sdd1 => 2,
             MapMode::Sa1 => 3,
             MapMode::ExHiRom => 5,
             MapMode::Spc7110 => 0xA,
@@ -81,6 +89,7 @@ impl fmt::Display for MapMode {
             MapMode::Sa1 => "SA-1",
             MapMode::Spc7110 => "SPC7110",
             MapMode::SuperFx => "Super FX",
+            MapMode::Sdd1 => "S-DD1",
         })
     }
 }
@@ -264,8 +273,8 @@ pub struct Board {
     pub sram_size: usize,
     /// The SA-1's Super MMC: the ROM blocks of banks C, D, E and F ($2220-$2223), and the
     /// 8 KiB block of BW-RAM at $6000 ($2224, BMAPS). On an SPC7110 board, `banks[1..]` are
-    /// its data ROM banks ($4831-$4833). Other boards have none; these are the values at
-    /// power-on.
+    /// its data ROM banks ($4831-$4833); on an S-DD1 board, `banks` are its registers
+    /// $4804-$4807. Other boards have none; these are the values at power-on.
     pub banks: [u8; 4],
     pub bw_block: u8,
     /// The DSP-1's registers, on a board that has one.
@@ -277,6 +286,9 @@ pub const SA1_BANKS: [u8; 4] = [0, 1, 2, 3];
 /// The SPC7110's data ROM banks at power-on, in `Board::banks[1..]`: $4831-$4833 hold 0, 1, 2
 /// (fullsnes, "Memory Mapping").
 pub const SPC7110_BANKS: [u8; 4] = [0, 0, 1, 2];
+/// The S-DD1's $4804-$4807 at power-on, which no source gives: banks $C0-$FF show the first
+/// 4 MiB in order, as on the SA-1.
+pub const SDD1_BANKS: [u8; 4] = [0, 1, 2, 3];
 
 impl Cartridge {
     /// Parse an image, which may start with a copier header.
@@ -297,11 +309,13 @@ impl Cartridge {
         let mut header = parse_header(rom, map);
         if matches!(map, MapMode::LoRom | MapMode::Sa1) {
             // The SA-1 maps the board whose chipset names it, whatever map mode the header
-            // gives; and only such a board. So does the Super FX.
+            // gives; and only such a board. So do the Super FX and the S-DD1.
             header.map = if is_sa1(&header) {
                 MapMode::Sa1
             } else if is_superfx(&header) {
                 MapMode::SuperFx
+            } else if is_sdd1(&header) {
+                MapMode::Sdd1
             } else {
                 MapMode::LoRom
             };
@@ -372,7 +386,11 @@ impl Cartridge {
             map: self.header.map,
             rom_size: self.rom.len(),
             sram_size: self.header.sram_size,
-            banks: if self.header.map == MapMode::Spc7110 { SPC7110_BANKS } else { SA1_BANKS },
+            banks: match self.header.map {
+                MapMode::Spc7110 => SPC7110_BANKS,
+                MapMode::Sdd1 => SDD1_BANKS,
+                _ => SA1_BANKS,
+            },
             bw_block: 0,
             dsp: self.dsp.as_ref().map(|_| match self.header.map {
                 MapMode::HiRom => DspMap::HiRom,
@@ -457,6 +475,21 @@ impl Board {
                     rom((b - 0x40) * 0x1_0000 + a)
                 } else if b == 0x70 || b == 0x71 {
                     sram((b - 0x70) << 16 | a)
+                } else {
+                    None
+                }
+            }
+            MapMode::Sdd1 => {
+                if system {
+                    if (0x6000..0x8000).contains(&a) { sram(a - 0x6000) } else { None }
+                } else if bank >= 0xC0 {
+                    rom(usize::from(self.banks[(bank >> 4) & 3] & 0x0F) << 20 | (bank & 0x0F) << 16 | a)
+                } else if bank & 0x40 == 0 {
+                    // Bit 7 of $4805 for banks $20-$3F, of $4807 for $A0-$BF.
+                    let shown = if self.banks[1 | (bank >> 6) & 2] & 0x80 != 0 { bank & !0x20 } else { bank };
+                    rom((shown & 0x3F) * 0x8000 + (a - 0x8000))
+                } else if (0x70..0x74).contains(&bank) {
+                    sram((bank - 0x70) << 16 | a)
                 } else {
                     None
                 }
@@ -568,6 +601,11 @@ fn is_superfx(h: &Header) -> bool {
     h.chipset >> 4 == 1 && h.chipset & 0x0F >= 3
 }
 
+/// The chipset byte names an S-DD1 (high nibble 4) with the ROM (low nibble 3 or more).
+fn is_sdd1(h: &Header) -> bool {
+    h.chipset >> 4 == 4 && h.chipset & 0x0F >= 3
+}
+
 /// The Super FX's RAM of `rom`, which the expansion RAM size of the extended header gives ($FFBD,
 /// 1 KiB shifted left by it; fullsnes, "GSU Cartridge Header"), present if $FFDA holds $33.
 /// Star Fox has no extended header: 32 KiB.
@@ -593,7 +631,7 @@ fn is_spc7110(rom: &[u8], h: &Header) -> bool {
 fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
     if h.chipset & 0x0F < 3
         || h.map == MapMode::Sa1 && is_sa1(h)
-        || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx)
+        || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx | MapMode::Sdd1)
     {
         return Ok(None);
     }
@@ -690,7 +728,7 @@ fn score(rom: &[u8], map: MapMode) -> Option<i32> {
     }
     // The first instruction at the reset vector, in this mode's ROM at bank $00.
     let offset = match map {
-        MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx => usize::from(reset) - 0x8000,
+        MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 => usize::from(reset) - 0x8000,
         MapMode::HiRom | MapMode::Spc7110 => usize::from(reset),
         MapMode::ExHiRom => 0x40_0000 + usize::from(reset),
     };
@@ -727,7 +765,7 @@ mod tests {
         rom[at + 0x1C..at + 0x20].copy_from_slice(&[0x34, 0x12, 0xCB, 0xED]);
         rom[at + 0x3C..at + 0x3E].copy_from_slice(&[0x00, 0x80]);
         let code = match map {
-            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx => 0,
+            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 => 0,
             MapMode::HiRom | MapMode::Spc7110 => 0x8000,
             MapMode::ExHiRom => 0x40_8000,
         };
@@ -759,8 +797,8 @@ mod tests {
 
     #[test]
     fn coprocessors_are_refused() {
-        let rom = image(MapMode::LoRom, 0x8_0000, 0x45, 0x05);
-        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("S-DD1")));
+        let rom = image(MapMode::LoRom, 0x8_0000, 0x55, 0x05);
+        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("S-RTC")));
         assert_eq!(Cartridge::from_bytes(&[0; 100]), Err(CartError::TooSmall(100)));
     }
 
@@ -945,6 +983,58 @@ mod tests {
             "{err}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_sdd1_chipset_makes_an_sdd1_board() {
+        // Star Ocean's header: map mode $32, chipset $45, 8 KiB of SRAM.
+        let mut rom = image(MapMode::Sdd1, 0x60_0000, 0x45, 0x03);
+        rom[0x7FD5] = 0x32;
+        let cart = Cartridge::from_bytes(&rom).unwrap();
+        assert_eq!(cart.header.map, MapMode::Sdd1);
+        assert!(cart.header.fast_rom);
+        assert_eq!((cart.header.sram_size, cart.header.battery), (8 * 1024, true));
+        assert_eq!(cart.board().banks, SDD1_BANKS);
+        // Street Fighter Zero 2's: chipset $43, no SRAM.
+        let cart = Cartridge::from_bytes(&image(MapMode::Sdd1, 0x40_0000, 0x43, 0)).unwrap();
+        assert_eq!((cart.header.map, cart.header.sram_size, cart.header.battery), (MapMode::Sdd1, 0, false));
+        // The chipset on a LoROM map mode; the map mode without the chipset.
+        let lorom = Cartridge::from_bytes(&image(MapMode::LoRom, 0x20_0000, 0x43, 0)).unwrap();
+        assert_eq!(lorom.header.map, MapMode::Sdd1);
+        let plain = Cartridge::from_bytes(&image(MapMode::Sdd1, 0x20_0000, 0x02, 0x03)).unwrap();
+        assert_eq!(plain.header.map, MapMode::LoRom);
+        // On a HiROM board it is no S-DD1 board.
+        let hirom = image(MapMode::HiRom, 0x20_0000, 0x43, 0);
+        assert_eq!(Cartridge::from_bytes(&hirom), Err(CartError::Coprocessor("S-DD1")));
+    }
+
+    #[test]
+    fn an_sdd1_board_maps_lorom_and_blocks_of_1_mib() {
+        let mut board = Cartridge::from_bytes(&image(MapMode::Sdd1, 0x60_0000, 0x45, 0x03)).unwrap().board();
+        assert_eq!(board.target(0x00_8000), Some(CartTarget::Rom(0)));
+        assert_eq!(board.target(0x3F_FFFF), Some(CartTarget::Rom(0x1F_FFFF)), "the first 2 MiB");
+        assert_eq!(board.target(0xA0_8000), Some(CartTarget::Rom(0x10_0000)));
+        assert_eq!(board.target(0xC0_0000), Some(CartTarget::Rom(0)));
+        assert_eq!(board.target(0xD1_2345), Some(CartTarget::Rom(0x11_2345)));
+        assert_eq!(board.target(0xFF_FFFF), Some(CartTarget::Rom(0x3F_FFFF)));
+        board.banks = [5, 0x84, 6, 0x87];
+        assert_eq!(board.target(0xC0_0001), Some(CartTarget::Rom(0x50_0001)));
+        assert_eq!(board.target(0xD0_0001), Some(CartTarget::Rom(0x40_0001)), "bit 7 is no block bit");
+        assert_eq!(board.target(0xE0_0001), Some(CartTarget::Rom(0x40_0001)), "6 MiB: block 6 is 4's");
+        assert_eq!(board.target(0x00_8000), Some(CartTarget::Rom(0)), "the blocks leave LoROM alone");
+        assert_eq!(board.target(0x20_8000), Some(CartTarget::Rom(0)), "bit 7 of $4805: banks $00-$1F's");
+        assert_eq!(board.target(0x9F_8000), Some(CartTarget::Rom(0xF_8000)));
+        assert_eq!(board.target(0xA1_8000), Some(CartTarget::Rom(0x8000)), "bit 7 of $4807: banks $80-$9F's");
+        assert_eq!(board.target(0x40_8000), None, "no ROM in $40-$7D");
+        assert_eq!(board.target(0x00_6001), Some(CartTarget::Sram(1)));
+        assert_eq!(board.target(0xBF_7FFF), Some(CartTarget::Sram(0x1FFF)));
+        assert_eq!(board.target(0x73_FFFF), Some(CartTarget::Sram(0x1FFF)), "8 KiB repeat over $70-$73");
+        assert_eq!(board.target(0x74_0000), None);
+        assert_eq!(board.target(0xF0_0000), Some(CartTarget::Rom(0x50_0000)), "ROM, not SRAM, in $F0-$F3");
+        assert_eq!(board.target(0x00_5000), None);
+        let sfz2 = Cartridge::from_bytes(&image(MapMode::Sdd1, 0x40_0000, 0x43, 0)).unwrap().board();
+        assert_eq!(sfz2.target(0x00_6000), None, "no SRAM: open bus");
+        assert_eq!(sfz2.target(0x70_0000), None);
     }
 
     /// An SPC7110 image of `size` bytes with chipset `chipset`.
