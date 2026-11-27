@@ -172,11 +172,17 @@ impl Ppu {
         let math = self.r.cgadsub & 0x3F != 0 && self.r.cgwsel & 0x30 != 0x30;
         let math_of_sub = math && self.r.cgwsel & 0x02 != 0;
         let (tm, ts) = (self.r.tm, if hires || math_of_sub { self.r.ts } else { 0 });
-        let masks: [Option<[bool; WIDTH]>; 6] = std::array::from_fn(|layer| self.window(layer));
+        let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
+        // Where the windows cover a layer, worked out for those whose masks are looked at: a
+        // layer's where a screen draws it with its window, the colour window's where clipping
+        // or colour math depends on it. Working out every layer's made games up to 2.5% slower.
+        let looked_at = (tm & self.r.tmw | ts & self.r.tsw) & 0x1F
+            | u8::from(matches!(clip, 1 | 2) || (math && matches!(no_math, 1 | 2))) << COLOUR_WINDOW;
+        let masks: [Option<[bool; WIDTH]>; 6] =
+            std::array::from_fn(|layer| if looked_at & 1 << layer != 0 { self.window(layer) } else { None });
+        crate::count!(self.count_windows(&masks));
         // Where the windows mask a layer on a screen (TMW, TSW).
         let masked = |layer: usize, on: u8| masks[layer].as_ref().filter(|_| on & 1 << layer != 0);
-        // The layers drawn, whose window masks a screen may look at.
-        crate::count!(let mut drawn = 0u8);
         let mut line = [Dot(0); LINE_STRIDE];
         for bg in 0..4 {
             // Mode 7's BG1, and with EXTBG its BG2.
@@ -189,7 +195,6 @@ impl Ppu {
             if (tm | ts) & 1 << bg == 0 {
                 continue;
             }
-            crate::count!(drawn |= 1 << bg);
             crate::count!(self.counters.bg_lines += 1);
             let direct = bpp == 8 && self.r.cgwsel & 1 != 0;
             // Mosaic: the BG's line of the first line of the block, its first dot's colour
@@ -232,7 +237,6 @@ impl Ppu {
             }
         }
         if (tm | ts) & 0x10 != 0 {
-            crate::count!(drawn |= 0x10);
             let mut obj = [Dot(0); WIDTH];
             self.draw_sprites(v, order.obj, &mut obj);
             if tm & 0x10 != 0 {
@@ -244,15 +248,7 @@ impl Ppu {
         }
         // Colour math, and the main screen's dots made black, where the colour window says.
         let inside = masks[COLOUR_WINDOW].unwrap_or([false; WIDTH]);
-        let (clip, no_math) = (self.r.cgwsel >> 6, self.r.cgwsel >> 4 & 3);
         let subtract = self.r.cgadsub & 0x80 != 0;
-        // A layer's mask is looked at where a screen draws the layer with its window; the
-        // colour window's, where clipping or colour math depends on it.
-        crate::count!(
-            let looked_at = drawn & (tm & self.r.tmw | ts & self.r.tsw)
-                | u8::from(matches!(clip, 1 | 2) || (math && matches!(no_math, 1 | 2))) << COLOUR_WINDOW
-        );
-        crate::count!(self.count_windows(&masks, looked_at));
         // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
         let colour0 = self.cgram[0];
         let sub_dot = |x: usize| if sub[x].layer() == BACKDROP { colour0 } else { sub[x].colour() };
@@ -335,15 +331,13 @@ impl Ppu {
         self.frame_hires |= wide;
     }
 
-    /// Count the window masks of a draw, of which a screen, clipping or colour math looks at
-    /// those of the layers in `looked_at` (bits 0-5).
+    /// Count the window masks worked out for a draw.
     #[cfg(any(feature = "counters", debug_assertions))]
-    fn count_windows(&mut self, masks: &[Option<[bool; WIDTH]>; 6], looked_at: u8) {
-        let worked_out = (0..6).filter(|&layer| masks[layer].is_some()).fold(0u8, |set, layer| set | 1 << layer);
+    fn count_windows(&mut self, masks: &[Option<[bool; WIDTH]>; 6]) {
+        let worked_out = masks.iter().filter(|mask| mask.is_some()).count() as u64;
         let c = &mut self.counters;
         c.window_draws += u64::from(worked_out != 0);
-        c.window_masks += u64::from(worked_out.count_ones());
-        c.unused_masks += u64::from((worked_out & !looked_at).count_ones());
+        c.window_masks += worked_out;
     }
 
     /// The frame ends as vblank starts at line `vblank`: its picture, from the lines drawn
@@ -1825,9 +1819,10 @@ mod tests {
 
     #[cfg(any(feature = "counters", debug_assertions))]
     #[test]
-    fn counters_tell_the_window_masks_that_nothing_looks_at() {
+    fn counters_count_the_window_masks_that_something_looks_at() {
         let mut p = striped();
-        // Window 1 masks BG1 and the sprites on the main screen, which has no sprites.
+        // Window 1 masks BG1 and the sprites on the main screen, which has no sprites: BG1's
+        // mask alone.
         (p.r.w12sel, p.r.wobjsel, p.r.wh[0], p.r.wh[1], p.r.tmw) = (0x02, 0x02, 10, 19, 0x11);
         p.render_line(1);
         // The colour window, without clipping or colour math, then with clipping outside it.
@@ -1836,7 +1831,7 @@ mod tests {
         p.r.cgwsel = 0x40;
         p.render_line(3);
         let c = *p.counters;
-        assert_eq!((c.window_draws, c.window_masks, c.unused_masks, c.math_draws), (3, 6, 2, 1), "{c:?}");
+        assert_eq!((c.window_draws, c.window_masks, c.math_draws), (3, 4, 1), "{c:?}");
     }
 
     #[cfg(any(feature = "counters", debug_assertions))]

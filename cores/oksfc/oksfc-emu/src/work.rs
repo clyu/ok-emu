@@ -178,10 +178,9 @@ impl Work {
         if p.window_draws > 0 {
             let _ = writeln!(
                 out,
-                "  windows : in {} of the draws, {:.1} layers' masks each, {} of them looked at by nothing",
+                "  windows : in {} of the draws, {:.1} layers' masks each",
                 percent(p.window_draws, draws),
-                p.window_masks as f64 / p.window_draws as f64,
-                percent(p.unused_masks, p.window_masks)
+                p.window_masks as f64 / p.window_draws as f64
             );
         }
         let _ = writeln!(out, "  BGs     : {} lines, {} slivers of 8 dots of tiles", n(p.bg_lines), n(p.bg_slivers));

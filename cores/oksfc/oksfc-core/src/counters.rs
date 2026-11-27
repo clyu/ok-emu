@@ -89,15 +89,12 @@ counters! {
         pub math_draws,
         /// Draws below full brightness (also in forced blank), which scale each dot's colour.
         pub dim_draws,
-        /// Draws in which a window covers a layer.
+        /// Draws that look at where a window covers a layer.
         pub window_draws,
         /// Where the windows cover a layer (BG1-BG4, OBJ, colour), worked out for the dots of
-        /// a draw: up to 6 a draw.
+        /// a draw that a screen draws with its window (TMW, TSW), or for clipping or colour
+        /// math that depends on it: up to 6 a draw.
         pub window_masks,
-        /// Of them, those that nothing looks at: of a layer that no screen draws with its
-        /// window (TMW, TSW), or of the colour window without clipping or colour math that
-        /// depend on it.
-        pub unused_masks,
         /// Lines of BGs worked out for draws, up to 4 a draw.
         pub bg_lines,
         /// Rows of 8 dots of tiles read for them from VRAM (not Mode 7's, whose dots are
