@@ -660,6 +660,12 @@ fn emit_block(
         match (insn.op, insn.prefix.alt) {
             (0xF0..=0xFF, 0) => known[usize::from(insn.op & 15)] = Some(u16::from_le_bytes(insn.operand)),
             (0xA0..=0xAF, 0) => known[usize::from(insn.op & 15)] = Some(insn.operand[0] as i8 as u16),
+            // MOVE, often of R15 to R13 before a LOOP.
+            (0x10..=0x1F, _) if insn.prefix.b => {
+                let s = insn.prefix.sreg;
+                known[usize::from(insn.op & 15)] =
+                    if s == 15 { Some(insn.addr.wrapping_add(1)) } else { known[usize::from(s)] };
+            }
             _ => {
                 if let Some(d) = insn.dest() {
                     known[usize::from(d)] = None;
