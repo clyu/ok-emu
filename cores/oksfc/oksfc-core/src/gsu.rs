@@ -484,7 +484,22 @@ impl Gsu {
     /// unless the instruction before took more than its cycle: then it is fetched again once
     /// that ends and the first fetch has, a cycle later unless the instruction ended reading
     /// RAM.
+    #[inline]
     fn pay(&mut self, f: Fetch) {
+        // Most bytes come from the cache, and cost its cycle only.
+        if f.ready == 0 && f.loads == 0 && !f.refill {
+            if f.cached {
+                self.wait(1);
+            }
+            self.chained = false;
+            return;
+        }
+        self.pay_loads(f);
+    }
+
+    /// [`Gsu::pay`] for a byte read from ROM or RAM, or after cache lines were loaded.
+    #[inline(never)]
+    fn pay_loads(&mut self, f: Fetch) {
         if f.ready != 0 {
             let mut ready = f.ready;
             if self.clock > f.from {
@@ -537,7 +552,30 @@ impl Gsu {
     /// Read the byte of code at `addr` into the pipeline. After a jump, the cache loads the
     /// rest of the line it leaves and the bytes before `addr` of the line it enters, if those
     /// lines are the cache's and not all loaded: they cost a fetch each.
+    #[inline]
     fn read_code(&mut self, addr: u16, mem: &Mem) {
+        // Mostly, the byte after the last one, which the cache has: nothing to load. The MC1
+        // reads it again after a byte from ROM or RAM, and fills the line it enters.
+        let (i, bit) = (usize::from(addr) % CACHE_SIZE, 1 << (addr & 15));
+        if self.origin == u32::from(addr.wrapping_sub(1))
+            && self.cached(addr)
+            && self.loaded[i >> 4] & bit != 0
+            && (self.version != MC1 || self.fetch.loads == 0)
+        {
+            if self.version == MC1 && bit == 1 {
+                self.filling = (i >> 4) as u8;
+            }
+            self.origin = u32::from(addr);
+            self.pipe = self.cache[i];
+            self.fetch = Fetch { src: place(self.pbr), cached: true, ..Fetch::default() };
+            return;
+        }
+        self.read_code_loading(addr, mem);
+    }
+
+    /// [`Gsu::read_code`] after a jump, or for a byte that the cache does not have.
+    #[inline(never)]
+    fn read_code_loading(&mut self, addr: u16, mem: &Mem) {
         if self.version == MC1 {
             return self.read_code_mc1(addr, mem);
         }
