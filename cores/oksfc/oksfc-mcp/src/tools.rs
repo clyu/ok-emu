@@ -1151,7 +1151,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ JIT
 
     #[tool(
-        description = "JIT counters: blocks compiled, code bytes, dispatches, instructions interpreted and skipped in polling loops, links, fastmem faults, blocks in RAM whose code changed, flushes."
+        description = "JIT counters: blocks compiled, code bytes, dispatches, instructions interpreted and skipped in polling loops, links, fastmem faults, blocks in RAM whose code changed, flushes; and the Super FX GSU's compiled code's: blocks compiled, code bytes, runs, runs left at once as the block's bytes were not in the cache as compiled, instructions left to the interpreter, links, flushes."
     )]
     async fn jit_stats(&self) -> ToolResult {
         self.emu(|emu| {
@@ -1169,6 +1169,15 @@ impl OksfcServer {
                 "fastmem_faults": st.fastmem_faults,
                 "self_modified": st.self_modified,
                 "flushes": st.flushes,
+                "gsu": {
+                    "blocks_compiled": st.gsu.blocks_compiled,
+                    "code_bytes": st.gsu.code_bytes,
+                    "runs": st.gsu.runs,
+                    "entries_failed": st.gsu.entries_failed,
+                    "declined": st.gsu.declined,
+                    "links": st.gsu.links,
+                    "flushes": st.gsu.flushes,
+                },
             }))
         })
         .await

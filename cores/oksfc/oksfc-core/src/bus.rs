@@ -16,7 +16,7 @@ use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, 
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
-use crate::gsu::Gsu;
+use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
@@ -149,6 +149,8 @@ pub struct SysBus {
     pub sdd1: Option<Box<Sdd1>>,
     /// The Super FX's GSU, on a cartridge that has one.
     pub gsu: Option<Box<Gsu>>,
+    /// What runs the GSU's code compiled, if anything; the interpreter otherwise.
+    pub gsu_engine: Option<Box<dyn GsuEngine>>,
     /// The IRQ line from the cartridge (the SA-1's or the GSU's), as of its last catching up.
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
@@ -235,6 +237,7 @@ impl SysBus {
             spc7110: (board.map == MapMode::Spc7110).then(|| Box::new(Spc7110::new(cart.has_rtc()))),
             sdd1: (board.map == MapMode::Sdd1).then(|| Box::new(Sdd1::default())),
             gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
+            gsu_engine: None,
             gsu_sync: u64::MAX,
             cart_irq: false,
             map_generation: 0,
@@ -290,6 +293,7 @@ impl SysBus {
             spc7110: _,
             sdd1: _,
             gsu: _,
+            gsu_engine: _,
             gsu_sync: _,
             frame_done: _,
             next_event: _,

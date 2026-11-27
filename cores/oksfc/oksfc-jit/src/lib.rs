@@ -1,12 +1,14 @@
 //! 65816 → x86-64 JIT compiler for OK-SFC: runs the S-CPU's code in compiled blocks between the
 //! console's events, and leaves the rest to the core's cycle-exact interpreter, so that both
-//! engines produce the same results. [`frontend`] says what is compiled.
+//! engines produce the same results. [`frontend`] says what is compiled. The Super FX's GSU has
+//! a compiler of its own ([`gsu`]), which the JIT gives the chip as it runs the S-CPU.
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the
 //! interpreter.
 
 pub mod ctx;
 pub mod frontend;
+pub mod gsu;
 pub mod lockstep;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -55,6 +57,40 @@ pub struct JitStats {
     /// Blocks in RAM dropped as their code changed.
     pub self_modified: u64,
     pub flushes: u64,
+    /// The GSU's compiled code ([`gsu`]).
+    pub gsu: GsuStats,
+}
+
+/// Counts of the GSU's compiled code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GsuStats {
+    pub blocks_compiled: u64,
+    pub code_bytes: u64,
+    /// Entries into compiled code.
+    pub runs: u64,
+    /// Entries left at once, as the first block's bytes were not as compiled, loaded or in
+    /// the cache's window.
+    pub entries_failed: u64,
+    /// Instructions where no block is compiled, which the interpreter ran.
+    pub declined: u64,
+    pub links: u64,
+    pub flushes: u64,
+}
+
+impl std::ops::Sub for GsuStats {
+    type Output = Self;
+
+    fn sub(self, o: Self) -> Self {
+        Self {
+            blocks_compiled: self.blocks_compiled - o.blocks_compiled,
+            code_bytes: self.code_bytes - o.code_bytes,
+            runs: self.runs - o.runs,
+            entries_failed: self.entries_failed - o.entries_failed,
+            declined: self.declined - o.declined,
+            links: self.links - o.links,
+            flushes: self.flushes - o.flushes,
+        }
+    }
 }
 
 impl std::ops::Sub for JitStats {
@@ -71,6 +107,7 @@ impl std::ops::Sub for JitStats {
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,
             flushes: self.flushes - o.flushes,
+            gsu: self.gsu - o.gsu,
         }
     }
 }
@@ -108,6 +145,20 @@ pub struct HostCode {
     pub bytes: Vec<u8>,
     /// An instruction a line.
     pub listing: Vec<String>,
+}
+
+/// The GSU's compiler, to give [`oksfc_core::gsu::Gsu::run_compiled`] ([`gsu`]); `None` on
+/// platforms without a backend, or if its code memory could not be had. [`Jit`] has one of
+/// its own, which it gives the bus while it runs a frame.
+pub fn gsu_engine() -> Option<Box<dyn oksfc_core::gsu::GsuEngine>> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        x64::gsu::X64GsuJit::new().ok().map(|j| Box::new(j) as Box<dyn oksfc_core::gsu::GsuEngine>)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// The JIT.

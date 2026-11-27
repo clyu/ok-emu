@@ -2,6 +2,7 @@
 //! interpreter's instructions.
 
 mod emit;
+pub mod gsu;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -17,6 +18,7 @@ use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, emit_block, emit_globals};
+use gsu::X64GsuJit as GsuJit;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
@@ -136,6 +138,9 @@ pub struct X64Jit {
     /// from, [`NO_CODE`] or [`MIXED`]: a remap that changes none of these pages leaves all the
     /// entries as they are.
     code_tags: Box<[u64]>,
+    /// The GSU's compiler, which the bus has while a frame runs ([`X64Jit::drive`]); `None`
+    /// if its code memory could not be had.
+    gsu: Option<Box<GsuJit>>,
 }
 
 impl X64Jit {
@@ -169,15 +174,20 @@ impl X64Jit {
             linking: config.linking,
             map_generation: 0,
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
+            gsu: GsuJit::new().ok().map(Box::new),
         })
     }
 
     pub fn stats(&self) -> JitStats {
-        JitStats { fastmem_faults: self.faults.faults(), ..self.stats }
+        let gsu = self.gsu.as_ref().map(|g| g.stats()).unwrap_or_default();
+        JitStats { fastmem_faults: self.faults.faults(), gsu, ..self.stats }
     }
 
     /// Drop all compiled code.
     pub fn flush(&mut self) {
+        if let Some(gsu) = &mut self.gsu {
+            gsu.flush();
+        }
         self.blocks.clear();
         self.unlinked.clear();
         self.recompiles.clear();
@@ -365,6 +375,24 @@ impl X64Jit {
     /// `None`) and each run of compiled code (with its block's key and why it ended), and
     /// stopping at its first error.
     pub fn drive<E>(
+        &mut self,
+        snes: &mut Snes,
+        after: impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // The GSU's code runs compiled while the frame does.
+        if snes.bus.gsu.is_some()
+            && let Some(gsu) = self.gsu.take()
+        {
+            snes.bus.gsu_engine = Some(gsu);
+        }
+        let result = self.drive_frame(snes, after);
+        if let Some(engine) = snes.bus.gsu_engine.take() {
+            self.gsu = GsuJit::from_engine(engine);
+        }
+        result
+    }
+
+    fn drive_frame<E>(
         &mut self,
         snes: &mut Snes,
         mut after: impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,

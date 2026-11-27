@@ -1,0 +1,1972 @@
+//! The GSU's code compiled for x86-64 ([`crate::gsu`]): the code cache, the dispatcher that
+//! [`Gsu::run_compiled`] calls, and the code generation.
+//!
+//! Registers while generated code runs:
+//!
+//! | host  | role                                                              |
+//! |-------|-------------------------------------------------------------------|
+//! | r15   | `&mut Gsu`                                                        |
+//! | r14   | `&GsuCtx`                                                         |
+//! | r13   | the GSU's clock                                                   |
+//! | r12d  | S and Z: Z = (r12d & 0xFFFF) == 0, S = (r12d & 0x18000) != 0      |
+//! | ebx   | CY (0/1)                                                          |
+//! | ebp   | OV (0/1)                                                          |
+//!
+//! Scratch: eax, ecx, edx, esi, edi, r8-r11. A 16-bit result sets r12d to itself, so that bit
+//! 15 is S; bit 16 holds an S that Z does not follow (MERGE's, or SFR's with both).
+//!
+//! The chip's other registers are its fields, which generated code reads and writes in place.
+//! It reads ROM for the ROM buffer and loads and stores to RAM itself where their sizes are
+//! powers of two, with the timing of the interpreter's functions when no code is fetched ahead
+//! (none is while compiled code runs), and has those functions do it otherwise
+//! (`Gsu::compiled_*`), as they do the plotting and a full row of pixels due to go to RAM before
+//! an access waits for RAM. SFR's flags, the clock, R15, the pipeline (the byte in it
+//! and its address), the prefixes and `jumped` it keeps itself, and writes back at its exits
+//! and before it calls [`Gsu::compiled_execute`]. Each instruction costs its byte's cycle from
+//! the cache, and its operands' (a block's bytes are all in the cache, loaded), and what the
+//! interpreter's functions add; between two instructions, an exit leaves the rest to the
+//! dispatcher once the clock reaches the target, as [`Gsu::run_until`] would stop there.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::mem::offset_of;
+
+use dynasmrt::x64::X64Relocation;
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use ok_jit_x64::CodeMemory;
+use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, layout, por, sfr};
+
+use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Prefix, decode_block};
+use crate::{GsuStats, JitError};
+
+type Asm = VecAssembler<X64Relocation>;
+type EnterFn = unsafe extern "sysv64" fn(*mut GsuCtx, *const u8) -> u32;
+
+macro_rules! asm {
+    ($ops:expr ; $($t:tt)*) => {
+        dynasm!($ops ; .arch x64 ; $($t)*)
+    };
+}
+
+/// The code cache's size.
+const CODE_SIZE: usize = 32 << 20;
+
+/// What generated code reads besides the chip (`r14` points here).
+#[derive(Debug, Default)]
+#[repr(C)]
+pub struct GsuCtx {
+    pub gsu: u64,
+    pub rom: u64,
+    pub rom_len: u64,
+    pub ram: u64,
+    pub ram_len: u64,
+    /// The chip's code cache.
+    pub cache: u64,
+    /// Compiled code stops between two instructions once the clock reaches this.
+    pub target: u64,
+}
+
+mod off {
+    use super::*;
+    pub const GSU: i32 = offset_of!(GsuCtx, gsu) as i32;
+    pub const CACHE: i32 = offset_of!(GsuCtx, cache) as i32;
+    pub const ROM: i32 = offset_of!(GsuCtx, rom) as i32;
+    pub const RAM: i32 = offset_of!(GsuCtx, ram) as i32;
+    pub const TARGET: i32 = offset_of!(GsuCtx, target) as i32;
+}
+
+/// Offsets in the chip.
+const R: i32 = layout::R as i32;
+const SFR: i32 = layout::SFR as i32;
+const CLOCK: i32 = layout::CLOCK as i32;
+const PIPE: i32 = layout::PIPE as i32;
+const ORIGIN: i32 = layout::ORIGIN as i32;
+const JUMPED: i32 = layout::JUMPED as i32;
+const ROM_DUE: i32 = layout::ROM_DUE as i32;
+const CHAINED: i32 = layout::CHAINED as i32;
+const SREG: i32 = layout::SREG as i32;
+const DREG: i32 = layout::DREG as i32;
+const CBR: i32 = layout::CBR as i32;
+const LOADED: i32 = layout::LOADED as i32;
+const FILLING: i32 = layout::FILLING as i32;
+const ROM_READY: i32 = layout::ROM_READY as i32;
+const ROM_BUFFER: i32 = layout::ROM_BUFFER as i32;
+const RAMBR: i32 = layout::RAMBR as i32;
+const ROMBR: i32 = layout::ROMBR as i32;
+const POR: i32 = layout::POR as i32;
+const RAM_ADDR: i32 = layout::RAM_ADDR as i32;
+const RAM_FREE: i32 = layout::RAM_FREE as i32;
+const CODE_FREE: i32 = layout::CODE_FREE as i32;
+const ROM_FREE: i32 = layout::ROM_FREE as i32;
+const ROW_DUE: i32 = layout::ROW_DUE as i32;
+const COLR: i32 = layout::COLR as i32;
+
+/// The offset of register `n`.
+fn reg(n: u8) -> i32 {
+    R + 2 * i32::from(n)
+}
+
+/// The line of the cache that holds `addr`.
+fn line_of(addr: u16) -> usize {
+    (usize::from(addr) % CACHE_SIZE) >> 4
+}
+
+/// SFR's flags that generated code keeps in registers, and the prefixes' bits.
+const FLAGS: u16 = sfr::Z | sfr::CY | sfr::S | sfr::OV;
+const PREFIXES: u16 = sfr::ALT1 | sfr::ALT2 | sfr::B;
+
+/// Why generated code returned to the dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum Reason {
+    /// It stopped between two instructions: the clock reached the target, or the next is
+    /// not compiled in the block it ran.
+    Next = 0,
+    /// The block's bytes are not what it was compiled from, or not all loaded, or not in the
+    /// cache's window: nothing of it ran.
+    EntryFailed = 1,
+}
+
+// ---------------------------------------------------------------------- the interpreter's side
+
+/// The chip and the memories of the context.
+///
+/// # Safety
+///
+/// `gsu` and `ctx` are those that the dispatcher gave the generated code, which calls this
+/// while nothing else uses them.
+unsafe fn parts<'a>(gsu: *mut Gsu, ctx: *const GsuCtx) -> (&'a mut Gsu, &'a [u8], &'a mut [u8]) {
+    // SAFETY: the dispatcher set the context from the slices it was given, which outlive the
+    // run of generated code.
+    unsafe {
+        let ctx = &*ctx;
+        let rom = std::slice::from_raw_parts(ctx.rom as *const u8, ctx.rom_len as usize);
+        let ram = std::slice::from_raw_parts_mut(ctx.ram as *mut u8, ctx.ram_len as usize);
+        (&mut *gsu, rom, ram)
+    }
+}
+
+unsafe extern "sysv64" fn h_rom_buffer(gsu: *mut Gsu, ctx: *const GsuCtx) {
+    // SAFETY: see `parts`.
+    let (gsu, rom, ram) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_rom_buffer(rom, ram);
+}
+
+unsafe extern "sysv64" fn h_wait_ram(gsu: *mut Gsu, ctx: *const GsuCtx) {
+    // SAFETY: see `parts`.
+    let (gsu, _, _) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_wait_ram();
+}
+
+unsafe extern "sysv64" fn h_load(gsu: *mut Gsu, ctx: *const GsuCtx, addr: u32, byte: u32) -> u32 {
+    // SAFETY: see `parts`.
+    let (gsu, rom, ram) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_load(addr as u16, byte != 0, rom, ram).into()
+}
+
+unsafe extern "sysv64" fn h_store(gsu: *mut Gsu, ctx: *const GsuCtx, addr: u32, value: u32, byte: u32) {
+    // SAFETY: see `parts`.
+    let (gsu, rom, ram) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_store(addr as u16, value as u16, byte != 0, rom, ram);
+}
+
+unsafe extern "sysv64" fn h_plot(gsu: *mut Gsu, ctx: *const GsuCtx) {
+    // SAFETY: see `parts`.
+    let (gsu, rom, ram) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_plot(rom, ram);
+}
+
+unsafe extern "sysv64" fn h_rpix(gsu: *mut Gsu, ctx: *const GsuCtx) -> u32 {
+    // SAFETY: see `parts`.
+    let (gsu, rom, ram) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_rpix(rom, ram).into()
+}
+
+unsafe extern "sysv64" fn h_execute(gsu: *mut Gsu, ctx: *const GsuCtx, op: u32) {
+    // SAFETY: see `parts`.
+    let (gsu, rom, ram) = unsafe { parts(gsu, ctx) };
+    gsu.compiled_execute(op as u8, rom, ram);
+}
+
+// ---------------------------------------------------------------------- the dispatcher
+
+/// A map keyed by [`GsuKey`], hashed as the S-CPU's blocks' keys are.
+type KeyMap<V> = HashMap<GsuKey, V, BuildHasherDefault<KeyHasher>>;
+
+#[derive(Debug, Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b.into());
+        }
+    }
+
+    /// [`GsuKey::packed`].
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+/// Slots of [`X64GsuJit::recent`].
+const RECENT: usize = 1024;
+
+/// The slot of a packed key in [`X64GsuJit::recent`].
+fn recent_slot(packed: u32) -> usize {
+    (packed.wrapping_mul(0x9E37_79B1) >> 22) as usize % RECENT
+}
+
+/// What the dispatcher has at a key.
+#[derive(Debug)]
+enum Entry {
+    /// A compiled block, at this entry.
+    Compiled(usize),
+    /// The interpreter runs the instruction there.
+    Interpret,
+}
+
+/// The GSU's compiler: what [`Gsu::run_compiled`] runs.
+#[derive(Debug)]
+pub struct X64GsuJit {
+    code: CodeMemory,
+    enter: EnterFn,
+    env: Env,
+    globals_end: usize,
+    blocks: KeyMap<Entry>,
+    /// The entries of keys looked up lately, in front of `blocks`: a packed key plus one (0
+    /// for none), and its block's entry or 0 for the interpreter's.
+    recent: Box<[(u32, usize); RECENT]>,
+    /// Exits waiting for the blocks they lead to.
+    unlinked: KeyMap<Vec<usize>>,
+    ctx: Box<GsuCtx>,
+    /// The sizes of ROM and RAM that the code was compiled for, and their masks.
+    sizes: (usize, usize),
+    masks: Option<Masks>,
+    stats: GsuStats,
+}
+
+impl X64GsuJit {
+    pub fn new() -> Result<Self, JitError> {
+        let mut code = CodeMemory::new("oksfc-gsu-jit-code", CODE_SIZE)?;
+        let base = code.next_rx();
+        let (globals, enter, exit, exit_before) = emit_globals(base);
+        let offset = code.append(&globals).ok_or(JitError::Unsupported)?;
+        let rx = code.rx_base() + offset;
+        // SAFETY: `enter` is the entry routine just written, which follows the System V calling
+        // convention that `EnterFn` declares.
+        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + enter) };
+        let env = Env {
+            exit: rx + exit,
+            exit_before: rx + exit_before,
+            rom_buffer: h_rom_buffer as usize,
+            wait_ram: h_wait_ram as usize,
+            load: h_load as usize,
+            store: h_store as usize,
+            plot: h_plot as usize,
+            rpix: h_rpix as usize,
+            execute: h_execute as usize,
+        };
+        Ok(Self {
+            globals_end: code.cursor(),
+            code,
+            enter,
+            env,
+            blocks: KeyMap::default(),
+            recent: Box::new([(0, 0); RECENT]),
+            unlinked: KeyMap::default(),
+            ctx: Box::default(),
+            sizes: (0, 0),
+            masks: None,
+            stats: GsuStats::default(),
+        })
+    }
+
+    pub fn stats(&self) -> GsuStats {
+        self.stats
+    }
+
+    /// Drop all compiled code.
+    pub fn flush(&mut self) {
+        self.blocks.clear();
+        self.recent.fill((0, 0));
+        self.unlinked.clear();
+        self.code.truncate(self.globals_end);
+        self.stats.flushes += 1;
+    }
+
+    /// The entry of the block of `key`, compiled now if it is new; `None` if the interpreter
+    /// runs the instruction there.
+    fn block(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
+        match self.blocks.get(&key) {
+            Some(&Entry::Compiled(entry)) => return Some(entry),
+            Some(Entry::Interpret) => return None,
+            None => {}
+        }
+        let block = decode_block(key, |addr| gsu.code_byte(addr, rom, ram));
+        if block.insns.is_empty() {
+            self.blocks.insert(key, Entry::Interpret);
+            return None;
+        }
+        if self.code.remaining() < 256 * 1024 {
+            self.flush();
+        }
+        let timing = Timing {
+            cache: gsu.cache_cycles() as i32,
+            multiply: gsu.multiply_wait(false) as i32,
+            multiply_long: gsu.multiply_wait(true) as i32,
+            ram_byte: gsu.ram_cycles(true) as i32,
+            ram_word: gsu.ram_cycles(false) as i32,
+            rom_buffer: gsu.rom_buffer_cycles() as i32,
+        };
+        let guess = |n: u8| gsu.r[usize::from(n)];
+        let emitted = emit_block(&block, self.code.next_rx(), &self.env, timing, self.masks, guess);
+        let offset = self.code.append(&emitted.code)?;
+        let entry = self.code.rx_base() + offset;
+        self.stats.blocks_compiled += 1;
+        self.stats.code_bytes += emitted.code.len() as u64;
+        self.blocks.insert(key, Entry::Compiled(entry));
+        for link in emitted.links {
+            let rel32 = offset + link.rel32;
+            match self.blocks.get(&link.target) {
+                Some(Entry::Compiled(_)) => self.link(rel32, link.target),
+                Some(Entry::Interpret) => {}
+                None => self.unlinked.entry(link.target).or_default().push(rel32),
+            }
+        }
+        for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
+            self.link(rel32, key);
+        }
+        Some(entry)
+    }
+
+    /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the block of
+    /// `target`.
+    fn link(&mut self, rel32: usize, target: GsuKey) {
+        let Some(&Entry::Compiled(entry)) = self.blocks.get(&target) else { return };
+        let from = self.code.rx_base() + rel32 + 4;
+        let rel = (entry as i64 - from as i64) as i32;
+        self.code.patch(rel32, &rel.to_le_bytes());
+        self.stats.links += 1;
+    }
+}
+
+impl GsuEngine for X64GsuJit {
+    fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> bool {
+        if self.sizes != (rom.len(), ram.len()) {
+            if !self.blocks.is_empty() {
+                self.flush();
+            }
+            self.sizes = (rom.len(), ram.len());
+            self.masks = Masks::of(rom.len(), ram.len());
+        }
+        let key = GsuKey::of(gsu);
+        let packed = key.packed();
+        let slot = recent_slot(packed);
+        let entry = match self.recent[slot] {
+            (k, entry) if k == packed + 1 => entry,
+            _ => {
+                let entry = self.block(gsu, key, rom, ram).unwrap_or(0);
+                self.recent[slot] = (packed + 1, entry);
+                entry
+            }
+        };
+        if entry == 0 {
+            self.stats.declined += 1;
+            return false;
+        }
+        let ctx = &mut *self.ctx;
+        ctx.gsu = std::ptr::from_mut(gsu) as u64;
+        (ctx.rom, ctx.rom_len) = (rom.as_ptr() as u64, rom.len() as u64);
+        (ctx.ram, ctx.ram_len) = (ram.as_mut_ptr() as u64, ram.len() as u64);
+        ctx.cache = gsu.cache.as_ptr() as u64;
+        ctx.target = target;
+        self.stats.runs += 1;
+        // SAFETY: `entry` is a block of this cache; generated code reaches the chip and the
+        // memories only through the context, while nothing else uses them.
+        let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
+        if reason == Reason::EntryFailed as u32 {
+            self.stats.entries_failed += 1;
+            return false;
+        }
+        true
+    }
+}
+
+impl X64GsuJit {
+    /// `self` as `Any`, to get it back from the bus.
+    pub fn from_engine(engine: Box<dyn GsuEngine>) -> Option<Box<Self>> {
+        (engine as Box<dyn Any>).downcast().ok()
+    }
+}
+
+// ---------------------------------------------------------------------- code generation
+
+/// Host addresses baked into generated code.
+#[derive(Debug, Clone, Copy)]
+struct Env {
+    /// The exit routine: reached with the reason in eax and the prefixes' SFR bits in ecx.
+    exit: usize,
+    /// The exit before an instruction run after one that did not jump, for the next: reached
+    /// with rcx holding [`before`]'s description of it.
+    exit_before: usize,
+    rom_buffer: usize,
+    wait_ram: usize,
+    load: usize,
+    store: usize,
+    plot: usize,
+    rpix: usize,
+    execute: usize,
+}
+
+/// Master cycles of the chip's mode.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// A byte of code from the cache.
+    cache: i32,
+    /// MULT and UMULT's wait, FMULT and LMULT's.
+    multiply: i32,
+    multiply_long: i32,
+    /// A load of a byte or a word, and how long a store of one holds RAM.
+    ram_byte: i32,
+    ram_word: i32,
+    /// The ROM buffer's read.
+    rom_buffer: i32,
+}
+
+/// The masks of the offsets in ROM and RAM, whose sizes are powers of two, for code that
+/// reads and writes them itself; without them it has the helpers do so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Masks {
+    rom: u32,
+    ram: u32,
+}
+
+impl Masks {
+    fn of(rom: usize, ram: usize) -> Option<Self> {
+        let mask = |len: usize| (len.is_power_of_two() && (2..=1 << 24).contains(&len)).then(|| (len - 1) as u32);
+        Some(Self { rom: mask(rom)?, ram: mask(ram)? })
+    }
+}
+
+/// A compiled block: its code, and its exits that can jump to the block they go on in.
+struct Emitted {
+    code: Vec<u8>,
+    links: Vec<Link>,
+}
+
+/// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the exit
+/// until the block it leads to is compiled.
+struct Link {
+    rel32: usize,
+    target: GsuKey,
+}
+
+/// An address as the code knows it: a value, or R15 in the chip plus a number (after a jump
+/// whose target is not known, which wrote it there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Val {
+    Imm(u16),
+    R15(u16),
+}
+
+/// The byte in the pipeline: known, or the cache's at an address.
+#[derive(Debug, Clone, Copy)]
+enum Pipe {
+    Imm(u8),
+    Cache(Val),
+}
+
+/// The state between two instructions that an exit writes back.
+#[derive(Debug, Clone, Copy)]
+struct At {
+    r15: Val,
+    origin: Val,
+    pipe: Pipe,
+    jumped: bool,
+    prefix: Prefix,
+}
+
+impl At {
+    /// Before the instruction at `addr`, its byte `op`, run after an instruction that did not
+    /// jump.
+    fn before(addr: u16, op: u8, prefix: Prefix) -> Self {
+        Self { r15: Val::Imm(addr.wrapping_add(1)), origin: Val::Imm(addr), pipe: Pipe::Imm(op), jumped: false, prefix }
+    }
+
+    /// Before the instruction at `target`, after the one after a jump there.
+    fn target(target: Val, prefix: Prefix) -> Self {
+        let r15 = match target {
+            Val::Imm(t) => Val::Imm(t.wrapping_add(1)),
+            Val::R15(k) => Val::R15(k.wrapping_add(1)),
+        };
+        Self { r15, origin: target, pipe: Pipe::Cache(target), jumped: false, prefix }
+    }
+}
+
+/// Whether the ROM buffer is to read after an instruction: no, yes (it wrote R14), or maybe
+/// (unknown: it is the block's first, or the interpreter ran it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    No,
+    Yes,
+    Maybe,
+}
+
+/// A jump, which the block takes out of its straight line.
+#[derive(Debug, Clone, Copy)]
+struct Taken {
+    label: DynamicLabel,
+    jump: Insn,
+    target: Val,
+    /// The value guessed for an unknown target.
+    guess: u16,
+    delay: Option<Insn>,
+    due: Due,
+    chained: bool,
+}
+
+struct Em<'a> {
+    ops: Asm,
+    base: usize,
+    env: &'a Env,
+    timing: Timing,
+    masks: Option<Masks>,
+    mc1: bool,
+    block: &'a Block,
+    exits: Vec<(DynamicLabel, At, Reason)>,
+    taken: Vec<Taken>,
+    links: Vec<Link>,
+    /// The ROM buffer is to read as the next instruction starts.
+    due: Due,
+    /// The instruction before read RAM: it set `chained`, which the next byte's cycle clears.
+    chained: bool,
+}
+
+/// Compile `block` for the host address `base`; `guess(n)` is register `n` as it is, a guess
+/// for the targets of jumps to it that the block does not know.
+fn emit_block(
+    block: &Block,
+    base: usize,
+    env: &Env,
+    timing: Timing,
+    masks: Option<Masks>,
+    guess: impl Fn(u8) -> u16,
+) -> Emitted {
+    let mut em = Em {
+        ops: Asm::new(base),
+        base,
+        env,
+        timing,
+        masks,
+        mc1: block.key.mode.mc1,
+        block,
+        exits: Vec::new(),
+        taken: Vec::new(),
+        links: Vec::new(),
+        due: Due::Maybe,
+        chained: true,
+    };
+    let start = block.key.addr;
+    em.check_entry();
+    // Registers that the block sets to values it knows, for the guesses of jumps.
+    let mut known: [Option<u16>; 16] = [None; 16];
+    for (i, insn) in block.insns.iter().enumerate() {
+        if let Some(k) = block.stretches.iter().position(|&(first, _)| first == i).filter(|&k| k > 0) {
+            em.check_stretch(k, At::before(insn.addr, insn.op, insn.prefix));
+        }
+        em.prologue(insn);
+        em.body(insn, Val::Imm(insn.addr.wrapping_add(1)));
+        let next = insn.addr.wrapping_add(u16::from(insn.len));
+        let after = insn.prefix.after(insn.op);
+        let at_next = || At::before(next, block.bytes[usize::from(next - start)], after);
+        match insn.flow() {
+            Flow::Next => {}
+            Flow::Interpreted => {
+                em.exit_exact();
+                break;
+            }
+            Flow::Branch { target, always } => {
+                let taken = em.ops.new_dynamic_label();
+                let t = Taken {
+                    label: taken,
+                    jump: *insn,
+                    target: Val::Imm(target),
+                    guess: target,
+                    delay: block.delay[i],
+                    due: em.due,
+                    chained: em.chained,
+                };
+                em.taken.push(t);
+                if always {
+                    asm!(em.ops ; jmp =>taken);
+                    break;
+                }
+                em.branch_if(insn.op, taken);
+            }
+            Flow::Loop => {
+                let taken = em.ops.new_dynamic_label();
+                let guess = known[13].unwrap_or_else(|| guess(13));
+                let t = Taken {
+                    label: taken,
+                    jump: *insn,
+                    target: Val::R15(0),
+                    guess,
+                    delay: block.delay[i],
+                    due: em.due,
+                    chained: em.chained,
+                };
+                em.taken.push(t);
+                asm!(em.ops
+                    ; test WORD [r15 + reg(12)], -1i16
+                    ; jz >stay
+                    ; movzx eax, WORD [r15 + reg(13)]
+                    ; mov WORD [r15 + reg(15)], ax
+                    ; jmp =>taken
+                    ; stay:
+                );
+            }
+            Flow::Jump { target } => {
+                let (target, g) = match target {
+                    Some(t) => (Val::Imm(t), t),
+                    None => {
+                        let g = match insn.op {
+                            0x98..=0x9D => known[usize::from(insn.op & 15)].unwrap_or_else(|| guess(insn.op & 15)),
+                            _ => guess(15),
+                        };
+                        (Val::R15(0), g)
+                    }
+                };
+                let label = em.ops.new_dynamic_label();
+                em.taken.push(Taken {
+                    label,
+                    jump: *insn,
+                    target,
+                    guess: g,
+                    delay: block.delay[i],
+                    due: em.due,
+                    chained: em.chained,
+                });
+                asm!(em.ops ; jmp =>label);
+                break;
+            }
+        }
+        // What the block knows of the registers it set.
+        match (insn.op, insn.prefix.alt) {
+            (0xF0..=0xFF, 0) => known[usize::from(insn.op & 15)] = Some(u16::from_le_bytes(insn.operand)),
+            (0xA0..=0xAF, 0) => known[usize::from(insn.op & 15)] = Some(insn.operand[0] as i8 as u16),
+            _ => {
+                if let Some(d) = insn.dest() {
+                    known[usize::from(d)] = None;
+                }
+                if matches!(insn.op, 0x91..=0x94) {
+                    known[11] = None;
+                }
+                if insn.op == 0x3C {
+                    known[12] = None;
+                }
+                if insn.op == 0x9F && insn.prefix.alt & 1 != 0 {
+                    known[4] = None;
+                }
+                if insn.op == 0x4C && insn.prefix.alt & 1 == 0 {
+                    known[1] = None;
+                }
+            }
+        }
+        if matches!(insn.flow(), Flow::Next | Flow::Branch { .. } | Flow::Loop) {
+            em.budget(at_next());
+        }
+    }
+    match block.end {
+        BlockEnd::Control => {}
+        BlockEnd::Next(addr, prefix) => {
+            let at = At::before(addr, block.bytes[usize::from(addr - start)], prefix);
+            em.link_to(addr, prefix, at);
+        }
+        BlockEnd::Interpret(addr, prefix) => {
+            let at = At::before(addr, block.bytes[usize::from(addr - start)], prefix);
+            em.exit_inline(at, Reason::Next);
+        }
+    }
+    for t in std::mem::take(&mut em.taken) {
+        em.taken_path(t);
+    }
+    em.finish()
+}
+
+impl Em<'_> {
+    // ------------------------------------------------------------------ plumbing
+
+    /// Jump to the exit routine (the reason in eax, the prefixes' bits in ecx).
+    fn jump_exit(&mut self) {
+        let at = self.ops.offset().0;
+        let rel = self.env.exit as i64 - (self.base + at + 5) as i64;
+        self.ops.push(0xE9);
+        self.ops.extend((rel as i32).to_le_bytes());
+    }
+
+    /// Call the helper at `addr`, the clock written back before and read after.
+    fn call(&mut self, addr: usize) {
+        asm!(self.ops
+            ; mov QWORD [r15 + CLOCK], r13
+            ; mov rdi, r15
+            ; mov rsi, r14
+            ; mov rax, QWORD addr as i64
+            ; call rax
+            ; mov r13, QWORD [r15 + CLOCK]
+        );
+    }
+
+    /// An exit with state `at`, in the cold code.
+    fn exit(&mut self, at: At, reason: Reason) -> DynamicLabel {
+        let label = self.ops.new_dynamic_label();
+        self.exits.push((label, at, reason));
+        label
+    }
+
+    /// Leave if the clock has reached the target, with state `at`.
+    fn budget(&mut self, at: At) {
+        let exit = self.exit(at, Reason::Next);
+        asm!(self.ops
+            ; cmp r13, QWORD [r14 + off::TARGET]
+            ; jae =>exit
+        );
+    }
+
+    /// Load `v` into ecx.
+    fn val_ecx(&mut self, v: Val) {
+        match v {
+            Val::Imm(x) => asm!(self.ops ; mov ecx, i32::from(x)),
+            Val::R15(k) => asm!(self.ops
+                ; movzx ecx, WORD [r15 + reg(15)]
+                ; add ecx, i32::from(k)
+                ; and ecx, 0xFFFF
+            ),
+        }
+    }
+
+    /// Write back state `at` and leave for `reason`.
+    fn exit_code(&mut self, at: At, reason: Reason) {
+        if let (Val::Imm(r15), Val::Imm(origin), Pipe::Imm(op), false, Reason::Next) =
+            (at.r15, at.origin, at.pipe, at.jumped, reason)
+            && r15 == origin.wrapping_add(1)
+        {
+            let d = before(origin, op, at.prefix);
+            match u32::try_from(d) {
+                Ok(d) => asm!(self.ops ; mov ecx, d as i32),
+                Err(_) => asm!(self.ops ; mov rcx, QWORD d as i64),
+            }
+            let at = self.ops.offset().0;
+            let rel = self.env.exit_before as i64 - (self.base + at + 5) as i64;
+            self.ops.push(0xE9);
+            self.ops.extend((rel as i32).to_le_bytes());
+            return;
+        }
+        // The address in the pipeline first: it may come from R15, which follows.
+        match at.origin {
+            Val::Imm(x) => asm!(self.ops ; mov DWORD [r15 + ORIGIN], i32::from(x)),
+            v => {
+                self.val_ecx(v);
+                asm!(self.ops ; mov DWORD [r15 + ORIGIN], ecx);
+            }
+        }
+        match at.pipe {
+            Pipe::Imm(b) => asm!(self.ops ; mov BYTE [r15 + PIPE], b as i8),
+            Pipe::Cache(v) => {
+                self.val_ecx(v);
+                asm!(self.ops
+                    ; and ecx, (CACHE_SIZE - 1) as i32
+                    ; mov rdx, QWORD [r14 + off::CACHE]
+                    ; movzx eax, BYTE [rdx + rcx]
+                    ; mov BYTE [r15 + PIPE], al
+                );
+            }
+        }
+        match at.r15 {
+            Val::Imm(x) => asm!(self.ops ; mov WORD [r15 + reg(15)], x as i16),
+            Val::R15(0) => {}
+            Val::R15(k) => asm!(self.ops ; add WORD [r15 + reg(15)], k as i16),
+        }
+        let p = at.prefix;
+        asm!(self.ops
+            ; mov BYTE [r15 + JUMPED], i8::from(at.jumped)
+            ; mov BYTE [r15 + SREG], p.sreg as i8
+            ; mov BYTE [r15 + DREG], p.dreg as i8
+            ; mov ecx, i32::from(p.sfr_bits())
+            ; mov eax, reason as i32
+        );
+        self.jump_exit();
+    }
+
+    /// Write back state `at` and leave, here.
+    fn exit_inline(&mut self, at: At, reason: Reason) {
+        self.exit_code(at, reason);
+    }
+
+    /// Leave after the interpreter ran an instruction ([`Em::interpret`]): the chip holds the
+    /// state, and the registers the same flags.
+    fn exit_exact(&mut self) {
+        asm!(self.ops
+            ; movzx ecx, WORD [r15 + SFR]
+            ; and ecx, i32::from(PREFIXES)
+            ; mov eax, Reason::Next as i32
+        );
+        self.jump_exit();
+    }
+
+    /// Go on in the block of (`addr`, `prefix`) once it is compiled, else leave with state `at`.
+    fn link_to(&mut self, addr: u16, prefix: Prefix, at: At) {
+        self.ops.extend([0xE9, 0, 0, 0, 0]);
+        let rel32 = self.ops.offset().0 - 4;
+        self.links.push(Link { rel32, target: GsuKey { addr, prefix, mode: self.block.key.mode } });
+        self.exit_inline(at, Reason::Next);
+    }
+
+    // ------------------------------------------------------------------ the block's start
+
+    /// Leave before anything of the block unless the bytes of its first stretch are in the
+    /// cache's window, loaded and as compiled.
+    fn check_entry(&mut self) {
+        let block = self.block;
+        let start = block.key.addr;
+        let fail = self.exit(
+            At { pipe: Pipe::Cache(Val::Imm(start)), ..At::before(start, 0, block.key.prefix) },
+            Reason::EntryFailed,
+        );
+        let len = self.stretch_end(0) - start + 1;
+        asm!(self.ops
+            ; movzx eax, WORD [r15 + CBR]
+            ; mov ecx, i32::from(start)
+            ; sub ecx, eax
+            ; and ecx, 0xFFFF
+            ; cmp ecx, CACHE_SIZE as i32 - i32::from(len)
+            ; ja =>fail
+        );
+        self.check_bytes(start, self.stretch_end(0), fail);
+    }
+
+    /// The last byte that stretch `k` reads.
+    fn stretch_end(&self, k: usize) -> u16 {
+        let b = self.block;
+        match b.stretches.get(k + 1) {
+            Some(&(_, next)) => next - 1,
+            None => b.key.addr + b.bytes.len() as u16 - 1,
+        }
+    }
+
+    /// At the start of stretch `k` (after a branch not taken), leave to `fail` unless its bytes
+    /// are in the cache's window, loaded and as compiled.
+    fn check_stretch(&mut self, k: usize, fail: At) {
+        let (first, last) = (self.block.stretches[k].1, self.stretch_end(k));
+        let fail = self.exit(fail, Reason::Next);
+        // The window holds the block's first byte: if it holds the last, it holds all.
+        asm!(self.ops
+            ; mov ecx, i32::from(last)
+            ; sub cx, WORD [r15 + CBR]
+            ; cmp cx, CACHE_SIZE as i16
+            ; jae =>fail
+        );
+        self.check_bytes(first, last, fail);
+    }
+
+    /// Leave to `fail` unless the cache has loaded the bytes `first..=last` and holds them as
+    /// compiled.
+    fn check_bytes(&mut self, first: u16, last: u16, fail: DynamicLabel) {
+        let start = self.block.key.addr;
+        let bytes = &self.block.bytes[usize::from(first - start)..=usize::from(last - start)];
+        // The bytes of each line.
+        let mut masks = [0u16; CACHE_SIZE / 16];
+        for k in 0..bytes.len() {
+            let a = first.wrapping_add(k as u16);
+            masks[line_of(a)] |= 1 << (a & 15);
+        }
+        for (line, &m) in masks.iter().enumerate().filter(|(_, m)| **m != 0) {
+            asm!(self.ops
+                ; movzx eax, WORD [r15 + LOADED + 2 * line as i32]
+                ; and eax, i32::from(m)
+                ; cmp eax, i32::from(m)
+                ; jne =>fail
+            );
+        }
+        // The bytes, in chunks that do not cross the end of the cache.
+        asm!(self.ops ; mov rdx, QWORD [r14 + off::CACHE]);
+        let mut k = 0;
+        while k < bytes.len() {
+            let i = (usize::from(first) + k) % CACHE_SIZE;
+            let room = (CACHE_SIZE - i).min(bytes.len() - k);
+            let at = i as i32;
+            let rest = &bytes[k..k + room];
+            let n = if let Some(eight) = rest.first_chunk::<8>() {
+                asm!(self.ops
+                    ; mov rax, QWORD u64::from_le_bytes(*eight) as i64
+                    ; cmp QWORD [rdx + at], rax
+                );
+                8
+            } else if let Some(four) = rest.first_chunk::<4>() {
+                asm!(self.ops ; cmp DWORD [rdx + at], u32::from_le_bytes(*four) as i32);
+                4
+            } else if let Some(two) = rest.first_chunk::<2>() {
+                asm!(self.ops ; cmp WORD [rdx + at], u16::from_le_bytes(*two) as i16);
+                2
+            } else {
+                asm!(self.ops ; cmp BYTE [rdx + at], rest[0] as i8);
+                1
+            };
+            asm!(self.ops ; jne =>fail);
+            k += n;
+        }
+    }
+
+    // ------------------------------------------------------------------ instructions
+
+    /// What a step does before the instruction: its byte's cycle, the ROM buffer's read if
+    /// R14 changed, the MC1's line to fill as its next bytes are read.
+    fn prologue(&mut self, insn: &Insn) {
+        asm!(self.ops ; add r13, self.timing.cache);
+        if self.chained {
+            asm!(self.ops ; mov BYTE [r15 + CHAINED], 0);
+            self.chained = false;
+        }
+        self.rom_buffer();
+        if self.mc1 {
+            // Read in the step: its operands and the byte after them.
+            for k in 1..=u16::from(insn.len) {
+                let a = insn.addr.wrapping_add(k);
+                if a & 15 == 0 {
+                    asm!(self.ops ; mov BYTE [r15 + FILLING], line_of(a) as i8);
+                }
+            }
+        }
+    }
+
+    /// The ROM buffer's read as an instruction starts, if R14 changed.
+    fn rom_buffer(&mut self) {
+        match self.due {
+            Due::No => {}
+            Due::Yes => self.read_rom_buffer(),
+            Due::Maybe => {
+                asm!(self.ops
+                    ; cmp BYTE [r15 + ROM_DUE], 0
+                    ; je >no
+                );
+                self.read_rom_buffer();
+                asm!(self.ops ; no:);
+            }
+        }
+        self.due = Due::No;
+    }
+
+    /// The ROM buffer reads [ROMBR:R14] (ROM being the GSU's, as it is for compiled code).
+    fn read_rom_buffer(&mut self) {
+        let Some(m) = self.masks else {
+            self.call(self.env.rom_buffer);
+            return;
+        };
+        asm!(self.ops
+            ; mov BYTE [r15 + ROM_DUE], 0
+            ; movzx eax, BYTE [r15 + ROMBR]
+            ; and eax, 0x7F
+            ; movzx edx, WORD [r15 + reg(14)]
+            // Banks $00-$3F hold 32 KB at $8000-$FFFF and its mirror below, $40-$5F 64 KB.
+            ; cmp eax, 0x40
+            ; jae >high
+            ; shl eax, 15
+            ; and edx, 0x7FFF
+            ; jmp >offset
+            ; high:
+            ; sub eax, 0x40
+            ; shl eax, 16
+            ; offset:
+            ; or eax, edx
+            ; and eax, m.rom as i32
+            ; mov rdx, QWORD [r14 + off::ROM]
+            ; movzx eax, BYTE [rdx + rax]
+            ; mov BYTE [r15 + ROM_BUFFER], al
+            ; mov rax, QWORD [r15 + ROM_FREE]
+            ; cmp rax, r13
+            ; cmovb rax, r13
+            ; add rax, self.timing.rom_buffer
+            ; mov QWORD [r15 + ROM_READY], rax
+        );
+    }
+
+    /// Wait for RAM to be free, a full row of pixels due to go there going first (in the
+    /// helper). Code is not fetched ahead while compiled code runs.
+    fn wait_ram(&mut self) {
+        if self.masks.is_none() {
+            self.call(self.env.wait_ram);
+            return;
+        }
+        asm!(self.ops
+            ; cmp QWORD [r15 + ROW_DUE], 0
+            ; je >free
+        );
+        self.call(self.env.wait_ram);
+        asm!(self.ops
+            ; free:
+            ; mov rax, QWORD [r15 + RAM_FREE]
+            ; cmp r13, rax
+            ; cmovb r13, rax
+        );
+    }
+
+    /// Into ecx, the offset in RAM of the address in edx of RAMBR's bank, which becomes the
+    /// last address of a load or store.
+    fn ram_offset(&mut self, m: Masks) {
+        asm!(self.ops
+            ; mov WORD [r15 + RAM_ADDR], dx
+            ; movzx ecx, BYTE [r15 + RAMBR]
+            ; and ecx, 1
+            ; shl ecx, 16
+            ; or ecx, edx
+            ; and ecx, m.ram as i32
+            ; mov rdx, QWORD [r14 + off::RAM]
+        );
+    }
+
+    /// A load of a byte (`byte`) or a word from the address that `addr` puts in edx, into
+    /// eax, once RAM is free.
+    fn load(&mut self, byte: bool, addr: impl FnOnce(&mut Self)) {
+        let Some(m) = self.masks else {
+            addr(self);
+            asm!(self.ops ; mov ecx, i32::from(byte));
+            self.call(self.env.load);
+            self.chained = true;
+            return;
+        };
+        self.wait_ram();
+        addr(self);
+        let cycles = if byte { self.timing.ram_byte } else { self.timing.ram_word };
+        asm!(self.ops
+            ; mov BYTE [r15 + CHAINED], 1
+            ; add r13, cycles
+        );
+        self.ram_offset(m);
+        asm!(self.ops ; movzx eax, BYTE [rdx + rcx]);
+        if !byte {
+            // At an odd address, the byte before is the high byte.
+            asm!(self.ops
+                ; xor ecx, 1
+                ; movzx ecx, BYTE [rdx + rcx]
+                ; shl ecx, 8
+                ; or eax, ecx
+            );
+        }
+        self.chained = true;
+    }
+
+    /// A store of a byte (`byte`) or a word to the address in edx, of the value in eax, RAM
+    /// being free.
+    fn store(&mut self, byte: bool) {
+        let Some(m) = self.masks else {
+            asm!(self.ops
+                ; mov ecx, eax
+                ; mov r8d, i32::from(byte)
+            );
+            self.call(self.env.store);
+            return;
+        };
+        asm!(self.ops ; mov r8d, eax);
+        self.ram_offset(m);
+        asm!(self.ops ; mov BYTE [rdx + rcx], r8b);
+        if !byte {
+            asm!(self.ops
+                ; xor ecx, 1
+                ; shr r8d, 8
+                ; mov BYTE [rdx + rcx], r8b
+            );
+        }
+        let cycles = if byte { self.timing.ram_byte } else { self.timing.ram_word };
+        asm!(self.ops
+            ; lea rax, [r13 + cycles]
+            ; mov QWORD [r15 + RAM_FREE], rax
+            ; mov QWORD [r15 + CODE_FREE], rax
+        );
+    }
+
+    /// COLOR and GETC: the colour register set to the low byte of edx, with POR's nibble
+    /// options.
+    fn color(&mut self) {
+        asm!(self.ops
+            ; movzx eax, BYTE [r15 + POR]
+            ; and edx, 0xFF
+            ; test eax, i32::from(por::HIGH_NIBBLE)
+            ; jz >low
+            ; mov ecx, edx
+            ; shr ecx, 4
+            ; and edx, 0xF0
+            ; or edx, ecx
+            ; low:
+            ; test eax, i32::from(por::FREEZE_HIGH)
+            ; jz >set
+            ; movzx ecx, BYTE [r15 + COLR]
+            ; and ecx, 0xF0
+            ; and edx, 0x0F
+            ; or edx, ecx
+            ; set:
+            ; mov BYTE [r15 + COLR], dl
+        );
+    }
+
+    /// The cycles of an operand byte read.
+    fn operand(&mut self) {
+        asm!(self.ops ; add r13, self.timing.cache);
+    }
+
+    /// Register `n` into eax, ecx or edx (0, 1, 2), R15 being `r15`.
+    fn get(&mut self, r: u8, n: u8, r15: Val) {
+        if n == 15 {
+            let Val::Imm(x) = r15 else { unreachable!("an instruction after a jump reads no R15") };
+            match r {
+                0 => asm!(self.ops ; mov eax, i32::from(x)),
+                1 => asm!(self.ops ; mov ecx, i32::from(x)),
+                _ => asm!(self.ops ; mov edx, i32::from(x)),
+            }
+        } else {
+            match r {
+                0 => asm!(self.ops ; movzx eax, WORD [r15 + reg(n)]),
+                1 => asm!(self.ops ; movzx ecx, WORD [r15 + reg(n)]),
+                _ => asm!(self.ops ; movzx edx, WORD [r15 + reg(n)]),
+            }
+        }
+    }
+
+    /// Write the low 16 bits of eax to register `n`: R14 has the ROM buffer read as the next
+    /// instruction starts, R15 is a jump's target.
+    fn set(&mut self, n: u8) {
+        asm!(self.ops ; mov WORD [r15 + reg(n)], ax);
+        if n == 14 {
+            asm!(self.ops ; mov BYTE [r15 + ROM_DUE], 1);
+            self.due = Due::Yes;
+        }
+    }
+
+    /// S and Z of eax (16 bits), and the result written to the destination register.
+    fn result(&mut self, insn: &Insn) {
+        asm!(self.ops ; mov r12d, eax);
+        self.set(insn.prefix.dreg);
+    }
+
+    /// The second operand of ADD, SUB and the like into ecx: register `n`, or `n` itself
+    /// with ALT2 (`imm`).
+    fn operand_b(&mut self, insn: &Insn, imm: bool, r15: Val) {
+        let n = insn.op & 15;
+        if imm {
+            asm!(self.ops ; mov ecx, i32::from(n));
+        } else {
+            self.get(1, n, r15);
+        }
+    }
+
+    /// Wait for the ROM buffer's byte, into eax.
+    fn rom_byte(&mut self) {
+        asm!(self.ops
+            ; mov rax, QWORD [r15 + ROM_READY]
+            ; cmp r13, rax
+            ; cmovb r13, rax
+            ; movzx eax, BYTE [r15 + ROM_BUFFER]
+        );
+    }
+
+    /// Run the instruction as the interpreter does, the chip's state written back first and
+    /// read again after.
+    fn interpret(&mut self, insn: &Insn, r15: Val) {
+        let next = insn.addr.wrapping_add(1);
+        let at = At {
+            jumped: false,
+            ..At::before(next, self.block.bytes[usize::from(next - self.block.key.addr)], insn.prefix)
+        };
+        // The step's state once its next byte is read: R15 at it.
+        let at = At { r15, ..at };
+        self.write_back(at);
+        asm!(self.ops ; mov edx, i32::from(insn.op));
+        self.call(self.env.execute);
+        self.read_flags();
+        self.due = Due::Maybe;
+        self.chained = true;
+    }
+
+    /// Write the flags and the state `at` into the chip.
+    fn write_back(&mut self, at: At) {
+        match at.origin {
+            Val::Imm(x) => asm!(self.ops ; mov DWORD [r15 + ORIGIN], i32::from(x)),
+            Val::R15(_) => unreachable!("the interpreter runs no instruction after a jump"),
+        }
+        let Pipe::Imm(b) = at.pipe else { unreachable!("the pipeline's byte is known") };
+        let Val::Imm(r15) = at.r15 else { unreachable!("R15 is known") };
+        let p = at.prefix;
+        asm!(self.ops
+            ; mov BYTE [r15 + PIPE], b as i8
+            ; mov WORD [r15 + reg(15)], r15 as i16
+            ; mov BYTE [r15 + JUMPED], 0
+            ; mov BYTE [r15 + SREG], p.sreg as i8
+            ; mov BYTE [r15 + DREG], p.dreg as i8
+            ; movzx eax, WORD [r15 + SFR]
+            ; and eax, !i32::from(FLAGS | PREFIXES)
+            ; or eax, i32::from(p.sfr_bits())
+        );
+        self.flags_into_eax();
+        asm!(self.ops ; mov WORD [r15 + SFR], ax);
+    }
+
+    /// Or the flags into eax, as SFR's bits.
+    fn flags_into_eax(&mut self) {
+        asm!(self.ops
+            ; lea ecx, [rbx * 4]
+            ; or eax, ecx
+            ; mov ecx, ebp
+            ; shl ecx, 4
+            ; or eax, ecx
+            ; test r12d, 0xFFFF
+            ; jnz >nz
+            ; or eax, i32::from(sfr::Z)
+            ; nz:
+            ; test r12d, 0x18000
+            ; jz >ns
+            ; or eax, i32::from(sfr::S)
+            ; ns:
+        );
+    }
+
+    /// The flags from SFR into their registers.
+    fn read_flags(&mut self) {
+        asm!(self.ops
+            ; movzx eax, WORD [r15 + SFR]
+            ; mov ebx, eax
+            ; shr ebx, 2
+            ; and ebx, 1
+            ; mov ebp, eax
+            ; shr ebp, 4
+            ; and ebp, 1
+            ; xor r12d, r12d
+            ; test eax, i32::from(sfr::Z)
+            ; setz r12b
+            ; test eax, i32::from(sfr::S)
+            ; jz >ns
+            ; or r12d, 0x10000
+            ; ns:
+        );
+    }
+
+    /// The instruction's work, R15 being `r15` as it runs.
+    fn body(&mut self, insn: &Insn, r15: Val) {
+        let (op, alt, n, p) = (insn.op, insn.prefix.alt, insn.op & 15, insn.prefix);
+        let alt1 = alt & 1 != 0;
+        let s = p.sreg;
+        match op {
+            0x00 | 0x02 => self.interpret(insn, r15),
+            0x01 => {}
+            0x03 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; mov ebx, eax
+                    ; and ebx, 1
+                    ; shr eax, 1
+                );
+                self.result(insn);
+            }
+            0x04 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; mov ecx, eax
+                    ; shr ecx, 15
+                    ; add eax, eax
+                    ; or eax, ebx
+                    ; and eax, 0xFFFF
+                    ; mov ebx, ecx
+                );
+                self.result(insn);
+            }
+            // Branches: the offset's cycle; the jump is the block's.
+            0x05..=0x0F => self.operand(),
+            0x10..=0x1F if p.b => {
+                self.get(0, s, r15);
+                self.set(n);
+            }
+            0x10..=0x2F => {}
+            0x30..=0x3B => {
+                // A store waits for RAM, then writes.
+                self.wait_ram();
+                self.get(2, n, r15);
+                self.get(0, s, r15);
+                self.store(alt1);
+            }
+            0x3C => {
+                asm!(self.ops
+                    ; movzx eax, WORD [r15 + reg(12)]
+                    ; sub ax, 1
+                    ; mov WORD [r15 + reg(12)], ax
+                    ; mov r12d, eax
+                );
+            }
+            0x3D..=0x3F => {}
+            0x40..=0x4B => {
+                self.load(alt1, |em| em.get(2, n, r15));
+                self.set(p.dreg);
+            }
+            0x4C if alt1 => {
+                self.call(self.env.rpix);
+                self.result(insn);
+                self.chained = true;
+            }
+            0x4C => self.call(self.env.plot),
+            0x4D => {
+                self.get(0, s, r15);
+                asm!(self.ops ; rol ax, 8);
+                self.result(insn);
+            }
+            0x4E if alt1 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; and eax, 0x1F
+                    ; mov BYTE [r15 + POR], al
+                );
+            }
+            0x4E => {
+                self.get(2, s, r15);
+                self.color();
+            }
+            0x4F => {
+                self.get(0, s, r15);
+                asm!(self.ops ; xor eax, 0xFFFF);
+                self.result(insn);
+            }
+            0x50..=0x5F => {
+                self.get(0, s, r15);
+                self.operand_b(insn, alt & 2 != 0, r15);
+                if alt1 {
+                    asm!(self.ops
+                        ; bt ebx, 0
+                        ; adc ax, cx
+                    );
+                } else {
+                    asm!(self.ops ; add ax, cx);
+                }
+                asm!(self.ops
+                    ; setc bl
+                    ; seto bpl
+                );
+                self.result(insn);
+            }
+            0x60..=0x6F => {
+                self.get(0, s, r15);
+                self.operand_b(insn, alt == 2, r15);
+                if alt == 1 {
+                    // The borrow is CY's complement.
+                    asm!(self.ops
+                        ; cmp ebx, 1
+                        ; sbb ax, cx
+                    );
+                } else {
+                    asm!(self.ops ; sub ax, cx);
+                }
+                asm!(self.ops
+                    ; setnc bl
+                    ; seto bpl
+                );
+                if alt == 3 {
+                    asm!(self.ops ; mov r12d, eax);
+                } else {
+                    self.result(insn);
+                }
+            }
+            0x70 => {
+                asm!(self.ops
+                    ; movzx eax, WORD [r15 + reg(7)]
+                    ; and eax, 0xFF00
+                    ; movzx ecx, WORD [r15 + reg(8)]
+                    ; shr ecx, 8
+                    ; or eax, ecx
+                    ; xor ebx, ebx
+                    ; test eax, 0xE0E0
+                    ; setnz bl
+                    ; xor ebp, ebp
+                    ; test eax, 0xC0C0
+                    ; setnz bpl
+                    // Z when the high nibbles are not zero; S of either byte's bit 7.
+                    ; xor r12d, r12d
+                    ; test eax, 0xF0F0
+                    ; setz r12b
+                    ; test eax, 0x8080
+                    ; jz >ns
+                    ; or r12d, 0x10000
+                    ; ns:
+                );
+                self.set(p.dreg);
+            }
+            0x71..=0x7F => {
+                self.get(0, s, r15);
+                self.operand_b(insn, alt & 2 != 0, r15);
+                if alt1 {
+                    asm!(self.ops ; not ecx);
+                }
+                asm!(self.ops ; and eax, ecx);
+                self.result(insn);
+            }
+            0x80..=0x8F => {
+                self.get(0, s, r15);
+                self.operand_b(insn, alt & 2 != 0, r15);
+                if alt1 {
+                    asm!(self.ops
+                        ; movzx eax, al
+                        ; movzx ecx, cl
+                        ; imul eax, ecx
+                    );
+                } else {
+                    asm!(self.ops
+                        ; movsx eax, al
+                        ; movsx ecx, cl
+                        ; imul eax, ecx
+                        ; and eax, 0xFFFF
+                    );
+                }
+                asm!(self.ops ; add r13, self.timing.multiply);
+                self.result(insn);
+            }
+            0x90 => {
+                // SBK: to the address of the last load or store.
+                self.wait_ram();
+                asm!(self.ops ; movzx edx, WORD [r15 + RAM_ADDR]);
+                self.get(0, s, r15);
+                self.store(false);
+            }
+            0x91..=0x94 => {
+                let Val::Imm(r15) = r15 else { unreachable!("LINK reads R15") };
+                asm!(self.ops ; mov WORD [r15 + reg(11)], r15.wrapping_add(u16::from(n)) as i16);
+            }
+            0x95 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; movsx eax, al
+                    ; and eax, 0xFFFF
+                );
+                self.result(insn);
+            }
+            0x96 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; mov ecx, eax
+                    ; mov ebx, eax
+                    ; and ebx, 1
+                    ; movsx eax, ax
+                    ; sar eax, 1
+                    ; and eax, 0xFFFF
+                );
+                if alt1 {
+                    // DIV2 rounds -1 to 0.
+                    asm!(self.ops
+                        ; cmp ecx, 0xFFFF
+                        ; jne >keep
+                        ; xor eax, eax
+                        ; keep:
+                    );
+                }
+                self.result(insn);
+            }
+            0x97 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; mov ecx, eax
+                    ; and ecx, 1
+                    ; shr eax, 1
+                    ; mov edx, ebx
+                    ; shl edx, 15
+                    ; or eax, edx
+                    ; mov ebx, ecx
+                );
+                self.result(insn);
+            }
+            0x98..=0x9D if alt1 => self.interpret(insn, r15),
+            0x98..=0x9D => {
+                self.get(0, n, r15);
+                self.set(15);
+            }
+            0x9E => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; and eax, 0xFF
+                    ; mov r12d, eax
+                    ; shl r12d, 8
+                );
+                self.set(p.dreg);
+            }
+            0x9F => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; movsx eax, ax
+                    ; movsx ecx, WORD [r15 + reg(6)]
+                    ; imul eax, ecx
+                    ; add r13, self.timing.multiply_long
+                );
+                if alt1 {
+                    asm!(self.ops ; mov WORD [r15 + reg(4)], ax);
+                }
+                asm!(self.ops
+                    ; mov ebx, eax
+                    ; shr ebx, 15
+                    ; and ebx, 1
+                    ; sar eax, 16
+                    ; and eax, 0xFFFF
+                );
+                self.result(insn);
+            }
+            0xA0..=0xAF => {
+                let k = insn.operand[0];
+                match alt {
+                    0 => {
+                        self.operand();
+                        asm!(self.ops ; mov eax, i32::from(k as i8 as u16));
+                        self.set(n);
+                    }
+                    2 => {
+                        // A store waits for RAM before its operand comes.
+                        self.wait_ram();
+                        self.operand();
+                        asm!(self.ops ; mov edx, i32::from(k) << 1);
+                        self.get(0, n, r15);
+                        self.store(false);
+                    }
+                    _ => {
+                        self.operand();
+                        self.load(false, |em| asm!(em.ops ; mov edx, i32::from(k) << 1));
+                        self.set(n);
+                    }
+                }
+            }
+            0xB0..=0xBF if p.b => {
+                self.get(0, n, r15);
+                asm!(self.ops
+                    ; mov ebp, eax
+                    ; shr ebp, 7
+                    ; and ebp, 1
+                );
+                self.result(insn);
+            }
+            0xB0..=0xBF => {}
+            0xC0 => {
+                self.get(0, s, r15);
+                asm!(self.ops
+                    ; mov r12d, eax
+                    ; and r12d, 0xFF00
+                    ; shr eax, 8
+                );
+                self.set(p.dreg);
+            }
+            0xC1..=0xCF => {
+                self.get(0, s, r15);
+                self.operand_b(insn, alt & 2 != 0, r15);
+                if alt1 {
+                    asm!(self.ops ; xor eax, ecx);
+                } else {
+                    asm!(self.ops ; or eax, ecx);
+                }
+                self.result(insn);
+            }
+            0xD0..=0xDE => {
+                self.get(0, n, r15);
+                asm!(self.ops
+                    ; add ax, 1
+                    ; mov r12d, eax
+                );
+                self.set(n);
+            }
+            0xDF => match alt {
+                2 => {
+                    self.wait_ram();
+                    self.get(0, s, r15);
+                    asm!(self.ops
+                        ; and eax, 1
+                        ; mov BYTE [r15 + RAMBR], al
+                    );
+                }
+                3 => {
+                    asm!(self.ops
+                        ; mov rax, QWORD [r15 + ROM_READY]
+                        ; cmp r13, rax
+                        ; cmovb r13, rax
+                    );
+                    self.get(0, s, r15);
+                    asm!(self.ops
+                        ; and eax, 0x7F
+                        ; mov BYTE [r15 + ROMBR], al
+                    );
+                }
+                _ => {
+                    self.rom_byte();
+                    asm!(self.ops ; mov edx, eax);
+                    self.color();
+                }
+            },
+            0xE0..=0xEE => {
+                self.get(0, n, r15);
+                asm!(self.ops
+                    ; sub ax, 1
+                    ; mov r12d, eax
+                );
+                self.set(n);
+            }
+            0xEF => {
+                self.rom_byte();
+                match alt {
+                    0 => {}
+                    1 => {
+                        self.get(1, s, r15);
+                        asm!(self.ops
+                            ; and ecx, 0xFF
+                            ; shl eax, 8
+                            ; or eax, ecx
+                        );
+                    }
+                    2 => {
+                        self.get(1, s, r15);
+                        asm!(self.ops
+                            ; and ecx, 0xFF00
+                            ; or eax, ecx
+                        );
+                    }
+                    _ => asm!(self.ops
+                        ; movsx eax, al
+                        ; and eax, 0xFFFF
+                    ),
+                }
+                self.set(p.dreg);
+            }
+            0xF0..=0xFF => {
+                let w = u16::from_le_bytes(insn.operand);
+                match alt {
+                    0 => {
+                        self.operand();
+                        self.operand();
+                        asm!(self.ops ; mov eax, i32::from(w));
+                        self.set(n);
+                    }
+                    2 => {
+                        self.wait_ram();
+                        self.operand();
+                        self.operand();
+                        asm!(self.ops ; mov edx, i32::from(w));
+                        self.get(0, n, r15);
+                        self.store(false);
+                    }
+                    _ => {
+                        self.operand();
+                        self.operand();
+                        self.load(false, |em| asm!(em.ops ; mov edx, i32::from(w)));
+                        self.set(n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Jump to `taken` if the condition of branch `op` holds.
+    fn branch_if(&mut self, op: u8, taken: DynamicLabel) {
+        match op {
+            0x06 | 0x07 => {
+                asm!(self.ops
+                    ; test r12d, 0x18000
+                    ; setnz al
+                    ; movzx eax, al
+                    ; cmp eax, ebp
+                );
+                if op == 0x06 {
+                    asm!(self.ops ; je =>taken);
+                } else {
+                    asm!(self.ops ; jne =>taken);
+                }
+            }
+            0x08 => asm!(self.ops ; test r12d, 0xFFFF ; jnz =>taken),
+            0x09 => asm!(self.ops ; test r12d, 0xFFFF ; jz =>taken),
+            0x0A => asm!(self.ops ; test r12d, 0x18000 ; jz =>taken),
+            0x0B => asm!(self.ops ; test r12d, 0x18000 ; jnz =>taken),
+            0x0C => asm!(self.ops ; test ebx, ebx ; jz =>taken),
+            0x0D => asm!(self.ops ; test ebx, ebx ; jnz =>taken),
+            0x0E => asm!(self.ops ; test ebp, ebp ; jz =>taken),
+            _ => asm!(self.ops ; test ebp, ebp ; jnz =>taken),
+        }
+    }
+
+    // ------------------------------------------------------------------ jumps
+
+    /// The jump of `t` taken: the instruction after it runs, its next byte read from the
+    /// target, and the block of the target goes on.
+    fn taken_path(&mut self, t: Taken) {
+        let start = self.block.key.addr;
+        let jump = t.jump;
+        let slot = jump.addr.wrapping_add(u16::from(jump.len));
+        let after = jump.prefix.after(jump.op);
+        let after_jump = At {
+            r15: t.target,
+            origin: Val::Imm(slot),
+            pipe: Pipe::Imm(self.block.bytes[usize::from(slot - start)]),
+            jumped: true,
+            prefix: after,
+        };
+        asm!(self.ops ; =>t.label);
+        self.budget(after_jump);
+        let Some(delay) = t.delay else {
+            // The interpreter runs the instruction after the jump.
+            self.exit_inline(after_jump, Reason::Next);
+            return;
+        };
+        let fail = self.exit(after_jump, Reason::Next);
+        self.read_target(slot, t.target, fail);
+        // The instruction after the jump.
+        (self.due, self.chained) = (t.due, t.chained);
+        asm!(self.ops ; add r13, self.timing.cache);
+        if self.chained {
+            asm!(self.ops ; mov BYTE [r15 + CHAINED], 0);
+            self.chained = false;
+        }
+        self.rom_buffer();
+        self.body(&delay, t.target);
+        let prefix = delay.prefix.after(delay.op);
+        let at = At::target(t.target, prefix);
+        self.budget(at);
+        match t.target {
+            Val::Imm(target) => self.link_to(target, prefix, at),
+            Val::R15(_) => {
+                let other = self.exit(at, Reason::Next);
+                asm!(self.ops
+                    ; cmp WORD [r15 + reg(15)], t.guess as i16
+                    ; jne =>other
+                );
+                self.link_to(t.guess, prefix, At::target(Val::Imm(t.guess), prefix));
+            }
+        }
+    }
+
+    /// The read of a jump's `target` after the instruction at `slot`, as the interpreter
+    /// makes it: going to `fail` unless the cache holds the target and has loaded, on the
+    /// GSU-2, the rest of the line left and the target's line up to it (on the MC1, the
+    /// target), so that nothing is loaded.
+    fn read_target(&mut self, slot: u16, target: Val, fail: DynamicLabel) {
+        if let Val::Imm(t) = target
+            && t == slot.wrapping_add(1)
+        {
+            // The byte after: read as one in a row.
+            self.loaded_bits(target, false, fail);
+            if self.mc1 && t & 15 == 0 {
+                asm!(self.ops ; mov BYTE [r15 + FILLING], line_of(t) as i8);
+            }
+            return;
+        }
+        if let Val::R15(_) = target {
+            // A target right after is read as one in a row, which this does not do.
+            asm!(self.ops
+                ; cmp WORD [r15 + reg(15)], slot.wrapping_add(1) as i16
+                ; je =>fail
+            );
+        }
+        if !self.mc1 && slot & 15 != 15 {
+            let line = line_of(slot) as i32;
+            let rest = 0xFFFFu16 << ((slot & 15) + 1);
+            asm!(self.ops
+                ; movzx eax, WORD [r15 + LOADED + 2 * line]
+                ; and eax, i32::from(rest)
+                ; cmp eax, i32::from(rest)
+                ; jne =>fail
+            );
+        }
+        self.loaded_bits(target, !self.mc1, fail);
+        if self.mc1 {
+            // The MC1 fills the line from its first byte, and stops filling another.
+            match target {
+                Val::Imm(t) => {
+                    let line = line_of(t) as i8;
+                    if t & 15 == 0 {
+                        asm!(self.ops ; mov BYTE [r15 + FILLING], line);
+                    } else {
+                        asm!(self.ops
+                            ; cmp BYTE [r15 + FILLING], line
+                            ; je >same
+                            ; mov BYTE [r15 + FILLING], NO_LINE as i8
+                            ; same:
+                        );
+                    }
+                }
+                v => {
+                    self.val_ecx(v);
+                    asm!(self.ops
+                        ; mov eax, ecx
+                        ; shr eax, 4
+                        ; and eax, (CACHE_SIZE / 16 - 1) as i32
+                        ; test ecx, 15
+                        ; jz >first
+                        ; cmp BYTE [r15 + FILLING], al
+                        ; je >done
+                        ; mov al, NO_LINE as i8
+                        ; first:
+                        ; mov BYTE [r15 + FILLING], al
+                        ; done:
+                    );
+                }
+            }
+        }
+    }
+
+    /// Go to `fail` unless `target` is in the cache's window and its line has loaded it and,
+    /// with `before`, the bytes before it.
+    fn loaded_bits(&mut self, target: Val, before: bool, fail: DynamicLabel) {
+        self.val_ecx(target);
+        asm!(self.ops
+            ; mov eax, ecx
+            ; sub ax, WORD [r15 + CBR]
+            ; cmp ax, CACHE_SIZE as i16
+            ; jae =>fail
+        );
+        match target {
+            Val::Imm(t) => {
+                let line = line_of(t) as i32;
+                let bit = 1u32 << (t & 15);
+                let mask = if before { (bit << 1) - 1 } else { bit };
+                asm!(self.ops
+                    ; movzx eax, WORD [r15 + LOADED + 2 * line]
+                    ; and eax, mask as i32
+                    ; cmp eax, mask as i32
+                    ; jne =>fail
+                );
+            }
+            Val::R15(_) => {
+                // ecx holds the target.
+                asm!(self.ops
+                    ; mov eax, ecx
+                    ; shr eax, 4
+                    ; and eax, (CACHE_SIZE / 16 - 1) as i32
+                    ; movzx edx, WORD [r15 + rax * 2 + LOADED]
+                    ; and ecx, 15
+                    ; mov eax, 1
+                    ; shl eax, cl
+                );
+                if before {
+                    asm!(self.ops
+                        ; lea eax, [rax * 2 - 1]
+                    );
+                }
+                asm!(self.ops
+                    ; and edx, eax
+                    ; cmp edx, eax
+                    ; jne =>fail
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the end
+
+    fn finish(mut self) -> Emitted {
+        for (label, at, reason) in std::mem::take(&mut self.exits) {
+            asm!(self.ops ; =>label);
+            self.exit_code(at, reason);
+        }
+        let code = self.ops.finalize().expect("blocks assemble");
+        Emitted { code, links: self.links }
+    }
+}
+
+/// The state before the instruction at `addr`, its byte `op`, run after an instruction that did
+/// not jump, with the prefixes `prefix`, for [`Env::exit_before`]: the address in bits 0-15,
+/// the byte in bits 16-23, the source and destination registers in bits 24-27 and 28-31, the
+/// prefixes' SFR bits from bit 32.
+fn before(addr: u16, op: u8, prefix: Prefix) -> u64 {
+    u64::from(addr)
+        | u64::from(op) << 16
+        | u64::from(prefix.sreg) << 24
+        | u64::from(prefix.dreg) << 28
+        | u64::from(prefix.sfr_bits()) << 32
+}
+
+/// Emit the entry and exit routines at host address `base`: `enter(ctx, entry) -> reason`
+/// reads the clock and the flags from the chip and jumps to `entry`; the exit routine (reached
+/// with the reason in eax and the prefixes' SFR bits in ecx) writes them back with those bits
+/// and returns the reason; the exit before an instruction ([`before`]) writes that state and
+/// goes on to the exit routine.
+fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize) {
+    let mut ops = Asm::new(base);
+    let enter = ops.offset().0;
+    asm!(ops
+        ; push rbx
+        ; push rbp
+        ; push r12
+        ; push r13
+        ; push r14
+        ; push r15
+        ; sub rsp, 8
+        ; mov r14, rdi
+        ; mov r15, QWORD [r14 + off::GSU]
+        ; mov r13, QWORD [r15 + CLOCK]
+        ; movzx eax, WORD [r15 + SFR]
+        ; mov ebx, eax
+        ; shr ebx, 2
+        ; and ebx, 1
+        ; mov ebp, eax
+        ; shr ebp, 4
+        ; and ebp, 1
+        ; xor r12d, r12d
+        ; test eax, i32::from(sfr::Z)
+        ; setz r12b
+        ; test eax, i32::from(sfr::S)
+        ; jz >ns
+        ; or r12d, 0x10000
+        ; ns:
+        ; jmp rsi
+    );
+    ops.align(16, 0xCC);
+    let exit = ops.offset().0;
+    asm!(ops
+        ; ->exit:
+        ; mov QWORD [r15 + CLOCK], r13
+        ; movzx edx, WORD [r15 + SFR]
+        ; and edx, !i32::from(FLAGS | PREFIXES)
+        ; or edx, ecx
+        ; lea ecx, [rbx * 4]
+        ; or edx, ecx
+        ; mov ecx, ebp
+        ; shl ecx, 4
+        ; or edx, ecx
+        ; test r12d, 0xFFFF
+        ; jnz >nz
+        ; or edx, i32::from(sfr::Z)
+        ; nz:
+        ; test r12d, 0x18000
+        ; jz >ns
+        ; or edx, i32::from(sfr::S)
+        ; ns:
+        ; mov WORD [r15 + SFR], dx
+        ; add rsp, 8
+        ; pop r15
+        ; pop r14
+        ; pop r13
+        ; pop r12
+        ; pop rbp
+        ; pop rbx
+        ; ret
+    );
+    ops.align(16, 0xCC);
+    let exit_before = ops.offset().0;
+    asm!(ops
+        ; movzx eax, cx
+        ; mov DWORD [r15 + ORIGIN], eax
+        ; inc eax
+        ; mov WORD [r15 + reg(15)], ax
+        ; mov eax, ecx
+        ; shr eax, 16
+        ; mov BYTE [r15 + PIPE], al
+        ; shr eax, 8
+        ; mov edx, eax
+        ; and edx, 15
+        ; mov BYTE [r15 + SREG], dl
+        ; shr eax, 4
+        ; mov BYTE [r15 + DREG], al
+        ; mov BYTE [r15 + JUMPED], 0
+        ; shr rcx, 32
+        ; mov eax, Reason::Next as i32
+        ; jmp ->exit
+    );
+    (ops.finalize().expect("global routines assemble"), enter, exit, exit_before)
+}

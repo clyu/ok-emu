@@ -1,0 +1,421 @@
+//! The GSU's compiled code against its interpreter: programs run on two chips, one with each,
+//! which must be alike (registers, caches, buffers, clock) with the same RAM after every run up
+//! to a target, the targets falling anywhere in the programs. The programs are random bytes,
+//! which reach every instruction, prefix and jump the code has, or code made of the forms that
+//! games use: loops, branches over code, the ROM buffer, plotting, loads and stores. Both run
+//! on the GSU-2 and the MC1, at both speeds and both of the multiplier's, from the cache
+//! mostly, with ROM and RAM of sizes that are powers of two or not. Between runs the S-CPU
+//! takes ROM or RAM away, stops the chip or starts it again, changes its speed, multiplier or
+//! screen mode, and writes the cache. A difference is reported with the first instruction
+//! after which the chips differ.
+
+use oksfc_core::gsu::{GSU2, Gsu, GsuEngine, MC1};
+
+/// xorshift64*.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn byte(&mut self) -> u8 {
+        self.next() as u8
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+/// Registers that code may write as it pleases: not R12 and R13 (LOOP's) or R15.
+const FREE: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14];
+
+/// Code of the forms games use, from address 0.
+struct Gen<'a> {
+    rng: &'a mut Rng,
+    code: Vec<u8>,
+}
+
+impl Gen<'_> {
+    fn emit(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    fn free(&mut self) -> u8 {
+        self.rng.pick(&FREE)
+    }
+
+    /// A prefix, often none.
+    fn prefix(&mut self) {
+        match self.rng.below(8) {
+            0 => self.emit(&[0x3D]),
+            1 => self.emit(&[0x3E]),
+            2 => self.emit(&[0x3F]),
+            3 => {
+                let n = self.free();
+                self.emit(&[0x10 | n]);
+            }
+            4 => {
+                let n = self.rng.below(16) as u8;
+                self.emit(&[0xB0 | n]);
+            }
+            5 => {
+                let n = self.free();
+                self.emit(&[0x20 | n]);
+            }
+            _ => {}
+        }
+    }
+
+    /// A one-byte instruction that writes no register but the free ones, with its prefixes.
+    fn simple(&mut self) {
+        self.prefix();
+        // FROM, TO and WITH from the prefix may make these MOVE, MOVES and the like.
+        let ops: &[u8] =
+            &[0x01, 0x03, 0x04, 0x4D, 0x4F, 0x70, 0x95, 0x96, 0x97, 0x9E, 0x9F, 0xC0, 0x4E, 0x4E, 0xEF, 0xEF, 0xDF];
+        let op = match self.rng.below(10) {
+            0..=3 => self.rng.pick(ops),
+            4 => 0x50 | self.rng.below(16) as u8,
+            5 => 0x60 | self.rng.below(16) as u8,
+            6 => 0x71 + self.rng.below(15) as u8,
+            7 => 0x80 | self.rng.below(16) as u8,
+            8 => 0xC1 + self.rng.below(15) as u8,
+            _ => {
+                let n = self.free();
+                if self.rng.below(2) == 0 { 0xD0 | n } else { 0xE0 | n }
+            }
+        };
+        self.emit(&[op]);
+    }
+
+    fn iwt(&mut self, n: u8, v: u16) {
+        let [lo, hi] = v.to_le_bytes();
+        self.emit(&[0xF0 | n, lo, hi]);
+    }
+
+    /// A stretch of code.
+    fn chunk(&mut self) {
+        match self.rng.below(14) {
+            0..=3 => {
+                for _ in 0..self.rng.below(6) + 1 {
+                    self.simple();
+                }
+            }
+            4 => {
+                let (n, v) = (self.free(), self.rng.next() as u16);
+                self.iwt(n, v);
+            }
+            5 => {
+                let (n, v) = (self.free(), self.rng.byte());
+                self.emit(&[0xA0 | n, v]);
+            }
+            6 => {
+                // A branch over a few instructions, one of them run after it.
+                let skip = self.rng.below(5) as u8;
+                let op = 0x05 + self.rng.below(11) as u8;
+                self.emit(&[op, skip]);
+                for _ in 0..=skip {
+                    self.simple_byte();
+                }
+            }
+            7 => {
+                // A loop: R12 times, from after MOVE R13, R15.
+                let n = self.rng.below(4) as u8 + 1;
+                self.emit(&[0xAC, n, 0x2F, 0x1D]);
+                for _ in 0..self.rng.below(5) + 1 {
+                    self.simple();
+                }
+                self.emit(&[0x3C]);
+                self.simple_byte();
+            }
+            8 => {
+                // Loads and stores at an address in R1-R11 or an immediate one.
+                let n = self.rng.below(11) as u8 + 1;
+                let addr = self.rng.below(0x400) as u16;
+                self.iwt(n, addr);
+                if self.rng.below(4) == 0 {
+                    // RAMB.
+                    let b = self.rng.byte() & 1;
+                    self.emit(&[0xA0, b, 0x3E, 0xDF]);
+                }
+                self.prefix_alt1();
+                match self.rng.below(6) {
+                    0 => self.emit(&[0x30 | n.min(11)]),
+                    1 => self.emit(&[0x40 | n.min(11)]),
+                    2 => self.emit(&[0x90]),
+                    3 => {
+                        let (m, k) = (self.free(), self.rng.byte());
+                        let alt = self.rng.pick(&[0x3D, 0x3E]);
+                        self.emit(&[alt, 0xA0 | m, k]);
+                    }
+                    4 => {
+                        let (m, k) = (self.free(), self.rng.next() as u16 & 0x3FF);
+                        let alt = self.rng.pick(&[0x3D, 0x3E]);
+                        let [lo, hi] = k.to_le_bytes();
+                        self.emit(&[alt, 0xF0 | m, lo, hi]);
+                    }
+                    _ => self.emit(&[0x4C]),
+                }
+            }
+            9 => {
+                // Plotting: a colour, the mode, pixels in a row, one read back.
+                let (x, y) = (self.rng.byte(), self.rng.byte() & 0x3F);
+                self.emit(&[0xA1, x, 0xA2, y]);
+                if self.rng.below(3) == 0 {
+                    let m = self.rng.byte() & 0x1F;
+                    self.emit(&[0xA0, m, 0x3D, 0x4E]);
+                }
+                let c = self.rng.byte();
+                self.emit(&[0xA0, c, 0x4E]);
+                for _ in 0..self.rng.below(10) {
+                    self.emit(&[0x4C]);
+                }
+                if self.rng.below(2) == 0 {
+                    self.emit(&[0x3D, 0x4C]);
+                }
+            }
+            10 => {
+                // The ROM buffer: R14 set, ROMB, the reads.
+                let v = self.rng.next() as u16;
+                if self.rng.below(3) == 0 {
+                    let b = self.rng.byte() & 3;
+                    self.emit(&[0xA0, b, 0x3F, 0xDF]);
+                }
+                self.iwt(14, v);
+                for _ in 0..self.rng.below(3) + 1 {
+                    self.prefix();
+                    let op = self.rng.pick(&[0xEF, 0xDF, 0xDE, 0xEE]);
+                    self.emit(&[op]);
+                }
+            }
+            11 => {
+                // A jump forward: IWT R15, JMP, or MOVE R15.
+                let skip = self.rng.below(4) as u16;
+                let target = |len: usize| len as u16 + 1 + skip;
+                match self.rng.below(3) {
+                    0 => {
+                        let t = target(self.code.len() + 3);
+                        self.iwt(15, t);
+                    }
+                    1 => {
+                        let t = target(self.code.len() + 4);
+                        self.iwt(8, t);
+                        self.emit(&[0x98]);
+                    }
+                    _ => {
+                        let t = target(self.code.len() + 5);
+                        self.iwt(9, t);
+                        self.emit(&[0x29, 0x1F]);
+                    }
+                }
+                for _ in 0..=skip {
+                    self.simple_byte();
+                }
+            }
+            12 => {
+                // LINK, and the multiplier's long forms.
+                let op = 0x91 + self.rng.below(4) as u8;
+                self.emit(&[op]);
+                self.prefix_alt1();
+                self.emit(&[0x9F]);
+            }
+            _ => {
+                if self.rng.below(4) == 0 {
+                    self.emit(&[0x02]);
+                } else {
+                    self.simple();
+                }
+            }
+        }
+    }
+
+    fn prefix_alt1(&mut self) {
+        if self.rng.below(2) == 0 {
+            self.emit(&[0x3D]);
+        }
+    }
+
+    /// A one-byte instruction, prefixes included, as after a jump.
+    fn simple_byte(&mut self) {
+        let len = self.code.len();
+        self.simple();
+        // Only the last byte: a prefix stays in effect for what follows.
+        let last = self.code[self.code.len() - 1];
+        self.code.truncate(len);
+        let op = if self.rng.below(4) == 0 { self.rng.pick(&[0x3D, 0x3E, 0x3F, 0x21, 0xB2, 0x13]) } else { last };
+        self.emit(&[op]);
+    }
+}
+
+/// How a chip is set up and started, by the S-CPU's writes.
+struct Setup {
+    version: u8,
+    writes: Vec<(u16, u8)>,
+    /// Where the code starts.
+    start: u16,
+}
+
+fn setup(rng: &mut Rng, version: u8, start: u16, pbr: u8) -> Setup {
+    let clsr = rng.byte() & 1;
+    let cfgr = if rng.below(2) == 0 { 0x20 } else { 0 } | if rng.below(4) == 0 { 0x80 } else { 0 };
+    let scmr = 0x18 | (rng.byte() & 0x25);
+    let mut writes = vec![(0x3034, pbr), (0x3037, cfgr), (0x3038, rng.byte() & 0x1F), (0x3039, clsr), (0x303A, scmr)];
+    for n in 0..15u16 {
+        let v = rng.next() as u16;
+        writes.push((0x3000 + 2 * n, v as u8));
+        writes.push((0x3001 + 2 * n, (v >> 8) as u8));
+    }
+    writes.push((0x301E, start as u8));
+    writes.push((0x301F, (start >> 8) as u8));
+    Setup { version, writes, start }
+}
+
+fn chip(s: &Setup, rom: &[u8], ram: &mut [u8]) -> Gsu {
+    let mut gsu = Gsu::new(s.version);
+    for &(addr, value) in &s.writes {
+        gsu.write(addr, value, rom, ram);
+    }
+    gsu
+}
+
+/// The lines of the chips' listings that differ.
+fn differences(a: &Gsu, b: &Gsu) -> String {
+    let (a, b) = (format!("{a:#?}"), format!("{b:#?}"));
+    a.lines()
+        .zip(b.lines())
+        .filter(|(x, y)| x != y)
+        .map(|(x, y)| format!("interpreter {x}\n   compiled {y}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How the chips and their RAMs differ, if they do.
+fn mismatch(a: &Gsu, b: &Gsu, ram_a: &[u8], ram_b: &[u8]) -> Option<String> {
+    if a != b {
+        return Some(differences(a, b));
+    }
+    if ram_a == ram_b {
+        return None;
+    }
+    let i = (0..ram_a.len()).find(|&i| ram_a[i] != ram_b[i])?;
+    Some(format!("RAM at ${i:05X}: interpreter {:02X}, compiled {:02X}", ram_a[i], ram_b[i]))
+}
+
+/// The first instruction after which the chips differ, run from `chip` and `ram` up to master
+/// cycle `target` one at a time.
+fn first_difference(chip: &Gsu, ram: &[u8], rom: &[u8], target: u64, engine: &mut dyn GsuEngine) -> String {
+    let (mut a, mut b, mut ram_a, mut ram_b) = (chip.clone(), chip.clone(), ram.to_vec(), ram.to_vec());
+    while a.clock < target {
+        let (pc, sfr) = (a.r[15].wrapping_sub(1), a.sfr);
+        let at = usize::from(pc) & !0xF;
+        let bytes: Vec<u8> = (0..32).map(|i| a.cache[(at + i) % 512]).collect();
+        let t = a.clock + 1;
+        a.run_until(t, rom, &mut ram_a);
+        b.run_compiled(t, rom, &mut ram_b, engine);
+        if let Some(d) = mismatch(&a, &b, &ram_a, &ram_b) {
+            return format!(
+                "after the instruction at ${pc:04X} (SFR {sfr:04X}, cached code from ${at:04X}: {bytes:02X?}):\n{d}"
+            );
+        }
+    }
+    "none when run one instruction at a time".into()
+}
+
+/// Run the program of `rom` and `ram` set up by `s` on both chips for `slices` runs, the S-CPU
+/// meddling between them.
+fn compare(name: &str, rng: &mut Rng, s: &Setup, rom: &[u8], ram: Vec<u8>, slices: usize) {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    let (mut ram_a, mut ram_b, mut ram_before) = (ram.clone(), ram.clone(), ram);
+    let mut a = chip(s, rom, &mut ram_a);
+    let mut b = chip(s, rom, &mut ram_b);
+    let mut target = a.clock;
+    for slice in 0..slices {
+        target += rng.below(400) + 1;
+        let mut writes = Vec::new();
+        match rng.below(40) {
+            0 => writes.push((0x303A, a.scmr & !0x08)),
+            1 => writes.push((0x303A, a.scmr & !0x10)),
+            2 | 3 => writes.push((0x303A, a.scmr | 0x18)),
+            4 => writes.push((0x3100 + rng.below(0x200) as u16, rng.byte())),
+            5 => writes.push((0x3030, 0)),
+            6 => writes.push((0x3039, a.clsr ^ 1)),
+            7 => writes.push((0x3037, a.cfgr ^ 0x20)),
+            8 => writes.push((0x303A, a.scmr ^ (rng.byte() & 0x25))),
+            _ => {}
+        }
+        if !a.running() && rng.below(3) == 0 {
+            // Started again, its cache kept.
+            writes.push((0x301E, s.start as u8));
+            writes.push((0x301F, (s.start >> 8) as u8));
+        }
+        for (addr, value) in writes {
+            a.write(addr, value, rom, &mut ram_a);
+            b.write(addr, value, rom, &mut ram_b);
+        }
+        let before = a.clone();
+        ram_before.copy_from_slice(&ram_a);
+        a.run_until(target, rom, &mut ram_a);
+        b.run_compiled(target, rom, &mut ram_b, engine.as_mut());
+        if let Some(d) = mismatch(&a, &b, &ram_a, &ram_b) {
+            let first = first_difference(&before, &ram_before, rom, target, engine.as_mut());
+            panic!("{name}: the chips differ after run {slice}, up to master cycle {target}:\n{d}\nfirst {first}");
+        }
+    }
+}
+
+/// ROM and RAM of random bytes, mostly of sizes that are powers of two, which compiled code
+/// reads and writes itself, else through the interpreter's functions.
+fn memories(rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
+    let (rom, ram) =
+        rng.pick(&[(0x10000, 0x20000), (0x10000, 0x20000), (0x10000, 0x8000), (0x18000, 0x20000), (0x10000, 0x18000)]);
+    ((0..rom).map(|_| rng.byte()).collect(), (0..ram).map(|_| rng.byte()).collect())
+}
+
+#[test]
+fn random_bytes_run_alike_compiled() {
+    for seed in 1..=1000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let (rom, ram) = memories(&mut rng);
+        let version = if seed % 3 == 0 { MC1 } else { GSU2 };
+        let pbr = rng.pick(&[0x00, 0x00, 0x01, 0x70]);
+        let start = rng.below(0x1F0) as u16;
+        let s = setup(&mut rng, version, start, pbr);
+        compare(&format!("random bytes, seed {seed}"), &mut rng, &s, &rom, ram, 400);
+    }
+}
+
+#[test]
+fn programs_run_alike_compiled() {
+    for seed in 1..=1000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let mut g = Gen { rng: &mut rng, code: vec![0x02] };
+        while g.code.len() < 380 {
+            g.chunk();
+        }
+        g.emit(&[0x00, 0x01]);
+        let code = g.code;
+        let (mut rom, mut ram) = memories(&mut rng);
+        let version = if seed % 3 == 0 { MC1 } else { GSU2 };
+        // In ROM, or in RAM.
+        let pbr = if seed % 4 == 1 {
+            ram[..code.len()].copy_from_slice(&code);
+            0x70
+        } else {
+            rom[..code.len()].copy_from_slice(&code);
+            0x00
+        };
+        let s = setup(&mut rng, version, 0, pbr);
+        compare(&format!("program, seed {seed}"), &mut rng, &s, &rom, ram, 600);
+    }
+}

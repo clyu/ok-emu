@@ -163,6 +163,14 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
             s.self_modified,
             s.flushes
         );
+        let g = s.gsu;
+        if g.runs > 0 {
+            println!(
+                "gsu jit   : blocks_compiled: {}, code_bytes: {}, runs: {}, entries_failed: {}, declined: {}, links: {}, \
+                 flushes: {}",
+                g.blocks_compiled, g.code_bytes, g.runs, g.entries_failed, g.declined, g.links, g.flushes
+            );
+        }
     }
     Ok(())
 }

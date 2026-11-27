@@ -95,7 +95,7 @@ const LINES: usize = CACHE_SIZE / 16;
 /// No byte read before: the GSU has just started.
 const NO_ORIGIN: u32 = u32::MAX;
 /// No line of the cache.
-const NO_LINE: u8 = u8::MAX;
+pub const NO_LINE: u8 = u8::MAX;
 
 /// Bits of SFR ($3030-$3031).
 pub mod sfr {
@@ -124,7 +124,7 @@ mod scmr {
 }
 
 /// Bits of POR, which CMODE sets.
-mod por {
+pub mod por {
     /// Colour 0 is plotted too.
     pub const OPAQUE: u8 = 0x01;
     pub const DITHER: u8 = 0x02;
@@ -302,6 +302,15 @@ fn place(bank: u8) -> Source {
     if bank & 0x7F < 0x60 { Source::Rom } else { Source::Ram }
 }
 
+/// What runs the GSU's code compiled, where it can, in place of the interpreter
+/// ([`Gsu::run_compiled`]). It must leave the chip, its clock and RAM as the interpreter would.
+pub trait GsuEngine: std::any::Any + std::fmt::Debug + Send {
+    /// Run instructions from the GSU's state between two of them, which
+    /// [`Gsu::compiled_may_run`] allows, while the clock is before master cycle `target`;
+    /// whether it ran any (if not, the interpreter runs the next).
+    fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> bool;
+}
+
 impl Gsu {
     /// The chip of version `version` at power-on: stopped, with its registers clear.
     pub fn new(version: u8) -> Self {
@@ -369,14 +378,57 @@ impl Gsu {
     /// Run the GSU until its clock reaches master cycle `target`, in whole instructions. A
     /// stopped GSU, or one that waits for the S-CPU to give it ROM or RAM, idles up to there.
     pub fn run_until(&mut self, target: u64, rom: &[u8], ram: &mut [u8]) {
-        let mut mem = Mem { rom, ram };
+        self.run(target, rom, ram, None);
+    }
+
+    /// [`Gsu::run_until`], with `engine` running the instructions that its compiled code can
+    /// ([`Gsu::compiled_may_run`]) and the interpreter the others.
+    pub fn run_compiled(&mut self, target: u64, rom: &[u8], ram: &mut [u8], engine: &mut dyn GsuEngine) {
+        self.run(target, rom, ram, Some(engine));
+    }
+
+    fn run(&mut self, target: u64, rom: &[u8], ram: &mut [u8], mut engine: Option<&mut dyn GsuEngine>) {
         while self.clock < target {
             if !self.running() || !self.granted() {
                 self.clock = target;
                 break;
             }
-            self.step(&mut mem);
+            if let Some(e) = engine.as_deref_mut()
+                && self.compiled_may_run()
+                && e.run(self, target, rom, ram)
+            {
+                continue;
+            }
+            self.step(&mut Mem { rom, ram });
         }
+    }
+
+    /// Whether compiled code may run the instruction in the pipeline: ROM and RAM are both
+    /// the GSU's, and the instruction came from the cache at the cost of its cycle, loading
+    /// nothing, right after the instruction before it, which did not jump (it is not the one
+    /// after a jump, whose next byte comes from the jump's target), and the cache still holds
+    /// it (the S-CPU has not written another there since).
+    pub fn compiled_may_run(&self) -> bool {
+        let both = scmr::RON | scmr::RAN;
+        let pc = self.r[15].wrapping_sub(1);
+        self.scmr & both == both
+            && self.fetch == Fetch { src: self.fetch.src, cached: true, ..Fetch::default() }
+            && self.origin == u32::from(pc)
+            && !self.jumped
+            && self.cache[usize::from(pc) % CACHE_SIZE] == self.pipe
+    }
+
+    /// The byte of code at `addr` of the code's bank as compiled code will find it: the
+    /// cache's, if it holds `addr` (loaded already, or as it will be), `None` otherwise.
+    pub fn code_byte(&self, addr: u16, rom: &[u8], ram: &mut [u8]) -> Option<u8> {
+        if !self.cached(addr) {
+            return None;
+        }
+        let i = usize::from(addr) % CACHE_SIZE;
+        if self.loaded[i >> 4] & 1 << (addr & 15) != 0 {
+            return Some(self.cache[i]);
+        }
+        Some(Mem { rom, ram }.read(self.pbr, addr))
     }
 
     /// Whether the instruction in the pipeline can run: it needs no ROM or RAM that the S-CPU
@@ -417,6 +469,35 @@ impl Gsu {
     /// Cycles of an access to ROM or RAM.
     fn access(&self) -> u64 {
         if self.clsr & 1 != 0 { 5 } else { 3 }
+    }
+
+    /// Master cycles that the multiplier takes beyond its instruction's cycle: for FMULT and
+    /// LMULT (`long`), or MULT and UMULT. The MC1 multiplies at the standard speed whatever
+    /// CFGR's MS0.
+    pub fn multiply_wait(&self, long: bool) -> u64 {
+        let n = match (long, self.cfgr & 0x20 != 0 && self.version != MC1) {
+            (false, false) => 1,
+            (false, true) => 0,
+            (true, false) => 7,
+            (true, true) => 3,
+        };
+        self.cycles(n)
+    }
+
+    /// Master cycles of a byte of code from the cache.
+    pub fn cache_cycles(&self) -> u64 {
+        self.cycles(1)
+    }
+
+    /// Master cycles that a load of a byte (`byte`) or a word takes once RAM is free, and for
+    /// which a store holds it.
+    pub fn ram_cycles(&self, byte: bool) -> u64 {
+        self.cycles(if byte { self.access() + 1 } else { self.access() * 2 })
+    }
+
+    /// Master cycles from the ROM buffer's read until its byte is there, ROM being free.
+    pub fn rom_buffer_cycles(&self) -> u64 {
+        self.cycles(self.access() + 2)
     }
 
     /// Let `n` cycles pass.
@@ -737,7 +818,7 @@ impl Gsu {
     /// Read a byte of RAM for the instruction.
     fn load_byte(&mut self, addr: u16, mem: &Mem) -> u8 {
         self.wait_ram_read();
-        self.wait(self.access() + 1);
+        self.clock += self.ram_cycles(true);
         self.ram_addr = addr;
         mem.ram_byte(self.rambr, addr)
     }
@@ -746,7 +827,7 @@ impl Gsu {
     /// before it the high one.
     fn load_word(&mut self, addr: u16, mem: &Mem) -> u16 {
         self.wait_ram_read();
-        self.wait(self.access() * 2);
+        self.clock += self.ram_cycles(false);
         self.ram_addr = addr;
         u16::from(mem.ram_byte(self.rambr, addr)) | u16::from(mem.ram_byte(self.rambr, addr ^ 1)) << 8
     }
@@ -755,19 +836,14 @@ impl Gsu {
     fn store_byte(&mut self, addr: u16, v: u8, mem: &mut Mem) {
         self.ram_addr = addr;
         mem.set_ram_byte(self.rambr, addr, v);
-        self.post_write(self.access() + 1, 1);
+        self.hold_ram(self.ram_cycles(true), 1);
     }
 
     fn store_word(&mut self, addr: u16, v: u16, mem: &mut Mem) {
         self.ram_addr = addr;
         mem.set_ram_byte(self.rambr, addr, v as u8);
         mem.set_ram_byte(self.rambr, addr ^ 1, (v >> 8) as u8);
-        self.post_write(self.access() * 2, 2);
-    }
-
-    /// Have RAM busy with a write of `bytes` that takes `n` cycles ([`Gsu::hold_ram`]).
-    fn post_write(&mut self, n: u64, bytes: u64) {
-        self.hold_ram(self.cycles(n), bytes);
+        self.hold_ram(self.ram_cycles(false), 2);
     }
 
     /// The byte of the ROM buffer, once it is there.
@@ -886,10 +962,10 @@ impl Gsu {
         }
     }
 
-    /// RPIX: the pixel at (R1, R2), from RAM, the pixel cache having gone there first. A row
-    /// being plotted goes in its time; a full row of 4 or 8 bitplanes waiting to go takes its
-    /// own, one of 2 none.
-    fn rpix(&mut self, mem: &mut Mem) {
+    /// RPIX: the colour of the pixel at (R1, R2), from RAM, the pixel cache having gone there
+    /// first. A row being plotted goes in its time; a full row of 4 or 8 bitplanes waiting to
+    /// go takes its own, one of 2 none.
+    fn rpix(&mut self, mem: &mut Mem) -> u16 {
         if self.planes() == 2 {
             self.row_due = 0;
         }
@@ -908,7 +984,7 @@ impl Gsu {
             let byte = mem.pixel_byte(Self::plane_addr(addr, p));
             color |= u16::from(byte >> (7 - (x & 7)) & 1) << p;
         }
-        self.result(color);
+        color
     }
 
     // ------------------------------------------------------------------ instructions
@@ -917,12 +993,24 @@ impl Gsu {
     fn step(&mut self, mem: &mut Mem) {
         let op = self.pipe;
         self.pay(self.fetch);
+        self.read_rom_buffer(mem);
+        self.read_code(self.r[15], mem);
+        self.finish(op, mem);
+    }
+
+    /// Have the ROM buffer read [ROMBR:R14], as an instruction starts after R14 changed, once
+    /// ROM is the GSU's.
+    fn read_rom_buffer(&mut self, mem: &Mem) {
         if self.rom_due && self.scmr & scmr::RON != 0 {
             self.rom_due = false;
             self.rom_buffer = mem.rom_byte(self.rombr, self.r[14]);
-            self.rom_ready = self.clock.max(self.rom_free) + self.cycles(self.access() + 2);
+            self.rom_ready = self.clock.max(self.rom_free) + self.rom_buffer_cycles();
         }
-        self.read_code(self.r[15], mem);
+    }
+
+    /// Run instruction `op`, its next byte read: the prefixes before it end with it unless it
+    /// is one or a branch, and R15 steps on unless it jumped.
+    fn finish(&mut self, op: u8, mem: &mut Mem) {
         self.jumped = false;
         if self.execute(op, mem) {
             self.sfr &= !(sfr::ALT1 | sfr::ALT2 | sfr::B);
@@ -941,13 +1029,6 @@ impl Gsu {
         let n = op & 15;
         let rn = self.r[usize::from(n)];
         let s = self.src();
-        // The MC1 multiplies at the standard speed whatever CFGR's MS0.
-        let multiply = |gsu: &Self, long: bool| match (long, gsu.cfgr & 0x20 != 0 && gsu.version != MC1) {
-            (false, false) => 1,
-            (false, true) => 0,
-            (true, false) => 7,
-            (true, true) => 3,
-        };
         match op {
             0x00 => {
                 // STOP.
@@ -1041,7 +1122,10 @@ impl Gsu {
                 let v = if alt1 { u16::from(self.load_byte(rn, mem)) } else { self.load_word(rn, mem) };
                 self.write_reg(self.dreg, v);
             }
-            0x4C if alt1 => self.rpix(mem),
+            0x4C if alt1 => {
+                let color = self.rpix(mem);
+                self.result(color);
+            }
             0x4C => self.plot(mem),
             0x4D => self.result(s.rotate_left(8)),
             0x4E if alt1 => self.por = s as u8 & 0x1F,
@@ -1090,7 +1174,7 @@ impl Gsu {
                 } else {
                     (i16::from(s as u8 as i8) * i16::from(b as u8 as i8)) as u16
                 };
-                self.wait(multiply(self, false));
+                self.clock += self.multiply_wait(false);
                 self.result(v);
             }
             0x90 => {
@@ -1128,7 +1212,7 @@ impl Gsu {
             }
             0x9F => {
                 let p = i32::from(s as i16) * i32::from(self.r[6] as i16);
-                self.wait(multiply(self, true));
+                self.clock += self.multiply_wait(true);
                 if alt1 {
                     self.write_reg(4, p as u16);
                 }
@@ -1221,6 +1305,51 @@ impl Gsu {
             }
         }
         true
+    }
+
+    // ------------------------------------------------------------------ compiled code's side
+
+    /// What an instruction does as it starts, the cycle of its byte paid: the ROM buffer
+    /// reads [ROMBR:R14] if R14 changed.
+    pub fn compiled_rom_buffer(&mut self, rom: &[u8], ram: &mut [u8]) {
+        self.read_rom_buffer(&Mem { rom, ram });
+    }
+
+    /// Wait for RAM to be free, as a store or RAMB does first.
+    pub fn compiled_wait_ram(&mut self) {
+        self.wait_ram();
+    }
+
+    /// Read the byte (`byte`) or the word of RAM at `addr` of RAMBR's bank for a load.
+    pub fn compiled_load(&mut self, addr: u16, byte: bool, rom: &[u8], ram: &mut [u8]) -> u16 {
+        let mem = Mem { rom, ram };
+        if byte { u16::from(self.load_byte(addr, &mem)) } else { self.load_word(addr, &mem) }
+    }
+
+    /// Write the low byte of `v` (`byte`) or `v` to RAM at `addr` of RAMBR's bank for a store,
+    /// RAM being free.
+    pub fn compiled_store(&mut self, addr: u16, v: u16, byte: bool, rom: &[u8], ram: &mut [u8]) {
+        let mut mem = Mem { rom, ram };
+        if byte {
+            self.store_byte(addr, v as u8, &mut mem);
+        } else {
+            self.store_word(addr, v, &mut mem);
+        }
+    }
+
+    /// PLOT.
+    pub fn compiled_plot(&mut self, rom: &[u8], ram: &mut [u8]) {
+        self.plot(&mut Mem { rom, ram });
+    }
+
+    /// RPIX, but for its result: the pixel's colour.
+    pub fn compiled_rpix(&mut self, rom: &[u8], ram: &mut [u8]) -> u16 {
+        self.rpix(&mut Mem { rom, ram })
+    }
+
+    /// Run instruction `op` as the interpreter does once its next byte is read.
+    pub fn compiled_execute(&mut self, op: u8, rom: &[u8], ram: &mut [u8]) {
+        self.finish(op, &mut Mem { rom, ram });
     }
 
     // ------------------------------------------------------------------ the S-CPU's side
@@ -1344,6 +1473,47 @@ impl Gsu {
     }
 }
 
+/// The offsets in [`Gsu`] of the fields that compiled code reads and writes between calls of
+/// the `compiled_` functions, which it keeps up to date as the interpreter would. `bool`s are
+/// a byte of 0 or 1.
+pub mod layout {
+    use std::mem::offset_of;
+
+    use super::Gsu;
+
+    pub const R: usize = offset_of!(Gsu, r);
+    pub const SFR: usize = offset_of!(Gsu, sfr);
+    pub const CLOCK: usize = offset_of!(Gsu, clock);
+    /// `u8`.
+    pub const PIPE: usize = offset_of!(Gsu, pipe);
+    /// `u32`: the address of the byte in the pipeline.
+    pub const ORIGIN: usize = offset_of!(Gsu, origin);
+    pub const JUMPED: usize = offset_of!(Gsu, jumped);
+    pub const ROM_DUE: usize = offset_of!(Gsu, rom_due);
+    pub const CHAINED: usize = offset_of!(Gsu, chained);
+    pub const SREG: usize = offset_of!(Gsu, sreg);
+    pub const DREG: usize = offset_of!(Gsu, dreg);
+    pub const CBR: usize = offset_of!(Gsu, cbr);
+    /// `[u16; 32]`: the bytes of each line of the cache that are loaded.
+    pub const LOADED: usize = offset_of!(Gsu, loaded);
+    /// `u8`: the MC1's line being filled, [`super::NO_LINE`] for none.
+    pub const FILLING: usize = offset_of!(Gsu, filling);
+    pub const ROM_READY: usize = offset_of!(Gsu, rom_ready);
+    pub const ROM_BUFFER: usize = offset_of!(Gsu, rom_buffer);
+    pub const ROMBR: usize = offset_of!(Gsu, rombr);
+    pub const RAMBR: usize = offset_of!(Gsu, rambr);
+    pub const POR: usize = offset_of!(Gsu, por);
+    /// `u16`: the address of the last load or store, to which SBK writes.
+    pub const RAM_ADDR: usize = offset_of!(Gsu, ram_addr);
+    pub const RAM_FREE: usize = offset_of!(Gsu, ram_free);
+    pub const CODE_FREE: usize = offset_of!(Gsu, code_free);
+    pub const ROM_FREE: usize = offset_of!(Gsu, rom_free);
+    /// `u64`: the master cycles that a full row of pixels waiting to go to RAM takes, 0 for
+    /// none.
+    pub const ROW_DUE: usize = offset_of!(Gsu, row_due);
+    pub const COLR: usize = offset_of!(Gsu, colr);
+}
+
 /// What a save state keeps of the GSU: the chip and when it next catches up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GsuState {
@@ -1358,7 +1528,10 @@ impl SysBus {
         let Some(gsu) = self.gsu.as_deref_mut() else { return };
         if gsu.clock < self.clock {
             let (rom, ram) = self.arena.rom_and_sram();
-            gsu.run_until(self.clock, rom, ram);
+            match self.gsu_engine.as_deref_mut() {
+                Some(engine) => gsu.run_compiled(self.clock, rom, ram, engine),
+                None => gsu.run_until(self.clock, rom, ram),
+            }
         }
         self.cart_irq = gsu.irq_line();
     }
