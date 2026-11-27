@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::apu::Apu;
 use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
-use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion};
+use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, sdd1_bank_register};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
@@ -944,11 +944,21 @@ impl SysBus {
     /// ranges go the slow way again. Compiled code of the S-CPU is stale then
     /// ([`SysBus::map_generation`]).
     pub(crate) fn remap_rom(&mut self) -> std::io::Result<()> {
+        self.remap_rom_banks(|_| true)
+    }
+
+    /// [`SysBus::remap_rom`] for the banks that `banks` holds, those whose pages may show
+    /// other ROM: a game that switches banks four times a frame (Star Ocean) spent a tenth of
+    /// its time finding the pages that changed among all 2048 of ROM.
+    fn remap_rom_banks(&mut self, banks: impl Fn(usize) -> bool) -> std::io::Result<()> {
+        const BANK_PAGES: usize = PAGES >> 8;
         // What each page showed before the cheats patched it.
         let unpatched = |bus: &SysBus, page: usize| {
             bus.patched.iter().find(|&&(p, _)| p == page).map_or(bus.arena.page(page).target, |&(_, t)| Some(t))
         };
-        let changed: Vec<(usize, (Region, usize))> = (0..PAGES)
+        let changed: Vec<(usize, (Region, usize))> = (0..0x100)
+            .filter(|&bank| banks(bank))
+            .flat_map(|bank| bank * BANK_PAGES..(bank + 1) * BANK_PAGES)
             .filter_map(|page| {
                 let addr = (page << PAGE_SHIFT) as u32;
                 let bank = addr >> 16;
@@ -1077,8 +1087,9 @@ impl SysBus {
     /// Map ROM as the S-DD1's `banks` choose.
     fn set_sdd1_banks(&mut self, banks: [u8; 4]) {
         if self.board.banks != banks {
-            self.board.banks = banks;
-            self.remap_rom().expect("the ROM's pages can be mapped");
+            let old = std::mem::replace(&mut self.board.banks, banks);
+            let follows_a_change = |bank| sdd1_bank_register(bank).is_some_and(|r| old[r] != banks[r]);
+            self.remap_rom_banks(follows_a_change).expect("the ROM's pages can be mapped");
         }
     }
 

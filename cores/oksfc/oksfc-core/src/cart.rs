@@ -479,21 +479,22 @@ impl Board {
                     None
                 }
             }
-            MapMode::Sdd1 => {
-                if system {
-                    if (0x6000..0x8000).contains(&a) { sram(a - 0x6000) } else { None }
-                } else if bank >= 0xC0 {
-                    rom(usize::from(self.banks[(bank >> 4) & 3] & 0x0F) << 20 | (bank & 0x0F) << 16 | a)
-                } else if bank & 0x40 == 0 {
-                    // Bit 7 of $4805 for banks $20-$3F, of $4807 for $A0-$BF.
-                    let shown = if self.banks[1 | (bank >> 6) & 2] & 0x80 != 0 { bank & !0x20 } else { bank };
-                    rom((shown & 0x3F) * 0x8000 + (a - 0x8000))
-                } else if (0x70..0x74).contains(&bank) {
-                    sram((bank - 0x70) << 16 | a)
-                } else {
-                    None
+            MapMode::Sdd1 => match sdd1_bank_register(bank) {
+                _ if system => {
+                    if (0x6000..0x8000).contains(&a) {
+                        sram(a - 0x6000)
+                    } else {
+                        None
+                    }
                 }
-            }
+                Some(r) if bank >= 0xC0 => rom(usize::from(self.banks[r] & 0x0F) << 20 | (bank & 0x0F) << 16 | a),
+                Some(r) => {
+                    let shown = if self.banks[r] & 0x80 != 0 { bank & !0x20 } else { bank };
+                    rom((shown & 0x3F) * 0x8000 + (a - 0x8000))
+                }
+                None if (0x70..0x74).contains(&bank) => sram((bank - 0x70) << 16 | a),
+                None => None,
+            },
             MapMode::HiRom | MapMode::ExHiRom => {
                 let ex = self.map == MapMode::ExHiRom;
                 // ExHiROM: the first 4 MiB in banks $80-$FF, the rest in $00-$7D.
@@ -511,6 +512,20 @@ impl Board {
                 }
             }
         }
+    }
+}
+
+/// The bank register of an S-DD1 board ($4804-$4807 as 0-3) that what `bank` shows of ROM
+/// follows, if it shows ROM: banks $C0-$CF follow bits 0-3 of $4804, which choose their MiB,
+/// $D0-$DF those of $4805 and so on; banks $00-$3F follow bit 7 of $4805, which has banks
+/// $20-$3F show the ROM of $00-$1F, and banks $80-$BF bit 7 of $4807.
+pub fn sdd1_bank_register(bank: usize) -> Option<usize> {
+    if bank >= 0xC0 {
+        Some((bank >> 4) & 3)
+    } else if bank & 0x40 == 0 {
+        Some(1 | (bank >> 6) & 2)
+    } else {
+        None
     }
 }
 
