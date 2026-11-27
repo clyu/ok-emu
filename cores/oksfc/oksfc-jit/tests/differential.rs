@@ -598,7 +598,9 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
     let answers = jitted.bus.peek(0x7E_0014);
     assert!(answers > 4, "the SA-1 answered {answers} times");
     assert!(jitted.bus.map_generation > 4, "bank D was switched {} times", jitted.bus.map_generation);
-    assert!(jit.stats().dispatches > 1000 && jit.stats().flushes > 4, "{:?}", jit.stats());
+    // The program is not in bank D: what was compiled stays as the bank switches.
+    let s = jit.stats();
+    assert!(s.dispatches > 1000 && s.blocks_compiled < jitted.bus.map_generation, "{s:?}");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {

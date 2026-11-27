@@ -9,7 +9,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
-use oksfc_core::arena::PAGE_SHIFT;
+use oksfc_core::arena::{Arena, PAGE_SHIFT, PAGES};
 use oksfc_core::bus::{SysBus, speed};
 use oksfc_core::cpu::flags;
 
@@ -27,6 +27,12 @@ const CACHE_SIZE: usize = 32 << 20;
 /// that the program changes as it runs (an operand rewritten on each pass of a loop) would
 /// otherwise be compiled again and again.
 const MAX_RECOMPILES: u32 = 16;
+
+/// [`X64Jit::code_tags`] of a page that no code was decoded from.
+const NO_CODE: u64 = u64::MAX;
+/// [`X64Jit::code_tags`] of a page that code was decoded from with different tags: some of it is
+/// stale.
+const MIXED: u64 = u64::MAX - 1;
 
 /// A map keyed by [`BlockKey`].
 type KeyMap<V> = HashMap<BlockKey, V, BuildHasherDefault<KeyHasher>>;
@@ -72,8 +78,24 @@ enum Entry {
     Compiled(Compiled),
     /// A polling loop in the pages given with their tags, which [`X64Jit::poll`] runs.
     Poll(PollLoop, Vec<(usize, u32)>),
-    /// The interpreter runs the code.
-    Interpret,
+    /// The interpreter runs the code, as it was in the pages given with their tags (none for
+    /// code in RAM that changed too often).
+    Interpret(Vec<(usize, u32)>),
+}
+
+impl Entry {
+    /// The pages of the code, with their tags when it was decoded.
+    fn pages(&self) -> &[(usize, u32)] {
+        match self {
+            Entry::Compiled(b) => &b.pages,
+            Entry::Poll(_, pages) | Entry::Interpret(pages) => pages,
+        }
+    }
+}
+
+/// The pages still show what they did when their tags were taken.
+fn fresh(arena: &Arena, pages: &[(usize, u32)]) -> bool {
+    pages.iter().all(|&(p, tag)| arena.tag(p) == tag)
 }
 
 /// What [`X64Jit::block`] found.
@@ -107,9 +129,13 @@ pub struct X64Jit {
     stats: JitStats,
     /// Exits jump to the blocks they lead to ([`JitConfig::linking`]).
     linking: bool,
-    /// The bus's [`oksfc_core::bus::SysBus::map_generation`] that the code was compiled for:
-    /// a block linked to another runs it without the dispatcher's look at its pages.
+    /// The bus's [`oksfc_core::bus::SysBus::map_generation`] that the code was last checked
+    /// against ([`X64Jit::drop_stale`]).
     map_generation: u64,
+    /// The tag of each page of the S-CPU's space that the dispatcher's entries were decoded
+    /// from, [`NO_CODE`] or [`MIXED`]: a remap that changes none of these pages leaves all the
+    /// entries as they are.
+    code_tags: Box<[u64]>,
 }
 
 impl X64Jit {
@@ -142,6 +168,7 @@ impl X64Jit {
             stats: JitStats::default(),
             linking: config.linking,
             map_generation: 0,
+            code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
         })
     }
 
@@ -156,6 +183,7 @@ impl X64Jit {
         self.recompiles.clear();
         self.code.truncate(self.globals_end);
         self.faults.truncate(self.globals_end as u32);
+        self.code_tags.fill(NO_CODE);
         self.stats.flushes += 1;
     }
 
@@ -167,22 +195,48 @@ impl X64Jit {
         !(c.e || c.waiting || c.stopped || interrupt || b.dma_due() || b.io.alu_busy())
     }
 
+    /// The pages of ROM were mapped otherwise since the last look: drop what the dispatcher
+    /// has for code whose pages changed. A block linked to another runs it without the
+    /// dispatcher's look at its pages, and the exits linked to a block dropped go to the
+    /// dispatcher again. Dropping only these keeps the code of the pages that stayed: a game
+    /// that switches banks of data four times a frame (Star Ocean) spent a quarter of its
+    /// time compiling its program anew when a switch dropped all the code.
+    fn drop_stale(&mut self, arena: &Arena) {
+        let changed = |(p, &tag): (usize, &u64)| tag != NO_CODE && tag != u64::from(arena.tag(p));
+        if !self.code_tags.iter().enumerate().any(changed) {
+            return;
+        }
+        let stale: Vec<BlockKey> =
+            self.blocks.iter().filter(|(_, e)| !fresh(arena, e.pages())).map(|(&key, _)| key).collect();
+        for key in stale {
+            self.invalidate(key);
+        }
+        let Self { blocks, code_tags, .. } = self;
+        code_tags.fill(NO_CODE);
+        for &(p, tag) in blocks.values().flat_map(Entry::pages) {
+            code_tags[p] = tag.into();
+        }
+    }
+
     /// What to do at `key`: its block is compiled now if it is new or stale.
     fn block(&mut self, snes: &Snes, key: BlockKey) -> Dispatch {
-        let arena = &snes.bus.arena;
-        let fresh = |pages: &[(usize, u32)]| pages.iter().all(|&(p, tag)| arena.tag(p) == tag);
         match self.blocks.get(&key) {
-            Some(Entry::Interpret) => return Dispatch::Interpret,
-            Some(Entry::Compiled(b)) if fresh(&b.pages) => return Dispatch::Run(b.entry),
-            Some(&Entry::Poll(l, ref pages)) if fresh(pages) => return Dispatch::Poll(l),
+            // Remaps drop those that are stale ([`X64Jit::drop_stale`]).
+            Some(Entry::Interpret(_)) => return Dispatch::Interpret,
+            Some(Entry::Compiled(b)) if fresh(&snes.bus.arena, &b.pages) => return Dispatch::Run(b.entry),
+            Some(&Entry::Poll(l, ref pages)) if fresh(&snes.bus.arena, pages) => return Dispatch::Poll(l),
             Some(_) => self.invalidate(key),
             None => {}
         }
         let entry = self.compile(snes, key);
+        for &(p, tag) in entry.pages() {
+            let t = &mut self.code_tags[p];
+            *t = if *t == NO_CODE || *t == u64::from(tag) { tag.into() } else { MIXED };
+        }
         let found = match &entry {
             Entry::Compiled(b) => Dispatch::Run(b.entry),
             &Entry::Poll(l, _) => Dispatch::Poll(l),
-            Entry::Interpret => Dispatch::Interpret,
+            Entry::Interpret(_) => Dispatch::Interpret,
         };
         self.blocks.insert(key, entry);
         if let Dispatch::Run(_) = found {
@@ -196,10 +250,10 @@ impl X64Jit {
 
     /// What the dispatcher has for `key`, and the code compiled for it: its address and bytes.
     pub fn lookup(&self, snes: &Snes, key: BlockKey) -> (Dispatched, Option<(u64, Vec<u8>)>) {
-        let fresh = |pages: &[(usize, u32)]| pages.iter().all(|&(p, tag)| snes.bus.arena.tag(p) == tag);
+        let fresh = |pages: &[(usize, u32)]| fresh(&snes.bus.arena, pages);
         match self.blocks.get(&key) {
             None => (Dispatched::Nothing, None),
-            Some(Entry::Interpret) => (Dispatched::Interpreter, None),
+            Some(Entry::Interpret(pages)) if fresh(pages) => (Dispatched::Interpreter, None),
             Some(Entry::Poll(_, pages)) if fresh(pages) => (Dispatched::PollLoop, None),
             Some(Entry::Compiled(b)) if fresh(&b.pages) => {
                 // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the
@@ -231,7 +285,7 @@ impl X64Jit {
         let times = self.recompiles.entry(key).or_default();
         *times += 1;
         if *times >= MAX_RECOMPILES {
-            self.blocks.insert(key, Entry::Interpret);
+            self.blocks.insert(key, Entry::Interpret(Vec::new()));
         }
     }
 
@@ -239,17 +293,22 @@ impl X64Jit {
     fn compile(&mut self, snes: &Snes, key: BlockKey) -> Entry {
         let bus = &snes.bus;
         let block = decode_block(key, |addr| code_byte(snes, addr));
-        if block.insns.is_empty() {
-            return Entry::Interpret;
-        }
         let mut pages: Vec<(usize, u32)> = Vec::new();
-        for insn in &block.insns {
-            for i in 0..u32::from(insn.d.len) {
-                let page = ((insn.pc & 0xFF_0000 | (insn.pc + i) & 0xFFFF) >> PAGE_SHIFT) as usize;
+        let mut add = |pc: u32, len: u8| {
+            for i in 0..u32::from(len) {
+                let page = ((pc & 0xFF_0000 | (pc + i) & 0xFFFF) >> PAGE_SHIFT) as usize;
                 if !pages.iter().any(|&(p, _)| p == page) {
                     pages.push((page, bus.arena.tag(page)));
                 }
             }
+        };
+        if block.insns.is_empty() {
+            // Its bytes decided it: the pages of as many as the longest instruction has.
+            add(key.pc, 4);
+            return Entry::Interpret(pages);
+        }
+        for insn in &block.insns {
+            add(insn.pc, insn.d.len);
         }
         // A polling loop of registers whose reads the bus forecasts runs in `poll`.
         if let Some(l) = poll_loop(&block).filter(|l| steady(bus, l, snes.cpu.db, bus.clock).is_some()) {
@@ -261,7 +320,7 @@ impl X64Jit {
         }
         let base = self.code.next_rx();
         self.emitted = emit_block(&block, base, &env);
-        let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret };
+        let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(pages) };
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
         }
@@ -314,7 +373,7 @@ impl X64Jit {
         let mut interpret = false;
         while !snes.bus.frame_done {
             if snes.bus.map_generation != self.map_generation {
-                self.flush();
+                self.drop_stale(&snes.bus.arena);
                 self.map_generation = snes.bus.map_generation;
             }
             if !interpret && Self::may_enter(snes) {
