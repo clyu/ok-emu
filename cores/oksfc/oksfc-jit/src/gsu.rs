@@ -1,21 +1,32 @@
-//! The Super FX's GSU compiled: blocks of its code in the cache, run where
-//! [`Gsu::compiled_may_run`] allows, the interpreter running the rest. [`decode_block`] says
-//! what a block holds.
+//! The Super FX's GSU compiled: blocks of its code, run where [`Gsu::compiled_may_run`]
+//! allows, the interpreter running the rest. [`decode_block`] says what a block holds.
 //!
-//! Code is compiled only as it runs from the cache: code read from ROM or RAM, or loaded into
-//! the cache as it runs, is the interpreter's. A block runs only while its bytes are in the
-//! cache's window, loaded and as they were compiled, which it checks as it starts for those up
-//! to its first conditional branch, and after each such branch not taken for those up to the
-//! next (the GSU-2 loads only the bytes it runs, so the code past a branch is often not there
-//! yet): every byte of code it reads then comes from the cache at a cycle's cost, as the
-//! interpreter would read it. It starts right after the instruction before it (no jump left a
-//! byte of its target to be read). It is compiled from the bytes that the cache holds or will
-//! hold once they are loaded, so that it runs as soon as they are.
+//! Code is compiled as it runs from the cache, or from ROM ([`Mode::rom`]); code read from
+//! RAM, or from the cache's window loading more than the byte read, is the interpreter's.
 //!
-//! Keys hold what the compiled code takes as known besides its bytes: the prefixes in effect
-//! as it starts, the chip's version, its clock's speed and its multiplier's.
+//! A block of code in the cache runs only while its bytes are in the cache's window, loaded
+//! and as they were compiled, which it checks as it starts for those up to its first
+//! conditional branch, and after each such branch not taken for those up to the next (the
+//! GSU-2 loads only the bytes it runs, so the code past a branch is often not there yet):
+//! every byte of code it reads then comes from the cache at a cycle's cost, as the
+//! interpreter would read it. It is compiled from the bytes that the cache holds or will hold
+//! once they are loaded, so that it runs as soon as they are.
+//!
+//! A block of code in ROM is compiled from the bank it was read from, and runs while every byte
+//! of it is read from ROM alone, one at a time: its bytes lie all out of the cache's window,
+//! or all in it ([`Mode::inside`]), where they are not loaded yet and are read one after the
+//! other, so that the GSU-2 loads each as it reads it and the MC1 the bytes of the lines it
+//! fills, which the block does as it reads them; it checks that as it starts and after each
+//! conditional branch not taken, as above. A jump goes on in it only to a target in ROM that
+//! loads nothing (on the GSU-2, out of the window from out of it; on the MC1, out of the window
+//! or a byte in it that is neither loaded nor the first of its line nor in the line filled).
+//!
+//! A block starts right after the instruction before it (no jump left a byte of its target
+//! to be read). Keys hold what the compiled code takes as known besides its bytes: the
+//! prefixes in effect as it starts, the chip's version, its clock's speed and its
+//! multiplier's, and where the code comes from.
 
-use oksfc_core::gsu::{Gsu, MC1, sfr};
+use oksfc_core::gsu::{CACHE_SIZE, Gsu, MC1, sfr};
 
 /// Instructions in a block at most.
 pub const MAX_INSNS: usize = 48;
@@ -67,12 +78,38 @@ pub struct Mode {
     pub fast_clock: bool,
     /// CFGR's MS0: the multiplier's fast mode (which the MC1 does not have).
     pub fast_multiplier: bool,
+    /// The code is read from ROM ([`Gsu::code_from_rom`]), in bank `pbr`, not from the cache.
+    pub rom: bool,
+    /// Code read from ROM lies in the cache's window.
+    pub inside: bool,
+    /// The MC1 fills, as code in ROM in the window starts, the line of the byte after the
+    /// block's first, which is not the line's first.
+    pub fills: bool,
+    /// PBR, for code read from ROM (0 for code in the cache).
+    pub pbr: u8,
 }
 
 impl Mode {
-    pub fn of(gsu: &Gsu) -> Self {
-        Self { mc1: gsu.version == MC1, fast_clock: gsu.clsr & 1 != 0, fast_multiplier: gsu.cfgr & 0x20 != 0 }
+    /// The mode of the instruction at `addr`, in the pipeline of `gsu`.
+    pub fn of(gsu: &Gsu, addr: u16) -> Self {
+        let (mc1, rom) = (gsu.version == MC1, gsu.code_from_rom());
+        let inside = rom && in_window(gsu, addr);
+        let next = addr.wrapping_add(1);
+        Self {
+            mc1,
+            fast_clock: gsu.clsr & 1 != 0,
+            fast_multiplier: gsu.cfgr & 0x20 != 0,
+            rom,
+            inside,
+            fills: inside && mc1 && next & 15 != 0 && gsu.fills_line_of(next),
+            pbr: if rom { gsu.pbr } else { 0 },
+        }
     }
+}
+
+/// Whether `addr` lies in the cache's window.
+pub fn in_window(gsu: &Gsu, addr: u16) -> bool {
+    usize::from(addr.wrapping_sub(gsu.cbr)) < CACHE_SIZE
 }
 
 /// A block's key: the address of its first instruction, the prefixes in effect there and the
@@ -87,27 +124,32 @@ pub struct GsuKey {
 impl GsuKey {
     /// The key of the instruction in `gsu`'s pipeline, between two instructions.
     pub fn of(gsu: &Gsu) -> Self {
-        Self { addr: gsu.r[15].wrapping_sub(1), prefix: Prefix::of(gsu), mode: Mode::of(gsu) }
+        let addr = gsu.r[15].wrapping_sub(1);
+        Self { addr, prefix: Prefix::of(gsu), mode: Mode::of(gsu, addr) }
     }
 
     /// The key as a number, a different one for each key: the address in bits 0-15, the
-    /// prefixes in bits 16-26, the mode in bits 27-29.
-    pub fn packed(self) -> u32 {
+    /// prefixes in bits 16-26, the mode in bits 27-39.
+    pub fn packed(self) -> u64 {
         let (p, m) = (self.prefix, self.mode);
-        u32::from(self.addr)
-            | u32::from(p.alt) << 16
-            | u32::from(p.b) << 18
-            | u32::from(p.sreg) << 19
-            | u32::from(p.dreg) << 23
-            | u32::from(m.mc1) << 27
-            | u32::from(m.fast_clock) << 28
-            | u32::from(m.fast_multiplier) << 29
+        u64::from(self.addr)
+            | u64::from(p.alt) << 16
+            | u64::from(p.b) << 18
+            | u64::from(p.sreg) << 19
+            | u64::from(p.dreg) << 23
+            | u64::from(m.mc1) << 27
+            | u64::from(m.fast_clock) << 28
+            | u64::from(m.fast_multiplier) << 29
+            | u64::from(m.rom) << 30
+            | u64::from(m.inside) << 31
+            | u64::from(m.pbr) << 32
+            | u64::from(m.fills) << 39
     }
 }
 
 impl std::hash::Hash for GsuKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u32(self.packed());
+        state.write_u64(self.packed());
     }
 }
 
@@ -239,7 +281,7 @@ pub enum BlockEnd {
     /// It goes on at `addr` with the prefixes `prefix`, in another block.
     Next(u16, Prefix),
     /// It leaves the instruction at `addr`, with the prefixes `prefix`, to the interpreter:
-    /// its next byte is not in the cache's window.
+    /// the block may not read its next byte.
     Interpret(u16, Prefix),
 }
 
@@ -258,13 +300,16 @@ pub struct Block {
     /// starts: the index of its first instruction, and the address of the first byte it reads
     /// that the stretch before did not (the next byte read is the instruction's own after a
     /// branch). Its bytes run to the next stretch's (or the block's last byte read), and are
-    /// checked as it starts: bytes that a branch jumps over are not loaded until they run.
+    /// checked as it starts: bytes that a branch jumps over are not loaded until they run. In
+    /// code in ROM in the cache's window, a stretch starts too with the instruction whose step
+    /// reads the first byte of a line, which may be loaded.
     pub stretches: Vec<(usize, u16)>,
     pub end: BlockEnd,
 }
 
-/// Decode the block of `key`, its bytes given by `byte` (`None` for those out of the cache's
-/// window). It is empty if its first instruction is not compiled.
+/// Decode the block of `key`, its bytes given by `byte` (`None` for those that the block may
+/// not read: out of the cache's window, or on the other side of its edge for code in ROM). It
+/// is empty if its first instruction is not compiled.
 pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Block {
     let start = key.addr;
     let (mut addr, mut prefix) = (start, key.prefix);
@@ -277,7 +322,7 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         end: BlockEnd::Control,
     };
     let bytes = &mut block.bytes;
-    // Read the bytes from `start` up to `last`: false if one is out of the window.
+    // Read the bytes from `start` up to `last`: false if the block may not read one.
     let mut read = |bytes: &mut Vec<u8>, last: u16| -> bool {
         while bytes.len() <= usize::from(last - start) {
             match byte(start + bytes.len() as u16) {
@@ -304,6 +349,13 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         }
         if !read(bytes, next) {
             break BlockEnd::Interpret(addr, prefix);
+        }
+        if key.mode.rom
+            && key.mode.inside
+            && (1..=len).any(|k| (addr + u16::from(k)) & 15 == 0)
+            && block.stretches.last().is_some_and(|&(i, _)| i != block.insns.len())
+        {
+            block.stretches.push((block.insns.len(), addr + 1));
         }
         let at = usize::from(addr - start);
         let mut operand = [0; 2];

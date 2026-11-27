@@ -18,14 +18,18 @@
 //! The chip's other registers are its fields, which generated code reads and writes in place.
 //! It reads ROM for the ROM buffer and loads and stores to RAM itself where their sizes are
 //! powers of two, with the timing of the interpreter's functions when no code is fetched ahead
-//! (none is while compiled code runs), and has those functions do it otherwise
+//! from RAM (none is while compiled code runs), and has those functions do it otherwise
 //! (`Gsu::compiled_*`), as they do the plotting and a full row of pixels due to go to RAM before
 //! an access waits for RAM. SFR's flags, the clock, R15, the pipeline (the byte in it
 //! and its address), the prefixes and `jumped` it keeps itself, and writes back at its exits
-//! and before it calls [`Gsu::compiled_execute`]. Each instruction costs its byte's cycle from
-//! the cache, and its operands' (a block's bytes are all in the cache, loaded), and what the
-//! interpreter's functions add; between two instructions, an exit leaves the rest to the
-//! dispatcher once the clock reaches the target, as [`Gsu::run_until`] would stop there.
+//! and before it calls [`Gsu::compiled_execute`]. Each instruction costs what the
+//! interpreter's functions add, and its bytes': in a block of the cache, a cycle each from the
+//! cache (a block's bytes are all in the cache, loaded); in a block of code in ROM, their reads
+//! from ROM, at 10 MHz fetched ahead, with the cache loading them as the interpreter's reads do
+//! (shared routines pay and fetch, see [`RomRoutines`]). Between two instructions, an exit
+//! leaves the rest to the dispatcher once the clock reaches the target, as [`Gsu::run_until`]
+//! would stop there; a run that starts again there enters the block at a resume entry, which
+//! checks what the code after it takes as known.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -37,7 +41,7 @@ use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use ok_jit_x64::CodeMemory;
 use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, layout, por, sfr};
 
-use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Prefix, decode_block};
+use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Mode, Prefix, decode_block, in_window};
 use crate::{GsuStats, JitError};
 
 type Asm = VecAssembler<X64Relocation>;
@@ -101,6 +105,9 @@ const CODE_FREE: i32 = layout::CODE_FREE as i32;
 const ROM_FREE: i32 = layout::ROM_FREE as i32;
 const ROW_DUE: i32 = layout::ROW_DUE as i32;
 const COLR: i32 = layout::COLR as i32;
+const FETCH_FROM: i32 = layout::FETCH_FROM as i32;
+const FETCH_READY: i32 = layout::FETCH_READY as i32;
+const PBR: i32 = layout::PBR as i32;
 
 /// The offset of register `n`.
 fn reg(n: u8) -> i32 {
@@ -200,13 +207,13 @@ struct KeyHasher(u64);
 impl Hasher for KeyHasher {
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.write_u32(b.into());
+            self.write_u64(b.into());
         }
     }
 
     /// [`GsuKey::packed`].
-    fn write_u32(&mut self, v: u32) {
-        self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 
     fn finish(&self) -> u64 {
@@ -215,11 +222,11 @@ impl Hasher for KeyHasher {
 }
 
 /// Slots of [`X64GsuJit::recent`].
-const RECENT: usize = 1024;
+const RECENT: usize = 8192;
 
 /// The slot of a packed key in [`X64GsuJit::recent`].
-fn recent_slot(packed: u32) -> usize {
-    (packed.wrapping_mul(0x9E37_79B1) >> 22) as usize % RECENT
+fn recent_slot(packed: u64) -> usize {
+    (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - RECENT.trailing_zeros())) as usize
 }
 
 /// What the dispatcher has at a key.
@@ -241,7 +248,7 @@ pub struct X64GsuJit {
     blocks: KeyMap<Entry>,
     /// The entries of keys looked up lately, in front of `blocks`: a packed key plus one (0
     /// for none), and its block's entry or 0 for the interpreter's.
-    recent: Box<[(u32, usize); RECENT]>,
+    recent: Box<[(u64, usize); RECENT]>,
     /// Exits waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
     ctx: Box<GsuCtx>,
@@ -255,7 +262,7 @@ impl X64GsuJit {
     pub fn new() -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-gsu-jit-code", CODE_SIZE)?;
         let base = code.next_rx();
-        let (globals, enter, exit, exit_before) = emit_globals(base);
+        let (globals, enter, exit, exit_before, rom) = emit_globals(base);
         let offset = code.append(&globals).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base() + offset;
         // SAFETY: `enter` is the entry routine just written, which follows the System V calling
@@ -264,6 +271,11 @@ impl X64GsuJit {
         let env = Env {
             exit: rx + exit,
             exit_before: rx + exit_before,
+            rom: RomRoutines {
+                pay: rom.pay.map(|r| rx + r),
+                pay_fetch: rom.pay_fetch.map(|r| rx + r),
+                fetch: rx + rom.fetch,
+            },
             rom_buffer: h_rom_buffer as usize,
             wait_ram: h_wait_ram as usize,
             load: h_load as usize,
@@ -308,7 +320,17 @@ impl X64GsuJit {
             Some(Entry::Interpret) => return None,
             None => {}
         }
-        let block = decode_block(key, |addr| gsu.code_byte(addr, rom, ram));
+        let block = if key.mode.rom {
+            // Code in ROM is compiled where generated code reads ROM itself.
+            if self.masks.is_none() {
+                self.blocks.insert(key, Entry::Interpret);
+                return None;
+            }
+            let inside = key.mode.inside;
+            decode_block(key, |addr| (in_window(gsu, addr) == inside).then(|| gsu.rom_code_byte(addr, rom)))
+        } else {
+            decode_block(key, |addr| gsu.code_byte(addr, rom, ram))
+        };
         if block.insns.is_empty() {
             self.blocks.insert(key, Entry::Interpret);
             return None;
@@ -325,7 +347,8 @@ impl X64GsuJit {
             rom_buffer: gsu.rom_buffer_cycles() as i32,
         };
         let guess = |n: u8| gsu.r[usize::from(n)];
-        let emitted = emit_block(&block, self.code.next_rx(), &self.env, timing, self.masks, guess);
+        let code = |addr: u16| gsu.rom_code_byte(addr, rom);
+        let emitted = emit_block(&block, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
         let offset = self.code.append(&emitted.code)?;
         let entry = self.code.rx_base() + offset;
         self.stats.blocks_compiled += 1;
@@ -341,6 +364,14 @@ impl X64GsuJit {
         }
         for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
             self.link(rel32, key);
+        }
+        for (k, at) in emitted.entries {
+            if let std::collections::hash_map::Entry::Vacant(v) = self.blocks.entry(k) {
+                v.insert(Entry::Compiled(self.code.rx_base() + offset + at));
+                for rel32 in self.unlinked.remove(&k).unwrap_or_default() {
+                    self.link(rel32, k);
+                }
+            }
         }
         Some(entry)
     }
@@ -415,6 +446,8 @@ struct Env {
     /// The exit before an instruction run after one that did not jump, for the next: reached
     /// with rcx holding [`before`]'s description of it.
     exit_before: usize,
+    /// The routines for bytes of code read from ROM.
+    rom: RomRoutines,
     rom_buffer: usize,
     wait_ram: usize,
     load: usize,
@@ -422,6 +455,18 @@ struct Env {
     plot: usize,
     rpix: usize,
     execute: usize,
+}
+
+/// The routines that pay for a byte of code read from ROM, at 10 MHz fetched ahead, and fetch
+/// the next ([`Em::pay_rom`], [`Em::fetch_ahead`]), which clobber rax and rcx.
+#[derive(Debug, Clone, Copy, Default)]
+struct RomRoutines {
+    /// The pay: at 10 MHz with a pause after an instruction that took more than its cycle, at
+    /// 10 MHz with the pause unless `chained`, at 21 MHz.
+    pay: [usize; 3],
+    /// The pay at 10 MHz (with the pause, or unless `chained`), then the fetch.
+    pay_fetch: [usize; 2],
+    fetch: usize,
 }
 
 /// Master cycles of the chip's mode.
@@ -458,6 +503,21 @@ impl Masks {
 struct Emitted {
     code: Vec<u8>,
     links: Vec<Link>,
+    /// Entries into the block before its instructions after the first, by their keys, at
+    /// these offsets ([`Em::resume`]).
+    entries: Vec<(GsuKey, usize)>,
+}
+
+/// A point between two instructions of a block where a run may start again, as one stopped
+/// there: the instruction after it, and what the code after it takes as known.
+#[derive(Debug, Clone, Copy)]
+struct Resume {
+    label: DynamicLabel,
+    index: usize,
+    due: Due,
+    chained: bool,
+    filled: Option<usize>,
+    unfilled: bool,
 }
 
 /// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the exit
@@ -475,11 +535,13 @@ enum Val {
     R15(u16),
 }
 
-/// The byte in the pipeline: known, or the cache's at an address.
+/// The byte in the pipeline: known, or the cache's or ROM's (in the code's bank) at an
+/// address.
 #[derive(Debug, Clone, Copy)]
 enum Pipe {
     Imm(u8),
     Cache(Val),
+    Rom(Val),
 }
 
 /// The state between two instructions that an exit writes back.
@@ -538,10 +600,22 @@ struct Em<'a> {
     timing: Timing,
     masks: Option<Masks>,
     mc1: bool,
+    /// The block's code is read from ROM ([`Mode::rom`]), at 10 MHz fetched ahead.
+    rom: bool,
+    ahead: bool,
     block: &'a Block,
+    /// The bytes of code in ROM, for the targets of jumps.
+    code: &'a dyn Fn(u16) -> u8,
+    /// Code in ROM: the address of the next byte to read, and the line that the MC1 fills as
+    /// it reads it, if the block made it the one (else not one that it reads before its next
+    /// line's first byte); whether FILLING is known to be [`NO_LINE`].
+    cursor: u16,
+    filled: Option<usize>,
+    unfilled: bool,
     exits: Vec<(DynamicLabel, At, Reason)>,
     taken: Vec<Taken>,
     links: Vec<Link>,
+    resumes: Vec<Resume>,
     /// The ROM buffer is to read as the next instruction starts.
     due: Due,
     /// The instruction before read RAM: it set `chained`, which the next byte's cycle clears.
@@ -549,7 +623,8 @@ struct Em<'a> {
 }
 
 /// Compile `block` for the host address `base`; `guess(n)` is register `n` as it is, a guess
-/// for the targets of jumps to it that the block does not know.
+/// for the targets of jumps to it that the block does not know; `code(addr)` is the byte of
+/// code in ROM at `addr`, for a block of code there.
 fn emit_block(
     block: &Block,
     base: usize,
@@ -557,18 +632,27 @@ fn emit_block(
     timing: Timing,
     masks: Option<Masks>,
     guess: impl Fn(u8) -> u16,
+    code: &dyn Fn(u16) -> u8,
 ) -> Emitted {
+    let mode = block.key.mode;
     let mut em = Em {
         ops: Asm::new(base),
         base,
         env,
         timing,
         masks,
-        mc1: block.key.mode.mc1,
+        mc1: mode.mc1,
+        rom: mode.rom,
+        ahead: !mode.fast_clock,
         block,
+        code,
+        cursor: block.key.addr.wrapping_add(1),
+        filled: mode.fills.then(|| line_of(block.key.addr.wrapping_add(1))),
+        unfilled: false,
         exits: Vec::new(),
         taken: Vec::new(),
         links: Vec::new(),
+        resumes: Vec::new(),
         due: Due::Maybe,
         chained: true,
     };
@@ -686,6 +770,9 @@ fn emit_block(
         }
         if matches!(insn.flow(), Flow::Next | Flow::Branch { .. } | Flow::Loop) {
             em.budget(at_next());
+            if i + 1 < block.insns.len() {
+                em.resume(i + 1);
+            }
         }
     }
     match block.end {
@@ -792,6 +879,15 @@ impl Em<'_> {
                     ; mov BYTE [r15 + PIPE], al
                 );
             }
+            Pipe::Rom(v) => {
+                self.val_ecx(v);
+                self.rom_code_offset();
+                asm!(self.ops
+                    ; mov rdx, QWORD [r14 + off::ROM]
+                    ; movzx eax, BYTE [rdx + rcx]
+                    ; mov BYTE [r15 + PIPE], al
+                );
+            }
         }
         match at.r15 {
             Val::Imm(x) => asm!(self.ops ; mov WORD [r15 + reg(15)], x as i16),
@@ -825,21 +921,82 @@ impl Em<'_> {
         self.jump_exit();
     }
 
-    /// Go on in the block of (`addr`, `prefix`) once it is compiled, else leave with state `at`.
+    /// Go on in the block of (`addr`, `prefix`) once it is compiled, else leave with state `at`;
+    /// in code in ROM, the instruction at `addr` read right after the one before.
     fn link_to(&mut self, addr: u16, prefix: Prefix, at: At) {
+        let mut mode = self.block.key.mode;
+        if mode.rom {
+            let next = addr.wrapping_add(1);
+            mode.fills = mode.inside && self.mc1 && next & 15 != 0 && self.filled == Some(line_of(next));
+        }
+        self.link_in(addr, prefix, mode, at);
+    }
+
+    /// [`Em::link_to`], to the block of mode `mode`.
+    fn link_in(&mut self, addr: u16, prefix: Prefix, mode: Mode, at: At) {
         self.ops.extend([0xE9, 0, 0, 0, 0]);
         let rel32 = self.ops.offset().0 - 4;
-        self.links.push(Link { rel32, target: GsuKey { addr, prefix, mode: self.block.key.mode } });
+        self.links.push(Link { rel32, target: GsuKey { addr, prefix, mode } });
         self.exit_inline(at, Reason::Next);
+    }
+
+    /// Into ecx, the offset in ROM of the address in ecx of the code's bank (the block's).
+    fn rom_code_offset(&mut self) {
+        let Some(m) = self.masks else { unreachable!("code in ROM is compiled with the masks") };
+        let bank = u32::from(self.block.key.mode.pbr & 0x7F);
+        // Banks $00-$3F hold 32 KB at $8000-$FFFF and its mirror below, $40-$5F 64 KB.
+        if bank < 0x40 {
+            asm!(self.ops
+                ; and ecx, 0x7FFF
+                ; or ecx, (bank << 15) as i32
+            );
+        } else {
+            asm!(self.ops ; or ecx, ((bank - 0x40) << 16) as i32);
+        }
+        asm!(self.ops ; and ecx, m.rom as i32);
+    }
+
+    /// The state before the instruction at `target`, after the one after a jump there.
+    fn at_target(&self, target: Val, prefix: Prefix) -> At {
+        let at = At::target(target, prefix);
+        match (self.rom, target) {
+            (false, _) => at,
+            (true, Val::Imm(t)) => At { pipe: Pipe::Imm((self.code)(t)), ..at },
+            (true, v) => At { pipe: Pipe::Rom(v), ..at },
+        }
     }
 
     // ------------------------------------------------------------------ the block's start
 
     /// Leave before anything of the block unless the bytes of its first stretch are in the
-    /// cache's window, loaded and as compiled.
+    /// cache's window, loaded and as compiled; for code in ROM, unless the instruction in the
+    /// pipeline is the block's first, read from its bank, and its first stretch reads ROM
+    /// alone ([`Em::check_rom`]).
     fn check_entry(&mut self) {
         let block = self.block;
         let start = block.key.addr;
+        if self.rom {
+            // The dispatcher has seen the byte in the pipeline in ROM, a block that links
+            // here read it there.
+            let fail = self.exit(At::before(start, block.bytes[0], block.key.prefix), Reason::EntryFailed);
+            asm!(self.ops
+                ; cmp BYTE [r15 + PBR], block.key.mode.pbr as i8
+                ; jne =>fail
+            );
+            // The byte in the pipeline is read: the cache may have loaded it as it did.
+            self.check_rom(start, self.stretch_end(0), 1, fail);
+            let next = start.wrapping_add(1);
+            if self.mc1 && block.key.mode.inside && next & 15 != 0 {
+                // Whether the MC1 fills the line of the next byte, from its first byte on.
+                asm!(self.ops ; cmp BYTE [r15 + FILLING], line_of(next) as i8);
+                if block.key.mode.fills {
+                    asm!(self.ops ; jne =>fail);
+                } else {
+                    asm!(self.ops ; je =>fail);
+                }
+            }
+            return;
+        }
         let fail = self.exit(
             At { pipe: Pipe::Cache(Val::Imm(start)), ..At::before(start, 0, block.key.prefix) },
             Reason::EntryFailed,
@@ -866,10 +1023,15 @@ impl Em<'_> {
     }
 
     /// At the start of stretch `k` (after a branch not taken), leave to `fail` unless its bytes
-    /// are in the cache's window, loaded and as compiled.
+    /// are in the cache's window, loaded and as compiled; for code in ROM, unless they read
+    /// ROM alone.
     fn check_stretch(&mut self, k: usize, fail: At) {
         let (first, last) = (self.block.stretches[k].1, self.stretch_end(k));
         let fail = self.exit(fail, Reason::Next);
+        if self.rom {
+            self.check_rom(first, last, 0, fail);
+            return;
+        }
         // The window holds the block's first byte: if it holds the last, it holds all.
         asm!(self.ops
             ; mov ecx, i32::from(last)
@@ -878,6 +1040,46 @@ impl Em<'_> {
             ; jae =>fail
         );
         self.check_bytes(first, last, fail);
+    }
+
+    /// Leave to `fail` unless the bytes `first..=last` of code in ROM lie on the block's side of
+    /// the edge of the cache's window, and in it, are not loaded but for the first `read`.
+    fn check_rom(&mut self, first: u16, last: u16, read: u16, fail: DynamicLabel) {
+        let len = i32::from(last.wrapping_sub(first)) + 1;
+        asm!(self.ops
+            ; movzx eax, WORD [r15 + CBR]
+            ; mov ecx, i32::from(first)
+            ; sub ecx, eax
+            ; and ecx, 0xFFFF
+        );
+        if !self.block.key.mode.inside {
+            // Out of the window: the first byte, and the last, which lies less than a window
+            // further.
+            asm!(self.ops
+                ; cmp ecx, CACHE_SIZE as i32
+                ; jb =>fail
+                ; add ecx, len - 1
+                ; and ecx, 0xFFFF
+                ; cmp ecx, CACHE_SIZE as i32
+                ; jb =>fail
+            );
+            return;
+        }
+        asm!(self.ops
+            ; cmp ecx, CACHE_SIZE as i32 - len
+            ; ja =>fail
+        );
+        let mut masks = [0u16; CACHE_SIZE / 16];
+        for k in read..len as u16 {
+            let a = first.wrapping_add(k);
+            masks[line_of(a)] |= 1 << (a & 15);
+        }
+        for (line, &m) in masks.iter().enumerate().filter(|(_, m)| **m != 0) {
+            asm!(self.ops
+                ; test WORD [r15 + LOADED + 2 * line as i32], m as i16
+                ; jnz =>fail
+            );
+        }
     }
 
     /// Leave to `fail` unless the cache has loaded the bytes `first..=last` and holds them as
@@ -931,13 +1133,23 @@ impl Em<'_> {
     // ------------------------------------------------------------------ instructions
 
     /// What a step does before the instruction: its byte's cycle, the ROM buffer's read if
-    /// R14 changed, the MC1's line to fill as its next bytes are read.
+    /// R14 changed, the MC1's line to fill as its next bytes are read; for code in ROM, the
+    /// byte paid for and the next read.
     fn prologue(&mut self, insn: &Insn) {
-        asm!(self.ops ; add r13, self.timing.cache);
-        if self.chained {
-            asm!(self.ops ; mov BYTE [r15 + CHAINED], 0);
-            self.chained = false;
+        if self.rom {
+            debug_assert_eq!(self.cursor, insn.addr.wrapping_add(1));
+            if self.due == Due::No {
+                self.pay_and_read();
+                return;
+            }
+            self.pay_rom();
+            self.clear_chained();
+            self.rom_buffer();
+            self.read_rom(true);
+            return;
         }
+        asm!(self.ops ; add r13, self.timing.cache);
+        self.clear_chained();
         self.rom_buffer();
         if self.mc1 {
             // Read in the step: its operands and the byte after them.
@@ -947,6 +1159,82 @@ impl Em<'_> {
                     asm!(self.ops ; mov BYTE [r15 + FILLING], line_of(a) as i8);
                 }
             }
+        }
+    }
+
+    /// The byte of code read clears `chained`.
+    fn clear_chained(&mut self) {
+        if self.chained {
+            asm!(self.ops ; mov BYTE [r15 + CHAINED], 0);
+            self.chained = false;
+        }
+    }
+
+    /// Pay for the byte of code read from ROM last. At 21 MHz, it is read once ROM is free of
+    /// the ROM buffer's read and the MC1's. At 10 MHz, fetched ahead, it is there at its time,
+    /// unless the instruction before took more than its cycle (the clock went past the fetch's
+    /// start): then it is fetched again once that ends and the first fetch has, and ROM is
+    /// free, a cycle later unless the instruction ended reading RAM.
+    fn pay_rom(&mut self) {
+        let k = if !self.ahead { 2 } else { usize::from(self.chained) };
+        self.call_global(self.env.rom.pay[k]);
+    }
+
+    /// At 10 MHz, start fetching a byte of code from ROM, once it is free.
+    fn fetch_ahead(&mut self) {
+        if self.ahead {
+            self.call_global(self.env.rom.fetch);
+        }
+    }
+
+    /// [`Em::pay_rom`], then [`Em::fetch_ahead`], `chained` cleared, and the next byte read.
+    fn pay_and_read(&mut self) {
+        if self.ahead {
+            self.call_global(self.env.rom.pay_fetch[usize::from(self.chained)]);
+        } else {
+            self.pay_rom();
+        }
+        self.clear_chained();
+        self.read_rom(false);
+    }
+
+    /// Call the global routine at `addr`.
+    fn call_global(&mut self, addr: usize) {
+        let at = self.ops.offset().0;
+        let rel = addr as i64 - (self.base + at + 5) as i64;
+        self.ops.push(0xE8);
+        self.ops.extend((rel as i32).to_le_bytes());
+    }
+
+    /// Read the byte of code in ROM at `cursor`, right after the one before it, fetched ahead
+    /// with `fetch` (else already). Out of the cache's window, the MC1 fills no line; in it,
+    /// the cache loads the byte as it is read, on the GSU-2, and on the MC1 in a line that it
+    /// fills from its first byte.
+    fn read_rom(&mut self, fetch: bool) {
+        let a = self.cursor;
+        self.cursor = a.wrapping_add(1);
+        if fetch {
+            self.fetch_ahead();
+        }
+        if !self.block.key.mode.inside {
+            if self.mc1 && !self.unfilled {
+                asm!(self.ops ; mov BYTE [r15 + FILLING], NO_LINE as i8);
+                self.unfilled = true;
+            }
+            return;
+        }
+        let line = line_of(a);
+        if self.mc1 && a & 15 == 0 {
+            asm!(self.ops ; mov BYTE [r15 + FILLING], line as i8);
+            self.filled = Some(line);
+        }
+        if !self.mc1 || self.filled == Some(line) {
+            let i = (usize::from(a) % CACHE_SIZE) as i32;
+            asm!(self.ops
+                ; mov rdx, QWORD [r14 + off::CACHE]
+                ; mov BYTE [rdx + i], (self.code)(a) as i8
+                ; or WORD [r15 + LOADED + 2 * line as i32], (1u16 << (a & 15)) as i16
+            );
         }
     }
 
@@ -1002,7 +1290,7 @@ impl Em<'_> {
     }
 
     /// Wait for RAM to be free, a full row of pixels due to go there going first (in the
-    /// helper). Code is not fetched ahead while compiled code runs.
+    /// helper). Code is not fetched ahead from RAM while compiled code runs.
     fn wait_ram(&mut self) {
         if self.masks.is_none() {
             self.call(self.env.wait_ram);
@@ -1119,8 +1407,12 @@ impl Em<'_> {
         );
     }
 
-    /// The cycles of an operand byte read.
+    /// The cycles of an operand byte read, and for code in ROM, the next byte read.
     fn operand(&mut self) {
+        if self.rom {
+            self.pay_and_read();
+            return;
+        }
         asm!(self.ops ; add r13, self.timing.cache);
     }
 
@@ -1720,15 +2012,16 @@ impl Em<'_> {
             self.exit_inline(after_jump, Reason::Next);
             return;
         };
+        if self.rom {
+            self.taken_rom(t, delay, after_jump);
+            return;
+        }
         let fail = self.exit(after_jump, Reason::Next);
         self.read_target(slot, t.target, fail);
         // The instruction after the jump.
         (self.due, self.chained) = (t.due, t.chained);
         asm!(self.ops ; add r13, self.timing.cache);
-        if self.chained {
-            asm!(self.ops ; mov BYTE [r15 + CHAINED], 0);
-            self.chained = false;
-        }
+        self.clear_chained();
         self.rom_buffer();
         self.body(&delay, t.target);
         let prefix = delay.prefix.after(delay.op);
@@ -1745,6 +2038,105 @@ impl Em<'_> {
                 self.link_to(t.guess, prefix, At::target(Val::Imm(t.guess), prefix));
             }
         }
+    }
+
+    /// [`Em::taken_path`] in code read from ROM, from the instruction after the jump on, which
+    /// leaves to the interpreter (with state `after_jump`) a target that the cache has, or
+    /// that it loads or fills as it reads it ([`Em::rom_target`]).
+    fn taken_rom(&mut self, t: Taken, delay: Insn, after_jump: At) {
+        let mode = self.block.key.mode;
+        if !self.mc1 && mode.inside {
+            // The GSU-2 loads the rest of the line it leaves.
+            self.exit_inline(after_jump, Reason::Next);
+            return;
+        }
+        let fail = self.exit(after_jump, Reason::Next);
+        self.rom_target(t.target, fail);
+        (self.due, self.chained) = (t.due, t.chained);
+        self.pay_rom();
+        self.clear_chained();
+        self.rom_buffer();
+        self.fetch_ahead();
+        if self.mc1 {
+            asm!(self.ops ; mov BYTE [r15 + FILLING], NO_LINE as i8);
+        }
+        self.body(&delay, t.target);
+        let prefix = delay.prefix.after(delay.op);
+        let at = self.at_target(t.target, prefix);
+        self.budget(at);
+        let target = match t.target {
+            Val::Imm(target) => target,
+            Val::R15(_) => {
+                let other = self.exit(at, Reason::Next);
+                asm!(self.ops
+                    ; cmp WORD [r15 + reg(15)], t.guess as i16
+                    ; jne =>other
+                );
+                t.guess
+            }
+        };
+        // On in the block of the target's side of the edge of the window.
+        let at = self.at_target(Val::Imm(target), prefix);
+        if self.mc1 {
+            let out = self.ops.new_dynamic_label();
+            asm!(self.ops
+                ; mov ecx, i32::from(target)
+                ; sub cx, WORD [r15 + CBR]
+                ; cmp cx, CACHE_SIZE as i16
+                ; jae =>out
+            );
+            self.link_in(target, prefix, Mode { inside: true, fills: false, ..mode }, at);
+            asm!(self.ops ; =>out);
+        }
+        self.link_in(target, prefix, Mode { inside: false, fills: false, ..mode }, at);
+    }
+
+    /// Go to `fail` unless the jump's `target` is read from ROM, the cache loading nothing as
+    /// the interpreter reads it: out of the cache's window, or on the MC1, in it, neither
+    /// loaded nor the first byte of its line (which the MC1 fills from there) nor in the line
+    /// filled. Either way, the MC1 fills no line after it.
+    fn rom_target(&mut self, target: Val, fail: DynamicLabel) {
+        self.val_ecx(target);
+        let out = self.ops.new_dynamic_label();
+        asm!(self.ops
+            ; mov eax, ecx
+            ; sub ax, WORD [r15 + CBR]
+            ; cmp ax, CACHE_SIZE as i16
+            ; jae =>out
+        );
+        if !self.mc1 {
+            asm!(self.ops ; jmp =>fail);
+        } else {
+            match target {
+                Val::Imm(t) if t & 15 == 0 => asm!(self.ops ; jmp =>fail),
+                Val::Imm(t) => {
+                    let line = line_of(t);
+                    asm!(self.ops
+                        ; test WORD [r15 + LOADED + 2 * line as i32], (1u16 << (t & 15)) as i16
+                        ; jnz =>fail
+                        ; cmp BYTE [r15 + FILLING], line as i8
+                        ; je =>fail
+                    );
+                }
+                Val::R15(_) => {
+                    asm!(self.ops
+                        ; test ecx, 15
+                        ; jz =>fail
+                        ; mov eax, ecx
+                        ; shr eax, 4
+                        ; and eax, (CACHE_SIZE / 16 - 1) as i32
+                        ; cmp BYTE [r15 + FILLING], al
+                        ; je =>fail
+                        ; movzx edx, WORD [r15 + rax * 2 + LOADED]
+                        ; and ecx, 15
+                        ; shr edx, cl
+                        ; test edx, 1
+                        ; jnz =>fail
+                    );
+                }
+            }
+        }
+        asm!(self.ops ; =>out);
     }
 
     /// The read of a jump's `target` after the instruction at `slot`, as the interpreter
@@ -1863,15 +2255,95 @@ impl Em<'_> {
         }
     }
 
+    // ------------------------------------------------------------------ entries between
+
+    /// Mark the point before instruction `index` (after the exit for the clock there) as one
+    /// where a run may start again: runs that stop between two instructions, as the S-CPU
+    /// has the GSU catch up, start again there, and would otherwise each need a block.
+    fn resume(&mut self, index: usize) {
+        let label = self.ops.new_dynamic_label();
+        asm!(self.ops ; =>label);
+        let (due, chained, filled, unfilled) = (self.due, self.chained, self.filled, self.unfilled);
+        self.resumes.push(Resume { label, index, due, chained, filled, unfilled });
+    }
+
+    /// The entry of resume point `r`, and its key: it checks what the code after the point
+    /// takes as known, as a block's start does ([`Em::check_entry`]) for the rest of the
+    /// stretch, and that the ROM buffer is due to read, `chained` set and, in code in ROM, the
+    /// line that the MC1 fills, as they were there.
+    fn resume_entry(&mut self, r: Resume) -> (GsuKey, usize) {
+        let block = self.block;
+        let insn = block.insns[r.index];
+        let (a, start) = (insn.addr, block.key.addr);
+        let next = a.wrapping_add(1);
+        let mut mode = block.key.mode;
+        if mode.rom {
+            mode.fills = mode.inside && self.mc1 && next & 15 != 0 && r.filled == Some(line_of(next));
+        }
+        let offset = self.ops.offset().0;
+        let mut at = At::before(a, block.bytes[usize::from(a - start)], insn.prefix);
+        if !mode.rom {
+            // The cache may no longer hold the byte as compiled.
+            at.pipe = Pipe::Cache(Val::Imm(a));
+        }
+        let fail = self.exit(at, Reason::EntryFailed);
+        match r.due {
+            Due::No => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; jne =>fail),
+            Due::Yes => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; je =>fail),
+            Due::Maybe => {}
+        }
+        if !r.chained {
+            asm!(self.ops ; cmp BYTE [r15 + CHAINED], 0 ; jne =>fail);
+        }
+        // The stretch that the instruction is in.
+        let k = block.stretches.iter().rposition(|&(first, _)| first <= r.index).unwrap_or(0);
+        let last = self.stretch_end(k);
+        if mode.rom {
+            asm!(self.ops
+                ; cmp BYTE [r15 + PBR], mode.pbr as i8
+                ; jne =>fail
+            );
+            self.check_rom(a, last, 1, fail);
+            if self.mc1 && mode.inside && next & 15 != 0 {
+                asm!(self.ops ; cmp BYTE [r15 + FILLING], line_of(next) as i8);
+                if mode.fills {
+                    asm!(self.ops ; jne =>fail);
+                } else {
+                    asm!(self.ops ; je =>fail);
+                }
+            }
+            if self.mc1 && r.unfilled {
+                asm!(self.ops ; mov BYTE [r15 + FILLING], NO_LINE as i8);
+            }
+        } else {
+            let len = last - a + 1;
+            asm!(self.ops
+                ; movzx eax, WORD [r15 + CBR]
+                ; mov ecx, i32::from(a)
+                ; sub ecx, eax
+                ; and ecx, 0xFFFF
+                ; cmp ecx, CACHE_SIZE as i32 - i32::from(len)
+                ; ja =>fail
+            );
+            self.check_bytes(a, last, fail);
+        }
+        asm!(self.ops ; jmp =>r.label);
+        (GsuKey { addr: a, prefix: insn.prefix, mode }, offset)
+    }
+
     // ------------------------------------------------------------------ the end
 
     fn finish(mut self) -> Emitted {
+        let mut entries = Vec::new();
+        for r in std::mem::take(&mut self.resumes) {
+            entries.push(self.resume_entry(r));
+        }
         for (label, at, reason) in std::mem::take(&mut self.exits) {
             asm!(self.ops ; =>label);
             self.exit_code(at, reason);
         }
         let code = self.ops.finalize().expect("blocks assemble");
-        Emitted { code, links: self.links }
+        Emitted { code, links: self.links, entries }
     }
 }
 
@@ -1892,7 +2364,7 @@ fn before(addr: u16, op: u8, prefix: Prefix) -> u64 {
 /// with the reason in eax and the prefixes' SFR bits in ecx) writes them back with those bits
 /// and returns the reason; the exit before an instruction ([`before`]) writes that state and
 /// goes on to the exit routine.
-fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize) {
+fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
     let mut ops = Asm::new(base);
     let enter = ops.offset().0;
     asm!(ops
@@ -1974,5 +2446,82 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize) {
         ; mov eax, Reason::Next as i32
         ; jmp ->exit
     );
-    (ops.finalize().expect("global routines assemble"), enter, exit, exit_before)
+    // The cycles of a byte of code read from ROM, at 10 MHz and 21, and of a pause at 10 MHz.
+    let mut gsu = Gsu::new(oksfc_core::gsu::GSU2);
+    gsu.clsr = 1;
+    let fetch_21 = gsu.fetch_cycles() as i32;
+    gsu.clsr = 0;
+    let (fetch_10, pause) = (gsu.fetch_cycles() as i32, gsu.cache_cycles() as i32);
+    let mut rom = RomRoutines::default();
+    // At 21 MHz, the byte is read once ROM is free.
+    ops.align(16, 0xCC);
+    rom.pay[2] = ops.offset().0;
+    asm!(ops
+        ; mov rax, QWORD [r15 + ROM_READY]
+        ; cmp r13, rax
+        ; cmovb r13, rax
+        ; mov rax, QWORD [r15 + ROM_FREE]
+        ; cmp r13, rax
+        ; cmovb r13, rax
+        ; add r13, fetch_21
+        ; ret
+    );
+    // At 10 MHz, fetched ahead, then the next fetched (for `pay_fetch`).
+    for (k, fetch) in [(0, false), (1, false), (0, true), (1, true)] {
+        ops.align(16, 0xCC);
+        let at = ops.offset().0;
+        if fetch {
+            rom.pay_fetch[k] = at;
+        } else {
+            rom.pay[k] = at;
+        }
+        asm!(ops
+            ; cmp r13, QWORD [r15 + FETCH_FROM]
+            ; jbe >ready
+            ; lea rax, [r13 + pause]
+        );
+        if k == 1 {
+            asm!(ops
+                ; cmp BYTE [r15 + CHAINED], 0
+                ; cmovne rax, r13
+            );
+        }
+        asm!(ops
+            ; mov rcx, QWORD [r15 + FETCH_READY]
+            ; cmp rax, rcx
+            ; cmovb rax, rcx
+            ; mov rcx, QWORD [r15 + ROM_READY]
+            ; cmp rax, rcx
+            ; cmovb rax, rcx
+            ; mov rcx, QWORD [r15 + ROM_FREE]
+            ; cmp rax, rcx
+            ; cmovb rax, rcx
+            ; lea r13, [rax + fetch_10]
+            ; jmp >paid
+            ; ready:
+            ; mov r13, QWORD [r15 + FETCH_READY]
+            ; paid:
+        );
+        if !fetch {
+            asm!(ops ; ret);
+            continue;
+        }
+        asm!(ops ; jmp ->fetch);
+    }
+    ops.align(16, 0xCC);
+    rom.fetch = ops.offset().0;
+    asm!(ops
+        ; ->fetch:
+        ; mov rax, QWORD [r15 + ROM_READY]
+        ; cmp rax, r13
+        ; cmovb rax, r13
+        ; mov rcx, QWORD [r15 + ROM_FREE]
+        ; cmp rax, rcx
+        ; cmovb rax, rcx
+        ; add rax, fetch_10
+        ; mov QWORD [r15 + FETCH_READY], rax
+        ; mov QWORD [r15 + FETCH_FROM], r13
+        ; ret
+    );
+    (ops.finalize().expect("global routines assemble"), enter, exit, exit_before, rom)
 }

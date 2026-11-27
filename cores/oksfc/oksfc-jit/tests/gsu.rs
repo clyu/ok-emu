@@ -38,9 +38,10 @@ impl Rng {
 /// Registers that code may write as it pleases: not R12 and R13 (LOOP's) or R15.
 const FREE: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14];
 
-/// Code of the forms games use, from address 0.
+/// Code of the forms games use, from address `base`.
 struct Gen<'a> {
     rng: &'a mut Rng,
+    base: u16,
     code: Vec<u8>,
 }
 
@@ -199,7 +200,8 @@ impl Gen<'_> {
             11 => {
                 // A jump forward: IWT R15, JMP, or MOVE R15.
                 let skip = self.rng.below(4) as u16;
-                let target = |len: usize| len as u16 + 1 + skip;
+                let base = self.base;
+                let target = |len: usize| base + len as u16 + 1 + skip;
                 match self.rng.below(3) {
                     0 => {
                         let t = target(self.code.len() + 3);
@@ -310,7 +312,9 @@ fn mismatch(a: &Gsu, b: &Gsu, ram_a: &[u8], ram_b: &[u8]) -> Option<String> {
 }
 
 /// The first instruction after which the chips differ, run from `chip` and `ram` up to master
-/// cycle `target` one at a time.
+/// cycle `target` one at a time; else (a block that differs only when it runs on, or entered
+/// between its instructions) the shortest run from there after which they differ, with the
+/// interpreter's instructions in it.
 fn first_difference(chip: &Gsu, ram: &[u8], rom: &[u8], target: u64, engine: &mut dyn GsuEngine) -> String {
     let (mut a, mut b, mut ram_a, mut ram_b) = (chip.clone(), chip.clone(), ram.to_vec(), ram.to_vec());
     while a.clock < target {
@@ -325,6 +329,30 @@ fn first_difference(chip: &Gsu, ram: &[u8], rom: &[u8], target: u64, engine: &mu
                 "after the instruction at ${pc:04X} (SFR {sfr:04X}, cached code from ${at:04X}: {bytes:02X?}):\n{d}"
             );
         }
+    }
+    // The shortest run from `chip` after which they differ.
+    let mut t = chip.clock + 1;
+    while t <= target {
+        let (mut a, mut b, mut ram_a, mut ram_b) = (chip.clone(), chip.clone(), ram.to_vec(), ram.to_vec());
+        a.run_until(t, rom, &mut ram_a);
+        b.run_compiled(t, rom, &mut ram_b, engine);
+        if let Some(d) = mismatch(&a, &b, &ram_a, &ram_b) {
+            let mut trace = String::new();
+            let (mut c, mut ram_c) = (chip.clone(), ram.to_vec());
+            while c.clock < t {
+                trace += &format!(
+                    "  ${:04X} op {:02X} clock {} sfr {:04X}\n",
+                    c.r[15].wrapping_sub(1),
+                    c.pipe,
+                    c.clock,
+                    c.sfr
+                );
+                let n = c.clock + 1;
+                c.run_until(n, rom, &mut ram_c);
+            }
+            return format!("none when run one instruction at a time; from {chip:?}\nup to {t}:\n{trace}{d}");
+        }
+        t += 1;
     }
     "none when run one instruction at a time".into()
 }
@@ -399,7 +427,11 @@ fn random_bytes_run_alike_compiled() {
 fn programs_run_alike_compiled() {
     for seed in 1..=1000u64 {
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
-        let mut g = Gen { rng: &mut rng, code: vec![0x02] };
+        // In the cache from its start, or in ROM out of the cache's window (at $0000-$01FF
+        // until a CACHE moves it) from a byte that may be in the middle of a line.
+        let outside = seed % 4 == 3;
+        let base = if outside { 0x8000 | rng.below(16) as u16 } else { 0 };
+        let mut g = Gen { rng: &mut rng, base, code: if outside { vec![] } else { vec![0x02] } };
         while g.code.len() < 380 {
             g.chunk();
         }
@@ -407,15 +439,16 @@ fn programs_run_alike_compiled() {
         let code = g.code;
         let (mut rom, mut ram) = memories(&mut rng);
         let version = if seed % 3 == 0 { MC1 } else { GSU2 };
-        // In ROM, or in RAM.
+        // In ROM (banks $00-$3F mirror $8000-$FFFF below), or in RAM.
+        let at = usize::from(base & 0x7FFF);
         let pbr = if seed % 4 == 1 {
             ram[..code.len()].copy_from_slice(&code);
             0x70
         } else {
-            rom[..code.len()].copy_from_slice(&code);
+            rom[at..at + code.len()].copy_from_slice(&code);
             0x00
         };
-        let s = setup(&mut rng, version, 0, pbr);
+        let s = setup(&mut rng, version, base, pbr);
         compare(&format!("program, seed {seed}"), &mut rng, &s, &rom, ram, 600);
     }
 }

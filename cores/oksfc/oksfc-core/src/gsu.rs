@@ -394,7 +394,7 @@ impl Gsu {
                 break;
             }
             if let Some(e) = engine.as_deref_mut()
-                && self.compiled_may_run()
+                && self.compiled_may_run(rom)
                 && e.run(self, target, rom, ram)
             {
                 continue;
@@ -404,18 +404,42 @@ impl Gsu {
     }
 
     /// Whether compiled code may run the instruction in the pipeline: ROM and RAM are both
-    /// the GSU's, and the instruction came from the cache at the cost of its cycle, loading
-    /// nothing, right after the instruction before it, which did not jump (it is not the one
-    /// after a jump, whose next byte comes from the jump's target), and the cache still holds
-    /// it (the S-CPU has not written another there since).
-    pub fn compiled_may_run(&self) -> bool {
+    /// the GSU's, and the instruction was read right after the instruction before it, which
+    /// did not jump (it is not the one after a jump, whose next byte comes from the jump's
+    /// target), either from the cache at the cost of its cycle, loading nothing, the cache
+    /// still holding it (the S-CPU has not written another there since), or from ROM alone
+    /// ([`Gsu::code_from_rom`]), fetched ahead if the GSU runs at 10 MHz and not at 21, ROM
+    /// holding it in the code's bank (which the S-CPU has not changed since).
+    pub fn compiled_may_run(&self, rom: &[u8]) -> bool {
         let both = scmr::RON | scmr::RAN;
         let pc = self.r[15].wrapping_sub(1);
-        self.scmr & both == both
-            && self.fetch == Fetch { src: self.fetch.src, cached: true, ..Fetch::default() }
-            && self.origin == u32::from(pc)
-            && !self.jumped
-            && self.cache[usize::from(pc) % CACHE_SIZE] == self.pipe
+        let f = self.fetch;
+        let read = if f.cached {
+            f == Fetch { src: f.src, cached: true, ..Fetch::default() }
+                && self.cache[usize::from(pc) % CACHE_SIZE] == self.pipe
+        } else {
+            f == Fetch { src: Source::Rom, loads: 1, from: f.from, ready: f.ready, ..Fetch::default() }
+                && (f.ready != 0) == (self.clsr & 1 == 0)
+                && place(self.pbr) == Source::Rom
+                && self.rom_code_byte(pc, rom) == self.pipe
+        };
+        self.scmr & both == both && read && self.origin == u32::from(pc) && !self.jumped
+    }
+
+    /// Whether the instruction in the pipeline, which compiled code may run, was read from ROM
+    /// rather than the cache.
+    pub fn code_from_rom(&self) -> bool {
+        !self.fetch.cached
+    }
+
+    /// Whether the MC1 fills the line of the cache that holds `addr` as it reads its bytes.
+    pub fn fills_line_of(&self, addr: u16) -> bool {
+        self.filling != NO_LINE && usize::from(self.filling) == usize::from(addr >> 4) % LINES
+    }
+
+    /// The byte of code at `addr` of the code's bank in ROM, which that bank holds.
+    pub fn rom_code_byte(&self, addr: u16, rom: &[u8]) -> u8 {
+        Mem { rom, ram: &mut [] }.rom_byte(self.pbr, addr)
     }
 
     /// The byte of code at `addr` of the code's bank as compiled code will find it: the
@@ -498,6 +522,11 @@ impl Gsu {
     /// Master cycles from the ROM buffer's read until its byte is there, ROM being free.
     pub fn rom_buffer_cycles(&self) -> u64 {
         self.cycles(self.access() + 2)
+    }
+
+    /// Master cycles of a byte of code read from ROM or RAM.
+    pub fn fetch_cycles(&self) -> u64 {
+        self.cycles(self.access())
     }
 
     /// Let `n` cycles pass.
@@ -1498,6 +1527,11 @@ pub mod layout {
     pub const LOADED: usize = offset_of!(Gsu, loaded);
     /// `u8`: the MC1's line being filled, [`super::NO_LINE`] for none.
     pub const FILLING: usize = offset_of!(Gsu, filling);
+    /// `u64`s: the master cycles at which the byte of code in the pipeline, fetched ahead,
+    /// started to be read, and at which it is there (0 for one not fetched ahead).
+    pub const FETCH_FROM: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, from);
+    pub const FETCH_READY: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, ready);
+    pub const PBR: usize = offset_of!(Gsu, pbr);
     pub const ROM_READY: usize = offset_of!(Gsu, rom_ready);
     pub const ROM_BUFFER: usize = offset_of!(Gsu, rom_buffer);
     pub const ROMBR: usize = offset_of!(Gsu, rombr);
