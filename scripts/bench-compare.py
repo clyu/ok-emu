@@ -3,12 +3,12 @@
 
 Usage:
     bench-compare.py --old OLD_OK_EMU --new NEW_OK_EMU --rom-path DIR
-                     [--repeat N] [--threshold PERCENT] [--quiet]
+                     [--suffix EXT ...] [--repeat N] [--threshold PERCENT] [--quiet]
 
-Each ROM (a file directly in DIR with an extension in ROM_SUFFIXES, those of the cores' ROMs)
-is benchmarked with `ok-emu bench ROM` under `perf stat`, which counts the CPU cycles that
-ok-emu spends in user space and in the kernel, and its instructions
-and mispredicted branches in user space. The builds take turns, one run at a time and N runs
+Each ROM (a file directly in DIR with an extension in ROM_SUFFIXES, those of the cores' ROMs,
+or in those that --suffix gives, such as .sfc and .smc for one core's) is benchmarked with
+`ok-emu bench ROM` under `perf stat`, which counts the CPU cycles that ok-emu spends in user
+space and in the kernel, and its instructions and mispredicted branches in user space. The builds take turns, one run at a time and N runs
 each, and each keeps its run with the fewest cycles. The report lists those cycle counts,
 their change, split into the parts from user space and from the kernel (in percent of the old
 build's cycles, so that the parts add up), and the change in instructions and in mispredicted
@@ -330,6 +330,13 @@ def main() -> int:
     parser.add_argument("--new", type=Path, required=True, help="ok-emu binary under test")
     parser.add_argument("--rom-path", type=Path, required=True, help="directory of ROM files")
     parser.add_argument(
+        "--suffix",
+        action="append",
+        choices=ROM_SUFFIXES,
+        metavar="EXT",
+        help=f"only the ROMs with this extension, one of {', '.join(ROM_SUFFIXES)} (repeatable)",
+    )
+    parser.add_argument(
         "--repeat", type=int, default=5, help="runs per build and ROM, one at a time (default 5)"
     )
     parser.add_argument(
@@ -351,10 +358,11 @@ def main() -> int:
         parser.error(f"--rom-path: {args.rom_path} is not a directory")
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
-    roms = [p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() in ROM_SUFFIXES]
+    suffixes = tuple(args.suffix or ROM_SUFFIXES)
+    roms = [p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() in suffixes]
     roms.sort(key=lambda p: p.name.lower())
     if not roms:
-        parser.error(f"--rom-path: no {'/'.join(ROM_SUFFIXES)} files in {args.rom_path}")
+        parser.error(f"--rom-path: no {'/'.join(suffixes)} files in {args.rom_path}")
 
     with tempfile.TemporaryDirectory(prefix="bench-compare-") as tmp:
         log = Path(tmp) / "perf.csv"

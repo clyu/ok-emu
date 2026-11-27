@@ -54,6 +54,15 @@ Headless runs and `ok-emu bench` neither read nor write save files.
 The ROMs are the files in DIR with an extension in ROM_SUFFIXES, those of the cores whose
 commands the comparison runs: `info` (for the `SHA-1 :` line that ties a movie to its ROM),
 `run --headless --hash [--play MOVIE] [--engine interp]` and, in bench-compare, `bench`.
+Of these it compares those of the cores that the changes reach, with the movies recorded on
+them (CORES gives a core's extensions and movies' magic number): the files that differ
+between the base (REV and the patches) and the working tree, untracked ones included, reach
+the core whose directory under cores/ holds them; a change to a workspace file (Cargo.toml,
+Cargo.lock, .cargo/ and the like) or under crates/ reaches every core, as do changes that
+reach none (scripts, documents). A line before the summary names the cores compared and
+counts the ROMs and movies left out. The cores do not depend on each other, so the hashes
+and the speed of another core's ROMs cannot change, and comparing them only takes time:
+after a change to oksfc's GSU, 79 of the 95 ROMs were the NES's.
 """
 
 from __future__ import annotations
@@ -79,10 +88,23 @@ BASE_TARGET = WORK / "base-target"
 MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
 BUSY = re.compile(r"; (\d+) ROMs? measured while other programs")
 HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
-# The extensions of the cores' ROMs (`extensions` of each core's machine), as bench-compare has.
-ROM_SUFFIXES = (".nes", ".sfc", ".smc")
-# The magic numbers of the cores' input movies (`MOVIE_MAGIC`).
-MOVIE_MAGICS = (b"OKFCMOVI", b"OKSFCMOV")
+# The extensions of the cores' ROMs (`extensions` of each core's machine), as bench-compare
+# has, and the magic numbers of their input movies (`MOVIE_MAGIC`), by the core's directory
+# under cores/.
+CORES = {
+    "okfc": ((".nes",), b"OKFCMOVI"),
+    "oksfc": ((".sfc", ".smc"), b"OKSFCMOV"),
+}
+ROM_SUFFIXES = tuple(s for suffixes, _ in CORES.values() for s in suffixes)
+MOVIE_MAGICS = tuple(magic for _, magic in CORES.values())
+# Files whose change reaches every core's build, as full-check has.
+WORKSPACE_FILES = (
+    "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml",
+    ".rustfmt.toml", "clippy.toml", ".clippy.toml",
+)
+WORKSPACE_DIRS = (".cargo/", "crates/")
+# A path in a patch, after its `--- a/` or `+++ b/`.
+PATCH_PATH = re.compile(r"^(?:---|\+\+\+) [ab]/(.+)$", re.MULTILINE)
 SHA1 = re.compile(r"^SHA-1\s*:\s*(\w+)$", re.MULTILINE)
 
 
@@ -148,6 +170,27 @@ def prepare_base(rev: str, patches: list[Path]) -> tuple[Path, str]:
     return src, what
 
 
+def reached_cores(rev: str, patches: list[Path]) -> tuple[list[str], str]:
+    """The cores that the changes from the base (`rev` and `patches`) to the working tree
+    reach, and why in a few words."""
+    commit = git("rev-parse", "--verify", f"{rev}^{{commit}}")
+    changed = set(git("diff", commit, "--name-only", "--no-renames").splitlines())
+    changed |= set(git("ls-files", "--others", "--exclude-standard").splitlines())
+    for patch in patches:
+        changed |= set(PATCH_PATH.findall(patch.read_text(errors="replace")))
+    cores: dict[str, list[str]] = {}
+    for path in sorted(p for p in changed if not p.startswith("patches/")):
+        parts = path.split("/")
+        if parts[0] == "cores" and len(parts) > 2 and parts[1] in CORES:
+            cores.setdefault(parts[1], []).append(path)
+        elif path in WORKSPACE_FILES or path.startswith(WORKSPACE_DIRS) or parts[0] == "cores":
+            return sorted(CORES), f"{path} changed, which every core's build reads"
+    if not cores:
+        return sorted(CORES), "the changes reach no core's code"
+    files = [f"{p[0]} and {len(p) - 1} more" if len(p) > 1 else p[0] for p in cores.values()]
+    return sorted(cores), f"the changes reach only {'its' if len(cores) == 1 else 'their'} code ({', '.join(files)})"
+
+
 def remap_to_root(src: Path) -> dict[str, str]:
     """Environment that has rustc write ROOT for `src` in the paths it puts into binaries."""
     flag = f"--remap-path-prefix={src}={ROOT}"
@@ -211,6 +254,11 @@ def movie_files(paths: list[Path]) -> list[Path]:
         else:
             files.append(path)
     return files
+
+
+def movie_magic(path: Path) -> bytes:
+    with path.open("rb") as f:
+        return f.read(8)
 
 
 def movie_rom_sha1(path: Path) -> str:
@@ -323,14 +371,15 @@ def print_emulation(e: Emulation, roms: int, movies: int, frames: int) -> None:
 
 
 def compare_speed(
-    old: Path, new: Path, rom_path: Path, repeat: int, threshold: float
+    old: Path, new: Path, rom_path: Path, suffixes: list[str], repeat: int, threshold: float
 ) -> tuple[bool, int]:
-    """Print bench-compare's report; returns whether it marks ROMs as slower or the new build
-    fails on ROMs that the base runs, and how many ROMs it marks as measured on a busy
-    machine."""
+    """Print bench-compare's report on the ROMs with the extensions `suffixes`; returns
+    whether it marks ROMs as slower or the new build fails on ROMs that the base runs, and how
+    many ROMs it marks as measured on a busy machine."""
     stage(f"measuring the speed (bench-compare.py, {repeat} runs per build and ROM)")
     cmd = [sys.executable, str(BENCH_COMPARE), "--old", str(old), "--new", str(new)]
     cmd += ["--rom-path", str(rom_path), "--repeat", str(repeat), "--threshold", str(threshold)]
+    cmd += [arg for suffix in suffixes for arg in ("--suffix", suffix)]
     p = run(cmd + ["--quiet"])
     marked = MARKED.search(p.stdout)
     # Status 1: the new build fails where the base runs. 2: no ROM ran with both builds.
@@ -421,6 +470,19 @@ def main() -> int:
         parser.error("--frames and --repeat must be at least 1")
 
     try:
+        cores, why = reached_cores(args.base, patches)
+        suffixes = [s for core in cores for s in CORES[core][0]]
+        magics = tuple(CORES[core][1] for core in cores)
+        kept = [r for r in roms if r.suffix.lower() in suffixes]
+        kept_movies = [m for m in movies if movie_magic(m) in magics]
+        scope = f"ROMs and movies of {', '.join(cores)}: {why}"
+        left = [f"{n} {what}" for n, what in ((len(roms) - len(kept), "ROMs"),
+                                              (len(movies) - len(kept_movies), "movies")) if n]
+        if left:
+            scope += f"; {' and '.join(left)} of other cores left out"
+        if not kept:
+            raise Failure(f"no ROM of {', '.join(cores)} in {args.rom_path}")
+        roms, movies = kept, kept_movies
         # The change first: it is the one more likely not to build.
         target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
         new = keep(build(ROOT, target, "the working tree"), "ok-emu-new")
@@ -430,13 +492,14 @@ def main() -> int:
         emulation = compare_emulation(old, new, roms, movies, args.frames)
         print(f"base: {base}: {old.relative_to(ROOT)}")
         print(f"new:  the working tree: {new.relative_to(ROOT)}")
+        print(scope)
         print()
         print_emulation(emulation, len(roms), len(movies), args.frames)
         speed_regressed, busy = False, 0
         if not args.no_bench:
             print(flush=True)
             speed_regressed, busy = compare_speed(
-                old, new, args.rom_path, args.repeat, args.threshold
+                old, new, args.rom_path, suffixes, args.repeat, args.threshold
             )
     except Failure as e:
         print(f"check-regression: {e}", file=sys.stderr)
