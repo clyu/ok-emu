@@ -139,6 +139,9 @@ pub struct Ppu {
     /// The sprites on each line, as OAM places them ([`render::SpriteLines`]).
     #[serde(skip)]
     sprite_lines: Box<render::SpriteLines>,
+    /// CGRAM's palettes split for drawing BGs ([`render::PaletteCache`]).
+    #[serde(skip)]
+    palettes: Box<render::PaletteCache>,
     /// What the PPU did since the emulator was built, in builds that keep counters (kept
     /// across state loads and power cycles).
     #[cfg(any(feature = "counters", debug_assertions))]
@@ -186,6 +189,7 @@ impl Ppu {
             frame_width: WIDTH,
             frame_height: HEIGHT,
             sprite_lines: Box::default(),
+            palettes: Box::default(),
             #[cfg(any(feature = "counters", debug_assertions))]
             counters: Uncompared::default(),
         }
