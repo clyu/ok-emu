@@ -517,6 +517,12 @@ impl SysBus {
 
     /// Whatever has come due.
     fn events(&mut self) {
+        self.run_events::<true>();
+    }
+
+    /// [`SysBus::events`]; with `SYNC` false, the SA-1's periodic catching up only comes due
+    /// again, leaving the SA-1 behind ([`SysBus::skip_polling_through`]).
+    fn run_events<const SYNC: bool>(&mut self) {
         loop {
             if self.clock >= self.refresh {
                 // The S-CPU stops while the DRAM refreshes, from the moment it is due.
@@ -585,7 +591,9 @@ impl SysBus {
             }
             if self.clock >= self.sa1_sync {
                 self.sa1_sync = self.clock + sa1::SYNC_PERIOD;
-                self.sync_sa1();
+                if SYNC {
+                    self.sync_sa1();
+                }
             }
             if self.clock >= self.gsu_sync {
                 self.sync_gsu();
@@ -714,9 +722,132 @@ impl SysBus {
     /// them would have had it catch up as much later.
     pub fn skip_polling(&mut self, cycles: u64, from: u64) {
         self.clock += cycles;
-        if self.sa1.is_some() && self.sa1_caught_up > from {
+        if cycles > 0 && self.sa1.is_some() && self.sa1_caught_up > from {
             self.sync_sa1_to(self.sa1_caught_up + cycles);
         }
+    }
+
+    /// Whether the reads of `addr` by a polling loop that [`SysBus::poll_steady`] forecasts
+    /// read the same through the events that [`SysBus::skip_polling_through`] goes past: those
+    /// of the SA-1's registers and memories, and of $4210 and $4211, whose flags only the NMI's
+    /// and the timer's events change; but not $4212, whose hblank flag changes in every line.
+    pub fn poll_through_events(&self, addr: u32) -> bool {
+        let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x4210 | 0x4211);
+        system || self.sa1.is_some() && self.reaches_sa1(addr)
+    }
+
+    /// [`SysBus::skip_polling`] through events, for a loop whose reads read the same through
+    /// them ([`SysBus::poll_through_events`]) up to master cycle `steady`: the processor, as
+    /// `cpu`, has just run an iteration of `insns` instructions from master cycle `from` that
+    /// met no event and changed nothing but the clock. Of the iterations that follow it alike,
+    /// it goes past those that end before the next event, then through it if it changes
+    /// nothing that the loop sees or does, and so on: the DRAM refresh (which stops the
+    /// processor), the line drawn in a horizontal blanking without HDMA, the start of a line
+    /// other than vblank's and the frame's first one, without a match of the timer's counters,
+    /// and the SA-1's periodic catching up while it leaves the S-CPU alone
+    /// ([`SysBus::sa1_quiet_until`]). It goes through the iteration that meets one a tick at
+    /// a time, as the bus takes the cycles of its instructions ([`PollTicks`]), so that each
+    /// comes at the master cycle it would have; the SA-1 catches up once, at the end, to where
+    /// the last of its periodic events or of the loop's reads would have had it. Returns the
+    /// iterations gone past.
+    pub fn skip_polling_through(&mut self, cpu: &cpu::Cpu, insns: u8, from: u64, steady: u64) -> u64 {
+        let period = self.clock - from;
+        // Master cycles from the start of an iteration to the access by which it has the SA-1
+        // catch up, if it does: as an iteration has it catch up only at accesses, the last
+        // catch-up came from that iteration if it came after its start.
+        let caught_up = self.sa1.is_some() && self.sa1_caught_up > from;
+        let read_at = caught_up.then(|| self.sa1_caught_up - from);
+        let (sync_due, mut ticks, mut quiet) = (self.sa1_sync, None, None);
+        let (mut t, mut skipped, mut read) = (self.clock, 0, None);
+        loop {
+            let whole = (self.next_event.saturating_sub(t + 1) / period).min(steady.saturating_sub(t) / period);
+            if whole > 0 {
+                t += whole * period;
+                skipped += whole;
+                read = read_at.map(|at| t - period + at);
+            }
+            // The next iteration meets an event, and ends by `until`, a refresh included; the
+            // events of a line that starts in it come after.
+            let until = t + period + REFRESH_CYCLES;
+            if until > steady || until - t >= REFRESH_AT || !self.events_pass(until) {
+                break;
+            }
+            if self.sa1_sync <= until && *quiet.get_or_insert_with(|| self.sa1_quiet_until().unwrap_or(0)) < until {
+                break;
+            }
+            if ticks.is_none() {
+                ticks = PollTicks::of(self, cpu, insns).filter(|p| p.fits(period, read_at));
+            }
+            let Some(p) = &ticks else { break };
+            self.clock = t;
+            for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
+                self.clock += u64::from(cycles);
+                if self.clock >= self.next_event {
+                    self.run_events::<false>();
+                }
+                if p.sa1 == Some(i) {
+                    read = Some(self.clock);
+                }
+            }
+            t = self.clock;
+            skipped += 1;
+        }
+        self.clock = t;
+        // The last catching up, of the loop's reads or the periodic one, set where the SA-1 is.
+        let sync = (self.sa1_sync != sync_due).then(|| self.sa1_sync - sa1::SYNC_PERIOD);
+        if let Some(until) = read.max(sync) {
+            self.sync_sa1_to(until);
+        }
+        skipped
+    }
+
+    /// The events due up to master cycle `until` change nothing that a polling loop which
+    /// reads the same through them ([`SysBus::poll_through_events`]) sees or does, nor the time
+    /// of its accesses but for the refresh's stop, if the SA-1 is left behind: those that
+    /// [`SysBus::skip_polling_through`] goes past.
+    fn events_pass(&self, until: u64) -> bool {
+        let others = [
+            self.nmi_set,
+            self.nmi_clear,
+            self.hdma_init,
+            self.irq_match,
+            self.irq_fire,
+            self.joy_start,
+            self.joy_end,
+            self.gsu_sync,
+        ];
+        others.into_iter().all(|at| at > until)
+            && (self.hblank > until || self.hdma_active() == 0)
+            && (self.line_start + self.line_cycles > until || self.plain_line_next())
+    }
+
+    /// The next line starts as most do: neither vblank nor the frame starts with it, and the
+    /// timer's counters do not match in it.
+    fn plain_line_next(&self) -> bool {
+        let v = self.v + 1;
+        let irq = match self.io.irq_mode() {
+            0 => false,
+            2 | 3 => v == self.io.vtime,
+            _ => true,
+        };
+        v < self.timing.lines(self.interlace, self.field) && (self.vblank || v != self.vblank_line()) && !irq
+    }
+
+    /// What a read of `addr` by a polling loop that reads the same through events
+    /// ([`SysBus::poll_through_events`]) reads, with `open` on the bus before it, without its
+    /// effects; for its code, [`SysBus::peek`].
+    fn poll_peek(&self, addr: u32, open: u8) -> u8 {
+        if addr & 0x40_0000 == 0 {
+            match addr & 0xFFFF {
+                0x4210 => return (open & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION,
+                0x4211 => return (open & 0x7F) | u8::from(self.io.irq_flag) << 7,
+                _ => {}
+            }
+        }
+        if self.sa1.is_some() && self.reaches_sa1(addr) {
+            return self.sa1_cpu_peek(addr, open);
+        }
+        self.peek(addr)
     }
 
     /// What the processor's cycles change on the bus besides the clock, when they come before
@@ -1509,6 +1640,100 @@ impl cpu::Bus for SysBus {
             return Some(Interrupt::Nmi);
         }
         (self.poll_irq || self.cart_irq).then_some(Interrupt::Irq)
+    }
+}
+
+/// Ticks of the clock in an iteration of a polling loop, at most: two for each read, one for
+/// each idle cycle.
+const POLL_TICKS: usize = 48;
+
+/// An iteration of a polling loop as the bus takes its cycles, which
+/// [`SysBus::skip_polling_through`] goes through a tick at a time: the master cycles of each
+/// tick of the clock, in order (a read ticks to the moment of its access, then to its end; an
+/// idle cycle in one), and the tick after which the last access that has the SA-1 catch up
+/// comes, if one does. The iteration runs on a copy of the processor against the bus read
+/// without effects ([`SysBus::poll_peek`]), which ends as the one run did if it read the same
+/// and took the same branches, and then took its cycles.
+struct PollTicks {
+    ticks: [u8; POLL_TICKS],
+    len: usize,
+    sa1: Option<usize>,
+}
+
+impl PollTicks {
+    /// The ticks of an iteration of `insns` instructions by `cpu`, if it ends as it started,
+    /// having only read and idled.
+    fn of(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<Self> {
+        let mut probe = TickProbe {
+            bus,
+            ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sa1: None },
+            mdr: bus.mdr,
+            plain: true,
+        };
+        let mut c = cpu.clone();
+        for _ in 0..insns {
+            c.step(&mut probe);
+        }
+        (probe.plain && c == *cpu && probe.mdr == bus.mdr).then_some(probe.ticks)
+    }
+
+    /// The ticks take the `period` of the iteration run, and its access that had the SA-1
+    /// catch up came `read_at` master cycles after its start.
+    fn fits(&self, period: u64, read_at: Option<u64>) -> bool {
+        let at = |n: usize| self.ticks[..n].iter().map(|&t| u64::from(t)).sum::<u64>();
+        at(self.len) == period && self.sa1.map(|i| at(i + 1)) == read_at
+    }
+}
+
+/// The bus of [`PollTicks::of`].
+struct TickProbe<'a> {
+    bus: &'a SysBus,
+    ticks: PollTicks,
+    mdr: u8,
+    /// Nothing but reads and idle cycles, in as many ticks as fit.
+    plain: bool,
+}
+
+impl TickProbe<'_> {
+    fn tick(&mut self, cycles: u64) {
+        let p = &mut self.ticks;
+        match p.ticks.get_mut(p.len) {
+            Some(t) => {
+                *t = cycles as u8;
+                p.len += 1;
+            }
+            None => self.plain = false,
+        }
+    }
+}
+
+impl cpu::Bus for TickProbe<'_> {
+    fn read(&mut self, addr: u32) -> u8 {
+        self.tick(self.bus.speed(addr) - 4);
+        if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr) {
+            self.ticks.sa1 = self.ticks.len.checked_sub(1);
+        }
+        self.mdr = self.bus.poll_peek(addr, self.mdr);
+        self.tick(4);
+        self.mdr
+    }
+
+    fn write(&mut self, _: u32, _: u8) {
+        self.plain = false;
+    }
+
+    fn idle(&mut self) {
+        self.tick(FAST);
+    }
+
+    fn vector(&mut self, _: u32) -> u8 {
+        self.plain = false;
+        self.mdr
+    }
+
+    /// None that the loop takes: it would not have ended as it started.
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        None
     }
 }
 

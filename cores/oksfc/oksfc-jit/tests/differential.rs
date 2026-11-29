@@ -494,6 +494,75 @@ fn polling_loops_run_alike_on_both_engines() {
     assert!(jit.stats().skipped > 0);
 }
 
+/// A program that waits most of each frame in polling loops of $4210 and $4211 that the JIT
+/// goes past through the events of many lines: the NMI flag, set as vblank starts (NMI
+/// disabled), and the timer's flag, set at line 100 (I set); while HDMA runs in the first 32
+/// lines, the automatic controller read in vblank.
+fn long_polling_program() -> Cartridge {
+    const BPL: u8 = 0x10;
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1F00.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0x00, 0x1F, 0x9A]);
+    // HDMA channel 0 from the table at $00:9000 to $2132; the timer at line 100.
+    c.op(&[0x9C, 0x00, 0x43, 0xA9, 0x32, 0x8D, 0x01, 0x43, 0xA2, 0x00, 0x90, 0x8E, 0x02, 0x43]);
+    c.op(&[0x9C, 0x04, 0x43, 0xA9, 0x01, 0x8D, 0x0C, 0x42]);
+    c.op(&[0xA9, 100, 0x8D, 0x09, 0x42, 0x9C, 0x0A, 0x42]);
+    // The timer's IRQ at VTIME and the controller read on.
+    c.op(&[0xA9, 0x21, 0x8D, 0x00, 0x42]);
+    let main = c.here();
+    c.poll(&[&[0xAD, 0x10, 0x42]], BPL);
+    c.poll(&[&[0x2C, 0x11, 0x42]], BPL);
+    c.op(&[0xE6, 0x10]);
+    c.branch(0x80, main);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    // The HDMA table: 32 lines, then the end.
+    rom[0x1000..0x1003].copy_from_slice(&[0x20, 0x1F, 0x00]);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT LONG POLL  ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn polling_loops_go_past_the_events_of_lines_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = long_polling_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 12;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    assert!(interp.bus.peek(0x10) >= 10, "the program went around {} times", interp.bus.peek(0x10));
+    // An iteration run at each event of the lines would make some 3000 instructions a frame.
+    let s = jit.stats();
+    assert!(s.interpreted < 500 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
 /// A 2 MiB SA-1 cartridge with 8 KiB of BW-RAM. The S-CPU works in WRAM in a loop (compiled
 /// code) that reaches I-RAM and BW-RAM (the interpreter, which the SA-1 catches up with),
 /// interrupts the SA-1, and switches the Super MMC's bank D between blocks 0 and 1, reading
@@ -616,9 +685,9 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
 /// IRQ from the chip disabled), the high byte of a 16-bit word of I-RAM; then it waits for its
 /// NMI handler to set the high byte of another, and counts its rounds in WRAM. The SA-1 waits
 /// for the command to change, then answers each after a while (loops that count down), and
-/// waits again while the S-CPU waits for the NMI; its timer interrupts it 100 dots into every
-/// line, which it counts in I-RAM.
-fn sa1_polling_program() -> Cartridge {
+/// waits again while the S-CPU waits for the NMI; with `timer`, its timer interrupts it 100
+/// dots into every line, which it counts in I-RAM.
+fn sa1_polling_program(timer: bool) -> Cartridge {
     let cpu: &[u8] = &[
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
         0xC2, 0x10, // REP #$10
@@ -651,6 +720,7 @@ fn sa1_polling_program() -> Cartridge {
         0xAD, 0x10, 0x42, // LDA $4210
         0x68, 0x40, // PLA; RTI
     ];
+    let tmc = u8::from(timer);
     let sa1: &[u8] = &[
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
         0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
@@ -658,7 +728,7 @@ fn sa1_polling_program() -> Cartridge {
         // The timer's IRQ, 100 dots into each line.
         0xA9, 0x40, 0x8D, 0x0A, 0x22, // LDA #$40; STA $220A
         0xA9, 0x64, 0x8D, 0x12, 0x22, 0x9C, 0x13, 0x22, // LDA #100; STA $2212; STZ $2213
-        0xA9, 0x01, 0x8D, 0x10, 0x22, // LDA #$01; STA $2210
+        0xA9, tmc, 0x8D, 0x10, 0x22, // LDA #$01 (#$00 without the timer); STA $2210
         0x58, // CLI
         // loop ($C01E):
         0xAD, 0x00, 0x30, 0xCD, 0x02, 0x30, 0xF0, 0xF8, // LDA $3000; CMP $3002; BEQ loop
@@ -700,7 +770,7 @@ fn polling_loops_of_the_sa1s_memories_run_alike_on_both_engines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let cart = sa1_polling_program();
+    let cart = sa1_polling_program(true);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
     let mut jit = Jit::new(JitConfig::default()).unwrap();
@@ -730,6 +800,47 @@ fn polling_loops_of_the_sa1s_memories_run_alike_on_both_engines() {
         }
     }
     assert!(jit.stats().skipped > 0);
+}
+
+/// Without its timer, the SA-1 waits for a command as long as the S-CPU waits for its NMI,
+/// which goes past the events of the lines in between, the SA-1's periodic catching up among
+/// them, and has it catch up once.
+#[test]
+fn polling_loops_go_past_the_lines_in_which_the_sa1_waits_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = sa1_polling_program(false);
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 12;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    let rounds = jitted.bus.peek(0x7E_0010);
+    assert!(rounds >= 10, "the processors went around {rounds} times");
+    // An iteration run at each event of the lines, among them the SA-1's periodic catching up
+    // four times a line, would make some 6000 instructions a frame.
+    let s = jit.stats();
+    assert!(s.interpreted < 1000 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
 }
 
 /// A LoROM DSP-1 board of 128 KiB (DR at $30:8000, SR at $30:C000). The S-CPU, in a loop of

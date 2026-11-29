@@ -471,7 +471,10 @@ impl X64Jit {
     /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::poll_gsu`]). Each skipped iteration
     /// takes the time of the one that ran, as it meets no event (which could stop the
     /// processor) and runs the same instructions on the same registers, and has the SA-1
-    /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]).
+    /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]). A loop whose
+    /// reads read the same through the events that change nothing it sees or does, such as
+    /// the DRAM refresh or the start of a line, goes on past them
+    /// ([`oksfc_core::bus::SysBus::skip_polling_through`]).
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
@@ -504,13 +507,20 @@ impl X64Jit {
         let room = (event - 1 - now) / period;
         let db = snes.cpu.db;
         let skip = if gsu_polled(&snes.bus, &l, db) {
-            snes.bus.poll_gsu(room, period, start)
+            let skip = snes.bus.poll_gsu(room, period, start);
+            snes.bus.skip_polling(skip * period, start);
+            skip
         } else {
             let Some(steady) = steady(&snes.bus, &l, db, start) else { return Ok(()) };
-            room.min(steady.saturating_sub(now) / period)
+            if l.addrs(db).all(|addr| snes.bus.poll_through_events(addr)) {
+                snes.bus.skip_polling_through(&snes.cpu, l.insns, start, steady)
+            } else {
+                let skip = room.min(steady.saturating_sub(now) / period);
+                snes.bus.skip_polling(skip * period, start);
+                skip
+            }
         };
         if skip > 0 {
-            snes.bus.skip_polling(skip * period, start);
             self.stats.skipped += skip * u64::from(l.insns);
             after(snes, Some((key, ExitReason::Skipped)))?;
         }

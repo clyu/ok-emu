@@ -36,7 +36,10 @@
 //! up to where it catches up to or the timer next matches, and catches up at once from where
 //! it was left in such a loop ([`Poll`]). The S-CPU's own polling loops of the chip's
 //! registers and memories go by as fast while the SA-1 waits so
-//! ([`SysBus::sa1_poll_steady`]).
+//! ([`SysBus::sa1_poll_steady`]); the JIT goes past them, and those of $4210 and $4211, through
+//! the bus's events too, leaving the SA-1 behind at its periodic ones while it waits so, as it
+//! changes nothing that the S-CPU sees, and has it catch up once
+//! ([`SysBus::skip_polling_through`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
@@ -1850,6 +1853,19 @@ impl SysBus {
             Some(o) => chip.bwram[o],
             None if a >= 0x3000 => chip.iram[usize::from(a) & (IRAM_SIZE - 1)],
             None => chip.r.cpu_read_reg(a, open),
+        }
+    }
+
+    /// What the S-CPU would read at `addr` of the SA-1's, with `open` on the bus, as the SA-1
+    /// has left it: [`SysBus::sa1_read`] without catching it up, and with the byte of BW-RAM
+    /// as it is where character conversion of type 1 would convert it.
+    pub(crate) fn sa1_cpu_peek(&self, addr: u32, open: u8) -> u8 {
+        let Some(sa1) = self.sa1.as_deref() else { return open };
+        let a = addr as u16;
+        match self.sa1_place(addr) {
+            Some(o) => self.arena.region(Region::Sram)[o],
+            None if a >= 0x3000 => sa1.iram[usize::from(a) & (IRAM_SIZE - 1)],
+            None => sa1.r.cpu_read_reg(a, open),
         }
     }
 
