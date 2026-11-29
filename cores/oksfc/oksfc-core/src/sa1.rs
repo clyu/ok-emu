@@ -279,6 +279,20 @@ impl Regs {
         self.cpu_irq && self.sie & 0x80 != 0 || self.cpu_cc_irq && self.sie & 0x20 != 0
     }
 
+    /// $2300 as the S-CPU reads it (SFR), or open bus for the others.
+    fn cpu_read_reg(&self, a: u16, open: u8) -> u8 {
+        match a {
+            0x2300 => {
+                u8::from(self.cpu_irq) << 7
+                    | u8::from(self.ivsw) << 6
+                    | u8::from(self.cpu_cc_irq) << 5
+                    | u8::from(self.nvsw) << 4
+                    | self.cmeg
+            }
+            _ => open,
+        }
+    }
+
     // ------------------------------------------------------------------ the timer
 
     /// Master cycles of a line of the timer and lines of its frame: the console's lines in
@@ -837,21 +851,6 @@ impl Chip<'_> {
     }
 
     // ------------------------------------------------------------------ registers
-
-    /// $2300 as the S-CPU reads it (SFR), or open bus for the others.
-    fn cpu_read_reg(&self, a: u16, open: u8) -> u8 {
-        let r = &self.r;
-        match a {
-            0x2300 => {
-                u8::from(r.cpu_irq) << 7
-                    | u8::from(r.ivsw) << 6
-                    | u8::from(r.cpu_cc_irq) << 5
-                    | u8::from(r.nvsw) << 4
-                    | r.cmeg
-            }
-            _ => open,
-        }
-    }
 
     /// A register as the SA-1 reads it: $2301-$230D, else open bus.
     fn sa1_read_reg(&mut self, a: u16) -> u8 {
@@ -1751,8 +1750,18 @@ impl SysBus {
         if self.sa1_trace.is_some() || self.sa1_watch.is_some() || sa1.r.cc1 && self.sa1_place(addr).is_some() {
             return None;
         }
-        let quiet = sa1.quiet_until(self.arena.region(Region::Rom), self.arena.region(Region::Sram));
-        Some(quiet.unwrap_or(from))
+        Some(self.sa1_quiet_until().unwrap_or(from))
+    }
+
+    /// [`Sa1::quiet_until`], where no debugger meets the SA-1 as it catches up: up to there,
+    /// it may catch up later than at its periodic event and run as it would have, as nothing
+    /// it does reaches the S-CPU before, nor its IRQ, which only its writes request.
+    pub(crate) fn sa1_quiet_until(&self) -> Option<u64> {
+        let sa1 = self.sa1.as_deref()?;
+        if self.sa1_trace.is_some() || self.sa1_watch.is_some() {
+            return None;
+        }
+        sa1.quiet_until(self.arena.region(Region::Rom), self.arena.region(Region::Sram))
     }
 
     /// [`SysBus::catch_up_sa1`] between two steps of the S-CPU, for a debugger with breakpoints
@@ -1840,7 +1849,7 @@ impl SysBus {
             Some(o) if chip.r.cc1 => chip.cc1_read(o),
             Some(o) => chip.bwram[o],
             None if a >= 0x3000 => chip.iram[usize::from(a) & (IRAM_SIZE - 1)],
-            None => chip.cpu_read_reg(a, open),
+            None => chip.r.cpu_read_reg(a, open),
         }
     }
 
