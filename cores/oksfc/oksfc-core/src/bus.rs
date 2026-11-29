@@ -155,6 +155,11 @@ pub struct SysBus {
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
     pub(crate) sa1_caught_up: u64,
+    /// [`SysBus::sa1_quiet_until`] (0 for none) as the SA-1 and what it sees are now, if known:
+    /// its catching up finds it, and anything else that may change it (a write of the S-CPU to
+    /// the chip, character conversion of type 1, a debugger, a reset, a state loaded) forgets
+    /// it ([`SysBus::sa1_quiet_now`]).
+    pub(crate) sa1_quiet: Option<u64>,
     /// Counts the times that the pages of ROM were mapped otherwise as the game runs (by the
     /// SA-1's Super MMC, the SPC7110's banks or the S-DD1's): code compiled from them before is
     /// stale.
@@ -232,6 +237,7 @@ impl SysBus {
             rom_patches: Vec::new(),
             sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
             sa1_caught_up: 0,
+            sa1_quiet: None,
             sa1,
             sa1_trace: None,
             sa1_watch: None,
@@ -289,6 +295,7 @@ impl SysBus {
             cart_irq: _,
             sa1_sync: _,
             sa1_caught_up: _,
+            sa1_quiet: _,
             // As are the DSP-1's ([`SysBus::upd77c25_state`]), the SPC7110's
             // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]) and the GSU's
             // ([`SysBus::gsu_state`]).
@@ -390,7 +397,7 @@ impl SysBus {
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
         (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
-        (self.sa1_caught_up, self.gsu_caught_up) = (0, 0);
+        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up) = (0, None, 0);
         [
             self.refresh,
             self.nmi_set,
@@ -517,12 +524,6 @@ impl SysBus {
 
     /// Whatever has come due.
     fn events(&mut self) {
-        self.run_events::<true>();
-    }
-
-    /// [`SysBus::events`]; with `SYNC` false, the SA-1's periodic catching up only comes due
-    /// again, leaving the SA-1 behind ([`SysBus::skip_polling_through`]).
-    fn run_events<const SYNC: bool>(&mut self) {
         loop {
             if self.clock >= self.refresh {
                 // The S-CPU stops while the DRAM refreshes, from the moment it is due.
@@ -591,7 +592,8 @@ impl SysBus {
             }
             if self.clock >= self.sa1_sync {
                 self.sa1_sync = self.clock + sa1::SYNC_PERIOD;
-                if SYNC {
+                // While it leaves the S-CPU alone, the SA-1 may stay behind.
+                if self.clock >= self.sa1_quiet_now() {
                     self.sync_sa1();
                 }
             }
@@ -719,11 +721,17 @@ impl SysBus {
     /// Go past `cycles` master cycles of iterations of a polling loop like the one that has
     /// just run from master cycle `from`, whose reads [`SysBus::poll_steady`] forecast: where
     /// that one had the SA-1 catch up, which a read does some cycles after `from`, the last of
-    /// them would have had it catch up as much later.
+    /// them would have had it catch up as much later, or count as caught up there while it
+    /// leaves the S-CPU alone ([`SysBus::sa1_read`]), up to where `poll_steady` keeps them.
     pub fn skip_polling(&mut self, cycles: u64, from: u64) {
         self.clock += cycles;
         if cycles > 0 && self.sa1.is_some() && self.sa1_caught_up > from {
-            self.sync_sa1_to(self.sa1_caught_up + cycles);
+            let last = self.sa1_caught_up + cycles;
+            if last < self.sa1_quiet_now() {
+                self.sa1_caught_up = last;
+            } else {
+                self.sync_sa1_to(last);
+            }
         }
     }
 
@@ -745,11 +753,11 @@ impl SysBus {
     /// processor), the line drawn in a horizontal blanking without HDMA, the start of a line
     /// other than vblank's and the frame's first one, without a match of the timer's counters,
     /// and the SA-1's periodic catching up while it leaves the S-CPU alone
-    /// ([`SysBus::sa1_quiet_until`]). It goes through the iteration that meets one a tick at
-    /// a time, as the bus takes the cycles of its instructions ([`PollTicks`]), so that each
-    /// comes at the master cycle it would have; the SA-1 catches up once, at the end, to where
-    /// the last of its periodic events or of the loop's reads would have had it. Returns the
-    /// iterations gone past.
+    /// ([`SysBus::sa1_quiet_until`]), which leaves it behind. It goes through the iteration
+    /// that meets one a tick at a time, as the bus takes the cycles of its instructions
+    /// ([`PollTicks`]), so that each comes at the master cycle it would have. Up to `steady`,
+    /// the loop's reads of the SA-1's memories and registers leave it behind too, counting as
+    /// catching it up ([`SysBus::sa1_read`]). Returns the iterations gone past.
     pub fn skip_polling_through(&mut self, cpu: &cpu::Cpu, insns: u8, from: u64, steady: u64) -> u64 {
         let period = self.clock - from;
         // Master cycles from the start of an iteration to the access by which it has the SA-1
@@ -757,7 +765,7 @@ impl SysBus {
         // catch-up came from that iteration if it came after its start.
         let caught_up = self.sa1.is_some() && self.sa1_caught_up > from;
         let read_at = caught_up.then(|| self.sa1_caught_up - from);
-        let (sync_due, mut ticks, mut quiet) = (self.sa1_sync, None, None);
+        let (mut ticks, mut quiet) = (None, None);
         let (mut t, mut skipped, mut read) = (self.clock, 0, None);
         loop {
             let whole = (self.next_event.saturating_sub(t + 1) / period).min(steady.saturating_sub(t) / period);
@@ -772,7 +780,7 @@ impl SysBus {
             if until > steady || until - t >= REFRESH_AT || !self.events_pass(until) {
                 break;
             }
-            if self.sa1_sync <= until && *quiet.get_or_insert_with(|| self.sa1_quiet_until().unwrap_or(0)) < until {
+            if self.sa1_sync <= until && *quiet.get_or_insert_with(|| self.sa1_quiet_now()) < until {
                 break;
             }
             if ticks.is_none() {
@@ -783,7 +791,7 @@ impl SysBus {
             for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
                 self.clock += u64::from(cycles);
                 if self.clock >= self.next_event {
-                    self.run_events::<false>();
+                    self.events();
                 }
                 if p.sa1 == Some(i) {
                     read = Some(self.clock);
@@ -793,10 +801,8 @@ impl SysBus {
             skipped += 1;
         }
         self.clock = t;
-        // The last catching up, of the loop's reads or the periodic one, set where the SA-1 is.
-        let sync = (self.sa1_sync != sync_due).then(|| self.sa1_sync - sa1::SYNC_PERIOD);
-        if let Some(until) = read.max(sync) {
-            self.sync_sa1_to(until);
+        if let Some(read) = read {
+            self.sa1_caught_up = read;
         }
         skipped
     }

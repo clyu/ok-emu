@@ -325,6 +325,47 @@ fn the_sa1_timer_interrupts_every_line() {
     assert!(u64::from(more).abs_diff(lines) <= 1, "{more} interrupts in {lines} lines");
 }
 
+/// While the SA-1 waits for a byte of I-RAM, the S-CPU's reads of the chip and the periodic
+/// events leave it behind, as it would do nothing else until then; the S-CPU's write of that
+/// byte has it catch up, and the S-CPU reads its answer.
+#[test]
+fn a_waiting_sa1_stays_behind_until_the_s_cpu_writes_what_it_waits_for() {
+    let sa1: Vec<u8> = [
+        SA1_NATIVE,
+        &[
+            0xAD, 0x00, 0x30, // wait: LDA $3000
+            0xF0, 0xFB, // BEQ wait
+            0x1A, // INC A
+            0x8D, 0x01, 0x30, // STA $3001
+            0xDB, // STP
+        ],
+    ]
+    .concat();
+    let mut snes = console(&Code {
+        cpu: &[
+            0xA2, 0x00, 0x00, // LDX #$0000
+            0xAD, 0x02, 0x30, // read: LDA $3002
+            0xCA, // DEX
+            0xD0, 0xFA, // BNE read (65536 reads, some 12 frames)
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x00, 0x30, // STA $3000
+            0xAD, 0x01, 0x30, // answer: LDA $3001
+            0xF0, 0xFB, // BEQ answer
+            0x8D, 0x00, 0x00, // STA $0000
+            0x80, 0xFE, // BRA *
+        ],
+        sa1: &sa1,
+        ..Code::default()
+    });
+    run(&mut snes, 4);
+    let behind = snes.bus.clock - snes.bus.sa1.as_ref().unwrap().r.clock;
+    assert!(behind > 1_000_000, "the SA-1 left {behind} master cycles behind");
+    assert_eq!(iram(&snes, 1), 0);
+    run(&mut snes, 14);
+    assert_eq!(snes.bus.peek(0x7E_0000), 2, "the S-CPU read the answer");
+    assert!(snes.bus.sa1.as_ref().unwrap().cpu.stopped);
+}
+
 /// A save state keeps the SA-1 in the middle of its work: going back to it and running on
 /// does as running on did.
 #[test]
