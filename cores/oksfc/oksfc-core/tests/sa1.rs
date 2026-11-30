@@ -366,6 +366,87 @@ fn a_waiting_sa1_stays_behind_until_the_s_cpu_writes_what_it_waits_for() {
     assert!(snes.bus.sa1.as_ref().unwrap().cpu.stopped);
 }
 
+/// While the SA-1 waits for a byte of I-RAM, its timer matches on every line, and its handler
+/// requests an IRQ of the S-CPU on every fourth; the S-CPU wakes it now and then by writing
+/// that byte, and it requests another. Caught up at once across a match, it takes the timer's
+/// IRQ where it would have running an instruction at a time, as a traced SA-1 does: its IRQs
+/// reach the S-CPU, which never reads the chip, at the same moments.
+#[test]
+fn a_waiting_sa1_takes_its_timer_s_irqs_as_a_traced_one_does() {
+    let sa1: Vec<u8> = [
+        SA1_NATIVE,
+        &[
+            0xA9, 100, // LDA #100
+            0x8D, 0x12, 0x22, // STA $2212
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x10, 0x22, // STA $2210: the H timer
+            0xA9, 0x40, // LDA #$40
+            0x8D, 0x0A, 0x22, // STA $220A: its IRQ
+            0x58, // CLI
+            0xAD, 0x00, 0x30, // wait: LDA $3000
+            0xF0, 0xFB, // BEQ wait
+            0x9C, 0x00, 0x30, // STZ $3000
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x09, 0x22, // STA $2209: IRQ to the S-CPU
+            0x80, 0xF1, // BRA wait
+        ],
+    ]
+    .concat();
+    let code = Code {
+        cpu: &[
+            0x64, 0x04, 0x64, 0x06, 0x64, 0x07, // STZ $04; STZ $06; STZ $07
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x01, 0x22, // STA $2201: the SA-1's IRQs reach the S-CPU
+            0x58, // CLI
+            0xE6, 0x00, // loop: INC $00
+            0xD0, 0xFC, // BNE loop
+            0xA9, 0x01, // LDA #$01
+            0x8D, 0x00, 0x30, // STA $3000: wake the SA-1
+            0x80, 0xF5, // BRA loop
+        ],
+        irq: &[
+            0x48, // PHA
+            0xA5, 0x00, // LDA $00
+            0x18, // CLC
+            0x65, 0x04, // ADC $04
+            0x85, 0x04, // STA $04: the sum of the counts at which the IRQs came
+            0xC2, 0x20, // REP #$20
+            0xE6, 0x06, // INC $06: the IRQs
+            0xE2, 0x20, // SEP #$20
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x02, 0x22, // STA $2202: clear the request
+            0x68, // PLA
+            0x40, // RTI
+        ],
+        sa1: &sa1,
+        sa1_irq: &[
+            0x48, // PHA
+            0xEE, 0x00, 0x03, // INC $0300
+            0xAD, 0x00, 0x03, // LDA $0300
+            0x29, 0x03, // AND #$03
+            0xD0, 0x05, // BNE clear
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x09, 0x22, // STA $2209: IRQ to the S-CPU, every fourth line
+            0xA9, 0x40, // clear: LDA #$40
+            0x8D, 0x0B, 0x22, // STA $220B
+            0x68, // PLA
+            0x40, // RTI
+        ],
+        ..Code::default()
+    };
+    let (mut plain, mut traced) = (console(&code), console(&code));
+    traced.bus.sa1_trace = Some(Vec::new());
+    let seen = |snes: &Snes| (snes.bus.clock, [0, 4, 6, 7].map(|a| snes.bus.peek(0x7E_0000 + a)));
+    for frame in 0..8 {
+        plain.run_frame();
+        traced.run_frame();
+        traced.bus.sa1_trace.as_mut().unwrap().clear();
+        assert_eq!(seen(&plain), seen(&traced), "frame {frame}: the clock, and the S-CPU's count, sum and IRQs");
+    }
+    let irqs = u16::from_le_bytes([plain.bus.peek(0x7E_0006), plain.bus.peek(0x7E_0007)]);
+    assert!(irqs > 8 * 60, "{irqs} IRQs");
+}
+
 /// A save state keeps the SA-1 in the middle of its work: going back to it and running on
 /// does as running on did.
 #[test]

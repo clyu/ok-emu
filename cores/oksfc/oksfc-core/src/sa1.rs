@@ -1736,7 +1736,8 @@ impl Poll {
             // `target`: where the loop of `Sa1::run_until` would have stopped.
             let room = target.saturating_sub(r.clock).min(r.timer_next.saturating_sub(r.clock + 1));
             let skip = room / l.period;
-            if skip == 0 {
+            // One that the timer requested as it matched within the jump comes first.
+            if skip == 0 || !r.calm() {
                 return;
             }
             // No interrupt is requested: the processor polled them at the end of the jump, and
