@@ -2053,7 +2053,7 @@ impl SysBus {
 
     /// Whether the S-CPU's access to `addr` goes to the chip's registers, I-RAM or BW-RAM,
     /// having the SA-1 catch up.
-    pub(crate) fn reaches_sa1(&self, addr: u32) -> bool {
+    pub fn reaches_sa1(&self, addr: u32) -> bool {
         let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x2200..=0x23FF | 0x3000..=0x37FF);
         system || self.sa1_place(addr).is_some()
     }

@@ -327,14 +327,17 @@ impl X64Jit {
         for insn in &block.insns {
             add(insn.pc, insn.d.len);
         }
-        // A polling loop of registers whose reads the bus forecasts runs in `poll`; in RAM,
-        // only one that waits for the GSU (Star Fox's runs from WRAM while the GSU has ROM)
-        // or for the SA-1 to change SFR (Kirby Super Deluxe's, while the SA-1 works): others
-        // there ran as fast compiled.
+        // A polling loop of registers whose reads the bus forecasts runs in `poll`. In RAM,
+        // of those that read the SA-1's registers or memories, only one that waits for it to
+        // change SFR (Kirby Super Deluxe's, while the SA-1 works): others there ran as fast
+        // compiled. One that waits for the GSU (Star Fox's, from WRAM while the GSU has ROM)
+        // or reads $4210-$4212 (Super Mario RPG's, from WRAM) runs there too, which goes
+        // past its iterations faster than compiled code.
         let (db, a) = (snes.cpu.db, snes.cpu.a);
         let taken = |l: &PollLoop| {
             if block.check.is_some() {
-                gsu_polled(bus, l, db, a) || sa1_polled(bus, l, db)
+                let sa1 = bus.sa1.is_some() && l.addrs(db).any(|addr| bus.reaches_sa1(addr));
+                if sa1 { sa1_polled(bus, l, db) } else { forecast(bus, l, db, a, bus.clock) }
             } else {
                 forecast(bus, l, db, a, bus.clock)
             }
