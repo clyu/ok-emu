@@ -84,8 +84,23 @@ fn registers(c: &Cpu) -> String {
 
 /// What differs between `a` and `b` in what compiled code changes: the processor, the clock,
 /// the open bus (if `open_bus`) and the RAM; `None` if nothing.
+///
+/// Where the polling loop of the S-CPU that it goes past reads SFR, the JIT has the SA-1 run
+/// ahead of the interpreter's ([`oksfc_core::bus::SysBus::sa1_polled`]), by instructions that
+/// the S-CPU's next read of SFR has the interpreter's run: if `b`'s is ahead of `a`'s, it is
+/// compared with `a`'s run as far, and BW-RAM with what that leaves.
 fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
     let mut out = Vec::new();
+    let mut sram = None;
+    let ahead = match (a.bus.sa1.as_deref(), b.bus.sa1.as_deref()) {
+        (Some(x), Some(y)) if y.r.clock > x.r.clock => {
+            let (mut x, mut bwram) = (x.clone(), a.bus.arena.region(Region::Sram).to_vec());
+            x.run_until(y.r.clock, a.bus.arena.region(Region::Rom), &mut bwram);
+            sram = Some(bwram);
+            Some(x)
+        }
+        _ => None,
+    };
     if a.cpu != b.cpu {
         out.push(format!("registers: {} vs {}", registers(&a.cpu), registers(&b.cpu)));
         if (a.cpu.e, a.cpu.waiting, a.cpu.stopped, a.cpu.pending)
@@ -100,7 +115,7 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
     if open_bus && a.bus.mdr != b.bus.mdr {
         out.push(format!("open bus: ${:02X} vs ${:02X}", a.bus.mdr, b.bus.mdr));
     }
-    if let (Some(x), Some(y)) = (a.bus.sa1.as_deref(), b.bus.sa1.as_deref())
+    if let (Some(x), Some(y)) = (ahead.as_ref().or(a.bus.sa1.as_deref()), b.bus.sa1.as_deref())
         && x != y
     {
         let (p, q) = (&x.cpu, &y.cpu);
@@ -166,7 +181,8 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
         out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));
     }
     for (region, name, bank) in [(Region::Wram, "WRAM", 0x7E_0000), (Region::Sram, "SRAM", 0)] {
-        let (x, y) = (a.bus.arena.region(region), b.bus.arena.region(region));
+        let x = sram.as_deref().filter(|_| region == Region::Sram).unwrap_or(a.bus.arena.region(region));
+        let y = b.bus.arena.region(region);
         if x == y {
             continue;
         }

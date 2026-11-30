@@ -486,13 +486,15 @@ const MAX_POLL_INSNS: usize = 4;
 /// instructions that use only the registers and immediate operands, and a conditional branch
 /// back to the read. Programs wait this way for the NMI flag ($4210), for vblank, hblank or the
 /// automatic controller read to start or end ($4212), some of them for most of a frame, and
-/// for the Super FX's GSU to stop ($3030), often from WRAM while the GSU has ROM. A loop in
-/// RAM is one as long as its bytes ([`Block::check`]) stay the same.
+/// for the Super FX's GSU to stop ($3030), often from WRAM while the GSU has ROM, or for the
+/// SA-1 to change SFR ($2300). A loop in RAM is one as long as its bytes ([`Block::check`])
+/// stay the same.
 ///
 /// Once an iteration has left the processor as it was, the next ones do the same as long as
 /// the bits read that they use stay the same and reading them changes nothing: the dispatcher
 /// runs such an iteration, then skips those that follow it as far as the bus can tell for each
-/// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::poll_gsu`]).
+/// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::poll_gsu`],
+/// [`oksfc_core::bus::SysBus::sa1_polled`]).
 /// Compiled, the loop would leave every read to the interpreter.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
     let (first, rest) = block.insns.split_first()?;

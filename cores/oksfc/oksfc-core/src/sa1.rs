@@ -43,6 +43,13 @@
 //! the bus's events too, leaving the SA-1 behind as the interpreter does
 //! ([`SysBus::skip_polling_through`]).
 //!
+//! Others have the S-CPU wait for the SA-1 in a loop that reads only SFR, as the SA-1 works.
+//! Going past such a loop, the JIT has the SA-1 run ahead of the S-CPU ([`SysBus::sa1_ahead`])
+//! up to an instruction that would change what the S-CPU sees of the chip, or bring the SA-1
+//! back to the head of a polling loop of its own ([`Sa1::run_ahead`]): until there, SFR stays
+//! as the S-CPU reads it, and the reads that the interpreter's S-CPU makes meanwhile have its
+//! SA-1 run the same instructions, as far as that or less, the next one leaving both alike.
+//!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
 //! not counted.
@@ -531,7 +538,30 @@ impl Sa1 {
     /// Run the SA-1 until its clock reaches master cycle `target`, in whole instructions; then
     /// [`Sa1::quiet_until`], if it found that on the way.
     pub fn run_until(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
+        self.run::<false>(target, rom, bwram)
+    }
+
+    /// [`Sa1::run_until`] ahead of the S-CPU, which only reads SFR meanwhile: it stops before
+    /// an instruction that would change what the S-CPU sees of the chip ([`shown`]), and
+    /// before one that would bring the processor back to the head of its polling loop, from
+    /// where [`Poll::looped`] goes on as far as the catching up that runs it asks. The master
+    /// cycle it has run to: up to there, a catching up leaves it as it is, as catching up there
+    /// would have, and as no catching up between its last and there could have told. `None`
+    /// for an SA-1 parked in its polling loop ([`Poll::parked`]), which goes on likewise.
+    pub fn run_ahead(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
+        if self.poll.parked(&self.cpu, &self.r).is_some() {
+            return None;
+        }
+        self.run::<true>(target, rom, bwram);
+        Some(self.r.clock)
+    }
+
+    /// [`Sa1::run_until`], or with `AHEAD`, [`Sa1::run_ahead`]: each step is undone where it
+    /// should not have run, the polling loop's head being where an iteration of the loop
+    /// [`Poll::mark`] starts (which leaves it unparked, and so [`Poll::on_cycle`] unset).
+    fn run<const AHEAD: bool>(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
         let Sa1 { cpu, r, iram, rom_map, poll } = self;
+        let mut undo = Undo::default();
         let mut chip = Chip { r, iram, rom_map, rom, bwram };
         let parked = poll.parked(cpu, chip.r).map(|(_, step)| step);
         if let Some(step) = parked
@@ -558,12 +588,30 @@ impl Sa1 {
                 chip.idle_until(target.min(chip.r.timer_next));
                 continue;
             }
+            let before = AHEAD.then(|| Before::of(cpu, chip.r));
             if poll.rec.is_some() {
-                poll.record_step(cpu, &mut chip, target);
+                let stop = poll.record_step(cpu, &mut chip, target, AHEAD.then_some(&mut undo));
+                if let Some(b) = &before {
+                    if stop {
+                        undo.undo(cpu, &mut chip, b);
+                        break;
+                    }
+                    undo.keep();
+                }
                 continue;
             }
             let pc = cpu.pc24();
-            cpu.step(&mut chip);
+            if let Some(b) = &before {
+                cpu.step(&mut Ahead { chip: &mut chip, undo: &mut undo });
+                let head = cpu.pc24() <= pc && poll.mark.as_ref().is_some_and(|l| l.steps[0].is(cpu, chip.r));
+                if head || undo.blocked {
+                    undo.undo(cpu, &mut chip, b);
+                    break;
+                }
+                undo.keep();
+            } else {
+                cpu.step(&mut chip);
+            }
             if chip.r.clock >= chip.r.timer_next {
                 chip.timer_matched();
                 poll.on_cycle = false;
@@ -786,6 +834,98 @@ struct Chip<'a> {
     rom_map: &'a [u32; CHUNKS],
     rom: &'a [u8],
     bwram: &'a mut [u8],
+}
+
+/// The registers' writes by the SA-1 that change what the S-CPU sees of the chip: SCNT
+/// ($2209), with the flags and the message of SFR and the S-CPU's IRQ; CDMA ($2231), which
+/// ends character conversion of type 1, by which the S-CPU reads BW-RAM; DDA ($2235-$2237),
+/// which starts it, flagging it in SFR, or starts normal DMA. (The others leave alone what
+/// the S-CPU sees, but for SNV and SIV, its vectors, which it fetches only once the SA-1
+/// has caught up again.)
+fn shown(a: u16) -> bool {
+    matches!(a, 0x2209 | 0x2231 | 0x2235..=0x2237)
+}
+
+/// What a step of the SA-1 run ahead of the S-CPU has changed, besides its processor and what
+/// [`Before`] keeps, to undo it ([`Sa1::run_ahead`]): the registers as its first access to
+/// one found them, the bytes of memory it wrote (four at most: an interrupt's), and whether it
+/// came to a write that [`shown`] names, which it left out ([`Ahead`]).
+#[derive(Debug, Default)]
+struct Undo {
+    regs: Option<Regs>,
+    /// Of I-RAM or else BW-RAM, by offset, with the value before, in the order written.
+    written: [(bool, usize, u8); 4],
+    len: usize,
+    blocked: bool,
+}
+
+/// The processor and the registers that a step changes other than by its accesses to them:
+/// the clock, the byte on the bus, and an NMI that the processor polls ([`Chip::interrupt`]).
+struct Before {
+    cpu: Cpu,
+    clock: u64,
+    mdr: u8,
+    nmi_due: bool,
+}
+
+impl Before {
+    fn of(cpu: &Cpu, r: &Regs) -> Self {
+        Self { cpu: cpu.clone(), clock: r.clock, mdr: r.mdr, nmi_due: r.nmi_due }
+    }
+}
+
+impl Undo {
+    /// The step reads `addr` of `chip`: keep the registers as they were if it is one of them
+    /// ([`Place::Register`]).
+    #[inline(always)]
+    fn reading(&mut self, chip: &Chip, addr: u32) {
+        if addr & 0x40_0000 == 0 && addr & 0xFE00 == 0x2200 {
+            self.regs.get_or_insert_with(|| chip.r.clone());
+        }
+    }
+
+    /// The step writes `addr` of `chip`: keep what it changes, the registers as they were or
+    /// the byte of memory; false, leaving it unwritten, for a register that [`shown`] names.
+    fn writing(&mut self, chip: &Chip, addr: u32) -> bool {
+        let offset = match place(chip.r, addr) {
+            Place::Rom | Place::Open => None,
+            Place::Register => {
+                self.regs.get_or_insert_with(|| chip.r.clone());
+                self.blocked |= shown(addr as u16);
+                return !self.blocked;
+            }
+            Place::Iram(o) => Some((true, o, chip.iram[o])),
+            Place::Bwram(o) => bw_offset(chip.bwram, o).map(|o| (false, o, chip.bwram[o])),
+            Place::Bitmap(dot) => bitmap_byte(chip.r, chip.bwram, dot).map(|(o, ..)| (false, o, chip.bwram[o])),
+        };
+        if let Some(w) = offset {
+            self.written[self.len] = w;
+            self.len += 1;
+        }
+        true
+    }
+
+    /// The step stays.
+    fn keep(&mut self) {
+        (self.regs, self.len) = (None, 0);
+    }
+
+    /// Undo the step in `chip` from `before`, with the processor `cpu`.
+    fn undo(&mut self, cpu: &mut Cpu, chip: &mut Chip, before: &Before) {
+        if let Some(r) = self.regs.take() {
+            *chip.r = r;
+        }
+        for &(iram, o, v) in self.written[..self.len].iter().rev() {
+            if iram {
+                chip.iram[o] = v;
+            } else {
+                chip.bwram[o] = v;
+            }
+        }
+        (self.len, self.blocked) = (0, false);
+        cpu.clone_from(&before.cpu);
+        (chip.r.clock, chip.r.mdr, chip.r.nmi_due) = (before.clock, before.mdr, before.nmi_due);
+    }
 }
 
 impl Chip<'_> {
@@ -1315,6 +1455,43 @@ impl cpu::Bus for Watched<'_, '_> {
     }
 }
 
+/// The SA-1's bus while it runs ahead of the S-CPU ([`Sa1::run_ahead`]), which keeps in `undo`
+/// what a step changes: a bus of its own, so that the loop of [`Sa1::run_until`] stays as it
+/// is otherwise. A write that [`shown`] names is left out, and so are the step's writes of the
+/// registers after it: the step is undone.
+struct Ahead<'c, 'a> {
+    chip: &'c mut Chip<'a>,
+    undo: &'c mut Undo,
+}
+
+impl cpu::Bus for Ahead<'_, '_> {
+    #[inline(always)]
+    fn read(&mut self, addr: u32) -> u8 {
+        self.undo.reading(self.chip, addr);
+        self.chip.read(addr)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, addr: u32, value: u8) {
+        if self.undo.writing(self.chip, addr) {
+            self.chip.write(addr, value);
+        }
+    }
+
+    #[inline(always)]
+    fn idle(&mut self) {
+        self.chip.idle();
+    }
+
+    fn vector(&mut self, addr: u32) -> u8 {
+        self.chip.vector(addr)
+    }
+
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        self.chip.interrupt()
+    }
+}
+
 // ---------------------------------------------------------------------- the S-CPU's side
 
 /// A step of the S-CPU run for [`SysBus::earliest_sa1_sync`]: it reads memory without effects
@@ -1618,13 +1795,22 @@ impl Poll {
 
     /// Run an instruction, as the loop of [`Sa1::run_until`] does, recording it; at the end of
     /// an iteration that makes a polling loop, keep it and go past the iterations that follow.
-    fn record_step(&mut self, cpu: &mut Cpu, chip: &mut Chip, target: u64) {
-        let Some(rec) = self.rec.as_mut() else { return };
+    /// Running `ahead` ([`Sa1::run_ahead`]), keeping there what the step changes, it leaves
+    /// the recording as it was where the step came to a write that [`shown`] names or ended
+    /// such an iteration, which it returns, for the step to be undone.
+    fn record_step(&mut self, cpu: &mut Cpu, chip: &mut Chip, target: u64, mut ahead: Option<&mut Undo>) -> bool {
+        let Some(rec) = self.rec.as_mut() else { return false };
         if *cpu != rec.cpu || chip.r.clock != rec.clock {
             self.drop_recording(self.retry);
-            return;
+            return false;
         }
-        cpu.step(&mut Probe { chip, rec });
+        // The step only adds to the bytes read, and was pure before it.
+        let reads = rec.reads.len;
+        cpu.step(&mut Probe { chip, rec, undo: ahead.as_deref_mut() });
+        if ahead.as_ref().is_some_and(|u| u.blocked) {
+            (rec.reads.len, rec.pure) = (reads, true);
+            return true;
+        }
         if chip.r.clock >= chip.r.timer_next {
             chip.timer_matched();
             rec.pure = false;
@@ -1632,22 +1818,27 @@ impl Poll {
         }
         if !rec.pure || cpu.waiting || cpu.stopped || rec.steps.len() == POLL_INSNS {
             self.drop_recording(POLL_RETRY);
-            return;
+            return false;
         }
         if cpu.pc24() != rec.steps[0].cpu.pc24() {
             (rec.cpu, rec.clock) = (cpu.clone(), chip.r.clock);
             rec.steps.push(Step { at: chip.r.clock - rec.start, cpu: cpu.clone(), mdr: chip.r.mdr });
-            return;
+            return false;
         }
         if !rec.steps[0].is(cpu, chip.r) {
             self.drop_recording(POLL_RETRY);
-            return;
+            return false;
         }
-        let Some(rec) = self.rec.take() else { return };
+        if ahead.is_some() {
+            rec.reads.len = reads;
+            return true;
+        }
+        let Some(rec) = self.rec.take() else { return false };
         let period = chip.r.clock - rec.start;
         let old = self.mark.replace(Loop::new(rec.steps, period, &rec.reads));
         self.spare = old.map(|l| l.steps).unwrap_or_default();
         self.looped(cpu, chip, target);
+        false
     }
 
     /// End the recording, letting `retry` jumps back go by before the next.
@@ -1671,10 +1862,12 @@ impl Poll {
     }
 }
 
-/// The SA-1's bus while an iteration is recorded ([`Poll`]).
+/// The SA-1's bus while an iteration is recorded ([`Poll`]), running ahead of the S-CPU with
+/// `undo` (as [`Ahead`] does).
 struct Probe<'c, 'a> {
     chip: &'c mut Chip<'a>,
     rec: &'c mut Recording,
+    undo: Option<&'c mut Undo>,
 }
 
 impl cpu::Bus for Probe<'_, '_> {
@@ -1687,12 +1880,17 @@ impl cpu::Bus for Probe<'_, '_> {
             // Open bus is the byte before, which the registers and the bytes read so far set.
             self.rec.pure &= self.rec.reads.note(addr, v);
         }
+        if let Some(u) = self.undo.as_deref_mut() {
+            u.reading(chip, addr);
+        }
         chip.read(addr)
     }
 
     fn write(&mut self, addr: u32, value: u8) {
         self.rec.pure = false;
-        self.chip.write(addr, value);
+        if self.undo.as_deref_mut().is_none_or(|u| u.writing(self.chip, addr)) {
+            self.chip.write(addr, value);
+        }
     }
 
     fn idle(&mut self) {
@@ -1791,6 +1989,40 @@ impl SysBus {
         let quiet = self.sa1_quiet.unwrap_or_else(|| self.sa1_quiet_until().unwrap_or(0));
         self.sa1_quiet = Some(quiet);
         quiet
+    }
+
+    /// Whether a polling loop's reads of `addr` are of SFR ($2300; the high byte of a 16-bit
+    /// read, $2301, is open bus), which the SA-1, running ahead of the S-CPU, tells for as long
+    /// as the loop runs ([`SysBus::sa1_ahead`]). Not where a debugger meets either processor.
+    pub fn sa1_polled(&self, addr: u32) -> bool {
+        self.sa1.is_some()
+            && self.watch.is_none()
+            && self.sa1_trace.is_none()
+            && self.sa1_watch.is_none()
+            && addr & 0x40_0000 == 0
+            && addr & 0xFFFF == 0x2300
+    }
+
+    /// Run the SA-1 ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
+    /// but run a polling loop of SFR ([`SysBus::sa1_polled`]), as far as nothing it does
+    /// reaches the S-CPU ([`Sa1::run_ahead`]): the master cycle up to which the S-CPU's reads
+    /// read SFR as it is now and leave the SA-1 where it is, as they would have had it catch
+    /// up to. What it ran instead of catching up then makes no difference but where its last
+    /// catching up left it, which the S-CPU's next access past there has it go on from.
+    pub(crate) fn sa1_ahead(&mut self, to: u64) -> u64 {
+        let Some(sa1) = self.sa1.as_deref_mut() else { return u64::MAX };
+        if sa1.r.clock >= to {
+            return sa1.r.clock;
+        }
+        let (rom, bwram) = self.arena.rom_and_sram();
+        match sa1.run_ahead(to, rom, bwram) {
+            Some(at) => {
+                // Not parked: it is not quiet.
+                self.sa1_quiet = Some(0);
+                at
+            }
+            None => sa1.r.clock,
+        }
     }
 
     /// [`SysBus::catch_up_sa1`] between two steps of the S-CPU, for a debugger with breakpoints
@@ -2296,6 +2528,82 @@ mod tests {
         b.sa1.run_until(b.sa1.r.clock + 1, &b.rom, &mut b.bwram);
         assert_eq!((b.sa1.cpu.pending, b.sa1.r.nmi_due), (Some(Interrupt::Nmi), false));
         assert_eq!(quiet(&b), None, "an NMI to take");
+    }
+
+    /// A program that works for the S-CPU: it clears $3006 and counts $3004 down from 8,
+    /// writing each count to MA ($2251), waits in a loop for $3006 to be set by its handler of
+    /// the timer, which interrupts it on every line, then counts its message in $3005, shows it
+    /// in SFR (SCNT), and waits for the S-CPU to set $3000, which it clears to start again.
+    fn working_board() -> Board {
+        let mut rom = vec![0xEA; 0x1010];
+        #[rustfmt::skip]
+        let code = [
+            0x18, 0xFB, 0x58, // CLC, XCE, CLI
+            0x9C, 0x06, 0x30, 0xA9, 0x08, 0x8D, 0x04, 0x30, // STZ $3006; LDA #8, STA $3004
+            0xAD, 0x04, 0x30, 0x8D, 0x51, 0x22, 0xCE, 0x04, 0x30, 0xD0, 0xF5, // LDA, STA $2251, DEC, BNE
+            0xAD, 0x06, 0x30, 0xF0, 0xFB, // LDA $3006, BEQ back to it ($8019)
+            0xEE, 0x05, 0x30, 0xAD, 0x05, 0x30, 0x29, 0x0F, 0x8D, 0x09, 0x22, // INC, LDA, AND, STA $2209 ($8023)
+            0xAD, 0x00, 0x30, 0xF0, 0xFB, 0x9C, 0x00, 0x30, 0x80, 0xD3, // LDA $3000, BEQ; STZ; BRA $8003
+        ];
+        rom[..code.len()].copy_from_slice(&code);
+        // At $9000: PHA, LDA #$C0, STA $220B (both flags cleared), STA $3006, PLA, RTI.
+        rom[0x1000..0x100C].copy_from_slice(&[0x48, 0xA9, 0xC0, 0x8D, 0x0B, 0x22, 0x8D, 0x06, 0x30, 0x68, 0x40, 0xEA]);
+        let mut b = Board::new(&rom);
+        let r = &mut b.sa1.r;
+        (r.held, r.reset_due, r.crv, r.civ) = (false, true, 0x8000, 0x9000);
+        // The H counter matches 100 dots into every line.
+        (r.cie, r.tmc, r.hcnt) = (irq::TIMER, 1, 100);
+        r.schedule_timer(0);
+        b
+    }
+
+    #[test]
+    fn running_ahead_of_the_s_cpu_leaves_the_sa1_as_catching_up_would() {
+        // The S-CPU reads SFR every `period` master cycles, and sets $3000 some 300 reads after
+        // it has seen a new message. Meanwhile, the SA-1 runs ahead over the next `reads`, for
+        // which the S-CPU does not have it catch up while it has run past them.
+        for (period, reads) in [15, 22].into_iter().flat_map(|p| [1, 3, 40, 1000].map(|r| (p, r))) {
+            let (mut fast, mut slow) = (working_board(), working_board());
+            let (mut steady, mut message, mut release) = (0, 0, None);
+            let (mut skipped, mut shown, mut looped, mut parked) = (0, 0, 0, 0);
+            for k in 1..40_000 {
+                let at = k * period;
+                slow.sa1.run_until(at, &slow.rom, &mut slow.bwram);
+                let sfr = slow.sa1.r.cpu_read_reg(0x2300, 0);
+                let when = format!("every {period}, by {reads}, at {at}");
+                if at <= steady {
+                    assert_eq!(fast.sa1.r.cpu_read_reg(0x2300, 0), sfr, "SFR as run ahead: {when}");
+                    skipped += 1;
+                    continue;
+                }
+                fast.sa1.run_until(at, &fast.rom, &mut fast.bwram);
+                assert_eq!(fast.sa1.cpu, slow.sa1.cpu, "{when}");
+                assert_eq!(fast.sa1.r, slow.sa1.r, "{when}");
+                assert_eq!(fast.sa1.iram, slow.sa1.iram, "{when}");
+                if release == Some(k) {
+                    (fast.sa1.iram[0], slow.sa1.iram[0], release) = (1, 1, None);
+                } else if release.is_none() && sfr != message {
+                    (message, release) = (sfr, Some(k + 290 + k % 23));
+                } else if release.is_none() {
+                    match fast.sa1.run_ahead(at + reads * period, &fast.rom, &mut fast.bwram) {
+                        Some(to) => {
+                            steady = to;
+                            match fast.sa1.cpu.pc {
+                                0x8023 => shown += 1,
+                                0x8019 => looped += 1,
+                                _ => {}
+                            }
+                        }
+                        None => parked += 1,
+                    }
+                }
+            }
+            let counts = format!(
+                "every {period}, by {reads}: {skipped} reads skipped; stopped {shown} times before STA $2209, {looped} in the loop; {parked} parked"
+            );
+            assert!(slow.sa1.iram[5] > 50, "messages shown: {}", slow.sa1.iram[5]);
+            assert!(skipped > 1000 && shown > 0 && looped > 0 && parked > 0, "{counts}");
+        }
     }
 
     #[test]

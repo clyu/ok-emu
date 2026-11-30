@@ -328,12 +328,16 @@ impl X64Jit {
             add(insn.pc, insn.d.len);
         }
         // A polling loop of registers whose reads the bus forecasts runs in `poll`; in RAM,
-        // only one that waits for the GSU (Star Fox's runs from WRAM while the GSU has ROM):
-        // others there ran as fast compiled (Kirby Super Deluxe's, which wait for the SA-1,
-        // ran 3% slower as polling loops).
+        // only one that waits for the GSU (Star Fox's runs from WRAM while the GSU has ROM)
+        // or for the SA-1 to change SFR (Kirby Super Deluxe's, while the SA-1 works): others
+        // there ran as fast compiled.
         let db = snes.cpu.db;
         let taken = |l: &PollLoop| {
-            if block.check.is_some() { gsu_polled(bus, l, db) } else { forecast(bus, l, db, bus.clock) }
+            if block.check.is_some() {
+                gsu_polled(bus, l, db) || sa1_polled(bus, l, db)
+            } else {
+                forecast(bus, l, db, bus.clock)
+            }
         };
         if let Some(l) = poll_loop(&block).filter(taken) {
             return Entry::Poll(l, pages, block.check);
@@ -474,7 +478,8 @@ impl X64Jit {
     /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]). A loop whose
     /// reads read the same through the events that change nothing it sees or does, such as
     /// the DRAM refresh or the start of a line, goes on past them
-    /// ([`oksfc_core::bus::SysBus::skip_polling_through`]).
+    /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's SFR, as far as
+    /// the SA-1, running ahead, leaves it as read ([`oksfc_core::bus::SysBus::sa1_polled`]).
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
@@ -513,7 +518,7 @@ impl X64Jit {
         } else {
             let Some(steady) = steady(&snes.bus, &l, db, start) else { return Ok(()) };
             if l.addrs(db).all(|addr| snes.bus.poll_through_events(addr)) {
-                snes.bus.skip_polling_through(&snes.cpu, l.insns, start, steady)
+                snes.bus.skip_polling_through(&snes.cpu, l.insns, start, steady, sa1_polled(&snes.bus, &l, db))
             } else {
                 let skip = room.min(steady.saturating_sub(now) / period);
                 snes.bus.skip_polling(skip * period, start);
@@ -566,6 +571,12 @@ fn steady(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> Option<u64> {
 /// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::poll_gsu`]).
 fn gsu_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
     !l.wide && bus.gsu_polled(l.addr(db), l.mask)
+}
+
+/// The polling loop `l` reads, with the data bank `db`, the SA-1's SFR, which the bus
+/// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::sa1_polled`]).
+fn sa1_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
+    bus.sa1_polled(l.addr(db))
 }
 
 /// The bus forecasts the reads of the polling loop `l` with the data bank `db`, from master

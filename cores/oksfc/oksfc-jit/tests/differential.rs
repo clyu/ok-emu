@@ -686,9 +686,11 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
 /// NMI handler to set the high byte of another, and counts its rounds in WRAM. The SA-1 waits
 /// for the command to change, then answers each after a while (loops that count down), and
 /// waits again while the S-CPU waits for the NMI; with `timer`, its timer interrupts it 100
-/// dots into every line, which it counts in I-RAM.
-fn sa1_polling_program(timer: bool) -> Cartridge {
-    let cpu: &[u8] = &[
+/// dots into every line, which it counts in I-RAM. With `wram`, the S-CPU waits for the IRQ
+/// flag in WRAM, with a 16-bit BIT of $2300 at $0014 that it has copied there, for some 90
+/// lines in which the SA-1 counts down before it sets the flag.
+fn sa1_polling_program(timer: bool, wram: bool) -> Cartridge {
+    let mut cpu = vec![
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
         0xC2, 0x10, // REP #$10
         0xE2, 0x20, // SEP #$20
@@ -699,21 +701,57 @@ fn sa1_polling_program(timer: bool) -> Cartridge {
         0xA9, 0x00, 0x8D, 0x07, 0x22, 0xA9, 0xC8, 0x8D, 0x08, 0x22, // CIV
         0x9C, 0x00, 0x22, // STZ $2200
         0xA9, 0x80, 0x8D, 0x00, 0x42, // LDA #$80; STA $4200
-        // loop ($8027):
+    ];
+    if wram {
+        // At $0014: BIT $2300; BEQ back to it; SEP #$20; RTS.
+        for (i, byte) in [0x2C, 0x00, 0x23, 0xF0, 0xFB, 0xE2, 0x20, 0x60].into_iter().enumerate() {
+            cpu.extend([0xA9, byte, 0x8D, 0x14 + i as u8, 0x00]); // LDA #byte; STA $0014+i
+        }
+    }
+    let round = 0x8000 + cpu.len() as u16;
+    cpu.extend([
         0xEE, 0x00, 0x30, // INC $3000
         0xAD, 0x01, 0x30, 0xF0, 0xFB, // LDA $3001; BEQ
         0x9C, 0x01, 0x30, // STZ $3001
-        0x2C, 0x00, 0x23, 0x10, 0xFB, // BIT $2300; BPL
-        0xA9, 0x80, 0x8D, 0x02, 0x22, // LDA #$80; STA $2202
-        0xC2, 0x20, // REP #$20
-        0xAD, 0x04, 0x30, 0xF0, 0xFB, // LDA $3004; BEQ
-        0x9C, 0x04, 0x30, // STZ $3004
-        0xAD, 0x06, 0x30, 0xF0, 0xFB, // LDA $3006; BEQ
-        0x9C, 0x06, 0x30, // STZ $3006
-        0xE2, 0x20, // SEP #$20
-        0xEE, 0x10, 0x00, // INC $0010
-        0x4C, 0x27, 0x80, // JMP loop
-    ];
+    ]);
+    if wram {
+        cpu.extend([0xC2, 0x20, 0xA9, 0x80, 0x00, 0x20, 0x14, 0x00]); // REP #$20; LDA #$0080; JSR $0014
+    } else {
+        cpu.extend([0x2C, 0x00, 0x23, 0x10, 0xFB]); // BIT $2300; BPL
+    }
+    cpu.extend([
+        0xA9,
+        0x80,
+        0x8D,
+        0x02,
+        0x22, // LDA #$80; STA $2202
+        0xC2,
+        0x20, // REP #$20
+        0xAD,
+        0x04,
+        0x30,
+        0xF0,
+        0xFB, // LDA $3004; BEQ
+        0x9C,
+        0x04,
+        0x30, // STZ $3004
+        0xAD,
+        0x06,
+        0x30,
+        0xF0,
+        0xFB, // LDA $3006; BEQ
+        0x9C,
+        0x06,
+        0x30, // STZ $3006
+        0xE2,
+        0x20, // SEP #$20
+        0xEE,
+        0x10,
+        0x00, // INC $0010
+        0x4C,
+        round as u8,
+        (round >> 8) as u8, // JMP back to the INC $3000
+    ]);
     let nmi: &[u8] = &[
         0xE2, 0x20, 0x48, // SEP #$20; PHA
         0xA9, 0x01, 0x8D, 0x07, 0x30, // LDA #$01; STA $3007
@@ -721,6 +759,7 @@ fn sa1_polling_program(timer: bool) -> Cartridge {
         0x68, 0x40, // PLA; RTI
     ];
     let tmc = u8::from(timer);
+    let work = if wram { 0x30 } else { 0x01 };
     let sa1: &[u8] = &[
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
         0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
@@ -735,7 +774,7 @@ fn sa1_polling_program(timer: bool) -> Cartridge {
         0x8D, 0x02, 0x30, // STA $3002
         0xA2, 0x00, 0x02, 0xCA, 0xD0, 0xFD, // LDX #$0200; DEX; BNE
         0xA9, 0x01, 0x8D, 0x01, 0x30, // LDA #$01; STA $3001
-        0xA2, 0x80, 0x01, 0xCA, 0xD0, 0xFD, // LDX #$0180; DEX; BNE
+        0xA2, 0x80, work, 0xCA, 0xD0, 0xFD, // LDX #$0180 (#$3080 with `wram`); DEX; BNE
         0xA9, 0x80, 0x8D, 0x09, 0x22, // LDA #$80; STA $2209
         0xA2, 0x00, 0x01, 0xCA, 0xD0, 0xFD, // LDX #$0100; DEX; BNE
         0xA9, 0x01, 0x8D, 0x05, 0x30, // LDA #$01; STA $3005
@@ -749,7 +788,7 @@ fn sa1_polling_program(timer: bool) -> Cartridge {
         0x40, // RTI
     ];
     let mut rom = vec![0u8; 0x20_0000];
-    for (at, bytes) in [(0, cpu), (0x1800, nmi), (0x4000, sa1), (0x4800, sa1_irq)] {
+    for (at, bytes) in [(0, &cpu[..]), (0x1800, nmi), (0x4000, sa1), (0x4800, sa1_irq)] {
         rom[at..at + bytes.len()].copy_from_slice(bytes);
     }
     let h = 0x7FC0;
@@ -770,7 +809,7 @@ fn polling_loops_of_the_sa1s_memories_run_alike_on_both_engines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let cart = sa1_polling_program(true);
+    let cart = sa1_polling_program(true, false);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
     let mut jit = Jit::new(JitConfig::default()).unwrap();
@@ -811,7 +850,7 @@ fn polling_loops_go_past_the_lines_in_which_the_sa1_waits_alike() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let cart = sa1_polling_program(false);
+    let cart = sa1_polling_program(false, false);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
     let mut jit = Jit::new(JitConfig::default()).unwrap();
@@ -834,6 +873,45 @@ fn polling_loops_go_past_the_lines_in_which_the_sa1_waits_alike() {
     // four times a line, would make some 6000 instructions a frame.
     let s = jit.stats();
     assert!(s.interpreted < 1000 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
+/// The S-CPU waits for the SA-1's IRQ flag in WRAM, as the SA-1 works: the SA-1 runs ahead
+/// while the JIT goes past the loop's iterations.
+#[test]
+fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = sa1_polling_program(true, true);
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 12;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    let rounds = jitted.bus.peek(0x7E_0010);
+    assert!(rounds >= 10, "the processors went around {rounds} times");
+    // Compiled, the loop would be entered some 2000 times a frame, its reads interpreted.
+    let s = jit.stats();
+    assert!(s.dispatches < 100 * frames && s.interpreted < 2500 * frames, "{s:?}");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {

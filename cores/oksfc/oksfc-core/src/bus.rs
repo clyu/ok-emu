@@ -758,7 +758,16 @@ impl SysBus {
     /// ([`PollTicks`]), so that each comes at the master cycle it would have. Up to `steady`,
     /// the loop's reads of the SA-1's memories and registers leave it behind too, counting as
     /// catching it up ([`SysBus::sa1_read`]). Returns the iterations gone past.
-    pub fn skip_polling_through(&mut self, cpu: &cpu::Cpu, insns: u8, from: u64, steady: u64) -> u64 {
+    ///
+    /// With `ahead`, for a loop of SFR ([`SysBus::sa1_polled`]), an SA-1 that does not leave
+    /// the S-CPU alone runs ahead instead ([`SysBus::sa1_ahead`]), to the end of the iterations
+    /// to go past before each event, then to that of the one that meets it, `steady` being
+    /// where it stopped: the iterations go up to the last whose read comes by then, and
+    /// through an event only if the SA-1 ran past the end of the iteration that meets it. The
+    /// next iteration's first instruction reads SFR past there, and so has the SA-1 catch up
+    /// from there before an event can end the frame or interrupt the S-CPU, and before any
+    /// other access to the chip.
+    pub fn skip_polling_through(&mut self, cpu: &cpu::Cpu, insns: u8, from: u64, steady: u64, ahead: bool) -> u64 {
         let period = self.clock - from;
         // Master cycles from the start of an iteration to the access by which it has the SA-1
         // catch up, if it does: as an iteration has it catch up only at accesses, the last
@@ -766,9 +775,30 @@ impl SysBus {
         let caught_up = self.sa1.is_some() && self.sa1_caught_up > from;
         let read_at = caught_up.then(|| self.sa1_caught_up - from);
         let (mut ticks, mut quiet) = (None, None);
+        let ahead = ahead && read_at.is_some() && steady < self.clock;
+        if ahead {
+            // The iteration may have had the SA-1 change SFR after reading it: one that reads
+            // it as it is now ends as it started.
+            ticks = PollTicks::of(self, cpu, insns).filter(|p| p.fits(period, read_at));
+            if ticks.is_none() {
+                return 0;
+            }
+        }
+        let (mut steady, mut stopped) = (steady, false);
         let (mut t, mut skipped, mut read) = (self.clock, 0, None);
         loop {
-            let whole = (self.next_event.saturating_sub(t + 1) / period).min(steady.saturating_sub(t) / period);
+            let mut whole = self.next_event.saturating_sub(t + 1) / period;
+            if ahead {
+                if whole > 0 && !stopped {
+                    let to = t + whole * period;
+                    steady = self.sa1_ahead(to);
+                    stopped = steady < to;
+                }
+                let first = t + read_at.unwrap_or(0);
+                whole = whole.min(if steady >= first { (steady - first) / period + 1 } else { 0 });
+            } else {
+                whole = whole.min(steady.saturating_sub(t) / period);
+            }
             if whole > 0 {
                 t += whole * period;
                 skipped += whole;
@@ -777,16 +807,24 @@ impl SysBus {
             // The next iteration meets an event, and ends by `until`, a refresh included; the
             // events of a line that starts in it come after.
             let until = t + period + REFRESH_CYCLES;
-            if until > steady || until - t >= REFRESH_AT || !self.events_pass(until) {
+            if stopped || !ahead && until > steady || until - t >= REFRESH_AT || !self.events_pass(until) {
                 break;
             }
-            if self.sa1_sync <= until && *quiet.get_or_insert_with(|| self.sa1_quiet_now()) < until {
+            if !ahead && self.sa1_sync <= until && *quiet.get_or_insert_with(|| self.sa1_quiet_now()) < until {
                 break;
             }
             if ticks.is_none() {
                 ticks = PollTicks::of(self, cpu, insns).filter(|p| p.fits(period, read_at));
             }
             let Some(p) = &ticks else { break };
+            // Its end, which the refresh puts off if it comes in it.
+            let end = t + period + if self.refresh <= t + period { REFRESH_CYCLES } else { 0 };
+            if ahead {
+                steady = self.sa1_ahead(end);
+                if steady < end {
+                    break;
+                }
+            }
             self.clock = t;
             for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
                 self.clock += u64::from(cycles);
@@ -798,6 +836,7 @@ impl SysBus {
                 }
             }
             t = self.clock;
+            debug_assert_eq!(t, end, "the iteration's end");
             skipped += 1;
         }
         self.clock = t;
