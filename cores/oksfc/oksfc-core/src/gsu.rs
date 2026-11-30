@@ -28,9 +28,10 @@
 //! access of the S-CPU to the chip or to RAM, and while it runs with its IRQ enabled, at an
 //! event of the bus every [`SYNC_PERIOD`] master cycles, which bounds how late its IRQ reaches
 //! the S-CPU. It runs whole instructions, the last ending at most an instruction past the
-//! S-CPU's moment; the JIT, skipping the iterations of a loop of the S-CPU that waits for GO
-//! to clear, has it run up to the last of their reads first ([`SysBus::poll_gsu`]). A save
-//! state keeps it after the console's ([`GsuState`]).
+//! S-CPU's moment; the JIT, going past the iterations of a loop of the S-CPU that waits for GO
+//! to clear, and through the events that change nothing the loop sees, has it run ahead of
+//! them first ([`SysBus::gsu_ahead`]). A save state keeps it after the console's
+//! ([`GsuState`]).
 //!
 //! Its cycles are those that the Super FX speed test ROM (paulb-nl/sfx_speed_test) measures
 //! on a GSU-2 (Super Mario World 2: Yoshi's Island's board), in units of `A`: 5 cycles at
@@ -80,7 +81,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::bus::SysBus;
-use crate::cart::mirror;
+use crate::cart::{CartTarget, mirror};
 use crate::savestate::bytes;
 
 /// What the version register ($303B) reads of the MC1 (Star Fox's chip) and of the GSU-2.
@@ -365,6 +366,13 @@ impl Gsu {
     /// The GSU runs.
     pub fn running(&self) -> bool {
         self.sfr & sfr::GO != 0
+    }
+
+    /// What the S-CPU reads of SFR's low byte ($3030), which has no effects: R while the ROM
+    /// buffer is being read.
+    pub fn sfr_low(&self) -> u8 {
+        let reading = self.clock < self.rom_ready;
+        (self.sfr as u8 & !sfr::R as u8) | if reading { sfr::R as u8 } else { 0 }
     }
 
     /// The IRQ line to the S-CPU: STOP ran, and CFGR does not mask it.
@@ -1423,10 +1431,7 @@ impl Gsu {
                 let v = self.r[reg >> 1];
                 if reg & 1 == 0 { v as u8 } else { (v >> 8) as u8 }
             }
-            0x30 => {
-                let reading = self.clock < self.rom_ready;
-                (self.sfr as u8 & !sfr::R as u8) | if reading { sfr::R as u8 } else { 0 }
-            }
+            0x30 => self.sfr_low(),
             0x31 => {
                 let v = (self.sfr >> 8) as u8;
                 self.sfr &= !sfr::IRQ;
@@ -1599,9 +1604,9 @@ impl SysBus {
     }
 
     /// Whether a polling loop's read of the byte at `addr`, of whose bits the loop uses those
-    /// in `mask`, is one that [`SysBus::poll_gsu`] forecasts: of SFR's low byte, for GO alone.
-    /// Nothing else changes as the S-CPU reads it ($3031, which clears the IRQ flag, is not
-    /// read). Not for reads that a debugger watches.
+    /// in `mask`, is one that the GSU, running ahead, forecasts ([`SysBus::gsu_ahead`]): of
+    /// SFR's low byte, for GO alone. Nothing else changes as the S-CPU reads it ($3031, which
+    /// clears the IRQ flag, is not read). Not for reads that a debugger watches.
     pub fn gsu_polled(&self, addr: u32, mask: u16) -> bool {
         self.gsu.is_some()
             && self.watch.is_none()
@@ -1610,34 +1615,25 @@ impl SysBus {
             && mask & !sfr::GO == 0
     }
 
-    /// The iterations, of the `count` that would follow a polling loop's that has just run from
-    /// master cycle `from` and read SFR ([`SysBus::gsu_polled`]), every `period` cycles, whose
-    /// reads would see GO as that one did; the GSU runs up to the last of those reads, as they
-    /// would have had it catch up.
-    ///
-    /// That read had the GSU catch up to its moment. Running up to the moment of the last of
-    /// the `count` reads, it stops before a STOP ([`Gsu::run_before_stop`]): the reads up to
-    /// the STOP's moment would not have run it, and see GO set; the next one, made as the
-    /// S-CPU runs on, has it run. Until then, the GSU is ahead of where those reads would have
-    /// left it, which nothing sees: the reads are of GO alone, and the S-CPU reaches nothing
-    /// else of the chip before.
-    pub fn poll_gsu(&mut self, count: u64, period: u64, from: u64) -> u64 {
-        let first = self.gsu_caught_up;
-        let Some(gsu) = self.gsu.as_deref_mut() else { return 0 };
-        if first < from || count == 0 {
-            return 0;
-        }
-        let last = first + count * period;
+    /// Run the GSU ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
+    /// but run a polling loop of SFR ([`SysBus::gsu_polled`]), stopping before a STOP
+    /// ([`Gsu::run_before_stop`]): the master cycle up to which the S-CPU's reads see GO as
+    /// it is now and leave the GSU where it is, as they would have had it catch up to, and its
+    /// periodic catching up too, as it requests no IRQ but as it stops. Until then, the GSU is
+    /// ahead of where those would have left it, which nothing sees: the reads are of GO alone,
+    /// and the S-CPU reaches nothing else of the chip before. The S-CPU's next read past there
+    /// has it run the STOP.
+    pub(crate) fn gsu_ahead(&mut self, to: u64) -> u64 {
+        let Some(gsu) = self.gsu.as_deref_mut() else { return u64::MAX };
         let (rom, ram) = self.arena.rom_and_sram();
-        let stop = gsu.run_before_stop(last, rom, ram, self.gsu_engine.as_deref_mut());
-        self.cart_irq = gsu.irq_line();
-        match stop {
-            Some(at) => at.saturating_sub(first) / period,
-            None => {
-                self.gsu_caught_up = last;
-                count
-            }
-        }
+        gsu.run_before_stop(to, rom, ram, self.gsu_engine.as_deref_mut()).unwrap_or(gsu.clock)
+    }
+
+    /// Whether the S-CPU's access to `addr` goes to the chip's registers or cache, or to RAM,
+    /// having the GSU catch up.
+    pub(crate) fn reaches_gsu(&self, addr: u32) -> bool {
+        let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x3000..=0x34FF);
+        self.gsu.is_some() && (system || matches!(self.board.target(addr), Some(CartTarget::Sram(_))))
     }
 
     /// The periodic catching up, while the GSU runs with its IRQ enabled.

@@ -493,7 +493,7 @@ const MAX_POLL_INSNS: usize = 4;
 /// Once an iteration has left the processor as it was, the next ones do the same as long as
 /// the bits read that they use stay the same and reading them changes nothing: the dispatcher
 /// runs such an iteration, then skips those that follow it as far as the bus can tell for each
-/// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::poll_gsu`],
+/// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::gsu_polled`],
 /// [`oksfc_core::bus::SysBus::sa1_polled`]).
 /// Compiled, the loop would leave every read to the interpreter.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {

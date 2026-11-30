@@ -11,7 +11,7 @@ use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
 use oksfc_core::arena::{Arena, PAGE_SHIFT, PAGES};
-use oksfc_core::bus::{SysBus, speed};
+use oksfc_core::bus::{Ahead, SysBus, speed};
 use oksfc_core::cpu::flags;
 
 use crate::ctx::{ExitReason, JitCtx};
@@ -472,14 +472,15 @@ impl X64Jit {
     /// nothing but the clock, skip the iterations that would follow it alike: those that end
     /// before the next event, whose reads come before a byte read may change
     /// ([`oksfc_core::bus::SysBus::poll_steady`]), or for GSU's SFR, before GO does, which the
-    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::poll_gsu`]). Each skipped iteration
+    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::gsu_polled`]). Each skipped iteration
     /// takes the time of the one that ran, as it meets no event (which could stop the
     /// processor) and runs the same instructions on the same registers, and has the SA-1
     /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]). A loop whose
     /// reads read the same through the events that change nothing it sees or does, such as
     /// the DRAM refresh or the start of a line, goes on past them
-    /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's SFR, as far as
-    /// the SA-1, running ahead, leaves it as read ([`oksfc_core::bus::SysBus::sa1_polled`]).
+    /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's or the GSU's
+    /// SFR, as far as the chip, running ahead, leaves it as read
+    /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`]).
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
@@ -508,18 +509,17 @@ impl X64Jit {
         if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event {
             return Ok(());
         }
-        let period = now - start;
-        let room = (event - 1 - now) / period;
         let db = snes.cpu.db;
         let skip = if gsu_polled(&snes.bus, &l, db) {
-            let skip = snes.bus.poll_gsu(room, period, start);
-            snes.bus.skip_polling(skip * period, start);
-            skip
+            // Nothing tells how long the reads see GO as they did but the GSU run ahead.
+            snes.bus.skip_polling_through(&snes.cpu, l.insns, start, start, Some(Ahead::Gsu))
         } else {
             let Some(steady) = steady(&snes.bus, &l, db, start) else { return Ok(()) };
             if l.addrs(db).all(|addr| snes.bus.poll_through_events(addr)) {
-                snes.bus.skip_polling_through(&snes.cpu, l.insns, start, steady, sa1_polled(&snes.bus, &l, db))
+                let ahead = sa1_polled(&snes.bus, &l, db).then_some(Ahead::Sa1);
+                snes.bus.skip_polling_through(&snes.cpu, l.insns, start, steady, ahead)
             } else {
+                let (period, room) = (now - start, (event - 1 - now) / (now - start));
                 let skip = room.min(steady.saturating_sub(now) / period);
                 snes.bus.skip_polling(skip * period, start);
                 skip
@@ -568,7 +568,7 @@ fn steady(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> Option<u64> {
 }
 
 /// The polling loop `l` reads, with the data bank `db`, a byte of the GSU's that the bus
-/// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::poll_gsu`]).
+/// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::gsu_polled`]).
 fn gsu_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
     !l.wide && bus.gsu_polled(l.addr(db), l.mask)
 }

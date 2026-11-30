@@ -88,6 +88,16 @@ pub struct PollMark {
     flags: [bool; 4],
 }
 
+/// The chip whose SFR a polling loop of the S-CPU reads, which runs ahead of it to tell how
+/// long the loop reads the same ([`SysBus::skip_polling_through`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ahead {
+    /// [`SysBus::sa1_polled`].
+    Sa1,
+    /// [`SysBus::gsu_polled`].
+    Gsu,
+}
+
 /// The bus and everything on it but the processor.
 #[derive(Debug)]
 pub struct SysBus {
@@ -759,24 +769,36 @@ impl SysBus {
     /// the loop's reads of the SA-1's memories and registers leave it behind too, counting as
     /// catching it up ([`SysBus::sa1_read`]). Returns the iterations gone past.
     ///
-    /// With `ahead`, for a loop of SFR ([`SysBus::sa1_polled`]), an SA-1 that does not leave
-    /// the S-CPU alone runs ahead instead ([`SysBus::sa1_ahead`]), to the end of the iterations
-    /// to go past before each event, then to that of the one that meets it, `steady` being
-    /// where it stopped: the iterations go up to the last whose read comes by then, and
-    /// through an event only if the SA-1 ran past the end of the iteration that meets it. The
-    /// next iteration's first instruction reads SFR past there, and so has the SA-1 catch up
-    /// from there before an event can end the frame or interrupt the S-CPU, and before any
-    /// other access to the chip.
-    pub fn skip_polling_through(&mut self, cpu: &cpu::Cpu, insns: u8, from: u64, steady: u64, ahead: bool) -> u64 {
+    /// With `ahead`, for a loop of SFR, the chip runs ahead instead, an SA-1 that does not
+    /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]): to
+    /// the end of the iterations to go past before each event, or if the loop may go through
+    /// the event, of the one that meets it, `steady` being where it stopped. The iterations go
+    /// up to the last whose read comes by then, and through an event only if the chip ran past
+    /// the end of the iteration that meets it. The next iteration's first instruction reads
+    /// SFR past there, and so has the chip catch up from there before an event can end the
+    /// frame or interrupt the S-CPU, and before any other access to the chip. The GSU's
+    /// periodic catching up ([`SysBus::schedule_gsu_sync`]) finds it ahead, and passes too: the
+    /// GSU requests its IRQ only as it stops.
+    pub fn skip_polling_through(
+        &mut self,
+        cpu: &cpu::Cpu,
+        insns: u8,
+        from: u64,
+        steady: u64,
+        ahead: Option<Ahead>,
+    ) -> u64 {
         let period = self.clock - from;
-        // Master cycles from the start of an iteration to the access by which it has the SA-1
+        // Master cycles from the start of an iteration to the access by which it has the chip
         // catch up, if it does: as an iteration has it catch up only at accesses, the last
         // catch-up came from that iteration if it came after its start.
-        let caught_up = self.sa1.is_some() && self.sa1_caught_up > from;
-        let read_at = caught_up.then(|| self.sa1_caught_up - from);
+        let caught_up = match ahead {
+            Some(Ahead::Gsu) => self.gsu.is_some().then_some(self.gsu_caught_up),
+            _ => self.sa1.is_some().then_some(self.sa1_caught_up),
+        };
+        let read_at = caught_up.filter(|&at| at > from).map(|at| at - from);
         let (mut ticks, mut quiet) = (None, None);
-        let ahead = ahead && read_at.is_some() && steady < self.clock;
-        if ahead {
+        let ahead = ahead.filter(|_| read_at.is_some() && steady < self.clock);
+        if ahead.is_some() {
             // The iteration may have had the SA-1 change SFR after reading it: one that reads
             // it as it is now ends as it started.
             ticks = PollTicks::of(self, cpu, insns).filter(|p| p.fits(period, read_at));
@@ -784,54 +806,54 @@ impl SysBus {
                 return 0;
             }
         }
-        let (mut steady, mut stopped) = (steady, false);
+        let mut steady = steady;
         let (mut t, mut skipped, mut read) = (self.clock, 0, None);
         loop {
             let mut whole = self.next_event.saturating_sub(t + 1) / period;
-            if ahead {
-                if whole > 0 && !stopped {
-                    let to = t + whole * period;
-                    steady = self.sa1_ahead(to);
-                    stopped = steady < to;
+            // The iteration after those meets the event: from `meet` to `end`, which the
+            // refresh puts off if it comes in it, by `until` at the latest. The events of a
+            // line that starts in it come after.
+            let meet = t + whole * period;
+            let until = meet + period + REFRESH_CYCLES;
+            let end = meet + period + if self.refresh <= meet + period { REFRESH_CYCLES } else { 0 };
+            let mut through = until - meet < REFRESH_AT && self.events_pass(until, ahead == Some(Ahead::Gsu));
+            if let Some(chip) = ahead {
+                let to = if through { end } else { meet };
+                if to > t {
+                    steady = match chip {
+                        Ahead::Sa1 => self.sa1_ahead(to),
+                        Ahead::Gsu => self.gsu_ahead(to),
+                    };
                 }
                 let first = t + read_at.unwrap_or(0);
                 whole = whole.min(if steady >= first { (steady - first) / period + 1 } else { 0 });
+                through &= steady >= end;
             } else {
                 whole = whole.min(steady.saturating_sub(t) / period);
+                through = through
+                    && until <= steady
+                    && (self.sa1_sync > until || *quiet.get_or_insert_with(|| self.sa1_quiet_now()) >= until);
             }
             if whole > 0 {
                 t += whole * period;
                 skipped += whole;
                 read = read_at.map(|at| t - period + at);
             }
-            // The next iteration meets an event, and ends by `until`, a refresh included; the
-            // events of a line that starts in it come after.
-            let until = t + period + REFRESH_CYCLES;
-            if stopped || !ahead && until > steady || until - t >= REFRESH_AT || !self.events_pass(until) {
-                break;
-            }
-            if !ahead && self.sa1_sync <= until && *quiet.get_or_insert_with(|| self.sa1_quiet_now()) < until {
+            if !through {
                 break;
             }
             if ticks.is_none() {
                 ticks = PollTicks::of(self, cpu, insns).filter(|p| p.fits(period, read_at));
             }
             let Some(p) = &ticks else { break };
-            // Its end, which the refresh puts off if it comes in it.
-            let end = t + period + if self.refresh <= t + period { REFRESH_CYCLES } else { 0 };
-            if ahead {
-                steady = self.sa1_ahead(end);
-                if steady < end {
-                    break;
-                }
-            }
+            debug_assert_eq!(t, meet, "the start of the iteration that meets the event");
             self.clock = t;
             for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
                 self.clock += u64::from(cycles);
                 if self.clock >= self.next_event {
                     self.events();
                 }
-                if p.sa1 == Some(i) {
+                if p.sync == Some(i) {
                     read = Some(self.clock);
                 }
             }
@@ -841,16 +863,21 @@ impl SysBus {
         }
         self.clock = t;
         if let Some(read) = read {
-            self.sa1_caught_up = read;
+            match ahead {
+                // The GSU's periodic catching up may have come after.
+                Some(Ahead::Gsu) => self.gsu_caught_up = self.gsu_caught_up.max(read),
+                _ => self.sa1_caught_up = read,
+            }
         }
         skipped
     }
 
     /// The events due up to master cycle `until` change nothing that a polling loop which
     /// reads the same through them ([`SysBus::poll_through_events`]) sees or does, nor the time
-    /// of its accesses but for the refresh's stop, if the SA-1 is left behind: those that
+    /// of its accesses but for the refresh's stop, if the SA-1 is left behind, or with
+    /// `gsu_ahead`, the GSU has run ahead past them: those that
     /// [`SysBus::skip_polling_through`] goes past.
-    fn events_pass(&self, until: u64) -> bool {
+    fn events_pass(&self, until: u64, gsu_ahead: bool) -> bool {
         let others = [
             self.nmi_set,
             self.nmi_clear,
@@ -859,7 +886,7 @@ impl SysBus {
             self.irq_fire,
             self.joy_start,
             self.joy_end,
-            self.gsu_sync,
+            if gsu_ahead { u64::MAX } else { self.gsu_sync },
         ];
         others.into_iter().all(|at| at > until)
             && (self.hblank > until || self.hdma_active() == 0)
@@ -879,13 +906,14 @@ impl SysBus {
     }
 
     /// What a read of `addr` by a polling loop that reads the same through events
-    /// ([`SysBus::poll_through_events`]) reads, with `open` on the bus before it, without its
-    /// effects; for its code, [`SysBus::peek`].
+    /// ([`SysBus::poll_through_events`]), or the GSU's SFR ([`SysBus::gsu_polled`]), reads, with
+    /// `open` on the bus before it, without its effects; for its code, [`SysBus::peek`].
     fn poll_peek(&self, addr: u32, open: u8) -> u8 {
         if addr & 0x40_0000 == 0 {
             match addr & 0xFFFF {
                 0x4210 => return (open & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION,
                 0x4211 => return (open & 0x7F) | u8::from(self.io.irq_flag) << 7,
+                0x3030 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_low),
                 _ => {}
             }
         }
@@ -1695,14 +1723,14 @@ const POLL_TICKS: usize = 48;
 /// An iteration of a polling loop as the bus takes its cycles, which
 /// [`SysBus::skip_polling_through`] goes through a tick at a time: the master cycles of each
 /// tick of the clock, in order (a read ticks to the moment of its access, then to its end; an
-/// idle cycle in one), and the tick after which the last access that has the SA-1 catch up
-/// comes, if one does. The iteration runs on a copy of the processor against the bus read
-/// without effects ([`SysBus::poll_peek`]), which ends as the one run did if it read the same
-/// and took the same branches, and then took its cycles.
+/// idle cycle in one), and the tick after which the last access that has the SA-1 or the GSU
+/// catch up comes, if one does. The iteration runs on a copy of the processor against the bus
+/// read without effects ([`SysBus::poll_peek`]), which ends as the one run did if it read the
+/// same and took the same branches, and then took its cycles.
 struct PollTicks {
     ticks: [u8; POLL_TICKS],
     len: usize,
-    sa1: Option<usize>,
+    sync: Option<usize>,
 }
 
 impl PollTicks {
@@ -1711,7 +1739,7 @@ impl PollTicks {
     fn of(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<Self> {
         let mut probe = TickProbe {
             bus,
-            ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sa1: None },
+            ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sync: None },
             mdr: bus.mdr,
             plain: true,
         };
@@ -1722,11 +1750,11 @@ impl PollTicks {
         (probe.plain && c == *cpu && probe.mdr == bus.mdr).then_some(probe.ticks)
     }
 
-    /// The ticks take the `period` of the iteration run, and its access that had the SA-1
+    /// The ticks take the `period` of the iteration run, and its access that had the chip
     /// catch up came `read_at` master cycles after its start.
     fn fits(&self, period: u64, read_at: Option<u64>) -> bool {
         let at = |n: usize| self.ticks[..n].iter().map(|&t| u64::from(t)).sum::<u64>();
-        at(self.len) == period && self.sa1.map(|i| at(i + 1)) == read_at
+        at(self.len) == period && self.sync.map(|i| at(i + 1)) == read_at
     }
 }
 
@@ -1755,8 +1783,8 @@ impl TickProbe<'_> {
 impl cpu::Bus for TickProbe<'_> {
     fn read(&mut self, addr: u32) -> u8 {
         self.tick(self.bus.speed(addr) - 4);
-        if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr) {
-            self.ticks.sa1 = self.ticks.len.checked_sub(1);
+        if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr) || self.bus.reaches_gsu(addr) {
+            self.ticks.sync = self.ticks.len.checked_sub(1);
         }
         self.mdr = self.bus.poll_peek(addr, self.mdr);
         self.tick(4);
