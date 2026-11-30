@@ -122,7 +122,9 @@ pub trait Machine: Sized + Send + 'static {
     /// a battery keeps.
     fn reset(&mut self, hard: bool);
 
-    /// Run to the end of the frame, or until something stops it.
+    /// Run to the end of the frame, or until something stops it. It ends with the
+    /// instruction in which the frame ends, which (a long DMA, say) can run past the end of
+    /// the next one too: [`Machine::frames_run`] then grows by more than one.
     fn run_frame(&mut self) -> Result<(), Self::Stop>;
 
     /// The last finished frame.

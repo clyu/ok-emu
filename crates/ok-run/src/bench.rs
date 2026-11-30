@@ -3,6 +3,11 @@
 //! nothing more; checks that would slow it belong in other commands. It only notes the time
 //! and the counts of the work done ([`Work`]) after each frame, which added 0.1% to the
 //! instructions of a run, and reports them per frame and for the slowest frames.
+//!
+//! The frames it reports in all are the machine's ([`Machine::frames_run`]), as many as the
+//! records of a movie it plays to the end. Those it times, numbers and limits with `--frames`
+//! are the loop's, as `ok-emu run --frames` counts them: [`Machine::run_frame`] ends with
+//! the instruction in which the frame ends, which can run past the end of the next one.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -34,7 +39,10 @@ pub struct BenchOptions<C> {
 
 /// What one run took.
 struct Run<W> {
+    /// The machine's frames.
     frames: u64,
+    /// Frames of the loop, calls of [`Machine::run_frame`].
+    loop_frames: u64,
     cycles: u64,
     wall: Duration,
     user: Duration,
@@ -87,6 +95,15 @@ pub fn run<M: Machine>(opts: &BenchOptions<M::Config>) -> anyhow::Result<()> {
     println!("engine    : {}", machine.engine());
     let fastest = if runs.len() > 1 { format!(", fastest of {} runs", runs.len()) } else { String::new() };
     println!("frames    : {} in {secs:.3} s ({:.1} fps){fastest}", best.frames, best.frames as f64 / secs);
+    if best.loop_frames != best.frames {
+        println!(
+            "            in {} frames of the loop, which the slowest frames and the frame log number: {} more \
+             of the machine's ended within them, as one ends with the instruction in which the machine's \
+             ends, which a long one (a DMA, say) takes past the end of the next",
+            best.loop_frames,
+            best.frames - best.loop_frames
+        );
+    }
     println!("CPU time  : user {:.3} s, sys {:.3} s", best.user.as_secs_f64(), best.sys.as_secs_f64());
     println!(
         "CPU speed : {:.1} MHz ({:.1}x real time)",
@@ -112,6 +129,7 @@ fn run_once<M: Machine>(opts: &BenchOptions<M::Config>) -> anyhow::Result<(Run<M
     let frames = opts.frames.unwrap_or(if opts.play.is_some() { u64::MAX } else { 3000 });
     session.machine()?.take_audio();
     let start = session.machine()?.work();
+    let frames0 = session.machine()?.frames_run();
     // Each frame's end: the time since the start and the counts so far, turned into those of
     // the frame itself after the run.
     let mut per_frame = Vec::with_capacity(frames.min(1 << 16) as usize);
@@ -134,12 +152,22 @@ fn run_once<M: Machine>(opts: &BenchOptions<M::Config>) -> anyhow::Result<(Run<M
     if done == 0 {
         bail!("the movie has no frames");
     }
+    let machine_frames = session.machine()?.frames_run() - frames0;
     let work = per_frame[per_frame.len() - 1].1.since(start);
     for i in (0..per_frame.len()).rev() {
         let (t, w) = if i == 0 { (Duration::ZERO, start) } else { per_frame[i - 1] };
         per_frame[i] = (per_frame[i].0 - t, per_frame[i].1.since(w));
     }
-    let run = Run { frames: done, cycles: work.cycles(), wall, user: user1 - user0, sys: sys1 - sys0, work, per_frame };
+    let run = Run {
+        frames: machine_frames,
+        loop_frames: done,
+        cycles: work.cycles(),
+        wall,
+        user: user1 - user0,
+        sys: sys1 - sys0,
+        work,
+        per_frame,
+    };
     Ok((run, session))
 }
 
