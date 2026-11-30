@@ -149,12 +149,14 @@ fn tracing_the_sa1_leaves_the_game_as_it_runs() {
     assert!(emulator().set_trace(10, Traced::Both).is_err());
 }
 
-/// Run until `frames` frames are done, going on after each stop; the stops.
-fn run_through(emu: &mut Emulator, frames: usize) -> Vec<oksfc_emu::BreakInfo> {
-    let (mut stops, mut done) = (Vec::new(), 0);
-    while done < frames {
+/// Run until `frames` more frames are done, going on after each stop; the stops. No run
+/// reports a frame that ends within the instruction after which one stops, the next going on
+/// to the end of the frame after: they count by [`Emulator::frames_run`].
+fn run_through(emu: &mut Emulator, frames: u64) -> Vec<oksfc_emu::BreakInfo> {
+    let (mut stops, end) = (Vec::new(), emu.frames_run() + frames);
+    while emu.frames_run() < end {
         match emu.run_frame() {
-            RunOutcome::Frame => done += 1,
+            RunOutcome::Frame => {}
             out => stops.push(stop(out)),
         }
     }
