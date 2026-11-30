@@ -1632,9 +1632,11 @@ impl SysBus {
     /// ([`Gsu::run_before_stop`]): the master cycle up to which the S-CPU's reads see the bits
     /// they use as they are now and leave the GSU where it is, as they would have had it
     /// catch up to, and its periodic catching up too, as it requests no IRQ but as it stops.
-    /// Until then, the GSU is ahead of where those would have left it, which nothing sees: the
-    /// reads use only bits that change as it stops, and the S-CPU reaches nothing else of the
-    /// chip before. The S-CPU's next read past there has it run the STOP.
+    /// Until then, the GSU is ahead of where those would have left it, which the reads that
+    /// the S-CPU skips do not see, as they use only bits that change as it stops, and the
+    /// S-CPU reaches nothing else of the chip before. A read that it makes loads the other
+    /// bits too, as the GSU has them where the read has it catch up to: the GSU must not have
+    /// run past there, or the read sees SFR as it was there ([`SysBus::gsu_seen`]).
     pub(crate) fn gsu_ahead(&mut self, to: u64) -> u64 {
         let Some(gsu) = self.gsu.as_deref_mut() else { return u64::MAX };
         let (rom, ram) = self.arena.rom_and_sram();
@@ -1646,6 +1648,14 @@ impl SysBus {
     pub(crate) fn reaches_gsu(&self, addr: u32) -> bool {
         let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x3000..=0x34FF);
         self.gsu.is_some() && (system || matches!(self.board.target(addr), Some(CartTarget::Sram(_))))
+    }
+
+    /// Whether the periodic catching up may be due after master cycle `from` and by `to`: not if
+    /// the next is due after `to`, nor if it is due by `from` and the one after it, due
+    /// [`SYNC_PERIOD`] later at least, after `to`.
+    pub(crate) fn gsu_syncs_between(&self, from: u64, to: u64) -> bool {
+        let at = self.gsu_sync;
+        at <= to && (at > from || at + SYNC_PERIOD <= to)
     }
 
     /// The periodic catching up, while the GSU runs with its IRQ enabled.
@@ -1662,7 +1672,18 @@ impl SysBus {
         self.sync_gsu();
         let open = self.mdr;
         let Some(gsu) = self.gsu.as_deref_mut() else { return open };
-        let v = gsu.read(addr as u16, open);
+        let mut v = gsu.read(addr as u16, open);
+        if let Some((until, seen)) = self.gsu_seen {
+            // The reads of the iteration of a polling loop that the GSU has run ahead past, the
+            // first accesses to the chip since, the last at `until`.
+            debug_assert!(self.clock <= until, "the GSU read at master cycle {} after {until}", self.clock);
+            if let 0x3030 | 0x3031 = addr & 0xFFFF {
+                v = seen[addr as usize & 1];
+            }
+            if self.clock >= until {
+                self.gsu_seen = None;
+            }
+        }
         self.cart_irq = gsu.irq_line();
         v
     }

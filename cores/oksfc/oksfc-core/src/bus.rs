@@ -205,6 +205,9 @@ pub struct SysBus {
     pub(crate) gsu_sync: u64,
     /// The master cycle the GSU last caught up to (0 after a state is loaded).
     pub(crate) gsu_caught_up: u64,
+    /// SFR's two bytes as the S-CPU's reads up to the master cycle given see them, the GSU
+    /// having run ahead past there ([`SysBus::skip_polling_through`]): as they were there.
+    pub(crate) gsu_seen: Option<(u64, [u8; 2])>,
     /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
 }
@@ -258,6 +261,7 @@ impl SysBus {
             gsu_engine: None,
             gsu_sync: u64::MAX,
             gsu_caught_up: 0,
+            gsu_seen: None,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -316,6 +320,9 @@ impl SysBus {
             gsu_engine: _,
             gsu_sync: _,
             gsu_caught_up: _,
+            // Set for the iteration of a polling loop that runs right after others are
+            // skipped, in the same frame.
+            gsu_seen: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -407,7 +414,7 @@ impl SysBus {
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
         (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
-        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up) = (0, None, 0);
+        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.gsu_seen) = (0, None, 0, None);
         [
             self.refresh,
             self.nmi_set,
@@ -772,13 +779,21 @@ impl SysBus {
     /// With `ahead`, for a loop of SFR, the chip runs ahead instead, an SA-1 that does not
     /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]): to
     /// the end of the iterations to go past before each event, or if the loop may go through
-    /// the event, of the one that meets it, `steady` being where it stopped. The iterations go
-    /// up to the last whose read comes by then, and through an event only if the chip ran past
-    /// the end of the iteration that meets it. The next iteration's first instruction reads
-    /// SFR past there, and so has the chip catch up from there before an event can end the
-    /// frame or interrupt the S-CPU, and before any other access to the chip. The GSU's
-    /// periodic catching up ([`SysBus::schedule_gsu_sync`]) finds it ahead, and passes too: the
-    /// GSU requests its IRQ only as it stops.
+    /// the event, of the one that meets it, the GSU to its read (below), `steady` being where
+    /// it stopped. The iterations go up to the last whose read comes by then, and through an
+    /// event only if the chip ran that far. The next iteration's first instruction reads SFR
+    /// past there (but for the GSU's stop below), and so has the chip catch up from there
+    /// before an event can end the frame or interrupt the S-CPU, and before any other access
+    /// to the chip.
+    ///
+    /// The loop uses only bits of the GSU's SFR that change as it stops, but loads the others
+    /// too, which the iteration that the interpreter runs next must see as they are at its
+    /// read, not as the GSU has them further on. The GSU's periodic catching up
+    /// ([`SysBus::schedule_gsu_sync`]) finds it there or ahead, and passes too, as it requests
+    /// its IRQ only as it stops; but one after the read in the iteration that meets the event
+    /// would see it stop, and the loop goes through only if the GSU, running on, gets past the
+    /// iteration's end. If it stops before, the interpreter runs the iteration, whose read sees
+    /// SFR as it was at the read ([`SysBus::gsu_seen`]).
     pub fn skip_polling_through(
         &mut self,
         cpu: &cpu::Cpu,
@@ -818,16 +833,37 @@ impl SysBus {
             let end = meet + period + if self.refresh <= meet + period { REFRESH_CYCLES } else { 0 };
             let mut through = until - meet < REFRESH_AT && self.events_pass(until, ahead == Some(Ahead::Gsu));
             if let Some(chip) = ahead {
-                let to = if through { end } else { meet };
-                if to > t {
-                    steady = match chip {
-                        Ahead::Sa1 => self.sa1_ahead(to),
-                        Ahead::Gsu => self.gsu_ahead(to),
-                    };
+                match chip {
+                    Ahead::Sa1 => {
+                        let to = if through { end } else { meet };
+                        if to > t {
+                            steady = self.sa1_ahead(to);
+                        }
+                        through &= steady >= end;
+                    }
+                    Ahead::Gsu => {
+                        // The read of the iteration that meets the event, which the refresh
+                        // puts off if it comes before; a catching up due by then comes by then,
+                        // at the end of a tick.
+                        let at = meet + read_at.unwrap_or(0);
+                        let at = at + if self.refresh <= at { REFRESH_CYCLES } else { 0 };
+                        let to = if through { at } else { meet };
+                        if to > t {
+                            steady = self.gsu_ahead(to);
+                        }
+                        through &= steady >= at;
+                        if through && self.gsu_syncs_between(at, end) {
+                            let seen = self.gsu.as_deref().map_or([0; 2], |g| [g.sfr_low(), g.sfr_high()]);
+                            steady = self.gsu_ahead(end);
+                            if steady < end {
+                                through = false;
+                                self.gsu_seen = Some((at, seen));
+                            }
+                        }
+                    }
                 }
                 let first = t + read_at.unwrap_or(0);
                 whole = whole.min(if steady >= first { (steady - first) / period + 1 } else { 0 });
-                through &= steady >= end;
             } else {
                 whole = whole.min(steady.saturating_sub(t) / period);
                 through = through
