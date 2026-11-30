@@ -54,7 +54,7 @@ pub struct Regs {
 const MAX_READS: usize = 8;
 
 /// An instruction stopped part of the way: its registers at the start, how many of its cycles
-/// are done, and the values of its reads among them.
+/// are done, and the values of its reads among them (0 past them, whatever ran before).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Partial {
     pub start: Regs,
@@ -186,7 +186,10 @@ impl Spc700 {
             gate.read_count = 0;
             self.instruction(&mut gate);
             if let Some(cycles) = gate.cut_at {
-                self.partial = Some(Partial { start, cycles, reads: gate.reads });
+                // The reads past this instruction's hold those of the ones before.
+                let mut reads = [0; MAX_READS];
+                reads[..gate.read_count].copy_from_slice(&gate.reads[..gate.read_count]);
+                self.partial = Some(Partial { start, cycles, reads });
                 self.r = start;
                 return;
             }

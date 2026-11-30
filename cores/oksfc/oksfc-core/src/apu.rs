@@ -286,4 +286,17 @@ mod tests {
         assert_eq!(m.read(0xFF), 3);
         assert_eq!(m.read(0xFF), 0, "reading clears it");
     }
+
+    #[test]
+    fn an_s_smp_stopped_inside_an_instruction_is_as_however_it_ran_there() {
+        // The IPL ROM's wait for port 0, a CMP of four reads and a BNE of two.
+        for end in 10_000..10_040 {
+            let mut at_once = Apu::new();
+            at_once.run_until(end);
+            let mut in_two = Apu::new();
+            in_two.run_until(end - 1);
+            in_two.run_until(end);
+            assert_eq!(at_once.smp, in_two.smp, "to cycle {end}");
+        }
+    }
 }
