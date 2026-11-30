@@ -80,8 +80,15 @@ pub const CYCLE: u64 = 2;
 /// Master cycles of an access to BW-RAM.
 pub const BWRAM_CYCLE: u64 = 4;
 /// Master cycles between the events of the bus at which the SA-1 catches up with the S-CPU: a
-/// quarter of a line.
+/// quarter of a line. They come at its multiples, not a period after the end of the S-CPU's
+/// cycle that met the last one: where one comes does not depend on where the S-CPU met those
+/// before.
 pub const SYNC_PERIOD: u64 = 341;
+
+/// The first of the SA-1's periodic events after master cycle `t`.
+pub(crate) fn sync_after(t: u64) -> u64 {
+    (t / SYNC_PERIOD + 1) * SYNC_PERIOD
+}
 
 /// 32 KiB pieces of the 24-bit address space, by which the SA-1's ROM map goes.
 const CHUNKS: usize = 0x200;

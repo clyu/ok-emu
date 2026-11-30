@@ -608,7 +608,7 @@ impl SysBus {
                 self.io.latch([0xFFFF; 2]);
             }
             if self.clock >= self.sa1_sync {
-                self.sa1_sync = self.clock + sa1::SYNC_PERIOD;
+                self.sa1_sync = sa1::sync_after(self.clock);
                 // While it leaves the S-CPU alone, the SA-1 may stay behind.
                 if self.clock >= self.sa1_quiet_now() {
                     self.sync_sa1();
