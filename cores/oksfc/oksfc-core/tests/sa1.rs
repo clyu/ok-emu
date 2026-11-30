@@ -370,7 +370,9 @@ fn a_waiting_sa1_stays_behind_until_the_s_cpu_writes_what_it_waits_for() {
 /// requests an IRQ of the S-CPU on every fourth; the S-CPU wakes it now and then by writing
 /// that byte, and it requests another. Caught up at once across a match, it takes the timer's
 /// IRQ where it would have running an instruction at a time, as a traced SA-1 does: its IRQs
-/// reach the S-CPU, which never reads the chip, at the same moments.
+/// reach the S-CPU, which never reads the chip, at the same moments. Waiting, it has the bus
+/// go past its periodic events up to the timer's next match, where a traced one has each come;
+/// after the write that wakes it, they come again where they would have.
 #[test]
 fn a_waiting_sa1_takes_its_timer_s_irqs_as_a_traced_one_does() {
     let sa1: Vec<u8> = [

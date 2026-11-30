@@ -37,8 +37,9 @@
 //! it was left in such a loop ([`Poll`]). As nothing it does then reaches the S-CPU before the
 //! timer matches, the S-CPU's reads of the chip and the periodic events leave it behind, until
 //! a write of the S-CPU to the chip, or anything else that may change what it sees, has it
-//! catch up again ([`SysBus::sa1_quiet_now`]). The S-CPU's own polling loops of the chip's
-//! registers and memories go by as fast while the SA-1 waits so
+//! catch up again ([`SysBus::sa1_quiet_now`]); of the periodic events, only the last before
+//! the timer matches comes ([`SysBus::next_sa1_sync`]). The S-CPU's own polling loops of the
+//! chip's registers and memories go by as fast while the SA-1 waits so
 //! ([`SysBus::sa1_poll_steady`]); the JIT goes past them, and those of $4210 and $4211, through
 //! the bus's events too, leaving the SA-1 behind as the interpreter does
 //! ([`SysBus::skip_polling_through`]).
@@ -1942,7 +1943,35 @@ impl SysBus {
     pub fn catch_up_sa1(&mut self) {
         self.catch_up_sa1_to(self.clock);
         // What the debugger writes may reach it.
+        self.forget_sa1_quiet();
+    }
+
+    /// The SA-1's periodic event that comes next after the S-CPU's moment: at the next multiple
+    /// of [`SYNC_PERIOD`] ([`sync_after`]), or while the SA-1 stays quiet ([`SysBus::sa1_quiet`])
+    /// at the last one before that ends. Those it goes past would have left the SA-1 behind:
+    /// each comes at the end of the S-CPU's cycle in which it falls, before that last one, as
+    /// no cycle lasts a period.
+    pub(crate) fn next_sa1_sync(&self) -> u64 {
+        let next = sync_after(self.clock);
+        let debugged = self.sa1_trace.is_some() || self.sa1_watch.is_some();
+        match self.sa1_quiet {
+            Some(quiet) if quiet > next && !debugged => (quiet - 1) / SYNC_PERIOD * SYNC_PERIOD,
+            _ => next,
+        }
+    }
+
+    /// What the SA-1 sees may have changed: [`SysBus::sa1_quiet`] is no longer known, and the
+    /// SA-1's periodic event, which [`SysBus::next_sa1_sync`] may have put further off, comes
+    /// at the next multiple of [`SYNC_PERIOD`] again, where it would have come had none been
+    /// gone past. The S-CPU's accesses come where its cycle has ended, after the events due by
+    /// then.
+    pub(crate) fn forget_sa1_quiet(&mut self) {
         self.sa1_quiet = None;
+        let next = sync_after(self.clock);
+        if next < self.sa1_sync {
+            self.sa1_sync = next;
+            self.update_next_event();
+        }
     }
 
     /// [`SysBus::catch_up_sa1`] up to master cycle `until`; then [`SysBus::sa1_quiet`] as it
@@ -2039,7 +2068,7 @@ impl SysBus {
     /// at the first hit of its watch, which it returns (with `skip_exec`, the next instruction
     /// is not one).
     pub fn catch_up_sa1_to_hit(&mut self, until: u64, skip_exec: bool) -> Option<Sa1Hit> {
-        self.sa1_quiet = None;
+        self.forget_sa1_quiet();
         let behind = self.sa1.as_deref().is_some_and(|sa1| sa1.r.clock < until);
         if behind { self.debug_sa1(until, true, skip_exec) } else { None }
     }
@@ -2125,7 +2154,7 @@ impl SysBus {
             Some(o) if converts => {
                 let v = chip.cc1_read(o);
                 // Converting writes I-RAM.
-                self.sa1_quiet = None;
+                self.forget_sa1_quiet();
                 v
             }
             Some(o) => chip.bwram[o],
@@ -2166,12 +2195,12 @@ impl SysBus {
         }
         self.board.bw_block = sa1.r.bmaps;
         self.cart_irq = sa1.r.cpu_irq_line();
-        self.sa1_quiet = None;
         if banks {
             self.board.banks = sa1.r.banks;
             sa1.map_rom(rom_size);
             self.remap_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
         }
+        self.forget_sa1_quiet();
     }
 
     /// The vector byte at `addr` that the chip supplies instead of ROM, as SCNT has it: SNV at
@@ -2241,7 +2270,8 @@ impl SysBus {
         let rom_size = self.board.rom_size;
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
         sa1.reset(rom_size);
-        (self.cart_irq, self.sa1_quiet) = (false, None);
+        self.cart_irq = false;
+        self.forget_sa1_quiet();
         (self.board.banks, self.board.bw_block) = (SA1_BANKS, 0);
         self.remap_rom().expect("mapping the ROM that the SA-1's Super MMC chose");
     }
