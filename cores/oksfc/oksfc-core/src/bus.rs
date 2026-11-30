@@ -914,6 +914,7 @@ impl SysBus {
                 0x4210 => return (open & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION,
                 0x4211 => return (open & 0x7F) | u8::from(self.io.irq_flag) << 7,
                 0x3030 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_low),
+                0x3031 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_high),
                 _ => {}
             }
         }

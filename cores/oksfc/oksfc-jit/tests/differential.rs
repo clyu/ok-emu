@@ -921,6 +921,123 @@ fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
     }
 }
 
+/// A 128 KiB Super FX cartridge whose S-CPU starts the GSU and waits for it to stop in
+/// polling loops of SFR, mostly from WRAM (where games run them while the GSU has ROM), as
+/// NMIs come: by a 16-bit BIT with A holding GO, which reads $3031 too and clears IRQ (as
+/// Yoshi's Island does), from WRAM and from ROM; and by others that the JIT does not skip: a
+/// 16-bit LDA and AND, which would load the flags into A, BIT of a byte, whose V copies R,
+/// and a 16-bit BIT with A holding ALT1 too. The GSU counts R1 down from what the S-CPU sets
+/// by the round it counts at $0010, with arithmetic, ALT1 and B on the way, which change the
+/// other bits of SFR as it runs.
+fn gsu_polling_program() -> Cartridge {
+    const BNE: u8 = 0xD0;
+    // R1 from $0200 to $05FF; R15 = $8000, which starts the GSU.
+    let start = |c: &mut Code| {
+        c.op(&[0xA5, 0x10, 0x8D, 0x02, 0x30]); // LDA $10; STA $3002
+        c.op(&[0x29, 0x03, 0x1A, 0x1A, 0x8D, 0x03, 0x30]); // AND #$03; INC; INC; STA $3003
+        c.op(&[0x9C, 0x1E, 0x30, 0xA9, 0x80, 0x8D, 0x1F, 0x30]); // STZ $301E; LDA #$80; STA $301F
+    };
+    let bit_with = |c: &mut Code, a: u16| {
+        c.op(&[0xC2, 0x20, 0xA9, a as u8, (a >> 8) as u8]); // REP #$20; LDA #a
+        c.poll(&[&[0x2C, 0x30, 0x30]], BNE);
+        c.op(&[0xE2, 0x20]);
+    };
+    // The waits, at $0100 of WRAM: the NMI handler where the S-CPU fetches its vector while
+    // the GSU has ROM, $0108, which counts NMIs at $0012; then from $0111, the routine.
+    let mut w = Code(Vec::new());
+    w.op(&[0x80, 0x0F, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA]); // BRA $0111
+    w.op(&[0x48, 0xAD, 0x10, 0x42, 0x68, 0xEE, 0x12, 0x00, 0x40]); // PHA; LDA $4210; PLA; INC $0012; RTI
+    start(&mut w);
+    bit_with(&mut w, 0x0020);
+    start(&mut w);
+    w.op(&[0xC2, 0x20]);
+    w.poll(&[&[0xAF, 0x30, 0x30, 0x00], &[0x29, 0x20, 0x00]], BNE);
+    w.op(&[0xE2, 0x20]);
+    start(&mut w);
+    w.op(&[0xA9, 0x20]);
+    w.poll(&[&[0x2C, 0x30, 0x30]], BNE);
+    start(&mut w);
+    bit_with(&mut w, 0x0120);
+    w.op(&[0x60]); // RTS
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1FFF; the counts cleared, the waits
+    // copied from $9000.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0xFF, 0x1F, 0x9A, 0x64, 0x10, 0x64, 0x12]);
+    let n = w.0.len() as u16 - 1;
+    c.op(&[0xA2, n as u8, (n >> 8) as u8]); // LDX #n
+    let copy = c.here();
+    c.op(&[0xBD, 0x00, 0x90, 0x9D, 0x00, 0x01, 0xCA]); // LDA $9000,X; STA $0100,X; DEX
+    c.branch(0x10, copy);
+    // The GSU's code in bank $01, ROM and RAM given to it; NMI on.
+    c.op(&[0xA9, 0x01, 0x8D, 0x34, 0x30, 0xA9, 0x18, 0x8D, 0x3A, 0x30, 0xA9, 0x80, 0x8D, 0x00, 0x42]);
+    let main = c.here();
+    c.op(&[0x20, 0x00, 0x01]); // JSR $0100
+    start(&mut c);
+    bit_with(&mut c, 0x0020);
+    c.op(&[0xE6, 0x10]); // INC $10
+    c.branch(0x80, main);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    rom[0x1000..0x1000 + w.0.len()].copy_from_slice(&w.0);
+    rom[0x8000..0x800A].copy_from_slice(&[
+        0x22, 0x51, // WITH R2; ADD R1
+        0x3D, 0x51, // ALT1; ADC R1
+        0xE1, // DEC R1
+        0x08, 0xF9, 0x01, // BNE back to the WITH; NOP
+        0x00, 0x01, // STOP; NOP
+    ]);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT GSU POLL   ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x16] = 0x13;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&0x0108u16.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// The S-CPU waits for the GSU in polling loops of SFR by a 16-bit BIT, which the JIT skips,
+/// running the GSU ahead, and in some that it does not skip.
+#[test]
+fn polling_loops_of_the_gsus_sfr_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = gsu_polling_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 12;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    let (rounds, nmis) = (jitted.bus.peek(0x7E_0010), jitted.bus.peek(0x7E_0012));
+    assert!(rounds >= 12 && nmis >= 10, "the program went around {rounds} times, with {nmis} NMIs");
+    // Unskipped, the loops of BIT would be entered some 2000 times a frame, their reads
+    // interpreted.
+    let s = jit.stats();
+    assert!(s.skipped > 2000 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+    assert!(jit.stats().skipped > 0);
+}
+
 /// A LoROM DSP-1 board of 128 KiB (DR at $30:8000, SR at $30:C000). The S-CPU, in a loop of
 /// compiled code whose accesses to the chip go to the interpreter, hands the firmware a word
 /// that changes every time and reads back two, waiting for RQM before each transfer. The

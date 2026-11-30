@@ -375,6 +375,11 @@ impl Gsu {
         (self.sfr as u8 & !sfr::R as u8) | if reading { sfr::R as u8 } else { 0 }
     }
 
+    /// What the S-CPU reads of SFR's high byte ($3031), before the read clears IRQ.
+    pub fn sfr_high(&self) -> u8 {
+        (self.sfr >> 8) as u8
+    }
+
     /// The IRQ line to the S-CPU: STOP ran, and CFGR does not mask it.
     pub fn irq_line(&self) -> bool {
         self.sfr & sfr::IRQ != 0 && self.cfgr & 0x80 == 0
@@ -1433,7 +1438,7 @@ impl Gsu {
             }
             0x30 => self.sfr_low(),
             0x31 => {
-                let v = (self.sfr >> 8) as u8;
+                let v = self.sfr_high();
                 self.sfr &= !sfr::IRQ;
                 v
             }
@@ -1603,26 +1608,33 @@ impl SysBus {
         self.cart_irq = gsu.irq_line();
     }
 
-    /// Whether a polling loop's read of the byte at `addr`, of whose bits the loop uses those
-    /// in `mask`, is one that the GSU, running ahead, forecasts ([`SysBus::gsu_ahead`]): of
-    /// SFR's low byte, for GO alone. Nothing else changes as the S-CPU reads it ($3031, which
-    /// clears the IRQ flag, is not read). Not for reads that a debugger watches.
-    pub fn gsu_polled(&self, addr: u32, mask: u16) -> bool {
+    /// Whether a polling loop's read at `addr`, of SFR's two bytes if `wide`, else of the
+    /// byte, of whose bits the loop uses those in `mask`, is one that the GSU, running ahead,
+    /// forecasts ([`SysBus::gsu_ahead`]): of SFR, for bits that stay as they are until a STOP.
+    /// Running, the GSU changes its flags, R and the prefixes' bits; GO and IRQ change as it
+    /// stops, and its other bits stay clear. Reading $3031 clears IRQ, which the iteration
+    /// that ran has done: until the STOP, reads of $3031 read it clear and change nothing.
+    /// A 16-bit read must load no register, as BIT's: the GSU, ahead, may stop between the
+    /// reads of the two bytes, and the first then sees the flags as they are where it stopped,
+    /// not as they were at the read. Not for reads that a debugger watches.
+    pub fn gsu_polled(&self, addr: u32, wide: bool, mask: u16) -> bool {
+        let running = sfr::Z | sfr::CY | sfr::S | sfr::OV | sfr::R | sfr::ALT1 | sfr::ALT2 | sfr::B;
+        let mask = if wide { mask } else { mask & 0xFF };
         self.gsu.is_some()
             && self.watch.is_none()
             && addr & 0x40_0000 == 0
             && addr & 0xFFFF == 0x3030
-            && mask & !sfr::GO == 0
+            && mask & running == 0
     }
 
     /// Run the GSU ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
     /// but run a polling loop of SFR ([`SysBus::gsu_polled`]), stopping before a STOP
-    /// ([`Gsu::run_before_stop`]): the master cycle up to which the S-CPU's reads see GO as
-    /// it is now and leave the GSU where it is, as they would have had it catch up to, and its
-    /// periodic catching up too, as it requests no IRQ but as it stops. Until then, the GSU is
-    /// ahead of where those would have left it, which nothing sees: the reads are of GO alone,
-    /// and the S-CPU reaches nothing else of the chip before. The S-CPU's next read past there
-    /// has it run the STOP.
+    /// ([`Gsu::run_before_stop`]): the master cycle up to which the S-CPU's reads see the bits
+    /// they use as they are now and leave the GSU where it is, as they would have had it
+    /// catch up to, and its periodic catching up too, as it requests no IRQ but as it stops.
+    /// Until then, the GSU is ahead of where those would have left it, which nothing sees: the
+    /// reads use only bits that change as it stops, and the S-CPU reaches nothing else of the
+    /// chip before. The S-CPU's next read past there has it run the STOP.
     pub(crate) fn gsu_ahead(&mut self, to: u64) -> u64 {
         let Some(gsu) = self.gsu.as_deref_mut() else { return u64::MAX };
         let (rom, ram) = self.arena.rom_and_sram();

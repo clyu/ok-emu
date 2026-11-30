@@ -460,14 +460,26 @@ pub struct PollLoop {
     /// The read is of 16 bits: of the byte at the address and of the next.
     pub wide: bool,
     /// The bits of the value read that the iteration uses: those of the immediate of an AND
-    /// right after an LDA, all otherwise.
+    /// right after an LDA, all otherwise; for BIT, see [`PollLoop::used`].
     pub mask: u16,
+    /// The read is BIT's.
+    pub bit: bool,
 }
 
 impl PollLoop {
     /// The 24-bit address read with the data bank `db`.
     pub fn addr(&self, db: u8) -> u32 {
         if self.long { self.addr } else { u32::from(db) << 16 | self.addr }
+    }
+
+    /// The bits of the value read that the iteration uses with the accumulator `a`: for BIT,
+    /// those that A has, which Z takes the AND of, and the top two, which N and V copy.
+    pub fn used(&self, a: u16) -> u16 {
+        match (self.bit, self.wide) {
+            (false, _) => self.mask,
+            (true, true) => a | 0xC000,
+            (true, false) => a & 0xFF | 0xC0,
+        }
     }
 
     /// The 24-bit addresses of the bytes read with the data bank `db`; the second of a 16-bit
@@ -549,6 +561,7 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
         long,
         wide: !byte,
         mask,
+        bit: matches!(first.kind, Kind::Bit(_)),
     })
 }
 
@@ -663,6 +676,12 @@ mod tests {
         assert_eq!(mask(&[0xAD, 0x30, 0x30, 0x29, 0x20, 0xD0, 0xF9]), Some(0x20));
         assert_eq!(mask(&[0xAD, 0x30, 0x30, 0xEA, 0x29, 0x20, 0xD0, 0xF8]), Some(0xFFFF));
         assert_eq!(mask(&[0x2C, 0x30, 0x30, 0x29, 0x20, 0xD0, 0xF9]), Some(0xFFFF));
+        // BIT uses the bits of A, and the top two: of a byte, or with 16-bit A, of a word.
+        let l = poll_loop(&ram_block(&[0x2C, 0x30, 0x30, 0xD0, 0xFB])).unwrap();
+        assert_eq!((l.bit, l.used(0x1220)), (true, 0xE0));
+        let l = poll_loop(&block(&[0x2C, 0x30, 0x30, 0xD0, 0xFB], false, true)).unwrap();
+        assert_eq!((l.wide, l.used(0x0020)), (true, 0xC020));
+        assert_eq!(poll_loop(&ram_block(&[0xAD, 0x30, 0x30, 0x29, 0x20, 0xD0, 0xF9])).map(|l| l.used(0)), Some(0x20));
     }
 
     #[test]

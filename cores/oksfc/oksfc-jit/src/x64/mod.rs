@@ -331,12 +331,12 @@ impl X64Jit {
         // only one that waits for the GSU (Star Fox's runs from WRAM while the GSU has ROM)
         // or for the SA-1 to change SFR (Kirby Super Deluxe's, while the SA-1 works): others
         // there ran as fast compiled.
-        let db = snes.cpu.db;
+        let (db, a) = (snes.cpu.db, snes.cpu.a);
         let taken = |l: &PollLoop| {
             if block.check.is_some() {
-                gsu_polled(bus, l, db) || sa1_polled(bus, l, db)
+                gsu_polled(bus, l, db, a) || sa1_polled(bus, l, db)
             } else {
-                forecast(bus, l, db, bus.clock)
+                forecast(bus, l, db, a, bus.clock)
             }
         };
         if let Some(l) = poll_loop(&block).filter(taken) {
@@ -510,8 +510,9 @@ impl X64Jit {
             return Ok(());
         }
         let db = snes.cpu.db;
-        let skip = if gsu_polled(&snes.bus, &l, db) {
-            // Nothing tells how long the reads see GO as they did but the GSU run ahead.
+        let skip = if gsu_polled(&snes.bus, &l, db, snes.cpu.a) {
+            // Nothing tells how long the reads see the bits they use as they did but the GSU
+            // run ahead.
             snes.bus.skip_polling_through(&snes.cpu, l.insns, start, start, Some(Ahead::Gsu))
         } else {
             let Some(steady) = steady(&snes.bus, &l, db, start) else { return Ok(()) };
@@ -567,10 +568,11 @@ fn steady(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> Option<u64> {
     l.addrs(db).map(|addr| bus.poll_steady(addr, from)).try_fold(u64::MAX, |m, s| Some(m.min(s?)))
 }
 
-/// The polling loop `l` reads, with the data bank `db`, a byte of the GSU's that the bus
-/// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::gsu_polled`]).
-fn gsu_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
-    !l.wide && bus.gsu_polled(l.addr(db), l.mask)
+/// The polling loop `l` reads, with the data bank `db` and the accumulator `a`, bits of the
+/// GSU's SFR that the bus forecasts by running the chip ahead
+/// ([`oksfc_core::bus::SysBus::gsu_polled`]), 16 of them only by BIT.
+fn gsu_polled(bus: &SysBus, l: &PollLoop, db: u8, a: u16) -> bool {
+    (l.bit || !l.wide) && bus.gsu_polled(l.addr(db), l.wide, l.used(a))
 }
 
 /// The polling loop `l` reads, with the data bank `db`, the SA-1's SFR, which the bus
@@ -579,10 +581,10 @@ fn sa1_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
     bus.sa1_polled(l.addr(db))
 }
 
-/// The bus forecasts the reads of the polling loop `l` with the data bank `db`, from master
-/// cycle `from` on.
-fn forecast(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> bool {
-    gsu_polled(bus, l, db) || steady(bus, l, db, from).is_some()
+/// The bus forecasts the reads of the polling loop `l` with the data bank `db` and the
+/// accumulator `a`, from master cycle `from` on.
+fn forecast(bus: &SysBus, l: &PollLoop, db: u8, a: u16, from: u64) -> bool {
+    gsu_polled(bus, l, db, a) || steady(bus, l, db, from).is_some()
 }
 
 /// The bytes of code at `pc` are still `check`, if it holds those of code in RAM.
