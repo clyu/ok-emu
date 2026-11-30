@@ -1,6 +1,13 @@
 //! The S-SMP: the SPC700 with its 64 KiB of RAM (shared with the S-DSP, [`crate::dsp`]), its
 //! three timers, the four ports to the S-CPU and the IPL ROM it starts from.
 //!
+//! Much of the time, the S-SMP waits in a polling loop for a timer to count or for the S-CPU
+//! to write a port. An iteration of such a loop that reads the timers' counters as 0 and other
+//! bytes that keep their values, and leaves those it writes as they were, changes nothing but
+//! the time: the next does the same, until a counter it reads counts or a byte it reads
+//! changes. [`Apu::run_until`] records such an iteration and goes past those that follow at
+//! once, the timers counting and the S-DSP making its samples as they would have ([`Poll`]).
+//!
 //! References: fullsnes ("SNES APU Main CPU Communication Port", "SNES APU SPC700 I/O
 //! Ports"), the SNESdev wiki ("S-SMP").
 
@@ -8,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsp::Dsp;
 use crate::savestate::bytes;
-use crate::smp::{SmpBus, Spc700};
+use crate::smp::{Regs, SmpBus, Spc700};
 
 /// The 64-byte boot ROM at $FFC0-$FFFF: it clears the zero page, signals $BBAA on ports 0
 /// and 1, and takes blocks of data from the S-CPU through the ports until told to jump.
@@ -24,6 +31,10 @@ pub const SLOW_TIMER: u64 = 128;
 pub const FAST_TIMER: u64 = 16;
 /// S-SMP cycles of a sample of the S-DSP.
 pub const SAMPLE_CYCLES: u64 = 32;
+/// The cycles of a stage of each timer.
+const STAGES: [u64; 3] = [SLOW_TIMER, SLOW_TIMER, FAST_TIMER];
+// Only cycles that are multiples of FAST_TIMER do anything but count ([`SmpMemory::stage`]).
+const _: () = assert!(SLOW_TIMER.is_multiple_of(FAST_TIMER) && SAMPLE_CYCLES.is_multiple_of(FAST_TIMER));
 
 /// One of the three timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -47,6 +58,20 @@ impl Timer {
             self.stage = 0;
             self.counter = (self.counter + 1) & 0x0F;
         }
+    }
+
+    /// The cycle at which the counter counts next, from cycle `cycles` with a stage every
+    /// `stage` cycles; `u64::MAX` while the timer is off.
+    fn next_count(&self, cycles: u64, stage: u64) -> u64 {
+        if !self.enabled {
+            return u64::MAX;
+        }
+        // The stage wraps at 256 on its way to the target.
+        let stages = match self.target.wrapping_sub(self.stage) {
+            0 => 256,
+            n => u64::from(n),
+        };
+        (cycles / stage + stages) * stage
     }
 }
 
@@ -104,16 +129,60 @@ impl SmpMemory {
     fn cycle(&mut self) {
         self.cycles += 1;
         if self.cycles.is_multiple_of(FAST_TIMER) {
-            self.timers[2].tick();
-            if self.cycles.is_multiple_of(SLOW_TIMER) {
-                self.timers[0].tick();
-                self.timers[1].tick();
-            }
+            self.stage();
+        }
+    }
+
+    /// What the cycle that has just passed, a multiple of [`FAST_TIMER`], does: a stage of
+    /// timer 2, one of timers 0 and 1 every [`SLOW_TIMER`], the S-DSP's samples every
+    /// [`SAMPLE_CYCLES`].
+    fn stage(&mut self) {
+        self.timers[2].tick();
+        if self.cycles.is_multiple_of(SLOW_TIMER) {
+            self.timers[0].tick();
+            self.timers[1].tick();
         }
         if self.cycles.is_multiple_of(SAMPLE_CYCLES) {
             let sample = self.dsp.sample(&mut self.ram);
             self.samples.extend_from_slice(&sample);
         }
+    }
+
+    /// `n` cycles pass without an access, each as [`SmpMemory::cycle`] has it pass; `seen`
+    /// has RAM as the S-DSP sees it before each of its samples, given the cycle.
+    fn pass(&mut self, n: u64, mut seen: impl FnMut(&mut [u8; 0x1_0000], u64)) {
+        let end = self.cycles + n;
+        loop {
+            let next = (self.cycles / FAST_TIMER + 1) * FAST_TIMER;
+            if next > end {
+                break;
+            }
+            self.cycles = next;
+            if next.is_multiple_of(SAMPLE_CYCLES) {
+                seen(&mut self.ram, next);
+            }
+            self.stage();
+        }
+        self.cycles = end;
+    }
+
+    /// The IPL ROM, not RAM, is read at `addr`, or a register.
+    fn shadowed(&self, addr: u16) -> bool {
+        (0xF0..=0xFF).contains(&addr) || addr >= 0xFFC0 && self.ipl()
+    }
+
+    /// Writing `v` at `addr` would change nothing.
+    fn keeps(&self, addr: u16, v: u8) -> bool {
+        self.ram[usize::from(addr)] == v
+            && match addr {
+                // TEST, CONTROL and the S-DSP's registers act on writes.
+                0xF0 | 0xF1 | 0xF3 => false,
+                0xF2 => self.dsp_addr == v,
+                0xF4..=0xF7 => self.to_cpu[usize::from(addr - 0xF4)] == v,
+                0xF8 | 0xF9 => self.aux[usize::from(addr - 0xF8)] == v,
+                0xFA..=0xFC => self.timers[usize::from(addr - 0xFA)].target == v,
+                _ => true,
+            }
     }
 
     /// The byte at `addr` as the processor would read it, without effects.
@@ -195,6 +264,9 @@ impl SmpBus for SmpMemory {
 pub struct Apu {
     pub smp: Spc700,
     pub mem: SmpMemory,
+    /// The polling loops that the S-SMP ran last: two S-SMPs are alike whatever it holds.
+    #[serde(skip)]
+    poll: Poll,
 }
 
 impl Default for Apu {
@@ -206,7 +278,7 @@ impl Default for Apu {
 impl Apu {
     /// Powered on: running the IPL ROM.
     pub fn new() -> Self {
-        let mut apu = Self { smp: Spc700::default(), mem: SmpMemory::new() };
+        let mut apu = Self { smp: Spc700::default(), mem: SmpMemory::new(), poll: Poll::default() };
         apu.reset();
         apu
     }
@@ -214,6 +286,7 @@ impl Apu {
     /// The reset of the S-SMP, which the console's reset button makes too: the IPL ROM shows
     /// and runs again; RAM keeps what it holds.
     pub fn reset(&mut self) {
+        self.poll = Poll::default();
         let m = &mut self.mem;
         m.control = 0xB0;
         m.test = 0x0A;
@@ -228,11 +301,16 @@ impl Apu {
         self.smp.reset(&mut peek);
     }
 
-    /// Run the S-SMP until it has run `cycles` cycles since power-on.
+    /// Run the S-SMP until it has run `cycles` cycles since power-on, going past the
+    /// iterations of its polling loops ([`Poll`]).
     pub fn run_until(&mut self, cycles: u64) {
-        if cycles > self.mem.cycles {
-            let n = cycles - self.mem.cycles;
-            self.smp.run(&mut self.mem, n);
+        while cycles > self.mem.cycles {
+            if self.poll.rec.is_some() {
+                self.poll.record_step(&mut self.smp, &mut self.mem, cycles);
+            } else {
+                let left = cycles - self.mem.cycles;
+                self.smp.run(&mut Run { mem: &mut self.mem, poll: &mut self.poll }, left);
+            }
         }
     }
 
@@ -244,6 +322,330 @@ impl Apu {
     /// The S-CPU writes port `port`.
     pub fn cpu_write(&mut self, port: usize, v: u8) {
         self.mem.from_cpu[port & 3] = v;
+    }
+}
+
+/// Instructions of an iteration of a polling loop, at most.
+const POLL_INSNS: usize = 64;
+/// Polling loops kept, at most: the S-SMP may wait in several in turn.
+const POLL_LOOPS: usize = 4;
+/// Jumps back to let go by after a recording that made no polling loop. Recording takes some
+/// time, and makes a loop only where the S-SMP waits.
+const POLL_RETRY: u8 = 128;
+
+/// The polling loops that the S-SMP ran last, by which it goes past the iterations that would
+/// do what the one recorded did, and the iteration it records.
+///
+/// An iteration is recorded from a jump back (a loop's head) to the next return to the same
+/// program counter: the bytes it reads and writes, with their values, and when it reads each
+/// timer's counter. If it came back to the registers it started from, read each byte with one
+/// value, the counters as 0 and no register of the S-DSP (which change as it plays), wrote the
+/// I/O registers only with the values they held, and left each byte of RAM with the value it
+/// held, it is a [`Loop`]: from those registers, while the bytes it reads and writes hold those
+/// values and the counters it reads 0, an iteration does the same. The S-CPU writes the ports
+/// only between runs, the S-DSP writes RAM only in its echo buffer, and what it reads of RAM
+/// in its samples is as each iteration has it then.
+///
+/// At the head of a loop kept with other registers, an iteration is recorded at once: the loop
+/// may wait on with other values. One that makes no loop there forgets it.
+#[derive(Debug, Clone, Default)]
+struct Poll {
+    /// The latest first, each with a head of its own.
+    marks: Vec<Loop>,
+    rec: Option<Recording>,
+    /// Jumps back to let go by before recording.
+    retry: u8,
+}
+
+impl PartialEq for Poll {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Poll {}
+
+/// A polling loop.
+#[derive(Debug, Clone)]
+struct Loop {
+    /// The registers at its head, where each iteration starts and ends.
+    head: Regs,
+    /// Where its instructions start, in order of address once it is made.
+    steps: Vec<u16>,
+    /// The cycles of an iteration.
+    period: u64,
+    /// The bytes it reads before it writes them, but the counters, with their values.
+    reads: Vec<(u16, u8)>,
+    /// The bytes it writes, with the values they hold at its head and again at its end.
+    writes: Vec<(u16, u8)>,
+    /// Its writes of bytes of RAM that hold other values in between, by cycles from its start
+    /// to their ends, with the value that each byte holds at its head.
+    interim: Vec<Interim>,
+    /// Of each timer whose counter it reads, the cycles from the start of an iteration to the
+    /// end of the last read.
+    counters: [Option<u64>; 3],
+}
+
+impl Loop {
+    /// Go past the iterations from its head, where the processor is, up to the first that
+    /// would read a counter that has counted or end after `left` cycles: the cycles passed; or
+    /// `None` if a byte it reads or writes no longer holds its value.
+    fn go_past(&self, mem: &mut SmpMemory, left: u64) -> Option<u64> {
+        let start = mem.cycles;
+        let mut n = left / self.period;
+        for (i, at) in self.counters.iter().enumerate() {
+            if let Some(at) = *at {
+                // One that has counted since it was last read reads so at once.
+                let t = &mem.timers[i];
+                let count = if t.counter != 0 { start } else { t.next_count(start, STAGES[i]) };
+                // The iterations whose last read of it ends before it counts.
+                n = n.min(count.saturating_sub(start + at).div_ceil(self.period));
+            }
+        }
+        if n == 0 {
+            return Some(0);
+        }
+        if !self.holds(mem) {
+            return None;
+        }
+        if self.reads.iter().chain(&self.writes).any(|&(addr, _)| mem.dsp.echo_may_write(addr)) {
+            return Some(0);
+        }
+        if self.interim.is_empty() {
+            mem.pass(n * self.period, |_, _| {});
+        } else {
+            mem.pass(n * self.period, |ram, cycle| self.show(ram, (cycle - start - 1) % self.period + 1));
+            self.show(&mut mem.ram, 0);
+        }
+        Some(n * self.period)
+    }
+
+    /// Have RAM as an iteration has it `at` cycles from its start (0 as it starts), the
+    /// writes that end then not yet done.
+    fn show(&self, ram: &mut [u8; 0x1_0000], at: u64) {
+        for w in &self.interim {
+            ram[usize::from(w.addr)] = w.before;
+        }
+        for w in self.interim.iter().take_while(|w| w.at < at) {
+            ram[usize::from(w.addr)] = w.value;
+        }
+    }
+
+    /// The bytes it reads hold the values it read, and those it writes the values it writes.
+    fn holds(&self, mem: &SmpMemory) -> bool {
+        self.reads.iter().all(|&(addr, v)| mem.peek(addr) == v)
+            && self.writes.iter().all(|&(addr, v)| mem.keeps(addr, v))
+    }
+}
+
+/// A write of a byte within an iteration of a polling loop, `at` cycles from its start to the
+/// write's end, of `value` where the byte held `before` at the iteration's head.
+#[derive(Debug, Clone, Copy)]
+struct Interim {
+    at: u64,
+    addr: u16,
+    value: u8,
+    before: u8,
+}
+
+/// An iteration being recorded from cycle `start`: the loop it makes so far, with all its
+/// writes in `interim`; where the processor and the cycle were after the last step (anything
+/// else running the processor ends the recording); `pure` while it has done nothing else.
+#[derive(Debug, Clone)]
+struct Recording {
+    start: u64,
+    l: Loop,
+    smp: Spc700,
+    cycles: u64,
+    pure: bool,
+}
+
+impl Recording {
+    /// The polling loop it makes, ended at cycle `end` with the processor at `r`, back at its
+    /// head's program counter: if the registers and the bytes written are back as they were at
+    /// the head, and it read each byte with one value.
+    fn finish(self, r: &Regs, end: u64) -> Option<Loop> {
+        let mut l = self.l;
+        l.period = end - self.start;
+        l.steps.sort_unstable();
+        l.steps.dedup();
+        l.reads.sort_unstable();
+        l.reads.dedup();
+        if *r != l.head || l.reads.windows(2).any(|w| w[0].0 == w[1].0) {
+            return None;
+        }
+        // Each byte written holds at the end what it held at the head; only the writes of
+        // those that hold other values in between show.
+        let last = |addr| l.interim.iter().rev().find(|w| w.addr == addr).map(|w| w.value);
+        if !l.writes.iter().all(|&(addr, v)| last(addr) == Some(v)) {
+            return None;
+        }
+        let changed: Vec<u16> = l.interim.iter().filter(|w| w.value != w.before).map(|w| w.addr).collect();
+        l.interim.retain(|w| changed.contains(&w.addr));
+        l.writes.sort_unstable();
+        Some(l)
+    }
+}
+
+impl Poll {
+    /// The processor at `r` has jumped back ([`SmpBus::looped`]): at the head of a polling
+    /// loop, go past its iterations; else record an iteration from here (`None`, which ends the
+    /// run), unless the processor is within an iteration of a polling loop, or one was recorded
+    /// from a loop not long ago.
+    #[cold]
+    #[inline(never)]
+    fn looped(&mut self, r: &Regs, mem: &mut SmpMemory, left: u64) -> Option<u64> {
+        if let Some(l) = self.marks.iter().find(|l| l.head.pc == r.pc) {
+            if l.head == *r
+                && let Some(passed) = l.go_past(mem, left)
+            {
+                return Some(passed);
+            }
+            // Other registers, or memory has changed: the loop may wait on with other values.
+        } else if self.marks.iter().any(|l| l.steps.binary_search(&r.pc).is_ok()) {
+            return Some(0);
+        } else if self.retry > 0 {
+            self.retry -= 1;
+            return Some(0);
+        }
+        let l = Loop {
+            head: *r,
+            steps: Vec::new(),
+            period: 0,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            interim: Vec::new(),
+            counters: [None; 3],
+        };
+        let smp = Spc700 { r: *r, partial: None };
+        self.rec = Some(Recording { start: mem.cycles, l, smp, cycles: mem.cycles, pure: true });
+        None
+    }
+
+    /// Run an instruction (the rest of one that a run ended inside), up to cycle `end` at
+    /// most, recording it; at the end of an iteration that makes a polling loop, keep it and
+    /// go past the iterations that follow.
+    fn record_step(&mut self, smp: &mut Spc700, mem: &mut SmpMemory, end: u64) {
+        let Some(rec) = self.rec.as_mut() else { return };
+        if *smp != rec.smp || mem.cycles != rec.cycles {
+            self.drop_recording();
+            return;
+        }
+        if smp.partial.is_none() {
+            rec.l.steps.push(smp.r.pc);
+        }
+        let left = end - mem.cycles;
+        smp.run_for(&mut Probe { mem: &mut *mem, rec: &mut *rec }, left, 1);
+        (rec.smp, rec.cycles) = (smp.clone(), mem.cycles);
+        if smp.partial.is_some() {
+            // The run ends inside the instruction, which the next goes on with.
+            return;
+        }
+        if !rec.pure || smp.r.stopped || rec.l.steps.len() == POLL_INSNS {
+            self.drop_recording();
+            return;
+        }
+        if smp.r.pc != rec.l.head.pc {
+            return;
+        }
+        let Some(rec) = self.rec.take() else { return };
+        let head = rec.l.head.pc;
+        let Some(l) = rec.finish(&smp.r, mem.cycles) else {
+            self.forget(head);
+            return;
+        };
+        self.marks.retain(|m| m.head.pc != head);
+        self.marks.insert(0, l);
+        self.marks.truncate(POLL_LOOPS);
+        let _ = self.looped(&smp.r, mem, end - mem.cycles);
+    }
+
+    /// End the recording.
+    fn drop_recording(&mut self) {
+        if let Some(rec) = self.rec.take() {
+            self.forget(rec.l.head.pc);
+        }
+    }
+
+    /// A recording from `head` has made no polling loop: forget the one there, if one was,
+    /// and let [`POLL_RETRY`] jumps back go by before the next.
+    fn forget(&mut self, head: u16) {
+        self.marks.retain(|l| l.head.pc != head);
+        self.retry = POLL_RETRY;
+    }
+}
+
+/// The S-SMP's bus as [`Apu::run_until`] runs it, going past the iterations of the polling
+/// loops ([`Poll`]).
+struct Run<'a> {
+    mem: &'a mut SmpMemory,
+    poll: &'a mut Poll,
+}
+
+impl SmpBus for Run<'_> {
+    #[inline(always)]
+    fn read(&mut self, addr: u16) -> u8 {
+        self.mem.read(addr)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, addr: u16, value: u8) {
+        self.mem.write(addr, value);
+    }
+
+    #[inline(always)]
+    fn idle(&mut self) {
+        self.mem.idle();
+    }
+
+    fn looped(&mut self, r: &Regs, left: u64) -> Option<u64> {
+        self.poll.looped(r, self.mem, left)
+    }
+}
+
+/// The S-SMP's bus while an iteration is recorded ([`Poll`]).
+struct Probe<'a> {
+    mem: &'a mut SmpMemory,
+    rec: &'a mut Recording,
+}
+
+impl SmpBus for Probe<'_> {
+    fn read(&mut self, addr: u16) -> u8 {
+        let v = self.mem.read(addr);
+        let rec = &mut *self.rec;
+        match addr {
+            // The S-DSP's registers change as it plays.
+            0xF3 => rec.pure = false,
+            // A counter read as 0 stays so until it counts.
+            0xFD..=0xFF if v == 0 => rec.l.counters[usize::from(addr - 0xFD)] = Some(self.mem.cycles - rec.start),
+            0xFD..=0xFF => rec.pure = false,
+            // A byte of RAM that it has written reads as it wrote it.
+            _ if !self.mem.shadowed(addr) && rec.l.writes.iter().any(|&(a, _)| a == addr) => {}
+            _ => rec.l.reads.push((addr, v)),
+        }
+        v
+    }
+
+    fn write(&mut self, addr: u16, value: u8) {
+        let rec = &mut *self.rec;
+        // The registers only take the values they hold.
+        if (0xF0..=0xFF).contains(&addr) && !self.mem.keeps(addr, value) {
+            rec.pure = false;
+        }
+        let before = match rec.l.writes.iter().find(|&&(a, _)| a == addr) {
+            Some(&(_, v)) => v,
+            None => {
+                let v = self.mem.ram[usize::from(addr)];
+                rec.l.writes.push((addr, v));
+                v
+            }
+        };
+        self.mem.write(addr, value);
+        rec.l.interim.push(Interim { at: self.mem.cycles - rec.start, addr, value, before });
+    }
+
+    fn idle(&mut self) {
+        self.mem.idle();
     }
 }
 
@@ -298,5 +700,143 @@ mod tests {
             in_two.run_until(end);
             assert_eq!(at_once.smp, in_two.smp, "to cycle {end}");
         }
+    }
+
+    #[test]
+    fn a_timer_counts_where_its_next_count_falls() {
+        for (target, stage) in [(0, 0), (0, 200), (1, 0), (16, 3), (16, 16), (16, 40), (255, 254)] {
+            for start in [0, 5, 127, 128, 1000] {
+                let mut m = SmpMemory::new();
+                m.timers[0] = Timer { enabled: true, target, stage, counter: 0 };
+                m.cycles = start;
+                let count = m.timers[0].next_count(start, SLOW_TIMER);
+                while m.timers[0].counter == 0 {
+                    m.idle();
+                }
+                assert_eq!(m.cycles, count, "target {target}, stage {stage}, from {start}");
+            }
+        }
+    }
+
+    /// An S-SMP at $0200 in `program`, with `ram` (address, bytes) besides.
+    fn apu(program: &[u8], ram: &[(u16, &[u8])]) -> Apu {
+        let mut apu = Apu::new();
+        for &(addr, bytes) in [(0x0200, program)].iter().chain(ram) {
+            let addr = usize::from(addr);
+            apu.mem.ram[addr..addr + bytes.len()].copy_from_slice(bytes);
+        }
+        apu.smp.r.pc = 0x0200;
+        apu
+    }
+
+    /// Run `a`, going past the iterations of its polling loops, and a copy of it one
+    /// instruction at a time, in runs of pseudo-random lengths of up to `longest` cycles, the
+    /// S-CPU writing `ports` to port 0 between runs, one after another: they stay alike.
+    fn run_alike(a: &mut Apu, runs: usize, longest: u64, ports: &[u8]) {
+        let mut b = a.clone();
+        let mut seed = 1u32;
+        for run in 0..runs {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let end = a.mem.cycles + 1 + u64::from(seed >> 16) % longest;
+            a.run_until(end);
+            let left = end - b.mem.cycles;
+            b.smp.run(&mut b.mem, left);
+            assert!(a.smp == b.smp && a.mem == b.mem, "run {run}, to cycle {end}: {:?}, {:?}", a.smp, b.smp);
+            if run % 16 == 15 {
+                let port = ports[run / 16 % ports.len()];
+                a.cpu_write(0, port);
+                b.cpu_write(0, port);
+            }
+        }
+    }
+
+    #[test]
+    fn a_polling_loop_goes_by_as_its_iterations_would() {
+        #[rustfmt::skip]
+        let program = [
+            // Timer 0 every 16 stages, timer 2 (which counts on unread) every 5, both on.
+            0x8F, 0x10, 0xFA, 0x8F, 0x05, 0xFC, 0x8F, 0x05, 0xF1,
+            // Voice 0 plays the BRR block at $01E7 over and over, as loud as it goes.
+            0x8F, 0x5D, 0xF2, 0x8F, 0x03, 0xF3, // DIR $0300
+            0x8F, 0x00, 0xF2, 0x8F, 0x7F, 0xF3, // VOLL
+            0x8F, 0x01, 0xF2, 0x8F, 0x7F, 0xF3, // VOLR
+            0x8F, 0x03, 0xF2, 0x8F, 0x10, 0xF3, // PITCHH
+            0x8F, 0x05, 0xF2, 0x8F, 0x00, 0xF3, // ADSR1: GAIN
+            0x8F, 0x07, 0xF2, 0x8F, 0x7F, 0xF3, // GAIN
+            0x8F, 0x0C, 0xF2, 0x8F, 0x7F, 0xF3, // MVOLL
+            0x8F, 0x1C, 0xF2, 0x8F, 0x7F, 0xF3, // MVOLR
+            0x8F, 0x6C, 0xF2, 0x8F, 0x20, 0xF3, // FLG: no echo writes
+            0x8F, 0x4C, 0xF2, 0x8F, 0x01, 0xF3, // KON
+            // $0245: wait for timer 0 or port 0; each iteration's calls write their returns
+            // over one another where the voice reads its samples.
+            0xE8, 0x00,       // MOV A,#0
+            0x2E, 0xFD, 0x1E, // CBNE $FD,$0268
+            0x2E, 0xF4, 0x1F, // CBNE $F4,$026C
+            0x3F, 0x60, 0x02, // CALL $0260
+            0x3F, 0x64, 0x02, // CALL $0264
+            0x2F, 0xF0,       // BRA $0245
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            // $0260: the ports say what the loop has counted and taken.
+            0xFA, 0x20, 0xF5, // MOV $F5,$20
+            0x6F,             // RET
+            0xFA, 0x21, 0xF6, // MOV $F6,$21
+            0x6F,             // RET
+            // $0268: timer 0 has counted.
+            0xAB, 0x20,       // INC $20
+            0x2F, 0xD9,       // BRA $0245
+            // $026C: the S-CPU has written port 0, which is answered on port 3.
+            0xE4, 0xF4,       // MOV A,$F4
+            0xC4, 0x21,       // MOV $21,A
+            0xC4, 0xF7,       // MOV $F7,A
+            0x2F, 0xD1,       // BRA $0245
+        ];
+        // A block of BRR, shift 12, that loops; the stack ends it.
+        let mut a = apu(&program, &[(0x0300, &[0xE7, 0x01, 0xE7, 0x01]), (0x01E7, &[0xC3])]);
+        run_alike(&mut a, 600, 4000, &[0, 0, 0x35, 0x35, 0, 0x9A, 0]);
+        let l = a.poll.marks.first().expect("a polling loop");
+        assert!(!l.interim.is_empty(), "its iterations write their returns: {l:?}");
+        assert!(a.mem.samples.iter().any(|&s| s != 0), "the voice plays");
+    }
+
+    #[test]
+    fn a_loop_that_leaves_a_byte_changed_goes_on_as_it_would() {
+        #[rustfmt::skip]
+        let program = [
+            0x8F, 0x10, 0xFA, 0x8F, 0x01, 0xF1, // timer 0 every 16 stages
+            // $0206: count the iterations until timer 0 counts, then take two back, which
+            // leaves the byte as an iteration that came before found it.
+            0xAB, 0x30,       // INC $30
+            0xE8, 0x00,       // MOV A,#0
+            0x2E, 0xFD, 0x02, // CBNE $FD,$020F
+            0x2F, 0xF7,       // BRA $0206
+            0x8B, 0x30,       // DEC $30
+            0x8B, 0x30,       // DEC $30
+            0xE8, 0x00,       // MOV A,#0
+            0x2F, 0xEF,       // BRA $0206
+        ];
+        run_alike(&mut apu(&program, &[]), 100, 4000, &[0]);
+    }
+
+    #[test]
+    fn a_polling_loop_that_reads_the_echo_buffer_goes_on_as_it_changes() {
+        #[rustfmt::skip]
+        let program = [
+            // Echo of one entry at $8000, fed back from the newest input to the FIR filter.
+            0x8F, 0x6D, 0xF2, 0x8F, 0x80, 0xF3, // ESA
+            0x8F, 0x7D, 0xF2, 0x8F, 0x00, 0xF3, // EDL
+            0x8F, 0x0D, 0xF2, 0x8F, 0x7F, 0xF3, // EFB
+            0x8F, 0x7F, 0xF2, 0x8F, 0x7F, 0xF3, // FIR7
+            0x8F, 0x6C, 0xF2, 0x8F, 0x00, 0xF3, // FLG: echo writes
+            // $021E: count the changes of a byte of the buffer.
+            0xE5, 0x01, 0x80, // MOV A,!$8001
+            0x64, 0x10,       // CMP A,$10
+            0xF0, 0xF9,       // BEQ $021E
+            0xC4, 0x10,       // MOV $10,A
+            0xAB, 0x11,       // INC $11
+            0x2F, 0xF3,       // BRA $021E
+        ];
+        let mut a = apu(&program, &[(0x8000, &[0x00, 0x40, 0x00, 0x40]), (0x0010, &[0x40])]);
+        run_alike(&mut a, 100, 1000, &[0]);
+        assert!(a.mem.ram[0x11] > 32, "the byte changes as the echo decays: {}", a.mem.ram[0x11]);
     }
 }

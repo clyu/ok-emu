@@ -286,6 +286,22 @@ impl Dsp {
         }
     }
 
+    /// Whether the samples to come may write byte `addr` of RAM with their echo, as long as
+    /// the S-SMP writes no register: this sample writes the entry it is at, in the page of ESA
+    /// a sample ago; the next ones those of ESA's buffer, which is as long as the longer of the
+    /// one now and the one of EDL.
+    pub fn echo_may_write(&self, addr: u16) -> bool {
+        if self.regs[FLG] & 0x20 != 0 {
+            return false;
+        }
+        let within = |page: u8, from: u16, len: u32| {
+            let start = (u16::from(page) << 8).wrapping_add(from);
+            u32::from(addr.wrapping_sub(start)) < len
+        };
+        let entries = self.echo_entries.max(u16::from(self.regs[EDL] & 0x0F) * 512).max(1);
+        within(self.echo_page, self.echo_index * 4, 4) || within(self.regs[ESA], 0, u32::from(entries) * 4)
+    }
+
     /// One 32 kHz output sample, [left, right]; called every 32 S-SMP cycles. The work follows
     /// the chip's order within the sample: the voices, the echo read and FIR filter, the mix,
     /// the echo write, then the noise and the key poll.

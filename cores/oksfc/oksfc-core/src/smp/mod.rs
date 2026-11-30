@@ -11,6 +11,9 @@
 //!
 //! The order and addresses of each instruction's cycles, its dummy reads among them, follow
 //! the SingleStepTests SPC700 vectors (tests/single_step_spc700.rs).
+//!
+//! After each jump back, the bus may have the processor go past cycles at once
+//! ([`SmpBus::looped`]): those of iterations of a loop that would only take time.
 
 mod exec;
 
@@ -29,12 +32,21 @@ pub mod flags {
     pub const N: u8 = 0x80;
 }
 
-/// The processor's bus. Each call is one cycle.
+/// The processor's bus. Each call of `read`, `write` and `idle` is one cycle.
 pub trait SmpBus {
     fn read(&mut self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, value: u8);
     /// A cycle without an access.
     fn idle(&mut self);
+
+    /// An instruction has jumped back, to the head of a loop perhaps, and left the registers
+    /// at `r`, with `left` cycles of the run to go: the cycles that the bus has had pass at
+    /// once (as many iterations of the loop would have, which change nothing but the time),
+    /// at most `left`, the registers staying as they are; or `None` to have the run end here.
+    fn looped(&mut self, r: &Regs, left: u64) -> Option<u64> {
+        let _ = (r, left);
+        Some(0)
+    }
 }
 
 /// The registers.
@@ -156,8 +168,9 @@ impl Spc700 {
         self.run_for(bus, u64::MAX, 1);
     }
 
-    /// Run until `cycles` cycles or `instructions` instructions have run.
-    fn run_for(&mut self, bus: &mut impl SmpBus, cycles: u64, instructions: u64) {
+    /// Run until `cycles` cycles or `instructions` instructions have run, or the bus ends the
+    /// run after a jump back ([`SmpBus::looped`]).
+    pub fn run_for(&mut self, bus: &mut impl SmpBus, cycles: u64, instructions: u64) {
         let mut gate = Gate {
             bus,
             left: cycles,
@@ -194,6 +207,12 @@ impl Spc700 {
                 return;
             }
             done += 1;
+            if self.r.pc < start.pc {
+                match gate.bus.looped(&self.r, gate.left) {
+                    Some(passed) => gate.left -= passed,
+                    None => return,
+                }
+            }
         }
     }
 
