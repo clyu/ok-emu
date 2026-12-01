@@ -25,6 +25,11 @@ pub const NATIVE: &[u8] = &[
 /// A 128 KiB LoROM image: `code` at $00:8000 (the reset vector), `nmi` at $9000 and `irq` at
 /// $9800 (the native vectors).
 pub fn lorom(code: &[u8], nmi: &[u8], irq: &[u8]) -> Cartridge {
+    Cartridge::from_bytes(&lorom_image(code, nmi, irq)).unwrap()
+}
+
+/// The bytes of [`lorom`]'s image, whose header names no chip (chipset at $7FD6).
+pub fn lorom_image(code: &[u8], nmi: &[u8], irq: &[u8]) -> Vec<u8> {
     let mut rom = vec![0u8; 0x2_0000];
     rom[..code.len()].copy_from_slice(code);
     rom[0x1000..0x1000 + nmi.len()].copy_from_slice(nmi);
@@ -37,7 +42,7 @@ pub fn lorom(code: &[u8], nmi: &[u8], irq: &[u8]) -> Cartridge {
     rom[h + 0x2A..h + 0x2C].copy_from_slice(&NMI.to_le_bytes());
     rom[h + 0x2E..h + 0x30].copy_from_slice(&IRQ.to_le_bytes());
     rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
-    Cartridge::from_bytes(&rom).unwrap()
+    rom
 }
 
 /// `code` after [`NATIVE`].

@@ -24,14 +24,18 @@
 //!
 //! # Time
 //!
-//! The GSU runs behind the S-CPU and catches up to it ([`SysBus::sync_gsu`]) before each
-//! access of the S-CPU to the chip or to RAM, and while it runs with its IRQ enabled, at an
-//! event of the bus every [`SYNC_PERIOD`] master cycles, which bounds how late its IRQ reaches
-//! the S-CPU. It runs whole instructions, the last ending at most an instruction past the
-//! S-CPU's moment; the JIT, going past the iterations of a loop of the S-CPU that waits for GO
-//! to clear, and through the events that change nothing the loop sees, has it run ahead of
-//! them first ([`SysBus::gsu_ahead`]). A save state keeps it after the console's
-//! ([`GsuState`]).
+//! The S-CPU sees the GSU as it would be had it run up to the S-CPU's moment, in whole
+//! instructions, the last ending at most an instruction past it: the chip catches up
+//! ([`SysBus::sync_gsu`]) before each access of the S-CPU to the chip, or to RAM while it may
+//! reach RAM. While it runs with its IRQ enabled, it runs ahead of the S-CPU, looking for the
+//! STOP that requests the IRQ, which then reaches the S-CPU at the master cycle after the STOP
+//! starts, as on the console ([`SysBus::look_ahead_gsu`]): it records its writes to RAM, and
+//! an access of the S-CPU before where it has got has it go back to a copy kept, undo them
+//! and catch up from there ([`SysBus::catch_up_gsu`]). How far it runs ahead foresees the
+//! S-CPU's next read of SFR ([`SysBus::gsu_span`]), so that it seldom goes back. The JIT,
+//! going past the iterations of a loop of the S-CPU that waits for GO to clear, and through
+//! the events that change nothing the loop sees, has it run ahead of them first
+//! ([`SysBus::gsu_ahead`]). A save state keeps it as the S-CPU sees it ([`GsuState`]).
 //!
 //! Its cycles are those that the Super FX speed test ROM (paulb-nl/sfx_speed_test) measures
 //! on a GSU-2 (Super Mario World 2: Yoshi's Island's board), in units of `A`: 5 cycles at
@@ -89,9 +93,10 @@ pub const MC1: u8 = 1;
 pub const GSU2: u8 = 4;
 /// Bytes of the code cache: 32 lines of 16.
 pub const CACHE_SIZE: usize = 0x200;
-/// Master cycles between the events of the bus at which the GSU catches up while it runs with
-/// its IRQ enabled: a quarter of a line.
-pub const SYNC_PERIOD: u64 = 341;
+/// Master cycles that compiled code runs at most while the chip records its writes to RAM,
+/// and entries of the journal kept free for them: it writes a byte in a master cycle at most.
+const RECORDED_RUN: u64 = 8192;
+const JOURNAL_ROOM: usize = RECORDED_RUN as usize + 64;
 
 /// Lines of the code cache.
 const LINES: usize = CACHE_SIZE / 16;
@@ -238,6 +243,88 @@ pub struct Gsu {
     loaded: [u16; LINES],
     /// The MC1's line being filled ([`NO_LINE`] for none).
     filling: u8,
+    /// The writes to RAM that the chip records while it runs ahead of the S-CPU.
+    #[serde(skip)]
+    journal: Journal,
+}
+
+/// The bytes that the chip writes to RAM while it records, to undo: for each, its offset in
+/// RAM shifted left by 8, or'd with the byte that it held there. Compiled code records too,
+/// into the entries at `at`, while fewer than `limit` are (0 while it records none). A copy of
+/// the chip records nothing, and chips compare alike whatever they recorded.
+#[derive(Default)]
+pub struct Journal {
+    at: u64,
+    len: u64,
+    limit: u64,
+    entries: Box<[u32]>,
+}
+
+impl Journal {
+    /// Record from now on, with room for `room` entries more at least.
+    fn record(&mut self, room: usize) {
+        let (len, need) = (self.len as usize, self.len as usize + room);
+        if self.entries.len() < need {
+            let mut entries = vec![0; need.next_power_of_two()].into_boxed_slice();
+            entries[..len].copy_from_slice(&self.entries[..len]);
+            self.entries = entries;
+            self.at = self.entries.as_mut_ptr() as u64;
+        }
+        self.limit = self.entries.len() as u64;
+    }
+
+    /// Note that the byte at `offset` of RAM, which held `old`, is written, if it records.
+    fn note(&mut self, offset: usize, old: u8) {
+        if self.limit == 0 {
+            return;
+        }
+        if self.len == self.limit {
+            self.record(1);
+        }
+        self.entries[self.len as usize] = (offset as u32) << 8 | u32::from(old);
+        self.len += 1;
+    }
+
+    /// Put the bytes recorded back into `ram`, the latest first.
+    fn undo(&self, ram: &mut [u8]) {
+        for &e in self.entries[..self.len as usize].iter().rev() {
+            ram[(e >> 8) as usize] = e as u8;
+        }
+    }
+
+    /// Stop recording, and forget what it recorded.
+    fn clear(&mut self) {
+        (self.len, self.limit) = (0, 0);
+    }
+}
+
+impl Clone for Journal {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Journal {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Journal {}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Journal({} of {})", self.len, self.limit)
+    }
+}
+
+/// How far [`Gsu::run`] goes, up to its target: in whole instructions, a stopped or waiting
+/// chip idling there; not into a STOP; nor idling while it waits for ROM or RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Target,
+    BeforeStop,
+    Ahead,
 }
 
 impl Default for Gsu {
@@ -280,22 +367,14 @@ impl Mem<'_> {
         self.ram_offset(bank, addr).map_or(0, |o| self.ram[o])
     }
 
-    fn set_ram_byte(&mut self, bank: u8, addr: u16, value: u8) {
-        if let Some(o) = self.ram_offset(bank, addr) {
-            self.ram[o] = value;
-        }
+    /// The offset in RAM of the bitmap's byte at `offset`, the bitmap repeating over it;
+    /// `None` without RAM.
+    fn pixel_offset(&self, offset: u32) -> Option<usize> {
+        (!self.ram.is_empty()).then(|| offset as usize % self.ram.len())
     }
 
-    /// The byte of the bitmap at `offset` in RAM, which repeats over it.
     fn pixel_byte(&self, offset: u32) -> u8 {
-        if self.ram.is_empty() { 0 } else { self.ram[offset as usize % self.ram.len()] }
-    }
-
-    fn set_pixel_byte(&mut self, offset: u32, value: u8) {
-        if !self.ram.is_empty() {
-            let len = self.ram.len();
-            self.ram[offset as usize % len] = value;
-        }
+        self.pixel_offset(offset).map_or(0, |o| self.ram[o])
     }
 }
 
@@ -353,13 +432,15 @@ impl Gsu {
             cache: [0; CACHE_SIZE],
             loaded: [0; LINES],
             filling: NO_LINE,
+            journal: Journal::default(),
         }
     }
 
     /// The reset button: the chip stops and its registers go back to power-on's; the cache
     /// keeps its bytes.
     pub fn reset(&mut self) {
-        *self = Self { clock: self.clock, cache: self.cache, ..Self::new(self.version) };
+        let journal = std::mem::take(&mut self.journal);
+        *self = Self { clock: self.clock, cache: self.cache, journal, ..Self::new(self.version) };
     }
 
     /// The GSU runs.
@@ -392,13 +473,13 @@ impl Gsu {
     /// Run the GSU until its clock reaches master cycle `target`, in whole instructions. A
     /// stopped GSU, or one that waits for the S-CPU to give it ROM or RAM, idles up to there.
     pub fn run_until(&mut self, target: u64, rom: &[u8], ram: &mut [u8]) {
-        self.run(target, rom, ram, None, false);
+        self.run(target, rom, ram, None, Reach::Target);
     }
 
     /// [`Gsu::run_until`], with `engine` running the instructions that its compiled code can
     /// ([`Gsu::compiled_may_run`]) and the interpreter the others.
     pub fn run_compiled(&mut self, target: u64, rom: &[u8], ram: &mut [u8], engine: &mut dyn GsuEngine) {
-        self.run(target, rom, ram, Some(engine), false);
+        self.run(target, rom, ram, Some(engine), Reach::Target);
     }
 
     /// [`Gsu::run_compiled`] (with the interpreter alone without `engine`), but stopping before
@@ -412,7 +493,14 @@ impl Gsu {
         ram: &mut [u8],
         engine: Option<&mut dyn GsuEngine>,
     ) -> Option<u64> {
-        self.run(target, rom, ram, engine, true)
+        self.run(target, rom, ram, engine, Reach::BeforeStop)
+    }
+
+    /// [`Gsu::run_before_stop`], but leaving the clock where the chip starts to wait for the
+    /// S-CPU to give it ROM or RAM, if it does ([`Gsu::waits`]): it has run up to the target,
+    /// to the STOP that is next, or to its wait.
+    pub fn run_ahead(&mut self, target: u64, rom: &[u8], ram: &mut [u8], engine: Option<&mut dyn GsuEngine>) {
+        self.run(target, rom, ram, engine, Reach::Ahead);
     }
 
     fn run(
@@ -421,25 +509,74 @@ impl Gsu {
         rom: &[u8],
         ram: &mut [u8],
         mut engine: Option<&mut dyn GsuEngine>,
-        before_stop: bool,
+        reach: Reach,
     ) -> Option<u64> {
         while self.clock < target {
             if !self.running() || !self.granted() {
-                self.clock = target;
+                if reach != Reach::Ahead {
+                    self.clock = target;
+                }
                 break;
             }
-            if before_stop && self.pipe == 0x00 {
+            if reach != Reach::Target && self.pipe == 0x00 {
                 return Some(self.clock);
             }
             if let Some(e) = engine.as_deref_mut()
                 && self.compiled_may_run(rom)
-                && e.run(self, target, rom, ram)
             {
-                continue;
+                // Recording, compiled code runs no longer than the journal has room for.
+                let to = if self.journal.limit == 0 {
+                    target
+                } else {
+                    if self.journal.limit - self.journal.len < JOURNAL_ROOM as u64 {
+                        self.journal.record(JOURNAL_ROOM);
+                    }
+                    target.min(self.clock + RECORDED_RUN)
+                };
+                if e.run(self, to, rom, ram) {
+                    continue;
+                }
             }
             self.step(&mut Mem { rom, ram });
         }
         None
+    }
+
+    /// The chip runs, but waits for the S-CPU to give it ROM or RAM for the instruction in
+    /// its pipeline.
+    pub fn waits(&self) -> bool {
+        self.running() && !self.granted()
+    }
+
+    /// Record the chip's writes to RAM from now on, after those recorded already, to go back
+    /// to a copy of it as it was when it started ([`Gsu::go_back`]).
+    pub fn record(&mut self) {
+        self.journal.record(JOURNAL_ROOM);
+    }
+
+    /// Stop recording the chip's writes to RAM, keeping those recorded.
+    pub fn pause(&mut self) {
+        self.journal.limit = 0;
+    }
+
+    /// Stop recording the chip's writes to RAM, and forget those recorded.
+    pub fn forget(&mut self) {
+        self.journal.clear();
+    }
+
+    /// Go back to `back`, the chip as it was when it started recording its writes to RAM,
+    /// undoing them in `ram`.
+    pub fn go_back(&mut self, back: &Gsu, ram: &mut [u8]) {
+        self.journal.undo(ram);
+        let mut journal = std::mem::take(&mut self.journal);
+        journal.clear();
+        self.clone_from(back);
+        self.journal = journal;
+    }
+
+    /// Undo in `ram`, a copy of RAM, the writes that the chip has recorded.
+    pub fn unwrite(&self, ram: &mut [u8]) {
+        self.journal.undo(ram);
     }
 
     /// Whether compiled code may run the instruction in the pipeline: ROM and RAM are both
@@ -900,17 +1037,25 @@ impl Gsu {
         u16::from(mem.ram_byte(self.rambr, addr)) | u16::from(mem.ram_byte(self.rambr, addr ^ 1)) << 8
     }
 
+    /// Write `v` at `offset` of RAM, if there is RAM, recording the write if the chip records.
+    fn poke(&mut self, mem: &mut Mem, offset: Option<usize>, v: u8) {
+        if let Some(o) = offset {
+            self.journal.note(o, mem.ram[o]);
+            mem.ram[o] = v;
+        }
+    }
+
     /// Write a byte to RAM through the write buffer.
     fn store_byte(&mut self, addr: u16, v: u8, mem: &mut Mem) {
         self.ram_addr = addr;
-        mem.set_ram_byte(self.rambr, addr, v);
+        self.poke(mem, mem.ram_offset(self.rambr, addr), v);
         self.hold_ram(self.ram_cycles(true), 1);
     }
 
     fn store_word(&mut self, addr: u16, v: u16, mem: &mut Mem) {
         self.ram_addr = addr;
-        mem.set_ram_byte(self.rambr, addr, v as u8);
-        mem.set_ram_byte(self.rambr, addr ^ 1, (v >> 8) as u8);
+        self.poke(mem, mem.ram_offset(self.rambr, addr), v as u8);
+        self.poke(mem, mem.ram_offset(self.rambr, addr ^ 1), (v >> 8) as u8);
         self.hold_ram(self.ram_cycles(false), 2);
     }
 
@@ -952,7 +1097,7 @@ impl Gsu {
     }
 
     /// Write `row`'s plotted pixels into RAM; whether all 8 were.
-    fn write_row(&self, row: &Row, mem: &mut Mem) -> bool {
+    fn write_row(&mut self, row: &Row, mem: &mut Mem) -> bool {
         let addr = self.row_addr(row.x, row.y);
         // Pixel i is bit 7 - i of a bitplane's byte.
         let plotted = row.flags.reverse_bits();
@@ -962,7 +1107,7 @@ impl Gsu {
             // bit 0 to bit 63 - i, with no two of the products overlapping.
             let bits = (((colors >> p) & 0x0101_0101_0101_0101).wrapping_mul(0x8040_2010_0804_0201) >> 56) as u8;
             let a = Self::plane_addr(addr, p);
-            mem.set_pixel_byte(a, mem.pixel_byte(a) & !plotted | bits & plotted);
+            self.poke(mem, mem.pixel_offset(a), mem.pixel_byte(a) & !plotted | bits & plotted);
         }
         row.flags == 0xFF
     }
@@ -1451,6 +1596,15 @@ impl Gsu {
         }
     }
 
+    /// Which of SFR's bytes the S-CPU reads at `addr`, if it does: 0 for the low one, 1 for
+    /// the high one.
+    pub fn sfr_byte(&self, addr: u16) -> Option<usize> {
+        match self.read_reg(usize::from(addr)) {
+            Some(r @ (0x30 | 0x31)) => Some(r & 1),
+            _ => None,
+        }
+    }
+
     /// The register at `a` that the S-CPU reads ($3000-$303F), if any. The GSU-2 has them all in
     /// $3000-$34FF, every 64 bytes, $3020-$302F mirroring $3030-$303F. The MC1 has R0-R15 at
     /// $3000-$301F and $3x40-$3x5F, and SFR at $3x30-$3x3F and $3x60-$3x7F, a byte apart (VCR
@@ -1582,6 +1736,12 @@ pub mod layout {
     /// none.
     pub const ROW_DUE: usize = offset_of!(Gsu, row_due);
     pub const COLR: usize = offset_of!(Gsu, colr);
+    /// The journal of writes to RAM: `u64`s, the address of its entries (`u32`s: the offset
+    /// in RAM shifted left by 8, or'd with the byte it held), the entries recorded, and how
+    /// many compiled code may record (0 while it records none).
+    pub const JOURNAL_AT: usize = offset_of!(Gsu, journal) + offset_of!(super::Journal, at);
+    pub const JOURNAL_LEN: usize = offset_of!(Gsu, journal) + offset_of!(super::Journal, len);
+    pub const JOURNAL_LIMIT: usize = offset_of!(Gsu, journal) + offset_of!(super::Journal, limit);
 }
 
 /// What a save state keeps of the GSU: the chip and when it next catches up.
@@ -1591,20 +1751,116 @@ pub struct GsuState {
     pub sync_at: u64,
 }
 
+/// Master cycles that the GSU runs ahead of the S-CPU at most, looking for its STOP
+/// ([`SysBus::look_ahead_gsu`]).
+const LOOK_AHEAD: u64 = 4096;
+
 impl SysBus {
-    /// Run the GSU, if the cartridge has one, up to the S-CPU's moment, and take the IRQ it
-    /// requests of the S-CPU.
+    /// Have the GSU, if the cartridge has one, as the S-CPU sees it at its moment, for an
+    /// access to the chip ([`SysBus::catch_up_gsu`]), the master cycle of which a polling
+    /// loop that the JIT goes past finds ([`SysBus::skip_polling_through`]).
     pub fn sync_gsu(&mut self) {
+        if self.gsu.is_some() {
+            self.gsu_caught_up = self.clock;
+            self.catch_up_gsu();
+        }
+    }
+
+    /// Have the GSU as the S-CPU sees it at its moment, and take the IRQ it requests. If the
+    /// chip has run ahead past where the S-CPU sees it as it is (`gsu_from`), it goes back to
+    /// where it was before ([`SysBus::gsu_back`]), its writes to RAM since undone; then it runs
+    /// up to the S-CPU's moment. Once the S-CPU has got there, it no longer goes back.
+    fn catch_up_gsu(&mut self) {
         let Some(gsu) = self.gsu.as_deref_mut() else { return };
-        self.gsu_caught_up = self.clock;
+        let (rom, ram) = self.arena.rom_and_sram();
+        let ahead = self.clock < self.gsu_from;
+        if std::mem::take(&mut self.gsu_backed) {
+            match self.gsu_back.as_deref() {
+                Some(back) if ahead => gsu.go_back(back, ram),
+                _ => gsu.forget(),
+            }
+        } else {
+            debug_assert!(
+                !ahead,
+                "the S-CPU reached the GSU at master cycle {}, which it sees as it is from {}",
+                self.clock, self.gsu_from
+            );
+        }
         if gsu.clock < self.clock {
-            let (rom, ram) = self.arena.rom_and_sram();
             match self.gsu_engine.as_deref_mut() {
                 Some(engine) => gsu.run_compiled(self.clock, rom, ram, engine),
                 None => gsu.run_until(self.clock, rom, ram),
             }
         }
+        self.gsu_from = self.clock;
         self.cart_irq = gsu.irq_line();
+    }
+
+    /// Run the GSU, caught up, ahead of the S-CPU, if it runs with its IRQ enabled: up to the
+    /// STOP that requests it, where it waits for ROM or RAM, or as far as the S-CPU may get
+    /// before it next reads SFR ([`SysBus::gsu_span`]), recording its writes to RAM. The
+    /// S-CPU's access to the chip before there goes back to it as it is now, a copy kept
+    /// ([`SysBus::catch_up_gsu`]). The bus's event at the master cycle after the chip's
+    /// (`gsu_sync`, [`SysBus::schedule_gsu_sync`]) has it catch up and run further: the IRQ
+    /// that a STOP there requests reaches the S-CPU at the cycle after the STOP starts, as it
+    /// would with the chip caught up at every cycle, and the S-CPU sees the chip as it would
+    /// have at every access.
+    fn look_ahead_gsu(&mut self) {
+        let span = self.gsu_span();
+        let Some(gsu) = self.gsu.as_deref_mut() else { return };
+        let to = self.clock + span;
+        if gsu.clock < to && gsu.running() && gsu.cfgr & 0x80 == 0 && !gsu.waits() {
+            debug_assert!(!self.gsu_backed, "the GSU looks ahead from where it went back to");
+            let back = self.gsu_back.get_or_insert_with(|| Box::new(gsu.clone()));
+            (**back).clone_from(gsu);
+            self.gsu_backed = true;
+            gsu.record();
+            let (rom, ram) = self.arena.rom_and_sram();
+            gsu.run_ahead(to, rom, ram, self.gsu_engine.as_deref_mut());
+            gsu.pause();
+            self.gsu_from = to.min(gsu.clock);
+        }
+        self.schedule_gsu_sync();
+    }
+
+    /// Master cycles from now until the S-CPU's next read of SFR at the earliest, as the last
+    /// two of each of its bytes foresee it, which a polling loop makes at a steady pace, if it
+    /// comes within [`LOOK_AHEAD`]; [`LOOK_AHEAD`] otherwise. The S-CPU's stops while DRAM
+    /// refreshes and for DMA and HDMA (`stalled`) put its reads off: they count in no gap, and
+    /// those to come before the read make the chip stop short of it, to run ahead again.
+    /// A read that has not come when foreseen otherwise, the gap from the last read doubles
+    /// until it ends after now, so that the chip runs ahead further and further while none
+    /// comes.
+    fn gsu_span(&self) -> u64 {
+        let now = self.clock - self.stalled;
+        let next = |&[a, b]: &[u64; 2]| {
+            let mut gap = b - a;
+            while b + gap <= now {
+                gap *= 2;
+            }
+            b + gap
+        };
+        let next = self.gsu_reads.iter().filter(|&&[a, b]| b > a).map(next).min();
+        next.map_or(LOOK_AHEAD, |n| (n - now).min(LOOK_AHEAD))
+    }
+
+    /// The event at which the GSU catches up and runs ahead further: the master cycle after
+    /// the chip's, while it runs with its IRQ enabled and does not wait for ROM or RAM, the
+    /// first at which the IRQ may come. Before it, the chip has run ahead of the S-CPU, or
+    /// has gone back for the S-CPU's read, which changes nothing of where it next stops.
+    pub(crate) fn schedule_gsu_sync(&mut self) {
+        let next = self.gsu.as_deref().filter(|g| g.running() && g.cfgr & 0x80 == 0 && !g.waits()).map(|g| g.clock + 1);
+        self.gsu_sync = next.unwrap_or(u64::MAX);
+        self.update_next_event();
+    }
+
+    /// After the S-CPU's read that had the GSU catch up: running ahead again, from where the
+    /// read left it, unless it has gone back to before the end of its run ahead, whose event
+    /// will have it run ahead.
+    fn after_gsu_read(&mut self) {
+        if self.gsu.as_deref().is_some_and(|g| g.clock + 1 >= self.gsu_sync) {
+            self.look_ahead_gsu();
+        }
     }
 
     /// Whether a polling loop's read at `addr`, of SFR's two bytes if `wide`, else of the
@@ -1630,16 +1886,53 @@ impl SysBus {
     /// but run a polling loop of SFR ([`SysBus::gsu_polled`]), stopping before a STOP
     /// ([`Gsu::run_before_stop`]): the master cycle up to which the S-CPU's reads see the bits
     /// they use as they are now and leave the GSU where it is, as they would have had it
-    /// catch up to, and its periodic catching up too, as it requests no IRQ but as it stops.
-    /// Until then, the GSU is ahead of where those would have left it, which the reads that
-    /// the S-CPU skips do not see, as they use only bits that change as it stops, and the
-    /// S-CPU reaches nothing else of the chip before. A read that it makes loads the other
-    /// bits too, as the GSU has them where the read has it catch up to: the GSU must not have
-    /// run past there, or the read sees SFR as it was there ([`SysBus::gsu_seen`]).
+    /// catch up to. Until then, the GSU is ahead of where those would have left it, which the
+    /// reads that the S-CPU skips do not see, as they use only bits that change as it stops,
+    /// and the S-CPU reaches nothing else of the chip before. A read that it makes loads the
+    /// other bits too, as the GSU has them where the read has it catch up to: with the IRQ
+    /// enabled, which comes as the chip stops and so ends the iterations gone past before the
+    /// one in which it comes, whose read may come before the STOP, the chip records its writes
+    /// to RAM, for the read to go back to before ([`SysBus::catch_up_gsu`]).
     pub(crate) fn gsu_ahead(&mut self, to: u64) -> u64 {
         let Some(gsu) = self.gsu.as_deref_mut() else { return u64::MAX };
+        if gsu.clock >= to {
+            return gsu.clock;
+        }
+        if gsu.running() && gsu.cfgr & 0x80 == 0 {
+            if !self.gsu_backed {
+                let back = self.gsu_back.get_or_insert_with(|| Box::new(gsu.clone()));
+                (**back).clone_from(gsu);
+                self.gsu_backed = true;
+            }
+            gsu.record();
+        }
         let (rom, ram) = self.arena.rom_and_sram();
-        gsu.run_before_stop(to, rom, ram, self.gsu_engine.as_deref_mut()).unwrap_or(gsu.clock)
+        let stop = gsu.run_before_stop(to, rom, ram, self.gsu_engine.as_deref_mut());
+        gsu.pause();
+        let steady = stop.unwrap_or(gsu.clock);
+        self.gsu_from = to.min(gsu.clock);
+        self.schedule_gsu_sync();
+        steady
+    }
+
+    /// After the S-CPU has gone past iterations of a polling loop of SFR up to now, its next
+    /// read being the next iteration's: the GSU no longer goes back if its run ahead is as the
+    /// S-CPU sees it from now on, and then runs ahead further, as after a read
+    /// ([`SysBus::after_gsu_read`]); the next read comes `period` master cycles after `read`,
+    /// the last gone past ([`SysBus::gsu_span`]).
+    pub(crate) fn gsu_polled_past(&mut self, read: u64, period: u64) {
+        if self.gsu_backed && self.gsu_from <= self.clock {
+            self.gsu_backed = false;
+            if let Some(gsu) = self.gsu.as_deref_mut() {
+                gsu.forget();
+            }
+        }
+        self.gsu_caught_up = self.gsu_caught_up.max(read);
+        let read = read.saturating_sub(self.stalled);
+        self.gsu_reads[0] = [read.saturating_sub(period), read];
+        if !self.gsu_backed {
+            self.after_gsu_read();
+        }
     }
 
     /// Whether the S-CPU's access to `addr` goes to the chip's registers or cache, or to RAM,
@@ -1649,19 +1942,26 @@ impl SysBus {
         self.gsu.is_some() && (system || matches!(self.board.target(addr), Some(CartTarget::Sram(_))))
     }
 
-    /// Whether the periodic catching up may be due after master cycle `from` and by `to`: not if
-    /// the next is due after `to`, nor if it is due by `from` and the one after it, due
-    /// [`SYNC_PERIOD`] later at least, after `to`.
-    pub(crate) fn gsu_syncs_between(&self, from: u64, to: u64) -> bool {
-        let at = self.gsu_sync;
-        at <= to && (at > from || at + SYNC_PERIOD <= to)
+    /// Before the S-CPU's access to the board's RAM: the GSU catches up, if it may reach RAM
+    /// by then, running with RAM given to it. Without, it waits for RAM before an access
+    /// there, and only the S-CPU's write to SCMR gives it, so that what the S-CPU reads and
+    /// writes there is as the chip leaves it and will find it.
+    pub(crate) fn gsu_before_ram(&mut self) -> bool {
+        let reaches = self.gsu.as_deref().is_some_and(|g| g.owns(false));
+        if reaches {
+            self.sync_gsu();
+        }
+        reaches
     }
 
-    /// The periodic catching up, while the GSU runs with its IRQ enabled.
-    pub(crate) fn schedule_gsu_sync(&mut self) {
-        let due = self.gsu.as_deref().is_some_and(|g| g.running() && g.cfgr & 0x80 == 0);
-        self.gsu_sync = if due { self.clock + SYNC_PERIOD } else { u64::MAX };
-        self.update_next_event();
+    /// After the S-CPU's access to the board's RAM, which had the GSU catch up (`reached`,
+    /// [`SysBus::gsu_before_ram`]): running ahead again, after a write anew.
+    pub(crate) fn gsu_after_ram(&mut self, reached: bool, write: bool) {
+        match (reached, write) {
+            (false, _) => {}
+            (true, false) => self.after_gsu_read(),
+            (true, true) => self.look_ahead_gsu(),
+        }
     }
 
     /// The S-CPU reads `addr` of the chip's registers or cache.
@@ -1671,19 +1971,12 @@ impl SysBus {
         self.sync_gsu();
         let open = self.mdr;
         let Some(gsu) = self.gsu.as_deref_mut() else { return open };
-        let mut v = gsu.read(addr as u16, open);
-        if let Some((until, seen)) = self.gsu_seen {
-            // The reads of the iteration of a polling loop that the GSU has run ahead past, the
-            // first accesses to the chip since, the last at `until`.
-            debug_assert!(self.clock <= until, "the GSU read at master cycle {} after {until}", self.clock);
-            if let 0x3030 | 0x3031 = addr & 0xFFFF {
-                v = seen[addr as usize & 1];
-            }
-            if self.clock >= until {
-                self.gsu_seen = None;
-            }
+        let v = gsu.read(addr as u16, open);
+        if let Some(i) = gsu.sfr_byte(addr as u16) {
+            self.gsu_reads[i] = [self.gsu_reads[i][1], self.clock - self.stalled];
         }
         self.cart_irq = gsu.irq_line();
+        self.after_gsu_read();
         v
     }
 
@@ -1696,14 +1989,21 @@ impl SysBus {
         let (rom, ram) = self.arena.rom_and_sram();
         gsu.write(addr as u16, value, rom, ram);
         self.cart_irq = gsu.irq_line();
-        self.schedule_gsu_sync();
+        self.look_ahead_gsu();
     }
 
     /// The vector byte at `addr` that the S-CPU fetches while the GSU has ROM.
     #[cold]
     pub(crate) fn gsu_vector(&mut self, addr: u32) -> Option<u8> {
         self.sync_gsu();
+        self.after_gsu_read();
         self.gsu.as_deref()?.owns(true).then(|| Gsu::vector(addr))
+    }
+
+    /// The bus's event for the GSU ([`SysBus::schedule_gsu_sync`]).
+    pub(crate) fn gsu_event(&mut self) {
+        self.catch_up_gsu();
+        self.look_ahead_gsu();
     }
 
     /// The reset button, for the chip.
@@ -1712,12 +2012,42 @@ impl SysBus {
         let Some(gsu) = self.gsu.as_deref_mut() else { return };
         gsu.reset();
         self.cart_irq = false;
-        self.schedule_gsu_sync();
+        self.look_ahead_gsu();
     }
 
-    /// What a save state keeps of the GSU, if the cartridge has one.
+    /// The GSU as the S-CPU sees it at its moment, and the board's RAM as the chip does: as a
+    /// catching up there would leave them, whether the chip has run ahead or stayed behind
+    /// (without its writes since, if it goes back), but for a run ahead of a polling loop
+    /// ([`SysBus::gsu_ahead`]) without its IRQ enabled.
+    pub fn gsu_seen(&self) -> Option<(Gsu, Vec<u8>)> {
+        let gsu = self.gsu.as_deref()?;
+        let rom = self.arena.region(crate::arena::Region::Rom);
+        let mut ram = self.arena.region(crate::arena::Region::Sram).to_vec();
+        let mut seen = match self.gsu_back.as_deref() {
+            Some(back) if self.gsu_backed => {
+                gsu.unwrite(&mut ram);
+                back.clone()
+            }
+            _ => gsu.clone(),
+        };
+        seen.run_until(self.clock, rom, &mut ram);
+        Some((seen, ram))
+    }
+
+    /// The board's RAM as a save state keeps it: as the GSU sees it ([`SysBus::gsu_seen`]).
+    pub(crate) fn sram_state(&self) -> Vec<u8> {
+        match self.gsu_seen() {
+            Some((_, ram)) => ram,
+            None => self.arena.region(crate::arena::Region::Sram).to_vec(),
+        }
+    }
+
+    /// What a save state keeps of the GSU, if the cartridge has one: the chip as the S-CPU
+    /// sees it ([`SysBus::gsu_seen`]), and its event as it would come for that.
     pub(crate) fn gsu_state(&self) -> Option<GsuState> {
-        Some(GsuState { gsu: self.gsu.as_deref()?.clone(), sync_at: self.gsu_sync })
+        let (gsu, _) = self.gsu_seen()?;
+        let due = gsu.running() && gsu.cfgr & 0x80 == 0 && !gsu.waits();
+        Some(GsuState { sync_at: if due { gsu.clock + 1 } else { u64::MAX }, gsu })
     }
 
     /// Take the GSU's state from a save state.
@@ -1725,6 +2055,7 @@ impl SysBus {
         self.cart_irq = state.gsu.irq_line();
         self.gsu = Some(Box::new(state.gsu));
         self.gsu_sync = state.sync_at;
+        (self.gsu_backed, self.gsu_from) = (false, 0);
         self.update_next_event();
     }
 }

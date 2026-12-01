@@ -489,7 +489,10 @@ impl X64Jit {
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
     /// The loop reads nothing but the registers and its own code, which the dispatcher has
     /// found unchanged, and writes nothing ([`poll_loop`]), so all that an iteration changes is
-    /// in the processor's registers and [`oksfc_core::bus::SysBus::poll_mark`].
+    /// in the processor's registers and [`oksfc_core::bus::SysBus::poll_mark`]. For a loop of
+    /// the GSU's SFR, the GSU's event in the iteration, which has the chip catch up and run
+    /// ahead, changes nothing it sees but as the chip stops, after which the reads would see
+    /// it stopped.
     fn poll<E>(
         &mut self,
         snes: &mut Snes,
@@ -497,7 +500,10 @@ impl X64Jit {
         l: PollLoop,
         after: &mut impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let (start, event) = (snes.bus.clock, snes.bus.next_event());
+        let gsu = gsu_polled(&snes.bus, &l, snes.cpu.db, snes.cpu.a);
+        let event = if gsu { snes.bus.next_event_but_gsu() } else { snes.bus.next_event() };
+        let running = |snes: &Snes| snes.bus.gsu.as_deref().is_some_and(|g| g.running());
+        let (start, go) = (snes.bus.clock, running(snes));
         let (cpu, mark) = (snes.cpu.clone(), snes.bus.poll_mark());
         for _ in 0..l.insns {
             snes.step();
@@ -509,11 +515,11 @@ impl X64Jit {
         }
         let now = snes.bus.clock;
         // The same again, before the event: the clock would have gone past it with it.
-        if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event {
+        if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event || running(snes) != go {
             return Ok(());
         }
         let db = snes.cpu.db;
-        let skip = if gsu_polled(&snes.bus, &l, db, snes.cpu.a) {
+        let skip = if gsu {
             // Nothing tells how long the reads see the bits they use as they did but the GSU
             // run ahead.
             snes.bus.skip_polling_through(&snes.cpu, l.insns, start, start, Some(Ahead::Gsu))

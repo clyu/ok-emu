@@ -88,9 +88,11 @@ fn registers(c: &Cpu) -> String {
 /// Where the polling loop of the S-CPU that it goes past reads SFR, the JIT has the SA-1 or
 /// the GSU run ahead of the interpreter's ([`oksfc_core::bus::SysBus::sa1_polled`],
 /// [`oksfc_core::bus::SysBus::gsu_polled`]), by instructions that the S-CPU's next read of SFR
-/// has the interpreter's run: if `b`'s is ahead of `a`'s, it is compared with `a`'s run as far
-/// (the GSU's stopping before a STOP, as the JIT's does), and BW-RAM or the GSU's RAM with what
-/// that leaves.
+/// has the interpreter's run: if `b`'s SA-1 is ahead of `a`'s, it is compared with `a`'s run
+/// as far, and BW-RAM with what that leaves. Either's GSU may have run ahead too, looking for
+/// its STOP: the GSU as each S-CPU sees it ([`oksfc_core::bus::SysBus::gsu_seen`]), the one
+/// behind run as far as the other, stopping before a STOP as both do, and their RAM so left,
+/// are compared.
 fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut sram = None;
@@ -99,17 +101,20 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
         (Some(x), Some(y)) if y.r.clock > x.r.clock => {
             let (mut x, mut bwram) = (x.clone(), a.bus.arena.region(Region::Sram).to_vec());
             x.run_until(y.r.clock, rom, &mut bwram);
-            sram = Some(bwram);
+            sram = Some((bwram, b.bus.arena.region(Region::Sram).to_vec()));
             Some(x)
         }
         _ => None,
     };
-    let gsu_ahead = match (a.bus.gsu.as_deref(), b.bus.gsu.as_deref()) {
-        (Some(x), Some(y)) if y.clock > x.clock => {
-            let (mut x, mut ram) = (x.clone(), a.bus.arena.region(Region::Sram).to_vec());
-            x.run_before_stop(y.clock, rom, &mut ram, None);
-            sram = Some(ram);
-            Some(x)
+    let gsus = match (a.bus.gsu_seen(), b.bus.gsu_seen()) {
+        (Some((mut x, mut x_ram)), Some((mut y, mut y_ram))) => {
+            if y.clock > x.clock {
+                x.run_before_stop(y.clock, rom, &mut x_ram, None);
+            } else if x.clock > y.clock {
+                y.run_before_stop(x.clock, rom, &mut y_ram, None);
+            }
+            sram = Some((x_ram, y_ram));
+            Some((x, y))
         }
         _ => None,
     };
@@ -173,7 +178,7 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             x.dma_enable, x.dma_next, x.banks, y.dma_enable, y.dma_next, y.banks
         ));
     }
-    if let (Some(x), Some(y)) = (gsu_ahead.as_ref().or(a.bus.gsu.as_deref()), b.bus.gsu.as_deref())
+    if let Some((x, y)) = &gsus
         && x != y
     {
         out.push(format!(
@@ -193,8 +198,10 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
         out.push(format!("the cartridge's IRQ: {} vs {}", a.bus.cart_irq, b.bus.cart_irq));
     }
     for (region, name, bank) in [(Region::Wram, "WRAM", 0x7E_0000), (Region::Sram, "SRAM", 0)] {
-        let x = sram.as_deref().filter(|_| region == Region::Sram).unwrap_or(a.bus.arena.region(region));
-        let y = b.bus.arena.region(region);
+        let (x, y) = match &sram {
+            Some((x, y)) if region == Region::Sram => (&x[..], &y[..]),
+            _ => (a.bus.arena.region(region), b.bus.arena.region(region)),
+        };
         if x == y {
             continue;
         }

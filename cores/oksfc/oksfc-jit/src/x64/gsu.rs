@@ -116,6 +116,9 @@ const COLR: i32 = layout::COLR as i32;
 const FETCH_FROM: i32 = layout::FETCH_FROM as i32;
 const FETCH_READY: i32 = layout::FETCH_READY as i32;
 const PBR: i32 = layout::PBR as i32;
+const JOURNAL_AT: i32 = layout::JOURNAL_AT as i32;
+const JOURNAL_LEN: i32 = layout::JOURNAL_LEN as i32;
+const JOURNAL_LIMIT: i32 = layout::JOURNAL_LIMIT as i32;
 
 /// The offset of register `n`.
 fn reg(n: u8) -> i32 {
@@ -1410,19 +1413,39 @@ impl Em<'_> {
         };
         asm!(self.ops ; mov r8d, eax);
         self.ram_offset(m);
+        self.note_write();
         asm!(self.ops ; mov BYTE [rdx + rcx], r8b);
         if !byte {
             asm!(self.ops
                 ; xor ecx, 1
                 ; shr r8d, 8
-                ; mov BYTE [rdx + rcx], r8b
             );
+            self.note_write();
+            asm!(self.ops ; mov BYTE [rdx + rcx], r8b);
         }
         let cycles = if byte { self.timing.ram_byte } else { self.timing.ram_word };
         asm!(self.ops
             ; lea rax, [r13 + cycles]
             ; mov QWORD [r15 + RAM_FREE], rax
             ; mov QWORD [r15 + CODE_FREE], rax
+        );
+    }
+
+    /// Before a write to RAM at the offset in ecx (RAM at rdx): the journal's entry for it,
+    /// while the chip records ([`oksfc_core::gsu::layout::JOURNAL_AT`]). Uses eax, r9 and r10.
+    fn note_write(&mut self) {
+        asm!(self.ops
+            ; mov r9, QWORD [r15 + JOURNAL_LEN]
+            ; cmp r9, QWORD [r15 + JOURNAL_LIMIT]
+            ; jae >unrecorded
+            ; mov r10, QWORD [r15 + JOURNAL_AT]
+            ; mov eax, ecx
+            ; shl eax, 8
+            ; mov al, BYTE [rdx + rcx]
+            ; mov DWORD [r10 + r9 * 4], eax
+            ; inc r9
+            ; mov QWORD [r15 + JOURNAL_LEN], r9
+            ; unrecorded:
         );
     }
 

@@ -394,11 +394,32 @@ fn compare(name: &str, rng: &mut Rng, s: &Setup, rom: &[u8], ram: Vec<u8>, slice
         }
         let before = a.clone();
         ram_before.copy_from_slice(&ram_a);
-        a.run_until(target, rom, &mut ram_a);
-        b.run_compiled(target, rom, &mut ram_b, engine.as_mut());
-        if let Some(d) = mismatch(&a, &b, &ram_a, &ram_b) {
-            let first = first_difference(&before, &ram_before, rom, target, engine.as_mut());
-            panic!("{name}: the chips differ after run {slice}, up to master cycle {target}:\n{d}\nfirst {first}");
+        // Every fourth run, both chips record their writes to RAM, and go back to where they
+        // started, to run again: going back undoes all that they wrote.
+        let recorded = slice % 4 == 1;
+        for pass in 0..1 + usize::from(recorded) {
+            let recording = recorded && pass == 0;
+            if recording {
+                a.record();
+                b.record();
+            }
+            a.run_until(target, rom, &mut ram_a);
+            b.run_compiled(target, rom, &mut ram_b, engine.as_mut());
+            if let Some(d) = mismatch(&a, &b, &ram_a, &ram_b) {
+                let first = first_difference(&before, &ram_before, rom, target, engine.as_mut());
+                panic!("{name}: the chips differ after run {slice}, up to master cycle {target}:\n{d}\nfirst {first}");
+            }
+            if recording {
+                for (chip, ram, by) in [(&mut a, &mut ram_a, "interpreted"), (&mut b, &mut ram_b, "compiled")] {
+                    chip.go_back(&before, ram);
+                    let differs = ram.iter().zip(&ram_before).position(|(x, y)| x != y);
+                    assert!(
+                        *chip == before && differs.is_none(),
+                        "{name}: run {slice}, {by}, gone back: the chip {}, the first byte of RAM that differs {differs:?}",
+                        if *chip == before { "as before" } else { "differs" },
+                    );
+                }
+            }
         }
     }
 }

@@ -203,11 +203,21 @@ pub struct SysBus {
     joy_end: u64,
     pub(crate) sa1_sync: u64,
     pub(crate) gsu_sync: u64,
-    /// The master cycle the GSU last caught up to (0 after a state is loaded).
+    /// The master cycle the S-CPU last had the GSU catch up to for an access (0 after a state
+    /// is loaded).
     pub(crate) gsu_caught_up: u64,
-    /// SFR's two bytes as the S-CPU's reads up to the master cycle given see them, the GSU
-    /// having run ahead past there ([`SysBus::skip_polling_through`]): as they were there.
-    pub(crate) gsu_seen: Option<(u64, [u8; 2])>,
+    /// The master cycle from which the S-CPU's access to the GSU sees the chip as it is, which
+    /// may have run ahead past there; one before goes back to `gsu_back`, which holds the chip
+    /// as it was before if `gsu_backed` ([`SysBus::catch_up_gsu`]).
+    pub(crate) gsu_from: u64,
+    pub(crate) gsu_back: Option<Box<Gsu>>,
+    pub(crate) gsu_backed: bool,
+    /// The S-CPU's last two reads of each of the GSU's SFR's bytes, at master cycles less
+    /// `stalled` then ([`SysBus::gsu_span`]).
+    pub(crate) gsu_reads: [[u64; 2]; 2],
+    /// Master cycles that the S-CPU has spent stopped while DRAM refreshes and for DMA and
+    /// HDMA, which hold up the reads of a polling loop.
+    pub(crate) stalled: u64,
     /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
 }
@@ -261,7 +271,11 @@ impl SysBus {
             gsu_engine: None,
             gsu_sync: u64::MAX,
             gsu_caught_up: 0,
-            gsu_seen: None,
+            gsu_from: 0,
+            gsu_back: None,
+            gsu_backed: false,
+            gsu_reads: [[0; 2]; 2],
+            stalled: 0,
             cart_irq: false,
             map_generation: 0,
             dma_pending: 0,
@@ -320,9 +334,11 @@ impl SysBus {
             gsu_engine: _,
             gsu_sync: _,
             gsu_caught_up: _,
-            // Set for the iteration of a polling loop that runs right after others are
-            // skipped, in the same frame.
-            gsu_seen: _,
+            gsu_from: _,
+            gsu_back: _,
+            gsu_backed: _,
+            gsu_reads: _,
+            stalled: _,
             frame_done: _,
             next_event: _,
             clock,
@@ -414,7 +430,8 @@ impl SysBus {
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
         (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
-        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.gsu_seen) = (0, None, 0, None);
+        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up) = (0, None, 0);
+        (self.gsu_from, self.gsu_backed, self.gsu_reads, self.stalled) = (0, false, [[0; 2]; 2], 0);
         [
             self.refresh,
             self.nmi_set,
@@ -546,6 +563,7 @@ impl SysBus {
                 // The S-CPU stops while the DRAM refreshes, from the moment it is due.
                 self.refresh = u64::MAX;
                 self.clock += REFRESH_CYCLES;
+                self.stalled += REFRESH_CYCLES;
             }
             if self.clock >= self.nmi_set {
                 self.nmi_set = u64::MAX;
@@ -615,8 +633,7 @@ impl SysBus {
                 self.sa1_sync = self.next_sa1_sync();
             }
             if self.clock >= self.gsu_sync {
-                self.sync_gsu();
-                self.schedule_gsu_sync();
+                self.gsu_event();
             }
             if self.clock >= self.line_start + self.line_cycles {
                 self.next_line();
@@ -681,7 +698,12 @@ impl SysBus {
     }
 
     pub(crate) fn update_next_event(&mut self) {
-        self.next_event = [
+        self.next_event = self.next_event_but_gsu().min(self.gsu_sync);
+    }
+
+    /// The master cycle of the next event but the GSU's.
+    pub fn next_event_but_gsu(&self) -> u64 {
+        [
             self.refresh,
             self.nmi_set,
             self.nmi_clear,
@@ -692,12 +714,11 @@ impl SysBus {
             self.joy_start,
             self.joy_end,
             self.sa1_sync,
-            self.gsu_sync,
             self.line_start + self.line_cycles,
         ]
         .into_iter()
         .min()
-        .unwrap_or(u64::MAX);
+        .unwrap_or(u64::MAX)
     }
 
     /// $4212: vblank (bit 7), hblank (bit 6) and the automatic controller read (bit 0).
@@ -788,12 +809,12 @@ impl SysBus {
     ///
     /// The loop uses only bits of the GSU's SFR that change as it stops, but loads the others
     /// too, which the iteration that the interpreter runs next must see as they are at its
-    /// read, not as the GSU has them further on. The GSU's periodic catching up
-    /// ([`SysBus::schedule_gsu_sync`]) finds it there or ahead, and passes too, as it requests
-    /// its IRQ only as it stops; but one after the read in the iteration that meets the event
-    /// would see it stop, and the loop goes through only if the GSU, running on, gets past the
-    /// iteration's end. If it stops before, the interpreter runs the iteration, whose read sees
-    /// SFR as it was at the read ([`SysBus::gsu_seen`]).
+    /// read, not as the GSU has them further on. The GSU's event, at which it may request its
+    /// IRQ ([`SysBus::schedule_gsu_sync`]), moves on as it runs ahead: the iterations go up to
+    /// the last that ends before it, and through the event that one meets only if the GSU,
+    /// running on, gets past the iteration's end. The interpreter runs the iteration in which
+    /// the IRQ comes, whose read, if it comes before the STOP, has the GSU go back to before
+    /// ([`SysBus::gsu_ahead`]).
     pub fn skip_polling_through(
         &mut self,
         cpu: &cpu::Cpu,
@@ -824,7 +845,9 @@ impl SysBus {
         let mut steady = steady;
         let (mut t, mut skipped, mut read) = (self.clock, 0, None);
         loop {
-            let mut whole = self.next_event.saturating_sub(t + 1) / period;
+            // The GSU's event moves as it runs ahead, below.
+            let next = if ahead == Some(Ahead::Gsu) { self.next_event_but_gsu() } else { self.next_event };
+            let mut whole = next.saturating_sub(t + 1) / period;
             // The iteration after those meets the event: from `meet` to `end`, which the
             // refresh puts off if it comes in it, by `until` at the latest. The events of a
             // line that starts in it come after.
@@ -843,8 +866,7 @@ impl SysBus {
                     }
                     Ahead::Gsu => {
                         // The read of the iteration that meets the event, which the refresh
-                        // puts off if it comes before; a catching up due by then comes by then,
-                        // at the end of a tick.
+                        // puts off if it comes before.
                         let at = meet + read_at.unwrap_or(0);
                         let at = at + if self.refresh <= at { REFRESH_CYCLES } else { 0 };
                         let to = if through { at } else { meet };
@@ -852,18 +874,17 @@ impl SysBus {
                             steady = self.gsu_ahead(to);
                         }
                         through &= steady >= at;
-                        if through && self.gsu_syncs_between(at, end) {
-                            let seen = self.gsu.as_deref().map_or([0; 2], |g| [g.sfr_low(), g.sfr_high()]);
-                            steady = self.gsu_ahead(end);
-                            if steady < end {
-                                through = false;
-                                self.gsu_seen = Some((at, seen));
-                            }
+                        if through && self.gsu_sync <= end {
+                            self.gsu_ahead(end);
+                            through = self.gsu_sync > end;
                         }
                     }
                 }
                 let first = t + read_at.unwrap_or(0);
                 whole = whole.min(if steady >= first { (steady - first) / period + 1 } else { 0 });
+                if chip == Ahead::Gsu {
+                    whole = whole.min(self.gsu_sync.saturating_sub(t + 1) / period);
+                }
             } else {
                 whole = whole.min(steady.saturating_sub(t) / period);
                 through = through
@@ -900,8 +921,7 @@ impl SysBus {
         self.clock = t;
         if let Some(read) = read {
             match ahead {
-                // The GSU's periodic catching up may have come after.
-                Some(Ahead::Gsu) => self.gsu_caught_up = self.gsu_caught_up.max(read),
+                Some(Ahead::Gsu) => self.gsu_polled_past(read, period),
                 _ => self.sa1_caught_up = read,
             }
         }
@@ -1078,8 +1098,10 @@ impl SysBus {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
             Some(CartTarget::Sram(o)) if self.gsu.is_some() => {
-                self.sync_gsu();
-                self.arena.region(Region::Sram)[o]
+                let reached = self.gsu_before_ram();
+                let v = self.arena.region(Region::Sram)[o];
+                self.gsu_after_ram(reached, false);
+                v
             }
             // Its chip enable ($4830 bit 7) off, the SPC7110's SRAM leaves the bus open.
             Some(CartTarget::Sram(_)) if self.sram_disabled() => self.mdr,
@@ -1174,8 +1196,9 @@ impl SysBus {
         match self.board.target(addr) {
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_write(addr, value),
             Some(CartTarget::Sram(o)) if self.gsu.is_some() => {
-                self.sync_gsu();
+                let reached = self.gsu_before_ram();
                 self.arena.region_mut(Region::Sram)[o] = value;
+                self.gsu_after_ram(reached, true);
             }
             Some(CartTarget::Sram(_)) if self.sram_disabled() => {}
             Some(CartTarget::Sram(o)) => self.arena.region_mut(Region::Sram)[o] = value,
@@ -1486,6 +1509,7 @@ impl SysBus {
         self.run_hdma();
         let took = self.clock - start;
         self.tick(speed - took % speed);
+        self.stalled += self.clock - start;
     }
 
     /// One channel's general DMA, all its bytes but where HDMA comes in between. The S-DD1 may

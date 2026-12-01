@@ -132,7 +132,7 @@ impl Snes {
             cpu: self.cpu.clone(),
             bus: b.state(),
             wram: b.arena.region(Region::Wram).to_vec(),
-            sram: b.arena.region(Region::Sram).to_vec(),
+            sram: b.sram_state(),
             apu: b.apu.clone(),
             ppu: b.ppu.clone(),
         }
