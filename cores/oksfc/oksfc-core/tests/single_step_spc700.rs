@@ -66,18 +66,35 @@ impl SmpBus for TestBus {
     }
 }
 
-/// Run `t`, cut after `cut` cycles if given; what differs from the vector, if anything.
-fn run(t: &Test, cut: Option<u64>) -> Option<String> {
+/// How a vector runs: in one run of its cycles; in two, cut after this many cycles; or in
+/// steps. A run with less room than the longest instruction takes (all but DIV's) goes a cycle
+/// at a time, as one that may end inside the instruction does; a step runs it whole.
+#[derive(Debug, Clone, Copy)]
+enum How {
+    Run,
+    Cut(u64),
+    Step,
+}
+
+/// Run `t` as `how` says; what differs from the vector, if anything.
+fn run(t: &Test, how: How) -> Option<String> {
     let i = &t.initial;
     let mut smp =
         Spc700 { r: Regs { a: i.a, x: i.x, y: i.y, sp: i.sp, psw: i.psw, pc: i.pc, stopped: false }, partial: None };
     let mut bus = TestBus { ram: i.ram.iter().copied().collect(), ..TestBus::default() };
     let total = t.cycles.len() as u64;
-    if let Some(k) = cut {
-        smp.run(&mut bus, k);
-        smp.run(&mut bus, total - k);
-    } else {
-        smp.run(&mut bus, total);
+    match how {
+        How::Run => smp.run(&mut bus, total),
+        How::Cut(k) => {
+            smp.run(&mut bus, k);
+            smp.run(&mut bus, total - k);
+        }
+        // After SLEEP and STOP, each step waits two cycles.
+        How::Step => {
+            while (bus.cycles.len() as u64) < total {
+                smp.step(&mut bus);
+            }
+        }
     }
     let f = &t.end;
     let mut diff = Vec::new();
@@ -116,8 +133,12 @@ fn run(t: &Test, cut: Option<u64>) -> Option<String> {
         diff.push(format!("cycles: want {expected:X?}\n          got {got_cycles:X?}"));
     }
     (!diff.is_empty()).then(|| {
-        let cut = cut.map_or(String::new(), |k| format!(" (cut after {k} cycles)"));
-        format!("{}{cut}:\n  {}", t.name, diff.join("\n  "))
+        let how = match how {
+            How::Run => String::new(),
+            How::Cut(k) => format!(" (cut after {k} cycles)"),
+            How::Step => " (stepped)".to_owned(),
+        };
+        format!("{}{how}:\n  {}", t.name, diff.join("\n  "))
     })
 }
 
@@ -141,10 +162,10 @@ fn single_step_vectors() {
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mut failures = 0;
         for (n, t) in list.iter().enumerate() {
-            // Every vector whole, and every eighth cut at each of its cycles.
+            // Every vector whole and stepped, and every eighth cut at each of its cycles.
             let cuts = if n % 8 == 0 { 1..t.cycles.len() as u64 } else { 0..0 };
-            for cut in std::iter::once(None).chain(cuts.map(Some)) {
-                if let Some(diff) = run(t, cut) {
+            for how in [How::Run, How::Step].into_iter().chain(cuts.map(How::Cut)) {
+                if let Some(diff) = run(t, how) {
                     if failures < 2 {
                         eprintln!("{diff}");
                     }

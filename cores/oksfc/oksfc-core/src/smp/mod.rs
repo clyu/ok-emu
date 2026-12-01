@@ -7,7 +7,8 @@
 //! started, and the reads it made are kept; the next run executes it again from the start,
 //! taking those reads (and skipping its cycles done) without the bus, and goes on from there.
 //! An instruction depends on nothing but its registers and what it reads, so it does the
-//! same as if it had not stopped.
+//! same as if it had not stopped. One that the run has room for runs without this
+//! bookkeeping.
 //!
 //! The order and addresses of each instruction's cycles, its dummy reads among them, follow
 //! the SingleStepTests SPC700 vectors (tests/single_step_spc700.rs).
@@ -65,6 +66,9 @@ pub struct Regs {
 /// Reads an instruction makes, at most.
 const MAX_READS: usize = 8;
 
+/// Cycles an instruction takes, at most: DIV's.
+const MAX_CYCLES: u64 = 12;
+
 /// An instruction stopped part of the way: its registers at the start, how many of its cycles
 /// are done, and the values of its reads among them (0 past them, whatever ran before).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -82,8 +86,9 @@ pub struct Spc700 {
     pub partial: Option<Partial>,
 }
 
-/// The bus as an instruction sees it while [`Spc700::run`] runs it: cycles it has done
-/// before are replayed, cycles past the run's end do nothing.
+/// The bus as an instruction sees it while [`Spc700::run`] runs it, when it is one that a run
+/// stopped inside or the run may end inside: cycles it has done before are replayed, cycles
+/// past the run's end do nothing.
 struct Gate<'a, B: SmpBus> {
     bus: &'a mut B,
     /// Cycles the run may still take.
@@ -147,6 +152,35 @@ impl<B: SmpBus> SmpBus for Gate<'_, B> {
     }
 }
 
+/// The bus as an instruction sees it while [`Spc700::run`] runs it whole: from its start,
+/// with room for all its cycles, as nearly all instructions run. Each cycle goes to the bus,
+/// counted, without the [`Gate`]'s tests, which took 1.8% of Star Fox's cycles and 2.6% of
+/// its instructions.
+struct Whole<'a, B: SmpBus> {
+    bus: &'a mut B,
+    cycles: u64,
+}
+
+impl<B: SmpBus> SmpBus for Whole<'_, B> {
+    #[inline(always)]
+    fn read(&mut self, addr: u16) -> u8 {
+        self.cycles += 1;
+        self.bus.read(addr)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, addr: u16, value: u8) {
+        self.cycles += 1;
+        self.bus.write(addr, value);
+    }
+
+    #[inline(always)]
+    fn idle(&mut self) {
+        self.cycles += 1;
+        self.bus.idle();
+    }
+}
+
 impl Spc700 {
     /// Power-on or reset: the program counter from the reset vector.
     pub fn reset(&mut self, bus: &mut impl SmpBus) {
@@ -195,16 +229,22 @@ impl Spc700 {
                     self.r
                 }
             };
-            gate.cycle = 0;
-            gate.read_count = 0;
-            self.instruction(&mut gate);
-            if let Some(cycles) = gate.cut_at {
-                // The reads past this instruction's hold those of the ones before.
-                let mut reads = [0; MAX_READS];
-                reads[..gate.read_count].copy_from_slice(&gate.reads[..gate.read_count]);
-                self.partial = Some(Partial { start, cycles, reads });
-                self.r = start;
-                return;
+            if gate.replay == 0 && gate.left >= MAX_CYCLES {
+                let mut whole = Whole { bus: &mut *gate.bus, cycles: 0 };
+                self.instruction(&mut whole);
+                gate.left -= whole.cycles;
+            } else {
+                gate.cycle = 0;
+                gate.read_count = 0;
+                self.instruction(&mut gate);
+                if let Some(cycles) = gate.cut_at {
+                    // The reads past this instruction's hold those of the ones before.
+                    let mut reads = [0; MAX_READS];
+                    reads[..gate.read_count].copy_from_slice(&gate.reads[..gate.read_count]);
+                    self.partial = Some(Partial { start, cycles, reads });
+                    self.r = start;
+                    return;
+                }
             }
             done += 1;
             if self.r.pc < start.pc {
