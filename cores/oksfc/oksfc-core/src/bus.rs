@@ -814,7 +814,14 @@ impl SysBus {
     /// the last that ends before it, and through the event that one meets only if the GSU,
     /// running on, gets past the iteration's end. The interpreter runs the iteration in which
     /// the IRQ comes, whose read, if it comes before the STOP, has the GSU go back to before
-    /// ([`SysBus::gsu_ahead`]).
+    /// ([`SysBus::gsu_ahead`]): to where it was when the iterations last got past where the
+    /// S-CPU sees it ([`SysBus::gsu_seen_past`]).
+    ///
+    /// A loop of the GSU's SFR also goes through the HDMA of a line, which stops the S-CPU in
+    /// the iteration that meets the horizontal blanking or at the start of the next, if it
+    /// reaches nothing that the loop or the chip sees ([`SysBus::through_hdma`]): those
+    /// iterations go a tick at a time, HDMA running at the start of the processor's cycle as
+    /// it would, and the GSU runs ahead past the end that they foresee.
     pub fn skip_polling_through(
         &mut self,
         cpu: &cpu::Cpu,
@@ -832,29 +839,56 @@ impl SysBus {
             _ => self.sa1.is_some().then_some(self.sa1_caught_up),
         };
         let read_at = caught_up.filter(|&at| at > from).map(|at| at - from);
-        let (mut ticks, mut quiet) = (None, None);
+        let (mut ticks, mut cycles, mut quiet) = (None, None, None);
         let ahead = ahead.filter(|_| read_at.is_some() && steady < self.clock);
         if ahead.is_some() {
             // The iteration may have had the SA-1 change SFR after reading it: one that reads
             // it as it is now ends as it started.
-            ticks = PollTicks::of(self, cpu, insns).filter(|p| p.fits(period, read_at));
+            let fits = |p: &PollTicks| p.fits(period, read_at);
+            if ahead == Some(Ahead::Gsu) {
+                (ticks, cycles) = PollTicks::with_cycles(self, cpu, insns).filter(|(p, _)| fits(p)).unzip();
+            } else {
+                ticks = PollTicks::of(self, cpu, insns).filter(fits);
+            }
             if ticks.is_none() {
                 return 0;
             }
         }
         let mut steady = steady;
         let (mut t, mut skipped, mut read) = (self.clock, 0, None);
+        // On the bus as each iteration ends, which HDMA that the last one went through may
+        // have left otherwise.
+        let mdr = self.mdr;
         loop {
+            if ahead == Some(Ahead::Gsu) {
+                // A read that goes back to before the run ahead in a later iteration then
+                // runs the GSU again from here on, not from where the iterations started.
+                self.gsu_seen_past(t);
+            }
             // The GSU's event moves as it runs ahead, below.
             let next = if ahead == Some(Ahead::Gsu) { self.next_event_but_gsu() } else { self.next_event };
             let mut whole = next.saturating_sub(t + 1) / period;
             // The iteration after those meets the event: from `meet` to `end`, which the
-            // refresh puts off if it comes in it, by `until` at the latest. The events of a
-            // line that starts in it come after.
+            // refresh puts off if it comes in it, by `until` at the latest, its read that has
+            // the chip catch up at `at`. The events of a line that starts in it come after.
             let meet = t + whole * period;
-            let until = meet + period + REFRESH_CYCLES;
-            let end = meet + period + if self.refresh <= meet + period { REFRESH_CYCLES } else { 0 };
-            let mut through = until - meet < REFRESH_AT && self.events_pass(until, ahead == Some(Ahead::Gsu));
+            let mut until = meet + period + REFRESH_CYCLES;
+            let mut end = meet + period + if self.refresh <= meet + period { REFRESH_CYCLES } else { 0 };
+            let at = meet + read_at.unwrap_or(0);
+            let mut at = at + if self.refresh <= at { REFRESH_CYCLES } else { 0 };
+            // A loop of the GSU's SFR goes through the HDMA of a line, for as many iterations
+            // as end its edge, if the chip runs ahead past their end.
+            let mut iterations = 1;
+            let mut hdma = false;
+            if ahead == Some(Ahead::Gsu)
+                && self.hblank <= until
+                && self.hdma_active() != 0
+                && let (Some(p), Some(c)) = (&ticks, &cycles)
+                && let Some((n, last_read, last_end)) = self.through_hdma(p, c, meet)
+            {
+                (iterations, at, end, until, hdma) = (n, last_read, last_end, last_end, true);
+            }
+            let mut through = until - meet < REFRESH_AT && self.events_pass(until, ahead == Some(Ahead::Gsu), hdma);
             if let Some(chip) = ahead {
                 match chip {
                     Ahead::Sa1 => {
@@ -865,10 +899,6 @@ impl SysBus {
                         through &= steady >= end;
                     }
                     Ahead::Gsu => {
-                        // The read of the iteration that meets the event, which the refresh
-                        // puts off if it comes before.
-                        let at = meet + read_at.unwrap_or(0);
-                        let at = at + if self.refresh <= at { REFRESH_CYCLES } else { 0 };
                         let to = if through { at } else { meet };
                         if to > t {
                             steady = self.gsu_ahead(to);
@@ -895,6 +925,7 @@ impl SysBus {
                 t += whole * period;
                 skipped += whole;
                 read = read_at.map(|at| t - period + at);
+                self.mdr = mdr;
             }
             if !through {
                 break;
@@ -905,18 +936,42 @@ impl SysBus {
             let Some(p) = &ticks else { break };
             debug_assert_eq!(t, meet, "the start of the iteration that meets the event");
             self.clock = t;
-            for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
-                self.clock += u64::from(cycles);
-                if self.clock >= self.next_event {
-                    self.events();
+            if hdma && let Some(c) = &cycles {
+                // HDMA leaves its last byte on the bus, which the reads after it replace.
+                for _ in 0..iterations {
+                    for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
+                        if self.edge_due
+                            && let Some(cycle) = c.cycle(p, i)
+                        {
+                            self.edge(cycle);
+                        }
+                        self.clock += u64::from(cycles);
+                        if self.clock >= self.next_event {
+                            self.events();
+                        }
+                        if c.reads & 1 << i != 0 {
+                            self.mdr = c.values[i];
+                        }
+                        if p.sync == Some(i) {
+                            read = Some(self.clock);
+                        }
+                    }
                 }
-                if p.sync == Some(i) {
-                    read = Some(self.clock);
+            } else {
+                for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
+                    self.clock += u64::from(cycles);
+                    if self.clock >= self.next_event {
+                        self.events();
+                    }
+                    if p.sync == Some(i) {
+                        read = Some(self.clock);
+                    }
                 }
             }
             t = self.clock;
             debug_assert_eq!(t, end, "the iteration's end");
-            skipped += 1;
+            debug_assert!(!self.edge_due, "HDMA after the iterations");
+            skipped += iterations;
         }
         self.clock = t;
         if let Some(read) = read {
@@ -932,8 +987,9 @@ impl SysBus {
     /// reads the same through them ([`SysBus::poll_through_events`]) sees or does, nor the time
     /// of its accesses but for the refresh's stop, if the SA-1 is left behind, or with
     /// `gsu_ahead`, the GSU has run ahead past them: those that
-    /// [`SysBus::skip_polling_through`] goes past.
-    fn events_pass(&self, until: u64, gsu_ahead: bool) -> bool {
+    /// [`SysBus::skip_polling_through`] goes past. With `hdma`, the HDMA of the line goes too,
+    /// as [`SysBus::through_hdma`] has found.
+    fn events_pass(&self, until: u64, gsu_ahead: bool, hdma: bool) -> bool {
         let others = [
             self.nmi_set,
             self.nmi_clear,
@@ -945,8 +1001,89 @@ impl SysBus {
             if gsu_ahead { u64::MAX } else { self.gsu_sync },
         ];
         others.into_iter().all(|at| at > until)
-            && (self.hblank > until || self.hdma_active() == 0)
+            && (self.hblank > until || self.hdma_active() == 0 || hdma)
             && (self.line_start + self.line_cycles > until || self.plain_line_next())
+    }
+
+    /// The iterations of a polling loop with the ticks `p` and `cycles` from master cycle
+    /// `from` that go up to the end of the edge of the HDMA of the line, which comes due in the
+    /// first: two if it comes due as the first ends, whose edge then starts the second; as the
+    /// bus would take their cycles ([`SysBus::edge`]), the master cycles of the last one's read
+    /// that has the chip catch up and of its end. None if the refresh would come in the edge,
+    /// or the HDMA reaches what the loop or the chip sees ([`SysBus::hdma_line_quiet`]), or the
+    /// loop reads the open bus, which the HDMA would leave with its last byte.
+    fn through_hdma(&self, p: &PollTicks, cycles: &PollCycles, from: u64) -> Option<(u64, u64, u64)> {
+        if cycles.open || !self.hdma_line_quiet() {
+            return None;
+        }
+        let hdma = self.hdma_line_cycles();
+        let (mut c, mut refresh, mut hblank, mut due, mut read) = (from, self.refresh, self.hblank, false, from);
+        for n in 1..=2 {
+            for i in 0..p.len {
+                if due && let Some(cycle) = cycles.cycle(p, i) {
+                    let start = c;
+                    c += (8 - c % 8) % 8 + hdma;
+                    if refresh <= c {
+                        return None;
+                    }
+                    c += cycle - (c - start) % cycle;
+                    due = false;
+                }
+                c += u64::from(p.ticks[i]);
+                if c >= refresh {
+                    c += REFRESH_CYCLES;
+                    refresh = u64::MAX;
+                }
+                if c >= hblank {
+                    hblank = u64::MAX;
+                    due = true;
+                }
+                if p.sync == Some(i) {
+                    read = c;
+                }
+            }
+            if !due {
+                return Some((n, read, c));
+            }
+        }
+        None
+    }
+
+    /// Master cycles of the HDMA of a line ([`SysBus::hdma_line`]), with the channels as they
+    /// are.
+    fn hdma_line_cycles(&self) -> u64 {
+        let active = self.hdma_active();
+        if active == 0 {
+            return 0;
+        }
+        let channel = |c: &crate::dma::Channel| {
+            let bytes = if c.do_transfer { c.pattern().len() as u64 } else { 0 };
+            let loads = if c.line_counter.wrapping_sub(1) & 0x7F == 0 { 1 + 2 * u64::from(c.indirect()) } else { 0 };
+            DMA_CHANNEL + (bytes + loads) * DMA_BYTE
+        };
+        HDMA_OVERHEAD + (0..8).filter(|ch| active & 1 << ch != 0).map(|ch| channel(&self.dma[ch])).sum::<u64>()
+    }
+
+    /// The HDMA of a line reaches nothing that a polling loop or a chip that runs ahead sees:
+    /// it reads neither the GSU's nor the SA-1's memories, and writes only to B-bus registers
+    /// other than WRAM's port, and SETINI, which may move vblank.
+    fn hdma_line_quiet(&self) -> bool {
+        let active = self.hdma_active();
+        let reach = |bank: u8, addr: u16, n: u16| {
+            (0..n).any(|i| {
+                let a = u32::from(bank) << 16 | u32::from(addr.wrapping_add(i));
+                self.reaches_gsu(a) || self.sa1.is_some() && self.reaches_sa1(a)
+            })
+        };
+        // The table's next bytes: a direct transfer's, up to 4, then the next line count;
+        // the line count and the indirect address.
+        !(0..8).filter(|ch| active & 1 << ch != 0).any(|ch| {
+            let c = &self.dma[ch];
+            c.b_to_a()
+                || c.pattern().iter().any(|&o| matches!(c.b_addr.wrapping_add(o), 0x33 | 0x80..=0x83))
+                || reach(c.a_bank, c.table, 5)
+                || c.indirect() && reach(c.indirect_bank, c.count, 4)
+        })
     }
 
     /// The next line starts as most do: neither vblank nor the frame starts with it, and the
@@ -964,6 +1101,7 @@ impl SysBus {
     /// What a read of `addr` by a polling loop that reads the same through events
     /// ([`SysBus::poll_through_events`]), or the GSU's SFR ([`SysBus::gsu_polled`]), reads, with
     /// `open` on the bus before it, without its effects; for its code, [`SysBus::peek`].
+    #[inline]
     fn poll_peek(&self, addr: u32, open: u8) -> u8 {
         if addr & 0x40_0000 == 0 {
             match addr & 0xFFFF {
@@ -1646,6 +1784,7 @@ impl SysBus {
         if active == 0 {
             return;
         }
+        let (start, stalled, cycles) = (self.clock, self.stalled, self.hdma_line_cycles());
         self.tick(HDMA_OVERHEAD);
         for ch in (0..8).filter(|ch| active & 1 << ch != 0) {
             self.dma_pending &= !(1 << ch);
@@ -1676,6 +1815,8 @@ impl SysBus {
                 self.hdma_load(ch);
             }
         }
+        // The refresh, if it came in between, stopped it too.
+        debug_assert_eq!(self.clock - start - (self.stalled - stalled), cycles, "HDMA's cycles foreseen");
     }
 
     /// The timer's registers changed: when its IRQ comes in this line.
@@ -1794,21 +1935,57 @@ struct PollTicks {
     sync: Option<usize>,
 }
 
+/// What going through HDMA takes of an iteration of [`PollTicks`]: the ticks with which the
+/// processor's cycles start, as bits, before each of which HDMA due runs ([`SysBus::edge`]);
+/// those that end at the moment of a read's access, and the byte that each reads; whether a
+/// read reads the open bus, at least in part.
+struct PollCycles {
+    starts: u64,
+    reads: u64,
+    values: [u8; POLL_TICKS],
+    open: bool,
+}
+
+impl PollCycles {
+    /// The master cycles of the processor's cycle that starts with tick `i` of `p`, if one
+    /// does: a read's two ticks, or an idle cycle's one.
+    fn cycle(&self, p: &PollTicks, i: usize) -> Option<u64> {
+        let read = self.reads & 1 << i != 0;
+        (self.starts & 1 << i != 0).then(|| u64::from(p.ticks[i]) + if read { 4 } else { 0 })
+    }
+}
+
 impl PollTicks {
     /// The ticks of an iteration of `insns` instructions by `cpu`, if it ends as it started,
     /// having only read and idled.
     fn of(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<Self> {
+        Self::probe(bus, cpu, insns, None).map(|(p, _)| p)
+    }
+
+    /// [`PollTicks::of`], with what going through HDMA takes.
+    fn with_cycles(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<(Self, PollCycles)> {
+        let cycles = PollCycles { starts: 0, reads: 0, values: [0; POLL_TICKS], open: false };
+        Self::probe(bus, cpu, insns, Some(cycles)).and_then(|(p, c)| Some((p, c?)))
+    }
+
+    fn probe(
+        bus: &SysBus,
+        cpu: &cpu::Cpu,
+        insns: u8,
+        cycles: Option<PollCycles>,
+    ) -> Option<(Self, Option<PollCycles>)> {
         let mut probe = TickProbe {
             bus,
             ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sync: None },
             mdr: bus.mdr,
             plain: true,
+            cycles,
         };
         let mut c = cpu.clone();
         for _ in 0..insns {
             c.step(&mut probe);
         }
-        (probe.plain && c == *cpu && probe.mdr == bus.mdr).then_some(probe.ticks)
+        (probe.plain && c == *cpu && probe.mdr == bus.mdr).then_some((probe.ticks, probe.cycles))
     }
 
     /// The ticks take the `period` of the iteration run, and its access that had the chip
@@ -1826,9 +2003,20 @@ struct TickProbe<'a> {
     mdr: u8,
     /// Nothing but reads and idle cycles, in as many ticks as fit.
     plain: bool,
+    /// What going through HDMA takes, if noted.
+    cycles: Option<PollCycles>,
 }
 
 impl TickProbe<'_> {
+    /// A processor cycle starts with the next tick.
+    fn start(&mut self) {
+        if let Some(c) = &mut self.cycles
+            && self.ticks.len < POLL_TICKS
+        {
+            c.starts |= 1 << self.ticks.len;
+        }
+    }
+
     fn tick(&mut self, cycles: u64) {
         let p = &mut self.ticks;
         match p.ticks.get_mut(p.len) {
@@ -1843,11 +2031,19 @@ impl TickProbe<'_> {
 
 impl cpu::Bus for TickProbe<'_> {
     fn read(&mut self, addr: u32) -> u8 {
+        self.start();
         self.tick(self.bus.speed(addr) - 4);
         if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr) || self.bus.reaches_gsu(addr) {
             self.ticks.sync = self.ticks.len.checked_sub(1);
         }
-        self.mdr = self.bus.poll_peek(addr, self.mdr);
+        let v = self.bus.poll_peek(addr, self.mdr);
+        if let Some(c) = &mut self.cycles
+            && let Some(i) = self.ticks.len.checked_sub(1)
+        {
+            (c.reads, c.values[i]) = (c.reads | 1 << i, v);
+            c.open |= v != self.bus.poll_peek(addr, !self.mdr);
+        }
+        self.mdr = v;
         self.tick(4);
         self.mdr
     }
@@ -1857,6 +2053,7 @@ impl cpu::Bus for TickProbe<'_> {
     }
 
     fn idle(&mut self) {
+        self.start();
         self.tick(FAST);
     }
 

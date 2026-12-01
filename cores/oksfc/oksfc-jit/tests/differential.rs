@@ -1046,7 +1046,10 @@ fn polling_loops_of_the_gsus_sfr_run_alike_on_both_engines() {
 /// BIT, which leaves SFR's high byte on the bus. The GSU's IRQ, which it requests as it stops
 /// and the bus has it catch up for periodically, interrupts the loops where it comes before
 /// they read SFR's high byte, which clears it; the handler counts in X and folds A into $0014.
-fn gsu_irq_polling_program() -> Cartridge {
+/// With `hdma`, two channels run HDMA from tables in WRAM in every line, as in Star Fox: one
+/// direct, to BG1HOFS, the other indirect, to the window's positions, with repeated lines and
+/// counts of every kind.
+fn gsu_irq_polling_program(hdma: bool) -> Cartridge {
     const BNE: u8 = 0xD0;
     // R1 = $10 | 8; R15 = $8000, which starts the GSU.
     let start = |c: &mut Code| {
@@ -1066,21 +1069,44 @@ fn gsu_irq_polling_program() -> Cartridge {
     w.op(&[0xC2, 0x20, 0xA9, 0x20, 0x00]); // REP #$20; LDA #$0020
     w.poll(&[&[0x2C, 0x30, 0x30]], BNE); // BIT $3030
     w.op(&[0xE6, 0x10, 0xE2, 0x20, 0x4C, main as u8, (main >> 8) as u8]); // INC $10 (16-bit); SEP #$20; JMP main
+    // The HDMA tables at $0400 of WRAM, copied with the rounds: channel 1's, direct, two
+    // bytes a line; at $0420, channel 2's, indirect, whose data is at $0440 and $0450.
+    let mut tables = vec![0u8; 0x70];
+    tables[..20].copy_from_slice(&[
+        0x05, 0x10, 0x00, 0x83, 0x11, 0x00, 0x12, 0x00, 0x13, 0x00, 0x7F, 0x14, 0x00, 0x7F, 0x15, 0x00, 0x40, 0x16,
+        0x00, 0x00,
+    ]);
+    tables[0x20..0x2D].copy_from_slice(&[0x20, 0x40, 0x04, 0x90, 0x50, 0x04, 0x7F, 0x40, 0x04, 0x7F, 0x44, 0x04, 0x00]);
+    for (i, b) in tables[0x40..].iter_mut().enumerate() {
+        *b = (i * 7) as u8;
+    }
     let mut c = Code(Vec::new());
     // Native mode, 8-bit A, 16-bit X and Y, the stack at $1FFF; the rounds copied from $9000,
     // X and the counts cleared; the GSU's code in bank $01, ROM and RAM given to it.
     c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0xFF, 0x1F, 0x9A]);
-    let n = w.0.len() as u16 - 1;
+    let n = if hdma { 0x0300 + tables.len() as u16 } else { w.0.len() as u16 } - 1;
     c.op(&[0xA2, n as u8, (n >> 8) as u8]); // LDX #n
     let copy = c.here();
     c.op(&[0xBD, 0x00, 0x90, 0x9D, 0x00, 0x01, 0xCA]); // LDA $9000,X; STA $0100,X; DEX
     c.branch(0x10, copy);
     c.op(&[0xA2, 0x00, 0x00, 0x64, 0x10, 0x64, 0x11, 0x64, 0x14, 0x64, 0x15]); // LDX #0; STZ $10-$11, $14-$15
     c.op(&[0xA9, 0x01, 0x8D, 0x34, 0x30, 0xA9, 0x18, 0x8D, 0x3A, 0x30]);
+    if hdma {
+        // Channel 1: mode 2 to $210D from $00:0400; channel 2: indirect, mode 1 to $2126
+        // from $00:0420, its data in bank $00. HDMA on for both.
+        c.op(&[0xA9, 0x02, 0x8D, 0x10, 0x43, 0xA9, 0x0D, 0x8D, 0x11, 0x43]);
+        c.op(&[0x9C, 0x12, 0x43, 0xA9, 0x04, 0x8D, 0x13, 0x43, 0x9C, 0x14, 0x43]);
+        c.op(&[0xA9, 0x41, 0x8D, 0x20, 0x43, 0xA9, 0x26, 0x8D, 0x21, 0x43]);
+        c.op(&[0xA9, 0x20, 0x8D, 0x22, 0x43, 0xA9, 0x04, 0x8D, 0x23, 0x43, 0x9C, 0x24, 0x43, 0x9C, 0x27, 0x43]);
+        c.op(&[0xA9, 0x06, 0x8D, 0x0C, 0x42]);
+    }
     c.op(&[0x58, 0x4C, 0x00, 0x01]); // CLI; JMP $0100
     let mut rom = vec![0u8; 0x2_0000];
     rom[..c.0.len()].copy_from_slice(&c.0);
     rom[0x1000..0x1000 + w.0.len()].copy_from_slice(&w.0);
+    if hdma {
+        rom[0x1300..0x1300 + tables.len()].copy_from_slice(&tables);
+    }
     rom[0x8000..0x800A].copy_from_slice(&[
         0x22, 0x51, // WITH R2; ADD R1
         0x3D, 0x51, // ALT1; ADC R1
@@ -1109,7 +1135,7 @@ fn polling_loops_of_sfr_see_the_gsu_as_of_their_reads() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let cart = gsu_irq_polling_program();
+    let cart = gsu_irq_polling_program(false);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
@@ -1128,6 +1154,35 @@ fn polling_loops_of_sfr_see_the_gsu_as_of_their_reads() {
     // The loops take some 15000 instructions a frame, most of them skipped.
     let s = jit.stats();
     assert!(s.skipped > 8000 * frames, "{s:?}");
+}
+
+/// As [`polling_loops_of_sfr_see_the_gsu_as_of_their_reads`], with HDMA in every line, which
+/// the JIT goes through as it skips the loops: each iteration that meets it takes the cycles
+/// that HDMA takes from the S-CPU where the bus would run it, and the next reads SFR as the
+/// GSU has it then.
+#[test]
+fn polling_loops_of_sfr_go_through_hdma_as_the_bus_runs_it() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = gsu_irq_polling_program(true);
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let frames = 16;
+    for frame in 0..frames {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+    assert!(interp.save_state() == jitted.save_state(), "the consoles differ after their frames");
+    let rounds = u16::from_le_bytes([jitted.bus.peek(0x7E_0010), jitted.bus.peek(0x7E_0011)]);
+    assert!(rounds >= 200, "the program went around {rounds} times");
+    // Unless the loops go through HDMA, the interpreter runs an iteration of them and more at
+    // every line, some 2000 instructions a frame.
+    let s = jit.stats();
+    assert!(s.skipped > 8000 * frames && s.interpreted < 1500 * frames, "{s:?}");
 }
 
 /// A LoROM DSP-1 board of 128 KiB (DR at $30:8000, SR at $30:C000). The S-CPU, in a loop of

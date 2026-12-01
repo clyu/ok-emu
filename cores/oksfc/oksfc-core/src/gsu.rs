@@ -1925,17 +1925,24 @@ impl SysBus {
     /// ([`SysBus::after_gsu_read`]); the next read comes `period` master cycles after `read`,
     /// the last gone past ([`SysBus::gsu_span`]).
     pub(crate) fn gsu_polled_past(&mut self, read: u64, period: u64) {
-        if self.gsu_backed && self.gsu_from <= self.clock {
-            self.gsu_backed = false;
-            if let Some(gsu) = self.gsu.as_deref_mut() {
-                gsu.forget();
-            }
-        }
+        self.gsu_seen_past(self.clock);
         self.gsu_caught_up = self.gsu_caught_up.max(read);
         let read = read.saturating_sub(self.stalled);
         self.gsu_reads[0] = [read.saturating_sub(period), read];
         if !self.gsu_backed {
             self.after_gsu_read();
+        }
+    }
+
+    /// The S-CPU, going past iterations of a polling loop of SFR, has got to master cycle `t`:
+    /// the GSU, if it has run ahead, no longer goes back if its run ahead is as the S-CPU sees
+    /// it from there on ([`SysBus::catch_up_gsu`]), and forgets the writes it has recorded.
+    pub(crate) fn gsu_seen_past(&mut self, t: u64) {
+        if self.gsu_backed && self.gsu_from <= t {
+            self.gsu_backed = false;
+            if let Some(gsu) = self.gsu.as_deref_mut() {
+                gsu.forget();
+            }
         }
     }
 
