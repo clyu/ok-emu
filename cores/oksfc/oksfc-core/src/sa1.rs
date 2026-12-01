@@ -18,16 +18,17 @@
 //! access of the S-CPU to the chip, its I-RAM or BW-RAM, before the S-CPU fetches a vector
 //! that the chip may supply, and at an event of the bus every [`SYNC_PERIOD`] master cycles,
 //! which bounds how late an IRQ that the SA-1 requests reaches the S-CPU (which takes it as
-//! of the end of an instruction, [`SysBus::cart_irq`]). Until it catches up, nothing changes
-//! what it sees, so it runs whole instructions, the last ending at most an instruction past
-//! the S-CPU's moment. A debugger that reads its memories catches it up without taking its
-//! IRQ ([`SysBus::catch_up_sa1`]); one that traces it has it note each instruction it runs
-//! in [`SysBus::sa1_trace`]; one with breakpoints on it, or stepping it, has it watch for
-//! them, or count its instructions ([`SysBus::sa1_watch`]), and stop at them where it catches
-//! up between two instructions of the S-CPU ([`SysBus::catch_up_sa1_to_hit`]). Compiled code
-//! and the interpreter of the S-CPU meet it at the same cycles: its accesses go the slow way,
-//! which the interpreter takes, and events come at the same cycles in both. A save state
-//! keeps the SA-1's state after the console's ([`Sa1State`]).
+//! of the end of an instruction, [`SysBus::cart_irq`]), while one may raise its line
+//! ([`SysBus::next_sa1_sync`]). Until it catches up, nothing changes what it sees, so it
+//! runs whole instructions, the last ending at most an instruction past the S-CPU's moment.
+//! A debugger that reads its memories catches it up without taking its IRQ
+//! ([`SysBus::catch_up_sa1`]); one that traces it has it note each instruction it runs in
+//! [`SysBus::sa1_trace`]; one with breakpoints on it, or stepping it, has it watch for them,
+//! or count its instructions ([`SysBus::sa1_watch`]), and stop at them where it catches up
+//! between two instructions of the S-CPU ([`SysBus::catch_up_sa1_to_hit`]). Compiled code
+//! and the interpreter of the S-CPU meet it at the same cycles: its accesses go the slow
+//! way, which the interpreter takes, and events come at the same cycles in both. A save
+//! state keeps the SA-1's state after the console's ([`Sa1State`]).
 //!
 //! Programs have the SA-1 wait for the S-CPU in a loop that reads I-RAM over and over, for
 //! most of its time in some games. Once an iteration has left the processor as it was, having
@@ -303,6 +304,12 @@ impl Regs {
     /// enabled.
     pub fn cpu_irq_line(&self) -> bool {
         self.cpu_irq && self.sie & 0x80 != 0 || self.cpu_cc_irq && self.sie & 0x20 != 0
+    }
+
+    /// Whether what the SA-1 does may raise [`Regs::cpu_irq_line`]: SIE enables a request,
+    /// and the line is low. Only the S-CPU's writes to SIE and SIC, and a reset, change that.
+    pub fn may_raise_cpu_irq(&self) -> bool {
+        self.sie != 0 && !self.cpu_irq_line()
     }
 
     /// $2300 as the S-CPU reads it (SFR), or open bus for the others.
@@ -1950,10 +1957,16 @@ impl SysBus {
     /// of [`SYNC_PERIOD`] ([`sync_after`]), or while the SA-1 stays quiet ([`SysBus::sa1_quiet`])
     /// at the last one before that ends. Those it goes past would have left the SA-1 behind:
     /// each comes at the end of the S-CPU's cycle in which it falls, before that last one, as
-    /// no cycle lasts a period.
+    /// no cycle lasts a period. None comes (`u64::MAX`) while nothing the SA-1 does may raise
+    /// the S-CPU's IRQ line ([`Regs::may_raise_cpu_irq`]): until the S-CPU's next access, which
+    /// has it catch up, the events would change nothing the S-CPU sees; one that writes the
+    /// chip, or a reset, has them come again ([`SysBus::forget_sa1_quiet`]).
     pub(crate) fn next_sa1_sync(&self) -> u64 {
         let next = sync_after(self.clock);
         let debugged = self.sa1_trace.is_some() || self.sa1_watch.is_some();
+        if !debugged && self.sa1.as_deref().is_some_and(|sa1| !sa1.r.may_raise_cpu_irq()) {
+            return u64::MAX;
+        }
         match self.sa1_quiet {
             Some(quiet) if quiet > next && !debugged => (quiet - 1) / SYNC_PERIOD * SYNC_PERIOD,
             _ => next,
@@ -1961,10 +1974,10 @@ impl SysBus {
     }
 
     /// What the SA-1 sees may have changed: [`SysBus::sa1_quiet`] is no longer known, and the
-    /// SA-1's periodic event, which [`SysBus::next_sa1_sync`] may have put further off, comes
-    /// at the next multiple of [`SYNC_PERIOD`] again, where it would have come had none been
-    /// gone past. The S-CPU's accesses come where its cycle has ended, after the events due by
-    /// then.
+    /// SA-1's periodic event, which [`SysBus::next_sa1_sync`] may have put further off or left
+    /// out, comes at the next multiple of [`SYNC_PERIOD`] again, where it would have come had
+    /// none been gone past. The S-CPU's accesses come where its cycle has ended, after the
+    /// events due by then.
     pub(crate) fn forget_sa1_quiet(&mut self) {
         self.sa1_quiet = None;
         let next = sync_after(self.clock);

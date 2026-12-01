@@ -6,6 +6,7 @@ mod common;
 use common::NATIVE;
 use oksfc_core::Snes;
 use oksfc_core::cart::{Cartridge, MapMode};
+use oksfc_core::sa1::SYNC_PERIOD;
 
 /// The S-CPU gives the SA-1 its vectors (reset $C000, IRQ $C800, NMI $CC00) and releases it.
 const SA1_BOOT: &[u8] = &[
@@ -449,6 +450,90 @@ fn a_waiting_sa1_takes_its_timer_s_irqs_as_a_traced_one_does() {
     assert!(irqs > 8 * 60, "{irqs} IRQs");
 }
 
+/// A busy SA-1, which the S-CPU leaves alone, catches up at the bus's periodic events only
+/// while it may raise the S-CPU's IRQ line: not before the S-CPU enables its request in SIE,
+/// nor once it has made one, until the S-CPU clears it. Left behind, it runs the same
+/// instructions as a traced one, which the events have catch up all along.
+#[test]
+fn a_busy_sa1_catches_up_periodically_only_while_it_may_interrupt_the_s_cpu() {
+    let sa1: Vec<u8> = [
+        SA1_NATIVE,
+        &[
+            0xEE, 0x10, 0x00, // wait: INC $0010
+            0xAD, 0x00, 0x01, // LDA $0100
+            0xF0, 0xF8, // BEQ wait
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x09, 0x22, // STA $2209: IRQ to the S-CPU
+            0xEE, 0x10, 0x00, // busy: INC $0010
+            0x80, 0xFB, // BRA busy
+        ],
+    ]
+    .concat();
+    // Each stretch of 65536 iterations takes some 6 frames, without the IRQ, which SEI masks.
+    let code = Code {
+        cpu: &[
+            0x64, 0x00, // STZ $00: stage 0
+            0xA2, 0x00, 0x00, // LDX #$0000
+            0xCA, // s0: DEX
+            0xD0, 0xFD, // BNE s0
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x01, 0x22, // STA $2201: the SA-1's request reaches the S-CPU
+            0xA9, 0x01, // LDA #$01
+            0x85, 0x00, // STA $00: stage 1
+            0xCA, // s1: DEX
+            0xD0, 0xFD, // BNE s1
+            0x8D, 0x00, 0x31, // STA $3100: have the SA-1 request it
+            0xA9, 0x02, // LDA #$02
+            0x85, 0x00, // STA $00: stage 2
+            0xCA, // s2: DEX
+            0xD0, 0xFD, // BNE s2
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x02, 0x22, // STA $2202: clear it
+            0xA9, 0x03, // LDA #$03
+            0x85, 0x00, // STA $00: stage 3
+            0x80, 0xFE, // BRA *
+        ],
+        sa1: &sa1,
+        ..Code::default()
+    };
+    let (mut plain, mut traced) = (console(&code), console(&code));
+    traced.bus.sa1_trace = Some(Vec::new());
+    let behind = |snes: &Snes| snes.bus.clock.saturating_sub(snes.bus.sa1.as_ref().unwrap().r.clock);
+    let mut frame = 0;
+    let mut run_frame = |plain: &mut Snes, traced: &mut Snes| {
+        assert!(frame < 40, "the stages took over 40 frames");
+        plain.run_frame();
+        traced.run_frame();
+        traced.bus.sa1_trace.as_mut().unwrap().clear();
+        frame += 1;
+    };
+    // Into each stage, then two frames on.
+    for (stage, irq, near) in [(0, false, false), (1, false, true), (2, true, false), (3, false, true)] {
+        while plain.bus.peek(0x7E_0000) != stage {
+            run_frame(&mut plain, &mut traced);
+        }
+        run_frame(&mut plain, &mut traced);
+        run_frame(&mut plain, &mut traced);
+        assert_eq!(plain.bus.peek(0x7E_0000), stage, "stage {stage}: still in it");
+        assert_eq!(plain.bus.cart_irq, irq, "stage {stage}: the IRQ line");
+        let (left, kept) = (behind(&plain), behind(&traced));
+        assert!(kept <= SYNC_PERIOD, "stage {stage}: the traced SA-1 {kept} master cycles behind");
+        if near {
+            assert!(left <= SYNC_PERIOD, "stage {stage}: the SA-1 {left} master cycles behind");
+        } else {
+            assert!(left > 500_000, "stage {stage}: the SA-1 only {left} master cycles behind");
+        }
+        // As a debugger that reads its memories has it.
+        plain.bus.catch_up_sa1();
+        traced.bus.catch_up_sa1();
+        let seen = |snes: &Snes| {
+            let sa1 = snes.bus.sa1.as_ref().unwrap();
+            (sa1.r.clock, sa1.iram[0x10], sa1.cpu.pc24(), snes.bus.cart_irq)
+        };
+        assert_eq!(seen(&plain), seen(&traced), "stage {stage}: caught up, the plain and traced SA-1");
+    }
+}
+
 /// A save state keeps the SA-1 in the middle of its work: going back to it and running on
 /// does as running on did.
 #[test]
@@ -463,7 +548,15 @@ fn a_save_state_keeps_the_sa1() {
         ],
     ]
     .concat();
-    let code = Code { cpu: &[0x80, 0xFE], sa1: &sa1, ..Code::default() };
+    let code = Code {
+        cpu: &[
+            0xA9, 0x80, // LDA #$80
+            0x8D, 0x01, 0x22, // STA $2201: the SA-1's request would reach the S-CPU, so it catches up
+            0x80, 0xFE, // BRA *
+        ],
+        sa1: &sa1,
+        ..Code::default()
+    };
     let mut snes = console(&code);
     run(&mut snes, 3);
     let state = snes.save_state();
