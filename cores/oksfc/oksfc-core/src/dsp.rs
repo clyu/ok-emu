@@ -176,11 +176,48 @@ const BRR_LEAD: u8 = 5;
 const RING: usize = 16;
 const _: () = assert!(RING.is_power_of_two() && RING >= 4 + (BRR_LEAD as usize - 1) + 4);
 
-/// Whether a step of `rate` falls on this value of the shared counter.
+/// Whether a step of `rate` falls on this value of the shared counter: whether the rate's
+/// period divides the counter plus the rate's offset, found without a division ([`RateTest`]).
 fn rate_fires(counter: u16, rate: u8) -> bool {
-    let rate = usize::from(rate);
-    rate != 0 && (counter + RATE_OFFSETS[rate % 3]).is_multiple_of(RATE_PERIODS[rate])
+    let t = RATE_TESTS[usize::from(rate) & 31];
+    rate != 0 && u32::from(counter + t.offset).wrapping_mul(t.inverse).rotate_right(t.shift) <= t.max
 }
+
+/// A rate's offset ([`RATE_OFFSETS`]) and a test of whether its period divides a number. The
+/// division of a remainder, made for each voice in each sample, took a sixth of the time of the
+/// samples in Star Fox, and 1.5% of the game's cycles. A period is 2^`shift` times an odd
+/// factor (1, 3 or 5), and a 32-bit number is a multiple of it if and only if its product with
+/// the factor's `inverse` modulo 2^32, rotated right by `shift` bits, is at most `max`, which
+/// is 2^32 - 1 over the period (Hacker's Delight, section 10-17).
+#[derive(Debug, Clone, Copy)]
+struct RateTest {
+    offset: u16,
+    inverse: u32,
+    shift: u32,
+    max: u32,
+}
+
+/// Each rate's test; rate 0, which never steps, has none.
+const RATE_TESTS: [RateTest; 32] = {
+    let mut tests = [RateTest { offset: 0, inverse: 0, shift: 0, max: 0 }; 32];
+    let mut rate = 1;
+    while rate < 32 {
+        let period = RATE_PERIODS[rate] as u32;
+        let shift = period.trailing_zeros();
+        let odd = period >> shift;
+        // An odd number is its own inverse modulo 8, and each step of Newton's method doubles
+        // the bits that are right: 48 after four.
+        let mut inverse = odd;
+        let mut step = 0;
+        while step < 4 {
+            inverse = inverse.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inverse)));
+            step += 1;
+        }
+        tests[rate] = RateTest { offset: RATE_OFFSETS[rate % 3], inverse, shift, max: u32::MAX / period };
+        rate += 1;
+    }
+    tests
+};
 
 /// Saturates to the 16 bits of the mixer's additions.
 fn clamp16(value: i32) -> i32 {
@@ -662,6 +699,17 @@ mod tests {
         }
         let left = i16::from_le_bytes([ram[0x8000], ram[0x8001]]);
         assert!((0x0F00..0x1000).contains(&left), "{left:#X}");
+    }
+
+    #[test]
+    fn rates_step_where_their_periods_divide_the_counter() {
+        for rate in 0..32u8 {
+            for counter in 0..=RATE_COUNTER_TOP {
+                let r = usize::from(rate);
+                let divides = rate != 0 && (counter + RATE_OFFSETS[r % 3]).is_multiple_of(RATE_PERIODS[r]);
+                assert_eq!(rate_fires(counter, rate), divides, "rate {rate}, counter {counter}");
+            }
+        }
     }
 
     #[test]
