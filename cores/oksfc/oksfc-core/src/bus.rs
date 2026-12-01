@@ -1663,6 +1663,13 @@ impl SysBus {
             if self.hdma_init_due || self.hdma_line_due {
                 self.run_hdma();
             }
+            if unpacking.is_none() {
+                let moved = self.quiet_dma(ch, index);
+                index += moved;
+                if moved > 0 && self.dma[ch].count == 0 {
+                    break;
+                }
+            }
             let c = self.dma[ch];
             let b = c.b_addr.wrapping_add(c.pattern()[index % c.pattern().len()]);
             self.transfer(u32::from(c.a_bank) << 16 | u32::from(c.a_addr), b, c.b_to_a(), unpacking.as_mut());
@@ -1679,6 +1686,78 @@ impl SysBus {
         {
             chip.transfer_done(ch);
         }
+    }
+
+    /// Move the bytes of channel `ch`'s transfer, from the `index`th of its pattern on, that
+    /// go before an event comes due, from memory that reads without effects to the data ports
+    /// of the PPU's memories (OAM, VRAM, CGRAM), as [`SysBus::transfer`] would: the count of
+    /// bytes moved. Its tests of what each byte's addresses reach, made here once for them all,
+    /// took 5% of Star Fox's cycles, which moves its picture from the Super FX's RAM to VRAM.
+    fn quiet_dma(&mut self, ch: usize, index: usize) -> usize {
+        let c = self.dma[ch];
+        let pattern = c.pattern();
+        // Writes to these ports draw nothing of the line first ([`SysBus::b_write`]).
+        let ports = |o: &u8| matches!(c.b_addr.wrapping_add(*o), 0x04 | 0x18 | 0x19 | 0x22);
+        if c.b_to_a() || self.watch.is_some() || !pattern.iter().all(ports) {
+            return 0;
+        }
+        // The bytes whose two halves both end before the next event.
+        let room = self.next_event.saturating_sub(self.clock + 1) / DMA_BYTE;
+        let left = if c.count == 0 { 0x1_0000 } else { u64::from(c.count) };
+        let n = room.min(left) as usize;
+        if n == 0 {
+            return 0;
+        }
+        let step = match c.params >> 3 & 3 {
+            0 => 1u16,
+            2 => u16::MAX,
+            _ => 0,
+        };
+        let bank = u32::from(c.a_bank) << 16;
+        let first = bank | u32::from(c.a_addr);
+        let sram = if self.arena.read(first).is_some() { None } else { self.quiet_sram(first) };
+        let mut a = c.a_addr;
+        let mut moved = 0;
+        while moved < n {
+            let addr = bank | u32::from(a);
+            let v = match sram {
+                None => match self.arena.read(addr) {
+                    Some(v) => v,
+                    None => break,
+                },
+                Some((block, offset)) if addr & !block == first & !block => {
+                    self.arena.region(Region::Sram)[offset + (addr & block) as usize - (first & block) as usize]
+                }
+                Some(_) => break,
+            };
+            self.clock += DMA_BYTE;
+            self.mdr = v;
+            let b = c.b_addr.wrapping_add(pattern[(index + moved) % pattern.len()]);
+            self.ppu.write(b, v, self.vblank);
+            a = a.wrapping_add(step);
+            moved += 1;
+        }
+        let c = &mut self.dma[ch];
+        c.a_addr = a;
+        c.count = c.count.wrapping_sub(moved as u16);
+        moved
+    }
+
+    /// Where SRAM at A-bus address `addr` lies, if a read of it there has no effect: the
+    /// mask of the aligned block of addresses around `addr` that show SRAM in order, and the
+    /// byte's offset in SRAM.
+    fn quiet_sram(&self, addr: u32) -> Option<(u32, usize)> {
+        if self.sa1.is_some() || self.sram_disabled() || self.gsu.as_deref().is_some_and(|g| g.owns(false)) {
+            return None;
+        }
+        let Some(CartTarget::Sram(offset)) = self.board.target(addr) else { return None };
+        let size = self.arena.region_len(Region::Sram);
+        if !size.is_power_of_two() {
+            return None;
+        }
+        // Every board shows SRAM in aligned blocks of at least 4 KiB of addresses, where an
+        // SRAM smaller than that repeats: its bytes lie in order in blocks of the smaller size.
+        Some(((size.min(0x1000) - 1) as u32, offset))
     }
 
     /// Move a byte between the A-bus at `a` and the B-bus at $21`b`; from ROM, the next byte
@@ -2399,6 +2478,77 @@ mod tests {
         assert!((0..300).all(|i| wram[0x1000 + i] == (0x10 + i) as u8));
         assert_eq!(bus.read(0x4325), 0, "the count runs down to 0");
         assert_eq!(bus.read(0x420B), 0);
+    }
+
+    /// The PPU, the clock, the bus and channel 0 after general DMA of `count` bytes (0 for
+    /// 65536) on `cart`, from A-bus address `from` to `port` (the pattern and the B-bus
+    /// register), through lines of forced blank, with HDMA on channel 1 to $2126 in between.
+    /// With `watched`, a watch on an address the transfer does not reach has each byte go as
+    /// [`SysBus::transfer`] moves it.
+    fn ppu_dma(cart: &Cartridge, from: u32, count: u16, port: [u8; 2], watched: bool) -> (Ppu, u64, u8, Channel) {
+        let mut bus = SysBus::new(cart, VideoRegion::Ntsc).unwrap();
+        if watched {
+            let mut w = BusWatch::default();
+            w.add(0x7F_FFFF, 0x7F_FFFF, true, false);
+            bus.set_watch(Some(w)).unwrap();
+        }
+        for (i, v) in bus.arena.region_mut(Region::Sram).iter_mut().enumerate() {
+            *v = (i * 7 + 3) as u8;
+        }
+        for (i, v) in bus.arena.region_mut(Region::Wram).iter_mut().enumerate() {
+            *v = (i * 5 + 1) as u8;
+        }
+        // HDMA's table at $7E:F000: four times 16 lines of a byte each, then the end.
+        let table: Vec<u8> =
+            (0..4).flat_map(|k| std::iter::once(0x90).chain((0..16).map(move |i| k * 16 + i))).collect();
+        let at = 0xF000;
+        bus.arena.region_mut(Region::Wram)[at..at + table.len()].copy_from_slice(&table);
+        bus.arena.region_mut(Region::Wram)[at + table.len()] = 0;
+        for (reg, v) in [(0x4310, 0x00), (0x4311, 0x26), (0x4312, 0x00), (0x4313, 0xF0), (0x4314, 0x7E)] {
+            bus.write(reg, v);
+        }
+        idle_until(&mut bus, |b| b.v == 225);
+        bus.write(0x420C, 0x02);
+        idle_until(&mut bus, |b| b.v == 3);
+        // Forced blank, VRAM's address stepping after the high byte from $0100.
+        for (reg, v) in [(0x2100, 0x80), (0x2115, 0x80), (0x2116, 0x00), (0x2117, 0x01)] {
+            bus.write(reg, v);
+        }
+        let [pattern, b] = port;
+        for (reg, v) in [(0x4300, pattern), (0x4301, b), (0x4302, from as u8), (0x4303, (from >> 8) as u8)] {
+            bus.write(reg, v);
+        }
+        for (reg, v) in [(0x4304, (from >> 16) as u8), (0x4305, count as u8), (0x4306, (count >> 8) as u8)] {
+            bus.write(reg, v);
+        }
+        bus.write(0x420B, 0x01);
+        bus.idle();
+        (bus.ppu.clone(), bus.clock, bus.mdr, bus.dma[0])
+    }
+
+    #[test]
+    fn dma_to_the_ppu_s_memories_moves_its_bytes_as_one_at_a_time() {
+        let lorom = cart();
+        let mut image = cart().rom;
+        // The same board with a GSU, whose RAM goes the slow way.
+        image[0x7FD6] = 0x14;
+        let superfx = Cartridge::from_bytes(&image).unwrap();
+        assert_eq!(superfx.header.map, MapMode::SuperFx);
+        // VRAM's two ports by turns, VRAM's high one, OAM's and CGRAM's.
+        let (vram, high, oam, cgram) = ([0x01, 0x18], [0x00, 0x19], [0x00, 0x04], [0x02, 0x22]);
+        for (cart, from, count, port) in [
+            (&lorom, 0x7E_1234, 5000, vram),
+            (&lorom, 0x01_8010, 3001, vram),
+            (&lorom, 0x70_0F00, 6000, high),
+            (&lorom, 0x7E_0100, 544, oam),
+            (&lorom, 0x7F_0100, 512, cgram),
+            (&superfx, 0x70_0F00, 9000, vram),
+            (&superfx, 0x00_7F00, 700, vram),
+            (&superfx, 0x71_7FF0, 0, vram),
+        ] {
+            let (quick, slow) = (ppu_dma(cart, from, count, port, false), ppu_dma(cart, from, count, port, true));
+            assert!(quick == slow, "from ${from:06X}, {count} bytes to {port:02X?}: clock {} and {}", quick.1, slow.1);
+        }
     }
 
     #[test]
