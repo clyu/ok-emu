@@ -417,9 +417,13 @@ impl Board {
         let bank = (addr >> 16) as usize & 0xFF;
         let a = addr as usize & 0xFFFF;
         let rom = |offset: usize| Some(CartTarget::Rom(mirror(offset, self.rom_size)));
+        // SRAM repeats over its space. Its sizes are powers of two, whose remainder is a mask:
+        // a division by a size not known when compiling, for each byte that DMA moves from
+        // the Super FX's RAM, took a third of the time of this function in Star Fox.
         let sram = |offset: usize| {
             let size = self.sram_size;
-            (size > 0).then(|| CartTarget::Sram(offset % size))
+            let offset = if size.is_power_of_two() { offset & (size - 1) } else { offset.checked_rem(size)? };
+            Some(CartTarget::Sram(offset))
         };
         let system = bank & 0x40 == 0 && a < 0x8000;
         match self.map {
