@@ -29,7 +29,11 @@
 //! (shared routines pay and fetch, see [`RomRoutines`]). Between two instructions, an exit
 //! leaves the rest to the dispatcher once the clock reaches the target, as [`Gsu::run_until`]
 //! would stop there; a run that starts again there enters the block at a resume entry, which
-//! checks what the code after it takes as known.
+//! checks what the code after it takes as known. An exit linked to a resume entry may reach
+//! it with the ROM buffer's read due or `chained` set otherwise, as a loop's jump back to the
+//! instruction after one that wrote R14 does on every iteration: the key then gets a block of
+//! its own, whose start takes neither as known, and the dispatcher and those exits go to it
+//! ([`X64GsuJit::replace_resume`]).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -69,6 +73,9 @@ pub struct GsuCtx {
     pub cache: u64,
     /// Compiled code stops between two instructions once the clock reaches this.
     pub target: u64,
+    /// Set by a resume entry that leaves as the ROM buffer's read due or `chained` is not as
+    /// the code after it takes them.
+    pub unassumed: u64,
 }
 
 mod off {
@@ -78,6 +85,7 @@ mod off {
     pub const ROM: i32 = offset_of!(GsuCtx, rom) as i32;
     pub const RAM: i32 = offset_of!(GsuCtx, ram) as i32;
     pub const TARGET: i32 = offset_of!(GsuCtx, target) as i32;
+    pub const UNASSUMED: i32 = offset_of!(GsuCtx, unassumed) as i32;
 }
 
 /// Offsets in the chip.
@@ -234,6 +242,8 @@ fn recent_slot(packed: u64) -> usize {
 enum Entry {
     /// A compiled block, at this entry.
     Compiled(usize),
+    /// A resume entry of a block that holds the instruction there ([`Em::resume_entry`]).
+    Resume(usize),
     /// The interpreter runs the instruction there.
     Interpret,
 }
@@ -251,6 +261,8 @@ pub struct X64GsuJit {
     recent: Box<[(u64, usize); RECENT]>,
     /// Exits waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
+    /// Exits linked to resume entries, by their keys.
+    linked: KeyMap<Vec<usize>>,
     ctx: Box<GsuCtx>,
     /// The sizes of ROM and RAM that the code was compiled for, and their masks.
     sizes: (usize, usize),
@@ -292,6 +304,7 @@ impl X64GsuJit {
             blocks: KeyMap::default(),
             recent: Box::new([(0, 0); RECENT]),
             unlinked: KeyMap::default(),
+            linked: KeyMap::default(),
             ctx: Box::default(),
             sizes: (0, 0),
             masks: None,
@@ -308,6 +321,7 @@ impl X64GsuJit {
         self.blocks.clear();
         self.recent.fill((0, 0));
         self.unlinked.clear();
+        self.linked.clear();
         self.code.truncate(self.globals_end);
         self.stats.flushes += 1;
     }
@@ -316,7 +330,7 @@ impl X64GsuJit {
     /// runs the instruction there.
     fn block(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
         match self.blocks.get(&key) {
-            Some(&Entry::Compiled(entry)) => return Some(entry),
+            Some(&(Entry::Compiled(entry) | Entry::Resume(entry))) => return Some(entry),
             Some(Entry::Interpret) => return None,
             None => {}
         }
@@ -357,7 +371,7 @@ impl X64GsuJit {
         for link in emitted.links {
             let rel32 = offset + link.rel32;
             match self.blocks.get(&link.target) {
-                Some(Entry::Compiled(_)) => self.link(rel32, link.target),
+                Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
                 Some(Entry::Interpret) => {}
                 None => self.unlinked.entry(link.target).or_default().push(rel32),
             }
@@ -367,7 +381,7 @@ impl X64GsuJit {
         }
         for (k, at) in emitted.entries {
             if let std::collections::hash_map::Entry::Vacant(v) = self.blocks.entry(k) {
-                v.insert(Entry::Compiled(self.code.rx_base() + offset + at));
+                v.insert(Entry::Resume(self.code.rx_base() + offset + at));
                 for rel32 in self.unlinked.remove(&k).unwrap_or_default() {
                     self.link(rel32, k);
                 }
@@ -379,11 +393,37 @@ impl X64GsuJit {
     /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the block of
     /// `target`.
     fn link(&mut self, rel32: usize, target: GsuKey) {
-        let Some(&Entry::Compiled(entry)) = self.blocks.get(&target) else { return };
+        let entry = match self.blocks.get(&target) {
+            Some(&Entry::Compiled(entry)) => entry,
+            Some(&Entry::Resume(entry)) => {
+                self.linked.entry(target).or_default().push(rel32);
+                entry
+            }
+            _ => return,
+        };
         let from = self.code.rx_base() + rel32 + 4;
         let rel = (entry as i64 - from as i64) as i32;
         self.code.patch(rel32, &rel.to_le_bytes());
         self.stats.links += 1;
+    }
+
+    /// Give the key of the resume entry that a run has just left, as the ROM buffer's read due
+    /// or `chained` was not as the code after it takes them, a block of its own that takes
+    /// neither as known as it starts; the dispatcher and the exits linked to the resume entry
+    /// then go to the block.
+    fn replace_resume(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) {
+        let key = GsuKey::of(gsu);
+        if !matches!(self.blocks.get(&key), Some(Entry::Resume(_))) {
+            return;
+        }
+        self.blocks.remove(&key);
+        let entry = self.block(gsu, key, rom, ram);
+        let packed = key.packed();
+        self.recent[recent_slot(packed)] = (packed + 1, entry.unwrap_or(0));
+        // Unless compiling it flushed the code that they are in.
+        for rel32 in self.linked.remove(&key).unwrap_or_default() {
+            self.link(rel32, key);
+        }
     }
 }
 
@@ -423,6 +463,9 @@ impl GsuEngine for X64GsuJit {
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
         if reason == Reason::EntryFailed as u32 {
             self.stats.entries_failed += 1;
+            if std::mem::take(&mut self.ctx.unassumed) != 0 {
+                self.replace_resume(gsu, rom, ram);
+            }
             return false;
         }
         true
@@ -2270,7 +2313,8 @@ impl Em<'_> {
     /// The entry of resume point `r`, and its key: it checks what the code after the point
     /// takes as known, as a block's start does ([`Em::check_entry`]) for the rest of the
     /// stretch, and that the ROM buffer is due to read, `chained` set and, in code in ROM, the
-    /// line that the MC1 fills, as they were there.
+    /// line that the MC1 fills, as they were there; leaving for the first two, it sets
+    /// [`GsuCtx::unassumed`] ([`X64GsuJit::replace_resume`]).
     fn resume_entry(&mut self, r: Resume) -> (GsuKey, usize) {
         let block = self.block;
         let insn = block.insns[r.index];
@@ -2287,13 +2331,15 @@ impl Em<'_> {
             at.pipe = Pipe::Cache(Val::Imm(a));
         }
         let fail = self.exit(at, Reason::EntryFailed);
+        // Leaving for these, it tells the dispatcher to give the key a block of its own.
+        let unassumed = self.ops.new_dynamic_label();
         match r.due {
-            Due::No => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; jne =>fail),
-            Due::Yes => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; je =>fail),
+            Due::No => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; jne =>unassumed),
+            Due::Yes => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; je =>unassumed),
             Due::Maybe => {}
         }
         if !r.chained {
-            asm!(self.ops ; cmp BYTE [r15 + CHAINED], 0 ; jne =>fail);
+            asm!(self.ops ; cmp BYTE [r15 + CHAINED], 0 ; jne =>unassumed);
         }
         // The stretch that the instruction is in.
         let k = block.stretches.iter().rposition(|&(first, _)| first <= r.index).unwrap_or(0);
@@ -2328,6 +2374,13 @@ impl Em<'_> {
             self.check_bytes(a, last, fail);
         }
         asm!(self.ops ; jmp =>r.label);
+        if r.due != Due::Maybe || !r.chained {
+            asm!(self.ops
+                ; =>unassumed
+                ; mov QWORD [r14 + off::UNASSUMED], 1
+                ; jmp =>fail
+            );
+        }
         (GsuKey { addr: a, prefix: insn.prefix, mode }, offset)
     }
 

@@ -7,7 +7,8 @@
 //! mostly, with ROM and RAM of sizes that are powers of two or not. Between runs the S-CPU
 //! takes ROM or RAM away, stops the chip or starts it again, changes its speed, multiplier or
 //! screen mode, and writes the cache. A difference is reported with the first instruction
-//! after which the chips differ.
+//! after which the chips differ. A form of loop that the compiled code once left to the
+//! interpreter on every iteration has a test of its own.
 
 use oksfc_core::gsu::{GSU2, Gsu, GsuEngine, MC1};
 
@@ -421,6 +422,41 @@ fn random_bytes_run_alike_compiled() {
         let s = setup(&mut rng, version, start, pbr);
         compare(&format!("random bytes, seed {seed}"), &mut rng, &s, &rom, ram, 400);
     }
+}
+
+/// A loop whose jump goes back to the instruction after one that wrote R14, as Doom's loops of
+/// PLOTs do, runs compiled: the block that holds the loop takes the ROM buffer's read as due
+/// at that instruction, where the jump links to its resume entry, and the jump back, which
+/// leaves it undone, gives the instruction a block of its own. The interpreter runs only that
+/// instruction, where the jump first leaves, and STOP.
+#[test]
+fn a_loop_back_to_after_a_write_of_r14_runs_compiled() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    let (rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+    // From the cache: NOP; IBT R12, #64; IBT R13, #$08; IWT R14, #$1234; at $0008 INC R0,
+    // LOOP, NOP; STOP. Without the block of its own, each time round the loop ran INC R0.
+    let code = [0x01, 0xAC, 0x40, 0xAD, 0x08, 0xFE, 0x34, 0x12, 0xD0, 0x3C, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01];
+    let mut gsu = Gsu::new(GSU2);
+    for (i, &b) in code.iter().enumerate() {
+        gsu.write(0x3100 + i as u16, b, &rom, &mut ram);
+    }
+    for (addr, value) in [(0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x00)] {
+        gsu.write(addr, value, &rom, &mut ram);
+    }
+    let mut interpreted = 0;
+    while gsu.running() {
+        if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+            continue;
+        }
+        interpreted += 1;
+        let next = gsu.clock + 1;
+        gsu.run_until(next, &rom, &mut ram);
+    }
+    assert_eq!(gsu.r[0], 64);
+    assert_eq!(interpreted, 2);
 }
 
 #[test]
