@@ -234,7 +234,7 @@ pub struct Gsu {
     row_due: u64,
     /// The code cache, and the bytes of each of its lines that are loaded (a bit for each).
     #[serde(with = "bytes")]
-    pub cache: Box<[u8; CACHE_SIZE]>,
+    pub cache: [u8; CACHE_SIZE],
     loaded: [u16; LINES],
     /// The MC1's line being filled ([`NO_LINE`] for none).
     filling: u8,
@@ -350,7 +350,7 @@ impl Gsu {
             chained: false,
             primary: Row::default(),
             row_due: 0,
-            cache: Box::new([0; CACHE_SIZE]),
+            cache: [0; CACHE_SIZE],
             loaded: [0; LINES],
             filling: NO_LINE,
         }
@@ -359,8 +359,7 @@ impl Gsu {
     /// The reset button: the chip stops and its registers go back to power-on's; the cache
     /// keeps its bytes.
     pub fn reset(&mut self) {
-        let (clock, cache) = (self.clock, std::mem::replace(&mut self.cache, Box::new([0; CACHE_SIZE])));
-        *self = Self { clock, cache, ..Self::new(self.version) };
+        *self = Self { clock: self.clock, cache: self.cache, ..Self::new(self.version) };
     }
 
     /// The GSU runs.
