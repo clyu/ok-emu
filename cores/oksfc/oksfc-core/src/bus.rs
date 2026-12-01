@@ -899,15 +899,18 @@ impl SysBus {
                         through &= steady >= end;
                     }
                     Ahead::Gsu => {
-                        let to = if through { at } else { meet };
+                        // Past the iteration's read, and with its IRQ enabled, in one go past
+                        // its end, so that the IRQ, which comes as the chip stops, does not
+                        // come in it. A read before where it stops then has it go back.
+                        let to = match (through, self.gsu_sync) {
+                            (false, _) => meet,
+                            (true, u64::MAX) => at,
+                            (true, _) => end,
+                        };
                         if to > t {
                             steady = self.gsu_ahead(to);
                         }
-                        through &= steady >= at;
-                        if through && self.gsu_sync <= end {
-                            self.gsu_ahead(end);
-                            through = self.gsu_sync > end;
-                        }
+                        through &= steady >= at && self.gsu_sync > end;
                     }
                 }
                 let first = t + read_at.unwrap_or(0);
