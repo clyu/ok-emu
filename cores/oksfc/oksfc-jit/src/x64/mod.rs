@@ -10,7 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
-use oksfc_core::arena::{Arena, PAGE_SHIFT, PAGES};
+use oksfc_core::arena::{ATTR_READ, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES};
 use oksfc_core::bus::{Ahead, SysBus, speed};
 use oksfc_core::cpu::flags;
 
@@ -96,6 +96,91 @@ impl Entry {
     }
 }
 
+/// Slots of [`X64Jit::recent`]: 128 KiB of them.
+const RECENT: usize = 4096;
+
+/// A slot of [`X64Jit::recent`]: a block's key ([`recent_key`], 0 in an empty slot), the tag
+/// of the page of its code when the dispatcher found what to do there, and that.
+#[derive(Debug, Clone, Copy)]
+struct Recent {
+    key: u32,
+    tag: u32,
+    found: Found,
+}
+
+// Two to a cache line.
+const _: () = assert!(size_of::<Recent>() == 32);
+
+impl Default for Recent {
+    fn default() -> Self {
+        Self { key: 0, tag: 0, found: Found::Interpret }
+    }
+}
+
+/// What a slot of [`X64Jit::recent`] has the dispatcher do.
+#[derive(Debug, Clone, Copy)]
+enum Found {
+    /// Compiled code, at this entry.
+    Run(usize),
+    Interpret,
+    Poll(PollLoop),
+    /// A polling loop in RAM, as long as the 8 bytes at its key ([`eight_bytes`]), which hold
+    /// its code, are still these.
+    PollInRam(PollLoop, u64),
+}
+
+/// `key` in a word, with a bit that no slot of [`X64Jit::recent`] has empty.
+fn recent_key(key: BlockKey) -> u32 {
+    key.pc | u32::from(key.m8) << 24 | u32::from(key.x8) << 25 | u32::from(key.memsel) << 26 | 1 << 31
+}
+
+/// The slot of a key from [`recent_key`] in [`X64Jit::recent`].
+fn recent_slot(key: u32) -> usize {
+    (u64::from(key).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - RECENT.trailing_zeros())) as usize
+}
+
+/// The page of the first instruction at `key`.
+fn first_page(key: BlockKey) -> usize {
+    (key.pc >> PAGE_SHIFT) as usize
+}
+
+/// The 8 bytes at `pc`, in its page, which a plain load reads.
+///
+/// # Safety
+///
+/// The page of `pc` must have [`ATTR_READ`] and hold the 8 bytes.
+unsafe fn eight_bytes(arena: &Arena, pc: u32) -> u64 {
+    // SAFETY: a page with ATTR_READ is mapped readable, and the caller says it holds them.
+    unsafe { arena.base().add(pc as usize).cast::<u64>().read_unaligned() }
+}
+
+/// Keep in `recent` what `entry` has the dispatcher do at `key`, if that holds as long as the
+/// page of `key` shows what it does now: the interpreter, which [`X64Jit::block`] keeps to
+/// whatever the pages show, and compiled code and polling loops whose bytes all lie in that
+/// page; for a loop in RAM, as long as the 8 bytes at `key`, which hold its own and a plain
+/// load reads, stay the same too.
+fn remember(recent: &mut [Recent; RECENT], arena: &Arena, key: BlockKey, entry: &Entry) {
+    let (page, tag) = (first_page(key), arena.tag(first_page(key)));
+    let in_page = |pages: &[(usize, u32)]| pages == [(page, tag)];
+    let found = match entry {
+        Entry::Interpret(_) => Found::Interpret,
+        Entry::Compiled(b) if in_page(&b.pages) => Found::Run(b.entry),
+        &Entry::Poll(l, ref pages, None) if in_page(pages) => Found::Poll(l),
+        &Entry::Poll(l, ref pages, Some(ref check))
+            if in_page(pages)
+                && check.len() <= 8
+                && key.pc as usize % PAGE_SIZE <= PAGE_SIZE - 8
+                && arena.attr(key.pc) & ATTR_READ != 0 =>
+        {
+            // SAFETY: just checked.
+            Found::PollInRam(l, unsafe { eight_bytes(arena, key.pc) })
+        }
+        _ => return,
+    };
+    let key = recent_key(key);
+    recent[recent_slot(key)] = Recent { key, tag, found };
+}
+
 /// The pages still show what they did when their tags were taken.
 fn fresh(arena: &Arena, pages: &[(usize, u32)]) -> bool {
     pages.iter().all(|&(p, tag)| arena.tag(p) == tag)
@@ -121,6 +206,11 @@ pub struct X64Jit {
     exit: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
+    /// What the dispatcher found last at the keys whose slots these are, for those that the
+    /// page of their first instruction tells to be still so ([`remember`]). Looking in
+    /// `blocks` took games 3-7% of their time, half of it waiting for the memory that holds a
+    /// key's entry and its pages, out of the caches among some 20,000 others.
+    recent: Box<[Recent; RECENT]>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
     /// The times the code of each block in RAM changed.
@@ -166,6 +256,7 @@ impl X64Jit {
             faults,
             enter,
             blocks: KeyMap::default(),
+            recent: Box::new([Recent::default(); RECENT]),
             unlinked: KeyMap::default(),
             recompiles: KeyMap::default(),
             ctx: Box::default(),
@@ -190,6 +281,7 @@ impl X64Jit {
             gsu.flush();
         }
         self.blocks.clear();
+        self.recent.fill(Recent::default());
         self.unlinked.clear();
         self.recompiles.clear();
         self.code.truncate(self.globals_end);
@@ -229,15 +321,42 @@ impl X64Jit {
         }
     }
 
+    /// What to do at `key`, as [`X64Jit::recent`] has it, or else [`X64Jit::block`].
+    #[inline]
+    fn dispatch(&mut self, snes: &Snes, key: BlockKey) -> Dispatch {
+        let (packed, arena) = (recent_key(key), &snes.bus.arena);
+        let r = self.recent[recent_slot(packed)];
+        if r.key == packed && r.tag == arena.tag(first_page(key)) {
+            match r.found {
+                Found::Run(entry) => return Dispatch::Run(entry),
+                Found::Interpret => return Dispatch::Interpret,
+                Found::Poll(l) => return Dispatch::Poll(l),
+                // SAFETY: the page shows what it did when `remember` checked this.
+                Found::PollInRam(l, bytes) if unsafe { eight_bytes(arena, key.pc) } == bytes => {
+                    return Dispatch::Poll(l);
+                }
+                Found::PollInRam(..) => {}
+            }
+        }
+        self.block(snes, key)
+    }
+
     /// What to do at `key`: its block is compiled now if it is new or stale.
+    #[inline(never)]
     fn block(&mut self, snes: &Snes, key: BlockKey) -> Dispatch {
+        let arena = &snes.bus.arena;
         match self.blocks.get(&key) {
             // Remaps drop those that are stale ([`X64Jit::drop_stale`]).
-            Some(Entry::Interpret(_)) => return Dispatch::Interpret,
-            Some(Entry::Compiled(b)) if fresh(&snes.bus.arena, &b.pages) => return Dispatch::Run(b.entry),
-            Some(&Entry::Poll(l, ref pages, ref check))
-                if fresh(&snes.bus.arena, pages) && intact(snes, key.pc, check) =>
-            {
+            Some(e @ Entry::Interpret(_)) => {
+                remember(&mut self.recent, arena, key, e);
+                return Dispatch::Interpret;
+            }
+            Some(e @ Entry::Compiled(b)) if fresh(arena, &b.pages) => {
+                remember(&mut self.recent, arena, key, e);
+                return Dispatch::Run(b.entry);
+            }
+            Some(e @ &Entry::Poll(l, ref pages, ref check)) if fresh(arena, pages) && intact(snes, key.pc, check) => {
+                remember(&mut self.recent, arena, key, e);
                 return Dispatch::Poll(l);
             }
             Some(_) => self.invalidate(key),
@@ -253,6 +372,7 @@ impl X64Jit {
             &Entry::Poll(l, _, _) => Dispatch::Poll(l),
             Entry::Interpret(_) => Dispatch::Interpret,
         };
+        remember(&mut self.recent, arena, key, &entry);
         self.blocks.insert(key, entry);
         if let Dispatch::Run(_) = found {
             // The exits that wait for this block go to it now.
@@ -285,6 +405,11 @@ impl X64Jit {
     /// Drop the block of `key`: the exits linked to it go to the dispatcher again, and wait
     /// for the block compiled next for `key`.
     fn invalidate(&mut self, key: BlockKey) {
+        let packed = recent_key(key);
+        let slot = &mut self.recent[recent_slot(packed)];
+        if slot.key == packed {
+            *slot = Recent::default();
+        }
         if let Some(Entry::Compiled(b)) = self.blocks.remove(&key) {
             for &rel32 in &b.incoming {
                 // The jump's own next instruction: the exit to the dispatcher.
@@ -428,7 +553,7 @@ impl X64Jit {
             if !interpret && Self::may_enter(snes) {
                 let c = &snes.cpu;
                 let key = BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel };
-                let entry = match self.block(snes, key) {
+                let entry = match self.dispatch(snes, key) {
                     Dispatch::Run(entry) => Some(entry),
                     Dispatch::Poll(l) => {
                         self.poll(snes, key, l, &mut after)?;
@@ -601,4 +726,56 @@ fn intact(snes: &Snes, pc: u32, check: &Option<Vec<u8>>) -> bool {
     check
         .as_deref()
         .is_none_or(|bytes| bytes.iter().zip(0..).all(|(&b, i)| snes.bus.peek(pc & 0xFF_0000 | (pc + i) & 0xFFFF) == b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oksfc_core::cart::Cartridge;
+    use oksfc_core::watch::BusWatch;
+
+    /// A console whose ROM holds NOPs.
+    fn console() -> Snes {
+        let mut rom = vec![0xEA; 0x2_0000];
+        let h = 0x7FC0;
+        rom[h..h + 0x40].fill(0);
+        rom[h..h + 21].copy_from_slice(b"OKSFC JIT DISPATCH   ");
+        rom[h + 0x15] = 0x20;
+        rom[h + 0x17] = 0x07;
+        rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+        rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+        Snes::new(&Cartridge::from_bytes(&rom).unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn the_dispatcher_drops_code_whose_page_is_mapped_otherwise() {
+        let mut snes = console();
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        let key = BlockKey { pc: 0x00_8000, m8: true, x8: true, memsel: false };
+        let Dispatch::Run(entry) = jit.dispatch(&snes, key) else { panic!("NOPs in ROM, compiled") };
+        assert!(matches!(jit.dispatch(&snes, key), Dispatch::Run(e) if e == entry));
+        // Its page goes the slow way, which a debugger's watch makes it do.
+        let mut watch = BusWatch::default();
+        watch.add(0x00_8000, 0x00_8000, true, false);
+        snes.bus.set_watch(Some(watch)).unwrap();
+        assert!(!matches!(jit.dispatch(&snes, key), Dispatch::Run(e) if e == entry));
+    }
+
+    #[test]
+    fn the_dispatcher_takes_a_polling_loop_in_ram_as_its_code_is_now() {
+        let mut snes = console();
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        let key = BlockKey { pc: 0x7E_0200, m8: true, x8: true, memsel: false };
+        for addr in [0x4210u16, 0x4212, 0x4210] {
+            // LDA addr; AND #$80; BEQ to the LDA; RTL.
+            let [lo, hi] = addr.to_le_bytes();
+            for (b, i) in [0xAD, lo, hi, 0x29, 0x80, 0xF0, 0xF9, 0x6B].into_iter().zip(0u32..) {
+                assert!(snes.bus.arena.write(key.pc + i, b));
+            }
+            for _ in 0..2 {
+                let found = jit.dispatch(&snes, key);
+                assert!(matches!(found, Dispatch::Poll(l) if l.addr == u32::from(addr)), "{addr:04X}: {found:?}");
+            }
+        }
+    }
 }
