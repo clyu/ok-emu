@@ -1780,10 +1780,14 @@ impl SysBus {
                 _ => gsu.forget(),
             }
         } else {
+            // But for the first byte of a polling loop's 16-bit read of SFR, which may come
+            // before where the chip, run ahead without its IRQ enabled, stopped before a STOP
+            // ([`SysBus::gsu_polled`]).
             debug_assert!(
-                !ahead,
+                !ahead || gsu.pipe == 0x00,
                 "the S-CPU reached the GSU at master cycle {}, which it sees as it is from {}",
-                self.clock, self.gsu_from
+                self.clock,
+                self.gsu_from
             );
         }
         if gsu.clock < self.clock {
