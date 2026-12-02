@@ -588,6 +588,19 @@ struct Resume {
     unfilled: bool,
 }
 
+/// The start of a stretch of a block of the cache, past a branch not taken, whose bytes are not
+/// as compiled: its first instruction runs with the byte after it read by the interpreter's
+/// read ([`Em::check_stretch`]).
+#[derive(Debug, Clone, Copy)]
+struct StretchRead {
+    label: DynamicLabel,
+    index: usize,
+    /// The state before the instruction, to leave with.
+    at: At,
+    due: Due,
+    chained: bool,
+}
+
 /// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the exit
 /// until the block it leads to is compiled.
 struct Link {
@@ -694,6 +707,7 @@ struct Em<'a> {
     /// Paths that set [`GsuCtx::replace`] and go to an exit.
     replaces: Vec<(DynamicLabel, DynamicLabel)>,
     taken: Vec<Taken>,
+    stretch_reads: Vec<StretchRead>,
     links: Vec<Link>,
     resumes: Vec<Resume>,
     /// The ROM buffer is to read as the next instruction starts.
@@ -740,6 +754,7 @@ fn emit_block(
         exits: Vec::new(),
         replaces: Vec::new(),
         taken: Vec::new(),
+        stretch_reads: Vec::new(),
         links: Vec::new(),
         resumes: Vec::new(),
         due: Due::Maybe,
@@ -880,6 +895,9 @@ fn emit_block(
     }
     for t in std::mem::take(&mut em.taken) {
         em.taken_path(t);
+    }
+    for r in std::mem::take(&mut em.stretch_reads) {
+        em.stretch_read(r);
     }
     em.finish()
 }
@@ -1126,15 +1144,29 @@ impl Em<'_> {
 
     /// At the start of stretch `k` (after a branch not taken), leave to `fail` unless its bytes
     /// are in the cache's window, loaded and as compiled; for code in ROM, unless they read
-    /// ROM alone.
+    /// ROM alone. In the cache, where the stretch's first instruction is one byte long and
+    /// goes on, it runs instead, the byte after it read by the interpreter's read: the bytes
+    /// are often those of a line that the MC1 filled up to the branch's instruction after it,
+    /// as the loop that the branch closes jumps back to the middle of the line on every pass
+    /// ([`Em::stretch_read`]).
     fn check_stretch(&mut self, k: usize, fail: At) {
-        let (first, last) = (self.block.stretches[k].1, self.stretch_end(k));
+        let (index, first) = self.block.stretches[k];
+        let last = self.stretch_end(k);
         debug_assert!(first <= last, "stretch {k} of the block at {:04X} reads no byte", self.block.key.addr);
-        let fail = self.exit(fail, Reason::Next);
         if self.rom {
+            let fail = self.exit(fail, Reason::Next);
             self.check_rom(first, last, 0, fail, fail);
             return;
         }
+        let insn = self.block.insns[index];
+        let fail = if insn.len == 1 && insn.flow() == Flow::Next {
+            let label = self.ops.new_dynamic_label();
+            let (due, chained) = (self.due, self.chained);
+            self.stretch_reads.push(StretchRead { label, index, at: fail, due, chained });
+            label
+        } else {
+            self.exit(fail, Reason::Next)
+        };
         // The window holds the block's first byte: if it holds the last, it holds all.
         asm!(self.ops
             ; mov ecx, i32::from(last)
@@ -2277,6 +2309,32 @@ impl Em<'_> {
         self.read_code(slot, t.target);
         self.body(&delay, t.target);
         self.after_read(t.target, t.guess, delay.prefix.after(delay.op));
+    }
+
+    /// The first instruction of a stretch of the cache whose check failed, as its step reads the
+    /// byte after it by the interpreter's read, from ROM in the bank that PBR held as the block
+    /// was compiled ([`Em::check_stretch`]); then on in the block of where the byte came from.
+    fn stretch_read(&mut self, r: StretchRead) {
+        let insn = self.block.insns[r.index];
+        let next = insn.addr.wrapping_add(1);
+        asm!(self.ops ; =>r.label);
+        // As at a jump's target (`Em::taken_path`).
+        if self.pbr & 0x7F >= 0x60 {
+            self.exit_inline(r.at, Reason::Next);
+            return;
+        }
+        let other = self.exit(r.at, Reason::Next);
+        asm!(self.ops
+            ; cmp BYTE [r15 + PBR], self.pbr as i8
+            ; jne =>other
+        );
+        (self.due, self.chained) = (r.due, r.chained);
+        asm!(self.ops ; add r13, self.timing.cache);
+        self.clear_chained();
+        self.rom_buffer();
+        self.read_code(insn.addr, Val::Imm(next));
+        self.body(&insn, Val::Imm(next));
+        self.after_read(Val::Imm(next), next, insn.prefix.after(insn.op));
     }
 
     /// Read the byte of code at `addr` into the pipeline as the interpreter does, right after

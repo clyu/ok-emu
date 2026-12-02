@@ -597,9 +597,9 @@ fn a_loop_from_rom_into_the_cache_runs_compiled() {
             }
             assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
             assert_eq!(gsu.r[..3], [64, 64, 64], "version {version}, CLSR {clsr}");
-            // On the MC1, the NOP after the last LOOP, whose step reads STOP from ROM, and STOP.
+            // On the MC1, STOP.
             if version == MC1 {
-                assert_eq!(interpreted, 2, "CLSR {clsr}");
+                assert_eq!(interpreted, 1, "CLSR {clsr}");
             }
         }
     }
@@ -647,9 +647,59 @@ fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
             // runs them now on the MC1 never, on the GSU-2 once, on the second pass (whose
             // LOOP's read of $8006 loads the rest of the line it leaves): as it does, their
             // keys get their blocks. Besides, the GSU-2 interprets the INC after the first
-            // CACHE, the MC1 the NOP after the last LOOP (whose step reads STOP from ROM), and
-            // both STOP.
-            let expected = if version == MC1 { 2 } else { 12 };
+            // CACHE, and both STOP.
+            let expected = if version == MC1 { 1 } else { 12 };
+            assert_eq!(interpreted, expected, "version {version}, CLSR {clsr}");
+        }
+    }
+}
+
+/// A loop in the cache whose branch, taken on the first pass and on no other, leaves the line
+/// that the MC1 fills, to which the loop jumps back in its middle: the cache holds the line's
+/// code up to the branch's instruction after it, and the code past it, which the passes after
+/// run, is read from ROM.
+#[test]
+fn a_loop_past_what_the_cache_holds_of_a_line_runs_compiled() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    for version in [MC1, GSU2] {
+        for clsr in [0, 1] {
+            // In ROM at $8000: CACHE; IBT R12, #64; IWT R13, #$8014; NOPs; at $8014 INC R0,
+            // BCC $8020, INC R1, LOOP, NOP, STOP; NOPs; at $8020 WITH R3, SUB R3 (which sets
+            // CY), LOOP, NOP, STOP.
+            let mut code = vec![0x02, 0xAC, 0x40, 0xFD, 0x14, 0x80];
+            code.resize(0x14, 0x01);
+            code.extend([0xD0, 0x0C, 0x09, 0xD1, 0x3C, 0x01, 0x00]);
+            code.resize(0x20, 0x01);
+            code.extend([0x23, 0x63, 0x3C, 0x01, 0x00]);
+            let (mut rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+            rom[..code.len()].copy_from_slice(&code);
+            let mut gsu = Gsu::new(version);
+            for (addr, value) in [(0x3039, clsr), (0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x80)] {
+                gsu.write(addr, value, &rom, &mut ram);
+            }
+            let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
+            while gsu.running() {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                    continue;
+                }
+                interpreted += 1;
+                let next = gsu.clock + 1;
+                gsu.run_until(next, &rom, &mut ram);
+            }
+            while alone.running() {
+                let next = alone.clock + 1;
+                alone.run_until(next, &rom, &mut ram_alone);
+            }
+            assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
+            assert_eq!(gsu.r[..2], [64, 64], "version {version}, CLSR {clsr}");
+            // The MC1 would interpret the INC R1 on every pass after the first, as the cache
+            // holds it but not the LOOP after it; it interprets STOP. The GSU-2, which loads the
+            // rest of a line that a jump leaves, interprets the instruction after the CACHE,
+            // the targets of the branch and of the first LOOP, and STOP.
+            let expected = if version == MC1 { 1 } else { 4 };
             assert_eq!(interpreted, expected, "version {version}, CLSR {clsr}");
         }
     }

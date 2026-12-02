@@ -26,10 +26,11 @@
 //!
 //! Where a byte of code is read otherwise than the block reads it itself, the target of a jump
 //! from the cache that the cache does not hold as it is, or from ROM that the cache has, loads
-//! or fills, or the byte that ends a block of code in ROM, the interpreter's read reads it
-//! ([`Gsu::compiled_read_code`]), and the code goes on in the block of where the byte came
-//! from: the cache, or ROM in or out of the window, in the bank that PBR held as a block of the
-//! cache was compiled.
+//! or fills, the byte that ends a block of code in ROM, or in the cache the byte after a
+//! stretch's first instruction where the stretch's bytes are not as compiled (often not
+//! loaded), the interpreter's read reads it ([`Gsu::compiled_read_code`]), and the code goes on
+//! in the block of where the byte came from: the cache, or ROM in or out of the window, in the
+//! bank that PBR held as a block of the cache was compiled.
 //!
 //! A block starts right after the instruction before it (no jump left a byte of its target
 //! to be read). Keys hold what the compiled code takes as known besides its bytes: the
