@@ -469,7 +469,7 @@ impl<M: Machine> EmuThread<M> {
             let picture = machine.picture();
             let mut slot = self.shared.frame.lock().unwrap();
             slot.pixels.clear();
-            slot.pixels.extend_from_slice(picture.pixels);
+            picture.lines().for_each(|line| slot.pixels.extend_from_slice(line));
             (slot.width, slot.height) = (picture.width, picture.height);
             slot.seq += 1;
             drop(slot);

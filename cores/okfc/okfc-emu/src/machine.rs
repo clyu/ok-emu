@@ -145,7 +145,7 @@ impl Machine for Emulator {
     }
 
     fn picture(&self) -> Picture<'_> {
-        Picture { pixels: self.nes.frame_buffer(), width: WIDTH as u32, height: HEIGHT as u32 }
+        Picture::packed(self.nes.frame_buffer(), WIDTH as u32, HEIGHT as u32)
     }
 
     fn take_audio(&mut self) -> Vec<f32> {

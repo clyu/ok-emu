@@ -19,7 +19,7 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> io::Result<Vec<u
 
 /// Encode a machine's picture as a PNG image of its size, in the colours of `video`.
 pub fn picture_to_png(video: &Video, picture: Picture<'_>) -> io::Result<Vec<u8>> {
-    encode_png_rgba(picture.width, picture.height, &video.rgba(picture.pixels))
+    encode_png_rgba(picture.width, picture.height, &video.rgba(picture))
 }
 
 /// Streaming writer for 16-bit PCM WAV files.
@@ -92,7 +92,7 @@ mod tests {
     #[test]
     fn png_signature() {
         let video = Video { width: 4, height: 2, max_scale: [2, 1], palette: vec![[1, 2, 3]; 0x40] };
-        let png = picture_to_png(&video, Picture { pixels: &[0x30u16; 16], width: 8, height: 2 }).unwrap();
+        let png = picture_to_png(&video, Picture::packed(&[0x30u16; 16], 8, 2)).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[16..24], [0, 0, 0, 8, 0, 0, 0, 2], "the picture's size, not the usual one");
     }

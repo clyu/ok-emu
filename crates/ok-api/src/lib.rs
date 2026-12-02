@@ -257,9 +257,27 @@ pub struct Video {
 /// the screen either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Picture<'a> {
+    /// From the first pixel of the first line to the last pixel of the last.
     pub pixels: &'a [u16],
     pub width: u32,
     pub height: u32,
+    /// Pixels from the start of a line to the start of the next, `width` or more: a core
+    /// whose lines are drawn into a buffer wider than some of its pictures gives the buffer as
+    /// it is, rather than copy the lines next to each other as every frame ends.
+    pub stride: u32,
+}
+
+impl<'a> Picture<'a> {
+    /// A picture whose lines follow each other.
+    pub fn packed(pixels: &'a [u16], width: u32, height: u32) -> Self {
+        Self { pixels, width, height, stride: width }
+    }
+
+    /// Its lines, of `width` pixels each.
+    pub fn lines(self) -> impl Iterator<Item = &'a [u16]> {
+        let (width, stride) = (self.width as usize, self.stride as usize);
+        (0..self.height as usize).map(move |y| &self.pixels[y * stride..][..width])
+    }
 }
 
 impl Video {
@@ -273,13 +291,14 @@ impl Video {
         let fits = |n: u32, of: u32, max: u32| of > 0 && n.is_multiple_of(of) && (1..=max).contains(&(n / of));
         fits(picture.width, self.width, self.max_scale[0])
             && fits(picture.height, self.height, self.max_scale[1])
-            && picture.pixels.len() == (picture.width * picture.height) as usize
+            && picture.stride >= picture.width
+            && picture.pixels.len() == ((picture.height - 1) * picture.stride + picture.width) as usize
     }
 
-    /// A picture as RGBA8.
-    pub fn rgba(&self, picture: &[u16]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(picture.len() * 4);
-        for &px in picture {
+    /// A picture as RGBA8, its lines next to each other.
+    pub fn rgba(&self, picture: Picture<'_>) -> Vec<u8> {
+        let mut out = Vec::with_capacity((picture.width * picture.height * 4) as usize);
+        for &px in picture.lines().flatten() {
             let [r, g, b] = self.palette.get(usize::from(px)).copied().unwrap_or_default();
             out.extend_from_slice(&[r, g, b, 0xFF]);
         }
@@ -322,18 +341,33 @@ mod tests {
     #[test]
     fn pixels_without_a_colour_are_black() {
         let video = Video { width: 2, height: 1, max_scale: [1, 1], palette: vec![[1, 2, 3]] };
-        assert_eq!(video.rgba(&[0, 7]), [1, 2, 3, 255, 0, 0, 0, 255]);
+        assert_eq!(video.rgba(Picture::packed(&[0, 7], 2, 1)), [1, 2, 3, 255, 0, 0, 0, 255]);
     }
 
     #[test]
     fn pictures_repeat_the_usual_size() {
         let video = Video { width: 4, height: 2, max_scale: [2, 1], palette: Vec::new() };
         let px = [0u16; 16];
-        let picture = |w: u32, h: u32| Picture { pixels: &px[..(w * h) as usize], width: w, height: h };
+        let picture = |w: u32, h: u32| Picture::packed(&px[..(w * h) as usize], w, h);
         assert!(video.allows(picture(4, 2)) && video.is_usual(picture(4, 2)));
         assert!(video.allows(picture(8, 2)) && !video.is_usual(picture(8, 2)));
         assert!(!video.allows(picture(6, 2)), "not a whole number of times");
         assert!(!video.allows(picture(4, 4)), "lines cannot double");
-        assert!(!video.allows(Picture { pixels: &px[..3], width: 4, height: 2 }), "too few pixels");
+        assert!(!video.allows(Picture { pixels: &px[..3], ..picture(4, 2) }), "too few pixels");
+        let wider = Picture { pixels: &px[..12], width: 4, height: 2, stride: 8 };
+        assert!(video.allows(wider) && video.is_usual(wider), "lines 8 pixels apart");
+        assert!(!video.allows(Picture { pixels: &px[..8], ..wider }), "too few pixels for the stride");
+        assert!(!video.allows(Picture { stride: 2, ..picture(4, 2) }), "lines that overlap");
+    }
+
+    /// The pixels between the end of a line and the start of the next are not the picture's.
+    #[test]
+    fn a_picture_s_lines_are_stride_pixels_apart() {
+        let px: Vec<u16> = (0..10).collect();
+        let picture = Picture { pixels: &px, width: 3, height: 2, stride: 7 };
+        assert_eq!(picture.lines().collect::<Vec<_>>(), [&[0, 1, 2], &[7, 8, 9]]);
+        let video = Video { width: 3, height: 2, max_scale: [1, 1], palette: (0..10).map(|i| [i, 0, 0]).collect() };
+        let reds: Vec<u8> = video.rgba(picture).chunks(4).map(|px| px[0]).collect();
+        assert_eq!(reds, [0, 1, 2, 7, 8, 9]);
     }
 }

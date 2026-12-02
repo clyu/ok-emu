@@ -958,7 +958,7 @@ impl OksfcServer {
             let png = if k == 1 {
                 picture_to_png(&Emulator::video(), picture).msg()?
             } else {
-                let rgba = Emulator::video().rgba(picture.pixels);
+                let rgba = Emulator::video().rgba(picture);
                 let mut img = ok_debug::image::Image::new(picture.width, picture.height);
                 for (i, px) in rgba.chunks_exact(4).enumerate() {
                     img.put(i as u32 % picture.width, i as u32 / picture.width, [px[0], px[1], px[2]]);

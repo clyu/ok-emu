@@ -29,11 +29,15 @@ impl FrameHashes {
             // Four words, which keep the pixels' groups on the lanes they have.
             self.video.add(&[u64::from(picture.width), u64::from(picture.height), 0, 0]);
         }
-        // Four pixels to a word, the first in the low bits.
+        // Four pixels to a word, the first in the low bits, from the start of each line: in
+        // lines of a multiple of four pixels, the words of the pixels one after another.
         let word = |px: &[u16]| px.iter().rev().fold(0, |w, &px| w << 16 | u64::from(px));
-        let (groups, rest) = picture.pixels.as_chunks::<16>();
-        self.video.add_groups(groups.iter().map(|g| [word(&g[..4]), word(&g[4..8]), word(&g[8..12]), word(&g[12..])]));
-        self.video.add(&rest.chunks(4).map(word).collect::<Vec<_>>());
+        for line in picture.lines() {
+            let (groups, rest) = line.as_chunks::<16>();
+            self.video
+                .add_groups(groups.iter().map(|g| [word(&g[..4]), word(&g[4..8]), word(&g[8..12]), word(&g[12..])]));
+            self.video.add(&rest.chunks(4).map(word).collect::<Vec<_>>());
+        }
         self.audio.add(&[samples.len() as u64]);
         self.audio.add(&samples.iter().map(|s| u64::from(s.to_bits())).collect::<Vec<_>>());
     }
@@ -145,7 +149,7 @@ mod tests {
         let px: Vec<u16> = (0..32).collect();
         let hash = |w: u32, h: u32| {
             let mut f = FrameHashes::new();
-            f.add_frame(&video, Picture { pixels: &px[..(w * h) as usize], width: w, height: h }, &[]);
+            f.add_frame(&video, Picture::packed(&px[..(w * h) as usize], w, h), &[]);
             f.finish().0
         };
         assert_ne!(hash(16, 2), hash(8, 4));
@@ -154,6 +158,23 @@ mod tests {
             &px[..16].chunks(4).map(|c| c.iter().rev().fold(0, |w, &p| w << 16 | u64::from(p))).collect::<Vec<_>>(),
         );
         assert_eq!(hash(8, 2), words.finish());
+    }
+
+    /// A picture whose lines lie further apart in its buffer hashes as its lines would next
+    /// to each other.
+    #[test]
+    fn a_picture_hashes_as_its_lines() {
+        let video = Video { width: 16, height: 2, max_scale: [1, 1], palette: Vec::new() };
+        let px: Vec<u16> = (0..48).collect();
+        let packed: Vec<u16> = px[..16].iter().chain(&px[32..]).copied().collect();
+        let hash = |picture| {
+            let mut f = FrameHashes::new();
+            f.add_frame(&video, picture, &[]);
+            f.finish().0
+        };
+        let wider = Picture { pixels: &px, width: 16, height: 2, stride: 32 };
+        assert_eq!(hash(wider), hash(Picture::packed(&packed, 16, 2)));
+        assert_ne!(hash(wider), hash(Picture::packed(&px[..32], 16, 2)));
     }
 
     /// Adding the words in parts gives the hash of the whole.

@@ -150,7 +150,7 @@ impl Machine for Emulator {
 
     fn picture(&self) -> Picture<'_> {
         let (pixels, width, height) = self.snes.bus.ppu.picture();
-        Picture { pixels, width: width as u32, height: height as u32 }
+        Picture::packed(pixels, width as u32, height as u32)
     }
 
     fn take_audio(&mut self) -> Vec<f32> {
