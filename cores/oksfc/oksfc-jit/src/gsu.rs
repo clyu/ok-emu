@@ -9,8 +9,9 @@
 //! conditional branch, and after each such branch not taken for those up to the next (the
 //! GSU-2 loads only the bytes it runs, so the code past a branch is often not there yet):
 //! every byte of code it reads then comes from the cache at a cycle's cost, as the
-//! interpreter would read it. It is compiled from the bytes that the cache holds or will hold
-//! once they are loaded, so that it runs as soon as they are.
+//! interpreter would read it, but for its first, which the MC1 may have read again from ROM
+//! ([`Mode::refill`]). It is compiled from the bytes that the cache holds or will hold once
+//! they are loaded, so that it runs as soon as they are.
 //!
 //! A block of code in ROM is compiled from the bank it was read from, and runs while every byte
 //! of it is read from ROM alone, one at a time: its bytes lie all out of the cache's window,
@@ -20,12 +21,15 @@
 //! conditional branch not taken, as above. A jump reads its target in ROM itself where that
 //! loads nothing (on the GSU-2, out of the window from out of it; on the MC1, out of the window
 //! or a byte in it that is neither loaded nor the first of its line nor in the line filled).
+//! The block ends with an instruction whose next byte lies across the window's edge, or in
+//! the window starts a line, which the cache may hold ([`BlockEnd::Read`]).
 //!
-//! Where a jump's target is read otherwise than the block reads it itself, from the cache to
-//! a target that the cache does not hold as it is, or from ROM to one that the cache has, loads
-//! or fills, the interpreter's read reads it ([`Gsu::compiled_read_code`]), and the code goes on
-//! in the block of where the byte came from: the cache, or ROM in or out of the window, in the
-//! bank that PBR held as a block of the cache was compiled.
+//! Where a byte of code is read otherwise than the block reads it itself, the target of a jump
+//! from the cache that the cache does not hold as it is, or from ROM that the cache has, loads
+//! or fills, or the byte that ends a block of code in ROM, the interpreter's read reads it
+//! ([`Gsu::compiled_read_code`]), and the code goes on in the block of where the byte came
+//! from: the cache, or ROM in or out of the window, in the bank that PBR held as a block of the
+//! cache was compiled.
 //!
 //! A block starts right after the instruction before it (no jump left a byte of its target
 //! to be read). Keys hold what the compiled code takes as known besides its bytes: the
@@ -93,6 +97,9 @@ pub struct Mode {
     pub fills: bool,
     /// PBR, for code read from ROM (0 for code in the cache).
     pub pbr: u8,
+    /// The MC1 reads the first byte of code in the cache again from ROM
+    /// ([`Gsu::code_refilled`]).
+    pub refill: bool,
 }
 
 impl Mode {
@@ -109,6 +116,7 @@ impl Mode {
             inside,
             fills: inside && mc1 && next & 15 != 0 && gsu.fills_line_of(next),
             pbr: if rom { gsu.pbr } else { 0 },
+            refill: !rom && gsu.code_refilled(),
         }
     }
 }
@@ -135,7 +143,7 @@ impl GsuKey {
     }
 
     /// The key as a number, a different one for each key: the address in bits 0-15, the
-    /// prefixes in bits 16-26, the mode in bits 27-39.
+    /// prefixes in bits 16-26, the mode in bits 27-40.
     pub fn packed(self) -> u64 {
         let (p, m) = (self.prefix, self.mode);
         u64::from(self.addr)
@@ -150,6 +158,7 @@ impl GsuKey {
             | u64::from(m.inside) << 31
             | u64::from(m.pbr) << 32
             | u64::from(m.fills) << 39
+            | u64::from(m.refill) << 40
     }
 }
 
@@ -290,6 +299,11 @@ pub enum BlockEnd {
     /// It leaves the instruction at `addr`, with the prefixes `prefix`, to the interpreter:
     /// the block may not read its next byte.
     Interpret(u16, Prefix),
+    /// In code in ROM, the interpreter's read reads the next byte of its last instruction,
+    /// which goes on, at `addr`, where the prefixes are `prefix`: a byte across the edge of
+    /// the cache's window, or in it the first of a line, which the cache may hold or not. The
+    /// block of where it came from goes on.
+    Read(u16, Prefix),
 }
 
 /// A block of instructions: those that run one after the other, the branches among them
@@ -308,8 +322,8 @@ pub struct Block {
     /// that the stretch before did not (the next byte read is the instruction's own after a
     /// branch). Its bytes run to the next stretch's (or the block's last byte read), and are
     /// checked as it starts: bytes that a branch jumps over are not loaded until they run. In
-    /// code in ROM in the cache's window, a stretch starts too with the instruction whose step
-    /// reads the first byte of a line, which may be loaded.
+    /// code in ROM in the cache's window, a stretch starts too with the instruction whose
+    /// operands hold the first byte of a line, which may be loaded.
     pub stretches: Vec<(usize, u16)>,
     pub end: BlockEnd,
 }
@@ -354,19 +368,12 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         if block.insns.len() >= MAX_INSNS || next - start >= MAX_BYTES {
             break BlockEnd::Next(addr, prefix);
         }
-        if !read(bytes, next) {
+        if !read(bytes, next - 1) {
             break BlockEnd::Interpret(addr, prefix);
         }
         // STOP is the interpreter's step, which a run can stop before ([`Gsu::run_before_stop`]).
         if op == 0x00 {
             break BlockEnd::Interpret(addr, prefix);
-        }
-        if key.mode.rom
-            && key.mode.inside
-            && (1..=len).any(|k| (addr + u16::from(k)) & 15 == 0)
-            && block.stretches.last().is_some_and(|&(i, _)| i != block.insns.len())
-        {
-            block.stretches.push((block.insns.len(), addr + 1));
         }
         let at = usize::from(addr - start);
         let mut operand = [0; 2];
@@ -374,7 +381,34 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         let insn = Insn { addr, op, prefix, operand, len };
         let after = prefix.after(op);
         let flow = insn.flow();
+        // In code in ROM, the interpreter's read reads the next byte of an instruction that
+        // goes on where it lies across the edge of the cache's window, or in the window starts
+        // a line.
+        let across = !read(bytes, next);
+        let read_next = key.mode.rom && flow == Flow::Next && (across || key.mode.inside && next & 15 == 0);
+        if across && !read_next {
+            break BlockEnd::Interpret(addr, prefix);
+        }
+        // The bytes that the block reads in the step.
+        let last = len - u8::from(read_next);
+        if key.mode.rom
+            && key.mode.inside
+            && (1..=last).any(|k| (addr + u16::from(k)) & 15 == 0)
+            && block.stretches.last().is_some_and(|&(i, _)| i != block.insns.len())
+        {
+            block.stretches.push((block.insns.len(), addr + 1));
+        }
         block.insns.push(insn);
+        if read_next {
+            bytes.truncate(usize::from(next - start));
+            // After a branch, whose step read the instruction, its stretch has no bytes of
+            // its own to check.
+            if block.stretches.last().is_some_and(|&(_, first)| first == next) {
+                block.stretches.pop();
+            }
+            block.delay.push(None);
+            break BlockEnd::Read(next, after);
+        }
         // The instruction after a jump, which runs before its target.
         let d = bytes[usize::from(next - start)];
         let slot = Insn { addr: next, op: d, prefix: after, operand: [0; 2], len: insn_len(d) };

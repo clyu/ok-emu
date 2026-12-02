@@ -368,6 +368,7 @@ impl X64GsuJit {
         }
         let timing = Timing {
             cache: gsu.cache_cycles() as i32,
+            fetch: gsu.fetch_cycles() as i32,
             multiply: gsu.multiply_wait(false) as i32,
             multiply_long: gsu.multiply_wait(true) as i32,
             ram_byte: gsu.ram_cycles(true) as i32,
@@ -534,8 +535,9 @@ struct RomRoutines {
 /// Master cycles of the chip's mode.
 #[derive(Debug, Clone, Copy)]
 struct Timing {
-    /// A byte of code from the cache.
+    /// A byte of code from the cache, and from ROM or RAM.
     cache: i32,
+    fetch: i32,
     /// MULT and UMULT's wait, FMULT and LMULT's.
     multiply: i32,
     multiply_long: i32,
@@ -678,6 +680,12 @@ struct Em<'a> {
     cursor: u16,
     filled: Option<usize>,
     unfilled: bool,
+    /// Code in ROM: the byte that the interpreter's read reads as the block ends
+    /// ([`BlockEnd::Read`]).
+    read_next: Option<u16>,
+    /// The block's first byte, from the cache, was read again from ROM ([`Mode::refill`]),
+    /// which the first instruction's step pays.
+    refill: bool,
     exits: Vec<(DynamicLabel, At, Reason)>,
     taken: Vec<Taken>,
     links: Vec<Link>,
@@ -718,6 +726,11 @@ fn emit_block(
         cursor: block.key.addr.wrapping_add(1),
         filled: mode.fills.then(|| line_of(block.key.addr.wrapping_add(1))),
         unfilled: false,
+        read_next: match block.end {
+            BlockEnd::Read(addr, _) => Some(addr),
+            _ => None,
+        },
+        refill: mode.refill,
         exits: Vec::new(),
         taken: Vec::new(),
         links: Vec::new(),
@@ -837,7 +850,9 @@ fn emit_block(
                 }
             }
         }
-        if matches!(insn.flow(), Flow::Next | Flow::Branch { .. } | Flow::Loop) {
+        if matches!(insn.flow(), Flow::Next | Flow::Branch { .. } | Flow::Loop)
+            && (i + 1 < block.insns.len() || em.read_next.is_none())
+        {
             em.budget(at_next());
             if i + 1 < block.insns.len() {
                 em.resume(i + 1);
@@ -854,6 +869,7 @@ fn emit_block(
             let at = At::before(addr, block.bytes[usize::from(addr - start)], prefix);
             em.exit_inline(at, Reason::Next);
         }
+        BlockEnd::Read(addr, prefix) => em.after_read(Val::Imm(addr), addr, prefix),
     }
     for t in std::mem::take(&mut em.taken) {
         em.taken_path(t);
@@ -994,7 +1010,7 @@ impl Em<'_> {
     /// Go on in the block of (`addr`, `prefix`) once it is compiled, else leave with state `at`;
     /// in code in ROM, the instruction at `addr` read right after the one before.
     fn link_to(&mut self, addr: u16, prefix: Prefix, at: At) {
-        let mut mode = self.block.key.mode;
+        let mut mode = Mode { refill: false, ..self.block.key.mode };
         if mode.rom {
             let next = addr.wrapping_add(1);
             mode.fills = mode.inside && self.mc1 && next & 15 != 0 && self.filled == Some(line_of(next));
@@ -1097,6 +1113,7 @@ impl Em<'_> {
     /// ROM alone.
     fn check_stretch(&mut self, k: usize, fail: At) {
         let (first, last) = (self.block.stretches[k].1, self.stretch_end(k));
+        debug_assert!(first <= last, "stretch {k} of the block at {:04X} reads no byte", self.block.key.addr);
         let fail = self.exit(fail, Reason::Next);
         if self.rom {
             self.check_rom(first, last, 0, fail);
@@ -1208,6 +1225,13 @@ impl Em<'_> {
     fn prologue(&mut self, insn: &Insn) {
         if self.rom {
             debug_assert_eq!(self.cursor, insn.addr.wrapping_add(1));
+            if self.read_next == Some(self.cursor) {
+                self.pay_rom();
+                self.clear_chained();
+                self.rom_buffer();
+                self.read_last();
+                return;
+            }
             if self.due == Due::No {
                 self.pay_and_read();
                 return;
@@ -1218,7 +1242,20 @@ impl Em<'_> {
             self.read_rom(true);
             return;
         }
-        asm!(self.ops ; add r13, self.timing.cache);
+        if std::mem::take(&mut self.refill) {
+            // Read again from ROM: a cycle more, and ROM busy for an access from the start.
+            asm!(self.ops
+                ; lea rax, [r13 + self.timing.fetch]
+                ; add r13, 2 * self.timing.cache
+                ; cmp rax, QWORD [r15 + ROM_FREE]
+                ; jbe >busy
+                ; mov QWORD [r15 + ROM_FREE], rax
+                ; busy:
+                ; mov BYTE [r15 + FETCH_REFILL], 0
+            );
+        } else {
+            asm!(self.ops ; add r13, self.timing.cache);
+        }
         self.clear_chained();
         self.rom_buffer();
         if self.mc1 {
@@ -1266,6 +1303,14 @@ impl Em<'_> {
         }
         self.clear_chained();
         self.read_rom(false);
+    }
+
+    /// Read the byte of code in ROM at `cursor` that ends the block, by the interpreter's read,
+    /// the byte before paid for ([`BlockEnd::Read`]).
+    fn read_last(&mut self) {
+        let a = self.cursor;
+        self.cursor = a.wrapping_add(1);
+        self.read_code(a.wrapping_sub(1), Val::Imm(a));
     }
 
     /// Call the global routine at `addr`.
@@ -1500,6 +1545,12 @@ impl Em<'_> {
     /// The cycles of an operand byte read, and for code in ROM, the next byte read.
     fn operand(&mut self) {
         if self.rom {
+            if self.read_next == Some(self.cursor) {
+                self.pay_rom();
+                self.clear_chained();
+                self.read_last();
+                return;
+            }
             self.pay_and_read();
             return;
         }
@@ -2279,16 +2330,26 @@ impl Em<'_> {
         }
         asm!(self.ops ; =>outside);
         self.link_in(addr, prefix, rom, at);
-        // From the cache, loading nothing, not read again.
+        // From the cache, loading nothing, on the MC1 maybe read again from ROM (from the
+        // cache, after a byte from there, it is not).
         asm!(self.ops
             ; =>cache
             ; cmp BYTE [r15 + FETCH_LOADS], 0
             ; jne =>other
-            ; cmp BYTE [r15 + FETCH_REFILL], 0
-            ; jne =>other
         );
-        let cached = Mode { rom: false, inside: false, fills: false, pbr: 0, ..mode };
-        self.link_in(addr, prefix, cached, at);
+        let cached = Mode { rom: false, inside: false, fills: false, pbr: 0, refill: false, ..mode };
+        if self.rom && self.mc1 {
+            let refill = self.ops.new_dynamic_label();
+            asm!(self.ops
+                ; cmp BYTE [r15 + FETCH_REFILL], 0
+                ; jne =>refill
+            );
+            self.link_in(addr, prefix, cached, at);
+            asm!(self.ops ; =>refill);
+            self.link_in(addr, prefix, Mode { refill: true, ..cached }, at);
+        } else {
+            self.link_in(addr, prefix, cached, at);
+        }
     }
 
     /// Go to `fail` unless the jump's `target` is read from ROM, the cache loading nothing as
@@ -2477,7 +2538,7 @@ impl Em<'_> {
         let insn = block.insns[r.index];
         let (a, start) = (insn.addr, block.key.addr);
         let next = a.wrapping_add(1);
-        let mut mode = block.key.mode;
+        let mut mode = Mode { refill: false, ..block.key.mode };
         if mode.rom {
             mode.fills = mode.inside && self.mc1 && next & 15 != 0 && r.filled == Some(line_of(next));
         }

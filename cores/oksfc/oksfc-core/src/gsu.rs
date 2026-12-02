@@ -582,8 +582,9 @@ impl Gsu {
     /// Whether compiled code may run the instruction in the pipeline: ROM and RAM are both
     /// the GSU's, and the instruction was read right after the instruction before it, which
     /// did not jump (it is not the one after a jump, whose next byte comes from the jump's
-    /// target), either from the cache at the cost of its cycle, loading nothing, the cache
-    /// still holding it (the S-CPU has not written another there since), or from ROM alone
+    /// target), either from the cache at the cost of its cycle, loading nothing (on the MC1,
+    /// maybe read again from ROM, [`Gsu::code_refilled`]), the cache still holding it (the
+    /// S-CPU has not written another there since), or from ROM alone
     /// ([`Gsu::code_from_rom`]), fetched ahead if the GSU runs at 10 MHz and not at 21, ROM
     /// holding it in the code's bank (which the S-CPU has not changed since).
     pub fn compiled_may_run(&self, rom: &[u8]) -> bool {
@@ -591,7 +592,8 @@ impl Gsu {
         let pc = self.r[15].wrapping_sub(1);
         let f = self.fetch;
         let read = if f.cached {
-            f == Fetch { src: f.src, cached: true, ..Fetch::default() }
+            let refill = Fetch { src: Source::Rom, cached: true, refill: true, ..Fetch::default() };
+            (f == Fetch { src: f.src, cached: true, ..Fetch::default() } || f == refill)
                 && self.cache[usize::from(pc) % CACHE_SIZE] == self.pipe
         } else {
             f == Fetch { src: Source::Rom, loads: 1, from: f.from, ready: f.ready, ..Fetch::default() }
@@ -606,6 +608,13 @@ impl Gsu {
     /// rather than the cache.
     pub fn code_from_rom(&self) -> bool {
         !self.fetch.cached
+    }
+
+    /// Whether the MC1 read the instruction in the pipeline, which compiled code may run from
+    /// the cache, again from ROM, the byte before having come from there: it costs a cycle
+    /// more, and keeps ROM busy for an access.
+    pub fn code_refilled(&self) -> bool {
+        self.fetch.refill
     }
 
     /// Whether the MC1 fills the line of the cache that holds `addr` as it reads its bytes.
