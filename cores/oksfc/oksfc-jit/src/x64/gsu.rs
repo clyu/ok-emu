@@ -34,7 +34,10 @@
 //! resume entry may reach it with the ROM buffer's read due or `chained` set otherwise, as a
 //! loop's jump back to the instruction after one that wrote R14 does on every iteration: the
 //! key then gets a block of its own, whose start takes neither as known, and the dispatcher
-//! and those exits go to it ([`X64GsuJit::replace_resume`]).
+//! and those exits go to it ([`X64GsuJit::replace`]). So does the key of an entry of code in
+//! ROM out of the cache's window whose end the window has come to hold since it was compiled,
+//! as code that runs up to a CACHE that moves the window there does on its next pass: its new
+//! block ends before the window.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -74,9 +77,9 @@ pub struct GsuCtx {
     pub cache: u64,
     /// Compiled code stops between two instructions once the clock reaches this.
     pub target: u64,
-    /// Set by a resume entry that leaves as the ROM buffer's read due or `chained` is not as
-    /// the code after it takes them.
-    pub unassumed: u64,
+    /// Set by an entry that leaves where a block compiled for its key now would run
+    /// ([`X64GsuJit::replace`]).
+    pub replace: u64,
 }
 
 mod off {
@@ -86,7 +89,7 @@ mod off {
     pub const ROM: i32 = offset_of!(GsuCtx, rom) as i32;
     pub const RAM: i32 = offset_of!(GsuCtx, ram) as i32;
     pub const TARGET: i32 = offset_of!(GsuCtx, target) as i32;
-    pub const UNASSUMED: i32 = offset_of!(GsuCtx, unassumed) as i32;
+    pub const REPLACE: i32 = offset_of!(GsuCtx, replace) as i32;
 }
 
 /// Offsets in the chip.
@@ -274,7 +277,8 @@ pub struct X64GsuJit {
     recent: Box<[(u64, usize); RECENT]>,
     /// Exits waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
-    /// Exits linked to resume entries, by their keys.
+    /// Exits linked to blocks and resume entries, by their keys, to link again to a block that
+    /// replaces them.
     linked: KeyMap<Vec<usize>>,
     ctx: Box<GsuCtx>,
     /// The sizes of ROM and RAM that the code was compiled for, and their masks.
@@ -409,26 +413,26 @@ impl X64GsuJit {
     /// `target`.
     fn link(&mut self, rel32: usize, target: GsuKey) {
         let entry = match self.blocks.get(&target) {
-            Some(&Entry::Compiled(entry)) => entry,
-            Some(&Entry::Resume(entry)) => {
-                self.linked.entry(target).or_default().push(rel32);
-                entry
-            }
+            Some(&(Entry::Compiled(entry) | Entry::Resume(entry))) => entry,
             _ => return,
         };
+        self.linked.entry(target).or_default().push(rel32);
         let from = self.code.rx_base() + rel32 + 4;
         let rel = (entry as i64 - from as i64) as i32;
         self.code.patch(rel32, &rel.to_le_bytes());
         self.stats.links += 1;
     }
 
-    /// Give the key of the resume entry that a run has just left, as the ROM buffer's read due
-    /// or `chained` was not as the code after it takes them, a block of its own that takes
-    /// neither as known as it starts; the dispatcher and the exits linked to the resume entry
+    /// Give the key of the entry that a run has just left a block compiled for it now, where
+    /// one would run: for a resume entry left as the ROM buffer's read due or `chained` was not
+    /// as the code after it takes them, a block of its own that takes neither as known as it
+    /// starts; for an entry of code in ROM out of the cache's window that the window holds the
+    /// end of, one that ends before the window, so shorter (its key gets a new block at most
+    /// as many times as the block reads bytes). The dispatcher and the exits linked to the key
     /// then go to the block.
-    fn replace_resume(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) {
+    fn replace(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) {
         let key = GsuKey::of(gsu);
-        if !matches!(self.blocks.get(&key), Some(Entry::Resume(_))) {
+        if !matches!(self.blocks.get(&key), Some(Entry::Compiled(_) | Entry::Resume(_))) {
             return;
         }
         self.blocks.remove(&key);
@@ -479,8 +483,8 @@ impl GsuEngine for X64GsuJit {
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
         if reason == Reason::EntryFailed as u32 {
             self.stats.entries_failed += 1;
-            if std::mem::take(&mut self.ctx.unassumed) != 0 {
-                self.replace_resume(gsu, rom, ram);
+            if std::mem::take(&mut self.ctx.replace) != 0 {
+                self.replace(gsu, rom, ram);
             }
             // Blocks that linked to the block may have run: then the run ran instructions, and
             // the next is the run's caller's to look at, which may be a STOP that it stops
@@ -687,6 +691,8 @@ struct Em<'a> {
     /// which the first instruction's step pays.
     refill: bool,
     exits: Vec<(DynamicLabel, At, Reason)>,
+    /// Paths that set [`GsuCtx::replace`] and go to an exit.
+    replaces: Vec<(DynamicLabel, DynamicLabel)>,
     taken: Vec<Taken>,
     links: Vec<Link>,
     resumes: Vec<Resume>,
@@ -732,6 +738,7 @@ fn emit_block(
         },
         refill: mode.refill,
         exits: Vec::new(),
+        replaces: Vec::new(),
         taken: Vec::new(),
         links: Vec::new(),
         resumes: Vec::new(),
@@ -907,6 +914,14 @@ impl Em<'_> {
         label
     }
 
+    /// A path in the cold code that has the dispatcher give the key of the entry it leaves a
+    /// block compiled for it now ([`GsuCtx::replace`]) and goes to the entry's exit `fail`.
+    fn replace_exit(&mut self, fail: DynamicLabel) -> DynamicLabel {
+        let label = self.ops.new_dynamic_label();
+        self.replaces.push((label, fail));
+        label
+    }
+
     /// Leave if the clock has reached the target, with state `at`.
     fn budget(&mut self, at: At) {
         let exit = self.exit(at, Reason::Next);
@@ -1070,7 +1085,8 @@ impl Em<'_> {
                 ; jne =>fail
             );
             // The byte in the pipeline is read: the cache may have loaded it as it did.
-            self.check_rom(start, self.stretch_end(0), 1, fail);
+            let end_inside = if block.key.mode.inside { fail } else { self.replace_exit(fail) };
+            self.check_rom(start, self.stretch_end(0), 1, fail, end_inside);
             let next = start.wrapping_add(1);
             if self.mc1 && block.key.mode.inside && next & 15 != 0 {
                 // Whether the MC1 fills the line of the next byte, from its first byte on.
@@ -1116,7 +1132,7 @@ impl Em<'_> {
         debug_assert!(first <= last, "stretch {k} of the block at {:04X} reads no byte", self.block.key.addr);
         let fail = self.exit(fail, Reason::Next);
         if self.rom {
-            self.check_rom(first, last, 0, fail);
+            self.check_rom(first, last, 0, fail, fail);
             return;
         }
         // The window holds the block's first byte: if it holds the last, it holds all.
@@ -1130,8 +1146,9 @@ impl Em<'_> {
     }
 
     /// Leave to `fail` unless the bytes `first..=last` of code in ROM lie on the block's side of
-    /// the edge of the cache's window, and in it, are not loaded but for the first `read`.
-    fn check_rom(&mut self, first: u16, last: u16, read: u16, fail: DynamicLabel) {
+    /// the edge of the cache's window, and in it, are not loaded but for the first `read`; out
+    /// of it, to `end_inside` where the window holds the last but not the first.
+    fn check_rom(&mut self, first: u16, last: u16, read: u16, fail: DynamicLabel, end_inside: DynamicLabel) {
         let len = i32::from(last.wrapping_sub(first)) + 1;
         asm!(self.ops
             ; movzx eax, WORD [r15 + CBR]
@@ -1148,7 +1165,7 @@ impl Em<'_> {
                 ; add ecx, len - 1
                 ; and ecx, 0xFFFF
                 ; cmp ecx, CACHE_SIZE as i32
-                ; jb =>fail
+                ; jb =>end_inside
             );
             return;
         }
@@ -2531,8 +2548,8 @@ impl Em<'_> {
     /// The entry of resume point `r`, and its key: it checks what the code after the point
     /// takes as known, as a block's start does ([`Em::check_entry`]) for the rest of the
     /// stretch, and that the ROM buffer is due to read, `chained` set and, in code in ROM, the
-    /// line that the MC1 fills, as they were there; leaving for the first two, it sets
-    /// [`GsuCtx::unassumed`] ([`X64GsuJit::replace_resume`]).
+    /// line that the MC1 fills, as they were there; leaving for the first two, or as the
+    /// cache's window holds the end of code in ROM out of it, it sets [`GsuCtx::replace`].
     fn resume_entry(&mut self, r: Resume) -> (GsuKey, usize) {
         let block = self.block;
         let insn = block.insns[r.index];
@@ -2550,14 +2567,15 @@ impl Em<'_> {
         }
         let fail = self.exit(at, Reason::EntryFailed);
         // Leaving for these, it tells the dispatcher to give the key a block of its own.
-        let unassumed = self.ops.new_dynamic_label();
+        let replace =
+            if r.due != Due::Maybe || !r.chained || mode.rom && !mode.inside { self.replace_exit(fail) } else { fail };
         match r.due {
-            Due::No => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; jne =>unassumed),
-            Due::Yes => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; je =>unassumed),
+            Due::No => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; jne =>replace),
+            Due::Yes => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; je =>replace),
             Due::Maybe => {}
         }
         if !r.chained {
-            asm!(self.ops ; cmp BYTE [r15 + CHAINED], 0 ; jne =>unassumed);
+            asm!(self.ops ; cmp BYTE [r15 + CHAINED], 0 ; jne =>replace);
         }
         // The stretch that the instruction is in.
         let k = block.stretches.iter().rposition(|&(first, _)| first <= r.index).unwrap_or(0);
@@ -2567,7 +2585,7 @@ impl Em<'_> {
                 ; cmp BYTE [r15 + PBR], mode.pbr as i8
                 ; jne =>fail
             );
-            self.check_rom(a, last, 1, fail);
+            self.check_rom(a, last, 1, fail, replace);
             if self.mc1 && mode.inside && next & 15 != 0 {
                 asm!(self.ops ; cmp BYTE [r15 + FILLING], line_of(next) as i8);
                 if mode.fills {
@@ -2592,13 +2610,6 @@ impl Em<'_> {
             self.check_bytes(a, last, fail);
         }
         asm!(self.ops ; jmp =>r.label);
-        if r.due != Due::Maybe || !r.chained {
-            asm!(self.ops
-                ; =>unassumed
-                ; mov QWORD [r14 + off::UNASSUMED], 1
-                ; jmp =>fail
-            );
-        }
         (GsuKey { addr: a, prefix: insn.prefix, mode }, offset)
     }
 
@@ -2608,6 +2619,13 @@ impl Em<'_> {
         let mut entries = Vec::new();
         for r in std::mem::take(&mut self.resumes) {
             entries.push(self.resume_entry(r));
+        }
+        for (label, fail) in std::mem::take(&mut self.replaces) {
+            asm!(self.ops
+                ; =>label
+                ; mov QWORD [r14 + off::REPLACE], 1
+                ; jmp =>fail
+            );
         }
         for (label, at, reason) in std::mem::take(&mut self.exits) {
             asm!(self.ops ; =>label);

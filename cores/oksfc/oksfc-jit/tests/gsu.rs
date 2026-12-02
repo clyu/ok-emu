@@ -605,6 +605,56 @@ fn a_loop_from_rom_into_the_cache_runs_compiled() {
     }
 }
 
+/// A loop in ROM out of the cache's window that runs up to a CACHE, which moves the window to
+/// the CACHE's line: its code from the first pass reads that line, which lies in the window on
+/// the passes after, and its key gets a block that ends before the window.
+#[test]
+fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    for version in [MC1, GSU2] {
+        for clsr in [0, 1] {
+            // In ROM at $8000: IBT R12, #64; IWT R13, #$8006; NOP; at $8006 INC R0, INC R1,
+            // eight NOPs; at $8010 CACHE, INC R2, LOOP, NOP; STOP.
+            let code = [
+                0xAC, 0x40, 0xFD, 0x06, 0x80, 0x01, 0xD0, 0xD1, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02,
+                0xD2, 0x3C, 0x01, 0x00,
+            ];
+            let (mut rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+            rom[..code.len()].copy_from_slice(&code);
+            let mut gsu = Gsu::new(version);
+            for (addr, value) in [(0x3039, clsr), (0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x80)] {
+                gsu.write(addr, value, &rom, &mut ram);
+            }
+            let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
+            while gsu.running() {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                    continue;
+                }
+                interpreted += 1;
+                let next = gsu.clock + 1;
+                gsu.run_until(next, &rom, &mut ram);
+            }
+            while alone.running() {
+                let next = alone.clock + 1;
+                alone.run_until(next, &rom, &mut ram_alone);
+            }
+            assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
+            assert_eq!(gsu.r[..3], [64, 64, 64], "version {version}, CLSR {clsr}");
+            // Each pass would leave the instructions at $8006-$800F to the interpreter, which
+            // runs them now on the MC1 never, on the GSU-2 once, on the second pass (whose
+            // LOOP's read of $8006 loads the rest of the line it leaves): as it does, their
+            // keys get their blocks. Besides, the GSU-2 interprets the INC after the first
+            // CACHE, the MC1 the NOP after the last LOOP (whose step reads STOP from ROM), and
+            // both STOP.
+            let expected = if version == MC1 { 2 } else { 12 };
+            assert_eq!(interpreted, expected, "version {version}, CLSR {clsr}");
+        }
+    }
+}
+
 #[test]
 fn programs_run_alike_compiled() {
     for seed in 1..=1000u64 {
