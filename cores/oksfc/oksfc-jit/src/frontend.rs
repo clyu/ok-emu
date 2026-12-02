@@ -3,11 +3,12 @@
 //!
 //! # What is compiled
 //!
-//! Compiled code runs only between the console's events (the bus's next event is further than
-//! the block's longest time), with no interrupt to take and no DMA or multiplication going on,
-//! so that nothing but the processor changes while it runs. Its accesses to memory go to the
-//! fastmem arena; one that reaches anything else (the registers, open bus, a page that a
-//! debugger watches) leaves the instruction, undone, to the interpreter.
+//! Compiled code runs only between the console's events (an instruction runs compiled if the
+//! bus's next event comes after the most time it may take), with no interrupt to take and no
+//! DMA or multiplication going on, so that nothing but the processor changes while it runs.
+//! Its accesses to memory go to the fastmem arena; one that reaches anything else (the
+//! registers, open bus, a page that a debugger watches) leaves the instruction, undone, to the
+//! interpreter.
 //!
 //! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI,
 //! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), move blocks

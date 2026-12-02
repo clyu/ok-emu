@@ -28,7 +28,7 @@
 //! would take, cycle by cycle.
 
 use dynasmrt::x64::X64Relocation;
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
 use oksfc_core::bus::speed;
 
@@ -43,14 +43,9 @@ macro_rules! asm {
     };
 }
 
-/// Master cycles of a cycle without an access, and the most a memory access takes.
+/// Master cycles of a cycle without an access, and the most an access of compiled code takes.
 const IDLE: u32 = 6;
 const MEMORY: u32 = 8;
-/// The most master cycles a compiled instruction takes besides fetching its bytes: its other
-/// cycles are at most seven, each at most a memory access long. Seven are those of a 16-bit
-/// read-modify-write of `dp,X` with a direct page not aligned to 256 bytes (`ASL $12,X`): the
-/// direct page's cycle, the index's, two reads, the modification, two writes.
-const MAX_BEYOND_FETCH: u32 = 7 * MEMORY;
 
 /// Host addresses baked into generated code.
 #[derive(Debug, Clone, Copy)]
@@ -140,8 +135,11 @@ struct Em<'a> {
     /// Sites: their offset and the index of their thunk in `cold`.
     sites: Vec<(usize, usize)>,
     links: Vec<Link>,
-    /// Static master cycles of the instruction being emitted.
+    /// Static master cycles of the instruction being emitted, not yet added to the clock.
     statics: u32,
+    /// The most master cycles that the code emitted so far for the instruction adds to the
+    /// clock: its static cycles count once [`Self::end_insn`] adds them.
+    most: u32,
     /// The instruction's exit that leaves it to the interpreter.
     exit: Option<DynamicLabel>,
     pc: u32,
@@ -162,6 +160,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         sites: Vec::new(),
         links: Vec::new(),
         statics: 0,
+        most: 0,
         exit: None,
         pc: block.key.pc,
         mdr: None,
@@ -270,6 +269,7 @@ impl Em<'_> {
             ; add r13, IDLE as i32
             ; no:
         );
+        self.most += IDLE;
     }
 
     /// Add the cycles of `n` accesses to the page of the address in ecx (clobbers edx, r10).
@@ -284,6 +284,7 @@ impl Em<'_> {
             for _ in 0..n {
                 asm!(self.ops ; add r13, rdx);
             }
+            self.most += MEMORY * n;
         } else {
             self.statics += MEMORY * n;
         }
@@ -516,6 +517,7 @@ impl Em<'_> {
                 ; add r13, IDLE as i32
                 ; same:
             );
+            self.most += IDLE;
         }
     }
 
@@ -538,13 +540,17 @@ impl Em<'_> {
     fn insn(&mut self, insn: &Insn) {
         self.pc = insn.pc;
         self.statics = 0;
+        self.most = 0;
         self.exit = None;
-        // Leave the instruction to the interpreter if it might not end before the next event.
+        // Leave the instruction to the interpreter if it might not end before the next event:
+        // if the clock after the most master cycles it may take is not below it. That most is
+        // known once the instruction's code is emitted, which then patches it in: the lea is
+        // `lea rax, [r13 + disp32]`.
         let budget = self.ops.new_dynamic_label();
         self.cold.push(Cold::Budget { label: budget, pc: insn.pc });
-        let longest = MEMORY * u32::from(insn.d.len) + MAX_BEYOND_FETCH;
+        self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
+        let most_at = AssemblyOffset(self.ops.offset().0 - 4);
         asm!(self.ops
-            ; lea rax, [r13 + longest as i32]
             ; cmp rax, QWORD [r14 + off::DEADLINE]
             ; jae =>budget
         );
@@ -663,10 +669,15 @@ impl Em<'_> {
         ) {
             self.end_insn();
         }
+        debug_assert_eq!(self.statics, 0, "the static cycles are all added to the clock");
+        let mut lea = self.ops.alter();
+        lea.goto(most_at);
+        lea.extend(self.most.to_le_bytes());
     }
 
     /// The instruction's static cycles and its last byte on the bus, once it has run.
     fn end_insn(&mut self) {
+        self.most += self.statics;
         if self.statics > 0 {
             asm!(self.ops ; add r13, self.statics as i32);
             self.statics = 0;
@@ -1063,6 +1074,7 @@ impl Em<'_> {
         }
         // A cycle more to take it.
         asm!(self.ops ; =>taken ; add r13, IDLE as i32);
+        self.most += IDLE;
         self.exit_to(target);
     }
 
