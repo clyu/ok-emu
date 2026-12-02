@@ -1560,6 +1560,14 @@ impl Gsu {
         self.rpix(&mut Mem { rom, ram })
     }
 
+    /// Read the byte of code at `addr` into the pipeline, as a step does after the byte before
+    /// it was paid for: from the cache, loading or filling it, or from ROM or RAM, fetched
+    /// ahead at 10 MHz. Compiled code has written the address of the byte read before into
+    /// the chip, which the cache's loads and fills follow.
+    pub fn compiled_read_code(&mut self, addr: u16, rom: &[u8], ram: &mut [u8]) {
+        self.read_code(addr, &Mem { rom, ram });
+    }
+
     /// Run instruction `op` as the interpreter does once its next byte is read.
     pub fn compiled_execute(&mut self, op: u8, rom: &[u8], ram: &mut [u8]) {
         self.finish(op, &mut Mem { rom, ram });
@@ -1721,6 +1729,12 @@ pub mod layout {
     /// started to be read, and at which it is there (0 for one not fetched ahead).
     pub const FETCH_FROM: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, from);
     pub const FETCH_READY: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, ready);
+    /// `u8` and `bool`s: how many bytes the byte of code in the pipeline loaded from ROM or
+    /// RAM, whether it came from the cache, and whether the MC1 read it again although the
+    /// cache had it.
+    pub const FETCH_LOADS: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, loads);
+    pub const FETCH_CACHED: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, cached);
+    pub const FETCH_REFILL: usize = offset_of!(Gsu, fetch) + offset_of!(super::Fetch, refill);
     pub const PBR: usize = offset_of!(Gsu, pbr);
     pub const ROM_READY: usize = offset_of!(Gsu, rom_ready);
     pub const ROM_BUFFER: usize = offset_of!(Gsu, rom_buffer);

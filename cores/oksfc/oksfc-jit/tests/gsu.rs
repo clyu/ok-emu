@@ -7,8 +7,8 @@
 //! mostly, with ROM and RAM of sizes that are powers of two or not. Between runs the S-CPU
 //! takes ROM or RAM away, stops the chip or starts it again, changes its speed, multiplier or
 //! screen mode, and writes the cache. A difference is reported with the first instruction
-//! after which the chips differ. A form of loop that the compiled code once left to the
-//! interpreter on every iteration has a test of its own.
+//! after which the chips differ. Forms of loop that the compiled code once left to the
+//! interpreter on every iteration have tests of their own.
 
 use oksfc_core::gsu::{GSU2, Gsu, GsuEngine, MC1};
 
@@ -515,6 +515,45 @@ fn a_run_stops_before_a_stop_where_a_block_linked_to_was_compiled() {
     assert_eq!(gsu.run_before_stop(target, &rom, &mut ram, Some(engine.as_mut())), at);
     assert!(at.is_some() && gsu.running());
     assert_eq!(gsu, interpreted);
+}
+
+/// A loop that runs from the cache and jumps out to code in ROM, which jumps back into the cache,
+/// runs compiled: where the code of one side does not read the target of its jump itself, it
+/// has the interpreter's read read it, and goes on in the block of the other. The interpreter
+/// runs only STOP.
+#[test]
+fn a_loop_between_the_cache_and_rom_runs_compiled() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    for version in [GSU2, MC1] {
+        for clsr in [0, 1] {
+            // In the cache: IBT R12, #64; IWT R13, #$0006; NOP; at $0006 INC R0, IWT R15, #$8000,
+            // NOP; at $000B STOP. In ROM at $8000: INC R1, LOOP, NOP, IWT R15, #$000B, NOP.
+            let code = [0xAC, 0x40, 0xFD, 0x06, 0x00, 0x01, 0xD0, 0xFF, 0x00, 0x80, 0x01, 0x00, 0x01, 0x01, 0x01, 0x01];
+            let (mut rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+            rom[..7].copy_from_slice(&[0xD1, 0x3C, 0x01, 0xFF, 0x0B, 0x00, 0x01]);
+            let mut gsu = Gsu::new(version);
+            for (i, &b) in code.iter().enumerate() {
+                gsu.write(0x3100 + i as u16, b, &rom, &mut ram);
+            }
+            for (addr, value) in [(0x3039, clsr), (0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x00)] {
+                gsu.write(addr, value, &rom, &mut ram);
+            }
+            let mut interpreted = 0;
+            while gsu.running() {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                    continue;
+                }
+                interpreted += 1;
+                let next = gsu.clock + 1;
+                gsu.run_until(next, &rom, &mut ram);
+            }
+            assert_eq!((gsu.r[0], gsu.r[1]), (64, 64), "version {version}, CLSR {clsr}");
+            assert_eq!(interpreted, 1, "version {version}, CLSR {clsr}");
+        }
+    }
 }
 
 #[test]

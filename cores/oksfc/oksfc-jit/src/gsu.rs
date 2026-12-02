@@ -17,9 +17,15 @@
 //! or all in it ([`Mode::inside`]), where they are not loaded yet and are read one after the
 //! other, so that the GSU-2 loads each as it reads it and the MC1 the bytes of the lines it
 //! fills, which the block does as it reads them; it checks that as it starts and after each
-//! conditional branch not taken, as above. A jump goes on in it only to a target in ROM that
+//! conditional branch not taken, as above. A jump reads its target in ROM itself where that
 //! loads nothing (on the GSU-2, out of the window from out of it; on the MC1, out of the window
 //! or a byte in it that is neither loaded nor the first of its line nor in the line filled).
+//!
+//! Where a jump's target is read otherwise than the block reads it itself, from the cache to
+//! a target that the cache does not hold as it is, or from ROM to one that the cache has, loads
+//! or fills, the interpreter's read reads it ([`Gsu::compiled_read_code`]), and the code goes on
+//! in the block of where the byte came from: the cache, or ROM in or out of the window, in the
+//! bank that PBR held as a block of the cache was compiled.
 //!
 //! A block starts right after the instruction before it (no jump left a byte of its target
 //! to be read). Keys hold what the compiled code takes as known besides its bytes: the
