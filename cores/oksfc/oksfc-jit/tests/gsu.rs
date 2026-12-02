@@ -644,11 +644,11 @@ fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
             assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
             assert_eq!(gsu.r[..3], [64, 64, 64], "version {version}, CLSR {clsr}");
             // Each pass would leave the instructions at $8006-$800F to the interpreter, which
-            // runs them now on the MC1 never, on the GSU-2 once, on the second pass (whose
-            // LOOP's read of $8006 loads the rest of the line it leaves): as it does, their
-            // keys get their blocks. Besides, the GSU-2 interprets the INC after the first
-            // CACHE, and both STOP.
-            let expected = if version == MC1 { 1 } else { 12 };
+            // runs them now on the MC1 never, on the GSU-2 once, on the second pass, after the
+            // NOP after the first LOOP, whose read of $8006 loads the rest of the line it
+            // leaves: as it does, their keys get their blocks. Besides, the GSU-2 interprets
+            // the INC after the first CACHE, and both STOP.
+            let expected = if version == MC1 { 1 } else { 13 };
             assert_eq!(interpreted, expected, "version {version}, CLSR {clsr}");
         }
     }
@@ -698,8 +698,9 @@ fn a_loop_past_what_the_cache_holds_of_a_line_runs_compiled() {
             // The MC1 would interpret the INC R1 on every pass after the first, as the cache
             // holds it but not the LOOP after it; it interprets STOP. The GSU-2, which loads the
             // rest of a line that a jump leaves, interprets the instruction after the CACHE,
-            // the targets of the branch and of the first LOOP, and STOP.
-            let expected = if version == MC1 { 1 } else { 4 };
+            // the instructions after the branch and after the first LOOP and their targets,
+            // which their reads loaded, and STOP.
+            let expected = if version == MC1 { 1 } else { 6 };
             assert_eq!(interpreted, expected, "version {version}, CLSR {clsr}");
         }
     }

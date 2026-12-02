@@ -30,7 +30,10 @@
 //! stretch's first instruction where the stretch's bytes are not as compiled (often not
 //! loaded), the interpreter's read reads it ([`Gsu::compiled_read_code`]), and the code goes on
 //! in the block of where the byte came from: the cache, or ROM in or out of the window, in the
-//! bank that PBR held as a block of the cache was compiled.
+//! bank that PBR held as a block of the cache was compiled. The GSU-2 loads the rest of a
+//! line that a jump leaves and the bytes before the target in its line, so that a jump's
+//! target read so goes on in a block only out of the window, from the cache: elsewhere the
+//! interpreter runs the instruction after the jump.
 //!
 //! A block starts right after the instruction before it (no jump left a byte of its target
 //! to be read). Keys hold what the compiled code takes as known besides its bytes: the

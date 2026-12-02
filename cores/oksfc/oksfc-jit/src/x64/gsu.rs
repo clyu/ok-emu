@@ -2203,7 +2203,7 @@ impl Em<'_> {
             return;
         };
         if self.rom {
-            self.taken_rom(t, delay);
+            self.taken_rom(t, delay, after_jump);
             return;
         }
         let fail = self.ops.new_dynamic_label();
@@ -2241,6 +2241,16 @@ impl Em<'_> {
             ; cmp BYTE [r15 + PBR], self.pbr as i8
             ; jne =>other
         );
+        if !self.mc1 {
+            // The GSU-2 loads the bytes before the target in its line, and the code after
+            // would read them from the cache: only a target out of the window goes on.
+            self.val_ecx(t.target);
+            asm!(self.ops
+                ; sub cx, WORD [r15 + CBR]
+                ; cmp cx, CACHE_SIZE as i16
+                ; jb =>other
+            );
+        }
         (self.due, self.chained) = (t.due, t.chained);
         asm!(self.ops ; add r13, self.timing.cache);
         self.clear_chained();
@@ -2252,16 +2262,17 @@ impl Em<'_> {
 
     /// [`Em::taken_path`] in code read from ROM, from the instruction after the jump on, which
     /// has the interpreter's read read a target that the cache has, or that it loads or fills
-    /// as it reads it ([`Em::rom_target`]).
-    fn taken_rom(&mut self, t: Taken, delay: Insn) {
+    /// as it reads it ([`Em::rom_target`]). The GSU-2 loads the rest of the line that a jump
+    /// leaves in the cache's window, which the code after would read from the cache: there the
+    /// interpreter runs the instruction after the jump.
+    fn taken_rom(&mut self, t: Taken, delay: Insn, after_jump: At) {
         let mode = self.block.key.mode;
-        let fail = self.ops.new_dynamic_label();
         if !self.mc1 && mode.inside {
-            // The GSU-2 loads the rest of the line it leaves.
-            asm!(self.ops ; jmp =>fail);
-        } else {
-            self.rom_target(t.target, fail);
+            self.exit_inline(after_jump, Reason::Next);
+            return;
         }
+        let fail = self.ops.new_dynamic_label();
+        self.rom_target(t.target, fail);
         (self.due, self.chained) = (t.due, t.chained);
         self.pay_rom();
         self.clear_chained();
