@@ -144,7 +144,7 @@ impl GsuKey {
     }
 
     /// The key as a number, a different one for each key: the address in bits 0-15, the
-    /// prefixes in bits 16-26, the mode in bits 27-40.
+    /// prefixes in bits 16-26, the mode in bits 27-41.
     pub fn packed(self) -> u64 {
         let (p, m) = (self.prefix, self.mode);
         u64::from(self.addr)
@@ -158,8 +158,8 @@ impl GsuKey {
             | u64::from(m.rom) << 30
             | u64::from(m.inside) << 31
             | u64::from(m.pbr) << 32
-            | u64::from(m.fills) << 39
-            | u64::from(m.refill) << 40
+            | u64::from(m.fills) << 40
+            | u64::from(m.refill) << 41
     }
 }
 
@@ -425,4 +425,41 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         (addr, prefix) = (next, after);
     };
     block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_that_differ_in_a_mode_bit_pack_differently() {
+        let mode = Mode {
+            mc1: true,
+            fast_clock: false,
+            fast_multiplier: false,
+            rom: true,
+            inside: true,
+            fills: false,
+            pbr: 0x01,
+            refill: false,
+        };
+        let key = GsuKey { addr: 0x8000, prefix: Prefix::default(), mode };
+        let others = [
+            Mode { mc1: false, ..mode },
+            Mode { fast_clock: true, ..mode },
+            Mode { fast_multiplier: true, ..mode },
+            Mode { rom: false, ..mode },
+            Mode { inside: false, ..mode },
+            Mode { fills: true, ..mode },
+            Mode { refill: true, ..mode },
+            // A bank of the mirrors of ROM above $80.
+            Mode { pbr: 0x81, ..mode },
+            Mode { pbr: 0x81, fills: true, ..mode },
+        ];
+        let mut packed: Vec<u64> = others.iter().map(|&mode| GsuKey { mode, ..key }.packed()).collect();
+        packed.push(key.packed());
+        packed.sort_unstable();
+        packed.dedup();
+        assert_eq!(packed.len(), others.len() + 1);
+    }
 }
