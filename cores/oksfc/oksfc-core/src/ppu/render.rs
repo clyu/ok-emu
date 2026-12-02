@@ -1063,7 +1063,9 @@ impl SplitPalettes {
 
 /// Put dots `span` of a line into `out`, a line of 512 if `wide`, each made a colour of the
 /// picture by `bright`: in a wide line, a dot of the main screen with the sub screen's before
-/// it if `hires`, otherwise twice.
+/// it if `hires`, otherwise twice. The loops go over slices of the span rather than index
+/// the arrays by dot: a test of each index kept the compiler from doing the last 64 dots of a
+/// line, or a part of fewer, with vector instructions, which made games up to 2% slower.
 #[inline]
 fn put_span(
     out: &mut [u16],
@@ -1074,13 +1076,24 @@ fn put_span(
     sub: &[u16; WIDTH],
     bright: impl Fn(u16) -> u16,
 ) {
-    for x in span {
-        let m = bright(main[x]);
-        if wide {
-            out[2 * x] = if hires { bright(sub[x]) } else { m };
-            out[2 * x + 1] = m;
-        } else {
-            out[x] = m;
+    let (main, sub) = (&main[span.clone()], &sub[span.clone()]);
+    if !wide {
+        for (o, &m) in out[span].iter_mut().zip(main) {
+            *o = bright(m);
+        }
+        return;
+    }
+    let out = out[2 * span.start..2 * span.end].chunks_exact_mut(2);
+    if hires {
+        for ((pair, &m), &s) in out.zip(main).zip(sub) {
+            pair[0] = bright(s);
+            pair[1] = bright(m);
+        }
+    } else {
+        for (pair, &m) in out.zip(main) {
+            let m = bright(m);
+            pair[0] = m;
+            pair[1] = m;
         }
     }
 }
