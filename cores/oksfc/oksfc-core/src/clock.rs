@@ -74,7 +74,7 @@ impl Timing {
     /// (NTSC 15664/328125, PAL 34176/709379), rounded down.
     pub fn smp_cycles(self, master: u64) -> u64 {
         let (num, den) = self.smp_ratio();
-        (u128::from(master) * u128::from(num) / u128::from(den)) as u64
+        scale(master, num, den)
     }
 
     /// The master cycle at which S-SMP cycle `smp` has started, rounded up.
@@ -92,19 +92,19 @@ impl Timing {
             // 7600000 / 21281370
             Region::Pal => (760_000, 2_128_137),
         };
-        (u128::from(master) * num / den) as u64
+        scale(master, num, den)
     }
 
     /// Ticks of the RTC-4513's 32.768 kHz crystal in the first `master` master cycles: their
     /// ratio of clocks, reduced (NTSC 22528/14765625, PAL 16384/10640685), rounded down.
     pub fn rtc_ticks(self, master: u64) -> u64 {
-        let (num, den): (u128, u128) = match self.region {
+        let (num, den) = match self.region {
             // 32768 / (236250000 / 11)
             Region::Ntsc => (22_528, 14_765_625),
             // 32768 / 21281370
             Region::Pal => (16_384, 10_640_685),
         };
-        (u128::from(master) * num / den) as u64
+        scale(master, num, den)
     }
 
     fn smp_ratio(self) -> (u64, u64) {
@@ -115,6 +115,16 @@ impl Timing {
             Region::Pal => (34_176, 709_379),
         }
     }
+}
+
+/// `x * num / den` rounded down, for a ratio below 1 whose `num * den` fits in 64 bits: as
+/// `x / den * num` plus what the remainder makes, in 64 bits, so that a constant `den`, as each
+/// region's is once this is inlined, divides by a multiplication rather than a call to divide
+/// 128-bit numbers.
+#[inline(always)]
+fn scale(x: u64, num: u64, den: u64) -> u64 {
+    debug_assert!(num < den && num.checked_mul(den).is_some(), "{num}/{den}");
+    x / den * num + x % den * num / den
 }
 
 #[cfg(test)]
@@ -145,6 +155,33 @@ mod tests {
             for n in [0, 1, 1000, 123_456_789] {
                 let m = t.master_of_smp(n);
                 assert!(t.smp_cycles(m) >= n && (m == 0 || t.smp_cycles(m - 1) < n), "{region} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_rounds_down_as_128_bits_do() {
+        // The ratios of the S-SMP, the µPD77C25 and the RTC-4513 to the master clock.
+        let ratios = [
+            (15_664, 328_125),
+            (34_176, 709_379),
+            (1_672, 4_725),
+            (760_000, 2_128_137),
+            (22_528, 14_765_625),
+            (16_384, 10_640_685),
+        ];
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64;
+        for (num, den) in ratios {
+            let near = [0, 1, den - 1, den, den + 1, u64::MAX / den * den, u64::MAX - 1, u64::MAX];
+            let random = (0..1000).map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x >> (x % 64)
+            });
+            for m in near.into_iter().chain(random) {
+                let exact = (u128::from(m) * u128::from(num) / u128::from(den)) as u64;
+                assert_eq!(scale(m, num, den), exact, "{m} * {num} / {den}");
             }
         }
     }
