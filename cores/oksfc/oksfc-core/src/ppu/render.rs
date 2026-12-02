@@ -321,10 +321,13 @@ impl Ppu {
     }
 
     /// The frame ends as vblank starts at line `vblank`: its picture, from the lines drawn
-    /// (and in an interlaced frame, the other field's from the frame before), at 512 columns
-    /// if a line was hi-res, 480 rows if interlaced. Line 0 and the lines from `vblank` on
-    /// are black.
+    /// (and in an interlaced frame, the other field's as the frame before showed them), at
+    /// 512 columns if a line was hi-res, 480 rows if interlaced. Line 0 and the lines from
+    /// `vblank` on are black.
     pub fn finish_frame(&mut self, vblank: u16) {
+        if self.interlace_frame {
+            self.take_other_field(vblank);
+        }
         let width = if self.frame_hires { LINE_STRIDE } else { WIDTH };
         let height = if self.interlace_frame { MAX_ROWS } else { HEIGHT };
         for r in 0..height {
@@ -348,6 +351,23 @@ impl Ppu {
         }
         self.frame_width = width;
         self.frame_height = height;
+    }
+
+    /// Put the lines of the other field of an interlaced frame, up to line `vblank`, into the
+    /// lines drawn as the picture of the frame before shows them: its lines of that field, or
+    /// if it was not interlaced, its lines themselves. The buffer's own rows of the field held
+    /// after a frame that was not interlaced its rows 2v + 1, its picture squashed into half
+    /// its height, and after one that ended its picture at an earlier line, lines of frames
+    /// long gone.
+    fn take_other_field(&mut self, vblank: u16) {
+        let (width, interlaced) = (self.frame_width, self.frame_height == MAX_ROWS);
+        let other = usize::from(!self.field);
+        for v in 1..usize::from(vblank) {
+            let row = 2 * v + other;
+            let from = if interlaced { row } else { v };
+            self.lines[row * LINE_STRIDE..][..width].copy_from_slice(&self.frame[from * width..][..width]);
+            self.line_hires[row] = width == LINE_STRIDE;
+        }
     }
 
     /// Draw BG `bg`'s line at `v` into `line`: tiles of `bpp` bits with colours from CGRAM
@@ -1511,6 +1531,36 @@ mod tests {
         let (picture, width, height) = p.picture();
         assert_eq!((width, height), (256, 480));
         assert_eq!((picture[21 * 256], picture[20 * 256]), (0x7FFF, 0), "line 10 of the odd field is row 21");
+    }
+
+    /// The other field of an interlaced frame is the frame before as it showed: the lines of a
+    /// frame that was not interlaced beside the same lines of this one, then the field of the
+    /// one before.
+    #[test]
+    fn an_interlaced_frame_s_other_field_is_the_frame_before() {
+        let mut p = ppu();
+        let draw = |p: &mut Ppu, v: u16, colour: u16| {
+            p.cgram[0] = colour;
+            p.render_line(v);
+        };
+        let rows = |p: &Ppu, rows: [usize; 3]| {
+            let (picture, width, _) = p.picture();
+            rows.map(|r| picture[r * width])
+        };
+        p.frame_start(false, false);
+        draw(&mut p, 10, 0x001F);
+        draw(&mut p, 11, 0x03E0);
+        p.finish_frame(225);
+        p.frame_start(true, true);
+        draw(&mut p, 10, 0x7C00);
+        draw(&mut p, 11, 0x7FFF);
+        p.finish_frame(225);
+        assert_eq!(rows(&p, [20, 21, 22]), [0x001F, 0x7C00, 0x03E0], "rows 20 and 22 are lines 10 and 11");
+        p.frame_start(true, false);
+        draw(&mut p, 10, 0x0001);
+        draw(&mut p, 11, 0x0002);
+        p.finish_frame(225);
+        assert_eq!(rows(&p, [20, 21, 23]), [0x0001, 0x7C00, 0x7FFF]);
     }
 
     /// BG1 in mode 1, tilemap at $1000 of tile 1, whose dot x is colour x + 1 (CGRAM 1-8
