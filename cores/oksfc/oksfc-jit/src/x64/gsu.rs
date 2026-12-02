@@ -142,7 +142,7 @@ enum Reason {
     /// not compiled in the block it ran.
     Next = 0,
     /// The block's bytes are not what it was compiled from, or not all loaded, or not in the
-    /// cache's window: nothing of it ran.
+    /// cache's window: nothing of it ran (the blocks that linked to it may have).
     EntryFailed = 1,
 }
 
@@ -461,6 +461,7 @@ impl GsuEngine for X64GsuJit {
         ctx.cache = gsu.cache.as_ptr() as u64;
         ctx.target = target;
         self.stats.runs += 1;
+        let clock = gsu.clock;
         // SAFETY: `entry` is a block of this cache; generated code reaches the chip and the
         // memories only through the context, while nothing else uses them.
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
@@ -469,7 +470,10 @@ impl GsuEngine for X64GsuJit {
             if std::mem::take(&mut self.ctx.unassumed) != 0 {
                 self.replace_resume(gsu, rom, ram);
             }
-            return false;
+            // Blocks that linked to the block may have run: then the run ran instructions, and
+            // the next is the run's caller's to look at, which may be a STOP that it stops
+            // before.
+            return gsu.clock != clock;
         }
         true
     }

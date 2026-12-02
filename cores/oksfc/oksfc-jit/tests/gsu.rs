@@ -448,8 +448,8 @@ fn random_bytes_run_alike_compiled() {
 /// A loop whose jump goes back to the instruction after one that wrote R14, as Doom's loops of
 /// PLOTs do, runs compiled: the block that holds the loop takes the ROM buffer's read as due
 /// at that instruction, where the jump links to its resume entry, and the jump back, which
-/// leaves it undone, gives the instruction a block of its own. The interpreter runs only that
-/// instruction, where the jump first leaves, and STOP.
+/// leaves it undone, gives the instruction a block of its own, which the next run enters. The
+/// interpreter runs only STOP.
 #[test]
 fn a_loop_back_to_after_a_write_of_r14_runs_compiled() {
     let Some(mut engine) = oksfc_jit::gsu_engine() else {
@@ -477,7 +477,44 @@ fn a_loop_back_to_after_a_write_of_r14_runs_compiled() {
         gsu.run_until(next, &rom, &mut ram);
     }
     assert_eq!(gsu.r[0], 64);
-    assert_eq!(interpreted, 2);
+    assert_eq!(interpreted, 1);
+}
+
+/// A run that stops before STOP stops before one that compiled code reaches where a block
+/// linked to held another instruction as it was compiled: the block, whose start finds that
+/// the cache holds STOP there now, leaves the run as it is after the block that linked to it.
+#[test]
+fn a_run_stops_before_a_stop_where_a_block_linked_to_was_compiled() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    let (rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+    // From the cache: INC R0; BRA $0010; NOP; at $0010 INC R1, STOP, and later STOP there.
+    let mut lines = [0; 32];
+    lines[..4].copy_from_slice(&[0xD0, 0x05, 0x0D, 0x01]);
+    lines[16] = 0xD1;
+    let mut gsu = Gsu::new(GSU2);
+    let start = |gsu: &mut Gsu, lines: &[u8], ram: &mut Vec<u8>| {
+        for (i, &b) in lines.iter().enumerate() {
+            gsu.write(0x3100 + i as u16, b, &rom, ram);
+        }
+        for (addr, value) in [(0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x00)] {
+            gsu.write(addr, value, &rom, ram);
+        }
+    };
+    // Once to compile both blocks and link the first to the second.
+    start(&mut gsu, &lines, &mut ram);
+    gsu.run_compiled(gsu.clock + 1000, &rom, &mut ram, engine.as_mut());
+    assert!(!gsu.running());
+    lines[16] = 0x00;
+    start(&mut gsu, &lines, &mut ram);
+    let (mut interpreted, mut ram_i) = (gsu.clone(), ram.clone());
+    let target = gsu.clock + 1000;
+    let at = interpreted.run_before_stop(target, &rom, &mut ram_i, None);
+    assert_eq!(gsu.run_before_stop(target, &rom, &mut ram, Some(engine.as_mut())), at);
+    assert!(at.is_some() && gsu.running());
+    assert_eq!(gsu, interpreted);
 }
 
 #[test]
