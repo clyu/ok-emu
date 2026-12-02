@@ -3,8 +3,9 @@
 //! (with mosaic) and the sprites, in the priority order of the BG mode, where the windows do
 //! not mask them, on the main screen and the sub screen; colour math of the two, and for the
 //! hi-res modes and pseudo-hires the sub screen's dots between the main screen's in a line of
-//! 512. Lines go into a buffer of 512 × 480, by field in interlaced frames; as vblank starts,
-//! the frame's picture is taken from it at the size the frame needs.
+//! 512. Lines go into a buffer of 512 × 480, by field in interlaced frames, which as vblank
+//! starts becomes the frame's picture, at the size the frame needs, while the buffer of the
+//! picture before takes the lines of the next frame.
 //!
 //! References: fullsnes ("SNES PPU Video Memory (VRAM)", "SNES PPU Sprites (OBJs)", "SNES PPU
 //! BG Priority", "SNES PPU Offset-per-Tile Mode", "SNES PPU Interlace/Hires", "SNES PPU
@@ -120,10 +121,21 @@ pub fn direct_colour(c: u16, palette: u16) -> u16 {
 }
 
 impl Ppu {
-    /// The picture of the last frame: its pixels (BGR555 with the brightness applied), width
+    /// The picture of the last frame: its pixels (BGR555 with the brightness applied) in rows
+    /// [`LINE_STRIDE`] apart, from the first of the first row to the last of the last, width
     /// (256, or 512 if a line of it was hi-res) and height (240, or 480 interlaced).
     pub fn picture(&self) -> (&[u16], usize, usize) {
-        (&self.frame[..self.frame_width * self.frame_height], self.frame_width, self.frame_height)
+        let (width, height) = (self.frame_width, self.frame_height);
+        (&self.frame[..(height - 1) * LINE_STRIDE + width], width, height)
+    }
+
+    /// Move the rows of a picture whose lines follow each other, as states of version 5 keep
+    /// it, to [`LINE_STRIDE`] apart.
+    pub(crate) fn spread_picture_rows(&mut self) {
+        let (width, height) = (self.frame_width, self.frame_height);
+        for r in (1..height).rev() {
+            self.frame.copy_within(r * width..(r + 1) * width, r * LINE_STRIDE);
+        }
     }
 
     /// Lines of the frame are interlaced: the row of the buffer of line `v`.
@@ -320,52 +332,51 @@ impl Ppu {
         c.window_masks += worked_out;
     }
 
-    /// The frame ends as vblank starts at line `vblank`: its picture, from the lines drawn
-    /// (and in an interlaced frame, the other field's as the frame before showed them), at
-    /// 512 columns if a line was hi-res, 480 rows if interlaced. Line 0 and the lines from
-    /// `vblank` on are black.
+    /// The frame ends as vblank starts at line `vblank`: its picture is the lines drawn (and
+    /// in an interlaced frame, the other field's as the frame before showed them), at 512
+    /// columns if a line was hi-res, 480 rows if interlaced. Line 0 and the lines from
+    /// `vblank` on are black. The buffer of the lines becomes the picture's, and that of the
+    /// picture before takes the lines of the next frame: copying the lines into a picture of
+    /// their own as each frame ended made games up to 1.5% slower.
     pub fn finish_frame(&mut self, vblank: u16) {
         if self.interlace_frame {
             self.take_other_field(vblank);
         }
-        let width = if self.frame_hires { LINE_STRIDE } else { WIDTH };
+        let wide = self.frame_hires;
+        let width = if wide { LINE_STRIDE } else { WIDTH };
         let height = if self.interlace_frame { MAX_ROWS } else { HEIGHT };
         for r in 0..height {
             let v = if self.interlace_frame { r / 2 } else { r };
-            let out = &mut self.frame[r * width..(r + 1) * width];
-            let src = &self.lines[r * LINE_STRIDE..(r + 1) * LINE_STRIDE];
+            let row = &mut self.lines[r * LINE_STRIDE..(r + 1) * LINE_STRIDE];
             if v == 0 || v >= usize::from(vblank) {
-                out.fill(0);
-            } else if self.line_hires[r] == (width == LINE_STRIDE) {
-                out.copy_from_slice(&src[..width]);
-            } else if self.line_hires[r] {
+                row[..width].fill(0);
+            } else if self.line_hires[r] && !wide {
                 // A hi-res line of the other field in a frame without one: its main screen.
-                for (o, pair) in out.iter_mut().zip(src.chunks_exact(2)) {
-                    *o = pair[1];
+                for x in 0..WIDTH {
+                    row[x] = row[2 * x + 1];
                 }
-            } else {
-                for (pair, &d) in out.chunks_exact_mut(2).zip(&src[..WIDTH]) {
-                    pair.fill(d);
+            } else if !self.line_hires[r] && wide {
+                for x in (0..WIDTH).rev() {
+                    (row[2 * x], row[2 * x + 1]) = (row[x], row[x]);
                 }
             }
         }
+        std::mem::swap(&mut self.lines, &mut self.frame);
         self.frame_width = width;
         self.frame_height = height;
     }
 
     /// Put the lines of the other field of an interlaced frame, up to line `vblank`, into the
     /// lines drawn as the picture of the frame before shows them: its lines of that field, or
-    /// if it was not interlaced, its lines themselves. The buffer's own rows of the field held
-    /// after a frame that was not interlaced its rows 2v + 1, its picture squashed into half
-    /// its height, and after one that ended its picture at an earlier line, lines of frames
-    /// long gone.
+    /// if it was not interlaced, its lines themselves. The rows of the field in the buffer of
+    /// the lines are of the picture before that one.
     fn take_other_field(&mut self, vblank: u16) {
         let (width, interlaced) = (self.frame_width, self.frame_height == MAX_ROWS);
         let other = usize::from(!self.field);
         for v in 1..usize::from(vblank) {
             let row = 2 * v + other;
             let from = if interlaced { row } else { v };
-            self.lines[row * LINE_STRIDE..][..width].copy_from_slice(&self.frame[from * width..][..width]);
+            self.lines[row * LINE_STRIDE..][..width].copy_from_slice(&self.frame[from * LINE_STRIDE..][..width]);
             self.line_hires[row] = width == LINE_STRIDE;
         }
     }
@@ -1530,7 +1541,8 @@ mod tests {
         p.finish_frame(225);
         let (picture, width, height) = p.picture();
         assert_eq!((width, height), (256, 480));
-        assert_eq!((picture[21 * 256], picture[20 * 256]), (0x7FFF, 0), "line 10 of the odd field is row 21");
+        let row = |r: usize| picture[r * LINE_STRIDE];
+        assert_eq!((row(21), row(20)), (0x7FFF, 0), "line 10 of the odd field is row 21");
     }
 
     /// The other field of an interlaced frame is the frame before as it showed: the lines of a
@@ -1543,10 +1555,7 @@ mod tests {
             p.cgram[0] = colour;
             p.render_line(v);
         };
-        let rows = |p: &Ppu, rows: [usize; 3]| {
-            let (picture, width, _) = p.picture();
-            rows.map(|r| picture[r * width])
-        };
+        let rows = |p: &Ppu, rows: [usize; 3]| rows.map(|r| p.picture().0[r * LINE_STRIDE]);
         p.frame_start(false, false);
         draw(&mut p, 10, 0x001F);
         draw(&mut p, 11, 0x03E0);
@@ -1561,6 +1570,25 @@ mod tests {
         draw(&mut p, 11, 0x0002);
         p.finish_frame(225);
         assert_eq!(rows(&p, [20, 21, 23]), [0x0001, 0x7C00, 0x7FFF]);
+    }
+
+    /// A hi-res line of the other field, in an interlaced frame without one, shows its main
+    /// screen: BG1's dots, not the sub screen's backdrop between them.
+    #[test]
+    fn the_other_field_s_hi_res_lines_show_their_main_screen() {
+        let mut p = striped();
+        (p.r.setini, p.cgram[0]) = (0x08, 0x7C00);
+        p.frame_start(true, true);
+        p.render_line(5);
+        p.finish_frame(225);
+        assert_eq!(p.picture().0[11 * LINE_STRIDE..][..4], [0x7C00, 1, 0x7C00, 2]);
+        p.r.setini = 0;
+        p.frame_start(true, false);
+        p.render_line(5);
+        p.finish_frame(225);
+        let (picture, width, _) = p.picture();
+        assert_eq!(width, WIDTH);
+        assert_eq!(picture[11 * LINE_STRIDE..][..4], [1, 2, 3, 4]);
     }
 
     /// BG1 in mode 1, tilemap at $1000 of tile 1, whose dot x is colour x + 1 (CGRAM 1-8

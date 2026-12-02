@@ -131,7 +131,8 @@ pub struct Ppu {
     pub frame_hires: bool,
     pub interlace_frame: bool,
     pub field: bool,
-    /// The last frame's picture ([`Ppu::picture`]) and its size.
+    /// The last frame's picture ([`Ppu::picture`]), in rows of 512 as its lines were drawn,
+    /// and its size. As a frame ends, the buffer of its lines and this one change places.
     #[serde(with = "words")]
     pub frame: Box<[u16]>,
     pub frame_width: usize,

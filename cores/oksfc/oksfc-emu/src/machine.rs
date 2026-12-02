@@ -7,6 +7,7 @@ use ok_api::{Machine, Picture, Pressed, Video};
 use oksfc_core::cart::Cartridge;
 use oksfc_core::clock::DSP_RATE;
 use oksfc_core::io::buttons;
+use oksfc_core::ppu::render::LINE_STRIDE;
 use oksfc_core::ppu::{HEIGHT, WIDTH};
 
 use crate::movie::{self, FrameInput};
@@ -150,7 +151,7 @@ impl Machine for Emulator {
 
     fn picture(&self) -> Picture<'_> {
         let (pixels, width, height) = self.snes.bus.ppu.picture();
-        Picture::packed(pixels, width as u32, height as u32)
+        Picture { pixels, width: width as u32, height: height as u32, stride: LINE_STRIDE as u32 }
     }
 
     fn take_audio(&mut self) -> Vec<f32> {

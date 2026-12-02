@@ -2758,7 +2758,7 @@ mod tests {
         };
         // The lines drawn so far, and the picture once the frame is done.
         let drawn = |bus: &SysBus, v: usize| bus.ppu.lines[v * 512];
-        let first = |bus: &SysBus, v: usize| bus.ppu.picture().0[v * 256];
+        let first = |bus: &SysBus, v: usize| bus.ppu.picture().0[v * crate::ppu::render::LINE_STRIDE];
         bus.write(0x2100, 0x0F);
         backdrop(&mut bus, 0x001F);
         idle_until(&mut bus, |b| b.v == 60 && b.hcycle() > HDMA_AT + 8);
