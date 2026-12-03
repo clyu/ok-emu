@@ -76,6 +76,16 @@ struct Compiled {
     incoming: Vec<usize>,
 }
 
+/// An instruction after the first of a compiled block of code in ROM: the block's key, the
+/// entry it was compiled at, and the offset in its code where the code of the instruction
+/// starts, which runs the block from the instruction on.
+#[derive(Debug, Clone, Copy)]
+struct Within {
+    block: BlockKey,
+    entry: usize,
+    start: usize,
+}
+
 /// What the dispatcher does at a block's key.
 #[derive(Debug)]
 enum Entry {
@@ -215,6 +225,9 @@ pub struct X64Jit {
     recent: Box<[Recent; RECENT]>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
+    /// The instructions inside compiled blocks of code in ROM, by their keys: what the
+    /// dispatcher finds at one is the rest of its block's code ([`X64Jit::compile`]).
+    within: KeyMap<Within>,
     /// The times the code of each block in RAM changed.
     recompiles: KeyMap<u32>,
     ctx: Box<JitCtx>,
@@ -267,6 +280,7 @@ impl X64Jit {
             blocks: KeyMap::default(),
             recent: Box::new([Recent::default(); RECENT]),
             unlinked: KeyMap::default(),
+            within: KeyMap::default(),
             recompiles: KeyMap::default(),
             ctx: Box::default(),
             speeds,
@@ -299,6 +313,7 @@ impl X64Jit {
         self.blocks.clear();
         self.recent.fill(Recent::default());
         self.unlinked.clear();
+        self.within.clear();
         self.recompiles.clear();
         self.hblank_declined.clear();
         self.hblank_found = None;
@@ -492,6 +507,21 @@ impl X64Jit {
         if let Some(l) = poll_loop(&block).filter(taken) {
             return Entry::Poll(l, pages, block.check);
         }
+        // A run that stops inside a block (at the deadline, or at an access left to the
+        // interpreter) goes on in the rest of the block's code, rather than in code of its
+        // own: blocks of their own for such keys were 55-75% of the blocks that games
+        // compiled and 65-85% of the code, more for the host's caches to hold. They are looked
+        // for here, after polling loops, which may start inside a block too. The block must
+        // still be the one compiled then, from pages that still show its code; the code in RAM
+        // compares its bytes at the block's start, so it has no such entries.
+        if let Some(w) = self.within.get(&key)
+            && let Some(Entry::Compiled(b)) = self.blocks.get(&w.block)
+            && b.entry == w.entry
+            && fresh(&bus.arena, &b.pages)
+        {
+            let (entry, len) = (b.entry + w.start, b.len - w.start);
+            return Entry::Compiled(Compiled { entry, len, pages, incoming: Vec::new() });
+        }
         let processor = Processor::Cpu { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize };
         let env = Env { processor, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
@@ -516,12 +546,13 @@ impl X64Jit {
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
-        Entry::Compiled(Compiled {
-            entry: self.code.rx_base() + offset,
-            len: self.emitted.code.len(),
-            pages,
-            incoming: Vec::new(),
-        })
+        let entry = self.code.rx_base() + offset;
+        if block.check.is_none() {
+            for (insn, &start) in block.insns.iter().zip(&self.emitted.starts).skip(1) {
+                self.within.insert(BlockKey { pc: insn.pc, ..key }, Within { block: key, entry, start });
+            }
+        }
+        Entry::Compiled(Compiled { entry, len: self.emitted.code.len(), pages, incoming: Vec::new() })
     }
 
     /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block

@@ -1447,3 +1447,57 @@ fn code_in_a_window_of_the_spc7110_follows_its_bank() {
         }
     }
 }
+
+/// A loop in ROM whose block reads a register in its middle, which leaves the read to the
+/// interpreter: the run goes on after it in the block's own code.
+fn read_inside_a_block_program() -> Cartridge {
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit registers.
+    c.op(&[0x78, 0x18, 0xFB]);
+    let main = c.here();
+    // INC $10 / LDA $4214 / INC $11 / INC $12 / BRA main
+    c.op(&[0xE6, 0x10, 0xAD, 0x14, 0x42, 0xE6, 0x11, 0xE6, 0x12]);
+    c.branch(0x80, main);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT INSIDE     ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = read_inside_a_block_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..4 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    assert!(jit.stats().interpreted > 1000, "{:?}", jit.stats());
+    let host = |pc: u32| jit.block_info(&jitted, pc).and_then(|b| b.host).expect("compiled");
+    let (block, after_read) = (host(0x00_8003), host(0x00_8008));
+    let span = |h: &oksfc_jit::HostCode| (h.addr, h.addr + h.bytes.len() as u64);
+    let ((start, end), (rest, rest_end)) = (span(&block), span(&after_read));
+    assert!(
+        start < rest && rest_end == end,
+        "the code after the read, at {rest:X}-{rest_end:X}, is not the end of its block's, at {start:X}-{end:X}"
+    );
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..2 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
