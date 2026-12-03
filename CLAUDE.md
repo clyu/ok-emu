@@ -7,8 +7,8 @@ and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with c
 without enhancement chips or with the SA-1, the Super FX, the DSP-1, the SPC7110 or the S-DD1,
 has a cycle-exact 65816 interpreter plus an x86-64 JIT with host-mapped fastmem for native-mode
 code in ROM and WRAM, the S-SMP kept in step with it cycle by cycle, the SA-1's 65816
-interpreted and the Super FX's GSU compiled from its code cache (with the JIT) as they catch up
-with it, the DSP-1's µPD77C25 running its firmware
+and the Super FX's GSU compiled (with the JIT: the SA-1's code in ROM, I-RAM and BW-RAM, the
+GSU's from its code cache) as they catch up with it, the DSP-1's µPD77C25 running its firmware
 as it catches up with it, the S-DD1 unpacking what DMA reads from ROM, a PPU that draws a line at
 a time, or up to a register write in its middle (BG modes 0-7 with hi-res and interlace,
 sprites, windows, colour math and mosaic), the S-DSP making a sample at a time, and the same

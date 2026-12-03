@@ -25,6 +25,13 @@
 //! bytes of a block in WRAM with those it was compiled from whenever it enters it, and a store
 //! ends such a block (it may have changed what follows), so that the code after it is compared
 //! again first.
+//!
+//! # The SA-1's code
+//!
+//! The SA-1's blocks are made alike, of its code in ROM, or in I-RAM and BW-RAM, its RAM
+//! ([`decode_sa1_block`]); an instruction whose operand is one of the chip's registers is left
+//! to the interpreter, which runs it anyway, and so is one that wraps in its bank, after which
+//! the interpreter looks for a polling loop as after a jump back.
 
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Region};
@@ -410,6 +417,44 @@ fn stores(kind: Kind) -> bool {
 /// `code(addr)` gives their bytes (`None` where there is no code to compile), all in ROM or
 /// all in RAM.
 pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
+    decode(key, code, |_| true)
+}
+
+/// The block of the SA-1's code at `key`, whose bytes `code(addr)` gives as
+/// [`decode_block`]'s: its instructions up to one whose operand is one of the chip's
+/// registers, at $2200-$23FF of the banks that have them ([`register_operand`]), or one whose
+/// next instruction is back at the start of its bank.
+pub fn decode_sa1_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
+    decode(key, code, |i| !register_operand(i) && i.next_pc() > i.pc)
+}
+
+/// The instruction `i` reads or writes the SA-1's registers at an absolute address: $2200-$23FF
+/// of the data bank (which programs keep in banks $00-$3F and $80-$BF), or of a bank with them.
+pub fn register_operand(i: &Insn) -> bool {
+    let operand = i.operand();
+    let register = |a: u32| (0x2200..0x2400).contains(&(a & 0xFFFF));
+    let mode = match i.kind {
+        Kind::Alu(_, Operand::Mem(m))
+        | Kind::Ldx(Operand::Mem(m))
+        | Kind::Ldy(Operand::Mem(m))
+        | Kind::Cpx(Operand::Mem(m))
+        | Kind::Cpy(Operand::Mem(m))
+        | Kind::Bit(Operand::Mem(m))
+        | Kind::Stx(m)
+        | Kind::Sty(m)
+        | Kind::Stz(m)
+        | Kind::Rmw(_, Some(m)) => m,
+        _ => return false,
+    };
+    match mode {
+        Mode::Abs | Mode::AbsX | Mode::AbsY => register(operand),
+        Mode::Long | Mode::LongX => operand & 0x40_0000 == 0 && register(operand),
+        _ => false,
+    }
+}
+
+/// [`decode_block`], ending the block before an instruction that `takes` does not take.
+fn decode(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>, takes: impl Fn(&Insn) -> bool) -> Block {
     let (mut pc, mut m8, mut x8) = (key.pc, key.m8, key.x8);
     let ram = code(pc).is_some_and(|b| b.ram);
     let byte = |a: u32| code(a).filter(|b| b.ram == ram).map(|b| b.value);
@@ -424,6 +469,9 @@ pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Bl
         let in_code = (1..u32::from(d.len)).all(|i| (pc & 0xFFFF) + i <= 0xFFFF && byte(pc + i).is_some());
         let Some(kind) = classify(&d).filter(|_| in_code) else { break BlockEnd::Interpret(pc) };
         let insn = Insn { pc, d, kind };
+        if !takes(&insn) {
+            break BlockEnd::Interpret(pc);
+        }
         insns.push(insn);
         pc = insn.next_pc();
         // In RAM, the bytes that compiled code compares follow each other in the bank.

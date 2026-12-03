@@ -92,6 +92,13 @@ impl ok_api::Work for Work {
             ("fastmem_faults", j.fastmem_faults),
             ("self_modified", j.self_modified),
             ("flushes", j.flushes),
+            ("sa1_blocks_compiled", j.sa1.blocks_compiled),
+            ("sa1_code_bytes", j.sa1.code_bytes),
+            ("sa1_runs", j.sa1.runs),
+            ("sa1_links", j.sa1.links),
+            ("sa1_self_modified", j.sa1.self_modified),
+            ("sa1_flushes", j.sa1.flushes),
+            ("sa1_remaps", j.sa1.remaps),
         ]);
         fields
     }
@@ -112,6 +119,14 @@ impl ok_api::Work for Work {
                 n(j.interpreted),
                 n(j.skipped)
             );
+            if j.sa1.runs > 0 {
+                let _ = writeln!(
+                    out,
+                    "  SA-1 JIT: {} entries into compiled code, {} layouts of its space worked out",
+                    n(j.sa1.runs),
+                    n(j.sa1.remaps)
+                );
+            }
         }
         if counters::ENABLED {
             self.ppu_counts(&mut out, frames);
@@ -130,6 +145,15 @@ impl ok_api::Work for Work {
                  fastmem faults, {} flushes of compiled code",
                 j.blocks_compiled, j.code_bytes, j.self_modified, j.fastmem_faults, j.flushes
             );
+            if j.sa1.runs > 0 {
+                let s = &j.sa1;
+                let _ = writeln!(
+                    out,
+                    "SA-1      : {} blocks compiled ({} bytes), {} dropped as the program changed their code in \
+                     I-RAM or BW-RAM, {} flushes of compiled code",
+                    s.blocks_compiled, s.code_bytes, s.self_modified, s.flushes
+                );
+            }
         }
         out
     }

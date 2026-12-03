@@ -171,6 +171,14 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
                 g.blocks_compiled, g.code_bytes, g.runs, g.entries_failed, g.declined, g.links, g.flushes
             );
         }
+        let a = s.sa1;
+        if a.runs > 0 {
+            println!(
+                "sa1 jit   : blocks_compiled: {}, code_bytes: {}, runs: {}, links: {}, self_modified: {}, flushes: {}, \
+                 remaps: {}",
+                a.blocks_compiled, a.code_bytes, a.runs, a.links, a.self_modified, a.flushes, a.remaps
+            );
+        }
     }
     Ok(())
 }

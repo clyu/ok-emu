@@ -1,7 +1,9 @@
 //! 65816 → x86-64 JIT compiler for OK-SFC: runs the S-CPU's code in compiled blocks between the
 //! console's events, and leaves the rest to the core's cycle-exact interpreter, so that both
 //! engines produce the same results. [`frontend`] says what is compiled. The Super FX's GSU has
-//! a compiler of its own ([`gsu`]), which the JIT gives the chip as it runs the S-CPU.
+//! a compiler of its own ([`gsu`]), which the JIT gives the chip as it runs the S-CPU; the
+//! SA-1's 65816 has its own code cache and engine, which compiles its code as the S-CPU's is
+//! ([`oksfc_core::sa1::Sa1Engine`]).
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the
 //! interpreter.
@@ -59,6 +61,39 @@ pub struct JitStats {
     pub flushes: u64,
     /// The GSU's compiled code ([`gsu`]).
     pub gsu: GsuStats,
+    /// The SA-1's compiled code.
+    pub sa1: Sa1Stats,
+}
+
+/// Counts of the SA-1's compiled code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sa1Stats {
+    pub blocks_compiled: u64,
+    pub code_bytes: u64,
+    /// Entries into compiled code.
+    pub runs: u64,
+    pub links: u64,
+    /// Blocks in I-RAM or BW-RAM dropped as their code changed.
+    pub self_modified: u64,
+    pub flushes: u64,
+    /// The times the SA-1's pages were worked out anew, as its layout changed.
+    pub remaps: u64,
+}
+
+impl std::ops::Sub for Sa1Stats {
+    type Output = Self;
+
+    fn sub(self, o: Self) -> Self {
+        Self {
+            blocks_compiled: self.blocks_compiled - o.blocks_compiled,
+            code_bytes: self.code_bytes - o.code_bytes,
+            runs: self.runs - o.runs,
+            links: self.links - o.links,
+            self_modified: self.self_modified - o.self_modified,
+            flushes: self.flushes - o.flushes,
+            remaps: self.remaps - o.remaps,
+        }
+    }
 }
 
 /// Counts of the GSU's compiled code.
@@ -108,6 +143,7 @@ impl std::ops::Sub for JitStats {
             self_modified: self.self_modified - o.self_modified,
             flushes: self.flushes - o.flushes,
             gsu: self.gsu - o.gsu,
+            sa1: self.sa1 - o.sa1,
         }
     }
 }

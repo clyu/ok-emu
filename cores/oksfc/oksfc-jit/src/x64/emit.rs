@@ -19,20 +19,24 @@
 //! the context. A result of 8 bits sets edi to itself shifted left by 8, one of 16 bits to
 //! itself, so that bit 15 is N either way; bit 16 holds an N that Z does not follow (BIT).
 //!
-//! Every access of guest memory is a 5-byte instruction at `[r15 + rcx]` (a site) with a
-//! thunk in the block's cold code: a site whose page is not mapped faults, the fault handler
-//! patches it into a jump to the thunk, and the thunk does the access if the page's attributes
-//! allow it, or leaves the instruction to the interpreter. An instruction changes guest state
-//! only after its last access that may fail, so that leaving it undone needs nothing but the
-//! clock as it started, which it keeps in the context. Its cycles are those the interpreter's
-//! would take, cycle by cycle.
+//! Every access of the S-CPU to guest memory is a 5-byte instruction at `[r15 + rcx]` (a site)
+//! with a thunk in the block's cold code: a site whose page is not mapped faults, the fault
+//! handler patches it into a jump to the thunk, and the thunk does the access if the page's
+//! attributes allow it, or leaves the instruction to the interpreter. The SA-1's code finds
+//! the page of each access among its pages, at r15 ([`crate::ctx::Sa1Page`]), and leaves the
+//! instruction to the interpreter where the page is not memory. An instruction changes guest
+//! state only after its last access that may fail, so that leaving it undone needs nothing
+//! but the clock as it started, which it keeps in the context. Its cycles are those the
+//! interpreter's would take, cycle by cycle: for the SA-1, cycles of 2 master cycles, or 4
+//! for an access of BW-RAM.
 
-use dynasmrt::x64::X64Relocation;
+use dynasmrt::x64::{Rq, X64Relocation};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
 use oksfc_core::bus::speed;
+use oksfc_core::sa1;
 
-use crate::ctx::{ExitReason, off};
+use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, off};
 use crate::frontend::{Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Rmw, StackReg, Transfer};
 
 type Asm = VecAssembler<X64Relocation>;
@@ -43,28 +47,45 @@ macro_rules! asm {
     };
 }
 
-/// Master cycles of a cycle without an access, and the most an access of compiled code takes.
+/// Master cycles of a cycle of the S-CPU without an access, and the most an access of its
+/// compiled code takes.
 const IDLE: u32 = 6;
 const MEMORY: u32 = 8;
+
+/// The SA-1's: master cycles of a cycle without an access, the most an access takes, and
+/// log2 of its pages' size.
+const SA1_IDLE: u32 = sa1::CYCLE as u32;
+const SA1_MEMORY: u32 = sa1::BWRAM_CYCLE as u32;
+const SA1_PAGE_BITS: u32 = sa1::PAGE_SIZE.trailing_zeros();
 
 /// Host addresses baked into generated code.
 #[derive(Debug, Clone, Copy)]
 pub struct Env {
-    /// The arena's page attributes.
-    pub attrs: usize,
-    /// Master cycles of an access by 32 KiB of the address space (with MEMSEL set).
-    pub speeds: usize,
+    pub processor: Processor,
     /// The exit routine.
     pub exit: usize,
 }
 
-/// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), and
-/// its exits that can jump to the block they go on in.
+/// The processor whose code is compiled.
+#[derive(Debug, Clone, Copy)]
+pub enum Processor {
+    /// The S-CPU, with the arena's page attributes at `attrs` and the master cycles of an
+    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`.
+    Cpu { attrs: usize, speeds: usize },
+    /// The SA-1.
+    Sa1,
+}
+
+/// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), its
+/// exits that can jump to the block they go on in, and where the code of each instruction
+/// starts (offsets in the code, in the block's order): there, the code of a block without
+/// [`Block::check`] runs the block from that instruction on.
 #[derive(Debug, Default)]
 pub struct Emitted {
     pub code: Vec<u8>,
     pub sites: Vec<(usize, usize)>,
     pub links: Vec<Link>,
+    pub starts: Vec<usize>,
 }
 
 /// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the
@@ -105,6 +126,14 @@ impl Access {
             Access::Write8 | Access::Write16 => ATTR_WRITE,
         }
     }
+
+    /// Bytes accessed.
+    fn width(self) -> u32 {
+        match self {
+            Access::Read8 | Access::Write8 => 1,
+            Access::Read16 | Access::Write16 => 2,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +164,8 @@ struct Em<'a> {
     /// Sites: their offset and the index of their thunk in `cold`.
     sites: Vec<(usize, usize)>,
     links: Vec<Link>,
+    /// Where the code of each instruction starts.
+    starts: Vec<usize>,
     /// Static master cycles of the instruction being emitted, not yet added to the clock.
     statics: u32,
     /// The most master cycles that the code emitted so far for the instruction adds to the
@@ -159,6 +190,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         cold: Vec::new(),
         sites: Vec::new(),
         links: Vec::new(),
+        starts: Vec::new(),
         statics: 0,
         most: 0,
         exit: None,
@@ -169,6 +201,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         em.check_code(block.key.pc, bytes);
     }
     for insn in &block.insns {
+        em.starts.push(em.ops.offset().0);
         em.insn(insn);
     }
     match block.end {
@@ -181,6 +214,26 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
 
 impl Em<'_> {
     // ------------------------------------------------------------------ plumbing
+
+    fn sa1(&self) -> bool {
+        matches!(self.env.processor, Processor::Sa1)
+    }
+
+    /// Master cycles of a cycle without an access.
+    fn idle_cycles(&self) -> u32 {
+        if self.sa1() { SA1_IDLE } else { IDLE }
+    }
+
+    /// The offsets in a page of the processor's memory: an access of several bytes in one page
+    /// is one access of the host.
+    fn page_mask(&self) -> u32 {
+        if self.sa1() { sa1::PAGE_SIZE as u32 - 1 } else { 0xFFF }
+    }
+
+    /// Master cycles of the fetch of a byte of code at `addr`.
+    fn fetch_cycles(&self, addr: u32) -> u32 {
+        if self.sa1() { sa1::access_cycles(addr) as u32 } else { speed(addr, self.memsel) as u32 }
+    }
 
     fn wa(&self) -> u32 {
         if self.m8 { 1 } else { 2 }
@@ -233,52 +286,82 @@ impl Em<'_> {
         let modified = self.ops.new_dynamic_label();
         self.cold.push(Cold::Modified { label: modified, pc });
         let mut at = 0;
+        // The SA-1's: the page whose memory rdx has.
+        let mut page = None;
         while at < bytes.len() {
             let addr = (pc + at as u32) as i32;
-            let rest = &bytes[at..];
-            if let Some(eight) = rest.first_chunk::<8>() {
-                asm!(self.ops
-                    ; mov r11, QWORD u64::from_le_bytes(*eight) as i64
-                    ; cmp QWORD [r15 + addr], r11
-                );
-                at += 8;
-            } else if let Some(four) = rest.first_chunk::<4>() {
-                asm!(self.ops ; cmp DWORD [r15 + addr], u32::from_le_bytes(*four) as i32);
-                at += 4;
-            } else if let Some(two) = rest.first_chunk::<2>() {
-                asm!(self.ops ; cmp WORD [r15 + addr], u16::from_le_bytes(*two) as i16);
-                at += 2;
-            } else {
-                asm!(self.ops ; cmp BYTE [r15 + addr], rest[0] as i8);
-                at += 1;
+            let mut rest = &bytes[at..];
+            if self.sa1() {
+                // The bytes of the page, which may be elsewhere in the host than they were.
+                let p = addr as u32 >> SA1_PAGE_BITS;
+                if page != Some(p) {
+                    let entry = (p << SA1_PAGE_SHIFT) as i32 + off::PAGE_READ;
+                    asm!(self.ops
+                        ; mov rdx, QWORD [r15 + entry]
+                        ; test rdx, rdx
+                        ; jz =>modified
+                    );
+                    page = Some(p);
+                }
+                let in_page = sa1::PAGE_SIZE - addr as usize % sa1::PAGE_SIZE;
+                rest = &rest[..rest.len().min(in_page)];
+                at += self.compare_code(modified, addr, rest, true);
+                continue;
             }
-            asm!(self.ops ; jne =>modified);
+            at += self.compare_code(modified, addr, rest, false);
         }
+    }
+
+    /// Compare the first of `rest`, the bytes of code at `addr`, with those in memory, at `rdx`
+    /// plus the address with `paged` or else in the fastmem arena, leaving to `modified` if
+    /// they differ: as many as one access compares, which it returns.
+    fn compare_code(&mut self, modified: DynamicLabel, addr: i32, rest: &[u8], paged: bool) -> usize {
+        let base = if paged { Rq::RDX } else { Rq::R15 };
+        let at = if let Some(eight) = rest.first_chunk::<8>() {
+            asm!(self.ops
+                ; mov r11, QWORD u64::from_le_bytes(*eight) as i64
+                ; cmp QWORD [Rq(base) + addr], r11
+            );
+            8
+        } else if let Some(four) = rest.first_chunk::<4>() {
+            asm!(self.ops ; cmp DWORD [Rq(base) + addr], u32::from_le_bytes(*four) as i32);
+            4
+        } else if let Some(two) = rest.first_chunk::<2>() {
+            asm!(self.ops ; cmp WORD [Rq(base) + addr], u16::from_le_bytes(*two) as i16);
+            2
+        } else {
+            asm!(self.ops ; cmp BYTE [Rq(base) + addr], rest[0] as i8);
+            1
+        };
+        asm!(self.ops ; jne =>modified);
+        at
     }
 
     /// Add a cycle without an access.
     fn idle(&mut self) {
-        self.statics += IDLE;
+        self.statics += self.idle_cycles();
     }
 
     /// The penalty of the direct page modes when D's low byte is not zero.
     fn direct_penalty(&mut self) {
+        let idle = self.idle_cycles();
         asm!(self.ops
             ; test DWORD [r14 + off::D], 0xFF
             ; jz >no
-            ; add r13, IDLE as i32
+            ; add r13, idle as i32
             ; no:
         );
-        self.most += IDLE;
+        self.most += idle;
     }
 
-    /// Add the cycles of `n` accesses to the page of the address in ecx (clobbers edx, r10).
-    fn data_cost(&mut self, n: u32) {
+    /// Add the cycles of `n` accesses of the S-CPU to the page of the address in ecx (clobbers
+    /// edx, r10).
+    fn data_cost(&mut self, n: u32, speeds: usize) {
         if self.memsel {
             asm!(self.ops
                 ; mov edx, ecx
                 ; shr edx, 15
-                ; mov r10, QWORD self.env.speeds as i64
+                ; mov r10, QWORD speeds as i64
                 ; movzx edx, BYTE [r10 + rdx]
             );
             for _ in 0..n {
@@ -287,6 +370,17 @@ impl Em<'_> {
             self.most += MEMORY * n;
         } else {
             self.statics += MEMORY * n;
+        }
+    }
+
+    /// The access `access` at ecx, with eax the value, and its cycles (clobbers edx, r10).
+    fn access(&mut self, access: Access) {
+        match self.env.processor {
+            Processor::Cpu { speeds, .. } => {
+                self.site(access);
+                self.data_cost(access.width(), speeds);
+            }
+            Processor::Sa1 => self.sa1_access(access),
         }
     }
 
@@ -302,14 +396,41 @@ impl Em<'_> {
         self.cold.push(Cold::Thunk { label, back, access, exit, site });
     }
 
+    /// The SA-1's access `access` at ecx, with eax the value, in the memory of its page, which
+    /// leaves the instruction to the interpreter if it has none; the cycles of the page's
+    /// accesses (clobbers rdx, r10).
+    fn sa1_access(&mut self, access: Access) {
+        let exit = self.insn_exit();
+        let field = if access.attr() == ATTR_READ { off::PAGE_READ } else { off::PAGE_WRITE };
+        asm!(self.ops
+            ; mov r10d, ecx
+            ; shr r10d, SA1_PAGE_BITS as i8
+            ; shl r10d, SA1_PAGE_SHIFT as i8
+            ; mov rdx, QWORD [r15 + r10 + field]
+            ; test rdx, rdx
+            ; jz =>exit
+        );
+        match access {
+            Access::Read8 => asm!(self.ops ; movzx eax, BYTE [rdx + rcx]),
+            Access::Read16 => asm!(self.ops ; movzx eax, WORD [rdx + rcx]),
+            Access::Write8 => asm!(self.ops ; mov BYTE [rdx + rcx], al),
+            Access::Write16 => asm!(self.ops ; mov WORD [rdx + rcx], ax),
+        }
+        for _ in 0..access.width() {
+            asm!(self.ops ; add r13, QWORD [r15 + r10 + off::PAGE_CYCLES]);
+        }
+        self.most += SA1_MEMORY * access.width();
+    }
+
     /// Leave the instruction to the interpreter if `w` bytes at ecx cross a page.
     fn page_check(&mut self, w: u32) {
         if w == 2 {
             let exit = self.insn_exit();
+            let mask = self.page_mask() as i32;
             asm!(self.ops
                 ; mov edx, ecx
-                ; and edx, 0xFFF
-                ; cmp edx, 0xFFF
+                ; and edx, mask
+                ; cmp edx, mask
                 ; je =>exit
             );
         }
@@ -318,8 +439,7 @@ impl Em<'_> {
     /// Read `w` bytes at ecx into eax.
     fn read(&mut self, w: u32) {
         self.page_check(w);
-        self.site(if w == 1 { Access::Read8 } else { Access::Read16 });
-        self.data_cost(w);
+        self.access(if w == 1 { Access::Read8 } else { Access::Read16 });
         // The last byte read: the high one.
         if w == 1 {
             asm!(self.ops ; mov BYTE [r14 + off::MDR], al);
@@ -333,8 +453,7 @@ impl Em<'_> {
     /// first, whose last byte is the low one.
     fn write(&mut self, w: u32, high_first: bool) {
         self.page_check(w);
-        self.site(if w == 1 { Access::Write8 } else { Access::Write16 });
-        self.data_cost(w);
+        self.access(if w == 1 { Access::Write8 } else { Access::Write16 });
         if w == 1 || high_first {
             asm!(self.ops ; mov BYTE [r14 + off::MDR], al);
         } else {
@@ -510,14 +629,15 @@ impl Em<'_> {
         if usage != Use::Read || !self.x8 {
             self.idle();
         } else {
+            let idle = self.idle_cycles();
             asm!(self.ops
                 ; xor edx, ecx
                 ; test edx, 0xFF_FF00u32 as i32
                 ; jz >same
-                ; add r13, IDLE as i32
+                ; add r13, idle as i32
                 ; same:
             );
-            self.most += IDLE;
+            self.most += idle;
         }
     }
 
@@ -554,13 +674,14 @@ impl Em<'_> {
             ; cmp rax, QWORD [r14 + off::DEADLINE]
             ; jae =>budget
         );
-        if may_leave(insn.kind) {
+        // The SA-1's jumps may stop before themselves ([`Self::jump_back`]).
+        if may_leave(insn.kind) || self.sa1() && is_jump(insn.kind) {
             asm!(self.ops ; mov QWORD [r14 + off::INSN_CLOCK], r13);
         }
         // The instruction's bytes, fetched first, each at its address's speed.
         for i in 0..u32::from(insn.d.len) {
             let addr = insn.pc & 0xFF_0000 | (insn.pc + i) & 0xFFFF;
-            self.statics += speed(addr, self.memsel) as u32;
+            self.statics += self.fetch_cycles(addr);
         }
         self.mdr = Some(insn.d.bytes[usize::from(insn.d.len) - 1]);
         match insn.kind {
@@ -647,15 +768,24 @@ impl Em<'_> {
             Kind::Brl => {
                 self.idle();
                 let target = insn.pc & 0xFF_0000 | (insn.next_pc() + insn.operand()) & 0xFFFF;
+                if self.jump_back(insn, target) {
+                    self.count_back();
+                }
                 self.end_insn();
                 self.exit_to(target);
             }
             Kind::Jmp => {
                 let target = insn.pc & 0xFF_0000 | insn.operand();
+                if self.jump_back(insn, target) {
+                    self.count_back();
+                }
                 self.end_insn();
                 self.exit_to(target);
             }
             Kind::Jml => {
+                if self.jump_back(insn, insn.operand()) {
+                    self.count_back();
+                }
                 self.end_insn();
                 self.exit_to(insn.operand());
             }
@@ -663,10 +793,7 @@ impl Em<'_> {
             Kind::Rts | Kind::Rtl => self.ret(insn),
             Kind::Nop => self.idle(),
         }
-        if !matches!(
-            insn.kind,
-            Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl
-        ) {
+        if !is_jump(insn.kind) {
             self.end_insn();
         }
         debug_assert_eq!(self.statics, 0, "the static cycles are all added to the clock");
@@ -1072,29 +1199,65 @@ impl Em<'_> {
         if cond != Cond::Always {
             self.exit_to(insn.next_pc());
         }
+        asm!(self.ops ; =>taken);
+        if self.jump_back(insn, target) {
+            self.count_back();
+        }
         // A cycle more to take it.
-        asm!(self.ops ; =>taken ; add r13, IDLE as i32);
-        self.most += IDLE;
+        let idle = self.idle_cycles();
+        asm!(self.ops ; add r13, idle as i32);
+        self.most += idle;
         self.exit_to(target);
+    }
+
+    /// For the SA-1, before its jump `insn` to `target` (24 bits) takes effect: if it jumps
+    /// back, to an address no later than its own, after which the interpreter looks for a
+    /// polling loop ([`oksfc_core::sa1::Sa1Engine`]), leave it to the interpreter if it goes
+    /// to the head of the polling loop found ([`off::HEAD`]), or if the jumps back to let go
+    /// by have run out ([`off::RETRY`]); else it is one more of them, which
+    /// [`Self::count_back`] counts. Whether it jumps back.
+    fn jump_back(&mut self, insn: &Insn, target: u32) -> bool {
+        if !self.sa1() || target > insn.pc {
+            return false;
+        }
+        let exit = self.insn_exit();
+        asm!(self.ops
+            ; cmp DWORD [r14 + off::HEAD], target as i32
+            ; je =>exit
+            ; cmp DWORD [r14 + off::RETRY], 0
+            ; je =>exit
+        );
+        true
+    }
+
+    /// Count a jump back let go by ([`Self::jump_back`]), once nothing can leave the
+    /// instruction to the interpreter any more.
+    fn count_back(&mut self) {
+        asm!(self.ops ; dec DWORD [r14 + off::RETRY]);
     }
 
     /// JSR and JSL: the return address (and for JSL the bank) on the stack, then the jump.
     fn call(&mut self, insn: &Insn) {
+        let target = if matches!(insn.kind, Kind::Jsr) { insn.pc & 0xFF_0000 | insn.operand() } else { insn.operand() };
+        let back = self.jump_back(insn, target);
         self.idle();
         let ret = insn.next_pc().wrapping_sub(1) & 0xFFFF;
         if matches!(insn.kind, Kind::Jsr) {
             asm!(self.ops ; mov eax, ret as i32);
             self.push_value(2);
-            let target = insn.pc & 0xFF_0000 | insn.operand() & 0xFFFF;
+            if back {
+                self.count_back();
+            }
             self.end_insn();
             self.exit_to(target);
             return;
         }
         // Three bytes below S, in one page: the bank, then the return address.
         let exit = self.insn_exit();
+        let mask = self.page_mask() as i32;
         asm!(self.ops
             ; mov edx, esi
-            ; and edx, 0xFFF
+            ; and edx, mask
             ; cmp edx, 2
             ; jb =>exit
             ; mov ecx, esi
@@ -1107,8 +1270,11 @@ impl Em<'_> {
         );
         self.write(2, true);
         asm!(self.ops ; sub esi, 3 ; and esi, 0xFFFF);
+        if back {
+            self.count_back();
+        }
         self.end_insn();
-        self.exit_to(insn.operand());
+        self.exit_to(target);
     }
 
     /// RTS and RTL: the return address from the stack, plus 1.
@@ -1120,10 +1286,11 @@ impl Em<'_> {
         if rtl {
             // Three bytes above S, in one page.
             let exit = self.insn_exit();
+            let mask = self.page_mask() as i32;
             asm!(self.ops
                 ; mov edx, ecx
-                ; and edx, 0xFFF
-                ; cmp edx, 0xFFD
+                ; and edx, mask
+                ; cmp edx, mask - 2
                 ; ja =>exit
             );
         }
@@ -1132,11 +1299,26 @@ impl Em<'_> {
         if rtl {
             asm!(self.ops ; lea ecx, [rsi + 3] ; and ecx, 0xFFFF);
             self.read(1);
-            asm!(self.ops ; shl eax, 16 ; or r11d, eax ; add esi, 3 ; and esi, 0xFFFF);
+            asm!(self.ops ; shl eax, 16 ; or r11d, eax);
         } else {
             self.idle();
-            asm!(self.ops ; or r11d, (insn.pc & 0xFF_0000) as i32 ; add esi, 2 ; and esi, 0xFFFF);
+            asm!(self.ops ; or r11d, (insn.pc & 0xFF_0000) as i32);
         }
+        if self.sa1() {
+            // A return back, as [`Self::jump_back`] has it.
+            let exit = self.insn_exit();
+            asm!(self.ops
+                ; cmp r11d, insn.pc as i32
+                ; ja >forward
+                ; cmp r11d, DWORD [r14 + off::HEAD]
+                ; je =>exit
+                ; cmp DWORD [r14 + off::RETRY], 0
+                ; je =>exit
+            );
+            self.count_back();
+            asm!(self.ops ; forward:);
+        }
+        asm!(self.ops ; add esi, if rtl { 3 } else { 2 } ; and esi, 0xFFFF);
         self.end_insn();
         asm!(self.ops
             ; mov DWORD [r14 + off::EXIT_PC], r11d
@@ -1153,12 +1335,15 @@ impl Em<'_> {
         for (i, c) in cold.iter().enumerate() {
             match *c {
                 Cold::Thunk { label, back, access, exit, .. } => {
+                    let Processor::Cpu { attrs, .. } = self.env.processor else {
+                        unreachable!("only the S-CPU's accesses have sites")
+                    };
                     thunks[i] = self.ops.offset().0;
                     asm!(self.ops
                         ; =>label
                         ; mov edx, ecx
                         ; shr edx, 12
-                        ; mov r10, QWORD self.env.attrs as i64
+                        ; mov r10, QWORD attrs as i64
                         ; test BYTE [r10 + rdx], access.attr() as i8
                         ; jz =>exit
                     );
@@ -1201,7 +1386,7 @@ impl Em<'_> {
             })
             .collect();
         let code = self.ops.finalize().expect("blocks assemble");
-        Emitted { code, sites, links: std::mem::take(&mut self.links) }
+        Emitted { code, sites, links: std::mem::take(&mut self.links), starts: std::mem::take(&mut self.starts) }
     }
 }
 
@@ -1209,6 +1394,11 @@ impl Em<'_> {
 enum Reg {
     X,
     Y,
+}
+
+/// The instruction of `kind` jumps, calls, returns or branches.
+fn is_jump(kind: Kind) -> bool {
+    matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
 }
 
 /// Whether an instruction may leave itself to the interpreter (it reaches memory, or does

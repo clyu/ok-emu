@@ -49,7 +49,43 @@ pub struct JitCtx {
     /// The 24-bit address to go on at.
     pub exit_pc: u32,
     pub reason: u32,
+    /// The SA-1's: the 24-bit address of the head of its polling loop, and the jumps back that
+    /// its finder of polling loops lets go by before it looks into the next
+    /// ([`oksfc_core::sa1::Sa1Run::head`], [`oksfc_core::sa1::Sa1Run::retry`]).
+    pub head: u32,
+    pub retry: u32,
 }
+
+/// An entry of the SA-1's pages as generated code reads them (`r15` points at the first):
+/// for the page of [`oksfc_core::sa1::PAGE_SIZE`] bytes, the host address that the guest
+/// address 0 would have if the whole space were laid out as the page is, for reads and for
+/// writes, 0 where compiled code does not reach it; and the master cycles of an access.
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+pub struct Sa1Page {
+    pub read: u64,
+    pub write: u64,
+    pub cycles: u64,
+    _pad: u64,
+}
+
+impl Sa1Page {
+    /// Of a page at guest address `addr` of memory at `host`, read-only or not, whose
+    /// accesses take `cycles`.
+    pub fn memory(addr: u32, host: usize, writable: bool, cycles: u64) -> Self {
+        let base = (host as u64).wrapping_sub(addr.into());
+        Self { read: base, write: if writable { base } else { 0 }, cycles, _pad: 0 }
+    }
+
+    /// Of a page that compiled code does not reach.
+    pub fn other(cycles: u64) -> Self {
+        Self { cycles, ..Self::default() }
+    }
+}
+
+/// Log2 of the size of [`Sa1Page`].
+pub const SA1_PAGE_SHIFT: u32 = 5;
+const _: () = assert!(size_of::<Sa1Page>() == 1 << SA1_PAGE_SHIFT);
 
 /// Field offsets for the code generator.
 pub mod off {
@@ -68,4 +104,9 @@ pub mod off {
     pub const DEADLINE: i32 = offset_of!(JitCtx, deadline) as i32;
     pub const EXIT_PC: i32 = offset_of!(JitCtx, exit_pc) as i32;
     pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
+    pub const HEAD: i32 = offset_of!(JitCtx, head) as i32;
+    pub const RETRY: i32 = offset_of!(JitCtx, retry) as i32;
+    pub const PAGE_READ: i32 = offset_of!(Sa1Page, read) as i32;
+    pub const PAGE_WRITE: i32 = offset_of!(Sa1Page, write) as i32;
+    pub const PAGE_CYCLES: i32 = offset_of!(Sa1Page, cycles) as i32;
 }

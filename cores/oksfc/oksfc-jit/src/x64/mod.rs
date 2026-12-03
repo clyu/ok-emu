@@ -3,6 +3,7 @@
 
 mod emit;
 pub mod gsu;
+pub mod sa1;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -17,8 +18,9 @@ use oksfc_core::cpu::flags;
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
-use emit::{Emitted, Env, emit_block, emit_globals};
+use emit::{Emitted, Env, Processor, emit_block, emit_globals};
 use gsu::X64GsuJit as GsuJit;
+use sa1::X64Sa1Jit as Sa1Jit;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
@@ -232,6 +234,8 @@ pub struct X64Jit {
     /// The GSU's compiler, which the bus has while a frame runs ([`X64Jit::drive`]); `None`
     /// if its code memory could not be had.
     gsu: Option<Box<GsuJit>>,
+    /// The SA-1's, likewise.
+    sa1: Option<Box<Sa1Jit>>,
     /// The polling loops of $4212 that did not go on alike whatever hblank flag they read,
     /// with the accumulator they last had then, and the last that did, with what it found
     /// ([`X64Jit::hblank_poll`]).
@@ -272,6 +276,7 @@ impl X64Jit {
             map_generation: 0,
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
             gsu: GsuJit::new().ok().map(Box::new),
+            sa1: Sa1Jit::new(config.linking).ok().map(Box::new),
             hblank_declined: KeyMap::default(),
             hblank_found: None,
         })
@@ -279,13 +284,17 @@ impl X64Jit {
 
     pub fn stats(&self) -> JitStats {
         let gsu = self.gsu.as_ref().map(|g| g.stats()).unwrap_or_default();
-        JitStats { fastmem_faults: self.faults.faults(), gsu, ..self.stats }
+        let sa1 = self.sa1.as_ref().map(|s| s.stats()).unwrap_or_default();
+        JitStats { fastmem_faults: self.faults.faults(), gsu, sa1, ..self.stats }
     }
 
     /// Drop all compiled code.
     pub fn flush(&mut self) {
         if let Some(gsu) = &mut self.gsu {
             gsu.flush();
+        }
+        if let Some(sa1) = &mut self.sa1 {
+            sa1.flush();
         }
         self.blocks.clear();
         self.recent.fill(Recent::default());
@@ -483,7 +492,8 @@ impl X64Jit {
         if let Some(l) = poll_loop(&block).filter(taken) {
             return Entry::Poll(l, pages, block.check);
         }
-        let env = Env { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize, exit: self.exit };
+        let processor = Processor::Cpu { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize };
+        let env = Env { processor, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
             self.flush();
         }
@@ -538,15 +548,23 @@ impl X64Jit {
         snes: &mut Snes,
         after: impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        // The GSU's code runs compiled while the frame does.
+        // The GSU's and the SA-1's code run compiled while the frame does.
         if snes.bus.gsu.is_some()
             && let Some(gsu) = self.gsu.take()
         {
             snes.bus.gsu_engine = Some(gsu);
         }
+        if snes.bus.sa1.is_some()
+            && let Some(sa1) = self.sa1.take()
+        {
+            snes.bus.sa1_engine = Some(sa1);
+        }
         let result = self.drive_frame(snes, after);
         if let Some(engine) = snes.bus.gsu_engine.take() {
             self.gsu = GsuJit::from_engine(engine);
+        }
+        if let Some(engine) = snes.bus.sa1_engine.take() {
+            self.sa1 = Sa1Jit::from_engine(engine);
         }
         result
     }

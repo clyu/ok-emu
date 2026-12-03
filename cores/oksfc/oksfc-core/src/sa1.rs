@@ -56,6 +56,17 @@
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
 //! not counted.
 //!
+//! # Compiled code
+//!
+//! With the JIT, an engine runs the SA-1's code compiled where it can ([`Sa1Engine`]), as it
+//! catches up and as it runs ahead: whole instructions in native mode that reach nothing but
+//! ROM, I-RAM and BW-RAM, with no interrupt to take, each ending before the timer's next
+//! match and the end of the run; the interpreter runs the others. Of the jumps back, after
+//! which the interpreter looks for polling loops ([`Poll::looped`]), it leaves those that
+//! would have it look into one to the interpreter, and counts the others as the interpreter
+//! does: the SA-1 goes past the same loops' iterations, stops before them running ahead, and
+//! catches up when it does without compiled code.
+//!
 //! What is not emulated: the write protection of BW-RAM and I-RAM (SBWE, CBWE, BWPA, SIWP and
 //! CIWP are kept but protect nothing), and DMA's sharing of the bus with the SA-1, which
 //! waits while a transfer runs.
@@ -72,7 +83,7 @@ use crate::bus::{FAST, SysBus};
 use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
 use crate::clock::LINE_CYCLES;
 use crate::cpu::disasm::Decoded;
-use crate::cpu::{self, Cpu, Interrupt};
+use crate::cpu::{self, Cpu, Interrupt, flags};
 use crate::savestate::bytes;
 
 /// I-RAM: 2 KiB.
@@ -96,6 +107,19 @@ pub(crate) fn sync_after(t: u64) -> u64 {
 const CHUNKS: usize = 0x200;
 /// A piece of the space that is not ROM.
 const NO_ROM: u32 = u32::MAX;
+
+/// Bytes of the pages by which compiled code finds the SA-1's memories ([`Sa1Run::page`]):
+/// I-RAM's size, the smallest piece of the space that is all one thing.
+pub const PAGE_SIZE: usize = 0x800;
+
+/// Master cycles of an access of the SA-1 to `addr`: [`BWRAM_CYCLE`] for BW-RAM and its bitmap
+/// view, [`CYCLE`] for anything else.
+pub fn access_cycles(addr: u32) -> u64 {
+    let (bank, a) = (addr >> 16 & 0xFF, addr & 0xFFFF);
+    let bwram =
+        if bank & 0x40 == 0 { (0x6000..0x8000).contains(&a) } else { matches!(bank, 0x40..=0x4F | 0x60..=0x6F) };
+    if bwram { BWRAM_CYCLE } else { CYCLE }
+}
 
 /// Bits of $2301 (CFR) and $220A (CIE): the SA-1's interrupts.
 pub mod irq {
@@ -502,6 +526,10 @@ pub struct Sa1 {
     /// [`NO_ROM`] for the others; derived from `r.banks`.
     #[serde(skip, default = "no_rom_map")]
     rom_map: Box<[u32; CHUNKS]>,
+    /// Tells `rom_map` as it is from what it was before: compiled code from ROM holds while it
+    /// stays ([`Sa1Layout`]).
+    #[serde(skip)]
+    map_id: MapId,
     #[serde(skip)]
     poll: Poll,
 }
@@ -509,6 +537,26 @@ pub struct Sa1 {
 fn no_rom_map() -> Box<[u32; CHUNKS]> {
     Box::new([NO_ROM; CHUNKS])
 }
+
+/// A number that no other ROM map of any SA-1 has had: each time one is worked out, the next.
+/// Two chips are alike whatever it holds.
+#[derive(Debug, Clone, Copy)]
+struct MapId(u64);
+
+impl Default for MapId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl PartialEq for MapId {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for MapId {}
 
 impl Sa1 {
     /// The chip at power-on, held in reset, on a board with `rom_size` bytes of ROM, in a
@@ -519,6 +567,7 @@ impl Sa1 {
             r: Regs::new(lines),
             iram: Box::new([0; IRAM_SIZE]),
             rom_map: no_rom_map(),
+            map_id: MapId::default(),
             poll: Poll::default(),
         };
         sa1.map_rom(rom_size);
@@ -542,18 +591,31 @@ impl Sa1 {
             let rom = bank >= 0xC0 || bank & 0x40 == 0 && addr & 0x8000 != 0;
             *base = if rom { mirror(sa1_rom_offset(addr, self.r.banks), rom_size) as u32 } else { NO_ROM };
         }
+        self.map_id = MapId::default();
     }
 
     /// The chip with the board's memories.
     fn chip<'a>(&'a mut self, rom: &'a [u8], bwram: &'a mut [u8]) -> (&'a mut Cpu, Chip<'a>) {
-        let Sa1 { cpu, r, iram, rom_map, poll: _ } = self;
+        let Sa1 { cpu, r, iram, rom_map, .. } = self;
         (cpu, Chip { r, iram, rom_map, rom, bwram })
     }
 
     /// Run the SA-1 until its clock reaches master cycle `target`, in whole instructions; then
     /// [`Sa1::quiet_until`], if it found that on the way.
     pub fn run_until(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
-        self.run::<false>(target, rom, bwram)
+        self.run::<false>(target, rom, bwram, None)
+    }
+
+    /// [`Sa1::run_until`], with `engine` running the instructions that its compiled code can
+    /// and the interpreter the others.
+    pub fn run_compiled(
+        &mut self,
+        target: u64,
+        rom: &[u8],
+        bwram: &mut [u8],
+        engine: &mut dyn Sa1Engine,
+    ) -> Option<u64> {
+        self.run::<false>(target, rom, bwram, Some(engine))
     }
 
     /// [`Sa1::run_until`] ahead of the S-CPU, which only reads SFR meanwhile: it stops before
@@ -563,19 +625,36 @@ impl Sa1 {
     /// cycle it has run to: up to there, a catching up leaves it as it is, as catching up there
     /// would have, and as no catching up between its last and there could have told. `None`
     /// for an SA-1 parked in its polling loop ([`Poll::parked`]), which goes on likewise.
-    pub fn run_ahead(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
+    ///
+    /// With `engine`, its compiled code runs the instructions that it can: up to an instruction
+    /// that the interpreter runs, which then stops or goes on as it does without.
+    pub fn run_ahead(
+        &mut self,
+        target: u64,
+        rom: &[u8],
+        bwram: &mut [u8],
+        engine: Option<&mut dyn Sa1Engine>,
+    ) -> Option<u64> {
         if self.poll.parked(&self.cpu, &self.r).is_some() {
             return None;
         }
-        self.run::<true>(target, rom, bwram);
+        self.run::<true>(target, rom, bwram, engine);
         Some(self.r.clock)
     }
 
     /// [`Sa1::run_until`], or with `AHEAD`, [`Sa1::run_ahead`]: each step is undone where it
     /// should not have run, the polling loop's head being where an iteration of the loop
-    /// [`Poll::mark`] starts (which leaves it unparked, and so [`Poll::on_cycle`] unset).
-    fn run<const AHEAD: bool>(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
-        let Sa1 { cpu, r, iram, rom_map, poll } = self;
+    /// [`Poll::mark`] starts (which leaves it unparked, and so [`Poll::on_cycle`] unset). With
+    /// `engine`, compiled code runs what it can between the interpreter's steps, none of which
+    /// it undoes: it stops before the steps that the interpreter could undo.
+    fn run<const AHEAD: bool>(
+        &mut self,
+        target: u64,
+        rom: &[u8],
+        bwram: &mut [u8],
+        mut engine: Option<&mut dyn Sa1Engine>,
+    ) -> Option<u64> {
+        let Sa1 { cpu, r, iram, rom_map, map_id, poll } = self;
         let mut undo = Undo::default();
         let mut chip = Chip { r, iram, rom_map, rom, bwram };
         let parked = poll.parked(cpu, chip.r).map(|(_, step)| step);
@@ -585,6 +664,10 @@ impl Sa1 {
             return Some(chip.r.timer_next);
         }
         poll.on_cycle = parked.is_some();
+        // The clock from which compiled code may run again: past the instruction after the
+        // last it ran, which it left to the interpreter, or the instructions up to where it
+        // stopped short of the timer's match or the target.
+        let mut compiled_from = 0;
         while chip.r.clock < target {
             if chip.r.held || chip.r.waiting {
                 (poll.rec, poll.on_cycle) = (None, false);
@@ -601,6 +684,21 @@ impl Sa1 {
             if cpu.stopped || cpu.waiting && !chip.wakes() {
                 (poll.rec, poll.on_cycle) = (None, false);
                 chip.idle_until(target.min(chip.r.timer_next));
+                continue;
+            }
+            if poll.rec.is_none()
+                && chip.r.clock >= compiled_from
+                && let Some(e) = engine.as_deref_mut()
+                && compiled_may_run(cpu, chip.r)
+            {
+                let deadline = target.min(chip.r.timer_next);
+                let head = poll.mark.as_ref().map_or(NO_HEAD, |l| l.steps[0].cpu.pc24());
+                let retry = &mut poll.retry;
+                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id: map_id.0, head, retry };
+                compiled_from = match e.run(&mut run, deadline) {
+                    Sa1Stop::Next => chip.r.clock + 1,
+                    Sa1Stop::Deadline => deadline,
+                };
                 continue;
             }
             let before = AHEAD.then(|| Before::of(cpu, chip.r));
@@ -742,6 +840,162 @@ impl Sa1 {
     /// bus).
     pub fn peek(&self, addr: u32, rom: &[u8], bwram: &[u8]) -> u8 {
         peek(&self.r, &self.iram, &self.rom_map, rom, bwram, addr).unwrap_or(self.r.mdr)
+    }
+}
+
+/// What runs the SA-1's code compiled, where it can, in place of the interpreter
+/// ([`Sa1::run_compiled`], [`Sa1::run_ahead`]). It must leave the processor, the clock, the
+/// byte on the bus and memory as the interpreter would.
+pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
+    /// Run instructions of `sa1` from where its processor is, in native mode with no interrupt
+    /// to take, each that ends before master cycle `deadline` (the end of the run, or the
+    /// timer's next match) and reaches nothing but memory ([`Sa1Run::page`]): where it stops,
+    /// the interpreter runs the next instruction, or the instructions up to `deadline`.
+    ///
+    /// After an instruction whose next is at an address no later than its own (a jump back),
+    /// the interpreter looks for a polling loop: it stops before one that goes to the head of
+    /// the polling loop found ([`Sa1Run::head`]), or that comes when the jumps back to let go
+    /// by before the next look have run out ([`Sa1Run::retry`]), which the interpreter runs
+    /// and then looks; the others it counts down from `retry`.
+    fn run(&mut self, sa1: &mut Sa1Run<'_, '_>, deadline: u64) -> Sa1Stop;
+}
+
+/// The head of no polling loop ([`Sa1Run::head`]).
+pub const NO_HEAD: u32 = u32::MAX;
+
+/// Where an [`Sa1Engine`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sa1Stop {
+    /// Before an instruction that its compiled code does not run.
+    Next,
+    /// Before an instruction that might not end before the deadline.
+    Deadline,
+}
+
+/// Compiled code may run the SA-1's next instruction: the processor runs, in native mode, and
+/// takes no interrupt before it, nor at its end, as only the instructions that compiled code
+/// leaves to the interpreter (writes of the registers, the flag I) and the timer's match may
+/// request one.
+fn compiled_may_run(cpu: &Cpu, r: &Regs) -> bool {
+    let irq = r.irq_line() && !cpu.flag(flags::I);
+    !(cpu.e || cpu.waiting || cpu.stopped || cpu.pending.is_some() || r.nmi_due || irq)
+}
+
+/// The SA-1 as an [`Sa1Engine`] runs it: its processor, between two instructions, and the
+/// memories it reaches.
+pub struct Sa1Run<'c, 'a> {
+    pub cpu: &'c mut Cpu,
+    chip: &'c mut Chip<'a>,
+    map_id: u64,
+    head: u32,
+    retry: &'c mut u8,
+}
+
+/// What a page of [`PAGE_SIZE`] bytes of the SA-1's space holds, from an address that is a
+/// multiple of it: memory, from an offset in it, that its accesses read and write as they
+/// would bytes of an array (ROM ignoring writes), or something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sa1Page {
+    Rom(usize),
+    Iram(usize),
+    Bwram(usize),
+    /// The registers, open bus, the bitmap view of BW-RAM, or memory that repeats within the
+    /// page (ROM or BW-RAM smaller than a page, the part of ROM that the end of a smaller one
+    /// mirrors).
+    Other,
+}
+
+/// What tells where the pages of the SA-1's space are ([`Sa1Run::page`]): while it stays the
+/// same, so do they, and the memories they are in stay where they are in the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sa1Layout {
+    /// The ROM map: a new number each time it is worked out.
+    pub rom_map: u64,
+    /// BMAP, which maps BW-RAM or its bitmap view at $6000-$7FFF.
+    pub bmap: u8,
+    /// The host addresses of I-RAM, BW-RAM and ROM, and the sizes of the last two.
+    pub iram: usize,
+    pub bwram: (usize, usize),
+    pub rom: (usize, usize),
+}
+
+impl std::fmt::Debug for Sa1Run<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sa1Run").field("cpu", &self.cpu).field("clock", &self.chip.r.clock).finish_non_exhaustive()
+    }
+}
+
+impl Sa1Run<'_, '_> {
+    /// Master cycles since power-on that the SA-1 has run to.
+    pub fn clock(&self) -> u64 {
+        self.chip.r.clock
+    }
+
+    /// The last byte on its data bus.
+    pub fn mdr(&self) -> u8 {
+        self.chip.r.mdr
+    }
+
+    /// The SA-1 has run to master cycle `clock` (a multiple of [`CYCLE`]), leaving `mdr` on its
+    /// data bus.
+    pub fn ran(&mut self, clock: u64, mdr: u8) {
+        debug_assert!(clock >= self.chip.r.clock && clock.is_multiple_of(CYCLE), "{clock}");
+        (self.chip.r.clock, self.chip.r.mdr) = (clock, mdr);
+    }
+
+    /// The 24-bit address of the head of the polling loop found last ([`Poll::mark`]), or
+    /// [`NO_HEAD`].
+    pub fn head(&self) -> u32 {
+        self.head
+    }
+
+    /// The jumps back that the finder of polling loops lets go by before it looks into the
+    /// next loop ([`Poll::retry`]).
+    pub fn retry(&self) -> u8 {
+        *self.retry
+    }
+
+    pub fn set_retry(&mut self, retry: u8) {
+        *self.retry = retry;
+    }
+
+    /// What tells where the pages are now.
+    pub fn layout(&self) -> Sa1Layout {
+        let c = &*self.chip;
+        Sa1Layout {
+            rom_map: self.map_id,
+            bmap: c.r.bmap,
+            iram: c.iram.as_ptr() as usize,
+            bwram: (c.bwram.as_ptr() as usize, c.bwram.len()),
+            rom: (c.rom.as_ptr() as usize, c.rom.len()),
+        }
+    }
+
+    /// What the page of `addr` (24 bits) holds.
+    pub fn page(&self, addr: u32) -> Sa1Page {
+        let addr = addr & 0xFF_FFFF & !(PAGE_SIZE as u32 - 1);
+        let c = &*self.chip;
+        match place(c.r, addr) {
+            Place::Rom => {
+                let base = c.rom_map[(addr >> 15) as usize & (CHUNKS - 1)];
+                let o = base as usize + (addr as usize & 0x7FFF);
+                if base != NO_ROM && o + PAGE_SIZE <= c.rom.len() { Sa1Page::Rom(o) } else { Sa1Page::Other }
+            }
+            Place::Iram(o) => Sa1Page::Iram(o),
+            Place::Bwram(o) if c.bwram.len() >= PAGE_SIZE => Sa1Page::Bwram(o & (c.bwram.len() - 1)),
+            _ => Sa1Page::Other,
+        }
+    }
+
+    /// The memories: I-RAM, BW-RAM and ROM.
+    pub fn memories(&mut self) -> (&mut [u8; IRAM_SIZE], &mut [u8], &[u8]) {
+        let c = &mut *self.chip;
+        (c.iram, c.bwram, c.rom)
+    }
+
+    /// The byte at `addr`, without effects, if it is memory (not the registers or open bus).
+    pub fn peek(&self, addr: u32) -> Option<u8> {
+        self.chip.memory(addr)
     }
 }
 
@@ -2013,7 +2267,11 @@ impl SysBus {
             Some(0)
         } else {
             let (rom, bwram) = self.arena.rom_and_sram();
-            Some(sa1.run_until(until, rom, bwram).unwrap_or(0))
+            let quiet = match self.sa1_engine.as_deref_mut() {
+                Some(engine) => sa1.run_compiled(until, rom, bwram, engine),
+                None => sa1.run_until(until, rom, bwram),
+            };
+            Some(quiet.unwrap_or(0))
         }
     }
 
@@ -2079,7 +2337,7 @@ impl SysBus {
             return sa1.r.clock;
         }
         let (rom, bwram) = self.arena.rom_and_sram();
-        match sa1.run_ahead(to, rom, bwram) {
+        match sa1.run_ahead(to, rom, bwram, self.sa1_engine.as_deref_mut()) {
             Some(at) => {
                 // Not parked: it is not quiet.
                 self.sa1_quiet = Some(0);
@@ -2359,6 +2617,53 @@ mod tests {
 
         fn read(&mut self, a: u16) -> u8 {
             self.chip().read(u32::from(a))
+        }
+    }
+
+    /// What compiled code finds in each page of the SA-1's space ([`Sa1Run::page`]) is what the
+    /// chip reads and writes there, at the cycles that [`access_cycles`] gives; with BMAP's
+    /// blocks of BW-RAM, its bitmap view, and ROM smaller than its pieces of 32 KiB.
+    #[test]
+    fn the_pages_of_compiled_code_are_the_chips_memories() {
+        for (rom_size, bwram_size, bmap) in [(0x1_0000, 0x2000, 0x00), (0x1_0000, 0x2000, 0x03), (0x6000, 0x800, 0x80)]
+        {
+            let mut b = Board::new(&[]);
+            b.rom.truncate(rom_size);
+            b.bwram = (0..bwram_size).map(|i| (i * 7) as u8).collect();
+            b.sa1.iram.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 13) as u8);
+            b.sa1.r.bmap = bmap;
+            b.sa1.map_rom(rom_size);
+            for page in 0..1 << 24 >> PAGE_SIZE.trailing_zeros() {
+                let base = (page * PAGE_SIZE) as u32;
+                let found = {
+                    let Sa1 { cpu, r, iram, rom_map, map_id, poll } = &mut b.sa1;
+                    let mut chip = Chip { r, iram, rom_map, rom: &b.rom, bwram: &mut b.bwram };
+                    let run = Sa1Run { cpu, chip: &mut chip, map_id: map_id.0, head: NO_HEAD, retry: &mut poll.retry };
+                    run.page(base)
+                };
+                for addr in [base, base + 0x123, base + PAGE_SIZE as u32 - 1] {
+                    let at = |o: usize| o + (addr - base) as usize;
+                    let (memory, writable) = match found {
+                        Sa1Page::Rom(o) => (Some(b.rom[at(o)]), false),
+                        Sa1Page::Iram(o) => (Some(b.sa1.iram[at(o)]), true),
+                        Sa1Page::Bwram(o) => (Some(b.bwram[at(o)]), true),
+                        Sa1Page::Other => (None, false),
+                    };
+                    let mut chip = b.chip();
+                    let (v, cycles) = chip.access_read(addr);
+                    assert_eq!(cycles, access_cycles(addr), "{addr:06X}");
+                    if let Some(m) = memory {
+                        assert_eq!(m, v, "{addr:06X} in {found:?}");
+                        assert_eq!(chip.memory(addr), Some(m), "{addr:06X}");
+                    }
+                    if writable {
+                        assert_eq!(chip.access_write(addr, v ^ 0xFF), cycles);
+                        let mut chip = b.chip();
+                        assert_eq!(chip.access_read(addr).0, v ^ 0xFF, "{addr:06X} written");
+                        chip.access_write(addr, v);
+                    }
+                }
+            }
         }
     }
 
@@ -2650,7 +2955,7 @@ mod tests {
                 } else if release.is_none() && sfr != message {
                     (message, release) = (sfr, Some(k + 290 + k % 23));
                 } else if release.is_none() {
-                    match fast.sa1.run_ahead(at + reads * period, &fast.rom, &mut fast.bwram) {
+                    match fast.sa1.run_ahead(at + reads * period, &fast.rom, &mut fast.bwram, None) {
                         Some(to) => {
                             steady = to;
                             match fast.sa1.cpu.pc {

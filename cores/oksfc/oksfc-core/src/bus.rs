@@ -20,7 +20,7 @@ use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
-use crate::sa1::{self, Sa1, Sa1Step, Sa1Watch};
+use crate::sa1::{self, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
 use crate::sdd1::{Decompressor, Sdd1};
 use crate::spc7110::{PROGRAM_ROM, Rtc4513, Spc7110};
 use crate::upd77c25::Upd77c25;
@@ -185,6 +185,8 @@ pub struct SysBus {
     pub gsu: Option<Box<Gsu>>,
     /// What runs the GSU's code compiled, if anything; the interpreter otherwise.
     pub gsu_engine: Option<Box<dyn GsuEngine>>,
+    /// What runs the SA-1's code compiled, if anything; the interpreter otherwise.
+    pub sa1_engine: Option<Box<dyn Sa1Engine>>,
     /// The IRQ line from the cartridge (the SA-1's or the GSU's), as of its last catching up.
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
@@ -293,6 +295,7 @@ impl SysBus {
             sdd1: (board.map == MapMode::Sdd1).then(|| Box::new(Sdd1::default())),
             gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
             gsu_engine: None,
+            sa1_engine: None,
             gsu_sync: u64::MAX,
             gsu_caught_up: 0,
             gsu_from: 0,
@@ -356,6 +359,7 @@ impl SysBus {
             sdd1: _,
             gsu: _,
             gsu_engine: _,
+            sa1_engine: _,
             gsu_sync: _,
             gsu_caught_up: _,
             gsu_from: _,
