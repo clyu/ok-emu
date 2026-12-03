@@ -381,7 +381,7 @@ impl X64GsuJit {
         };
         let guess = |n: u8| gsu.r[usize::from(n)];
         let code = |addr: u16| gsu.rom_code_byte(addr, rom);
-        let emitted = emit_block(&block, self.code.next_rx(), &self.env, timing, self.masks, guess, &code, gsu.pbr);
+        let emitted = emit_block(&block, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
         let offset = self.code.append(&emitted.code)?;
         let entry = self.code.rx_base() + offset;
         self.stats.blocks_compiled += 1;
@@ -688,9 +688,6 @@ struct Em<'a> {
     block: &'a Block,
     /// The bytes of code in ROM, for the targets of jumps.
     code: &'a dyn Fn(u16) -> u8,
-    /// The bank of code in ROM: the block's, or for a block of the cache, PBR as the block was
-    /// compiled, which its jumps to code read from ROM take as theirs.
-    pbr: u8,
     /// Code in ROM: the address of the next byte to read, and the line that the MC1 fills as
     /// it reads it, if the block made it the one (else not one that it reads before its next
     /// line's first byte); whether FILLING is known to be [`NO_LINE`].
@@ -718,7 +715,7 @@ struct Em<'a> {
 
 /// Compile `block` for the host address `base`; `guess(n)` is register `n` as it is, a guess
 /// for the targets of jumps to it that the block does not know; `code(addr)` is the byte of
-/// code in ROM at `addr`, for a block of code there; `pbr` is PBR as it is.
+/// code in ROM at `addr`, for a block of code there.
 #[allow(clippy::too_many_arguments)]
 fn emit_block(
     block: &Block,
@@ -728,7 +725,6 @@ fn emit_block(
     masks: Option<Masks>,
     guess: impl Fn(u8) -> u16,
     code: &dyn Fn(u16) -> u8,
-    pbr: u8,
 ) -> Emitted {
     let mode = block.key.mode;
     let mut em = Em {
@@ -742,7 +738,6 @@ fn emit_block(
         ahead: !mode.fast_clock,
         block,
         code,
-        pbr: if mode.rom { mode.pbr } else { pbr },
         cursor: block.key.addr.wrapping_add(1),
         filled: mode.fills.then(|| line_of(block.key.addr.wrapping_add(1))),
         unfilled: false,
@@ -2229,21 +2224,17 @@ impl Em<'_> {
             }
         }
         // The target is not read from the cache as it is: the interpreter's read reads it, from
-        // ROM in the bank that PBR held as the block was compiled. (Code fetched ahead from RAM
-        // would hold up the instruction's accesses there, which compiled code does not do.)
+        // ROM in the block's bank. (Code fetched ahead from RAM would hold up the instruction's
+        // accesses there, which compiled code does not do.)
         asm!(self.ops ; =>fail);
-        if self.pbr & 0x7F >= 0x60 {
+        if self.block.key.mode.pbr & 0x7F >= 0x60 {
             self.exit_inline(after_jump, Reason::Next);
             return;
         }
-        let other = self.exit(after_jump, Reason::Next);
-        asm!(self.ops
-            ; cmp BYTE [r15 + PBR], self.pbr as i8
-            ; jne =>other
-        );
         if !self.mc1 {
             // The GSU-2 loads the bytes before the target in its line, and the code after
             // would read them from the cache: only a target out of the window goes on.
+            let other = self.exit(after_jump, Reason::Next);
             self.val_ecx(t.target);
             asm!(self.ops
                 ; sub cx, WORD [r15 + CBR]
@@ -2323,22 +2314,17 @@ impl Em<'_> {
     }
 
     /// The first instruction of a stretch of the cache whose check failed, as its step reads the
-    /// byte after it by the interpreter's read, from ROM in the bank that PBR held as the block
-    /// was compiled ([`Em::check_stretch`]); then on in the block of where the byte came from.
+    /// byte after it by the interpreter's read, from ROM in the block's bank
+    /// ([`Em::check_stretch`]); then on in the block of where the byte came from.
     fn stretch_read(&mut self, r: StretchRead) {
         let insn = self.block.insns[r.index];
         let next = insn.addr.wrapping_add(1);
         asm!(self.ops ; =>r.label);
         // As at a jump's target (`Em::taken_path`).
-        if self.pbr & 0x7F >= 0x60 {
+        if self.block.key.mode.pbr & 0x7F >= 0x60 {
             self.exit_inline(r.at, Reason::Next);
             return;
         }
-        let other = self.exit(r.at, Reason::Next);
-        asm!(self.ops
-            ; cmp BYTE [r15 + PBR], self.pbr as i8
-            ; jne =>other
-        );
         (self.due, self.chained) = (r.due, r.chained);
         asm!(self.ops ; add r13, self.timing.cache);
         self.clear_chained();
@@ -2392,7 +2378,7 @@ impl Em<'_> {
             ; cmp BYTE [r15 + FETCH_LOADS], 1
             ; jne =>other
         );
-        let rom = Mode { rom: true, inside: false, fills: false, pbr: self.pbr, ..mode };
+        let rom = Mode { rom: true, inside: false, fills: false, ..mode };
         let outside = self.ops.new_dynamic_label();
         asm!(self.ops
             ; mov ecx, i32::from(addr)
@@ -2423,7 +2409,7 @@ impl Em<'_> {
             ; cmp BYTE [r15 + FETCH_LOADS], 0
             ; jne =>other
         );
-        let cached = Mode { rom: false, inside: false, fills: false, pbr: 0, refill: false, ..mode };
+        let cached = Mode { rom: false, inside: false, fills: false, refill: false, ..mode };
         if self.rom && self.mc1 {
             let refill = self.ops.new_dynamic_label();
             asm!(self.ops

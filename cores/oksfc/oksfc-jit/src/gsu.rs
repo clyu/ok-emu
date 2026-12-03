@@ -99,7 +99,9 @@ pub struct Mode {
     /// The MC1 fills, as code in ROM in the window starts, the line of the byte after the
     /// block's first, which is not the line's first.
     pub fills: bool,
-    /// PBR, for code read from ROM (0 for code in the cache).
+    /// PBR: the bank of code read from ROM, or of the code that the cache's lines not loaded
+    /// load (games run code of several banks at the same addresses of the cache, whose blocks
+    /// then do not take each other's place).
     pub pbr: u8,
     /// The MC1 reads the first byte of code in the cache again from ROM
     /// ([`Gsu::code_refilled`]).
@@ -119,7 +121,7 @@ impl Mode {
             rom,
             inside,
             fills: inside && mc1 && next & 15 != 0 && gsu.fills_line_of(next),
-            pbr: if rom { gsu.pbr } else { 0 },
+            pbr: gsu.pbr,
             refill: !rom && gsu.code_refilled(),
         }
     }
