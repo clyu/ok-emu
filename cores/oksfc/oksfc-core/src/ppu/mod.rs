@@ -1,10 +1,12 @@
-//! The PPU (the two chips, PPU1 and PPU2): its memories, the registers the S-CPU reaches at
-//! $2100-$213F, the counters it latches, and the picture it draws ([`render`]).
+//! The PPU (the two chips, PPU1 and PPU2): its memories (VRAM with its tiles' rows decoded,
+//! [`vram`]), the registers the S-CPU reaches at $2100-$213F, the counters it latches, and the
+//! picture it draws ([`render`]).
 //!
 //! References: fullsnes ("SNES Picture Processing Unit"), the SNESdev wiki ("PPU registers",
 //! "Timing").
 
 pub mod render;
+pub mod vram;
 
 use serde::{Deserialize, Serialize};
 
@@ -74,8 +76,7 @@ pub struct Regs {
 pub struct Ppu {
     pub r: Regs,
     /// 32K words of video memory.
-    #[serde(with = "words")]
-    pub vram: Box<[u16; 0x8000]>,
+    pub vram: vram::Vram,
     /// 256 colours, BGR555.
     #[serde(with = "words")]
     pub cgram: Box<[u16; 256]>,
@@ -154,7 +155,7 @@ impl Ppu {
     pub fn new(pal: bool) -> Self {
         Self {
             r: Regs { inidisp: 0x80, ..Regs::default() },
-            vram: Box::new([0; 0x8000]),
+            vram: vram::Vram::new(),
             cgram: Box::new([0; 256]),
             oam: Box::new([0; 544]),
             vmain: 0x80,
@@ -324,13 +325,12 @@ impl Ppu {
             0x18 | 0x19 => {
                 let high = reg == 0x19;
                 if vblank || self.forced_blank() {
-                    let w = self.vram_word();
-                    let word = &mut self.vram[w];
-                    *word = if high {
-                        (*word & 0x00FF) | u16::from(value) << 8
-                    } else {
-                        (*word & 0xFF00) | u16::from(value)
-                    };
+                    let a = self.vram_word();
+                    let word = self.vram[a];
+                    self.vram.set(
+                        a,
+                        if high { (word & 0x00FF) | u16::from(value) << 8 } else { (word & 0xFF00) | u16::from(value) },
+                    );
                 }
                 if high == (self.vmain & 0x80 != 0) {
                     self.vram_step();

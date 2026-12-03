@@ -618,7 +618,7 @@ impl Ppu {
             let row = if vflip { 7 - (y & 7) } else { y & 7 };
             let addr = chr.wrapping_add(tile.wrapping_mul(tile_words)).wrapping_add(row);
             // A byte a dot, the first in the low one.
-            let mut pixels = u64::from_le_bytes(self.sliver(addr, bpp));
+            let mut pixels = self.vram.sliver(addr, bpp);
             if hflip {
                 pixels = pixels.swap_bytes();
             }
@@ -703,18 +703,6 @@ impl Ppu {
         cache.split[k]
     }
 
-    /// The 8 dots of a row of a tile of `bpp` bits whose first word is at `addr`: pairs of
-    /// bit planes in the words at `addr`, `addr + 8`, `addr + 16`, `addr + 24`.
-    #[inline]
-    fn sliver(&self, addr: u16, bpp: u16) -> [u8; 8] {
-        let mut out = 0;
-        for pair in 0..bpp / 2 {
-            let w = self.vram[usize::from(addr.wrapping_add(8 * pair) & 0x7FFF)];
-            out |= plane_pair(w) << (2 * pair);
-        }
-        out.to_le_bytes()
-    }
-
     /// The sprites of line `v`: the first 32 on the line from the first sprite on (sprite 0,
     /// or with OAM priority rotation the one at the OAM address), then their tiles' slivers,
     /// from the last sprite's to the first's, up to 34. A sprite in front of another is the
@@ -780,7 +768,7 @@ impl Ppu {
                 let col = if hflip { columns - 1 - t } else { t };
                 let tile = ((name_row + dy / 8) & 0x0F) << 4 | ((name_col + col) & 0x0F);
                 let addr = table.wrapping_add(tile << 4).wrapping_add(dy & 7);
-                let mut pixels = self.sliver(addr, 4);
+                let mut pixels = self.vram.sliver(addr, 4).to_le_bytes();
                 if hflip {
                     pixels.reverse();
                 }
@@ -1000,29 +988,6 @@ fn colour_math(a: u16, b: u16, subtract: bool, halve: bool) -> u16 {
     (v & 0x1F | v >> 3 & 0x3E0 | v >> 6 & 0x7C00) as u16
 }
 
-/// A byte of a bit plane spread over the 8 dots of a sliver, a dot a byte from the left:
-/// byte i of `SPREAD[b]` is bit 7 - i of `b`.
-const SPREAD: [u64; 256] = {
-    let mut t = [0; 256];
-    let mut b = 0;
-    while b < 256 {
-        let mut i = 0;
-        while i < 8 {
-            t[b] |= (b as u64 >> (7 - i) & 1) << (8 * i);
-            i += 1;
-        }
-        b += 1;
-    }
-    t
-};
-
-/// The 8 dots of a word of two bit planes, a dot a byte from the left: bit 0 of each from
-/// the low byte, bit 1 from the high byte.
-#[inline]
-fn plane_pair(w: u16) -> u64 {
-    SPREAD[usize::from(w as u8)] | SPREAD[usize::from(w >> 8)] << 1
-}
-
 /// The colours of a BG's dots, as dots of its line.
 enum Colours<'a> {
     /// Its 8 palettes, for tiles of 2 or 4 bits.
@@ -1174,18 +1139,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plane_pair_gives_each_dot_its_bits_of_both_planes() {
-        for w in 0..=u16::MAX {
-            let [lo, hi] = w.to_le_bytes();
-            let dots = plane_pair(w).to_le_bytes();
-            for (i, &d) in dots.iter().enumerate() {
-                let bit = 7 - i;
-                assert_eq!(d, (lo >> bit & 1) | (hi >> bit & 1) << 1, "word {w:04X}, dot {i}");
-            }
-        }
-    }
-
     /// Store tile `n` of 4 bits per dot at `chr`, every dot of row r colour `colour(r, x)`.
     fn tile4(p: &mut Ppu, chr: usize, n: usize, colour: impl Fn(usize, usize) -> u8) {
         for r in 0..8 {
@@ -1197,8 +1150,8 @@ mod tests {
                 }
             }
             let at = chr + n * 16 + r;
-            p.vram[at] = u16::from_le_bytes([planes[0], planes[1]]);
-            p.vram[at + 8] = u16::from_le_bytes([planes[2], planes[3]]);
+            p.vram.set(at, u16::from_le_bytes([planes[0], planes[1]]));
+            p.vram.set(at + 8, u16::from_le_bytes([planes[2], planes[3]]));
         }
     }
 
@@ -1217,8 +1170,8 @@ mod tests {
         // Tile 1: each dot's colour is its column + 1.
         tile4(&mut p, 0x2000, 1, |_, x| x as u8 + 1);
         // Row 2 of the tilemap: tile 1 with palette 3, then flipped horizontally.
-        p.vram[0x1000 + 2 * 32] = 0x0C01;
-        p.vram[0x1000 + 2 * 32 + 1] = 0x4C01;
+        p.vram.set(0x1000 + 2 * 32, 0x0C01);
+        p.vram.set(0x1000 + 2 * 32 + 1, 0x4C01);
         for c in 0..16 {
             p.cgram[3 * 16 + c] = 0x100 + c as u16;
         }
@@ -1283,8 +1236,8 @@ mod tests {
         for c in 0..5 {
             p.cgram[c] = c as u16;
         }
-        p.vram[0x1000] = 0x0000;
-        p.vram[0x1001] = 0xC000;
+        p.vram.set(0x1000, 0x0000);
+        p.vram.set(0x1001, 0xC000);
         let colours = |p: &Ppu, v: usize| [0, 8, 16, 24].map(|x| line(p, v)[x]);
         p.render_line(1);
         assert_eq!(colours(&p, 1), [1, 2, 4, 3], "line 1 is row 1: the top half");
@@ -1301,9 +1254,11 @@ mod tests {
         tile4(&mut p, 0, 1, |_, _| 1);
         // BG3's tiles at $3000, of 2 bits per dot: tile 1 is colour 3.
         p.r.nba[1] = 0x03;
-        p.vram[0x3008..0x3010].fill(0xFFFF);
-        p.vram[0x1000] = 0x0001;
-        p.vram[0x1400] = 0x2001;
+        for a in 0x3008..0x3010 {
+            p.vram.set(a, 0xFFFF);
+        }
+        p.vram.set(0x1000, 0x0001);
+        p.vram.set(0x1400, 0x2001);
         p.cgram[1] = 0x0011;
         p.cgram[3] = 0x0033;
         // Sprite 0 at (0, 0): tile 0 of the sprite table, colour 1 of palette 0.
@@ -1407,7 +1362,7 @@ mod tests {
         for r in 0..8 {
             for pair in 0..4 {
                 let plane = |k: usize| if c >> k & 1 != 0 { 0xFF } else { 0 };
-                p.vram[chr + n * 32 + 8 * pair + r] = u16::from_le_bytes([plane(2 * pair), plane(2 * pair + 1)]);
+                p.vram.set(chr + n * 32 + 8 * pair + r, u16::from_le_bytes([plane(2 * pair), plane(2 * pair + 1)]));
             }
         }
     }
@@ -1420,7 +1375,7 @@ mod tests {
         p.r.bgsc[0] = 0x10;
         // BBGGGRRR = 11 010 101, palette 5.
         tile8(&mut p, 0, 1, 0xD5);
-        p.vram[0x1000] = 0x1401;
+        p.vram.set(0x1000, 0x1401);
         p.cgram[0xD5] = 0x1234;
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 0x1234, "through CGRAM");
@@ -1438,24 +1393,24 @@ mod tests {
         // Tile n is all colour n + 1; the tilemap's row 0 is tiles 0-31, row 1 tile 20.
         for n in 0..32 {
             tile4(&mut p, 0, n, |_, _| n as u8 % 15 + 1);
-            p.vram[0x1000 + n] = n as u16;
-            p.vram[0x1020 + n] = 20;
+            p.vram.set(0x1000 + n, n as u16);
+            p.vram.set(0x1020 + n, 20);
         }
         for c in 0..16 {
             p.cgram[c] = c as u16;
         }
         // BG3's tilemap: entry 0 of row 0 scrolls column 1 of BG1 by 40 dots, entry 2 of row
         // 1 column 3 down 8 lines; entry 1 does not apply to BG1.
-        p.vram[0x2000] = 0x2000 | 40;
-        p.vram[0x2001] = 0x4000 | 80;
-        p.vram[0x2022] = 0x2000 | 8;
+        p.vram.set(0x2000, 0x2000 | 40);
+        p.vram.set(0x2001, 0x4000 | 80);
+        p.vram.set(0x2022, 0x2000 | 8);
         p.render_line(1);
         let columns: Vec<u16> = (0..5).map(|c| line(&p, 1)[c * 8]).collect();
         assert_eq!(columns, [1, 7, 3, 6, 5]);
         // Mode 4: one row, bit 15 for a vertical offset.
         p.r.bgmode = 4;
         p.r.bgsc[1] = 0x30;
-        p.vram[0x2001] = 0x8000 | 0x2000 | 8;
+        p.vram.set(0x2001, 0x8000 | 0x2000 | 8);
         tile4(&mut p, 0x3000, 0, |_, _| 0);
         p.r.nba[0] = 0x04;
         // 8-bit tiles at $4000: tile n of colour n + 1 (CGRAM 1-15).
@@ -1477,7 +1432,7 @@ mod tests {
         // A 16-dot tile is tiles 2 and 3: colours 1-8, then 9.
         tile4(&mut p, 0, 2, |_, x| x as u8 + 1);
         tile4(&mut p, 0, 3, |_, _| 9);
-        p.vram[0x1000] = 2;
+        p.vram.set(0x1000, 2);
         for c in 1..16 {
             p.cgram[c] = c as u16;
         }
@@ -1510,7 +1465,7 @@ mod tests {
         (p.r.ts, p.r.bgsc[1]) = (0x02, 0x14);
         tile4(&mut p, 0, 2, |_, _| 10);
         for t in 0..32 {
-            p.vram[0x1400 + t] = 2;
+            p.vram.set(0x1400 + t, 2);
         }
         p.cgram[10] = 10;
         (p.r.cgwsel, p.r.cgadsub) = (0x02, 0x41);
@@ -1600,7 +1555,7 @@ mod tests {
         p.r.bgsc[0] = 0x10;
         tile4(&mut p, 0, 1, |_, x| x as u8 + 1);
         for t in 0..32 {
-            p.vram[0x1000 + t] = 1;
+            p.vram.set(0x1000 + t, 1);
         }
         for c in 1..9 {
             p.cgram[c] = c as u16;
@@ -1683,7 +1638,7 @@ mod tests {
         p.cgram[0] = bgr(10, 10, 10);
         p.r.coldata = bgr(0, 0, 2);
         (p.r.tm, p.r.ts, p.r.cgwsel, p.r.cgadsub) = (0, 0x01, 0x02, 0x60);
-        p.vram[0x1001] = 0;
+        p.vram.set(0x1001, 0);
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], bgr(5, 5, 5), "(10 + 1) / 2 per channel, red 1");
         assert_eq!(line(&p, 1)[8], bgr(10, 10, 12), "column 1: no tile on the sub screen");
@@ -1774,7 +1729,7 @@ mod tests {
         p.r.bgsc[0] = 0x10;
         tile4(&mut p, 0, 2, |_, x| x as u8 + 1);
         tile4(&mut p, 0, 3, |_, _| 9);
-        p.vram[0x1000] = 2;
+        p.vram.set(0x1000, 2);
         for c in 1..16 {
             p.cgram[c] = c as u16;
         }
@@ -1837,10 +1792,10 @@ mod tests {
         p.r.bgmode = 7;
         p.r.tm = 0x01;
         p.r.m7 = [0x100, 0, 0, 0x100];
-        p.vram[0] = 1;
+        p.vram.set(0, 1);
         for i in 0..64 {
-            p.vram[64 + i] |= (i as u16 + 1) << 8;
-            p.vram[i] |= 200 << 8;
+            p.vram.set(64 + i, p.vram[64 + i] | (i as u16 + 1) << 8);
+            p.vram.set(i, p.vram[i] | 200 << 8);
         }
         for c in 0..=255 {
             p.cgram[c] = c as u16;
@@ -1871,7 +1826,7 @@ mod tests {
     fn extbg_draws_bg2_from_the_same_dots_with_their_priority() {
         let mut p = mode7();
         // Dot (0, 1) of tile 1 gets bit 7: BG2 in front of the sprites of priority 1.
-        p.vram[64 + 8] = (0x80 | 5) << 8;
+        p.vram.set(64 + 8, (0x80 | 5) << 8);
         (p.r.tm, p.r.setini) = (0x02, 0x40);
         p.render_line(1);
         assert_eq!(&line(&p, 1)[..2], [5, 10]);

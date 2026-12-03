@@ -63,10 +63,14 @@ fn word_byte(words: &[u16], addr: usize) -> u8 {
     (words[addr / 2] >> (8 * (addr & 1))) as u8
 }
 
-fn set_word_byte(words: &mut [u16], addr: usize, value: u8) {
+/// Word `w` with its byte of byte address `addr` made `value`.
+fn with_byte(w: u16, addr: usize, value: u8) -> u16 {
     let shift = 8 * (addr & 1);
-    let w = &mut words[addr / 2];
-    *w = (*w & !(0xFF << shift)) | u16::from(value) << shift;
+    (w & !(0xFF << shift)) | u16::from(value) << shift
+}
+
+fn set_word_byte(words: &mut [u16], addr: usize, value: u8) {
+    words[addr / 2] = with_byte(words[addr / 2], addr, value);
 }
 
 /// Read a byte without effects.
@@ -116,7 +120,8 @@ pub fn poke(snes: &mut Snes, space: MemSpace, addr: usize, value: u8) -> bool {
             true
         }
         MemSpace::Vram => {
-            set_word_byte(&mut bus.ppu.vram[..], addr, value);
+            let vram = &mut bus.ppu.vram;
+            vram.set(addr / 2, with_byte(vram[addr / 2], addr, value));
             false
         }
         MemSpace::Cgram => {
