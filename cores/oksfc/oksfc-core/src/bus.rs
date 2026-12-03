@@ -88,6 +88,30 @@ pub struct PollMark {
     flags: [bool; 4],
 }
 
+/// How the iterations of a polling loop of $4212 go on through the changes of its hblank flag
+/// ([`SysBus::hblank_poll`]).
+#[derive(Debug, Clone)]
+pub struct HblankPoll {
+    /// The ticks of an iteration, the same whatever the flag.
+    ticks: PollTicks,
+    /// The processor after an iteration that reads the flag clear, and set.
+    after: [cpu::Cpu; 2],
+    /// What else the iterations' reads depended on: the byte on the bus as they start and the
+    /// flags of $4210 and $4211 ([`SysBus::poll_mark`]), $4212's other flags.
+    mark: PollMark,
+    flags: u8,
+}
+
+impl HblankPoll {
+    /// These are still the iterations of the loop that they were found for, if its code
+    /// stayed the same, run by `cpu` on `bus`: [`SysBus::hblank_poll`] would find them again,
+    /// as `cpu` is in one of their states, from which it found both, and the bus has what
+    /// else their reads depended on as it was.
+    pub fn holds(&self, bus: &SysBus, cpu: &cpu::Cpu) -> bool {
+        self.after.contains(cpu) && bus.poll_mark() == self.mark && bus.hvbjoy() & !0x40 == self.flags
+    }
+}
+
 /// The chip whose SFR a polling loop of the S-CPU reads, which runs ahead of it to tell how
 /// long the loop reads the same ([`SysBus::skip_polling_through`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -723,8 +747,12 @@ impl SysBus {
 
     /// $4212: vblank (bit 7), hblank (bit 6) and the automatic controller read (bit 0).
     fn hvbjoy(&self) -> u8 {
-        let hblank = !(HBLANK_END..HBLANK_START).contains(&self.hcycle());
-        u8::from(self.vblank) << 7 | u8::from(hblank) << 6 | u8::from(self.io.joy_busy)
+        u8::from(self.vblank) << 7 | u8::from(self.hblank_at(self.clock)) << 6 | u8::from(self.io.joy_busy)
+    }
+
+    /// $4212's hblank flag at master cycle `at` of this line.
+    fn hblank_at(&self, at: u64) -> bool {
+        !(HBLANK_END..HBLANK_START).contains(&(at - self.line_start))
     }
 
     /// The master cycle up to which reads of `addr` from master cycle `from` on read the same
@@ -734,8 +762,9 @@ impl SysBus {
     /// ([`SysBus::sa1_poll_steady`]).
     ///
     /// Only events change $4210-$4212, but $4212's hblank flag, which changes at two points of
-    /// each line, and the flags that reading $4210 and $4211 clears. Their bits of open bus are
-    /// the byte on the bus before the read, the same for the same instruction.
+    /// each line (a loop that goes on alike whatever it reads there goes past them:
+    /// [`SysBus::hblank_poll`]), and the flags that reading $4210 and $4211 clears. Their bits
+    /// of open bus are the byte on the bus before the read, the same for the same instruction.
     pub fn poll_steady(&self, addr: u32, from: u64) -> Option<u64> {
         if self.watch.is_some() {
             return None;
@@ -776,10 +805,48 @@ impl SysBus {
     /// Whether the reads of `addr` by a polling loop that [`SysBus::poll_steady`] forecasts
     /// read the same through the events that [`SysBus::skip_polling_through`] goes past: those
     /// of the SA-1's registers and memories, and of $4210 and $4211, whose flags only the NMI's
-    /// and the timer's events change; but not $4212, whose hblank flag changes in every line.
+    /// and the timer's events change; but not $4212, whose hblank flag changes in every line
+    /// ([`SysBus::polls_hblank`]).
     pub fn poll_through_events(&self, addr: u32) -> bool {
         let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x4210 | 0x4211);
         system || self.sa1.is_some() && self.reaches_sa1(addr)
+    }
+
+    /// `addr` is $4212, which reads the same through the events that
+    /// [`SysBus::skip_polling_through`] goes past but for the hblank flag (bit 6): vblank's
+    /// flag (bit 7) changes only at the start of vblank's line and of the frame's first, and
+    /// the automatic controller read's (bit 0) at its own events, none of them among those;
+    /// the other bits are open bus.
+    pub fn polls_hblank(addr: u32) -> bool {
+        addr & 0x40_0000 == 0 && addr & 0xFFFF == 0x4212
+    }
+
+    /// For a polling loop of $4212 of `insns` instructions that the processor, as `cpu`, has
+    /// just run, changing nothing but the clock: the states in which an iteration leaves it,
+    /// if it goes on alike whatever the hblank flag that its read sees ([`SysBus::polls_hblank`]),
+    /// as a loop waiting for vblank does, its value going into A or V. Run on a copy of the
+    /// processor with each flag from `cpu` and from both states that this gives, an iteration
+    /// has to read and idle in the same ticks, end with the same byte on the bus as it started
+    /// and leave the processor in the state of its flag. The iterations that follow then end
+    /// in the state of the flag that the last of them read, whatever the others read, and
+    /// [`SysBus::skip_polling_through`] goes past the flag's changes.
+    pub fn hblank_poll(&self, cpu: &cpu::Cpu, insns: u8) -> Option<HblankPoll> {
+        let run = |c: &cpu::Cpu, hblank| PollTicks::probe(self, c, insns, None, Some(hblank));
+        let (ticks, clear, _) = run(cpu, false)?;
+        let (set_ticks, set, _) = run(cpu, true)?;
+        if set_ticks != ticks || ticks.flag.is_none() {
+            return None;
+        }
+        let after = [clear, set];
+        for from in after.iter().filter(|&c| c != cpu) {
+            for (hblank, to) in [false, true].into_iter().zip(&after) {
+                let (p, c, _) = run(from, hblank)?;
+                if p != ticks || c != *to {
+                    return None;
+                }
+            }
+        }
+        Some(HblankPoll { ticks, after, mark: self.poll_mark(), flags: self.hvbjoy() & !0x40 })
     }
 
     /// [`SysBus::skip_polling`] through events, for a loop whose reads read the same through
@@ -822,13 +889,19 @@ impl SysBus {
     /// reaches nothing that the loop or the chip sees ([`SysBus::through_hdma`]): those
     /// iterations go a tick at a time, HDMA running at the start of the processor's cycle as
     /// it would, and the GSU runs ahead past the end that they foresee.
+    ///
+    /// With `hblank`, for a loop of $4212 that goes on alike whatever hblank flag it reads
+    /// ([`SysBus::hblank_poll`]), and whose reads read the same up to `steady` but for that
+    /// flag, the iterations go past its changes too, and leave the processor in the state of
+    /// the flag that the last of them read, at the moment of its access.
     pub fn skip_polling_through(
         &mut self,
-        cpu: &cpu::Cpu,
+        cpu: &mut cpu::Cpu,
         insns: u8,
         from: u64,
         steady: u64,
         ahead: Option<Ahead>,
+        hblank: Option<&HblankPoll>,
     ) -> u64 {
         let period = self.clock - from;
         // Master cycles from the start of an iteration to the access by which it has the chip
@@ -854,6 +927,14 @@ impl SysBus {
                 return 0;
             }
         }
+        if let Some(h) = hblank {
+            ticks = Some(h.ticks.clone()).filter(|p| p.fits(period, read_at));
+            if ticks.is_none() {
+                return 0;
+            }
+        }
+        // The hblank flag that the last iteration gone past read, for a loop of $4212.
+        let mut flag = None;
         let mut steady = steady;
         let (mut t, mut skipped, mut read) = (self.clock, 0, None);
         // On the bus as each iteration ends, which HDMA that the last one went through may
@@ -929,6 +1010,12 @@ impl SysBus {
                 skipped += whole;
                 read = read_at.map(|at| t - period + at);
                 self.mdr = mdr;
+                // The last one's read comes before the event, and so in this line.
+                if let Some(h) = hblank
+                    && let Some(i) = h.ticks.flag
+                {
+                    flag = Some(self.hblank_at(t - period + h.ticks.until(i + 1)));
+                }
             }
             if !through {
                 break;
@@ -969,6 +1056,9 @@ impl SysBus {
                     if p.sync == Some(i) {
                         read = Some(self.clock);
                     }
+                    if p.flag == Some(i) {
+                        flag = Some(self.hblank_at(self.clock));
+                    }
                 }
             }
             t = self.clock;
@@ -982,6 +1072,9 @@ impl SysBus {
                 Some(Ahead::Gsu) => self.gsu_polled_past(read, period),
                 _ => self.sa1_caught_up = read,
             }
+        }
+        if let (Some(h), Some(flag)) = (hblank, flag) {
+            *cpu = h.after[usize::from(flag)].clone();
         }
         skipped
     }
@@ -2011,10 +2104,14 @@ const POLL_TICKS: usize = 48;
 /// catch up comes, if one does. The iteration runs on a copy of the processor against the bus
 /// read without effects ([`SysBus::poll_peek`]), which ends as the one run did if it read the
 /// same and took the same branches, and then took its cycles.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct PollTicks {
     ticks: [u8; POLL_TICKS],
     len: usize,
     sync: Option<usize>,
+    /// The tick after which the last read of $4212 has its access, if one does and the
+    /// iteration read it with a given hblank flag ([`SysBus::hblank_poll`]).
+    flag: Option<usize>,
 }
 
 /// What going through HDMA takes of an iteration of [`PollTicks`]: the ticks with which the
@@ -2041,40 +2138,54 @@ impl PollTicks {
     /// The ticks of an iteration of `insns` instructions by `cpu`, if it ends as it started,
     /// having only read and idled.
     fn of(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<Self> {
-        Self::probe(bus, cpu, insns, None).map(|(p, _)| p)
+        Self::probe(bus, cpu, insns, None, None).filter(|(_, c, _)| c == cpu).map(|(p, ..)| p)
     }
 
     /// [`PollTicks::of`], with what going through HDMA takes.
     fn with_cycles(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<(Self, PollCycles)> {
         let cycles = PollCycles { starts: 0, reads: 0, values: [0; POLL_TICKS], open: false };
-        Self::probe(bus, cpu, insns, Some(cycles)).and_then(|(p, c)| Some((p, c?)))
+        let probe = Self::probe(bus, cpu, insns, Some(cycles), None).filter(|(_, c, _)| c == cpu);
+        probe.and_then(|(p, _, c)| Some((p, c?)))
     }
 
+    /// The ticks of an iteration of `insns` instructions by `cpu` and the processor after it,
+    /// if it only read and idled, and ended with the byte on the bus that it started with; with
+    /// `hblank`, its reads of $4212 read that hblank flag.
     fn probe(
         bus: &SysBus,
         cpu: &cpu::Cpu,
         insns: u8,
         cycles: Option<PollCycles>,
-    ) -> Option<(Self, Option<PollCycles>)> {
+        hblank: Option<bool>,
+    ) -> Option<(Self, cpu::Cpu, Option<PollCycles>)> {
         let mut probe = TickProbe {
             bus,
-            ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sync: None },
+            ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sync: None, flag: None },
             mdr: bus.mdr,
             plain: true,
             cycles,
         };
         let mut c = cpu.clone();
-        for _ in 0..insns {
-            c.step(&mut probe);
+        match hblank {
+            None => (0..insns).for_each(|_| c.step(&mut probe)),
+            Some(hblank) => {
+                let mut forced = HblankProbe { probe, hblank };
+                (0..insns).for_each(|_| c.step(&mut forced));
+                probe = forced.probe;
+            }
         }
-        (probe.plain && c == *cpu && probe.mdr == bus.mdr).then_some((probe.ticks, probe.cycles))
+        (probe.plain && probe.mdr == bus.mdr).then_some((probe.ticks, c, probe.cycles))
+    }
+
+    /// Master cycles of the first `n` ticks.
+    fn until(&self, n: usize) -> u64 {
+        self.ticks[..n].iter().map(|&t| u64::from(t)).sum()
     }
 
     /// The ticks take the `period` of the iteration run, and its access that had the chip
     /// catch up came `read_at` master cycles after its start.
     fn fits(&self, period: u64, read_at: Option<u64>) -> bool {
-        let at = |n: usize| self.ticks[..n].iter().map(|&t| u64::from(t)).sum::<u64>();
-        at(self.len) == period && self.sync.map(|i| at(i + 1)) == read_at
+        self.until(self.len) == period && self.sync.map(|i| self.until(i + 1)) == read_at
     }
 }
 
@@ -2111,14 +2222,16 @@ impl TickProbe<'_> {
     }
 }
 
-impl cpu::Bus for TickProbe<'_> {
-    fn read(&mut self, addr: u32) -> u8 {
+impl TickProbe<'_> {
+    /// A read of `addr`, of `value` if given, else of what the bus has there.
+    #[inline(always)]
+    fn read_value(&mut self, addr: u32, value: Option<u8>) -> u8 {
         self.start();
         self.tick(self.bus.speed(addr) - 4);
         if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr) || self.bus.reaches_gsu(addr) {
             self.ticks.sync = self.ticks.len.checked_sub(1);
         }
-        let v = self.bus.poll_peek(addr, self.mdr);
+        let v = value.unwrap_or_else(|| self.bus.poll_peek(addr, self.mdr));
         if let Some(c) = &mut self.cycles
             && let Some(i) = self.ticks.len.checked_sub(1)
         {
@@ -2128,6 +2241,12 @@ impl cpu::Bus for TickProbe<'_> {
         self.mdr = v;
         self.tick(4);
         self.mdr
+    }
+}
+
+impl cpu::Bus for TickProbe<'_> {
+    fn read(&mut self, addr: u32) -> u8 {
+        self.read_value(addr, None)
     }
 
     fn write(&mut self, _: u32, _: u8) {
@@ -2147,6 +2266,44 @@ impl cpu::Bus for TickProbe<'_> {
     /// None that the loop takes: it would not have ended as it started.
     fn interrupt(&mut self) -> Option<Interrupt> {
         None
+    }
+}
+
+/// The bus of [`SysBus::hblank_poll`]: [`TickProbe`]'s, but that reads of $4212 read the
+/// hblank flag `hblank`.
+struct HblankProbe<'a> {
+    probe: TickProbe<'a>,
+    hblank: bool,
+}
+
+impl cpu::Bus for HblankProbe<'_> {
+    fn read(&mut self, addr: u32) -> u8 {
+        let p = &mut self.probe;
+        if !SysBus::polls_hblank(addr) {
+            return p.read_value(addr, None);
+        }
+        let v = (p.mdr & 0x3E) | p.bus.hvbjoy() & !0x40 | u8::from(self.hblank) << 6;
+        // Its access comes after the first of the read's ticks.
+        let at = p.ticks.len;
+        let v = p.read_value(addr, Some(v));
+        p.ticks.flag = Some(at);
+        v
+    }
+
+    fn write(&mut self, addr: u32, value: u8) {
+        self.probe.write(addr, value);
+    }
+
+    fn idle(&mut self) {
+        self.probe.idle();
+    }
+
+    fn vector(&mut self, addr: u32) -> u8 {
+        self.probe.vector(addr)
+    }
+
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        self.probe.interrupt()
     }
 }
 

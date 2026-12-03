@@ -563,6 +563,98 @@ fn polling_loops_go_past_the_events_of_lines_alike() {
     }
 }
 
+/// A program that waits for vblank most of each frame, a frame for each, in polling loops of
+/// $4212 whose iterations go on alike whatever hblank flag they read (into A, into V, into Z
+/// by BIT with A $80, masked away, by a long address, by a 16-bit read of $4211 and $4212), and
+/// in one that does not (ORA, which keeps the flag once read); between them, for vblank's end
+/// with the automatic controller read in vblank, then once for hblank or vblank. HDMA runs in
+/// the first 32 lines.
+fn hblank_polling_program() -> Cartridge {
+    const BPL: u8 = 0x10;
+    const BMI: u8 = 0x30;
+    const BEQ: u8 = 0xF0;
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1F00.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0x00, 0x1F, 0x9A]);
+    // HDMA channel 0 from the table at $00:9000 to $2132; the controller read on.
+    c.op(&[0x9C, 0x00, 0x43, 0xA9, 0x32, 0x8D, 0x01, 0x43, 0xA2, 0x00, 0x90, 0x8E, 0x02, 0x43]);
+    c.op(&[0x9C, 0x04, 0x43, 0xA9, 0x01, 0x8D, 0x0C, 0x42, 0x8D, 0x00, 0x42]);
+    let main = c.here();
+    let vblank_end = |c: &mut Code| c.poll(&[&[0x2C, 0x12, 0x42]], BMI);
+    vblank_end(&mut c);
+    c.poll(&[&[0xAD, 0x12, 0x42]], BPL);
+    vblank_end(&mut c);
+    c.op(&[0xA9, 0x00]);
+    c.poll(&[&[0x2C, 0x12, 0x42]], BPL);
+    vblank_end(&mut c);
+    c.op(&[0xA9, 0x80]);
+    c.poll(&[&[0x2C, 0x12, 0x42]], BEQ);
+    vblank_end(&mut c);
+    c.poll(&[&[0xAD, 0x12, 0x42], &[0x29, 0x80]], BEQ);
+    vblank_end(&mut c);
+    c.poll(&[&[0xAF, 0x12, 0x42, 0x00]], BPL);
+    vblank_end(&mut c);
+    c.op(&[0xC2, 0x20]);
+    c.poll(&[&[0xAD, 0x11, 0x42]], BPL);
+    c.op(&[0xE2, 0x20]);
+    vblank_end(&mut c);
+    c.op(&[0xA9, 0x00]);
+    c.poll(&[&[0x0D, 0x12, 0x42]], BPL);
+    vblank_end(&mut c);
+    c.poll(&[&[0xAD, 0x12, 0x42], &[0x29, 0xC0]], BEQ);
+    c.op(&[0xE6, 0x10]);
+    c.branch(0x80, main);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    // The HDMA table: 32 lines, then the end.
+    rom[0x1000..0x1003].copy_from_slice(&[0x20, 0x1F, 0x00]);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT HBLANK POLL");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn polling_loops_of_4212_go_past_its_hblank_flag_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = hblank_polling_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 24;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    assert!(interp.bus.peek(0x10) >= 2, "the program went around {} times", interp.bus.peek(0x10));
+    // An iteration run at each change of the flag and at each event of the lines would make
+    // some 3700 instructions a frame.
+    let s = jit.stats();
+    assert!(s.interpreted < 500 * frames, "{s:?}");
+    // Block by block, which compares the processors after each skip: one that left A or V
+    // as an iteration other than the last read them would differ.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..10 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
 /// A 2 MiB SA-1 cartridge with 8 KiB of BW-RAM. The S-CPU works in WRAM in a loop (compiled
 /// code) that reaches I-RAM and BW-RAM (the interpreter, which the SA-1 catches up with),
 /// interrupts the SA-1, and switches the Super MMC's bank D between blocks 0 and 1, reading

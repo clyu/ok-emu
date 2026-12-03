@@ -11,7 +11,7 @@ use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES};
-use oksfc_core::bus::{Ahead, SysBus, speed};
+use oksfc_core::bus::{Ahead, HblankPoll, SysBus, speed};
 use oksfc_core::cpu::flags;
 
 use crate::ctx::{ExitReason, JitCtx};
@@ -232,6 +232,11 @@ pub struct X64Jit {
     /// The GSU's compiler, which the bus has while a frame runs ([`X64Jit::drive`]); `None`
     /// if its code memory could not be had.
     gsu: Option<Box<GsuJit>>,
+    /// The polling loops of $4212 that did not go on alike whatever hblank flag they read,
+    /// with the accumulator they last had then, and the last that did, with what it found
+    /// ([`X64Jit::hblank_poll`]).
+    hblank_declined: KeyMap<u16>,
+    hblank_found: Option<(BlockKey, HblankPoll)>,
 }
 
 impl X64Jit {
@@ -267,6 +272,8 @@ impl X64Jit {
             map_generation: 0,
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
             gsu: GsuJit::new().ok().map(Box::new),
+            hblank_declined: KeyMap::default(),
+            hblank_found: None,
         })
     }
 
@@ -284,6 +291,8 @@ impl X64Jit {
         self.recent.fill(Recent::default());
         self.unlinked.clear();
         self.recompiles.clear();
+        self.hblank_declined.clear();
+        self.hblank_found = None;
         self.code.truncate(self.globals_end);
         self.faults.truncate(self.globals_end as u32);
         self.code_tags.fill(NO_CODE);
@@ -405,6 +414,10 @@ impl X64Jit {
     /// Drop the block of `key`: the exits linked to it go to the dispatcher again, and wait
     /// for the block compiled next for `key`.
     fn invalidate(&mut self, key: BlockKey) {
+        self.hblank_declined.remove(&key);
+        if self.hblank_found.as_ref().is_some_and(|(k, _)| *k == key) {
+            self.hblank_found = None;
+        }
         let packed = recent_key(key);
         let slot = &mut self.recent[recent_slot(packed)];
         if slot.key == packed {
@@ -608,7 +621,10 @@ impl X64Jit {
     /// the DRAM refresh or the start of a line, goes on past them
     /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's or the GSU's
     /// SFR, as far as the chip, running ahead, leaves it as read
-    /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`]).
+    /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`]); one
+    /// of $4212 that goes on alike whatever hblank flag it reads, as one waiting for vblank
+    /// does, past the flag's changes too, ending as the last iteration skipped would have
+    /// ([`oksfc_core::bus::SysBus::hblank_poll`]).
     ///
     /// [`X64Jit::may_enter`]'s checks have passed: no interrupt is to be taken, and only an
     /// event can request one; no DMA or multiplication runs, and only a write could start one.
@@ -618,6 +634,10 @@ impl X64Jit {
     /// the GSU's SFR, the GSU's event in the iteration, which has the chip catch up and run
     /// ahead, changes nothing it sees but as the chip stops, after which the reads would see
     /// it stopped.
+    ///
+    /// Out of line: inlined, it made the dispatcher's loop around it slower for games that
+    /// hardly poll.
+    #[inline(never)]
     fn poll<E>(
         &mut self,
         snes: &mut Snes,
@@ -647,12 +667,20 @@ impl X64Jit {
         let skip = if gsu {
             // Nothing tells how long the reads see the bits they use as they did but the GSU
             // run ahead.
-            snes.bus.skip_polling_through(&snes.cpu, l.insns, start, start, Some(Ahead::Gsu))
+            snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Gsu), None)
         } else {
-            let Some(steady) = steady(&snes.bus, &l, db, start) else { return Ok(()) };
-            if l.addrs(db).all(|addr| snes.bus.poll_through_events(addr)) {
+            let Some(steady) = steady_until(&snes.bus, l.addrs(db), start) else { return Ok(()) };
+            let through = |addr| snes.bus.poll_through_events(addr);
+            if l.addrs(db).all(through) {
                 let ahead = sa1_polled(&snes.bus, &l, db).then_some(Ahead::Sa1);
-                snes.bus.skip_polling_through(&snes.cpu, l.insns, start, steady, ahead)
+                snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, ahead, None)
+            } else if l.addrs(db).all(|addr| through(addr) || SysBus::polls_hblank(addr))
+                && let Some(hblank) = self.hblank_poll(snes, key, l.insns)
+            {
+                // The reads of $4212 read the same but for the hblank flag.
+                let others = l.addrs(db).filter(|&addr| !SysBus::polls_hblank(addr));
+                let Some(steady) = steady_until(&snes.bus, others, start) else { return Ok(()) };
+                snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, None, Some(&hblank))
             } else {
                 let (period, room) = (now - start, (event - 1 - now) / (now - start));
                 let skip = room.min(steady.saturating_sub(now) / period);
@@ -665,6 +693,35 @@ impl X64Jit {
             after(snes, Some((key, ExitReason::Skipped)))?;
         }
         Ok(())
+    }
+
+    /// [`SysBus::hblank_poll`] for the polling loop at `key` of `insns` instructions, whose code
+    /// the dispatcher has found unchanged. Finding it out takes as long as running some
+    /// iterations, and a loop comes here again after each event that it does not go past, as
+    /// often as every line. What was last found for a loop that goes on alike serves again
+    /// while it holds ([`HblankPoll::holds`]); a loop declined last with the same accumulator
+    /// (with 8 bits of it, the same A) is declined again, as the code and the accumulator tell
+    /// what it waits for (BIT's mask) while B and the index registers may change from line to
+    /// line. Declining only leaves the loop to stop at the flag's changes, as it would without;
+    /// finding out anew in every line that a loop waiting for hblank does not go on alike took
+    /// a game 1% of its time, and doing so for one that does took another 3%.
+    fn hblank_poll(&mut self, snes: &Snes, key: BlockKey, insns: u8) -> Option<HblankPoll> {
+        if let Some((k, found)) = &self.hblank_found
+            && *k == key
+            && found.holds(&snes.bus, &snes.cpu)
+        {
+            return Some(found.clone());
+        }
+        let a = if key.m8 { snes.cpu.a & 0xFF } else { snes.cpu.a };
+        if self.hblank_declined.get(&key) == Some(&a) {
+            return None;
+        }
+        let hblank = snes.bus.hblank_poll(&snes.cpu, insns);
+        match &hblank {
+            Some(found) => self.hblank_found = Some((key, found.clone())),
+            None => _ = self.hblank_declined.insert(key, a),
+        }
+        hblank
     }
 
     /// Run the block at `entry` and the state back into the console.
@@ -695,11 +752,11 @@ impl X64Jit {
     }
 }
 
-/// The master cycle up to which the reads of the polling loop `l`, with the data bank `db`,
-/// read the same bytes from master cycle `from` on ([`oksfc_core::bus::SysBus::poll_steady`]
-/// of each), if the bus can tell for all of them.
-fn steady(bus: &SysBus, l: &PollLoop, db: u8, from: u64) -> Option<u64> {
-    l.addrs(db).map(|addr| bus.poll_steady(addr, from)).try_fold(u64::MAX, |m, s| Some(m.min(s?)))
+/// The master cycle up to which a polling loop's reads of `addrs` read the same bytes from
+/// master cycle `from` on ([`oksfc_core::bus::SysBus::poll_steady`] of each), if the bus can
+/// tell for all of them.
+fn steady_until(bus: &SysBus, mut addrs: impl Iterator<Item = u32>, from: u64) -> Option<u64> {
+    addrs.try_fold(u64::MAX, |m, addr| Some(m.min(bus.poll_steady(addr, from)?)))
 }
 
 /// The polling loop `l` reads, with the data bank `db` and the accumulator `a`, bits of the
@@ -718,7 +775,7 @@ fn sa1_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
 /// The bus forecasts the reads of the polling loop `l` with the data bank `db` and the
 /// accumulator `a`, from master cycle `from` on.
 fn forecast(bus: &SysBus, l: &PollLoop, db: u8, a: u16, from: u64) -> bool {
-    gsu_polled(bus, l, db, a) || steady(bus, l, db, from).is_some()
+    gsu_polled(bus, l, db, a) || steady_until(bus, l.addrs(db), from).is_some()
 }
 
 /// The bytes of code at `pc` are still `check`, if it holds those of code in RAM.

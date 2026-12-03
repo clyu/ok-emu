@@ -507,7 +507,8 @@ const MAX_POLL_INSNS: usize = 4;
 /// the bits read that they use stay the same and reading them changes nothing: the dispatcher
 /// runs such an iteration, then skips those that follow it as far as the bus can tell for each
 /// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::gsu_polled`],
-/// [`oksfc_core::bus::SysBus::sa1_polled`]).
+/// [`oksfc_core::bus::SysBus::sa1_polled`]), or for $4212's hblank flag, as long as they end
+/// alike whatever they read there ([`oksfc_core::bus::SysBus::hblank_poll`]).
 /// Compiled, the loop would leave every read to the interpreter.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
     let (first, rest) = block.insns.split_first()?;
