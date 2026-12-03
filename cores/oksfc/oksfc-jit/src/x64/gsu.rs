@@ -37,7 +37,8 @@
 //! and those exits go to it ([`X64GsuJit::replace`]). So does the key of an entry of code in
 //! ROM out of the cache's window whose end the window has come to hold since it was compiled,
 //! as code that runs up to a CACHE that moves the window there does on its next pass: its new
-//! block ends before the window.
+//! block ends before the window; and that of an entry of the cache whose end the window no
+//! longer holds: its new block ends at the window's edge.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -427,9 +428,10 @@ impl X64GsuJit {
     /// one would run: for a resume entry left as the ROM buffer's read due or `chained` was not
     /// as the code after it takes them, a block of its own that takes neither as known as it
     /// starts; for an entry of code in ROM out of the cache's window that the window holds the
-    /// end of, one that ends before the window, so shorter (its key gets a new block at most
-    /// as many times as the block reads bytes). The dispatcher and the exits linked to the key
-    /// then go to the block.
+    /// end of, one that ends before the window, and for an entry of the cache that the window
+    /// does not hold the end of, one that ends at its edge, so shorter either way (its key gets
+    /// a new block at most as many times as the block reads bytes). The dispatcher and the
+    /// exits linked to the key then go to the block.
     fn replace(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) {
         let key = GsuKey::of(gsu);
         if !matches!(self.blocks.get(&key), Some(Entry::Compiled(_) | Entry::Resume(_))) {
@@ -703,6 +705,10 @@ struct Em<'a> {
     exits: Vec<(DynamicLabel, At, Reason)>,
     /// Paths that set [`GsuCtx::replace`] and go to an exit.
     replaces: Vec<(DynamicLabel, DynamicLabel)>,
+    /// Paths of entries of the cache whose window does not hold the block's last byte, with
+    /// ecx the offset in it of the entry's first, and the most that has the window hold the
+    /// entry's stretch ([`Em::check_window`]).
+    windows: Vec<(DynamicLabel, i32, DynamicLabel)>,
     taken: Vec<Taken>,
     stretch_reads: Vec<StretchRead>,
     links: Vec<Link>,
@@ -748,6 +754,7 @@ fn emit_block(
         refill: mode.refill,
         exits: Vec::new(),
         replaces: Vec::new(),
+        windows: Vec::new(),
         taken: Vec::new(),
         stretch_reads: Vec::new(),
         links: Vec::new(),
@@ -1082,10 +1089,10 @@ impl Em<'_> {
 
     // ------------------------------------------------------------------ the block's start
 
-    /// Leave before anything of the block unless the bytes of its first stretch are in the
-    /// cache's window, loaded and as compiled; for code in ROM, unless the instruction in the
-    /// pipeline is the block's first, read from its bank, and its first stretch reads ROM
-    /// alone ([`Em::check_rom`]).
+    /// Leave before anything of the block unless the cache's window holds its bytes
+    /// ([`Em::check_window`]), those of its first stretch loaded and as compiled; for code in
+    /// ROM, unless the instruction in the pipeline is the block's first, read from its bank,
+    /// and its first stretch reads ROM alone ([`Em::check_rom`]).
     fn check_entry(&mut self) {
         let block = self.block;
         let start = block.key.addr;
@@ -1116,16 +1123,35 @@ impl Em<'_> {
             At { pipe: Pipe::Cache(Val::Imm(start)), ..At::before(start, 0, block.key.prefix) },
             Reason::EntryFailed,
         );
-        let len = self.stretch_end(0) - start + 1;
+        let last = self.stretch_end(0);
+        self.check_window(start, last, fail);
+        self.check_bytes(start, last, fail);
+    }
+
+    /// In the cache, leave to `fail` unless the cache's window holds the bytes from `first` to
+    /// the block's last: an instruction that moves it ends the block, so that the code from
+    /// `first` on runs with the window as it is, and the stretches after need not check it.
+    /// Where the window holds those up to `last`, the end of the stretch of `first`, but not
+    /// the block's last, as it does once a CACHE has moved it since the block was compiled, it
+    /// sets [`GsuCtx::replace`] too: the key's new block ends at the window's edge.
+    fn check_window(&mut self, first: u16, last: u16, fail: DynamicLabel) {
+        let end = self.stretch_end(self.block.stretches.len() - 1);
+        let room = |to: u16| CACHE_SIZE as i32 - i32::from(to - first + 1);
+        let short = if end > last {
+            let label = self.ops.new_dynamic_label();
+            self.windows.push((label, room(last), fail));
+            label
+        } else {
+            fail
+        };
         asm!(self.ops
             ; movzx eax, WORD [r15 + CBR]
-            ; mov ecx, i32::from(start)
+            ; mov ecx, i32::from(first)
             ; sub ecx, eax
             ; and ecx, 0xFFFF
-            ; cmp ecx, CACHE_SIZE as i32 - i32::from(len)
-            ; ja =>fail
+            ; cmp ecx, room(end)
+            ; ja =>short
         );
-        self.check_bytes(start, self.stretch_end(0), fail);
     }
 
     /// The last byte that stretch `k` reads.
@@ -1138,13 +1164,14 @@ impl Em<'_> {
     }
 
     /// At the start of stretch `k` (after a branch not taken, or before a step that reads the
-    /// first byte of a line), leave to `fail` unless its bytes are in the cache's window,
-    /// loaded and as compiled; for code in ROM, unless they read ROM alone. In the cache, where
-    /// the stretch's first instruction is one byte long and goes on, it runs instead, the byte
-    /// after it read by the interpreter's read: the bytes are often those of a line that the
-    /// MC1 filled up to the branch's instruction after it, as the loop that the branch closes
-    /// jumps back to the middle of the line on every pass, or of a line that the GSU-2 has not
-    /// run into yet, which it loads as it reads its bytes ([`Em::stretch_read`]).
+    /// first byte of a line), leave to `fail` unless its bytes are loaded and as compiled (the
+    /// block's start has checked that the cache's window holds them, [`Em::check_window`]);
+    /// for code in ROM, unless they read ROM alone. In the cache, where the stretch's first
+    /// instruction is one byte long and goes on, it runs instead, the byte after it read by
+    /// the interpreter's read: the bytes are often those of a line that the MC1 filled up to
+    /// the branch's instruction after it, as the loop that the branch closes jumps back to the
+    /// middle of the line on every pass, or of a line that the GSU-2 has not run into yet,
+    /// which it loads as it reads its bytes ([`Em::stretch_read`]).
     fn check_stretch(&mut self, k: usize, fail: At) {
         let (index, first) = self.block.stretches[k];
         let last = self.stretch_end(k);
@@ -1163,13 +1190,6 @@ impl Em<'_> {
         } else {
             self.exit(fail, Reason::Next)
         };
-        // The window holds the block's first byte: if it holds the last, it holds all.
-        asm!(self.ops
-            ; mov ecx, i32::from(last)
-            ; sub cx, WORD [r15 + CBR]
-            ; cmp cx, CACHE_SIZE as i16
-            ; jae =>fail
-        );
         self.check_bytes(first, last, fail);
     }
 
@@ -2605,7 +2625,8 @@ impl Em<'_> {
     /// takes as known, as a block's start does ([`Em::check_entry`]) for the rest of the
     /// stretch, and that the ROM buffer is due to read, `chained` set and, in code in ROM, the
     /// line that the MC1 fills, as they were there; leaving for the first two, or as the
-    /// cache's window holds the end of code in ROM out of it, it sets [`GsuCtx::replace`].
+    /// cache's window holds the end of code in ROM out of it, or not the end of a block of the
+    /// cache, it sets [`GsuCtx::replace`].
     fn resume_entry(&mut self, r: Resume) -> (GsuKey, usize) {
         let block = self.block;
         let insn = block.insns[r.index];
@@ -2654,15 +2675,7 @@ impl Em<'_> {
                 asm!(self.ops ; mov BYTE [r15 + FILLING], NO_LINE as i8);
             }
         } else {
-            let len = last - a + 1;
-            asm!(self.ops
-                ; movzx eax, WORD [r15 + CBR]
-                ; mov ecx, i32::from(a)
-                ; sub ecx, eax
-                ; and ecx, 0xFFFF
-                ; cmp ecx, CACHE_SIZE as i32 - i32::from(len)
-                ; ja =>fail
-            );
+            self.check_window(a, last, fail);
             self.check_bytes(a, last, fail);
         }
         asm!(self.ops ; jmp =>r.label);
@@ -2675,6 +2688,15 @@ impl Em<'_> {
         let mut entries = Vec::new();
         for r in std::mem::take(&mut self.resumes) {
             entries.push(self.resume_entry(r));
+        }
+        for (label, room, fail) in std::mem::take(&mut self.windows) {
+            asm!(self.ops
+                ; =>label
+                ; cmp ecx, room
+                ; ja =>fail
+                ; mov QWORD [r14 + off::REPLACE], 1
+                ; jmp =>fail
+            );
         }
         for (label, fail) in std::mem::take(&mut self.replaces) {
             asm!(self.ops

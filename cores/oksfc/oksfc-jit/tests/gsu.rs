@@ -752,6 +752,74 @@ fn code_after_a_loop_that_runs_into_a_line_not_loaded_runs_compiled() {
     }
 }
 
+/// A block of the cache compiled with the window from $0010, which runs into $0200, entered
+/// once a CACHE has moved the window to $0000, where it holds the block's first line but not
+/// its last: the block leaves before anything, and its key gets a block that ends at the
+/// window's edge, which the next pass that enters there runs. The line at $0000, which the
+/// window now holds where the block's last line was, is loaded and holds the same bytes, so
+/// that only the window's check keeps the block from running them from the cache.
+#[test]
+fn a_block_of_the_cache_that_the_window_no_longer_holds_the_end_of_is_compiled_again() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    for version in [GSU2, MC1] {
+        for clsr in [0, 1] {
+            // In ROM: at $0000 INC R2, JMP R11, NOP; at $0003 and $0010 CACHE, IWT R15, #$01F8,
+            // NOP. At $0020 jumps that each set R11 to the next: to $0010 and to $01F8, with the
+            // window from $0010; to $0003, which moves it to $0000; to $0000, which loads that
+            // line; to $01F8, whose block starts at $01F9 after the interpreter's step of the
+            // jump's target, and to $01F9; STOP. At $01F8 eight INC R1; at $0200 as at $0000.
+            let mut code = vec![0xD2, 0x9B, 0x01, 0x02, 0xFF, 0xF8, 0x01, 0x01];
+            code.resize(0x10, 0x01);
+            code.extend([0x02, 0xFF, 0xF8, 0x01, 0x01]);
+            code.resize(0x20, 0x01);
+            let passes = [0x0010, 0x01F8, 0x0003, 0x0000, 0x01F8, 0x01F9];
+            for (k, &target) in passes.iter().enumerate() {
+                let next = 0x20 + 7 * (k as u16 + 1);
+                let [lo, hi] = next.to_le_bytes();
+                let [t_lo, t_hi] = u16::to_le_bytes(target);
+                code.extend([0xFB, lo, hi, 0xFF, t_lo, t_hi, 0x01]);
+            }
+            code.extend([0x00, 0x01]);
+            let (mut rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+            rom[..code.len()].copy_from_slice(&code);
+            rom[0x1F8..0x200].fill(0xD1);
+            rom[0x200..0x203].copy_from_slice(&code[..3]);
+            let mut gsu = Gsu::new(version);
+            for (addr, value) in
+                [(0x3039, clsr), (0x303A, 0x18), (0x3016, 0x20), (0x3017, 0x00), (0x301E, 0x00), (0x301F, 0x00)]
+            {
+                gsu.write(addr, value, &rom, &mut ram);
+            }
+            // The instructions that the interpreter runs in the last pass.
+            let (mut last, mut alone, mut ram_alone) = (Vec::new(), gsu.clone(), ram.clone());
+            while gsu.running() {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                    continue;
+                }
+                if gsu.r[11] == 0x20 + 7 * passes.len() as u16 {
+                    last.push(gsu.r[15].wrapping_sub(1));
+                }
+                let next = gsu.clock + 1;
+                gsu.run_until(next, &rom, &mut ram);
+            }
+            while alone.running() {
+                let next = alone.clock + 1;
+                alone.run_until(next, &rom, &mut ram_alone);
+            }
+            assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
+            assert_eq!(gsu.r[1..3], [39, 7], "version {version}, CLSR {clsr}");
+            // On the GSU-2, the instruction at the window's edge, whose next byte the block
+            // may not read, and STOP; the MC1, which does not fill the line that a jump enters
+            // in its middle, runs that code from ROM, and interprets STOP.
+            let expected: &[u16] = if version == GSU2 { &[0x01FF, 0x004A] } else { &[0x004A] };
+            assert_eq!(last, expected, "version {version}, CLSR {clsr}");
+        }
+    }
+}
+
 #[test]
 fn programs_run_alike_compiled() {
     for seed in 1..=1000u64 {
