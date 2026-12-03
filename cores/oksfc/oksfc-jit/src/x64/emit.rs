@@ -33,7 +33,7 @@
 use dynasmrt::x64::{Rq, X64Relocation};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
-use oksfc_core::bus::speed;
+use oksfc_core::bus::{REFRESH_CYCLES, speed};
 use oksfc_core::sa1;
 
 use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, off};
@@ -69,9 +69,10 @@ pub struct Env {
 /// The processor whose code is compiled.
 #[derive(Debug, Clone, Copy)]
 pub enum Processor {
-    /// The S-CPU, with the arena's page attributes at `attrs` and the master cycles of an
-    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`.
-    Cpu { attrs: usize, speeds: usize },
+    /// The S-CPU, with the arena's page attributes at `attrs`, the master cycles of an
+    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, and the routine
+    /// of [`emit_pass`] at `pass`.
+    Cpu { attrs: usize, speeds: usize, pass: usize },
     /// The SA-1.
     Sa1,
 }
@@ -140,7 +141,7 @@ impl Access {
 enum Cold {
     Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize },
     Exit { label: DynamicLabel, pc: u32 },
-    Budget { label: DynamicLabel, pc: u32 },
+    Budget { label: DynamicLabel, back: DynamicLabel, pc: u32 },
     Modified { label: DynamicLabel, pc: u32 },
 }
 
@@ -663,16 +664,18 @@ impl Em<'_> {
         self.most = 0;
         self.exit = None;
         // Leave the instruction to the interpreter if it might not end before the next event:
-        // if the clock after the most master cycles it may take is not below it. That most is
-        // known once the instruction's code is emitted, which then patches it in: the lea is
+        // if the clock after the most master cycles it may take is not below it, unless the
+        // S-CPU's may run through the events ([`emit_pass`]). That most is known once the
+        // instruction's code is emitted, which then patches it in: the lea is
         // `lea rax, [r13 + disp32]`.
-        let budget = self.ops.new_dynamic_label();
-        self.cold.push(Cold::Budget { label: budget, pc: insn.pc });
+        let (budget, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc });
         self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
         let most_at = AssemblyOffset(self.ops.offset().0 - 4);
         asm!(self.ops
             ; cmp rax, QWORD [r14 + off::DEADLINE]
             ; jae =>budget
+            ; =>back
         );
         // The SA-1's jumps may stop before themselves ([`Self::jump_back`]).
         if may_leave(insn.kind) || self.sa1() && is_jump(insn.kind) {
@@ -1359,13 +1362,23 @@ impl Em<'_> {
                     );
                     self.jump_exit();
                 }
-                Cold::Budget { label, pc } => {
-                    asm!(self.ops
-                        ; =>label
-                        ; mov DWORD [r14 + off::EXIT_PC], pc as i32
-                        ; mov eax, ExitReason::Budget as i32
-                    );
-                    self.jump_exit();
+                Cold::Budget { label, back, pc } => {
+                    asm!(self.ops ; =>label);
+                    if let Processor::Cpu { pass, .. } = self.env.processor {
+                        // It returns only if the instruction may run.
+                        asm!(self.ops ; mov ecx, pc as i32);
+                        let at = self.ops.offset().0;
+                        let rel = pass as i64 - (self.base + at + 5) as i64;
+                        self.ops.push(0xE8);
+                        self.ops.extend((rel as i32).to_le_bytes());
+                        asm!(self.ops ; jmp =>back);
+                    } else {
+                        asm!(self.ops
+                            ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                            ; mov eax, ExitReason::Budget as i32
+                        );
+                        self.jump_exit();
+                    }
                 }
                 Cold::Modified { label, pc } => {
                     asm!(self.ops
@@ -1501,4 +1514,60 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
         ; ret
     );
     (ops.finalize().expect("global routines assemble"), enter, exit)
+}
+
+/// Emit at host address `base` the routine that the S-CPU's code calls at an instruction that
+/// may reach the deadline, with the instruction's address in ecx and the clock after the most
+/// master cycles it may take in rax (its check's). It returns if the instruction may run, or
+/// else leaves it to the interpreter through the exit routine at `exit`. Before the deadline,
+/// the instruction may run if it ends, with a refresh's stop, before the first event that it
+/// may not run through, as the context has it ([`crate::ctx::JitCtx::clear`]): an
+/// instruction that comes near an event goes on so, until one meets it. Otherwise it calls
+/// `helper(ctx, clock, most) -> go` ([`oksfc_core::bus::SysBus::pass_events`]), which has
+/// the events due happen and puts the clock, the deadline and that first event that they
+/// leave in the context. The helper may change the registers that the System V ABI leaves to
+/// the callee, of which the guest state has S, N, Z, C and V; at an instruction's start, the
+/// scratch registers hold nothing. Block code runs with rsp 16-byte aligned, which the call
+/// here and the five pushes keep for the helper.
+pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
+    let mut ops = Asm::new(base);
+    asm!(ops
+        ; cmp r13, QWORD [r14 + off::DEADLINE]
+        ; jae >helper
+        ; lea rdx, [rax + REFRESH_CYCLES as i32]
+        ; cmp rdx, QWORD [r14 + off::CLEAR]
+        ; jae >helper
+        ; ret
+        ; helper:
+        ; push rsi
+        ; push rdi
+        ; push r8
+        ; push r9
+        ; push rcx
+        ; mov rdx, rax
+        ; sub rdx, r13
+        ; mov rsi, r13
+        ; mov rdi, r14
+        ; mov rax, QWORD helper as i64
+        ; call rax
+        ; pop rcx
+        ; pop r9
+        ; pop r8
+        ; pop rdi
+        ; pop rsi
+        ; mov r13, QWORD [r14 + off::CLOCK]
+        ; test eax, eax
+        ; jz >stop
+        ; ret
+        ; stop:
+        // The instruction's return address.
+        ; add rsp, 8
+        ; mov DWORD [r14 + off::EXIT_PC], ecx
+        ; mov eax, ExitReason::Budget as i32
+    );
+    let at = ops.offset().0;
+    let rel = exit as i64 - (base + at + 5) as i64;
+    ops.push(0xE9);
+    ops.extend((rel as i32).to_le_bytes());
+    ops.finalize().expect("the routine assembles")
 }

@@ -12,8 +12,8 @@ pub enum ExitReason {
     /// needs decimal arithmetic or a page crossing that compiled code does not do. Nothing of
     /// it was done.
     Interpret = 1,
-    /// The instruction at `exit_pc` might not end before the next event: the interpreter runs
-    /// it.
+    /// The instruction at `exit_pc` might not end before the next event, which it may not run
+    /// through ([`oksfc_core::bus::SysBus::pass_events`]): the interpreter runs it.
     Budget = 2,
     /// The block's code in RAM is no longer what it was compiled from: nothing of it ran, and
     /// it goes on at `exit_pc`, its start, in a block compiled anew.
@@ -44,7 +44,9 @@ pub struct JitCtx {
     pub fastmem: u64,
     /// The clock as the instruction being run started, for an exit that leaves it undone.
     pub insn_clock: u64,
-    /// Compiled code ends before this master cycle (the next event).
+    /// The next event: compiled code runs an instruction that may reach this master cycle only
+    /// if the S-CPU's may run through the events ([`oksfc_core::bus::SysBus::pass_events`]),
+    /// and the SA-1's never.
     pub deadline: u64,
     /// The 24-bit address to go on at.
     pub exit_pc: u32,
@@ -54,6 +56,13 @@ pub struct JitCtx {
     /// ([`oksfc_core::sa1::Sa1Run::head`], [`oksfc_core::sa1::Sa1Run::retry`]).
     pub head: u32,
     pub retry: u32,
+    /// The S-CPU's: the bus (`*mut SysBus`) while compiled code runs, the master cycle before
+    /// which it may run through the events, 0 where the bus has not found it
+    /// ([`oksfc_core::bus::SysBus::pass_until`]), and the times it ran through events
+    /// ([`oksfc_core::bus::SysBus::pass_events`]).
+    pub bus: u64,
+    pub clear: u64,
+    pub passed: u64,
 }
 
 /// An entry of the SA-1's pages as generated code reads them (`r15` points at the first):
@@ -106,6 +115,7 @@ pub mod off {
     pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
     pub const HEAD: i32 = offset_of!(JitCtx, head) as i32;
     pub const RETRY: i32 = offset_of!(JitCtx, retry) as i32;
+    pub const CLEAR: i32 = offset_of!(JitCtx, clear) as i32;
     pub const PAGE_READ: i32 = offset_of!(Sa1Page, read) as i32;
     pub const PAGE_WRITE: i32 = offset_of!(Sa1Page, write) as i32;
     pub const PAGE_CYCLES: i32 = offset_of!(Sa1Page, cycles) as i32;

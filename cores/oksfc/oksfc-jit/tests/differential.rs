@@ -1501,3 +1501,148 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
         }
     }
 }
+
+/// A loop in ROM of instructions that reach nothing but memory, at several speeds, while
+/// NMIs, the timer's IRQs at line 100, the automatic controller read and HDMA in the first 64
+/// lines come: compiled code runs through the other events of lines. Every 256 times round,
+/// the loop turns HDMA on or off, overscan on or off and the timer's IRQ at line 100 or at its
+/// dot 128, which change the events that compiled code may run through.
+fn events_program() -> Cartridge {
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1F00.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0x00, 0x1F, 0x9A]);
+    // HDMA channel 0 from the table at $00:9000 to $2132; the timer at line 100, dot 128.
+    c.op(&[0x9C, 0x00, 0x43, 0xA9, 0x32, 0x8D, 0x01, 0x43, 0xA2, 0x00, 0x90, 0x8E, 0x02, 0x43]);
+    c.op(&[0x9C, 0x04, 0x43, 0xA9, 0x01, 0x8D, 0x0C, 0x42]);
+    c.op(&[0xA9, 100, 0x8D, 0x09, 0x42, 0x9C, 0x0A, 0x42, 0xA9, 0x80, 0x8D, 0x07, 0x42, 0x9C, 0x08, 0x42]);
+    // The counts at 0; the NMI, the timer's IRQ at VTIME and the controller read on; X from
+    // 0, IRQs taken.
+    c.op(&[0x64, 0x20, 0x64, 0x21, 0x64, 0x30]);
+    c.op(&[0xA9, 0xA1, 0x8D, 0x00, 0x42, 0xA2, 0x00, 0x00, 0x58]);
+    let main = c.here();
+    // INC $10 / LDA $10 / LDA $7E1000,X / STA $0200,X / INX / INC $0300 / LDA $8000 / INC A /
+    // STA $7E0400 / CPX #$0100 / BNE main
+    c.op(&[0xE6, 0x10, 0xA5, 0x10, 0xBF, 0x00, 0x10, 0x7E, 0x9D, 0x00, 0x02, 0xE8]);
+    c.op(&[0xEE, 0x00, 0x03, 0xAD, 0x00, 0x80, 0x1A, 0x8F, 0x00, 0x04, 0x7E, 0xE0, 0x00, 0x01]);
+    c.branch(0xD0, main);
+    // LDX #$0000 / INC $30 / LDA $30 / AND #$01 / STA $420C / LDA $30 / AND #$02 / ASL A /
+    // STA $2133 / LDA $30 / AND #$01 / ASL A x4 / ORA #$A1 / STA $4200 / BRA main
+    c.op(&[0xA2, 0x00, 0x00, 0xE6, 0x30, 0xA5, 0x30, 0x29, 0x01, 0x8D, 0x0C, 0x42]);
+    c.op(&[0xA5, 0x30, 0x29, 0x02, 0x0A, 0x8D, 0x33, 0x21]);
+    c.op(&[0xA5, 0x30, 0x29, 0x01, 0x0A, 0x0A, 0x0A, 0x0A, 0x09, 0xA1, 0x8D, 0x00, 0x42]);
+    c.branch(0x80, main);
+    // PHA / LDA $4210 or $4211 / INC $20 or $21 / PLA / RTI
+    let nmi = c.here();
+    c.op(&[0x48, 0xAD, 0x10, 0x42, 0xE6, 0x20, 0x68, 0x40]);
+    let irq = c.here();
+    c.op(&[0x48, 0xAD, 0x11, 0x42, 0xE6, 0x21, 0x68, 0x40]);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    // The HDMA table: 32 lines twice, then the end.
+    rom[0x1000..0x1005].copy_from_slice(&[0x20, 0x1F, 0x20, 0x0F, 0x00]);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT EVENTS     ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&nmi.to_le_bytes());
+    rom[h + 0x2E..h + 0x30].copy_from_slice(&irq.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn compiled_code_runs_through_the_events_that_it_does_not_see_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = events_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 12;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    let (nmis, irqs, turns) = (interp.bus.peek(0x20), interp.bus.peek(0x21), interp.bus.peek(0x30));
+    assert!(nmis >= 10 && irqs >= 10 && turns >= 40, "{nmis} NMIs, {irqs} IRQs and {turns} turns");
+    // The refresh and the start of each line, and the end of those of the picture without
+    // HDMA: some 650 a frame.
+    let s = jit.stats();
+    assert!(s.passed > 500 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
+/// A program that, with overscan on, waits for line 224 by the PPU's counters, runs code that
+/// reaches nothing but memory past the line's refresh, turns overscan off, which starts vblank
+/// at the line's end, and runs such code on past it.
+fn overscan_program() -> Cartridge {
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1F00; the PPU's latch input high,
+    // for $2137 to latch the counters; overscan on.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0x00, 0x1F, 0x9A]);
+    c.op(&[0xA9, 0xFF, 0x8D, 0x01, 0x42, 0xA9, 0x04, 0x8D, 0x33, 0x21]);
+    let wait = c.here();
+    // LDA $213F / LDA $2137 / LDA $213D / CMP #224 / BNE wait
+    c.op(&[0xAD, 0x3F, 0x21, 0xAD, 0x37, 0x21, 0xAD, 0x3D, 0x21, 0xC9, 224]);
+    c.branch(0xD0, wait);
+    // LDX #6 / INC $10 / INC $11 / DEX / BNE back: past the refresh, some 770 master cycles.
+    c.op(&[0xA2, 6, 0x00]);
+    let delay = c.here();
+    c.op(&[0xE6, 0x10, 0xE6, 0x11, 0xCA]);
+    c.branch(0xD0, delay);
+    // STZ $2133 / LDX #40 / INC $10 / INC $11 / DEX / BNE back: past the line's end.
+    c.op(&[0x9C, 0x33, 0x21, 0xA2, 40, 0x00]);
+    let past = c.here();
+    c.op(&[0xE6, 0x10, 0xE6, 0x11, 0xCA]);
+    c.branch(0xD0, past);
+    // LDA #$04 / STA $2133 / BRA wait
+    c.op(&[0xA9, 0x04, 0x8D, 0x33, 0x21]);
+    c.branch(0x80, wait);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT OVERSCAN   ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn compiled_code_stops_where_overscan_turned_off_starts_vblank() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = overscan_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..6 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+        // Each frame from the second ends at line 225, as overscan was turned off in 224.
+        if frame > 0 {
+            assert_eq!(interp.bus.v, 225, "frame {frame}");
+        }
+    }
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..3 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}

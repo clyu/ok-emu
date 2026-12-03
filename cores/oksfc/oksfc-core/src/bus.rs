@@ -246,6 +246,12 @@ pub struct SysBus {
     pub(crate) stalled: u64,
     /// Master cycle of the next event: the earliest of the line's end and the above.
     next_event: u64,
+    /// [`SysBus::pass_until`] once found, until what it depends on may change: as events are
+    /// scheduled ([`SysBus::update_next_event`], which writes to the timer's registers call
+    /// too) or happen, but for those that leave it as it was ([`SysBus::events`]), as HDMA
+    /// channels are enabled ($420C), as DMA and HDMA run, which end HDMA channels and may write
+    /// $2133, and as overscan is set or cleared ($2133).
+    pass_until: Option<u64>,
 }
 
 impl SysBus {
@@ -322,6 +328,7 @@ impl SysBus {
             joy_start: u64::MAX,
             joy_end: u64::MAX,
             next_event: 0,
+            pass_until: None,
         };
         bus.io.reset();
         bus.update_next_event();
@@ -369,6 +376,7 @@ impl SysBus {
             stalled: _,
             frame_done: _,
             next_event: _,
+            pass_until: _,
             clock,
             v,
             line_start,
@@ -586,6 +594,7 @@ impl SysBus {
 
     /// Whatever has come due.
     fn events(&mut self) {
+        let (until, line) = (self.pass_until, self.line_start);
         loop {
             if self.clock >= self.refresh {
                 // The S-CPU stops while the DRAM refreshes, from the moment it is due.
@@ -670,6 +679,11 @@ impl SysBus {
             break;
         }
         self.update_next_event();
+        // The refresh and the line drawn in a horizontal blanking without HDMA, before the
+        // first event that compiled code may not run through, leave it as it was.
+        if until.is_some_and(|until| self.clock < until) && self.line_start == line {
+            self.pass_until = until;
+        }
     }
 
     /// The master cycle at which the counters match the timer's HTIME and VTIME in this line,
@@ -727,6 +741,7 @@ impl SysBus {
 
     pub(crate) fn update_next_event(&mut self) {
         self.next_event = self.next_event_but_gsu().min(self.gsu_sync);
+        self.pass_until = None;
     }
 
     /// The master cycle of the next event but the GSU's.
@@ -1083,6 +1098,77 @@ impl SysBus {
         skipped
     }
 
+    /// For the S-CPU's compiled code, which reaches nothing but memory and runs whole
+    /// instructions, at one that ends at most `most` master cycles after the clock: whether it
+    /// may run it, and the events that the instructions before met, if any, happen first, as
+    /// they then do. It may if it can meet no event, by its end, which the refresh puts off,
+    /// that it may not run through ([`SysBus::pass_until`]). The time of its accesses changes
+    /// only by the refresh's stop, which adds as much to its end wherever it comes, so it ends
+    /// as it would have, and the events, happening after it, leave all as they would have in
+    /// it. With `most` 0, after the last instruction that compiled code ran: the events it met
+    /// happen.
+    pub fn pass_events(&mut self, most: u64) -> bool {
+        let stop = |bus: &Self, end: u64| end + if bus.refresh <= end { REFRESH_CYCLES } else { 0 };
+        // Those met before, and through the refresh's stop if it is among them.
+        if self.clock >= self.next_event {
+            let until = self.pass_until();
+            if stop(self, self.clock) >= until {
+                return false;
+            }
+            self.events();
+        }
+        let end = self.clock + most;
+        if end < self.next_event {
+            return true;
+        }
+        let until = self.pass_until();
+        stop(self, end) < until
+    }
+
+    /// The master cycle of the first event that the S-CPU's compiled code may not run through
+    /// ([`SysBus::pass_events`]), as long as it runs: those that change something that it sees
+    /// or does, or the time of its accesses but for the refresh's stop. It runs through those
+    /// that [`SysBus::events_pass`] has a polling loop go past, but the SA-1's periodic event,
+    /// which has the SA-1 catch up or moves on from the clock as it comes: the refresh, the
+    /// line drawn in a horizontal blanking without HDMA, and the start of a line with nothing
+    /// else in it. Which these are changes only as events happen and registers are written,
+    /// which compiled code leaves to the interpreter; the events of a line that starts come
+    /// later than an instruction and the refresh's stop reach.
+    pub fn pass_until(&mut self) -> u64 {
+        if let Some(until) = self.pass_until {
+            return until;
+        }
+        let mut until = [
+            self.nmi_set,
+            self.nmi_clear,
+            self.hdma_init,
+            self.irq_match,
+            self.irq_fire,
+            self.joy_start,
+            self.joy_end,
+            self.sa1_sync,
+            self.gsu_sync,
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(u64::MAX);
+        // The line's HDMA and its end, if they come first.
+        if self.hblank < until && self.hdma_active() != 0 {
+            until = self.hblank;
+        }
+        let end = self.line_start + self.line_cycles;
+        if end < until && !self.plain_line_next() {
+            until = end;
+        }
+        self.pass_until = Some(until);
+        until
+    }
+
+    /// [`SysBus::pass_until`] if it is known, else 0.
+    pub fn known_pass_until(&self) -> u64 {
+        self.pass_until.unwrap_or(0)
+    }
+
     /// The events due up to master cycle `until` change nothing that a polling loop which
     /// reads the same through them ([`SysBus::poll_through_events`]) sees or does, nor the time
     /// of its accesses but for the refresh's stop, if the SA-1 is left behind, or with
@@ -1373,7 +1459,10 @@ impl SysBus {
                     self.dma_pending = value;
                     self.edge_due |= value != 0;
                 }
-                0x420C => self.hdma_enable = value,
+                0x420C => {
+                    self.hdma_enable = value;
+                    self.pass_until = None;
+                }
                 0x4300..=0x437F => self.dma[(a as usize >> 4) & 7].write(a as u8, value),
                 0x4016 => {
                     let strobe = value & 1 != 0;
@@ -1695,6 +1784,10 @@ impl SysBus {
 
     /// Write B-bus register $21xx.
     pub fn b_write(&mut self, b: u8, value: u8) {
+        if b == 0x33 {
+            // Overscan, which puts off vblank's line ([`SysBus::pass_until`]).
+            self.pass_until = None;
+        }
         match b {
             0x00..=0x33 => {
                 // A write that changes how the PPU draws, in the middle of a line: the dots
@@ -1728,6 +1821,8 @@ impl SysBus {
     #[cold]
     fn edge(&mut self, speed: u64) {
         self.edge_due = false;
+        // HDMA's channels end as it runs, and DMA and HDMA may write $2133.
+        self.pass_until = None;
         if !self.hdma_init_due && !self.hdma_line_due && self.dma_pending == 0 {
             return;
         }

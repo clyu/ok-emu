@@ -18,7 +18,7 @@ use oksfc_core::cpu::flags;
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
-use emit::{Emitted, Env, Processor, emit_block, emit_globals};
+use emit::{Emitted, Env, Processor, emit_block, emit_globals, emit_pass};
 use gsu::X64GsuJit as GsuJit;
 use sa1::X64Sa1Jit as Sa1Jit;
 
@@ -216,6 +216,8 @@ pub struct X64Jit {
     faults: Box<FaultTable>,
     enter: EnterFn,
     exit: usize,
+    /// The routine of [`emit_pass`].
+    pass: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
     /// What the dispatcher found last at the keys whose slots these are, for those that the
@@ -265,6 +267,9 @@ impl X64Jit {
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
         // calling convention that `EnterFn` declares.
         let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + enter) };
+        let exit = rx + base + exit;
+        let pass = emit_pass(code.next_rx(), exit, pass_events as usize);
+        let pass = rx + code.append(&pass).ok_or(JitError::Unsupported)?;
         let faults = Box::new(FaultTable::new(rx, code.rw_base()));
         let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
@@ -273,7 +278,8 @@ impl X64Jit {
         Ok(Self {
             _registration: registration,
             globals_end: code.cursor(),
-            exit: rx + base + exit,
+            exit,
+            pass,
             code,
             faults,
             enter,
@@ -299,7 +305,7 @@ impl X64Jit {
     pub fn stats(&self) -> JitStats {
         let gsu = self.gsu.as_ref().map(|g| g.stats()).unwrap_or_default();
         let sa1 = self.sa1.as_ref().map(|s| s.stats()).unwrap_or_default();
-        JitStats { fastmem_faults: self.faults.faults(), gsu, sa1, ..self.stats }
+        JitStats { fastmem_faults: self.faults.faults(), passed: self.ctx.passed, gsu, sa1, ..self.stats }
     }
 
     /// Drop all compiled code.
@@ -522,7 +528,8 @@ impl X64Jit {
             let (entry, len) = (b.entry + w.start, b.len - w.start);
             return Entry::Compiled(Compiled { entry, len, pages, incoming: Vec::new() });
         }
-        let processor = Processor::Cpu { attrs: bus.arena.attrs_ptr() as usize, speeds: self.speeds.as_ptr() as usize };
+        let (attrs, speeds) = (bus.arena.attrs_ptr() as usize, self.speeds.as_ptr() as usize);
+        let processor = Processor::Cpu { attrs, speeds, pass: self.pass };
         let env = Env { processor, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
             self.flush();
@@ -775,7 +782,7 @@ impl X64Jit {
 
     /// Run the block at `entry` and the state back into the console.
     fn run(&mut self, snes: &mut Snes, entry: usize) -> ExitReason {
-        let (c, b) = (&mut snes.cpu, &mut snes.bus);
+        let (c, b) = (&snes.cpu, &snes.bus);
         let ctx = &mut *self.ctx;
         (ctx.a, ctx.x, ctx.y, ctx.s) = (c.a.into(), c.x.into(), c.y.into(), c.s.into());
         (ctx.d, ctx.db, ctx.p) = (c.d.into(), c.db.into(), c.p.into());
@@ -783,14 +790,29 @@ impl X64Jit {
         ctx.clock = b.clock;
         ctx.deadline = b.next_event();
         ctx.fastmem = b.arena.base() as u64;
+        // As the bus last found it, if nothing it depends on has changed since.
+        ctx.clear = b.known_pass_until();
+        let start = b.clock;
+        ctx.bus = (&raw mut snes.bus) as u64;
         // SAFETY: `entry` is a block of this cache, compiled against the arena whose base the
-        // context holds; generated code reaches guest memory only through it and the context.
+        // context holds; generated code reaches guest memory only through it and the context,
+        // and the bus only through `pass_events`, while nothing else here holds it.
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
+        let (c, b) = (&mut snes.cpu, &mut snes.bus);
         (c.a, c.x, c.y, c.s) = (ctx.a as u16, ctx.x as u16, ctx.y as u16, ctx.s as u16);
         (c.d, c.db, c.p) = (ctx.d as u16, ctx.db as u8, ctx.p as u8);
         (c.pb, c.pc) = ((ctx.exit_pc >> 16) as u8, ctx.exit_pc as u16);
         b.mdr = ctx.mdr as u8;
         b.clock = ctx.clock;
+        // The last instruction that ran may have met events, which it ran through: they happen
+        // now, at its end. Due events at the clock it started at, with nothing run (it stopped
+        // before them or before its block), are an I/O write's, for the next cycle to make
+        // happen.
+        if b.clock != start && b.clock >= b.next_event() {
+            let passed = b.pass_events(0);
+            debug_assert!(passed, "compiled code ran only through events that it may run through");
+            ctx.passed += 1;
+        }
         self.stats.dispatches += 1;
         match reason {
             0 => ExitReason::Next,
@@ -799,6 +821,32 @@ impl X64Jit {
             _ => ExitReason::Modified,
         }
     }
+}
+
+/// Called by the routine of [`emit_pass`] at an instruction of the S-CPU's compiled code that
+/// may reach the deadline, at master cycle `clock`, which takes at most `most`: whether it may
+/// run it ([`SysBus::pass_events`]). The clock and the deadline that the events it has happen
+/// leave go into the context, and the first event that compiled code may not run through
+/// ([`SysBus::pass_until`]): found here, it lets the instructions that come near the next
+/// event go on without a call, which took games longer than finding it.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Jit::run`], whose bus
+/// it holds.
+unsafe extern "sysv64" fn pass_events(ctx: *mut JitCtx, clock: u64, most: u64) -> u32 {
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
+    let bus = unsafe { &mut *(ctx.bus as *mut SysBus) };
+    bus.clock = clock;
+    let due = clock >= bus.next_event();
+    let go = bus.pass_events(most);
+    if due && bus.clock < bus.next_event() {
+        ctx.passed += 1;
+    }
+    (ctx.clock, ctx.deadline, ctx.clear) = (bus.clock, bus.next_event(), bus.pass_until());
+    go.into()
 }
 
 /// The master cycle up to which a polling loop's reads of `addrs` read the same bytes from
