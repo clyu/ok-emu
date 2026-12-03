@@ -1385,8 +1385,22 @@ fn cc_buffer_slot(dda: u32, char_bytes: usize, half: usize, index: usize) -> usi
 impl cpu::Bus for Chip<'_> {
     #[inline(always)]
     fn read(&mut self, addr: u32) -> u8 {
-        let (v, cycles) = self.access_read(addr);
-        self.r.clock += cycles;
+        // ROM, which most reads are (the code's fetches among them), straight from the MMC's
+        // map, without working out the place of the address: the pieces that the map gives an
+        // offset are those that `place` finds ROM. The others, and ROM past the end of one
+        // smaller than a piece (which `load` mirrors), go the long way.
+        let base = self.rom_map[(addr >> 15) as usize & (CHUNKS - 1)];
+        let v = match self.rom.get(base as usize + (addr as usize & 0x7FFF)) {
+            Some(&v) if base != NO_ROM => {
+                self.r.clock += CYCLE;
+                v
+            }
+            _ => {
+                let (v, cycles) = self.access_read(addr);
+                self.r.clock += cycles;
+                v
+            }
+        };
         self.r.mdr = v;
         v
     }
