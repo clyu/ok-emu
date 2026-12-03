@@ -6,8 +6,10 @@
 //!
 //! A block of code in the cache runs only while its bytes are in the cache's window, loaded
 //! and as they were compiled, which it checks as it starts for those up to its first
-//! conditional branch, and after each such branch not taken for those up to the next (the
-//! GSU-2 loads only the bytes it runs, so the code past a branch is often not there yet):
+//! conditional branch or the first byte of a line, and after each such branch not taken and
+//! before each step that reads such a byte for those up to the next (the GSU-2 loads only the
+//! bytes it runs, so the code past a branch, or in a line it has not run into, is often not
+//! there yet):
 //! every byte of code it reads then comes from the cache at a cycle's cost, as the
 //! interpreter would read it, but for its first, which the MC1 may have read again from ROM
 //! ([`Mode::refill`]). It is compiled from the bytes that the cache holds or will hold once
@@ -328,8 +330,10 @@ pub struct Block {
     /// that the stretch before did not (the next byte read is the instruction's own after a
     /// branch). Its bytes run to the next stretch's (or the block's last byte read), and are
     /// checked as it starts: bytes that a branch jumps over are not loaded until they run. In
-    /// code in ROM in the cache's window, a stretch starts too with the instruction whose
-    /// operands hold the first byte of a line, which may be loaded.
+    /// the cache's window, a stretch starts too with the instruction whose step reads the
+    /// first byte of a line itself (in code in ROM, in its operands), which may be loaded or
+    /// not: the GSU-2 loads the bytes of a line as it runs them, and the rest of the line as a
+    /// jump leaves it, so that the line after one that a loop has loaded is often not loaded.
     pub stretches: Vec<(usize, u16)>,
     pub end: BlockEnd,
 }
@@ -395,10 +399,10 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         if across && !read_next {
             break BlockEnd::Interpret(addr, prefix);
         }
-        // The bytes that the block reads in the step.
+        // The bytes that the block reads in the step, the first of a line among them starting
+        // a stretch in the cache's window.
         let last = len - u8::from(read_next);
-        if key.mode.rom
-            && key.mode.inside
+        if (!key.mode.rom || key.mode.inside)
             && (1..=last).any(|k| (addr + u16::from(k)) & 15 == 0)
             && block.stretches.last().is_some_and(|&(i, _)| i != block.insns.len())
         {

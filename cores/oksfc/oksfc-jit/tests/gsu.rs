@@ -706,6 +706,52 @@ fn a_loop_past_what_the_cache_holds_of_a_line_runs_compiled() {
     }
 }
 
+/// Doom's form of loop: a loop in a line that the cache holds, after which the code runs on
+/// into the next line, which it has not loaded. The code after the loop runs compiled up to the
+/// line's last instruction, which has the interpreter's read read the next line's first byte,
+/// and goes on in the block of code in ROM in the window. The interpreter runs only STOP;
+/// each instruction from the loop up to the line's end was its once, as every block holding
+/// one found the next line not loaded.
+#[test]
+fn code_after_a_loop_that_runs_into_a_line_not_loaded_runs_compiled() {
+    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+        eprintln!("skipping: no GSU compiler on this platform");
+        return;
+    };
+    for version in [GSU2, MC1] {
+        for clsr in [0, 1] {
+            // In the cache: IBT R5, #64; at $0002 INC R1, DEC R5, BNE $0002, NOP; nine INC R2
+            // up to $000F. In ROM at $0010, which the cache has not loaded: INC R3, STOP.
+            let code = [0xA5, 0x40, 0xD1, 0xE5, 0x08, 0xFC, 0x01, 0xD2, 0xD2, 0xD2, 0xD2, 0xD2, 0xD2, 0xD2, 0xD2, 0xD2];
+            let (mut rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+            rom[0x10..0x13].copy_from_slice(&[0xD3, 0x00, 0x01]);
+            let mut gsu = Gsu::new(version);
+            for (i, &b) in code.iter().enumerate() {
+                gsu.write(0x3100 + i as u16, b, &rom, &mut ram);
+            }
+            for (addr, value) in [(0x3039, clsr), (0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x00)] {
+                gsu.write(addr, value, &rom, &mut ram);
+            }
+            let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
+            while gsu.running() {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                    continue;
+                }
+                interpreted += 1;
+                let next = gsu.clock + 1;
+                gsu.run_until(next, &rom, &mut ram);
+            }
+            while alone.running() {
+                let next = alone.clock + 1;
+                alone.run_until(next, &rom, &mut ram_alone);
+            }
+            assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
+            assert_eq!(gsu.r[1..4], [64, 9, 1], "version {version}, CLSR {clsr}");
+            assert_eq!(interpreted, 1, "version {version}, CLSR {clsr}");
+        }
+    }
+}
+
 #[test]
 fn programs_run_alike_compiled() {
     for seed in 1..=1000u64 {

@@ -588,9 +588,9 @@ struct Resume {
     unfilled: bool,
 }
 
-/// The start of a stretch of a block of the cache, past a branch not taken, whose bytes are not
-/// as compiled: its first instruction runs with the byte after it read by the interpreter's
-/// read ([`Em::check_stretch`]).
+/// The start of a stretch of a block of the cache whose bytes are not as compiled: its first
+/// instruction runs with the byte after it read by the interpreter's read
+/// ([`Em::check_stretch`]).
 #[derive(Debug, Clone, Copy)]
 struct StretchRead {
     label: DynamicLabel,
@@ -1137,13 +1137,14 @@ impl Em<'_> {
         }
     }
 
-    /// At the start of stretch `k` (after a branch not taken), leave to `fail` unless its bytes
-    /// are in the cache's window, loaded and as compiled; for code in ROM, unless they read
-    /// ROM alone. In the cache, where the stretch's first instruction is one byte long and
-    /// goes on, it runs instead, the byte after it read by the interpreter's read: the bytes
-    /// are often those of a line that the MC1 filled up to the branch's instruction after it,
-    /// as the loop that the branch closes jumps back to the middle of the line on every pass
-    /// ([`Em::stretch_read`]).
+    /// At the start of stretch `k` (after a branch not taken, or before a step that reads the
+    /// first byte of a line), leave to `fail` unless its bytes are in the cache's window,
+    /// loaded and as compiled; for code in ROM, unless they read ROM alone. In the cache, where
+    /// the stretch's first instruction is one byte long and goes on, it runs instead, the byte
+    /// after it read by the interpreter's read: the bytes are often those of a line that the
+    /// MC1 filled up to the branch's instruction after it, as the loop that the branch closes
+    /// jumps back to the middle of the line on every pass, or of a line that the GSU-2 has not
+    /// run into yet, which it loads as it reads its bytes ([`Em::stretch_read`]).
     fn check_stretch(&mut self, k: usize, fail: At) {
         let (index, first) = self.block.stretches[k];
         let last = self.stretch_end(k);
