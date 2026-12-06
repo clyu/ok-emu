@@ -217,23 +217,30 @@ impl Spc700 {
         };
         let mut done = 0;
         while gate.left > 0 && done < instructions {
-            let start = match self.partial.take() {
-                Some(p) => {
-                    self.r = p.start;
-                    gate.replay = p.cycles;
-                    gate.replay_reads = p.reads;
-                    p.start
-                }
-                None => {
-                    gate.replay = 0;
-                    self.r
-                }
-            };
-            if gate.replay == 0 && gate.left >= MAX_CYCLES {
+            // Only the program counter is kept of an instruction run whole. A copy of all the
+            // registers, which the instruction before has just written a byte at a time, was
+            // read as wider words, which waited for those writes: a fifth of the time of
+            // `Apu::run_until`, where this loop runs, went to that read, and games took
+            // 0.5-1.2% more cycles.
+            let mut start_pc = self.r.pc;
+            if self.partial.is_none() && gate.left >= MAX_CYCLES {
                 let mut whole = Whole { bus: &mut *gate.bus, cycles: 0 };
                 self.instruction(&mut whole);
                 gate.left -= whole.cycles;
             } else {
+                let start = match self.partial.take() {
+                    Some(p) => {
+                        self.r = p.start;
+                        gate.replay = p.cycles;
+                        gate.replay_reads = p.reads;
+                        p.start
+                    }
+                    None => {
+                        gate.replay = 0;
+                        self.r
+                    }
+                };
+                start_pc = start.pc;
                 gate.cycle = 0;
                 gate.read_count = 0;
                 self.instruction(&mut gate);
@@ -247,7 +254,7 @@ impl Spc700 {
                 }
             }
             done += 1;
-            if self.r.pc < start.pc {
+            if self.r.pc < start_pc {
                 match gate.bus.looped(&self.r, gate.left) {
                     Some(passed) => gate.left -= passed,
                     None => return,
