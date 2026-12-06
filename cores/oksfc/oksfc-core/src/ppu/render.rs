@@ -876,16 +876,17 @@ fn sprite_place(oam: &[u8; 544], s: usize, sizes: [(u16, u16); 2]) -> (u16, u16,
 
 /// The word address of the entry of a tilemap at `map` for tile column `tx` and row `ty`: a
 /// tilemap is one to four screens of 32×32 entries, side by side if `wide`, one above
-/// another if `tall`, repeated.
+/// another if `tall`, repeated. VRAM's 32K words wrap around: a tilemap at $FC00 (BGnSC bits
+/// 2-7 set) is at $7C00, and its other screens at $0000 on.
 pub fn map_address(map: u16, wide: bool, tall: bool, tx: u16, ty: u16) -> u16 {
-    let mut addr = map + (ty & 31) * 32 + (tx & 31);
+    let mut addr = u32::from(map) + u32::from(ty & 31) * 32 + u32::from(tx & 31);
     if wide && tx & 32 != 0 {
         addr += 0x400;
     }
     if tall && ty & 32 != 0 {
         addr += if wide { 0x800 } else { 0x400 };
     }
-    addr & 0x7FFF
+    (addr & 0x7FFF) as u16
 }
 
 /// Put a layer's dots into `screen` where they are nearer than what is there and the window
@@ -1221,6 +1222,16 @@ mod tests {
         p.cgram[1] = 0x1234;
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 0x1234);
+    }
+
+    #[test]
+    fn tilemaps_wrap_around_at_the_end_of_vram() {
+        // At $FC00, which is $7C00: the screens to the right and below start at $0000.
+        assert_eq!(map_address(0xFC00, false, false, 31, 31), 0x7FFF);
+        assert_eq!(map_address(0xFC00, true, false, 32, 0), 0x0000);
+        assert_eq!(map_address(0xFC00, false, true, 0, 32), 0x0000);
+        assert_eq!(map_address(0xFC00, true, true, 63, 63), 0x0BFF);
+        assert_eq!(map_address(0x7C00, true, true, 63, 63), 0x0BFF);
     }
 
     #[test]
