@@ -136,6 +136,7 @@ impl SmpMemory {
     /// What the cycle that has just passed, a multiple of [`FAST_TIMER`], does: a stage of
     /// timer 2, one of timers 0 and 1 every [`SLOW_TIMER`], the S-DSP's samples every
     /// [`SAMPLE_CYCLES`].
+    #[inline(never)]
     fn stage(&mut self) {
         self.timers[2].tick();
         if self.cycles.is_multiple_of(SLOW_TIMER) {
@@ -202,6 +203,18 @@ impl SmpMemory {
         }
     }
 
+    /// A read of a register or of the IPL ROM's addresses, which shows RAM while it is hidden.
+    #[inline(never)]
+    fn read_shadowed(&mut self, addr: u16) -> u8 {
+        let v = self.peek(addr);
+        if let 0xFD..=0xFF = addr {
+            // Reading a counter clears it.
+            self.timers[usize::from(addr - 0xFD)].counter = 0;
+        }
+        v
+    }
+
+    #[inline(never)]
     fn write_io(&mut self, addr: u16, v: u8) {
         match addr {
             0xF0 => self.test = v,
@@ -234,26 +247,31 @@ impl SmpMemory {
     }
 }
 
+/// A read tests first for RAM, which nearly all accesses are, and leaves the registers and
+/// the IPL ROM to a function of its own, as a write leaves its registers: with the match of
+/// [`SmpMemory::peek`] in each read, games took 0.5-1.1% more instructions and up to 1.1%
+/// more cycles.
 impl SmpBus for SmpMemory {
+    #[inline]
     fn read(&mut self, addr: u16) -> u8 {
         self.cycle();
-        let v = self.peek(addr);
-        if let 0xFD..=0xFF = addr {
-            // Reading a counter clears it.
-            self.timers[usize::from(addr - 0xFD)].counter = 0;
+        if addr & 0xFFF0 != 0x00F0 && addr < 0xFFC0 {
+            return self.ram[usize::from(addr)];
         }
-        v
+        self.read_shadowed(addr)
     }
 
+    #[inline]
     fn write(&mut self, addr: u16, value: u8) {
         self.cycle();
         // Writes reach RAM under the registers and the IPL ROM too.
         self.ram[usize::from(addr)] = value;
-        if (0xF0..=0xFF).contains(&addr) {
+        if addr & 0xFFF0 == 0x00F0 {
             self.write_io(addr, value);
         }
     }
 
+    #[inline]
     fn idle(&mut self) {
         self.cycle();
     }
