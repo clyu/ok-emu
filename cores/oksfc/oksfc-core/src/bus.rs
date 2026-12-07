@@ -878,10 +878,11 @@ impl SysBus {
     /// other than vblank's and the frame's first one, without a match of the timer's counters,
     /// and the SA-1's periodic catching up while it leaves the S-CPU alone
     /// ([`SysBus::sa1_quiet_until`]), which leaves it behind. It goes through the iteration
-    /// that meets one a tick at a time, as the bus takes the cycles of its instructions
-    /// ([`PollTicks`]), so that each comes at the master cycle it would have. Up to `steady`,
-    /// the loop's reads of the SA-1's memories and registers leave it behind too, counting as
-    /// catching it up ([`SysBus::sa1_read`]). Returns the iterations gone past.
+    /// that meets one in the ticks in which the bus takes the cycles of its instructions
+    /// ([`PollTicks`]), so that each comes at the master cycle it would have: at the end of the
+    /// tick that meets it. Up to `steady`, the loop's reads of the SA-1's memories and
+    /// registers leave it behind too, counting as catching it up ([`SysBus::sa1_read`]).
+    /// Returns the iterations gone past.
     ///
     /// With `ahead`, for a loop of SFR, the chip runs ahead instead, an SA-1 that does not
     /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]): to
@@ -1058,13 +1059,13 @@ impl SysBus {
             if hdma && let Some(c) = &cycles {
                 // HDMA leaves its last byte on the bus, which the reads after it replace.
                 for _ in 0..iterations {
-                    for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
+                    for i in 0..p.len {
                         if self.edge_due
                             && let Some(cycle) = c.cycle(p, i)
                         {
                             self.edge(cycle);
                         }
-                        self.clock += u64::from(cycles);
+                        self.clock += p.tick(i);
                         if self.clock >= self.next_event {
                             self.events();
                         }
@@ -1077,17 +1078,35 @@ impl SysBus {
                     }
                 }
             } else {
-                for (i, &cycles) in p.ticks[..p.len].iter().enumerate() {
-                    self.clock += u64::from(cycles);
-                    if self.clock >= self.next_event {
-                        self.events();
+                // Up to the tick that meets the next event, at whose end it comes, and on, for
+                // each event that the iteration meets: the ticks from `from` end where `p` has
+                // them after `base`, the iteration's start, later by the refresh's cycles once
+                // it has come.
+                let (sync, flag_tick) = (p.sync.unwrap_or(usize::MAX), p.flag.unwrap_or(usize::MAX));
+                let (mut from, mut base) = (0, t);
+                loop {
+                    let i = p.ending_by(self.next_event.saturating_sub(base));
+                    debug_assert!(i >= from, "an event before the clock");
+                    if (from..i).contains(&sync) {
+                        read = Some(base + p.until(sync + 1));
                     }
-                    if p.sync == Some(i) {
+                    if (from..i).contains(&flag_tick) {
+                        flag = Some(self.hblank_at(base + p.until(flag_tick + 1)));
+                    }
+                    if i == p.len {
+                        self.clock = base + p.until(i);
+                        break;
+                    }
+                    self.clock = base + p.until(i + 1);
+                    self.events();
+                    base = self.clock - p.until(i + 1);
+                    if sync == i {
                         read = Some(self.clock);
                     }
-                    if p.flag == Some(i) {
+                    if flag_tick == i {
                         flag = Some(self.hblank_at(self.clock));
                     }
+                    from = i + 1;
                 }
             }
             t = self.clock;
@@ -1225,7 +1244,7 @@ impl SysBus {
                     c += cycle - (c - start) % cycle;
                     due = false;
                 }
-                c += u64::from(p.ticks[i]);
+                c += p.tick(i);
                 if c >= refresh {
                     c += REFRESH_CYCLES;
                     refresh = u64::MAX;
@@ -2264,15 +2283,16 @@ enum Shown {
 const POLL_TICKS: usize = 48;
 
 /// An iteration of a polling loop as the bus takes its cycles, which
-/// [`SysBus::skip_polling_through`] goes through a tick at a time: the master cycles of each
-/// tick of the clock, in order (a read ticks to the moment of its access, then to its end; an
-/// idle cycle in one), and the tick after which the last access that has the SA-1 or the GSU
-/// catch up comes, if one does. The iteration runs on a copy of the processor against the bus
-/// read without effects ([`SysBus::poll_peek`]), which ends as the one run did if it read the
+/// [`SysBus::skip_polling_through`] goes through in its ticks: the master cycle after its
+/// start at which each tick of the clock ends, in order (a read ticks to the moment of its
+/// access, then to its end; an idle cycle in one), and the tick after which the last access
+/// that has the SA-1 or the GSU catch up comes, if one does. The iteration runs on a copy of
+/// the processor against the bus read without effects ([`SysBus::poll_peek`]), which ends as the one run did if it read the
 /// same and took the same branches, and then took its cycles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PollTicks {
-    ticks: [u8; POLL_TICKS],
+    /// `u16::MAX` past the last tick, above the end of any: a tick takes at most 8.
+    ends: [u16; POLL_TICKS],
     len: usize,
     sync: Option<usize>,
     /// The tick after which the last read of $4212 has its access, if one does and the
@@ -2296,7 +2316,7 @@ impl PollCycles {
     /// does: a read's two ticks, or an idle cycle's one.
     fn cycle(&self, p: &PollTicks, i: usize) -> Option<u64> {
         let read = self.reads & 1 << i != 0;
-        (self.starts & 1 << i != 0).then(|| u64::from(p.ticks[i]) + if read { 4 } else { 0 })
+        (self.starts & 1 << i != 0).then(|| p.tick(i) + if read { 4 } else { 0 })
     }
 }
 
@@ -2326,7 +2346,7 @@ impl PollTicks {
     ) -> Option<(Self, cpu::Cpu, Option<PollCycles>)> {
         let mut probe = TickProbe {
             bus,
-            ticks: PollTicks { ticks: [0; POLL_TICKS], len: 0, sync: None, flag: None },
+            ticks: PollTicks { ends: [u16::MAX; POLL_TICKS], len: 0, sync: None, flag: None },
             mdr: bus.mdr,
             plain: true,
             cycles,
@@ -2345,7 +2365,21 @@ impl PollTicks {
 
     /// Master cycles of the first `n` ticks.
     fn until(&self, n: usize) -> u64 {
-        self.ticks[..n].iter().map(|&t| u64::from(t)).sum()
+        n.checked_sub(1).map_or(0, |i| u64::from(self.ends[i]))
+    }
+
+    /// Master cycles of tick `i`.
+    fn tick(&self, i: usize) -> u64 {
+        self.until(i + 1) - self.until(i)
+    }
+
+    /// The first tick that ends `at` master cycles or more after the iteration's start, or
+    /// `len` if none does.
+    fn ending_by(&self, at: u64) -> usize {
+        // The ends rise: the ticks that end before `at` are those before that one, counted
+        // without a branch.
+        let at = at.min(u64::from(u16::MAX)) as u16;
+        self.ends.iter().filter(|&&end| end < at).count()
     }
 
     /// The ticks take the `period` of the iteration run, and its access that had the chip
@@ -2378,9 +2412,10 @@ impl TickProbe<'_> {
 
     fn tick(&mut self, cycles: u64) {
         let p = &mut self.ticks;
-        match p.ticks.get_mut(p.len) {
-            Some(t) => {
-                *t = cycles as u8;
+        let end = p.until(p.len) + cycles;
+        match p.ends.get_mut(p.len) {
+            Some(e) => {
+                *e = end as u16;
                 p.len += 1;
             }
             None => self.plain = false,
