@@ -967,6 +967,9 @@ impl SysBus {
             }
             // The GSU's event moves as it runs ahead, below.
             let next = if ahead == Some(Ahead::Gsu) { self.next_event_but_gsu() } else { self.next_event };
+            // The bounds that `steady` and the GSU's event put on these below divide only if
+            // they lower them: often far off, they would take a division of 64 bits, several
+            // times as slow as this one.
             let mut whole = next.saturating_sub(t + 1) / period;
             // The iteration after those meets the event: from `meet` to `end`, which the
             // refresh puts off if it comes in it, by `until` at the latest, its read that has
@@ -1013,13 +1016,20 @@ impl SysBus {
                         through &= steady >= at && self.gsu_sync > end;
                     }
                 }
+                // Up to the last iteration whose read comes by `steady`.
                 let first = t + read_at.unwrap_or(0);
-                whole = whole.min(if steady >= first { (steady - first) / period + 1 } else { 0 });
-                if chip == Ahead::Gsu {
-                    whole = whole.min(self.gsu_sync.saturating_sub(t + 1) / period);
+                if whole > 0 && first + (whole - 1) * period > steady {
+                    whole = if steady >= first { (steady - first) / period + 1 } else { 0 };
+                }
+                // Up to the last that ends before the GSU's event.
+                if chip == Ahead::Gsu && t + whole * period >= self.gsu_sync {
+                    whole = self.gsu_sync.saturating_sub(t + 1) / period;
                 }
             } else {
-                whole = whole.min(steady.saturating_sub(t) / period);
+                // Up to the last that ends by `steady`.
+                if meet > steady {
+                    whole = steady.saturating_sub(t) / period;
+                }
                 through = through
                     && until <= steady
                     && (self.sa1_sync > until || *quiet.get_or_insert_with(|| self.sa1_quiet_now()) >= until);
