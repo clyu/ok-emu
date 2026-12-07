@@ -1,6 +1,6 @@
 //! The JIT against the interpreter, block by block: where `ok-emu lockstep` finds that a frame
 //! differs, this finds the block of compiled code after which the processor's registers, the
-//! clock or the RAM first differ.
+//! clock, the multiplier and divider or the RAM first differ.
 
 use oksfc_core::Snes;
 use oksfc_core::arena::Region;
@@ -83,7 +83,7 @@ fn registers(c: &Cpu) -> String {
 }
 
 /// What differs between `a` and `b` in what compiled code changes: the processor, the clock,
-/// the open bus (if `open_bus`) and the RAM; `None` if nothing.
+/// the open bus (if `open_bus`), the multiplier and divider and the RAM; `None` if nothing.
 ///
 /// Where the polling loop of the S-CPU that it goes past reads SFR, the JIT has the SA-1 or
 /// the GSU run ahead of the interpreter's ([`oksfc_core::bus::SysBus::sa1_polled`],
@@ -192,6 +192,13 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             y.sfr,
             y.clock,
             if x.r != y.r { ", and its registers" } else { "" }
+        ));
+    }
+    if a.bus.io != b.bus.io {
+        let (x, y) = (&a.bus.io, &b.bus.io);
+        out.push(format!(
+            "the S-CPU's registers of $4200-$421F: RDDIV ${:04X} RDMPY ${:04X}, {:?} vs RDDIV ${:04X} RDMPY ${:04X}, {:?}",
+            x.rddiv, x.rdmpy, x, y.rddiv, y.rdmpy, y
         ));
     }
     if a.bus.cart_irq != b.bus.cart_irq {

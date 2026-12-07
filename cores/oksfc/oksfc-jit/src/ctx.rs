@@ -63,6 +63,10 @@ pub struct JitCtx {
     pub bus: u64,
     pub clear: u64,
     pub passed: u64,
+    /// The S-CPU's: the cycle of its block, counted from the block's start, up to which the
+    /// multiplier and divider have run while compiled code runs, once a write of the block may
+    /// have started them (`alu_access` in [`crate::x64`]).
+    pub alu_at: u32,
 }
 
 /// An entry of the SA-1's pages as generated code reads them (`r15` points at the first):

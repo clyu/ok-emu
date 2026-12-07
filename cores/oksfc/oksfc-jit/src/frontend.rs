@@ -5,10 +5,13 @@
 //!
 //! Compiled code runs only between the console's events (an instruction runs compiled if the
 //! bus's next event comes after the most time it may take), with no interrupt to take and no
-//! DMA or multiplication going on, so that nothing but the processor changes while it runs.
-//! Its accesses to memory go to the fastmem arena; one that reaches anything else (the
-//! registers, open bus, a page that a debugger watches) leaves the instruction, undone, to the
-//! interpreter.
+//! DMA or multiplication going on, so that nothing but the processor changes while it runs,
+//! and the multiplier and divider once it starts them. Its accesses to memory go to the
+//! fastmem arena; one that reaches anything else (the registers, open bus, a page that a
+//! debugger watches) leaves the instruction, undone, to the interpreter, but for the
+//! multiplier's and divider's registers at an absolute or long address, which it reads and
+//! writes itself, having them run first to the cycle of the access: it knows the cycles of
+//! its block, and has them run as far at the exits from it while they may be busy.
 //!
 //! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI,
 //! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), move blocks

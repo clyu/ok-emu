@@ -33,7 +33,8 @@
 use dynasmrt::x64::{Rq, X64Relocation};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
-use oksfc_core::bus::{REFRESH_CYCLES, speed};
+use oksfc_core::bus::{FAST, REFRESH_CYCLES, speed};
+use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
 use oksfc_core::sa1;
 
 use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, off};
@@ -58,6 +59,19 @@ const SA1_IDLE: u32 = sa1::CYCLE as u32;
 const SA1_MEMORY: u32 = sa1::BWRAM_CYCLE as u32;
 const SA1_PAGE_BITS: u32 = sa1::PAGE_SIZE.trailing_zeros();
 
+/// What the routine of [`emit_alu`] is to do, in edx: the cycle of the block at which, counted
+/// from its start as if D's low byte were 0 (bits 0-15), with the instructions before it that
+/// take a cycle more otherwise ([`Em::direct_penalty`], bits 16-23); and with these flags, a
+/// write rather than a read, of two bytes, or neither but having the multiplier and divider
+/// run to the cycle.
+pub const ALU_WRITE: u32 = 1 << 24;
+pub const ALU_WIDE: u32 = 1 << 25;
+pub const ALU_SYNC: u32 = 1 << 26;
+/// What the routine returns with the value read or written: the access was of the registers,
+/// not of memory; or it leaves the access to the interpreter.
+pub const ALU_REGISTERS: u32 = 1 << 30;
+pub const ALU_DECLINE: u32 = 1 << 31;
+
 /// Host addresses baked into generated code.
 #[derive(Debug, Clone, Copy)]
 pub struct Env {
@@ -70,9 +84,9 @@ pub struct Env {
 #[derive(Debug, Clone, Copy)]
 pub enum Processor {
     /// The S-CPU, with the arena's page attributes at `attrs`, the master cycles of an
-    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, and the routine
-    /// of [`emit_pass`] at `pass`.
-    Cpu { attrs: usize, speeds: usize, pass: usize },
+    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, and the routines
+    /// of [`emit_pass`] at `pass` and of [`emit_alu`] at `alu`.
+    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize },
     /// The SA-1.
     Sa1,
 }
@@ -137,12 +151,25 @@ impl Access {
     }
 }
 
+/// The code out of the blocks' way. `alu` is for the routine of [`emit_alu`]: for an access
+/// that may reach the multiplier's and divider's registers, what it is; for an exit or a
+/// budget's stop, the cycle that they are to run to first.
 #[derive(Debug)]
 enum Cold {
     Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize },
-    Exit { label: DynamicLabel, pc: u32 },
-    Budget { label: DynamicLabel, back: DynamicLabel, pc: u32 },
+    Alu { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, width: u32, alu: u32 },
+    Exit { label: DynamicLabel, pc: u32, alu: Option<u32> },
+    Budget { label: DynamicLabel, back: DynamicLabel, pc: u32, alu: Option<u32> },
     Modified { label: DynamicLabel, pc: u32 },
+}
+
+/// An access of an instruction that reaches the multiplier's and divider's registers if its
+/// bank is a system bank ([`alu_site`]).
+#[derive(Debug, Clone, Copy)]
+struct AluSite {
+    write: bool,
+    wide: bool,
+    addr: u32,
 }
 
 /// How an instruction accesses its operand, as the interpreter's cycles differ by it.
@@ -177,6 +204,22 @@ struct Em<'a> {
     pc: u32,
     /// The last byte on the bus, if the instruction's last access so far was a fetch.
     mdr: Option<u8>,
+    /// The S-CPU's cycles from the block's start to the code being emitted, as many as with
+    /// D's low byte 0, and the instructions so far that take a cycle more if it is not.
+    cycles: u32,
+    directs: u32,
+    /// The cycle before which the multiplier and divider may run, from a write of the block
+    /// that may have started them, and the last to which the code has surely had them run: at
+    /// each access that may reach their registers ([`AluSite`]), and at the start of the first
+    /// instruction from the first cycle on, after which they run no more. While the second is
+    /// before the first, every way out of the block has them run to where it leaves.
+    alu_until: u32,
+    alu_synced: u32,
+    /// The instruction starts while they may not have run as far: its exits have them run to
+    /// its start ([`Self::alu_at`]).
+    insn_alu: Option<u32>,
+    /// The instruction's site that may reach their registers.
+    alu_site: Option<AluSite>,
 }
 
 /// Compile `block` for the host address `base`.
@@ -197,6 +240,12 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         exit: None,
         pc: block.key.pc,
         mdr: None,
+        cycles: 0,
+        directs: 0,
+        alu_until: 0,
+        alu_synced: 0,
+        insn_alu: None,
+        alu_site: None,
     };
     if let Some(bytes) = &block.check {
         em.check_code(block.key.pc, bytes);
@@ -253,16 +302,31 @@ impl Em<'_> {
     }
 
     /// Leave the block to go on at `pc`, in the block of the widths the code has there once
-    /// that is compiled.
+    /// that is compiled. While the multiplier or divider may run, that is only if they have
+    /// run to here and are free, as compiled code is entered with them free; otherwise the
+    /// dispatcher goes on.
     fn exit_to(&mut self, pc: u32) {
+        let unlinked = self.ops.new_dynamic_label();
+        if self.alu_running() {
+            self.call_alu(self.alu_at() | ALU_SYNC);
+            asm!(self.ops ; test eax, eax ; jnz =>unlinked);
+        } else {
+            self.alu_sync();
+        }
         self.ops.extend([0xE9, 0, 0, 0, 0]);
         let rel32 = self.ops.offset().0 - 4;
         self.links.push(Link { rel32, target: BlockKey { pc, m8: self.m8, x8: self.x8, memsel: self.memsel } });
-        self.exit_unlinked(pc);
+        asm!(self.ops ; =>unlinked);
+        self.leave(pc);
     }
 
     /// Leave the block to go on at `pc` in the dispatcher.
     fn exit_unlinked(&mut self, pc: u32) {
+        self.alu_sync();
+        self.leave(pc);
+    }
+
+    fn leave(&mut self, pc: u32) {
         asm!(self.ops
             ; mov DWORD [r14 + off::EXIT_PC], pc as i32
             ; mov eax, ExitReason::Next as i32
@@ -276,9 +340,42 @@ impl Em<'_> {
             return l;
         }
         let label = self.ops.new_dynamic_label();
-        self.cold.push(Cold::Exit { label, pc: self.pc });
+        self.cold.push(Cold::Exit { label, pc: self.pc, alu: self.insn_alu });
         self.exit = Some(label);
         label
+    }
+
+    /// The multiplier and divider may run here: a write of the block may have started them.
+    fn alu_running(&self) -> bool {
+        matches!(self.env.processor, Processor::Cpu { .. }) && self.cycles < self.alu_until
+    }
+
+    /// They may not have run as far as they may run.
+    fn alu_lags(&self) -> bool {
+        matches!(self.env.processor, Processor::Cpu { .. }) && self.alu_synced < self.alu_until
+    }
+
+    /// The cycle here, for the routine of [`emit_alu`].
+    fn alu_at(&self) -> u32 {
+        self.cycles | self.directs << 16
+    }
+
+    /// Call the routine of [`emit_alu`] with `at` (clobbers rax, rdx).
+    fn call_alu(&mut self, at: u32) {
+        let Processor::Cpu { alu, .. } = self.env.processor else { unreachable!("only the S-CPU's code has them") };
+        asm!(self.ops ; mov edx, at as i32);
+        let from = self.ops.offset().0;
+        let rel = alu as i64 - (self.base + from + 5) as i64;
+        self.ops.push(0xE8);
+        self.ops.extend((rel as i32).to_le_bytes());
+    }
+
+    /// Have the multiplier and divider run to here, if they may not have, on the way out of
+    /// the block: the code that goes on another way still has to.
+    fn alu_sync(&mut self) {
+        if self.alu_lags() {
+            self.call_alu(self.alu_at() | ALU_SYNC);
+        }
     }
 
     /// Leave the block, before anything of it, if the code at `pc` (in RAM) is no longer
@@ -341,10 +438,12 @@ impl Em<'_> {
     /// Add a cycle without an access.
     fn idle(&mut self) {
         self.statics += self.idle_cycles();
+        self.cycles += 1;
     }
 
     /// The penalty of the direct page modes when D's low byte is not zero.
     fn direct_penalty(&mut self) {
+        self.directs += 1;
         let idle = self.idle_cycles();
         asm!(self.ops
             ; test DWORD [r14 + off::D], 0xFF
@@ -358,6 +457,7 @@ impl Em<'_> {
     /// Add the cycles of `n` accesses of the S-CPU to the page of the address in ecx (clobbers
     /// edx, r10).
     fn data_cost(&mut self, n: u32, speeds: usize) {
+        self.cycles += n;
         if self.memsel {
             asm!(self.ops
                 ; mov edx, ecx
@@ -385,16 +485,42 @@ impl Em<'_> {
         }
     }
 
-    /// The fastmem access `access` at ecx, with eax the value.
+    /// The fastmem access `access` at ecx, with eax the value; or the access of the routine of
+    /// [`emit_alu`] for one that may reach the multiplier's and divider's registers.
     fn site(&mut self, access: Access) {
         let label = self.ops.new_dynamic_label();
         let back = self.ops.new_dynamic_label();
         let exit = self.insn_exit();
+        if let Some(s) = self.alu_site.take() {
+            asm!(self.ops ; jmp =>label ; =>back);
+            let alu = self.alu_access(s);
+            self.cold.push(Cold::Alu { label, back, exit, width: access.width(), alu });
+            return;
+        }
         let site = self.ops.offset().0;
         self.ops.extend(access.bytes());
         asm!(self.ops ; =>back);
         self.sites.push((site, self.cold.len()));
         self.cold.push(Cold::Thunk { label, back, access, exit, site });
+    }
+
+    /// The access `s` here, for the routine of [`emit_alu`], which has the multiplier and
+    /// divider run to its cycles: a write of $4203 or $4206 starts an operation, which runs for
+    /// the cycles after it ([`MUL_BUSY`], [`DIV_BUSY`]), if they are free.
+    fn alu_access(&mut self, s: AluSite) -> u32 {
+        let at = self.alu_at() | if s.write { ALU_WRITE } else { 0 } | if s.wide { ALU_WIDE } else { 0 };
+        let last = self.cycles + u32::from(s.wide);
+        for k in 0..if s.write { 1 + u32::from(s.wide) } else { 0 } {
+            let busy = match s.addr + k {
+                0x4203 => MUL_BUSY,
+                0x4206 => DIV_BUSY,
+                _ => continue,
+            };
+            self.alu_until = self.alu_until.max(self.cycles + k + 1 + busy);
+        }
+        // A cycle that writes has them run its step before the write.
+        self.alu_synced = last + u32::from(s.write);
+        at
     }
 
     /// The SA-1's access `access` at ecx, with eax the value, in the memory of its page, which
@@ -663,13 +789,17 @@ impl Em<'_> {
         self.statics = 0;
         self.most = 0;
         self.exit = None;
+        self.insn_alu = self.alu_lags().then(|| self.alu_at() | ALU_SYNC);
+        if let Processor::Cpu { .. } = self.env.processor {
+            self.alu_site = alu_site(insn, self.m8, self.x8);
+        }
         // Leave the instruction to the interpreter if it might not end before the next event:
         // if the clock after the most master cycles it may take is not below it, unless the
         // S-CPU's may run through the events ([`emit_pass`]). That most is known once the
         // instruction's code is emitted, which then patches it in: the lea is
         // `lea rax, [r13 + disp32]`.
         let (budget, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
-        self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc });
+        self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc, alu: self.insn_alu });
         self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
         let most_at = AssemblyOffset(self.ops.offset().0 - 4);
         asm!(self.ops
@@ -677,15 +807,30 @@ impl Em<'_> {
             ; jae =>budget
             ; =>back
         );
+        // While the multiplier or divider may run, an instruction of cycles not known before
+        // it runs is the interpreter's, unless they are free: then they are until a write
+        // starts them again.
+        let unknown = self.alu_running() && unknown_cycles(insn, self.x8);
         // The SA-1's jumps may stop before themselves ([`Self::jump_back`]).
-        if may_leave(insn.kind) || self.sa1() && is_jump(insn.kind) {
+        if may_leave(insn.kind) || self.sa1() && is_jump(insn.kind) || unknown {
             asm!(self.ops ; mov QWORD [r14 + off::INSN_CLOCK], r13);
+        }
+        if unknown {
+            let exit = self.insn_exit();
+            self.call_alu(self.alu_at() | ALU_SYNC);
+            asm!(self.ops ; test eax, eax ; jnz =>exit);
+            self.alu_until = 0;
+        } else if self.alu_lags() && !self.alu_running() {
+            // Free by now: they run to here, after which the code needs them to run no more.
+            self.call_alu(self.alu_at() | ALU_SYNC);
+            self.alu_synced = self.cycles;
         }
         // The instruction's bytes, fetched first, each at its address's speed.
         for i in 0..u32::from(insn.d.len) {
             let addr = insn.pc & 0xFF_0000 | (insn.pc + i) & 0xFFFF;
             self.statics += self.fetch_cycles(addr);
         }
+        self.cycles += u32::from(insn.d.len);
         self.mdr = Some(insn.d.bytes[usize::from(insn.d.len) - 1]);
         match insn.kind {
             Kind::Alu(alu, operand) => self.alu(insn, alu, operand),
@@ -826,6 +971,12 @@ impl Em<'_> {
             self.write(w, false);
             return;
         }
+        if matches!(alu, Alu::Adc | Alu::Sbc) {
+            // Decimal arithmetic is the interpreter's: it is told before the operand is read,
+            // which may have had the multiplier and divider run ([`Self::alu_access`]).
+            let exit = self.insn_exit();
+            asm!(self.ops ; test DWORD [r14 + off::P], 8 ; jnz =>exit);
+        }
         self.load(insn, operand, w);
         match alu {
             Alu::Ora | Alu::And | Alu::Eor => {
@@ -848,11 +999,7 @@ impl Em<'_> {
                 self.compare(w);
             }
             Alu::Adc | Alu::Sbc => {
-                // Decimal arithmetic is the interpreter's.
-                let exit = self.insn_exit();
                 asm!(self.ops
-                    ; test DWORD [r14 + off::P], 8
-                    ; jnz =>exit
                     ; mov edx, r12d
                     ; bt r8d, 0
                 );
@@ -1210,6 +1357,7 @@ impl Em<'_> {
         let idle = self.idle_cycles();
         asm!(self.ops ; add r13, idle as i32);
         self.most += idle;
+        self.cycles += 1;
         self.exit_to(target);
     }
 
@@ -1323,6 +1471,7 @@ impl Em<'_> {
         }
         asm!(self.ops ; add esi, if rtl { 3 } else { 2 } ; and esi, 0xFFFF);
         self.end_insn();
+        self.alu_sync();
         asm!(self.ops
             ; mov DWORD [r14 + off::EXIT_PC], r11d
             ; mov eax, ExitReason::Next as i32
@@ -1353,18 +1502,45 @@ impl Em<'_> {
                     self.ops.extend(access.bytes());
                     asm!(self.ops ; jmp =>back);
                 }
-                Cold::Exit { label, pc } => {
+                Cold::Alu { label, back, exit, width, alu } => {
+                    // The registers' accesses take fewer cycles than the code counts for
+                    // memory.
+                    let faster = (MEMORY - FAST as u32) * width;
+                    asm!(self.ops ; =>label);
+                    self.call_alu(alu);
                     asm!(self.ops
-                        ; =>label
+                        ; test eax, eax
+                        ; js =>exit
+                        ; test eax, ALU_REGISTERS as i32
+                        ; jz >memory
+                        ; sub r13, faster as i32
+                        ; memory:
+                        ; and eax, 0xFFFF
+                        ; jmp =>back
+                    );
+                }
+                Cold::Exit { label, pc, alu } => {
+                    asm!(self.ops ; =>label);
+                    if let Some(at) = alu {
+                        self.call_alu(at);
+                    }
+                    asm!(self.ops
                         ; mov r13, QWORD [r14 + off::INSN_CLOCK]
                         ; mov DWORD [r14 + off::EXIT_PC], pc as i32
                         ; mov eax, ExitReason::Interpret as i32
                     );
                     self.jump_exit();
                 }
-                Cold::Budget { label, back, pc } => {
+                Cold::Budget { label, back, pc, alu } => {
                     asm!(self.ops ; =>label);
                     if let Processor::Cpu { pass, .. } = self.env.processor {
+                        if let Some(at) = alu {
+                            // As far as the instruction's start, should it stop; rax, the
+                            // check's clock, is the pass routine's.
+                            asm!(self.ops ; push rax ; sub rsp, 8);
+                            self.call_alu(at);
+                            asm!(self.ops ; add rsp, 8 ; pop rax);
+                        }
                         // It returns only if the instruction may run.
                         asm!(self.ops ; mov ecx, pc as i32);
                         let at = self.ops.offset().0;
@@ -1412,6 +1588,45 @@ enum Reg {
 /// The instruction of `kind` jumps, calls, returns or branches.
 fn is_jump(kind: Kind) -> bool {
     matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
+}
+
+/// The access of `insn`, with the widths `m8` and `x8`, that reaches the multiplier's and
+/// divider's registers if the bank of its address is a system bank: a read of $4214-$4217 or
+/// a write of $4202-$4206, of an instruction that only reads or writes its operand, at an
+/// absolute or long address.
+fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
+    let (wa, wx) = (2 - u32::from(m8), 2 - u32::from(x8));
+    let (mode, write, w) = match insn.kind {
+        Kind::Alu(Alu::Sta, Operand::Mem(m)) | Kind::Stz(m) => (m, true, wa),
+        Kind::Stx(m) | Kind::Sty(m) => (m, true, wx),
+        Kind::Alu(_, Operand::Mem(m)) | Kind::Bit(Operand::Mem(m)) => (m, false, wa),
+        Kind::Ldx(Operand::Mem(m))
+        | Kind::Ldy(Operand::Mem(m))
+        | Kind::Cpx(Operand::Mem(m))
+        | Kind::Cpy(Operand::Mem(m)) => (m, false, wx),
+        _ => return None,
+    };
+    let addr = match mode {
+        Mode::Abs => insn.operand(),
+        Mode::Long if insn.operand() & 0x40_0000 == 0 => insn.operand() & 0xFFFF,
+        _ => return None,
+    };
+    let registers = if write { 0x4202..=0x4206 } else { 0x4214..=0x4217 };
+    (registers.contains(&addr) && registers.contains(&(addr + w - 1))).then_some(AluSite { write, wide: w == 2, addr })
+}
+
+/// Whether the cycles of `insn`, with index registers of 8 bits if `x8`, are not known before
+/// it runs, of it or of those after it: it reads at an indexed address, which takes a cycle
+/// more if it crosses a page, or it changes D, whose low byte decides whether those of the
+/// direct page take one ([`Em::direct_penalty`]).
+fn unknown_cycles(insn: &Insn, x8: bool) -> bool {
+    let indexed = |o: Operand| x8 && matches!(o, Operand::Mem(Mode::AbsX | Mode::AbsY | Mode::DpIndY));
+    match insn.kind {
+        Kind::Transfer(Transfer::Tcd) | Kind::Pull(StackReg::D) => true,
+        Kind::Alu(Alu::Sta, _) => false,
+        Kind::Alu(_, o) | Kind::Ldx(o) | Kind::Ldy(o) | Kind::Cpx(o) | Kind::Cpy(o) | Kind::Bit(o) => indexed(o),
+        _ => false,
+    }
 }
 
 /// Whether an instruction may leave itself to the interpreter (it reaches memory, or does
@@ -1514,6 +1729,41 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
         ; ret
     );
     (ops.finalize().expect("global routines assemble"), enter, exit)
+}
+
+/// Emit at host address `base` the routine that the S-CPU's code calls to have the multiplier
+/// and divider run to a cycle of its block, and then to read or write their registers there,
+/// with the address in ecx, the value to write in eax and what to do in edx ([`ALU_SYNC`]):
+/// `helper(ctx, addr, value, at) -> eax`, the value read or written, [`ALU_DECLINE`], or for
+/// [`ALU_SYNC`] whether they are still busy. It keeps the registers but rax and rdx, which
+/// hold no guest state, and the address for the access's cycles after it. Block code runs
+/// with rsp 16-byte aligned, which the call here and the seven pushes keep for the helper.
+pub fn emit_alu(base: usize, helper: usize) -> Vec<u8> {
+    let mut ops = Asm::new(base);
+    asm!(ops
+        ; push rsi
+        ; push rdi
+        ; push r8
+        ; push r9
+        ; push rcx
+        ; push r10
+        ; push r11
+        ; mov esi, ecx
+        ; mov ecx, edx
+        ; mov edx, eax
+        ; mov rdi, r14
+        ; mov rax, QWORD helper as i64
+        ; call rax
+        ; pop r11
+        ; pop r10
+        ; pop rcx
+        ; pop r9
+        ; pop r8
+        ; pop rdi
+        ; pop rsi
+        ; ret
+    );
+    ops.finalize().expect("the routine assembles")
 }
 
 /// Emit at host address `base` the routine that the S-CPU's code calls at an instruction that

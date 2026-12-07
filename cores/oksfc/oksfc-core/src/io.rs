@@ -38,6 +38,11 @@ pub const NMI_AT: u64 = 2;
 const MUL_STEPS: u8 = 8;
 /// CPU cycles of a division's steps, one per bit of the quotient.
 const DIV_STEPS: u8 = 16;
+/// CPU cycles after the write that starts a multiplication or a division in which the
+/// multiplier and divider are busy: its steps, and the one after them in which a write still
+/// starts nothing.
+pub const MUL_BUSY: u32 = MUL_STEPS as u32 + 1;
+pub const DIV_BUSY: u32 = DIV_STEPS as u32 + 1;
 
 /// The registers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +182,7 @@ impl CpuIo {
         self.wrmpyb = b;
         self.rddiv = u16::from(b) << 8 | u16::from(self.wrmpya);
         if self.alu_left == 0 {
-            self.alu_left = MUL_STEPS + 1;
+            self.alu_left = MUL_BUSY as u8;
             self.alu_divide = false;
         }
     }
@@ -192,7 +197,7 @@ impl CpuIo {
         }
         self.wrdivb = b;
         if self.alu_left == 0 {
-            self.alu_left = DIV_STEPS + 1;
+            self.alu_left = DIV_BUSY as u8;
             self.alu_divide = true;
         }
     }

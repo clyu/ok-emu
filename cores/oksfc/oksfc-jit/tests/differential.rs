@@ -350,6 +350,236 @@ fn random_programs_run_alike_block_by_block() {
     }
 }
 
+/// A program that multiplies and divides, in random instructions: writes of $4202-$4206 and
+/// reads of $4214-$4217 of 8 and 16 bits, at absolute addresses of the data bank $00 (or for a
+/// while $7E, WRAM) and at long ones, at random distances from each other in cycles, among
+/// instructions of the direct page (D's low byte 0, or not with `odd_d`), changes of D,
+/// indexed reads that may cross a page, decimal ADC, changes of the widths, branches and calls,
+/// while the timer's IRQ comes at each line's dot `htime`, whose handler reads the product. It
+/// runs from ROM in bank $00, or with `fast` with MEMSEL set in bank $80. What each read gets
+/// goes to WRAM.
+fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
+    let mut rng = Rng(seed | 1);
+    let mut body: Vec<u8> = Vec::new();
+    let (mut m8, mut x8) = (false, false);
+    // Where the next read's value goes, in WRAM.
+    let mut store = 0x0400u16;
+    let imm = |rng: &mut Rng, w8: bool| -> Vec<u8> { if w8 { vec![rng.byte()] } else { vec![rng.byte(), rng.byte()] } };
+    for _ in 0..160 {
+        match rng.below(100) {
+            0..=24 => {
+                // A write: a value first, now and then.
+                let (op, w8) = rng.pick(&[(0x8Du8, m8), (0x8E, x8), (0x8C, x8), (0x9C, m8), (0x8F, m8)]);
+                if rng.below(2) == 0 {
+                    let load = match op {
+                        0x8E => 0xA2,
+                        0x8C => 0xA0,
+                        _ => 0xA9,
+                    };
+                    body.push(load);
+                    body.extend(imm(&mut rng, if load == 0xA9 { m8 } else { x8 }));
+                }
+                let reg = 0x4202 + rng.below(if w8 { 5 } else { 4 }) as u16;
+                body.push(op);
+                body.extend(reg.to_le_bytes());
+                if op == 0x8F {
+                    body.push(rng.pick(&[0x00, 0x80]));
+                }
+            }
+            25..=44 => {
+                // A read, its value kept.
+                let (op, w8, keep) = rng.pick(&[
+                    (0xADu8, m8, 0x8Du8),
+                    (0x6D, m8, 0x8D),
+                    (0x4D, m8, 0x8D),
+                    (0xCD, m8, 0x08),
+                    (0x2C, m8, 0x08),
+                    (0xAF, m8, 0x8D),
+                    (0xAE, x8, 0x8E),
+                    (0xAC, x8, 0x8C),
+                    (0xEC, x8, 0x08),
+                ]);
+                let reg = 0x4214 + rng.below(if w8 { 4 } else { 3 }) as u16;
+                body.push(op);
+                body.extend(reg.to_le_bytes());
+                if op == 0xAF {
+                    body.push(rng.pick(&[0x00, 0x80]));
+                }
+                if keep == 0x08 {
+                    // PHP; PLA: the flags of the comparison.
+                    body.extend([0x08, 0x68]);
+                    if !m8 {
+                        body.extend([0x8D, store as u8, (store >> 8) as u8]);
+                    }
+                } else {
+                    body.extend([keep, store as u8, (store >> 8) as u8]);
+                }
+                store += 2;
+                // Small index registers again, for the indexed reads.
+                if keep == 0x8E {
+                    body.extend(if x8 { vec![0xA2, 0x03] } else { vec![0xA2, 0x03, 0x00] });
+                } else if keep == 0x8C {
+                    body.extend(if x8 { vec![0xA0, 0x05] } else { vec![0xA0, 0x05, 0x00] });
+                }
+            }
+            45..=74 => {
+                // Cycles that compiled code knows.
+                let filler: &[&[u8]] = &[
+                    &[0xEA],
+                    &[0x18],
+                    &[0xEB],
+                    &[0xA8],
+                    &[0xA5, 0x10],
+                    &[0x85, 0x12],
+                    &[0xE6, 0x14],
+                    &[0xB5, 0x10],
+                    &[0xAD, 0x00, 0x01],
+                    &[0xAF, 0x00, 0x01, 0x7E],
+                    &[0x9D, 0x00, 0x02],
+                    &[0x1A],
+                ];
+                body.extend_from_slice(rng.pick(filler));
+            }
+            75..=79 => {
+                // Indexed reads, which cross a page with X or Y above 7.
+                let insn: &[u8] = rng.pick(&[&[0xBDu8, 0xF8, 0x00][..], &[0xB9, 0xF8, 0x00], &[0xB1, 0x20]]);
+                body.extend_from_slice(insn);
+                let i = rng.below(12) as u8;
+                body.extend(if x8 { vec![0xA2, i] } else { vec![0xA2, i, 0x00] });
+            }
+            80..=81 => body.extend([0x7B, 0x5B]),
+            82..=83 => {
+                // Decimal ADC of the product.
+                body.extend([0xF8, 0x6D, 0x16, 0x42, 0xD8, 0x8D, store as u8, (store >> 8) as u8]);
+                store += 2;
+            }
+            84..=88 => {
+                let v = rng.pick(&[0x20u8, 0x10, 0x30]);
+                let set = rng.below(2) == 0;
+                body.extend([if set { 0xE2 } else { 0xC2 }, v]);
+                if v & 0x20 != 0 {
+                    m8 = set;
+                }
+                if v & 0x10 != 0 {
+                    x8 = set;
+                }
+            }
+            89..=93 => {
+                let op = rng.pick(&[0xD0u8, 0xF0, 0x80, 0x90, 0xB0]);
+                body.extend([op, 0x01, 0xEA]);
+            }
+            94..=95 => body.extend([0x20, 0x00, 0x90]),
+            96..=97 => {
+                // A division, then before its end an indexed read that crosses a page with
+                // 8-bit index registers, or a change of D before a read of the direct page;
+                // then its quotient.
+                body.extend([0x8D, 0x06, 0x42]);
+                if rng.below(2) == 0 {
+                    body.extend(if x8 { vec![0xA2, 0x0A] } else { vec![0xA2, 0x0A, 0x00] });
+                    body.extend([0xBD, 0xF8, 0x00]);
+                } else {
+                    // TDC; EOR #3; TCD; LDA $10; TDC; EOR #3; TCD.
+                    let eor: &[u8] = if m8 { &[0x49, 0x03] } else { &[0x49, 0x03, 0x00] };
+                    body.push(0x7B);
+                    body.extend_from_slice(eor);
+                    body.extend([0x5B, 0xA5, 0x10, 0x7B]);
+                    body.extend_from_slice(eor);
+                    body.push(0x5B);
+                }
+                body.extend([0xAD, 0x14, 0x42, 0x8D, store as u8, (store >> 8) as u8]);
+                store += 2;
+            }
+            _ => {
+                // For a while, data bank $7E: the addresses of the registers are WRAM there.
+                body.extend([0xF4, 0x7E, 0x7E, 0xAB, 0xAB, 0x8D, 0x03, 0x42, 0xAD, 0x16, 0x42]);
+                body.extend([0xF4, 0x00, 0x00, 0xAB, 0xAB]);
+            }
+        }
+    }
+    // 16-bit again, and around.
+    let bank: u32 = if fast { 0x80_0000 } else { 0 };
+    let mut code: Vec<u8> = vec![
+        0x78,
+        0x18,
+        0xFB, // SEI; CLC; XCE
+        0xC2,
+        0x30, // REP #$30
+        0xA2,
+        0x00,
+        0x1F,
+        0x9A, // LDX #$1F00; TXS
+        0xF4,
+        0x00,
+        0x00,
+        0xAB,
+        0xAB, // PEA $0000; PLB; PLB
+        0xF4,
+        u8::from(odd_d) * 3,
+        0x00,
+        0x2B, // PEA d; PLD
+        0xA9,
+        0x00,
+        0x00,
+        0x85,
+        0x20, // LDA #0; STA $20: the pointer of (dp),Y
+    ];
+    let htime = 20 + rng.below(300) as u16;
+    code.extend([0xA9, htime as u8, (htime >> 8) as u8, 0x8D, 0x07, 0x42]); // LDA #htime; STA $4207
+    code.extend([0xE2, 0x20, 0xA9, u8::from(fast), 0x8D, 0x0D, 0x42]); // SEP #$20; MEMSEL
+    code.extend([0xA9, 0x10, 0x8D, 0x00, 0x42, 0xC2, 0x20, 0x58]); // H-IRQ on; REP #$20; CLI
+    let start = bank | (0x8000 + code.len() as u32 + 4);
+    code.extend([0x5C, start as u8, (start >> 8) as u8, (start >> 16) as u8]); // JML start
+    body.extend([0xC2, 0x30, 0x5C, start as u8, (start >> 8) as u8, (start >> 16) as u8]);
+    code.extend_from_slice(&body);
+    let mut rom = vec![0u8; 0x2_0000];
+    assert!(code.len() < 0x1000, "{} bytes", code.len());
+    rom[..code.len()].copy_from_slice(&code);
+    // JSR $9000: a product read in the call.
+    rom[0x1000..0x1005].copy_from_slice(&[0xEA, 0xAD, 0x16, 0x42, 0x60]);
+    // The IRQ's handler: PHA; LDA $4211; LDA $4216; STA $0600; PLA; RTI.
+    rom[0x1100..0x110C].copy_from_slice(&[0x48, 0xAD, 0x11, 0x42, 0xAD, 0x16, 0x42, 0x8D, 0x00, 0x06, 0x68, 0x40]);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT ALU        ");
+    rom[h + 0x15] = 0x30;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2E..h + 0x30].copy_from_slice(&[0x00, 0x91]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn programs_that_multiply_and_divide_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    for seed in 1..=48u64 {
+        let (odd_d, fast) = (seed % 2 == 0, seed % 3 == 0);
+        let cart = alu_program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), odd_d, fast);
+        let mut interp = Snes::new(&cart, None).unwrap();
+        let mut jitted = Snes::new(&cart, None).unwrap();
+        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        for frame in 0..6 {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            if interp.save_state() != jitted.save_state() {
+                panic!(
+                    "seed {seed} (D odd: {odd_d}, fast: {fast}), frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  {:?}\n  JIT:         {:?} clock {}\n  {:?}",
+                    interp.cpu, interp.bus.clock, interp.bus.io, jitted.cpu, jitted.bus.clock, jitted.bus.io
+                );
+            }
+        }
+        // Block by block.
+        let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+        for frame in 0..2 {
+            if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+                panic!("seed {seed} (D odd: {odd_d}, fast: {fast}), frame {frame}: {detail}");
+            }
+        }
+    }
+}
+
 /// Code at $8000 of a LoROM image, with labels.
 struct Code(Vec<u8>);
 
@@ -1555,8 +1785,8 @@ fn read_inside_a_block_program() -> Cartridge {
     // Native mode, 8-bit registers.
     c.op(&[0x78, 0x18, 0xFB]);
     let main = c.here();
-    // INC $10 / LDA $4214 / INC $11 / INC $12 / BRA main
-    c.op(&[0xE6, 0x10, 0xAD, 0x14, 0x42, 0xE6, 0x11, 0xE6, 0x12]);
+    // INC $10 / LDA $4212 / INC $11 / INC $12 / BRA main
+    c.op(&[0xE6, 0x10, 0xAD, 0x12, 0x42, 0xE6, 0x11, 0xE6, 0x12]);
     c.branch(0x80, main);
     let mut rom = vec![0u8; 0x2_0000];
     rom[..c.0.len()].copy_from_slice(&c.0);
