@@ -263,6 +263,10 @@ impl Spc700 {
         }
     }
 
+    /// One instruction, or a pair of waiting cycles while stopped. It and
+    /// [`Spc700::execute`] are inlined into the loop of [`Spc700::run_for`], once for the
+    /// instructions run whole and once for those run through the [`Gate`].
+    #[inline(always)]
     fn instruction(&mut self, bus: &mut impl SmpBus) {
         if self.r.stopped {
             bus.read(self.r.pc);

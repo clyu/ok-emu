@@ -82,6 +82,11 @@ impl Spc700 {
         bus.read(self.r.pc);
     }
 
+    /// Executes the instruction of opcode `op`, which has been fetched. Called rather than
+    /// inlined into the run loop, each instruction also went through the call, the prologue
+    /// and epilogue that saved and restored the host's registers, and the return: games took
+    /// 0.9% more cycles in play on average, and up to 2.3%, for 1.7% more instructions.
+    #[inline(always)]
     pub(super) fn execute(&mut self, bus: &mut impl SmpBus, op: u8) {
         let r = self.r;
         // The six ALU instructions of A, by the high nibble's upper bits, in their twelve
