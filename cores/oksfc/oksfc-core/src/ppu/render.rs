@@ -315,7 +315,13 @@ impl Ppu {
         } else {
             for x in 0..WIDTH {
                 main_out[x] = main[x].colour();
-                sub_out[x] = sub_dot(x);
+            }
+            // Only hi-res lines show the sub screen's dots: working them out for every line
+            // took games up to 1.2% more instructions.
+            if hires {
+                for (x, out) in sub_out.iter_mut().enumerate() {
+                    *out = sub_dot(x);
+                }
             }
         }
         self.put_dots(v, from..to, hires, &main_out, &sub_out);
