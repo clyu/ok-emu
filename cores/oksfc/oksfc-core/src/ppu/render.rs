@@ -297,8 +297,10 @@ impl Ppu {
             let case = |x: usize| {
                 u32::from(main[x].layer()) << 2 | u32::from(inside[x]) << 1 | u32::from(sub[x].layer() == BACKDROP)
             };
-            for x in 0..WIDTH {
-                main_out[x] = rules.apply(case(x), main[x].colour(), sub[x].colour(), fixed, subtract);
+            if subtract {
+                rules.main_screen::<true>(&main, &sub, inside, fixed, &mut main_out);
+            } else {
+                rules.main_screen::<false>(&main, &sub, inside, fixed, &mut main_out);
             }
             // In hi-res, each sub screen dot goes through colour math too, as the main screen
             // dot before it does: made black with it, and with its colour where that one takes
@@ -901,6 +903,26 @@ impl MathRules {
             black,
             of_sub: if math_of_sub { CASES & !TRANSPARENT } else { 0 },
             halve: if cgadsub & 0x40 != 0 { CASES & !transparent_sub & !black } else { 0 },
+        }
+    }
+
+    /// The main screen's dots `main` after colour math into `out`, with the sub screen's dots
+    /// `sub`, the fixed colour `fixed`, and the colour window over the dots of `inside`,
+    /// subtracting or adding. A function of its own for each, which works out only the one:
+    /// inlined into [`Ppu::render_until`] and working out both for each dot, it took games
+    /// 0.7-2.3% more instructions.
+    #[inline(never)]
+    fn main_screen<const SUBTRACT: bool>(
+        self,
+        main: &[Dot; WIDTH],
+        sub: &[Dot; WIDTH],
+        inside: &[bool; WIDTH],
+        fixed: u16,
+        out: &mut [u16; WIDTH],
+    ) {
+        for (((o, m), s), &inside) in out.iter_mut().zip(main).zip(sub).zip(inside) {
+            let case = u32::from(m.layer()) << 2 | u32::from(inside) << 1 | u32::from(s.layer() == BACKDROP);
+            *o = self.apply(case, m.colour(), s.colour(), fixed, SUBTRACT);
         }
     }
 
