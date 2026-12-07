@@ -53,6 +53,22 @@ const BACKDROP: u8 = 6;
 /// The windows' layers in their registers: BG1-BG4, OBJ, then the colour window.
 const COLOUR_WINDOW: usize = 5;
 
+/// The window masks of a line whose windows cover nothing.
+static NO_MASKS: [[bool; WIDTH]; 6] = [[false; WIDTH]; 6];
+
+/// The numbers of the dots of a line, a byte each, for the loop over a window's dots: with
+/// the loop counting them, the compiler compared them as 64-bit numbers, which took games
+/// 10-14% more cycles.
+static DOT_NUMBERS: [u8; WIDTH] = {
+    let mut x = [0; WIDTH];
+    let mut i = 0;
+    while i < WIDTH {
+        x[i] = i as u8;
+        i += 1;
+    }
+    x
+};
+
 /// The colour bits of a `Dot`.
 const COLOUR: u32 = 0x7FFF;
 
@@ -191,11 +207,16 @@ impl Ppu {
         // or colour math depends on it. Working out every layer's made games up to 2.5% slower.
         let looked_at = (tm & self.r.tmw | ts & self.r.tsw) & 0x1F
             | u8::from(matches!(clip, 1 | 2) || (math && matches!(no_math, 1 | 2))) << COLOUR_WINDOW;
-        let masks: [Option<[bool; WIDTH]>; 6] =
-            std::array::from_fn(|layer| if looked_at & 1 << layer != 0 { self.window(layer) } else { None });
-        crate::count!(self.count_windows(&masks));
+        let worked_out;
+        let (masks, covered) = if looked_at == 0 {
+            (&NO_MASKS, 0)
+        } else {
+            worked_out = self.windows(looked_at);
+            (&worked_out.0, worked_out.1)
+        };
+        crate::count!(self.count_windows(covered));
         // Where the windows mask a layer on a screen (TMW, TSW).
-        let masked = |layer: usize, on: u8| masks[layer].as_ref().filter(|_| on & 1 << layer != 0);
+        let masked = |layer: usize, on: u8| (covered & on & 1 << layer != 0).then(|| &masks[layer]);
         let mut slivers = [Dot(0); SLIVERS_LINE];
         for bg in 0..4 {
             // Mode 7's BG1, and with EXTBG its BG2.
@@ -262,7 +283,7 @@ impl Ppu {
             }
         }
         // Colour math, and the main screen's dots made black, where the colour window says.
-        let inside = masks[COLOUR_WINDOW].unwrap_or([false; WIDTH]);
+        let inside = &masks[COLOUR_WINDOW];
         let subtract = self.r.cgadsub & 0x80 != 0;
         // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
         let colour0 = self.cgram[0];
@@ -326,13 +347,12 @@ impl Ppu {
         self.frame_hires |= wide;
     }
 
-    /// Count the window masks worked out for a draw.
+    /// Count the window masks worked out for a draw: those of the layers of `covered`.
     #[cfg(any(feature = "counters", debug_assertions))]
-    fn count_windows(&mut self, masks: &[Option<[bool; WIDTH]>; 6]) {
-        let worked_out = masks.iter().filter(|mask| mask.is_some()).count() as u64;
+    fn count_windows(&mut self, covered: u8) {
         let c = &mut self.counters;
-        c.window_draws += u64::from(worked_out != 0);
-        c.window_masks += worked_out;
+        c.window_draws += u64::from(covered != 0);
+        c.window_masks += u64::from(covered.count_ones());
     }
 
     /// The frame ends as vblank starts at line `vblank`: its picture is the lines drawn (and
@@ -467,11 +487,27 @@ impl Ppu {
         }
     }
 
-    /// Where the windows cover `layer` (BG1-BG4, OBJ, colour), `None` for nowhere: window 1
-    /// and window 2, each enabled and inverted by the layer's half of W12SEL, W34SEL or
-    /// WOBJSEL, and if both are enabled combined by its WBGLOG or WOBJLOG (OR, AND, XOR,
-    /// XNOR). A window covers the dots from its left to its right edge, none if left > right.
-    fn window(&self, layer: usize) -> Option<[bool; WIDTH]> {
+    /// Where the windows cover each layer of `layers` (a bit each: BG1-BG4, OBJ, colour), and
+    /// the layers of those whose windows are enabled: the others' masks are clear. Worked out
+    /// in place: made as an `Option` of each mask and moved into an array of them, they took
+    /// games up to 1.6% more cycles.
+    fn windows(&self, layers: u8) -> ([[bool; WIDTH]; 6], u8) {
+        let mut masks = [[false; WIDTH]; 6];
+        let mut covered = 0;
+        for (layer, mask) in masks.iter_mut().enumerate() {
+            if layers & 1 << layer != 0 && self.window(layer, mask) {
+                covered |= 1 << layer;
+            }
+        }
+        (masks, covered)
+    }
+
+    /// Where the windows cover `layer` (BG1-BG4, OBJ, colour), into `mask`, or false for
+    /// nowhere, leaving `mask` as it is: window 1 and window 2, each enabled and inverted by the
+    /// layer's half of W12SEL, W34SEL or WOBJSEL, and if both are enabled combined by its
+    /// WBGLOG or WOBJLOG (OR, AND, XOR, XNOR). A window covers the dots from its left to its
+    /// right edge, none if left > right.
+    fn window(&self, layer: usize, mask: &mut [bool; WIDTH]) -> bool {
         let r = &self.r;
         let sel = [r.w12sel, r.w12sel, r.w34sel, r.w34sel, r.wobjsel, r.wobjsel][layer] >> (4 * (layer & 1)) & 0x0F;
         let logic = match layer {
@@ -479,31 +515,34 @@ impl Ppu {
             4 => r.wobjlog & 3,
             _ => r.wobjlog >> 2 & 3,
         };
-        // Window `w`'s dots, the others if `invert`, filled as spans rather than tested a dot
-        // at a time.
-        let covers = |w: usize, invert: bool| {
-            let mut m = [invert; WIDTH];
-            let (left, right) = (usize::from(r.wh[2 * w]), usize::from(r.wh[2 * w + 1]));
-            if left <= right {
-                m[left..=right].fill(!invert);
-            }
-            m
-        };
-        let one = (sel & 0x02 != 0).then(|| covers(0, sel & 0x01 != 0));
-        let two = (sel & 0x08 != 0).then(|| covers(1, sel & 0x04 != 0));
-        match (one, two) {
-            (Some(mut a), Some(b)) => {
-                let pairs = a.iter_mut().zip(&b);
-                match logic {
-                    0 => pairs.for_each(|(a, b)| *a |= b),
-                    1 => pairs.for_each(|(a, b)| *a &= b),
-                    2 => pairs.for_each(|(a, b)| *a ^= b),
-                    _ => pairs.for_each(|(a, b)| *a = *a == *b),
-                }
-                Some(a)
-            }
-            (a, b) => a.or(b),
+        let (one, two) = (sel & 0x02 != 0, sel & 0x08 != 0);
+        if !one && !two {
+            return false;
         }
+        // Whether the windows cover a dot inside window 1 or not and inside window 2 or not,
+        // then each dot's case looked up: the same few operations on each dot, which the
+        // compiler does for many at once.
+        let covers = |in_one: bool, in_two: bool| {
+            let (a, b) = (in_one != (sel & 0x01 != 0), in_two != (sel & 0x04 != 0));
+            match (one, two) {
+                (true, false) => a,
+                (false, _) => b,
+                _ => match logic {
+                    0 => a | b,
+                    1 => a & b,
+                    2 => a ^ b,
+                    _ => a == b,
+                },
+            }
+        };
+        let [neither, only_one, only_two, both] =
+            [(false, false), (true, false), (false, true), (true, true)].map(|(a, b)| covers(a, b));
+        let [left_one, right_one, left_two, right_two] = r.wh;
+        for (&x, covered) in DOT_NUMBERS.iter().zip(mask.iter_mut()) {
+            let (a, b) = ((left_one <= x) & (x <= right_one), (left_two <= x) & (x <= right_two));
+            *covered = a & b & both | a & !b & only_one | !a & b & only_two | !a & !b & neither;
+        }
+        true
     }
 
     /// Mode 7's line at `v` into `line`, of BG1 or with `extbg` of BG2: a dot of the screen
@@ -1803,7 +1842,13 @@ mod tests {
                             }
                         })
                     });
-                    assert_eq!(p.window(0), expect, "W12SEL {sel:X}, WBGLOG {logic}, {l1}-{r1}, {l2}-{r2}");
+                    // A mask left as it was where no window is enabled.
+                    let mut mask = [true; WIDTH];
+                    let covers = p.window(0, &mut mask).then_some(mask);
+                    assert_eq!(covers, expect, "W12SEL {sel:X}, WBGLOG {logic}, {l1}-{r1}, {l2}-{r2}");
+                    if expect.is_none() {
+                        assert_eq!(mask, [true; WIDTH], "W12SEL {sel:X}: the mask left as it was");
+                    }
                 }
             }
         }
