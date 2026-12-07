@@ -120,6 +120,8 @@ pub enum Ahead {
     Sa1,
     /// [`SysBus::gsu_polled`].
     Gsu,
+    /// The S-SMP, whose ports $2140-$2143 the loop reads ([`SysBus::apu_polled`]).
+    Apu,
 }
 
 /// The bus and everything on it but the processor.
@@ -191,6 +193,9 @@ pub struct SysBus {
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
     pub(crate) sa1_caught_up: u64,
+    /// The master cycle of the S-CPU's last read of the S-SMP's ports (0 after a state is
+    /// loaded).
+    apu_read: u64,
     /// [`SysBus::sa1_quiet_until`] (0 for none) as the SA-1 and what it sees are now, if known:
     /// its catching up finds it, and anything else that may change it (a write of the S-CPU to
     /// the chip, character conversion of type 1, a debugger, a reset, a state loaded) forgets
@@ -292,6 +297,7 @@ impl SysBus {
             rom_patches: Vec::new(),
             sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
             sa1_caught_up: 0,
+            apu_read: 0,
             sa1_quiet: None,
             sa1,
             sa1_trace: None,
@@ -358,6 +364,7 @@ impl SysBus {
             sa1_sync: _,
             sa1_caught_up: _,
             sa1_quiet: _,
+            apu_read: _,
             // As are the DSP-1's ([`SysBus::upd77c25_state`]), the SPC7110's
             // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]) and the GSU's
             // ([`SysBus::gsu_state`]).
@@ -466,7 +473,7 @@ impl SysBus {
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
         (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
-        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up) = (0, None, 0);
+        (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.apu_read) = (0, None, 0, 0);
         (self.gsu_from, self.gsu_backed, self.gsu_reads, self.stalled) = (0, false, [[0; 2]; 2], 0);
         [
             self.refresh,
@@ -784,6 +791,8 @@ impl SysBus {
     /// each line (a loop that goes on alike whatever it reads there goes past them:
     /// [`SysBus::hblank_poll`]), and the flags that reading $4210 and $4211 clears. Their bits
     /// of open bus are the byte on the bus before the read, the same for the same instruction.
+    /// The S-SMP's ports read the same only as far as the S-SMP, running ahead, tells
+    /// ([`SysBus::apu_ahead`]): up to `from` here.
     pub fn poll_steady(&self, addr: u32, from: u64) -> Option<u64> {
         if self.watch.is_some() {
             return None;
@@ -800,6 +809,7 @@ impl SysBus {
                 let changes = [HBLANK_END, HBLANK_START].map(|h| self.line_start + h);
                 Some(changes.into_iter().find(|&at| at > from).unwrap_or(u64::MAX))
             }
+            0x2140..=0x217F => Some(from),
             _ => None,
         }
     }
@@ -823,12 +833,12 @@ impl SysBus {
 
     /// Whether the reads of `addr` by a polling loop that [`SysBus::poll_steady`] forecasts
     /// read the same through the events that [`SysBus::skip_polling_through`] goes past: those
-    /// of the SA-1's registers and memories, and of $4210 and $4211, whose flags only the NMI's
-    /// and the timer's events change; but not $4212, whose hblank flag changes in every line
-    /// ([`SysBus::polls_hblank`]).
+    /// of the SA-1's registers and memories, of the S-SMP's ports, and of $4210 and $4211,
+    /// whose flags only the NMI's and the timer's events change; but not $4212, whose hblank
+    /// flag changes in every line ([`SysBus::polls_hblank`]).
     pub fn poll_through_events(&self, addr: u32) -> bool {
         let system = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x4210 | 0x4211);
-        system || self.sa1.is_some() && self.reaches_sa1(addr)
+        system || Self::reaches_apu(addr) || self.sa1.is_some() && self.reaches_sa1(addr)
     }
 
     /// `addr` is $4212, which reads the same through the events that
@@ -885,11 +895,12 @@ impl SysBus {
     /// Returns the iterations gone past.
     ///
     /// With `ahead`, for a loop of SFR, the chip runs ahead instead, an SA-1 that does not
-    /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]): to
-    /// the end of the iterations to go past before each event, or if the loop may go through
-    /// the event, of the one that meets it, the GSU to its read (below), `steady` being where
-    /// it stopped. The iterations go up to the last whose read comes by then, and through an
-    /// event only if the chip ran that far. The next iteration's first instruction reads SFR
+    /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]), or
+    /// for a loop of the ports, the S-SMP ([`SysBus::apu_ahead`]): to the end of the
+    /// iterations to go past before each event, or if the loop may go through the event, of
+    /// the one that meets it, the GSU to its read (below), `steady` being where it stopped.
+    /// The iterations go up to the last whose read comes by then, and through an event only if
+    /// the chip ran that far. The next iteration's first instruction reads SFR or the ports
     /// past there (but for the GSU's stop below), and so has the chip catch up from there
     /// before an event can end the frame or interrupt the S-CPU, and before any other access
     /// to the chip.
@@ -929,12 +940,16 @@ impl SysBus {
         // catch-up came from that iteration if it came after its start.
         let caught_up = match ahead {
             Some(Ahead::Gsu) => self.gsu.is_some().then_some(self.gsu_caught_up),
+            Some(Ahead::Apu) => Some(self.apu_read),
             _ => self.sa1.is_some().then_some(self.sa1_caught_up),
         };
         let read_at = caught_up.filter(|&at| at > from).map(|at| at - from);
         let (mut ticks, mut cycles, mut quiet) = (None, None, None);
         let ahead = ahead.filter(|_| read_at.is_some() && steady < self.clock);
-        if ahead.is_some() {
+        // The S-SMP has run no further than the iteration's read had it, which reads the ports
+        // as they are, or the rest of its instruction, which does not write them: the ticks
+        // are found only to go through an event, as for a loop without a chip ahead.
+        if ahead.is_some_and(|chip| chip != Ahead::Apu) {
             // The iteration may have had the SA-1 change SFR after reading it: one that reads
             // it as it is now ends as it started.
             let fits = |p: &PollTicks| p.fits(period, read_at);
@@ -1001,6 +1016,16 @@ impl SysBus {
                             steady = self.sa1_ahead(to);
                         }
                         through &= steady >= end;
+                    }
+                    Ahead::Apu => {
+                        let to = if through { end } else { meet };
+                        if to > t {
+                            steady = self.apu_ahead(to);
+                        }
+                        // The SA-1's periodic event as the loop's without a chip ahead.
+                        through = through
+                            && steady >= end
+                            && (self.sa1_sync > until || *quiet.get_or_insert_with(|| self.sa1_quiet_now()) >= until);
                     }
                     Ahead::Gsu => {
                         // Past the iteration's read, and with its IRQ enabled, in one go past
@@ -1118,6 +1143,8 @@ impl SysBus {
         if let Some(read) = read {
             match ahead {
                 Some(Ahead::Gsu) => self.gsu_polled_past(read, period),
+                // Where the S-SMP has run to is all its reads leave.
+                Some(Ahead::Apu) => {}
                 _ => self.sa1_caught_up = read,
             }
         }
@@ -1324,6 +1351,7 @@ impl SysBus {
                 0x4211 => return (open & 0x7F) | u8::from(self.io.irq_flag) << 7,
                 0x3030 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_low),
                 0x3031 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_high),
+                0x2140..=0x217F => return self.apu.cpu_read(usize::from(addr as u8 & 3)),
                 _ => {}
             }
         }
@@ -1792,6 +1820,37 @@ impl SysBus {
         self.apu.run_past(target, limit);
     }
 
+    /// Whether the S-CPU's access to `addr` goes to the S-SMP's ports ($2140-$217F of the
+    /// system banks, four mirrored), having it catch up.
+    pub fn reaches_apu(addr: u32) -> bool {
+        addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x2140..=0x217F)
+    }
+
+    /// Whether a polling loop's reads of `addr` are of the S-SMP's ports, which the S-SMP,
+    /// running ahead of the S-CPU, tells for as long as the loop runs ([`SysBus::apu_ahead`]).
+    /// Not where a debugger watches the S-CPU's accesses.
+    pub fn apu_polled(&self, addr: u32) -> bool {
+        self.watch.is_none() && Self::reaches_apu(addr)
+    }
+
+    /// Run the S-SMP ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
+    /// but run a polling loop of the ports ([`SysBus::apu_polled`]), as far as it does not
+    /// write them ([`Apu::run_ahead`]): the master cycle up to which the S-CPU's reads read the
+    /// ports as they are now. A read at a master cycle has the S-SMP run the cycles that end
+    /// by then ([`Timing::smp_cycles`]); those before the write's leave them so.
+    ///
+    /// Up to there, the S-CPU, which runs the loop, writes nothing to the ports, and it may run
+    /// nothing else before: it goes on to other code only once it reads them changed, past
+    /// there, or at an event that the caller has it stop at, by `to`. So the S-SMP, past the
+    /// S-CPU's moment, reads them and writes CONTROL as it would have in step. Nor does it go
+    /// into vblank's line, where the frame ends with the S-SMP where the S-CPU is
+    /// ([`SysBus::sync_apu_for_ports`]): its start is an event that the caller stops at
+    /// ([`SysBus::events_pass`]).
+    pub(crate) fn apu_ahead(&mut self, to: u64) -> u64 {
+        let ran = self.apu.run_ahead(self.timing.smp_cycles(to));
+        self.timing.master_of_smp(ran + 1) - 1
+    }
+
     /// The PPU latches its H and V counters at the current dot.
     fn latch_counters(&mut self) {
         self.ppu.latch_counters(self.v, self.hcycle(), self.line_cycles);
@@ -1810,6 +1869,7 @@ impl SysBus {
             0x00..=0x3F => self.ppu.read(b, self.field).unwrap_or(self.mdr),
             0x40..=0x7F => {
                 self.sync_apu_for_ports();
+                self.apu_read = self.clock;
                 self.apu.cpu_read(usize::from(b & 3))
             }
             0x80 => {
@@ -2429,7 +2489,10 @@ impl TickProbe<'_> {
     fn read_value(&mut self, addr: u32, value: Option<u8>) -> u8 {
         self.start();
         self.tick(self.bus.speed(addr) - 4);
-        if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr) || self.bus.reaches_gsu(addr) {
+        if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr)
+            || self.bus.reaches_gsu(addr)
+            || SysBus::reaches_apu(addr)
+        {
             self.ticks.sync = self.ticks.len.checked_sub(1);
         }
         let v = value.unwrap_or_else(|| self.bus.poll_peek(addr, self.mdr));

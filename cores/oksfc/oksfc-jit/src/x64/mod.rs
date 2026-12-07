@@ -13,7 +13,7 @@ use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES};
 use oksfc_core::bus::{Ahead, HblankPoll, SysBus, speed};
-use oksfc_core::cpu::flags;
+use oksfc_core::cpu::{Cpu, flags};
 
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
@@ -500,14 +500,15 @@ impl X64Jit {
         // change SFR (Kirby Super Deluxe's, while the SA-1 works): others there ran as fast
         // compiled. One that waits for the GSU (Star Fox's, from WRAM while the GSU has ROM)
         // or reads $4210-$4212 (Super Mario RPG's, from WRAM) runs there too, which goes
-        // past its iterations faster than compiled code.
-        let (db, a) = (snes.cpu.db, snes.cpu.a);
+        // past its iterations faster than compiled code. The addresses are those of the
+        // processor's data bank and direct page now, which a loop keeps.
+        let cpu = &snes.cpu;
         let taken = |l: &PollLoop| {
             if block.check.is_some() {
-                let sa1 = bus.sa1.is_some() && l.addrs(db).any(|addr| bus.reaches_sa1(addr));
-                if sa1 { sa1_polled(bus, l, db) } else { forecast(bus, l, db, a, bus.clock) }
+                let sa1 = bus.sa1.is_some() && l.addrs(cpu.db, cpu.d).any(|addr| bus.reaches_sa1(addr));
+                if sa1 { sa1_polled(bus, l, cpu) } else { forecast(bus, l, cpu, bus.clock) }
             } else {
-                forecast(bus, l, db, a, bus.clock)
+                forecast(bus, l, cpu, bus.clock)
             }
         };
         if let Some(l) = poll_loop(&block).filter(taken) {
@@ -669,15 +670,17 @@ impl X64Jit {
     /// nothing but the clock, skip the iterations that would follow it alike: those that end
     /// before the next event, whose reads come before a byte read may change
     /// ([`oksfc_core::bus::SysBus::poll_steady`]), or for GSU's SFR, before GO does, which the
-    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::gsu_polled`]). Each skipped iteration
+    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::gsu_polled`]), or for the S-SMP's
+    /// ports, before it writes them ([`oksfc_core::bus::SysBus::apu_polled`]). Each skipped iteration
     /// takes the time of the one that ran, as it meets no event (which could stop the
     /// processor) and runs the same instructions on the same registers, and has the SA-1
     /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]). A loop whose
     /// reads read the same through the events that change nothing it sees or does, such as
     /// the DRAM refresh or the start of a line, goes on past them
     /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's or the GSU's
-    /// SFR, as far as the chip, running ahead, leaves it as read
-    /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`]); one
+    /// SFR or of the S-SMP's ports, as far as the chip, running ahead, leaves it as read
+    /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`],
+    /// [`oksfc_core::bus::SysBus::apu_polled`]); one
     /// of $4212 that goes on alike whatever hblank flag it reads, as one waiting for vblank
     /// does, past the flag's changes too, ending as the last iteration skipped would have
     /// ([`oksfc_core::bus::SysBus::hblank_poll`]).
@@ -701,7 +704,7 @@ impl X64Jit {
         l: PollLoop,
         after: &mut impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let gsu = gsu_polled(&snes.bus, &l, snes.cpu.db, snes.cpu.a);
+        let gsu = gsu_polled(&snes.bus, &l, &snes.cpu);
         let event = if gsu { snes.bus.next_event_but_gsu() } else { snes.bus.next_event() };
         let running = |snes: &Snes| snes.bus.gsu.as_deref().is_some_and(|g| g.running());
         let (start, go) = (snes.bus.clock, running(snes));
@@ -719,22 +722,28 @@ impl X64Jit {
         if snes.cpu != cpu || snes.bus.poll_mark() != mark || now >= event || running(snes) != go {
             return Ok(());
         }
-        let db = snes.cpu.db;
+        let (db, d) = (snes.cpu.db, snes.cpu.d);
         let skip = if gsu {
             // Nothing tells how long the reads see the bits they use as they did but the GSU
             // run ahead.
             snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Gsu), None)
         } else {
-            let Some(steady) = steady_until(&snes.bus, l.addrs(db), start) else { return Ok(()) };
+            let Some(steady) = steady_until(&snes.bus, l.addrs(db, d), start) else { return Ok(()) };
             let through = |addr| snes.bus.poll_through_events(addr);
-            if l.addrs(db).all(through) {
-                let ahead = sa1_polled(&snes.bus, &l, db).then_some(Ahead::Sa1);
+            if l.addrs(db, d).all(through) {
+                let ahead = if sa1_polled(&snes.bus, &l, &snes.cpu) {
+                    Some(Ahead::Sa1)
+                } else if l.addrs(db, d).all(|addr| snes.bus.apu_polled(addr)) {
+                    Some(Ahead::Apu)
+                } else {
+                    None
+                };
                 snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, ahead, None)
-            } else if l.addrs(db).all(|addr| through(addr) || SysBus::polls_hblank(addr))
+            } else if l.addrs(db, d).all(|addr| through(addr) || SysBus::polls_hblank(addr))
                 && let Some(hblank) = self.hblank_poll(snes, key, l.insns)
             {
                 // The reads of $4212 read the same but for the hblank flag.
-                let others = l.addrs(db).filter(|&addr| !SysBus::polls_hblank(addr));
+                let others = l.addrs(db, d).filter(|&addr| !SysBus::polls_hblank(addr));
                 let Some(steady) = steady_until(&snes.bus, others, start) else { return Ok(()) };
                 snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, None, Some(&hblank))
             } else {
@@ -856,23 +865,22 @@ fn steady_until(bus: &SysBus, mut addrs: impl Iterator<Item = u32>, from: u64) -
     addrs.try_fold(u64::MAX, |m, addr| Some(m.min(bus.poll_steady(addr, from)?)))
 }
 
-/// The polling loop `l` reads, with the data bank `db` and the accumulator `a`, bits of the
-/// GSU's SFR that the bus forecasts by running the chip ahead
-/// ([`oksfc_core::bus::SysBus::gsu_polled`]), 16 of them only by BIT.
-fn gsu_polled(bus: &SysBus, l: &PollLoop, db: u8, a: u16) -> bool {
-    (l.bit || !l.wide) && bus.gsu_polled(l.addr(db), l.wide, l.used(a))
+/// The polling loop `l` reads, run by `cpu`, bits of the GSU's SFR that the bus forecasts by
+/// running the chip ahead ([`oksfc_core::bus::SysBus::gsu_polled`]), 16 of them only by BIT.
+fn gsu_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
+    (l.bit || !l.wide) && bus.gsu_polled(l.addr(cpu.db, cpu.d), l.wide, l.used(cpu.a))
 }
 
-/// The polling loop `l` reads, with the data bank `db`, the SA-1's SFR, which the bus
-/// forecasts by running the chip ahead ([`oksfc_core::bus::SysBus::sa1_polled`]).
-fn sa1_polled(bus: &SysBus, l: &PollLoop, db: u8) -> bool {
-    bus.sa1_polled(l.addr(db))
+/// The polling loop `l` reads, run by `cpu`, the SA-1's SFR, which the bus forecasts by
+/// running the chip ahead ([`oksfc_core::bus::SysBus::sa1_polled`]).
+fn sa1_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
+    bus.sa1_polled(l.addr(cpu.db, cpu.d))
 }
 
-/// The bus forecasts the reads of the polling loop `l` with the data bank `db` and the
-/// accumulator `a`, from master cycle `from` on.
-fn forecast(bus: &SysBus, l: &PollLoop, db: u8, a: u16, from: u64) -> bool {
-    gsu_polled(bus, l, db, a) || steady_until(bus, l.addrs(db), from).is_some()
+/// The bus forecasts the reads of the polling loop `l`, run by `cpu`, from master cycle `from`
+/// on.
+fn forecast(bus: &SysBus, l: &PollLoop, cpu: &Cpu, from: u64) -> bool {
+    gsu_polled(bus, l, cpu) || steady_until(bus, l.addrs(cpu.db, cpu.d), from).is_some()
 }
 
 /// The bytes of code at `pc` are still `check`, if it holds those of code in RAM.

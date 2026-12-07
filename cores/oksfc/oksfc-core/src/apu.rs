@@ -337,13 +337,35 @@ impl Apu {
     pub fn run_past(&mut self, cycles: u64, limit: u64) {
         while cycles > self.mem.cycles {
             if self.poll.rec.is_some() {
-                self.poll.record_step(&mut self.smp, &mut self.mem, cycles);
+                self.poll.record_step::<false>(&mut self.smp, &mut self.mem, cycles);
             } else {
                 let left = cycles - self.mem.cycles;
                 let slack = limit.saturating_sub(cycles);
-                self.smp.run_past(&mut Run { mem: &mut self.mem, poll: &mut self.poll }, left, slack);
+                self.smp.run_past(&mut Run::<false> { mem: &mut self.mem, poll: &mut self.poll }, left, slack);
             }
         }
+    }
+
+    /// Run the S-SMP as [`Apu::run_until`] does, ahead of the S-CPU while the S-CPU only reads
+    /// the ports, but stopping before a write of them, inside its instruction: the cycles it
+    /// has run since power-on, up to `cycles`. Up to there, the S-CPU reads the ports as they
+    /// are now. Its reads of the ports and writes of CONTROL, which may clear them, do what
+    /// they would have in step with the S-CPU, as long as the S-CPU writes the ports only
+    /// past where it stops: the caller's to make sure.
+    pub fn run_ahead(&mut self, cycles: u64) -> u64 {
+        while cycles > self.mem.cycles {
+            if self.poll.rec.is_some() {
+                self.poll.record_step::<true>(&mut self.smp, &mut self.mem, cycles);
+            } else {
+                let left = cycles - self.mem.cycles;
+                self.smp.run_for(&mut Run::<true> { mem: &mut self.mem, poll: &mut self.poll }, left, u64::MAX, 0);
+            }
+            // Stopped inside an instruction before the cycles end: before its write of a port.
+            if self.smp.partial.is_some() && cycles > self.mem.cycles {
+                break;
+            }
+        }
+        self.mem.cycles
     }
 
     /// The S-CPU reads port `port` ($2140-$2143).
@@ -555,9 +577,10 @@ impl Poll {
     }
 
     /// Run an instruction (the rest of one that a run ended inside), up to cycle `end` at
-    /// most, recording it; at the end of an iteration that makes a polling loop, keep it and
-    /// go past the iterations that follow.
-    fn record_step(&mut self, smp: &mut Spc700, mem: &mut SmpMemory, end: u64) {
+    /// most, or with `AHEAD`, up to its write of a port ([`Apu::run_ahead`]), recording it; at
+    /// the end of an iteration that makes a polling loop, keep it and go past the iterations
+    /// that follow.
+    fn record_step<const AHEAD: bool>(&mut self, smp: &mut Spc700, mem: &mut SmpMemory, end: u64) {
         let Some(rec) = self.rec.as_mut() else { return };
         if *smp != rec.smp || mem.cycles != rec.cycles {
             self.drop_recording();
@@ -567,7 +590,7 @@ impl Poll {
             rec.l.steps.push(smp.r.pc);
         }
         let left = end - mem.cycles;
-        smp.run_for(&mut Probe { mem: &mut *mem, rec: &mut *rec }, left, 1, 0);
+        smp.run_for(&mut Probe::<AHEAD> { mem: &mut *mem, rec: &mut *rec }, left, 1, 0);
         (rec.smp, rec.cycles) = (smp.clone(), mem.cycles);
         if smp.partial.is_some() {
             // The run ends inside the instruction, which the next goes on with.
@@ -608,13 +631,15 @@ impl Poll {
 }
 
 /// The S-SMP's bus as [`Apu::run_until`] runs it, going past the iterations of the polling
-/// loops ([`Poll`]).
-struct Run<'a> {
+/// loops ([`Poll`]), or with `AHEAD`, as [`Apu::run_ahead`] does, up to a write of a port.
+struct Run<'a, const AHEAD: bool> {
     mem: &'a mut SmpMemory,
     poll: &'a mut Poll,
 }
 
-impl SmpBus for Run<'_> {
+impl<const AHEAD: bool> SmpBus for Run<'_, AHEAD> {
+    const AHEAD: bool = AHEAD;
+
     #[inline(always)]
     fn read(&mut self, addr: u16) -> u8 {
         self.mem.read(addr)
@@ -636,17 +661,31 @@ impl SmpBus for Run<'_> {
 
     #[inline(always)]
     fn shared(&self, addr: u16, write: bool) -> bool {
-        matches!(addr, 0xF4..=0xF7) || write && addr == 0xF1
+        if AHEAD { ahead_stop(addr, write) } else { matches!(addr, 0xF4..=0xF7) || write && addr == 0xF1 }
     }
 }
 
-/// The S-SMP's bus while an iteration is recorded ([`Poll`]).
-struct Probe<'a> {
+/// Where a run ahead of the S-CPU stops ([`Apu::run_ahead`]): at a write of a port.
+#[inline(always)]
+fn ahead_stop(addr: u16, write: bool) -> bool {
+    write && matches!(addr, 0xF4..=0xF7)
+}
+
+/// The S-SMP's bus while an iteration is recorded ([`Poll`]), with `AHEAD` up to a write of a
+/// port ([`Apu::run_ahead`]).
+struct Probe<'a, const AHEAD: bool> {
     mem: &'a mut SmpMemory,
     rec: &'a mut Recording,
 }
 
-impl SmpBus for Probe<'_> {
+impl<const AHEAD: bool> SmpBus for Probe<'_, AHEAD> {
+    const AHEAD: bool = AHEAD;
+
+    /// Only a run ahead asks: one that records runs no further than its cycles.
+    fn shared(&self, addr: u16, write: bool) -> bool {
+        ahead_stop(addr, write)
+    }
+
     fn read(&mut self, addr: u16) -> u8 {
         let v = self.mem.read(addr);
         let rec = &mut *self.rec;

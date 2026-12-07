@@ -13,7 +13,9 @@
 //! At an access to the ports, the S-SMP may go on to the end of its instruction instead
 //! ([`Spc700::run_past`]), as long as no access of it past the S-CPU's moment is one the S-CPU
 //! may see or be seen by ([`SmpBus::shared`]); it stops before such an access. The S-CPU then
-//! sees nothing of the rest, which runs once rather than cut and run again.
+//! sees nothing of the rest, which runs once rather than cut and run again. A bus that runs it
+//! further ahead of the S-CPU has it stop before such an access wherever it comes
+//! ([`SmpBus::AHEAD`]).
 //!
 //! The order and addresses of each instruction's cycles, its dummy reads among them, follow
 //! the SingleStepTests SPC700 vectors (tests/single_step_spc700.rs).
@@ -61,6 +63,11 @@ pub trait SmpBus {
         let _ = (addr, write);
         true
     }
+
+    /// The run goes ahead of what runs beside the processor: it stops before a shared access
+    /// wherever it comes, inside the instruction, not only past its cycles. Each instruction
+    /// then runs through the [`Gate`].
+    const AHEAD: bool = false;
 }
 
 /// The registers.
@@ -129,6 +136,10 @@ impl<B: SmpBus> Gate<'_, B> {
             return false;
         }
         if self.left > 0 {
+            if B::AHEAD && shared(self.bus) {
+                self.cut_at = Some(i);
+                return false;
+            }
             self.left -= 1;
             return true;
         }
@@ -230,9 +241,10 @@ impl Spc700 {
     }
 
     /// Run until `cycles` cycles or `instructions` instructions have run, or the bus ends the
-    /// run after a jump back ([`SmpBus::looped`]); past `cycles`, on as [`Spc700::run_past`]
-    /// does with `slack`.
-    pub fn run_for(&mut self, bus: &mut impl SmpBus, cycles: u64, instructions: u64, slack: u64) {
+    /// run after a jump back ([`SmpBus::looped`]), or for a bus that runs ahead, before a
+    /// shared access ([`SmpBus::AHEAD`]); past `cycles`, on as [`Spc700::run_past`] does with
+    /// `slack`.
+    pub fn run_for<B: SmpBus>(&mut self, bus: &mut B, cycles: u64, instructions: u64, slack: u64) {
         let mut gate = Gate {
             bus,
             left: cycles,
@@ -252,7 +264,7 @@ impl Spc700 {
             // `Apu::run_until`, where this loop runs, went to that read, and games took
             // 0.5-1.2% more cycles.
             let mut start_pc = self.r.pc;
-            if self.partial.is_none() && gate.left >= MAX_CYCLES {
+            if self.partial.is_none() && gate.left >= MAX_CYCLES && !B::AHEAD {
                 let mut whole = Whole { bus: &mut *gate.bus, cycles: 0 };
                 self.instruction(&mut whole);
                 gate.left -= whole.cycles;

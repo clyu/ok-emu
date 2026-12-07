@@ -503,9 +503,11 @@ fn decode(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>, takes: impl Fn(
 pub struct PollLoop {
     /// Instructions in an iteration, the read first.
     pub insns: u8,
-    /// The address read: 24 bits if `long`, else 16 in the data bank.
+    /// The address read: 24 bits if `long`, an offset in the direct page if `direct`, else 16
+    /// in the data bank.
     pub addr: u32,
     pub long: bool,
+    pub direct: bool,
     /// The read is of 16 bits: of the byte at the address and of the next.
     pub wide: bool,
     /// The bits of the value read that the iteration uses: those of the immediate of an AND
@@ -516,9 +518,16 @@ pub struct PollLoop {
 }
 
 impl PollLoop {
-    /// The 24-bit address read with the data bank `db`.
-    pub fn addr(&self, db: u8) -> u32 {
-        if self.long { self.addr } else { u32::from(db) << 16 | self.addr }
+    /// The 24-bit address read with the data bank `db` and the direct page at `d`, in native
+    /// mode.
+    pub fn addr(&self, db: u8, d: u16) -> u32 {
+        if self.long {
+            self.addr
+        } else if self.direct {
+            u32::from(d.wrapping_add(self.addr as u16))
+        } else {
+            u32::from(db) << 16 | self.addr
+        }
     }
 
     /// The bits of the value read that the iteration uses with the accumulator `a`: for BIT,
@@ -531,25 +540,28 @@ impl PollLoop {
         }
     }
 
-    /// The 24-bit addresses of the bytes read with the data bank `db`; the second of a 16-bit
-    /// read is in the next bank after $FFFF.
-    pub fn addrs(&self, db: u8) -> impl Iterator<Item = u32> {
-        let addr = self.addr(db);
-        (0..1 + u32::from(self.wide)).map(move |i| (addr + i) & 0xFF_FFFF)
+    /// The 24-bit addresses of the bytes read with the data bank `db` and the direct page at
+    /// `d`; the second of a 16-bit read is in the next bank after $FFFF, but in bank 0 for the
+    /// direct page.
+    pub fn addrs(&self, db: u8, d: u16) -> impl Iterator<Item = u32> {
+        let addr = self.addr(db, d);
+        let wrap = if self.direct { 0xFFFF } else { 0xFF_FFFF };
+        (0..1 + u32::from(self.wide)).map(move |i| (addr + i) & wrap)
     }
 }
 
 /// Instructions in a polling loop, at most.
 const MAX_POLL_INSNS: usize = 4;
 
-/// The polling loop that `block` is, if it is one: a read of 8 or 16 bits at an absolute or
-/// long address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
+/// The polling loop that `block` is, if it is one: a read of 8 or 16 bits at an absolute, long
+/// or direct-page address (BIT, LDA, LDX, LDY, ORA, AND, EOR, ADC, SBC, CMP, CPX, CPY), then
 /// instructions that use only the registers and immediate operands, and a conditional branch
 /// back to the read. Programs wait this way for the NMI flag ($4210), for vblank, hblank or the
-/// automatic controller read to start or end ($4212), some of them for most of a frame, and
-/// for the Super FX's GSU to stop ($3030), often from WRAM while the GSU has ROM, or for the
-/// SA-1 to change SFR ($2300). A loop in RAM is one as long as its bytes ([`Block::check`])
-/// stay the same.
+/// automatic controller read to start or end ($4212), some of them for most of a frame, for
+/// the Super FX's GSU to stop ($3030), often from WRAM while the GSU has ROM, for the SA-1 to
+/// change SFR ($2300), and for the S-SMP to answer on a port ($2140-$2143), some of them with
+/// the direct page there. A loop in RAM is one as long as its bytes ([`Block::check`]) stay
+/// the same.
 ///
 /// Once an iteration has left the processor as it was, the next ones do the same as long as
 /// the bits read that they use stay the same and reading them changes nothing: the dispatcher
@@ -570,9 +582,10 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
         | Kind::Cpy(Operand::Mem(mode)) => (mode, block.key.x8),
         _ => return None,
     };
-    let long = match mode {
-        Mode::Abs => false,
-        Mode::Long => true,
+    let (long, direct) = match mode {
+        Mode::Abs => (false, false),
+        Mode::Long => (true, false),
+        Mode::Dp => (false, true),
         _ => return None,
     };
     let registers_only = body.iter().all(|i| {
@@ -609,6 +622,7 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
         insns: block.insns.len() as u8,
         addr: first.operand(),
         long,
+        direct,
         wide: !byte,
         mask,
         bit: matches!(first.kind, Kind::Bit(_)),
@@ -702,7 +716,14 @@ mod tests {
         // A 16-bit read, of two registers.
         assert_eq!(found(&[0x2C, 0x10, 0x42, 0x10, 0xFB], false, true), Some((2, 0x4210, false, true)));
         let l = poll_loop(&block(&[0xAF, 0xFF, 0xFF, 0x12, 0xF0, 0xFA], false, true)).unwrap();
-        assert_eq!(l.addrs(0).collect::<Vec<_>>(), [0x12_FFFF, 0x13_0000], "across banks");
+        assert_eq!(l.addrs(0, 0).collect::<Vec<_>>(), [0x12_FFFF, 0x13_0000], "across banks");
+        // LDA $40; BPL, in the direct page, in bank 0 whatever the data bank, where a 16-bit read
+        // wraps.
+        let l = poll_loop(&block(&[0xA5, 0x40, 0x10, 0xFC], true, true)).unwrap();
+        assert_eq!((l.insns, l.direct), (2, true));
+        assert_eq!(l.addrs(0x7E, 0x2100).collect::<Vec<_>>(), [0x00_2140]);
+        let l = poll_loop(&block(&[0xA5, 0xFF, 0x10, 0xFC], false, true)).unwrap();
+        assert_eq!(l.addrs(0x7E, 0xFF00).collect::<Vec<_>>(), [0x00_FFFF, 0x00_0000]);
         for code in [
             // BRA, a branch elsewhere.
             &[0x2C, 0x10, 0x42, 0x80, 0xFB][..],
