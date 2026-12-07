@@ -20,7 +20,7 @@ use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
-use crate::sa1::{self, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
+use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
 use crate::sdd1::{Decompressor, Sdd1};
 use crate::spc7110::{PROGRAM_ROM, Rtc4513, Spc7110};
 use crate::upd77c25::Upd77c25;
@@ -1905,6 +1905,9 @@ impl SysBus {
     /// of the PPU's memories (OAM, VRAM, CGRAM), as [`SysBus::transfer`] would: the count of
     /// bytes moved. Its tests of what each byte's addresses reach, made here once for them all,
     /// took 5% of Star Fox's cycles, which moves its picture from the Super FX's RAM to VRAM.
+    /// The SA-1's BW-RAM and I-RAM, where its games keep their tiles and sprites, read so
+    /// while the SA-1 is quiet ([`SysBus::sa1_read`]): going a byte at a time, they took 13% of
+    /// Jumpin' Derby's cycles in play and 5% of Super Mario RPG's.
     fn quiet_dma(&mut self, ch: usize, index: usize) -> usize {
         let c = self.dma[ch];
         let pattern = c.pattern();
@@ -1916,7 +1919,7 @@ impl SysBus {
         // The bytes whose two halves both end before the next event.
         let room = self.next_event.saturating_sub(self.clock + 1) / DMA_BYTE;
         let left = if c.count == 0 { 0x1_0000 } else { u64::from(c.count) };
-        let n = room.min(left) as usize;
+        let mut n = room.min(left) as usize;
         if n == 0 {
             return 0;
         }
@@ -1927,18 +1930,28 @@ impl SysBus {
         };
         let bank = u32::from(c.a_bank) << 16;
         let first = bank | u32::from(c.a_addr);
-        let sram = if self.arena.read(first).is_some() { None } else { self.quiet_sram(first) };
+        let shown = if self.arena.read(first).is_some() { None } else { self.quiet_block(first) };
+        // Each byte is read halfway through its cycles, the SA-1's while it is quiet.
+        let sa1 = shown.is_some() && self.sa1.is_some();
+        if sa1 {
+            let quiet = self.sa1_quiet_now();
+            n = n.min(quiet.saturating_sub(self.clock + DMA_BYTE / 2).div_ceil(DMA_BYTE) as usize);
+        }
+        let memory = match shown {
+            Some((Shown::Iram, ..)) => self.sa1.as_deref().map_or(&[][..], |sa1| &sa1.iram[..]),
+            _ => self.arena.region(Region::Sram),
+        };
         let mut a = c.a_addr;
         let mut moved = 0;
         while moved < n {
             let addr = bank | u32::from(a);
-            let v = match sram {
+            let v = match shown {
                 None => match self.arena.read(addr) {
                     Some(v) => v,
                     None => break,
                 },
-                Some((block, offset)) if addr & !block == first & !block => {
-                    self.arena.region(Region::Sram)[offset + (addr & block) as usize - (first & block) as usize]
+                Some((_, block, offset)) if addr & !block == first & !block => {
+                    memory[offset + (addr & block) as usize - (first & block) as usize]
                 }
                 Some(_) => break,
             };
@@ -1949,18 +1962,34 @@ impl SysBus {
             a = a.wrapping_add(step);
             moved += 1;
         }
+        if sa1 && moved > 0 {
+            // As the last byte's read would have left it.
+            self.sa1_caught_up = self.clock - DMA_BYTE / 2;
+        }
         let c = &mut self.dma[ch];
         c.a_addr = a;
         c.count = c.count.wrapping_sub(moved as u16);
         moved
     }
 
-    /// Where SRAM at A-bus address `addr` lies, if a read of it there has no effect: the
-    /// mask of the aligned block of addresses around `addr` that show SRAM in order, and the
-    /// byte's offset in SRAM.
-    fn quiet_sram(&self, addr: u32) -> Option<(u32, usize)> {
-        if self.sa1.is_some() || self.sram_disabled() || self.gsu.as_deref().is_some_and(|g| g.owns(false)) {
+    /// Where memory outside the arena at A-bus address `addr` lies, if a read of it there has
+    /// no effect, or one only on where the SA-1 has run to while it is quiet
+    /// ([`SysBus::sa1_read`]): SRAM (the SA-1's BW-RAM, but while character conversion of type
+    /// 1 converts what is read of it) or the SA-1's I-RAM, the mask of the aligned block of
+    /// addresses around `addr` that show it in order, and the byte's offset in it.
+    fn quiet_block(&self, addr: u32) -> Option<(Shown, u32, usize)> {
+        if self.sram_disabled() || self.gsu.as_deref().is_some_and(|g| g.owns(false)) {
             return None;
+        }
+        if let Some(sa1) = self.sa1.as_deref() {
+            // Where [`SysBus::read_slow`] finds I-RAM.
+            let a = addr as usize & 0xFFFF;
+            if addr & 0x40_0000 == 0 && (0x3000..0x3800).contains(&a) {
+                return Some((Shown::Iram, IRAM_SIZE as u32 - 1, a & (IRAM_SIZE - 1)));
+            }
+            if sa1.r.cc1 {
+                return None;
+            }
         }
         let Some(CartTarget::Sram(offset)) = self.board.target(addr) else { return None };
         let size = self.arena.region_len(Region::Sram);
@@ -1969,7 +1998,7 @@ impl SysBus {
         }
         // Every board shows SRAM in aligned blocks of at least 4 KiB of addresses, where an
         // SRAM smaller than that repeats: its bytes lie in order in blocks of the smaller size.
-        Some(((size.min(0x1000) - 1) as u32, offset))
+        Some((Shown::Sram, (size.min(0x1000) - 1) as u32, offset))
     }
 
     /// Move a byte between the A-bus at `a` and the B-bus at $21`b`; from ROM, the next byte
@@ -2210,6 +2239,14 @@ impl cpu::Bus for SysBus {
         }
         (self.poll_irq || self.cart_irq).then_some(Interrupt::Irq)
     }
+}
+
+/// Memory outside the arena that [`SysBus::quiet_dma`] reads ([`SysBus::quiet_block`]).
+#[derive(Clone, Copy)]
+enum Shown {
+    Sram,
+    /// The SA-1's.
+    Iram,
 }
 
 /// Ticks of the clock in an iteration of a polling loop, at most: two for each read, one for
@@ -2756,12 +2793,41 @@ mod tests {
         assert_eq!(bus.read(0x420B), 0);
     }
 
-    /// The PPU, the clock, the bus and channel 0 after general DMA of `count` bytes (0 for
-    /// 65536) on `cart`, from A-bus address `from` to `port` (the pattern and the B-bus
-    /// register), through lines of forced blank, with HDMA on channel 1 to $2126 in between.
-    /// With `watched`, a watch on an address the transfer does not reach has each byte go as
-    /// [`SysBus::transfer`] moves it.
-    fn ppu_dma(cart: &Cartridge, from: u32, count: u16, port: [u8; 2], watched: bool) -> (Ppu, u64, u8, Channel) {
+    /// [`cart`] with an SA-1, whose code at $C000 waits for I-RAM's first byte to change, its
+    /// timer matching on every line if `timer`: up to its next match, the SA-1 is quiet.
+    fn sa1_cart(timer: bool) -> Cartridge {
+        let mut image = cart().rom;
+        image[0x7FD6] = 0x34;
+        let tmc = u8::from(timer);
+        let code = [
+            0x78, 0x18, 0xFB, // SEI; CLC; XCE
+            0xC2, 0x30, 0xA2, 0xFF, 0x07, 0x9A, // REP #$30; LDX #$07FF; TXS
+            0xE2, 0x20, // SEP #$20
+            0xA9, 100, 0x8D, 0x12, 0x22, // LDA #100; STA $2212 (HCNT)
+            0xA9, tmc, 0x8D, 0x10, 0x22, // LDA #tmc; STA $2210 (TMC: H)
+            0xAD, 0x00, 0x30, // wait: LDA $3000
+            0xF0, 0xFB, // BEQ wait
+            0xDB, // STP
+        ];
+        image[0x4000..0x4000 + code.len()].copy_from_slice(&code);
+        let cart = Cartridge::from_bytes(&image).unwrap();
+        assert_eq!(cart.header.map, MapMode::Sa1);
+        cart
+    }
+
+    /// The PPU, the clock, the bus, channel 0 and where the SA-1 has caught up to and run to,
+    /// if the cartridge has one, after general DMA of `count` bytes (0 for 65536) on `cart`,
+    /// from A-bus address `from` to `port` (the pattern and the B-bus register), through lines
+    /// of forced blank, with HDMA on channel 1 to $2126 in between. With `watched`, a watch on
+    /// an address the transfer does not reach has each byte go as [`SysBus::transfer`] moves
+    /// it. An SA-1 is released and waits ([`sa1_cart`]).
+    fn ppu_dma(
+        cart: &Cartridge,
+        from: u32,
+        count: u16,
+        port: [u8; 2],
+        watched: bool,
+    ) -> (Ppu, u64, u8, Channel, u64, Option<u64>) {
         let mut bus = SysBus::new(cart, VideoRegion::Ntsc).unwrap();
         if watched {
             let mut w = BusWatch::default();
@@ -2770,6 +2836,16 @@ mod tests {
         }
         for (i, v) in bus.arena.region_mut(Region::Sram).iter_mut().enumerate() {
             *v = (i * 7 + 3) as u8;
+        }
+        if let Some(sa1) = bus.sa1.as_deref_mut() {
+            // All but the byte the SA-1 waits for.
+            for (i, v) in sa1.iram.iter_mut().enumerate().skip(1) {
+                *v = (i * 3 + 2) as u8;
+            }
+            // Its reset vector $C000, and released.
+            for (reg, v) in [(0x2203, 0x00), (0x2204, 0xC0), (0x2200, 0x00)] {
+                bus.write(reg, v);
+            }
         }
         for (i, v) in bus.arena.region_mut(Region::Wram).iter_mut().enumerate() {
             *v = (i * 5 + 1) as u8;
@@ -2797,9 +2873,15 @@ mod tests {
         for (reg, v) in [(0x4304, (from >> 16) as u8), (0x4305, count as u8), (0x4306, (count >> 8) as u8)] {
             bus.write(reg, v);
         }
+        if bus.sa1.is_some() {
+            // It catches up to wait.
+            bus.read(0x00_3000);
+            assert!(bus.sa1_quiet_now() > bus.clock, "the SA-1 is quiet");
+        }
         bus.write(0x420B, 0x01);
         bus.idle();
-        (bus.ppu.clone(), bus.clock, bus.mdr, bus.dma[0])
+        let sa1_clock = bus.sa1.as_deref().map(|sa1| sa1.r.clock);
+        (bus.ppu.clone(), bus.clock, bus.mdr, bus.dma[0], bus.sa1_caught_up, sa1_clock)
     }
 
     #[test]
@@ -2810,6 +2892,8 @@ mod tests {
         image[0x7FD6] = 0x14;
         let superfx = Cartridge::from_bytes(&image).unwrap();
         assert_eq!(superfx.header.map, MapMode::SuperFx);
+        // With an SA-1 quiet throughout, and one quiet up to its timer's match on each line.
+        let (sa1, timed) = (sa1_cart(false), sa1_cart(true));
         // VRAM's two ports by turns, VRAM's high one, OAM's and CGRAM's.
         let (vram, high, oam, cgram) = ([0x01, 0x18], [0x00, 0x19], [0x00, 0x04], [0x02, 0x22]);
         for (cart, from, count, port) in [
@@ -2821,6 +2905,12 @@ mod tests {
             (&superfx, 0x70_0F00, 9000, vram),
             (&superfx, 0x00_7F00, 700, vram),
             (&superfx, 0x71_7FF0, 0, vram),
+            (&sa1, 0x40_0F00, 9000, vram),
+            (&sa1, 0x40_0000, 0, vram),
+            (&timed, 0x40_0F00, 9000, vram),
+            (&timed, 0x00_6F80, 3000, high),
+            (&sa1, 0x00_3000, 544, oam),
+            (&timed, 0x00_3700, 700, cgram),
         ] {
             let (quick, slow) = (ppu_dma(cart, from, count, port, false), ppu_dma(cart, from, count, port, true));
             assert!(quick == slow, "from ${from:06X}, {count} bytes to {port:02X?}: clock {} and {}", quick.1, slow.1);
