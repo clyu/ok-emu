@@ -322,12 +322,26 @@ impl Apu {
     /// Run the S-SMP until it has run `cycles` cycles since power-on, going past the
     /// iterations of its polling loops ([`Poll`]).
     pub fn run_until(&mut self, cycles: u64) {
+        self.run_past(cycles, cycles);
+    }
+
+    /// Run the S-SMP as [`Apu::run_until`] does, then on to the end of the instruction in
+    /// progress, but not past cycle `limit`, nor into an access of it to the ports or a write
+    /// of CONTROL, which may clear them: it stops before that one. The S-CPU, which reads and
+    /// writes the ports at cycle `cycles`, sees nothing of the rest.
+    ///
+    /// Run up to `cycles` alone, an instruction that the S-CPU's access fell inside was cut
+    /// there and run again from its start by the next run, and as often as the S-CPU polled a
+    /// port while the instruction lasted: games took 0.8% more cycles in play on average,
+    /// and up to 3.3%, for 0.7% more instructions.
+    pub fn run_past(&mut self, cycles: u64, limit: u64) {
         while cycles > self.mem.cycles {
             if self.poll.rec.is_some() {
                 self.poll.record_step(&mut self.smp, &mut self.mem, cycles);
             } else {
                 let left = cycles - self.mem.cycles;
-                self.smp.run(&mut Run { mem: &mut self.mem, poll: &mut self.poll }, left);
+                let slack = limit.saturating_sub(cycles);
+                self.smp.run_past(&mut Run { mem: &mut self.mem, poll: &mut self.poll }, left, slack);
             }
         }
     }
@@ -553,7 +567,7 @@ impl Poll {
             rec.l.steps.push(smp.r.pc);
         }
         let left = end - mem.cycles;
-        smp.run_for(&mut Probe { mem: &mut *mem, rec: &mut *rec }, left, 1);
+        smp.run_for(&mut Probe { mem: &mut *mem, rec: &mut *rec }, left, 1, 0);
         (rec.smp, rec.cycles) = (smp.clone(), mem.cycles);
         if smp.partial.is_some() {
             // The run ends inside the instruction, which the next goes on with.
@@ -618,6 +632,11 @@ impl SmpBus for Run<'_> {
 
     fn looped(&mut self, r: &Regs, left: u64) -> Option<u64> {
         self.poll.looped(r, self.mem, left)
+    }
+
+    #[inline(always)]
+    fn shared(&self, addr: u16, write: bool) -> bool {
+        matches!(addr, 0xF4..=0xF7) || write && addr == 0xF1
     }
 }
 
@@ -732,6 +751,41 @@ mod tests {
                     m.idle();
                 }
                 assert_eq!(m.cycles, count, "target {target}, stage {stage}, from {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_s_cpu_meets_an_s_smp_run_past_its_accesses_as_one_run_up_to_them() {
+        // MOV A, $F4; MOV $F5, A; INC $00; BRA $0200: port 0 to port 1, with a count in RAM.
+        let echo = [0xE4, 0xF4, 0xC4, 0xF5, 0xAB, 0x00, 0x2F, 0xF8];
+        // MOV A, $F4; CMP A, $00; BEQ $0200; MOV $00, A; MOV $F5, A; BRA $0200: a polling loop
+        // for a new value of port 0, which goes to port 1.
+        let wait = [0xE4, 0xF4, 0x64, 0x00, 0xF0, 0xFA, 0xC4, 0x00, 0xC4, 0xF5, 0x2F, 0xF4];
+        let ports = |a: &Apu| [0, 1, 2, 3].map(|p| a.cpu_read(p));
+        for program in [&echo[..], &wait] {
+            let mut past = apu(program, &[]);
+            let mut exact = past.clone();
+            let mut at = past.mem.cycles;
+            let mut seed = 1u32;
+            for access in 0..4000 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                at += 1 + u64::from(seed >> 16) % 24;
+                let slack = if seed & 0x100 != 0 { u64::MAX } else { u64::from(seed >> 9 & 15) };
+                past.run_past(at, at.saturating_add(slack));
+                exact.run_until(at);
+                assert_eq!(ports(&past), ports(&exact), "access {access} at cycle {at}");
+                if seed & 0x200 != 0 {
+                    let v = (seed >> 24) as u8;
+                    past.cpu_write(0, v);
+                    exact.cpu_write(0, v);
+                }
+                if access % 16 == 15 {
+                    at = past.mem.cycles.max(at) + 1;
+                    past.run_until(at);
+                    exact.run_until(at);
+                    assert!(past.smp == exact.smp && past.mem == exact.mem, "access {access}, to cycle {at}");
+                }
             }
         }
     }

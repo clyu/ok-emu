@@ -1737,10 +1737,30 @@ impl SysBus {
         Some(self.upd77c25.as_deref()?.r.clone())
     }
 
-    /// Run the S-SMP up to the S-CPU's moment.
+    /// Run the S-SMP up to the S-CPU's moment. After an access to the ports it may be past
+    /// it already, by the rest of an instruction (`SysBus::sync_apu_for_ports`).
     pub fn sync_apu(&mut self) {
         let target = self.timing.smp_cycles(self.clock);
         self.apu.run_until(target);
+    }
+
+    /// Run the S-SMP up to the S-CPU's moment for its access to the ports, and on to the end
+    /// of the instruction in progress unless that accesses the ports itself
+    /// ([`Apu::run_past`]). The rest of an instruction takes less than a line. It does not go
+    /// into vblank's line, where the frame ends and the S-SMP stops where the S-CPU is: the
+    /// frame's audio ends there, and a reset or a save state between frames finds the S-SMP
+    /// as if it had not gone past.
+    fn sync_apu_for_ports(&mut self) {
+        let target = self.timing.smp_cycles(self.clock);
+        let limit = if self.frame_done {
+            target
+        } else if matches!(self.v + 1, 225 | 240) {
+            // The next line may be vblank's, with overscan or without.
+            self.timing.smp_cycles(self.line_start + self.line_cycles)
+        } else {
+            u64::MAX
+        };
+        self.apu.run_past(target, limit);
     }
 
     /// The PPU latches its H and V counters at the current dot.
@@ -1760,7 +1780,7 @@ impl SysBus {
             }
             0x00..=0x3F => self.ppu.read(b, self.field).unwrap_or(self.mdr),
             0x40..=0x7F => {
-                self.sync_apu();
+                self.sync_apu_for_ports();
                 self.apu.cpu_read(usize::from(b & 3))
             }
             0x80 => {
@@ -1799,7 +1819,7 @@ impl SysBus {
                 self.ppu.write(b, value, self.vblank);
             }
             0x40..=0x7F => {
-                self.sync_apu();
+                self.sync_apu_for_ports();
                 self.apu.cpu_write(usize::from(b & 3), value);
             }
             0x80 => {

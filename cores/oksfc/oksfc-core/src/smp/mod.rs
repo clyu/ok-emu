@@ -10,6 +10,11 @@
 //! same as if it had not stopped. One that the run has room for runs without this
 //! bookkeeping.
 //!
+//! At an access to the ports, the S-SMP may go on to the end of its instruction instead
+//! ([`Spc700::run_past`]), as long as no access of it past the S-CPU's moment is one the S-CPU
+//! may see or be seen by ([`SmpBus::shared`]); it stops before such an access. The S-CPU then
+//! sees nothing of the rest, which runs once rather than cut and run again.
+//!
 //! The order and addresses of each instruction's cycles, its dummy reads among them, follow
 //! the SingleStepTests SPC700 vectors (tests/single_step_spc700.rs).
 //!
@@ -47,6 +52,14 @@ pub trait SmpBus {
     fn looped(&mut self, r: &Regs, left: u64) -> Option<u64> {
         let _ = (r, left);
         Some(0)
+    }
+
+    /// Whether an access to `addr` (a write if `write`) may show to what runs beside the
+    /// processor, or see what it does: a run that may go past its end ([`Spc700::run_past`])
+    /// stops before such an access past it. All of them, unless the bus says otherwise.
+    fn shared(&self, addr: u16, write: bool) -> bool {
+        let _ = (addr, write);
+        true
     }
 }
 
@@ -93,6 +106,8 @@ struct Gate<'a, B: SmpBus> {
     bus: &'a mut B,
     /// Cycles the run may still take.
     left: u64,
+    /// Cycles it may take past those, for accesses that are not shared ([`SmpBus::shared`]).
+    slack: u64,
     /// Cycles of this instruction that an earlier run did, and the values of its reads.
     replay: u8,
     replay_reads: [u8; MAX_READS],
@@ -105,19 +120,24 @@ struct Gate<'a, B: SmpBus> {
 }
 
 impl<B: SmpBus> Gate<'_, B> {
-    /// Whether this cycle is done for real; replayed and cut ones are not.
-    fn real(&mut self) -> bool {
+    /// Whether this cycle is done for real; replayed and cut ones are not. Past the run's
+    /// cycles, `shared` tells whether the cycle's access is shared.
+    fn real(&mut self, shared: impl FnOnce(&B) -> bool) -> bool {
         let i = self.cycle;
         self.cycle = self.cycle.saturating_add(1);
         if i < self.replay || self.cut_at.is_some() {
             return false;
         }
-        if self.left == 0 {
-            self.cut_at = Some(i);
-            return false;
+        if self.left > 0 {
+            self.left -= 1;
+            return true;
         }
-        self.left -= 1;
-        true
+        if self.slack > 0 && !shared(self.bus) {
+            self.slack -= 1;
+            return true;
+        }
+        self.cut_at = Some(i);
+        false
     }
 }
 
@@ -125,7 +145,7 @@ impl<B: SmpBus> SmpBus for Gate<'_, B> {
     fn read(&mut self, addr: u16) -> u8 {
         let replayed = self.cycle < self.replay;
         let n = self.read_count;
-        let v = if self.real() {
+        let v = if self.real(|b| b.shared(addr, false)) {
             self.bus.read(addr)
         } else if replayed {
             self.replay_reads[n]
@@ -140,13 +160,13 @@ impl<B: SmpBus> SmpBus for Gate<'_, B> {
     }
 
     fn write(&mut self, addr: u16, value: u8) {
-        if self.real() {
+        if self.real(|b| b.shared(addr, true)) {
             self.bus.write(addr, value);
         }
     }
 
     fn idle(&mut self) {
-        if self.real() {
+        if self.real(|_| false) {
             self.bus.idle();
         }
     }
@@ -193,21 +213,30 @@ impl Spc700 {
 
     /// Run for `cycles` cycles, stopping inside an instruction if they end there.
     pub fn run(&mut self, bus: &mut impl SmpBus, cycles: u64) {
-        self.run_for(bus, cycles, u64::MAX);
+        self.run_for(bus, cycles, u64::MAX, 0);
+    }
+
+    /// Run for `cycles` cycles, then on to the end of the instruction they end inside, by
+    /// `slack` cycles at most, unless an access of it past them is shared ([`SmpBus::shared`]):
+    /// it stops before that access instead, inside the instruction.
+    pub fn run_past(&mut self, bus: &mut impl SmpBus, cycles: u64, slack: u64) {
+        self.run_for(bus, cycles, u64::MAX, slack);
     }
 
     /// Run one whole instruction (the rest of a stopped one), or a pair of waiting cycles
     /// while stopped.
     pub fn step(&mut self, bus: &mut impl SmpBus) {
-        self.run_for(bus, u64::MAX, 1);
+        self.run_for(bus, u64::MAX, 1, 0);
     }
 
     /// Run until `cycles` cycles or `instructions` instructions have run, or the bus ends the
-    /// run after a jump back ([`SmpBus::looped`]).
-    pub fn run_for(&mut self, bus: &mut impl SmpBus, cycles: u64, instructions: u64) {
+    /// run after a jump back ([`SmpBus::looped`]); past `cycles`, on as [`Spc700::run_past`]
+    /// does with `slack`.
+    pub fn run_for(&mut self, bus: &mut impl SmpBus, cycles: u64, instructions: u64, slack: u64) {
         let mut gate = Gate {
             bus,
             left: cycles,
+            slack,
             replay: 0,
             replay_reads: [0; MAX_READS],
             cycle: 0,
