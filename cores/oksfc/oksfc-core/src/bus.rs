@@ -122,6 +122,9 @@ pub enum Ahead {
     Gsu,
     /// The S-SMP, whose ports $2140-$2143 the loop reads ([`SysBus::apu_polled`]).
     Apu,
+    /// The SA-1, whose I-RAM or BW-RAM the loop reads at this address, a byte an iteration
+    /// ([`SysBus::sa1_memory_polled`]): it catches up as each read would, not further.
+    Sa1Memory(u32),
 }
 
 /// The bus and everything on it but the processor.
@@ -903,7 +906,10 @@ impl SysBus {
     /// the chip ran that far. The next iteration's first instruction reads SFR or the ports
     /// past there (but for the GSU's stop below), and so has the chip catch up from there
     /// before an event can end the frame or interrupt the S-CPU, and before any other access
-    /// to the chip.
+    /// to the chip. For a loop of a byte of the SA-1's memories, the SA-1 catches up instead as
+    /// each read of those iterations would, up to the first that reads otherwise
+    /// ([`SysBus::sa1_reads_alike`]), before which `steady` then is: the next iteration's read
+    /// is that one.
     ///
     /// The loop uses only bits of the GSU's SFR that change as it stops, but loads the others
     /// too, which the iteration that the interpreter runs next must see as they are at its
@@ -947,9 +953,10 @@ impl SysBus {
         let (mut ticks, mut cycles, mut quiet) = (None, None, None);
         let ahead = ahead.filter(|_| read_at.is_some() && steady < self.clock);
         // The S-SMP has run no further than the iteration's read had it, which reads the ports
-        // as they are, or the rest of its instruction, which does not write them: the ticks
-        // are found only to go through an event, as for a loop without a chip ahead.
-        if ahead.is_some_and(|chip| chip != Ahead::Apu) {
+        // as they are, or the rest of its instruction, which does not write them, and the SA-1
+        // for a loop of its memories no further than the read: the ticks are found only to go
+        // through an event, as for a loop without a chip ahead.
+        if matches!(ahead, Some(Ahead::Sa1 | Ahead::Gsu)) {
             // The iteration may have had the SA-1 change SFR after reading it: one that reads
             // it as it is now ends as it started.
             let fits = |p: &PollTicks| p.fits(period, read_at);
@@ -968,6 +975,11 @@ impl SysBus {
                 return 0;
             }
         }
+        // The byte that a loop of the SA-1's memories reads.
+        let polled = match ahead {
+            Some(Ahead::Sa1Memory(addr)) => self.sa1_cpu_peek(addr, self.mdr),
+            _ => 0,
+        };
         // The hblank flag that the last iteration gone past read, for a loop of $4212.
         let mut flag = None;
         let mut steady = steady;
@@ -1026,6 +1038,23 @@ impl SysBus {
                         through = through
                             && steady >= end
                             && (self.sa1_sync > until || *quiet.get_or_insert_with(|| self.sa1_quiet_now()) >= until);
+                    }
+                    Ahead::Sa1Memory(addr) => {
+                        // The reads of the iterations to go past before the event, up to the
+                        // first that reads otherwise; then, if the loop may go through, the
+                        // read of the one that meets it. The SA-1's periodic event as the
+                        // loop's without a chip ahead, with the SA-1 quiet or not as the reads
+                        // before have left it: one that comes in the iteration, before the
+                        // read perhaps, would have the SA-1 catch up there, and the read then
+                        // leave it behind if it was left quiet.
+                        let first = t + read_at.unwrap_or(0);
+                        let mut stop = self.sa1_reads_alike(addr, polled, (0..whole).map(|i| first + i * period));
+                        through = through && stop.is_none() && (self.sa1_sync > until || self.sa1_quiet_now() >= until);
+                        if through {
+                            stop = self.sa1_reads_alike(addr, polled, std::iter::once(at));
+                            through = stop.is_none();
+                        }
+                        steady = stop.map_or(u64::MAX, |at| at - 1);
                     }
                     Ahead::Gsu => {
                         // Past the iteration's read, and with its IRQ enabled, in one go past
@@ -1143,8 +1172,9 @@ impl SysBus {
         if let Some(read) = read {
             match ahead {
                 Some(Ahead::Gsu) => self.gsu_polled_past(read, period),
-                // Where the S-SMP has run to is all its reads leave.
-                Some(Ahead::Apu) => {}
+                // Where the S-SMP has run to is all its reads leave, and where the SA-1 has
+                // caught up to all those of its memories do.
+                Some(Ahead::Apu | Ahead::Sa1Memory(_)) => {}
                 _ => self.sa1_caught_up = read,
             }
         }

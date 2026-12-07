@@ -780,7 +780,8 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
 /// waits again while the S-CPU waits for the NMI; with `timer`, its timer interrupts it 100
 /// dots into every line, which it counts in I-RAM. With `wram`, the S-CPU waits for the IRQ
 /// flag in WRAM, with a 16-bit BIT of $2300 at $0014 that it has copied there, for some 90
-/// lines in which the SA-1 counts down before it sets the flag.
+/// lines in which the SA-1 counts down before it sets the flag, and for the byte of I-RAM
+/// with a loop at $001C, for some 4 lines in which it counts down.
 fn sa1_polling_program(timer: bool, wram: bool) -> Cartridge {
     let mut cpu = vec![
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
@@ -795,17 +796,21 @@ fn sa1_polling_program(timer: bool, wram: bool) -> Cartridge {
         0xA9, 0x80, 0x8D, 0x00, 0x42, // LDA #$80; STA $4200
     ];
     if wram {
-        // At $0014: BIT $2300; BEQ back to it; SEP #$20; RTS.
-        for (i, byte) in [0x2C, 0x00, 0x23, 0xF0, 0xFB, 0xE2, 0x20, 0x60].into_iter().enumerate() {
+        // At $0014: BIT $2300; BEQ back to it; SEP #$20; RTS. At $001C: LDA $3001; BEQ back
+        // to it; RTS.
+        let code = [0x2C, 0x00, 0x23, 0xF0, 0xFB, 0xE2, 0x20, 0x60, 0xAD, 0x01, 0x30, 0xF0, 0xFB, 0x60];
+        for (i, byte) in code.into_iter().enumerate() {
             cpu.extend([0xA9, byte, 0x8D, 0x14 + i as u8, 0x00]); // LDA #byte; STA $0014+i
         }
     }
     let round = 0x8000 + cpu.len() as u16;
-    cpu.extend([
-        0xEE, 0x00, 0x30, // INC $3000
-        0xAD, 0x01, 0x30, 0xF0, 0xFB, // LDA $3001; BEQ
-        0x9C, 0x01, 0x30, // STZ $3001
-    ]);
+    cpu.extend([0xEE, 0x00, 0x30]); // INC $3000
+    if wram {
+        cpu.extend([0x20, 0x1C, 0x00]); // JSR $001C
+    } else {
+        cpu.extend([0xAD, 0x01, 0x30, 0xF0, 0xFB]); // LDA $3001; BEQ
+    }
+    cpu.extend([0x9C, 0x01, 0x30]); // STZ $3001
     if wram {
         cpu.extend([0xC2, 0x20, 0xA9, 0x80, 0x00, 0x20, 0x14, 0x00]); // REP #$20; LDA #$0080; JSR $0014
     } else {
@@ -974,8 +979,9 @@ fn polling_loops_go_past_the_lines_in_which_the_sa1_waits_alike() {
     }
 }
 
-/// The S-CPU waits for the SA-1's IRQ flag in WRAM, as the SA-1 works: the SA-1 runs ahead
-/// while the JIT goes past the loop's iterations.
+/// The S-CPU waits for the SA-1's IRQ flag and for a byte of I-RAM in WRAM, as the SA-1 works:
+/// the SA-1 runs ahead, or catches up as each read would, while the JIT goes past the loop's
+/// iterations.
 #[test]
 fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
     if !Jit::supported() {
@@ -1004,6 +1010,100 @@ fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
     // Compiled, the loop would be entered some 2000 times a frame, its reads interpreted.
     let s = jit.stats();
     assert!(s.dispatches < 100 * frames && s.interpreted < 2500 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
+/// A 2 MiB SA-1 cartridge whose S-CPU, once a frame, sets a command in I-RAM and waits for
+/// the SA-1 to set another byte of it (in a loop from ROM made longer by two XBA), counts its
+/// rounds in WRAM and waits for the next frame, leaving the SA-1 alone. The SA-1 waits for the
+/// command in a short polling loop of I-RAM, clears it, counts down by one more than for the
+/// one before (from 1 to 256, over and over), sets the byte and goes back to its loop at once,
+/// where it is soon found waiting quiet. The S-CPU's IRQ from the chip is enabled (but not
+/// taken, the flag I being set), and as the SA-1 may request it, its periodic event comes
+/// every 341 master cycles: in some rounds after the SA-1 has set the byte and is found
+/// waiting, before the S-CPU's read that sees the byte, which leaves the SA-1 behind.
+fn sa1_handshake_program() -> Cartridge {
+    let cpu: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x1F, 0x9A, // LDX #$1FFF; TXS
+        0x9C, 0x10, 0x00, // STZ $0010
+        // The SA-1's reset vector: $C000; release it; enable its IRQ of the S-CPU.
+        0xA9, 0x00, 0x8D, 0x03, 0x22, 0xA9, 0xC0, 0x8D, 0x04, 0x22, // CRV
+        0x9C, 0x00, 0x22, // STZ $2200
+        0xA9, 0x80, 0x8D, 0x01, 0x22, // LDA #$80; STA $2201
+        // round ($8020):
+        0x9C, 0x01, 0x30, // STZ $3001
+        0xA9, 0x01, 0x8D, 0x00, 0x30, // LDA #$01; STA $3000
+        0xAD, 0x01, 0x30, 0xEB, 0xEB, 0xF0, 0xF9, // LDA $3001; XBA; XBA; BEQ
+        0xEE, 0x10, 0x00, // INC $0010
+        // The end of the frame, which comes in vblank, then the end of vblank.
+        0xAD, 0x12, 0x42, 0x10, 0xFB, // LDA $4212; BPL
+        0xAD, 0x12, 0x42, 0x30, 0xFB, // LDA $4212; BMI
+        0x4C, 0x20, 0x80, // JMP round
+    ];
+    let sa1: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x07, 0x9A, // LDX #$07FF; TXS
+        // loop ($C00B), with the direct page at I-RAM's start:
+        0xA5, 0x00, 0xF0, 0xFC, // LDA $00; BEQ loop
+        0x64, 0x00, // STZ $00
+        0xE6, 0x04, // INC $04
+        0xA6, 0x04, 0xCA, 0xD0, 0xFD, // LDX $04 (and $05, 0); DEX; BNE
+        0xA9, 0x01, 0x85, 0x01, // LDA #$01; STA $01
+        0x80, 0xED, // BRA loop
+    ];
+    let mut rom = vec![0u8; 0x20_0000];
+    for (at, bytes) in [(0, cpu), (0x4000, sa1)] {
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SA-1 SHAKE ");
+    rom[h + 0x15] = 0x23;
+    rom[h + 0x16] = 0x34;
+    rom[h + 0x17] = 0x0B;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// The S-CPU's reads of a byte of I-RAM have the SA-1 catch up where the JIT goes past them
+/// as they would, and its periodic events as they would: where one comes between two reads,
+/// the SA-1, quiet again, is left behind by the read after it.
+#[test]
+fn polling_loops_of_i_ram_see_the_sa1_as_of_their_reads() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = sa1_handshake_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 120;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    // A round a frame, but in the first.
+    let rounds = jitted.bus.peek(0x7E_0010);
+    assert!(rounds >= frames - 2, "the processors went around {rounds} times");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {

@@ -497,16 +497,21 @@ impl X64Jit {
         }
         // A polling loop of registers whose reads the bus forecasts runs in `poll`. In RAM,
         // of those that read the SA-1's registers or memories, only one that waits for it to
-        // change SFR (Kirby Super Deluxe's, while the SA-1 works): others there ran as fast
-        // compiled. One that waits for the GSU (Star Fox's, from WRAM while the GSU has ROM)
-        // or reads $4210-$4212 (Super Mario RPG's, from WRAM) runs there too, which goes
-        // past its iterations faster than compiled code. The addresses are those of the
-        // processor's data bank and direct page now, which a loop keeps.
+        // change SFR (Kirby Super Deluxe's, while the SA-1 works) or a byte of I-RAM (Super
+        // Mario RPG's, as long as the SA-1 works): others there ran as fast compiled. One
+        // that waits for the GSU (Star Fox's, from WRAM while the GSU has ROM) or reads
+        // $4210-$4212 (Super Mario RPG's, from WRAM) runs there too, which goes past its
+        // iterations faster than compiled code. The addresses are those of the processor's
+        // data bank and direct page now, which a loop keeps.
         let cpu = &snes.cpu;
         let taken = |l: &PollLoop| {
             if block.check.is_some() {
                 let sa1 = bus.sa1.is_some() && l.addrs(cpu.db, cpu.d).any(|addr| bus.reaches_sa1(addr));
-                if sa1 { sa1_polled(bus, l, cpu) } else { forecast(bus, l, cpu, bus.clock) }
+                if sa1 {
+                    sa1_polled(bus, l, cpu) || sa1_memory_polled(bus, l, cpu).is_some()
+                } else {
+                    forecast(bus, l, cpu, bus.clock)
+                }
             } else {
                 forecast(bus, l, cpu, bus.clock)
             }
@@ -680,7 +685,9 @@ impl X64Jit {
     /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's or the GSU's
     /// SFR or of the S-SMP's ports, as far as the chip, running ahead, leaves it as read
     /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`],
-    /// [`oksfc_core::bus::SysBus::apu_polled`]); one
+    /// [`oksfc_core::bus::SysBus::apu_polled`]); one of a byte of the SA-1's memories, as far
+    /// as the SA-1, catching up as each read would, leaves it as read
+    /// ([`oksfc_core::bus::SysBus::sa1_memory_polled`]); one
     /// of $4212 that goes on alike whatever hblank flag it reads, as one waiting for vblank
     /// does, past the flag's changes too, ending as the last iteration skipped would have
     /// ([`oksfc_core::bus::SysBus::hblank_poll`]).
@@ -731,10 +738,14 @@ impl X64Jit {
             let Some(steady) = steady_until(&snes.bus, l.addrs(db, d), start) else { return Ok(()) };
             let through = |addr| snes.bus.poll_through_events(addr);
             if l.addrs(db, d).all(through) {
+                // The SA-1 catches up as each read of its memories would only where it is not
+                // quiet past this iteration, which leaves them as they are.
                 let ahead = if sa1_polled(&snes.bus, &l, &snes.cpu) {
                     Some(Ahead::Sa1)
                 } else if l.addrs(db, d).all(|addr| snes.bus.apu_polled(addr)) {
                     Some(Ahead::Apu)
+                } else if steady < now {
+                    sa1_memory_polled(&snes.bus, &l, &snes.cpu).map(Ahead::Sa1Memory)
                 } else {
                     None
                 };
@@ -875,6 +886,14 @@ fn gsu_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
 /// running the chip ahead ([`oksfc_core::bus::SysBus::sa1_polled`]).
 fn sa1_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
     bus.sa1_polled(l.addr(cpu.db, cpu.d))
+}
+
+/// The address of the byte of the SA-1's I-RAM or BW-RAM that the polling loop `l`, run by
+/// `cpu`, reads, as the bus has the SA-1 catch up for each read
+/// ([`oksfc_core::bus::SysBus::sa1_memory_polled`]): of 8 bits, as two would not do.
+fn sa1_memory_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> Option<u32> {
+    let addr = l.addr(cpu.db, cpu.d);
+    (!l.wide && bus.sa1_memory_polled(addr)).then_some(addr)
 }
 
 /// The bus forecasts the reads of the polling loop `l`, run by `cpu`, from master cycle `from`
