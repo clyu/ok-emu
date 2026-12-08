@@ -1,10 +1,10 @@
 //! Cartridge images: the internal header, which says how the board maps the ROM and the
 //! SRAM onto the S-CPU's bus, found by scoring the places it can be; and the firmware of a
-//! DSP-1 board's µPD77C25, which [`Cartridge::load`] looks for next to the ROM.
+//! DSP-n board's µPD77C25, which [`Cartridge::load`] looks for next to the ROM.
 //!
 //! References: the SNESdev wiki (<https://snes.nesdev.org/wiki/ROM_header>,
 //! <https://snes.nesdev.org/wiki/Memory_map>) and fullsnes ("SNES Cartridges", "SNES Cart
-//! SA-1" for the SA-1's map, "SNES Cart DSP-n/ST010/ST011" for the DSP-1's, "SNES Cart
+//! SA-1" for the SA-1's map, "SNES Cart DSP-n/ST010/ST011" for the DSP-n's, "SNES Cart
 //! SPC7110 Memory and I/O Map" for the SPC7110's and "SNES Cart GSU-n Memory Map" for the
 //! Super FX's); for the S-DD1's map, tests on the hardware reported in the nesdev forum's thread
 //! "SDD1 mapping" (2016).
@@ -135,12 +135,16 @@ pub enum LoadError {
     Firmware { path: PathBuf, source: FirmwareError },
 }
 
-/// The firmware of a DSP-1 board's µPD77C25: the DSP-1's (the DSP-1A's is the same) or that
-/// of the DSP-1B, which fixes bugs of it.
+/// The firmware of a DSP-n board's µPD77C25, the same chip on each: the DSP-1's (the
+/// DSP-1A's is the same) or that of the DSP-1B, which fixes bugs of it; or the DSP-2's, the
+/// DSP-3's or the DSP-4's, each of which one game has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DspChip {
     Dsp1,
     Dsp1b,
+    Dsp2,
+    Dsp3,
+    Dsp4,
 }
 
 impl DspChip {
@@ -150,14 +154,19 @@ impl DspChip {
         match self {
             DspChip::Dsp1 => "dsp1",
             DspChip::Dsp1b => "dsp1b",
+            DspChip::Dsp2 => "dsp2",
+            DspChip::Dsp3 => "dsp3",
+            DspChip::Dsp4 => "dsp4",
         }
     }
 
-    /// The other revision.
-    pub fn other(self) -> Self {
+    /// The other revision of the same firmware, which runs the game in its stead: the DSP-1's
+    /// and the DSP-1B's are each other's; the others have none.
+    pub fn other(self) -> Option<Self> {
         match self {
-            DspChip::Dsp1 => DspChip::Dsp1b,
-            DspChip::Dsp1b => DspChip::Dsp1,
+            DspChip::Dsp1 => Some(DspChip::Dsp1b),
+            DspChip::Dsp1b => Some(DspChip::Dsp1),
+            DspChip::Dsp2 | DspChip::Dsp3 | DspChip::Dsp4 => None,
         }
     }
 }
@@ -167,11 +176,14 @@ impl fmt::Display for DspChip {
         f.write_str(match self {
             DspChip::Dsp1 => "DSP-1",
             DspChip::Dsp1b => "DSP-1B",
+            DspChip::Dsp2 => "DSP-2",
+            DspChip::Dsp3 => "DSP-3",
+            DspChip::Dsp4 => "DSP-4",
         })
     }
 }
 
-/// The DSP-1 of a board.
+/// The DSP-n of a board.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dsp {
     /// The firmware that the game came with.
@@ -211,7 +223,7 @@ pub struct Cartridge {
     pub header: Header,
     /// SHA-1 of [`Cartridge::rom`].
     pub sha1: [u8; 20],
-    /// The DSP-1, on a board that has one.
+    /// The DSP-n, on a board that has one.
     pub dsp: Option<Dsp>,
 }
 
@@ -230,14 +242,15 @@ impl fmt::Debug for Cartridge {
 pub enum CartTarget {
     Rom(usize),
     Sram(usize),
-    /// A register of the DSP-1's µPD77C25.
+    /// A register of the DSP-n's µPD77C25.
     Dsp(Port),
     /// Bank $50 of an SPC7110 board: the stream of decompressed data ($4800).
     Decompressed,
 }
 
-/// Where a DSP-1 board puts the µPD77C25's DR and SR, in banks $00-$7F and again in $80-$FF
-/// (fullsnes, "DSPn/ST010/ST011 - SNES I/O Ports").
+/// Where a DSP-n board puts the µPD77C25's DR and SR, in banks $00-$7F and again in $80-$FF
+/// (fullsnes, "DSPn/ST010/ST011 - SNES I/O Ports"). The games with a DSP-2, DSP-3 or DSP-4 are
+/// on LoROM boards of 1 MiB, Dungeon Master's and SD Gundam GX's with SRAM ("DSP Mapping").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DspMap {
     /// LoROM of up to 1 MiB: $8000-$FFFF of banks `first_bank` to $3F ($30, or $20 on the
@@ -277,7 +290,7 @@ pub struct Board {
     /// $4804-$4807. Other boards have none; these are the values at power-on.
     pub banks: [u8; 4],
     pub bw_block: u8,
-    /// The DSP-1's registers, on a board that has one.
+    /// The DSP-n's registers, on a board that has one.
     pub dsp: Option<DspMap>,
 }
 
@@ -335,15 +348,16 @@ impl Cartridge {
         Ok(Self { rom: rom.to_vec(), header, sha1: sha.digest().bytes(), dsp })
     }
 
-    /// Load the image in the file at `path`, and for a board with a DSP-1 its firmware from
+    /// Load the image in the file at `path`, and for a board with a DSP-n its firmware from
     /// the same directory: the file of the firmware that the game came with
-    /// ([`DspChip::file_stem`]), or else of the other, or none if neither is there.
+    /// ([`DspChip::file_stem`]), or else of the other revision ([`DspChip::other`]), or none
+    /// if neither is there.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, LoadError> {
         let path = path.as_ref();
         let mut cart = Self::from_bytes(&std::fs::read(path)?)?;
         if let Some(dsp) = &mut cart.dsp {
             let dir = path.parent().unwrap_or(Path::new("."));
-            for chip in [dsp.chip, dsp.chip.other()] {
+            for chip in std::iter::once(dsp.chip).chain(dsp.chip.other()) {
                 if let Some(firmware) = read_firmware(dir, chip)? {
                     dsp.firmware = Some((chip, firmware));
                     break;
@@ -645,7 +659,7 @@ fn is_spc7110(rom: &[u8], h: &Header) -> bool {
     rom[at + 0x15] & 0xEF == 0x20 | MapMode::Spc7110.code() && matches!(h.chipset, 0xF5 | 0xF9) && rom[at - 1] == 0
 }
 
-/// The DSP-1 that the header asks for, if any; an error for an enhancement chip that oksfc
+/// The DSP-n that the header asks for, if any; an error for an enhancement chip that oksfc
 /// does not emulate.
 fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
     if h.chipset & 0x0F < 3
@@ -655,7 +669,7 @@ fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
         return Ok(None);
     }
     if h.chipset >> 4 == 0 && h.map != MapMode::ExHiRom {
-        return dsp_chip(&h.title).map(Some);
+        return Ok(Some(dsp_chip(&h.title)));
     }
     Err(CartError::Coprocessor(match h.chipset >> 4 {
         0x0 => "DSP coprocessor on an ExHiROM board",
@@ -671,20 +685,20 @@ fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
 }
 
 /// The firmware of the µPD77C25 that the game titled `title` came with, as the header does not
-/// tell (fullsnes, "List of Games using that chips"). Pilotwings came with the DSP-1, whose
-/// bug in command $28 shows in its demo; the other games get the DSP-1B, the later revision,
-/// as of the games that came with the DSP-1 fullsnes names no other that shows its bugs. The
-/// games with a DSP-2, DSP-3 or DSP-4, the same chip with firmware of their own, which oksfc
-/// does not run, are told by their titles too: Dungeon Master, SD Gundam GX and Top Gear
-/// 3000.
-fn dsp_chip(title: &str) -> Result<DspChip, CartError> {
-    Ok(match title {
+/// tell (fullsnes, "List of Games using that chips"). The DSP-2, the DSP-3 and the DSP-4 each
+/// came with one game: Dungeon Master; SD Gundam GX, titled "SDｶﾞﾝﾀﾞﾑGX" with six bytes of
+/// half-width katakana, which [`Header::title`] reads as '?'; and Top Gear 3000, titled
+/// "PLANETS CHAMP TG3000" in Japan. Pilotwings came with the DSP-1, whose bug in command $28
+/// shows in its demo; the other games get the DSP-1B, the later revision, as of the games that
+/// came with the DSP-1 fullsnes names no other that shows its bugs.
+fn dsp_chip(title: &str) -> DspChip {
+    match title {
         "PILOTWINGS" => DspChip::Dsp1,
-        t if t.starts_with("DUNGEON MASTER") => return Err(CartError::Coprocessor("DSP-2")),
-        t if t.contains("GUNDAM GX") => return Err(CartError::Coprocessor("DSP-3")),
-        t if t.contains("TOP GEAR 3000") || t.contains("TG3000") => return Err(CartError::Coprocessor("DSP-4")),
+        t if t.starts_with("DUNGEON MASTER") => DspChip::Dsp2,
+        t if t.starts_with("SD") && t.ends_with("GX") => DspChip::Dsp3,
+        t if t.contains("TOP GEAR 3000") || t.contains("TG3000") => DspChip::Dsp4,
         _ => DspChip::Dsp1b,
-    })
+    }
 }
 
 /// The firmware of `chip` in `dir`: `<stem>.bin` with both ROMs, or else `<stem>.program.bin`
@@ -914,25 +928,34 @@ mod tests {
         assert_eq!(board.target(0x60_0000), None);
     }
 
-    /// `rom` titled `title`.
-    fn titled(mut rom: Vec<u8>, map: MapMode, title: &str) -> Vec<u8> {
+    /// `rom` titled `title`, spaces after it.
+    fn titled(mut rom: Vec<u8>, map: MapMode, title: &[u8]) -> Vec<u8> {
         let at = map.header_offset();
-        rom[at..at + 21].copy_from_slice(format!("{title:21}").as_bytes());
+        rom[at..at + 21].fill(b' ');
+        rom[at..at + title.len()].copy_from_slice(title);
         rom
     }
 
     #[test]
-    fn a_dsp_chipset_makes_a_dsp1_board_by_its_title() {
+    fn a_dsp_chipset_makes_a_dsp_board_whose_firmware_its_title_tells() {
         let cart = Cartridge::from_bytes(&image(MapMode::LoRom, 0x8_0000, 0x05, 0x01)).unwrap();
         assert_eq!(cart.dsp, Some(Dsp { chip: DspChip::Dsp1b, firmware: None }));
         assert!(cart.header.battery);
         assert_eq!(cart.header.sram_size, 2 * 1024);
-        let pilotwings =
-            Cartridge::from_bytes(&titled(image(MapMode::LoRom, 0x8_0000, 0x03, 0), MapMode::LoRom, "PILOTWINGS"));
-        assert_eq!(pilotwings.unwrap().dsp.unwrap().chip, DspChip::Dsp1);
-        for (title, chip) in [("DUNGEON MASTER", "DSP-2"), ("SD GUNDAM GX", "DSP-3"), ("TOP GEAR 3000", "DSP-4")] {
-            let rom = titled(image(MapMode::LoRom, 0x10_0000, 0x03, 0), MapMode::LoRom, title);
-            assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor(chip)));
+        // The games that came with other firmware, with their chipsets and SRAM, and the banks
+        // where their boards put the registers.
+        for (title, chipset, sram, chip, first_bank) in [
+            (&b"PILOTWINGS"[..], 0x03, 0, DspChip::Dsp1, 0x30),
+            (b"DUNGEON MASTER", 0x05, 0x05, DspChip::Dsp2, 0x20),
+            (b"SD\xB6\xDE\xDD\xC0\xDE\xD1GX", 0x05, 0x03, DspChip::Dsp3, 0x20),
+            (b"TOP GEAR 3000", 0x03, 0, DspChip::Dsp4, 0x30),
+            (b"PLANETS CHAMP TG3000", 0x03, 0, DspChip::Dsp4, 0x30),
+        ] {
+            let cart =
+                Cartridge::from_bytes(&titled(image(MapMode::LoRom, 0x10_0000, chipset, sram), MapMode::LoRom, title))
+                    .unwrap();
+            assert_eq!(cart.dsp.as_ref().map(|d| d.chip), Some(chip), "{}", cart.header.title);
+            assert_eq!(cart.board().dsp, Some(DspMap::LoRom { first_bank }), "{}", cart.header.title);
         }
         assert!(matches!(
             Cartridge::from_bytes(&image(MapMode::ExHiRom, 0x60_0000, 0x03, 0)),
@@ -942,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn dsp1_boards_put_dr_and_sr_where_fullsnes_says() {
+    fn dsp_boards_put_dr_and_sr_where_fullsnes_says() {
         use crate::upd77c25::Port::{Data, Status};
         let dsp = |port| Some(CartTarget::Dsp(port));
         // LoROM of 1 MiB without SRAM: banks $30-$3F.
@@ -992,6 +1015,13 @@ mod tests {
         std::fs::write(dir.join("dsp1.program.bin"), &program).unwrap();
         std::fs::write(dir.join("dsp1.data.bin"), &data).unwrap();
         assert_eq!(Cartridge::load(&rom).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp1, fw.clone())));
+        // A game with a DSP-4 runs no other firmware.
+        let tg3000 = dir.join("tg3000.sfc");
+        std::fs::write(&tg3000, titled(image(MapMode::LoRom, 0x10_0000, 0x03, 0), MapMode::LoRom, b"TOP GEAR 3000"))
+            .unwrap();
+        assert_eq!(Cartridge::load(&tg3000).unwrap().dsp.unwrap().firmware, None);
+        std::fs::write(dir.join("dsp4.bin"), [&program[..], &data[..]].concat()).unwrap();
+        assert_eq!(Cartridge::load(&tg3000).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp4, fw.clone())));
         // The game's own, in one file.
         std::fs::write(dir.join("dsp1b.bin"), [program, data].concat()).unwrap();
         assert_eq!(Cartridge::load(&rom).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp1b, fw)));

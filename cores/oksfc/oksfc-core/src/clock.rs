@@ -1,5 +1,5 @@
 //! The clocks: the S-CPU and the PPUs run on the master clock, the S-SMP and the S-DSP on the
-//! APU's own oscillator, the µPD77C25 of a DSP-1 cartridge on the board's. Times are counted
+//! APU's own oscillator, the µPD77C25 of a DSP-n cartridge on the board's. Times are counted
 //! in master cycles since power-on; the S-SMP's and the µPD77C25's in their own cycles, which
 //! [`Timing::smp_cycles`] and [`Timing::upd77c25_cycles`] convert to.
 
@@ -17,7 +17,7 @@ pub const SMP_HZ: u32 = APU_HZ / 24;
 /// Samples a second of the S-DSP: one every 32 S-SMP cycles.
 pub const DSP_RATE: u32 = SMP_HZ / 32;
 
-/// The oscillator of the boards with a µPD77C25 (DSP-1), which runs an instruction a cycle.
+/// The oscillator of the boards with a µPD77C25 (DSP-n), which runs an instruction a cycle.
 pub const UPD77C25_HZ: u32 = 7_600_000;
 
 /// Master cycles of a line, but for the short and long lines (see [`Timing::line_cycles`]).
@@ -83,7 +83,7 @@ impl Timing {
         (u128::from(smp) * u128::from(den)).div_ceil(u128::from(num)) as u64
     }
 
-    /// Cycles of a DSP-1 board's µPD77C25 in the first `master` master cycles: their ratio of
+    /// Cycles of a DSP-n board's µPD77C25 in the first `master` master cycles: their ratio of
     /// clocks, reduced (NTSC 1672/4725, PAL 760000/2128137), rounded down.
     pub fn upd77c25_cycles(self, master: u64) -> u64 {
         let (num, den) = match self.region {

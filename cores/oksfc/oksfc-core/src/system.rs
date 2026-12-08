@@ -14,9 +14,9 @@ pub enum SnesError {
     Memory(#[from] std::io::Error),
     #[error(
         "the cartridge has a {0}, whose firmware is not next to the ROM: {this}.bin (8 KiB, its program then \
-         its data) or {that}.bin, the other revision's",
+         its data){that}",
         this = .0.file_stem(),
-        that = .0.other().file_stem()
+        that = .0.other().map(|c| format!(" or {}.bin, the other revision's", c.file_stem())).unwrap_or_default()
     )]
     NoFirmware(DspChip),
 }

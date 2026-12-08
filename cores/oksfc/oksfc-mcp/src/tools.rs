@@ -520,7 +520,7 @@ impl OksfcServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load a SNES ROM image (.sfc, or .smc with a 512-byte copier header; LoROM, HiROM or ExHiROM boards with SRAM, and boards with an SA-1, a Super FX, an SPC7110 (with or without its RTC-4513), an S-DD1 or a DSP-1, whose firmware is dsp1.bin or dsp1b.bin next to the ROM; no other enhancement chips) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
+        description = "Load a SNES ROM image (.sfc, or .smc with a 512-byte copier header; LoROM, HiROM or ExHiROM boards with SRAM, and boards with an SA-1, a Super FX, an SPC7110 (with or without its RTC-4513), an S-DD1 or a DSP-1 to DSP-4, whose firmware is dsp1.bin or dsp1b.bin, dsp2.bin, dsp3.bin or dsp4.bin next to the ROM; no other enhancement chips) and power on. Saved cheats and the battery save (save_file in the result) for the ROM are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

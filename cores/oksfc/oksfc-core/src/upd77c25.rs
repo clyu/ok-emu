@@ -1,9 +1,9 @@
-//! The NEC µPD77C25: the digital signal processor of the DSP-1 cartridges (and of the DSP-1A
-//! and DSP-1B, the same chip with other firmware), which runs the firmware in its mask ROM: a
-//! program of 2048 words of 24 bits and 1024 words of data of 16 bits, with 256 words of RAM.
-//! It has two accumulators of 16 bits with flags of their own, a multiplier whose product of K
-//! and L is there after every instruction, and talks with the S-CPU through DR, a data
-//! register of 8 or 16 bits, and SR, its status register ([`Upd77c25::read`],
+//! The NEC µPD77C25: the digital signal processor of the DSP-1 cartridges (and of the DSP-1A,
+//! DSP-1B, DSP-2, DSP-3 and DSP-4, the same chip with other firmware), which runs the firmware
+//! in its mask ROM: a program of 2048 words of 24 bits and 1024 words of data of 16 bits, with
+//! 256 words of RAM. It has two accumulators of 16 bits with flags of their own, a multiplier
+//! whose product of K and L is there after every instruction, and talks with the S-CPU through
+//! DR, a data register of 8 or 16 bits, and SR, its status register ([`Upd77c25::read`],
 //! [`Upd77c25::write`]).
 //!
 //! Every instruction takes a cycle of the chip's clock: on SNES boards an oscillator of its

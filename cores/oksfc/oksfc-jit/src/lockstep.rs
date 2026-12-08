@@ -150,7 +150,7 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
     {
         let (p, q) = (&x.r, &y.r);
         out.push(format!(
-            "the DSP-1: PC ${:03X} A:{:04X} B:{:04X} at its cycle {} vs PC ${:03X} A:{:04X} B:{:04X} at {}",
+            "the µPD77C25: PC ${:03X} A:{:04X} B:{:04X} at its cycle {} vs PC ${:03X} A:{:04X} B:{:04X} at {}",
             p.pc, p.a, p.b, p.cycles, q.pc, q.a, q.b, q.cycles
         ));
     }

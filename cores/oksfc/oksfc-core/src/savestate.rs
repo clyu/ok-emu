@@ -2,8 +2,8 @@
 //!
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then a postcard
 //! record of the whole console but what the cartridge gives (its ROM, the board, the arena's
-//! mappings, the DSP-1's firmware), and on a cartridge with a coprocessor a second record of
-//! its state, the SA-1's, the DSP-1's µPD77C25's, the SPC7110's, the S-DD1's or the GSU's: the states of consoles without one are
+//! mappings, the DSP-n's firmware), and on a cartridge with a coprocessor a second record of
+//! its state, the SA-1's, the DSP-n's µPD77C25's, the SPC7110's, the S-DD1's or the GSU's: the states of consoles without one are
 //! what they were before coprocessors were emulated, and the movies that start from them
 //! still play. Memories are byte strings, which postcard copies as they are: as sequences of
 //! integers it would encode them one by one, making a save slower than a frame.
@@ -194,7 +194,7 @@ impl Snes {
             return Err(SaveStateError::Layout("one has an SA-1, the other not"));
         }
         if dsp.is_some() != b.upd77c25.is_some() {
-            return Err(SaveStateError::Layout("one has a DSP-1, the other not"));
+            return Err(SaveStateError::Layout("one has a µPD77C25, the other not"));
         }
         if spc.is_some() != b.spc7110.is_some() {
             return Err(SaveStateError::Layout("one has an SPC7110, the other not"));

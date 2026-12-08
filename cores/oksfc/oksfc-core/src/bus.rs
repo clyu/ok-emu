@@ -179,7 +179,7 @@ pub struct SysBus {
     pub sa1_trace: Option<Vec<Sa1Step>>,
     /// What a debugger's breakpoints on the SA-1 watch for, while it has any.
     pub sa1_watch: Option<Box<Sa1Watch>>,
-    /// The µPD77C25 of a DSP-1 cartridge. It runs behind the S-CPU and catches up with it as
+    /// The µPD77C25 of a DSP-n cartridge. It runs behind the S-CPU and catches up with it as
     /// the S-CPU reaches its registers, the only way either sees the other.
     pub upd77c25: Option<Box<Upd77c25>>,
     /// The SPC7110, on a cartridge that has one.
@@ -368,7 +368,7 @@ impl SysBus {
             sa1_caught_up: _,
             sa1_quiet: _,
             apu_read: _,
-            // As are the DSP-1's ([`SysBus::upd77c25_state`]), the SPC7110's
+            // As are the µPD77C25's ([`SysBus::upd77c25_state`]), the SPC7110's
             // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]) and the GSU's
             // ([`SysBus::gsu_state`]).
             upd77c25: _,
@@ -1811,7 +1811,7 @@ impl SysBus {
         Some(Decompressor::new(u32::from(c.a_bank) << 16 | u32::from(c.a_addr), |a| sdd1_fetch(board, rom, a)))
     }
 
-    /// Run the DSP-1's µPD77C25, if the cartridge has one, up to the S-CPU's moment.
+    /// Run the DSP-n's µPD77C25, if the cartridge has one, up to the S-CPU's moment.
     pub fn catch_up_upd77c25(&mut self) -> Option<&mut Upd77c25> {
         let cycles = self.timing.upd77c25_cycles(self.clock);
         let dsp = self.upd77c25.as_deref_mut()?;
@@ -1819,7 +1819,7 @@ impl SysBus {
         Some(dsp)
     }
 
-    /// What a save state keeps of the DSP-1's µPD77C25, if the cartridge has one.
+    /// What a save state keeps of the DSP-n's µPD77C25, if the cartridge has one.
     pub(crate) fn upd77c25_state(&self) -> Option<crate::upd77c25::Regs> {
         Some(self.upd77c25.as_deref()?.r.clone())
     }

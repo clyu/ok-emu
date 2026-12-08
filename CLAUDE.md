@@ -4,11 +4,11 @@ Emulator of several consoles in Rust: each console is a core, and shared code th
 console runs the machine of any core. OK-FC (Overkill FC, `okfc`), for the NES/Famicom, has a
 cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem, a dot-accurate PPU,
 and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with cartridges
-without enhancement chips or with the SA-1, the Super FX, the DSP-1, the SPC7110 or the S-DD1,
-has a cycle-exact 65816 interpreter plus an x86-64 JIT with host-mapped fastmem for native-mode
-code in ROM and WRAM, the S-SMP kept in step with it cycle by cycle, the SA-1's 65816
+without enhancement chips or with the SA-1, the Super FX, the DSP-1 to DSP-4, the SPC7110 or
+the S-DD1, has a cycle-exact 65816 interpreter plus an x86-64 JIT with host-mapped fastmem for
+native-mode code in ROM and WRAM, the S-SMP kept in step with it cycle by cycle, the SA-1's 65816
 and the Super FX's GSU compiled (with the JIT: the SA-1's code in ROM, I-RAM and BW-RAM, the
-GSU's from its code cache) as they catch up with it, the DSP-1's µPD77C25 running its firmware
+GSU's from its code cache) as they catch up with it, the DSP-n's µPD77C25 running its firmware
 as it catches up with it, the S-DD1 unpacking what DMA reads from ROM, a PPU that draws a line at
 a time, or up to a register write in its middle (BG modes 0-7 with hi-res and interlace,
 sprites, windows, colour math and mosaic), the S-DSP making a sample at a time, and the same
@@ -32,7 +32,7 @@ Each core, in `cores/<core>/`, has `<core>-core`, `<core>-jit`, `<core>-emu` (em
 a `Machine`, debugger, memory search or spaces, cheats), `<core>-mcp` (MCP tools) and `<core>`
 (its options, its own commands `info`, `trace`, `disasm` and `lockstep`, and its part of the
 window). `okfc-core` holds the cartridge, CPU, PPU, APU, mappers and arena; `oksfc-core` the
-cartridge, 65816, S-CPU bus with DMA, PPU, S-SMP, SA-1, Super FX's GSU, DSP-1's µPD77C25, SPC7110,
+cartridge, 65816, S-CPU bus with DMA, PPU, S-SMP, SA-1, Super FX's GSU, DSP-n's µPD77C25, SPC7110,
 S-DD1, arena, save states, watched accesses and ROM patches.
 
 This file is read at the start of every conversation, whatever its task; the tools' options
