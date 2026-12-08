@@ -46,6 +46,8 @@ fn dma_to_wram(snes: &mut Snes, src: u32, count: u16) {
     snes.bus.write(0x4315, count as u8);
     snes.bus.write(0x4316, (count >> 8) as u8);
     snes.bus.write(0x420B, 0x02);
+    // DMA starts at the second cycle after the write.
+    snes.bus.idle();
     snes.bus.idle();
 }
 

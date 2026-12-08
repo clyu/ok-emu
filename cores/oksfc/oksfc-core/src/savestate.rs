@@ -27,9 +27,8 @@ use crate::system::Snes;
 use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
-/// The format's version. States of version 5 load too: the rows of the PPU's picture follow
-/// each other in them, where they are now 512 dots apart.
-pub const VERSION: u32 = 6;
+/// The format's version.
+pub const VERSION: u32 = 7;
 
 /// What keeps a state from loading.
 #[derive(Debug, Error)]
@@ -145,10 +144,10 @@ impl Snes {
         let rest = data.strip_prefix(MAGIC.as_slice()).ok_or(SaveStateError::BadMagic)?;
         let (version, payload) = rest.split_first_chunk::<4>().ok_or(SaveStateError::BadMagic)?;
         let found = u32::from_le_bytes(*version);
-        if found != VERSION && found != 5 {
+        if found != VERSION {
             return Err(SaveStateError::Version { found, expected: VERSION });
         }
-        let (mut state, rest): (State, &[u8]) = postcard::take_from_bytes(payload)?;
+        let (state, rest): (State, &[u8]) = postcard::take_from_bytes(payload)?;
         if state.rom_sha1 != self.rom_sha1 {
             return Err(SaveStateError::RomMismatch);
         }
@@ -186,9 +185,6 @@ impl Snes {
             || !(1..=MAX_ROWS).contains(&p.frame_height)
         {
             return Err(SaveStateError::Layout("picture sizes differ"));
-        }
-        if found == 5 {
-            state.ppu.spread_picture_rows();
         }
         if sa1.is_some() != b.sa1.is_some() {
             return Err(SaveStateError::Layout("one has an SA-1, the other not"));
@@ -330,65 +326,5 @@ pub mod words {
         }
         M::from_items(words.iter().map(|&w| u16::from_le_bytes(w)).collect())
             .ok_or_else(|| D::Error::custom("a memory of another size"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cart::Cartridge;
-
-    /// Turns the picture on and changes the backdrop's colour as fast as it can, so that each
-    /// line of the picture has colours of its own.
-    fn console() -> Snes {
-        let code = [
-            0x78, 0x18, 0xFB, // SEI, CLC, XCE
-            0xE2, 0x30, // SEP #$30
-            0xA9, 0x0F, // LDA #$0F
-            0x8D, 0x00, 0x21, // STA $2100
-            0x9C, 0x21, 0x21, // STZ $2121
-            0xE8, // INX
-            0x8E, 0x22, 0x21, // STX $2122
-            0x8E, 0x22, 0x21, // STX $2122
-            0x80, 0xF4, // BRA -12
-        ];
-        let mut rom = vec![0u8; 0x2_0000];
-        rom[..code.len()].copy_from_slice(&code);
-        let h = 0x7FC0;
-        rom[h..h + 21].copy_from_slice(b"OKSFC TEST           ");
-        rom[h + 0x15] = 0x20;
-        rom[h + 0x17] = 0x07;
-        rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
-        rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
-        Snes::new(&Cartridge::from_bytes(&rom).unwrap(), None).unwrap()
-    }
-
-    fn picture(snes: &Snes) -> Vec<Vec<u16>> {
-        let (pixels, width, height) = snes.bus.ppu.picture();
-        (0..height).map(|r| pixels[r * LINE_STRIDE..][..width].to_vec()).collect()
-    }
-
-    /// A state of version 5, whose picture has its rows one after another, loads with the
-    /// picture that it holds, and goes on as the console that saved it.
-    #[test]
-    fn states_of_version_5_load_with_their_picture() {
-        let mut snes = console();
-        for _ in 0..3 {
-            snes.run_frame();
-        }
-        let before = picture(&snes);
-        assert!(before[1..225].windows(2).all(|l| l[0] != l[1]), "each line has colours of its own");
-        let mut state = snes.machine_state();
-        let (width, height) = (state.ppu.frame_width, state.ppu.frame_height);
-        for r in 1..height {
-            state.ppu.frame.copy_within(r * LINE_STRIDE..r * LINE_STRIDE + width, r * width);
-        }
-        let old = postcard::to_extend(&state, [MAGIC.as_slice(), &5u32.to_le_bytes()].concat()).unwrap();
-        let mut other = console();
-        other.load_state(&old).unwrap();
-        assert!(picture(&other) == before, "the picture as it was saved");
-        snes.run_frame();
-        other.run_frame();
-        assert!(picture(&other) == picture(&snes), "the next picture");
     }
 }

@@ -75,6 +75,7 @@ pub struct BusState {
     hdma_init_due: bool,
     hdma_line_due: bool,
     edge_due: bool,
+    dma_wait: bool,
     poll_nmi: bool,
     poll_irq: bool,
     /// The events to come, as in [`SysBus`] (but the SA-1's, which its own state keeps).
@@ -216,6 +217,10 @@ pub struct SysBus {
     hdma_line_due: bool,
     /// DMA or HDMA waits for the start of the processor's next cycle.
     edge_due: bool,
+    /// A write of $420B started general DMA, which does not start at the cycle that follows
+    /// the write, but at the next one: the cycle in between runs before it, and polls the
+    /// interrupts as they were.
+    dma_wait: bool,
     /// The interrupts that the processor would take, as of the start of the last cycle: the
     /// NMI, the timer's IRQ. The cartridge's IRQ, which changes only where the SA-1 catches
     /// up, is taken as of the instruction's end.
@@ -325,6 +330,7 @@ impl SysBus {
             hdma_init_due: false,
             hdma_line_due: false,
             edge_due: false,
+            dma_wait: false,
             poll_nmi: false,
             poll_irq: false,
             refresh: REFRESH_AT,
@@ -406,6 +412,7 @@ impl SysBus {
             hdma_init_due,
             hdma_line_due,
             edge_due,
+            dma_wait,
             poll_nmi,
             poll_irq,
             refresh,
@@ -438,6 +445,7 @@ impl SysBus {
             hdma_init_due,
             hdma_line_due,
             edge_due,
+            dma_wait,
             poll_nmi,
             poll_irq,
             events: [refresh, nmi_set, nmi_clear, hdma_init, hblank, irq_match, irq_fire, joy_start, joy_end],
@@ -466,6 +474,7 @@ impl SysBus {
             hdma_init_due,
             hdma_line_due,
             edge_due,
+            dma_wait,
             poll_nmi,
             poll_irq,
             events,
@@ -474,7 +483,8 @@ impl SysBus {
         (self.field, self.interlace, self.vblank, self.frame) = (field, interlace, vblank, frame);
         (self.mdr, self.memsel, self.wram_port, self.io, self.pads) = (mdr, memsel, wram_port, io, pads);
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
-        (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
+        (self.hdma_init_due, self.hdma_line_due, self.edge_due, self.dma_wait) =
+            (hdma_init_due, hdma_line_due, edge_due, dma_wait);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
         (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.apu_read) = (0, None, 0, 0);
         (self.gsu_from, self.gsu_backed, self.gsu_reads, self.stalled) = (0, false, [[0; 2]; 2], 0);
@@ -498,6 +508,7 @@ impl SysBus {
         self.io.reset();
         self.memsel = false;
         self.dma_pending = 0;
+        self.dma_wait = false;
         self.hdma_enable = 0;
         self.sync_apu();
         self.apu.reset();
@@ -553,7 +564,7 @@ impl SysBus {
         self.io.irq_flag || self.cart_irq
     }
 
-    /// DMA or HDMA waits for the processor's next cycle.
+    /// DMA or HDMA waits for the processor's next cycle, or general DMA for the one after it.
     pub fn dma_due(&self) -> bool {
         self.edge_due
     }
@@ -1542,8 +1553,9 @@ impl SysBus {
             match a {
                 0x2100..=0x21FF => self.b_write(a as u8, value),
                 0x420B => {
-                    // It starts at the processor's next cycle.
+                    // The processor's next cycle runs first, and DMA starts at the one after.
                     self.dma_pending = value;
+                    self.dma_wait = value != 0;
                     self.edge_due |= value != 0;
                 }
                 0x420C => {
@@ -1956,19 +1968,23 @@ impl SysBus {
 
     /// At the start of a processor cycle of `speed` master cycles: HDMA and DMA that wait
     /// for it run, aligned to 8 master cycles, and the processor goes on at a cycle of its own
-    /// clock after them.
+    /// clock after them. General DMA that a write of $420B started waits for the cycle after
+    /// the first one that comes here (HDMA does not): a cycle that starts before it polls the
+    /// interrupts without what comes up during the DMA.
     #[cold]
     fn edge(&mut self, speed: u64) {
-        self.edge_due = false;
         // HDMA's channels end as it runs, and DMA and HDMA may write $2133.
         self.pass_until = None;
-        if !self.hdma_init_due && !self.hdma_line_due && self.dma_pending == 0 {
+        let waits = std::mem::take(&mut self.dma_wait);
+        self.edge_due = waits;
+        let dma = self.dma_pending != 0 && !waits;
+        if !self.hdma_init_due && !self.hdma_line_due && !dma {
             return;
         }
         let start = self.clock;
         self.tick((8 - self.clock % 8) % 8);
         self.run_hdma();
-        if self.dma_pending != 0 {
+        if dma {
             self.tick(DMA_OVERHEAD);
             for ch in 0..8 {
                 if self.dma_pending & 1 << ch != 0 {
@@ -2918,6 +2934,10 @@ mod tests {
         bus.write(0x4325, 300u16 as u8);
         bus.write(0x4326, (300u16 >> 8) as u8);
         bus.write(0x420B, 0x04);
+        // The cycle after the write runs first, with nothing moved.
+        let before = bus.clock;
+        bus.idle();
+        assert_eq!((bus.clock - before, bus.dma_pending, bus.dma_due()), (FAST, 0x04, true));
         let before = bus.clock;
         bus.idle();
         let took = bus.clock - before;
@@ -2929,6 +2949,63 @@ mod tests {
         assert!((0..300).all(|i| wram[0x1000 + i] == (0x10 + i) as u8));
         assert_eq!(bus.read(0x4325), 0, "the count runs down to 0");
         assert_eq!(bus.read(0x420B), 0);
+    }
+
+    /// The cycle that follows a write of $420B runs before the DMA, and polls the interrupts
+    /// as they stand before the DMA's time passes; the one after it starts the DMA, and polls
+    /// before it too, so that the IRQ that comes up during the DMA is seen by the third.
+    #[test]
+    fn dma_starts_at_the_second_cycle_after_the_write_and_is_polled_for_interrupts_after_it() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        wram_port(&mut bus, 0x1000);
+        for (reg, v) in [(0x4320, 0x00), (0x4321, 0x80), (0x4322, 0x10), (0x4323, 0x80), (0x4324, 0x01)] {
+            bus.write(reg, v);
+        }
+        bus.write(0x4325, 300u16 as u8);
+        bus.write(0x4326, (300u16 >> 8) as u8);
+        // The timer's IRQ at dot 101 of every line, the last one acknowledged: the next comes
+        // in the line after this, in the DMA's time.
+        bus.write(0x4207, 100);
+        bus.write(0x4200, 0x10);
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        bus.read(0x4211);
+        bus.write(0x420B, 0x04);
+        bus.idle();
+        assert!(bus.dma_due() && !bus.io.irq_flag);
+        assert!(bus.interrupt().is_none());
+        // This cycle polls before the DMA, which runs 300 bytes through the line's end.
+        bus.idle();
+        assert!(!bus.dma_due() && bus.io.irq_flag, "the IRQ came up in the DMA");
+        assert!(bus.interrupt().is_none(), "polled before it did");
+        bus.idle();
+        assert!(matches!(bus.interrupt(), Some(Interrupt::Irq)));
+    }
+
+    /// A state saved between a write of $420B and the cycle that follows restores to a bus
+    /// that goes on as the saved: the cycle after the write first, then the DMA.
+    #[test]
+    fn a_state_saved_while_dma_waits_for_its_cycle_goes_on_with_the_wait() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        wram_port(&mut bus, 0x1000);
+        for (reg, v) in [(0x4320, 0x00), (0x4321, 0x80), (0x4322, 0x10), (0x4323, 0x80), (0x4324, 0x01)] {
+            bus.write(reg, v);
+        }
+        bus.write(0x4325, 100);
+        bus.write(0x4326, 0);
+        bus.write(0x420B, 0x04);
+        let state = bus.state();
+        assert!(state.dma_wait && state.edge_due && state.dma_pending == 0x04);
+        let mut other = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        other.arena.region_mut(Region::Wram).copy_from_slice(bus.arena.region(Region::Wram));
+        other.restore(state);
+        for b in [&mut bus, &mut other] {
+            b.idle();
+            assert!(b.dma_due() && b.dma_pending == 0x04, "the cycle after the write comes first");
+            b.idle();
+            assert!(!b.dma_due() && b.dma_pending == 0);
+        }
+        assert_eq!(bus.clock, other.clock);
+        assert!(bus.arena.region(Region::Wram) == other.arena.region(Region::Wram));
     }
 
     /// [`cart`] with an SA-1, whose code at $C000 waits for I-RAM's first byte to change, its
@@ -3017,6 +3094,7 @@ mod tests {
             assert!(bus.sa1_quiet_now() > bus.clock, "the SA-1 is quiet");
         }
         bus.write(0x420B, 0x01);
+        bus.idle();
         bus.idle();
         let sa1_clock = bus.sa1.as_deref().map(|sa1| sa1.r.clock);
         (bus.ppu.clone(), bus.clock, bus.mdr, bus.dma[0], bus.sa1_caught_up, sa1_clock)

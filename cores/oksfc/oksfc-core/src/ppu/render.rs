@@ -146,15 +146,6 @@ impl Ppu {
         (&self.frame[..(height - 1) * LINE_STRIDE + width], width, height)
     }
 
-    /// Move the rows of a picture whose lines follow each other, as states of version 5 keep
-    /// it, to [`LINE_STRIDE`] apart.
-    pub(crate) fn spread_picture_rows(&mut self) {
-        let (width, height) = (self.frame_width, self.frame_height);
-        for r in (1..height).rev() {
-            self.frame.copy_within(r * width..(r + 1) * width, r * LINE_STRIDE);
-        }
-    }
-
     /// Lines of the frame are interlaced: the row of the buffer of line `v`.
     fn row(&self, v: u16) -> usize {
         if self.interlace_frame { 2 * usize::from(v) + usize::from(self.field) } else { usize::from(v) }

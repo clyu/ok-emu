@@ -1784,8 +1784,9 @@ impl cpu::Bus for Ahead<'_, '_> {
 /// and times its cycles by their speed alone, which DMA, HDMA, the DRAM's refresh and events
 /// only add to, and notes the first master cycle at which it has the SA-1 catch up: an access
 /// to the chip's registers, I-RAM or BW-RAM (a read 4 master cycles before its cycle's end, a
-/// write at the end), the fetch of a vector that the chip may supply (after it), or the cycle
-/// after a write of $420B, which starts DMA.
+/// write at the end), the fetch of a vector that the chip may supply (after it), or the end of
+/// a write of $420B, which starts DMA a cycle after the one that follows (the bound is early
+/// by that cycle, which only leaves the SA-1 less far ahead).
 struct Reach<'a> {
     bus: &'a SysBus,
     clock: u64,
