@@ -67,7 +67,9 @@ enum Alu {
 }
 
 impl Cpu {
-    pub(super) fn execute(&mut self, bus: &mut impl Bus, op: u8) {
+    /// Run the instruction `op`, whose opcode has been fetched. Gives I as the poll of the
+    /// interrupts in its last cycle sees it: I as the instruction leaves it, but for CLI.
+    pub(super) fn execute(&mut self, bus: &mut impl Bus, op: u8) -> bool {
         // The eight ALU instructions in their fifteen modes.
         if let Some(mode) = alu_mode(op)
             && op != 0x89
@@ -81,7 +83,7 @@ impl Cpu {
                 let v = self.load(bus, mode, wide);
                 self.alu(alu, v, wide);
             }
-            return;
+            return self.flag(I);
         }
         match op {
             // ---------------------------------------------------------- read-modify-write
@@ -202,7 +204,13 @@ impl Cpu {
             // ---------------------------------------------------------- flags
             0x18 => self.flag_op(bus, C, false),
             0x38 => self.flag_op(bus, C, true),
-            0x58 => self.flag_op(bus, I, false),
+            0x58 => {
+                // CLI clears I after the cycle that polls the interrupts, so that an IRQ that
+                // is up waits for the instruction after it.
+                let masked = self.flag(I);
+                self.flag_op(bus, I, false);
+                return masked;
+            }
             0x78 => self.flag_op(bus, I, true),
             0xB8 => self.flag_op(bus, V, false),
             0xD8 => self.flag_op(bus, D, false),
@@ -453,6 +461,7 @@ impl Cpu {
             }
             _ => unreachable!("opcode ${op:02X} has no arm"),
         }
+        self.flag(I)
     }
 
     // ------------------------------------------------------------------ operands

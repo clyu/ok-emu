@@ -228,24 +228,25 @@ impl Cpu {
                 Some(i) => {
                     self.waiting = false;
                     bus.idle();
-                    self.pending = self.takes(i);
+                    self.pending = Self::takes(i, self.flag(flags::I));
                 }
                 None => bus.idle(),
             }
             return;
         }
-        if let Some(i) = self.pending.take() {
+        let masked = if let Some(i) = self.pending.take() {
             self.interrupt(bus, i);
+            self.flag(flags::I)
         } else {
             let op = self.fetch(bus);
-            self.execute(bus, op);
-        }
-        self.pending = bus.interrupt().and_then(|i| self.takes(i));
+            self.execute(bus, op)
+        };
+        self.pending = bus.interrupt().and_then(|i| Self::takes(i, masked));
     }
 
-    /// `i` if the processor takes it now: an NMI, or an IRQ with I clear.
-    fn takes(&self, i: Interrupt) -> Option<Interrupt> {
-        (i == Interrupt::Nmi || !self.flag(flags::I)).then_some(i)
+    /// `i` if the processor takes it with I as `masked`: an NMI, or an IRQ with I clear.
+    fn takes(i: Interrupt, masked: bool) -> Option<Interrupt> {
+        (i == Interrupt::Nmi || !masked).then_some(i)
     }
 
     /// Enter an interrupt handler.

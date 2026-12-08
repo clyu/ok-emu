@@ -56,6 +56,36 @@ fn the_h_timer_interrupts_every_line() {
     assert_eq!(after - before, 262);
 }
 
+/// An IRQ that is up when CLI clears I waits for the instruction after CLI: the handler, which
+/// copies $0000 to $0001 and turns the timer off, finds the first INC done and the second not.
+#[test]
+fn an_irq_up_at_cli_comes_after_the_next_instruction() {
+    let mut snes = native(
+        &[
+            0x9C, 0x00, 0x00, // STZ $0000
+            0xA9, 200, // LDA #200
+            0x8D, 0x07, 0x42, // STA $4207
+            0xA9, 0x10, // LDA #$10
+            0x8D, 0x00, 0x42, // STA $4200
+            0xCB, // WAI: the IRQ wakes it with I set, and stays up
+            0x58, // CLI
+            0xEE, 0x00, 0x00, // INC $0000
+            0xEE, 0x00, 0x00, // INC $0000
+            0x80, 0xFE, // BRA *
+        ],
+        &[],
+        &[
+            0xAD, 0x00, 0x00, // LDA $0000
+            0x8D, 0x01, 0x00, // STA $0001
+            0x9C, 0x00, 0x42, // STZ $4200
+            0x40, // RTI
+        ],
+    );
+    snes.run_frame();
+    assert_eq!(snes.bus.peek(0x7E_0001), 1, "taken after the INC that follows CLI");
+    assert_eq!(snes.bus.peek(0x7E_0000), 2, "and the handler returned to the second");
+}
+
 /// A processor that waits (WAI) or has stopped (STP) idles up to the next event at once, and
 /// the console goes on as it would a cycle at a time: with the NMI and the H timer's IRQ
 /// waking it (I is set, so the IRQ is not taken), a multiplication running as it waits, and
