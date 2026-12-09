@@ -2037,6 +2037,10 @@ impl SysBus {
         loop {
             if (self.hdma_init_due || self.hdma_line_due) && self.run_hdma() {
                 self.tick(HDMA_IN_DMA);
+                // HDMA took this channel: its general DMA ends where it is.
+                if self.dma_pending & 1 << ch == 0 {
+                    break;
+                }
             }
             if unpacking.is_none() {
                 let moved = self.quiet_dma(ch, index);
@@ -3378,6 +3382,8 @@ mod tests {
             bus.hdma_line_due = hdma;
             let line = if hdma { bus.hdma_line_cycles() } else { 0 };
             let (clock, stalled) = (bus.clock, bus.stalled);
+            // As $420B leaves it for [`SysBus::edge`].
+            bus.dma_pending = 1 << 2;
             bus.run_dma(2);
             assert!(!bus.hdma_line_due);
             (bus.clock - clock - (bus.stalled - stalled), line)
@@ -3385,6 +3391,51 @@ mod tests {
         let ((with, line), (without, _)) = (took(true), took(false));
         assert!(line > 0);
         assert_eq!(with - without, line + HDMA_IN_DMA);
+    }
+
+    /// HDMA that comes in the middle of general DMA takes the channels it runs on: the DMA of
+    /// the channel that is moving its bytes ends where it is, and that of a channel waiting
+    /// for its turn does not start. The loads of the tables as a frame starts take them too.
+    #[test]
+    fn hdma_ends_the_general_dma_of_the_channels_it_takes() {
+        // Channels 0 and 1: general DMA of 128 bytes from $70:0000, which holds 1, 2, 3...,
+        // to the WRAM port, started at master cycle `h` of line `v`, and HDMA from the same
+        // registers.
+        let run = |v: u16, h: u64| {
+            let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+            for i in 0..0x80u32 {
+                bus.write(0x70_0000 + i, i as u8 + 1);
+            }
+            for ch in [0x4300, 0x4310] {
+                for (reg, v) in [(0, 0x00), (1, 0x80), (2, 0x00), (3, 0x00), (4, 0x70), (5, 0x80), (6, 0x00)] {
+                    bus.write(ch + reg, v);
+                }
+            }
+            wram_port(&mut bus, 0x1000);
+            idle_until(&mut bus, |b| b.v == 225);
+            bus.write(0x420C, 0x03);
+            idle_until(&mut bus, |b| b.v == v && b.clock - b.line_start >= h);
+            bus.write(0x420B, 0x03);
+            bus.idle();
+            bus.idle();
+            assert_eq!(bus.dma_pending, 0, "the DMA ran");
+            (bus.dma[0], bus.dma[1])
+        };
+        // The HDMA of line 0 comes as channel 0's DMA is moving its bytes: channel 0 stops
+        // with the rest of its count; channel 1 keeps all of it. Each channel's HDMA wrote a
+        // line's byte, then loaded its next line count, 3.
+        let (c0, c1) = run(0, 400);
+        assert!((1..0x80).contains(&c0.count), "{:#X}", c0.count);
+        assert_eq!(c0.a_addr, 0x80 - c0.count);
+        assert_eq!((c1.a_addr, c1.count), (0, 0x80));
+        assert_eq!((c0.table, c0.line_counter, c1.table, c1.line_counter), (3, 3, 3, 3));
+        // The loads as the frame starts, as channel 0's DMA of the last line goes into it:
+        // channel 0's table starts where its DMA stopped, with the byte there as its count.
+        let (c0, c1) = run(261, 800);
+        assert!((1..0x80).contains(&c0.count), "{:#X}", c0.count);
+        assert_eq!(c0.a_addr, 0x80 - c0.count);
+        assert_eq!((c0.table, c0.line_counter), (c0.a_addr + 1, c0.a_addr as u8 + 1));
+        assert_eq!((c1.a_addr, c1.count, c1.table, c1.line_counter), (0, 0x80, 1, 1));
     }
 
     #[test]
