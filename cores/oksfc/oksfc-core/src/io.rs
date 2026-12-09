@@ -30,8 +30,13 @@ pub const CPU_VERSION: u8 = 2;
 pub const AUTO_JOYPAD_CYCLES: u64 = 4224;
 /// Master cycle of the first vblank line at which it starts.
 pub const AUTO_JOYPAD_AT: u64 = 256;
-/// Master cycles from the counters matching HTIME/VTIME to the IRQ.
+/// Master cycles from the counters matching HTIME/VTIME to $4211's flag reading set, if the
+/// timer is still enabled then: disabling it in the cycle that ends there keeps it off.
 pub const IRQ_DELAY: u64 = 10;
+/// Master cycles from then to the flag latching, which has the IRQ line go active: a cycle
+/// that starts before polls no IRQ. A read of $4211 meanwhile reads the flag set and leaves
+/// it to latch, and disabling the timer, which clears the flag, no longer keeps it off.
+pub const IRQ_LINE_DELAY: u64 = 4;
 /// Master cycles into the first vblank line at which the NMI flag is set.
 pub const NMI_AT: u64 = 2;
 /// Master cycles from the setting of the NMI flag as vblank starts, or from the enabling of
@@ -80,7 +85,8 @@ pub struct CpuIo {
     pub nmi_flag: bool,
     /// An NMI to take: the flag and the enable both became set.
     pub nmi_pending: bool,
-    /// $4211 bit 7, which is also the IRQ line.
+    /// $4211 bit 7 as latched, which is also the IRQ line; reads see it set from a little
+    /// before ([`IRQ_LINE_DELAY`]).
     pub irq_flag: bool,
     /// $4218-$421F: the four controllers as the automatic read left them.
     pub joy: [u16; 4],

@@ -17,7 +17,7 @@ use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::gsu::{Gsu, GsuEngine};
-use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT, NMI_DELAY};
+use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
@@ -251,6 +251,8 @@ pub struct SysBus {
     hdma_init: u64,
     hblank: u64,
     irq_match: u64,
+    /// The flag's latching, which has the IRQ line go active ([`IRQ_LINE_DELAY`]); reads see
+    /// it set from that many master cycles before ([`SysBus::timeup`]).
     irq_fire: u64,
     joy_start: u64,
     joy_end: u64,
@@ -691,14 +693,14 @@ impl SysBus {
                 }
             }
             if self.clock >= self.irq_match {
-                self.irq_fire = self.irq_fire.min(self.irq_match + IRQ_DELAY);
+                self.irq_fire = self.irq_fire.min(self.irq_match + IRQ_DELAY + IRQ_LINE_DELAY);
                 self.irq_match = u64::MAX;
             }
             if self.clock >= self.irq_fire {
+                // The timer was enabled as the flag came to read set: a write of $4200 that
+                // disabled it by then called this off.
                 self.irq_fire = u64::MAX;
-                if self.io.irq_mode() != 0 {
-                    self.io.irq_flag = true;
-                }
+                self.io.irq_flag = true;
             }
             if self.clock >= self.joy_start {
                 self.joy_start = u64::MAX;
@@ -768,6 +770,12 @@ impl SysBus {
     /// Whether the timer, set to VTIME alone, matches: through the whole line at VTIME.
     fn matches_vtime(&self) -> bool {
         self.io.irq_mode() == 2 && self.v == self.io.vtime
+    }
+
+    /// $4211's flag as a read sees it at the current master cycle: latched, or to latch
+    /// within [`IRQ_LINE_DELAY`].
+    fn timeup(&self) -> bool {
+        self.io.irq_flag || self.clock >= self.irq_fire.saturating_sub(IRQ_LINE_DELAY)
     }
 
     fn next_line(&mut self) {
@@ -846,7 +854,8 @@ impl SysBus {
     ///
     /// Only events change $4210-$4212, but $4212's hblank flag, which changes at two points of
     /// each line (a loop that goes on alike whatever it reads there goes past them:
-    /// [`SysBus::hblank_poll`]), and the flags that reading $4210 and $4211 clears. Their bits
+    /// [`SysBus::hblank_poll`]), $4211's flag, which reads set before its event latches it
+    /// ([`SysBus::timeup`]), and the flags that reading $4210 and $4211 clears. Their bits
     /// of open bus are the byte on the bus before the read, the same for the same instruction.
     /// The S-SMP's ports read the same only as far as the S-SMP, running ahead, tells
     /// ([`SysBus::apu_ahead`]): up to `from` here.
@@ -861,7 +870,11 @@ impl SysBus {
             return None;
         }
         match addr & 0xFFFF {
-            0x4210 | 0x4211 => Some(u64::MAX),
+            0x4210 => Some(u64::MAX),
+            0x4211 => {
+                let set = self.irq_fire.saturating_sub(IRQ_LINE_DELAY);
+                Some(if from < set { set } else { u64::MAX })
+            }
             0x4212 => {
                 let changes = [HBLANK_END, HBLANK_START].map(|h| self.line_start + h);
                 Some(changes.into_iter().find(|&at| at > from).unwrap_or(u64::MAX))
@@ -1466,7 +1479,7 @@ impl SysBus {
         if addr & 0x40_0000 == 0 {
             match addr & 0xFFFF {
                 0x4210 => return (open & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION,
-                0x4211 => return (open & 0x7F) | u8::from(self.io.irq_flag) << 7,
+                0x4211 => return (open & 0x7F) | u8::from(self.timeup()) << 7,
                 0x3030 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_low),
                 0x3031 if self.gsu.is_some() => return self.gsu.as_deref().map_or(open, Gsu::sfr_high),
                 0x2140..=0x217F => return self.apu.cpu_read(usize::from(addr as u8 & 3)),
@@ -1575,7 +1588,8 @@ impl SysBus {
                     v
                 }
                 0x4211 => {
-                    let v = (self.mdr & 0x7F) | u8::from(self.io.irq_flag) << 7;
+                    // Before the flag latches, it reads set, and the read leaves it to latch.
+                    let v = (self.mdr & 0x7F) | u8::from(self.timeup()) << 7;
                     self.io.irq_flag = false;
                     v
                 }
@@ -1657,10 +1671,17 @@ impl SysBus {
                     if value & 0x80 != 0 && !self.io.nmi_enabled() && self.io.nmi_flag && self.nmi_set == u64::MAX {
                         self.nmi_set = self.clock + NMI_DELAY;
                     }
-                    self.set_timer(|io| io.nmitimen = value);
-                    if self.io.irq_mode() == 0 {
+                    // Disabling the timer clears its flag, and keeps it off up to the master
+                    // cycle at which it reads set ([`IRQ_DELAY`]), that one included. Two writes
+                    // of $4200 are further apart than that from the match, so none enables it
+                    // again before then.
+                    if value & 0x30 == 0 {
                         self.io.irq_flag = false;
+                        if self.clock <= self.irq_fire.saturating_sub(IRQ_LINE_DELAY) {
+                            self.irq_fire = u64::MAX;
+                        }
                     }
+                    self.set_timer(|io| io.nmitimen = value);
                 }
                 0x4201 => {
                     // The I/O port's bit 7 is the PPU's latch input: going low latches.
@@ -3054,17 +3075,54 @@ mod tests {
         assert_eq!(bus.interrupt(), None);
     }
 
-    #[test]
-    fn the_timer_irq_comes_ten_cycles_after_the_counters_match() {
+    /// A console with the timer enabled at HTIME 100 on every line, at master cycle `h` of
+    /// line 10.
+    fn at_htime(h: u64) -> SysBus {
         let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
-        idle_until(&mut bus, |b| b.v == 10);
-        // HTIME 100 on every line: dot 101 is master cycle 404.
+        // Past the line's match and its refresh.
+        idle_until(&mut bus, |b| b.v == 9 && b.hcycle() > REFRESH_AT + REFRESH_CYCLES);
         bus.write(0x4207, 100);
         bus.write(0x4200, 0x10);
-        idle_until(&mut bus, |b| b.io.irq_flag);
-        assert_eq!(bus.v, 10);
-        assert!((404 + IRQ_DELAY..404 + IRQ_DELAY + 6).contains(&bus.hcycle()), "{}", bus.hcycle());
-        assert_eq!(bus.read(0x4211) & 0x80, 0x80);
+        let start = bus.clock + bus.line_cycles - bus.hcycle();
+        bus.tick(start + h - bus.clock);
+        assert_eq!((bus.v, bus.hcycle()), (10, h));
+        bus
+    }
+
+    #[test]
+    fn the_timer_flag_reads_set_ten_cycles_after_the_match_and_the_irq_comes_four_later() {
+        // HTIME 100: dot 101 is master cycle 404.
+        let flag = 404 + IRQ_DELAY;
+        let line = flag + IRQ_LINE_DELAY;
+        // A read before the IRQ line's master cycle reads the flag set and leaves it so (a
+        // fast read is 2 master cycles into its cycle).
+        for (read, set, cleared) in
+            [(flag - 2, false, false), (flag, true, false), (line - 2, true, false), (line, true, true)]
+        {
+            let mut bus = at_htime(read - 2);
+            assert_eq!(bus.read(0x4211) & 0x80 != 0, set, "read at {read}");
+            if set {
+                assert_eq!(bus.read(0x4211) & 0x80 == 0, cleared, "after a read at {read}");
+            }
+        }
+        // The processor sees the IRQ from the line's master cycle: a cycle that starts before
+        // polls none.
+        let mut bus = at_htime(line - 2);
+        bus.idle();
+        assert_eq!(bus.interrupt(), None);
+        bus.idle();
+        assert_eq!(bus.interrupt(), Some(Interrupt::Irq));
+        // Disabling the timer keeps the IRQ off up to the master cycle at which its flag reads
+        // set (a write is at the end of its cycle), but not after.
+        for (write, irq) in [(flag, false), (flag + 2, true)] {
+            let mut bus = at_htime(write - 6);
+            bus.write(0x4200, 0);
+            idle_until(&mut bus, |b| b.hcycle() > line + 6);
+            assert_eq!(bus.interrupt().is_some(), irq, "disabled at {write}");
+        }
+        let mut bus = at_htime(line);
+        assert!(bus.io.irq_flag);
+        bus.read(0x4211);
         assert!(!bus.io.irq_flag, "reading acknowledges it");
         idle_until(&mut bus, |b| b.io.irq_flag);
         assert_eq!(bus.v, 11, "every line");
@@ -3076,7 +3134,7 @@ mod tests {
         bus.write(0x4200, 0x20);
         idle_until(&mut bus, |b| b.io.irq_flag);
         assert_eq!(bus.v, 200);
-        assert!(bus.hcycle() < IRQ_DELAY + 6);
+        assert!((line - 404..line - 404 + 6).contains(&bus.hcycle()), "{}", bus.hcycle());
     }
 
     #[test]
