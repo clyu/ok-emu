@@ -1318,7 +1318,7 @@ impl SysBus {
         if cycles.open || !self.hdma_line_quiet() {
             return None;
         }
-        let hdma = self.hdma_line_cycles();
+        let hdma = self.hdma_line_cycles()?;
         // The processor's cycles to start up to the HDMA's, once it has come due.
         let (mut c, mut refresh, mut hblank, mut due, mut read) = (from, self.refresh, self.hblank, 0, from);
         for n in 1..=2 {
@@ -1357,19 +1357,46 @@ impl SysBus {
     }
 
     /// Master cycles of the HDMA of a line ([`SysBus::hdma_line`]), with the channels as they
-    /// are.
-    fn hdma_line_cycles(&self) -> u64 {
+    /// are; none if they depend on a line count that cannot be known before it is read
+    /// ([`SysBus::hdma_next_count`]).
+    fn hdma_line_cycles(&self) -> Option<u64> {
         let active = self.hdma_active();
         if active == 0 {
-            return 0;
+            return Some(0);
         }
-        let channel = |c: &crate::dma::Channel| {
+        let last = Self::hdma_last(active);
+        let mut cycles = HDMA_OVERHEAD;
+        for ch in (0..8).filter(|ch| active & 1 << ch != 0) {
+            let c = &self.dma[ch];
             let bytes = if c.do_transfer { c.pattern().len() as u64 } else { 0 };
-            // A line count loads in the channel's own cycles, an indirect address in more.
-            let loads = if c.line_counter.wrapping_sub(1) & 0x7F == 0 { 2 * u64::from(c.indirect()) } else { 0 };
-            DMA_CHANNEL + (bytes + loads) * DMA_BYTE
-        };
-        HDMA_OVERHEAD + (0..8).filter(|ch| active & 1 << ch != 0).map(|ch| channel(&self.dma[ch])).sum::<u64>()
+            // A line count loads in the channel's own cycles, an indirect address in more: in
+            // the last channel, a byte after a count of 0.
+            let loads = if c.indirect() && c.line_counter.wrapping_sub(1) & 0x7F == 0 {
+                if ch == last && self.hdma_next_count(active, ch)? == 0 { 1 } else { 2 }
+            } else {
+                0
+            };
+            cycles += DMA_CHANNEL + (bytes + loads) * DMA_BYTE;
+        }
+        Some(cycles)
+    }
+
+    /// The line count that channel `ch`'s HDMA reads next, as the HDMA of a line on the
+    /// channels `active` will find it; none where the read may find other than the memory
+    /// holds now: a register, memory that a chip running ahead may change, or memory that the
+    /// line's transfers may write first.
+    fn hdma_next_count(&self, active: u8, ch: usize) -> Option<u8> {
+        let c = &self.dma[ch];
+        let addr = u32::from(c.a_bank) << 16 | u32::from(c.table);
+        let in_wram = matches!(self.arena.resolve(addr), Some((Region::Wram, _)));
+        let written = (0..8).filter(|ch| active & 1 << ch != 0).any(|ch| {
+            let c = &self.dma[ch];
+            c.b_to_a() || in_wram && c.pattern().iter().any(|&o| c.b_addr.wrapping_add(o) == 0x80)
+        });
+        if written || self.reaches_gsu(addr) || self.sa1.is_some() && self.reaches_sa1(addr) {
+            return None;
+        }
+        self.arena.read(addr)
     }
 
     /// The HDMA of a line reaches nothing that a polling loop or a chip that runs ahead sees:
@@ -2242,8 +2269,9 @@ impl SysBus {
 
     /// Load channel `ch`'s next line count, in none of the master cycles but the channel's own
     /// 8, and for indirect HDMA its data address, in 8 more a byte; a count of 0 ends its table
-    /// for the frame.
-    fn hdma_load(&mut self, ch: usize) {
+    /// for the frame. In the last of the channels that HDMA runs on (`last`), the count of 0
+    /// has only the address's high byte follow it, and the low byte becomes 0.
+    fn hdma_load(&mut self, ch: usize, last: bool) {
         let c = self.dma[ch];
         let count = self.hdma_read(u32::from(c.a_bank) << 16 | u32::from(c.table));
         let c = &mut self.dma[ch];
@@ -2252,13 +2280,22 @@ impl SysBus {
         c.do_transfer = true;
         c.hdma_done = count == 0;
         if c.indirect() {
-            let bank = u32::from(c.a_bank) << 16;
-            let lo = self.hdma_fetch(bank | u32::from(self.dma[ch].table));
-            let hi = self.hdma_fetch(bank | u32::from(self.dma[ch].table.wrapping_add(1)));
-            let c = &mut self.dma[ch];
-            c.table = c.table.wrapping_add(2);
-            c.count = u16::from_le_bytes([lo, hi]);
+            let mut address = [0; 2];
+            let from = if count == 0 && last { 1 } else { 0 };
+            for byte in &mut address[from..] {
+                let c = &mut self.dma[ch];
+                let a = u32::from(c.a_bank) << 16 | u32::from(c.table);
+                c.table = c.table.wrapping_add(1);
+                *byte = self.hdma_fetch(a);
+            }
+            self.dma[ch].count = u16::from_le_bytes(address);
         }
+    }
+
+    /// The last of the channels `channels` (not 0), in which HDMA reads less at the end of an
+    /// indirect table ([`SysBus::hdma_load`]).
+    fn hdma_last(channels: u8) -> usize {
+        7 - channels.leading_zeros() as usize
     }
 
     /// The channels that do HDMA and whose tables have not ended.
@@ -2271,6 +2308,7 @@ impl SysBus {
             return;
         }
         self.tick(HDMA_INIT_OVERHEAD);
+        let last = Self::hdma_last(self.hdma_enable);
         for ch in 0..8 {
             if self.hdma_enable & 1 << ch == 0 {
                 continue;
@@ -2279,7 +2317,7 @@ impl SysBus {
             self.dma_pending &= !(1 << ch);
             self.dma[ch].table = self.dma[ch].a_addr;
             self.tick(DMA_CHANNEL);
-            self.hdma_load(ch);
+            self.hdma_load(ch, ch == last);
         }
     }
 
@@ -2291,7 +2329,10 @@ impl SysBus {
         if active == 0 {
             return;
         }
-        let (start, stalled, cycles) = (self.clock, self.stalled, self.hdma_line_cycles());
+        // Foreseen to check the foresight in debug builds only: the release build would work it
+        // out too, as it reads memory.
+        let foreseen = cfg!(debug_assertions).then(|| self.hdma_line_cycles()).flatten();
+        let (start, stalled, last) = (self.clock, self.stalled, Self::hdma_last(active));
         self.tick(HDMA_OVERHEAD);
         let channels = move || (0..8).filter(move |ch| active & 1 << ch != 0);
         for ch in channels() {
@@ -2322,11 +2363,13 @@ impl SysBus {
             c.line_counter = c.line_counter.wrapping_sub(1);
             c.do_transfer = c.line_counter & 0x80 != 0;
             if c.line_counter & 0x7F == 0 {
-                self.hdma_load(ch);
+                self.hdma_load(ch, ch == last);
             }
         }
         // The refresh, if it came in between, stopped it too.
-        debug_assert_eq!(self.clock - start - (self.stalled - stalled), cycles, "HDMA's cycles foreseen");
+        if let Some(cycles) = foreseen {
+            debug_assert_eq!(self.clock - start - (self.stalled - stalled), cycles, "HDMA's cycles foreseen");
+        }
     }
 
     /// The timer's registers changed: when its IRQ comes in this line.
@@ -3291,6 +3334,59 @@ mod tests {
         assert_eq!(lines, [o + ch + byte + address, o + ch + byte, o + ch + address]);
     }
 
+    /// At the end of an indirect table, the last of the channels that HDMA runs on reads only
+    /// the address's high byte after the count of 0, and the low byte becomes 0; the others
+    /// read both bytes. The loads of the tables as a frame starts do the same.
+    #[test]
+    fn hdma_reads_a_byte_of_the_last_channel_s_address_after_the_end_of_its_table() {
+        // Channels 0 and 1 (as `channels` enables them) on the same table at $70:0100, each
+        // writing a byte to the WRAM port from its address in bank $70: the master cycles of
+        // the loads and of the first line, and each channel's table and address after each.
+        let run = |table: &[u8], channels: u8| {
+            let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+            for (i, &v) in table.iter().enumerate() {
+                bus.write(0x70_0100 + i as u32, v);
+            }
+            for ch in [0x4300, 0x4310] {
+                for (reg, v) in [(0, 0x40), (1, 0x80), (2, 0x00), (3, 0x01), (4, 0x70), (7, 0x70)] {
+                    bus.write(ch + reg, v);
+                }
+            }
+            wram_port(&mut bus, 0x2000);
+            idle_until(&mut bus, |b| b.v == 100);
+            bus.hdma_enable = channels;
+            let stalled = bus.stalled;
+            let took = |bus: &mut SysBus, run: fn(&mut SysBus)| {
+                let clock = bus.clock;
+                run(bus);
+                (bus.clock - clock, [0, 1].map(|ch| (bus.dma[ch].table, bus.dma[ch].count)))
+            };
+            let loads = took(&mut bus, SysBus::hdma_init);
+            let line = took(&mut bus, SysBus::hdma_line);
+            assert_eq!(stalled, bus.stalled, "nothing else came in between");
+            (loads, line)
+        };
+        let (o, ch, byte) = (HDMA_OVERHEAD, DMA_CHANNEL, DMA_BYTE);
+        // A line, then the end, followed by $AA and $BB.
+        let table = [0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB];
+        let ((loads, _), (line, after)) = run(&table, 0x03);
+        assert_eq!(loads, HDMA_INIT_OVERHEAD + 2 * (ch + 2 * byte));
+        assert_eq!(after, [(0x106, 0xBBAA), (0x105, 0xAA00)]);
+        assert_eq!(line, o + 2 * (ch + byte) + 3 * byte);
+        let ((_, _), (line, after)) = run(&table, 0x01);
+        assert_eq!(after[0], (0x105, 0xAA00));
+        assert_eq!(line, o + ch + byte + byte);
+        // The end at once: the loads as the frame starts read it.
+        let table = [0x00, 0xAA, 0xBB];
+        let ((loads, after), (line, _)) = run(&table, 0x03);
+        assert_eq!(after, [(0x103, 0xBBAA), (0x102, 0xAA00)]);
+        assert_eq!(loads, HDMA_INIT_OVERHEAD + 2 * ch + 3 * byte);
+        assert_eq!(line, 0, "the tables have ended");
+        let ((loads, after), _) = run(&table, 0x01);
+        assert_eq!(after[0], (0x102, 0xAA00));
+        assert_eq!(loads, HDMA_INIT_OVERHEAD + ch + byte);
+    }
+
     /// The HDMA of a line does the transfers of all its channels before their 8 master cycles
     /// each: one that latches the counters by reading $2137 does so after the overhead and the
     /// transfers of the channels before it.
@@ -3380,7 +3476,7 @@ mod tests {
             bus.hdma_enable = 0x01;
             bus.hdma_init();
             bus.hdma_line_due = hdma;
-            let line = if hdma { bus.hdma_line_cycles() } else { 0 };
+            let line = if hdma { bus.hdma_line_cycles().unwrap() } else { 0 };
             let (clock, stalled) = (bus.clock, bus.stalled);
             // As $420B leaves it for [`SysBus::edge`].
             bus.dma_pending = 1 << 2;
