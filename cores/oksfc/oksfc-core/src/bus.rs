@@ -536,7 +536,7 @@ impl SysBus {
         self.reset_sdd1();
         self.reset_gsu();
         self.irq_fire = u64::MAX;
-        self.schedule_irq(self.clock);
+        self.schedule_irq(self.clock, false);
         self.update_next_event();
     }
 
@@ -726,8 +726,9 @@ impl SysBus {
     }
 
     /// The master cycle at which the counters match the timer's HTIME and VTIME in this line,
-    /// if they still will after master cycle `from`.
-    fn schedule_irq(&mut self, from: u64) {
+    /// if they still will after master cycle `from`; `matched`: whether they matched VTIME
+    /// alone ([`SysBus::matches_vtime`]) before a change of the timer's settings at `from`.
+    fn schedule_irq(&mut self, from: u64, matched: bool) {
         let io = &self.io;
         let h = io.htime_cycles();
         let at = match io.irq_mode() {
@@ -736,13 +737,19 @@ impl SysBus {
             3 if self.v == io.vtime && h < self.line_cycles => self.line_start + h,
             _ => u64::MAX,
         };
-        // A match already past in this line does not count again; a timer set in a line at
-        // VTIME matches as it is set.
+        // A match already past in this line does not count again. VTIME alone matches through
+        // the whole line, and the IRQ comes as it starts to: a timer set in a line at VTIME
+        // matches as it is set, unless it matched already.
         self.irq_match = match io.irq_mode() {
-            2 if at != u64::MAX => at.max(from),
+            2 if at != u64::MAX && !matched => at.max(from),
             _ if at >= from => at,
             _ => u64::MAX,
         };
+    }
+
+    /// Whether the timer, set to VTIME alone, matches: through the whole line at VTIME.
+    fn matches_vtime(&self) -> bool {
+        self.io.irq_mode() == 2 && self.v == self.io.vtime
     }
 
     fn next_line(&mut self) {
@@ -775,7 +782,7 @@ impl SysBus {
         }
         self.line_cycles = self.timing.line_cycles(self.v, self.interlace, self.field);
         self.refresh = self.line_start + REFRESH_AT;
-        self.schedule_irq(self.line_start);
+        self.schedule_irq(self.line_start, false);
     }
 
     pub(crate) fn update_next_event(&mut self) {
@@ -1624,7 +1631,7 @@ impl SysBus {
                 }
                 0x4200 => {
                     let was = self.io.nmi_enabled();
-                    self.io.nmitimen = value;
+                    self.set_timer(|io| io.nmitimen = value);
                     // Enabling NMI in vblank, with the flag still set, requests one.
                     if !was && self.io.nmi_enabled() && self.io.nmi_flag {
                         self.io.nmi_pending = true;
@@ -1632,7 +1639,6 @@ impl SysBus {
                     if self.io.irq_mode() == 0 {
                         self.io.irq_flag = false;
                     }
-                    self.reschedule_irq();
                 }
                 0x4201 => {
                     // The I/O port's bit 7 is the PPU's latch input: going low latches.
@@ -1646,22 +1652,10 @@ impl SysBus {
                 0x4204 => self.io.wrdiva = (self.io.wrdiva & 0xFF00) | u16::from(value),
                 0x4205 => self.io.wrdiva = (self.io.wrdiva & 0x00FF) | u16::from(value) << 8,
                 0x4206 => self.io.start_divide(value),
-                0x4207 => {
-                    self.io.htime = (self.io.htime & 0x100) | u16::from(value);
-                    self.reschedule_irq();
-                }
-                0x4208 => {
-                    self.io.htime = (self.io.htime & 0xFF) | u16::from(value & 1) << 8;
-                    self.reschedule_irq();
-                }
-                0x4209 => {
-                    self.io.vtime = (self.io.vtime & 0x100) | u16::from(value);
-                    self.reschedule_irq();
-                }
-                0x420A => {
-                    self.io.vtime = (self.io.vtime & 0xFF) | u16::from(value & 1) << 8;
-                    self.reschedule_irq();
-                }
+                0x4207 => self.set_timer(|io| io.htime = (io.htime & 0x100) | u16::from(value)),
+                0x4208 => self.set_timer(|io| io.htime = (io.htime & 0xFF) | u16::from(value & 1) << 8),
+                0x4209 => self.set_timer(|io| io.vtime = (io.vtime & 0x100) | u16::from(value)),
+                0x420A => self.set_timer(|io| io.vtime = (io.vtime & 0xFF) | u16::from(value & 1) << 8),
                 0x420D => self.memsel = value & 1 != 0,
                 0x2200..=0x23FF | 0x3000..=0x37FF if self.sa1.is_some() => self.sa1_write(addr, value),
                 0x3000..=0x34FF if self.gsu.is_some() => self.gsu_write(addr, value),
@@ -2373,8 +2367,11 @@ impl SysBus {
     }
 
     /// The timer's registers changed: when its IRQ comes in this line.
-    fn reschedule_irq(&mut self) {
-        self.schedule_irq(self.clock);
+    /// Changes the timer's settings with `set`, at the current master cycle.
+    fn set_timer(&mut self, set: impl FnOnce(&mut CpuIo)) {
+        let matched = self.matches_vtime();
+        set(&mut self.io);
+        self.schedule_irq(self.clock, matched);
         self.update_next_event();
     }
 
@@ -3008,6 +3005,37 @@ mod tests {
         idle_until(&mut bus, |b| b.io.irq_flag);
         assert_eq!(bus.v, 200);
         assert!(bus.hcycle() < IRQ_DELAY + 6);
+    }
+
+    #[test]
+    fn vtime_alone_interrupts_as_its_match_starts() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        bus.write(0x4209, 20);
+        bus.write(0x4200, 0x20);
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        assert_eq!(bus.v, 20);
+        bus.read(0x4211);
+        // Later in the line: the same VTIME again, HTIME, or the same mode again, leaves the
+        // match as it was.
+        idle_until(&mut bus, |b| b.hcycle() > 400);
+        bus.write(0x4209, 20);
+        bus.write(0x420A, 0);
+        bus.write(0x4207, 7);
+        bus.write(0x4200, 0x21);
+        for _ in 0..20 {
+            bus.idle();
+        }
+        assert!(!bus.io.irq_flag, "matched already");
+        // Turned off and on again, or set to the line from another, the timer matches anew.
+        bus.write(0x4200, 0);
+        bus.write(0x4200, 0x20);
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        assert_eq!(bus.v, 20);
+        bus.read(0x4211);
+        bus.write(0x4209, 21);
+        bus.write(0x4209, 20);
+        idle_until(&mut bus, |b| b.io.irq_flag);
+        assert_eq!(bus.v, 20);
     }
 
     #[test]
