@@ -44,8 +44,10 @@ pub const HDMA_AT: u64 = 1104;
 /// Master cycle of a line at which the PPU draws its first dot, and the next every 4 cycles
 /// (fullsnes, "SNES Timings": H=22-277 draw picture).
 pub const DRAW_AT: u64 = 88;
-/// Master cycles that a DMA or HDMA run takes before its channels, and each channel more.
+/// Master cycles that a DMA or HDMA run takes before its channels, and each channel more:
+/// general DMA, HDMA's table loads at the start of a frame, its transfers of a line.
 pub const DMA_OVERHEAD: u64 = 8;
+pub const HDMA_INIT_OVERHEAD: u64 = 8;
 pub const HDMA_OVERHEAD: u64 = 10;
 pub const DMA_CHANNEL: u64 = 8;
 /// Master cycles that HDMA takes more in the middle of general DMA than when it stops the
@@ -2262,7 +2264,7 @@ impl SysBus {
         if self.hdma_enable == 0 {
             return;
         }
-        self.tick(HDMA_OVERHEAD);
+        self.tick(HDMA_INIT_OVERHEAD);
         for ch in 0..8 {
             if self.hdma_enable & 1 << ch == 0 {
                 continue;
@@ -3243,13 +3245,13 @@ mod tests {
         let table = [0x01, 0x11, 0x02, 0x22, 0x01, 0x33, 0x00];
         let (load, lines) = hdma_cycles(0x00, &table, 4);
         let (o, ch, byte) = (HDMA_OVERHEAD, DMA_CHANNEL, DMA_BYTE);
-        assert_eq!(load, o + ch);
+        assert_eq!(load, HDMA_INIT_OVERHEAD + ch);
         assert_eq!(lines, [o + ch + byte, o + ch + byte, o + ch, o + ch + byte]);
         // The same lines indirect, up to the end: each count's address follows it.
         let table = [0x01, 0x00, 0x02, 0x02, 0x10, 0x02, 0x01, 0x20, 0x02];
         let (load, lines) = hdma_cycles(0x40, &table, 3);
         let address = 2 * byte;
-        assert_eq!(load, o + ch + address);
+        assert_eq!(load, HDMA_INIT_OVERHEAD + ch + address);
         assert_eq!(lines, [o + ch + byte + address, o + ch + byte, o + ch + address]);
     }
 
