@@ -103,31 +103,36 @@ const LEMON: &[(&str, usize)] = &[
     ("SPC700SBC", 26),
 ];
 
-/// PeterLemon's tests show a page of tests at a time, waiting for a frame to start between
-/// the clearing of one and the next's tests: the PASS of the pages add up as the screen
-/// clears. A failed test shows FAIL until the end.
+/// PeterLemon's tests show a page of tests at a time, clearing it before the next: the PASS
+/// that the pages print add up. The screen is read after every instruction that moves the
+/// VRAM address, as writes of the data port do, rather than at the end of each frame: a page
+/// can come and go within a frame, as one does when the wait for vblank before it, polling
+/// the NMI flag, reads $4210 as the flag is being set, which leaves it set for the next wait.
+/// A failed test shows FAIL until the end.
 #[test]
 fn peterlemon_cputest() {
     let mut failed = Vec::new();
     for &(rom, passes) in LEMON {
         let Some(mut snes) = console(&format!("peterlemon/{rom}.sfc")) else { return };
-        let (mut total, mut page, mut text) = (0, 0, String::new());
-        for _ in 0..3000 {
-            snes.run_frame();
+        let (mut total, mut shown, mut text) = (0, 0, String::new());
+        let mut vram_addr = snes.bus.ppu.vram_addr;
+        while snes.bus.frame < 3000 {
+            snes.step();
+            if snes.bus.ppu.vram_addr == vram_addr {
+                continue;
+            }
+            vram_addr = snes.bus.ppu.vram_addr;
             // The tilemap at word $7C00 (BG1SC $FC).
             text = screen(&snes, 0x7C00).join("\n");
-            // A frame can end as a PASS is being written, the frame before the screen clears.
-            let shown = text.matches("PAS").count();
-            if shown < page {
-                total += page;
-            }
-            page = shown;
-            if text.contains("FAIL") || total + page >= passes {
+            let now = text.matches("PAS").count();
+            total += now.saturating_sub(shown);
+            shown = now;
+            if text.contains("FAIL") || total >= passes {
                 break;
             }
         }
-        if text.contains("FAIL") || total + page != passes {
-            eprintln!("{rom}: {} PASS of {passes}:\n{text}", total + page);
+        if text.contains("FAIL") || total != passes {
+            eprintln!("{rom}: {total} PASS of {passes}:\n{text}");
             failed.push(rom);
         }
     }
