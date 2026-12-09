@@ -35,8 +35,9 @@ pub const XSLOW: u64 = 12;
 pub const REFRESH_AT: u64 = 538;
 /// Master cycles the refresh takes.
 pub const REFRESH_CYCLES: u64 = 40;
-/// Master cycle of line 0 at which the HDMA channels load their tables.
-pub const HDMA_INIT_AT: u64 = 12;
+/// Master cycle of line 0 at which the HDMA channels load their tables, dot 6: it stops the
+/// processor at the start of the first of its cycles from then on ([`SysBus::edge`]).
+pub const HDMA_INIT_AT: u64 = 24;
 /// Master cycle of a line at which the PPU has drawn it and HDMA comes due for the horizontal
 /// blanking: it stops the processor at the start of the second of its cycles from then on
 /// ([`SysBus::edge`]).
@@ -45,9 +46,8 @@ pub const HDMA_AT: u64 = 1104;
 /// (fullsnes, "SNES Timings": H=22-277 draw picture).
 pub const DRAW_AT: u64 = 88;
 /// Master cycles that a DMA or HDMA run takes before its channels, and each channel more:
-/// general DMA, HDMA's table loads at the start of a frame, its transfers of a line.
+/// general DMA; HDMA, both its table loads at the start of a frame and its transfers of a line.
 pub const DMA_OVERHEAD: u64 = 8;
-pub const HDMA_INIT_OVERHEAD: u64 = 8;
 pub const HDMA_OVERHEAD: u64 = 10;
 pub const DMA_CHANNEL: u64 = 8;
 /// Master cycles that HDMA takes more in the middle of general DMA than when it stops the
@@ -2307,7 +2307,7 @@ impl SysBus {
         if self.hdma_enable == 0 {
             return;
         }
-        self.tick(HDMA_INIT_OVERHEAD);
+        self.tick(HDMA_OVERHEAD);
         let last = Self::hdma_last(self.hdma_enable);
         for ch in 0..8 {
             if self.hdma_enable & 1 << ch == 0 {
@@ -3324,13 +3324,13 @@ mod tests {
         let table = [0x01, 0x11, 0x02, 0x22, 0x01, 0x33, 0x00];
         let (load, lines) = hdma_cycles(0x00, &table, 4);
         let (o, ch, byte) = (HDMA_OVERHEAD, DMA_CHANNEL, DMA_BYTE);
-        assert_eq!(load, HDMA_INIT_OVERHEAD + ch);
+        assert_eq!(load, o + ch);
         assert_eq!(lines, [o + ch + byte, o + ch + byte, o + ch, o + ch + byte]);
         // The same lines indirect, up to the end: each count's address follows it.
         let table = [0x01, 0x00, 0x02, 0x02, 0x10, 0x02, 0x01, 0x20, 0x02];
         let (load, lines) = hdma_cycles(0x40, &table, 3);
         let address = 2 * byte;
-        assert_eq!(load, HDMA_INIT_OVERHEAD + ch + address);
+        assert_eq!(load, o + ch + address);
         assert_eq!(lines, [o + ch + byte + address, o + ch + byte, o + ch + address]);
     }
 
@@ -3370,7 +3370,7 @@ mod tests {
         // A line, then the end, followed by $AA and $BB.
         let table = [0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB];
         let ((loads, _), (line, after)) = run(&table, 0x03);
-        assert_eq!(loads, HDMA_INIT_OVERHEAD + 2 * (ch + 2 * byte));
+        assert_eq!(loads, o + 2 * (ch + 2 * byte));
         assert_eq!(after, [(0x106, 0xBBAA), (0x105, 0xAA00)]);
         assert_eq!(line, o + 2 * (ch + byte) + 3 * byte);
         let ((_, _), (line, after)) = run(&table, 0x01);
@@ -3380,11 +3380,43 @@ mod tests {
         let table = [0x00, 0xAA, 0xBB];
         let ((loads, after), (line, _)) = run(&table, 0x03);
         assert_eq!(after, [(0x103, 0xBBAA), (0x102, 0xAA00)]);
-        assert_eq!(loads, HDMA_INIT_OVERHEAD + 2 * ch + 3 * byte);
+        assert_eq!(loads, o + 2 * ch + 3 * byte);
         assert_eq!(line, 0, "the tables have ended");
         let ((loads, after), _) = run(&table, 0x01);
         assert_eq!(after[0], (0x102, 0xAA00));
-        assert_eq!(loads, HDMA_INIT_OVERHEAD + ch + byte);
+        assert_eq!(loads, o + ch + byte);
+    }
+
+    /// The HDMA channels load their tables at dot 6 of line 0: the first of the processor's
+    /// cycles that starts from then on waits for the loads, which take the overhead of a line's
+    /// HDMA from a tick of DMA's clock, and goes on at a cycle of its own clock after them.
+    #[test]
+    fn hdma_loads_its_tables_at_dot_6_of_line_0() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // Channel 0, direct, from a table at $70:0100.
+        bus.write(0x70_0100, 0x01);
+        for (reg, v) in [(0x4300, 0x00), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
+            bus.write(reg, v);
+        }
+        idle_until(&mut bus, |b| b.v == 225);
+        bus.write(0x420C, 0x01);
+        idle_until(&mut bus, |b| b.v == 0);
+        // Idle cycles of 6 master cycles, up to the one that waits; dot 6 is master cycle 24.
+        let dot_6 = 24;
+        loop {
+            let (h, clock, stalled) = (bus.hcycle(), bus.clock, bus.stalled);
+            bus.idle();
+            if bus.stalled == stalled {
+                assert!(h < dot_6, "no wait from master cycle {h}");
+                assert_eq!(bus.dma[0].table, 0xFFFF, "not loaded");
+                continue;
+            }
+            assert!((dot_6..dot_6 + FAST).contains(&h), "a wait from master cycle {h}");
+            assert_eq!((bus.dma[0].table, bus.dma[0].line_counter), (0x0101, 0x01), "loaded");
+            let took = to_dma_clock(clock) + HDMA_OVERHEAD + DMA_CHANNEL;
+            assert_eq!(bus.stalled - stalled, took + FAST - took % FAST);
+            break;
+        }
     }
 
     /// The HDMA of a line does the transfers of all its channels before their 8 master cycles
