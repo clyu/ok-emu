@@ -210,6 +210,10 @@ pub struct SysBus {
     /// The master cycle of the S-CPU's last read of the S-SMP's ports (0 after a state is
     /// loaded).
     apu_read: u64,
+    /// The S-SMP's ports as that read found them, and the master cycle of the last read that
+    /// found them otherwise than the read before it (0 after a state is loaded).
+    apu_ports: [u8; 4],
+    apu_changed: u64,
     /// [`SysBus::sa1_quiet_until`] (0 for none) as the SA-1 and what it sees are now, if known:
     /// its catching up finds it, and anything else that may change it (a write of the S-CPU to
     /// the chip, character conversion of type 1, a debugger, a reset, a state loaded) forgets
@@ -322,6 +326,8 @@ impl SysBus {
             sa1_sync: if sa1.is_some() { sa1::SYNC_PERIOD } else { u64::MAX },
             sa1_caught_up: 0,
             apu_read: 0,
+            apu_ports: [0; 4],
+            apu_changed: 0,
             sa1_quiet: None,
             sa1,
             sa1_trace: None,
@@ -391,6 +397,8 @@ impl SysBus {
             sa1_caught_up: _,
             sa1_quiet: _,
             apu_read: _,
+            apu_ports: _,
+            apu_changed: _,
             // As are the µPD77C25's ([`SysBus::upd77c25_state`]), the SPC7110's
             // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]) and the GSU's
             // ([`SysBus::gsu_state`]).
@@ -507,6 +515,7 @@ impl SysBus {
         (self.dma_wait, self.hdma_wait) = (dma_wait, hdma_wait);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
         (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.apu_read) = (0, None, 0, 0);
+        (self.apu_ports, self.apu_changed) = ([0; 4], 0);
         (self.gsu_from, self.gsu_backed, self.gsu_reads, self.stalled) = (0, false, [[0; 2]; 2], 0);
         [
             self.refresh,
@@ -1017,6 +1026,12 @@ impl SysBus {
             _ => self.sa1.is_some().then_some(self.sa1_caught_up),
         };
         let read_at = caught_up.filter(|&at| at > from).map(|at| at - from);
+        // An iteration of a loop of the S-SMP's ports whose reads may not all have found them
+        // as they are now: the S-SMP, catching up at one, may have written one that a read
+        // before read (Doom: the port that a 16-bit read reads first).
+        if ahead == Some(Ahead::Apu) && self.apu_changed > from {
+            return 0;
+        }
         let (mut ticks, mut cycles, mut quiet) = (None, None, None);
         let ahead = ahead.filter(|_| read_at.is_some() && steady < self.clock);
         // The S-SMP has run no further than the iteration's read had it, which reads the ports
@@ -2001,6 +2016,10 @@ impl SysBus {
             0x40..=0x7F => {
                 self.sync_apu_for_ports();
                 self.apu_read = self.clock;
+                let ports = self.apu.mem.to_cpu;
+                if ports != self.apu_ports {
+                    (self.apu_ports, self.apu_changed) = (ports, self.clock);
+                }
                 self.apu.cpu_read(usize::from(b & 3))
             }
             0x80 => {

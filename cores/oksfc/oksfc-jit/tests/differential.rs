@@ -724,6 +724,62 @@ fn polling_loops_run_alike_on_both_engines() {
     assert!(jit.stats().skipped > 0);
 }
 
+/// A program that waits from power-on for the S-SMP's IPL to write $AA to port 0, with 16-bit
+/// reads of ports 0 and 1 (port 1 is still 0 then: the IPL writes $BB to it next), and stops.
+/// `nops` NOPs and `bits` BITs of $2100 before the loop move its reads among the S-SMP's
+/// cycles.
+fn handshake_program(nops: usize, bits: usize) -> Cartridge {
+    let mut c = Code(Vec::new());
+    // Native mode, 16-bit A.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x20]);
+    for _ in 0..nops {
+        c.op(&[0xEA]);
+    }
+    for _ in 0..bits {
+        c.op(&[0x2C, 0x00, 0x21]);
+    }
+    c.op(&[0xA9, 0xAA, 0x00]);
+    c.poll(&[&[0xCD, 0x40, 0x21]], 0xD0);
+    c.op(&[0xDB]);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT HANDSHAKE  ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// An iteration of a polling loop of the S-SMP's ports may read one before the S-SMP, catching
+/// up at a later read of the iteration, writes it: the iterations after it read it written, and
+/// the JIT goes past none that would not.
+#[test]
+fn polling_loops_of_the_ports_see_a_write_between_their_reads() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let mut skipped = 0;
+    // A NOP takes 14 master cycles, a BIT 36, and the S-SMP's cycle about 21: these put the
+    // loop's reads at every master cycle of it.
+    for nops in 0..3 {
+        for bits in 0..7 {
+            let cart = handshake_program(nops, bits);
+            let mut interp = Snes::new(&cart, None).unwrap();
+            let mut jitted = Snes::new(&cart, None).unwrap();
+            let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+            if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+                panic!("{nops} NOPs and {bits} BITs: {detail}");
+            }
+            assert!(interp.cpu.stopped, "{nops} NOPs and {bits} BITs: the IPL wrote $AA in the first frame");
+            skipped += jit.stats().skipped;
+        }
+    }
+    assert!(skipped > 0);
+}
+
 /// A program that waits most of each frame in polling loops of $4210 and $4211 that the JIT
 /// goes past through the events of many lines: the NMI flag, set as vblank starts (NMI
 /// disabled), and the timer's flag, set at line 100 (I set); while HDMA runs in the first 32
