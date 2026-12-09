@@ -274,6 +274,10 @@ mod tests {
         fn interrupt(&mut self) -> Option<crate::cpu::Interrupt> {
             None
         }
+
+        fn peek_interrupt(&self) -> Option<crate::cpu::Interrupt> {
+            None
+        }
     }
 
     #[test]

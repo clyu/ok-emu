@@ -3,7 +3,9 @@
 //!
 //! Only cycles that put a valid address on the bus (VDA or VPA, W65C816S datasheet) are
 //! reads or writes; the others are [`Bus::idle`], which the S-CPU makes 6 master cycles long
-//! without a memory access. The order of the cycles, their addresses and the wrapping of
+//! without a memory access. The second cycle of an instruction of one byte and two cycles
+//! is one too, but before an interrupt, which has it read the byte after the opcode
+//! ([`Bus::peek_interrupt`]). The order of the cycles, their addresses and the wrapping of
 //! direct page and stack addresses in emulation mode follow the datasheet's table of
 //! instruction operation, as the SingleStepTests 65816 vectors (tests/single_step.rs) show
 //! them cycle by cycle.
@@ -65,6 +67,10 @@ pub trait Bus {
     /// processor polls at the end of each instruction: an NMI (which this takes, as the
     /// processor takes it), else the IRQ line's level. The processor masks an IRQ itself.
     fn interrupt(&mut self) -> Option<Interrupt>;
+    /// The interrupt that the poll at the start of a cycle starting now would find requested,
+    /// without taking it: what [`Bus::interrupt`] gives after that cycle, unless the cycle
+    /// changes the requests.
+    fn peek_interrupt(&self) -> Option<Interrupt>;
 }
 
 /// The registers and the state of the processor.

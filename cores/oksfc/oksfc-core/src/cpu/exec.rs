@@ -176,11 +176,11 @@ impl Cpu {
             0xBB => self.implied(bus, |c| c.set_x(c.y), |c| (c.x, !c.x8())),
             0xBA => self.implied(bus, |c| c.set_x(c.s), |c| (c.x, !c.x8())),
             0x9A => {
-                bus.idle();
+                self.last_of_two(bus);
                 self.s = if self.e { 0x0100 | (self.x & 0xFF) } else { self.x };
             }
             0x1B => {
-                bus.idle();
+                self.last_of_two(bus);
                 self.s = if self.e { 0x0100 | (self.a & 0xFF) } else { self.a };
             }
             0x3B => self.implied(bus, |c| c.a = c.s, |c| (c.a, true)),
@@ -193,7 +193,7 @@ impl Cpu {
                 self.nz8(self.a as u8);
             }
             0xFB => {
-                bus.idle();
+                self.last_of_two(bus);
                 let carry = self.flag(C);
                 self.set_flag(C, self.e);
                 self.e = carry;
@@ -448,7 +448,7 @@ impl Cpu {
             }
 
             // ---------------------------------------------------------- the rest
-            0xEA => bus.idle(),
+            0xEA => self.last_of_two(bus),
             // WDM: a two-byte no-op that reads its second byte as an operand, in a cycle as
             // long as the read (in slow memory, 2 master cycles more than NOP's second).
             0x42 => {
@@ -591,7 +591,7 @@ impl Cpu {
 
     /// A shift, rotate, increment or decrement of the accumulator.
     fn accumulator(&mut self, bus: &mut impl Bus, f: fn(&mut Self, u16, bool) -> u16) {
-        bus.idle();
+        self.last_of_two(bus);
         let wide = !self.m8();
         let v = f(self, self.a & mask(wide), wide);
         self.set_a(v);
@@ -600,15 +600,33 @@ impl Cpu {
     /// A two-cycle instruction that changes a register, then sets N and Z of the value that
     /// `result` gives, as wide as it says.
     fn implied(&mut self, bus: &mut impl Bus, f: fn(&mut Self), result: fn(&Self) -> (u16, bool)) {
-        bus.idle();
+        self.last_of_two(bus);
         f(self);
         let (v, wide) = result(self);
         self.nz(v, wide);
     }
 
     fn flag_op(&mut self, bus: &mut impl Bus, flag: u8, on: bool) {
-        bus.idle();
+        self.last_of_two(bus);
         self.set_flag(flag, on);
+    }
+
+    /// The second and last cycle of an instruction of one byte and two cycles (the implied
+    /// ones, and those of the accumulator): an internal cycle, unless the poll at its start
+    /// finds an interrupt that the processor takes after the instruction, with I as it is
+    /// before the cycle (CLI and SEI change it after the poll). Then the processor reads the
+    /// byte after the opcode, which the interrupt's first cycle reads again: a 65816 with an
+    /// IRQ asserted during TXY's opcode fetch puts a valid address on the bus in TXY's second
+    /// cycle, and the S-CPU gives the read the time of its address and the read's effects
+    /// (CLC run from $217F, where the S-SMP's port reads $18, before an IRQ reads WMDATA at
+    /// $2180 twice: test 5 of jonasquinn's test_irqb). XBA, of two internal cycles, keeps
+    /// them both.
+    fn last_of_two(&mut self, bus: &mut impl Bus) {
+        if bus.peek_interrupt().and_then(|i| Self::takes(i, self.flag(I))).is_some() {
+            bus.read(self.pc24());
+        } else {
+            bus.idle();
+        }
     }
 
     fn push_reg(&mut self, bus: &mut impl Bus, v: u16, wide: bool) {
@@ -855,4 +873,75 @@ fn alu_mode(op: u8) -> Option<Mode> {
         0x1F => Mode::LongX,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Bus, Cpu, Interrupt};
+    use super::I;
+
+    /// Memory of a byte everywhere, with `requested` up from cycle `from` on (0 the first),
+    /// noting the cycles as the processor makes them: the address of each read, none for the
+    /// others.
+    struct Requesting {
+        byte: u8,
+        requested: Interrupt,
+        from: usize,
+        cycles: Vec<Option<u32>>,
+    }
+
+    impl Bus for Requesting {
+        fn read(&mut self, addr: u32) -> u8 {
+            self.cycles.push(Some(addr));
+            self.byte
+        }
+
+        fn write(&mut self, _: u32, _: u8) {
+            self.cycles.push(None);
+        }
+
+        fn idle(&mut self) {
+            self.cycles.push(None);
+        }
+
+        fn interrupt(&mut self) -> Option<Interrupt> {
+            (self.cycles.len() > self.from).then_some(self.requested)
+        }
+
+        fn peek_interrupt(&self) -> Option<Interrupt> {
+            (self.cycles.len() >= self.from).then_some(self.requested)
+        }
+    }
+
+    /// The instructions of a byte and two cycles: the implied ones (CLC to XCE) and those of
+    /// the accumulator.
+    const ONE_BYTE: [u8; 31] = [
+        0x18, 0x38, 0x58, 0x78, 0xB8, 0xD8, 0xF8, 0xCA, 0x88, 0xE8, 0xC8, 0xEA, 0xAA, 0xA8, 0x5B, 0x1B, 0x7B, 0x3B,
+        0xBA, 0x8A, 0x9A, 0x9B, 0x98, 0xBB, 0xFB, 0x0A, 0x2A, 0x4A, 0x6A, 0x1A, 0x3A,
+    ];
+
+    /// The cycles of `op` at $12:8000 with P `p` and `requested` up from cycle `from`, and the
+    /// interrupt to take after it.
+    fn run(op: u8, p: u8, requested: Interrupt, from: usize) -> (Vec<Option<u32>>, Option<Interrupt>) {
+        let mut bus = Requesting { byte: op, requested, from, cycles: Vec::new() };
+        let mut cpu = Cpu { e: false, p, pb: 0x12, pc: 0x8000, ..Cpu::default() };
+        cpu.step(&mut bus);
+        (bus.cycles, cpu.pending)
+    }
+
+    #[test]
+    fn an_interrupt_after_an_instruction_of_a_byte_and_two_cycles_has_it_read_the_next() {
+        use Interrupt::{Irq, Nmi};
+        let read = vec![Some(0x12_8000), Some(0x12_8001)];
+        let internal = vec![Some(0x12_8000), None];
+        for op in ONE_BYTE {
+            assert_eq!(run(op, 0, Irq, 1), (read.clone(), Some(Irq)), "${op:02X}");
+            assert_eq!(run(op, I, Nmi, 1), (read.clone(), Some(Nmi)), "${op:02X}: an NMI with I set");
+            // I as the poll sees it, before CLI clears it and SEI sets it.
+            assert_eq!(run(op, I, Irq, 1), (internal.clone(), None), "${op:02X}: an IRQ with I set");
+            assert_eq!(run(op, 0, Irq, 2), (internal.clone(), None), "${op:02X}: requested after the poll");
+        }
+        let xba = vec![Some(0x12_8000), None, None];
+        assert_eq!(run(0xEB, 0, Irq, 1), (xba.clone(), Some(Irq)), "XBA");
+    }
 }

@@ -85,6 +85,10 @@ impl Bus for TestBus {
     fn interrupt(&mut self) -> Option<Interrupt> {
         None
     }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        None
+    }
 }
 
 /// The text of the tests in a file, cut after its last whole instruction or its `limit`th.

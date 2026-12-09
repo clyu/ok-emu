@@ -1697,6 +1697,13 @@ impl cpu::Bus for Chip<'_> {
         }
         self.r.irq_line().then_some(Interrupt::Irq)
     }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        if self.r.nmi_due {
+            return Some(Interrupt::Nmi);
+        }
+        self.r.irq_line().then_some(Interrupt::Irq)
+    }
 }
 
 /// The SA-1's bus with a debugger's watch, which notes its accesses (a vector's fetch as a
@@ -1739,6 +1746,10 @@ impl cpu::Bus for Watched<'_, '_> {
     fn interrupt(&mut self) -> Option<Interrupt> {
         self.chip.interrupt()
     }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        self.chip.peek_interrupt()
+    }
 }
 
 /// The SA-1's bus while it runs ahead of the S-CPU ([`Sa1::run_ahead`]), which keeps in `undo`
@@ -1775,6 +1786,10 @@ impl cpu::Bus for Ahead<'_, '_> {
 
     fn interrupt(&mut self) -> Option<Interrupt> {
         self.chip.interrupt()
+    }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        self.chip.peek_interrupt()
     }
 }
 
@@ -1826,6 +1841,14 @@ impl cpu::Bus for Reach<'_> {
 
     fn interrupt(&mut self) -> Option<Interrupt> {
         None
+    }
+
+    /// The interrupt requested as the step starts, which the poll in its last cycle finds
+    /// too, unless an event requests it in between. The read that an interrupt makes of an
+    /// instruction's second cycle (of one of a byte and two cycles), left out then, reaches
+    /// the chip only where the opcode's fetch before it does, but at the end of a memory.
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        self.bus.peek_interrupt()
     }
 }
 
@@ -2194,6 +2217,10 @@ impl cpu::Bus for Probe<'_, '_> {
         let i = self.chip.interrupt();
         self.rec.pure &= i.is_none();
         i
+    }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        self.chip.peek_interrupt()
     }
 }
 

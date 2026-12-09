@@ -2528,6 +2528,14 @@ impl cpu::Bus for SysBus {
         }
         (self.poll_irq || self.cart_irq).then_some(Interrupt::Irq)
     }
+
+    /// What [`SysBus::poll`] would see.
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        if self.io.nmi_pending {
+            return Some(Interrupt::Nmi);
+        }
+        self.irq_line().then_some(Interrupt::Irq)
+    }
 }
 
 /// Memory outside the arena that [`SysBus::quiet_dma`] reads ([`SysBus::quiet_block`]).
@@ -2731,6 +2739,10 @@ impl cpu::Bus for TickProbe<'_> {
     fn interrupt(&mut self) -> Option<Interrupt> {
         None
     }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        None
+    }
 }
 
 /// The bus of [`SysBus::hblank_poll`]: [`TickProbe`]'s, but that reads of $4212 read the
@@ -2768,6 +2780,10 @@ impl cpu::Bus for HblankProbe<'_> {
 
     fn interrupt(&mut self) -> Option<Interrupt> {
         self.probe.interrupt()
+    }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        self.probe.peek_interrupt()
     }
 }
 
@@ -3154,6 +3170,34 @@ mod tests {
         idle_until(&mut bus, |b| b.io.irq_flag);
         assert_eq!(bus.v, 200);
         assert!((line - 404..line - 404 + 6).contains(&bus.hcycle()), "{}", bus.hcycle());
+    }
+
+    /// CLC fetched from $217F, a port of the S-SMP that reads $18, as the IRQ line goes
+    /// active: CLC's second cycle reads WMDATA after it, which the IRQ's first cycle reads
+    /// again. Run from WRAM, the read takes WRAM's time. With the line active after that
+    /// cycle's start, it is an internal one.
+    #[test]
+    fn an_irq_after_an_instruction_of_a_byte_and_two_cycles_has_it_read_the_next() {
+        let line = 404 + IRQ_DELAY + IRQ_LINE_DELAY;
+        for (pc, fetch, next) in [(0x217F, FAST, FAST), (0x0100, SLOW, SLOW)] {
+            for irq in [true, false] {
+                let mut bus = at_htime(line - fetch - if irq { 0 } else { 2 });
+                bus.apu.mem.to_cpu[3] = 0x18;
+                bus.arena.region_mut(Region::Wram)[0x0100] = 0x18;
+                let mut cpu = cpu::Cpu { e: false, p: 0, pc, ..cpu::Cpu::default() };
+                let start = bus.clock;
+                cpu.step(&mut bus);
+                let at = format!("CLC at ${pc:04X} with the IRQ {}", if irq { "in time" } else { "late" });
+                assert_eq!(bus.clock - start, fetch + if irq { next } else { FAST }, "{at}");
+                assert_eq!(cpu.pending, irq.then_some(Interrupt::Irq), "{at}");
+                assert_eq!(bus.wram_port, u32::from(irq && pc == 0x217F), "{at}");
+                if irq {
+                    cpu.step(&mut bus);
+                    assert_eq!(cpu.pc, 0xEFEE, "{at}: in the handler");
+                    assert_eq!(bus.wram_port, u32::from(pc == 0x217F) * 2, "{at}");
+                }
+            }
+        }
     }
 
     #[test]
