@@ -17,7 +17,7 @@ use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::gsu::{Gsu, GsuEngine};
-use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT};
+use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, NMI_AT, NMI_DELAY};
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
@@ -244,6 +244,8 @@ pub struct SysBus {
     /// the IRQ that follows, the automatic controller read's start and end, the SA-1's and the
     /// GSU's catching up.
     refresh: u64,
+    /// With the NMI flag clear, its setting as vblank starts; with it set, the NMI line going
+    /// active ([`NMI_DELAY`]), which a clearing of the flag calls off.
     nmi_set: u64,
     nmi_clear: u64,
     hdma_init: u64,
@@ -521,6 +523,9 @@ impl SysBus {
 
     /// The reset button: the S-CPU's registers go back to their state at power-on.
     pub fn reset(&mut self) {
+        if self.io.nmi_flag {
+            self.nmi_set = u64::MAX;
+        }
         self.io.reset();
         self.memsel = false;
         self.dma_pending = 0;
@@ -641,15 +646,23 @@ impl SysBus {
                 self.stalled += REFRESH_CYCLES;
             }
             if self.clock >= self.nmi_set {
-                self.nmi_set = u64::MAX;
-                self.io.nmi_flag = true;
-                if self.io.nmi_enabled() {
-                    self.io.nmi_pending = true;
+                // The flag is set, and the event stays for the NMI line, whose master cycle
+                // may have come too.
+                if !self.io.nmi_flag {
+                    self.io.nmi_flag = true;
+                    self.nmi_set += NMI_DELAY;
+                }
+                if self.clock >= self.nmi_set {
+                    self.nmi_set = u64::MAX;
+                    if self.io.nmi_enabled() {
+                        self.io.nmi_pending = true;
+                    }
                 }
             }
             if self.clock >= self.nmi_clear {
                 self.nmi_clear = u64::MAX;
                 self.io.nmi_flag = false;
+                self.nmi_set = u64::MAX;
             }
             if self.clock >= self.hdma_init {
                 self.hdma_init = u64::MAX;
@@ -1554,7 +1567,11 @@ impl SysBus {
                 0x4017 => (self.mdr & 0xE0) | 0x1C | self.io.shift_out(1, self.pads),
                 0x4210 => {
                     let v = (self.mdr & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION;
-                    self.io.nmi_flag = false;
+                    // Not while the NMI line is to go active: with the flag set, the NMI's
+                    // event to come is that.
+                    if self.nmi_set == u64::MAX {
+                        self.io.nmi_flag = false;
+                    }
                     v
                 }
                 0x4211 => {
@@ -1635,12 +1652,12 @@ impl SysBus {
                     self.io.strobe = strobe;
                 }
                 0x4200 => {
-                    let was = self.io.nmi_enabled();
-                    self.set_timer(|io| io.nmitimen = value);
-                    // Enabling NMI in vblank, with the flag still set, requests one.
-                    if !was && self.io.nmi_enabled() && self.io.nmi_flag {
-                        self.io.nmi_pending = true;
+                    // Enabling NMI in vblank, with the flag still set, requests one as the
+                    // setting of the flag does, unless the line is to go active already.
+                    if value & 0x80 != 0 && !self.io.nmi_enabled() && self.io.nmi_flag && self.nmi_set == u64::MAX {
+                        self.nmi_set = self.clock + NMI_DELAY;
                     }
+                    self.set_timer(|io| io.nmitimen = value);
                     if self.io.irq_mode() == 0 {
                         self.io.irq_flag = false;
                     }
@@ -2963,28 +2980,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vblank_sets_the_nmi_flag_and_requests_an_nmi_if_enabled() {
+    /// A console with NMI enabled at master cycle `h` of the first vblank line (of the line
+    /// before if negative).
+    fn at_vblank(h: i64) -> SysBus {
         let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
         bus.write(0x4200, 0x80);
-        idle_until(&mut bus, |b| b.v == 225);
-        assert!(bus.hcycle() < NMI_AT + 6);
-        idle_until(&mut bus, |b| b.io.nmi_flag);
-        assert!((NMI_AT..NMI_AT + 6).contains(&bus.hcycle()));
-        // The processor sees it as of the start of the next cycle.
+        idle_until(&mut bus, |b| b.v == 224 && b.hcycle() > REFRESH_AT);
+        let start = bus.clock + bus.line_cycles - bus.hcycle();
+        bus.tick(start.checked_add_signed(h).unwrap() - bus.clock);
+        assert_eq!(bus.clock as i64 - start as i64, h);
+        bus
+    }
+
+    #[test]
+    fn vblank_sets_the_nmi_flag_and_requests_an_nmi_if_enabled() {
+        let (flag, line) = (NMI_AT as i64, (NMI_AT + NMI_DELAY) as i64);
+        let mut bus = at_vblank(flag - 2);
+        assert!(!bus.io.nmi_flag);
+        bus.tick(2);
+        assert!(bus.io.nmi_flag);
+        // The NMI line goes active later: a cycle that starts before polls no NMI.
+        bus.tick(NMI_DELAY - 2);
+        bus.idle();
         assert_eq!(bus.interrupt(), None);
         bus.idle();
         assert_eq!(bus.interrupt(), Some(Interrupt::Nmi));
         assert_eq!(bus.interrupt(), None, "taken");
-        assert_eq!(bus.read(0x4210) & 0x8F, 0x80 | CPU_VERSION);
-        assert_eq!(bus.read(0x4210) & 0x80, 0, "reading clears it");
-        // Enabling NMI while the flag is set requests one.
-        bus.write(0x4200, 0);
-        idle_until(&mut bus, |b| b.v == 0);
-        idle_until(&mut bus, |b| b.v == 225 && b.io.nmi_flag);
-        bus.write(0x4200, 0x80);
+        let mut bus = at_vblank(line);
         bus.idle();
         assert_eq!(bus.interrupt(), Some(Interrupt::Nmi));
+        assert_eq!(bus.read(0x4210) & 0x8F, 0x80 | CPU_VERSION);
+        assert_eq!(bus.read(0x4210) & 0x80, 0, "reading clears it");
+        // A read in between does not clear it (a fast read is 2 master cycles into its cycle).
+        for (read, cleared) in [(flag, false), (line - 2, false), (line, true)] {
+            let mut bus = at_vblank(read - 2);
+            assert_eq!(bus.read(0x4210) & 0x80, 0x80, "read at {read}");
+            assert_eq!(bus.read(0x4210) & 0x80, if cleared { 0 } else { 0x80 }, "after a read at {read}");
+        }
+        // Disabling NMI keeps it from coming up to the line's master cycle (a write is at the
+        // end of its cycle).
+        for (write, nmi) in [(line - 2, None), (line, Some(Interrupt::Nmi))] {
+            let mut bus = at_vblank(write - 6);
+            bus.write(0x4200, 0);
+            bus.idle();
+            assert_eq!(bus.interrupt(), nmi, "write at {write}");
+        }
+        // Enabling it in between requests none sooner than the line.
+        let mut bus = at_vblank(line - 2 - 12);
+        bus.write(0x4200, 0);
+        bus.write(0x4200, 0x80);
+        assert!(bus.io.nmi_flag);
+        bus.idle();
+        assert_eq!(bus.interrupt(), None);
+        bus.idle();
+        assert_eq!(bus.interrupt(), Some(Interrupt::Nmi));
+        // Enabling it later, while the flag is set, requests one as late after.
+        let mut bus = at_vblank(-6);
+        bus.write(0x4200, 0);
+        bus.idle();
+        assert!(bus.io.nmi_flag);
+        bus.write(0x4200, 0x80);
+        bus.idle();
+        assert_eq!(bus.interrupt(), None);
+        bus.idle();
+        assert_eq!(bus.interrupt(), Some(Interrupt::Nmi));
+        // Not once the flag is read.
+        let mut bus = at_vblank(-6);
+        bus.write(0x4200, 0);
+        bus.idle();
+        bus.read(0x4210);
+        bus.write(0x4200, 0x80);
+        idle_until(&mut bus, |b| b.v == 230);
+        assert_eq!(bus.interrupt(), None);
     }
 
     #[test]

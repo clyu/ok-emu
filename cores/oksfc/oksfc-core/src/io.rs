@@ -34,6 +34,11 @@ pub const AUTO_JOYPAD_AT: u64 = 256;
 pub const IRQ_DELAY: u64 = 10;
 /// Master cycles into the first vblank line at which the NMI flag is set.
 pub const NMI_AT: u64 = 2;
+/// Master cycles from the setting of the NMI flag as vblank starts, or from the enabling of
+/// NMI while the flag is set, to the NMI line going active if NMI is enabled then: a cycle
+/// that starts before polls no NMI. A read of $4210 meanwhile reads the flag set and leaves
+/// it so.
+pub const NMI_DELAY: u64 = 4;
 /// CPU cycles of a multiplication's steps, one per bit of WRMPYA.
 const MUL_STEPS: u8 = 8;
 /// CPU cycles of a division's steps, one per bit of the quotient.
