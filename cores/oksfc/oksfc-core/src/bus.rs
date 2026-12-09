@@ -48,6 +48,9 @@ pub const DRAW_AT: u64 = 88;
 pub const DMA_OVERHEAD: u64 = 8;
 pub const HDMA_OVERHEAD: u64 = 10;
 pub const DMA_CHANNEL: u64 = 8;
+/// Master cycles that HDMA takes more in the middle of general DMA than when it stops the
+/// processor.
+pub const HDMA_IN_DMA: u64 = 8;
 /// DMA's clock ticks every 8 master cycles, at those (counted from power-on) that leave this
 /// remainder: DMA and HDMA start at a tick.
 pub const DMA_CLOCK_PHASE: u64 = 6;
@@ -2030,8 +2033,8 @@ impl SysBus {
         let mut unpacking = self.sdd1_unpacking(ch);
         let mut index = 0;
         loop {
-            if self.hdma_init_due || self.hdma_line_due {
-                self.run_hdma();
+            if (self.hdma_init_due || self.hdma_line_due) && self.run_hdma() {
+                self.tick(HDMA_IN_DMA);
             }
             if unpacking.is_none() {
                 let moved = self.quiet_dma(ch, index);
@@ -2198,17 +2201,22 @@ impl SysBus {
         v
     }
 
-    /// HDMA's table loads at the start of a frame and its transfers of a line, if due.
-    fn run_hdma(&mut self) {
+    /// HDMA's table loads at the start of a frame and its transfers of a line, if due: whether
+    /// a channel did any.
+    fn run_hdma(&mut self) -> bool {
+        let mut ran = false;
         if self.hdma_init_due {
             self.hdma_init_due = false;
+            ran = self.hdma_enable != 0;
             self.hdma_init();
         }
         if self.hdma_line_due {
             // Due in the middle of general DMA, it does not wait for the processor's cycle.
             (self.hdma_line_due, self.hdma_wait) = (false, false);
+            ran |= self.hdma_active() != 0;
             self.hdma_line();
         }
+        ran
     }
 
     /// Read a byte of an HDMA table or indirect data.
@@ -3309,6 +3317,40 @@ mod tests {
             assert!(!b.hdma_line_due && b.clock - before > FAST, "the HDMA stops the second");
         }
         assert_eq!((bus.clock, bus.wram_port), (other.clock, other.wram_port));
+    }
+
+    /// HDMA that comes in the middle of general DMA takes 8 master cycles more than it does
+    /// when it stops the processor.
+    #[test]
+    fn hdma_in_the_middle_of_general_dma_takes_8_master_cycles_more() {
+        let took = |hdma: bool| {
+            let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+            // Channel 0's HDMA writes a byte to the WRAM port; channel 2's DMA 16 bytes of ROM.
+            for (i, &v) in [0x81, 0x11, 0x81, 0x22, 0x00].iter().enumerate() {
+                bus.write(0x70_0100 + i as u32, v);
+            }
+            for (reg, v) in [(0x4300, 0x00), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
+                bus.write(reg, v);
+            }
+            for (reg, v) in [(0x4320, 0x00), (0x4321, 0x80), (0x4322, 0x00), (0x4323, 0x80), (0x4324, 0x01)] {
+                bus.write(reg, v);
+            }
+            bus.write(0x4325, 16);
+            bus.write(0x4326, 0);
+            wram_port(&mut bus, 0x2000);
+            idle_until(&mut bus, |b| b.v == 100);
+            bus.hdma_enable = 0x01;
+            bus.hdma_init();
+            bus.hdma_line_due = hdma;
+            let line = if hdma { bus.hdma_line_cycles() } else { 0 };
+            let (clock, stalled) = (bus.clock, bus.stalled);
+            bus.run_dma(2);
+            assert!(!bus.hdma_line_due);
+            (bus.clock - clock - (bus.stalled - stalled), line)
+        };
+        let ((with, line), (without, _)) = (took(true), took(false));
+        assert!(line > 0);
+        assert_eq!(with - without, line + HDMA_IN_DMA);
     }
 
     #[test]
