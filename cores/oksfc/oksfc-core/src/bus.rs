@@ -1341,7 +1341,8 @@ impl SysBus {
         }
         let channel = |c: &crate::dma::Channel| {
             let bytes = if c.do_transfer { c.pattern().len() as u64 } else { 0 };
-            let loads = if c.line_counter.wrapping_sub(1) & 0x7F == 0 { 1 + 2 * u64::from(c.indirect()) } else { 0 };
+            // A line count loads in the channel's own cycles, an indirect address in more.
+            let loads = if c.line_counter.wrapping_sub(1) & 0x7F == 0 { 2 * u64::from(c.indirect()) } else { 0 };
             DMA_CHANNEL + (bytes + loads) * DMA_BYTE
         };
         HDMA_OVERHEAD + (0..8).filter(|ch| active & 1 << ch != 0).map(|ch| channel(&self.dma[ch])).sum::<u64>()
@@ -2187,19 +2188,25 @@ impl SysBus {
         }
     }
 
-    /// Read a byte of an HDMA table or indirect data, 8 master cycles.
-    fn hdma_fetch(&mut self, addr: u32) -> u8 {
-        self.tick(DMA_BYTE);
+    /// Read a byte of an HDMA table or indirect data.
+    fn hdma_read(&mut self, addr: u32) -> u8 {
         let v = if a_bus_reachable(addr) { self.read_access(addr) } else { self.mdr };
         self.mdr = v;
         v
     }
 
-    /// Load channel `ch`'s next line count and, for indirect HDMA, its data address; a count
-    /// of 0 ends its table for the frame.
+    /// [`SysBus::hdma_read`] in 8 master cycles of its own.
+    fn hdma_fetch(&mut self, addr: u32) -> u8 {
+        self.tick(DMA_BYTE);
+        self.hdma_read(addr)
+    }
+
+    /// Load channel `ch`'s next line count, in none of the master cycles but the channel's own
+    /// 8, and for indirect HDMA its data address, in 8 more a byte; a count of 0 ends its table
+    /// for the frame.
     fn hdma_load(&mut self, ch: usize) {
         let c = self.dma[ch];
-        let count = self.hdma_fetch(u32::from(c.a_bank) << 16 | u32::from(c.table));
+        let count = self.hdma_read(u32::from(c.a_bank) << 16 | u32::from(c.table));
         let c = &mut self.dma[ch];
         c.table = c.table.wrapping_add(1);
         c.line_counter = count;
@@ -3156,6 +3163,51 @@ mod tests {
         let untouched = crate::arena::WRAM_POWER_ON;
         assert_eq!(&wram[0x2000..0x2006], [0x11, 0x21, 0x22, 0x23, untouched, untouched]);
         assert_eq!(bus.wram_port, 0x2004);
+    }
+
+    /// Master cycles that channel 0's HDMA takes to load its table, with `params` ($4300) from
+    /// `table` at $70:0100, then each of `lines` lines.
+    fn hdma_cycles(params: u8, table: &[u8], lines: usize) -> (u64, Vec<u64>) {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        for (i, &v) in table.iter().enumerate() {
+            bus.write(0x70_0100 + i as u32, v);
+        }
+        for (reg, v) in [(0x4300, params), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
+            bus.write(reg, v);
+        }
+        bus.write(0x4307, 0x70);
+        wram_port(&mut bus, 0x2000);
+        // At the start of a line, its events far off.
+        idle_until(&mut bus, |b| b.v == 100);
+        bus.hdma_enable = 0x01;
+        let took = |bus: &mut SysBus, run: fn(&mut SysBus)| {
+            let (clock, stalled) = (bus.clock, bus.stalled);
+            run(bus);
+            assert_eq!(stalled, bus.stalled, "nothing else came in between");
+            bus.clock - clock
+        };
+        let init = took(&mut bus, SysBus::hdma_init);
+        let lines = (0..lines).map(|_| took(&mut bus, SysBus::hdma_line)).collect();
+        (init, lines)
+    }
+
+    /// A channel loads a line count in the 8 master cycles that it takes anyway, a transfer and
+    /// an indirect address in 8 more a byte.
+    #[test]
+    fn hdma_loads_a_line_count_in_its_channel_s_cycles() {
+        // A byte on line 0, then 2 lines with a byte on the first, then 1 with a byte, then the
+        // end: a count loads after lines 0, 2 and 3.
+        let table = [0x01, 0x11, 0x02, 0x22, 0x01, 0x33, 0x00];
+        let (load, lines) = hdma_cycles(0x00, &table, 4);
+        let (o, ch, byte) = (HDMA_OVERHEAD, DMA_CHANNEL, DMA_BYTE);
+        assert_eq!(load, o + ch);
+        assert_eq!(lines, [o + ch + byte, o + ch + byte, o + ch, o + ch + byte]);
+        // The same lines indirect, up to the end: each count's address follows it.
+        let table = [0x01, 0x00, 0x02, 0x02, 0x10, 0x02, 0x01, 0x20, 0x02];
+        let (load, lines) = hdma_cycles(0x40, &table, 3);
+        let address = 2 * byte;
+        assert_eq!(load, o + ch + address);
+        assert_eq!(lines, [o + ch + byte + address, o + ch + byte, o + ch + address]);
     }
 
     #[test]
