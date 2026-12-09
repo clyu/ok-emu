@@ -2244,6 +2244,9 @@ impl SysBus {
         }
     }
 
+    /// The HDMA of a line: the transfers of the channels that have one on it, then each
+    /// channel's 8 master cycles, in which its line counter counts down and, at the end of its
+    /// entry, the next loads.
     fn hdma_line(&mut self) {
         let active = self.hdma_active();
         if active == 0 {
@@ -2251,9 +2254,9 @@ impl SysBus {
         }
         let (start, stalled, cycles) = (self.clock, self.stalled, self.hdma_line_cycles());
         self.tick(HDMA_OVERHEAD);
-        for ch in (0..8).filter(|ch| active & 1 << ch != 0) {
+        let channels = move || (0..8).filter(move |ch| active & 1 << ch != 0);
+        for ch in channels() {
             self.dma_pending &= !(1 << ch);
-            self.tick(DMA_CHANNEL);
             let c = self.dma[ch];
             if c.do_transfer {
                 for (i, &offset) in c.pattern().iter().enumerate() {
@@ -2273,6 +2276,9 @@ impl SysBus {
                     c.table = c.table.wrapping_add(n);
                 }
             }
+        }
+        for ch in channels() {
+            self.tick(DMA_CHANNEL);
             let c = &mut self.dma[ch];
             c.line_counter = c.line_counter.wrapping_sub(1);
             c.do_transfer = c.line_counter & 0x80 != 0;
@@ -3208,6 +3214,36 @@ mod tests {
         let address = 2 * byte;
         assert_eq!(load, o + ch + address);
         assert_eq!(lines, [o + ch + byte + address, o + ch + byte, o + ch + address]);
+    }
+
+    /// The HDMA of a line does the transfers of all its channels before their 8 master cycles
+    /// each: one that latches the counters by reading $2137 does so after the overhead and the
+    /// transfers of the channels before it.
+    #[test]
+    fn hdma_does_the_transfers_of_a_line_before_the_channels_cycles() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        // Channel 0 writes a byte to the WRAM port on each line, from SRAM; channel 1 reads
+        // $2137 on each line, into SRAM.
+        for (i, &v) in [0x81, 0x11, 0x81, 0x22, 0x00].iter().enumerate() {
+            bus.write(0x70_0100 + i as u32, v);
+        }
+        for (i, &v) in [0x81, 0x00, 0x00].iter().enumerate() {
+            bus.write(0x70_0200 + i as u32, v);
+        }
+        for (reg, v) in [(0x4300, 0x00), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
+            bus.write(reg, v);
+        }
+        for (reg, v) in [(0x4310, 0x80), (0x4311, 0x37), (0x4312, 0x00), (0x4313, 0x02), (0x4314, 0x70)] {
+            bus.write(reg, v);
+        }
+        wram_port(&mut bus, 0x2000);
+        idle_until(&mut bus, |b| b.v == 100);
+        bus.hdma_enable = 0x03;
+        bus.hdma_init();
+        let start = bus.hcycle();
+        bus.hdma_line();
+        let read = start + HDMA_OVERHEAD + DMA_BYTE + DMA_BYTE / 2;
+        assert_eq!(bus.ppu.latched_h, Ppu::dot(read, bus.line_cycles));
     }
 
     #[test]
