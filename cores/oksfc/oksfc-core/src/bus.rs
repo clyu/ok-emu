@@ -731,10 +731,15 @@ impl SysBus {
     fn schedule_irq(&mut self, from: u64, matched: bool) {
         let io = &self.io;
         let h = io.htime_cycles();
+        // The timer's H counter, a dot every 4 master cycles, reaches 340 in most lines, but
+        // neither in the short one nor in the last line of a frame: HTIME 339, which matches
+        // as it does, matches in neither.
+        let last = self.v + 1 == self.timing.lines(self.interlace, self.field);
+        let end = self.line_cycles - if last { 4 } else { 0 };
         let at = match io.irq_mode() {
-            1 if h < self.line_cycles => self.line_start + h,
+            1 if h < end => self.line_start + h,
             2 if self.v == io.vtime => self.line_start,
-            3 if self.v == io.vtime && h < self.line_cycles => self.line_start + h,
+            3 if self.v == io.vtime && h < end => self.line_start + h,
             _ => u64::MAX,
         };
         // A match already past in this line does not count again. VTIME alone matches through
@@ -3005,6 +3010,38 @@ mod tests {
         idle_until(&mut bus, |b| b.io.irq_flag);
         assert_eq!(bus.v, 200);
         assert!(bus.hcycle() < IRQ_DELAY + 6);
+    }
+
+    #[test]
+    fn htime_339_matches_in_no_last_line_of_a_frame() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        bus.write(0x4207, 0x53);
+        bus.write(0x4208, 1);
+        // The IRQ of a match at HTIME 339 comes in the next line.
+        for (vtime, fires) in [(260, true), (261, false)] {
+            idle_until(&mut bus, |b| b.v == 100);
+            bus.write(0x4209, vtime as u8);
+            bus.write(0x420A, (vtime >> 8) as u8);
+            bus.write(0x4200, 0x30);
+            idle_until(&mut bus, |b| b.v == 1);
+            assert_eq!(bus.read(0x4211) & 0x80 != 0, fires, "V {vtime}");
+            bus.write(0x4200, 0);
+        }
+        // HTIME 339 alone: in every line but the last.
+        idle_until(&mut bus, |b| b.v == 100);
+        bus.write(0x4200, 0x10);
+        let mut lines = std::collections::BTreeSet::new();
+        // A frame from line 101.
+        idle_until(&mut bus, |b| b.v == 101);
+        let mut wrapped = false;
+        while !(wrapped && bus.v == 101) {
+            wrapped |= bus.v == 0;
+            if bus.read(0x4211) & 0x80 != 0 {
+                lines.insert(bus.v);
+            }
+        }
+        assert_eq!(lines.len(), 261, "{lines:?}");
+        assert!(!lines.contains(&0), "none from line 261");
     }
 
     #[test]
