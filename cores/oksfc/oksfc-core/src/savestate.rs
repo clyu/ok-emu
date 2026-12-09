@@ -28,7 +28,7 @@ use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// What keeps a state from loading.
 #[derive(Debug, Error)]

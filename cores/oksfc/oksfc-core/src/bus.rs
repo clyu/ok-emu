@@ -37,16 +37,20 @@ pub const REFRESH_AT: u64 = 538;
 pub const REFRESH_CYCLES: u64 = 40;
 /// Master cycle of line 0 at which the HDMA channels load their tables.
 pub const HDMA_INIT_AT: u64 = 12;
-/// Master cycle of a line at which the PPU has drawn it and HDMA transfers in the horizontal
-/// blanking.
+/// Master cycle of a line at which the PPU has drawn it and HDMA comes due for the horizontal
+/// blanking: it stops the processor at the start of the second of its cycles from then on
+/// ([`SysBus::edge`]).
 pub const HDMA_AT: u64 = 1104;
 /// Master cycle of a line at which the PPU draws its first dot, and the next every 4 cycles
 /// (fullsnes, "SNES Timings": H=22-277 draw picture).
 pub const DRAW_AT: u64 = 88;
 /// Master cycles that a DMA or HDMA run takes before its channels, and each channel more.
 pub const DMA_OVERHEAD: u64 = 8;
-pub const HDMA_OVERHEAD: u64 = 18;
+pub const HDMA_OVERHEAD: u64 = 10;
 pub const DMA_CHANNEL: u64 = 8;
+/// DMA's clock ticks every 8 master cycles, at those (counted from power-on) that leave this
+/// remainder: DMA and HDMA start at a tick.
+pub const DMA_CLOCK_PHASE: u64 = 6;
 /// Master cycles of a byte that DMA moves.
 pub const DMA_BYTE: u64 = 8;
 /// Master cycles of a line at which $4212's hblank flag clears (dot 1) and sets (dot 274).
@@ -76,6 +80,7 @@ pub struct BusState {
     hdma_line_due: bool,
     edge_due: bool,
     dma_wait: bool,
+    hdma_wait: bool,
     poll_nmi: bool,
     poll_irq: bool,
     /// The events to come, as in [`SysBus`] (but the SA-1's, which its own state keeps).
@@ -221,6 +226,8 @@ pub struct SysBus {
     /// the write, but at the next one: the cycle in between runs before it, and polls the
     /// interrupts as they were.
     dma_wait: bool,
+    /// The HDMA of a line came due in the processor's last cycle: the next one runs before it.
+    hdma_wait: bool,
     /// The interrupts that the processor would take, as of the start of the last cycle: the
     /// NMI, the timer's IRQ. The cartridge's IRQ, which changes only where the SA-1 catches
     /// up, is taken as of the instruction's end.
@@ -331,6 +338,7 @@ impl SysBus {
             hdma_line_due: false,
             edge_due: false,
             dma_wait: false,
+            hdma_wait: false,
             poll_nmi: false,
             poll_irq: false,
             refresh: REFRESH_AT,
@@ -413,6 +421,7 @@ impl SysBus {
             hdma_line_due,
             edge_due,
             dma_wait,
+            hdma_wait,
             poll_nmi,
             poll_irq,
             refresh,
@@ -446,6 +455,7 @@ impl SysBus {
             hdma_line_due,
             edge_due,
             dma_wait,
+            hdma_wait,
             poll_nmi,
             poll_irq,
             events: [refresh, nmi_set, nmi_clear, hdma_init, hblank, irq_match, irq_fire, joy_start, joy_end],
@@ -475,6 +485,7 @@ impl SysBus {
             hdma_line_due,
             edge_due,
             dma_wait,
+            hdma_wait,
             poll_nmi,
             poll_irq,
             events,
@@ -483,8 +494,8 @@ impl SysBus {
         (self.field, self.interlace, self.vblank, self.frame) = (field, interlace, vblank, frame);
         (self.mdr, self.memsel, self.wram_port, self.io, self.pads) = (mdr, memsel, wram_port, io, pads);
         (self.dma, self.dma_pending, self.hdma_enable) = (dma, dma_pending, hdma_enable);
-        (self.hdma_init_due, self.hdma_line_due, self.edge_due, self.dma_wait) =
-            (hdma_init_due, hdma_line_due, edge_due, dma_wait);
+        (self.hdma_init_due, self.hdma_line_due, self.edge_due) = (hdma_init_due, hdma_line_due, edge_due);
+        (self.dma_wait, self.hdma_wait) = (dma_wait, hdma_wait);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
         (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.apu_read) = (0, None, 0, 0);
         (self.gsu_from, self.gsu_backed, self.gsu_reads, self.stalled) = (0, false, [[0; 2]; 2], 0);
@@ -564,7 +575,8 @@ impl SysBus {
         self.io.irq_flag || self.cart_irq
     }
 
-    /// DMA or HDMA waits for the processor's next cycle, or general DMA for the one after it.
+    /// DMA or HDMA waits for the processor's next cycle, or general DMA or the HDMA of a line
+    /// for the one after it.
     pub fn dma_due(&self) -> bool {
         self.edge_due
     }
@@ -656,6 +668,7 @@ impl SysBus {
                 }
                 if self.hdma_active() != 0 {
                     self.hdma_line_due = true;
+                    self.hdma_wait = true;
                     self.edge_due = true;
                 }
             }
@@ -933,7 +946,7 @@ impl SysBus {
     /// S-CPU sees it ([`SysBus::gsu_seen_past`]).
     ///
     /// A loop of the GSU's SFR also goes through the HDMA of a line, which stops the S-CPU in
-    /// the iteration that meets the horizontal blanking or at the start of the next, if it
+    /// the iteration that meets the horizontal blanking or in the next, if it
     /// reaches nothing that the loop or the chip sees ([`SysBus::through_hdma`]): those
     /// iterations go a tick at a time, HDMA running at the start of the processor's cycle as
     /// it would, and the GSU runs ahead past the end that they foresee.
@@ -1290,27 +1303,33 @@ impl SysBus {
 
     /// The iterations of a polling loop with the ticks `p` and `cycles` from master cycle
     /// `from` that go up to the end of the edge of the HDMA of the line, which comes due in the
-    /// first: two if it comes due as the first ends, whose edge then starts the second; as the
-    /// bus would take their cycles ([`SysBus::edge`]), the master cycles of the last one's read
-    /// that has the chip catch up and of its end. None if the refresh would come in the edge,
-    /// or the HDMA reaches what the loop or the chip sees ([`SysBus::hdma_line_quiet`]), or the
-    /// loop reads the open bus, which the HDMA would leave with its last byte.
+    /// first and starts at the second of the processor's cycles from then on: two if that one
+    /// starts in the second; as the bus would take their cycles ([`SysBus::edge`]), the master
+    /// cycles of the last one's read that has the chip catch up and of its end. None if the
+    /// refresh would come in the edge, or the HDMA reaches what the loop or the chip sees
+    /// ([`SysBus::hdma_line_quiet`]), or the loop reads the open bus, which the HDMA would leave
+    /// with its last byte.
     fn through_hdma(&self, p: &PollTicks, cycles: &PollCycles, from: u64) -> Option<(u64, u64, u64)> {
         if cycles.open || !self.hdma_line_quiet() {
             return None;
         }
         let hdma = self.hdma_line_cycles();
-        let (mut c, mut refresh, mut hblank, mut due, mut read) = (from, self.refresh, self.hblank, false, from);
+        // The processor's cycles to start up to the HDMA's, once it has come due.
+        let (mut c, mut refresh, mut hblank, mut due, mut read) = (from, self.refresh, self.hblank, 0, from);
         for n in 1..=2 {
             for i in 0..p.len {
-                if due && let Some(cycle) = cycles.cycle(p, i) {
-                    let start = c;
-                    c += (8 - c % 8) % 8 + hdma;
-                    if refresh <= c {
-                        return None;
+                if due > 0
+                    && let Some(cycle) = cycles.cycle(p, i)
+                {
+                    due -= 1;
+                    if due == 0 {
+                        let start = c;
+                        c += to_dma_clock(c) + hdma;
+                        if refresh <= c {
+                            return None;
+                        }
+                        c += cycle - (c - start) % cycle;
                     }
-                    c += cycle - (c - start) % cycle;
-                    due = false;
                 }
                 c += p.tick(i);
                 if c >= refresh {
@@ -1319,13 +1338,13 @@ impl SysBus {
                 }
                 if c >= hblank {
                     hblank = u64::MAX;
-                    due = true;
+                    due = 2;
                 }
                 if p.sync == Some(i) {
                     read = c;
                 }
             }
-            if !due {
+            if due == 0 {
                 return Some((n, read, c));
             }
         }
@@ -1968,22 +1987,25 @@ impl SysBus {
     // ------------------------------------------------------------------ DMA and HDMA
 
     /// At the start of a processor cycle of `speed` master cycles: HDMA and DMA that wait
-    /// for it run, aligned to 8 master cycles, and the processor goes on at a cycle of its own
-    /// clock after them. General DMA that a write of $420B started waits for the cycle after
-    /// the first one that comes here (HDMA does not): a cycle that starts before it polls the
-    /// interrupts without what comes up during the DMA.
+    /// for it run, from a tick of DMA's clock, and the processor goes on at a cycle of its own
+    /// clock after them. General DMA that a write of $420B started, and the HDMA of a line,
+    /// let the first cycle that comes here run and start at the next (the loads of HDMA's
+    /// tables do not wait): a cycle that starts before them polls the interrupts without what
+    /// comes up during them. The HDMA of a line runs at once if general DMA stops the
+    /// processor.
     #[cold]
     fn edge(&mut self, speed: u64) {
         // HDMA's channels end as it runs, and DMA and HDMA may write $2133.
         self.pass_until = None;
         let waits = std::mem::take(&mut self.dma_wait);
-        self.edge_due = waits;
         let dma = self.dma_pending != 0 && !waits;
-        if !self.hdma_init_due && !self.hdma_line_due && !dma {
+        let holds = std::mem::take(&mut self.hdma_wait) && !dma;
+        self.edge_due = waits || holds;
+        if holds || (!self.hdma_init_due && !self.hdma_line_due && !dma) {
             return;
         }
         let start = self.clock;
-        self.tick((8 - self.clock % 8) % 8);
+        self.tick(to_dma_clock(self.clock));
         self.run_hdma();
         if dma {
             self.tick(DMA_OVERHEAD);
@@ -2183,7 +2205,8 @@ impl SysBus {
             self.hdma_init();
         }
         if self.hdma_line_due {
-            self.hdma_line_due = false;
+            // Due in the middle of general DMA, it does not wait for the processor's cycle.
+            (self.hdma_line_due, self.hdma_wait) = (false, false);
             self.hdma_line();
         }
     }
@@ -2628,6 +2651,12 @@ impl cpu::Bus for HblankProbe<'_> {
     fn interrupt(&mut self) -> Option<Interrupt> {
         self.probe.interrupt()
     }
+}
+
+/// Master cycles from master cycle `clock` to the next tick of DMA's clock, none if it ticks
+/// there.
+fn to_dma_clock(clock: u64) -> u64 {
+    (DMA_CLOCK_PHASE + 8 - clock % 8) % 8
 }
 
 /// Master cycles that an access to `addr` takes, with MEMSEL as given.
@@ -3244,6 +3273,42 @@ mod tests {
         bus.hdma_line();
         let read = start + HDMA_OVERHEAD + DMA_BYTE + DMA_BYTE / 2;
         assert_eq!(bus.ppu.latched_h, Ppu::dot(read, bus.line_cycles));
+    }
+
+    /// The HDMA of a line, due at its horizontal blanking, lets the first of the processor's
+    /// cycles from then on run and stops it at the second; a state saved in between goes on
+    /// so.
+    #[test]
+    fn hdma_of_a_line_stops_the_processor_at_its_second_cycle_from_the_horizontal_blanking() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        for (i, &v) in [0x81, 0x11, 0x81, 0x22, 0x81, 0x33, 0x00].iter().enumerate() {
+            bus.write(0x70_0100 + i as u32, v);
+        }
+        for (reg, v) in [(0x4300, 0x00), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x01), (0x4304, 0x70)] {
+            bus.write(reg, v);
+        }
+        wram_port(&mut bus, 0x2000);
+        idle_until(&mut bus, |b| b.v == 225);
+        bus.write(0x420C, 0x01);
+        idle_until(&mut bus, |b| b.v == 1);
+        idle_until(&mut bus, |b| b.dma_due());
+        assert!(bus.hcycle() >= HDMA_AT && bus.hcycle() < HDMA_AT + FAST);
+        let state = bus.state();
+        assert!(state.hdma_wait && state.hdma_line_due);
+        let mut other = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        for region in [Region::Wram, Region::Sram] {
+            other.arena.region_mut(region).copy_from_slice(bus.arena.region(region));
+        }
+        other.restore(state);
+        for b in [&mut bus, &mut other] {
+            let before = b.clock;
+            b.idle();
+            assert_eq!((b.clock - before, b.hdma_line_due), (FAST, true), "the first cycle runs");
+            let before = b.clock;
+            b.idle();
+            assert!(!b.hdma_line_due && b.clock - before > FAST, "the HDMA stops the second");
+        }
+        assert_eq!((bus.clock, bus.wram_port), (other.clock, other.wram_port));
     }
 
     #[test]
