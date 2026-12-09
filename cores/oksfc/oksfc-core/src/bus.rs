@@ -2167,15 +2167,17 @@ impl SysBus {
     /// Move a byte between the A-bus at `a` and the B-bus at $21`b`; from ROM, the next byte
     /// of `unpacking` if the S-DD1 unpacks the transfer.
     fn transfer(&mut self, a: u32, b: u8, b_to_a: bool, unpacking: Option<&mut Decompressor>) {
-        // WRAM cannot go to WRAM through the WRAM port.
+        // While the A-bus reaches WRAM, its port at $2180 does not answer the B-bus: it is
+        // neither read nor written, and its address does not step. The A-bus's write to WRAM
+        // still happens, of the data bus that nothing drives, which writes $00.
         let wram = (a & 0xFE_0000) == 0x7E_0000 || (a & 0x40_E000) == 0;
         let valid = b != 0x80 || !wram;
         self.tick(DMA_BYTE / 2);
         if b_to_a {
-            let v = self.b_read(b);
+            let v = if valid { self.b_read(b) } else { 0 };
             self.mdr = v;
             self.tick(DMA_BYTE / 2);
-            if valid && a_bus_reachable(a) {
+            if a_bus_reachable(a) {
                 self.write_access(a, v);
             }
         } else {
@@ -2870,6 +2872,36 @@ mod tests {
         bus.write(0x2183, 1);
         assert_eq!(bus.read(0x2180), 1);
         assert_eq!(bus.read(0x2180), 2);
+    }
+
+    #[test]
+    fn dma_between_wram_and_the_wram_port_leaves_the_port_alone() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        let run = |bus: &mut SysBus, params: u8| {
+            // Channel 0: 16 bytes between $7E:1000 and $2180.
+            for (reg, v) in [(0x4300, params), (0x4301, 0x80), (0x4302, 0x00), (0x4303, 0x10), (0x4304, 0x7E)] {
+                bus.write(reg, v);
+            }
+            bus.write(0x4305, 16);
+            bus.write(0x4306, 0);
+            bus.write(0x420B, 0x01);
+            idle_until(bus, |b| b.dma_pending == 0 && !b.dma_due());
+            assert_eq!([bus.read(0x4302), bus.read(0x4303), bus.read(0x4305)], [0x10, 0x10, 0]);
+        };
+        let wram = |bus: &mut SysBus| {
+            let w = bus.arena.region_mut(Region::Wram);
+            w[0x0800..0x0810].fill(0x55);
+            w[0x1000..0x1010].fill(0xAA);
+        };
+        for params in [0x00, 0x80] {
+            wram(&mut bus);
+            wram_port(&mut bus, 0x0800);
+            run(&mut bus, params);
+            assert_eq!(bus.wram_port, 0x0800, "params {params:02X}");
+            assert!(bus.arena.region(Region::Wram)[0x0800..0x0810].iter().all(|&v| v == 0x55));
+            let to = if params & 0x80 == 0 { 0xAA } else { 0x00 };
+            assert!(bus.arena.region(Region::Wram)[0x1000..0x1010].iter().all(|&v| v == to), "params {params:02X}");
+        }
     }
 
     /// Idle cycles until `done`.
