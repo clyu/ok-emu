@@ -56,23 +56,29 @@ fn the_h_timer_interrupts_every_line() {
     assert_eq!(after - before, 262);
 }
 
-/// An IRQ that is up when CLI clears I waits for the instruction after CLI: the handler, which
-/// copies $0000 to $0001 and turns the timer off, finds the first INC done and the second not.
-#[test]
-fn an_irq_up_at_cli_comes_after_the_next_instruction() {
+/// The code before [`irq_after`]'s: an IRQ wakes the processor from WAI with I set, and
+/// stays up until the handler turns the timer off.
+const WOKEN: &[u8] = &[
+    0x9C, 0x00, 0x00, // STZ $0000
+    0xA9, 0xFF, // LDA #$FF
+    0x8D, 0x01, 0x00, // STA $0001
+    0xA9, 200, // LDA #200
+    0x8D, 0x07, 0x42, // STA $4207
+    0xA9, 0x10, // LDA #$10
+    0x8D, 0x00, 0x42, // STA $4200
+    0xCB, // WAI
+];
+
+/// Runs `code` after [`WOKEN`], then two INC $0000 from 0. Gives $0000 as the IRQ handler
+/// found it ($FF if it never ran), and as the INCs left it.
+fn irq_after(code: &[u8]) -> (u8, u8) {
+    let tail: &[u8] = &[
+        0xEE, 0x00, 0x00, // INC $0000
+        0xEE, 0x00, 0x00, // INC $0000
+        0x80, 0xFE, // BRA *
+    ];
     let mut snes = native(
-        &[
-            0x9C, 0x00, 0x00, // STZ $0000
-            0xA9, 200, // LDA #200
-            0x8D, 0x07, 0x42, // STA $4207
-            0xA9, 0x10, // LDA #$10
-            0x8D, 0x00, 0x42, // STA $4200
-            0xCB, // WAI: the IRQ wakes it with I set, and stays up
-            0x58, // CLI
-            0xEE, 0x00, 0x00, // INC $0000
-            0xEE, 0x00, 0x00, // INC $0000
-            0x80, 0xFE, // BRA *
-        ],
+        &[WOKEN, code, tail].concat(),
         &[],
         &[
             0xAD, 0x00, 0x00, // LDA $0000
@@ -82,8 +88,29 @@ fn an_irq_up_at_cli_comes_after_the_next_instruction() {
         ],
     );
     snes.run_frame();
-    assert_eq!(snes.bus.peek(0x7E_0001), 1, "taken after the INC that follows CLI");
-    assert_eq!(snes.bus.peek(0x7E_0000), 2, "and the handler returned to the second");
+    (snes.bus.peek(0x7E_0001), snes.bus.peek(0x7E_0000))
+}
+
+/// The instructions that change I in their last cycle (CLI, SEI, REP, SEP and PLP) change it
+/// after that cycle polls the interrupts: an IRQ that is up when one clears I waits for the
+/// instruction after it, and one that is up when one sets I comes after it all the same.
+/// RTI pulls P earlier: an IRQ that it unmasks comes right after it.
+#[test]
+fn an_irq_sees_i_as_it_was_before_the_last_cycle() {
+    // PHP; PLA; AND #$FB; PHA: P with I clear on the stack.
+    let unmasked: &[u8] = &[0x08, 0x68, 0x29, 0xFB, 0x48];
+    for (name, code) in [("CLI", &[0x58][..]), ("REP #$04", &[0xC2, 0x04]), ("PLP", &[unmasked, &[0x28]].concat())] {
+        assert_eq!(irq_after(code), (1, 2), "{name}: taken after the INC that follows it");
+    }
+    for (name, code) in [("SEI", &[0x78][..]), ("SEP #$04", &[0xE2, 0x04])] {
+        assert_eq!(irq_after(&[&[0x58], code].concat()), (0, 2), "CLI; {name}: taken after {name}");
+    }
+    // PHK; PEA: an RTI's frame that returns to the first INC, after the 10 bytes from PHK
+    // to RTI.
+    let ret = 0x8000 + (common::NATIVE.len() + WOKEN.len() + 10) as u16;
+    let [lo, hi] = ret.to_le_bytes();
+    let rti = [&[0x4B, 0xF4, lo, hi], unmasked, &[0x40]].concat();
+    assert_eq!(irq_after(&rti), (0, 2), "RTI: taken after it");
 }
 
 /// A processor that waits (WAI) or has stopped (STP) idles up to the next event at once, and

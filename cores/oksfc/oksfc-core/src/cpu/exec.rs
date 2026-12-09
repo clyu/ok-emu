@@ -68,7 +68,9 @@ enum Alu {
 
 impl Cpu {
     /// Run the instruction `op`, whose opcode has been fetched. Gives I as the poll of the
-    /// interrupts in its last cycle sees it: I as the instruction leaves it, but for CLI.
+    /// interrupts in its last cycle sees it: I as the instruction leaves it, but for those that
+    /// change I in that cycle, after the poll (CLI, SEI, REP, SEP and PLP), which give it as it
+    /// was.
     pub(super) fn execute(&mut self, bus: &mut impl Bus, op: u8) -> bool {
         // The eight ALU instructions in their fifteen modes.
         if let Some(mode) = alu_mode(op)
@@ -204,18 +206,18 @@ impl Cpu {
             // ---------------------------------------------------------- flags
             0x18 => self.flag_op(bus, C, false),
             0x38 => self.flag_op(bus, C, true),
-            0x58 => {
-                // CLI clears I after the cycle that polls the interrupts, so that an IRQ that
-                // is up waits for the instruction after it.
+            0x58 | 0x78 => {
+                // An IRQ that is up at CLI waits for the instruction after it; one up at SEI
+                // comes after it all the same.
                 let masked = self.flag(I);
-                self.flag_op(bus, I, false);
+                self.flag_op(bus, I, op == 0x78);
                 return masked;
             }
-            0x78 => self.flag_op(bus, I, true),
             0xB8 => self.flag_op(bus, V, false),
             0xD8 => self.flag_op(bus, D, false),
             0xF8 => self.flag_op(bus, D, true),
             0xC2 | 0xE2 => {
+                let masked = self.flag(I);
                 let v = self.fetch(bus);
                 bus.idle();
                 if op == 0xC2 {
@@ -224,6 +226,7 @@ impl Cpu {
                     self.p |= v;
                 }
                 self.fix_modes();
+                return masked;
             }
 
             // ---------------------------------------------------------- stack
@@ -255,8 +258,10 @@ impl Cpu {
                 self.nz(v, !self.x8());
             }
             0x28 => {
+                let masked = self.flag(I);
                 let v = self.pull_reg(bus, false);
                 self.set_p(v as u8);
+                return masked;
             }
             0xAB => {
                 bus.idle();
