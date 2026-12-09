@@ -444,10 +444,10 @@ impl Cpu {
 
             // ---------------------------------------------------------- the rest
             0xEA => bus.idle(),
-            // WDM: a two-byte no-op whose second byte is not read.
+            // WDM: a two-byte no-op that reads its second byte as an operand, in a cycle as
+            // long as the read (in slow memory, 2 master cycles more than NOP's second).
             0x42 => {
-                bus.idle();
-                self.pc = self.pc.wrapping_add(1);
+                self.fetch(bus);
             }
             0xDB => {
                 bus.idle();

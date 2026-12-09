@@ -9,7 +9,9 @@
 //! The vectors follow the datasheet where the hardware does otherwise: in emulation mode with
 //! the low byte of D not zero, (dp,X) takes its pointer's high byte from the next byte of the
 //! page of its low byte's (gilyon's cputest, test $27, which shows what consoles do), where
-//! they take it from the next address. The vectors of such pointers are left out.
+//! they take it from the next address. The vectors of such pointers are left out. They also
+//! make WDM's second cycle an internal one, where the S-CPU reads the byte after the opcode:
+//! WDM takes 2 master cycles more than NOP in slow memory. The test expects the read.
 //!
 //! `scripts/fetch-test-roms.sh` downloads the start of each file (`--large`: all of it); the
 //! test cuts a file after its last whole instruction. `OKSFC_SST_LIMIT` caps the instructions
@@ -141,7 +143,7 @@ fn run(t: &Test) -> Option<String> {
             diff.push(format!("ram ${addr:06X}: want ${v:02X}, got ${have:02X}"));
         }
     }
-    let expected: Vec<Cycle> = t
+    let mut expected: Vec<Cycle> = t
         .cycles
         .iter()
         .map(|(addr, v, pins)| {
@@ -155,6 +157,11 @@ fn run(t: &Test) -> Option<String> {
             }
         })
         .collect();
+    if op == 0x42 && expected.len() == 2 {
+        let operand = u32::from(i.pbr) << 16 | u32::from(i.pc.wrapping_add(1));
+        let v = i.ram.iter().find(|&&(a, _)| a == operand).map_or(0, |&(_, v)| v);
+        expected[1] = Cycle::Read(operand, v);
+    }
     if expected != bus.cycles {
         diff.push(format!("cycles: want {expected:X?}\n          got {:X?}", bus.cycles));
     }
