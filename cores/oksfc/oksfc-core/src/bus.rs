@@ -566,10 +566,15 @@ impl SysBus {
         self.next_event
     }
 
-    /// Master cycle of the next event that may have the SA-1 catch up: its periodic catching
-    /// up, or HDMA's table loads and transfers, which may read its memories.
-    pub(crate) fn next_sa1_event(&self) -> u64 {
-        self.sa1_sync.min(self.hdma_init).min(self.hblank)
+    /// Master cycle of the next event at which HDMA comes due: its table loads or its transfers
+    /// of a line, which may read the SA-1's memories and so have it catch up.
+    pub(crate) fn next_hdma_event(&self) -> u64 {
+        self.hdma_init.min(self.hblank)
+    }
+
+    /// Master cycle at which the line's DRAM refresh stops the S-CPU, `u64::MAX` once it has.
+    pub(crate) fn refresh_at(&self) -> u64 {
+        self.refresh
     }
 
     /// Go past the idle cycles of a processor that waits for an interrupt, or with `stopped`

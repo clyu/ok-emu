@@ -192,6 +192,27 @@ fn assert_runs_as(emu: &mut Emulator, plain: &mut Emulator) {
     assert_eq!(iram(emu), iram(plain), "without breakpoints, the SA-1 catches up for reads");
 }
 
+/// An exec breakpoint of the SA-1 on the first instruction of its loop, which comes every few
+/// dots, stops it there before the S-CPU's step that has it catch up, as it runs ahead up to
+/// the first master cycle at which the step does so: the end of the tick of the clock in which
+/// the periodic catching up comes due, or an access to the chip. It is met within the step only
+/// between two such: at the S-CPU's IRQ, whose vector the chip may supply, a byte at a time.
+#[test]
+fn the_sa1_runs_ahead_to_where_the_s_cpu_has_it_catch_up() {
+    let mut emu = sa1_emulator();
+    emu.add_breakpoint(Processor::Sa1, BreakKind::Exec, 0x00_C000, 0x00_C000, None).unwrap();
+    let (mut ran_on, mut periods) = (0, std::collections::HashSet::new());
+    for _ in 0..2000 {
+        let b = next_stop(&mut emu);
+        if b.ran_on {
+            ran_on += 1;
+            assert_eq!(emu.snes.cpu.pc24(), 0x00_9800, "met within the step to the S-CPU's IRQ handler");
+        }
+        periods.insert(emu.snes.bus.clock / oksfc_core::sa1::SYNC_PERIOD);
+    }
+    assert!(ran_on < 20 && periods.len() > 100, "{ran_on} met within a step, in {} periods", periods.len());
+}
+
 /// An exec breakpoint of the SA-1, on the instruction of its loop that comes once every 64
 /// counts, stops it before the instruction, before the S-CPU's next step would have it catch
 /// up, and it stays there while its memory is read. The game runs as without it.

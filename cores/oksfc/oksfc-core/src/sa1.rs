@@ -82,7 +82,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::arena::Region;
-use crate::bus::{FAST, SysBus};
+use crate::bus::{FAST, REFRESH_CYCLES, SysBus};
 use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
 use crate::clock::LINE_CYCLES;
 use crate::cpu::disasm::Decoded;
@@ -1796,46 +1796,74 @@ impl cpu::Bus for Ahead<'_, '_> {
 // ---------------------------------------------------------------------- the S-CPU's side
 
 /// A step of the S-CPU run for [`SysBus::earliest_sa1_sync`]: it reads memory without effects
-/// and times its cycles by their speed alone, which DMA, HDMA, the DRAM's refresh and events
-/// only add to, and notes the first master cycle at which it has the SA-1 catch up: an access
-/// to the chip's registers, I-RAM or BW-RAM (a read 4 master cycles before its cycle's end, a
-/// write at the end), the fetch of a vector that the chip may supply (after it), or the end of
-/// a write of $420B, which starts DMA a cycle after the one that follows (the bound is early
-/// by that cycle, which only leaves the SA-1 less far ahead).
+/// and times its cycles by their speed and the DRAM's refresh, which DMA and HDMA only add to,
+/// and notes the first master cycle at which it has the SA-1 catch up: an access to the chip's
+/// registers, I-RAM or BW-RAM (a read 4 master cycles before its cycle's end, a write at the
+/// end), the fetch of a vector that the chip may supply (after it), the end of a write of
+/// $420B, which starts DMA a cycle after the one that follows (the bound is early by that
+/// cycle, which only leaves the SA-1 less far ahead), or the end of the tick of the clock in
+/// which its periodic catching up comes due ([`SysBus::events`]).
 struct Reach<'a> {
     bus: &'a SysBus,
     clock: u64,
+    /// The refresh of the line, until a tick has gone past it.
+    refresh: u64,
     first: Option<u64>,
 }
 
 impl Reach<'_> {
-    /// A cycle accessing `addr`, which has the SA-1 catch up `before` its end if it `reaches`
-    /// it.
-    fn cycle(&mut self, addr: u32, reaches: bool, before: u64) {
-        self.clock += self.bus.speed(addr);
+    /// A tick of the clock of `cycles`, and the events due at its end that move the clock or
+    /// have the SA-1 catch up, in their order: the refresh, then the periodic catching up.
+    fn tick(&mut self, cycles: u64) {
+        self.clock += cycles;
+        if self.clock >= self.refresh {
+            self.refresh = u64::MAX;
+            self.clock += REFRESH_CYCLES;
+        }
+        if self.clock >= self.bus.sa1_sync {
+            self.catch_up();
+        }
+    }
+
+    /// The SA-1 catches up here, if it has not already.
+    fn catch_up(&mut self) {
+        self.first.get_or_insert(self.clock);
+    }
+
+    /// A cycle accessing `addr`, a read's two ticks or another's one, which has the SA-1 catch
+    /// up at the access if it `reaches` it.
+    fn cycle(&mut self, addr: u32, reaches: bool, read: bool) {
+        let speed = self.bus.speed(addr);
+        self.tick(if read { speed - 4 } else { speed });
         if reaches {
-            self.first.get_or_insert(self.clock - before);
+            self.catch_up();
+        }
+        if read {
+            self.tick(4);
         }
     }
 }
 
 impl cpu::Bus for Reach<'_> {
     fn read(&mut self, addr: u32) -> u8 {
-        self.cycle(addr, self.bus.reaches_sa1(addr), 4);
+        self.cycle(addr, self.bus.reaches_sa1(addr), true);
         self.bus.peek(addr)
     }
 
     fn write(&mut self, addr: u32, _: u8) {
         let dma = addr & 0x40_0000 == 0 && addr & 0xFFFF == 0x420B;
-        self.cycle(addr, dma || self.bus.reaches_sa1(addr), 0);
+        self.cycle(addr, dma || self.bus.reaches_sa1(addr), false);
     }
 
     fn idle(&mut self) {
-        self.clock += FAST;
+        self.tick(FAST);
     }
 
     fn vector(&mut self, addr: u32) -> u8 {
-        self.cycle(addr, matches!(addr, 0xFFEA | 0xFFEB | 0xFFEE | 0xFFEF), 0);
+        self.cycle(addr, false, true);
+        if matches!(addr, 0xFFEA | 0xFFEB | 0xFFEE | 0xFFEF) {
+            self.catch_up();
+        }
         self.bus.peek(addr)
     }
 
@@ -2436,16 +2464,16 @@ impl SysBus {
     /// The master cycle at which the S-CPU's next step, by `cpu`, has the SA-1 catch up first,
     /// at the earliest, or at which it ends: up to there, nothing the S-CPU does reaches the
     /// SA-1, which may run that far ahead of it and then runs as it would have. The step runs
-    /// on a copy of `cpu` against memory read without effects ([`Reach`]); an event may come
-    /// first ([`SysBus::next_sa1_event`]), and where DMA or HDMA is due, the step may have it
+    /// on a copy of `cpu` against memory read without effects ([`Reach`]); HDMA may come due
+    /// first ([`SysBus::next_hdma_event`]), and where DMA or HDMA is due, the step may have it
     /// catch up at once.
     pub fn earliest_sa1_sync(&self, cpu: &Cpu) -> u64 {
         if self.dma_due() {
             return self.clock;
         }
-        let mut reach = Reach { bus: self, clock: self.clock, first: None };
+        let mut reach = Reach { bus: self, clock: self.clock, refresh: self.refresh_at(), first: None };
         cpu.clone().step(&mut reach);
-        reach.first.unwrap_or(reach.clock).min(self.next_sa1_event())
+        reach.first.unwrap_or(reach.clock).min(self.next_hdma_event())
     }
 
     /// Whether the S-CPU's access to `addr` goes to the chip's registers, I-RAM or BW-RAM,
