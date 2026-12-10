@@ -550,10 +550,13 @@ fn running_until_the_sa1_is_at_an_address() {
 fn setting_the_sa1_s_registers() {
     let mut emu = sa1_emulator();
     emu.run_frame();
-    let behind = sa1_at(&emu).1 < emu.snes.bus.clock;
+    // Behind the S-CPU, past the periodic catching up that may have ended the frame.
+    while sa1_at(&emu).1 >= emu.snes.bus.clock {
+        emu.step(1);
+    }
     emu.set_sa1_registers(|c| c.x = 0x1234).unwrap();
     let sa1 = emu.snes.bus.sa1.as_deref().unwrap();
-    assert!(behind && sa1.r.clock >= emu.snes.bus.clock, "caught up first");
+    assert!(sa1.r.clock >= emu.snes.bus.clock, "caught up first");
     assert_eq!(sa1.cpu.x, 0x34, "emulation mode: 8-bit index registers");
 
     let count = |emu: &mut Emulator| emu.read_memory(MemSpace::Iram, 0x10, 1).unwrap()[0];

@@ -226,6 +226,9 @@ fn the_s_cpu_interrupts_the_sa1() {
         ..Code::default()
     });
     run(&mut snes, 4);
+    // Nothing it has done since the S-CPU's last write reaches the S-CPU, which may have left
+    // it behind.
+    snes.bus.catch_up_sa1();
     assert_eq!((iram(&snes, 0x300), iram(&snes, 0x301)), (2, 2));
 }
 
