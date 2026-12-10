@@ -3,6 +3,7 @@
 mod common;
 
 use common::native;
+use oksfc_core::system::RESET_TO_CODE;
 
 /// The NMI handler counts frames in $00:0000.
 #[test]
@@ -157,6 +158,22 @@ fn waiting_and_stopped_processors_skip_to_the_next_event() {
         assert_eq!(skipping.cpu.stopped, frame >= 4, "frame {frame}");
     }
     assert_eq!(skipping.bus.peek(0x7E_0000), 4, "NMIs taken");
+}
+
+/// After power-on and after the reset button, the first opcode fetch starts 186 master cycles
+/// from the release of /RESET.
+#[test]
+fn code_starts_186_master_cycles_after_reset() {
+    let mut snes = native(&[0x80, 0xFE], &[], &[]);
+    assert_eq!((snes.bus.v, snes.bus.hcycle()), (0, RESET_TO_CODE));
+    // Past line 1's refresh, which would stop the processor in the wait.
+    while snes.bus.v != 1 || snes.bus.hcycle() < 600 {
+        snes.step();
+    }
+    let pressed = snes.bus.clock;
+    snes.reset();
+    assert_eq!(snes.bus.clock - pressed, RESET_TO_CODE);
+    assert_eq!(snes.cpu.pc, 0x8000);
 }
 
 /// The position in the picture of a master cycle near the S-CPU's, in lines before or after

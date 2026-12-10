@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::bus::SysBus;
+use crate::bus::{FAST, SLOW, SysBus};
 use crate::cart::{Cartridge, DspChip, Region};
 use crate::cpu::Cpu;
 use crate::cpu::disasm::Decoded;
@@ -20,6 +20,16 @@ pub enum SnesError {
     )]
     NoFirmware(DspChip),
 }
+
+/// Master cycles from the release of /RESET, as the PPU's counters start at H=0 V=0 of a frame
+/// whose field bit is clear, to the S-CPU's first opcode fetch: 186, or on some resets 188.
+/// jonasquinn's irq.smc and nmi.smc, whose results depend on it modulo the 52 of their polling
+/// loops, compare them with those of a console that took 186.
+pub const RESET_TO_CODE: u64 = 186;
+
+/// Master cycles of the 65816's reset sequence on the S-CPU's bus: 2 internal cycles, 3 reads
+/// of the stack in WRAM and 2 of the vector in bank $00's ROM.
+const RESET_SEQUENCE: u64 = 2 * FAST + 5 * SLOW;
 
 /// A SNES with a cartridge in it.
 #[derive(Debug)]
@@ -41,13 +51,20 @@ impl Snes {
         }
         let bus = SysBus::new(cart, region.unwrap_or_else(|| cart.region()))?;
         let mut snes = Self { cpu: Cpu::default(), bus, rom_sha1: cart.sha1 };
-        snes.cpu.reset(&mut snes.bus);
+        snes.reset_cpu();
         Ok(snes)
     }
 
     /// Press the reset button.
     pub fn reset(&mut self) {
         self.bus.reset();
+        self.reset_cpu();
+    }
+
+    /// The S-CPU's reset: it waits until its reset sequence ends [`RESET_TO_CODE`] master
+    /// cycles from now.
+    fn reset_cpu(&mut self) {
+        self.bus.tick(RESET_TO_CODE - RESET_SEQUENCE);
         self.cpu.reset(&mut self.bus);
     }
 
