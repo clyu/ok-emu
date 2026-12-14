@@ -213,6 +213,26 @@ const RATE_COUNTER_TOP: u16 = 0x77FF;
 /// first step is heard with the first sample of data.
 const KEY_ON_DELAY: u8 = 5;
 
+/// The S-SMP cycles before a sample that polls them in which the chip reads KON and KOFF. It
+/// works through the voices in a pipeline over its 32 cycles, which [`Dsp::sample`] makes at
+/// once where voice 0's ENVX changes, and the poll comes 26 cycles after that: a write in the 6
+/// cycles left, or in the cycle of the poll, misses it and waits 64 cycles for the next.
+const KEY_POLL_LEAD: u64 = 6;
+
+/// The key poll of the next sample. `Skip` and `Due` are stored as `false` and `true` were by
+/// the field that this replaced, whether the next sample polls, so that states saved before it
+/// still load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum KeyPoll {
+    /// The next sample does not poll: the poll comes every other sample.
+    Skip,
+    /// The next sample polls KON and KOFF.
+    Due,
+    /// The next sample's poll is made: a write to KON or KOFF came after the chip's poll
+    /// ([`KEY_POLL_LEAD`]), which was made before it, and found these voices to key on.
+    Made(u8),
+}
+
 /// How many decoded samples a voice keeps past the newest one the interpolator uses: a period
 /// whose advance would leave fewer fetches the next group. The documents do not give this lead.
 /// It was measured from a game's audio: the game rewrites a looping sample in RAM while a voice
@@ -308,8 +328,8 @@ pub struct Dsp {
     /// The last value written to KON and not yet acted on. KON reads back as written, but keys
     /// a voice on only once.
     kon_latch: u8,
-    /// Whether this sample's start polls KON and KOFF, which happens every other sample.
-    key_poll_due: bool,
+    /// The next sample's poll of KON and KOFF.
+    key_poll: KeyPoll,
     /// The counter shared by all envelope and noise rates.
     rate_counter: u16,
     /// The entry of the echo buffer that this sample reads and overwrites.
@@ -340,7 +360,7 @@ impl Dsp {
             voices: Default::default(),
             noise: 0x4000,
             kon_latch: 0,
-            key_poll_due: true,
+            key_poll: KeyPoll::Due,
             rate_counter: 0,
             echo_index: 0,
             echo_entries: 0,
@@ -356,7 +376,18 @@ impl Dsp {
         self.regs[usize::from(addr & 0x7F)]
     }
 
-    /// The S-SMP writes register `addr` through $F3. An address with bit 7 set writes nothing.
+    /// The S-SMP writes register `addr` through $F3 `cycles` cycles before the next sample, 1
+    /// to 32. A write to KON or KOFF in the [`KEY_POLL_LEAD`] cycles before a sample that polls
+    /// them comes after the chip's poll, which is made first.
+    pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64) {
+        if cycles <= KEY_POLL_LEAD && self.key_poll == KeyPoll::Due && matches!(usize::from(addr), KON | KOFF) {
+            self.key_poll = KeyPoll::Made(self.read_keys());
+        }
+        self.write(addr, value);
+    }
+
+    /// The S-SMP writes register `addr` through $F3, before the poll of the next sample if
+    /// that polls ([`Self::write_before_sample`]). An address with bit 7 set writes nothing.
     pub fn write(&mut self, addr: u8, value: u8) {
         if addr >= 0x80 {
             return;
@@ -654,10 +685,18 @@ impl Dsp {
     /// KON keys on, which [`Self::key_on`] starts once they have made the sample. A voice with
     /// both set starts and is released again at the next poll. Other samples return none.
     fn poll_keys(&mut self) -> u8 {
-        self.key_poll_due = !self.key_poll_due;
-        if self.key_poll_due {
-            return 0;
-        }
+        let (next, keys) = match self.key_poll {
+            KeyPoll::Skip => (KeyPoll::Due, 0),
+            KeyPoll::Due => (KeyPoll::Skip, self.read_keys()),
+            KeyPoll::Made(keys) => (KeyPoll::Skip, keys),
+        };
+        self.key_poll = next;
+        keys
+    }
+
+    /// The poll's reads: puts the voices in KOFF in Release and takes the pending KON. Made
+    /// before the sample, it is the same, as nothing looks at the envelope's mode in between.
+    fn read_keys(&mut self) -> u8 {
         for n in 0..8 {
             if self.regs[KOFF] >> n & 1 != 0 {
                 self.voices[n].env_mode = EnvMode::Release;
@@ -848,6 +887,46 @@ mod tests {
             let out = d.sample(&mut ram);
             assert_eq!(d.regs[ENVX], envx, "sample {i}");
             assert_eq!(out[0] != 0, envx != 0, "sample {i}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_written_in_the_cycles_before_its_poll_waits_for_the_next() {
+        let mut ram = ram();
+        for block in [0x1000, 0x1009] {
+            ram[block] = 0xC3;
+            ram[block + 1..block + 9].fill(0x11);
+        }
+        // The first sample and every other one after it poll.
+        for (cycles, polled) in [(KEY_POLL_LEAD + 1, 0), (KEY_POLL_LEAD, 2)] {
+            let mut d = dsp(0x8F, 0xE0);
+            d.write_before_sample(KON as u8, 0x01, cycles);
+            let keyed = (0..4).find(|_| {
+                d.sample(&mut ram);
+                d.voices[0].key_on_delay == KEY_ON_DELAY
+            });
+            assert_eq!(keyed, Some(polled), "KON {cycles} cycles before the poll");
+
+            // Then a key-off before the poll after next.
+            for _ in 0..9 {
+                d.sample(&mut ram);
+            }
+            assert_eq!(d.key_poll, KeyPoll::Due);
+            d.write_before_sample(KOFF as u8, 0x01, cycles);
+            let released = (0..4).find(|_| {
+                d.sample(&mut ram);
+                d.voices[0].env_mode == EnvMode::Release
+            });
+            assert_eq!(released, Some(polled), "KOFF {cycles} cycles before the poll");
+        }
+    }
+
+    #[test]
+    fn the_key_poll_loads_from_states_that_kept_whether_it_was_due() {
+        for (due, poll) in [(false, KeyPoll::Skip), (true, KeyPoll::Due)] {
+            let mut buf = [0; 4];
+            let bytes = postcard::to_slice(&due, &mut buf).unwrap();
+            assert_eq!(postcard::from_bytes::<KeyPoll>(bytes).unwrap(), poll);
         }
     }
 

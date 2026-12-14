@@ -238,7 +238,9 @@ impl SmpMemory {
                 self.control = v;
             }
             0xF2 => self.dsp_addr = v,
-            0xF3 => self.dsp.write(self.dsp_addr, v),
+            // An access in the cycle of a sample comes after it ([`SmpMemory::cycle`]), a whole
+            // sample before the next.
+            0xF3 => self.dsp.write_before_sample(self.dsp_addr, v, SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES),
             0xF4..=0xF7 => self.to_cpu[usize::from(addr - 0xF4)] = v,
             0xF8 | 0xF9 => self.aux[usize::from(addr - 0xF8)] = v,
             0xFA..=0xFC => self.timers[usize::from(addr - 0xFA)].target = v,
