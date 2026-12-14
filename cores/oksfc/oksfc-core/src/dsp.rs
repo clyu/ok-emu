@@ -101,10 +101,11 @@ pub struct Voice {
     /// How many decoded samples lie past the newest one the interpolator uses, 0 to 8. It stays
     /// at `BRR_LEAD` or more once the lead has built up after a key-on.
     spare: u8,
-    /// How many samples the pitch counter has yet to move to leave a block that ended without
-    /// loop, at which the voice is silenced; 0 with no such block ahead. A block has 16 samples
-    /// and the decoder is at most 12 ahead of the counter, so only one can be pending.
-    mute_in: u8,
+    /// Unused. Save states hold their fields in order without names, and this keeps the place
+    /// of one that the states of earlier builds have, so that they still load: the samples left
+    /// until the end of a block without loop silenced the voice, which [`Dsp::run_voice`] now
+    /// does as soon as the decoder is on the block.
+    _unused: u8,
 }
 
 impl Voice {
@@ -435,8 +436,8 @@ impl Dsp {
 
     /// Runs voice `n` for one sample and returns its output after the envelope, 15 bits. As the
     /// chip does, it makes the output, ENVX and OUTX from the envelope that the last sample left,
-    /// then applies the soft reset and steps the envelope, in the mode that a key-off polled at
-    /// the sample's start has set.
+    /// then applies the soft reset and the end of a block without loop and steps the envelope, in
+    /// the mode that a key-off polled at the sample's start has set.
     fn run_voice(&mut self, n: usize, previous_out: i32, ram: &[u8; 0x1_0000]) -> i32 {
         let base = n << 4;
         let bit = 1u8 << n;
@@ -458,6 +459,14 @@ impl Dsp {
         // Unlike KOFF, the soft reset is looked at for each voice in every sample.
         if self.regs[FLG] & 0x80 != 0 {
             self.voices[n].silence();
+        }
+        // So is the header of the block that the decoder is on, in all but the first empty
+        // sample after a key-on, and an end without loop silences the voice at once. The decoder
+        // runs ahead of what is heard: that block is never heard, nor the samples of the block
+        // before it that are still ahead of the interpolator.
+        let v = &mut self.voices[n];
+        if v.key_on_delay != KEY_ON_DELAY && ram[usize::from(v.brr_addr)] & 3 == 1 {
+            v.silence();
         }
         if self.voices[n].key_on_delay > 0 {
             self.voices[n].key_on_delay -= 1;
@@ -500,16 +509,7 @@ impl Dsp {
         if self.voices[n].spare < advance + BRR_LEAD {
             self.fetch_brr(n, ram);
         }
-        let v = &mut self.voices[n];
-        v.spare -= advance;
-        // The counter has carried out of a block that ended without loop: none of its samples
-        // is left in the interpolator for the next period.
-        if v.mute_in > 0 {
-            v.mute_in = v.mute_in.saturating_sub(advance);
-            if v.mute_in == 0 {
-                v.silence();
-            }
-        }
+        self.voices[n].spare -= advance;
         out
     }
 
@@ -575,18 +575,16 @@ impl Dsp {
     /// voice's output goes to its volume.
     ///
     /// The header is the one read with this group's data, so a rewrite takes effect at the next
-    /// group. A block's end flags act at three moments:
+    /// group. A block's end flags act here at two moments:
     /// - ENDX goes up at the fetch of the block's first group, as it is set at the start of
     ///   decoding a block and not at its end. It therefore runs ahead of what is heard.
     /// - The jump to the loop address is the decoder's own step: the fetch of the last group
     ///   takes it, with that group's header and the directory entry as it is then, since the
-    ///   chart has one header read a period and the next fetch needs the address.
-    /// - The mute of an end without loop comes when the block finishes being played, which is
-    ///   when the pitch counter carries out of its 16 samples into the next block. The counter
-    ///   starts at 0 with the block's first sample as the oldest of the interpolator's four, so
-    ///   at the carry the last of them has left the interpolator and nothing of the block is
-    ///   cut. The samples that follow it in the interpolator until then are the loop address's,
-    ///   where the decoder has gone on.
+    ///   chart has one header read a period and the next fetch needs the address. It is taken
+    ///   at an end without loop too.
+    ///
+    /// The silence of an end without loop is not the decoder's: [`Self::run_voice`] reads the
+    /// header in every sample.
     fn fetch_brr(&mut self, n: usize, ram: &[u8; 0x1_0000]) {
         let (addr, group) = (self.voices[n].brr_addr, self.voices[n].brr_group);
         let header = ram[usize::from(addr)];
@@ -600,14 +598,7 @@ impl Dsp {
         v.brr_group = (group + 1) & 3;
         if group == 3 {
             let next = if header & 1 != 0 { self.directory_entry(n, 2, ram) } else { addr.wrapping_add(9) };
-            let v = &mut self.voices[n];
-            v.brr_addr = next;
-            // End without loop: the decoder goes on from the loop address, and the voice is
-            // silenced once the counter has moved past the samples decoded so far, which are
-            // the interpolator's four and those past them.
-            if header & 3 == 1 {
-                v.mute_in = v.spare + 4;
-            }
+            self.voices[n].brr_addr = next;
         }
     }
 
@@ -688,8 +679,6 @@ impl Dsp {
                 v.brr_addr = start;
                 v.brr_group = 0;
                 v.fraction = 0;
-                // The end of the sample this key-on interrupts is no longer to come.
-                v.mute_in = 0;
                 self.regs[ENDX] &= !bit;
             }
         }
@@ -753,16 +742,40 @@ mod tests {
     }
 
     #[test]
-    fn an_end_without_loop_silences_the_voice() {
+    fn an_end_without_loop_silences_the_voice_once_its_decoder_is_on_the_block() {
         let mut ram = ram();
-        ram[0x1000] = 0xC1;
+        // A block without end flags, then one that ends without loop.
+        ram[0x1000] = 0xC0;
         ram[0x1001..0x1009].fill(0x11);
+        ram[0x1009] = 0xC1;
+        ram[0x100A..0x1012].fill(0x11);
         let mut d = dsp(0x8F, 0xE0);
         d.write(KON as u8, 0x01);
-        for _ in 0..40 {
+        // The fetch of the first block's last group moves the decoder on...
+        while d.voices[0].brr_addr != 0x1009 {
             d.sample(&mut ram);
         }
+        let v = &d.voices[0];
+        assert!(v.env > 0 && v.spare > 0, "{v:?}: playing, with samples of the first block ahead");
+        // ... and the next sample reads the second block's header.
+        d.sample(&mut ram);
         assert_eq!((d.voices[0].env, d.voices[0].env_mode), (0, EnvMode::Release));
+    }
+
+    #[test]
+    fn the_first_empty_sample_after_a_key_on_reads_no_header() {
+        let mut ram = ram();
+        ram[0x1000] = 0xC1;
+        let mut d = dsp(0x8F, 0xE0);
+        d.write(KON as u8, 0x01);
+        // Keyed on as the first sample ends, then one sample without the end, then the end.
+        let modes: Vec<EnvMode> = (0..3)
+            .map(|_| {
+                d.sample(&mut ram);
+                d.voices[0].env_mode
+            })
+            .collect();
+        assert_eq!(modes, [EnvMode::Attack, EnvMode::Attack, EnvMode::Release]);
     }
 
     #[test]
