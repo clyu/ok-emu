@@ -597,7 +597,8 @@ impl Dsp {
 
     /// Reads channel `c`'s entry of the echo buffer into the FIR filter and returns its output.
     /// FIR0 weighs the oldest input and FIR7 the newest. The first seven terms wrap at 16 bits
-    /// and only the last addition saturates.
+    /// and only the last addition saturates. The output loses its low bit, before the echo
+    /// volume and the feedback take it.
     fn filter_echo(&mut self, c: usize, addr: u16, ram: &[u8; 0x1_0000]) -> i32 {
         let raw = i16::from_le_bytes([ram[usize::from(addr)], ram[usize::from(addr.wrapping_add(1))]]);
         let pos = usize::from(self.fir_pos);
@@ -607,7 +608,7 @@ impl Dsp {
             (input * i32::from(self.regs[t << 4 | FIR] as i8)) >> 6
         };
         let sum = i32::from((0..7).map(tap).sum::<i32>() as i16);
-        clamp16(sum + tap(7))
+        clamp16(sum + tap(7)) & !1
     }
 
     /// Writes the new entry of the echo buffer unless FLG disables it, and advances the buffer.
@@ -759,6 +760,20 @@ mod tests {
         }
         let left = i16::from_le_bytes([ram[0x8000], ram[0x8001]]);
         assert!((0x0F00..0x1000).contains(&left), "{left:#X}");
+    }
+
+    #[test]
+    fn the_fir_filter_s_output_loses_its_low_bit() {
+        // An echo entry of 2 at $0000, through FIR7 = 1.0, fed back at -1.0: the filter makes 1
+        // of it, which loses its low bit, so 0 is written back and not -2.
+        let mut ram = ram();
+        ram[0] = 2;
+        let mut d = Dsp::new();
+        for (reg, v) in [(FIR | 0x70, 0x40), (EFB, 0x80), (EVOLL, 0x7F), (FLG, 0x00)] {
+            d.write(reg as u8, v);
+        }
+        assert_eq!(d.sample(&mut ram), [0, 0]);
+        assert_eq!(ram[..4], [0; 4]);
     }
 
     #[test]
