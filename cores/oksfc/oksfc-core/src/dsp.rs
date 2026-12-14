@@ -82,9 +82,10 @@ pub struct Voice {
     pub env_mode: EnvMode,
     /// The envelope, 11 bits.
     pub env: i32,
-    /// The last envelope result wrapped to 11 bits rather than clamped. Bent Increase picks its
-    /// step from this, so a result that went below 0 counts as a high level.
-    env_wrapped: i32,
+    /// The value the envelope's last step computed, in every sample whether or not its rate let
+    /// it through, and not clamped to 11 bits. Bent Increase picks its step from this: +32 below
+    /// $600, and +8 otherwise, which includes a value that went below 0 or above $7FF.
+    env_computed: i32,
     /// Silent samples left after a key-on, before the envelope and the BRR decoder start.
     key_on_delay: u8,
     /// The address of the BRR block being fetched.
@@ -107,9 +108,9 @@ pub struct Voice {
 }
 
 impl Voice {
-    /// Stores an envelope result: clamped for the volume, wrapped for Bent Increase.
+    /// Stores an envelope result: clamped for the volume, as it is for Bent Increase.
     fn set_env(&mut self, value: i32) {
-        self.env_wrapped = value & 0x7FF;
+        self.env_computed = value;
         self.env = value.clamp(0, 0x7FF);
     }
 
@@ -503,8 +504,10 @@ impl Dsp {
         out
     }
 
-    /// Applies one sample of voice `n`'s envelope: its step if its rate falls now, then the move
-    /// between phases, which goes on under GAIN as well as under ADSR.
+    /// Applies one sample of voice `n`'s envelope. Every sample computes the step that the mode
+    /// gives, and the rate decides only whether the envelope takes it: the moves between phases,
+    /// which go on under GAIN as well as under ADSR, and Bent Increase's next step look at the
+    /// value computed.
     fn step_envelope(&mut self, n: usize) {
         let base = n << 4;
         let (adsr1, adsr2, gain) = (self.regs[base | ADSR1], self.regs[base | ADSR2], self.regs[base | GAIN]);
@@ -529,18 +532,22 @@ impl Dsp {
                     0 => env - 32,
                     1 => exponential,
                     2 => env + 32,
-                    _ => env + if v.env_wrapped < 0x600 { 32 } else { 8 },
+                    _ => env + if (0..0x600).contains(&v.env_computed) { 32 } else { 8 },
                 },
             ),
         };
         if rate_fires(counter, rate) {
             v.set_env(next);
+        } else {
+            v.env_computed = next;
         }
         // Under GAIN the hardware reads the sustain level from the GAIN register by accident.
-        let boundary = (i32::from((if use_adsr { adsr2 } else { gain }) >> 5) + 1) * 0x100;
+        let level = i32::from((if use_adsr { adsr2 } else { gain }) >> 5);
         match v.env_mode {
-            EnvMode::Attack if v.env >= 0x7E0 => v.env_mode = EnvMode::Decay,
-            EnvMode::Decay if v.env <= boundary => v.env_mode = EnvMode::Sustain,
+            // Attack ends with a value out of the 11 bits, which under GAIN a decrease below 0
+            // makes as well as an increase past $7FF.
+            EnvMode::Attack if !(0..=0x7FF).contains(&next) => v.env_mode = EnvMode::Decay,
+            EnvMode::Decay if next >> 8 == level => v.env_mode = EnvMode::Sustain,
             _ => {}
         }
     }
@@ -786,10 +793,53 @@ mod tests {
             d.write(GAIN as u8, gain);
             for counter in 0..=RATE_COUNTER_TOP {
                 d.rate_counter = counter;
-                d.voices[0] = Voice { env_wrapped: 0x123, ..Voice::default() };
+                d.voices[0] = Voice { env_computed: 0x123, ..Voice::default() };
                 d.step_envelope(0);
                 assert_eq!(d.voices[0], shortcut, "counter {counter}, ADSR {adsr1:02X} {adsr2:02X}, GAIN {gain:02X}");
             }
+        }
+    }
+
+    #[test]
+    fn the_phases_and_bent_increase_go_by_the_value_computed_each_sample() {
+        use EnvMode::{Attack, Decay, Sustain};
+        // ADSR1 $80 attacks at rate 1, which steps at counter 0 and not at 1; $F0 decays at rate
+        // 30, which steps at even counters. GAIN $9F decreases and $FF bends at rate 31, which
+        // steps at every counter, and $E0 bends at rate 0, which never steps.
+        #[rustfmt::skip]
+        let cases = [
+            // (mode, ADSR1, ADSR2, GAIN, counter, envelope, value computed last)
+            //     -> (mode, envelope, value computed)
+            // Under GAIN, a decrease below 0 ends Attack.
+            ((Attack, 0x00, 0x00, 0x9F, 0, 0x010, 0x010), (Decay, 0x000, -0x010)),
+            // Attack ends past $7FF, not before...
+            ((Attack, 0x80, 0x00, 0x00, 0, 0x7D0, 0x7D0), (Attack, 0x7F0, 0x7F0)),
+            // ... and does so with a step its rate does not let through.
+            ((Attack, 0x80, 0x00, 0x00, 1, 0x7F0, 0x7F0), (Decay, 0x7F0, 0x810)),
+            // Decay becomes Sustain when the top 3 bits of the value computed are the level (4,
+            // in ADSR2 $80), whether or not the rate lets it through...
+            ((Decay, 0xF0, 0x80, 0x00, 1, 0x500, 0x500), (Sustain, 0x500, 0x4FB)),
+            // ... and not at a level above (6, in $C0) that the decay has gone past.
+            ((Decay, 0xF0, 0xC0, 0x00, 0, 0x500, 0x500), (Decay, 0x4FB, 0x4FB)),
+            // Bent Increase steps 8 after a value of $600 or more that the rate held back...
+            ((Sustain, 0x00, 0x00, 0xE0, 0, 0x5F0, 0x610), (Sustain, 0x5F0, 0x5F8)),
+            // ... and after one past $7FF or below 0, which no wrap brings low.
+            ((Sustain, 0x00, 0x00, 0xFF, 0, 0x7FF, 0x81F), (Sustain, 0x7FF, 0x807)),
+            ((Sustain, 0x00, 0x00, 0xFF, 0, 0x000, -0x008), (Sustain, 0x008, 0x008)),
+        ];
+        for ((mode, adsr1, adsr2, gain, counter, env, computed), expected) in cases {
+            let mut d = dsp(adsr1, adsr2);
+            d.write(GAIN as u8, gain);
+            d.rate_counter = counter;
+            d.voices[0] = Voice { env_mode: mode, env, env_computed: computed, ..Voice::default() };
+            d.step_envelope(0);
+            let v = &d.voices[0];
+            assert_eq!(
+                (v.env_mode, v.env, v.env_computed),
+                expected,
+                "{mode:?}, ADSR {adsr1:02X} {adsr2:02X}, GAIN {gain:02X}, counter {counter}, envelope {env:#X}, \
+                 computed {computed}"
+            );
         }
     }
 
