@@ -207,7 +207,9 @@ const RATE_OFFSETS: [u16; 3] = [536, 0, 1040];
 /// The shared rate counter counts down from this and wraps: 30720 is a multiple of all periods.
 const RATE_COUNTER_TOP: u16 = 0x77FF;
 
-/// The samples of silence between a key-on and the start of the envelope and BRR decoding.
+/// The samples of silence between a key-on and the first sample of its data. The BRR decoder
+/// and the envelope start in the last of them, the envelope after that sample's output, so its
+/// first step is heard with the first sample of data.
 const KEY_ON_DELAY: u8 = 5;
 
 /// How many decoded samples a voice keeps past the newest one the interpolator uses: a period
@@ -305,7 +307,7 @@ pub struct Dsp {
     /// The last value written to KON and not yet acted on. KON reads back as written, but keys
     /// a voice on only once.
     kon_latch: u8,
-    /// Whether this sample's end polls KON and KOFF, which happens every other sample.
+    /// Whether this sample's start polls KON and KOFF, which happens every other sample.
     key_poll_due: bool,
     /// The counter shared by all envelope and noise rates.
     rate_counter: u16,
@@ -387,10 +389,12 @@ impl Dsp {
     }
 
     /// One 32 kHz output sample, [left, right]; called every 32 S-SMP cycles. The work follows
-    /// the chip's order within the sample: the voices, the echo read and FIR filter, the mix,
-    /// the echo write, then the noise and the key poll.
+    /// the chip's order within the sample: the key poll, the voices, the echo read and FIR
+    /// filter, the mix, the echo write and the noise. A voice makes its output for the sample
+    /// before it acts on the keys, so the key-ons that the poll finds start their voices last.
     pub fn sample(&mut self, ram: &mut [u8; 0x1_0000]) -> [i16; 2] {
         self.rate_counter = self.rate_counter.checked_sub(1).unwrap_or(RATE_COUNTER_TOP);
+        let key_on = self.poll_keys();
 
         let mut dry = [0; 2];
         let mut wet = [0; 2];
@@ -425,14 +429,32 @@ impl Dsp {
 
         self.write_echo(echo_addr, wet, filtered, ram);
         self.step_noise();
-        self.poll_keys(ram);
+        self.key_on(key_on, ram);
         output
     }
 
-    /// Runs voice `n` for one sample and returns its output after the envelope, 15 bits.
+    /// Runs voice `n` for one sample and returns its output after the envelope, 15 bits. As the
+    /// chip does, it makes the output, ENVX and OUTX from the envelope that the last sample left,
+    /// then applies the soft reset and steps the envelope, in the mode that a key-off polled at
+    /// the sample's start has set.
     fn run_voice(&mut self, n: usize, previous_out: i32, ram: &[u8; 0x1_0000]) -> i32 {
         let base = n << 4;
         let bit = 1u8 << n;
+        let v = &self.voices[n];
+        // An envelope of 0 makes an output of 0 whatever the input, which is then not worked
+        // out. Games leave half or more of the voices released to 0 at any time, and this with
+        // the step left out below took a third of the time of the samples away: games ran
+        // 1.2-2.9% faster in play, and up to 10% from power-on.
+        let out = if v.env == 0 {
+            0
+        } else {
+            let input =
+                if self.regs[NON] & bit != 0 { sign15(self.noise) } else { interpolate(&v.window(), v.fraction) };
+            (input * v.env) >> 11
+        };
+        self.regs[base | ENVX] = (v.env >> 4) as u8;
+        self.regs[base | OUTX] = (out >> 7) as u8;
+
         // Unlike KOFF, the soft reset is looked at for each voice in every sample.
         if self.regs[FLG] & 0x80 != 0 {
             self.voices[n].silence();
@@ -448,32 +470,19 @@ impl Dsp {
                 // plays on from each period's fetch.
                 self.fetch_brr(n, ram);
                 self.voices[n].spare = 0;
+                self.step_envelope(n);
             }
-            self.regs[base | ENVX] = 0;
-            self.regs[base | OUTX] = 0;
-            return 0;
+            return out;
         }
 
         let v = &mut self.voices[n];
         // A voice released to 0 stays there: Release steps every sample, to -8, which clamps to
-        // 0. Its output is 0 whatever its input, so neither is worked out. Games leave half or
-        // more of the voices so at any time, and this took a third of the time of the samples
-        // away: games ran 1.2-2.9% faster in play, and up to 10% from power-on.
-        let out = if v.env == 0 && v.env_mode == EnvMode::Release {
+        // 0.
+        if v.env == 0 && v.env_mode == EnvMode::Release {
             v.set_env(-8);
-            self.regs[base | ENVX] = 0;
-            self.regs[base | OUTX] = 0;
-            0
         } else {
             self.step_envelope(n);
-            let v = &self.voices[n];
-            let input =
-                if self.regs[NON] & bit != 0 { sign15(self.noise) } else { interpolate(&v.window(), v.fraction) };
-            let out = (input * v.env) >> 11;
-            self.regs[base | ENVX] = (v.env >> 4) as u8;
-            self.regs[base | OUTX] = (out >> 7) as u8;
-            out
-        };
+        }
 
         // The decoder keeps running under noise and in Release.
         let pitch = u16::from_le_bytes([self.regs[base | PITCHL], self.regs[base | PITCHH]]) & 0x3FFF;
@@ -650,19 +659,27 @@ impl Dsp {
         }
     }
 
-    /// Every other sample: KOFF puts its voices in Release, then a pending KON starts its voices,
-    /// so a voice with both set starts and is released again at the next poll.
-    fn poll_keys(&mut self, ram: &[u8; 0x1_0000]) {
+    /// Every other sample: puts the voices in KOFF in Release, and returns those that a pending
+    /// KON keys on, which [`Self::key_on`] starts once they have made the sample. A voice with
+    /// both set starts and is released again at the next poll. Other samples return none.
+    fn poll_keys(&mut self) -> u8 {
         self.key_poll_due = !self.key_poll_due;
         if self.key_poll_due {
-            return;
+            return 0;
         }
         for n in 0..8 {
-            let bit = 1u8 << n;
-            if self.regs[KOFF] & bit != 0 {
+            if self.regs[KOFF] >> n & 1 != 0 {
                 self.voices[n].env_mode = EnvMode::Release;
             }
-            if self.kon_latch & bit != 0 {
+        }
+        std::mem::take(&mut self.kon_latch)
+    }
+
+    /// Starts the voices in `keys` from the start of their samples, in Attack from 0.
+    fn key_on(&mut self, keys: u8, ram: &[u8; 0x1_0000]) {
+        for n in 0..8 {
+            let bit = 1u8 << n;
+            if keys & bit != 0 {
                 let start = self.directory_entry(n, 0, ram);
                 let v = &mut self.voices[n];
                 v.env_mode = EnvMode::Attack;
@@ -676,7 +693,6 @@ impl Dsp {
                 self.regs[ENDX] &= !bit;
             }
         }
-        self.kon_latch = 0;
     }
 }
 
@@ -781,6 +797,45 @@ mod tests {
         }
         assert_eq!(d.sample(&mut ram), [0, 0]);
         assert_eq!(ram[..4], [0; 4]);
+    }
+
+    #[test]
+    fn a_voice_makes_its_output_before_the_keys_and_its_envelope_step_act() {
+        let mut ram = ram();
+        for block in [0x1000, 0x1009] {
+            ram[block] = 0xC3;
+            ram[block + 1..block + 9].fill(0x11);
+        }
+        // Direct GAIN, which sets the envelope at each step.
+        let mut d = dsp(0x00, 0x00);
+        // The registers written before each sample, and ENVX after it.
+        let steps: [(&[(usize, u8)], u8); 12] = [
+            // The poll keys the voice on once it has made this sample.
+            (&[(GAIN, 0x40), (KON, 0x01)], 0x00),
+            (&[], 0x00),
+            (&[], 0x00),
+            (&[], 0x00),
+            (&[], 0x00),
+            // The last empty sample steps the envelope after its output...
+            (&[(GAIN, 0x7F)], 0x00),
+            // ... which the first sample of data has, while it steps to the next GAIN.
+            (&[(GAIN, 0x20)], 0x7F),
+            (&[], 0x20),
+            // A key-off polled before the voice acts on its step...
+            (&[(KOFF, 0x01)], 0x20),
+            (&[], 0x1F),
+            // ... as the soft reset does.
+            (&[(FLG, 0xA0)], 0x1F),
+            (&[], 0x00),
+        ];
+        for (i, (writes, envx)) in steps.into_iter().enumerate() {
+            for &(reg, value) in writes {
+                d.write(reg as u8, value);
+            }
+            let out = d.sample(&mut ram);
+            assert_eq!(d.regs[ENVX], envx, "sample {i}");
+            assert_eq!(out[0] != 0, envx != 0, "sample {i}: {out:?}");
+        }
     }
 
     #[test]
