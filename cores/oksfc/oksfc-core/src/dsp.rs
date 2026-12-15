@@ -683,13 +683,15 @@ impl Dsp {
     /// to its volume.
     ///
     /// The header is the one read with this group's data, so a rewrite takes effect at the next
-    /// group. A block's end flags act here at two moments:
-    /// - ENDX goes up at the fetch of the block's first group, as it is set at the start of
-    ///   decoding a block and not at its end. It therefore runs ahead of what is heard.
-    /// - The jump to the loop address is the decoder's own step: the fetch of the last group
-    ///   takes it, with that group's header and the directory entry as it is then, since the
-    ///   chart has one header read a period and the next fetch needs the address. It is taken
-    ///   at an end without loop too.
+    /// group. A block's end flag acts at the fetch of its last group, with that group's header,
+    /// as the decoder leaves the block:
+    /// - The jump to the loop address is the decoder's own step, taken with the directory entry
+    ///   as it is then, since the chart has one header read a period and the next fetch needs
+    ///   the address. It is taken at an end without loop too.
+    /// - ENDX goes up, as the decoder starts on the block it jumps to, and not at the fetch of
+    ///   the flagged block's first group: a key-on's empty samples fetch three groups of such a
+    ///   block and leave ENDX down. A key-on in the same sample still clears it, as the chip's
+    ///   does, since [`Self::key_on`] comes after the voices.
     ///
     /// The silence of an end without loop is not the decoder's: [`Self::run_voice`] reads the
     /// header in every sample.
@@ -698,13 +700,12 @@ impl Dsp {
         let header = ram[usize::from(addr)];
         let data = addr.wrapping_add(1 + u16::from(group) * 2);
         let (first, second) = (ram[usize::from(data)], ram[usize::from(data.wrapping_add(1))]);
-        // ENDX goes up when a block with the end flag starts, not when it finishes.
-        self.regs[ENDX] |= (u8::from(group == 0) & header) << n;
         let v = &mut self.voices[n];
         v.decode_group(header, u16::from_be_bytes([first, second]));
         v.spare += 4;
         v.brr_group = (group + 1) & 3;
         if group == 3 {
+            self.regs[ENDX] |= (header & 1) << n;
             let next = if header & 1 != 0 { self.directory_entry(n, 2, ram) } else { addr.wrapping_add(9) };
             self.voices[n].brr_addr = next;
         }
@@ -869,6 +870,29 @@ mod tests {
         d.sample(&mut ram);
         d.sample(&mut ram);
         assert!(d.voices[0].env < before && d.voices[0].env >= before - 16);
+    }
+
+    #[test]
+    fn endx_goes_up_as_the_decoder_leaves_a_block_with_the_end_flag() {
+        let mut ram = ram();
+        ram[0x1000] = 0xC3;
+        let mut d = dsp(0x8F, 0xE0);
+        d.write(KON as u8, 0x01);
+        while d.voices[0].key_on_delay != KEY_ON_DELAY {
+            d.sample(&mut ram);
+        }
+        while d.voices[0].key_on_delay > 0 {
+            d.sample(&mut ram);
+        }
+        // The key-on's empty samples have fetched three of the block's groups...
+        assert_eq!((d.voices[0].brr_group, d.regs[ENDX] & 1), (3, 0));
+        while d.voices[0].brr_group == 3 {
+            assert_eq!(d.regs[ENDX] & 1, 0);
+            d.sample(&mut ram);
+        }
+        // ... and ENDX goes up at the fetch of the last, which takes the decoder to the loop
+        // address.
+        assert_eq!((d.voices[0].brr_addr, d.regs[ENDX] & 1), (0x1009, 1));
     }
 
     #[test]
