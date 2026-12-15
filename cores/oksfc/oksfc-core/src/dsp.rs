@@ -334,8 +334,11 @@ pub struct Dsp {
     pub voices: [Voice; 8],
     /// The noise generator's shift register.
     pub noise: i32,
-    /// The last value written to KON and not yet acted on. KON reads back as written, but keys
-    /// a voice on only once.
+    /// The value last written to KON, less the voices that the polls have cleared from it. KON
+    /// reads back as written, but a poll clears here the voices that the poll before keyed on
+    /// before it keys on what is left: a write keys a voice on once, and a write between two
+    /// polls keys on at the second only the voices that the first did not. A state saved when
+    /// the polls emptied it loads the same: the next poll would clear those keys from it.
     kon_latch: u8,
     /// The next sample's poll of KON and KOFF.
     key_poll: KeyPoll,
@@ -729,15 +732,23 @@ impl Dsp {
         keys
     }
 
-    /// The poll's reads: puts the voices in KOFF in Release and takes the pending KON. Made
-    /// before the sample, it is the same, as nothing looks at the envelope's mode in between.
+    /// The poll's reads: puts the voices in KOFF in Release, clears from the pending KON the
+    /// voices that the poll before keyed on, which are a sample into their key-on delay, and
+    /// returns what is left of it. The chip clears them in the cycle before it reads KON, which
+    /// a write in that cycle comes after; here it comes before. Made before the sample, the poll
+    /// is the same, as nothing looks at the envelope's mode in between nor moves the delay.
     fn read_keys(&mut self) -> u8 {
+        let mut keyed = 0;
         for n in 0..8 {
             if self.regs[KOFF] >> n & 1 != 0 {
                 self.voices[n].env_mode = EnvMode::Release;
             }
+            if self.voices[n].key_on_delay == KEY_ON_DELAY - 1 {
+                keyed |= 1 << n;
+            }
         }
-        std::mem::take(&mut self.kon_latch)
+        self.kon_latch &= !keyed;
+        self.kon_latch
     }
 
     /// Starts the voices in `keys` from the start of their samples, in Attack from 0.
@@ -992,6 +1003,26 @@ mod tests {
             });
             assert_eq!(released, Some(polled), "KOFF {cycles} cycles before the poll");
         }
+    }
+
+    #[test]
+    fn a_poll_keys_on_again_only_the_voices_that_the_poll_before_did_not() {
+        let mut ram = ram();
+        let mut d = dsp(0x8F, 0xE0);
+        // The voices that the next sample keys on.
+        let mut keyed = |d: &mut Dsp| {
+            d.sample(&mut ram);
+            (0..8).filter(|&n| d.voices[n].key_on_delay == KEY_ON_DELAY).fold(0u8, |keys, n| keys | 1 << n)
+        };
+        // The first sample and every other one after it poll.
+        d.write(KON as u8, 0x01);
+        assert_eq!(keyed(&mut d), 0x01);
+        d.write(KON as u8, 0x03);
+        assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0x02], "voice 0, which the poll before keyed on, left out");
+        d.write(KON as u8, 0x03);
+        assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0x01], "voice 1 left out, voice 0 keyed on again");
+        assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0], "a write keys a voice on once");
+        assert_eq!(d.read(KON as u8), 0x03, "KON reads back as written");
     }
 
     #[test]
