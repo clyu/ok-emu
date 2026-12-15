@@ -95,3 +95,16 @@ fn a_state_of_version_8_loads_as_one_without_an_echo_write_in_progress() {
     other.load_state(&old).unwrap();
     assert!(other.save_state() == state, "it loads as the state of version 9 that it lacks");
 }
+
+#[test]
+fn a_loaded_state_finds_the_accesses_to_the_echo_entry_it_holds() {
+    let mut snes = console();
+    // ESA: the echo buffer at $8000, which the next echo write takes.
+    snes.bus.apu.mem.dsp.write(0x6D, 0x80);
+    snes.run_frame();
+    let block = snes.bus.apu.mem.dsp.echo_block;
+    assert_eq!(block & 0xFF00, 0x8000);
+    let mut other = console();
+    other.load_state(&snes.save_state()).unwrap();
+    assert_eq!(other.bus.apu.mem.dsp.echo_block, block);
+}

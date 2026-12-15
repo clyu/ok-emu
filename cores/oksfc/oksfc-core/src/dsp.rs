@@ -221,14 +221,15 @@ const KEY_ON_DELAY: u8 = 5;
 /// cycles left, or in the cycle of the poll, misses it and waits 64 cycles for the next.
 const KEY_POLL_LEAD: u64 = 6;
 
-/// The S-SMP cycles before a sample in which the chip makes the echo write of the entry that
-/// the sample before made: it comes 25 cycles after the voices, which [`Dsp::sample`] makes at
-/// once, and the next sample starts with it here. The chip reads ESA, EDL and FLG's bit 5 for
-/// the right channel in the first of these cycles, a cycle before the key poll
-/// ([`KEY_POLL_LEAD`]), and that bit for the left channel in the cycle before: a write to one
-/// of them from then on comes after the chip's read, so the echo write is made before it. The
-/// S-SMP's own accesses to the entry in these cycles still come before the write here.
-const ECHO_LEAD: u64 = KEY_POLL_LEAD + 1;
+/// The S-SMP cycles before a sample in which the chip writes the left channel's half of the
+/// echo entry that the sample before made, and the right channel's a cycle later: 25 cycles
+/// after the voices, which [`Dsp::sample`] makes at once. An access of the S-SMP to the entry
+/// from then on comes after them, which it makes first ([`Dsp::write_echo_due`]), and the next
+/// sample makes them if none did. The chip reads ESA, EDL and FLG's bit 5 for the right channel
+/// in the first of these cycles, a cycle before the key poll ([`KEY_POLL_LEAD`]), and that bit
+/// for the left channel in the cycle before: a write to one of them from then on comes after the
+/// chip's read, so the echo write is made before it.
+pub(crate) const ECHO_LEAD: u64 = KEY_POLL_LEAD + 1;
 
 /// The key poll of the next sample. `Skip` and `Due` are stored as `false` and `true` were by
 /// the field that this replaced, whether the next sample polls, so that states saved before it
@@ -358,10 +359,16 @@ pub struct Dsp {
     /// Where the FIR filter's newest input is.
     fir_pos: u8,
     /// The entry for the echo buffer that the last sample has made, each channel's half until
-    /// the chip writes it, at the start of the next sample here ([`ECHO_LEAD`]). The save states
+    /// the chip writes it in the cycles before the next sample ([`ECHO_LEAD`]). The save states
     /// keep it in a record of what their version 9 added ([`crate::savestate`]).
     #[serde(skip)]
     pub echo_out: [Option<i16>; 2],
+    /// The first of the 16 bytes of RAM that hold [`Self::echo_entry`], kept as the entry moves:
+    /// the S-SMP's bus compares the block of each of its accesses with it, as an access to the
+    /// entry in the cycles of its echo write comes after the write ([`Self::write_echo_due`]).
+    /// The save states do not keep it, but what it follows from ([`Self::loaded`]).
+    #[serde(skip)]
+    pub echo_block: u16,
 }
 
 impl Default for Dsp {
@@ -385,6 +392,7 @@ impl Dsp {
             echo_index: 0,
             echo_entries: 0,
             echo_page: 0,
+            echo_block: 0,
             fir: [[0; 8]; 2],
             fir_pos: 0,
             echo_out: [None; 2],
@@ -434,6 +442,32 @@ impl Dsp {
         }
     }
 
+    /// Completes the chip of a save state: the echo write in progress, which the states keep in
+    /// a record of what their version 9 added, and what follows from the rest.
+    pub fn loaded(&mut self, echo_out: [Option<i16>; 2]) {
+        self.echo_out = echo_out;
+        self.echo_block = self.echo_entry() & 0xFFF0;
+    }
+
+    /// The address of the echo entry that the next echo write writes: that of the entry that
+    /// the last sample made until its right channel's half is written.
+    #[inline(always)]
+    pub fn echo_entry(&self) -> u16 {
+        (u16::from(self.echo_page) << 8).wrapping_add(self.echo_index.wrapping_mul(4))
+    }
+
+    /// Makes the halves of the echo write of the last sample's entry that the chip has made
+    /// `cycles` cycles before the next sample, 1 to 32: the left channel's from [`ECHO_LEAD`]
+    /// on, and the right channel's from a cycle later. The S-SMP accesses the entry then.
+    pub fn write_echo_due(&mut self, cycles: u64, ram: &mut [u8; 0x1_0000]) {
+        let channels = match cycles {
+            ..ECHO_LEAD => 2,
+            ECHO_LEAD => 1,
+            _ => 0,
+        };
+        self.write_echo(channels, ram);
+    }
+
     /// Whether the samples to come may write byte `addr` of RAM with their echo, as long as
     /// the S-SMP writes no register: the next sample writes the entry the buffer is at, in the
     /// page it has taken from ESA; the ones after it those of ESA's buffer, which is as long as
@@ -452,10 +486,10 @@ impl Dsp {
 
     /// One 32 kHz output sample, [left, right]; called every 32 S-SMP cycles. The work follows
     /// the chip's order: first what it does in the cycles before the sample, the echo write of
-    /// the entry that the last sample made ([`ECHO_LEAD`]) and the key poll; then the voices,
-    /// the echo read and FIR filter, the mix, the entry for the echo buffer and the noise. A
-    /// voice makes its output for the sample before it acts on the keys, so the key-ons that the
-    /// poll finds start their voices last.
+    /// the entry that the last sample made, if those cycles have not made it ([`ECHO_LEAD`]), and
+    /// the key poll; then the voices, the echo read and FIR filter, the mix, the entry for the echo
+    /// buffer and the noise. A voice makes its output for the sample before it acts on the keys, so
+    /// the key-ons that the poll finds start their voices last.
     pub fn sample(&mut self, ram: &mut [u8; 0x1_0000]) -> [i16; 2] {
         self.write_echo(2, ram);
         self.rate_counter = self.rate_counter.checked_sub(1).unwrap_or(RATE_COUNTER_TOP);
@@ -701,8 +735,7 @@ impl Dsp {
                 continue;
             };
             if self.regs[FLG] & 0x20 == 0 {
-                let entry = (u16::from(self.echo_page) << 8).wrapping_add(self.echo_index.wrapping_mul(4));
-                let at = entry.wrapping_add(c as u16 * 2);
+                let at = self.echo_entry().wrapping_add(c as u16 * 2);
                 let [low, high] = value.to_le_bytes();
                 ram[usize::from(at)] = low;
                 ram[usize::from(at.wrapping_add(1))] = high;
@@ -718,6 +751,7 @@ impl Dsp {
                 }
                 // The next entry's accesses use ESA as it is now.
                 self.echo_page = self.regs[ESA];
+                self.echo_block = self.echo_entry() & 0xFFF0;
             }
         }
     }

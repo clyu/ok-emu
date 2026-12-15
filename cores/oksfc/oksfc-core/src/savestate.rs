@@ -227,7 +227,7 @@ impl Snes {
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
         b.arena.region_mut(Region::Sram).copy_from_slice(&state.sram);
         b.apu = state.apu;
-        b.apu.mem.dsp.echo_out = added.dsp_echo_out;
+        b.apu.mem.dsp.loaded(added.dsp_echo_out);
         crate::count!(let counters = b.ppu.counters);
         b.ppu = state.ppu;
         crate::count!(b.ppu.counters = counters);

@@ -167,6 +167,16 @@ impl SmpMemory {
         self.cycles = end;
     }
 
+    /// The S-SMP accesses `addr` among the 16 bytes that hold the echo entry that the S-DSP
+    /// writes next ([`Dsp::echo_block`]): an access to the entry in the cycles of its write
+    /// comes after the write.
+    fn access_echo_block(&mut self, addr: u16) {
+        if addr.wrapping_sub(self.dsp.echo_entry()) < 4 {
+            let ahead = SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES;
+            self.dsp.write_echo_due(ahead, &mut self.ram);
+        }
+    }
+
     /// The IPL ROM, not RAM, is read at `addr`, or a register.
     fn shadowed(&self, addr: u16) -> bool {
         (0xF0..=0xFF).contains(&addr) || addr >= 0xFFC0 && self.ipl()
@@ -203,9 +213,13 @@ impl SmpMemory {
         }
     }
 
-    /// A read of a register or of the IPL ROM's addresses, which shows RAM while it is hidden.
+    /// A read of a register or of the IPL ROM's addresses, which shows RAM while it is hidden,
+    /// or of the 16 bytes that hold the next echo entry.
     #[inline(never)]
     fn read_shadowed(&mut self, addr: u16) -> u8 {
+        if addr & 0xFFF0 == self.dsp.echo_block {
+            self.access_echo_block(addr);
+        }
         let v = self.peek(addr);
         if let 0xFD..=0xFF = addr {
             // Reading a counter clears it.
@@ -260,7 +274,8 @@ impl SmpBus for SmpMemory {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
         self.cycle();
-        if addr & 0xFFF0 != 0x00F0 && addr < 0xFFC0 {
+        let block = addr & 0xFFF0;
+        if block != 0x00F0 && block != self.dsp.echo_block && addr < 0xFFC0 {
             return self.ram[usize::from(addr)];
         }
         self.read_shadowed(addr)
@@ -269,9 +284,13 @@ impl SmpBus for SmpMemory {
     #[inline]
     fn write(&mut self, addr: u16, value: u8) {
         self.cycle();
+        let block = addr & 0xFFF0;
+        if block == self.dsp.echo_block {
+            self.access_echo_block(addr);
+        }
         // Writes reach RAM under the registers and the IPL ROM too.
         self.ram[usize::from(addr)] = value;
-        if addr & 0xFFF0 == 0x00F0 {
+        if block == 0x00F0 {
             self.write_io(addr, value);
         }
     }
@@ -746,6 +765,7 @@ impl SmpBus for Peek<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsp::ECHO_LEAD;
 
     #[test]
     fn the_ipl_rom_signals_that_it_is_ready() {
@@ -912,6 +932,26 @@ mod tests {
         let l = a.poll.marks.first().expect("a polling loop");
         assert!(!l.interim.is_empty(), "its iterations write their returns: {l:?}");
         assert!(a.mem.samples.iter().any(|&s| s != 0), "the voice plays");
+    }
+
+    #[test]
+    fn the_s_smp_finds_the_halves_of_an_echo_entry_written_in_their_cycles_before_the_sample() {
+        let mut m = SmpMemory::new();
+        // Echo writes on, to the entry at $0000.
+        m.dsp.write(0x6C, 0x00);
+        while !m.cycles.is_multiple_of(SAMPLE_CYCLES) {
+            m.idle();
+        }
+        m.dsp.echo_out = [Some(0x1234), Some(0x5678)];
+        let sample = m.cycles + SAMPLE_CYCLES;
+        while m.cycles < sample - ECHO_LEAD - 2 {
+            m.idle();
+        }
+        // Reads in the cycles 8 and 7 before the sample, then the right half still to write.
+        assert_eq!([m.read(0x0000), m.read(0x0000), m.ram[2]], [0, 0x34, 0]);
+        // A read in the 6th.
+        assert_eq!(m.read(0x0002), 0x78);
+        assert_eq!(m.ram[..4], [0x34, 0x12, 0x78, 0x56]);
     }
 
     #[test]
