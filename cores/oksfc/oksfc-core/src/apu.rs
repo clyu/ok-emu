@@ -75,6 +75,16 @@ impl Timer {
     }
 }
 
+/// What has RAM as the S-DSP sees it at its reads while the S-SMP's accesses are let pass
+/// ([`SmpMemory::pass_seen`]), for RAM that changes in them between `lo` and `hi`: `show`,
+/// given the cycle, at each of its samples, and at each of its reads for its voices' BRR
+/// ([`Dsp::brr_due`]) in the sample periods in which they read between those bytes.
+struct Seen<'a> {
+    show: &'a mut dyn FnMut(&mut [u8; 0x1_0000], u64),
+    lo: u16,
+    hi: u16,
+}
+
 /// Everything of the S-SMP but its processor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmpMemory {
@@ -149,9 +159,8 @@ impl SmpMemory {
         }
     }
 
-    /// `n` cycles pass without an access, each as [`SmpMemory::cycle`] has it pass; `seen`
-    /// has RAM as the S-DSP sees it before each of its samples, given the cycle.
-    fn pass(&mut self, n: u64, mut seen: impl FnMut(&mut [u8; 0x1_0000], u64)) {
+    /// `n` cycles pass without an access, each as [`SmpMemory::cycle`] has it pass.
+    fn pass(&mut self, n: u64) {
         let end = self.cycles + n;
         loop {
             let next = (self.cycles / FAST_TIMER + 1) * FAST_TIMER;
@@ -159,12 +168,54 @@ impl SmpMemory {
                 break;
             }
             self.cycles = next;
-            if next.is_multiple_of(SAMPLE_CYCLES) {
-                seen(&mut self.ram, next);
-            }
             self.stage();
         }
         self.cycles = end;
+    }
+
+    /// As [`Self::pass`], with RAM that changes in the cycles as `seen` has it ([`Seen`]).
+    fn pass_seen(&mut self, n: u64, seen: Seen) {
+        let end = self.cycles + n;
+        // Whether the reads of the sample period come between the bytes that change.
+        let mut stops = self.dsp.brr_reads_within(seen.lo, seen.hi);
+        if stops {
+            // The reads due since the last write, of RAM as it has been since.
+            self.read_brr_due();
+        }
+        loop {
+            let next = (self.cycles / FAST_TIMER + 1) * FAST_TIMER;
+            if stops {
+                let sample = (self.cycles / SAMPLE_CYCLES + 1) * SAMPLE_CYCLES;
+                while self.dsp.brr_due() > 0 && sample - self.dsp.brr_due() <= next.min(end) {
+                    let due = self.dsp.brr_due();
+                    (seen.show)(&mut self.ram, sample - due);
+                    self.dsp.read_brr_due(due, &mut self.ram);
+                }
+            }
+            if next > end {
+                break;
+            }
+            self.cycles = next;
+            if next.is_multiple_of(SAMPLE_CYCLES) {
+                (seen.show)(&mut self.ram, next);
+                self.stage();
+                stops = self.dsp.brr_reads_within(seen.lo, seen.hi);
+            } else {
+                self.stage();
+            }
+        }
+        self.cycles = end;
+    }
+
+    /// The S-DSP's BRR reads of RAM up to this cycle ([`Dsp::read_brr_due`]). Made, they leave
+    /// the S-DSP as it is after any run up to the cycle, past the iterations of polling loops or
+    /// not, which make them at other writes.
+    #[inline(always)]
+    pub fn read_brr_due(&mut self) {
+        let cycles = SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES;
+        if cycles <= self.dsp.brr_due() {
+            self.dsp.read_brr_due(cycles, &mut self.ram);
+        }
     }
 
     /// The S-SMP accesses `addr` among the 16 bytes that hold the echo entry that the S-DSP
@@ -219,6 +270,10 @@ impl SmpMemory {
     fn read_shadowed(&mut self, addr: u16) -> u8 {
         if addr & 0xFFF0 == self.dsp.echo_block {
             self.access_echo_block(addr);
+        }
+        if addr == 0xF3 {
+            let cycles = SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES;
+            self.dsp.read_before_sample(self.dsp_addr, cycles, &mut self.ram);
         }
         let v = self.peek(addr);
         if let 0xFD..=0xFF = addr {
@@ -287,6 +342,9 @@ impl SmpBus for SmpMemory {
         let block = addr & 0xFFF0;
         if block == self.dsp.echo_block {
             self.access_echo_block(addr);
+        }
+        if self.dsp.brr_watched(addr) {
+            self.read_brr_due();
         }
         // Writes reach RAM under the registers and the IPL ROM too.
         self.ram[usize::from(addr)] = value;
@@ -422,7 +480,7 @@ const POLL_RETRY: u8 = 128;
 /// held, it is a [`Loop`]: from those registers, while the bytes it reads and writes hold those
 /// values and the counters it reads 0, an iteration does the same. The S-CPU writes the ports
 /// only between runs, the S-DSP writes RAM only in its echo buffer, and what it reads of RAM
-/// in its samples is as each iteration has it then.
+/// is as each iteration has it at the read.
 ///
 /// At the head of a loop kept with other registers, an iteration is recorded at once: the loop
 /// may wait on with other values. One that makes no loop there forgets it.
@@ -490,9 +548,12 @@ impl Loop {
             return Some(0);
         }
         if self.interim.is_empty() {
-            mem.pass(n * self.period, |_, _| {});
+            mem.pass(n * self.period);
         } else {
-            mem.pass(n * self.period, |ram, cycle| self.show(ram, (cycle - start - 1) % self.period + 1));
+            let lo = self.interim.iter().map(|w| w.addr).min().unwrap_or(0);
+            let hi = self.interim.iter().map(|w| w.addr).max().unwrap_or(0);
+            let show = &mut |ram: &mut [u8; 0x1_0000], cycle| self.show(ram, (cycle - start - 1) % self.period + 1);
+            mem.pass_seen(n * self.period, Seen { show, lo, hi });
             self.show(&mut mem.ram, 0);
         }
         Some(n * self.period)
@@ -848,6 +909,8 @@ mod tests {
                     at = past.mem.cycles.max(at) + 1;
                     past.run_until(at);
                     exact.run_until(at);
+                    past.mem.read_brr_due();
+                    exact.mem.read_brr_due();
                     assert!(past.smp == exact.smp && past.mem == exact.mem, "access {access}, to cycle {at}");
                 }
             }
@@ -877,6 +940,8 @@ mod tests {
             a.run_until(end);
             let left = end - b.mem.cycles;
             b.smp.run(&mut b.mem, left);
+            a.mem.read_brr_due();
+            b.mem.read_brr_due();
             assert!(a.smp == b.smp && a.mem == b.mem, "run {run}, to cycle {end}: {:?}, {:?}", a.smp, b.smp);
             if run % 16 == 15 {
                 let port = ports[run / 16 % ports.len()];

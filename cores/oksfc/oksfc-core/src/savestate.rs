@@ -2,13 +2,14 @@
 //!
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then postcard
 //! records: one of the whole console but what the cartridge gives (its ROM, the board, the
-//! arena's mappings, the DSP-n's firmware), one of what version 9 added to it ([`Added`]), and
-//! on a cartridge with a coprocessor one of its state, the SA-1's, the DSP-n's µPD77C25's, the
-//! SPC7110's, the S-DD1's or the GSU's. States of versions 8 and 9 still load, and the movies
-//! that start from one still play: version 8 lacks the second record, and both keep 16 decoded
-//! samples for each voice where version 10 keeps 12 ([`crate::dsp::Dsp::loaded`]). Memories
-//! are byte strings, which postcard copies as they are: as sequences of integers it would
-//! encode them one by one, making a save slower than a frame.
+//! arena's mappings, the DSP-n's firmware), one of what versions 9 and 11 added to it
+//! ([`Added`]), and on a cartridge with a coprocessor one of its state, the SA-1's, the DSP-n's
+//! µPD77C25's, the SPC7110's, the S-DD1's or the GSU's. States of versions 8 to 10 still load,
+//! and the movies that start from one still play: version 8 lacks the second record, versions 9
+//! and 10 have what version 9 added to it, and versions 8 and 9 keep 16 decoded samples for each
+//! voice where version 10 keeps 12 ([`crate::dsp::Dsp::loaded`]). Memories are byte strings,
+//! which postcard copies as they are: as sequences of integers it would encode them one by one,
+//! making a save slower than a frame.
 
 use serde::de::{Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -19,6 +20,7 @@ use crate::arena::Region;
 use crate::bus::BusState;
 use crate::cart::Region as VideoRegion;
 use crate::cpu::Cpu;
+use crate::dsp::BrrPeriod;
 use crate::gsu::GsuState;
 use crate::ppu::Ppu;
 use crate::ppu::render::{LINE_STRIDE, MAX_ROWS};
@@ -30,7 +32,7 @@ use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// The oldest version that loads.
 const OLDEST: u32 = 8;
@@ -79,15 +81,20 @@ struct State {
     ppu: Ppu,
 }
 
-/// What version 9 added to the console's state. A state of version 8 loads without it, as
-/// one in which the S-DSP has no echo write left to make: it made its writes with the sample.
+/// What versions 9 and 11 added to the console's state. A state of version 8 loads without it,
+/// as one in which the S-DSP has no echo write left to make: it made its writes with the sample.
+/// One of version 9 or 10 has `dsp_echo_out` alone, and loads as one in which the S-DSP has made
+/// its BRR reads with the samples.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Added {
     /// [`crate::dsp::Dsp::echo_out`].
     dsp_echo_out: [Option<i16>; 2],
+    /// [`crate::dsp::Dsp::brr`], from version 11.
+    dsp_brr: Option<BrrPeriod>,
 }
 
-/// What [`Snes::state_contents`] gives: the state, what version 9 added and the coprocessor's.
+/// What [`Snes::state_contents`] gives: the state, what versions 9 and 11 added and the
+/// coprocessor's.
 #[derive(Debug, Serialize)]
 struct Contents {
     #[serde(flatten)]
@@ -106,8 +113,9 @@ impl Snes {
         let mut out = Vec::with_capacity(512 * 1024);
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
-        let out = postcard::to_extend(&self.machine_state(), out).expect("serializing into a Vec cannot fail");
-        let mut out = postcard::to_extend(&self.added_state(), out).expect("serializing into a Vec cannot fail");
+        let (state, added) = self.machine_state();
+        let out = postcard::to_extend(&state, out).expect("serializing into a Vec cannot fail");
+        let mut out = postcard::to_extend(&added, out).expect("serializing into a Vec cannot fail");
         if let Some(sa1) = self.bus.sa1_state() {
             out = postcard::to_extend(&sa1, out).expect("serializing into a Vec cannot fail");
         }
@@ -130,9 +138,10 @@ impl Snes {
     /// as JSON, it names the fields in which two consoles differ, where the save states only
     /// show that they do.
     pub fn state_contents(&self) -> impl Serialize + use<> {
+        let (state, added) = self.machine_state();
         Contents {
-            state: self.machine_state(),
-            added: self.added_state(),
+            state,
+            added,
             sa1: self.bus.sa1_state(),
             upd77c25: self.bus.upd77c25_state(),
             spc7110: self.bus.spc7110_state(),
@@ -141,22 +150,25 @@ impl Snes {
         }
     }
 
-    fn machine_state(&self) -> State {
+    /// The state and what versions 9 and 11 added to it. The S-DSP's BRR reads due are made in
+    /// them, which leaves it as however the S-SMP has run ([`crate::apu::SmpMemory::read_brr_due`]).
+    fn machine_state(&self) -> (State, Added) {
         let b = &self.bus;
-        State {
+        let mut apu = b.apu.clone();
+        apu.mem.read_brr_due();
+        let dsp = &apu.mem.dsp;
+        let added = Added { dsp_echo_out: dsp.echo_out, dsp_brr: Some(dsp.brr) };
+        let state = State {
             rom_sha1: self.rom_sha1,
             region: b.timing.region,
             cpu: self.cpu.clone(),
             bus: b.state(),
             wram: b.arena.region(Region::Wram).to_vec(),
             sram: b.sram_state(),
-            apu: b.apu.clone(),
+            apu,
             ppu: b.ppu.clone(),
-        }
-    }
-
-    fn added_state(&self) -> Added {
-        Added { dsp_echo_out: self.bus.apu.mem.dsp.echo_out }
+        };
+        (state, added)
     }
 
     /// Go back to a state that [`Snes::save_state`] made with the same ROM.
@@ -168,8 +180,14 @@ impl Snes {
             return Err(SaveStateError::Version { found, expected: VERSION });
         }
         let (state, rest): (State, &[u8]) = postcard::take_from_bytes(payload)?;
-        let (added, rest): (Added, &[u8]) =
-            if found >= 9 { postcard::take_from_bytes(rest)? } else { (Added::default(), rest) };
+        let (added, rest): (Added, &[u8]) = match found {
+            11.. => postcard::take_from_bytes(rest)?,
+            9 | 10 => {
+                let (dsp_echo_out, rest) = postcard::take_from_bytes(rest)?;
+                (Added { dsp_echo_out, dsp_brr: None }, rest)
+            }
+            _ => (Added::default(), rest),
+        };
         if state.rom_sha1 != self.rom_sha1 {
             return Err(SaveStateError::RomMismatch);
         }
@@ -228,7 +246,7 @@ impl Snes {
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
         b.arena.region_mut(Region::Sram).copy_from_slice(&state.sram);
         b.apu = state.apu;
-        b.apu.mem.dsp.loaded(added.dsp_echo_out, found < 10);
+        b.apu.mem.dsp.loaded(added.dsp_echo_out, added.dsp_brr, found < 10);
         crate::count!(let counters = b.ppu.counters);
         b.ppu = state.ppu;
         crate::count!(b.ppu.counters = counters);

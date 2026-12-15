@@ -143,6 +143,10 @@ fn reads_leave_the_s_smp_as_it_runs() {
     assert_eq!(read.snes.bus.clock, plain.snes.bus.clock);
     assert!(cut > 100, "reads stopped the S-SMP inside an instruction {cut} times");
     read.snes.bus.sync_apu();
+    // With the S-DSP's reads due made, which the S-SMP's writes make where they would change
+    // what they read.
+    read.snes.bus.apu.mem.read_brr_due();
+    plain.snes.bus.apu.mem.read_brr_due();
     let apu = &plain.snes.bus.apu;
     assert!(apu.mem.cycles > 10_000, "the S-SMP ran: {} cycles", apu.mem.cycles);
     assert!(read.snes.bus.apu == *apu, "the S-SMP and the S-DSP");

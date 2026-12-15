@@ -79,27 +79,33 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_and_9_load_with_rings_of_16_samples_and_version_8_without_an_echo_write() {
+fn states_of_versions_8_to_10_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
     }
     snes.bus.apu.mem.dsp.echo_out = [None; 2];
+    // The S-DSP's reads due, which a save makes.
+    snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Its rings of decoded samples, taken as rings of 16.
-    let mut loaded = console();
-    loaded.load_state(&state).unwrap();
-    loaded.bus.apu.mem.dsp.loaded([None; 2], true);
-    let loaded = loaded.save_state();
-    // Without a coprocessor, the record that version 9 added comes last: two empty halves.
-    let (without, added) = state.split_at(state.len() - 2);
-    assert_eq!(added, [0, 0]);
-    for (version, old) in [(8u32, without), (9, &state[..])] {
+    // Without a coprocessor, what versions 9 and 11 added comes last: the two empty halves of
+    // an echo write, then the S-DSP's BRR reads.
+    let brr = postcard::to_allocvec(&Some(snes.bus.apu.mem.dsp.brr)).unwrap();
+    let (before_11, brr_bytes) = state.split_at(state.len() - brr.len());
+    assert_eq!(brr_bytes, brr);
+    let (before_9, echo) = before_11.split_at(before_11.len() - 2);
+    assert_eq!(echo, [0, 0]);
+    for (version, old) in [(8u32, before_9), (9, before_11), (10, before_11)] {
+        // As the state with the BRR reads made with the samples, and before version 10 its
+        // rings of decoded samples taken as rings of 16.
+        let mut expected = console();
+        expected.load_state(&state).unwrap();
+        expected.bus.apu.mem.dsp.loaded([None; 2], None, version < 10);
         let mut old = old.to_vec();
         old[8..12].copy_from_slice(&version.to_le_bytes());
         let mut other = console();
         other.load_state(&old).unwrap();
-        assert!(other.save_state() == loaded, "version {version} loads as the state of version 10 it lacks");
+        assert!(other.save_state() == expected.save_state(), "version {version}");
     }
 }
 
