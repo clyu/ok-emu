@@ -249,8 +249,8 @@ enum KeyPoll {
 /// that starts with fewer fetches the next group, before the interpolator takes its step. The
 /// chip decodes into a ring of three groups, two that the interpolator reads from and one in
 /// reserve, and decodes a group in place of the first once the position has reached the
-/// second: with fewer than 5 samples past the four it uses. The step can then use up to four of
-/// the 5 to 8 samples ahead, so at least one stays.
+/// second: with fewer than 5 samples past the four it uses. The step can then use up to seven of
+/// the 5 to 8 samples ahead, as the position stops at $7FFF, so at least one stays.
 const BRR_LEAD: u8 = 5;
 
 /// The size of the ring of decoded samples, a power of two so that wrapping it is a mask. A fetch
@@ -608,17 +608,18 @@ impl Dsp {
         }
         let pitch = u16::from_le_bytes([self.regs[base | PITCHL], self.regs[base | PITCHH]]) & 0x3FFF;
         let pitch = i32::from(pitch);
-        let step = if n > 0 && self.regs[PMON] & bit != 0 {
-            ((pitch * ((previous_out >> 4) + 0x400)) >> 10).min(0x3FFF)
-        } else {
-            pitch
-        };
-        let position = i32::from(self.voices[n].fraction) + step;
-        self.voices[n].fraction = (position & 0xFFF) as u16;
-        // The step is below $4000 and the fraction below $1000, so the interpolator moves at most
-        // four samples, fewer than the lead: the one fetch of a sample period always keeps up.
-        let advance = (position >> 12) as u8;
-        self.voices[n].spare -= advance;
+        let step =
+            if n > 0 && self.regs[PMON] & bit != 0 { (pitch * ((previous_out >> 4) + 0x400)) >> 10 } else { pitch };
+        // The chip's position counts from the first sample of the three groups in its ring: its
+        // whole part is the samples before the interpolator's four, 8 less those past them, and
+        // below 4 after the fetch. A step that pitch modulation takes past $3FFF can carry the
+        // window into the reserve group, and the position stops at $7FFF, with the window on its
+        // first three samples and the last still ahead: the one fetch of a sample period always
+        // keeps up.
+        let v = &mut self.voices[n];
+        let position = ((i32::from(8 - v.spare) << 12 | i32::from(v.fraction)) + step).min(0x7FFF);
+        v.fraction = (position & 0xFFF) as u16;
+        v.spare = 8 - (position >> 12) as u8;
         out
     }
 
@@ -919,6 +920,32 @@ mod tests {
         assert_eq!((d.voices[0].spare, d.voices[0].brr_group), (2, 3));
         d.sample(&mut ram);
         assert_eq!((d.voices[0].spare, d.voices[0].brr_group), (3, 0));
+    }
+
+    #[test]
+    fn a_modulated_step_past_3fff_stops_the_position_at_7fff() {
+        let mut ram = ram();
+        // Voice 0 plays $3800 (shift 12, every nibble 7), which takes voice 1's pitch of $3FFF
+        // to some $7800.
+        for block in [0x1000, 0x1009] {
+            ram[block] = 0xC3;
+            ram[block + 1..block + 9].fill(0x77);
+        }
+        let mut d = dsp(0x8F, 0xE0);
+        for (reg, v) in [(0x12, 0xFF), (0x13, 0x3F), (PMON as u8, 0x02), (KON as u8, 0x03)] {
+            d.write(reg, v);
+        }
+        for _ in 0..20 {
+            d.sample(&mut ram);
+        }
+        // The position is at $7FFF after every sample: one sample of the reserve group ahead,
+        // and a group fetched each sample.
+        for _ in 0..4 {
+            let group = d.voices[1].brr_group;
+            d.sample(&mut ram);
+            let v = &d.voices[1];
+            assert_eq!((v.spare, v.fraction, v.brr_group), (1, 0xFFF, (group + 1) % 4));
+        }
     }
 
     #[test]
