@@ -77,3 +77,21 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
     // Printers of the error chain end with its last error: this one, not postcard's.
     assert!(std::error::Error::source(&e).is_none());
 }
+
+#[test]
+fn a_state_of_version_8_loads_as_one_without_an_echo_write_in_progress() {
+    let mut snes = console();
+    for _ in 0..3 {
+        snes.run_frame();
+    }
+    snes.bus.apu.mem.dsp.echo_out = [None; 2];
+    let state = snes.save_state();
+    // Without a coprocessor, the record that version 9 added comes last: two empty halves.
+    let (old, added) = state.split_at(state.len() - 2);
+    assert_eq!(added, [0, 0]);
+    let mut old = old.to_vec();
+    old[8..12].copy_from_slice(&8u32.to_le_bytes());
+    let mut other = console();
+    other.load_state(&old).unwrap();
+    assert!(other.save_state() == state, "it loads as the state of version 9 that it lacks");
+}

@@ -219,6 +219,15 @@ const KEY_ON_DELAY: u8 = 5;
 /// cycles left, or in the cycle of the poll, misses it and waits 64 cycles for the next.
 const KEY_POLL_LEAD: u64 = 6;
 
+/// The S-SMP cycles before a sample in which the chip makes the echo write of the entry that
+/// the sample before made: it comes 25 cycles after the voices, which [`Dsp::sample`] makes at
+/// once, and the next sample starts with it here. The chip reads ESA, EDL and FLG's bit 5 for
+/// the right channel in the first of these cycles, a cycle before the key poll
+/// ([`KEY_POLL_LEAD`]), and that bit for the left channel in the cycle before: a write to one
+/// of them from then on comes after the chip's read, so the echo write is made before it. The
+/// S-SMP's own accesses to the entry in these cycles still come before the write here.
+const ECHO_LEAD: u64 = KEY_POLL_LEAD + 1;
+
 /// The key poll of the next sample. `Skip` and `Due` are stored as `false` and `true` were by
 /// the field that this replaced, whether the next sample polls, so that states saved before it
 /// still load.
@@ -332,16 +341,22 @@ pub struct Dsp {
     key_poll: KeyPoll,
     /// The counter shared by all envelope and noise rates.
     rate_counter: u16,
-    /// The entry of the echo buffer that this sample reads and overwrites.
+    /// The entry of the echo buffer that the last sample has read, and that its echo write
+    /// overwrites ([`Self::echo_out`]).
     echo_index: u16,
     /// The length of the echo buffer in entries, taken from EDL each time the index is 0.
     echo_entries: u16,
-    /// ESA as read a sample ago, which is the page this sample's echo accesses use.
+    /// The page of that entry: ESA as the chip read it at the echo write before.
     echo_page: u8,
     /// The FIR filter's last eight inputs of each channel.
     fir: [[i16; 8]; 2],
     /// Where the FIR filter's newest input is.
     fir_pos: u8,
+    /// The entry for the echo buffer that the last sample has made, each channel's half until
+    /// the chip writes it, at the start of the next sample here ([`ECHO_LEAD`]). The save states
+    /// keep it in a record of what their version 9 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub echo_out: [Option<i16>; 2],
 }
 
 impl Default for Dsp {
@@ -367,6 +382,7 @@ impl Dsp {
             echo_page: 0,
             fir: [[0; 8]; 2],
             fir_pos: 0,
+            echo_out: [None; 2],
         }
     }
 
@@ -378,11 +394,20 @@ impl Dsp {
 
     /// The S-SMP writes register `addr` through $F3 `cycles` cycles before the next sample, 1
     /// to 32. A write to KON or KOFF in the [`KEY_POLL_LEAD`] cycles before a sample that polls
-    /// them comes after the chip's poll, which is made first.
-    pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64) {
-        if cycles <= KEY_POLL_LEAD && self.key_poll == KeyPoll::Due && matches!(usize::from(addr), KON | KOFF) {
+    /// them comes after the chip's poll, which is made first; and one to a register that the
+    /// echo write reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first
+    /// in `ram`.
+    pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
+        let reg = usize::from(addr);
+        if cycles <= KEY_POLL_LEAD && self.key_poll == KeyPoll::Due && matches!(reg, KON | KOFF) {
             self.key_poll = KeyPoll::Made(self.read_keys());
         }
+        let channels = match reg {
+            FLG if cycles <= ECHO_LEAD + 1 => 1 + usize::from(cycles <= ECHO_LEAD),
+            ESA | EDL if cycles <= ECHO_LEAD => 2,
+            _ => 0,
+        };
+        self.write_echo(channels, ram);
         self.write(addr, value);
     }
 
@@ -405,9 +430,9 @@ impl Dsp {
     }
 
     /// Whether the samples to come may write byte `addr` of RAM with their echo, as long as
-    /// the S-SMP writes no register: this sample writes the entry it is at, in the page of ESA
-    /// a sample ago; the next ones those of ESA's buffer, which is as long as the longer of the
-    /// one now and the one of EDL.
+    /// the S-SMP writes no register: the next sample writes the entry the buffer is at, in the
+    /// page it has taken from ESA; the ones after it those of ESA's buffer, which is as long as
+    /// the longer of the one now and the one of EDL.
     pub fn echo_may_write(&self, addr: u16) -> bool {
         if self.regs[FLG] & 0x20 != 0 {
             return false;
@@ -421,10 +446,13 @@ impl Dsp {
     }
 
     /// One 32 kHz output sample, [left, right]; called every 32 S-SMP cycles. The work follows
-    /// the chip's order within the sample: the key poll, the voices, the echo read and FIR
-    /// filter, the mix, the echo write and the noise. A voice makes its output for the sample
-    /// before it acts on the keys, so the key-ons that the poll finds start their voices last.
+    /// the chip's order: first what it does in the cycles before the sample, the echo write of
+    /// the entry that the last sample made ([`ECHO_LEAD`]) and the key poll; then the voices,
+    /// the echo read and FIR filter, the mix, the entry for the echo buffer and the noise. A
+    /// voice makes its output for the sample before it acts on the keys, so the key-ons that the
+    /// poll finds start their voices last.
     pub fn sample(&mut self, ram: &mut [u8; 0x1_0000]) -> [i16; 2] {
+        self.write_echo(2, ram);
         self.rate_counter = self.rate_counter.checked_sub(1).unwrap_or(RATE_COUNTER_TOP);
         let key_on = self.poll_keys();
 
@@ -459,7 +487,8 @@ impl Dsp {
             clamp16(main + scale(filtered[c], self.regs[EVOLL + (c << 4)])) as i16
         });
 
-        self.write_echo(echo_addr, wet, filtered, ram);
+        self.echo_out = [0, 1].map(|c| Some((clamp16(wet[c] + scale(filtered[c], self.regs[EFB])) & !1) as i16));
+        self.fir_pos = (self.fir_pos + 1) & 7;
         self.step_noise();
         self.key_on(key_on, ram);
         output
@@ -649,28 +678,34 @@ impl Dsp {
         clamp16(sum + tap(7)) & !1
     }
 
-    /// Writes the new entry of the echo buffer unless FLG disables it, and advances the buffer.
-    fn write_echo(&mut self, addr: u16, wet: [i32; 2], filtered: [i32; 2], ram: &mut [u8; 0x1_0000]) {
-        if self.regs[FLG] & 0x20 == 0 {
-            for c in 0..2 {
-                let input = clamp16(wet[c] + scale(filtered[c], self.regs[EFB])) & !1;
-                let [low, high] = (input as i16).to_le_bytes();
-                let at = addr.wrapping_add(c as u16 * 2);
+    /// Makes what is left of the echo write of the first `channels` channels, left then right
+    /// ([`Self::echo_out`]): each writes its half of the entry unless FLG's bit 5 disables it,
+    /// and the right channel's moves the buffer on.
+    fn write_echo(&mut self, channels: usize, ram: &mut [u8; 0x1_0000]) {
+        for c in 0..channels {
+            let Some(value) = self.echo_out[c].take() else {
+                continue;
+            };
+            if self.regs[FLG] & 0x20 == 0 {
+                let entry = (u16::from(self.echo_page) << 8).wrapping_add(self.echo_index.wrapping_mul(4));
+                let at = entry.wrapping_add(c as u16 * 2);
+                let [low, high] = value.to_le_bytes();
                 ram[usize::from(at)] = low;
                 ram[usize::from(at.wrapping_add(1))] = high;
             }
+            if c == 1 {
+                // A new EDL counts only when the index passes through 0.
+                if self.echo_index == 0 {
+                    self.echo_entries = u16::from(self.regs[EDL] & 0x0F) * 512;
+                }
+                self.echo_index += 1;
+                if self.echo_index >= self.echo_entries {
+                    self.echo_index = 0;
+                }
+                // The next entry's accesses use ESA as it is now.
+                self.echo_page = self.regs[ESA];
+            }
         }
-        // A new EDL counts only when the index passes through 0.
-        if self.echo_index == 0 {
-            self.echo_entries = u16::from(self.regs[EDL] & 0x0F) * 512;
-        }
-        self.echo_index += 1;
-        if self.echo_index >= self.echo_entries {
-            self.echo_index = 0;
-        }
-        // The next sample's accesses use ESA as it is now.
-        self.echo_page = self.regs[ESA];
-        self.fir_pos = (self.fir_pos + 1) & 7;
     }
 
     /// Shifts the noise generator if its rate, FLG's low 5 bits, falls on this sample.
@@ -817,15 +852,15 @@ mod tests {
         assert_eq!(modes, [EnvMode::Attack, EnvMode::Attack, EnvMode::Release]);
     }
 
-    #[test]
-    fn echo_writes_the_voices_into_its_buffer() {
+    /// Voice 0 playing to the echo at $8000, one entry of 4 bytes, with echo writes on, and RAM,
+    /// once its output has settled.
+    fn echoing() -> (Dsp, Box<[u8; 0x1_0000]>) {
         let mut ram = ram();
         for block in [0x1000, 0x1009] {
             ram[block] = 0xC3;
             ram[block + 1..block + 9].fill(0x11);
         }
         let mut d = dsp(0x8F, 0xE0);
-        // Voice 0 to the echo at $8000, one entry of 4 bytes, echo writes on.
         for (reg, v) in [(EON, 0x01), (ESA, 0x80), (EDL, 0x00), (FLG, 0x00)] {
             d.write(reg as u8, v);
         }
@@ -833,8 +868,44 @@ mod tests {
         for _ in 0..40 {
             d.sample(&mut ram);
         }
+        (d, ram)
+    }
+
+    #[test]
+    fn echo_writes_the_voices_into_its_buffer() {
+        let (_, ram) = echoing();
         let left = i16::from_le_bytes([ram[0x8000], ram[0x8001]]);
         assert!((0x0F00..0x1000).contains(&left), "{left:#X}");
+    }
+
+    #[test]
+    fn the_echo_write_takes_the_registers_written_until_the_chip_reads_them() {
+        // Whether each channel's half of the entry at `at` was written.
+        let written = |ram: &[u8; 0x1_0000], at: usize| [0, 2].map(|c| ram[at + c..at + c + 2] != [0, 0]);
+        // FLG's bit 5, read for the left channel a cycle before the right.
+        for (cycles, halves) in [(ECHO_LEAD + 2, [false; 2]), (ECHO_LEAD + 1, [true, false]), (ECHO_LEAD, [true; 2])] {
+            let (mut d, mut ram) = echoing();
+            ram[0x8000..0x8004].fill(0);
+            d.write_before_sample(FLG as u8, 0x20, cycles, &mut ram);
+            d.sample(&mut ram);
+            assert_eq!(written(&ram, 0x8000), halves, "FLG {cycles} cycles before the sample");
+        }
+        // EDL, which counts at a write of the first entry: at 1 the buffer moves to the second.
+        for (cycles, moved) in [(ECHO_LEAD + 1, true), (ECHO_LEAD, false)] {
+            let (mut d, mut ram) = echoing();
+            d.write_before_sample(EDL as u8, 0x01, cycles, &mut ram);
+            d.sample(&mut ram);
+            d.sample(&mut ram);
+            assert_eq!(written(&ram, 0x8004) == [true; 2], moved, "EDL {cycles} cycles before the sample");
+        }
+        // ESA, which gives the page of the next entry.
+        for (cycles, moved) in [(ECHO_LEAD + 1, true), (ECHO_LEAD, false)] {
+            let (mut d, mut ram) = echoing();
+            d.write_before_sample(ESA as u8, 0x90, cycles, &mut ram);
+            d.sample(&mut ram);
+            d.sample(&mut ram);
+            assert_eq!(written(&ram, 0x9000) == [true; 2], moved, "ESA {cycles} cycles before the sample");
+        }
     }
 
     #[test]
@@ -848,6 +919,8 @@ mod tests {
             d.write(reg as u8, v);
         }
         assert_eq!(d.sample(&mut ram), [0, 0]);
+        // The write comes with the next sample.
+        d.sample(&mut ram);
         assert_eq!(ram[..4], [0; 4]);
     }
 
@@ -900,7 +973,7 @@ mod tests {
         // The first sample and every other one after it poll.
         for (cycles, polled) in [(KEY_POLL_LEAD + 1, 0), (KEY_POLL_LEAD, 2)] {
             let mut d = dsp(0x8F, 0xE0);
-            d.write_before_sample(KON as u8, 0x01, cycles);
+            d.write_before_sample(KON as u8, 0x01, cycles, &mut ram);
             let keyed = (0..4).find(|_| {
                 d.sample(&mut ram);
                 d.voices[0].key_on_delay == KEY_ON_DELAY
@@ -912,7 +985,7 @@ mod tests {
                 d.sample(&mut ram);
             }
             assert_eq!(d.key_poll, KeyPoll::Due);
-            d.write_before_sample(KOFF as u8, 0x01, cycles);
+            d.write_before_sample(KOFF as u8, 0x01, cycles, &mut ram);
             let released = (0..4).find(|_| {
                 d.sample(&mut ram);
                 d.voices[0].env_mode == EnvMode::Release
