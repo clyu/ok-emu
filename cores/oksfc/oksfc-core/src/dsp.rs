@@ -99,8 +99,8 @@ pub struct Voice {
     /// Where the next decoded sample goes in the ring.
     decoded_end: u8,
     /// How many decoded samples lie past the newest one the interpolator uses: 8 at a key-on's
-    /// first sample of data, and `BRR_LEAD` to 8 from then on. A key-on's empty samples do not
-    /// use it.
+    /// first sample of data, and 1 to 8 after each sample from then on. A key-on's empty samples
+    /// do not use it.
     spare: u8,
     /// Unused. Save states hold their fields in order without names, and this keeps the place
     /// of one that the states of earlier builds have, so that they still load: the samples left
@@ -245,16 +245,17 @@ enum KeyPoll {
     Made(u8),
 }
 
-/// How many decoded samples a voice keeps past the newest one the interpolator uses: a period
-/// whose advance would leave fewer fetches the next group. The documents do not give this lead.
-/// It was measured from a game's audio: the game rewrites a looping sample in RAM while a voice
-/// plays it, so when each byte is read is audible, and the waveform matches a recording of the
-/// game best at a lead of 5, in two separate stretches of play, and less well on either side.
+/// How many decoded samples a voice needs past the newest one the interpolator uses: a period
+/// that starts with fewer fetches the next group, before the interpolator takes its step. The
+/// chip decodes into a ring of three groups, two that the interpolator reads from and one in
+/// reserve, and decodes a group in place of the first once the position has reached the
+/// second: with fewer than 5 samples past the four it uses. The step can then use up to four of
+/// the 5 to 8 samples ahead, so at least one stays.
 const BRR_LEAD: u8 = 5;
 
 /// The size of the ring of decoded samples, a power of two so that wrapping it is a mask. A fetch
-/// happens only with fewer than `BRR_LEAD` samples left past the interpolator's four, and adds
-/// four to them, which the assertion below checks that it holds.
+/// happens only with fewer than `BRR_LEAD` samples past the interpolator's four, and adds four
+/// to them, which the assertion below checks that it holds.
 const RING: usize = 16;
 const _: () = assert!(RING.is_power_of_two() && RING >= 4 + (BRR_LEAD as usize - 1) + 4);
 
@@ -600,7 +601,11 @@ impl Dsp {
             self.step_envelope(n);
         }
 
-        // The decoder keeps running under noise and in Release.
+        // The decoder keeps running under noise and in Release. It decodes before the step, by the
+        // lead that the step before left.
+        if self.voices[n].spare < BRR_LEAD {
+            self.fetch_brr(n, ram);
+        }
         let pitch = u16::from_le_bytes([self.regs[base | PITCHL], self.regs[base | PITCHH]]) & 0x3FFF;
         let pitch = i32::from(pitch);
         let step = if n > 0 && self.regs[PMON] & bit != 0 {
@@ -611,11 +616,8 @@ impl Dsp {
         let position = i32::from(self.voices[n].fraction) + step;
         self.voices[n].fraction = (position & 0xFFF) as u16;
         // The step is below $4000 and the fraction below $1000, so the interpolator moves at most
-        // four samples: the one fetch of a sample period always keeps up with it.
+        // four samples, fewer than the lead: the one fetch of a sample period always keeps up.
         let advance = (position >> 12) as u8;
-        if self.voices[n].spare < advance + BRR_LEAD {
-            self.fetch_brr(n, ram);
-        }
         self.voices[n].spare -= advance;
         out
     }
@@ -893,6 +895,30 @@ mod tests {
         // ... and ENDX goes up at the fetch of the last, which takes the decoder to the loop
         // address.
         assert_eq!((d.voices[0].brr_addr, d.regs[ENDX] & 1), (0x1009, 1));
+    }
+
+    #[test]
+    fn a_period_fetches_by_the_lead_that_the_step_before_left() {
+        let mut ram = ram();
+        let mut d = dsp(0x8F, 0xE0);
+        d.write(KON as u8, 0x01);
+        while d.voices[0].key_on_delay != KEY_ON_DELAY {
+            d.sample(&mut ram);
+        }
+        while d.voices[0].key_on_delay > 0 {
+            d.sample(&mut ram);
+        }
+        // At a sample a sample, three periods take the lead from 8 to 5.
+        for _ in 0..3 {
+            d.sample(&mut ram);
+        }
+        assert_eq!((d.voices[0].spare, d.voices[0].brr_group), (5, 3));
+        // A step of three samples then leaves 2, and only the next period fetches.
+        d.write(0x03, 0x30);
+        d.sample(&mut ram);
+        assert_eq!((d.voices[0].spare, d.voices[0].brr_group), (2, 3));
+        d.sample(&mut ram);
+        assert_eq!((d.voices[0].spare, d.voices[0].brr_group), (3, 0));
     }
 
     #[test]
