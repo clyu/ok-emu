@@ -346,7 +346,10 @@ pub struct Dsp {
     kon_latch: u8,
     /// The next sample's poll of KON and KOFF.
     key_poll: KeyPoll,
-    /// The counter shared by all envelope and noise rates.
+    /// The counter shared by all envelope and noise rates. The key poll comes in the samples
+    /// that take it to an even value, so that the rates' steps meet a key-on in the same phase
+    /// whenever the S-SMP writes KON. At power-on it is 1, which the first sample, which polls,
+    /// takes to 0.
     rate_counter: u16,
     /// The entry of the echo buffer that the last sample has read, and that its echo write
     /// overwrites ([`Self::echo_out`]).
@@ -389,7 +392,7 @@ impl Dsp {
             noise: 0x4000,
             kon_latch: 0,
             key_poll: KeyPoll::Due,
-            rate_counter: 0,
+            rate_counter: 1,
             echo_index: 0,
             echo_entries: 0,
             echo_page: 0,
@@ -1174,6 +1177,18 @@ mod tests {
         assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0x01], "voice 1 left out, voice 0 keyed on again");
         assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0], "a write keys a voice on once");
         assert_eq!(d.read(KON as u8), 0x03, "KON reads back as written");
+    }
+
+    #[test]
+    fn the_key_poll_comes_in_the_samples_that_take_the_counter_to_an_even_value() {
+        let mut ram = ram();
+        let mut d = Dsp::new();
+        // Past the counter's wrap from 0 to $77FF.
+        for _ in 0..=u32::from(RATE_COUNTER_TOP) + 2 {
+            let polls = d.key_poll == KeyPoll::Due;
+            d.sample(&mut ram);
+            assert_eq!(polls, d.rate_counter.is_multiple_of(2), "counter {:#X}", d.rate_counter);
+        }
     }
 
     #[test]
