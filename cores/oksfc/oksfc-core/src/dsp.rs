@@ -86,7 +86,7 @@ pub struct Voice {
     /// it through, and not clamped to 11 bits. Bent Increase picks its step from this: +32 below
     /// $600, and +8 otherwise, which includes a value that went below 0 or above $7FF.
     env_computed: i32,
-    /// Silent samples left after a key-on, before the envelope and the BRR decoder start.
+    /// Silent samples left after a key-on ([`KEY_ON_DELAY`]).
     key_on_delay: u8,
     /// The address of the BRR block being fetched.
     brr_addr: u16,
@@ -98,8 +98,9 @@ pub struct Voice {
     decoded: [i16; RING],
     /// Where the next decoded sample goes in the ring.
     decoded_end: u8,
-    /// How many decoded samples lie past the newest one the interpolator uses, 0 to 8. It stays
-    /// at `BRR_LEAD` or more once the lead has built up after a key-on.
+    /// How many decoded samples lie past the newest one the interpolator uses: 8 at a key-on's
+    /// first sample of data, and `BRR_LEAD` to 8 from then on. A key-on's empty samples do not
+    /// use it.
     spare: u8,
     /// Unused. Save states hold their fields in order without names, and this keeps the place
     /// of one that the states of earlier builds have, so that they still load: the samples left
@@ -208,9 +209,10 @@ const RATE_OFFSETS: [u16; 3] = [536, 0, 1040];
 /// The shared rate counter counts down from this and wraps: 30720 is a multiple of all periods.
 const RATE_COUNTER_TOP: u16 = 0x77FF;
 
-/// The samples of silence between a key-on and the first sample of its data. The BRR decoder
-/// and the envelope start in the last of them, the envelope after that sample's output, so its
-/// first step is heard with the first sample of data.
+/// The samples of silence between a key-on and the first sample of its data. The second to the
+/// fourth fetch the block's first three BRR groups, whatever the pitch, and the envelope starts
+/// in the last of them, after that sample's output, so its first step is heard with the first
+/// sample of data.
 const KEY_ON_DELAY: u8 = 5;
 
 /// The S-SMP cycles before a sample that polls them in which the chip reads KON and KOFF. It
@@ -533,16 +535,24 @@ impl Dsp {
         }
         if self.voices[n].key_on_delay > 0 {
             self.voices[n].key_on_delay -= 1;
-            if self.voices[n].key_on_delay == 0 {
-                // Playback starts with the interpolator on the block's second sample: the last
-                // empty sample's fetch gives it the block's first four, with nothing past them.
-                // The lead builds up from here at one fetch a period, each gaining four samples
-                // less the period's advance: two periods at pitches up to $1000, and longer
-                // above, where a pitch that uses up a group every period gains nothing and
-                // plays on from each period's fetch.
-                self.fetch_brr(n, ram);
-                self.voices[n].spare = 0;
-                self.step_envelope(n);
+            match self.voices[n].key_on_delay {
+                // A key-on in one of these samples comes after its fetch, the last two samples of
+                // which the new key-on's first group then filters from.
+                1..=3 => self.fetch_brr(n, ram),
+                0 => {
+                    // Playback starts with the interpolator on the block's first four samples,
+                    // and the samples fetched past them, eight, are the lead. The groups fetched
+                    // since the key-on are the block's first, so `brr_group` counts them: a state
+                    // saved by an earlier build, which fetched only here, may hold fewer, and the
+                    // fetches of the periods that follow build the lead up.
+                    if self.voices[n].brr_group == 0 {
+                        self.fetch_brr(n, ram);
+                    }
+                    let v = &mut self.voices[n];
+                    v.spare = v.brr_group * 4 - 4;
+                    self.step_envelope(n);
+                }
+                _ => {}
             }
             return out;
         }
@@ -633,9 +643,10 @@ impl Dsp {
 
     /// Voice `n`'s BRR fetch: the header and two data bytes, which are four samples, read
     /// together. A voice makes these accesses in every sample period, needed or not; only the
-    /// periods whose lead has run short use them, so only those read RAM here. The samples are
-    /// heard from the next period on at the earliest, since the second data byte is read as the
-    /// voice's output goes to its volume.
+    /// periods whose lead has run short use them, and three of a key-on's empty samples
+    /// ([`KEY_ON_DELAY`]), so only those read RAM here. The samples are heard from the next
+    /// period on at the earliest, since the second data byte is read as the voice's output goes
+    /// to its volume.
     ///
     /// The header is the one read with this group's data, so a rewrite takes effect at the next
     /// group. A block's end flags act here at two moments:
@@ -861,6 +872,35 @@ mod tests {
             })
             .collect();
         assert_eq!(modes, [EnvMode::Attack, EnvMode::Attack, EnvMode::Release]);
+    }
+
+    #[test]
+    fn a_key_on_in_the_empty_samples_of_another_filters_from_the_groups_they_fetched() {
+        let mut ram = ram();
+        // Filter 2 from silence: samples 10 and 11 are the first that are not 0, and the last
+        // four, of nibbles 0, are the filter's from those two.
+        ram[0x1000] = 0xC8;
+        ram[0x1006] = 0x44;
+        ram[0x1009] = 0xC3;
+        let mut block = Voice::default();
+        for group in 0..4 {
+            block.decode_group(0xC8, u16::from_be_bytes([ram[0x1001 + group * 2], ram[0x1002 + group * 2]]));
+        }
+        let last_four = &block.decoded[12..16];
+        assert_ne!(last_four, [0; 4]);
+
+        let mut d = dsp(0x8F, 0xE0);
+        d.write(KON as u8, 0x01);
+        // The poll of the first sample keys on, and that of the fifth, the fourth empty one,
+        // keys on again after its fetch of the third group.
+        for _ in 0..4 {
+            d.sample(&mut ram);
+        }
+        d.write(KON as u8, 0x01);
+        for _ in 0..6 {
+            d.sample(&mut ram);
+        }
+        assert_eq!(d.voices[0].window(), last_four, "the first group filtered from samples 10 and 11");
     }
 
     /// Voice 0 playing to the echo at $8000, one entry of 4 bytes, with echo writes on, and RAM,
