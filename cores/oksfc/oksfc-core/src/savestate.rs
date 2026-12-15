@@ -4,10 +4,11 @@
 //! records: one of the whole console but what the cartridge gives (its ROM, the board, the
 //! arena's mappings, the DSP-n's firmware), one of what version 9 added to it ([`Added`]), and
 //! on a cartridge with a coprocessor one of its state, the SA-1's, the DSP-n's µPD77C25's, the
-//! SPC7110's, the S-DD1's or the GSU's. A state of version 8, which lacks the second record,
-//! still loads, and the movies that start from one still play. Memories are byte strings,
-//! which postcard copies as they are: as sequences of integers it would encode them one by
-//! one, making a save slower than a frame.
+//! SPC7110's, the S-DD1's or the GSU's. States of versions 8 and 9 still load, and the movies
+//! that start from one still play: version 8 lacks the second record, and both keep 16 decoded
+//! samples for each voice where version 10 keeps 12 ([`crate::dsp::Dsp::loaded`]). Memories
+//! are byte strings, which postcard copies as they are: as sequences of integers it would
+//! encode them one by one, making a save slower than a frame.
 
 use serde::de::{Error as _, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -29,7 +30,7 @@ use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// The oldest version that loads.
 const OLDEST: u32 = 8;
@@ -227,7 +228,7 @@ impl Snes {
         b.arena.region_mut(Region::Wram).copy_from_slice(&state.wram);
         b.arena.region_mut(Region::Sram).copy_from_slice(&state.sram);
         b.apu = state.apu;
-        b.apu.mem.dsp.loaded(added.dsp_echo_out);
+        b.apu.mem.dsp.loaded(added.dsp_echo_out, found < 10);
         crate::count!(let counters = b.ppu.counters);
         b.ppu = state.ppu;
         crate::count!(b.ppu.counters = counters);

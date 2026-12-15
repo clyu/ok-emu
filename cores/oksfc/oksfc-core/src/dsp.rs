@@ -94,9 +94,11 @@ pub struct Voice {
     brr_group: u8,
     /// The low 12 bits of the pitch counter: the position between two samples.
     fraction: u16,
-    /// A ring of decoded samples: the interpolator's four and those fetched ahead of them.
-    decoded: [i16; RING],
-    /// Where the next decoded sample goes in the ring.
+    /// A ring of decoded samples, in the first [`RING`]: the interpolator's four and those
+    /// fetched ahead of them. The rest is unused, and keeps the layout of the states of earlier
+    /// builds, whose ring had 16 ([`Dsp::loaded`]).
+    decoded: [i16; 16],
+    /// Where the next decoded sample goes in the ring: its start after a key-on.
     decoded_end: u8,
     /// How many decoded samples lie past the newest one the interpolator uses: 8 at a key-on's
     /// first sample of data, and 1 to 8 after each sample from then on. A key-on's empty samples
@@ -129,8 +131,9 @@ impl Voice {
     }
 
     /// Decodes the four nibbles of `data`, the high one first, with `header`'s shift and
-    /// filter, and appends the samples to the ring. The filter's previous samples are the last
-    /// two decoded, which a key-on leaves in place.
+    /// filter, and appends the samples to the ring. The filter's previous samples are the two
+    /// before them in the ring, which a key-on leaves in place: its first group, at the ring's
+    /// start, takes the last two of the ring, whichever group put them there.
     fn decode_group(&mut self, header: u8, data: u16) {
         // Shifts 13 to 15 work as 12 with the nibble reduced to its sign.
         let (shift, sign_only) = match header >> 4 {
@@ -253,11 +256,11 @@ enum KeyPoll {
 /// the 5 to 8 samples ahead, as the position stops at $7FFF, so at least one stays.
 const BRR_LEAD: u8 = 5;
 
-/// The size of the ring of decoded samples, a power of two so that wrapping it is a mask. A fetch
-/// happens only with fewer than `BRR_LEAD` samples past the interpolator's four, and adds four
-/// to them, which the assertion below checks that it holds.
-const RING: usize = 16;
-const _: () = assert!(RING.is_power_of_two() && RING >= 4 + (BRR_LEAD as usize - 1) + 4);
+/// The size of the ring of decoded samples: the chip's three groups. A fetch happens only with
+/// fewer than `BRR_LEAD` samples past the interpolator's four, and adds four to them, which the
+/// assertion below checks that it holds.
+const RING: usize = 12;
+const _: () = assert!(RING >= 4 + (BRR_LEAD as usize - 1) + 4 && RING <= 16);
 
 /// Whether a step of `rate` falls on this value of the shared counter: whether the rate's
 /// period divides the counter plus the rate's offset, found without a division ([`RateTest`]).
@@ -447,10 +450,19 @@ impl Dsp {
     }
 
     /// Completes the chip of a save state: the echo write in progress, which the states keep in
-    /// a record of what their version 9 added, and what follows from the rest.
-    pub fn loaded(&mut self, echo_out: [Option<i16>; 2]) {
+    /// a record of what their version 9 added, and what follows from the rest. The rings of
+    /// decoded samples of a state from before version 10 have 16 (`rings_of_16`): their last
+    /// [`RING`] go to the ring, which then starts after them.
+    pub fn loaded(&mut self, echo_out: [Option<i16>; 2], rings_of_16: bool) {
         self.echo_out = echo_out;
         self.echo_block = self.echo_entry() & 0xFFF0;
+        if rings_of_16 {
+            for v in &mut self.voices {
+                let first = usize::from(v.decoded_end) + 16 - RING;
+                v.decoded = std::array::from_fn(|i| if i < RING { v.decoded[(first + i) % 16] } else { 0 });
+                v.decoded_end = 0;
+            }
+        }
     }
 
     /// The address of the echo entry that the next echo write writes: that of the entry that
@@ -574,8 +586,8 @@ impl Dsp {
         if self.voices[n].key_on_delay > 0 {
             self.voices[n].key_on_delay -= 1;
             match self.voices[n].key_on_delay {
-                // A key-on in one of these samples comes after its fetch, the last two samples of
-                // which the new key-on's first group then filters from.
+                // A key-on in one of these samples comes after its fetch: the new key-on's first
+                // group filters from the last two samples of the ring, which the third fetches.
                 1..=3 => self.fetch_brr(n, ram),
                 0 => {
                     // Playback starts with the interpolator on the block's first four samples,
@@ -803,7 +815,8 @@ impl Dsp {
         self.kon_latch
     }
 
-    /// Starts the voices in `keys` from the start of their samples, in Attack from 0.
+    /// Starts the voices in `keys` from the start of their samples, in Attack from 0, and their
+    /// rings of decoded samples from their start ([`Voice::decode_group`]).
     fn key_on(&mut self, keys: u8, ram: &[u8; 0x1_0000]) {
         for n in 0..8 {
             let bit = 1u8 << n;
@@ -815,6 +828,7 @@ impl Dsp {
                 v.key_on_delay = KEY_ON_DELAY;
                 v.brr_addr = start;
                 v.brr_group = 0;
+                v.decoded_end = 0;
                 v.fraction = 0;
                 self.regs[ENDX] &= !bit;
             }
@@ -1000,7 +1014,8 @@ mod tests {
         for group in 0..4 {
             block.decode_group(0xC8, u16::from_be_bytes([ram[0x1001 + group * 2], ram[0x1002 + group * 2]]));
         }
-        let last_four = &block.decoded[12..16];
+        // The ring holds three groups: the fourth is at its start again.
+        let last_four = &block.decoded[..4];
         assert_ne!(last_four, [0; 4]);
 
         let mut d = dsp(0x8F, 0xE0);
@@ -1015,6 +1030,41 @@ mod tests {
             d.sample(&mut ram);
         }
         assert_eq!(d.voices[0].window(), last_four, "the first group filtered from samples 10 and 11");
+    }
+
+    #[test]
+    fn a_key_on_s_first_group_filters_from_the_end_of_the_ring() {
+        let mut ram = ram();
+        // Filter 1, which carries the samples before a group on into its nibbles of 0.
+        ram[0x1000] = 0xC4;
+        let mut d = dsp(0x8F, 0xE0);
+        let v = &mut d.voices[0];
+        v.decoded[..RING].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x100, 0x200]);
+        v.decoded_end = 4;
+        d.write(KON as u8, 0x01);
+        // The first sample fetches a group after the four, and keys the voice on.
+        d.sample(&mut ram);
+        assert_eq!(d.voices[0].decoded_end, 0);
+        while d.voices[0].key_on_delay > 0 {
+            d.sample(&mut ram);
+        }
+        let mut from_the_end = Voice::default();
+        from_the_end.decoded[RING - 2..RING].copy_from_slice(&[0x100, 0x200]);
+        from_the_end.decode_group(0xC4, 0);
+        assert_eq!(d.voices[0].window(), from_the_end.decoded[..4], "filtered from $100 and $200");
+    }
+
+    #[test]
+    fn a_state_s_ring_of_16_samples_goes_on_from_its_last_12() {
+        let mut d = Dsp::new();
+        let v = &mut d.voices[0];
+        v.decoded = std::array::from_fn(|i| i as i16 * 10);
+        // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
+        (v.decoded_end, v.spare) = (5, 3);
+        d.loaded([None; 2], true);
+        let v = &d.voices[0];
+        assert_eq!(v.window(), [140, 150, 0, 10]);
+        assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");
     }
 
     /// Voice 0 playing to the echo at $8000, one entry of 4 bytes, with echo writes on, and RAM,
