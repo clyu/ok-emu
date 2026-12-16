@@ -657,6 +657,22 @@ pub struct DirReads {
     kept: [u8; 2],
 }
 
+/// The registers that the chip reads once a sample period for all the voices, and the cycle
+/// before the next sample in which it reads each for it, counted as [`BRR_READ_CYCLES`] are: PMON,
+/// then NON and EON a cycle later, and FLG for the noise's rate. A write of the S-SMP in the
+/// cycle of a read or after comes after it ([`PeriodReads`]).
+const PERIOD_READS: [(usize, u64); 4] = [(PMON, 9), (NON, 8), (EON, 8), (FLG, 6)];
+
+/// The registers of [`PERIOD_READS`] as the chip has read them for the next sample, where the
+/// S-SMP has written them since: the others are as they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodReads {
+    /// What the chip has read of each, in the order of [`PERIOD_READS`].
+    values: [u8; 4],
+    /// Those of `values` that hold a read.
+    held: u8,
+}
+
 /// Whether a step of `rate` falls on this value of the shared counter: whether the rate's
 /// period divides the counter plus the rate's offset, found without a division ([`RateTest`]).
 fn rate_fires(counter: u16, rate: u8) -> bool {
@@ -734,7 +750,7 @@ pub struct Dsp {
     #[serde(with = "bytes")]
     pub regs: [u8; 128],
     pub voices: [Voice; 8],
-    /// The noise generator's shift register.
+    /// The noise generator's shift register, as the last sample took it.
     pub noise: i32,
     /// The value last written to KON, less the voices that the polls have cleared from it. KON
     /// reads back as written, but a poll clears here the voices that the poll before keyed on
@@ -809,6 +825,10 @@ pub struct Dsp {
     /// in a record of what their version 19 added ([`crate::savestate`]).
     #[serde(skip)]
     pub endx: EndxWrites,
+    /// PMON, NON, EON and FLG as the chip has read them for the next sample. The save states keep
+    /// them in a record of what their version 20 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub period: PeriodReads,
     /// The loop addresses that the voices have read from entries written since. The save states
     /// keep them in a record of what their version 14 added ([`crate::savestate`]).
     #[serde(skip)]
@@ -849,6 +869,7 @@ impl Dsp {
             volumes: VolumeReads::default(),
             main: MainOut::default(),
             endx: EndxWrites::default(),
+            period: PeriodReads::default(),
             dir: DirReads::default(),
         }
     }
@@ -880,7 +901,8 @@ impl Dsp {
         }
         if cycles + 3 + 32 <= at && self.readouts.kept[k].is_none() {
             // As the next sample will make it, from what voice n has now.
-            return if k == 0 { (self.voices[n].env >> 4) as u8 } else { (self.output(n) >> 7) as u8 };
+            let out = || self.output_by(n, self.period_read(NON), self.noise_for_sample());
+            return if k == 0 { (self.voices[n].env >> 4) as u8 } else { (out() >> 7) as u8 };
         }
         self.regs[reg]
     }
@@ -1007,6 +1029,44 @@ impl Dsp {
                     std::mem::swap(value, &mut self.regs[n << 4 | (VOLL + c)]);
                 }
             }
+        }
+    }
+
+    /// The S-SMP writes register `i` of [`PERIOD_READS`] after the chip has read it for the next
+    /// sample: the read keeps what it read, which is the register as it is unless an earlier
+    /// write in the period has had it kept.
+    #[cold]
+    #[inline(never)]
+    fn hold_period_read(&mut self, i: usize) {
+        let p = &mut self.period;
+        if p.held >> i & 1 == 0 {
+            p.values[i] = self.regs[PERIOD_READS[i].0];
+            p.held |= 1 << i;
+        }
+    }
+
+    /// Swaps PMON, NON and EON in the registers with what the chip has read of them for the
+    /// next sample where the S-SMP has written them since ([`PeriodReads`]): the sample takes
+    /// them from the registers. FLG's noise rate it takes from the read itself
+    /// ([`Self::noise_for_sample`]).
+    #[cold]
+    #[inline(never)]
+    fn swap_period_reads(&mut self) {
+        let p = &mut self.period;
+        for (i, &(reg, _)) in PERIOD_READS.iter().enumerate() {
+            if reg != FLG && p.held >> i & 1 != 0 {
+                std::mem::swap(&mut p.values[i], &mut self.regs[reg]);
+            }
+        }
+    }
+
+    /// Register `reg` of [`PERIOD_READS`] as the chip has read it for the next sample, or will.
+    #[inline(always)]
+    fn period_read(&self, reg: usize) -> u8 {
+        let p = &self.period;
+        match PERIOD_READS.iter().position(|&(r, _)| r == reg) {
+            Some(i) if p.held >> i & 1 != 0 => p.values[i],
+            _ => self.regs[reg],
         }
     }
 
@@ -1205,8 +1265,10 @@ impl Dsp {
     /// reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in `ram`; one
     /// to ENDX after the chip's writes of it made by then ([`Self::endx_access`]); one to ENVX or
     /// OUTX before or after the chip's write of it ([`readout_cycle`]); one to a voice's $x0 to $x7
-    /// before or after the voice's read of it ([`VOLUME_READ_CYCLES`], [`read_cycles`]); and one to
-    /// FLG before or after the voices' reads of the soft reset ([`ENV_READ_CYCLES`]).
+    /// before or after the voice's read of it ([`VOLUME_READ_CYCLES`], [`read_cycles`]); one to FLG
+    /// before or after the voices' reads of the soft reset ([`ENV_READ_CYCLES`]); and one to PMON,
+    /// NON, EON or FLG before or after the chip's read of it for the next sample
+    /// ([`PERIOD_READS`]).
     pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         let reg = usize::from(addr);
         if reg == ENDX {
@@ -1231,6 +1293,9 @@ impl Dsp {
             _ => 0,
         };
         self.write_echo(channels, ram);
+        if let Some(i) = PERIOD_READS.iter().position(|&(r, at)| r == reg && cycles <= at) {
+            self.hold_period_read(i);
+        }
         let flg = self.regs[FLG];
         self.write(addr, value);
         if reg == FLG {
@@ -1272,20 +1337,21 @@ impl Dsp {
     /// 14 added, their registers as they read them, in what their version 16 added, the steps that
     /// a write may have them make again, in what their version 15 added, their reads of VOLL and
     /// VOLR, in what their version 17 added, the main output of the last sample, in what their
-    /// version 18 added, the writes of ENDX of voices 0 and 1, in what their version 19 added, and
-    /// what follows from the rest. A state from before version 11 made the reads with the samples,
-    /// which have done what they needed: the voices read from where their decoders are. One from
-    /// before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then saw, one from
-    /// before version 13 read SRCN as it was when it needed it, one from before version 14 the
-    /// sample directory, one from before version 15 the other registers, and made the steps with
-    /// them as they were at the sample, one from before version 16 FLG, and kept the steps of
-    /// voices 3 to 7 alone, from after the soft reset, one from before version 17 VOLL and VOLR,
-    /// and kept nothing of the mix, whose entry for the echo buffer stays as it is, one from before
-    /// version 18 sent out each sample's main output with it, and sends silence for the last
-    /// sample, and one from before version 19 wrote ENDX with the samples, which have made their
-    /// writes: one of version 13 or 14 keeps SRCN alone as the voices read it
-    /// ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
-    /// ([`VoiceReads::of_voices`]).
+    /// version 18 added, the writes of ENDX of voices 0 and 1, in what their version 19 added,
+    /// PMON, NON, EON and FLG as the chip has read them for the next sample, in what their version
+    /// 20 added, and what follows from the rest. A state from before version 11 made the reads with
+    /// the samples, which have done what they needed: the voices read from where their decoders
+    /// are. One from before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then
+    /// saw, one from before version 13 read SRCN as it was when it needed it, one from before
+    /// version 14 the sample directory, one from before version 15 the other registers, and made
+    /// the steps with them as they were at the sample, one from before version 16 FLG, and kept the
+    /// steps of voices 3 to 7 alone, from after the soft reset, one from before version 17 VOLL and
+    /// VOLR, and kept nothing of the mix, whose entry for the echo buffer stays as it is, one from
+    /// before version 18 sent out each sample's main output with it, and sends silence for the last
+    /// sample, one from before version 19 wrote ENDX with the samples, which have made their
+    /// writes, and one from before version 20 read PMON, NON, EON and FLG for a sample with it: one
+    /// of version 13 or 14 keeps SRCN alone as the voices read it ([`VoiceReads::of_srcn`]), and
+    /// one of version 15 the registers but FLG ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
     /// their last [`RING`] go to the ring, which then starts after them.
     #[allow(clippy::too_many_arguments)]
@@ -1300,12 +1366,14 @@ impl Dsp {
         volumes: Option<VolumeReads>,
         main: Option<MainOut>,
         endx: Option<EndxWrites>,
+        period: Option<PeriodReads>,
         rings_of_16: bool,
     ) {
         self.echo_out = echo_out;
         self.volumes = volumes.unwrap_or_default();
         self.main = main.unwrap_or_default();
         self.endx = endx.unwrap_or_default();
+        self.period = period.unwrap_or_default();
         self.dir = dir.unwrap_or_default();
         self.reads = reads.unwrap_or_default();
         self.steps = steps.unwrap_or_default();
@@ -1572,9 +1640,9 @@ impl Dsp {
     /// and VOLR for it ([`MainOut`]). The work follows the chip's order: first what it does in the
     /// cycles before the sample that those cycles have not made, the BRR reads
     /// ([`BRR_READ_CYCLES`]) and the echo write of the entry that the last sample made
-    /// ([`ECHO_LEAD`]), what voices 2 to 7 do with their reads, and the key poll; then the voices,
-    /// the echo read and FIR filter, the mix, the main output, the entry for the echo buffer and
-    /// the noise. A voice makes its output for the sample before it acts on the keys, so the
+    /// ([`ECHO_LEAD`]), what voices 2 to 7 do with their reads, the noise's step and the key poll;
+    /// then the voices, the echo read and FIR filter, the mix, the main output and the entry for
+    /// the echo buffer. A voice makes its output for the sample before it acts on the keys, so the
     /// key-ons that the poll finds start their voices last.
     pub fn sample(&mut self, ram: &mut [u8; 0x1_0000]) -> [i16; 2] {
         // What the S-SMP reads of ENVX and OUTX until the chip writes the sample's values.
@@ -1586,9 +1654,15 @@ impl Dsp {
         if self.volumes.held != 0 {
             self.swap_volumes_read();
         }
+        // So do what the chip has read of PMON, NON and EON for it.
+        let period_held = self.period.held;
+        if period_held != 0 {
+            self.swap_period_reads();
+        }
         self.write_echo(2, ram);
         let ends = self.brr_ends(ram);
         self.finish_brr(ends, ram);
+        self.noise = self.noise_for_sample();
         self.rate_counter = self.rate_counter.checked_sub(1).unwrap_or(RATE_COUNTER_TOP);
         let key_on = self.poll_keys();
         let soft_reset = self.soft_reset();
@@ -1665,7 +1739,10 @@ impl Dsp {
             self.volumes.held = 0;
         }
         self.fir_pos = (self.fir_pos + 1) & 7;
-        self.step_noise();
+        if period_held != 0 {
+            self.swap_period_reads();
+            self.period = PeriodReads::default();
+        }
         self.key_on(key_on, ram);
         self.endx.ahead = 0;
         output
@@ -1856,9 +1933,17 @@ impl Dsp {
         }
     }
 
-    /// Voice `n`'s output after the envelope, 15 bits, as the next sample makes it.
+    /// Voice `n`'s output after the envelope, 15 bits, as the next sample makes it: from the
+    /// sample, which has NON in the registers as the chip read it for the sample.
     #[inline(always)]
     fn output(&self, n: usize) -> i32 {
+        self.output_by(n, self.regs[NON], self.noise)
+    }
+
+    /// Voice `n`'s output after the envelope, 15 bits, with `noise` in place of the
+    /// interpolation if it is in `non`.
+    #[inline(always)]
+    fn output_by(&self, n: usize, non: u8, noise: i32) -> i32 {
         let v = &self.voices[n];
         // An envelope of 0 makes an output of 0 whatever the input, which is then not worked
         // out. Games leave half or more of the voices released to 0 at any time, and this with
@@ -1867,8 +1952,7 @@ impl Dsp {
         if v.env == 0 {
             return 0;
         }
-        let input =
-            if self.regs[NON] >> n & 1 != 0 { sign15(self.noise) } else { interpolate(&v.window(), v.fraction) };
+        let input = if non >> n & 1 != 0 { sign15(noise) } else { interpolate(&v.window(), v.fraction) };
         (input * v.env) >> 11
     }
 
@@ -2039,12 +2123,15 @@ impl Dsp {
         }
     }
 
-    /// Shifts the noise generator if its rate, FLG's low 5 bits, falls on this sample.
-    fn step_noise(&mut self) {
-        if rate_fires(self.rate_counter, self.regs[FLG] & 0x1F) {
-            let feedback = (self.noise ^ (self.noise >> 1)) & 1;
-            self.noise = ((self.noise >> 1) & 0x3FFF) | (feedback << 14);
+    /// The noise generator's shift register as the next sample takes it: the chip shifts it in
+    /// the cycle in which it reads FLG for the sample ([`PERIOD_READS`]) if the rate in FLG's low
+    /// 5 bits falls on the counter as the sample before left it.
+    fn noise_for_sample(&self) -> i32 {
+        if !rate_fires(self.rate_counter, self.period_read(FLG) & 0x1F) {
+            return self.noise;
         }
+        let feedback = (self.noise ^ (self.noise >> 1)) & 1;
+        ((self.noise >> 1) & 0x3FFF) | (feedback << 14)
     }
 
     /// Every other sample: puts the voices in KOFF in Release, and returns those that a pending
@@ -2920,7 +3007,7 @@ mod tests {
         v.decoded = std::array::from_fn(|i| i as i16 * 10);
         // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
         (v.decoded_end, v.spare) = (5, 3);
-        d.loaded([None; 2], None, None, None, None, None, None, None, None, true);
+        d.loaded([None; 2], None, None, None, None, None, None, None, None, None, true);
         let v = &d.voices[0];
         assert_eq!(v.window(), [140, 150, 0, 10]);
         assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");
@@ -3009,6 +3096,67 @@ mod tests {
             d.sample(&mut ram);
         }
         (d, ram)
+    }
+
+    #[test]
+    fn the_chip_reads_pmon_non_eon_and_the_noise_rate_for_a_sample_in_their_cycles_before_it() {
+        for (reg, at) in [(PMON, 9), (NON, 8), (EON, 8), (FLG, 6)] {
+            let (d, ram) = all_echoing(0x40, 0x00);
+            // Bits of FLG but the noise's rate as they are.
+            let value = if reg == FLG { 0x1F } else { 0xFE };
+            let made = |mut d: Dsp, mut ram: Box<[u8; 0x1_0000]>, before: bool| {
+                if before {
+                    d.write(reg as u8, value);
+                }
+                d.sample(&mut ram);
+                if !before {
+                    d.write(reg as u8, value);
+                }
+                (d, ram)
+            };
+            let (before, after) = (made(d.clone(), ram.clone(), true), made(d.clone(), ram.clone(), false));
+            assert!(before != after, "{reg:02X}: the sample takes it");
+            for (cycles, expected) in [(at + 1, &before), (at, &after)] {
+                let (mut d, mut ram) = (d.clone(), ram.clone());
+                d.write_before_sample(reg as u8, value, cycles, &mut ram);
+                // A write after the read leaves what it read as it was.
+                d.write_before_sample(reg as u8, !value & 0x1F, cycles.min(at) - 1, &mut ram);
+                d.write_before_sample(reg as u8, value, cycles.min(at) - 2, &mut ram);
+                d.sample(&mut ram);
+                assert!((d, ram) == *expected, "{reg:02X} written {cycles} cycles before the sample");
+            }
+        }
+    }
+
+    #[test]
+    fn voice_0_s_outx_read_before_its_write_is_the_next_sample_s_by_non_and_the_noise_as_read() {
+        let (mut d, ram) = all_echoing(0x40, 0x00);
+        // Voice 0 on noise, which steps every sample.
+        d.write(NON as u8, 0x01);
+        d.write(FLG as u8, 0x1F);
+        for (non, cycles) in [(0x00, 9), (0x00, 8), (0x01, 1)] {
+            let (mut d, mut ram) = (d.clone(), ram.clone());
+            d.write_before_sample(NON as u8, non, cycles, &mut ram);
+            let read = d.read(OUTX as u8, 1);
+            d.sample(&mut ram);
+            assert_eq!(read, d.regs[OUTX], "NON written {cycles} cycles before the sample");
+        }
+    }
+
+    #[test]
+    fn the_noise_steps_for_a_sample_by_the_counter_as_the_sample_before_left_it() {
+        let mut d = Dsp::new();
+        let mut ram = ram();
+        // A rate of period 2, which falls on the even values of the counter: the first sample
+        // takes it from 1 to 0.
+        d.write(FLG as u8, 0x1E);
+        let noise: Vec<i32> = (0..4)
+            .map(|_| {
+                d.sample(&mut ram);
+                d.noise
+            })
+            .collect();
+        assert_eq!(noise, [0x4000, 0x2000, 0x2000, 0x1000]);
     }
 
     #[test]
