@@ -218,6 +218,16 @@ impl SmpMemory {
         }
     }
 
+    /// The S-SMP is to write `value` at `addr`, a byte that the S-DSP reads
+    /// ([`Dsp::brr_watched`]): the write comes after the BRR reads due by then, and the reads of
+    /// the sample directory are as their cycles have them ([`Dsp::write_directory`]).
+    #[inline(never)]
+    fn write_watched(&mut self, addr: u16, value: u8) {
+        self.read_brr_due();
+        let cycles = SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES;
+        self.dsp.write_directory(addr, value, cycles, &self.ram);
+    }
+
     /// The S-SMP accesses `addr` among the 16 bytes that hold the echo entry that the S-DSP
     /// writes next ([`Dsp::echo_block`]): an access to the entry in the cycles of its write
     /// comes after the write.
@@ -344,7 +354,7 @@ impl SmpBus for SmpMemory {
             self.access_echo_block(addr);
         }
         if self.dsp.brr_watched(addr) {
-            self.read_brr_due();
+            self.write_watched(addr, value);
         }
         // Writes reach RAM under the registers and the IPL ROM too.
         self.ram[usize::from(addr)] = value;
@@ -545,6 +555,11 @@ impl Loop {
             return None;
         }
         if self.reads.iter().chain(&self.writes).any(|&(addr, _)| mem.dsp.echo_may_write(addr)) {
+            return Some(0);
+        }
+        // The S-DSP's reads of the sample directory see the bytes that change at their writes
+        // ([`Dsp::write_directory`]).
+        if self.interim.iter().any(|w| mem.dsp.directory_watched(w.addr)) {
             return Some(0);
         }
         if self.interim.is_empty() {
@@ -1059,5 +1074,32 @@ mod tests {
         let mut a = apu(&program, &[(0x8000, &[0x00, 0x40, 0x00, 0x40]), (0x0010, &[0x40])]);
         run_alike(&mut a, 100, 1000, &[0]);
         assert!(a.mem.ram[0x11] > 32, "the byte changes as the echo decays: {}", a.mem.ram[0x11]);
+    }
+
+    #[test]
+    fn a_polling_loop_that_writes_the_sample_directory_goes_on_as_it_would() {
+        #[rustfmt::skip]
+        let program = [
+            0x8F, 0x5D, 0xF2, 0x8F, 0x03, 0xF3, // DIR: $0300
+            0x8F, 0x03, 0xF2, 0x8F, 0x10, 0xF3, // PITCHH of voice 0
+            0x8F, 0x07, 0xF2, 0x8F, 0x7F, 0xF3, // GAIN of voice 0
+            0x8F, 0x4C, 0xF2, 0x8F, 0x01, 0xF3, // KON: voice 0
+            0x8F, 0x10, 0xFA, 0x8F, 0x01, 0xF1, // timer 0 every 16 stages
+            // $021E: move the loop address of sample 0 for a while, until timer 0 counts.
+            0xE8, 0x20,       // MOV A,#$20
+            0xC5, 0x03, 0x03, // MOV !$0303,A
+            0xE8, 0x10,       // MOV A,#$10
+            0xC5, 0x03, 0x03, // MOV !$0303,A
+            0xE8, 0x00,       // MOV A,#0
+            0x2E, 0xFD, 0x02, // CBNE $FD,$022F
+            0x2F, 0xEF,       // BRA $021E
+            0x2F, 0xED,       // BRA $021E
+        ];
+        // Sample 0 at $1000 loops to $1000, or to $2000 while the loop moves it there.
+        let mut a = apu(
+            &program,
+            &[(0x0300, &[0x00, 0x10, 0x00, 0x10]), (0x1000, &[0xC3, 0x11, 0x11]), (0x2000, &[0xC3, 0x77, 0x77])],
+        );
+        run_alike(&mut a, 300, 1000, &[0]);
     }
 }
