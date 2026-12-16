@@ -458,14 +458,38 @@ const SRCN_READ_CYCLES: [u64; 8] = [19, 16, 5, 2, 31, 28, 25, 22];
 /// a read or after comes after it.
 const DIR_READ_CYCLES: [u64; 8] = [15, 4, 1, 30, 27, 24, 21, 18];
 
+/// The cycles before the next sample in which each voice reads PITCHH, counted as
+/// [`BRR_READ_CYCLES`] are: the cycle after its read of PITCHL ([`DIR_READ_CYCLES`]). Voices 0
+/// and 1 read it for the next sample, voices 2 to 7 for the one made at the start of the period
+/// ([`Steps`]), and a write in the cycle of a read or after comes after it: voice 2 reads it in
+/// the first cycle after the sample, before any write, as it is at the sample.
+const PITCHH_READ_CYCLES: [u64; 8] = [14, 3, 32, 29, 26, 23, 20, 17];
+
+/// The cycles before the next sample in which each voice reads ADSR2, GAIN and FLG's soft reset
+/// for its envelope, counted as [`BRR_READ_CYCLES`] are: those of its read of PITCHH
+/// ([`PITCHH_READ_CYCLES`]) but voice 0's, 8 cycles later. Voices 0 and 1 read them for the next
+/// sample, voices 2 to 7 for the one made at the start of the period ([`Steps`]), voice 2 as they
+/// are at the sample, and a write in the cycle of a read or after comes after it.
+const ENV_READ_CYCLES: [u64; 8] = [6, 3, 32, 29, 26, 23, 20, 17];
+
 /// The cycles before the next sample in which each voice reads its register `reg`, $x2 to $x7,
-/// counted as [`BRR_READ_CYCLES`] are: SRCN in [`SRCN_READ_CYCLES`], PITCHL and ADSR1 in
-/// [`DIR_READ_CYCLES`], and the others with the sample here, where [`Dsp::sample`] makes it.
+/// counted as [`BRR_READ_CYCLES`] are.
 const fn read_cycles(reg: usize) -> [u64; 8] {
     match reg {
         SRCN => SRCN_READ_CYCLES,
         PITCHL | ADSR1 => DIR_READ_CYCLES,
-        _ => [0; 8],
+        PITCHH => PITCHH_READ_CYCLES,
+        _ => ENV_READ_CYCLES,
+    }
+}
+
+/// The voices that read their register `reg`, $x2 to $x7, for the sample made at the start of
+/// the period in which they read it ([`read_cycles`]): the others read it for the next sample.
+const fn reads_after(reg: usize) -> u8 {
+    match reg {
+        SRCN => 0xF0,
+        PITCHL | ADSR1 => 0xF8,
+        _ => 0xFC,
     }
 }
 
@@ -484,9 +508,20 @@ pub struct VoiceReads {
     /// The voices whose registers the S-SMP has written in the period under way, then in the
     /// one before.
     written: [u8; 2],
+    /// FLG as voices 0 and 1 read it for the next sample ([`ENV_READ_CYCLES`]), once the S-SMP
+    /// has written it in the period under way: until then it is as it is.
+    flg: Option<[u8; 2]>,
 }
 
 impl VoiceReads {
+    /// Those of a state that kept no FLG as the voices read it, with in `voices` what each voice
+    /// read in the sample period under way and in the one before, then the voices whose
+    /// registers the S-SMP wrote in each: FLG as it is.
+    pub fn of_voices(voices: ([[u8; 8]; 8], [[u8; 8]; 8], [u8; 2])) -> Self {
+        let (now, before, written) = voices;
+        Self { now, before, written, flg: None }
+    }
+
     /// Those of a state that kept SRCN alone as the voices read it, with registers `regs`: in
     /// `srcn`, what each voice read in the period under way and in the one before, then the
     /// voices whose SRCN the S-SMP wrote in each.
@@ -497,27 +532,27 @@ impl VoiceReads {
             read[SRCN] = value;
             read
         };
-        Self {
-            now: std::array::from_fn(|n| read(n, now[n])),
-            before: std::array::from_fn(|n| read(n, before[n])),
-            written,
-        }
+        let reads = |srcn: [u8; 8]| std::array::from_fn(|n| read(n, srcn[n]));
+        Self::of_voices((reads(now), reads(before), written))
     }
 }
 
-/// The steps of the envelope and the position that voices 3 to 7 have made with the last sample.
-/// They read ADSR1 and PITCHL for it in the period after it ([`DIR_READ_CYCLES`]), and the steps
-/// take them as they were at the sample: a write of the S-SMP that comes before a voice's read
-/// has it make them again from where they started ([`Dsp::write_voice`]). Nothing that the steps
-/// leave changes in between but what a key-on starts afresh: the reads come before the key poll
-/// that a write to KON or KOFF makes early ([`KEY_POLL_LEAD`]), and before the ends of blocks that
-/// the S-SMP's access to ENDX brings ([`BRR_READ_CYCLES`]).
+/// The steps of the envelope and the position that voices 3 to 7 have made with the last
+/// sample, and the soft reset before them. They read ADSR1 and PITCHL for it in the period after
+/// it ([`DIR_READ_CYCLES`]), then PITCHH ([`PITCHH_READ_CYCLES`]), ADSR2, GAIN and FLG
+/// ([`ENV_READ_CYCLES`]); the steps take them as they were at the sample, and a write of the
+/// S-SMP that comes before a voice's read has it make them again from where they started
+/// ([`Dsp::step_again`]). Nothing that the steps leave changes in between but what a key-on
+/// starts afresh: the reads come before the key poll that a write to KON or KOFF makes early
+/// ([`KEY_POLL_LEAD`]), and before the ends of blocks that the S-SMP's access to ENDX brings
+/// ([`BRR_READ_CYCLES`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Steps {
-    /// The voices whose envelope has stepped with the last sample, but for those released to 0,
-    /// which stay there whatever ADSR1.
+    /// The voices whose envelope has started the last sample where `start` has it, before the
+    /// soft reset: all but those released to 0, which stay there whatever they read. Those in
+    /// their key-on's empty samples ([`KEY_ON_DELAY`]) have made no step.
     envelope: u8,
-    /// The voices whose position has.
+    /// The voices whose position has stepped with it.
     position: u8,
     /// Where each voice's steps started.
     start: [StepStart; 8],
@@ -679,8 +714,8 @@ pub struct Dsp {
     #[serde(skip)]
     pub readouts: Readouts,
     /// The voices' registers as they read them around the S-SMP's writes. The save states keep
-    /// them in a record of what their version 15 added, in place of the one of SRCN of version
-    /// 13 ([`crate::savestate`]).
+    /// them in a record of what their version 16 added, in place of the one of their registers
+    /// but FLG of version 15 and the one of SRCN of version 13 ([`crate::savestate`]).
     #[serde(skip)]
     pub reads: VoiceReads,
     /// The steps that voices 3 to 7 have made with the last sample, which a write may have them
@@ -772,8 +807,9 @@ impl Dsp {
 
     /// The S-SMP writes `value` to voice `n`'s register `reg`, $x2 to $x7, `cycles` cycles before
     /// the next sample: the voice's read of it in the period comes after unless the voice has
-    /// made it ([`read_cycles`]), and a voice that the key poll has keyed on takes the start
-    /// address of entry `value` of SRCN if that read is the one of its first sample.
+    /// made it ([`read_cycles`]), which may have it make its steps of the last sample again
+    /// ([`Steps`]), and a voice that the key poll has keyed on takes the start address of entry
+    /// `value` of SRCN if that read is the one of its first sample.
     #[cold]
     #[inline(never)]
     fn write_voice(&mut self, n: usize, reg: usize, value: u8, cycles: u64, ram: &[u8; 0x1_0000]) {
@@ -788,7 +824,7 @@ impl Dsp {
         if unread {
             r.now[n][reg] = value;
         }
-        if unread && matches!(reg, ADSR1 | PITCHL) && (self.steps.envelope | self.steps.position) & bit != 0 {
+        if unread && reg != SRCN && reads_after(reg) & (self.steps.envelope | self.steps.position) & bit != 0 {
             self.step_again(n);
         }
         if reg != SRCN {
@@ -807,6 +843,28 @@ impl Dsp {
                 self.set_brr_reads(n);
             }
         }
+    }
+
+    /// The S-SMP has written FLG, which was `old`, `cycles` cycles before the next sample: the
+    /// voices' reads of it in the period come after unless they have made them
+    /// ([`ENV_READ_CYCLES`]), which may have voices 3 to 7 make their steps of the last sample
+    /// again ([`Steps`]).
+    #[cold]
+    #[inline(never)]
+    fn write_soft_reset(&mut self, old: u8, cycles: u64) {
+        let flg = self.regs[FLG];
+        let mut reads = self.reads.flg.unwrap_or([old; 2]);
+        for (n, &read) in ENV_READ_CYCLES.iter().enumerate() {
+            if cycles <= read {
+                continue;
+            }
+            if n < 2 {
+                reads[n] = flg;
+            } else if (flg ^ old) & 0x80 != 0 && self.steps.envelope >> n & 1 != 0 {
+                self.step_again(n);
+            }
+        }
+        self.reads.flg = Some(reads);
     }
 
     /// Voice `n`'s register `reg` as the voice has read it in the sample period under way, or in
@@ -982,8 +1040,9 @@ impl Dsp {
     /// write reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in
     /// `ram`; one to ENDX after the end flags that the chip has raised by then
     /// ([`Self::endx_access`]); one to ENVX or OUTX before or after the chip's write of it
-    /// ([`readout_cycle`]); and one to a voice's $x2 to $x7 before or after the voice's read of
-    /// it ([`read_cycles`]).
+    /// ([`readout_cycle`]); one to a voice's $x2 to $x7 before or after the voice's read of it
+    /// ([`read_cycles`]); and one to FLG before or after the voices' reads of the soft reset
+    /// ([`ENV_READ_CYCLES`]).
     pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         let reg = usize::from(addr);
         if reg == ENDX {
@@ -1005,7 +1064,11 @@ impl Dsp {
             _ => 0,
         };
         self.write_echo(channels, ram);
+        let flg = self.regs[FLG];
         self.write(addr, value);
+        if reg == FLG {
+            self.write_soft_reset(flg, cycles);
+        }
     }
 
     /// The S-SMP writes register `addr` through $F3, before the poll of the next sample if
@@ -1039,14 +1102,17 @@ impl Dsp {
     /// a record of what their version 9 added, the BRR reads of the sample period, in one of
     /// what their version 11 added, ENVX and OUTX as the S-SMP accesses them, in one of what
     /// their version 12 added, the loop addresses that the voices have read, in one of what their
-    /// version 14 added, their registers as they read them and the steps that a write may have
-    /// them make again, in what their version 15 added, and what follows from the rest. A state
-    /// from before version 11 made the reads with the samples, which have done what they needed:
-    /// the voices read from where their decoders are. One from before version 12 wrote ENVX and
-    /// OUTX with the samples, which the S-SMP then saw, one from before version 13 read SRCN as it
-    /// was when it needed it, one from before version 14 the sample directory, and one from before
-    /// version 15 the other registers, and made the steps with them as they were at the sample:
-    /// one of version 13 or 14 keeps SRCN alone as the voices read it ([`VoiceReads::of_srcn`]).
+    /// version 14 added, their registers as they read them, in what their version 16 added, the
+    /// steps that a write may have them make again, in what their version 15 added, and what
+    /// follows from the rest. A state from before version 11 made the reads with the samples,
+    /// which have done what they needed: the voices read from where their decoders are. One from
+    /// before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then saw, one from
+    /// before version 13 read SRCN as it was when it needed it, one from before version 14 the
+    /// sample directory, one from before version 15 the other registers, and made the steps with
+    /// them as they were at the sample, and one from before version 16 FLG, and kept the steps of
+    /// voices 3 to 7 alone, from after the soft reset: one of version 13 or 14 keeps SRCN alone as
+    /// the voices read it ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
+    /// ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
     /// their last [`RING`] go to the ring, which then starts after them.
     #[allow(clippy::too_many_arguments)]
@@ -1303,6 +1369,7 @@ impl Dsp {
         self.finish_brr(ends, ram);
         self.rate_counter = self.rate_counter.checked_sub(1).unwrap_or(RATE_COUNTER_TOP);
         let key_on = self.poll_keys();
+        let soft_reset = self.soft_reset();
 
         let mut dry = [0; 2];
         let mut wet = [0; 2];
@@ -1310,7 +1377,7 @@ impl Dsp {
         (self.steps.envelope, self.steps.position) = (0, 0);
         for n in 0..8 {
             // Each voice's pitch modulation takes the output of the voice before it.
-            out = self.run_voice(n, out, ends, ram);
+            out = self.run_voice(n, out, ends, soft_reset, ram);
             // An output of 0 leaves the sums, which are within 16 bits, as they are.
             if out == 0 {
                 continue;
@@ -1326,6 +1393,7 @@ impl Dsp {
         if self.readouts.kept != [None; 2] {
             self.keep_readouts();
         }
+        self.reads.flg = None;
         if self.reads.written != [0; 2] {
             self.next_reads_period();
         }
@@ -1358,11 +1426,12 @@ impl Dsp {
     /// Runs voice `n` for one sample and returns its output after the envelope, 15 bits. As the
     /// chip does, it makes the output, ENVX and OUTX from the envelope that the last sample left,
     /// which the S-SMP sees from the chip's writes of them ([`readout_cycle`]), then applies the
-    /// soft reset and the end of a block without loop and steps the envelope, in the mode that a
-    /// key-off polled at the sample's start has set, and the position, by the registers as the
-    /// voice reads them for the sample ([`Self::step_regs`]). Voices 0 and 1 are in `ends` if the
-    /// header they have read ends without loop ([`Self::brr_ends`]).
-    fn run_voice(&mut self, n: usize, previous_out: i32, ends: u8, ram: &[u8; 0x1_0000]) -> i32 {
+    /// soft reset if the voice is in `soft_reset` ([`Self::soft_reset`]) and the end of a block
+    /// without loop and steps the envelope, in the mode that a key-off polled at the sample's start
+    /// has set, and the position, by the registers as the voice reads them for the sample
+    /// ([`Self::step_regs`]). Voices 0 and 1 are in `ends` if the header they have read ends
+    /// without loop ([`Self::brr_ends`]).
+    fn run_voice(&mut self, n: usize, previous_out: i32, ends: u8, soft_reset: u8, ram: &[u8; 0x1_0000]) -> i32 {
         let base = n << 4;
         let bit = 1u8 << n;
         let out = self.output(n);
@@ -1370,7 +1439,8 @@ impl Dsp {
         self.regs[base | OUTX] = (out >> 7) as u8;
 
         // Unlike KOFF, the soft reset is looked at for each voice in every sample.
-        if self.regs[FLG] & 0x80 != 0 {
+        if soft_reset & bit != 0 {
+            self.keep_envelope(n);
             self.voices[n].silence();
         }
         // So is the header of the block that the decoder is on, in all but the first empty
@@ -1382,6 +1452,7 @@ impl Dsp {
             self.voices[n].silence();
         }
         if self.voices[n].key_on_delay > 0 {
+            self.keep_envelope(n);
             self.voices[n].key_on_delay -= 1;
             match self.voices[n].key_on_delay {
                 // A key-on in one of these samples comes after its fetch: the new key-on's first
@@ -1398,9 +1469,6 @@ impl Dsp {
                     }
                     let v = &mut self.voices[n];
                     v.spare = v.brr_group * 4 - 4;
-                    if n >= 3 {
-                        self.save_envelope(n);
-                    }
                     self.step_envelope(n, self.step_regs(n));
                 }
                 _ => {}
@@ -1436,13 +1504,37 @@ impl Dsp {
         out
     }
 
-    /// Keeps where voice `n`'s envelope starts its step of the sample ([`Steps`]).
+    /// Keeps where voice `n`, 3 to 7 and not released to 0, has its envelope before the first
+    /// change that the sample makes to it ([`Steps`]): the soft reset, or the step.
     #[inline(always)]
     fn save_envelope(&mut self, n: usize) {
         let v = &self.voices[n];
         let start = &mut self.steps.start[n];
         (start.env_mode, start.env, start.env_computed) = (v.env_mode, v.env, v.env_computed);
         self.steps.envelope |= 1 << n;
+    }
+
+    /// Keeps where voice `n` has its envelope ([`Self::save_envelope`]) if it is one of voices 3
+    /// to 7 and not released to 0, which stays there whatever the voice reads: before the soft
+    /// reset, and in a key-on's empty samples, which a soft reset that the voice reads after the
+    /// sample may change.
+    #[inline(always)]
+    fn keep_envelope(&mut self, n: usize) {
+        let v = &self.voices[n];
+        if n >= 3 && !(v.env == 0 && v.env_mode == EnvMode::Release) {
+            self.save_envelope(n);
+        }
+    }
+
+    /// The voices that the soft reset silences in the sample that [`Self::sample`] makes: FLG's
+    /// bit 7 as each reads it for the sample ([`ENV_READ_CYCLES`]).
+    #[inline(always)]
+    fn soft_reset(&self) -> u8 {
+        let all = 0u8.wrapping_sub(self.regs[FLG] >> 7);
+        match self.reads.flg {
+            None => all,
+            Some([flg0, flg1]) => all & 0xFC | flg0 >> 7 | (flg1 >> 7) << 1,
+        }
     }
 
     /// Voice `n`'s position: the chip's counts from the first sample of the three groups in its
@@ -1469,21 +1561,31 @@ impl Dsp {
         v.spare = 8 - (position >> 12) as u8;
     }
 
-    /// Voice `n` makes its steps of the last sample again ([`Steps`]) from where they started, by
-    /// ADSR1 and PITCHL as it has read them since, and the other registers as they were at the
-    /// sample.
+    /// Voice `n`, 3 to 7, makes its soft reset and steps of the last sample again ([`Steps`])
+    /// from where they started, by the registers as it has read them for it since, or as they
+    /// are until it has: it reads all that they take after the sample ([`reads_after`]).
     #[cold]
     #[inline(never)]
     fn step_again(&mut self, n: usize) {
         let bit = 1u8 << n;
         let r = &self.reads;
-        let mut regs = r.before[n];
-        (regs[ADSR1], regs[PITCHL]) = (r.now[n][ADSR1], r.now[n][PITCHL]);
-        let start = self.steps.start[n];
+        let base = n << 4;
+        let regs = if (r.written[0] | r.written[1]) & bit == 0 {
+            std::array::from_fn(|reg| self.regs[base | reg])
+        } else {
+            r.now[n]
+        };
+        let (start, soft_reset) = (self.steps.start[n], self.regs[FLG] & 0x80 != 0);
         let v = &mut self.voices[n];
         if self.steps.envelope & bit != 0 {
             (v.env_mode, v.env, v.env_computed) = (start.env_mode, start.env, start.env_computed);
-            self.step_envelope(n, regs);
+            if soft_reset {
+                v.silence();
+            }
+            // Its key-on's empty samples make no step.
+            if v.key_on_delay == 0 {
+                self.step_envelope(n, regs);
+            }
         }
         if self.steps.position & bit != 0 {
             self.step_position(n, i32::from(start.position), regs, start.factor);
@@ -1491,16 +1593,18 @@ impl Dsp {
     }
 
     /// Voice `n`'s registers $x0 to $x7 for its steps of the sample that [`Self::sample`] makes: as
-    /// voices 0 to 2 have read them in the period before it ([`VoiceReads`]), and as they are for
-    /// voices 3 to 7, which read ADSR1 and PITCHL for it after it ([`Steps`]).
+    /// it has read them in the period before it ([`VoiceReads`]), and those that it reads after
+    /// it ([`reads_after`]), all that voices 3 to 7 step by, as they are ([`Steps`]).
     #[inline(always)]
     fn step_regs(&self, n: usize) -> [u8; 8] {
         let r = &self.reads;
+        let base = n << 4;
         if n >= 3 || (r.written[0] | r.written[1]) >> n & 1 == 0 {
-            let base = n << 4;
             std::array::from_fn(|reg| self.regs[base | reg])
         } else {
-            r.now[n]
+            std::array::from_fn(
+                |reg| if reads_after(reg) >> n & 1 != 0 { self.regs[base | reg] } else { r.now[n][reg] },
+            )
         }
     }
 
@@ -2265,12 +2369,134 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_makes_its_steps_again_from_where_they_started_by_the_rest_as_at_the_sample() {
-        for (n, &read) in DIR_READ_CYCLES.iter().enumerate().skip(3) {
+    fn a_voice_steps_by_its_registers_and_the_soft_reset_as_it_reads_them_in_their_cycles() {
+        let mut ram = ram();
+        ram[0x1000] = 0xC3;
+        // Each register with the cycles before the next sample in which each voice reads it, the
+        // voices that read it for the sample made at the start of the period, the value it holds,
+        // one it holds for a cycle, and the voice's other registers that it sets before the
+        // key-on: Attack at rate 0 and no pitch, Sustain at rate 0 under ADSR, direct GAIN at $100
+        // under GAIN.
+        type Case = (usize, [u64; 8], u8, u8, u8, &'static [(usize, u8)]);
+        let dir = [15, 4, 1, 30, 27, 24, 21, 18];
+        let env = [6, 3, 32, 29, 26, 23, 20, 17];
+        let cases: [Case; 6] = [
+            (PITCHL, dir, 0xF8, 0x00, 0x18, &[(ADSR1, 0x80), (PITCHH, 0)]),
+            (PITCHH, [14, 3, 32, 29, 26, 23, 20, 17], 0xFC, 0x00, 0x01, &[(ADSR1, 0x80)]),
+            (ADSR1, dir, 0xF8, 0x80, 0x8F, &[(PITCHH, 0)]),
+            (ADSR2, env, 0xFC, 0x00, 0x1F, &[(ADSR1, 0x80)]),
+            (GAIN, env, 0xFC, 0x10, 0x7F, &[]),
+            (FLG, env, 0xFC, 0x20, 0xA0, &[(GAIN, 0x10)]),
+        ];
+        for n in 0..8 {
+            for &(reg, reads, voices_after, value, temporary, others) in &cases {
+                let addr = if reg == FLG { FLG as u8 } else { (n << 4 | reg) as u8 };
+                let (read, after) = (reads[n], u64::from(voices_after >> n & 1));
+                // A voice playing, and one in its key-on's empty samples.
+                for settle in [8, 2] {
+                    let mut d = dsp(0x00, 0x00);
+                    for &(r, v) in others {
+                        d.write((n << 4 | r) as u8, v);
+                    }
+                    d.write(addr, value);
+                    d.write(KON as u8, 1 << n);
+                    for _ in 0..settle {
+                        d.sample(&mut ram);
+                    }
+                    if reg == ADSR2 && settle == 8 {
+                        let v = &mut d.voices[n];
+                        (v.env_mode, v.env, v.env_computed) = (EnvMode::Sustain, 0x700, 0x700);
+                    }
+                    // The envelope and where the position is at the end of the period after
+                    // each of 4 samples, which may have it step again: with the temporary value
+                    // written `cycles` cycles before the end of period 1, then the value again a
+                    // cycle later, or with sample `step` alone stepping by it, written with no
+                    // cycles before it and the value again after it.
+                    let run = |cycles: Option<u64>, step: Option<usize>| {
+                        let (mut d, mut ram) = (d.clone(), ram.clone());
+                        let mut after_each = Vec::new();
+                        for s in 0..5 {
+                            if let (1, Some(cycles)) = (s, cycles) {
+                                d.write_before_sample(addr, temporary, cycles, &mut ram);
+                                if cycles > 1 {
+                                    d.write_before_sample(addr, value, cycles - 1, &mut ram);
+                                }
+                            }
+                            if s == 2 && cycles == Some(1) {
+                                d.write_before_sample(addr, value, 32, &mut ram);
+                            }
+                            if s > 0 {
+                                let v = &d.voices[n];
+                                after_each.push((v.env_mode, v.env, v.spare, v.fraction));
+                            }
+                            if step == Some(s) {
+                                d.write(addr, temporary);
+                            }
+                            d.sample(&mut ram);
+                            if step == Some(s) {
+                                d.write(addr, value);
+                            }
+                        }
+                        after_each
+                    };
+                    let mut seen_by_any = false;
+                    for cycles in 1..=32 {
+                        // Times counted from the start of period 0: the write, the value again,
+                        // and the voice's read for each sample. A write in the cycle of the read
+                        // comes after it.
+                        let time = |period: u64, cycles: u64| 32 * period + 32 - cycles;
+                        let (write, again) =
+                            (time(1, cycles), if cycles > 1 { time(1, cycles - 1) } else { time(2, 32) });
+                        let step = (0..4).find(|&s| {
+                            (write..=again).contains(&time(s as u64 + after, read))
+                                && time(s as u64 + after, read) != write
+                        });
+                        seen_by_any |= step.is_some();
+                        let when = format!(
+                            "voice {n}, {reg:#x} at {temporary:#04x} {cycles} cycles before sample 1, {settle} in"
+                        );
+                        assert_eq!(run(Some(cycles), None), run(None, step), "{when}: step {step:?}");
+                    }
+                    assert!(seen_by_any, "voice {n}, {reg:#x}: some write is seen");
+                    if settle == 8 {
+                        assert_ne!(run(None, Some(1)), run(None, None), "voice {n}, {reg:#x} changes the steps");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_soft_reset_written_after_a_voice_reads_it_waits_for_its_next_read() {
+        let mut ram = ram();
+        ram[0x1000] = 0xC3;
+        for (n, &read) in ENV_READ_CYCLES.iter().enumerate() {
+            // Direct GAIN at $100.
+            let mut d = dsp(0x00, 0x00);
+            d.write((n << 4 | GAIN) as u8, 0x10);
+            d.write(KON as u8, 1 << n);
+            for _ in 0..8 {
+                d.sample(&mut ram);
+            }
+            // Voices 0 and 1 read it for the next sample, the others for the one before.
+            d.write_before_sample(FLG as u8, 0xA0, read.min(31), &mut ram);
+            if n < 2 {
+                d.sample(&mut ram);
+            }
+            assert_eq!(d.voices[n].env, 0x100, "voice {n} after the sample of the read");
+            d.sample(&mut ram);
+            assert_eq!(d.voices[n].env, 0, "voice {n} after the next");
+        }
+    }
+
+    #[test]
+    fn a_voice_makes_its_steps_again_from_where_they_started_by_the_rest_as_it_read_them() {
+        for n in 3..8 {
             let reg = |r: usize| (n << 4 | r) as u8;
+            let (dir, pitchh, env) = (DIR_READ_CYCLES[n], PITCHH_READ_CYCLES[n], ENV_READ_CYCLES[n]);
             // Direct GAIN at $200 and a pitch of $400, then GAIN at $400 for the sample made, and
             // `header` on the block that the sample loops to.
-            let keyed = |header: u8| {
+            let keyed = |header: u8, flg: u8| {
                 let mut ram = ram();
                 (ram[0x1000], ram[0x1009]) = (0xC3, header);
                 let mut d = dsp(0x80, 0xE0);
@@ -2280,34 +2506,46 @@ mod tests {
                 for _ in 0..12 {
                     d.sample(&mut ram);
                 }
-                d.write_before_sample(reg(GAIN), 0x40, 32, &mut ram);
+                // After the voice's reads for the sample before.
+                d.write_before_sample(reg(GAIN), 0x40, 1, &mut ram);
+                d.write_before_sample(FLG as u8, flg, 1, &mut ram);
                 let position = d.position(n);
                 d.sample(&mut ram);
-                assert_eq!((d.voices[n].env, d.position(n) - position), (0x400, 0x400), "voice {n}");
                 (d, ram, position)
             };
+            let (d, _, position) = keyed(0, 0x20);
+            assert_eq!((d.voices[n].env, d.position(n) - position), (0x400, 0x400), "voice {n}");
             // Attack at rate 1, which holds the envelope where it was.
-            let (mut d, mut ram, _) = keyed(0);
-            d.write_before_sample(reg(ADSR1), 0x80, read + 1, &mut ram);
+            let (mut d, mut ram, _) = keyed(0, 0x20);
+            d.write_before_sample(reg(ADSR1), 0x80, dir + 1, &mut ram);
             assert_eq!(d.voices[n].env, 0x200, "voice {n} in Attack");
-            // The registers that the voice read with the sample stay as they were.
-            let (mut d, mut ram, _) = keyed(0);
-            d.write_before_sample(reg(GAIN), 0x60, 32, &mut ram);
-            d.write_before_sample(reg(ADSR1), 0x00, read + 1, &mut ram);
+            // A register written after the voice has read it stays as it read it.
+            let (mut d, mut ram, _) = keyed(0, 0x20);
+            d.write_before_sample(reg(ADSR1), 0x00, dir + 1, &mut ram);
+            d.write_before_sample(reg(GAIN), 0x60, env, &mut ram);
             assert_eq!(d.voices[n].env, 0x400, "voice {n} by GAIN");
-            let (mut d, mut ram, position) = keyed(0);
-            d.write_before_sample(reg(PITCHH), 0x08, 32, &mut ram);
-            d.write_before_sample(reg(PITCHL), 0x18, read + 1, &mut ram);
+            let (mut d, mut ram, position) = keyed(0, 0x20);
+            d.write_before_sample(reg(PITCHL), 0x18, dir + 1, &mut ram);
+            d.write_before_sample(reg(PITCHH), 0x08, pitchh, &mut ram);
             assert_eq!(d.position(n) - position, 0x418, "voice {n} by PITCHL");
+            // The soft reset that it reads silences it, and one that it does not leaves it as
+            // the steps take it.
+            let (mut d, mut ram, _) = keyed(0, 0x20);
+            d.write_before_sample(FLG as u8, 0xA0, env + 1, &mut ram);
+            assert_eq!((d.voices[n].env_mode, d.voices[n].env), (EnvMode::Release, 0), "voice {n} reset");
+            let (mut d, mut ram, _) = keyed(0, 0xA0);
+            assert_eq!(d.voices[n].env, 0, "voice {n} reset at the sample");
+            d.write_before_sample(FLG as u8, 0x20, env + 1, &mut ram);
+            assert_eq!((d.voices[n].env_mode, d.voices[n].env), (EnvMode::Attack, 0x400), "voice {n} not reset");
             // A voice that the end of its sample silences steps no more from where it was.
-            let (mut d, mut ram, _) = keyed(0x01);
+            let (mut d, mut ram, _) = keyed(0x01, 0x20);
             let mut samples = 0;
             while d.voices[n].env != 0 {
                 d.sample(&mut ram);
                 samples += 1;
                 assert!(samples < 200, "voice {n} plays on");
             }
-            d.write_before_sample(reg(ADSR1), 0x8F, read + 1, &mut ram);
+            d.write_before_sample(reg(ADSR1), 0x8F, dir + 1, &mut ram);
             assert_eq!(d.voices[n].env, 0, "voice {n} silenced");
         }
     }

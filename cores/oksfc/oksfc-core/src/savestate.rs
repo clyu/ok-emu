@@ -2,15 +2,15 @@
 //!
 //! Layout: an 8-byte magic, the format version as a little-endian `u32`, then postcard
 //! records: one of the whole console but what the cartridge gives (its ROM, the board, the
-//! arena's mappings, the DSP-n's firmware), one of what versions 9 and 11 to 15 added to it
+//! arena's mappings, the DSP-n's firmware), one of what versions 9 and 11 to 16 added to it
 //! ([`Added`]), and on a cartridge with a coprocessor one of its state, the SA-1's, the DSP-n's
-//! µPD77C25's, the SPC7110's, the S-DD1's or the GSU's. States of versions 8 to 14 still load,
+//! µPD77C25's, the SPC7110's, the S-DD1's or the GSU's. States of versions 8 to 15 still load,
 //! and the movies that start from one still play: version 8 lacks the second record, versions 9
 //! and 10 have what version 9 added to it, version 11 what versions 9 and 11 added, version 12
 //! what versions 9, 11 and 12 added, version 13 what versions 9, 11, 12 and 13 added, version 14
 //! what versions 9 and 11 to 14 added, version 15 keeps in place of what version 13 added a
-//! record that holds it, and versions 8 and 9 keep 16 decoded samples for each voice where
-//! version 10 keeps 12
+//! record that holds it, version 16 in place of that one a record that holds it too, and
+//! versions 8 and 9 keep 16 decoded samples for each voice where version 10 keeps 12
 //! ([`crate::dsp::Dsp::loaded`]). Memories are byte strings,
 //! which postcard copies as they are: as sequences of integers it would encode them one by one,
 //! making a save slower than a frame.
@@ -36,7 +36,7 @@ use crate::upd77c25::Regs as Upd77c25State;
 
 const MAGIC: &[u8; 8] = b"OKSFCSAV";
 /// The format's version.
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 
 /// The oldest version that loads.
 const OLDEST: u32 = 8;
@@ -85,12 +85,13 @@ struct State {
     ppu: Ppu,
 }
 
-/// What versions 9 and 11 to 15 added to the console's state. A state of version 8 loads
+/// What versions 9 and 11 to 16 added to the console's state. A state of version 8 loads
 /// without it, as one in which the S-DSP has no echo write left to make: it made its writes with
 /// the sample. One of version 9 or 10 has `dsp_echo_out` alone, and loads as one in which the
 /// S-DSP has made its BRR reads with the samples, one of version 11 lacks `dsp_readouts`, one of
 /// version 12 the rest, one of version 13 or 14 has SRCN as the voices read it ([`SrcnRecord`])
-/// after `dsp_readouts`, and `dsp_dir` with version 14.
+/// after `dsp_readouts`, and `dsp_dir` with version 14, and one of version 15 has the voices'
+/// registers but FLG as they read them ([`VoicesRecord`]) in place of `dsp_reads`.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Added {
     /// [`crate::dsp::Dsp::echo_out`].
@@ -101,7 +102,7 @@ struct Added {
     dsp_readouts: Option<Readouts>,
     /// [`crate::dsp::Dsp::dir`], from version 14.
     dsp_dir: Option<DirReads>,
-    /// [`crate::dsp::Dsp::reads`], from version 15.
+    /// [`crate::dsp::Dsp::reads`], from version 16.
     dsp_reads: Option<VoiceReads>,
     /// [`crate::dsp::Dsp::steps`], from version 15.
     dsp_steps: Option<Steps>,
@@ -112,7 +113,12 @@ struct Added {
 /// SRCN the S-SMP wrote in each ([`VoiceReads::of_srcn`]).
 type SrcnRecord = Option<([u8; 8], [u8; 8], [u8; 2])>;
 
-/// What [`Snes::state_contents`] gives: the state, what versions 9 and 11 to 15 added and the
+/// What version 15 added in place of [`Added::dsp_reads`]: the voices' registers but FLG as they
+/// read them, what each read in the sample period under way and in the one before, then the
+/// voices whose registers the S-SMP wrote in each ([`VoiceReads::of_voices`]).
+type VoicesRecord = Option<([[u8; 8]; 8], [[u8; 8]; 8], [u8; 2])>;
+
+/// What [`Snes::state_contents`] gives: the state, what versions 9 and 11 to 16 added and the
 /// coprocessor's.
 #[derive(Debug, Serialize)]
 struct Contents {
@@ -169,7 +175,7 @@ impl Snes {
         }
     }
 
-    /// The state and what versions 9 and 11 to 15 added to it. The S-DSP's BRR reads due are
+    /// The state and what versions 9 and 11 to 16 added to it. The S-DSP's BRR reads due are
     /// made in them, which leaves it as however the S-SMP has run
     /// ([`crate::apu::SmpMemory::read_brr_due`]).
     fn machine_state(&self) -> (State, Added) {
@@ -208,7 +214,14 @@ impl Snes {
         }
         let (state, rest): (State, &[u8]) = postcard::take_from_bytes(payload)?;
         let (added, rest): (Added, &[u8]) = match found {
-            15.. => postcard::take_from_bytes(rest)?,
+            16.. => postcard::take_from_bytes(rest)?,
+            15 => {
+                let ((dsp_echo_out, dsp_brr, dsp_readouts, dsp_dir, voices, dsp_steps), rest): (_, &[u8]) =
+                    postcard::take_from_bytes(rest)?;
+                let voices: VoicesRecord = voices;
+                let dsp_reads = voices.map(VoiceReads::of_voices);
+                (Added { dsp_echo_out, dsp_brr, dsp_readouts, dsp_dir, dsp_reads, dsp_steps }, rest)
+            }
             13 | 14 => {
                 let ((dsp_echo_out, dsp_brr, dsp_readouts, srcn), rest): (_, &[u8]) = postcard::take_from_bytes(rest)?;
                 let srcn: SrcnRecord = srcn;
