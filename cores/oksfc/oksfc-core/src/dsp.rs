@@ -1311,11 +1311,15 @@ impl Dsp {
             }
             // The read for the first sample after a key-on: voices 0 to 2 make it in the period
             // after the poll, voices 3 to 7 in the one after that, which voice 3 reads SRCN for
-            // in the period before.
+            // in the period before, and voices 4 to 7 in their own, as it is until then.
             let delay = self.voices[n].key_on_delay;
             let first = KEY_ON_DELAY - u8::from(n >= 3);
             if delay == first && unread || delay == first + 1 {
-                let entry = self.directory_addr(self.voice_reg(n, SRCN, n == 3 && delay == first));
+                let srcn = match n {
+                    4.. if delay == KEY_ON_DELAY => self.regs[n << 4 | SRCN],
+                    _ => self.voice_reg(n, SRCN, n == 3 && delay == first),
+                };
+                let entry = self.directory_addr(srcn);
                 if addr.wrapping_sub(entry) < 2 {
                     let mut start = read16(entry).to_le_bytes();
                     start[usize::from(addr.wrapping_sub(entry))] = value;
@@ -2801,6 +2805,37 @@ mod tests {
                 let when = format!("a write {cycles} cycles before the end of period {periods}");
                 assert_eq!(d.voices[n].brr_addr, loop_addr, "voice {n}, {when} before the fetch");
             }
+        }
+    }
+
+    #[test]
+    fn a_key_on_s_start_address_takes_a_write_of_the_entry_of_srcn_as_the_voice_reads_it_for_it() {
+        let mut ram = ram();
+        // Entry 1 as entry 0, sample 0 at $1000.
+        ram[0x204..0x208].copy_from_slice(&[0x00, 0x10, 0x09, 0x10]);
+        ram[0x2000] = 0xC3;
+        ram[0x2001..0x2009].fill(0x11);
+        for (n, &read) in SRCN_READ_CYCLES.iter().enumerate().skip(4) {
+            let mut d = dsp(0x8F, 0xE0);
+            d.write((n << 4 | PITCHH) as u8, 0x10);
+            d.write(KON as u8, 1 << n);
+            let mut ram = ram.clone();
+            while d.voices[n].key_on_delay != KEY_ON_DELAY {
+                d.sample(&mut ram);
+            }
+            // In the period after the key poll, SRCN 1 after the voice's read of SRCN for the
+            // sample before, which leaves the one for the key-on to come, then the start address
+            // of entry 1: to $2000.
+            d.write_before_sample((n << 4 | SRCN) as u8, 1, read, &mut ram);
+            assert!(d.brr_watched(0x205));
+            d.read_brr_due(1, &mut ram);
+            d.write_directory(0x205, 0x20, 1, &ram);
+            ram[0x205] = 0x20;
+            while d.voices[n].key_on_delay != 0 {
+                d.sample(&mut ram);
+            }
+            assert_eq!(d.brr.voices[n].addr, 0x2000, "voice {n}");
+            assert_eq!(d.voices[n].decoded[0], 0x800, "voice {n}: the first sample");
         }
     }
 
