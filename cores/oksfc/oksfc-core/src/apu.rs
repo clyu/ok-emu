@@ -238,6 +238,24 @@ impl SmpMemory {
         }
     }
 
+    /// A write of `value` at `addr` among the 16 bytes that hold the echo entry that the S-DSP
+    /// writes next, as [`SmpBus::write`] makes the others: one to the entry in the cycles of the
+    /// echo write comes after the write, and one before the S-DSP's read of the entry for its
+    /// FIR filter has the filter made again ([`Dsp::wrote_echo_entry`]).
+    #[inline(never)]
+    fn write_echo_block(&mut self, addr: u16, value: u8) {
+        self.access_echo_block(addr);
+        if self.dsp.brr_watched(addr) {
+            self.write_watched(addr, value);
+        }
+        self.ram[usize::from(addr)] = value;
+        if addr & 0xFFF0 == 0x00F0 {
+            self.write_io(addr, value);
+        }
+        let cycles = SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES;
+        self.dsp.wrote_echo_entry(addr, cycles, &self.ram);
+    }
+
     /// The IPL ROM, not RAM, is read at `addr`, or a register.
     fn shadowed(&self, addr: u16) -> bool {
         (0xF0..=0xFF).contains(&addr) || addr >= 0xFFC0 && self.ipl()
@@ -351,7 +369,8 @@ impl SmpBus for SmpMemory {
         self.cycle();
         let block = addr & 0xFFF0;
         if block == self.dsp.echo_block {
-            self.access_echo_block(addr);
+            self.write_echo_block(addr, value);
+            return;
         }
         if self.dsp.brr_watched(addr) {
             self.write_watched(addr, value);
@@ -1032,6 +1051,33 @@ mod tests {
         // A read in the 6th.
         assert_eq!(m.read(0x0002), 0x78);
         assert_eq!(m.ram[..4], [0x34, 0x12, 0x78, 0x56]);
+    }
+
+    #[test]
+    fn the_s_dsp_filters_what_the_s_smp_writes_to_the_echo_entry_before_it_reads_the_entry() {
+        let mut m = SmpMemory::new();
+        // Echo of one entry at $0000, fed back from the newest input to the FIR filter.
+        for (reg, value) in [(0x0D, 0x7F), (0x7F, 0x7F), (0x6C, 0x00)] {
+            m.dsp.write(reg, value);
+        }
+        // A sample, which the filter of the period after belongs to.
+        while m.cycles < SAMPLE_CYCLES {
+            m.idle();
+        }
+        // The left half's high byte, 15 cycles before the sample, then the right half's, 13
+        // cycles before it.
+        for (addr, cycles, fed) in [(0x0001, 15, true), (0x0003, 13, false)] {
+            let sample = m.cycles + SAMPLE_CYCLES;
+            while m.cycles < sample - cycles - 1 {
+                m.idle();
+            }
+            m.write(addr, 0x40);
+            let c = usize::from(addr / 2);
+            assert_eq!(m.dsp.echo_out[c].is_some_and(|out| out != 0), fed, "{addr:04X}");
+            while m.cycles < sample {
+                m.idle();
+            }
+        }
     }
 
     #[test]

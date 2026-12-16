@@ -673,6 +673,43 @@ pub struct PeriodReads {
     held: u8,
 }
 
+/// The cycles before the next sample in which the chip reads the left channel's half of the
+/// echo entry that the next echo write writes ([`Dsp::echo_entry`]) into the FIR filter, then
+/// the right channel's, counted as [`BRR_READ_CYCLES`] are: in the period after the sample that
+/// made the entry for that write ([`ECHO_LEAD`]), which [`Dsp::sample`] makes the filter and the
+/// feedback of at once. It reads the filter's taps and EFB in the cycles that follow
+/// ([`ECHO_REG_READ_CYCLES`]). A write of the S-SMP to one of them before the chip's read has the
+/// filter made again ([`Dsp::filter_again`]), and one in the cycle of the read or after comes
+/// after it ([`EchoReads`]).
+const ECHO_READ_CYCLES: [u64; 2] = [14, 13];
+
+/// The registers that the chip reads for the FIR filter and the feedback of the echo, FIR0 to
+/// FIR7 then EFB, and the cycles before the next sample in which it reads each
+/// ([`ECHO_READ_CYCLES`]).
+const ECHO_REG_READ_CYCLES: [(usize, u64); 9] = {
+    let mut reads = [(EFB, 10); 9];
+    let cycles = [14, 13, 13, 12, 12, 12, 11, 11];
+    let mut t = 0;
+    while t < 8 {
+        reads[t] = (t << 4 | FIR, cycles[t]);
+        t += 1;
+    }
+    reads
+};
+
+/// What the FIR filter and the feedback of the echo that the last sample made take besides the
+/// echo entry ([`ECHO_READ_CYCLES`]), which a filter made again takes ([`Dsp::filter_again`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EchoReads {
+    /// FIR0 to FIR7 and EFB as the chip has read them, in the order of [`ECHO_REG_READ_CYCLES`],
+    /// where the S-SMP has written them since: the others are as they are.
+    values: [u8; 9],
+    /// Those of `values` that hold a read.
+    held: u16,
+    /// EVOLL and EVOLR as the main output took them, or 0 if FLG muted it.
+    evol: [u8; 2],
+}
+
 /// Whether a step of `rate` falls on this value of the shared counter: whether the rate's
 /// period divides the counter plus the rate's offset, found without a division ([`RateTest`]).
 fn rate_fires(counter: u16, rate: u8) -> bool {
@@ -829,6 +866,10 @@ pub struct Dsp {
     /// them in a record of what their version 20 added ([`crate::savestate`]).
     #[serde(skip)]
     pub period: PeriodReads,
+    /// What the FIR filter and the feedback of the echo take besides the echo entry. The save
+    /// states keep it in a record of what their version 21 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub echo_reads: EchoReads,
     /// The loop addresses that the voices have read from entries written since. The save states
     /// keep them in a record of what their version 14 added ([`crate::savestate`]).
     #[serde(skip)]
@@ -870,6 +911,7 @@ impl Dsp {
             main: MainOut::default(),
             endx: EndxWrites::default(),
             period: PeriodReads::default(),
+            echo_reads: EchoReads::default(),
             dir: DirReads::default(),
         }
     }
@@ -1076,10 +1118,19 @@ impl Dsp {
     #[cold]
     #[inline(never)]
     fn mix_again(&mut self, n: usize, c: usize, value: u8) {
-        let Some(Mix { outs, volumes: Some(volumes), eon, feedback }) = &mut self.volumes.mix else {
+        let Some(Mix { volumes: Some(volumes), .. }) = &mut self.volumes.mix else {
             return;
         };
         volumes[n][c] = value;
+        self.remix(c);
+    }
+
+    /// Makes channel `c`'s half of the last sample's entry for the echo buffer and its main
+    /// output again from the mix as it now is ([`Mix`]).
+    fn remix(&mut self, c: usize) {
+        let Some(Mix { outs, volumes: Some(volumes), eon, feedback }) = &self.volumes.mix else {
+            return;
+        };
         let (mut dry, mut wet) = (0, 0);
         for n in 0..8 {
             let level = (i32::from(outs[n]) * i32::from(volumes[n][c] as i8)) >> 6;
@@ -1090,6 +1141,66 @@ impl Dsp {
         }
         self.echo_out[c] = Some((clamp16(wet + feedback[c]) & !1) as i16);
         self.main.output[c] = self.main.of(c, dry);
+    }
+
+    /// The S-SMP writes register `i` of [`ECHO_REG_READ_CYCLES`] after the chip has read it for
+    /// the echo of the last sample: the read keeps what it read, which is the register as it is
+    /// unless an earlier write in the period has had it kept.
+    #[cold]
+    #[inline(never)]
+    fn hold_echo_read(&mut self, i: usize) {
+        let e = &mut self.echo_reads;
+        if e.held >> i & 1 == 0 {
+            e.values[i] = self.regs[ECHO_REG_READ_CYCLES[i].0];
+            e.held |= 1 << i;
+        }
+    }
+
+    /// Register `i` of [`ECHO_REG_READ_CYCLES`] as the chip reads it for the echo of the last
+    /// sample ([`EchoReads`]).
+    #[inline(always)]
+    fn echo_reg(&self, i: usize) -> u8 {
+        let e = &self.echo_reads;
+        if e.held >> i & 1 != 0 { e.values[i] } else { self.regs[ECHO_REG_READ_CYCLES[i].0] }
+    }
+
+    /// The S-SMP has written `addr` of RAM `cycles` cycles before the next sample, 1 to 32, as it
+    /// accessed the block of 16 bytes that holds the echo entry that the next echo write writes
+    /// ([`Self::echo_block`]): a write to the entry's half of a channel before the chip's read
+    /// of it has the last sample's filter of that channel made again with what it wrote
+    /// ([`ECHO_READ_CYCLES`]).
+    pub fn wrote_echo_entry(&mut self, addr: u16, cycles: u64, ram: &[u8; 0x1_0000]) {
+        let at = addr.wrapping_sub(self.echo_entry());
+        if at < 4 && cycles > ECHO_READ_CYCLES[usize::from(at / 2)] {
+            self.filter_again(usize::from(at / 2), true, ram);
+        }
+    }
+
+    /// Makes channel `c`'s FIR filter of the last sample again, and its feedback into the entry
+    /// for the echo buffer and its main output, which the echo write and the output take after
+    /// the chip's reads ([`ECHO_READ_CYCLES`]): with the taps and EFB as the chip reads them, and
+    /// with the channel's half of the echo entry read again from `ram` if `reread`.
+    #[cold]
+    #[inline(never)]
+    fn filter_again(&mut self, c: usize, reread: bool, ram: &[u8; 0x1_0000]) {
+        // Before the first sample there is no filter to make again.
+        let Some(mix) = self.volumes.mix else {
+            return;
+        };
+        let newest = self.fir_pos.wrapping_sub(1) & 7;
+        if reread {
+            self.read_echo(c, newest, self.echo_entry(), ram);
+        }
+        let filtered = self.filter(c, newest);
+        self.main.echo[c] = scale(filtered, self.echo_reads.evol[c]) as i16;
+        if mix.volumes.is_none() {
+            self.keep_mix_volumes();
+        }
+        let feedback = scale(filtered, self.echo_reg(8));
+        if let Some(mix) = &mut self.volumes.mix {
+            mix.feedback[c] = feedback;
+        }
+        self.remix(c);
     }
 
     /// Voice `n`'s register `reg` as the voice has read it in the sample period under way, or in
@@ -1266,9 +1377,10 @@ impl Dsp {
     /// to ENDX after the chip's writes of it made by then ([`Self::endx_access`]); one to ENVX or
     /// OUTX before or after the chip's write of it ([`readout_cycle`]); one to a voice's $x0 to $x7
     /// before or after the voice's read of it ([`VOLUME_READ_CYCLES`], [`read_cycles`]); one to FLG
-    /// before or after the voices' reads of the soft reset ([`ENV_READ_CYCLES`]); and one to PMON,
-    /// NON, EON or FLG before or after the chip's read of it for the next sample
-    /// ([`PERIOD_READS`]).
+    /// before or after the voices' reads of the soft reset ([`ENV_READ_CYCLES`]); one to PMON, NON,
+    /// EON or FLG before or after the chip's read of it for the next sample ([`PERIOD_READS`]);
+    /// and one to FIR0 to FIR7 or EFB before or after the chip's read of it for the echo of the
+    /// last sample ([`ECHO_READ_CYCLES`]).
     pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         let reg = usize::from(addr);
         if reg == ENDX {
@@ -1296,10 +1408,18 @@ impl Dsp {
         if let Some(i) = PERIOD_READS.iter().position(|&(r, at)| r == reg && cycles <= at) {
             self.hold_period_read(i);
         }
+        let echo_read = ECHO_REG_READ_CYCLES.iter().position(|&(r, _)| r == reg);
+        if let Some(i) = echo_read.filter(|&i| cycles <= ECHO_REG_READ_CYCLES[i].1) {
+            self.hold_echo_read(i);
+        }
         let flg = self.regs[FLG];
         self.write(addr, value);
         if reg == FLG {
             self.write_soft_reset(flg, cycles);
+        }
+        if echo_read.is_some_and(|i| cycles > ECHO_REG_READ_CYCLES[i].1) {
+            self.filter_again(0, false, ram);
+            self.filter_again(1, false, ram);
         }
     }
 
@@ -1339,19 +1459,22 @@ impl Dsp {
     /// VOLR, in what their version 17 added, the main output of the last sample, in what their
     /// version 18 added, the writes of ENDX of voices 0 and 1, in what their version 19 added,
     /// PMON, NON, EON and FLG as the chip has read them for the next sample, in what their version
-    /// 20 added, and what follows from the rest. A state from before version 11 made the reads with
-    /// the samples, which have done what they needed: the voices read from where their decoders
-    /// are. One from before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then
-    /// saw, one from before version 13 read SRCN as it was when it needed it, one from before
-    /// version 14 the sample directory, one from before version 15 the other registers, and made
-    /// the steps with them as they were at the sample, one from before version 16 FLG, and kept the
-    /// steps of voices 3 to 7 alone, from after the soft reset, one from before version 17 VOLL and
-    /// VOLR, and kept nothing of the mix, whose entry for the echo buffer stays as it is, one from
-    /// before version 18 sent out each sample's main output with it, and sends silence for the last
-    /// sample, one from before version 19 wrote ENDX with the samples, which have made their
-    /// writes, and one from before version 20 read PMON, NON, EON and FLG for a sample with it: one
-    /// of version 13 or 14 keeps SRCN alone as the voices read it ([`VoiceReads::of_srcn`]), and
-    /// one of version 15 the registers but FLG ([`VoiceReads::of_voices`]).
+    /// 20 added, what the echo's FIR filter and feedback take besides the echo entry, in what their
+    /// version 21 added, and what follows from the rest. A state from before version 11 made the
+    /// reads with the samples, which have done what they needed: the voices read from where their
+    /// decoders are. One from before version 12 wrote ENVX and OUTX with the samples, which the
+    /// S-SMP then saw, one from before version 13 read SRCN as it was when it needed it, one from
+    /// before version 14 the sample directory, one from before version 15 the other registers, and
+    /// made the steps with them as they were at the sample, one from before version 16 FLG, and
+    /// kept the steps of voices 3 to 7 alone, from after the soft reset, one from before version 17
+    /// VOLL and VOLR, and kept nothing of the mix, whose entry for the echo buffer stays as it is,
+    /// one from before version 18 sent out each sample's main output with it, and sends silence for
+    /// the last sample, one from before version 19 wrote ENDX with the samples, which have made
+    /// their writes, one from before version 20 read PMON, NON, EON and FLG for a sample with it,
+    /// and one from before version 21 the echo entry, the taps and EFB, and takes EVOLL and EVOLR
+    /// as they are: one of version 13 or 14 keeps SRCN alone as the voices read it
+    /// ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
+    /// ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
     /// their last [`RING`] go to the ring, which then starts after them.
     #[allow(clippy::too_many_arguments)]
@@ -1367,6 +1490,7 @@ impl Dsp {
         main: Option<MainOut>,
         endx: Option<EndxWrites>,
         period: Option<PeriodReads>,
+        echo_reads: Option<EchoReads>,
         rings_of_16: bool,
     ) {
         self.echo_out = echo_out;
@@ -1374,6 +1498,11 @@ impl Dsp {
         self.main = main.unwrap_or_default();
         self.endx = endx.unwrap_or_default();
         self.period = period.unwrap_or_default();
+        self.echo_reads = echo_reads.unwrap_or_else(|| {
+            let muted = self.regs[FLG] & 0x40 != 0;
+            let evol = if muted { [0; 2] } else { [self.regs[EVOLL], self.regs[EVOLL | 0x10]] };
+            EchoReads { evol, ..EchoReads::default() }
+        });
         self.dir = dir.unwrap_or_default();
         self.reads = reads.unwrap_or_default();
         self.steps = steps.unwrap_or_default();
@@ -1713,17 +1842,24 @@ impl Dsp {
         self.brr.made = 0;
         self.brr.read = [[0; 3]; 8];
 
-        let echo_addr = u16::from(self.echo_page) << 8;
-        let echo_addr = echo_addr.wrapping_add(self.echo_index.wrapping_mul(4));
-        let filtered = [self.filter_echo(0, echo_addr, ram), self.filter_echo(1, echo_addr.wrapping_add(2), ram)];
+        // The echo of the period that follows, with the taps and EFB as they are: the S-SMP's
+        // writes before the chip's reads have it made again ([`ECHO_READ_CYCLES`]).
+        let muted = self.regs[FLG] & 0x40 != 0;
+        let evol = if muted { [0; 2] } else { [self.regs[EVOLL], self.regs[EVOLL | 0x10]] };
+        self.echo_reads = EchoReads { evol, ..EchoReads::default() };
+        let (entry, pos) = (self.echo_entry(), self.fir_pos);
+        let filtered = [0, 1].map(|c| {
+            self.read_echo(c, pos, entry, ram);
+            self.filter(c, pos)
+        });
 
         // The last sample's main output goes out, and this one's waits for voices 2 to 7 to read
         // VOLL and VOLR ([`MainOut`]).
         let output = self.main.output;
-        if self.regs[FLG] & 0x40 == 0 {
+        if !muted {
             for c in 0..2 {
                 self.main.master[c] = self.regs[MVOLL + (c << 4)];
-                self.main.echo[c] = scale(filtered[c], self.regs[EVOLL + (c << 4)]) as i16;
+                self.main.echo[c] = scale(filtered[c], evol[c]) as i16;
                 self.main.output[c] = self.main.of(c, dry[c]);
             }
         } else {
@@ -2066,17 +2202,33 @@ impl Dsp {
         self.set_brr_reads(n);
     }
 
-    /// Reads channel `c`'s entry of the echo buffer into the FIR filter and returns its output.
-    /// FIR0 weighs the oldest input and FIR7 the newest. The first seven terms wrap at 16 bits
-    /// and only the last addition saturates. The output loses its low bit, before the echo
-    /// volume and the feedback take it.
-    fn filter_echo(&mut self, c: usize, addr: u16, ram: &[u8; 0x1_0000]) -> i32 {
+    /// Reads channel `c`'s half of the echo entry at `entry` into the FIR filter's input `pos`.
+    fn read_echo(&mut self, c: usize, pos: u8, entry: u16, ram: &[u8; 0x1_0000]) {
+        let addr = entry.wrapping_add(c as u16 * 2);
         let raw = i16::from_le_bytes([ram[usize::from(addr)], ram[usize::from(addr.wrapping_add(1))]]);
-        let pos = usize::from(self.fir_pos);
-        self.fir[c][pos] = raw >> 1;
+        self.fir[c][usize::from(pos)] = raw >> 1;
+    }
+
+    /// Channel `c`'s output of the FIR filter, with its newest input at `newest`, by the taps as
+    /// the chip reads them ([`EchoReads`]). FIR0 weighs the oldest input and FIR7 the newest. The
+    /// first seven terms wrap at 16 bits and only the last addition saturates. The output loses
+    /// its low bit, before the echo volume and the feedback take it.
+    fn filter(&self, c: usize, newest: u8) -> i32 {
+        // Most often the taps are as they are, which the loop then takes alone.
+        if self.echo_reads.held & 0xFF == 0 {
+            self.filter_by(c, newest, |t| self.regs[t << 4 | FIR])
+        } else {
+            self.filter_by(c, newest, |t| self.echo_reg(t))
+        }
+    }
+
+    /// [`Self::filter`] with the taps that `taps` gives.
+    #[inline(always)]
+    fn filter_by(&self, c: usize, newest: u8, taps: impl Fn(usize) -> u8) -> i32 {
+        let pos = usize::from(newest);
         let tap = |t: usize| {
             let input = i32::from(self.fir[c][(pos + 1 + t) & 7]);
-            (input * i32::from(self.regs[t << 4 | FIR] as i8)) >> 6
+            (input * i32::from(taps(t) as i8)) >> 6
         };
         let sum = i32::from((0..7).map(tap).sum::<i32>() as i16);
         clamp16(sum + tap(7)) & !1
@@ -3007,10 +3159,20 @@ mod tests {
         v.decoded = std::array::from_fn(|i| i as i16 * 10);
         // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
         (v.decoded_end, v.spare) = (5, 3);
-        d.loaded([None; 2], None, None, None, None, None, None, None, None, None, true);
+        d.loaded([None; 2], None, None, None, None, None, None, None, None, None, None, true);
         let v = &d.voices[0];
         assert_eq!(v.window(), [140, 150, 0, 10]);
         assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");
+    }
+
+    #[test]
+    fn a_state_without_the_echo_s_reads_takes_evoll_and_evolr_as_they_are() {
+        for (flg, evol) in [(0x20, [0x12, 0x34]), (0x60, [0, 0])] {
+            let mut d = Dsp::new();
+            (d.regs[FLG], d.regs[EVOLL], d.regs[EVOLL | 0x10]) = (flg, 0x12, 0x34);
+            d.loaded([None; 2], None, None, None, None, None, None, None, None, None, None, false);
+            assert_eq!(d.echo_reads.evol, evol, "FLG {flg:02X}");
+        }
     }
 
     /// Voice 0 playing to the echo at $8000, one entry of 4 bytes, with echo writes on, and RAM,
@@ -3157,6 +3319,92 @@ mod tests {
             })
             .collect();
         assert_eq!(noise, [0x4000, 0x2000, 0x2000, 0x1000]);
+    }
+
+    #[test]
+    fn the_chip_reads_the_echo_entry_the_taps_and_efb_for_a_sample_s_echo_in_their_cycles_after_it() {
+        // Quiet enough that the filter's output does not saturate.
+        let (mut d, mut ram) = all_echoing(0x08, 0xFF);
+        for t in 0..7 {
+            d.write((t << 4 | FIR) as u8, 0x08 + t as u8);
+        }
+        // The filter's inputs, all eight from the echo of the voices.
+        for _ in 0..8 {
+            d.sample(&mut ram);
+        }
+        let entry = d.echo_entry();
+        // Registers, and bytes of the echo entry (`None`), with the cycle of the chip's read.
+        let mut writes: Vec<(Option<usize>, u16, u64)> = [14, 13, 13, 12, 12, 12, 11, 11]
+            .into_iter()
+            .enumerate()
+            .map(|(t, at)| (Some(t << 4 | FIR), 0, at))
+            .collect();
+        writes.extend([(Some(EFB), 0, 10), (None, entry + 1, 14), (None, entry + 3, 13)]);
+        for (reg, addr, at) in writes {
+            let write = |d: &mut Dsp, ram: &mut [u8; 0x1_0000], value: u8, cycles: Option<u64>| match (reg, cycles) {
+                (Some(reg), Some(cycles)) => d.write_before_sample(reg as u8, value, cycles, ram),
+                (Some(reg), None) => d.write(reg as u8, value),
+                (None, cycles) => {
+                    ram[usize::from(addr)] = value;
+                    if let Some(cycles) = cycles {
+                        d.wrote_echo_entry(addr, cycles, ram);
+                    }
+                }
+            };
+            let made = |mut d: Dsp, mut ram: Box<[u8; 0x1_0000]>, before: bool| {
+                if before {
+                    // After the echo write of the entry that the last sample made.
+                    d.write_echo_due(1, &mut ram);
+                    write(&mut d, &mut ram, 0x55, None);
+                }
+                d.sample(&mut ram);
+                if !before {
+                    write(&mut d, &mut ram, 0x55, None);
+                }
+                let output = d.sample(&mut ram);
+                (d, ram, output)
+            };
+            let (before, after) = (made(d.clone(), ram.clone(), true), made(d.clone(), ram.clone(), false));
+            assert!(before != after, "{reg:?} {addr:04X}: the echo takes it");
+            for (cycles, expected) in [(at + 1, &before), (at, &after)] {
+                let (mut d, mut ram) = (d.clone(), ram.clone());
+                d.sample(&mut ram);
+                write(&mut d, &mut ram, 0x55, Some(cycles));
+                // A write after the read leaves what it read as it was.
+                write(&mut d, &mut ram, 0x2A, Some(cycles.min(at) - 1));
+                write(&mut d, &mut ram, 0x55, Some(cycles.min(at) - 2));
+                let output = d.sample(&mut ram);
+                assert!((d, ram, output) == *expected, "{reg:?} {addr:04X} written {cycles} cycles before the sample");
+            }
+        }
+    }
+
+    #[test]
+    fn a_filter_made_again_takes_the_taps_as_the_chip_read_them() {
+        let (mut d, mut ram) = all_echoing(0x08, 0xFF);
+        for _ in 0..8 {
+            d.sample(&mut ram);
+        }
+        // FIR0 to FIR5, written in the 12th cycle before the sample, after the chip's read, and
+        // FIR0 to FIR2 in the 13th too, then EFB in the 11th, before its read, which has the
+        // filter made again.
+        for (t, at) in [14, 13, 13, 12, 12, 12].into_iter().enumerate() {
+            let fir = (t << 4 | FIR) as u8;
+            let mut expected = d.clone();
+            let mut expected_ram = ram.clone();
+            expected.write(EFB as u8, 0x20);
+            expected.sample(&mut expected_ram);
+            expected.write(fir, 0x7F);
+            let output = expected.sample(&mut expected_ram);
+            let (mut d, mut ram) = (d.clone(), ram.clone());
+            d.sample(&mut ram);
+            if at > 12 {
+                d.write_before_sample(fir, 0x40, 13, &mut ram);
+            }
+            d.write_before_sample(fir, 0x7F, 12, &mut ram);
+            d.write_before_sample(EFB as u8, 0x20, 11, &mut ram);
+            assert!((d.sample(&mut ram), d, ram) == (output, expected, expected_ram), "FIR{t}");
+        }
     }
 
     #[test]

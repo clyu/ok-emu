@@ -4,7 +4,7 @@ mod common;
 
 use common::native;
 use oksfc_core::Snes;
-use oksfc_core::dsp::{EndxWrites, MainOut, PeriodReads, VoiceReads};
+use oksfc_core::dsp::{EchoReads, EndxWrites, MainOut, PeriodReads, VoiceReads};
 use oksfc_core::savestate::{SaveStateError, VERSION};
 
 /// Turns the picture on, and loops writing a counter to CGRAM and to the S-SMP's port 0; the
@@ -79,6 +79,9 @@ fn a_loaded_state_goes_on_as_the_console_that_saved_it() {
     // PMON, written after the S-DSP has read it for the next sample.
     mem.dsp.write_before_sample(0x2D, 0xFE, cycles, &mut mem.ram);
     assert!(mem.dsp.period != PeriodReads::default(), "the S-DSP keeps what it read of PMON");
+    // FIR0, written after the S-DSP has read it for the echo of the last sample.
+    mem.dsp.write_before_sample(0x0F, 0x40, cycles, &mut mem.ram);
+    assert!(mem.dsp.echo_reads != EchoReads::default(), "the S-DSP keeps what it read of FIR0");
     assert!(mem.dsp.main != MainOut::default(), "the S-DSP has a main output to send out");
     let state = snes.save_state();
     assert_eq!(state[8..12], VERSION.to_le_bytes());
@@ -110,7 +113,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_19_load_as_they_were_saved() {
+fn states_of_versions_8_to_20_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -119,12 +122,12 @@ fn states_of_versions_8_to_19_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9 and 11 to 20 added comes last: the two empty halves
+    // Without a coprocessor, what versions 9 and 11 to 21 added comes last: the two empty halves
     // of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them, the loop
     // addresses that the voices have read, their registers as they read them, the steps that a
     // write may have them make again, their reads of VOLL and VOLR, the main output of the last
-    // sample, the writes of ENDX of voices 0 and 1, then PMON, NON, EON and FLG as the S-DSP has
-    // read them for the next sample.
+    // sample, the writes of ENDX of voices 0 and 1, PMON, NON, EON and FLG as the S-DSP has read
+    // them for the next sample, then what the echo's filter and feedback take besides the entry.
     let dsp = &snes.bus.apu.mem.dsp;
     let mut rest = state.as_slice();
     let mut take = |record: Vec<u8>| {
@@ -133,6 +136,7 @@ fn states_of_versions_8_to_19_load_as_they_were_saved() {
         rest = before;
         before
     };
+    let version_20 = take(postcard::to_allocvec(&Some(dsp.echo_reads)).unwrap());
     let version_19 = take(postcard::to_allocvec(&Some(dsp.period)).unwrap());
     let version_18 = take(postcard::to_allocvec(&Some(dsp.endx)).unwrap());
     let version_17 = take(postcard::to_allocvec(&Some(dsp.main)).unwrap());
@@ -156,8 +160,8 @@ fn states_of_versions_8_to_19_load_as_they_were_saved() {
     // Version 16 keeps the registers as the voices read them.
     let reads = VoiceReads::of_voices(([[5; 8]; 8], [[6; 8]; 8], [0x5A, 0xA5]));
     let version_16 = [before_16, &postcard::to_allocvec(&Some(reads)).unwrap(), &steps].concat();
-    let (brr, readouts, dir, regs, dsp_reads, dsp_steps, volumes, main, endx) =
-        (dsp.brr, dsp.readouts, dsp.dir, dsp.regs, dsp.reads, dsp.steps, dsp.volumes, dsp.main, dsp.endx);
+    let (brr, readouts, dir, regs, dsp_reads, dsp_steps, volumes, main, endx, period) =
+        (dsp.brr, dsp.readouts, dsp.dir, dsp.regs, dsp.reads, dsp.steps, dsp.volumes, dsp.main, dsp.endx, dsp.period);
     let olds = [
         (8u32, before_9),
         (9, before_11),
@@ -171,16 +175,18 @@ fn states_of_versions_8_to_19_load_as_they_were_saved() {
         (17, version_17),
         (18, version_18),
         (19, version_19),
+        (20, version_20),
     ];
     for (version, old) in olds {
-        // As the state with nothing of PMON, NON, EON and FLG kept as the S-DSP read them, before
-        // version 19 with no write of ENDX made ahead of its sample, before version 18 with a
-        // silent main output for the last sample, before version 17 with nothing of the mix to make
-        // again and VOLL and VOLR as they are when the voices need them, before version 16 with FLG
-        // too, before version 15 with the registers but SRCN and no steps to make again, before
-        // version 14 with the sample directory too, before version 13 SRCN, before version 12 with
-        // ENVX and OUTX as the samples wrote them, before version 11 with the BRR reads made with
-        // the samples, and before version 10 its rings of decoded samples taken as rings of 16.
+        // As the state with EVOLL and EVOLR for the echo as they are, before version 20 with
+        // nothing of PMON, NON, EON and FLG kept as the S-DSP read them, before version 19 with no
+        // write of ENDX made ahead of its sample, before version 18 with a silent main output for
+        // the last sample, before version 17 with nothing of the mix to make again and VOLL and
+        // VOLR as they are when the voices need them, before version 16 with FLG too, before
+        // version 15 with the registers but SRCN and no steps to make again, before version 14 with
+        // the sample directory too, before version 13 SRCN, before version 12 with ENVX and OUTX as
+        // the samples wrote them, before version 11 with the BRR reads made with the samples, and
+        // before version 10 its rings of decoded samples taken as rings of 16.
         let mut expected = console();
         expected.load_state(&state).unwrap();
         let dsp = &mut expected.bus.apu.mem.dsp;
@@ -190,7 +196,7 @@ fn states_of_versions_8_to_19_load_as_they_were_saved() {
             (version >= 12).then_some(readouts),
             (version >= 14).then_some(dir),
             match version {
-                17..=19 => Some(dsp_reads),
+                17.. => Some(dsp_reads),
                 16 => Some(reads),
                 15 => Some(VoiceReads::of_voices(voices)),
                 13 | 14 => Some(VoiceReads::of_srcn(&regs, srcn)),
@@ -200,6 +206,7 @@ fn states_of_versions_8_to_19_load_as_they_were_saved() {
             (version >= 17).then_some(volumes),
             (version >= 18).then_some(main),
             (version >= 19).then_some(endx),
+            (version >= 20).then_some(period),
             None,
             version < 10,
         );
