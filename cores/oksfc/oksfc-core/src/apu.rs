@@ -106,8 +106,8 @@ pub struct SmpMemory {
     pub timers: [Timer; 3],
     /// S-SMP cycles since power-on.
     pub cycles: u64,
-    /// Samples made, two (left, right) each, since they were last taken: output, which
-    /// states do not keep.
+    /// Samples sent out, two (left, right) each, since they were last taken
+    /// ([`crate::dsp::Dsp::sample`]): output, which states do not keep.
     #[serde(skip)]
     pub samples: Vec<i16>,
 }

@@ -4,13 +4,13 @@ mod common;
 
 use common::native;
 use oksfc_core::Snes;
-use oksfc_core::dsp::VoiceReads;
+use oksfc_core::dsp::{MainOut, VoiceReads};
 use oksfc_core::savestate::{SaveStateError, VERSION};
 
 /// Turns the picture on, and loops writing a counter to CGRAM and to the S-SMP's port 0; the
-/// NMI handler counts frames.
+/// NMI handler counts frames. The S-DSP plays noise on voice 0 at full volume.
 fn console() -> Snes {
-    native(
+    let mut snes = native(
         &[
             0xA9, 0x0F, // LDA #$0F
             0x8D, 0x00, 0x21, // STA $2100
@@ -28,7 +28,24 @@ fn console() -> Snes {
             0x40, // RTI
         ],
         &[],
-    )
+    );
+    // VOLL, VOLR, ADSR1 (attack at once), ADSR2 (sustain at the top), MVOLL, MVOLR, NON, FLG
+    // (echo writes off, the fastest noise) and KON.
+    let dsp = &mut snes.bus.apu.mem.dsp;
+    for (reg, value) in [
+        (0x00, 0x7F),
+        (0x01, 0x7F),
+        (0x05, 0x8F),
+        (0x06, 0xE0),
+        (0x0C, 0x7F),
+        (0x1C, 0x7F),
+        (0x3D, 0x01),
+        (0x6C, 0x3F),
+        (0x4C, 0x01),
+    ] {
+        dsp.write(reg, value);
+    }
+    snes
 }
 
 /// Five frames with B held: the state and the picture after them.
@@ -50,6 +67,7 @@ fn a_loaded_state_goes_on_as_the_console_that_saved_it() {
     for _ in 0..1234 {
         snes.step();
     }
+    assert!(snes.bus.apu.mem.dsp.main != MainOut::default(), "the S-DSP has a main output to send out");
     let state = snes.save_state();
     assert_eq!(state[8..12], VERSION.to_le_bytes());
     let (after, picture) = run(&mut snes);
@@ -80,7 +98,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_16_load_as_they_were_saved() {
+fn states_of_versions_8_to_17_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -89,10 +107,11 @@ fn states_of_versions_8_to_16_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9 and 11 to 17 added comes last: the two empty halves
+    // Without a coprocessor, what versions 9 and 11 to 18 added comes last: the two empty halves
     // of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them, the loop
     // addresses that the voices have read, their registers as they read them, the steps that a
-    // write may have them make again, then their reads of VOLL and VOLR.
+    // write may have them make again, their reads of VOLL and VOLR, then the main output of the
+    // last sample.
     let dsp = &snes.bus.apu.mem.dsp;
     let mut rest = state.as_slice();
     let mut take = |record: Vec<u8>| {
@@ -101,6 +120,7 @@ fn states_of_versions_8_to_16_load_as_they_were_saved() {
         rest = before;
         before
     };
+    let version_17 = take(postcard::to_allocvec(&Some(dsp.main)).unwrap());
     take(postcard::to_allocvec(&Some(dsp.volumes)).unwrap());
     let steps = postcard::to_allocvec(&Some(dsp.steps)).unwrap();
     take(steps.clone());
@@ -121,7 +141,8 @@ fn states_of_versions_8_to_16_load_as_they_were_saved() {
     // Version 16 keeps the registers as the voices read them.
     let reads = VoiceReads::of_voices(([[5; 8]; 8], [[6; 8]; 8], [0x5A, 0xA5]));
     let version_16 = [before_16, &postcard::to_allocvec(&Some(reads)).unwrap(), &steps].concat();
-    let (brr, readouts, dir, regs, dsp_steps) = (dsp.brr, dsp.readouts, dsp.dir, dsp.regs, dsp.steps);
+    let (brr, readouts, dir, regs, dsp_reads, dsp_steps, volumes) =
+        (dsp.brr, dsp.readouts, dsp.dir, dsp.regs, dsp.reads, dsp.steps, dsp.volumes);
     let olds = [
         (8u32, before_9),
         (9, before_11),
@@ -132,14 +153,16 @@ fn states_of_versions_8_to_16_load_as_they_were_saved() {
         (14, &before_15),
         (15, &version_15),
         (16, &version_16),
+        (17, version_17),
     ];
     for (version, old) in olds {
-        // As the state with nothing of the mix to make again and VOLL and VOLR as they are when the
-        // voices need them, before version 16 with FLG too, before version 15 with the registers
-        // but SRCN and no steps to make again, before version 14 with the sample directory too,
-        // before version 13 SRCN, before version 12 with ENVX and OUTX as the samples wrote them,
-        // before version 11 with the BRR reads made with the samples, and before version 10 its
-        // rings of decoded samples taken as rings of 16.
+        // As the state with a silent main output for the last sample, before version 17 with
+        // nothing of the mix to make again and VOLL and VOLR as they are when the voices need them,
+        // before version 16 with FLG too, before version 15 with the registers but SRCN and no
+        // steps to make again, before version 14 with the sample directory too, before version 13
+        // SRCN, before version 12 with ENVX and OUTX as the samples wrote them, before version 11
+        // with the BRR reads made with the samples, and before version 10 its rings of decoded
+        // samples taken as rings of 16.
         let mut expected = console();
         expected.load_state(&state).unwrap();
         let dsp = &mut expected.bus.apu.mem.dsp;
@@ -149,12 +172,14 @@ fn states_of_versions_8_to_16_load_as_they_were_saved() {
             (version >= 12).then_some(readouts),
             (version >= 14).then_some(dir),
             match version {
+                17 => Some(dsp_reads),
                 16 => Some(reads),
                 15 => Some(VoiceReads::of_voices(voices)),
                 13 | 14 => Some(VoiceReads::of_srcn(&regs, srcn)),
                 _ => None,
             },
             (version >= 15).then_some(dsp_steps),
+            (version >= 17).then_some(volumes),
             None,
             version < 10,
         );

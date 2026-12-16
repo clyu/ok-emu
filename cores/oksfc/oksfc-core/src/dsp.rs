@@ -581,9 +581,9 @@ struct StepStart {
 /// What the last sample mixed, and what else its entry for the echo buffer took. Voices 0 and 1
 /// have read VOLL and VOLR for it before it ([`VOLUME_READ_CYCLES`]), and voices 2 to 7 read them
 /// in the period after it: the mix takes theirs as they are at the sample, and a write of the
-/// S-SMP that comes before a voice's read has the entry made again ([`Dsp::mix_echo_again`]),
-/// which the echo write takes after all the reads ([`ECHO_LEAD`]). The main output, which nothing
-/// reads back, keeps them as they were at the sample.
+/// S-SMP that comes before a voice's read has the entry and the main output made again
+/// ([`Dsp::mix_again`]), which the echo write and the output take after all the reads
+/// ([`ECHO_LEAD`], [`MainOut`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mix {
     /// Each voice's output after the envelope, 15 bits.
@@ -608,6 +608,27 @@ pub struct VolumeReads {
     next: [[u8; 2]; 2],
     /// Those of `next` that hold a read, bit 2n + c for voice n's VOLL (c 0) or VOLR (c 1).
     held: u8,
+}
+
+/// The main output of the last sample, which the chip sends out in the period after it, once
+/// voices 2 to 7 have read VOLL and VOLR for it ([`Mix`]), and what else it took besides the
+/// voices' mix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainOut {
+    /// The output, [left, right].
+    output: [i16; 2],
+    /// MVOLL and MVOLR, or 0 if FLG muted the output.
+    master: [u8; 2],
+    /// Each channel's output of the FIR filter, scaled by EVOLL or EVOLR, or 0 if FLG muted the
+    /// output.
+    echo: [i16; 2],
+}
+
+impl MainOut {
+    /// Channel `c`'s output with `dry` the voices' mix.
+    fn of(&self, c: usize, dry: i32) -> i16 {
+        clamp16(scale(dry, self.master[c]) + i32::from(self.echo[c])) as i16
+    }
 }
 
 /// The loop addresses that the voices have read ([`DIR_READ_CYCLES`]) from entries of the sample
@@ -767,6 +788,10 @@ pub struct Dsp {
     /// a record of what their version 17 added ([`crate::savestate`]).
     #[serde(skip)]
     pub volumes: VolumeReads,
+    /// The main output of the last sample, until the next sends it out. The save states keep it
+    /// in a record of what their version 18 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub main: MainOut,
     /// The loop addresses that the voices have read from entries written since. The save states
     /// keep them in a record of what their version 14 added ([`crate::savestate`]).
     #[serde(skip)]
@@ -805,6 +830,7 @@ impl Dsp {
             reads: VoiceReads::default(),
             steps: Steps::default(),
             volumes: VolumeReads::default(),
+            main: MainOut::default(),
             dir: DirReads::default(),
         }
     }
@@ -916,7 +942,7 @@ impl Dsp {
     /// the next sample, before its write of the register: the voice's read of it in the period
     /// comes after unless the voice has made it ([`VOLUME_READ_CYCLES`]). Voices 0 and 1 keep
     /// what they have read for the next sample, and voices 2 to 7 that read it after have the
-    /// last sample's entry for the echo buffer made again ([`Mix`]).
+    /// last sample's entry for the echo buffer and main output made again ([`Mix`]).
     #[inline(always)]
     fn write_volume(&mut self, n: usize, c: usize, value: u8, cycles: u64) {
         if self.volumes.mix.is_some_and(|mix| mix.volumes.is_none()) {
@@ -925,7 +951,7 @@ impl Dsp {
         let unread = cycles > VOLUME_READ_CYCLES[c][n];
         if n >= 2 {
             if unread {
-                self.mix_echo_again(n, c, value);
+                self.mix_again(n, c, value);
             }
         } else if !unread && self.volumes.held >> (2 * n + c) & 1 == 0 {
             self.volumes.next[n][c] = self.regs[n << 4 | (VOLL + c)];
@@ -961,22 +987,25 @@ impl Dsp {
     }
 
     /// Voice `n` has read `value` for VOLL, or VOLR if `c` is 1, for the last sample: its
-    /// channel's half of the entry for the echo buffer is made again, which the echo write takes
-    /// after the voices' reads ([`Mix`]).
+    /// channel's half of the entry for the echo buffer and its main output are made again, which
+    /// the echo write and the output take after the voices' reads ([`Mix`]).
     #[cold]
     #[inline(never)]
-    fn mix_echo_again(&mut self, n: usize, c: usize, value: u8) {
+    fn mix_again(&mut self, n: usize, c: usize, value: u8) {
         let Some(Mix { outs, volumes: Some(volumes), eon, feedback }) = &mut self.volumes.mix else {
             return;
         };
         volumes[n][c] = value;
-        let mut wet = 0;
+        let (mut dry, mut wet) = (0, 0);
         for n in 0..8 {
+            let level = (i32::from(outs[n]) * i32::from(volumes[n][c] as i8)) >> 6;
+            dry = clamp16(dry + level);
             if *eon >> n & 1 != 0 {
-                wet = clamp16(wet + ((i32::from(outs[n]) * i32::from(volumes[n][c] as i8)) >> 6));
+                wet = clamp16(wet + level);
             }
         }
         self.echo_out[c] = Some((clamp16(wet + feedback[c]) & !1) as i16);
+        self.main.output[c] = self.main.of(c, dry);
     }
 
     /// Voice `n`'s register `reg` as the voice has read it in the sample period under way, or in
@@ -1213,23 +1242,25 @@ impl Dsp {
         }
     }
 
-    /// Completes the chip of a save state: the echo write in progress, which the states keep in
-    /// a record of what their version 9 added, the BRR reads of the sample period, in one of
-    /// what their version 11 added, ENVX and OUTX as the S-SMP accesses them, in one of what
-    /// their version 12 added, the loop addresses that the voices have read, in one of what their
-    /// version 14 added, their registers as they read them, in what their version 16 added, the
-    /// steps that a write may have them make again, in what their version 15 added, their reads
-    /// of VOLL and VOLR, in what their version 17 added, and what follows from the rest. A state
-    /// from before version 11 made the reads with the samples, which have done what they needed:
-    /// the voices read from where their decoders are. One from before version 12 wrote ENVX and
-    /// OUTX with the samples, which the S-SMP then saw, one from before version 13 read SRCN as
-    /// it was when it needed it, one from before version 14 the sample directory, one from
-    /// before version 15 the other registers, and made the steps with them as they were at the
-    /// sample, one from before version 16 FLG, and kept the steps of voices 3 to 7 alone, from
-    /// after the soft reset, and one from before version 17 VOLL and VOLR, and kept nothing of
-    /// the mix, whose entry for the echo buffer stays as it is: one of version 13 or 14 keeps SRCN
-    /// alone as the voices read it ([`VoiceReads::of_srcn`]), and one of version 15 the registers
-    /// but FLG ([`VoiceReads::of_voices`]).
+    /// Completes the chip of a save state: the echo write in progress, which the states keep in a
+    /// record of what their version 9 added, the BRR reads of the sample period, in one of what
+    /// their version 11 added, ENVX and OUTX as the S-SMP accesses them, in one of what their
+    /// version 12 added, the loop addresses that the voices have read, in one of what their version
+    /// 14 added, their registers as they read them, in what their version 16 added, the steps that
+    /// a write may have them make again, in what their version 15 added, their reads of VOLL and
+    /// VOLR, in what their version 17 added, the main output of the last sample, in what their
+    /// version 18 added, and what follows from the rest. A state from before version 11 made the
+    /// reads with the samples, which have done what they needed: the voices read from where their
+    /// decoders are. One from before version 12 wrote ENVX and OUTX with the samples, which the
+    /// S-SMP then saw, one from before version 13 read SRCN as it was when it needed it, one from
+    /// before version 14 the sample directory, one from before version 15 the other registers, and
+    /// made the steps with them as they were at the sample, one from before version 16 FLG, and
+    /// kept the steps of voices 3 to 7 alone, from after the soft reset, and one from before
+    /// version 17 VOLL and VOLR, and kept nothing of the mix, whose entry for the echo buffer stays
+    /// as it is, and one from before version 18 sent out each sample's main output with it, and
+    /// sends silence for the last sample: one of version 13 or 14 keeps SRCN alone as the voices
+    /// read it ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
+    /// ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
     /// their last [`RING`] go to the ring, which then starts after them.
     #[allow(clippy::too_many_arguments)]
@@ -1242,10 +1273,12 @@ impl Dsp {
         reads: Option<VoiceReads>,
         steps: Option<Steps>,
         volumes: Option<VolumeReads>,
+        main: Option<MainOut>,
         rings_of_16: bool,
     ) {
         self.echo_out = echo_out;
         self.volumes = volumes.unwrap_or_default();
+        self.main = main.unwrap_or_default();
         self.dir = dir.unwrap_or_default();
         self.reads = reads.unwrap_or_default();
         self.steps = steps.unwrap_or_default();
@@ -1472,12 +1505,14 @@ impl Dsp {
         within(self.echo_page, self.echo_index * 4, 4) || within(self.regs[ESA], 0, u32::from(entries) * 4)
     }
 
-    /// One 32 kHz output sample, [left, right]; called every 32 S-SMP cycles. The work follows
-    /// the chip's order: first what it does in the cycles before the sample that those cycles
-    /// have not made, the BRR reads ([`BRR_READ_CYCLES`]) and the echo write of the entry that
-    /// the last sample made ([`ECHO_LEAD`]), what voices 2 to 7 do with their reads, and the key
-    /// poll; then the voices, the echo read and FIR filter, the mix, the entry for the echo buffer
-    /// and the noise. A voice makes its output for the sample before it acts on the keys, so the
+    /// Makes a sample, called every 32 S-SMP cycles, and returns the main output of the one
+    /// before, [left, right], at 32 kHz: the chip sends it out once voices 2 to 7 have read VOLL
+    /// and VOLR for it ([`MainOut`]). The work follows the chip's order: first what it does in the
+    /// cycles before the sample that those cycles have not made, the BRR reads
+    /// ([`BRR_READ_CYCLES`]) and the echo write of the entry that the last sample made
+    /// ([`ECHO_LEAD`]), what voices 2 to 7 do with their reads, and the key poll; then the voices,
+    /// the echo read and FIR filter, the mix, the main output, the entry for the echo buffer and
+    /// the noise. A voice makes its output for the sample before it acts on the keys, so the
     /// key-ons that the poll finds start their voices last.
     pub fn sample(&mut self, ram: &mut [u8; 0x1_0000]) -> [i16; 2] {
         // What the S-SMP reads of ENVX and OUTX until the chip writes the sample's values.
@@ -1535,13 +1570,18 @@ impl Dsp {
         let echo_addr = echo_addr.wrapping_add(self.echo_index.wrapping_mul(4));
         let filtered = [self.filter_echo(0, echo_addr, ram), self.filter_echo(1, echo_addr.wrapping_add(2), ram)];
 
-        let output = [0, 1].map(|c| {
-            if self.regs[FLG] & 0x40 != 0 {
-                return 0;
+        // The last sample's main output goes out, and this one's waits for voices 2 to 7 to read
+        // VOLL and VOLR ([`MainOut`]).
+        let output = self.main.output;
+        if self.regs[FLG] & 0x40 == 0 {
+            for c in 0..2 {
+                self.main.master[c] = self.regs[MVOLL + (c << 4)];
+                self.main.echo[c] = scale(filtered[c], self.regs[EVOLL + (c << 4)]) as i16;
+                self.main.output[c] = self.main.of(c, dry[c]);
             }
-            let main = scale(dry[c], self.regs[MVOLL + (c << 4)]);
-            clamp16(main + scale(filtered[c], self.regs[EVOLL + (c << 4)])) as i16
-        });
+        } else {
+            self.main = MainOut::default();
+        }
 
         let feedback = filtered.map(|filtered| scale(filtered, self.regs[EFB]));
         self.echo_out = [0, 1].map(|c| Some((clamp16(wet[c] + feedback[c]) & !1) as i16));
@@ -2743,7 +2783,7 @@ mod tests {
         v.decoded = std::array::from_fn(|i| i as i16 * 10);
         // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
         (v.decoded_end, v.spare) = (5, 3);
-        d.loaded([None; 2], None, None, None, None, None, None, true);
+        d.loaded([None; 2], None, None, None, None, None, None, None, true);
         let v = &d.voices[0];
         assert_eq!(v.window(), [140, 150, 0, 10]);
         assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");
@@ -2807,7 +2847,8 @@ mod tests {
 
     /// All voices playing at direct GAIN $7F0, pitch $1000, VOLL and VOLR `volume`, those in
     /// `eon` to the echo at $8000, one entry of 4 bytes fed back through FIR7 at 0.5 and EFB at
-    /// 0.5, with echo writes on, and RAM, once their outputs have settled.
+    /// 0.5, with echo writes on, to the main output at MVOL $7F and $60 and EVOL $30 and $50, and
+    /// RAM, once their outputs have settled.
     fn all_echoing(volume: u8, eon: u8) -> (Dsp, Box<[u8; 0x1_0000]>) {
         let mut ram = ram();
         for block in [0x1000, 0x1009] {
@@ -2823,6 +2864,9 @@ mod tests {
         for (reg, v) in [(EON, eon), (ESA, 0x80), (EDL, 0x00), (FIR | 0x70, 0x40), (EFB, 0x40), (FLG, 0x00)] {
             d.write(reg as u8, v);
         }
+        for (reg, v) in [(MVOLL, 0x7F), (MVOLL | 0x10, 0x60), (EVOLL, 0x30), (EVOLL | 0x10, 0x50)] {
+            d.write(reg as u8, v);
+        }
         d.write(KON as u8, 0xFF);
         for _ in 0..12 {
             d.sample(&mut ram);
@@ -2831,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_mixes_its_output_into_the_echo_by_voll_and_volr_as_it_reads_them_in_their_cycles() {
+    fn a_voice_mixes_its_output_by_voll_and_volr_as_it_reads_them_in_their_cycles() {
         // Each register with the cycles before the next sample in which each voice reads it:
         // voices 0 and 1 for the next sample, the others for the one made at the start of the
         // period.
@@ -2842,15 +2886,16 @@ mod tests {
             for (reg, reads) in cases {
                 let addr = (n << 4 | reg) as u8;
                 let (read, after) = (reads[n], u64::from(n >= 2));
-                // The entry for the echo buffer of each of 5 samples at the end of the period
-                // after it, which may have made it again: with the temporary value written
-                // `cycles` cycles before the end of period 1, then the value again a cycle later,
-                // or with sample `step` alone mixed by it, written with no cycles before it and
-                // the value again after it.
+                // The entry for the echo buffer and the main output of each of 5 samples at the
+                // end of the period after it, which may have made them again, the output as the
+                // next sample sends it out: with the temporary value written `cycles` cycles
+                // before the end of period 1, then the value again a cycle later, or with sample
+                // `step` alone mixed by it, written with no cycles before it and the value again
+                // after it.
                 let run = |cycles: Option<u64>, step: Option<usize>| {
                     let (mut d, mut ram) = (d.clone(), ram.clone());
                     let mut entries = Vec::new();
-                    for s in 0..5 {
+                    for s in 0..6 {
                         if let (1, Some(cycles)) = (s, cycles) {
                             d.write_before_sample(addr, temporary, cycles, &mut ram);
                             if cycles > 1 {
@@ -2860,18 +2905,18 @@ mod tests {
                         if s == 2 && cycles == Some(1) {
                             d.write_before_sample(addr, value, 32, &mut ram);
                         }
-                        if s > 0 {
-                            entries.push(d.echo_out);
-                        }
+                        let echo_out = d.echo_out;
                         if step == Some(s) {
                             d.write(addr, temporary);
                         }
-                        d.sample(&mut ram);
+                        let output = d.sample(&mut ram);
+                        if s > 0 {
+                            entries.push((echo_out, output));
+                        }
                         if step == Some(s) {
                             d.write(addr, value);
                         }
                     }
-                    entries.push(d.echo_out);
                     entries
                 };
                 let mut seen_by_any = false;
@@ -2889,15 +2934,44 @@ mod tests {
                     assert_eq!(run(Some(cycles), None), run(None, step), "{when}: step {step:?}");
                 }
                 assert!(seen_by_any, "voice {n}, {reg:#x}: some write is seen");
-                assert_ne!(run(None, Some(1)), run(None, None), "voice {n}, {reg:#x} changes the entry");
+                let (changed, unchanged) = (run(None, Some(1)), run(None, None));
+                assert_ne!(changed[1].0, unchanged[1].0, "voice {n}, {reg:#x} changes the entry");
+                assert_ne!(changed[1].1, unchanged[1].1, "voice {n}, {reg:#x} changes the main output");
             }
         }
     }
 
     #[test]
-    fn the_echo_entry_made_again_takes_the_volumes_that_voices_0_and_1_read_for_its_sample() {
+    fn the_main_output_takes_the_voices_by_mvol_and_the_echo_by_evol_saturated_unless_flg_mutes_it() {
+        // Loud voices, which fill the echo buffer.
+        let (d, ram) = all_echoing(0x7F, 0xFF);
+        // The main output of the sample made after the registers are written.
+        let output = |writes: &[(usize, u8)]| {
+            let (mut d, mut ram) = (d.clone(), ram.clone());
+            for &(reg, v) in writes {
+                d.write(reg as u8, v);
+            }
+            d.sample(&mut ram);
+            d.main.output
+        };
+        let (mvolr, evolr) = (MVOLL | 0x10, EVOLL | 0x10);
+        // Each register makes its own channel's output.
+        let silent = [(MVOLL, 0), (mvolr, 0), (EVOLL, 0), (evolr, 0)];
+        assert_eq!(output(&silent), [0, 0]);
+        for (reg, c) in [(MVOLL, 0), (mvolr, 1), (EVOLL, 0), (evolr, 1)] {
+            let out = output(&[&silent[..], &[(reg, 0x20)]].concat());
+            assert!(out[c] > 0 && out[1 - c] == 0, "{reg:#x}: {out:?}");
+        }
+        // The voices and the echo add up to more than 16 bits.
+        assert_eq!(output(&[(MVOLL, 0x7F), (mvolr, 0x7F), (EVOLL, 0x7F), (evolr, 0x7F)]), [0x7FFF; 2]);
+        // FLG's bit 6 mutes it.
+        assert_eq!(output(&[(FLG, 0x40)]), [0, 0]);
+    }
+
+    #[test]
+    fn the_mix_made_again_takes_the_volumes_that_voices_0_and_1_read_for_its_sample() {
         let (value, temporary) = (0x10, 0xC0);
-        // Voice 7 out of the echo.
+        // Voice 7 out of the echo, in the main output alone.
         let (d, ram) = all_echoing(value, 0x7F);
         for (n, read) in [(0, VOLUME_READ_CYCLES[0][0]), (1, VOLUME_READ_CYCLES[1][1])] {
             let reg = if n == 0 { VOLL } else { VOLR };
@@ -2911,18 +2985,18 @@ mod tests {
             timed.write_before_sample(first, temporary, read, &mut ram_timed);
             timed.sample(&mut ram_timed);
             timed.write_before_sample(other, temporary, 32, &mut ram_timed);
-            let mut entries = vec![timed.echo_out];
+            let mut entries = vec![(timed.echo_out, timed.main.output)];
             timed.sample(&mut ram_timed);
-            entries.push(timed.echo_out);
+            entries.push((timed.echo_out, timed.main.output));
             // As sample 1 made with voice 4's alone, then sample 2 with both.
             let (mut d, mut ram) = (d.clone(), ram.clone());
             d.sample(&mut ram);
             d.write(other, temporary);
             d.sample(&mut ram);
             d.write(first, temporary);
-            let mut expected = vec![d.echo_out];
+            let mut expected = vec![(d.echo_out, d.main.output)];
             d.sample(&mut ram);
-            expected.push(d.echo_out);
+            expected.push((d.echo_out, d.main.output));
             assert_eq!(entries, expected, "voice {n}");
         }
     }
@@ -2937,7 +3011,8 @@ mod tests {
         for (reg, v) in [(FIR | 0x70, 0x40), (EFB, 0x80), (EVOLL, 0x7F), (FLG, 0x00)] {
             d.write(reg as u8, v);
         }
-        assert_eq!(d.sample(&mut ram), [0, 0]);
+        d.sample(&mut ram);
+        assert_eq!(d.main.output, [0, 0]);
         // The write comes with the next sample.
         d.sample(&mut ram);
         assert_eq!(ram[..4], [0; 4]);
@@ -2976,7 +3051,8 @@ mod tests {
             for &(reg, value) in writes {
                 d.write(reg as u8, value);
             }
-            let out = d.sample(&mut ram);
+            d.sample(&mut ram);
+            let out = d.main.output;
             assert_eq!(d.regs[ENVX], envx, "sample {i}");
             assert_eq!(out[0] != 0, envx != 0, "sample {i}: {out:?}");
         }
