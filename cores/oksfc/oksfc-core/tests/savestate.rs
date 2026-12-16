@@ -80,7 +80,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_15_load_as_they_were_saved() {
+fn states_of_versions_8_to_16_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -89,10 +89,10 @@ fn states_of_versions_8_to_15_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9 and 11 to 16 added comes last: the two empty halves
+    // Without a coprocessor, what versions 9 and 11 to 17 added comes last: the two empty halves
     // of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them, the loop
-    // addresses that the voices have read, their registers as they read them, then the steps
-    // that a write may have them make again.
+    // addresses that the voices have read, their registers as they read them, the steps that a
+    // write may have them make again, then their reads of VOLL and VOLR.
     let dsp = &snes.bus.apu.mem.dsp;
     let mut rest = state.as_slice();
     let mut take = |record: Vec<u8>| {
@@ -101,6 +101,7 @@ fn states_of_versions_8_to_15_load_as_they_were_saved() {
         rest = before;
         before
     };
+    take(postcard::to_allocvec(&Some(dsp.volumes)).unwrap());
     let steps = postcard::to_allocvec(&Some(dsp.steps)).unwrap();
     take(steps.clone());
     let before_16 = take(postcard::to_allocvec(&Some(dsp.reads)).unwrap());
@@ -117,6 +118,9 @@ fn states_of_versions_8_to_15_load_as_they_were_saved() {
     // steps.
     let voices = ([[3; 8]; 8], [[4; 8]; 8], [0x3C, 0xC3]);
     let version_15 = [before_16, &postcard::to_allocvec(&Some(voices)).unwrap(), &steps].concat();
+    // Version 16 keeps the registers as the voices read them.
+    let reads = VoiceReads::of_voices(([[5; 8]; 8], [[6; 8]; 8], [0x5A, 0xA5]));
+    let version_16 = [before_16, &postcard::to_allocvec(&Some(reads)).unwrap(), &steps].concat();
     let (brr, readouts, dir, regs, dsp_steps) = (dsp.brr, dsp.readouts, dsp.dir, dsp.regs, dsp.steps);
     let olds = [
         (8u32, before_9),
@@ -127,13 +131,15 @@ fn states_of_versions_8_to_15_load_as_they_were_saved() {
         (13, &before_14),
         (14, &before_15),
         (15, &version_15),
+        (16, &version_16),
     ];
     for (version, old) in olds {
-        // As the state with FLG as the voices read it when they need it, before version 15 with
-        // the registers but SRCN and no steps to make again, before version 14 with the sample directory
-        // too, before version 13 SRCN, before version 12 with ENVX and OUTX as the samples wrote
-        // them, before version 11 with the BRR reads made with the samples, and before version
-        // 10 its rings of decoded samples taken as rings of 16.
+        // As the state with nothing of the mix to make again and VOLL and VOLR as they are when the
+        // voices need them, before version 16 with FLG too, before version 15 with the registers
+        // but SRCN and no steps to make again, before version 14 with the sample directory too,
+        // before version 13 SRCN, before version 12 with ENVX and OUTX as the samples wrote them,
+        // before version 11 with the BRR reads made with the samples, and before version 10 its
+        // rings of decoded samples taken as rings of 16.
         let mut expected = console();
         expected.load_state(&state).unwrap();
         let dsp = &mut expected.bus.apu.mem.dsp;
@@ -143,17 +149,19 @@ fn states_of_versions_8_to_15_load_as_they_were_saved() {
             (version >= 12).then_some(readouts),
             (version >= 14).then_some(dir),
             match version {
+                16 => Some(reads),
                 15 => Some(VoiceReads::of_voices(voices)),
                 13 | 14 => Some(VoiceReads::of_srcn(&regs, srcn)),
                 _ => None,
             },
-            (version == 15).then_some(dsp_steps),
+            (version >= 15).then_some(dsp_steps),
+            None,
             version < 10,
         );
         let mut old = old.to_vec();
         old[8..12].copy_from_slice(&version.to_le_bytes());
         let mut other = console();
-        other.load_state(&old).unwrap();
+        other.load_state(&old).unwrap_or_else(|e| panic!("version {version}: {e}"));
         assert!(other.save_state() == expected.save_state(), "version {version}");
     }
 }

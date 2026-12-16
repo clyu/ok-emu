@@ -6,6 +6,7 @@ use crate::savestate::bytes;
 
 // Register addresses: per voice in the low nibble, the voice in the high one, or global.
 const VOLL: usize = 0x0;
+const VOLR: usize = 0x1;
 const PITCHL: usize = 0x2;
 const PITCHH: usize = 0x3;
 const SRCN: usize = 0x4;
@@ -472,6 +473,13 @@ const PITCHH_READ_CYCLES: [u64; 8] = [14, 3, 32, 29, 26, 23, 20, 17];
 /// are at the sample, and a write in the cycle of a read or after comes after it.
 const ENV_READ_CYCLES: [u64; 8] = [6, 3, 32, 29, 26, 23, 20, 17];
 
+/// The cycles before the next sample in which each voice reads VOLL, then VOLR, for its share of
+/// the mix and of the echo in the left channel, then the right, counted as [`BRR_READ_CYCLES`]
+/// are: VOLL in those of its second read for its BRR, VOLR a cycle later. Voices 0 and 1 read
+/// them for the next sample, voices 2 to 7 for the one made at the start of the period
+/// ([`Mix`]), and a write in the cycle of a read or after comes after it.
+const VOLUME_READ_CYCLES: [[u64; 8]; 2] = [[5, 2, 31, 28, 25, 22, 19, 16], [4, 1, 30, 27, 24, 21, 18, 15]];
+
 /// The cycles before the next sample in which each voice reads its register `reg`, $x2 to $x7,
 /// counted as [`BRR_READ_CYCLES`] are.
 const fn read_cycles(reg: usize) -> [u64; 8] {
@@ -568,6 +576,38 @@ struct StepStart {
     env_computed: i32,
     position: u16,
     factor: i32,
+}
+
+/// What the last sample mixed, and what else its entry for the echo buffer took. Voices 0 and 1
+/// have read VOLL and VOLR for it before it ([`VOLUME_READ_CYCLES`]), and voices 2 to 7 read them
+/// in the period after it: the mix takes theirs as they are at the sample, and a write of the
+/// S-SMP that comes before a voice's read has the entry made again ([`Dsp::mix_echo_again`]),
+/// which the echo write takes after all the reads ([`ECHO_LEAD`]). The main output, which nothing
+/// reads back, keeps them as they were at the sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mix {
+    /// Each voice's output after the envelope, 15 bits.
+    outs: [i16; 8],
+    /// VOLL and VOLR as each voice has read them for the sample, from the S-SMP's first write
+    /// of either after it on: until then they are as they are.
+    volumes: Option<[[u8; 2]; 8]>,
+    /// The voices whose outputs went to the echo: EON.
+    eon: u8,
+    /// Each channel's output of the FIR filter, scaled by EFB.
+    feedback: [i32; 2],
+}
+
+/// The voices' reads of VOLL and VOLR around the S-SMP's writes ([`VOLUME_READ_CYCLES`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeReads {
+    /// What the last sample mixed, which a write may have voices 2 to 7 mix again for the echo,
+    /// or nothing before the first sample.
+    mix: Option<Mix>,
+    /// VOLL and VOLR as voices 0 and 1 have read them for the next sample, where the S-SMP has
+    /// written them since, as `held` has it: the others are as they are.
+    next: [[u8; 2]; 2],
+    /// Those of `next` that hold a read, bit 2n + c for voice n's VOLL (c 0) or VOLR (c 1).
+    held: u8,
 }
 
 /// The loop addresses that the voices have read ([`DIR_READ_CYCLES`]) from entries of the sample
@@ -723,6 +763,10 @@ pub struct Dsp {
     /// ([`crate::savestate`]).
     #[serde(skip)]
     pub steps: Steps,
+    /// The voices' reads of VOLL and VOLR around the S-SMP's writes. The save states keep them in
+    /// a record of what their version 17 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub volumes: VolumeReads,
     /// The loop addresses that the voices have read from entries written since. The save states
     /// keep them in a record of what their version 14 added ([`crate::savestate`]).
     #[serde(skip)]
@@ -760,6 +804,7 @@ impl Dsp {
             readouts: Readouts::default(),
             reads: VoiceReads::default(),
             steps: Steps::default(),
+            volumes: VolumeReads::default(),
             dir: DirReads::default(),
         }
     }
@@ -865,6 +910,73 @@ impl Dsp {
             }
         }
         self.reads.flg = Some(reads);
+    }
+
+    /// The S-SMP writes `value` to voice `n`'s VOLL, or VOLR if `c` is 1, `cycles` cycles before
+    /// the next sample, before its write of the register: the voice's read of it in the period
+    /// comes after unless the voice has made it ([`VOLUME_READ_CYCLES`]). Voices 0 and 1 keep
+    /// what they have read for the next sample, and voices 2 to 7 that read it after have the
+    /// last sample's entry for the echo buffer made again ([`Mix`]).
+    #[inline(always)]
+    fn write_volume(&mut self, n: usize, c: usize, value: u8, cycles: u64) {
+        if self.volumes.mix.is_some_and(|mix| mix.volumes.is_none()) {
+            self.keep_mix_volumes();
+        }
+        let unread = cycles > VOLUME_READ_CYCLES[c][n];
+        if n >= 2 {
+            if unread {
+                self.mix_echo_again(n, c, value);
+            }
+        } else if !unread && self.volumes.held >> (2 * n + c) & 1 == 0 {
+            self.volumes.next[n][c] = self.regs[n << 4 | (VOLL + c)];
+            self.volumes.held |= 1 << (2 * n + c);
+        }
+    }
+
+    /// The last sample's mix keeps VOLL and VOLR as the voices have read them for it, which are
+    /// as they are until the S-SMP writes one ([`Mix::volumes`]).
+    #[cold]
+    #[inline(never)]
+    fn keep_mix_volumes(&mut self) {
+        let regs = &self.regs;
+        if let Some(mix) = &mut self.volumes.mix {
+            mix.volumes = Some(std::array::from_fn(|n| [regs[n << 4 | VOLL], regs[n << 4 | VOLR]]));
+        }
+    }
+
+    /// Swaps VOLL and VOLR in the registers with what voices 0 and 1 have read for the next
+    /// sample where the S-SMP has written them since ([`VolumeReads::next`]): the sample's mix
+    /// takes them from the registers.
+    #[cold]
+    #[inline(never)]
+    fn swap_volumes_read(&mut self) {
+        let v = &mut self.volumes;
+        for (n, next) in v.next.iter_mut().enumerate() {
+            for (c, value) in next.iter_mut().enumerate() {
+                if v.held >> (2 * n + c) & 1 != 0 {
+                    std::mem::swap(value, &mut self.regs[n << 4 | (VOLL + c)]);
+                }
+            }
+        }
+    }
+
+    /// Voice `n` has read `value` for VOLL, or VOLR if `c` is 1, for the last sample: its
+    /// channel's half of the entry for the echo buffer is made again, which the echo write takes
+    /// after the voices' reads ([`Mix`]).
+    #[cold]
+    #[inline(never)]
+    fn mix_echo_again(&mut self, n: usize, c: usize, value: u8) {
+        let Some(Mix { outs, volumes: Some(volumes), eon, feedback }) = &mut self.volumes.mix else {
+            return;
+        };
+        volumes[n][c] = value;
+        let mut wet = 0;
+        for n in 0..8 {
+            if *eon >> n & 1 != 0 {
+                wet = clamp16(wet + ((i32::from(outs[n]) * i32::from(volumes[n][c] as i8)) >> 6));
+            }
+        }
+        self.echo_out[c] = Some((clamp16(wet + feedback[c]) & !1) as i16);
     }
 
     /// Voice `n`'s register `reg` as the voice has read it in the sample period under way, or in
@@ -1040,9 +1152,9 @@ impl Dsp {
     /// write reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in
     /// `ram`; one to ENDX after the end flags that the chip has raised by then
     /// ([`Self::endx_access`]); one to ENVX or OUTX before or after the chip's write of it
-    /// ([`readout_cycle`]); one to a voice's $x2 to $x7 before or after the voice's read of it
-    /// ([`read_cycles`]); and one to FLG before or after the voices' reads of the soft reset
-    /// ([`ENV_READ_CYCLES`]).
+    /// ([`readout_cycle`]); one to a voice's $x0 to $x7 before or after the voice's read of it
+    /// ([`VOLUME_READ_CYCLES`], [`read_cycles`]); and one to FLG before or after the voices'
+    /// reads of the soft reset ([`ENV_READ_CYCLES`]).
     pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         let reg = usize::from(addr);
         if reg == ENDX {
@@ -1051,6 +1163,9 @@ impl Dsp {
         if reg & 0x8E == ENVX {
             self.write_readout(reg, value, cycles);
             return;
+        }
+        if reg < 0x80 && reg & 0x0F < PITCHL {
+            self.write_volume(reg >> 4, reg & 1, value, cycles);
         }
         if reg < 0x80 && (PITCHL..=GAIN).contains(&(reg & 0x0F)) {
             self.write_voice(reg >> 4, reg & 0x0F, value, cycles, ram);
@@ -1103,16 +1218,18 @@ impl Dsp {
     /// what their version 11 added, ENVX and OUTX as the S-SMP accesses them, in one of what
     /// their version 12 added, the loop addresses that the voices have read, in one of what their
     /// version 14 added, their registers as they read them, in what their version 16 added, the
-    /// steps that a write may have them make again, in what their version 15 added, and what
-    /// follows from the rest. A state from before version 11 made the reads with the samples,
-    /// which have done what they needed: the voices read from where their decoders are. One from
-    /// before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then saw, one from
-    /// before version 13 read SRCN as it was when it needed it, one from before version 14 the
-    /// sample directory, one from before version 15 the other registers, and made the steps with
-    /// them as they were at the sample, and one from before version 16 FLG, and kept the steps of
-    /// voices 3 to 7 alone, from after the soft reset: one of version 13 or 14 keeps SRCN alone as
-    /// the voices read it ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
-    /// ([`VoiceReads::of_voices`]).
+    /// steps that a write may have them make again, in what their version 15 added, their reads
+    /// of VOLL and VOLR, in what their version 17 added, and what follows from the rest. A state
+    /// from before version 11 made the reads with the samples, which have done what they needed:
+    /// the voices read from where their decoders are. One from before version 12 wrote ENVX and
+    /// OUTX with the samples, which the S-SMP then saw, one from before version 13 read SRCN as
+    /// it was when it needed it, one from before version 14 the sample directory, one from
+    /// before version 15 the other registers, and made the steps with them as they were at the
+    /// sample, one from before version 16 FLG, and kept the steps of voices 3 to 7 alone, from
+    /// after the soft reset, and one from before version 17 VOLL and VOLR, and kept nothing of
+    /// the mix, whose entry for the echo buffer stays as it is: one of version 13 or 14 keeps SRCN
+    /// alone as the voices read it ([`VoiceReads::of_srcn`]), and one of version 15 the registers
+    /// but FLG ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
     /// their last [`RING`] go to the ring, which then starts after them.
     #[allow(clippy::too_many_arguments)]
@@ -1124,9 +1241,11 @@ impl Dsp {
         dir: Option<DirReads>,
         reads: Option<VoiceReads>,
         steps: Option<Steps>,
+        volumes: Option<VolumeReads>,
         rings_of_16: bool,
     ) {
         self.echo_out = echo_out;
+        self.volumes = volumes.unwrap_or_default();
         self.dir = dir.unwrap_or_default();
         self.reads = reads.unwrap_or_default();
         self.steps = steps.unwrap_or_default();
@@ -1364,6 +1483,12 @@ impl Dsp {
         // What the S-SMP reads of ENVX and OUTX until the chip writes the sample's values.
         let regs = &self.regs;
         self.readouts.before = std::array::from_fn(|n| [regs[n << 4 | ENVX], regs[n << 4 | OUTX]]);
+        // Voices 0 and 1 have read VOLL and VOLR for the sample, voices 2 to 7 read them after it
+        // ([`Mix`]): what voices 0 and 1 have read stands in the registers for the mix where the
+        // S-SMP has written them since.
+        if self.volumes.held != 0 {
+            self.swap_volumes_read();
+        }
         self.write_echo(2, ram);
         let ends = self.brr_ends(ram);
         self.finish_brr(ends, ram);
@@ -1374,10 +1499,12 @@ impl Dsp {
         let mut dry = [0; 2];
         let mut wet = [0; 2];
         let mut out = 0;
+        let mut outs = [0; 8];
         (self.steps.envelope, self.steps.position) = (0, 0);
-        for n in 0..8 {
+        for (n, voice_out) in outs.iter_mut().enumerate() {
             // Each voice's pitch modulation takes the output of the voice before it.
             out = self.run_voice(n, out, ends, soft_reset, ram);
+            *voice_out = out as i16;
             // An output of 0 leaves the sums, which are within 16 bits, as they are.
             if out == 0 {
                 continue;
@@ -1416,7 +1543,14 @@ impl Dsp {
             clamp16(main + scale(filtered[c], self.regs[EVOLL + (c << 4)])) as i16
         });
 
-        self.echo_out = [0, 1].map(|c| Some((clamp16(wet[c] + scale(filtered[c], self.regs[EFB])) & !1) as i16));
+        let feedback = filtered.map(|filtered| scale(filtered, self.regs[EFB]));
+        self.echo_out = [0, 1].map(|c| Some((clamp16(wet[c] + feedback[c]) & !1) as i16));
+        self.volumes.mix = Some(Mix { outs, volumes: None, eon: self.regs[EON], feedback });
+        if self.volumes.held != 0 {
+            self.keep_mix_volumes();
+            self.swap_volumes_read();
+            self.volumes.held = 0;
+        }
         self.fir_pos = (self.fir_pos + 1) & 7;
         self.step_noise();
         self.key_on(key_on, ram);
@@ -2609,7 +2743,7 @@ mod tests {
         v.decoded = std::array::from_fn(|i| i as i16 * 10);
         // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
         (v.decoded_end, v.spare) = (5, 3);
-        d.loaded([None; 2], None, None, None, None, None, true);
+        d.loaded([None; 2], None, None, None, None, None, None, true);
         let v = &d.voices[0];
         assert_eq!(v.window(), [140, 150, 0, 10]);
         assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");
@@ -2668,6 +2802,128 @@ mod tests {
             d.sample(&mut ram);
             d.sample(&mut ram);
             assert_eq!(written(&ram, 0x9000) == [true; 2], moved, "ESA {cycles} cycles before the sample");
+        }
+    }
+
+    /// All voices playing at direct GAIN $7F0, pitch $1000, VOLL and VOLR `volume`, those in
+    /// `eon` to the echo at $8000, one entry of 4 bytes fed back through FIR7 at 0.5 and EFB at
+    /// 0.5, with echo writes on, and RAM, once their outputs have settled.
+    fn all_echoing(volume: u8, eon: u8) -> (Dsp, Box<[u8; 0x1_0000]>) {
+        let mut ram = ram();
+        for block in [0x1000, 0x1009] {
+            ram[block] = 0xC3;
+            ram[block + 1..block + 9].fill(0x11);
+        }
+        let mut d = dsp(0x00, 0x00);
+        for n in 0..8 {
+            for (reg, v) in [(VOLL, volume), (VOLR, volume), (PITCHH, 0x10), (ADSR1, 0x00), (GAIN, 0x7F)] {
+                d.write((n << 4 | reg) as u8, v);
+            }
+        }
+        for (reg, v) in [(EON, eon), (ESA, 0x80), (EDL, 0x00), (FIR | 0x70, 0x40), (EFB, 0x40), (FLG, 0x00)] {
+            d.write(reg as u8, v);
+        }
+        d.write(KON as u8, 0xFF);
+        for _ in 0..12 {
+            d.sample(&mut ram);
+        }
+        (d, ram)
+    }
+
+    #[test]
+    fn a_voice_mixes_its_output_into_the_echo_by_voll_and_volr_as_it_reads_them_in_their_cycles() {
+        // Each register with the cycles before the next sample in which each voice reads it:
+        // voices 0 and 1 for the next sample, the others for the one made at the start of the
+        // period.
+        let cases = [(VOLL, [5, 2, 31, 28, 25, 22, 19, 16]), (VOLR, [4, 1, 30, 27, 24, 21, 18, 15])];
+        let (value, temporary) = (0x10, 0xC0);
+        let (d, ram) = all_echoing(value, 0xFF);
+        for n in 0..8 {
+            for (reg, reads) in cases {
+                let addr = (n << 4 | reg) as u8;
+                let (read, after) = (reads[n], u64::from(n >= 2));
+                // The entry for the echo buffer of each of 5 samples at the end of the period
+                // after it, which may have made it again: with the temporary value written
+                // `cycles` cycles before the end of period 1, then the value again a cycle later,
+                // or with sample `step` alone mixed by it, written with no cycles before it and
+                // the value again after it.
+                let run = |cycles: Option<u64>, step: Option<usize>| {
+                    let (mut d, mut ram) = (d.clone(), ram.clone());
+                    let mut entries = Vec::new();
+                    for s in 0..5 {
+                        if let (1, Some(cycles)) = (s, cycles) {
+                            d.write_before_sample(addr, temporary, cycles, &mut ram);
+                            if cycles > 1 {
+                                d.write_before_sample(addr, value, cycles - 1, &mut ram);
+                            }
+                        }
+                        if s == 2 && cycles == Some(1) {
+                            d.write_before_sample(addr, value, 32, &mut ram);
+                        }
+                        if s > 0 {
+                            entries.push(d.echo_out);
+                        }
+                        if step == Some(s) {
+                            d.write(addr, temporary);
+                        }
+                        d.sample(&mut ram);
+                        if step == Some(s) {
+                            d.write(addr, value);
+                        }
+                    }
+                    entries.push(d.echo_out);
+                    entries
+                };
+                let mut seen_by_any = false;
+                for cycles in 1..=32 {
+                    // Times counted from the start of period 0: the write, the value again, and
+                    // the voice's read for each sample. A write in the cycle of the read comes
+                    // after it.
+                    let time = |period: u64, cycles: u64| 32 * period + 32 - cycles;
+                    let (write, again) = (time(1, cycles), if cycles > 1 { time(1, cycles - 1) } else { time(2, 32) });
+                    let step = (0..5).find(|&s| {
+                        (write..=again).contains(&time(s as u64 + after, read)) && time(s as u64 + after, read) != write
+                    });
+                    seen_by_any |= step.is_some();
+                    let when = format!("voice {n}, {reg:#x} at {temporary:#04x} {cycles} cycles before sample 1");
+                    assert_eq!(run(Some(cycles), None), run(None, step), "{when}: step {step:?}");
+                }
+                assert!(seen_by_any, "voice {n}, {reg:#x}: some write is seen");
+                assert_ne!(run(None, Some(1)), run(None, None), "voice {n}, {reg:#x} changes the entry");
+            }
+        }
+    }
+
+    #[test]
+    fn the_echo_entry_made_again_takes_the_volumes_that_voices_0_and_1_read_for_its_sample() {
+        let (value, temporary) = (0x10, 0xC0);
+        // Voice 7 out of the echo.
+        let (d, ram) = all_echoing(value, 0x7F);
+        for (n, read) in [(0, VOLUME_READ_CYCLES[0][0]), (1, VOLUME_READ_CYCLES[1][1])] {
+            let reg = if n == 0 { VOLL } else { VOLR };
+            let first = (n << 4 | reg) as u8;
+            // Voice 4's, which it reads after the sample.
+            let other = (4 << 4 | reg) as u8;
+            // Voice n reads its register for sample 1 before the write, for sample 2 after it, and
+            // voice 4 for sample 1 after the write of its own.
+            let (mut timed, mut ram_timed) = (d.clone(), ram.clone());
+            timed.sample(&mut ram_timed);
+            timed.write_before_sample(first, temporary, read, &mut ram_timed);
+            timed.sample(&mut ram_timed);
+            timed.write_before_sample(other, temporary, 32, &mut ram_timed);
+            let mut entries = vec![timed.echo_out];
+            timed.sample(&mut ram_timed);
+            entries.push(timed.echo_out);
+            // As sample 1 made with voice 4's alone, then sample 2 with both.
+            let (mut d, mut ram) = (d.clone(), ram.clone());
+            d.sample(&mut ram);
+            d.write(other, temporary);
+            d.sample(&mut ram);
+            d.write(first, temporary);
+            let mut expected = vec![d.echo_out];
+            d.sample(&mut ram);
+            expected.push(d.echo_out);
+            assert_eq!(entries, expected, "voice {n}");
         }
     }
 
