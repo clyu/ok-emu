@@ -4,6 +4,7 @@ mod common;
 
 use common::native;
 use oksfc_core::Snes;
+use oksfc_core::dsp::VoiceReads;
 use oksfc_core::savestate::{SaveStateError, VERSION};
 
 /// Turns the picture on, and loops writing a counter to CGRAM and to the S-SMP's port 0; the
@@ -79,7 +80,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_13_load_as_they_were_saved() {
+fn states_of_versions_8_to_14_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -88,29 +89,43 @@ fn states_of_versions_8_to_13_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9, 11, 12, 13 and 14 added comes last: the two empty
-    // halves of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them,
-    // SRCN as the voices read it, then the loop addresses that they have read.
+    // Without a coprocessor, what versions 9 and 11 to 15 added comes last: the two empty halves
+    // of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them, the loop
+    // addresses that the voices have read, their registers as they read them, then the steps
+    // that a write may have them make again.
     let dsp = &snes.bus.apu.mem.dsp;
-    let dir = postcard::to_allocvec(&Some(dsp.dir)).unwrap();
-    let (before_14, dir_bytes) = state.split_at(state.len() - dir.len());
-    assert_eq!(dir_bytes, dir);
-    let srcn = postcard::to_allocvec(&Some(dsp.srcn)).unwrap();
-    let (before_13, srcn_bytes) = before_14.split_at(before_14.len() - srcn.len());
-    assert_eq!(srcn_bytes, srcn);
-    let readouts = postcard::to_allocvec(&Some(dsp.readouts)).unwrap();
-    let (before_12, readout_bytes) = before_13.split_at(before_13.len() - readouts.len());
-    assert_eq!(readout_bytes, readouts);
-    let brr = postcard::to_allocvec(&Some(dsp.brr)).unwrap();
-    let (before_11, brr_bytes) = before_12.split_at(before_12.len() - brr.len());
-    assert_eq!(brr_bytes, brr);
-    let (before_9, echo) = before_11.split_at(before_11.len() - 2);
-    assert_eq!(echo, [0, 0]);
-    let (brr, readouts, srcn) = (dsp.brr, dsp.readouts, dsp.srcn);
-    let olds = [(8u32, before_9), (9, before_11), (10, before_11), (11, before_12), (12, before_13), (13, before_14)];
+    let mut rest = state.as_slice();
+    let mut take = |record: Vec<u8>| {
+        let (before, bytes) = rest.split_at(rest.len() - record.len());
+        assert_eq!(bytes, record);
+        rest = before;
+        before
+    };
+    take(postcard::to_allocvec(&Some(dsp.steps)).unwrap());
+    take(postcard::to_allocvec(&Some(dsp.reads)).unwrap());
+    let before_13 = take(postcard::to_allocvec(&Some(dsp.dir)).unwrap());
+    let before_12 = take(postcard::to_allocvec(&Some(dsp.readouts)).unwrap());
+    let before_11 = take(postcard::to_allocvec(&Some(dsp.brr)).unwrap());
+    let before_9 = take(vec![0, 0]);
+    // Versions 13 and 14 keep SRCN alone as the voices read it, after ENVX and OUTX, and
+    // version 14 the loop addresses after it.
+    let srcn = ([1; 8], [2; 8], [0x0F, 0xF0]);
+    let before_14 = [before_13, &postcard::to_allocvec(&Some(srcn)).unwrap()].concat();
+    let before_15 = [&before_14, &postcard::to_allocvec(&Some(dsp.dir)).unwrap()[..]].concat();
+    let (brr, readouts, dir, regs) = (dsp.brr, dsp.readouts, dsp.dir, dsp.regs);
+    let olds = [
+        (8u32, before_9),
+        (9, before_11),
+        (10, before_11),
+        (11, before_12),
+        (12, before_13),
+        (13, &before_14),
+        (14, &before_15),
+    ];
     for (version, old) in olds {
-        // As the state with the sample directory as the voices read it when they need it, before
-        // version 13 with SRCN too, before version 12 with ENVX and OUTX as the samples wrote
+        // As the state with the registers but SRCN as the voices read them when they need them
+        // and no steps to make again, before version 14 with the sample directory
+        // too, before version 13 SRCN, before version 12 with ENVX and OUTX as the samples wrote
         // them, before version 11 with the BRR reads made with the samples, and before version
         // 10 its rings of decoded samples taken as rings of 16.
         let mut expected = console();
@@ -120,7 +135,8 @@ fn states_of_versions_8_to_13_load_as_they_were_saved() {
             [None; 2],
             (version >= 11).then_some(brr),
             (version >= 12).then_some(readouts),
-            (version == 13).then_some(srcn),
+            (version == 14).then_some(dir),
+            (version >= 13).then(|| VoiceReads::of_srcn(&regs, srcn)),
             None,
             version < 10,
         );
