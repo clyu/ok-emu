@@ -223,7 +223,8 @@ const KEY_ON_DELAY: u8 = 5;
 /// works through the voices in a pipeline over its 32 cycles, which [`Dsp::sample`] makes at
 /// once where a read sees voice 0's ENVX change ([`readout_cycle`]), and the poll comes 26
 /// cycles after that: a write in the 6 cycles left, or in the cycle of the poll, misses it and
-/// waits 64 cycles for the next.
+/// waits 64 cycles for the next. In the cycle before, the chip clears from KON the voices that the
+/// poll before keyed on ([`Dsp::clear_keyed`]): a write to KON in that cycle comes after it.
 const KEY_POLL_LEAD: u64 = 6;
 
 /// The S-SMP cycles before a sample in which the chip writes the left channel's half of the
@@ -238,7 +239,7 @@ pub(crate) const ECHO_LEAD: u64 = KEY_POLL_LEAD + 1;
 
 /// The key poll of the next sample. `Skip` and `Due` are stored as `false` and `true` were by
 /// the field that this replaced, whether the next sample polls, so that states saved before it
-/// still load.
+/// still load, and `Cleared`, added since, comes last for the same reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum KeyPoll {
     /// The next sample does not poll: the poll comes every other sample.
@@ -248,6 +249,10 @@ enum KeyPoll {
     /// The next sample's poll is made: a write to KON or KOFF came after the chip's poll
     /// ([`KEY_POLL_LEAD`]), which was made before it, and found these voices to key on.
     Made(u8),
+    /// The next sample polls, without the clear of the voices that the poll before keyed on: a
+    /// write to KON came in the cycle after the chip's clear ([`KEY_POLL_LEAD`]), and replaced
+    /// what the clear left.
+    Cleared,
 }
 
 /// How many decoded samples a voice needs past the newest one the interpolator uses: a period
@@ -1372,7 +1377,8 @@ impl Dsp {
 
     /// The S-SMP writes register `addr` through $F3 `cycles` cycles before the next sample, 1 to
     /// 32. A write to KON or KOFF in the [`KEY_POLL_LEAD`] cycles before a sample that polls them
-    /// comes after the chip's poll, which is made first; one to a register that the echo write
+    /// comes after the chip's poll, which is made first, and one to KON in the cycle before them
+    /// after the chip's clear of the voices that the poll before keyed on; one to a register that the echo write
     /// reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in `ram`; one
     /// to ENDX after the chip's writes of it made by then ([`Self::endx_access`]); one to ENVX or
     /// OUTX before or after the chip's write of it ([`readout_cycle`]); one to a voice's $x0 to $x7
@@ -1396,8 +1402,12 @@ impl Dsp {
         if reg < 0x80 && (PITCHL..=GAIN).contains(&(reg & 0x0F)) {
             self.write_voice(reg >> 4, reg & 0x0F, value, cycles, ram);
         }
-        if cycles <= KEY_POLL_LEAD && self.key_poll == KeyPoll::Due && matches!(reg, KON | KOFF) {
-            self.key_poll = KeyPoll::Made(self.read_keys());
+        // The clear before the write leaves nothing to it, which replaces the pending KON.
+        if cycles == KEY_POLL_LEAD + 1 && self.key_poll == KeyPoll::Due && reg == KON {
+            self.key_poll = KeyPoll::Cleared;
+        }
+        if cycles <= KEY_POLL_LEAD && matches!(reg, KON | KOFF) {
+            self.poll_keys_ahead();
         }
         let channels = match reg {
             FLG if cycles <= ECHO_LEAD + 1 => 1 + usize::from(cycles <= ECHO_LEAD),
@@ -1729,9 +1739,7 @@ impl Dsp {
             // The sample leaves ENDX to the write made here, which comes after the key poll.
             const _: () = assert!(BRR_READ_CYCLES[0][1] - 1 <= KEY_POLL_LEAD);
             self.endx.ahead |= bit;
-            if self.key_poll == KeyPoll::Due {
-                self.key_poll = KeyPoll::Made(self.read_keys());
-            }
+            self.poll_keys_ahead();
             if matches!(self.key_poll, KeyPoll::Made(keys) if keys & bit != 0) {
                 self.regs[ENDX] &= !bit;
             } else if self.raises_next(n, ram) {
@@ -2293,29 +2301,47 @@ impl Dsp {
     fn poll_keys(&mut self) -> u8 {
         let (next, keys) = match self.key_poll {
             KeyPoll::Skip => (KeyPoll::Due, 0),
-            KeyPoll::Due => (KeyPoll::Skip, self.read_keys()),
+            KeyPoll::Due => {
+                self.clear_keyed();
+                (KeyPoll::Skip, self.read_keys())
+            }
+            KeyPoll::Cleared => (KeyPoll::Skip, self.read_keys()),
             KeyPoll::Made(keys) => (KeyPoll::Skip, keys),
         };
         self.key_poll = next;
         keys
     }
 
-    /// The poll's reads: puts the voices in KOFF in Release, clears from the pending KON the
-    /// voices that the poll before keyed on, which are a sample into their key-on delay, and
-    /// returns what is left of it. The chip clears them in the cycle before it reads KON, which
-    /// a write in that cycle comes after; here it comes before. Made before the sample, the poll
-    /// is the same, as nothing looks at the envelope's mode in between nor moves the delay.
+    /// Makes the next sample's poll now if it polls and has not made it ([`KeyPoll::Made`]).
+    /// Made before the sample, the poll is the same, as nothing looks at the envelope's mode in
+    /// between nor moves the delay.
+    fn poll_keys_ahead(&mut self) {
+        match self.key_poll {
+            KeyPoll::Due => self.clear_keyed(),
+            KeyPoll::Cleared => {}
+            KeyPoll::Skip | KeyPoll::Made(_) => return,
+        }
+        self.key_poll = KeyPoll::Made(self.read_keys());
+    }
+
+    /// Clears from the pending KON the voices that the poll before keyed on, which are a sample
+    /// into their key-on delay, as the chip does in the cycle before the poll ([`KEY_POLL_LEAD`]).
+    fn clear_keyed(&mut self) {
+        for n in 0..8 {
+            if self.voices[n].key_on_delay == KEY_ON_DELAY - 1 {
+                self.kon_latch &= !(1 << n);
+            }
+        }
+    }
+
+    /// The poll's reads, after [`Self::clear_keyed`]: puts the voices in KOFF in Release, and
+    /// returns the pending KON.
     fn read_keys(&mut self) -> u8 {
-        let mut keyed = 0;
         for n in 0..8 {
             if self.regs[KOFF] >> n & 1 != 0 {
                 self.voices[n].env_mode = EnvMode::Release;
             }
-            if self.voices[n].key_on_delay == KEY_ON_DELAY - 1 {
-                keyed |= 1 << n;
-            }
         }
-        self.kon_latch &= !keyed;
         self.kon_latch
     }
 
@@ -3655,6 +3681,30 @@ mod tests {
         assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0x01], "voice 1 left out, voice 0 keyed on again");
         assert_eq!([keyed(&mut d), keyed(&mut d)], [0, 0], "a write keys a voice on once");
         assert_eq!(d.read(KON as u8, 32), 0x03, "KON reads back as written");
+    }
+
+    #[test]
+    fn a_kon_written_in_the_cycle_before_the_poll_comes_after_the_clear_of_the_voices_keyed_on() {
+        let mut ram = ram();
+        // KON written before the poll after the one that keys voice 0 on: before the clear, voice
+        // 0 is left out, after it, keyed on again, also with the poll made ahead by a write of
+        // KOFF, and after the poll, the write waits.
+        let cases =
+            [(KEY_POLL_LEAD + 2, false, 0x02), (KEY_POLL_LEAD + 1, false, 0x03), (KEY_POLL_LEAD + 1, true, 0x03)];
+        for (cycles, koff, keyed) in cases.into_iter().chain([(KEY_POLL_LEAD, false, 0x00)]) {
+            let mut d = dsp(0x8F, 0xE0);
+            d.write(KON as u8, 0x01);
+            d.sample(&mut ram);
+            d.sample(&mut ram);
+            d.write_before_sample(KON as u8, 0x03, cycles, &mut ram);
+            if koff {
+                d.write_before_sample(KOFF as u8, 0x00, KEY_POLL_LEAD, &mut ram);
+                assert!(matches!(d.key_poll, KeyPoll::Made(_)));
+            }
+            d.sample(&mut ram);
+            let keys = (0..8).filter(|&n| d.voices[n].key_on_delay == KEY_ON_DELAY).fold(0u8, |keys, n| keys | 1 << n);
+            assert_eq!(keys, keyed, "KON {cycles} cycles before the poll, KOFF after it: {koff}");
+        }
     }
 
     #[test]
