@@ -436,6 +436,29 @@ pub struct Readouts {
     kept: [Option<u8>; 2],
 }
 
+/// The cycles before the next sample in which each voice reads SRCN, counted as
+/// [`BRR_READ_CYCLES`] are, for the address of its entry in the sample directory, which its
+/// sample takes the start address from in the first sample after a key-on and the loop address
+/// from as its decoder leaves a block with the end flag. Voices 0 to 3 read it for the next
+/// sample, voices 4 to 7 for the one made at the start of the period, and a write of the S-SMP
+/// in the cycle of a read or after comes after it.
+const SRCN_READ_CYCLES: [u64; 8] = [19, 16, 5, 2, 31, 28, 25, 22];
+
+/// SRCN as each voice reads it ([`SRCN_READ_CYCLES`]) around the S-SMP's writes of it, which
+/// [`Dsp::sample`] and the decodes after it use. Only the voices whose SRCN the S-SMP has
+/// written in the sample period under way or the one before have their reads here: those of
+/// the others are SRCN as it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SrcnReads {
+    /// What each voice reads in the period under way, once it has: until then SRCN as it is.
+    now: [u8; 8],
+    /// What each voice read in the period before.
+    before: [u8; 8],
+    /// The voices whose SRCN the S-SMP has written in the period under way, then in the one
+    /// before.
+    written: [u8; 2],
+}
+
 /// Whether a step of `rate` falls on this value of the shared counter: whether the rate's
 /// period divides the counter plus the rate's offset, found without a division ([`RateTest`]).
 fn rate_fires(counter: u16, rate: u8) -> bool {
@@ -562,6 +585,10 @@ pub struct Dsp {
     /// states keep them in a record of what their version 12 added ([`crate::savestate`]).
     #[serde(skip)]
     pub readouts: Readouts,
+    /// SRCN as the voices read it around the S-SMP's writes. The save states keep it in a
+    /// record of what their version 13 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub srcn: SrcnReads,
 }
 
 impl Default for Dsp {
@@ -592,6 +619,7 @@ impl Dsp {
             brr: BrrPeriod::default(),
             brr_watch: BrrWatch::default(),
             readouts: Readouts::default(),
+            srcn: SrcnReads::default(),
         }
     }
 
@@ -636,6 +664,65 @@ impl Dsp {
         }
     }
 
+    /// The S-SMP writes `value` to voice `n`'s SRCN `cycles` cycles before the next sample: the
+    /// voice's read of it in the period comes after unless the voice has made it
+    /// ([`SRCN_READ_CYCLES`]), and a voice that the key poll has keyed on takes the start address
+    /// of entry `value` if that read is the one of its first sample.
+    #[cold]
+    #[inline(never)]
+    fn write_srcn(&mut self, n: usize, value: u8, cycles: u64, ram: &[u8; 0x1_0000]) {
+        let bit = 1u8 << n;
+        let s = &mut self.srcn;
+        if (s.written[0] | s.written[1]) & bit == 0 {
+            let old = self.regs[n << 4 | SRCN];
+            (s.now[n], s.before[n]) = (old, old);
+        }
+        s.written[0] |= bit;
+        let unread = cycles > SRCN_READ_CYCLES[n];
+        if unread {
+            s.now[n] = value;
+        }
+        // The read for the first sample after a key-on: voices 0 to 3 make it in the period
+        // after the poll, voices 4 to 7 in the one after that.
+        let delay = self.voices[n].key_on_delay;
+        let first = KEY_ON_DELAY - u8::from(n >= 4);
+        if delay == first && unread || delay == first + 1 {
+            self.voices[n].brr_addr = self.directory_entry(value, 0, ram);
+            // Voices 2 to 7 move their reads to the start as the period after the poll starts
+            // ([`BrrPeriod::keyed`]), and voices 0 and 1 have with the key-on: those that have
+            // move them again, before they make them.
+            if n < 2 || delay < KEY_ON_DELAY {
+                self.set_brr_reads(n);
+            }
+        }
+    }
+
+    /// The SRCN that voice `n` has read in the sample period under way, or in the one before if
+    /// `before` ([`SrcnReads`]).
+    #[inline(always)]
+    fn srcn_read(&self, n: usize, before: bool) -> u8 {
+        let s = &self.srcn;
+        if (s.written[0] | s.written[1]) >> n & 1 == 0 {
+            self.regs[n << 4 | SRCN]
+        } else if before {
+            s.before[n]
+        } else {
+            s.now[n]
+        }
+    }
+
+    /// A sample period starts for the voices' reads of SRCN that the S-SMP has written since the
+    /// one before last ([`SrcnReads`]).
+    #[cold]
+    #[inline(never)]
+    fn next_srcn_period(&mut self) {
+        let regs = &self.regs;
+        let s = &mut self.srcn;
+        s.before = s.now;
+        s.now = std::array::from_fn(|n| regs[n << 4 | SRCN]);
+        s.written = [0, s.written[0]];
+    }
+
     /// Voice 0's ENVX and OUTX keep what the S-SMP wrote after the chip's writes of the sample's
     /// values ([`Readouts::kept`]).
     #[cold]
@@ -662,8 +749,9 @@ impl Dsp {
     /// them comes after the chip's poll, which is made first; one to a register that the echo
     /// write reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in
     /// `ram`; one to ENDX after the end flags that the chip has raised by then
-    /// ([`Self::endx_access`]); and one to ENVX or OUTX before or after the chip's write of it
-    /// ([`readout_cycle`]).
+    /// ([`Self::endx_access`]); one to ENVX or OUTX before or after the chip's write of it
+    /// ([`readout_cycle`]); and one to SRCN before or after the voice's read of it
+    /// ([`SRCN_READ_CYCLES`]).
     pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         let reg = usize::from(addr);
         if reg == ENDX {
@@ -672,6 +760,9 @@ impl Dsp {
         if reg & 0x8E == ENVX {
             self.write_readout(reg, value, cycles);
             return;
+        }
+        if reg & 0x8F == SRCN {
+            self.write_srcn(reg >> 4, value, cycles, ram);
         }
         if cycles <= KEY_POLL_LEAD && self.key_poll == KeyPoll::Due && matches!(reg, KON | KOFF) {
             self.key_poll = KeyPoll::Made(self.read_keys());
@@ -706,20 +797,23 @@ impl Dsp {
     /// Completes the chip of a save state: the echo write in progress, which the states keep in
     /// a record of what their version 9 added, the BRR reads of the sample period, in one of
     /// what their version 11 added, ENVX and OUTX as the S-SMP accesses them, in one of what
-    /// their version 12 added, and what follows from the rest. A state from before version 11
-    /// made the reads with the samples, which have done what they needed: the voices read from
-    /// where their decoders are. One from before version 12 wrote ENVX and OUTX with the
-    /// samples, which the S-SMP then saw. The rings of decoded samples of a state from before
-    /// version 10 have 16 (`rings_of_16`): their last [`RING`] go to the ring, which then starts
-    /// after them.
+    /// their version 12 added, SRCN as the voices read it, in one of what their version 13
+    /// added, and what follows from the rest. A state from before version 11 made the reads with
+    /// the samples, which have done what they needed: the voices read from where their decoders
+    /// are. One from before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then
+    /// saw, and one from before version 13 read SRCN as it was when it needed it. The rings of
+    /// decoded samples of a state from before version 10 have 16 (`rings_of_16`): their last
+    /// [`RING`] go to the ring, which then starts after them.
     pub fn loaded(
         &mut self,
         echo_out: [Option<i16>; 2],
         brr: Option<BrrPeriod>,
         readouts: Option<Readouts>,
+        srcn: Option<SrcnReads>,
         rings_of_16: bool,
     ) {
         self.echo_out = echo_out;
+        self.srcn = srcn.unwrap_or_default();
         self.readouts = readouts.unwrap_or_else(|| Readouts {
             before: std::array::from_fn(|n| [self.regs[n << 4 | ENVX], self.regs[n << 4 | OUTX]]),
             kept: [None; 2],
@@ -978,6 +1072,9 @@ impl Dsp {
         if self.readouts.kept != [None; 2] {
             self.keep_readouts();
         }
+        if self.srcn.written != [0; 2] {
+            self.next_srcn_period();
+        }
         // The period of the reads starts.
         self.brr.made = 0;
         self.brr.read = [[0; 3]; 8];
@@ -1145,10 +1242,9 @@ impl Dsp {
         }
     }
 
-    /// Reads field `offset` (0 start, 2 loop) of voice `n`'s entry in the sample directory.
-    fn directory_entry(&self, n: usize, offset: u16, ram: &[u8; 0x1_0000]) -> u16 {
-        let entry =
-            (u16::from(self.regs[DIR]) << 8).wrapping_add(u16::from(self.regs[n << 4 | SRCN]) * 4).wrapping_add(offset);
+    /// Reads field `offset` (0 start, 2 loop) of entry `srcn` of the sample directory.
+    fn directory_entry(&self, srcn: u8, offset: u16, ram: &[u8; 0x1_0000]) -> u16 {
+        let entry = (u16::from(self.regs[DIR]) << 8).wrapping_add(u16::from(srcn) * 4).wrapping_add(offset);
         u16::from_le_bytes([ram[usize::from(entry)], ram[usize::from(entry.wrapping_add(1))]])
     }
 
@@ -1177,8 +1273,9 @@ impl Dsp {
     /// at the next group. A block's end flag acts at the decode of its last group, with that
     /// group's header, as the decoder leaves the block:
     /// - The jump to the loop address is the decoder's own step, taken with the directory entry
-    ///   as it is then, since the chart has one header read a period and the next fetch needs
-    ///   the address. It is taken at an end without loop too.
+    ///   of SRCN as the voice read it for the sample ([`SRCN_READ_CYCLES`]), as RAM holds it
+    ///   then, since the chart has one header read a period and the next fetch needs the
+    ///   address. It is taken at an end without loop too.
     /// - ENDX goes up, as the decoder starts on the block it jumps to, and not at the fetch of
     ///   the flagged block's first group: a key-on's empty samples fetch three groups of such a
     ///   block and leave ENDX down. A key-on in the same sample still clears it, as the chip's
@@ -1194,7 +1291,10 @@ impl Dsp {
         self.voices[n].decode_group(header, u16::from_be_bytes(data));
         if r.group == 3 && !keyed {
             self.regs[ENDX] |= (header & 1) << n;
-            let next = if header & 1 != 0 { self.directory_entry(n, 2, ram) } else { r.addr.wrapping_add(9) };
+            // Voices 2 and 3 read SRCN for the sample in the period before it, and decode in
+            // the one after it.
+            let srcn = self.srcn_read(n, matches!(n, 2 | 3));
+            let next = if header & 1 != 0 { self.directory_entry(srcn, 2, ram) } else { r.addr.wrapping_add(9) };
             self.voices[n].brr_addr = next;
         }
         // The voice reads from where its decoder is now from the next period on: voices 0 and 1
@@ -1302,7 +1402,9 @@ impl Dsp {
         for n in 0..8 {
             let bit = 1u8 << n;
             if keys & bit != 0 {
-                let start = self.directory_entry(n, 0, ram);
+                // The voice reads SRCN for its next sample after this one, and a write before
+                // then takes the start address again ([`Self::write_srcn`]).
+                let start = self.directory_entry(self.regs[n << 4 | SRCN], 0, ram);
                 let v = &mut self.voices[n];
                 v.env_mode = EnvMode::Attack;
                 v.set_env(0);
@@ -1602,6 +1704,72 @@ mod tests {
     }
 
     #[test]
+    fn a_voice_takes_its_start_and_loop_addresses_from_srcn_as_it_reads_it_in_its_cycles() {
+        let mut ram = ram();
+        // Sample 0 at $1000 loops to $1009, sample 1 at $2000 to $2009, and only sample 1's
+        // nibbles are 1: $800.
+        ram[0x204..0x208].copy_from_slice(&[0x00, 0x20, 0x09, 0x20]);
+        ram[0x1000] = 0xC3;
+        ram[0x2000] = 0xC3;
+        ram[0x2001..0x2009].fill(0x11);
+        for (n, &read) in SRCN_READ_CYCLES.iter().enumerate() {
+            let reg = (n << 4 | SRCN) as u8;
+            let mut keyed = dsp(0x8F, 0xE0);
+            keyed.write((n << 4 | PITCHH) as u8, 0x10);
+            keyed.write(KON as u8, 1 << n);
+            // Voices 4 to 7 read SRCN for a sample in the period after it. A write in the cycle
+            // before the read reaches it, one in its cycle does not.
+            let after = usize::from(n >= 4);
+            let mut writes = vec![(after, read + 1, true), (after, read, false)];
+            if n >= 4 {
+                writes.push((0, 1, true));
+            }
+            for (periods, cycles, seen) in writes {
+                // The first sample after the key poll's takes the start address.
+                let (mut d, mut ram) = (keyed.clone(), ram.clone());
+                while d.voices[n].key_on_delay != KEY_ON_DELAY {
+                    d.sample(&mut ram);
+                }
+                for _ in 0..periods {
+                    d.sample(&mut ram);
+                }
+                d.write_before_sample(reg, 1, cycles, &mut ram);
+                while d.voices[n].key_on_delay != 0 {
+                    d.sample(&mut ram);
+                }
+                let (start, first) = if seen { (0x2000, 0x800) } else { (0x1000, 0) };
+                let when = format!("a write {cycles} cycles before the end of period {periods}");
+                assert_eq!(d.brr.voices[n].addr, start, "voice {n}, {when} after the key poll");
+                assert_eq!(d.voices[n].decoded[0], first, "voice {n}, {when} after the key poll: the first sample");
+                if periods != after {
+                    continue;
+                }
+
+                // The sample that fetches the block's last group takes the loop address.
+                let (mut d, mut ram) = (keyed.clone(), ram.clone());
+                loop {
+                    let mut next = d.clone();
+                    next.sample(&mut ram.clone());
+                    if d.voices[n].key_on_delay == 0 && d.voices[n].brr_group == 3 && next.voices[n].brr_group == 0 {
+                        break;
+                    }
+                    d.sample(&mut ram);
+                }
+                for _ in 0..after {
+                    d.sample(&mut ram);
+                }
+                d.write_before_sample(reg, 1, cycles, &mut ram);
+                // Voices 2 to 7 decode the group after the sample.
+                for _ in after..2 {
+                    d.sample(&mut ram);
+                }
+                let loop_addr = if seen { 0x2009 } else { 0x1009 };
+                assert_eq!(d.voices[n].brr_addr, loop_addr, "voice {n}, {when} before the fetch");
+            }
+        }
+    }
+
+    #[test]
     fn endx_goes_up_with_a_decode_after_the_sample_from_the_reads_it_comes_after() {
         let mut ram = ram();
         ram[0x1000] = 0xC3;
@@ -1660,7 +1828,7 @@ mod tests {
         v.decoded = std::array::from_fn(|i| i as i16 * 10);
         // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
         (v.decoded_end, v.spare) = (5, 3);
-        d.loaded([None; 2], None, None, true);
+        d.loaded([None; 2], None, None, None, true);
         let v = &d.voices[0];
         assert_eq!(v.window(), [140, 150, 0, 10]);
         assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");

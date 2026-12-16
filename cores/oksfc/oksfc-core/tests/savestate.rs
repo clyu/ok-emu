@@ -79,7 +79,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_11_load_as_they_were_saved() {
+fn states_of_versions_8_to_12_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -88,25 +88,30 @@ fn states_of_versions_8_to_11_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9, 11 and 12 added comes last: the two empty halves
-    // of an echo write, the S-DSP's BRR reads, then ENVX and OUTX as the S-SMP accesses them.
+    // Without a coprocessor, what versions 9, 11, 12 and 13 added comes last: the two empty
+    // halves of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them,
+    // then SRCN as the voices read it.
     let dsp = &snes.bus.apu.mem.dsp;
+    let srcn = postcard::to_allocvec(&Some(dsp.srcn)).unwrap();
+    let (before_13, srcn_bytes) = state.split_at(state.len() - srcn.len());
+    assert_eq!(srcn_bytes, srcn);
     let readouts = postcard::to_allocvec(&Some(dsp.readouts)).unwrap();
-    let (before_12, readout_bytes) = state.split_at(state.len() - readouts.len());
+    let (before_12, readout_bytes) = before_13.split_at(before_13.len() - readouts.len());
     assert_eq!(readout_bytes, readouts);
     let brr = postcard::to_allocvec(&Some(dsp.brr)).unwrap();
     let (before_11, brr_bytes) = before_12.split_at(before_12.len() - brr.len());
     assert_eq!(brr_bytes, brr);
     let (before_9, echo) = before_11.split_at(before_11.len() - 2);
     assert_eq!(echo, [0, 0]);
-    let brr = dsp.brr;
-    for (version, old) in [(8u32, before_9), (9, before_11), (10, before_11), (11, before_12)] {
-        // As the state with ENVX and OUTX as the samples wrote them, before version 11 with the
-        // BRR reads made with the samples, and before version 10 its rings of decoded samples
-        // taken as rings of 16.
+    let (brr, readouts) = (dsp.brr, dsp.readouts);
+    for (version, old) in [(8u32, before_9), (9, before_11), (10, before_11), (11, before_12), (12, before_13)] {
+        // As the state with SRCN as the voices read it when they need it, before version 12 with
+        // ENVX and OUTX as the samples wrote them, before version 11 with the BRR reads made with
+        // the samples, and before version 10 its rings of decoded samples taken as rings of 16.
         let mut expected = console();
         expected.load_state(&state).unwrap();
-        expected.bus.apu.mem.dsp.loaded([None; 2], (version == 11).then_some(brr), None, version < 10);
+        let dsp = &mut expected.bus.apu.mem.dsp;
+        dsp.loaded([None; 2], (version >= 11).then_some(brr), (version == 12).then_some(readouts), None, version < 10);
         let mut old = old.to_vec();
         old[8..12].copy_from_slice(&version.to_le_bytes());
         let mut other = console();
