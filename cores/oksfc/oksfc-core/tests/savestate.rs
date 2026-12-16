@@ -79,7 +79,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_10_load_as_they_were_saved() {
+fn states_of_versions_8_to_11_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -88,19 +88,25 @@ fn states_of_versions_8_to_10_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9 and 11 added comes last: the two empty halves of
-    // an echo write, then the S-DSP's BRR reads.
-    let brr = postcard::to_allocvec(&Some(snes.bus.apu.mem.dsp.brr)).unwrap();
-    let (before_11, brr_bytes) = state.split_at(state.len() - brr.len());
+    // Without a coprocessor, what versions 9, 11 and 12 added comes last: the two empty halves
+    // of an echo write, the S-DSP's BRR reads, then ENVX and OUTX as the S-SMP accesses them.
+    let dsp = &snes.bus.apu.mem.dsp;
+    let readouts = postcard::to_allocvec(&Some(dsp.readouts)).unwrap();
+    let (before_12, readout_bytes) = state.split_at(state.len() - readouts.len());
+    assert_eq!(readout_bytes, readouts);
+    let brr = postcard::to_allocvec(&Some(dsp.brr)).unwrap();
+    let (before_11, brr_bytes) = before_12.split_at(before_12.len() - brr.len());
     assert_eq!(brr_bytes, brr);
     let (before_9, echo) = before_11.split_at(before_11.len() - 2);
     assert_eq!(echo, [0, 0]);
-    for (version, old) in [(8u32, before_9), (9, before_11), (10, before_11)] {
-        // As the state with the BRR reads made with the samples, and before version 10 its
-        // rings of decoded samples taken as rings of 16.
+    let brr = dsp.brr;
+    for (version, old) in [(8u32, before_9), (9, before_11), (10, before_11), (11, before_12)] {
+        // As the state with ENVX and OUTX as the samples wrote them, before version 11 with the
+        // BRR reads made with the samples, and before version 10 its rings of decoded samples
+        // taken as rings of 16.
         let mut expected = console();
         expected.load_state(&state).unwrap();
-        expected.bus.apu.mem.dsp.loaded([None; 2], None, version < 10);
+        expected.bus.apu.mem.dsp.loaded([None; 2], (version == 11).then_some(brr), None, version < 10);
         let mut old = old.to_vec();
         old[8..12].copy_from_slice(&version.to_le_bytes());
         let mut other = console();

@@ -252,7 +252,7 @@ impl SmpMemory {
         match addr {
             0x00F0..=0x00FF => match addr {
                 0xF2 => self.dsp_addr,
-                0xF3 => self.dsp.read(self.dsp_addr),
+                0xF3 => self.dsp.read(self.dsp_addr, SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES),
                 0xF4..=0xF7 => self.from_cpu[usize::from(addr - 0xF4)],
                 0xF8 | 0xF9 => self.aux[usize::from(addr - 0xF8)],
                 0xFD..=0xFF => self.timers[usize::from(addr - 0xFD)].counter,
