@@ -338,8 +338,9 @@ pub struct BrrPeriod {
     fetches: u8,
     /// Of `fetches`, those decoded already ([`Dsp::endx_access`]).
     decoded: u8,
-    /// The poll of the sample has keyed the voice on, which the silence, the move and ENDX give
-    /// way to, and whose ring starts once the group is decoded.
+    /// The poll of the sample has keyed the voice on, which the silence, the move and the raise of
+    /// ENDX give way to, whose clear of ENDX waits for the voice's cycle ([`Dsp::endx_access`]),
+    /// and whose ring starts once the group is decoded.
     keyed: u8,
 }
 
@@ -363,6 +364,18 @@ impl BrrPeriod {
         }
         (bytes[0], [bytes[1], bytes[2]])
     }
+}
+
+/// The writes of ENDX of voices 0 and 1, which come before the sample that makes them, as the
+/// S-SMP accesses ENDX around them ([`Dsp::endx_access`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndxWrites {
+    /// Those of the voices whose write for the next sample an access of the S-SMP after it has
+    /// made ahead of the sample.
+    ahead: u8,
+    /// The bits of ENDX that voice 1's write for the last sample has changed, which a read in the
+    /// cycle of the sample does not see yet.
+    unseen: u8,
 }
 
 /// How many of the BRR blocks that the voices read in the sample period ([`BrrReads`]), and of
@@ -792,6 +805,10 @@ pub struct Dsp {
     /// in a record of what their version 18 added ([`crate::savestate`]).
     #[serde(skip)]
     pub main: MainOut,
+    /// The writes of ENDX of voices 0 and 1 around the S-SMP's accesses. The save states keep them
+    /// in a record of what their version 19 added ([`crate::savestate`]).
+    #[serde(skip)]
+    pub endx: EndxWrites,
     /// The loop addresses that the voices have read from entries written since. The save states
     /// keep them in a record of what their version 14 added ([`crate::savestate`]).
     #[serde(skip)]
@@ -831,6 +848,7 @@ impl Dsp {
             steps: Steps::default(),
             volumes: VolumeReads::default(),
             main: MainOut::default(),
+            endx: EndxWrites::default(),
             dir: DirReads::default(),
         }
     }
@@ -841,6 +859,12 @@ impl Dsp {
         let reg = usize::from(addr & 0x7F);
         if reg & 0x0E == ENVX {
             return self.read_readout(reg, cycles);
+        }
+        // Voice 1 writes ENDX for a sample in the cycle before it, which a read sees from the
+        // third cycle after its second read for its BRR ([`Self::endx_access`]): not in the cycle
+        // of the sample.
+        if reg == ENDX && cycles + 3 > 32 + BRR_READ_CYCLES[1][1] {
+            return self.regs[ENDX] ^ self.endx.unseen;
         }
         self.regs[reg]
     }
@@ -1166,8 +1190,8 @@ impl Dsp {
         }
     }
 
-    /// The S-SMP is to read register `addr` through $F3 `cycles` cycles before the next sample,
-    /// 1 to 32 ([`Self::read`]): ENDX has the end flags that the chip has raised by then
+    /// The S-SMP is to read register `addr` through $F3 `cycles` cycles before the next sample, 1
+    /// to 32 ([`Self::read`]): ENDX has the chip's writes of it made by then
     /// ([`Self::endx_access`]).
     pub fn read_before_sample(&mut self, addr: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         if usize::from(addr & 0x7F) == ENDX {
@@ -1175,15 +1199,14 @@ impl Dsp {
         }
     }
 
-    /// The S-SMP writes register `addr` through $F3 `cycles` cycles before the next sample, 1
-    /// to 32. A write to KON or KOFF in the [`KEY_POLL_LEAD`] cycles before a sample that polls
-    /// them comes after the chip's poll, which is made first; one to a register that the echo
-    /// write reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in
-    /// `ram`; one to ENDX after the end flags that the chip has raised by then
-    /// ([`Self::endx_access`]); one to ENVX or OUTX before or after the chip's write of it
-    /// ([`readout_cycle`]); one to a voice's $x0 to $x7 before or after the voice's read of it
-    /// ([`VOLUME_READ_CYCLES`], [`read_cycles`]); and one to FLG before or after the voices'
-    /// reads of the soft reset ([`ENV_READ_CYCLES`]).
+    /// The S-SMP writes register `addr` through $F3 `cycles` cycles before the next sample, 1 to
+    /// 32. A write to KON or KOFF in the [`KEY_POLL_LEAD`] cycles before a sample that polls them
+    /// comes after the chip's poll, which is made first; one to a register that the echo write
+    /// reads, in the [`ECHO_LEAD`] cycles, after the echo write, which is made first in `ram`; one
+    /// to ENDX after the chip's writes of it made by then ([`Self::endx_access`]); one to ENVX or
+    /// OUTX before or after the chip's write of it ([`readout_cycle`]); one to a voice's $x0 to $x7
+    /// before or after the voice's read of it ([`VOLUME_READ_CYCLES`], [`read_cycles`]); and one to
+    /// FLG before or after the voices' reads of the soft reset ([`ENV_READ_CYCLES`]).
     pub fn write_before_sample(&mut self, addr: u8, value: u8, cycles: u64, ram: &mut [u8; 0x1_0000]) {
         let reg = usize::from(addr);
         if reg == ENDX {
@@ -1249,17 +1272,19 @@ impl Dsp {
     /// 14 added, their registers as they read them, in what their version 16 added, the steps that
     /// a write may have them make again, in what their version 15 added, their reads of VOLL and
     /// VOLR, in what their version 17 added, the main output of the last sample, in what their
-    /// version 18 added, and what follows from the rest. A state from before version 11 made the
-    /// reads with the samples, which have done what they needed: the voices read from where their
-    /// decoders are. One from before version 12 wrote ENVX and OUTX with the samples, which the
-    /// S-SMP then saw, one from before version 13 read SRCN as it was when it needed it, one from
-    /// before version 14 the sample directory, one from before version 15 the other registers, and
-    /// made the steps with them as they were at the sample, one from before version 16 FLG, and
-    /// kept the steps of voices 3 to 7 alone, from after the soft reset, and one from before
-    /// version 17 VOLL and VOLR, and kept nothing of the mix, whose entry for the echo buffer stays
-    /// as it is, and one from before version 18 sent out each sample's main output with it, and
-    /// sends silence for the last sample: one of version 13 or 14 keeps SRCN alone as the voices
-    /// read it ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
+    /// version 18 added, the writes of ENDX of voices 0 and 1, in what their version 19 added, and
+    /// what follows from the rest. A state from before version 11 made the reads with the samples,
+    /// which have done what they needed: the voices read from where their decoders are. One from
+    /// before version 12 wrote ENVX and OUTX with the samples, which the S-SMP then saw, one from
+    /// before version 13 read SRCN as it was when it needed it, one from before version 14 the
+    /// sample directory, one from before version 15 the other registers, and made the steps with
+    /// them as they were at the sample, one from before version 16 FLG, and kept the steps of
+    /// voices 3 to 7 alone, from after the soft reset, one from before version 17 VOLL and VOLR,
+    /// and kept nothing of the mix, whose entry for the echo buffer stays as it is, one from before
+    /// version 18 sent out each sample's main output with it, and sends silence for the last
+    /// sample, and one from before version 19 wrote ENDX with the samples, which have made their
+    /// writes: one of version 13 or 14 keeps SRCN alone as the voices read it
+    /// ([`VoiceReads::of_srcn`]), and one of version 15 the registers but FLG
     /// ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
     /// their last [`RING`] go to the ring, which then starts after them.
@@ -1274,11 +1299,13 @@ impl Dsp {
         steps: Option<Steps>,
         volumes: Option<VolumeReads>,
         main: Option<MainOut>,
+        endx: Option<EndxWrites>,
         rings_of_16: bool,
     ) {
         self.echo_out = echo_out;
         self.volumes = volumes.unwrap_or_default();
         self.main = main.unwrap_or_default();
+        self.endx = endx.unwrap_or_default();
         self.dir = dir.unwrap_or_default();
         self.reads = reads.unwrap_or_default();
         self.steps = steps.unwrap_or_default();
@@ -1417,9 +1444,10 @@ impl Dsp {
     }
 
     /// The decoders of the voices in `fetched` and `keyed`, which fetched or which the poll keyed
-    /// on, move on.
+    /// on, move on, and those keyed on have cleared ENDX ([`Self::endx_access`]).
     #[inline(never)]
     fn move_brr(&mut self, fetched: u8, keyed: u8, ram: &[u8; 0x1_0000]) {
+        self.regs[ENDX] &= !keyed;
         let mut moved = fetched | keyed;
         while moved != 0 {
             let n = moved.trailing_zeros() as usize;
@@ -1469,15 +1497,24 @@ impl Dsp {
     }
 
     /// The S-SMP accesses ENDX `cycles` cycles before the next sample, 1 to 32, writing it if
-    /// `write`. A voice raises its end flag with the decode of a block's last group, which for
-    /// voices 2 to 7 comes after the sample ([`BrrReads`]): a read sees it from the third cycle
-    /// after the voice's second read, and a write clears it from the cycle after.
+    /// `write`. Each voice writes its end flag to ENDX in the cycle after its second read for its
+    /// BRR ([`BRR_READ_CYCLES`]): it raises it with the decode of a block's last group, and clears
+    /// it in the sample whose key poll keys it on. A read of the S-SMP sees the chip's write from
+    /// the third cycle after that read, and a write of the S-SMP in the cycle of the chip's or
+    /// later comes after it. Voices 2 to 7 write after the sample that makes their writes
+    /// ([`BrrReads`]), voices 0 and 1 before it ([`EndxWrites`]): the access makes those that come
+    /// before it.
     fn endx_access(&mut self, cycles: u64, write: bool, ram: &mut [u8; 0x1_0000]) {
         let after = if write { 1 } else { 3 };
         for (n, &[_, second]) in BRR_READ_CYCLES.iter().enumerate().skip(2) {
             let b = &self.brr;
             let bit = 1u8 << n;
-            if b.fetches & !b.decoded & !b.keyed & bit != 0 && b.voices[n].group == 3 && cycles + after <= second {
+            if cycles + after > second {
+                continue;
+            }
+            if b.keyed & bit != 0 {
+                self.regs[ENDX] &= !bit;
+            } else if b.fetches & !b.decoded & bit != 0 && b.voices[n].group == 3 {
                 self.read_brr_due(cycles, ram);
                 // The end check comes first, with the header of the block it leaves.
                 if self.voices[n].key_on_delay != KEY_ON_DELAY - 1 && self.brr.header(n, ram) & 3 == 1 {
@@ -1487,6 +1524,31 @@ impl Dsp {
                 self.decode_brr(n, false, ram);
             }
         }
+        for (n, &[_, second]) in BRR_READ_CYCLES.iter().enumerate().take(2) {
+            let bit = 1u8 << n;
+            if cycles + after > second || self.endx.ahead & bit != 0 {
+                continue;
+            }
+            // The sample leaves ENDX to the write made here, which comes after the key poll.
+            const _: () = assert!(BRR_READ_CYCLES[0][1] - 1 <= KEY_POLL_LEAD);
+            self.endx.ahead |= bit;
+            if self.key_poll == KeyPoll::Due {
+                self.key_poll = KeyPoll::Made(self.read_keys());
+            }
+            if matches!(self.key_poll, KeyPoll::Made(keys) if keys & bit != 0) {
+                self.regs[ENDX] &= !bit;
+            } else if self.raises_next(n, ram) {
+                self.regs[ENDX] |= bit;
+            }
+        }
+    }
+
+    /// Whether voice `n`, 0 or 1, raises its end flag in the next sample: it fetches the last
+    /// group of a block with the end flag, as [`Self::run_voice`] and [`Self::decode_brr`] have
+    /// it. A key-on's empty samples fetch the first three.
+    fn raises_next(&self, n: usize, ram: &[u8; 0x1_0000]) -> bool {
+        let v = &self.voices[n];
+        v.key_on_delay == 0 && v.spare < BRR_LEAD && self.brr.voices[n].group == 3 && self.brr.header(n, ram) & 1 != 0
     }
 
     /// Whether the samples to come may write byte `addr` of RAM with their echo, as long as
@@ -1536,6 +1598,10 @@ impl Dsp {
         let mut out = 0;
         let mut outs = [0; 8];
         (self.steps.envelope, self.steps.position) = (0, 0);
+        self.endx.unseen = 0;
+        // An access that makes the writes of ENDX of voices 0 and 1 ahead foresees their raises.
+        #[cfg(debug_assertions)]
+        let (endx, raises) = (self.regs[ENDX], [0, 1].map(|n| self.raises_next(n, ram)));
         for (n, voice_out) in outs.iter_mut().enumerate() {
             // Each voice's pitch modulation takes the output of the voice before it.
             out = self.run_voice(n, out, ends, soft_reset, ram);
@@ -1550,6 +1616,13 @@ impl Dsp {
                 if self.regs[EON] >> n & 1 != 0 {
                     wet[c] = clamp16(wet[c] + level);
                 }
+            }
+        }
+        #[cfg(debug_assertions)]
+        for (n, raises) in raises.into_iter().enumerate() {
+            let bit = 1u8 << n;
+            if self.endx.ahead & bit == 0 {
+                debug_assert_eq!(self.regs[ENDX] & bit, endx & bit | u8::from(raises) << n, "voice {n}'s end");
             }
         }
         if self.readouts.kept != [None; 2] {
@@ -1594,6 +1667,7 @@ impl Dsp {
         self.fir_pos = (self.fir_pos + 1) & 7;
         self.step_noise();
         self.key_on(key_on, ram);
+        self.endx.ahead = 0;
         output
     }
 
@@ -1878,11 +1952,12 @@ impl Dsp {
     /// - The jump to the loop address is the decoder's own step, taken with the address as the
     ///   voice read it for the sample ([`DIR_READ_CYCLES`]), since the chart has one header read
     ///   a period and the next fetch needs the address. It is taken at an end without loop too.
-    /// - ENDX goes up, as the decoder starts on the block it jumps to, and not at the fetch of
-    ///   the flagged block's first group: a key-on's empty samples fetch three groups of such a
-    ///   block and leave ENDX down. A key-on in the same sample still clears it, as the chip's
-    ///   does: [`Self::key_on`] comes after the voices, and a voice that it keys on before its
-    ///   reads leaves ENDX and its address to it ([`BrrPeriod::keyed`]).
+    /// - ENDX goes up in the voice's cycle ([`Self::endx_access`]), as the decoder starts on the
+    ///   block it jumps to, and not at the fetch of the flagged block's first group: a key-on's
+    ///   empty samples fetch three groups of such a block and leave ENDX down. A key-on in the same
+    ///   sample still clears it, as the chip's does: [`Self::key_on`] comes after the voices, and a
+    ///   voice that it keys on before its reads leaves ENDX and its address to it
+    ///   ([`BrrPeriod::keyed`]).
     ///
     /// The silence of an end without loop is not the decoder's: [`Self::run_voice`] looks at
     /// the header in every sample.
@@ -1892,7 +1967,13 @@ impl Dsp {
         let (header, data) = self.brr.bytes(n, ram);
         self.voices[n].decode_group(header, u16::from_be_bytes(data));
         if r.group == 3 && !keyed {
-            self.regs[ENDX] |= (header & 1) << n;
+            // Unless an access has made the write ahead; a read in the cycle of the sample does not
+            // see voice 1's ([`EndxWrites`]).
+            let end = (header & 1) << n & !self.endx.ahead;
+            if n == 1 {
+                self.endx.unseen ^= end & !self.regs[ENDX];
+            }
+            self.regs[ENDX] |= end;
             let next = if header & 1 != 0 { self.loop_address(n, ram) } else { r.addr.wrapping_add(9) };
             self.voices[n].brr_addr = next;
         }
@@ -2018,16 +2099,20 @@ impl Dsp {
                 v.brr_addr = start;
                 v.brr_group = 0;
                 v.fraction = 0;
-                self.regs[ENDX] &= !bit;
                 // A voice that reads after the sample decodes its group into the ring first, and
-                // reads from the start from the next period on; voices 0 and 1 read for the
-                // empty sample that follows, which uses no reads.
+                // reads from the start from the next period on, and clears ENDX in its cycle
+                // ([`Self::endx_access`]); voices 0 and 1 have cleared it before the sample
+                // ([`EndxWrites`]), and read for the empty sample that follows, which uses no reads.
                 if n >= 2 {
                     self.brr.keyed |= bit;
                     // It starts afresh, whatever a write may have its last steps take.
                     self.steps.envelope &= !bit;
                     self.steps.position &= !bit;
                 } else {
+                    if n == 1 {
+                        self.endx.unseen ^= self.regs[ENDX] & bit;
+                    }
+                    self.regs[ENDX] &= !bit;
                     self.voices[n].decoded_end = 0;
                     self.set_brr_reads(n);
                 }
@@ -2724,31 +2809,83 @@ mod tests {
         }
     }
 
+    /// Whether a read of ENDX `cycles` cycles before the next sample sees voice `n`'s flag, or one
+    /// `cycles + 32` cycles before the sample after it if `cycles` is 0 or less.
+    fn endx_seen(d: &Dsp, ram: &[u8; 0x1_0000], n: usize, cycles: i64) -> bool {
+        let (mut d, mut ram) = (d.clone(), Box::new(*ram));
+        let cycles = if cycles < 1 {
+            d.sample(&mut ram);
+            cycles + 32
+        } else {
+            cycles
+        } as u64;
+        d.read_before_sample(ENDX as u8, cycles, &mut ram);
+        d.read(ENDX as u8, cycles) >> n & 1 != 0
+    }
+
     #[test]
-    fn endx_goes_up_with_a_decode_after_the_sample_from_the_reads_it_comes_after() {
+    fn a_voice_writes_endx_in_the_cycle_after_its_second_read_for_its_brr() {
         let mut ram = ram();
-        ram[0x1000] = 0xC3;
-        let mut d = dsp(0x8F, 0xE0);
-        d.write(0x73, 0x10);
-        d.write(KON as u8, 0x80);
-        // Voice 7 up to the sample that fetches the block's last group.
-        while !(d.brr.fetches & 0x80 != 0 && d.brr.voices[7].group == 3) {
-            d.sample(&mut ram);
-        }
-        assert_eq!(d.regs[ENDX], 0);
-        let second = BRR_READ_CYCLES[7][1];
-        // A read sees the flag from the third cycle after the voice's second read...
-        for (cycles, raised) in [(second - 2, false), (second - 3, true)] {
-            let (mut d, mut ram) = (d.clone(), ram.clone());
-            d.read_before_sample(ENDX as u8, cycles, &mut ram);
-            assert_eq!(d.read(ENDX as u8, cycles) >> 7, u8::from(raised), "a read {cycles} cycles before the sample");
-        }
-        // ... and a write clears it from the cycle after; the next sample raises it otherwise.
-        for (cycles, raised) in [(second, true), (second - 1, false)] {
-            let (mut d, mut ram) = (d.clone(), ram.clone());
-            d.write_before_sample(ENDX as u8, 0, cycles, &mut ram);
-            d.sample(&mut ram);
-            assert_eq!(d.read(ENDX as u8, 32) >> 7, u8::from(raised), "a write {cycles} cycles before the sample");
+        // A block without flags, then one with the end and loop flags, which loops to itself.
+        ram[0x1000] = 0xC0;
+        ram[0x1009] = 0xC3;
+        for (n, &[_, second]) in BRR_READ_CYCLES.iter().enumerate() {
+            let (bit, second) = (1u8 << n, second as i64);
+            let mut d = dsp(0x8F, 0xE0);
+            d.write((n << 4 | PITCHH) as u8, 0x10);
+            d.regs[ENDX] = 0xFF;
+            d.write(KON as u8, bit);
+            // Voices 0 and 1 write before the sample that makes their writes, voices 2 to 7 after
+            // it. The sample that polls the key-on clears the flag...
+            while d.key_poll != KeyPoll::Due {
+                d.sample(&mut ram);
+            }
+            if n >= 2 {
+                d.sample(&mut ram);
+            }
+            // ... which a read sees from the third cycle after the voice's second read...
+            let seen = [second - 2, second - 3].map(|cycles| endx_seen(&d, &ram, n, cycles));
+            assert_eq!(seen, [true, false], "voice {n}'s key-on");
+            if n == 0 {
+                // ... and a read that comes after the poll makes it first.
+                let (mut d, mut ram) = (d.clone(), ram.clone());
+                d.read_before_sample(ENDX as u8, 2, &mut ram);
+                d.sample(&mut ram);
+                assert_eq!(d.voices[0].key_on_delay, KEY_ON_DELAY);
+            }
+            // The decode of the last group of the block with the end flag raises it, and no other.
+            for samples in 0.. {
+                let due = if n < 2 {
+                    let mut next = d.clone();
+                    next.sample(&mut ram);
+                    next.regs[ENDX] & bit != 0
+                } else {
+                    let r = d.brr.voices[n];
+                    d.brr.fetches & bit != 0 && (r.addr, r.group) == (0x1009, 3)
+                };
+                if due {
+                    break;
+                }
+                assert!(samples < 40 && !endx_seen(&d, &ram, n, second - 3), "voice {n}, {samples} samples");
+                d.sample(&mut ram);
+            }
+            let seen = [second - 2, second - 3].map(|cycles| endx_seen(&d, &ram, n, cycles));
+            assert_eq!(seen, [false, true], "voice {n}'s end");
+            // A write clears it from the cycle after; the sample raises it otherwise. The voice's
+            // next end raises it again.
+            for (cycles, raised) in [(second, true), (second - 1, false)] {
+                let (mut d, mut ram) = (d.clone(), ram.clone());
+                d.write_before_sample(ENDX as u8, 0, cycles as u64, &mut ram);
+                let message = format!("voice {n}, a write {cycles} cycles before the sample");
+                assert_eq!(endx_seen(&d, &ram, n, cycles - 3), raised, "{message}");
+                d.sample(&mut ram);
+                assert_eq!(endx_seen(&d, &ram, n, 16), raised, "{message}");
+                d.write(ENDX as u8, 0);
+                for _ in 0..20 {
+                    d.sample(&mut ram);
+                }
+                assert!(endx_seen(&d, &ram, n, 16), "{message}, the next end");
+            }
         }
     }
 
@@ -2783,7 +2920,7 @@ mod tests {
         v.decoded = std::array::from_fn(|i| i as i16 * 10);
         // The interpolator on the samples 7 to 4 before the end, at 5 in a ring of 16.
         (v.decoded_end, v.spare) = (5, 3);
-        d.loaded([None; 2], None, None, None, None, None, None, None, true);
+        d.loaded([None; 2], None, None, None, None, None, None, None, None, true);
         let v = &d.voices[0];
         assert_eq!(v.window(), [140, 150, 0, 10]);
         assert_eq!((v.decoded_end, v.decoded[RING - 2], v.decoded[RING - 1]), (0, 30, 40), "the last two decoded");
