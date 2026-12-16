@@ -2211,8 +2211,9 @@ impl Dsp {
 
     /// Channel `c`'s output of the FIR filter, with its newest input at `newest`, by the taps as
     /// the chip reads them ([`EchoReads`]). FIR0 weighs the oldest input and FIR7 the newest. The
-    /// first seven terms wrap at 16 bits and only the last addition saturates. The output loses
-    /// its low bit, before the echo volume and the feedback take it.
+    /// sum of the first seven terms wraps at 16 bits, and so does the last term, which only an
+    /// input of -16384 at FIR7 = -128 takes past them, to 32768; only their addition saturates.
+    /// The output loses its low bit, before the echo volume and the feedback take it.
     fn filter(&self, c: usize, newest: u8) -> i32 {
         // Most often the taps are as they are, which the loop then takes alone.
         if self.echo_reads.held & 0xFF == 0 {
@@ -2231,7 +2232,7 @@ impl Dsp {
             (input * i32::from(taps(t) as i8)) >> 6
         };
         let sum = i32::from((0..7).map(tap).sum::<i32>() as i16);
-        clamp16(sum + tap(7)) & !1
+        clamp16(sum + i32::from(tap(7) as i16)) & !1
     }
 
     /// Makes what is left of the echo write of the first `channels` channels, left then right
@@ -3531,6 +3532,20 @@ mod tests {
             d.sample(&mut ram);
             expected.push((d.echo_out, d.main.output));
             assert_eq!(entries, expected, "voice {n}");
+        }
+    }
+
+    #[test]
+    fn the_fir_filter_s_last_term_wraps_at_16_bits_before_the_addition_that_saturates() {
+        let mut d = Dsp::new();
+        d.write((FIR | 0x70) as u8, 0x80);
+        d.write(FIR as u8, 0x7F);
+        // The newest input, at 0, times -1.0 makes 32768, which wraps to -32768, and the oldest,
+        // at 1, times 127/64 makes -6 or 5, which the addition takes on either side.
+        d.fir[0][0] = -16384;
+        for (oldest, filtered) in [(-3, -0x8000), (3, -0x7FFC)] {
+            d.fir[0][1] = oldest;
+            assert_eq!(d.filter(0, 0), filtered, "oldest input {oldest}");
         }
     }
 
