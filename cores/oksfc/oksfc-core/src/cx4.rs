@@ -329,7 +329,12 @@ impl Cx4 {
             match self.r.activity {
                 Activity::Idle => self.r.cycles = cycles,
                 Activity::Dma { .. } => self.dma_byte(rom),
-                Activity::Running => self.step(rom),
+                // Nothing but the S-CPU suspends the chip: the program runs on.
+                Activity::Running => {
+                    while self.r.cycles < cycles && self.r.activity == Activity::Running {
+                        self.step(rom);
+                    }
+                }
             }
         }
     }
@@ -605,6 +610,7 @@ impl Cx4 {
 
     /// Register `n` (7 bits) as the instructions read it: those that the address does not
     /// name read 0.
+    #[inline(always)]
     fn reg(&self, n: u8) -> u32 {
         let r = &self.r;
         match n & 0x7F {
@@ -642,6 +648,7 @@ impl Cx4 {
 
     /// Write register `n` (7 bits): A, MBR, RAMB, MAR, DPR, PC, P and R0-R15 take it, the
     /// others not. Whether the write jumped, as one of PC does.
+    #[inline(always)]
     fn set_reg(&mut self, n: u8, v: u32) -> bool {
         let r = &mut self.r;
         match n & 0x7F {
@@ -688,6 +695,7 @@ impl Cx4 {
 
     /// Run the instruction at PC; one skipped takes a cycle and does nothing. Past the end of
     /// cache page 0 the program goes on in cache page 1, past that of cache page 1 it stops.
+    #[inline(always)]
     fn step(&mut self, rom: &[u8]) {
         let at = self.r.cycles;
         if let Some(b) = self.r.bus
@@ -700,8 +708,11 @@ impl Cx4 {
         let last = self.r.pc == 0xFF;
         self.r.pc = self.r.pc.wrapping_add(1);
         let (mut cycles, mut jumped, mut fill) = (1, false, 0);
-        if !std::mem::take(&mut self.r.skip) {
+        // Cleared only when set: a store in every instruction holds up the program's loop.
+        if !self.r.skip {
             (cycles, jumped) = self.execute(op, at, rom, &mut fill);
+        } else {
+            self.r.skip = false;
         }
         if last && !jumped && self.r.activity == Activity::Running {
             if self.r.cache_page == 0 {
@@ -722,6 +733,7 @@ impl Cx4 {
 
     /// Run instruction `op`, started at cycle `at`, adding the cycles of the cache pages it
     /// loads to `fill`: its own cycles, and whether it jumped.
+    #[inline(always)]
     fn execute(&mut self, op: u16, at: u64, rom: &[u8], fill: &mut u64) -> (u64, bool) {
         let sub = (op >> 8) & 3;
         let imm = u32::from(op as u8);
