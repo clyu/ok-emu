@@ -705,9 +705,11 @@ impl Emulator {
         self.debugger.forget_resume(Processor::Sa1);
     }
 
-    /// What a battery keeps: the SRAM and then, on the board with an RTC-4513, the clock's 16
-    /// registers in index order, a byte each, and the host's time ([`host_time`]) as 8 bytes,
-    /// little-endian.
+    /// What a battery keeps: the SRAM and then, on a board with a clock, what it keeps of that
+    /// ([`oksfc_core::bus::SysBus::rtc_battery`]): the RTC-4513's 16 registers in index order, a
+    /// byte each, or the S-RTC's time, dates and what its reads give
+    /// ([`oksfc_core::srtc::Srtc::battery`]); and then the host's time ([`host_time`]) as 8
+    /// bytes, little-endian.
     pub fn battery(&self) -> Vec<u8> {
         self.battery_at(host_time())
     }
@@ -726,7 +728,7 @@ impl Emulator {
     }
 
     /// Restore what a battery keeps ([`Emulator::battery`]), as far as `data` fits the SRAM;
-    /// the clock's registers if all 16 follow it, or else the clock stays as it is. The clock
+    /// the clock's if all of it follows, or else the clock stays as it is. The clock
     /// counts the time since the host's time that follows them, as its battery kept it going,
     /// unless that time is later than now (the host's clock went back).
     pub fn load_battery(&mut self, data: &[u8]) {
@@ -742,8 +744,10 @@ impl Emulator {
         let n = sram.len().min(data.len());
         sram[..n].copy_from_slice(&data[..n]);
         let end = sram.len();
-        if let Some((clock, rest)) = data.get(end..).and_then(|rest| rest.split_first_chunk::<16>()) {
-            let away = rest.first_chunk().map_or(0, |&written| now.saturating_sub(u64::from_le_bytes(written)));
+        let Some(len) = self.snes.bus.rtc_battery().map(|clock| clock.len()) else { return };
+        if let Some(clock) = data.get(end..end + len) {
+            let written = data.get(end + len..).and_then(<[u8]>::first_chunk);
+            let away = written.map_or(0, |&written| now.saturating_sub(u64::from_le_bytes(written)));
             self.snes.bus.load_rtc_battery(clock, away);
         }
     }

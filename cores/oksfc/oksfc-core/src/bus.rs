@@ -24,6 +24,7 @@ use crate::ppu::Ppu;
 use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
 use crate::sdd1::{Decompressor, Sdd1};
 use crate::spc7110::{PROGRAM_ROM, Rtc4513, Spc7110};
+use crate::srtc::{BATTERY as SRTC_BATTERY, Srtc};
 use crate::upd77c25::Upd77c25;
 use crate::watch::{BusWatch, WatchHit};
 
@@ -200,6 +201,8 @@ pub struct SysBus {
     pub spc7110: Option<Box<Spc7110>>,
     /// The S-DD1, on a cartridge that has one.
     pub sdd1: Option<Box<Sdd1>>,
+    /// The S-RTC, on a cartridge that has one.
+    pub srtc: Option<Box<Srtc>>,
     /// The Super FX's GSU, on a cartridge that has one.
     pub gsu: Option<Box<Gsu>>,
     /// The Cx4, on a cartridge that has one. It runs behind the S-CPU and catches up with it
@@ -350,6 +353,7 @@ impl SysBus {
             upd77c25,
             spc7110: (board.map == MapMode::Spc7110).then(|| Box::new(Spc7110::new(cart.has_rtc()))),
             sdd1: (board.map == MapMode::Sdd1).then(|| Box::new(Sdd1::default())),
+            srtc: cart.has_srtc().then(|| Box::new(Srtc::default())),
             gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
             cx4: (board.map == MapMode::Cx4).then(|| Box::new(Cx4::new())),
             cx4_sync: u64::MAX,
@@ -420,12 +424,14 @@ impl SysBus {
             cx4_read_at: _,
             // As are the µPD77C25's ([`SysBus::upd77c25_state`]), the SPC7110's
             // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]), the GSU's
-            // ([`SysBus::gsu_state`]) and the Cx4's ([`SysBus::cx4_state`]).
+            // ([`SysBus::gsu_state`]), the Cx4's ([`SysBus::cx4_state`]) and the S-RTC's
+            // ([`SysBus::srtc_state`]).
             upd77c25: _,
             cx4: _,
             cx4_sync: _,
             spc7110: _,
             sdd1: _,
+            srtc: _,
             gsu: _,
             gsu_engine: _,
             sa1_engine: _,
@@ -1669,6 +1675,7 @@ impl SysBus {
                 0x3000..=0x34FF if self.gsu.is_some() => self.gsu_read(addr),
                 0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_read(a as u16),
                 0x4800..=0x480F if self.sdd1.is_some() => self.sdd1_read(addr),
+                0x2800 if self.srtc.is_some() => self.srtc_read(),
                 _ => self.mdr,
             };
         }
@@ -1766,6 +1773,7 @@ impl SysBus {
                 0x3000..=0x34FF if self.gsu.is_some() => self.gsu_write(addr, value),
                 0x4800..=0x4842 if self.spc7110.is_some() => self.spc7110_write(a as u16, value),
                 0x4800..=0x480F if self.sdd1.is_some() => self.sdd1_write(a as u16, value),
+                0x2801 if self.srtc.is_some() => self.srtc_write(value),
                 _ => {}
             }
             return;
@@ -1882,19 +1890,33 @@ impl SysBus {
         self.spc7110.as_deref().is_some_and(|chip| !chip.sram_enabled())
     }
 
-    /// The clock's 16 registers as a battery file keeps them, on the board that has one.
-    pub fn rtc_battery(&self) -> Option<[u8; 16]> {
-        let rtc = self.spc7110.as_deref()?.rtc.as_ref()?;
-        Some(rtc.battery(self.timing.rtc_ticks(self.clock)))
+    /// What a battery file keeps of the board's clock, counted up to now: the RTC-4513's 16
+    /// registers, a byte each ([`Rtc4513::battery`]), or the S-RTC's time, dates and what its
+    /// reads give ([`Srtc::battery`]); `None` on a board without one.
+    pub fn rtc_battery(&self) -> Option<Vec<u8>> {
+        let now = self.timing.rtc_ticks(self.clock);
+        if let Some(rtc) = self.spc7110.as_deref().and_then(|chip| chip.rtc.as_ref()) {
+            return Some(rtc.battery(now).to_vec());
+        }
+        self.srtc.as_deref().map(|chip| chip.battery(now).to_vec())
     }
 
-    /// Set the clock's registers from a battery file, on the board that has one, and count the
-    /// `away` seconds since the file was written.
-    pub fn load_rtc_battery(&mut self, regs: &[u8; 16], away: u64) {
+    /// Set the board's clock from what a battery file keeps of it ([`SysBus::rtc_battery`]),
+    /// if `kept` starts with all of it, and count the `away` seconds since the file was
+    /// written; the clock stays as it is otherwise.
+    pub fn load_rtc_battery(&mut self, kept: &[u8], away: u64) {
         let now = self.timing.rtc_ticks(self.clock);
-        if let Some(rtc) = self.spc7110.as_deref_mut().and_then(|chip| chip.rtc.as_mut()) {
+        if let Some(rtc) = self.spc7110.as_deref_mut().and_then(|chip| chip.rtc.as_mut())
+            && let Some(regs) = kept.first_chunk::<16>()
+        {
             rtc.load_battery(regs, now);
             rtc.elapse(away);
+        }
+        if let Some(chip) = self.srtc.as_deref_mut()
+            && let Some(clock) = kept.first_chunk::<SRTC_BATTERY>()
+        {
+            chip.load_battery(clock, now);
+            chip.elapse(away);
         }
     }
 
@@ -1903,6 +1925,29 @@ impl SysBus {
     pub(crate) fn rtc_after_power_cycle(&self) -> Option<Rtc4513> {
         let rtc = self.spc7110.as_deref()?.rtc.as_ref()?;
         Some(rtc.after_power_cycle(self.timing.rtc_ticks(self.clock)))
+    }
+
+    /// The S-RTC, on a board that has one, for the console that a power cycle makes.
+    pub(crate) fn srtc_after_power_cycle(&self) -> Option<Srtc> {
+        Some(self.srtc.as_deref()?.after_power_cycle(self.timing.rtc_ticks(self.clock)))
+    }
+
+    /// $2800 of the S-RTC: its four bits under open bus.
+    fn srtc_read(&mut self) -> u8 {
+        let now = self.timing.rtc_ticks(self.clock);
+        let chip = self.srtc.as_deref_mut().expect("an S-RTC");
+        self.mdr & 0xF0 | chip.read(now)
+    }
+
+    /// $2801 of the S-RTC.
+    fn srtc_write(&mut self, value: u8) {
+        let now = self.timing.rtc_ticks(self.clock);
+        self.srtc.as_deref_mut().expect("an S-RTC").write(value, now);
+    }
+
+    /// What a save state keeps of the S-RTC, if the cartridge has one.
+    pub(crate) fn srtc_state(&self) -> Option<Srtc> {
+        self.srtc.as_deref().cloned()
     }
 
     /// What a save state keeps of the SPC7110, if the cartridge has one.

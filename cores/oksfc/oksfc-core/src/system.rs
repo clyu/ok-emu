@@ -70,7 +70,7 @@ impl Snes {
 
     /// Switch the power off and on: the console that [`Snes::new`] builds with `cart`, of
     /// this one's region, with the SRAM if the cartridge's battery keeps it, and the clock of
-    /// a board with an RTC-4513, which its battery keeps running. Its memory is
+    /// a board with an RTC-4513 or an S-RTC, which its battery keeps running. Its memory is
     /// mapped elsewhere, so code compiled for this one no longer runs. The counts of the
     /// PPU's work ([`crate::counters`]) go on.
     pub fn power_cycle(&mut self, cart: &Cartridge) -> Result<(), SnesError> {
@@ -81,6 +81,9 @@ impl Snes {
         }
         if let (Some(rtc), Some(chip)) = (self.bus.rtc_after_power_cycle(), snes.bus.spc7110.as_deref_mut()) {
             chip.rtc = Some(rtc);
+        }
+        if let (Some(clock), Some(chip)) = (self.bus.srtc_after_power_cycle(), snes.bus.srtc.as_deref_mut()) {
+            *chip = clock;
         }
         crate::count!(snes.bus.ppu.counters = self.bus.ppu.counters);
         *self = snes;

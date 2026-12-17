@@ -1952,6 +1952,65 @@ fn code_in_a_window_of_the_spc7110_follows_its_bank() {
     }
 }
 
+/// A 5 MiB ExHiROM cartridge with the S-RTC whose program sets the time as Dai Kaiju Monogatari
+/// 2 does, from a table, and then reads $2800 over and over into $0100-$01FF.
+fn srtc_program() -> Cartridge {
+    let mut rom = vec![0u8; 0x50_0000];
+    let code: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI / CLC / XCE
+        0xA2, 0x00, // LDX #$00
+        // set:
+        0xBD, 0x00, 0x90, // LDA $9000,X
+        0x8D, 0x01, 0x28, // STA $2801
+        0xE8, 0xE0, 18, 0xD0, 0xF5, // INX / CPX #18 / BNE set
+        0xA2, 0x00, // LDX #$00
+        // loop:
+        0xAD, 0x00, 0x28, // LDA $2800
+        0x9D, 0x00, 0x01, // STA $0100,X
+        0xE8, 0x80, 0xF7, // INX / BRA loop
+    ];
+    rom[0x40_8000..0x40_8000 + code.len()].copy_from_slice(code);
+    // E 4 D E 0, 1996-12-31 23:59:58, D.
+    let table = [0xE, 4, 0xD, 0xE, 0, 8, 5, 9, 5, 3, 2, 1, 3, 12, 6, 9, 9, 0xD];
+    rom[0x40_9000..0x40_9000 + table.len()].copy_from_slice(&table);
+    let h = 0x40_FFC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT S-RTC      ");
+    rom[h + 0x15] = 0x35;
+    rom[h + 0x16] = 0x55;
+    rom[h + 0x17] = 0x0D;
+    rom[h + 0x18] = 0x01;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn reads_of_the_s_rtc_go_on_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = srtc_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..6 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    // The mark and the seconds and minutes, under the operand's high byte, $28.
+    let reads: Vec<u8> = (0x100..0x200).map(|a| jitted.bus.peek(a)).collect();
+    assert!(reads.windows(5).any(|w| w == [0x2F, 0x28, 0x25, 0x29, 0x25]), "{reads:02X?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..2 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
 /// A loop in ROM whose block reads a register in its middle, which leaves the read to the
 /// interpreter: the run goes on after it in the block's own code.
 fn read_inside_a_block_program() -> Cartridge {

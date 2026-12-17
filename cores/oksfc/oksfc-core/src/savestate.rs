@@ -4,7 +4,7 @@
 //! of the whole console but what the cartridge gives (its ROM, the board, the arena's mappings, the
 //! DSP-n's firmware), one of what versions 9 and 11 to 22 added to it ([`Added`]), and on a
 //! cartridge with a coprocessor one of its state, the SA-1's, the DSP-n's µPD77C25's, the
-//! SPC7110's, the S-DD1's, the GSU's or the Cx4's. States of versions 8 to 21 still load, and the movies that
+//! SPC7110's, the S-DD1's, the GSU's, the Cx4's or the S-RTC's. States of versions 8 to 21 still load, and the movies that
 //! start from one still play: version 8 lacks the second record, versions 9 and 10 have what
 //! version 9 added to it, version 11 what versions 9 and 11 added, version 12 what versions 9, 11
 //! and 12 added, version 13 what versions 9, 11, 12 and 13 added, version 14 what versions 9 and 11
@@ -37,6 +37,7 @@ use crate::ppu::render::{LINE_STRIDE, MAX_ROWS};
 use crate::sa1::Sa1State;
 use crate::sdd1::Sdd1;
 use crate::spc7110::Spc7110;
+use crate::srtc::Srtc;
 use crate::system::Snes;
 use crate::upd77c25::Regs as Upd77c25State;
 
@@ -152,6 +153,7 @@ struct Contents {
     sdd1: Option<Sdd1>,
     gsu: Option<GsuState>,
     cx4: Option<Cx4State>,
+    srtc: Option<Srtc>,
 }
 
 impl Snes {
@@ -181,6 +183,9 @@ impl Snes {
         if let Some(chip) = self.bus.cx4_state() {
             out = postcard::to_extend(&chip, out).expect("serializing into a Vec cannot fail");
         }
+        if let Some(chip) = self.bus.srtc_state() {
+            out = postcard::to_extend(&chip, out).expect("serializing into a Vec cannot fail");
+        }
         out
     }
 
@@ -198,6 +203,7 @@ impl Snes {
             sdd1: self.bus.sdd1_state(),
             gsu: self.bus.gsu_state(),
             cx4: self.bus.cx4_state(),
+            srtc: self.bus.srtc_state(),
         }
     }
 
@@ -414,6 +420,7 @@ impl Snes {
         let mut sdd1: Option<Sdd1> = None;
         let mut gsu: Option<GsuState> = None;
         let mut cx4: Option<Cx4State> = None;
+        let mut srtc: Option<Srtc> = None;
         if !rest.is_empty() {
             if b.sa1.is_some() {
                 sa1 = Some(postcard::from_bytes(rest)?);
@@ -427,6 +434,8 @@ impl Snes {
                 gsu = Some(postcard::from_bytes(rest)?);
             } else if b.cx4.is_some() {
                 cx4 = Some(postcard::from_bytes(rest)?);
+            } else if b.srtc.is_some() {
+                srtc = Some(postcard::from_bytes(rest)?);
             } else {
                 return Err(SaveStateError::Layout("it has a coprocessor, the console not"));
             }
@@ -462,6 +471,9 @@ impl Snes {
         }
         if cx4.is_some() != b.cx4.is_some() {
             return Err(SaveStateError::Layout("one has a Cx4, the other not"));
+        }
+        if srtc.is_some() != b.srtc.is_some() {
+            return Err(SaveStateError::Layout("one has an S-RTC, the other not"));
         }
         self.cpu = state.cpu;
         b.restore(state.bus);
@@ -503,6 +515,9 @@ impl Snes {
         }
         if let Some(r) = cx4 {
             b.restore_cx4(r);
+        }
+        if let Some(chip) = srtc {
+            b.srtc = Some(Box::new(chip));
         }
         Ok(())
     }

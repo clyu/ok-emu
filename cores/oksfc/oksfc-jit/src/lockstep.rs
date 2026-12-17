@@ -178,6 +178,11 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             x.dma_enable, x.dma_next, x.banks, y.dma_enable, y.dma_next, y.banks
         ));
     }
+    if let (Some(x), Some(y)) = (a.bus.srtc.as_deref(), b.bus.srtc.as_deref())
+        && x != y
+    {
+        out.push(format!("the S-RTC: {x:?} vs {y:?}"));
+    }
     if let (Some(x), Some(y)) = (a.bus.cx4.as_deref(), b.bus.cx4.as_deref()) {
         // Either may have caught up further, as far as an access or the event of its IRQ took it.
         let (mut x, mut y) = (x.clone(), y.clone());

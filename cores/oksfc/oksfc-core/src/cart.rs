@@ -391,6 +391,12 @@ impl Cartridge {
         self.header.map == MapMode::Spc7110 && self.header.chipset == 0xF9
     }
 
+    /// The board has the S-RTC ([`crate::srtc`]), on the map that the header gives: Dai Kaiju
+    /// Monogatari 2's is ExHiROM.
+    pub fn has_srtc(&self) -> bool {
+        is_srtc(&self.header)
+    }
+
     pub fn sha1_hex(&self) -> String {
         self.sha1.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -687,12 +693,19 @@ fn is_spc7110(rom: &[u8], h: &Header) -> bool {
     rom[at + 0x15] & 0xEF == 0x20 | MapMode::Spc7110.code() && matches!(h.chipset, 0xF5 | 0xF9) && rom[at - 1] == 0
 }
 
+/// The chipset byte names the S-RTC (high nibble 5) with the ROM (low nibble 3 or more; $55,
+/// "ROM+S-RTC+RAM+Battery", is the one game's).
+fn is_srtc(h: &Header) -> bool {
+    h.chipset >> 4 == 5 && h.chipset & 0x0F >= 3
+}
+
 /// The DSP-n that the header asks for, if any; an error for an enhancement chip that oksfc
 /// does not emulate.
 fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
     if h.chipset & 0x0F < 3
         || h.map == MapMode::Sa1 && is_sa1(h)
         || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4)
+        || is_srtc(h)
     {
         return Ok(None);
     }
@@ -705,7 +718,6 @@ fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
         0x2 => "OBC1",
         0x3 => "SA-1",
         0x4 => "S-DD1",
-        0x5 => "S-RTC",
         0xE => "Super Game Boy or Satellaview interface",
         0xF => "custom chip (ST010, ST011 or ST018)",
         _ => "enhancement chip",
@@ -858,9 +870,25 @@ mod tests {
 
     #[test]
     fn coprocessors_are_refused() {
-        let rom = image(MapMode::LoRom, 0x8_0000, 0x55, 0x05);
-        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("S-RTC")));
+        let rom = image(MapMode::LoRom, 0x8_0000, 0x25, 0x05);
+        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("OBC1")));
         assert_eq!(Cartridge::from_bytes(&[0; 100]), Err(CartError::TooSmall(100)));
+    }
+
+    #[test]
+    fn the_chipset_names_the_s_rtc_on_its_map() {
+        // Dai Kaiju Monogatari 2: ExHiROM of 5 MiB, 2 KiB of SRAM with a battery.
+        let cart = Cartridge::from_bytes(&image(MapMode::ExHiRom, 0x50_0000, 0x55, 0x01)).unwrap();
+        assert_eq!(cart.header.map, MapMode::ExHiRom);
+        assert!(cart.has_srtc());
+        assert!(cart.header.battery);
+        assert_eq!(cart.header.sram_size, 2 * 1024);
+        assert_eq!(cart.dsp, None);
+        assert_eq!(cart.target(0x00_2800), None, "its ports are no memory of the board");
+        let lorom = Cartridge::from_bytes(&image(MapMode::LoRom, 0x8_0000, 0x55, 0x01)).unwrap();
+        assert_eq!(lorom.header.map, MapMode::LoRom);
+        assert!(lorom.has_srtc());
+        assert!(!Cartridge::from_bytes(&image(MapMode::ExHiRom, 0x50_0000, 0x02, 0x01)).unwrap().has_srtc());
     }
 
     #[test]

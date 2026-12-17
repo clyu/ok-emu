@@ -5,17 +5,17 @@ console runs the machine of any core. OK-FC (Overkill FC, `okfc`), for the NES/F
 cycle-exact 6502 interpreter plus an x86-64 JIT with host-mapped fastmem, a dot-accurate PPU,
 and MCP tools for debugging. OK-SFC (`oksfc`), for the SNES/Super Famicom with cartridges
 without enhancement chips or with the SA-1, the Super FX, the DSP-1 to DSP-4, the Cx4, the
-SPC7110 or the S-DD1, has a cycle-exact 65816 interpreter plus an x86-64 JIT with host-mapped
-fastmem for native-mode code in ROM and WRAM, the S-SMP kept in step with it cycle by cycle, the
-SA-1's 65816, the Super FX's GSU and the Cx4 compiled (with the JIT: the SA-1's code in ROM,
-I-RAM and BW-RAM, the GSU's from its code cache, the Cx4's program a cache page at a time) as
-they catch up with it, the DSP-n's µPD77C25 running its firmware as it catches up with it, the
-S-DD1 unpacking what DMA reads from ROM, a PPU that draws a line at a time, or up to a register
-write in its middle (BG modes 0-7 with hi-res and interlace, sprites, windows, colour math and
-mosaic), the S-DSP making a sample at a time, and the same kinds of MCP tools. okfc's supported
-mappers are the arms of `Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose
-documentation ends with what adding one touches besides its module (hooks that silently default
-for boards they leave out, tests).
+SPC7110, the S-DD1 or the S-RTC, has a cycle-exact 65816 interpreter plus an x86-64 JIT with
+host-mapped fastmem for native-mode code in ROM and WRAM, the S-SMP kept in step with it cycle
+by cycle, the SA-1's 65816, the Super FX's GSU and the Cx4 compiled (with the JIT: the SA-1's
+code in ROM, I-RAM and BW-RAM, the GSU's from its code cache, the Cx4's program a cache page at
+a time) as they catch up with it, the DSP-n's µPD77C25 running its firmware as it catches up
+with it, the S-DD1 unpacking what DMA reads from ROM, a PPU that draws a line at a time, or up
+to a register write in its middle (BG modes 0-7 with hi-res and interlace, sprites, windows,
+colour math and mosaic), the S-DSP making a sample at a time, and the same kinds of MCP tools.
+okfc's supported mappers are the arms of `Mapper::new` in
+`cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with what adding one touches
+besides its module (hooks that silently default for boards they leave out, tests).
 
 Shared crates, in `crates/`: `ok-emu` (binary: chooses the core by the extension of the ROM's
 file name or `--core <name>` before the command, and the UI backend), `ok-api` (`Machine`, what
@@ -33,7 +33,7 @@ a `Machine`, debugger, memory search or spaces, cheats), `<core>-mcp` (MCP tools
 (its options, its own commands `info`, `trace`, `disasm` and `lockstep`, and its part of the
 window). `okfc-core` holds the cartridge, CPU, PPU, APU, mappers and arena; `oksfc-core` the
 cartridge, 65816, S-CPU bus with DMA, PPU, S-SMP, SA-1, Super FX's GSU, DSP-n's µPD77C25, Cx4,
-SPC7110, S-DD1, arena, save states, watched accesses and ROM patches.
+SPC7110, S-DD1, S-RTC, arena, save states, watched accesses and ROM patches.
 
 This file is read at the start of every conversation, whatever its task; the tools' options
 and output are in their `--help` and docstrings.
