@@ -179,6 +179,13 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
                 a.blocks_compiled, a.code_bytes, a.runs, a.links, a.self_modified, a.flushes, a.remaps
             );
         }
+        let c = s.cx4;
+        if c.runs > 0 {
+            println!(
+                "cx4 jit   : pages_compiled: {}, code_bytes: {}, runs: {}, declined: {}, flushes: {}",
+                c.pages_compiled, c.code_bytes, c.runs, c.declined, c.flushes
+            );
+        }
     }
     Ok(())
 }

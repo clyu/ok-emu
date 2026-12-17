@@ -16,8 +16,10 @@
 //! S-CPU and catches up with it as the S-CPU reaches it ([`Cx4::run_until`]): nothing else sees it
 //! but its IRQ, as it stops. The words of a cache page are decoded as it loads, for the loop that
 //! runs the program to find what each instruction does and its operand without taking its bits
-//! apart ([`Cx4::run_program`]). While the S-CPU waits for it in a polling loop of its busy flag,
-//! which the JIT goes past, it runs ahead as far as that loop goes on ([`SysBus::cx4_ahead`]).
+//! apart ([`Cx4::interpret`]). With the JIT, an engine runs the program compiled where it can
+//! ([`Cx4Engine`]), and the interpreter the rest. While the S-CPU waits for it in a polling loop
+//! of its busy flag, which the JIT goes past, it runs ahead as far as that loop goes on
+//! ([`SysBus::cx4_ahead`]).
 //!
 //! References: fullsnes ("SNES Cart Capcom CX4", its I/O ports, opcodes and data ROM's
 //! formulas); Overload's documentation of the HG51B169 (users.tpg.com.au/advlink/dsp/cx4.html,
@@ -43,6 +45,7 @@
 
 use std::fmt;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -61,11 +64,11 @@ pub const PAGE_WORDS: usize = 256;
 pub const HZ: u32 = 20_000_000;
 
 /// The 24 bits of a word.
-const MASK: u32 = 0xFF_FFFF;
+pub const MASK: u32 = 0xFF_FFFF;
 /// Levels of the stack of return addresses, which wraps around.
-const STACK: usize = 8;
+pub const STACK: usize = 8;
 /// Bits of P, the program page.
-const P_MASK: u16 = 0x7FFF;
+pub const P_MASK: u16 = 0x7FFF;
 /// The left shifts of A that the ALU's operations take (bits 8-9 of the instruction).
 const SHIFTS: [u32; 4] = [0, 1, 8, 16];
 /// The values of registers $50-$5F, which hold constants.
@@ -303,7 +306,7 @@ pub mod status {
 /// Slots of the file of registers that the program runs with ([`File`]), by which the decoded
 /// instructions name their operands and the registers that they write ([`Insn`]): R0-R15 in
 /// 0-15, then these.
-mod slot {
+pub mod slot {
     pub const MACH: u8 = 16;
     pub const MACL: u8 = 17;
     pub const MBR: u8 = 18;
@@ -330,9 +333,11 @@ mod slot {
 /// Slots of the file: a power of two, which indexes it without a bounds check.
 const FILE: usize = 32;
 
-/// What a decoded instruction does ([`Insn`]), as [`Cx4::execute`] does it.
+/// What a decoded instruction does ([`Insn`]), as [`Cx4::execute`] does it. Each takes a cycle
+/// but the jumps, calls and returns taken (3) and [`Kind::Wait`] (up to the end of the access to
+/// the cartridge's bus under way).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     /// Nothing but take its cycle.
     Nop,
     /// One left to [`Cx4::step`]: a far jump or call, a stop, a write of PC or an operand of A
@@ -411,16 +416,16 @@ enum Kind {
     Clear,
 }
 
-/// An instruction of a cache page decoded as the page loads, which [`Cx4::run_program`] runs
+/// An instruction of a cache page decoded as the page loads, which [`Cx4::interpret`] runs
 /// without taking its bits apart again. Its operand is the register in slot `slot` of the file
 /// ([`slot`]) ORed with `imm`: for an immediate or a constant, the slot that holds 0 and the
 /// value. `shift` is the left shift of A that the ALU's operations take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Insn {
-    kind: Kind,
-    slot: u8,
-    shift: u8,
-    imm: u32,
+pub struct Insn {
+    pub kind: Kind,
+    pub slot: u8,
+    pub shift: u8,
+    pub imm: u32,
 }
 
 /// Where an instruction finds register `n` (7 bits) ([`Cx4::reg`]): a slot of the file and a
@@ -474,7 +479,7 @@ impl Insn {
     }
 
     /// Decode instruction `op`, as [`Cx4::execute`] takes it apart.
-    fn decode(op: u16) -> Self {
+    pub fn decode(op: u16) -> Self {
         let sub = (op >> 8) & 3;
         let imm = u32::from(op as u8);
         let shift = SHIFTS[usize::from(sub)] as u8;
@@ -572,7 +577,7 @@ fn decode_all(cache: &[u16; 2 * PAGE_WORDS]) -> Box<[Insn; 2 * PAGE_WORDS]> {
 }
 
 /// The registers that the instructions read by their address, kept in a local while the program
-/// runs ([`Cx4::run_program`]) and in [`Regs`] otherwise, by slot ([`slot`]).
+/// runs ([`Cx4::interpret`]) and in [`Regs`] otherwise, by slot ([`slot`]).
 struct File([u32; FILE]);
 
 impl File {
@@ -713,7 +718,7 @@ impl Hot {
 }
 
 /// The chip with its data ROM.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Cx4 {
     /// Its state. The words of its cache pages change only as it loads them or with
     /// [`Cx4::restore`], which decode them too.
@@ -721,6 +726,37 @@ pub struct Cx4 {
     data_rom: &'static [u32; DATA_ROM_WORDS],
     /// The instructions of the cache pages, decoded.
     decoded: Box<[Insn; 2 * PAGE_WORDS]>,
+    /// The identities of the cache pages' words ([`Cx4::cache_id`]).
+    ids: [u64; 2],
+}
+
+/// Two chips are alike if their states are: the rest follows from them, but for the identities
+/// of the cache pages' words, which a copy keeps and a state restored does not.
+impl PartialEq for Cx4 {
+    fn eq(&self, other: &Self) -> bool {
+        self.r == other.r
+    }
+}
+
+impl Eq for Cx4 {}
+
+/// The next identity of words of a cache page ([`Cx4::cache_id`]).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn new_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What runs the program compiled, where it can, in place of the interpreter
+/// ([`Cx4::run_compiled`]). It must leave the chip as the interpreter would.
+pub trait Cx4Engine: std::any::Any + fmt::Debug + Send {
+    /// Run the program from the chip's state between two instructions, while its clock is
+    /// before `limit`: the chip runs it and is not suspended. It runs instructions that the
+    /// interpreter would run up to `limit`, but none that stops the program or loads a cache
+    /// page, and stops between two of them. The cycle up to which the interpreter is to run
+    /// the program next (as [`Cx4::run_until`]'s), past the chip's clock: the next instruction
+    /// alone, or all those up to `limit`.
+    fn run(&mut self, chip: &mut Cx4, limit: u64, rom: &[u8]) -> u64;
 }
 
 impl fmt::Debug for Cx4 {
@@ -750,13 +786,21 @@ impl Cx4 {
     pub fn new() -> Self {
         let r = Regs::at_reset(0, Box::new([0; RAM_SIZE]), Box::new([0; 2 * PAGE_WORDS]));
         let decoded = decode_all(&r.cache);
-        Self { r, data_rom: LazyLock::force(&DATA_ROM), decoded }
+        Self { r, data_rom: LazyLock::force(&DATA_ROM), decoded, ids: [new_id(), new_id()] }
     }
 
     /// Take state `r`, from a save state.
     pub fn restore(&mut self, r: Regs) {
         self.decoded = decode_all(&r.cache);
+        self.ids = [new_id(), new_id()];
         self.r = r;
+    }
+
+    /// The identity of the words of cache page `cache` (0 or 1): a number that no other words
+    /// held in a cache page of a chip of this process had. It changes as they may, as the page
+    /// loads or a state is restored, and a copy of the chip keeps it.
+    pub fn cache_id(&self, cache: usize) -> u64 {
+        self.ids[cache % 2]
     }
 
     /// The reset input: the chip stops, and its registers and ports take their values at reset
@@ -782,6 +826,15 @@ impl Cx4 {
     /// instruction, a byte of DMA or the loading of a cache page that starts before then ends
     /// after, a few cycles further.
     pub fn run_until(&mut self, cycles: u64, rom: &[u8]) {
+        self.run(cycles, rom, None);
+    }
+
+    /// [`Cx4::run_until`], with `engine` running the program where it can.
+    pub fn run_compiled(&mut self, cycles: u64, rom: &[u8], engine: &mut dyn Cx4Engine) {
+        self.run(cycles, rom, Some(engine));
+    }
+
+    fn run(&mut self, cycles: u64, rom: &[u8], mut engine: Option<&mut dyn Cx4Engine>) {
         while self.r.cycles < cycles {
             if self.r.cycles < self.r.suspend_until {
                 self.r.cycles = cycles.min(self.r.suspend_until);
@@ -792,7 +845,7 @@ impl Cx4 {
                 Activity::Dma { .. } => self.dma_byte(rom),
                 // Nothing but the S-CPU suspends the chip: the program runs on.
                 Activity::Running => {
-                    self.run_program(cycles, rom);
+                    self.run_program(cycles, rom, engine.as_deref_mut());
                 }
             }
         }
@@ -800,15 +853,15 @@ impl Cx4 {
 
     /// Run the program, a copy of the chip, up to where it stops, if it does before the chip's
     /// clock reaches `limit`: the cycle at which the instruction that stops it starts, which the
-    /// chip, caught up past it, has run.
-    pub fn stop_before(&self, limit: u64, rom: &[u8]) -> Option<u64> {
+    /// chip, caught up past it, has run. `engine` runs the program where it can.
+    pub fn stop_before(&self, limit: u64, rom: &[u8], mut engine: Option<&mut dyn Cx4Engine>) -> Option<u64> {
         let mut chip = self.clone();
         while chip.r.cycles < limit && chip.r.activity == Activity::Running {
             if chip.r.cycles < chip.r.suspend_until {
                 chip.r.cycles = limit.min(chip.r.suspend_until);
                 continue;
             }
-            let last = chip.run_program(limit, rom);
+            let last = chip.run_program(limit, rom, engine.as_deref_mut());
             if chip.r.activity != Activity::Running {
                 return last;
             }
@@ -819,8 +872,9 @@ impl Cx4 {
     /// Run on toward the chip's cycle `cycles` as [`Cx4::run_until`] does, but no further than
     /// the instruction or byte of DMA that ends what it does: the last cycle at which a read of
     /// the status, having it catch up, finds it busy ([`status::BUSY`]), if one does. Where it
-    /// stops, a read past that cycle would have left it too.
-    pub fn run_busy(&mut self, cycles: u64, rom: &[u8]) -> Option<u64> {
+    /// stops, a read past that cycle would have left it too. `engine` runs the program where it
+    /// can.
+    pub fn run_busy(&mut self, cycles: u64, rom: &[u8], mut engine: Option<&mut dyn Cx4Engine>) -> Option<u64> {
         // Where the instruction or byte that ended it started, if one did.
         let mut last = None;
         while self.r.cycles < cycles && self.r.activity != Activity::Idle {
@@ -833,7 +887,7 @@ impl Cx4 {
                     last = Some(self.r.cycles);
                     self.dma_byte(rom);
                 }
-                Activity::Running => last = self.run_program(cycles, rom).or(last),
+                Activity::Running => last = self.run_program(cycles, rom, engine.as_deref_mut()).or(last),
                 Activity::Idle => {}
             }
         }
@@ -1035,6 +1089,7 @@ impl Cx4 {
             self.decoded[cache * PAGE_WORDS + i as usize] = Insn::decode(word);
         }
         self.r.tags[cache] = Some(page);
+        self.ids[cache] = new_id();
         (2 * PAGE_WORDS) as u64 * (1 + self.wait_states(start & MASK))
     }
 
@@ -1138,11 +1193,25 @@ impl Cx4 {
         false
     }
 
+    /// Run the program until the chip's clock reaches `limit` or the program stops, by `engine`
+    /// where it can and the interpreter otherwise: the cycle at which the instruction that
+    /// stopped it started, if it stopped. The chip runs the program and is not suspended.
+    fn run_program(&mut self, limit: u64, rom: &[u8], engine: Option<&mut dyn Cx4Engine>) -> Option<u64> {
+        let Some(engine) = engine else { return self.interpret(limit, rom) };
+        let mut last = None;
+        while self.r.cycles < limit && self.r.activity == Activity::Running {
+            let to = engine.run(self, limit, rom);
+            debug_assert!(to > self.r.cycles || self.r.cycles >= limit, "the engine leaves the interpreter nothing");
+            last = self.interpret(to.max(self.r.cycles + 1).min(limit), rom).or(last);
+        }
+        last
+    }
+
     /// Run the program, as [`Cx4::step`] runs it an instruction at a time, until the chip's
     /// clock reaches `limit` or the program stops: the cycle at which the last instruction that
     /// ran started, if one did. The chip runs the program and is not suspended.
     #[inline(never)]
-    fn run_program(&mut self, limit: u64, rom: &[u8]) -> Option<u64> {
+    fn interpret(&mut self, limit: u64, rom: &[u8]) -> Option<u64> {
         let (mut h, mut file) = Hot::load(&self.r);
         let mut last = None;
         // The cycle from which there is more to do than run the next instruction: where the
@@ -1425,7 +1494,7 @@ impl Cx4 {
         last
     }
 
-    /// Run the instruction at PC alone ([`Cx4::step`]), for [`Cx4::run_program`].
+    /// Run the instruction at PC alone ([`Cx4::step`]), for [`Cx4::interpret`].
     #[cold]
     #[inline(never)]
     fn step_alone(&mut self, rom: &[u8]) {
@@ -1689,7 +1758,11 @@ impl SysBus {
     pub fn catch_up_cx4(&mut self) -> Option<&mut Cx4> {
         let cycles = self.timing.cx4_cycles(self.clock);
         let chip = self.cx4.as_deref_mut()?;
-        chip.run_until(cycles, self.arena.region(Region::Rom));
+        let rom = self.arena.region(Region::Rom);
+        match self.cx4_engine.as_deref_mut() {
+            Some(engine) => chip.run_compiled(cycles, rom, engine),
+            None => chip.run_until(cycles, rom),
+        }
         self.cart_irq = chip.irq_line();
         Some(chip)
     }
@@ -1737,7 +1810,7 @@ impl SysBus {
     pub(crate) fn cx4_ahead(&mut self, to: u64) -> u64 {
         let cycles = self.timing.cx4_cycles(to);
         let Some(chip) = self.cx4.as_deref_mut() else { return 0 };
-        let busy = chip.run_busy(cycles, self.arena.region(Region::Rom));
+        let busy = chip.run_busy(cycles, self.arena.region(Region::Rom), self.cx4_engine.as_deref_mut());
         busy.map_or(0, |last| self.timing.master_of_cx4(last + 1) - 1)
     }
 
@@ -1761,7 +1834,7 @@ impl SysBus {
         self.cx4_sync = match self.cx4.as_deref() {
             Some(chip) if chip.irq_to_come() => {
                 let limit = chip.r.cycles + LOOK_AHEAD;
-                let stop = chip.stop_before(limit, self.arena.region(Region::Rom));
+                let stop = chip.stop_before(limit, self.arena.region(Region::Rom), self.cx4_engine.as_deref_mut());
                 self.timing.master_of_cx4(stop.map_or(limit, |at| at + 1))
             }
             _ => u64::MAX,
@@ -1798,7 +1871,7 @@ impl SysBus {
 }
 
 /// The byte of `rom` at `addr` as the LoROM boards decode it: banks of 32 KiB, A15 not wired.
-fn rom_byte(addr: u32, rom: &[u8]) -> u8 {
+pub fn rom_byte(addr: u32, rom: &[u8]) -> u8 {
     let offset = ((addr >> 16) & 0x7F) << 15 | (addr & 0x7FFF);
     rom.get(mirror(offset as usize, rom.len())).copied().unwrap_or(0)
 }
@@ -2235,8 +2308,8 @@ mod tests {
         poke(&mut chip, &rom, 0x7F4F, 0);
         assert!(chip.irq_to_come());
         let at = chip.r.cycles;
-        assert_eq!(chip.stop_before(at + 2, &rom), None);
-        assert_eq!(chip.stop_before(at + 3, &rom), Some(at + 2));
+        assert_eq!(chip.stop_before(at + 2, &rom, None), None);
+        assert_eq!(chip.stop_before(at + 3, &rom, None), Some(at + 2));
         chip.run_until(at + 2, &rom);
         assert!(!chip.irq_line());
         chip.run_until(at + 3, &rom);
@@ -2259,13 +2332,13 @@ mod tests {
         poke(&mut chip, &rom, 0x7F48, 0);
         let fill = chip.r.cycles;
         let mut loading = chip.clone();
-        assert_eq!(loading.run_busy(fill + 100, &rom), Some(fill - 1), "busy while the cache page loads");
+        assert_eq!(loading.run_busy(fill + 100, &rom, None), Some(fill - 1), "busy while the cache page loads");
         assert_eq!(loading.r.cycles, fill);
         poke(&mut chip, &rom, 0x7F4F, 0);
         let at = chip.r.cycles;
         let mut ahead = chip.clone();
-        assert_eq!(ahead.run_busy(at + 2, &rom), Some(at + 2), "a read at the STOP's cycle runs up to it");
-        assert_eq!(ahead.run_busy(at + 100, &rom), Some(at + 2), "and no further");
+        assert_eq!(ahead.run_busy(at + 2, &rom, None), Some(at + 2), "a read at the STOP's cycle runs up to it");
+        assert_eq!(ahead.run_busy(at + 100, &rom, None), Some(at + 2), "and no further");
         assert_eq!(ahead.r.cycles, at + 3);
         chip.run_until(at + 3, &rom);
         assert!(ahead == chip, "as a read past it leaves the chip");
@@ -2275,7 +2348,7 @@ mod tests {
             poke(&mut chip, &rom, addr, v);
         }
         let at = chip.r.cycles;
-        assert_eq!(chip.run_busy(at + 100, &rom), Some(at + 3));
+        assert_eq!(chip.run_busy(at + 100, &rom, None), Some(at + 3));
         assert_eq!((chip.r.cycles, chip.r.activity), (at + 4, Activity::Idle));
     }
 
@@ -2418,9 +2491,9 @@ mod tests {
             for _ in 0..300 {
                 let most = if rng.below(4) == 0 { 2000 } else { 8 };
                 t += 1 + rng.below(most);
-                assert_eq!(chip.stop_before(t, &rom), stop_before_stepping(&slow, t, &rom), "trial {trial}");
+                assert_eq!(chip.stop_before(t, &rom, None), stop_before_stepping(&slow, t, &rom), "trial {trial}");
                 let (mut ahead, mut slow_ahead) = (chip.clone(), slow.clone());
-                assert_eq!(ahead.run_busy(t, &rom), run_busy_stepping(&mut slow_ahead, t, &rom), "trial {trial}");
+                assert_eq!(ahead.run_busy(t, &rom, None), run_busy_stepping(&mut slow_ahead, t, &rom), "trial {trial}");
                 assert_eq!(ahead.r, slow_ahead.r, "trial {trial}");
                 chip.run_until(t, &rom);
                 instructions += run_stepping(&mut slow, t, &rom);

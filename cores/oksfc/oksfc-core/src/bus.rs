@@ -15,7 +15,7 @@ use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, sdd1_bank_register};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
-use crate::cx4::Cx4;
+use crate::cx4::{Cx4, Cx4Engine};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
@@ -209,6 +209,8 @@ pub struct SysBus {
     pub gsu_engine: Option<Box<dyn GsuEngine>>,
     /// What runs the SA-1's code compiled, if anything; the interpreter otherwise.
     pub sa1_engine: Option<Box<dyn Sa1Engine>>,
+    /// What runs the Cx4's program compiled, if anything; the interpreter otherwise.
+    pub cx4_engine: Option<Box<dyn Cx4Engine>>,
     /// The IRQ line from the cartridge (the SA-1's, the GSU's or the Cx4's), as of its last
     /// catching up.
     pub cart_irq: bool,
@@ -353,6 +355,7 @@ impl SysBus {
             cx4_sync: u64::MAX,
             gsu_engine: None,
             sa1_engine: None,
+            cx4_engine: None,
             gsu_sync: u64::MAX,
             gsu_caught_up: 0,
             gsu_from: 0,
@@ -426,6 +429,7 @@ impl SysBus {
             gsu: _,
             gsu_engine: _,
             sa1_engine: _,
+            cx4_engine: _,
             gsu_sync: _,
             gsu_caught_up: _,
             gsu_from: _,

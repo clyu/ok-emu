@@ -1,6 +1,7 @@
 //! The x86-64 backend: the code cache and the dispatcher that runs compiled blocks between the
 //! interpreter's instructions.
 
+pub mod cx4;
 mod emit;
 pub mod gsu;
 pub mod sa1;
@@ -18,6 +19,7 @@ use oksfc_core::cpu::{Cpu, flags};
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
+use cx4::X64Cx4Jit as Cx4Jit;
 use emit::{
     ALU_DECLINE, ALU_REGISTERS, ALU_SYNC, ALU_WIDE, ALU_WRITE, Emitted, Env, Processor, emit_alu, emit_block,
     emit_globals, emit_pass,
@@ -255,6 +257,8 @@ pub struct X64Jit {
     gsu: Option<Box<GsuJit>>,
     /// The SA-1's, likewise.
     sa1: Option<Box<Sa1Jit>>,
+    /// The Cx4's, likewise.
+    cx4: Option<Box<Cx4Jit>>,
     /// The polling loops of $4212 that did not go on alike whatever hblank flag they read,
     /// with the accumulator they last had then, and the last that did, with what it found
     /// ([`X64Jit::hblank_poll`]).
@@ -304,6 +308,7 @@ impl X64Jit {
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
             gsu: GsuJit::new().ok().map(Box::new),
             sa1: Sa1Jit::new(config.linking).ok().map(Box::new),
+            cx4: Cx4Jit::new().ok().map(Box::new),
             hblank_declined: KeyMap::default(),
             hblank_found: None,
         })
@@ -312,7 +317,8 @@ impl X64Jit {
     pub fn stats(&self) -> JitStats {
         let gsu = self.gsu.as_ref().map(|g| g.stats()).unwrap_or_default();
         let sa1 = self.sa1.as_ref().map(|s| s.stats()).unwrap_or_default();
-        JitStats { fastmem_faults: self.faults.faults(), passed: self.ctx.passed, gsu, sa1, ..self.stats }
+        let cx4 = self.cx4.as_ref().map(|c| c.stats()).unwrap_or_default();
+        JitStats { fastmem_faults: self.faults.faults(), passed: self.ctx.passed, gsu, sa1, cx4, ..self.stats }
     }
 
     /// Drop all compiled code.
@@ -322,6 +328,9 @@ impl X64Jit {
         }
         if let Some(sa1) = &mut self.sa1 {
             sa1.flush();
+        }
+        if let Some(cx4) = &mut self.cx4 {
+            cx4.flush();
         }
         self.blocks.clear();
         self.recent.fill(Recent::default());
@@ -600,7 +609,7 @@ impl X64Jit {
         snes: &mut Snes,
         after: impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        // The GSU's and the SA-1's code run compiled while the frame does.
+        // The GSU's and the SA-1's code and the Cx4's program run compiled while the frame does.
         if snes.bus.gsu.is_some()
             && let Some(gsu) = self.gsu.take()
         {
@@ -611,12 +620,20 @@ impl X64Jit {
         {
             snes.bus.sa1_engine = Some(sa1);
         }
+        if snes.bus.cx4.is_some()
+            && let Some(cx4) = self.cx4.take()
+        {
+            snes.bus.cx4_engine = Some(cx4);
+        }
         let result = self.drive_frame(snes, after);
         if let Some(engine) = snes.bus.gsu_engine.take() {
             self.gsu = GsuJit::from_engine(engine);
         }
         if let Some(engine) = snes.bus.sa1_engine.take() {
             self.sa1 = Sa1Jit::from_engine(engine);
+        }
+        if let Some(engine) = snes.bus.cx4_engine.take() {
+            self.cx4 = Cx4Jit::from_engine(engine);
         }
         result
     }

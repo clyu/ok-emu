@@ -3,7 +3,8 @@
 //! engines produce the same results. [`frontend`] says what is compiled. The Super FX's GSU has
 //! a compiler of its own ([`gsu`]), which the JIT gives the chip as it runs the S-CPU; the
 //! SA-1's 65816 has its own code cache and engine, which compiles its code as the S-CPU's is
-//! ([`oksfc_core::sa1::Sa1Engine`]).
+//! ([`oksfc_core::sa1::Sa1Engine`]); and so has the Cx4, which compiles the program a cache page
+//! at a time ([`oksfc_core::cx4::Cx4Engine`]).
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the
 //! interpreter.
@@ -66,6 +67,35 @@ pub struct JitStats {
     pub gsu: GsuStats,
     /// The SA-1's compiled code.
     pub sa1: Sa1Stats,
+    /// The Cx4's compiled code.
+    pub cx4: Cx4Stats,
+}
+
+/// Counts of the Cx4's compiled code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cx4Stats {
+    /// Cache pages compiled, a program page and the wait states each.
+    pub pages_compiled: u64,
+    pub code_bytes: u64,
+    /// Entries into compiled code.
+    pub runs: u64,
+    /// Runs left to the interpreter at once, a skip or an access to the bus pending.
+    pub declined: u64,
+    pub flushes: u64,
+}
+
+impl std::ops::Sub for Cx4Stats {
+    type Output = Self;
+
+    fn sub(self, o: Self) -> Self {
+        Self {
+            pages_compiled: self.pages_compiled - o.pages_compiled,
+            code_bytes: self.code_bytes - o.code_bytes,
+            runs: self.runs - o.runs,
+            declined: self.declined - o.declined,
+            flushes: self.flushes - o.flushes,
+        }
+    }
 }
 
 /// Counts of the SA-1's compiled code.
@@ -148,6 +178,7 @@ impl std::ops::Sub for JitStats {
             flushes: self.flushes - o.flushes,
             gsu: self.gsu - o.gsu,
             sa1: self.sa1 - o.sa1,
+            cx4: self.cx4 - o.cx4,
         }
     }
 }
@@ -194,6 +225,20 @@ pub fn gsu_engine() -> Option<Box<dyn oksfc_core::gsu::GsuEngine>> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         x64::gsu::X64GsuJit::new().ok().map(|j| Box::new(j) as Box<dyn oksfc_core::gsu::GsuEngine>)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// The Cx4's compiler, to give [`oksfc_core::cx4::Cx4::run_compiled`]; `None` on platforms
+/// without a backend, or if its code memory could not be had. [`Jit`] has one of its own, which
+/// it gives the bus while it runs a frame.
+pub fn cx4_engine() -> Option<Box<dyn oksfc_core::cx4::Cx4Engine>> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        x64::cx4::X64Cx4Jit::new().ok().map(|j| Box::new(j) as Box<dyn oksfc_core::cx4::Cx4Engine>)
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {
