@@ -10,13 +10,14 @@
 //! there, loading it into a cache page if neither holds it, and so do the far jumps and calls of
 //! the program, and its returns. The chip is busy ($7F5E bit 6) until the program stops.
 //!
-//! Every instruction takes a cycle of the chip's 20 MHz clock, a jump or call that is taken
-//! and a return 3, and one skipped by a skip a cycle; loading a cache page, its DMA and its
-//! reads of the cartridge's ROM take a cycle a byte and the wait states of $7F50 more. The chip
-//! runs behind the S-CPU and catches up with it as the S-CPU reaches it ([`Cx4::run_until`]):
-//! nothing else sees it but its IRQ, as it stops. While the S-CPU waits for it in a polling
-//! loop of its busy flag, which the JIT goes past, it runs ahead as far as that loop goes on
-//! ([`SysBus::cx4_ahead`]).
+//! Every instruction takes a cycle of the chip's 20 MHz clock, a jump or call that is taken and a
+//! return 3, and one skipped by a skip a cycle; loading a cache page, its DMA and its reads of the
+//! cartridge's ROM take a cycle a byte and the wait states of $7F50 more. The chip runs behind the
+//! S-CPU and catches up with it as the S-CPU reaches it ([`Cx4::run_until`]): nothing else sees it
+//! but its IRQ, as it stops. The words of a cache page are decoded as it loads, for the loop that
+//! runs the program to find what each instruction does and its operand without taking its bits
+//! apart ([`Cx4::run_program`]). While the S-CPU waits for it in a polling loop of its busy flag,
+//! which the JIT goes past, it runs ahead as far as that loop goes on ([`SysBus::cx4_ahead`]).
 //!
 //! References: fullsnes ("SNES Cart Capcom CX4", its I/O ports, opcodes and data ROM's
 //! formulas); Overload's documentation of the HG51B169 (users.tpg.com.au/advlink/dsp/cx4.html,
@@ -67,6 +68,11 @@ const STACK: usize = 8;
 const P_MASK: u16 = 0x7FFF;
 /// The left shifts of A that the ALU's operations take (bits 8-9 of the instruction).
 const SHIFTS: [u32; 4] = [0, 1, 8, 16];
+/// The values of registers $50-$5F, which hold constants.
+const CONSTANTS: [u32; 16] = [
+    0x00_0000, 0xFF_FFFF, 0x00_FF00, 0xFF_0000, 0x00_FFFF, 0xFF_FF00, 0x80_0000, 0x7F_FFFF, 0x00_8000, 0x00_7FFF,
+    0xFF_7FFF, 0xFF_FF7F, 0x01_0000, 0xFE_FFFF, 0x00_0100, 0x00_FEFF,
+];
 
 /// The data ROM: tables of 1/x, √x, sine, arcsine, tangent and cosine, as fullsnes gives their
 /// formulas, rounded down: 800000h/N for N = 0-255 (FFFFFFh for 0), 100000h·√N for N = 0-255,
@@ -109,6 +115,36 @@ pub struct Flags {
     pub n: bool,
     /// V: an addition or subtraction overflowed, as signed numbers.
     pub v: bool,
+}
+
+impl Flags {
+    /// Set N and Z for `v`.
+    #[inline(always)]
+    fn nz(&mut self, v: u32) {
+        self.n = v & 0x80_0000 != 0;
+        self.z = v & MASK == 0;
+    }
+
+    /// `x + y`, setting the flags.
+    #[inline(always)]
+    fn add(&mut self, x: u32, y: u32) -> u32 {
+        let sum = x + y;
+        let r = sum & MASK;
+        self.nz(r);
+        self.c = sum > MASK;
+        self.v = !(x ^ y) & (x ^ r) & 0x80_0000 != 0;
+        r
+    }
+
+    /// `x - y`, setting the flags: C without a borrow.
+    #[inline(always)]
+    fn sub(&mut self, x: u32, y: u32) -> u32 {
+        let r = x.wrapping_sub(y) & MASK;
+        self.nz(r);
+        self.c = x >= y;
+        self.v = (x ^ y) & (x ^ r) & 0x80_0000 != 0;
+        r
+    }
 }
 
 /// What the chip does.
@@ -264,11 +300,427 @@ pub mod status {
     pub const SUSPENDED: u8 = 0x01;
 }
 
+/// Slots of the file of registers that the program runs with ([`File`]), by which the decoded
+/// instructions name their operands and the registers that they write ([`Insn`]): R0-R15 in
+/// 0-15, then these.
+mod slot {
+    pub const MACH: u8 = 16;
+    pub const MACL: u8 = 17;
+    pub const MBR: u8 = 18;
+    pub const ROMB: u8 = 19;
+    pub const RAMB: u8 = 20;
+    pub const MAR: u8 = 21;
+    pub const DPR: u8 = 22;
+    pub const P: u8 = 23;
+    /// Always 0: the slot of an operand that is an immediate or a constant.
+    pub const ZERO: u8 = 24;
+
+    /// The bits that the register in slot `s` has.
+    pub fn bits(s: u8) -> u32 {
+        match s {
+            MBR => 0xFF,
+            DPR => 0xFFF,
+            P => u32::from(super::P_MASK),
+            ZERO.. => 0,
+            _ => super::MASK,
+        }
+    }
+}
+
+/// Slots of the file: a power of two, which indexes it without a bounds check.
+const FILE: usize = 32;
+
+/// What a decoded instruction does ([`Insn`]), as [`Cx4::execute`] does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Nothing but take its cycle.
+    Nop,
+    /// One left to [`Cx4::step`]: a far jump or call, a stop, a write of PC or an operand of A
+    /// or PC.
+    Step,
+    /// Jump to `imm` in the page that runs: always, or if Z, C, N or V.
+    Jump,
+    JumpZ,
+    JumpC,
+    JumpN,
+    JumpV,
+    /// Call `imm` in the page that runs, if condition `slot` holds (bits 10-12 of the
+    /// instruction: 2 always, 3-6 Z, C, N, V).
+    Call,
+    /// Return, to the page that runs; to another one by [`Cx4::step`].
+    Return,
+    /// Skip the next instruction if V, C, Z or N is `imm`.
+    SkipV,
+    SkipC,
+    SkipZ,
+    SkipN,
+    /// Wait for the access to the cartridge's bus under way.
+    Wait,
+    /// The next address on the cartridge's bus.
+    IncMar,
+    /// Compare A shifted with the operand: the operand less it, it less the operand.
+    CmpFrom,
+    Cmp,
+    /// Sign-extend A's low 8 or 16 bits.
+    Sext8,
+    Sext16,
+    /// A, MBR, MAR or P = the operand.
+    MovA,
+    MovMbr,
+    MovMar,
+    MovP,
+    /// MBR from ROM or the RAM that no board has, at MAR, by register $2E or $2F.
+    ReadRom,
+    ReadRam,
+    /// The byte of RAMB at bit `shift` from RAM at A, or at DPR plus `imm`.
+    LdRambA,
+    LdRambDpr,
+    /// ROMB from the data ROM at A, or at `imm`.
+    LdRomA,
+    LdRom,
+    /// P's low or high byte from the operand.
+    SetPLo,
+    SetPHi,
+    /// A = A shifted plus the operand, the operand less it, it less the operand.
+    Add,
+    SubFrom,
+    Sub,
+    /// MACH:MACL = A × the operand, as signed numbers.
+    Mul,
+    /// A = A shifted XNOR, XOR, AND, OR the operand.
+    Xnor,
+    Xor,
+    And,
+    Or,
+    /// A shifted by the operand's low 5 bits.
+    Shr,
+    Sar,
+    Ror,
+    Shl,
+    /// Register `slot` = A or MBR, the bits `imm` of it.
+    Store,
+    StoreMbr,
+    /// MBR to the RAM that no board has, by register $2F.
+    WriteRam,
+    /// RAM at A, or at DPR plus `imm`, from the byte of RAMB at bit `shift`.
+    StRamA,
+    StRamDpr,
+    /// Swap A and register `slot`.
+    Swap,
+    /// A, DPR, P and RAMB = 0.
+    Clear,
+}
+
+/// An instruction of a cache page decoded as the page loads, which [`Cx4::run_program`] runs
+/// without taking its bits apart again. Its operand is the register in slot `slot` of the file
+/// ([`slot`]) ORed with `imm`: for an immediate or a constant, the slot that holds 0 and the
+/// value. `shift` is the left shift of A that the ALU's operations take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Insn {
+    kind: Kind,
+    slot: u8,
+    shift: u8,
+    imm: u32,
+}
+
+/// Where an instruction finds register `n` (7 bits) ([`Cx4::reg`]): a slot of the file and a
+/// value ORed with it. `None` for A and PC, which the file does not hold.
+fn source(n: u8) -> Option<(u8, u32)> {
+    Some(match n & 0x7F {
+        0x00 | 0x20 => return None,
+        0x01 => (slot::MACH, 0),
+        0x02 => (slot::MACL, 0),
+        0x03 => (slot::MBR, 0),
+        0x08 => (slot::ROMB, 0),
+        0x0C => (slot::RAMB, 0),
+        0x13 => (slot::MAR, 0),
+        0x1C => (slot::DPR, 0),
+        0x28 => (slot::P, 0),
+        n @ 0x50..=0x5F => (slot::ZERO, CONSTANTS[usize::from(n & 0xF)]),
+        n @ 0x60..=0x7F => (n & 0xF, 0),
+        _ => (slot::ZERO, 0),
+    })
+}
+
+/// What a write of register `n` (7 bits) reaches ([`Cx4::set_reg`]).
+enum Target {
+    A,
+    Pc,
+    /// A slot of the file, which keeps the register's bits ([`slot::bits`]).
+    Slot(u8),
+    None,
+}
+
+fn target(n: u8) -> Target {
+    match n & 0x7F {
+        0x00 => Target::A,
+        0x03 => Target::Slot(slot::MBR),
+        0x0C => Target::Slot(slot::RAMB),
+        0x13 => Target::Slot(slot::MAR),
+        0x1C => Target::Slot(slot::DPR),
+        0x20 => Target::Pc,
+        0x28 => Target::Slot(slot::P),
+        n @ 0x60..=0x7F => Target::Slot(n & 0xF),
+        _ => Target::None,
+    }
+}
+
+impl Insn {
+    const STEP: Self = Self::of(Kind::Step);
+    const NOP: Self = Self::of(Kind::Nop);
+
+    const fn of(kind: Kind) -> Self {
+        Self { kind, slot: slot::ZERO, shift: 0, imm: 0 }
+    }
+
+    /// Decode instruction `op`, as [`Cx4::execute`] takes it apart.
+    fn decode(op: u16) -> Self {
+        let sub = (op >> 8) & 3;
+        let imm = u32::from(op as u8);
+        let shift = SHIFTS[usize::from(sub)] as u8;
+        // The operand of the instructions with a register or an immediate (bit 10).
+        let operand = if op & 0x400 != 0 { Some((slot::ZERO, imm)) } else { source(op as u8) };
+        let with = |kind, operand: Option<(u8, u32)>| match operand {
+            Some((slot, imm)) => Self { kind, slot, shift, imm },
+            None => Self::STEP,
+        };
+        let with_imm = |kind, imm| Self { imm, ..Self::of(kind) };
+        match op >> 10 {
+            0x02..=0x06 | 0x0A..=0x0E if op & 0x200 == 0 => {
+                let cond = (op >> 10) & 7;
+                if op & 0x2000 != 0 {
+                    Self { slot: cond as u8, ..with_imm(Kind::Call, imm) }
+                } else {
+                    with_imm(
+                        [Kind::Jump, Kind::JumpZ, Kind::JumpC, Kind::JumpN, Kind::JumpV][usize::from(cond - 2)],
+                        imm,
+                    )
+                }
+            }
+            0x07 => Self::of(Kind::Wait),
+            0x09 => with_imm([Kind::SkipV, Kind::SkipC, Kind::SkipZ, Kind::SkipN][usize::from(sub)], u32::from(op & 1)),
+            0x0F => Self::of(Kind::Return),
+            0x10 => Self::of(Kind::IncMar),
+            0x12 | 0x13 => with(Kind::CmpFrom, operand),
+            0x14 | 0x15 => with(Kind::Cmp, operand),
+            0x16 => match sub {
+                1 => Self::of(Kind::Sext8),
+                2 => Self::of(Kind::Sext16),
+                _ => Self::NOP,
+            },
+            0x18 | 0x19 => {
+                let gpr = if op & 0x400 != 0 { (slot::ZERO, imm) } else { ((op & 0xF) as u8, 0) };
+                match sub {
+                    // A = A.
+                    0 if op & 0x47F == 0 => Self::NOP,
+                    0 => with(Kind::MovA, operand),
+                    1 if op & 0x47E == 0x2E => Self::of(if op & 1 == 0 { Kind::ReadRom } else { Kind::ReadRam }),
+                    1 => with(Kind::MovMbr, operand),
+                    2 => with(Kind::MovMar, Some(gpr)),
+                    _ => with(Kind::MovP, Some(gpr)),
+                }
+            }
+            0x1A | 0x1B if sub < 3 => {
+                let shift = 8 * sub as u8;
+                if op >> 10 == 0x1A {
+                    Self { shift, ..Self::of(Kind::LdRambA) }
+                } else {
+                    Self { shift, ..with_imm(Kind::LdRambDpr, imm) }
+                }
+            }
+            0x1C => Self::of(Kind::LdRomA),
+            0x1D => with_imm(Kind::LdRom, u32::from(op & 0x3FF)),
+            0x1E | 0x1F => with(if sub & 1 == 0 { Kind::SetPLo } else { Kind::SetPHi }, operand),
+            0x20 | 0x21 => with(Kind::Add, operand),
+            0x22 | 0x23 => with(Kind::SubFrom, operand),
+            0x24 | 0x25 => with(Kind::Sub, operand),
+            0x26 | 0x27 => with(Kind::Mul, operand),
+            0x28..=0x2F => with([Kind::Xnor, Kind::Xor, Kind::And, Kind::Or][usize::from((op >> 11) & 3)], operand),
+            0x30..=0x37 => {
+                let count = if op & 0x400 != 0 { Some((slot::ZERO, u32::from(op & 0x1F))) } else { source(op as u8) };
+                with([Kind::Shr, Kind::Sar, Kind::Ror, Kind::Shl][usize::from((op >> 11) & 3)], count)
+            }
+            0x38 => match (sub, target(op as u8)) {
+                (1, _) if op & 0x7F == 0x2F => Self::of(Kind::WriteRam),
+                (0 | 1, Target::Pc) => Self::STEP,
+                (0, Target::Slot(slot)) => Self { slot, ..with_imm(Kind::Store, slot::bits(slot)) },
+                (1, Target::Slot(slot)) => Self { slot, ..with_imm(Kind::StoreMbr, slot::bits(slot)) },
+                // A = MBR.
+                (1, Target::A) => Self { slot: slot::MBR, ..Self::of(Kind::MovA) },
+                _ => Self::NOP,
+            },
+            0x3A | 0x3B if sub < 3 => {
+                let shift = 8 * sub as u8;
+                if op >> 10 == 0x3A {
+                    Self { shift, ..Self::of(Kind::StRamA) }
+                } else {
+                    Self { shift, ..with_imm(Kind::StRamDpr, imm) }
+                }
+            }
+            0x3C => Self { slot: (op & 0xF) as u8, ..Self::of(Kind::Swap) },
+            0x3E => Self::of(Kind::Clear),
+            // The stop, and the far jumps and calls.
+            0x3F | 0x02..=0x06 | 0x0A..=0x0E => Self::STEP,
+            _ => Self::NOP,
+        }
+    }
+}
+
+/// The instructions of the cache pages' words `cache`, decoded.
+fn decode_all(cache: &[u16; 2 * PAGE_WORDS]) -> Box<[Insn; 2 * PAGE_WORDS]> {
+    Box::new(std::array::from_fn(|i| Insn::decode(cache[i])))
+}
+
+/// The registers that the instructions read by their address, kept in a local while the program
+/// runs ([`Cx4::run_program`]) and in [`Regs`] otherwise, by slot ([`slot`]).
+struct File([u32; FILE]);
+
+impl File {
+    #[inline(always)]
+    fn get(&self, s: u8) -> u32 {
+        self.0[usize::from(s) % FILE]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, s: u8, v: u32) {
+        self.0[usize::from(s) % FILE] = v;
+    }
+
+    /// The operand of instruction `i`.
+    #[inline(always)]
+    fn operand(&self, i: Insn) -> u32 {
+        self.get(i.slot) | i.imm
+    }
+
+    /// How far a shift of instruction `i` shifts A: the operand's low 5 bits, or 0 if they
+    /// count more than 24.
+    #[inline(always)]
+    fn count(&self, i: Insn) -> u32 {
+        let count = self.operand(i) & 0x1F;
+        if count > 24 { 0 } else { count }
+    }
+}
+
+/// The rest of the state that the instructions use, kept in locals while the program runs, apart
+/// from the file, which they index ([`File`]): A, the flags, where the program is and the access
+/// to the cartridge's bus under way.
+struct Hot {
+    a: u32,
+    flags: Flags,
+    /// The cache page that runs, and the next instruction's address in it: 256 once the
+    /// instruction at 255 has run, until the program goes on in cache page 1 or stops.
+    page: usize,
+    pc: usize,
+    cycles: u64,
+    skip: bool,
+    /// The cycle at which the access to the cartridge's bus under way ends (`u64::MAX` if
+    /// none is), and the byte that it brings to MBR then.
+    bus_at: u64,
+    bus_value: Option<u8>,
+}
+
+impl Hot {
+    /// The state that `r` holds, and its file.
+    #[inline(always)]
+    fn load(r: &Regs) -> (Self, File) {
+        let mut file = [0; FILE];
+        file[..16].copy_from_slice(&r.gpr);
+        for (s, v) in [
+            (slot::MACH, r.mach),
+            (slot::MACL, r.macl),
+            (slot::MBR, u32::from(r.mbr)),
+            (slot::ROMB, r.romb),
+            (slot::RAMB, r.ramb),
+            (slot::MAR, r.mar),
+            (slot::DPR, u32::from(r.dpr)),
+            (slot::P, u32::from(r.p)),
+        ] {
+            file[usize::from(s)] = v;
+        }
+        let hot = Self {
+            a: r.a,
+            flags: r.flags,
+            page: usize::from(r.cache_page),
+            pc: usize::from(r.pc),
+            cycles: r.cycles,
+            skip: r.skip,
+            bus_at: r.bus.map_or(u64::MAX, |b| b.ready_at),
+            bus_value: r.bus.and_then(|b| b.value),
+        };
+        (hot, File(file))
+    }
+
+    /// Put the state, with its file, back in `r`.
+    #[inline(always)]
+    fn store(&self, file: &File, r: &mut Regs) {
+        debug_assert!(
+            (0..FILE).all(|s| file.0[s] & !slot::bits(s as u8) == 0) && self.a & !MASK == 0,
+            "a register holds bits that it does not have"
+        );
+        r.gpr.copy_from_slice(&file.0[..16]);
+        r.mach = file.get(slot::MACH);
+        r.macl = file.get(slot::MACL);
+        r.mbr = file.get(slot::MBR) as u8;
+        r.romb = file.get(slot::ROMB);
+        r.ramb = file.get(slot::RAMB);
+        r.mar = file.get(slot::MAR);
+        r.dpr = file.get(slot::DPR) as u16;
+        r.p = file.get(slot::P) as u16;
+        r.a = self.a;
+        r.flags = self.flags;
+        r.cache_page = self.page as u8;
+        r.pc = self.pc as u8;
+        r.cycles = self.cycles;
+        r.skip = self.skip;
+        r.bus = (self.bus_at != u64::MAX).then_some(BusAccess { ready_at: self.bus_at, value: self.bus_value });
+    }
+
+    /// A shifted as instruction `i` takes it.
+    #[inline(always)]
+    fn shifted(&self, i: Insn) -> u32 {
+        (self.a << i.shift) & MASK
+    }
+
+    /// Whether the condition of a call, bits 10-12 of the instruction, holds.
+    #[inline(always)]
+    fn holds(&self, cond: u8) -> bool {
+        match cond {
+            2 => true,
+            3 => self.flags.z,
+            4 => self.flags.c,
+            5 => self.flags.n,
+            _ => self.flags.v,
+        }
+    }
+
+    /// A jump of instruction `i`, if `taken`: its cycles.
+    #[inline(always)]
+    fn jump_if(&mut self, taken: bool, i: Insn) -> u64 {
+        if taken {
+            self.pc = i.imm as usize;
+            3
+        } else {
+            1
+        }
+    }
+
+    /// A = `v`, setting N and Z.
+    #[inline(always)]
+    fn set_a_nz(&mut self, v: u32) {
+        self.a = v & MASK;
+        self.flags.nz(self.a);
+    }
+}
+
 /// The chip with its data ROM.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cx4 {
+    /// Its state. The words of its cache pages change only as it loads them or with
+    /// [`Cx4::restore`], which decode them too.
     pub r: Regs,
     data_rom: &'static [u32; DATA_ROM_WORDS],
+    /// The instructions of the cache pages, decoded.
+    decoded: Box<[Insn; 2 * PAGE_WORDS]>,
 }
 
 impl fmt::Debug for Cx4 {
@@ -297,7 +749,14 @@ impl Cx4 {
     /// The chip at power-on, its RAM and cache clear.
     pub fn new() -> Self {
         let r = Regs::at_reset(0, Box::new([0; RAM_SIZE]), Box::new([0; 2 * PAGE_WORDS]));
-        Self { r, data_rom: LazyLock::force(&DATA_ROM) }
+        let decoded = decode_all(&r.cache);
+        Self { r, data_rom: LazyLock::force(&DATA_ROM), decoded }
+    }
+
+    /// Take state `r`, from a save state.
+    pub fn restore(&mut self, r: Regs) {
+        self.decoded = decode_all(&r.cache);
+        self.r = r;
     }
 
     /// The reset input: the chip stops, and its registers and ports take their values at reset
@@ -333,9 +792,7 @@ impl Cx4 {
                 Activity::Dma { .. } => self.dma_byte(rom),
                 // Nothing but the S-CPU suspends the chip: the program runs on.
                 Activity::Running => {
-                    while self.r.cycles < cycles && self.r.activity == Activity::Running {
-                        self.step(rom);
-                    }
+                    self.run_program(cycles, rom);
                 }
             }
         }
@@ -347,14 +804,13 @@ impl Cx4 {
     pub fn stop_before(&self, limit: u64, rom: &[u8]) -> Option<u64> {
         let mut chip = self.clone();
         while chip.r.cycles < limit && chip.r.activity == Activity::Running {
-            let at = chip.r.cycles;
-            if at < chip.r.suspend_until {
+            if chip.r.cycles < chip.r.suspend_until {
                 chip.r.cycles = limit.min(chip.r.suspend_until);
                 continue;
             }
-            chip.step(rom);
+            let last = chip.run_program(limit, rom);
             if chip.r.activity != Activity::Running {
-                return Some(at);
+                return last;
             }
         }
         None
@@ -372,13 +828,13 @@ impl Cx4 {
                 self.r.cycles = cycles.min(self.r.suspend_until);
                 continue;
             }
-            if let Activity::Dma { .. } = self.r.activity {
-                last = Some(self.r.cycles);
-                self.dma_byte(rom);
-            }
-            while self.r.cycles < cycles && self.r.activity == Activity::Running {
-                last = Some(self.r.cycles);
-                self.step(rom);
+            match self.r.activity {
+                Activity::Dma { .. } => {
+                    last = Some(self.r.cycles);
+                    self.dma_byte(rom);
+                }
+                Activity::Running => last = self.run_program(cycles, rom).or(last),
+                Activity::Idle => {}
             }
         }
         let busy = if self.r.activity == Activity::Idle { last } else { Some(self.r.cycles) };
@@ -576,6 +1032,7 @@ impl Cx4 {
             let at = start + 2 * i;
             let word = u16::from_le_bytes([self.bus_read(at & MASK, rom), self.bus_read((at + 1) & MASK, rom)]);
             self.r.cache[cache * PAGE_WORDS + i as usize] = word;
+            self.decoded[cache * PAGE_WORDS + i as usize] = Insn::decode(word);
         }
         self.r.tags[cache] = Some(page);
         (2 * PAGE_WORDS) as u64 * (1 + self.wait_states(start & MASK))
@@ -653,22 +1110,7 @@ impl Cx4 {
             // The address after the instruction's.
             0x20 => u32::from(r.pc),
             0x28 => u32::from(r.p),
-            0x50 => 0x00_0000,
-            0x51 => 0xFF_FFFF,
-            0x52 => 0x00_FF00,
-            0x53 => 0xFF_0000,
-            0x54 => 0x00_FFFF,
-            0x55 => 0xFF_FF00,
-            0x56 => 0x80_0000,
-            0x57 => 0x7F_FFFF,
-            0x58 => 0x00_8000,
-            0x59 => 0x00_7FFF,
-            0x5A => 0xFF_7FFF,
-            0x5B => 0xFF_FF7F,
-            0x5C => 0x01_0000,
-            0x5D => 0xFE_FFFF,
-            0x5E => 0x00_0100,
-            0x5F => 0x00_FEFF,
+            n @ 0x50..=0x5F => CONSTANTS[usize::from(n & 0xF)],
             n @ 0x60..=0x7F => r.gpr[usize::from(n & 0xF)],
             _ => 0,
         }
@@ -696,29 +1138,298 @@ impl Cx4 {
         false
     }
 
-    /// Set N and Z for `v`.
-    fn nz(&mut self, v: u32) {
-        self.r.flags.n = v & 0x80_0000 != 0;
-        self.r.flags.z = v & MASK == 0;
+    /// Run the program, as [`Cx4::step`] runs it an instruction at a time, until the chip's
+    /// clock reaches `limit` or the program stops: the cycle at which the last instruction that
+    /// ran started, if one did. The chip runs the program and is not suspended.
+    #[inline(never)]
+    fn run_program(&mut self, limit: u64, rom: &[u8]) -> Option<u64> {
+        let (mut h, mut file) = Hot::load(&self.r);
+        let mut last = None;
+        // The cycle from which there is more to do than run the next instruction: where the
+        // program stops running for now, where the access to the bus under way ends, or at once
+        // if the next instruction is skipped.
+        let event_of = |h: &Hot| if h.skip { 0 } else { limit.min(h.bus_at) };
+        let mut event = event_of(&h);
+        // Have `step` run the instruction just fetched, from where it starts.
+        macro_rules! step {
+            () => {{
+                h.pc -= 1;
+                h.store(&file, &mut self.r);
+                self.step_alone(rom);
+                (h, file) = Hot::load(&self.r);
+                if self.r.activity != Activity::Running {
+                    return last;
+                }
+                event = event_of(&h);
+                continue;
+            }};
+        }
+        loop {
+            let at = h.cycles;
+            let mut i = self.decoded[(h.page * PAGE_WORDS + h.pc) % (2 * PAGE_WORDS)];
+            if at >= event {
+                if at >= limit {
+                    break;
+                }
+                if at >= h.bus_at {
+                    if let Some(v) = h.bus_value {
+                        file.set(slot::MBR, u32::from(v));
+                    }
+                    h.bus_at = u64::MAX;
+                }
+                if std::mem::take(&mut h.skip) {
+                    i = Insn::NOP;
+                }
+                event = event_of(&h);
+            }
+            last = Some(at);
+            h.pc += 1;
+            let cycles = match i.kind {
+                Kind::Nop => 1,
+                Kind::Step => step!(),
+                Kind::Jump => h.jump_if(true, i),
+                Kind::JumpZ => h.jump_if(h.flags.z, i),
+                Kind::JumpC => h.jump_if(h.flags.c, i),
+                Kind::JumpN => h.jump_if(h.flags.n, i),
+                Kind::JumpV => h.jump_if(h.flags.v, i),
+                Kind::Call => {
+                    let taken = h.holds(i.slot);
+                    if taken {
+                        // The return address ([`Cx4::push`]).
+                        let page = self.r.tags[h.page % 2].unwrap_or(0);
+                        self.r.stack[usize::from(self.r.sp) % STACK] = u32::from(page) << 8 | (h.pc as u32 & 0xFF);
+                        self.r.sp = (self.r.sp + 1) % STACK as u8;
+                    }
+                    h.jump_if(taken, i)
+                }
+                Kind::Return => {
+                    let sp = self.r.sp.wrapping_sub(1) % STACK as u8;
+                    let to = self.r.stack[usize::from(sp)];
+                    if (to >> 8) as u16 & P_MASK != self.r.tags[h.page % 2].unwrap_or(0) {
+                        step!()
+                    }
+                    self.r.sp = sp;
+                    h.pc = (to & 0xFF) as usize;
+                    3
+                }
+                Kind::SkipV => {
+                    h.skip = h.flags.v == (i.imm != 0);
+                    event = if h.skip { 0 } else { event };
+                    1
+                }
+                Kind::SkipC => {
+                    h.skip = h.flags.c == (i.imm != 0);
+                    event = if h.skip { 0 } else { event };
+                    1
+                }
+                Kind::SkipZ => {
+                    h.skip = h.flags.z == (i.imm != 0);
+                    event = if h.skip { 0 } else { event };
+                    1
+                }
+                Kind::SkipN => {
+                    h.skip = h.flags.n == (i.imm != 0);
+                    event = if h.skip { 0 } else { event };
+                    1
+                }
+                Kind::Wait => {
+                    if h.bus_at == u64::MAX {
+                        1
+                    } else {
+                        if let Some(v) = h.bus_value {
+                            file.set(slot::MBR, u32::from(v));
+                        }
+                        std::mem::replace(&mut h.bus_at, u64::MAX) - at
+                    }
+                }
+                Kind::IncMar => {
+                    file.set(slot::MAR, (file.get(slot::MAR) + 1) & MASK);
+                    1
+                }
+                Kind::CmpFrom => {
+                    let (x, y) = (file.operand(i), h.shifted(i));
+                    h.flags.sub(x, y);
+                    1
+                }
+                Kind::Cmp => {
+                    let (x, y) = (h.shifted(i), file.operand(i));
+                    h.flags.sub(x, y);
+                    1
+                }
+                Kind::Sext8 => {
+                    h.set_a_nz(h.a as u8 as i8 as u32);
+                    1
+                }
+                Kind::Sext16 => {
+                    h.set_a_nz(h.a as u16 as i16 as u32);
+                    1
+                }
+                Kind::MovA => {
+                    h.a = file.operand(i);
+                    1
+                }
+                Kind::MovMbr => {
+                    file.set(slot::MBR, file.operand(i) & 0xFF);
+                    1
+                }
+                Kind::MovMar => {
+                    file.set(slot::MAR, file.operand(i));
+                    1
+                }
+                Kind::MovP => {
+                    file.set(slot::P, file.operand(i) & u32::from(P_MASK));
+                    1
+                }
+                Kind::ReadRom => {
+                    h.bus_at = at + 1 + u64::from((self.r.wait >> 4).max(1));
+                    h.bus_value = Some(rom_byte(file.get(slot::MAR), rom));
+                    event = event.min(h.bus_at);
+                    1
+                }
+                Kind::ReadRam => {
+                    h.bus_at = at + 1 + u64::from((self.r.wait & 7).max(1));
+                    h.bus_value = Some(0);
+                    event = event.min(h.bus_at);
+                    1
+                }
+                Kind::WriteRam => {
+                    h.bus_at = at + 1 + u64::from((self.r.wait & 7).max(1));
+                    h.bus_value = None;
+                    event = event.min(h.bus_at);
+                    1
+                }
+                Kind::LdRambA | Kind::LdRambDpr => {
+                    let addr =
+                        if i.kind == Kind::LdRambA { h.a as u16 } else { file.get(slot::DPR) as u16 + i.imm as u16 };
+                    let v = u32::from(self.ram_byte(addr));
+                    file.set(slot::RAMB, (file.get(slot::RAMB) & !(0xFF << i.shift)) | v << i.shift);
+                    1
+                }
+                Kind::LdRomA => {
+                    file.set(slot::ROMB, self.data_rom[(h.a & 0x3FF) as usize]);
+                    1
+                }
+                Kind::LdRom => {
+                    file.set(slot::ROMB, self.data_rom[(i.imm & 0x3FF) as usize]);
+                    1
+                }
+                Kind::SetPLo => {
+                    file.set(slot::P, (file.get(slot::P) & 0x7F00) | (file.operand(i) & 0xFF));
+                    1
+                }
+                Kind::SetPHi => {
+                    file.set(slot::P, (file.get(slot::P) & 0x00FF) | (file.operand(i) & 0x7F) << 8);
+                    1
+                }
+                Kind::Add => {
+                    let (x, y) = (h.shifted(i), file.operand(i));
+                    h.a = h.flags.add(x, y);
+                    1
+                }
+                Kind::SubFrom => {
+                    let (x, y) = (file.operand(i), h.shifted(i));
+                    h.a = h.flags.sub(x, y);
+                    1
+                }
+                Kind::Sub => {
+                    let (x, y) = (h.shifted(i), file.operand(i));
+                    h.a = h.flags.sub(x, y);
+                    1
+                }
+                Kind::Mul => {
+                    let product = signed(h.a) * signed(file.operand(i));
+                    file.set(slot::MACH, (product >> 24) as u32 & MASK);
+                    file.set(slot::MACL, product as u32 & MASK);
+                    1
+                }
+                Kind::Xnor => {
+                    h.set_a_nz(!(h.shifted(i) ^ file.operand(i)));
+                    1
+                }
+                Kind::Xor => {
+                    h.set_a_nz(h.shifted(i) ^ file.operand(i));
+                    1
+                }
+                Kind::And => {
+                    h.set_a_nz(h.shifted(i) & file.operand(i));
+                    1
+                }
+                Kind::Or => {
+                    h.set_a_nz(h.shifted(i) | file.operand(i));
+                    1
+                }
+                Kind::Shr => {
+                    h.set_a_nz(h.a >> file.count(i));
+                    1
+                }
+                Kind::Sar => {
+                    h.set_a_nz((signed(h.a) >> file.count(i)) as u32);
+                    1
+                }
+                Kind::Ror => {
+                    let count = file.count(i);
+                    h.set_a_nz(h.a >> count | h.a.checked_shl(24 - count).unwrap_or(0));
+                    1
+                }
+                Kind::Shl => {
+                    h.set_a_nz(h.a << file.count(i));
+                    1
+                }
+                Kind::Store => {
+                    file.set(i.slot, h.a & i.imm);
+                    1
+                }
+                Kind::StoreMbr => {
+                    file.set(i.slot, file.get(slot::MBR) & i.imm);
+                    1
+                }
+                Kind::StRamA | Kind::StRamDpr => {
+                    let addr =
+                        if i.kind == Kind::StRamA { h.a as u16 } else { file.get(slot::DPR) as u16 + i.imm as u16 };
+                    self.set_ram_byte(addr, (file.get(slot::RAMB) >> i.shift) as u8);
+                    1
+                }
+                Kind::Swap => {
+                    let v = file.get(i.slot);
+                    file.set(i.slot, h.a);
+                    h.a = v;
+                    1
+                }
+                Kind::Clear => {
+                    h.a = 0;
+                    file.set(slot::DPR, 0);
+                    file.set(slot::P, 0);
+                    file.set(slot::RAMB, 0);
+                    1
+                }
+            };
+            h.cycles = at + cycles;
+            if h.pc == PAGE_WORDS {
+                // Past the end of the cache page: on in cache page 1, or the program stops.
+                if h.page == 0 {
+                    let p = file.get(slot::P) as u16;
+                    if self.r.tags[1] != Some(p) && self.r.lock & 2 == 0 {
+                        h.cycles += self.load_page(1, p, rom);
+                        self.r.fill_until = h.cycles;
+                    }
+                    (h.page, h.pc) = (1, 0);
+                } else {
+                    h.pc = 0;
+                    h.store(&file, &mut self.r);
+                    self.stop();
+                    return last;
+                }
+            }
+        }
+        h.store(&file, &mut self.r);
+        last
     }
 
-    /// `x + y`, setting the flags.
-    fn add(&mut self, x: u32, y: u32) -> u32 {
-        let sum = x + y;
-        let r = sum & MASK;
-        self.nz(r);
-        self.r.flags.c = sum > MASK;
-        self.r.flags.v = !(x ^ y) & (x ^ r) & 0x80_0000 != 0;
-        r
-    }
-
-    /// `x - y`, setting the flags: C without a borrow.
-    fn sub(&mut self, x: u32, y: u32) -> u32 {
-        let r = x.wrapping_sub(y) & MASK;
-        self.nz(r);
-        self.r.flags.c = x >= y;
-        self.r.flags.v = (x ^ y) & (x ^ r) & 0x80_0000 != 0;
-        r
+    /// Run the instruction at PC alone ([`Cx4::step`]), for [`Cx4::run_program`].
+    #[cold]
+    #[inline(never)]
+    fn step_alone(&mut self, rom: &[u8]) {
+        self.step(rom);
     }
 
     /// Run the instruction at PC; one skipped takes a cycle and does nothing. Past the end of
@@ -829,11 +1540,11 @@ impl Cx4 {
             // Compare (A shifted) with the operand, in either order.
             0x12 | 0x13 => {
                 let (x, y) = (operand(self), shifted(self));
-                self.sub(x, y);
+                self.r.flags.sub(x, y);
             }
             0x14 | 0x15 => {
                 let (x, y) = (shifted(self), operand(self));
-                self.sub(x, y);
+                self.r.flags.sub(x, y);
             }
             // Sign-extend A's low 8 or 16 bits.
             0x16 => {
@@ -844,7 +1555,7 @@ impl Cx4 {
                     _ => return (1, false),
                 } & MASK;
                 self.r.a = a;
-                self.nz(a);
+                self.r.flags.nz(a);
             }
             // Moves to A, MBR, MAR and P: of a register (MAR and P of R0-R15), or with bit 10 of
             // the immediate. MBR of register $2E reads ROM at MAR, of $2F the RAM that no board
@@ -891,15 +1602,15 @@ impl Cx4 {
             // A = A shifted plus the operand, the operand less it, it less the operand.
             0x20 | 0x21 => {
                 let (x, y) = (shifted(self), operand(self));
-                self.r.a = self.add(x, y);
+                self.r.a = self.r.flags.add(x, y);
             }
             0x22 | 0x23 => {
                 let (x, y) = (operand(self), shifted(self));
-                self.r.a = self.sub(x, y);
+                self.r.a = self.r.flags.sub(x, y);
             }
             0x24 | 0x25 => {
                 let (x, y) = (shifted(self), operand(self));
-                self.r.a = self.sub(x, y);
+                self.r.a = self.r.flags.sub(x, y);
             }
             // MACH:MACL = A × the operand, as signed numbers.
             0x26 | 0x27 => {
@@ -917,7 +1628,7 @@ impl Cx4 {
                     _ => x | y,
                 } & MASK;
                 self.r.a = v;
-                self.nz(v);
+                self.r.flags.nz(v);
             }
             // A shifted right logically or arithmetically, rotated right, or shifted left, by
             // the operand's low 5 bits, or none if they count more than 24.
@@ -932,7 +1643,7 @@ impl Cx4 {
                     _ => a << count,
                 } & MASK;
                 self.r.a = v;
-                self.nz(v);
+                self.r.flags.nz(v);
             }
             // A register from A, or from MBR, register $2F writing MBR to the RAM that no board
             // has.
@@ -1080,7 +1791,7 @@ impl SysBus {
     /// Take the Cx4's state from a save state.
     pub(crate) fn restore_cx4(&mut self, r: Regs) {
         let Some(chip) = self.cx4.as_deref_mut() else { return };
-        chip.r = r;
+        chip.restore(r);
         self.cart_irq = chip.irq_line();
         self.schedule_cx4_sync();
     }
@@ -1424,6 +2135,38 @@ mod tests {
     }
 
     #[test]
+    fn a_state_restored_decodes_its_cache_pages() {
+        let (mut chip, rom) = board(&[(0, &[0x6405, 0xE060, 0xFC00])]); // R0 = 5
+        let (mut other, other_rom) = board(&[(0, &[0x6409, 0xE060, 0xFC00])]); // R0 = 9
+        run(&mut chip, &rom, 0, 0);
+        run(&mut other, &other_rom, 0, 0);
+        assert_eq!((chip.r.gpr[0], other.r.gpr[0]), (5, 9));
+        other.restore(chip.r.clone());
+        // Both run cache page 1 again, which holds program page 0.
+        for chip in [&mut chip, &mut other] {
+            poke(chip, &rom, 0x7F4F, 0);
+            chip.run_until(chip.r.cycles + 10, &rom);
+        }
+        assert_eq!((chip.r.gpr[0], other.r.gpr[0]), (5, 5));
+    }
+
+    #[test]
+    fn a_skipped_instruction_at_the_end_of_cache_page_0_goes_on_in_cache_page_1() {
+        let mut page = [0; 256];
+        page[0x00] = 0x08FB; // jump to FB
+        page[0xFB] = 0x6701; // P = 1
+        page[0xFC] = 0x6400; // A = 0
+        page[0xFD] = 0x5400; // compare A - 0: Z
+        page[0xFE] = 0x2601; // skip if Z
+        page[0xFF] = 0x6401; // A = 1: skipped
+        let (mut chip, rom) = board(&[(0, &page), (1, &[0xE060, 0xFC00])]);
+        poke(&mut chip, &rom, 0x7F4D, 0);
+        poke(&mut chip, &rom, 0x7F48, 0);
+        assert_eq!(run(&mut chip, &rom, 0, 0), 3 + 5 + 512 + 2);
+        assert_eq!((chip.r.gpr[0], chip.r.tags), (0, [Some(0), Some(1)]));
+    }
+
+    #[test]
     fn the_program_reads_rom_through_the_bus() {
         let (mut chip, mut rom) = board(&[(
             0,
@@ -1534,6 +2277,175 @@ mod tests {
         let at = chip.r.cycles;
         assert_eq!(chip.run_busy(at + 100, &rom), Some(at + 3));
         assert_eq!((chip.r.cycles, chip.r.activity), (at + 4, Activity::Idle));
+    }
+
+    /// Pseudo-random numbers (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// [`Cx4::run_until`] an instruction at a time, by [`Cx4::step`]: the instructions run.
+    fn run_stepping(chip: &mut Cx4, cycles: u64, rom: &[u8]) -> u64 {
+        let mut steps = 0;
+        while chip.r.cycles < cycles {
+            if chip.r.cycles < chip.r.suspend_until {
+                chip.r.cycles = cycles.min(chip.r.suspend_until);
+                continue;
+            }
+            match chip.r.activity {
+                Activity::Idle => chip.r.cycles = cycles,
+                Activity::Dma { .. } => chip.dma_byte(rom),
+                Activity::Running => {
+                    chip.step(rom);
+                    steps += 1;
+                }
+            }
+        }
+        steps
+    }
+
+    /// [`Cx4::run_busy`] an instruction at a time.
+    fn run_busy_stepping(chip: &mut Cx4, cycles: u64, rom: &[u8]) -> Option<u64> {
+        let mut last = None;
+        while chip.r.cycles < cycles && chip.r.activity != Activity::Idle {
+            if chip.r.cycles < chip.r.suspend_until {
+                chip.r.cycles = cycles.min(chip.r.suspend_until);
+                continue;
+            }
+            last = Some(chip.r.cycles);
+            match chip.r.activity {
+                Activity::Dma { .. } => chip.dma_byte(rom),
+                _ => chip.step(rom),
+            }
+        }
+        let busy = if chip.r.activity == Activity::Idle { last } else { Some(chip.r.cycles) };
+        busy.max(chip.r.fill_until.checked_sub(1))
+    }
+
+    /// [`Cx4::stop_before`] an instruction at a time.
+    fn stop_before_stepping(chip: &Cx4, limit: u64, rom: &[u8]) -> Option<u64> {
+        let mut chip = chip.clone();
+        while chip.r.cycles < limit && chip.r.activity == Activity::Running {
+            let at = chip.r.cycles;
+            if at < chip.r.suspend_until {
+                chip.r.cycles = limit.min(chip.r.suspend_until);
+                continue;
+            }
+            chip.step(rom);
+            if chip.r.activity != Activity::Running {
+                return Some(at);
+            }
+        }
+        None
+    }
+
+    /// Programs, ROM and registers of pseudo-random bits: the decoded instructions run as
+    /// [`Cx4::step`] runs them, up to every cycle at which the S-CPU might have the chip catch
+    /// up, through jumps, calls, skips, the bus's accesses and the ends of the cache pages.
+    #[test]
+    fn the_decoded_instructions_run_as_step_runs_them() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut instructions = 0;
+        for trial in 0..250 {
+            let mut rom = vec![0u8; 0x1_0000];
+            for b in rom.chunks_mut(8) {
+                b.copy_from_slice(&rng.next().to_le_bytes());
+            }
+            // The registers that have a name, and an operand of R0-R15 or a constant.
+            let named = [0x00, 0x01, 0x02, 0x03, 0x08, 0x0C, 0x13, 0x1C, 0x20, 0x28, 0x2E, 0x2F, 0x50, 0x60];
+            for w in rom.chunks_mut(2) {
+                if w[1] & 4 == 0 && rng.below(2) == 0 {
+                    let n = named[rng.below(named.len() as u64) as usize];
+                    w[0] = (w[0] & 0x80) | n | if n >= 0x50 { rng.below(16) as u8 } else { 0 };
+                }
+                // More accesses to the cartridge's bus, through $2E and $2F, and waits for them.
+                let op = match rng.below(16) {
+                    0 => Some(0x612E | rng.below(2) as u16),
+                    1 => Some(0xE12F),
+                    2 => Some(0x1C00),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    w.copy_from_slice(&op.to_le_bytes());
+                }
+                // Few stops, and far jumps and calls, so that the programs run long.
+                if w[1] >= 0xFC && rng.below(8) != 0 {
+                    w[1] = rng.below(0xFC) as u8;
+                }
+                if matches!(w[1] >> 2, 0x02..=0x06 | 0x0A..=0x0E) && rng.below(4) != 0 {
+                    w[1] &= !2;
+                }
+            }
+            let mut chip = Cx4::new();
+            chip.r.gpr = std::array::from_fn(|_| rng.next() as u32 & MASK);
+            (chip.r.a, chip.r.ramb, chip.r.mar) =
+                (rng.next() as u32 & MASK, rng.next() as u32 & MASK, rng.next() as u32 & MASK);
+            (chip.r.dpr, chip.r.mbr, chip.r.flags.c) = (rng.next() as u16 & 0xFFF, rng.next() as u8, rng.below(2) == 0);
+            for b in chip.r.ram.iter_mut() {
+                *b = rng.next() as u8;
+            }
+            // P and the instruction at which the program starts.
+            let start = |rng: &mut Rng| {
+                let (p, pc) = (rng.next() as u16, rng.next() as u8);
+                [(0x7F4D, p as u8), (0x7F4E, (p >> 8) as u8 & 1), (0x7F4F, pc)]
+            };
+            let first = start(&mut rng);
+            for (addr, v) in [
+                (0x7F49, rng.next() as u8),
+                (0x7F4A, rng.next() as u8 | 0x80),
+                (0x7F4B, rng.below(2) as u8),
+                (0x7F50, rng.next() as u8 & 0x33),
+                (0x7F4C, rng.below(4) as u8),
+            ]
+            .into_iter()
+            .chain(first)
+            {
+                poke(&mut chip, &rom, addr, v);
+            }
+            let mut slow = chip.clone();
+            let mut t = chip.r.cycles;
+            for _ in 0..300 {
+                let most = if rng.below(4) == 0 { 2000 } else { 8 };
+                t += 1 + rng.below(most);
+                assert_eq!(chip.stop_before(t, &rom), stop_before_stepping(&slow, t, &rom), "trial {trial}");
+                let (mut ahead, mut slow_ahead) = (chip.clone(), slow.clone());
+                assert_eq!(ahead.run_busy(t, &rom), run_busy_stepping(&mut slow_ahead, t, &rom), "trial {trial}");
+                assert_eq!(ahead.r, slow_ahead.r, "trial {trial}");
+                chip.run_until(t, &rom);
+                instructions += run_stepping(&mut slow, t, &rom);
+                assert_eq!(chip.r, slow.r, "trial {trial}");
+                assert!(chip == slow, "trial {trial}: the cache pages decoded alike");
+                // Started again where it stops, and now and then elsewhere: out of the loops
+                // that the jumps make, through more of the program.
+                if chip.r.activity == Activity::Idle || rng.below(16) == 0 {
+                    for (addr, v) in start(&mut rng) {
+                        poke(&mut chip, &rom, addr, v);
+                        poke(&mut slow, &rom, addr, v);
+                    }
+                } else if rng.below(32) == 0 {
+                    // Suspended for a while.
+                    let addr = 0x7F56 + rng.below(7) as u16;
+                    poke(&mut chip, &rom, addr, 0);
+                    poke(&mut slow, &rom, addr, 0);
+                }
+            }
+            assert!(
+                *chip.decoded == *decode_all(&chip.r.cache),
+                "trial {trial}: the decoded cache pages are its words'"
+            );
+        }
+        assert!(instructions > 2_000_000, "the programs ran: {instructions} instructions");
     }
 
     #[test]

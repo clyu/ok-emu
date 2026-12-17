@@ -106,6 +106,9 @@ fn a_state_keeps_the_running_chip_and_the_reset_button_stops_it() {
     snes.load_state(&state).unwrap();
     assert_eq!((&snes.bus.cx4, snes.bus.cx4_sync), (&chip, sync), "its event comes as before");
     assert!(snes.save_state() == state, "saving again gives the same state");
+    let mut fresh = Snes::new(&cart(), None).unwrap();
+    fresh.load_state(&state).unwrap();
+    assert_eq!(fresh.bus.cx4, chip, "the cache pages as the chip has loaded them, decoded");
     snes.reset();
     assert_eq!(snes.bus.read(0x7F5E), 0, "stopped");
     assert_eq!(snes.bus.cx4_sync, u64::MAX);
