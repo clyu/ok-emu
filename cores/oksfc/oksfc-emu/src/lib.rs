@@ -706,21 +706,35 @@ impl Emulator {
     }
 
     /// What a battery keeps: the SRAM and then, on the board with an RTC-4513, the clock's 16
-    /// registers in index order, a byte each.
+    /// registers in index order, a byte each, and the host's time ([`host_time`]) as 8 bytes,
+    /// little-endian.
     pub fn battery(&self) -> Vec<u8> {
+        self.battery_at(host_time())
+    }
+
+    /// [`Emulator::battery`] written at host time `now`.
+    pub fn battery_at(&self, now: u64) -> Vec<u8> {
         if !self.cart.header.battery {
             return Vec::new();
         }
         let mut kept = self.snes.bus.arena.region(Memory::Sram).to_vec();
         if let Some(clock) = self.snes.bus.rtc_battery() {
             kept.extend_from_slice(&clock);
+            kept.extend_from_slice(&now.to_le_bytes());
         }
         kept
     }
 
     /// Restore what a battery keeps ([`Emulator::battery`]), as far as `data` fits the SRAM;
-    /// the clock's registers if all 16 follow it, or else the clock stays as it is.
+    /// the clock's registers if all 16 follow it, or else the clock stays as it is. The clock
+    /// counts the time since the host's time that follows them, as its battery kept it going,
+    /// unless that time is later than now (the host's clock went back).
     pub fn load_battery(&mut self, data: &[u8]) {
+        self.load_battery_at(data, host_time());
+    }
+
+    /// [`Emulator::load_battery`] at host time `now`.
+    pub fn load_battery_at(&mut self, data: &[u8], now: u64) {
         if !self.cart.header.battery {
             return;
         }
@@ -728,8 +742,15 @@ impl Emulator {
         let n = sram.len().min(data.len());
         sram[..n].copy_from_slice(&data[..n]);
         let end = sram.len();
-        if let Some(clock) = data.get(end..).and_then(|rest| rest.first_chunk::<16>()) {
-            self.snes.bus.load_rtc_battery(clock);
+        if let Some((clock, rest)) = data.get(end..).and_then(|rest| rest.split_first_chunk::<16>()) {
+            let away = rest.first_chunk().map_or(0, |&written| now.saturating_sub(u64::from_le_bytes(written)));
+            self.snes.bus.load_rtc_battery(clock, away);
         }
     }
+}
+
+/// The host's clock: seconds since 1970 (UTC), which a battery file keeps for the time that
+/// goes by with the emulator closed.
+pub fn host_time() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

@@ -1888,11 +1888,13 @@ impl SysBus {
         Some(rtc.battery(self.timing.rtc_ticks(self.clock)))
     }
 
-    /// Set the clock's registers from a battery file, on the board that has one.
-    pub fn load_rtc_battery(&mut self, regs: &[u8; 16]) {
+    /// Set the clock's registers from a battery file, on the board that has one, and count the
+    /// `away` seconds since the file was written.
+    pub fn load_rtc_battery(&mut self, regs: &[u8; 16], away: u64) {
         let now = self.timing.rtc_ticks(self.clock);
         if let Some(rtc) = self.spc7110.as_deref_mut().and_then(|chip| chip.rtc.as_mut()) {
             rtc.load_battery(regs, now);
+            rtc.elapse(away);
         }
     }
 

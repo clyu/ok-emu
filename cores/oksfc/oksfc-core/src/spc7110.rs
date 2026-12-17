@@ -374,6 +374,8 @@ impl MulDiv {
 pub const RTC_HZ: u64 = 32_768;
 /// Ticks in half of the 1/64 s of its fastest interrupt: the 7.8 ms that a pulse lasts.
 const RTC_HALF_PERIOD: u32 = 256;
+/// Seconds in a day.
+const DAY_SECONDS: u64 = 86_400;
 
 /// Registers whose bit 3 is the WRAP flag ("Epson RTC-4513 Register Table").
 const WRAP_REGS: [usize; 5] = [3, 5, 7, 9, 0xC];
@@ -397,7 +399,9 @@ enum RtcStep {
 
 /// The Epson RTC-4513 ("SNES Cart SPC7110 with RTC-4513 Real Time Clock"). It counts on its own
 /// crystal, which here is a count of ticks that the emulated master clock gives
-/// ([`crate::clock::Timing::rtc_ticks`]), and catches up when it is accessed.
+/// ([`crate::clock::Timing::rtc_ticks`]), and catches up when it is accessed. The cartridge's
+/// battery keeps it counting with the console off: a battery file brings the time since it was
+/// written ([`Rtc4513::elapse`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rtc4513 {
     /// The 16 registers, without the WRAP flag, which `wrap` holds.
@@ -593,6 +597,40 @@ impl Rtc4513 {
         // CE is low: TEST and RESET, "auto-cleared when CE=LOW", cannot be set.
         self.regs[0xF] &= !9;
         self.seen = now;
+    }
+
+    /// Count `seconds` that went by with the console off, the crystal running on the battery
+    /// (a battery file written that long ago). Nobody reads the chip meanwhile: a periodic
+    /// interrupt that came due leaves its flag set under DUTY 1, and under DUTY 0 the pulse is
+    /// over. Whole days go by a day at a time.
+    pub fn elapse(&mut self, seconds: u64) {
+        if seconds == 0 || !self.running() {
+            return;
+        }
+        if self.regs[0xD] & 1 != 0 {
+            // HOLD: the second waits for it to clear.
+            self.held = true;
+            return;
+        }
+        let (days, rest) = (seconds / DAY_SECONDS, seconds % DAY_SECONDS);
+        for _ in 0..rest {
+            self.second();
+        }
+        if days > 0 {
+            // A day brings every rate's interrupt.
+            for rate in 1..=3 {
+                self.interrupt(rate);
+            }
+            if self.calendar() {
+                for _ in 0..days {
+                    self.day();
+                }
+            }
+        }
+        self.interrupt(0);
+        if self.regs[0xE] & 2 == 0 {
+            self.regs[0xD] &= !4;
+        }
     }
 
     /// The same clock in a console that has just been switched on again, whose master clock
@@ -1281,6 +1319,48 @@ mod tests {
         // A power cycle: the master clock starts over, the time does not.
         let on = rtc.after_power_cycle(RTC_HZ);
         assert_eq!(on.battery(0), file);
+    }
+
+    #[test]
+    fn the_clock_counts_while_the_console_is_off() {
+        // 23:59:59 on 28 February 96, a Sunday.
+        let mut rtc = clock_at(&[9, 5, 9, 5, 3, 2, 8, 2, 2, 0, 6, 9, 0]);
+        rtc.elapse(365 * 86_400 + 1);
+        // 29 February 96 is a leap day, and 365 days after it comes 28 February 97.
+        assert_eq!(rtc_read(&mut rtc, 0, 13, 0), [0, 0, 0, 0, 0, 0, 8, 2, 2, 0, 7, 9, 2]);
+        let mut rtc = clock_at(&[0, 3, 2, 1, 5, 1, 1, 0, 1, 0, 0, 0, 0]);
+        rtc.elapse(3 * 3600 + 30);
+        assert_eq!(rtc_read(&mut rtc, 0, 6, 0), [0, 0, 3, 1, 8, 1], "18:13:00 after 15:12:30");
+    }
+
+    #[test]
+    fn a_stopped_or_held_clock_does_not_count_while_off() {
+        let mut rtc = clock_at(&[5, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        rtc_write(&mut rtc, 0xF, &[4 | 2], 0);
+        rtc.elapse(1000);
+        assert_eq!(rtc_read(&mut rtc, 0, 3, 0), [5, 0, 0], "STOP");
+        let mut rtc = clock_at(&[5, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+        rtc_write(&mut rtc, 0xD, &[2 | 1], 0);
+        rtc.elapse(1000);
+        assert_eq!(rtc_read(&mut rtc, 0, 3, 0), [5, 0, 0], "HOLD");
+        rtc_write(&mut rtc, 0xD, &[2], 0);
+        assert_eq!(rtc_read(&mut rtc, 0, 3, 0), [6, 0, 0], "one second more as HOLD clears");
+    }
+
+    #[test]
+    fn an_interrupt_while_off_leaves_the_flag_of_duty_1() {
+        let flag = |e: u8, seconds: u64| {
+            let mut rtc = clock_at(&[0, 5, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0]);
+            rtc_write(&mut rtc, 0xE, &[e], 0);
+            rtc.elapse(seconds);
+            rtc_read(&mut rtc, 0xD, 1, 0)[0] & 4
+        };
+        // Once a minute, at :00.
+        assert_eq!(flag(0b1010, 5), 0, "not yet due");
+        assert_eq!(flag(0b1010, 10), 4);
+        assert_eq!(flag(0b1010, 2 * 86_400), 4, "within whole days");
+        assert_eq!(flag(0b1000, 10), 0, "the pulse of DUTY 0 is over");
+        assert_eq!(flag(0b1011, 10), 0, "MASK");
     }
 
     #[test]
