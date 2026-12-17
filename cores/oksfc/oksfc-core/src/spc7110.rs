@@ -430,7 +430,7 @@ impl Default for Rtc4513 {
 }
 
 /// A BCD number plus one, going to `first` after `last`; whether it did.
-fn bcd_step(value: u8, first: u8, last: u8) -> (u8, bool) {
+pub(crate) fn bcd_step(value: u8, first: u8, last: u8) -> (u8, bool) {
     if value >= last {
         return (first, true);
     }

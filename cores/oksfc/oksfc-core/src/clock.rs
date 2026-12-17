@@ -119,8 +119,9 @@ impl Timing {
         }
     }
 
-    /// Ticks of the RTC-4513's 32.768 kHz crystal in the first `master` master cycles: their
-    /// ratio of clocks, reduced (NTSC 22528/14765625, PAL 16384/10640685), rounded down.
+    /// Ticks of a clock chip's 32.768 kHz crystal (the RTC-4513's or the S-RTC's) in the first
+    /// `master` master cycles: their ratio of clocks, reduced (NTSC 22528/14765625, PAL
+    /// 16384/10640685), rounded down.
     pub fn rtc_ticks(self, master: u64) -> u64 {
         let (num, den) = match self.region {
             // 32768 / (236250000 / 11)
