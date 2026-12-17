@@ -55,13 +55,17 @@ pub enum MapMode {
     /// 64 KiB a bank in $C0-$CF, $D0-$DF, $E0-$EF and $F0-$FF; no ROM in $40-$7D. SRAM at
     /// $6000-$7FFF of the system banks and in banks $70-$73 (see [`crate::sdd1`]).
     Sdd1,
+    /// The Cx4's boards, whose header says LoROM: ROM in LoROM fashion in banks $00-$3F and
+    /// $80-$BF; the Cx4's RAM and ports at $6000-$7FFF of those banks, and its space for the
+    /// RAM that no board has in banks $70-$77 (fullsnes, "CX4 Memory Map"; see [`crate::cx4`]).
+    Cx4,
 }
 
 impl MapMode {
     /// File offset of the header at $00:FFC0 of the bus.
     fn header_offset(self) -> usize {
         match self {
-            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 => 0x7FC0,
+            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 => 0x7FC0,
             MapMode::HiRom | MapMode::Spc7110 => 0xFFC0,
             MapMode::ExHiRom => 0x40_FFC0,
         }
@@ -70,7 +74,7 @@ impl MapMode {
     /// The low nibble of the map mode byte that names it.
     fn code(self) -> u8 {
         match self {
-            MapMode::LoRom | MapMode::SuperFx => 0,
+            MapMode::LoRom | MapMode::SuperFx | MapMode::Cx4 => 0,
             MapMode::HiRom => 1,
             MapMode::Sdd1 => 2,
             MapMode::Sa1 => 3,
@@ -90,6 +94,7 @@ impl fmt::Display for MapMode {
             MapMode::Spc7110 => "SPC7110",
             MapMode::SuperFx => "Super FX",
             MapMode::Sdd1 => "S-DD1",
+            MapMode::Cx4 => "Cx4",
         })
     }
 }
@@ -244,6 +249,8 @@ pub enum CartTarget {
     Sram(usize),
     /// A register of the DSP-n's µPD77C25.
     Dsp(Port),
+    /// The Cx4's RAM and ports ([`crate::cx4::Cx4::read`]).
+    Cx4,
     /// Bank $50 of an SPC7110 board: the stream of decompressed data ($4800).
     Decompressed,
 }
@@ -322,13 +329,15 @@ impl Cartridge {
         let mut header = parse_header(rom, map);
         if matches!(map, MapMode::LoRom | MapMode::Sa1) {
             // The SA-1 maps the board whose chipset names it, whatever map mode the header
-            // gives; and only such a board. So do the Super FX and the S-DD1.
+            // gives; and only such a board. So do the Super FX, the S-DD1 and the Cx4.
             header.map = if is_sa1(&header) {
                 MapMode::Sa1
             } else if is_superfx(&header) {
                 MapMode::SuperFx
             } else if is_sdd1(&header) {
                 MapMode::Sdd1
+            } else if is_cx4(rom, &header) {
+                MapMode::Cx4
             } else {
                 MapMode::LoRom
             };
@@ -513,6 +522,18 @@ impl Board {
                 None if (0x70..0x74).contains(&bank) => sram((bank - 0x70) << 16 | a),
                 None => None,
             },
+            MapMode::Cx4 => {
+                let b = bank & 0x7F;
+                if system && a < 0x6000 {
+                    None
+                } else if system || (0x70..0x78).contains(&b) && a < 0x8000 {
+                    Some(CartTarget::Cx4)
+                } else if b < 0x40 {
+                    rom(b * 0x8000 + (a - 0x8000))
+                } else {
+                    None
+                }
+            }
             MapMode::HiRom | MapMode::ExHiRom => {
                 let ex = self.map == MapMode::ExHiRom;
                 // ExHiROM: the first 4 MiB in banks $80-$FF, the rest in $00-$7D.
@@ -639,6 +660,13 @@ fn is_sdd1(h: &Header) -> bool {
     h.chipset >> 4 == 4 && h.chipset & 0x0F >= 3
 }
 
+/// The chipset byte names a custom chip (high nibble $F) with the ROM (low nibble 3 or more),
+/// and the sub-type of the extended header ($FFBF) the Cx4 ($10; fullsnes, "SNES Cartridge ROM
+/// Header").
+fn is_cx4(rom: &[u8], h: &Header) -> bool {
+    h.chipset >> 4 == 0xF && h.chipset & 0x0F >= 3 && rom[MapMode::Cx4.header_offset() - 1] == 0x10
+}
+
 /// The Super FX's RAM of `rom`, which the expansion RAM size of the extended header gives ($FFBD,
 /// 1 KiB shifted left by it; fullsnes, "GSU Cartridge Header"), present if $FFDA holds $33.
 /// Star Fox has no extended header: 32 KiB.
@@ -664,7 +692,7 @@ fn is_spc7110(rom: &[u8], h: &Header) -> bool {
 fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
     if h.chipset & 0x0F < 3
         || h.map == MapMode::Sa1 && is_sa1(h)
-        || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx | MapMode::Sdd1)
+        || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4)
     {
         return Ok(None);
     }
@@ -679,7 +707,7 @@ fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
         0x4 => "S-DD1",
         0x5 => "S-RTC",
         0xE => "Super Game Boy or Satellaview interface",
-        0xF => "custom chip (Cx4 or ST01x)",
+        0xF => "custom chip (ST010, ST011 or ST018)",
         _ => "enhancement chip",
     }))
 }
@@ -761,7 +789,7 @@ fn score(rom: &[u8], map: MapMode) -> Option<i32> {
     }
     // The first instruction at the reset vector, in this mode's ROM at bank $00.
     let offset = match map {
-        MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 => usize::from(reset) - 0x8000,
+        MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 => usize::from(reset) - 0x8000,
         MapMode::HiRom | MapMode::Spc7110 => usize::from(reset),
         MapMode::ExHiRom => 0x40_0000 + usize::from(reset),
     };
@@ -798,7 +826,7 @@ mod tests {
         rom[at + 0x1C..at + 0x20].copy_from_slice(&[0x34, 0x12, 0xCB, 0xED]);
         rom[at + 0x3C..at + 0x3E].copy_from_slice(&[0x00, 0x80]);
         let code = match map {
-            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 => 0,
+            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 => 0,
             MapMode::HiRom | MapMode::Spc7110 => 0x8000,
             MapMode::ExHiRom => 0x40_8000,
         };
@@ -1032,6 +1060,24 @@ mod tests {
             "{err}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_cx4_sub_type_makes_a_cx4_board() {
+        let mut rom = image(MapMode::LoRom, 0x20_0000, 0xF3, 0);
+        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("custom chip (ST010, ST011 or ST018)")));
+        rom[0x7FBF] = 0x10;
+        let cart = Cartridge::from_bytes(&rom).unwrap();
+        assert_eq!((cart.header.map, cart.header.sram_size, cart.dsp.is_none()), (MapMode::Cx4, 0, true));
+        let board = cart.board();
+        assert_eq!(board.target(0x00_8000), Some(CartTarget::Rom(0)));
+        assert_eq!(board.target(0xBF_FFFF), Some(CartTarget::Rom(0x1F_FFFF)));
+        assert_eq!(board.target(0x00_6000), Some(CartTarget::Cx4));
+        assert_eq!(board.target(0xA5_7F5E), Some(CartTarget::Cx4));
+        assert_eq!(board.target(0x77_7FFF), Some(CartTarget::Cx4), "the RAM that no board has");
+        assert_eq!(board.target(0x77_8000), None);
+        assert_eq!(board.target(0x40_8000), None);
+        assert_eq!(board.target(0xC0_0000), None);
     }
 
     #[test]

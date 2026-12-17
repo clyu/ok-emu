@@ -1,7 +1,8 @@
-//! Test ROMs that show their results as text on BG1, the low byte of each tilemap entry an
-//! ASCII character: gilyon's cputest and spctest ("Success", or "Failed" with the failing
-//! test's number) and PeterLemon's CPUTest (PASS or FAIL per test). scripts/fetch-test-roms.sh
-//! fetches them; without them the tests print "skipping" and pass.
+//! Test ROMs that show their results as text on a background, the low byte of each tilemap
+//! entry an ASCII character: gilyon's cputest and spctest ("Success", or "Failed" with the
+//! failing test's number) and PeterLemon's CPUTest (PASS or FAIL per test) on BG1, Overload's
+//! cx4test (PASS or FAIL per check) on BG3. scripts/fetch-test-roms.sh fetches them; without
+//! them the tests print "skipping" and pass.
 
 use std::path::{Path, PathBuf};
 
@@ -137,4 +138,14 @@ fn peterlemon_cputest() {
         }
     }
     assert!(failed.is_empty(), "{} fail: {}", failed.len(), failed.join(", "));
+}
+
+/// Overload's cx4test: seven checks of how the S-CPU sees the Cx4's RAM, ports and registers,
+/// each showing PASS or FAIL on BG3, whose tilemap is at word $4000.
+#[test]
+fn cx4test() {
+    let Some(mut snes) = console("cx4test/cx4test.sfc") else { return };
+    let results = |t: &str| (t.matches("PASS").count(), t.matches("FAIL").count());
+    let text = run(&mut snes, 0x4000, 300, |t| results(t).0 + results(t).1 == 7);
+    assert_eq!(results(&text), (7, 0), "cx4test:\n{text}");
 }

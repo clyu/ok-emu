@@ -15,6 +15,7 @@ use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, sdd1_bank_register};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
+use crate::cx4::Cx4;
 use crate::dma::{Channel, a_bus_reachable};
 use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
@@ -199,11 +200,15 @@ pub struct SysBus {
     pub sdd1: Option<Box<Sdd1>>,
     /// The Super FX's GSU, on a cartridge that has one.
     pub gsu: Option<Box<Gsu>>,
+    /// The Cx4, on a cartridge that has one. It runs behind the S-CPU and catches up with it
+    /// as the S-CPU reaches its space, and as its IRQ comes (`cx4_sync`).
+    pub cx4: Option<Box<Cx4>>,
     /// What runs the GSU's code compiled, if anything; the interpreter otherwise.
     pub gsu_engine: Option<Box<dyn GsuEngine>>,
     /// What runs the SA-1's code compiled, if anything; the interpreter otherwise.
     pub sa1_engine: Option<Box<dyn Sa1Engine>>,
-    /// The IRQ line from the cartridge (the SA-1's or the GSU's), as of its last catching up.
+    /// The IRQ line from the cartridge (the SA-1's, the GSU's or the Cx4's), as of its last
+    /// catching up.
     pub cart_irq: bool,
     /// The master cycle the SA-1 last caught up to (0 after a state is loaded).
     pub(crate) sa1_caught_up: u64,
@@ -245,8 +250,8 @@ pub struct SysBus {
     /// Master cycles of the events of the line still to come, `u64::MAX` for none: the DRAM
     /// refresh, the NMI flag set and cleared, HDMA's table loads, the line drawn by the PPU
     /// and HDMA's transfers in its horizontal blanking, the counters matching the timer's and
-    /// the IRQ that follows, the automatic controller read's start and end, the SA-1's and the
-    /// GSU's catching up.
+    /// the IRQ that follows, the automatic controller read's start and end, the SA-1's, the
+    /// GSU's and the Cx4's catching up.
     refresh: u64,
     /// With the NMI flag clear, its setting as vblank starts; with it set, the NMI line going
     /// active ([`NMI_DELAY`]), which a clearing of the flag calls off.
@@ -262,6 +267,8 @@ pub struct SysBus {
     joy_end: u64,
     pub(crate) sa1_sync: u64,
     pub(crate) gsu_sync: u64,
+    /// The Cx4's: where it catches up for the IRQ that its program requests as it stops.
+    pub cx4_sync: u64,
     /// The master cycle the S-CPU last had the GSU catch up to for an access (0 after a state
     /// is loaded).
     pub(crate) gsu_caught_up: u64,
@@ -336,6 +343,8 @@ impl SysBus {
             spc7110: (board.map == MapMode::Spc7110).then(|| Box::new(Spc7110::new(cart.has_rtc()))),
             sdd1: (board.map == MapMode::Sdd1).then(|| Box::new(Sdd1::default())),
             gsu: (board.map == MapMode::SuperFx).then(|| Box::new(Gsu::new(cart.gsu_version()))),
+            cx4: (board.map == MapMode::Cx4).then(|| Box::new(Cx4::new())),
+            cx4_sync: u64::MAX,
             gsu_engine: None,
             sa1_engine: None,
             gsu_sync: u64::MAX,
@@ -400,9 +409,11 @@ impl SysBus {
             apu_ports: _,
             apu_changed: _,
             // As are the µPD77C25's ([`SysBus::upd77c25_state`]), the SPC7110's
-            // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]) and the GSU's
-            // ([`SysBus::gsu_state`]).
+            // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]), the GSU's
+            // ([`SysBus::gsu_state`]) and the Cx4's ([`SysBus::cx4_state`]).
             upd77c25: _,
+            cx4: _,
+            cx4_sync: _,
             spc7110: _,
             sdd1: _,
             gsu: _,
@@ -551,6 +562,7 @@ impl SysBus {
         self.reset_spc7110();
         self.reset_sdd1();
         self.reset_gsu();
+        self.reset_cx4();
         self.irq_fire = u64::MAX;
         self.schedule_irq(self.clock, false);
         self.update_next_event();
@@ -740,6 +752,9 @@ impl SysBus {
             if self.clock >= self.gsu_sync {
                 self.gsu_event();
             }
+            if self.clock >= self.cx4_sync {
+                self.cx4_event();
+            }
             if self.clock >= self.line_start + self.line_cycles {
                 self.next_line();
                 continue;
@@ -843,6 +858,7 @@ impl SysBus {
             self.joy_start,
             self.joy_end,
             self.sa1_sync,
+            self.cx4_sync,
             self.line_start + self.line_cycles,
         ]
         .into_iter()
@@ -1321,6 +1337,7 @@ impl SysBus {
             self.joy_end,
             self.sa1_sync,
             self.gsu_sync,
+            self.cx4_sync,
         ]
         .into_iter()
         .min()
@@ -1358,6 +1375,7 @@ impl SysBus {
             self.joy_start,
             self.joy_end,
             if gsu_ahead { u64::MAX } else { self.gsu_sync },
+            self.cx4_sync,
         ];
         others.into_iter().all(|at| at > until)
             && (self.hblank > until || self.hdma_active() == 0 || hdma)
@@ -1650,6 +1668,7 @@ impl SysBus {
             },
             // As $4800 does.
             Some(CartTarget::Decompressed) => self.spc7110_read(0x4800),
+            Some(CartTarget::Cx4) => self.cx4_read(addr),
             None => self.mdr,
         }
     }
@@ -1742,6 +1761,7 @@ impl SysBus {
                     dsp.write(port, value);
                 }
             }
+            Some(CartTarget::Cx4) => self.cx4_write(addr, value),
             _ => {}
         }
     }
@@ -2454,6 +2474,11 @@ impl SysBus {
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
+            // Its reads have no effects: as the chip has run so far.
+            Some(CartTarget::Cx4) => {
+                let now = self.timing.cx4_cycles(self.clock);
+                self.cx4.as_deref().and_then(|chip| chip.read(addr, now)).unwrap_or(self.mdr)
+            }
             Some(CartTarget::Dsp(_) | CartTarget::Decompressed) | None => self.mdr,
         }
     }

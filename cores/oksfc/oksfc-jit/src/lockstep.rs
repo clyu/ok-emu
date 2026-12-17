@@ -178,6 +178,28 @@ fn differences(a: &Snes, b: &Snes, open_bus: bool) -> Option<Vec<String>> {
             x.dma_enable, x.dma_next, x.banks, y.dma_enable, y.dma_next, y.banks
         ));
     }
+    if let (Some(x), Some(y)) = (a.bus.cx4.as_deref(), b.bus.cx4.as_deref()) {
+        // Either may have caught up further, as far as an access or the event of its IRQ took it.
+        let (mut x, mut y) = (x.clone(), y.clone());
+        let to = x.r.cycles.max(y.r.cycles);
+        x.run_until(to, rom);
+        y.run_until(to, rom);
+        if x != y {
+            let (p, q) = (&x.r, &y.r);
+            out.push(format!(
+                "the Cx4: PC ${:02X} of cache page {} A:{:06X} at its cycle {} vs PC ${:02X} of cache page {} A:{:06X} at {}{}",
+                p.pc,
+                p.cache_page,
+                p.a,
+                p.cycles,
+                q.pc,
+                q.cache_page,
+                q.a,
+                q.cycles,
+                if p.ram != q.ram { ", and its RAM" } else { "" }
+            ));
+        }
+    }
     if let Some((x, y)) = &gsus
         && x != y
     {

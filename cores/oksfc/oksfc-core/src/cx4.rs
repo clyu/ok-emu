@@ -43,6 +43,8 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::arena::Region;
+use crate::bus::SysBus;
 use crate::cart::mirror;
 use crate::savestate::{bytes, words};
 
@@ -922,6 +924,86 @@ impl Cx4 {
         let to = u32::from(self.page()) << 8 | u32::from(self.r.pc);
         self.r.stack[usize::from(self.r.sp)] = to;
         self.r.sp = (self.r.sp + 1) % STACK as u8;
+    }
+}
+
+/// Cycles of the chip's clock that the bus looks ahead of the running program for the IRQ that
+/// it requests as it stops ([`SysBus::schedule_cx4_sync`]): the programs of the games take a
+/// few thousand.
+const LOOK_AHEAD: u64 = 16_384;
+
+impl SysBus {
+    /// Run the Cx4, if the cartridge has one, up to the S-CPU's moment; the cartridge's IRQ
+    /// line is the chip's then.
+    pub fn catch_up_cx4(&mut self) -> Option<&mut Cx4> {
+        let cycles = self.timing.cx4_cycles(self.clock);
+        let chip = self.cx4.as_deref_mut()?;
+        chip.run_until(cycles, self.arena.region(Region::Rom));
+        self.cart_irq = chip.irq_line();
+        Some(chip)
+    }
+
+    /// The S-CPU reads `addr` of the chip's space.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn cx4_read(&mut self, addr: u32) -> u8 {
+        let (now, open) = (self.timing.cx4_cycles(self.clock), self.mdr);
+        self.catch_up_cx4().and_then(|chip| chip.read(addr, now)).unwrap_or(open)
+    }
+
+    /// The S-CPU writes `addr` of the chip's space.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn cx4_write(&mut self, addr: u32, value: u8) {
+        let now = self.timing.cx4_cycles(self.clock);
+        self.catch_up_cx4();
+        let Some(chip) = self.cx4.as_deref_mut() else { return };
+        chip.write(addr, value, now, self.arena.region(Region::Rom));
+        self.cart_irq = chip.irq_line();
+        self.schedule_cx4_sync();
+    }
+
+    /// The bus's event for the chip, which has it catch up as its IRQ comes: at the master cycle
+    /// at which the running program stops, if it requests the IRQ then and stops within
+    /// [`LOOK_AHEAD`] cycles, which a copy of the chip runs to find; or where those end, to
+    /// look further from there; none if no IRQ is to come.
+    fn schedule_cx4_sync(&mut self) {
+        self.cx4_sync = match self.cx4.as_deref() {
+            Some(chip) if chip.irq_to_come() => {
+                let limit = chip.r.cycles + LOOK_AHEAD;
+                let stop = chip.stop_before(limit, self.arena.region(Region::Rom));
+                self.timing.master_of_cx4(stop.map_or(limit, |at| at + 1))
+            }
+            _ => u64::MAX,
+        };
+        self.update_next_event();
+    }
+
+    /// The bus's event for the chip ([`SysBus::schedule_cx4_sync`]).
+    pub(crate) fn cx4_event(&mut self) {
+        self.catch_up_cx4();
+        self.schedule_cx4_sync();
+    }
+
+    /// The reset button, for the chip.
+    pub(crate) fn reset_cx4(&mut self) {
+        let Some(chip) = self.catch_up_cx4() else { return };
+        chip.reset();
+        self.cart_irq = false;
+        self.schedule_cx4_sync();
+    }
+
+    /// What a save state keeps of the Cx4, if the cartridge has one.
+    pub(crate) fn cx4_state(&self) -> Option<Regs> {
+        Some(self.cx4.as_deref()?.r.clone())
+    }
+
+    /// Take the Cx4's state from a save state.
+    pub(crate) fn restore_cx4(&mut self, r: Regs) {
+        let Some(chip) = self.cx4.as_deref_mut() else { return };
+        chip.r = r;
+        self.cart_irq = chip.irq_line();
+        self.schedule_cx4_sync();
     }
 }
 

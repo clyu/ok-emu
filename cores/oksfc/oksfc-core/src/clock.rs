@@ -1,7 +1,8 @@
 //! The clocks: the S-CPU and the PPUs run on the master clock, the S-SMP and the S-DSP on the
-//! APU's own oscillator, the µPD77C25 of a DSP-n cartridge on the board's. Times are counted
-//! in master cycles since power-on; the S-SMP's and the µPD77C25's in their own cycles, which
-//! [`Timing::smp_cycles`] and [`Timing::upd77c25_cycles`] convert to.
+//! APU's own oscillator, the µPD77C25 of a DSP-n cartridge and the Cx4 on the board's. Times
+//! are counted in master cycles since power-on; the S-SMP's, the µPD77C25's and the Cx4's in
+//! their own cycles, which [`Timing::smp_cycles`], [`Timing::upd77c25_cycles`] and
+//! [`Timing::cx4_cycles`] convert to.
 
 use crate::cart::Region;
 
@@ -95,6 +96,29 @@ impl Timing {
         scale(master, num, den)
     }
 
+    /// Cycles of a Cx4 board's 20 MHz oscillator ([`crate::cx4::HZ`]) in the first `master`
+    /// master cycles: their ratio of clocks, reduced (NTSC 176/189, PAL 2000000/2128137),
+    /// rounded down.
+    pub fn cx4_cycles(self, master: u64) -> u64 {
+        let (num, den) = self.cx4_ratio();
+        scale(master, num, den)
+    }
+
+    /// The master cycle at which Cx4 cycle `cycle` has started, rounded up.
+    pub fn master_of_cx4(self, cycle: u64) -> u64 {
+        let (num, den) = self.cx4_ratio();
+        (u128::from(cycle) * u128::from(den)).div_ceil(u128::from(num)) as u64
+    }
+
+    fn cx4_ratio(self) -> (u64, u64) {
+        match self.region {
+            // 20000000 / (236250000 / 11)
+            Region::Ntsc => (176, 189),
+            // 20000000 / 21281370
+            Region::Pal => (2_000_000, 2_128_137),
+        }
+    }
+
     /// Ticks of the RTC-4513's 32.768 kHz crystal in the first `master` master cycles: their
     /// ratio of clocks, reduced (NTSC 22528/14765625, PAL 16384/10640685), rounded down.
     pub fn rtc_ticks(self, master: u64) -> u64 {
@@ -161,12 +185,14 @@ mod tests {
 
     #[test]
     fn scaling_rounds_down_as_128_bits_do() {
-        // The ratios of the S-SMP, the µPD77C25 and the RTC-4513 to the master clock.
+        // The ratios of the S-SMP, the µPD77C25, the Cx4 and the RTC-4513 to the master clock.
         let ratios = [
             (15_664, 328_125),
             (34_176, 709_379),
             (1_672, 4_725),
             (760_000, 2_128_137),
+            (176, 189),
+            (2_000_000, 2_128_137),
             (22_528, 14_765_625),
             (16_384, 10_640_685),
         ];
@@ -192,6 +218,19 @@ mod tests {
             let t = Timing::new(region);
             let cycles = t.upd77c25_cycles(t.master_hz().round() as u64);
             assert!(cycles.abs_diff(u64::from(UPD77C25_HZ)) <= 1, "{region}: {cycles} cycles a second");
+        }
+    }
+
+    #[test]
+    fn the_cx4_clock_keeps_its_ratio() {
+        for region in [Region::Ntsc, Region::Pal] {
+            let t = Timing::new(region);
+            let cycles = t.cx4_cycles(t.master_hz().round() as u64);
+            assert!(cycles.abs_diff(u64::from(crate::cx4::HZ)) <= 1, "{region}: {cycles} cycles a second");
+            for n in [0, 1, 175, 176, 1000, 123_456_789] {
+                let m = t.master_of_cx4(n);
+                assert!(t.cx4_cycles(m) >= n && (m == 0 || t.cx4_cycles(m - 1) < n), "{region} {n}");
+            }
         }
     }
 }

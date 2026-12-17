@@ -163,6 +163,12 @@ echo "Downloading paulb-nl/sfx_speed_test"
 mkdir -p "$DEST/superfx"
 curl -sSf -o "$DEST/superfx/SuperFX.sfc" \
   https://raw.githubusercontent.com/paulb-nl/sfx_speed_test/b9df23f310ca94346f6720ff4729832d4f336ea5/SuperFX.sfc
+# Overload's cx4test (no license stated: fetched, never committed): the Cx4's RAM, ports and
+# registers as the S-CPU sees them, each of seven checks showing PASS or FAIL on BG3.
+echo "Downloading cx4test"
+mkdir -p "$DEST/cx4test"
+curl -sSf -o "$DEST/cx4test/cx4test.sfc" \
+  https://gitlab.com/higan/snes-test-roms/-/raw/8223a0807f2b467a9923bbe455917c51d10aa26e/jonasquinn-test-roms/cx4test/cx4test.sfc
 echo "oksfc: installed $(find "$DEST" -type f | wc -l) files into $DEST"
 }
 
