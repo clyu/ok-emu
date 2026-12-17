@@ -562,17 +562,18 @@ const MAX_POLL_INSNS: usize = 4;
 /// back to the read. Programs wait this way for the NMI flag ($4210), for vblank, hblank or the
 /// automatic controller read to start or end ($4212), some of them for most of a frame, for
 /// the Super FX's GSU to stop ($3030), often from WRAM while the GSU has ROM, for the SA-1 to
-/// change SFR ($2300) or a byte of I-RAM, and for the S-SMP to answer on a port
-/// ($2140-$2143), some of them with the direct page there. A loop in RAM is one as long as its bytes ([`Block::check`]) stay
-/// the same.
+/// change SFR ($2300) or a byte of I-RAM, for the S-SMP to answer on a port ($2140-$2143),
+/// some of them with the direct page there, and for the Cx4 to be done ($7F5E), from WRAM. A
+/// loop in RAM is one as long as its bytes ([`Block::check`]) stay the same.
 ///
 /// Once an iteration has left the processor as it was, the next ones do the same as long as
 /// the bits read that they use stay the same and reading them changes nothing: the dispatcher
 /// runs such an iteration, then skips those that follow it as far as the bus can tell for each
 /// byte ([`oksfc_core::bus::SysBus::poll_steady`], [`oksfc_core::bus::SysBus::gsu_polled`],
 /// [`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::sa1_memory_polled`],
-/// [`oksfc_core::bus::SysBus::apu_polled`]), or for $4212's hblank flag, as long as they end
-/// alike whatever they read there ([`oksfc_core::bus::SysBus::hblank_poll`]).
+/// [`oksfc_core::bus::SysBus::apu_polled`], [`oksfc_core::bus::SysBus::cx4_polled`]), or for
+/// $4212's hblank flag, as long as they end alike whatever they read there
+/// ([`oksfc_core::bus::SysBus::hblank_poll`]).
 /// Compiled, the loop would leave every read to the interpreter.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
     let (first, rest) = block.insns.split_first()?;

@@ -14,7 +14,9 @@
 //! and a return 3, and one skipped by a skip a cycle; loading a cache page, its DMA and its
 //! reads of the cartridge's ROM take a cycle a byte and the wait states of $7F50 more. The chip
 //! runs behind the S-CPU and catches up with it as the S-CPU reaches it ([`Cx4::run_until`]):
-//! nothing else sees it but its IRQ, as it stops.
+//! nothing else sees it but its IRQ, as it stops. While the S-CPU waits for it in a polling
+//! loop of its busy flag, which the JIT goes past, it runs ahead as far as that loop goes on
+//! ([`SysBus::cx4_ahead`]).
 //!
 //! References: fullsnes ("SNES Cart Capcom CX4", its I/O ports, opcodes and data ROM's
 //! formulas); Overload's documentation of the HG51B169 (users.tpg.com.au/advlink/dsp/cx4.html,
@@ -45,7 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::arena::Region;
 use crate::bus::SysBus;
-use crate::cart::mirror;
+use crate::cart::{CartTarget, mirror};
 use crate::savestate::{bytes, words};
 
 /// Bytes of the chip's RAM, at $6000-$6BFF and again at $7000-$7BFF.
@@ -356,6 +358,32 @@ impl Cx4 {
             }
         }
         None
+    }
+
+    /// Run on toward the chip's cycle `cycles` as [`Cx4::run_until`] does, but no further than
+    /// the instruction or byte of DMA that ends what it does: the last cycle at which a read of
+    /// the status, having it catch up, finds it busy ([`status::BUSY`]), if one does. Where it
+    /// stops, a read past that cycle would have left it too.
+    pub fn run_busy(&mut self, cycles: u64, rom: &[u8]) -> Option<u64> {
+        // Where the instruction or byte that ended it started, if one did.
+        let mut last = None;
+        while self.r.cycles < cycles && self.r.activity != Activity::Idle {
+            if self.r.cycles < self.r.suspend_until {
+                self.r.cycles = cycles.min(self.r.suspend_until);
+                continue;
+            }
+            if let Activity::Dma { .. } = self.r.activity {
+                last = Some(self.r.cycles);
+                self.dma_byte(rom);
+            }
+            while self.r.cycles < cycles && self.r.activity == Activity::Running {
+                last = Some(self.r.cycles);
+                self.step(rom);
+            }
+        }
+        let busy = if self.r.activity == Activity::Idle { last } else { Some(self.r.cycles) };
+        // And while it loads a cache page.
+        busy.max(self.r.fill_until.checked_sub(1))
     }
 
     /// The status as the S-CPU reads it at the chip's cycle `now`.
@@ -960,7 +988,46 @@ impl SysBus {
     #[inline(never)]
     pub(crate) fn cx4_read(&mut self, addr: u32) -> u8 {
         let (now, open) = (self.timing.cx4_cycles(self.clock), self.mdr);
+        self.cx4_read_at = self.clock;
         self.catch_up_cx4().and_then(|chip| chip.read(addr, now)).unwrap_or(open)
+    }
+
+    /// Whether the S-CPU's access to `addr` goes to the chip's RAM or ports, having it catch
+    /// up.
+    pub(crate) fn reaches_cx4(&self, addr: u32) -> bool {
+        self.cx4.is_some() && self.board.target(addr) == Some(CartTarget::Cx4)
+    }
+
+    /// Whether a polling loop's reads of `addr` that use the bits `used` of the byte read are
+    /// of the chip's status and use only its busy flag, which the chip, running ahead of the
+    /// S-CPU, tells for as long as the loop runs ([`SysBus::cx4_ahead`]). Not where a debugger
+    /// watches the S-CPU's accesses.
+    pub fn cx4_polled(&self, addr: u32, used: u8) -> bool {
+        self.watch.is_none()
+            && addr & 0x40_0000 == 0
+            && matches!(addr & 0xFFFF, 0x7F53..=0x7F57 | 0x7F59 | 0x7F5B..=0x7F5F)
+            && used & !status::BUSY == 0
+            && self.reaches_cx4(addr)
+    }
+
+    /// Run the chip ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
+    /// but run a polling loop of its busy flag ([`SysBus::cx4_polled`]), as far as it stays
+    /// busy ([`Cx4::run_busy`]): the master cycle up to which the S-CPU's reads find it busy (0
+    /// if none does). A read at a master cycle has it run the instructions that start before
+    /// its cycle then ([`crate::clock::Timing::cx4_cycles`]).
+    ///
+    /// Up to there, the S-CPU reaches nothing else of the chip, and it may run nothing else
+    /// before: it goes on to other code only once it reads the chip done, past there, or at an
+    /// event that the caller has it stop at, by `to`. The program runs alike however often it
+    /// catches up, and sees nothing else of the console, so the S-CPU's next access finds the
+    /// chip as it would have; the caller has its next read come past where the chip stopped,
+    /// which that one would have had it run. That read comes before the frame ends, which the
+    /// caller stops short of: between frames, the chip is as it would have been.
+    pub(crate) fn cx4_ahead(&mut self, to: u64) -> u64 {
+        let cycles = self.timing.cx4_cycles(to);
+        let Some(chip) = self.cx4.as_deref_mut() else { return 0 };
+        let busy = chip.run_busy(cycles, self.arena.region(Region::Rom));
+        busy.map_or(0, |last| self.timing.master_of_cx4(last + 1) - 1)
     }
 
     /// The S-CPU writes `addr` of the chip's space.
@@ -1440,6 +1507,33 @@ mod tests {
         assert!(!chip.irq_to_come(), "off");
         chip.run_until(chip.r.cycles + 10, &rom);
         assert_eq!((chip.irq_line(), chip.r.irq_flag), (false, false));
+    }
+
+    #[test]
+    fn running_ahead_while_busy_stops_where_the_program_does() {
+        let (mut chip, rom) = board(&[(0, &[0x0000, 0x0000, 0xFC00])]);
+        poke(&mut chip, &rom, 0x7F4D, 0);
+        poke(&mut chip, &rom, 0x7F48, 0);
+        let fill = chip.r.cycles;
+        let mut loading = chip.clone();
+        assert_eq!(loading.run_busy(fill + 100, &rom), Some(fill - 1), "busy while the cache page loads");
+        assert_eq!(loading.r.cycles, fill);
+        poke(&mut chip, &rom, 0x7F4F, 0);
+        let at = chip.r.cycles;
+        let mut ahead = chip.clone();
+        assert_eq!(ahead.run_busy(at + 2, &rom), Some(at + 2), "a read at the STOP's cycle runs up to it");
+        assert_eq!(ahead.run_busy(at + 100, &rom), Some(at + 2), "and no further");
+        assert_eq!(ahead.r.cycles, at + 3);
+        chip.run_until(at + 3, &rom);
+        assert!(ahead == chip, "as a read past it leaves the chip");
+        assert_eq!(chip.status(at + 3), status::IRQ);
+        // DMA of 4 bytes, a cycle each without wait states.
+        for (addr, v) in [(0x7F40, 0x00), (0x7F41, 0x80), (0x7F43, 4), (0x7F45, 0x00), (0x7F46, 0x60), (0x7F47, 0)] {
+            poke(&mut chip, &rom, addr, v);
+        }
+        let at = chip.r.cycles;
+        assert_eq!(chip.run_busy(at + 100, &rom), Some(at + 3));
+        assert_eq!((chip.r.cycles, chip.r.activity), (at + 4, Activity::Idle));
     }
 
     #[test]

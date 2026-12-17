@@ -1663,6 +1663,124 @@ fn polling_loops_of_sfr_go_through_hdma_as_the_bus_runs_it() {
     assert!(s.skipped > 8000 * frames && s.interpreted < 1500 * frames, "{s:?}");
 }
 
+/// A 128 KiB Cx4 cartridge whose S-CPU, with NMI on and HDMA in some lines, has the chip run a
+/// program that counts R1 down from a number that the round, counted at $0010, sets in R0, and
+/// waits for it in polling loops of its busy flag that the JIT skips, running the chip ahead:
+/// an 8-bit LDA and AND from WRAM, as Mega Man X2 does, and from ROM; then by a BIT, which it
+/// does not skip, as N copies the flag of the chip's bus; then for DMA and the loading of a
+/// cache page. Every other round has the chip's IRQ on, which the S-CPU leaves masked, so that
+/// the bus has the chip catch up as it comes. The NMI handler copies R1's low byte to $0014
+/// and counts at $0012: it sees the chip as the loop's reads have left it.
+fn cx4_polling_program() -> Cartridge {
+    const BNE: u8 = 0xD0;
+    const BVS: u8 = 0x70;
+    // The wait from WRAM, at $0100.
+    let mut w = Code(Vec::new());
+    w.op(&[0x9C, 0x4F, 0x7F]); // STZ $7F4F: start
+    w.poll(&[&[0xAF, 0x5E, 0x7F, 0x00], &[0x29, 0x40]], BNE); // LDA $00:7F5E; AND #$40
+    w.op(&[0x60]); // RTS
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, 16-bit X and Y, the stack at $1FFF; the counts cleared, the wait
+    // copied from $9800.
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x10, 0xE2, 0x20, 0xA2, 0xFF, 0x1F, 0x9A, 0x64, 0x10, 0x64, 0x12]);
+    let n = w.0.len() as u16 - 1;
+    c.op(&[0xA2, n as u8, (n >> 8) as u8]); // LDX #n
+    let copy = c.here();
+    c.op(&[0xBD, 0x00, 0x98, 0x9D, 0x00, 0x01, 0xCA]); // LDA $9800,X; STA $0100,X; DEX
+    c.branch(0x10, copy);
+    // The chip's program pages from $01:8000, page 0.
+    c.op(&[0x9C, 0x49, 0x7F, 0xA9, 0x80, 0x8D, 0x4A, 0x7F, 0xA9, 0x01, 0x8D, 0x4B, 0x7F]);
+    c.op(&[0x9C, 0x4D, 0x7F, 0x9C, 0x4E, 0x7F]);
+    // HDMA channel 0 from the table at $00:9000 to $2132; NMI on.
+    c.op(&[0x9C, 0x00, 0x43, 0xA9, 0x32, 0x8D, 0x01, 0x43, 0xA2, 0x00, 0x90, 0x8E, 0x02, 0x43]);
+    c.op(&[0x9C, 0x04, 0x43, 0xA9, 0x01, 0x8D, 0x0C, 0x42, 0xA9, 0x80, 0x8D, 0x00, 0x42]);
+    let main = c.here();
+    // R0 = $0480 plus $100 times the round modulo 32; the IRQ off, its line inactive, then on
+    // in odd rounds.
+    c.op(&[0xA9, 0x80, 0x8D, 0x80, 0x7F, 0xA5, 0x10, 0x29, 0x1F, 0x18, 0x69, 0x04, 0x8D, 0x81, 0x7F]);
+    c.op(&[0x9C, 0x82, 0x7F, 0xA9, 0x01, 0x8D, 0x51, 0x7F, 0xA5, 0x10, 0x29, 0x01, 0x49, 0x01, 0x8D, 0x51, 0x7F]);
+    c.op(&[0x20, 0x00, 0x01]); // JSR $0100
+    c.op(&[0x9C, 0x4F, 0x7F]);
+    c.poll(&[&[0xAD, 0x5E, 0x7F], &[0x29, 0x40]], BNE); // LDA $7F5E; AND #$40
+    c.op(&[0x9C, 0x4F, 0x7F]);
+    c.poll(&[&[0x2C, 0x5E, 0x7F]], BVS); // BIT $7F5E
+    // DMA of 512 bytes from $01:8000 to the chip's RAM at $6000.
+    c.op(&[0x9C, 0x40, 0x7F, 0xA9, 0x80, 0x8D, 0x41, 0x7F, 0xA9, 0x01, 0x8D, 0x42, 0x7F]);
+    c.op(&[0x9C, 0x43, 0x7F, 0xA9, 0x02, 0x8D, 0x44, 0x7F, 0x9C, 0x45, 0x7F, 0xA9, 0x60, 0x8D, 0x46, 0x7F]);
+    c.op(&[0x9C, 0x47, 0x7F]);
+    c.poll(&[&[0xAD, 0x5E, 0x7F], &[0x29, 0x40]], BNE);
+    // Cache page 0 loaded with page 0.
+    c.op(&[0x9C, 0x48, 0x7F]);
+    c.poll(&[&[0xAD, 0x5E, 0x7F], &[0x29, 0x40]], BNE);
+    c.op(&[0xE6, 0x10]); // INC $10
+    c.op(&[0x4C, main as u8, (main >> 8) as u8]); // JMP main
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    // The HDMA table; the NMI handler.
+    rom[0x1000..0x1007].copy_from_slice(&[0x10, 0x3F, 0x20, 0x1F, 0x01, 0x5F, 0x00]);
+    rom[0x1100..0x110D].copy_from_slice(&[
+        0x48, 0xAD, 0x10, 0x42, // PHA; LDA $4210
+        0xAD, 0x83, 0x7F, 0x85, 0x14, // LDA $7F83; STA $14
+        0xE6, 0x12, 0x68, 0x40, // INC $12; PLA; RTI
+    ]);
+    rom[0x1800..0x1800 + w.0.len()].copy_from_slice(&w.0);
+    // The chip's program: A = R0, then A - 1 into R1 until it is 0, 6 cycles a time.
+    let program: [u16; 6] = [0x6060, 0x9401, 0xE061, 0x2601, 0x0801, 0xFC00];
+    for (i, word) in program.iter().enumerate() {
+        rom[0x8000 + 2 * i..0x8002 + 2 * i].copy_from_slice(&word.to_le_bytes());
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT CX4 POLL   ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x16] = 0xF3;
+    rom[h + 0x17] = 0x07;
+    rom[h - 1] = 0x10;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&0x9100u16.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// The S-CPU waits for the Cx4 in polling loops of its busy flag, which the JIT skips, running
+/// the chip ahead, and in one that it does not skip.
+#[test]
+fn polling_loops_of_the_cx4s_busy_flag_run_alike_on_both_engines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = cx4_polling_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let frames = 12;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(
+            interp.save_state() == jitted.save_state(),
+            "frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+            interp.cpu,
+            interp.bus.clock,
+            jitted.cpu,
+            jitted.bus.clock
+        );
+    }
+    let (rounds, nmis) = (jitted.bus.peek(0x7E_0010), jitted.bus.peek(0x7E_0012));
+    assert!(rounds >= 32 && nmis >= 11, "the program went around {rounds} times, with {nmis} NMIs");
+    // Unskipped, the loops of LDA would take the interpreter some 9000 instructions a frame.
+    let s = jit.stats();
+    assert!(s.skipped > 6000 * frames, "{s:?}");
+    // Block by block.
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..4 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+    assert!(jit.stats().skipped > 0);
+}
+
 /// A LoROM DSP-1 board of 128 KiB (DR at $30:8000, SR at $30:C000). The S-CPU, in a loop of
 /// compiled code whose accesses to the chip go to the interpreter, hands the firmware a word
 /// that changes every time and reads back two, waiting for RQM before each transfer. The

@@ -137,6 +137,8 @@ pub enum Ahead {
     /// The SA-1, whose I-RAM or BW-RAM the loop reads at this address, a byte an iteration
     /// ([`SysBus::sa1_memory_polled`]): it catches up as each read would, not further.
     Sa1Memory(u32),
+    /// The Cx4, whose busy flag the loop reads ([`SysBus::cx4_polled`]).
+    Cx4,
 }
 
 /// The bus and everything on it but the processor.
@@ -219,6 +221,9 @@ pub struct SysBus {
     /// found them otherwise than the read before it (0 after a state is loaded).
     apu_ports: [u8; 4],
     apu_changed: u64,
+    /// The master cycle of the S-CPU's last read of the Cx4's space (0 after a state is
+    /// loaded).
+    pub(crate) cx4_read_at: u64,
     /// [`SysBus::sa1_quiet_until`] (0 for none) as the SA-1 and what it sees are now, if known:
     /// its catching up finds it, and anything else that may change it (a write of the S-CPU to
     /// the chip, character conversion of type 1, a debugger, a reset, a state loaded) forgets
@@ -335,6 +340,7 @@ impl SysBus {
             apu_read: 0,
             apu_ports: [0; 4],
             apu_changed: 0,
+            cx4_read_at: 0,
             sa1_quiet: None,
             sa1,
             sa1_trace: None,
@@ -408,6 +414,7 @@ impl SysBus {
             apu_read: _,
             apu_ports: _,
             apu_changed: _,
+            cx4_read_at: _,
             // As are the µPD77C25's ([`SysBus::upd77c25_state`]), the SPC7110's
             // ([`SysBus::spc7110_state`]), the S-DD1's ([`SysBus::sdd1_state`]), the GSU's
             // ([`SysBus::gsu_state`]) and the Cx4's ([`SysBus::cx4_state`]).
@@ -526,7 +533,7 @@ impl SysBus {
         (self.dma_wait, self.hdma_wait) = (dma_wait, hdma_wait);
         (self.poll_nmi, self.poll_irq) = (poll_nmi, poll_irq);
         (self.sa1_caught_up, self.sa1_quiet, self.gsu_caught_up, self.apu_read) = (0, None, 0, 0);
-        (self.apu_ports, self.apu_changed) = ([0; 4], 0);
+        (self.apu_ports, self.apu_changed, self.cx4_read_at) = ([0; 4], 0, 0);
         (self.gsu_from, self.gsu_backed, self.gsu_reads, self.stalled) = (0, false, [[0; 2]; 2], 0);
         [
             self.refresh,
@@ -995,10 +1002,11 @@ impl SysBus {
     /// Returns the iterations gone past.
     ///
     /// With `ahead`, for a loop of SFR, the chip runs ahead instead, an SA-1 that does not
-    /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]), or
-    /// for a loop of the ports, the S-SMP ([`SysBus::apu_ahead`]): to the end of the
-    /// iterations to go past before each event, or if the loop may go through the event, of
-    /// the one that meets it, the GSU to its read (below), `steady` being where it stopped.
+    /// leave the S-CPU alone ([`SysBus::sa1_ahead`]) or the GSU ([`SysBus::gsu_ahead`]), for
+    /// a loop of the ports, the S-SMP ([`SysBus::apu_ahead`]), or for one of the Cx4's busy
+    /// flag, the Cx4 ([`SysBus::cx4_ahead`]): to the end of the iterations to go past before
+    /// each event, or if the loop may go through the event, of the one that meets it, the GSU
+    /// and the Cx4 to its read (below for the GSU), `steady` being where it stopped.
     /// The iterations go up to the last whose read comes by then, and through an event only if
     /// the chip ran that far. The next iteration's first instruction reads SFR or the ports
     /// past there (but for the GSU's stop below), and so has the chip catch up from there
@@ -1044,6 +1052,7 @@ impl SysBus {
         let caught_up = match ahead {
             Some(Ahead::Gsu) => self.gsu.is_some().then_some(self.gsu_caught_up),
             Some(Ahead::Apu) => Some(self.apu_read),
+            Some(Ahead::Cx4) => self.cx4.is_some().then_some(self.cx4_read_at),
             _ => self.sa1.is_some().then_some(self.sa1_caught_up),
         };
         let read_at = caught_up.filter(|&at| at > from).map(|at| at - from);
@@ -1173,6 +1182,16 @@ impl SysBus {
                         }
                         through &= steady >= at && self.gsu_sync > end;
                     }
+                    Ahead::Cx4 => {
+                        // No further than the read of the iteration that meets the event, the
+                        // next that the S-CPU makes if the chip stops before: one before where
+                        // it stops must find it running.
+                        let to = if through { at } else { meet };
+                        if to > t {
+                            steady = self.cx4_ahead(to);
+                        }
+                        through &= steady >= at;
+                    }
                 }
                 // Up to the last iteration whose read comes by `steady`.
                 let first = t + read_at.unwrap_or(0);
@@ -1275,9 +1294,9 @@ impl SysBus {
         if let Some(read) = read {
             match ahead {
                 Some(Ahead::Gsu) => self.gsu_polled_past(read, period),
-                // Where the S-SMP has run to is all its reads leave, and where the SA-1 has
-                // caught up to all those of its memories do.
-                Some(Ahead::Apu | Ahead::Sa1Memory(_)) => {}
+                // Where the S-SMP or the Cx4 has run to is all their reads leave, and where
+                // the SA-1 has caught up to all those of its memories do.
+                Some(Ahead::Apu | Ahead::Cx4 | Ahead::Sa1Memory(_)) => {}
                 _ => self.sa1_caught_up = read,
             }
         }
@@ -2730,6 +2749,7 @@ impl TickProbe<'_> {
         if self.bus.sa1.is_some() && self.bus.reaches_sa1(addr)
             || self.bus.reaches_gsu(addr)
             || SysBus::reaches_apu(addr)
+            || self.bus.reaches_cx4(addr)
         {
             self.ticks.sync = self.ticks.len.checked_sub(1);
         }

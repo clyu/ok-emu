@@ -506,10 +506,11 @@ impl X64Jit {
         // of those that read the SA-1's registers or memories, only one that waits for it to
         // change SFR (Kirby Super Deluxe's, while the SA-1 works) or a byte of I-RAM (Super
         // Mario RPG's, as long as the SA-1 works): others there ran as fast compiled. One
-        // that waits for the GSU (Star Fox's, from WRAM while the GSU has ROM) or reads
-        // $4210-$4212 (Super Mario RPG's, from WRAM) runs there too, which goes past its
-        // iterations faster than compiled code. The addresses are those of the processor's
-        // data bank and direct page now, which a loop keeps.
+        // that waits for the GSU (Star Fox's, from WRAM while the GSU has ROM) or the Cx4
+        // (Mega Man X2's, from WRAM while the Cx4 has ROM) or reads $4210-$4212 (Super Mario
+        // RPG's, from WRAM) runs there too, which goes past its iterations faster than
+        // compiled code. The addresses are those of the processor's data bank and direct page
+        // now, which a loop keeps.
         let cpu = &snes.cpu;
         let taken = |l: &PollLoop| {
             if block.check.is_some() {
@@ -682,17 +683,19 @@ impl X64Jit {
     /// nothing but the clock, skip the iterations that would follow it alike: those that end
     /// before the next event, whose reads come before a byte read may change
     /// ([`oksfc_core::bus::SysBus::poll_steady`]), or for GSU's SFR, before GO does, which the
-    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::gsu_polled`]), or for the S-SMP's
-    /// ports, before it writes them ([`oksfc_core::bus::SysBus::apu_polled`]). Each skipped iteration
-    /// takes the time of the one that ran, as it meets no event (which could stop the
-    /// processor) and runs the same instructions on the same registers, and has the SA-1
-    /// catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]). A loop whose
+    /// GSU runs ahead to tell ([`oksfc_core::bus::SysBus::gsu_polled`]), for the S-SMP's
+    /// ports, before it writes them ([`oksfc_core::bus::SysBus::apu_polled`]), or for the
+    /// Cx4's busy flag, before the chip is done ([`oksfc_core::bus::SysBus::cx4_polled`]).
+    /// Each skipped iteration takes the time of the one that ran, as it meets no event (which
+    /// could stop the processor) and runs the same instructions on the same registers, and has
+    /// the SA-1 catch up as that one did ([`oksfc_core::bus::SysBus::skip_polling`]). A loop whose
     /// reads read the same through the events that change nothing it sees or does, such as
     /// the DRAM refresh or the start of a line, goes on past them
     /// ([`oksfc_core::bus::SysBus::skip_polling_through`]); one of the SA-1's or the GSU's
-    /// SFR or of the S-SMP's ports, as far as the chip, running ahead, leaves it as read
-    /// ([`oksfc_core::bus::SysBus::sa1_polled`], [`oksfc_core::bus::SysBus::gsu_polled`],
-    /// [`oksfc_core::bus::SysBus::apu_polled`]); one of a byte of the SA-1's memories, as far
+    /// SFR, of the S-SMP's ports or of the Cx4's busy flag, as far as the chip, running ahead,
+    /// leaves it as read ([`oksfc_core::bus::SysBus::sa1_polled`],
+    /// [`oksfc_core::bus::SysBus::gsu_polled`], [`oksfc_core::bus::SysBus::apu_polled`],
+    /// [`oksfc_core::bus::SysBus::cx4_polled`]); one of a byte of the SA-1's memories, as far
     /// as the SA-1, catching up as each read would, leaves it as read
     /// ([`oksfc_core::bus::SysBus::sa1_memory_polled`]); one
     /// of $4212 that goes on alike whatever hblank flag it reads, as one waiting for vblank
@@ -741,6 +744,9 @@ impl X64Jit {
             // Nothing tells how long the reads see the bits they use as they did but the GSU
             // run ahead.
             snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Gsu), None)
+        } else if cx4_polled(&snes.bus, &l, &snes.cpu) {
+            // Nor how long they find the Cx4 busy but the chip run ahead.
+            snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Cx4), None)
         } else {
             let Some(steady) = steady_until(&snes.bus, l.addrs(db, d), start) else { return Ok(()) };
             let through = |addr| snes.bus.poll_through_events(addr);
@@ -955,6 +961,14 @@ fn gsu_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
     (l.bit || !l.wide) && bus.gsu_polled(l.addr(cpu.db, cpu.d), l.wide, l.used(cpu.a))
 }
 
+/// The polling loop `l` reads, run by `cpu`, the Cx4's busy flag and no other bit of its
+/// status, which the bus forecasts by running the chip ahead
+/// ([`oksfc_core::bus::SysBus::cx4_polled`]), 8 bits at a time: the chip, ahead, may stop
+/// between the reads of two bytes, after which the first would find it stopped.
+fn cx4_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
+    !l.wide && bus.cx4_polled(l.addr(cpu.db, cpu.d), l.used(cpu.a) as u8)
+}
+
 /// The polling loop `l` reads, run by `cpu`, the SA-1's SFR, which the bus forecasts by
 /// running the chip ahead ([`oksfc_core::bus::SysBus::sa1_polled`]).
 fn sa1_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
@@ -972,7 +986,7 @@ fn sa1_memory_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> Option<u32> {
 /// The bus forecasts the reads of the polling loop `l`, run by `cpu`, from master cycle `from`
 /// on.
 fn forecast(bus: &SysBus, l: &PollLoop, cpu: &Cpu, from: u64) -> bool {
-    gsu_polled(bus, l, cpu) || steady_until(bus, l.addrs(cpu.db, cpu.d), from).is_some()
+    gsu_polled(bus, l, cpu) || cx4_polled(bus, l, cpu) || steady_until(bus, l.addrs(cpu.db, cpu.d), from).is_some()
 }
 
 /// The bytes of code at `pc` are still `check`, if it holds those of code in RAM.
