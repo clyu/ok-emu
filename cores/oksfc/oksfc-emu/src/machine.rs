@@ -2,13 +2,15 @@
 //! emulation thread, the window, headless runs and benchmarks are `ok_run`'s, for any core.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use ok_api::{Machine, Picture, Pressed, Video};
+use ok_api::{Input, Machine, Picture, Pressed, Video};
 use oksfc_core::cart::Cartridge;
 use oksfc_core::clock::DSP_RATE;
 use oksfc_core::io::buttons;
 use oksfc_core::ppu::render::LINE_STRIDE;
 use oksfc_core::ppu::{HEIGHT, WIDTH};
+use oksfc_core::scope::{self, ScopeInput};
 
 use crate::movie::{self, FrameInput};
 use crate::views::rgb;
@@ -37,9 +39,42 @@ impl std::fmt::Display for Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoEvent {}
 
-/// What the window's thread knows about the console: nothing yet.
+/// What the window's thread knows about the console.
 #[derive(Debug, Default)]
-pub struct SnesShared {}
+pub struct SnesShared {
+    /// Port 2 has the Super Scope, not a controller: the game is played with it alone, or
+    /// the player plugged it in.
+    pub scope: AtomicBool,
+}
+
+/// What the controllers in ports 1 and 2 hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnesInput {
+    /// The buttons held on controllers 1 and 2 (`oksfc_core::io::buttons`); with the Super
+    /// Scope in port 2 the second has none.
+    pub pads: [u16; 2],
+    /// What the Super Scope in port 2 does, if it is in place of controller 2.
+    pub scope: Option<ScopeInput>,
+}
+
+impl SnesInput {
+    /// Buttons held on the controllers.
+    pub fn pads(pads: [u16; 2]) -> Self {
+        Self { pads, scope: None }
+    }
+}
+
+impl Input for SnesInput {
+    /// The buttons of the Super Scope that either holds, aimed where `other` aims if it aims
+    /// at the picture: what a remote control holds is `other`.
+    fn merge(self, other: Self) -> Self {
+        let scope = match (self.scope, other.scope) {
+            (Some(a), Some(b)) => Some(ScopeInput { aim: b.aim.or(a.aim), buttons: a.buttons | b.buttons }),
+            (a, b) => a.or(b),
+        };
+        Self { pads: self.pads.merge(other.pads), scope }
+    }
+}
 
 /// The mask of the controller buttons that `names` joins with `+` (`a+right`).
 pub fn parse_buttons(names: &str) -> Result<u16, String> {
@@ -75,8 +110,7 @@ impl Machine for Emulator {
     const CHANNELS: u32 = 2;
 
     type Config = Config;
-    /// The buttons held on controllers 1 and 2 (`oksfc_core::io::buttons`).
-    type Input = [u16; 2];
+    type Input = SnesInput;
     type Event = NoEvent;
     type Stop = Stop;
     type Work = Work;
@@ -122,8 +156,9 @@ impl Machine for Emulator {
         Emulator::frames_run(self)
     }
 
-    fn set_input(&mut self, input: [u16; 2]) {
-        self.snes.set_pads(input);
+    fn set_input(&mut self, input: SnesInput) {
+        self.snes.set_pads(input.pads);
+        self.snes.set_scope(input.scope);
     }
 
     fn accepts(&self, event: &NoEvent) -> Result<(), EmuError> {
@@ -206,13 +241,16 @@ impl Machine for Emulator {
 
     /// Buttons of controller 1 joined by `+`: a, b, x, y, l, r, select, start and the
     /// directions.
-    fn parse_press(what: &str) -> Result<Pressed<[u16; 2], NoEvent>, String> {
-        Ok(Pressed::Input([parse_buttons(what)?, 0]))
+    fn parse_press(what: &str) -> Result<Pressed<SnesInput, NoEvent>, String> {
+        Ok(Pressed::Input(SnesInput::pads([parse_buttons(what)?, 0])))
     }
 
     fn work(&self) -> Work {
         Work::of(self)
     }
 
-    fn publish(_: Option<&Self>, _: &SnesShared) {}
+    fn publish(machine: Option<&Self>, shared: &SnesShared) {
+        let scope = machine.is_some_and(|emu| scope::is_scope_game(&emu.cartridge().header.title));
+        shared.scope.store(scope, Ordering::Relaxed);
+    }
 }

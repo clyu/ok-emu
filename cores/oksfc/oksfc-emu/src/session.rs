@@ -1,10 +1,16 @@
 //! A session of OK-SFC: `ok_run`'s, which every core's machine runs in, and what only this
 //! console adds to it: stepping instructions of the S-CPU or the SA-1, running to an address
-//! of either or a frame, buttons held on one controller.
+//! of either or a frame, buttons held on one controller, the Super Scope held in port 2.
 
 use ok_run::{Error, Outcome};
+use oksfc_core::scope::{ScopeInput, buttons};
 
-use crate::{BreakKind, Emulator, EngineKind, Processor, RunOutcome, Stop};
+use crate::{BreakKind, Emulator, EngineKind, Processor, RunOutcome, SnesInput, Stop};
+
+/// The slots of [`ok_run::Session::hold`] of the Super Scope, plugged in, aimed and with its
+/// switch set, and of its buttons, which may be let go first; those of the controllers are
+/// their ports, 0 and 1.
+pub const SCOPE_SLOTS: [usize; 2] = [2, 3];
 
 /// An emulation session of OK-SFC.
 pub type Session = ok_run::Session<Emulator>;
@@ -27,6 +33,11 @@ pub trait SessionExt {
 
     /// Hold `buttons` on controller `port` for `frames` frames (`None`: until changed).
     fn hold_buttons(&mut self, port: usize, buttons: u16, frames: Option<u64>);
+
+    /// Plug the Super Scope into port 2, aimed and with its switch set as `scope` has them
+    /// until changed, and hold its buttons for `frames` frames (`None`: until changed); with
+    /// `None`, let go of it, which leaves port 2 to the window's choice.
+    fn hold_scope(&mut self, scope: Option<ScopeInput>, frames: Option<u64>);
 
     /// Pause and run `n` instructions.
     fn step(&mut self, n: u64) -> Result<RunOutcome, Error>;
@@ -89,9 +100,23 @@ impl SessionExt for Session {
     }
 
     fn hold_buttons(&mut self, port: usize, buttons: u16, frames: Option<u64>) {
-        let mut input = [0; 2];
-        input[port] = buttons;
+        let mut input = SnesInput::default();
+        input.pads[port] = buttons;
         self.hold(port, input, frames);
+    }
+
+    fn hold_scope(&mut self, scope: Option<ScopeInput>, frames: Option<u64>) {
+        let held = |scope| SnesInput { pads: [0; 2], scope };
+        let (plugged, pressed) = match scope {
+            None => (None, None),
+            Some(ScopeInput { aim, buttons }) => {
+                let pressed = buttons & !buttons::TURBO;
+                let plugged = ScopeInput { aim, buttons: buttons & buttons::TURBO };
+                (Some(plugged), (pressed != 0).then_some(ScopeInput { aim: None, buttons: pressed }))
+            }
+        };
+        self.hold(SCOPE_SLOTS[0], held(plugged), None);
+        self.hold(SCOPE_SLOTS[1], held(pressed), frames);
     }
 
     fn step(&mut self, n: u64) -> Result<RunOutcome, Error> {

@@ -242,6 +242,23 @@ pub struct SetInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SetScope {
+    /// Where the gun aims: [x, y], the screenshot's pixel (x 0-255, y 1-239). Omit to aim off
+    /// the picture.
+    pub aim: Option<[u16; 2]>,
+    /// Buttons to hold: fire, cursor, pause; and turbo, the switch set to turbo (held until
+    /// changed, as the aim is).
+    #[serde(default)]
+    pub buttons: Vec<String>,
+    /// Release the buttons after this many frames (default: hold until the next set_scope).
+    pub frames: Option<u64>,
+    /// Take the Super Scope out: port 2 then has what the window puts there, or controller 2.
+    #[serde(default)]
+    pub unplug: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Scale {
     /// Integer upscale factor 1-4 (default 1).
     pub scale: Option<u32>,

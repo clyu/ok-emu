@@ -47,6 +47,27 @@ pub mod bits {
 /// Dots between the one at which the gun aims and the one at which the counters latch.
 pub const H_OFFSET: u16 = 40;
 
+/// The titles of the games played with the Super Scope alone, in English and Japanese, in
+/// letters and digits only, which their headers' start with.
+const GAMES: [&str; 9] = [
+    "BATTLECLASH",
+    "BAZOOKABLITZKRIEG",
+    "SPACEBAZOOKA",
+    "METALCOMBAT",
+    "SUPERSCOPE6",
+    "NINTENDOSCOPE6",
+    "XZONE",
+    "YOSHISSAFARI",
+    "YOSHINOROADHUNTING",
+];
+
+/// Whether the game of header title `title` is played with the Super Scope alone, which a
+/// player then plugs into port 2 rather than a controller.
+pub fn is_scope_game(title: &str) -> bool {
+    let name: String = title.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
+    GAMES.iter().any(|game| name.starts_with(game))
+}
+
 /// What the user does with the gun, as a frame sees it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ScopeInput {
@@ -150,6 +171,15 @@ impl SuperScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn games_for_the_scope_are_known_by_their_titles() {
+        assert!(is_scope_game("METAL COMBAT"));
+        assert!(is_scope_game("Yoshi's Safari"));
+        assert!(is_scope_game("X-ZONE"));
+        assert!(!is_scope_game("SUPER MARIOWORLD"));
+        assert!(!is_scope_game(""));
+    }
 
     fn scope(aim: Option<(u8, u8)>, buttons: u8) -> SuperScope {
         SuperScope::new(ScopeInput { aim, buttons })

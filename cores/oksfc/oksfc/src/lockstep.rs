@@ -14,8 +14,9 @@ use ok_run::movie::MovieHeader;
 use oksfc_core::Snes;
 use oksfc_core::cart::Cartridge;
 use oksfc_core::io::buttons;
-use oksfc_emu::Emulator;
+use oksfc_core::scope::{self, ScopeInput};
 use oksfc_emu::movie::{FrameInput, Movie};
+use oksfc_emu::{Emulator, SnesInput};
 use oksfc_jit::{Jit, JitConfig, lockstep};
 use serde_json::Value;
 
@@ -33,27 +34,38 @@ pub struct LockstepOptions {
 /// Differences listed per pair of consoles; the rest are only counted.
 const SHOWN: usize = 16;
 
-/// The input of a run: a movie's, or pseudo-random input on controller 1.
+/// The input of a run: a movie's, or pseudo-random input on controller 1, and on the Super
+/// Scope in port 2 for a game played with it.
 enum Input {
     Movie(Vec<FrameInput>),
-    Random,
+    Random { scope: bool },
 }
 
 impl Input {
     fn get(&self, frame: u64) -> Option<FrameInput> {
-        match self {
-            Input::Movie(frames) => usize::try_from(frame).ok().and_then(|i| frames.get(i)).copied(),
+        match *self {
+            Input::Movie(ref frames) => usize::try_from(frame).ok().and_then(|i| frames.get(i)).copied(),
             // Held 8 frames at a time, long enough for games to act on; never two opposite
             // directions at once, which a d-pad cannot press.
-            Input::Random => {
-                let mut pad = ((frame / 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as u16 & 0xFFF0;
+            Input::Random { scope } => {
+                let bits = (frame / 8).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut pad = (bits >> 48) as u16 & 0xFFF0;
                 if pad & buttons::UP != 0 {
                     pad &= !buttons::DOWN;
                 }
                 if pad & buttons::LEFT != 0 {
                     pad &= !buttons::RIGHT;
                 }
-                Some(FrameInput { input: [pad, 0], ..FrameInput::default() })
+                // The gun aims at a line of the picture, or off it 1 time in 8, with Fire,
+                // Cursor and Pause in any mix and the switch at turbo half the time.
+                let scope = scope.then(|| {
+                    let (x, y, held) = ((bits >> 8) as u8, (bits >> 16) as u8 % 224 + 1, (bits >> 24) as u8);
+                    let aim = (held & 0xE0 != 0).then_some((x, y));
+                    let all =
+                        scope::buttons::FIRE | scope::buttons::CURSOR | scope::buttons::TURBO | scope::buttons::PAUSE;
+                    ScopeInput { aim, buttons: held & all }
+                });
+                Some(FrameInput { input: SnesInput { pads: [pad, 0], scope }, ..FrameInput::default() })
             }
         }
     }
@@ -95,7 +107,8 @@ fn begin_frame(snes: &mut Snes, cart: &Cartridge, input: FrameInput, jit: Option
             }
         }
     }
-    snes.set_pads(input.input);
+    snes.set_pads(input.input.pads);
+    snes.set_scope(input.input.scope);
     Ok(())
 }
 
@@ -110,7 +123,9 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
     let cart = crate::load_cart(&opts.rom)?;
     let (start, input) = match &opts.play {
         Some(path) => movie_start(&cart, path)?,
-        None => (Snes::new(&cart, None)?.save_state(), Input::Random),
+        None => {
+            (Snes::new(&cart, None)?.save_state(), Input::Random { scope: scope::is_scope_game(&cart.header.title) })
+        }
     };
     let frames = opts.frames.unwrap_or(if opts.play.is_some() { u64::MAX } else { 3600 });
     let mut jit = Console::new(&cart, &start, Some(Jit::new(JitConfig::default())?))?;
@@ -354,7 +369,7 @@ mod tests {
     #[test]
     fn random_input_presses_what_a_pad_can() {
         for frame in (0..8000).step_by(8) {
-            let pad = Input::Random.get(frame).unwrap().input[0];
+            let pad = Input::Random { scope: false }.get(frame).unwrap().input.pads[0];
             assert_ne!(pad & (buttons::UP | buttons::DOWN), buttons::UP | buttons::DOWN);
             assert_ne!(pad & (buttons::LEFT | buttons::RIGHT), buttons::LEFT | buttons::RIGHT);
             assert_eq!(pad & 0x000F, 0, "the low bits are the controller's signature");

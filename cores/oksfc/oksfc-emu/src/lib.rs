@@ -37,12 +37,12 @@ use thiserror::Error;
 pub use cheat::{Cheat, CheatEffect};
 pub use debug::{BreakInfo, BreakKind, Breakpoint, Debugger, Processor, Traced};
 pub use engine::{Engine, EngineKind};
-pub use machine::{SnesShared, Stop};
+pub use machine::{SnesInput, SnesShared, Stop};
 pub use memory::{MemSearch, MemSpace, Space, Watch};
 pub use ok_debug::{Candidate, Filter, ValueType};
 pub use ok_run::{DisplayInfo, Held, MovieMode, MovieStatus, Outcome};
 pub use oksfc_jit::{BlockInfo, Dispatched, JitStats};
-pub use session::{Session, SessionExt, Until};
+pub use session::{SCOPE_SLOTS, Session, SessionExt, Until};
 
 /// What goes wrong.
 #[derive(Debug, Error)]

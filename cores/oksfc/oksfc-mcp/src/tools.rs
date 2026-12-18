@@ -11,10 +11,12 @@ use oksfc_core::cpu::Cpu;
 use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::io::buttons;
 use oksfc_core::sa1::Sa1;
+use oksfc_core::scope::{self, ScopeInput};
 use oksfc_emu::machine::parse_buttons as parse_button_list;
 use oksfc_emu::work::Work;
 use oksfc_emu::{
-    CheatEffect, Dispatched, Emulator, Filter, MemSpace, Processor, RunOutcome, Session, SessionExt, Until, views,
+    CheatEffect, Dispatched, Emulator, Filter, MemSpace, Processor, RunOutcome, SCOPE_SLOTS, Session, SessionExt,
+    Until, views,
 };
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -361,6 +363,26 @@ fn apu_json(emu: &Emulator) -> Value {
     })
 }
 
+/// The Super Scope's buttons and switch, by name.
+const SCOPE_BUTTONS: [(u8, &str); 4] = [
+    (scope::buttons::FIRE, "fire"),
+    (scope::buttons::CURSOR, "cursor"),
+    (scope::buttons::TURBO, "turbo"),
+    (scope::buttons::PAUSE, "pause"),
+];
+
+/// The Super Scope's buttons that `names` names.
+fn parse_scope_buttons(names: &[String]) -> Result<u8, String> {
+    names.iter().try_fold(0, |mask, name| {
+        let name = name.trim().to_ascii_lowercase();
+        let (b, _) = SCOPE_BUTTONS
+            .iter()
+            .find(|(_, n)| *n == name)
+            .ok_or_else(|| format!("unknown Super Scope button '{name}' (fire, cursor, turbo, pause)"))?;
+        Ok(mask | b)
+    })
+}
+
 /// The names of the buttons in `mask`.
 fn button_names(mask: u16) -> Vec<&'static str> {
     [
@@ -384,11 +406,21 @@ fn button_names(mask: u16) -> Vec<&'static str> {
 }
 
 fn status_json(s: &Session) -> Value {
-    let held: Vec<Value> = (0..2)
+    let mut held: Vec<Value> = (0..2)
         .map(|port| (port, s.held(port)))
-        .filter(|(port, h)| h.input[*port] != 0)
-        .map(|(i, h)| json!({ "port": i + 1, "buttons": button_names(h.input[i]), "frames_left": h.frames }))
+        .filter(|(port, h)| h.input.pads[*port] != 0)
+        .map(|(i, h)| json!({ "port": i + 1, "buttons": button_names(h.input.pads[i]), "frames_left": h.frames }))
         .collect();
+    if let Some(plugged) = s.held(SCOPE_SLOTS[0]).input.scope {
+        let pressed = s.held(SCOPE_SLOTS[1]);
+        let mask = plugged.buttons | pressed.input.scope.map_or(0, |p| p.buttons);
+        let buttons: Vec<&str> = SCOPE_BUTTONS.iter().filter(|(b, _)| mask & b != 0).map(|(_, n)| *n).collect();
+        held.push(json!({
+            "port": 2,
+            "super_scope": { "aim": plugged.aim.map(|(x, y)| [x, y]), "buttons": buttons },
+            "frames_left": pressed.frames,
+        }));
+    }
     let Some(emu) = &s.machine else {
         return json!({ "rom": null, "engine": s.config.engine, "paused": s.paused, "display": s.display });
     };
@@ -942,6 +974,27 @@ impl OksfcServer {
             };
             let mask = if p.buttons.is_empty() { 0 } else { parse_button_list(&p.buttons.join("+"))? };
             s.hold_buttons(port, mask, p.frames);
+            Ok(status_json(s)["held_input"].take())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Plug the Super Scope (light gun) into controller port 2 in place of controller 2, aim it and hold its buttons for a number of frames, or until changed. After a controller read reports fire or cursor, its receiver latches the PPU's H and V counters as the beam passes where it aims ($213F bit 6 set, $213C/$213D), if $4201 bit 7 is set. The window puts it in by itself for games played with it alone (Metal Combat, Battle Clash, Super Scope 6, ...); nothing else does. A movie being recorded records it; one being played ignores it."
+    )]
+    async fn set_scope(&self, Parameters(p): Parameters<SetScope>) -> ToolResult {
+        self.session(move |s| {
+            if p.unplug {
+                s.hold_scope(None, None);
+                return Ok(status_json(s)["held_input"].take());
+            }
+            let aim = match p.aim {
+                None => None,
+                Some([x @ 0..=255, y @ 1..=239]) => Some((x as u8, y as u8)),
+                Some([x, y]) => return Err(format!("aim [{x}, {y}] is off the picture: x 0-255, y 1-239")),
+            };
+            let buttons = parse_scope_buttons(&p.buttons)?;
+            s.hold_scope(Some(ScopeInput { aim, buttons }), p.frames);
             Ok(status_json(s)["held_input"].take())
         })
         .await
