@@ -39,6 +39,9 @@
 //! as code that runs up to a CACHE that moves the window there does on its next pass: its new
 //! block ends before the window; and that of an entry of the cache whose end the window no
 //! longer holds: its new block ends at the window's edge.
+//!
+//! No jump, call or return (with the compare or test fused with it) crosses or ends at a
+//! 32-byte boundary, but the jumps to the exit routines ([`align_jump`]).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -47,7 +50,7 @@ use std::mem::offset_of;
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::CodeMemory;
+use ok_jit_x64::{CodeMemory, align_fused, align_jump};
 use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, layout, por, sfr};
 
 use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Mode, Prefix, decode_block, in_window};
@@ -794,7 +797,7 @@ fn emit_block(
                 };
                 em.taken.push(t);
                 if always {
-                    asm!(em.ops ; jmp =>taken);
+                    em.jmp(taken);
                     break;
                 }
                 em.branch_if(insn.op, taken);
@@ -812,14 +815,13 @@ fn emit_block(
                     chained: em.chained,
                 };
                 em.taken.push(t);
+                em.fused(|ops| asm!(ops ; test WORD [r15 + reg(12)], -1i16), |ops| asm!(ops ; jz >stay));
                 asm!(em.ops
-                    ; test WORD [r15 + reg(12)], -1i16
-                    ; jz >stay
                     ; movzx eax, WORD [r15 + reg(13)]
                     ; mov WORD [r15 + reg(15)], ax
-                    ; jmp =>taken
-                    ; stay:
                 );
+                em.jmp(taken);
+                asm!(em.ops ; stay:);
             }
             Flow::Jump { target } => {
                 let (target, g) = match target {
@@ -842,7 +844,7 @@ fn emit_block(
                     due: em.due,
                     chained: em.chained,
                 });
-                asm!(em.ops ; jmp =>label);
+                em.jmp(label);
                 break;
             }
         }
@@ -915,6 +917,24 @@ impl Em<'_> {
         self.ops.extend((rel as i32).to_le_bytes());
     }
 
+    /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
+    /// a 32-byte chunk ([`align_fused`]).
+    fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
+        align_fused(&mut self.ops, self.base, cmp, jcc);
+    }
+
+    /// Pad so that the next `len` bytes, which end with a jump, stay inside a 32-byte chunk
+    /// ([`align_jump`]).
+    fn align_jump(&mut self, len: usize) {
+        align_jump(&mut self.ops, self.base, len);
+    }
+
+    /// Jump to `label`, inside a 32-byte chunk.
+    fn jmp(&mut self, label: DynamicLabel) {
+        self.align_jump(5);
+        asm!(self.ops ; jmp =>label);
+    }
+
     /// Call the helper at `addr`, the clock written back before and read after.
     fn call(&mut self, addr: usize) {
         asm!(self.ops
@@ -922,6 +942,9 @@ impl Em<'_> {
             ; mov rdi, r15
             ; mov rsi, r14
             ; mov rax, QWORD addr as i64
+        );
+        self.align_jump(2);
+        asm!(self.ops
             ; call rax
             ; mov r13, QWORD [r15 + CLOCK]
         );
@@ -945,10 +968,7 @@ impl Em<'_> {
     /// Leave if the clock has reached the target, with state `at`.
     fn budget(&mut self, at: At) {
         let exit = self.exit(at, Reason::Next);
-        asm!(self.ops
-            ; cmp r13, QWORD [r14 + off::TARGET]
-            ; jae =>exit
-        );
+        self.fused(|ops| asm!(ops ; cmp r13, QWORD [r14 + off::TARGET]), |ops| asm!(ops ; jae =>exit));
     }
 
     /// Load `v` into ecx.
@@ -1055,6 +1075,7 @@ impl Em<'_> {
 
     /// [`Em::link_to`], to the block of mode `mode`.
     fn link_in(&mut self, addr: u16, prefix: Prefix, mode: Mode, at: At) {
+        self.align_jump(5);
         self.ops.extend([0xE9, 0, 0, 0, 0]);
         let rel32 = self.ops.offset().0 - 4;
         self.links.push(Link { rel32, target: GsuKey { addr, prefix, mode } });
@@ -1100,21 +1121,20 @@ impl Em<'_> {
             // The dispatcher has seen the byte in the pipeline in ROM, a block that links
             // here read it there.
             let fail = self.exit(At::before(start, block.bytes[0], block.key.prefix), Reason::EntryFailed);
-            asm!(self.ops
-                ; cmp BYTE [r15 + PBR], block.key.mode.pbr as i8
-                ; jne =>fail
-            );
+            let pbr = block.key.mode.pbr as i8;
+            self.fused(|ops| asm!(ops ; cmp BYTE [r15 + PBR], pbr), |ops| asm!(ops ; jne =>fail));
             // The byte in the pipeline is read: the cache may have loaded it as it did.
             let end_inside = if block.key.mode.inside { fail } else { self.replace_exit(fail) };
             self.check_rom(start, self.stretch_end(0), 1, fail, end_inside);
             let next = start.wrapping_add(1);
             if self.mc1 && block.key.mode.inside && next & 15 != 0 {
                 // Whether the MC1 fills the line of the next byte, from its first byte on.
-                asm!(self.ops ; cmp BYTE [r15 + FILLING], line_of(next) as i8);
+                let line = line_of(next) as i8;
+                let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
                 if block.key.mode.fills {
-                    asm!(self.ops ; jne =>fail);
+                    self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
-                    asm!(self.ops ; je =>fail);
+                    self.fused(cmp, |ops| asm!(ops ; je =>fail));
                 }
             }
             return;
@@ -1149,9 +1169,9 @@ impl Em<'_> {
             ; mov ecx, i32::from(first)
             ; sub ecx, eax
             ; and ecx, 0xFFFF
-            ; cmp ecx, room(end)
-            ; ja =>short
         );
+        let room = room(end);
+        self.fused(|ops| asm!(ops ; cmp ecx, room), |ops| asm!(ops ; ja =>short));
     }
 
     /// The last byte that stretch `k` reads.
@@ -1207,29 +1227,24 @@ impl Em<'_> {
         if !self.block.key.mode.inside {
             // Out of the window: the first byte, and the last, which lies less than a window
             // further.
+            self.fused(|ops| asm!(ops ; cmp ecx, CACHE_SIZE as i32), |ops| asm!(ops ; jb =>fail));
             asm!(self.ops
-                ; cmp ecx, CACHE_SIZE as i32
-                ; jb =>fail
                 ; add ecx, len - 1
                 ; and ecx, 0xFFFF
-                ; cmp ecx, CACHE_SIZE as i32
-                ; jb =>end_inside
             );
+            self.fused(|ops| asm!(ops ; cmp ecx, CACHE_SIZE as i32), |ops| asm!(ops ; jb =>end_inside));
             return;
         }
-        asm!(self.ops
-            ; cmp ecx, CACHE_SIZE as i32 - len
-            ; ja =>fail
-        );
+        self.fused(|ops| asm!(ops ; cmp ecx, CACHE_SIZE as i32 - len), |ops| asm!(ops ; ja =>fail));
         let mut masks = [0u16; CACHE_SIZE / 16];
         for k in read..len as u16 {
             let a = first.wrapping_add(k);
             masks[line_of(a)] |= 1 << (a & 15);
         }
         for (line, &m) in masks.iter().enumerate().filter(|(_, m)| **m != 0) {
-            asm!(self.ops
-                ; test WORD [r15 + LOADED + 2 * line as i32], m as i16
-                ; jnz =>fail
+            self.fused(
+                |ops| asm!(ops ; test WORD [r15 + LOADED + 2 * line as i32], m as i16),
+                |ops| asm!(ops ; jnz =>fail),
             );
         }
     }
@@ -1249,9 +1264,8 @@ impl Em<'_> {
             asm!(self.ops
                 ; movzx eax, WORD [r15 + LOADED + 2 * line as i32]
                 ; and eax, i32::from(m)
-                ; cmp eax, i32::from(m)
-                ; jne =>fail
             );
+            self.fused(|ops| asm!(ops ; cmp eax, i32::from(m)), |ops| asm!(ops ; jne =>fail));
         }
         // The bytes, in chunks that do not cross the end of the cache.
         asm!(self.ops ; mov rdx, QWORD [r14 + off::CACHE]);
@@ -1261,23 +1275,24 @@ impl Em<'_> {
             let room = (CACHE_SIZE - i).min(bytes.len() - k);
             let at = i as i32;
             let rest = &bytes[k..k + room];
+            let jne = |ops: &mut Asm| asm!(ops ; jne =>fail);
             let n = if let Some(eight) = rest.first_chunk::<8>() {
-                asm!(self.ops
-                    ; mov rax, QWORD u64::from_le_bytes(*eight) as i64
-                    ; cmp QWORD [rdx + at], rax
-                );
+                asm!(self.ops ; mov rax, QWORD u64::from_le_bytes(*eight) as i64);
+                self.fused(|ops| asm!(ops ; cmp QWORD [rdx + at], rax), jne);
                 8
             } else if let Some(four) = rest.first_chunk::<4>() {
-                asm!(self.ops ; cmp DWORD [rdx + at], u32::from_le_bytes(*four) as i32);
+                let v = u32::from_le_bytes(*four) as i32;
+                self.fused(|ops| asm!(ops ; cmp DWORD [rdx + at], v), jne);
                 4
             } else if let Some(two) = rest.first_chunk::<2>() {
-                asm!(self.ops ; cmp WORD [rdx + at], u16::from_le_bytes(*two) as i16);
+                let v = u16::from_le_bytes(*two) as i16;
+                self.fused(|ops| asm!(ops ; cmp WORD [rdx + at], v), jne);
                 2
             } else {
-                asm!(self.ops ; cmp BYTE [rdx + at], rest[0] as i8);
+                let v = rest[0] as i8;
+                self.fused(|ops| asm!(ops ; cmp BYTE [rdx + at], v), jne);
                 1
             };
-            asm!(self.ops ; jne =>fail);
             k += n;
         }
     }
@@ -1312,8 +1327,9 @@ impl Em<'_> {
             asm!(self.ops
                 ; lea rax, [r13 + self.timing.fetch]
                 ; add r13, 2 * self.timing.cache
-                ; cmp rax, QWORD [r15 + ROM_FREE]
-                ; jbe >busy
+            );
+            self.fused(|ops| asm!(ops ; cmp rax, QWORD [r15 + ROM_FREE]), |ops| asm!(ops ; jbe >busy));
+            asm!(self.ops
                 ; mov QWORD [r15 + ROM_FREE], rax
                 ; busy:
                 ; mov BYTE [r15 + FETCH_REFILL], 0
@@ -1380,6 +1396,7 @@ impl Em<'_> {
 
     /// Call the global routine at `addr`.
     fn call_global(&mut self, addr: usize) {
+        self.align_jump(5);
         let at = self.ops.offset().0;
         let rel = addr as i64 - (self.base + at + 5) as i64;
         self.ops.push(0xE8);
@@ -1424,10 +1441,7 @@ impl Em<'_> {
             Due::No => {}
             Due::Yes => self.read_rom_buffer(),
             Due::Maybe => {
-                asm!(self.ops
-                    ; cmp BYTE [r15 + ROM_DUE], 0
-                    ; je >no
-                );
+                self.fused(|ops| asm!(ops ; cmp BYTE [r15 + ROM_DUE], 0), |ops| asm!(ops ; je >no));
                 self.read_rom_buffer();
                 asm!(self.ops ; no:);
             }
@@ -1446,11 +1460,15 @@ impl Em<'_> {
             ; movzx eax, BYTE [r15 + ROMBR]
             ; and eax, 0x7F
             ; movzx edx, WORD [r15 + reg(14)]
-            // Banks $00-$3F hold 32 KB at $8000-$FFFF and its mirror below, $40-$5F 64 KB.
-            ; cmp eax, 0x40
-            ; jae >high
+        );
+        // Banks $00-$3F hold 32 KB at $8000-$FFFF and its mirror below, $40-$5F 64 KB.
+        self.fused(|ops| asm!(ops ; cmp eax, 0x40), |ops| asm!(ops ; jae >high));
+        asm!(self.ops
             ; shl eax, 15
             ; and edx, 0x7FFF
+        );
+        self.align_jump(5);
+        asm!(self.ops
             ; jmp >offset
             ; high:
             ; sub eax, 0x40
@@ -1476,10 +1494,7 @@ impl Em<'_> {
             self.call(self.env.wait_ram);
             return;
         }
-        asm!(self.ops
-            ; cmp QWORD [r15 + ROW_DUE], 0
-            ; je >free
-        );
+        self.fused(|ops| asm!(ops ; cmp QWORD [r15 + ROW_DUE], 0), |ops| asm!(ops ; je >free));
         self.call(self.env.wait_ram);
         asm!(self.ops
             ; free:
@@ -1568,10 +1583,9 @@ impl Em<'_> {
     /// Before a write to RAM at the offset in ecx (RAM at rdx): the journal's entry for it,
     /// while the chip records ([`oksfc_core::gsu::layout::JOURNAL_AT`]). Uses eax, r9 and r10.
     fn note_write(&mut self) {
+        asm!(self.ops ; mov r9, QWORD [r15 + JOURNAL_LEN]);
+        self.fused(|ops| asm!(ops ; cmp r9, QWORD [r15 + JOURNAL_LIMIT]), |ops| asm!(ops ; jae >unrecorded));
         asm!(self.ops
-            ; mov r9, QWORD [r15 + JOURNAL_LEN]
-            ; cmp r9, QWORD [r15 + JOURNAL_LIMIT]
-            ; jae >unrecorded
             ; mov r10, QWORD [r15 + JOURNAL_AT]
             ; mov eax, ecx
             ; shl eax, 8
@@ -1589,15 +1603,17 @@ impl Em<'_> {
         asm!(self.ops
             ; movzx eax, BYTE [r15 + POR]
             ; and edx, 0xFF
-            ; test eax, i32::from(por::HIGH_NIBBLE)
-            ; jz >low
+        );
+        self.fused(|ops| asm!(ops ; test eax, i32::from(por::HIGH_NIBBLE)), |ops| asm!(ops ; jz >low));
+        asm!(self.ops
             ; mov ecx, edx
             ; shr ecx, 4
             ; and edx, 0xF0
             ; or edx, ecx
             ; low:
-            ; test eax, i32::from(por::FREEZE_HIGH)
-            ; jz >set
+        );
+        self.fused(|ops| asm!(ops ; test eax, i32::from(por::FREEZE_HIGH)), |ops| asm!(ops ; jz >set));
+        asm!(self.ops
             ; movzx ecx, BYTE [r15 + COLR]
             ; and ecx, 0xF0
             ; and edx, 0x0F
@@ -1726,12 +1742,14 @@ impl Em<'_> {
             ; mov ecx, ebp
             ; shl ecx, 4
             ; or eax, ecx
-            ; test r12d, 0xFFFF
-            ; jnz >nz
+        );
+        self.fused(|ops| asm!(ops ; test r12d, 0xFFFF), |ops| asm!(ops ; jnz >nz));
+        asm!(self.ops
             ; or eax, i32::from(sfr::Z)
             ; nz:
-            ; test r12d, 0x18000
-            ; jz >ns
+        );
+        self.fused(|ops| asm!(ops ; test r12d, 0x18000), |ops| asm!(ops ; jz >ns));
+        asm!(self.ops
             ; or eax, i32::from(sfr::S)
             ; ns:
         );
@@ -1750,8 +1768,9 @@ impl Em<'_> {
             ; xor r12d, r12d
             ; test eax, i32::from(sfr::Z)
             ; setz r12b
-            ; test eax, i32::from(sfr::S)
-            ; jz >ns
+        );
+        self.fused(|ops| asm!(ops ; test eax, i32::from(sfr::S)), |ops| asm!(ops ; jz >ns));
+        asm!(self.ops
             ; or r12d, 0x10000
             ; ns:
         );
@@ -1896,8 +1915,9 @@ impl Em<'_> {
                     ; xor r12d, r12d
                     ; test eax, 0xF0F0
                     ; setz r12b
-                    ; test eax, 0x8080
-                    ; jz >ns
+                );
+                self.fused(|ops| asm!(ops ; test eax, 0x8080), |ops| asm!(ops ; jz >ns));
+                asm!(self.ops
                     ; or r12d, 0x10000
                     ; ns:
                 );
@@ -1963,9 +1983,8 @@ impl Em<'_> {
                 );
                 if alt1 {
                     // DIV2 rounds -1 to 0.
+                    self.fused(|ops| asm!(ops ; cmp ecx, 0xFFFF), |ops| asm!(ops ; jne >keep));
                     asm!(self.ops
-                        ; cmp ecx, 0xFFFF
-                        ; jne >keep
                         ; xor eax, eax
                         ; keep:
                     );
@@ -2170,28 +2189,30 @@ impl Em<'_> {
 
     /// Jump to `taken` if the condition of branch `op` holds.
     fn branch_if(&mut self, op: u8, taken: DynamicLabel) {
+        let jz = |ops: &mut Asm| asm!(ops ; jz =>taken);
+        let jnz = |ops: &mut Asm| asm!(ops ; jnz =>taken);
         match op {
             0x06 | 0x07 => {
                 asm!(self.ops
                     ; test r12d, 0x18000
                     ; setnz al
                     ; movzx eax, al
-                    ; cmp eax, ebp
                 );
+                let cmp = |ops: &mut Asm| asm!(ops ; cmp eax, ebp);
                 if op == 0x06 {
-                    asm!(self.ops ; je =>taken);
+                    self.fused(cmp, |ops| asm!(ops ; je =>taken));
                 } else {
-                    asm!(self.ops ; jne =>taken);
+                    self.fused(cmp, |ops| asm!(ops ; jne =>taken));
                 }
             }
-            0x08 => asm!(self.ops ; test r12d, 0xFFFF ; jnz =>taken),
-            0x09 => asm!(self.ops ; test r12d, 0xFFFF ; jz =>taken),
-            0x0A => asm!(self.ops ; test r12d, 0x18000 ; jz =>taken),
-            0x0B => asm!(self.ops ; test r12d, 0x18000 ; jnz =>taken),
-            0x0C => asm!(self.ops ; test ebx, ebx ; jz =>taken),
-            0x0D => asm!(self.ops ; test ebx, ebx ; jnz =>taken),
-            0x0E => asm!(self.ops ; test ebp, ebp ; jz =>taken),
-            _ => asm!(self.ops ; test ebp, ebp ; jnz =>taken),
+            0x08 => self.fused(|ops| asm!(ops ; test r12d, 0xFFFF), jnz),
+            0x09 => self.fused(|ops| asm!(ops ; test r12d, 0xFFFF), jz),
+            0x0A => self.fused(|ops| asm!(ops ; test r12d, 0x18000), jz),
+            0x0B => self.fused(|ops| asm!(ops ; test r12d, 0x18000), jnz),
+            0x0C => self.fused(|ops| asm!(ops ; test ebx, ebx), jz),
+            0x0D => self.fused(|ops| asm!(ops ; test ebx, ebx), jnz),
+            0x0E => self.fused(|ops| asm!(ops ; test ebp, ebp), jz),
+            _ => self.fused(|ops| asm!(ops ; test ebp, ebp), jnz),
         }
     }
 
@@ -2237,10 +2258,8 @@ impl Em<'_> {
             Val::Imm(target) => self.link_to(target, prefix, at),
             Val::R15(_) => {
                 let other = self.exit(at, Reason::Next);
-                asm!(self.ops
-                    ; cmp WORD [r15 + reg(15)], t.guess as i16
-                    ; jne =>other
-                );
+                let guess = t.guess as i16;
+                self.fused(|ops| asm!(ops ; cmp WORD [r15 + reg(15)], guess), |ops| asm!(ops ; jne =>other));
                 self.link_to(t.guess, prefix, At::target(Val::Imm(t.guess), prefix));
             }
         }
@@ -2257,11 +2276,8 @@ impl Em<'_> {
             // would read them from the cache: only a target out of the window goes on.
             let other = self.exit(after_jump, Reason::Next);
             self.val_ecx(t.target);
-            asm!(self.ops
-                ; sub cx, WORD [r15 + CBR]
-                ; cmp cx, CACHE_SIZE as i16
-                ; jb =>other
-            );
+            asm!(self.ops ; sub cx, WORD [r15 + CBR]);
+            self.fused(|ops| asm!(ops ; cmp cx, CACHE_SIZE as i16), |ops| asm!(ops ; jb =>other));
         }
         (self.due, self.chained) = (t.due, t.chained);
         asm!(self.ops ; add r13, self.timing.cache);
@@ -2301,10 +2317,8 @@ impl Em<'_> {
             Val::Imm(target) => target,
             Val::R15(_) => {
                 let other = self.exit(at, Reason::Next);
-                asm!(self.ops
-                    ; cmp WORD [r15 + reg(15)], t.guess as i16
-                    ; jne =>other
-                );
+                let guess = t.guess as i16;
+                self.fused(|ops| asm!(ops ; cmp WORD [r15 + reg(15)], guess), |ops| asm!(ops ; jne =>other));
                 t.guess
             }
         };
@@ -2315,9 +2329,8 @@ impl Em<'_> {
             asm!(self.ops
                 ; mov ecx, i32::from(target)
                 ; sub cx, WORD [r15 + CBR]
-                ; cmp cx, CACHE_SIZE as i16
-                ; jae =>out
             );
+            self.fused(|ops| asm!(ops ; cmp cx, CACHE_SIZE as i16), |ops| asm!(ops ; jae =>out));
             self.link_in(target, prefix, Mode { inside: true, fills: false, ..mode }, at);
             asm!(self.ops ; =>out);
         }
@@ -2382,10 +2395,8 @@ impl Em<'_> {
         let addr = match addr {
             Val::Imm(a) => a,
             Val::R15(k) => {
-                asm!(self.ops
-                    ; cmp WORD [r15 + reg(15)], guess.wrapping_sub(k) as i16
-                    ; jne =>other
-                );
+                let value = guess.wrapping_sub(k) as i16;
+                self.fused(|ops| asm!(ops ; cmp WORD [r15 + reg(15)], value), |ops| asm!(ops ; jne =>other));
                 guess
             }
         };
@@ -2393,28 +2404,21 @@ impl Em<'_> {
         let mode = self.block.key.mode;
         let cache = self.ops.new_dynamic_label();
         // Read from ROM, a byte loaded from there and no more, in the code's bank.
-        asm!(self.ops
-            ; cmp BYTE [r15 + FETCH_CACHED], 0
-            ; jne =>cache
-            ; cmp BYTE [r15 + FETCH_LOADS], 1
-            ; jne =>other
-        );
+        self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FETCH_CACHED], 0), |ops| asm!(ops ; jne =>cache));
+        self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FETCH_LOADS], 1), |ops| asm!(ops ; jne =>other));
         let rom = Mode { rom: true, inside: false, fills: false, ..mode };
         let outside = self.ops.new_dynamic_label();
         asm!(self.ops
             ; mov ecx, i32::from(addr)
             ; sub cx, WORD [r15 + CBR]
-            ; cmp cx, CACHE_SIZE as i16
-            ; jae =>outside
         );
+        self.fused(|ops| asm!(ops ; cmp cx, CACHE_SIZE as i16), |ops| asm!(ops ; jae =>outside));
         let next = addr.wrapping_add(1);
         if self.mc1 && next & 15 != 0 {
             // Whether the MC1 fills the line of the byte after.
             let fills = self.ops.new_dynamic_label();
-            asm!(self.ops
-                ; cmp BYTE [r15 + FILLING], line_of(next) as i8
-                ; je =>fills
-            );
+            let line = line_of(next) as i8;
+            self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FILLING], line), |ops| asm!(ops ; je =>fills));
             self.link_in(addr, prefix, Mode { inside: true, ..rom }, at);
             asm!(self.ops ; =>fills);
             self.link_in(addr, prefix, Mode { inside: true, fills: true, ..rom }, at);
@@ -2425,18 +2429,12 @@ impl Em<'_> {
         self.link_in(addr, prefix, rom, at);
         // From the cache, loading nothing, on the MC1 maybe read again from ROM (from the
         // cache, after a byte from there, it is not).
-        asm!(self.ops
-            ; =>cache
-            ; cmp BYTE [r15 + FETCH_LOADS], 0
-            ; jne =>other
-        );
+        asm!(self.ops ; =>cache);
+        self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FETCH_LOADS], 0), |ops| asm!(ops ; jne =>other));
         let cached = Mode { rom: false, inside: false, fills: false, refill: false, ..mode };
         if self.rom && self.mc1 {
             let refill = self.ops.new_dynamic_label();
-            asm!(self.ops
-                ; cmp BYTE [r15 + FETCH_REFILL], 0
-                ; jne =>refill
-            );
+            self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FETCH_REFILL], 0), |ops| asm!(ops ; jne =>refill));
             self.link_in(addr, prefix, cached, at);
             asm!(self.ops ; =>refill);
             self.link_in(addr, prefix, Mode { refill: true, ..cached }, at);
@@ -2455,38 +2453,35 @@ impl Em<'_> {
         asm!(self.ops
             ; mov eax, ecx
             ; sub ax, WORD [r15 + CBR]
-            ; cmp ax, CACHE_SIZE as i16
-            ; jae =>out
         );
+        self.fused(|ops| asm!(ops ; cmp ax, CACHE_SIZE as i16), |ops| asm!(ops ; jae =>out));
         if !self.mc1 {
-            asm!(self.ops ; jmp =>fail);
+            self.jmp(fail);
         } else {
+            let jnz = |ops: &mut Asm| asm!(ops ; jnz =>fail);
+            let je = |ops: &mut Asm| asm!(ops ; je =>fail);
             match target {
-                Val::Imm(t) if t & 15 == 0 => asm!(self.ops ; jmp =>fail),
+                Val::Imm(t) if t & 15 == 0 => self.jmp(fail),
                 Val::Imm(t) => {
                     let line = line_of(t);
-                    asm!(self.ops
-                        ; test WORD [r15 + LOADED + 2 * line as i32], (1u16 << (t & 15)) as i16
-                        ; jnz =>fail
-                        ; cmp BYTE [r15 + FILLING], line as i8
-                        ; je =>fail
-                    );
+                    let bit = (1u16 << (t & 15)) as i16;
+                    self.fused(|ops| asm!(ops ; test WORD [r15 + LOADED + 2 * line as i32], bit), jnz);
+                    self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FILLING], line as i8), je);
                 }
                 Val::R15(_) => {
+                    self.fused(|ops| asm!(ops ; test ecx, 15), |ops| asm!(ops ; jz =>fail));
                     asm!(self.ops
-                        ; test ecx, 15
-                        ; jz =>fail
                         ; mov eax, ecx
                         ; shr eax, 4
                         ; and eax, (CACHE_SIZE / 16 - 1) as i32
-                        ; cmp BYTE [r15 + FILLING], al
-                        ; je =>fail
+                    );
+                    self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FILLING], al), je);
+                    asm!(self.ops
                         ; movzx edx, WORD [r15 + rax * 2 + LOADED]
                         ; and ecx, 15
                         ; shr edx, cl
-                        ; test edx, 1
-                        ; jnz =>fail
                     );
+                    self.fused(|ops| asm!(ops ; test edx, 1), jnz);
                 }
             }
         }
@@ -2510,10 +2505,8 @@ impl Em<'_> {
         }
         if let Val::R15(_) = target {
             // A target right after is read as one in a row, which this does not do.
-            asm!(self.ops
-                ; cmp WORD [r15 + reg(15)], slot.wrapping_add(1) as i16
-                ; je =>fail
-            );
+            let after = slot.wrapping_add(1) as i16;
+            self.fused(|ops| asm!(ops ; cmp WORD [r15 + reg(15)], after), |ops| asm!(ops ; je =>fail));
         }
         if !self.mc1 && slot & 15 != 15 {
             let line = line_of(slot) as i32;
@@ -2521,9 +2514,8 @@ impl Em<'_> {
             asm!(self.ops
                 ; movzx eax, WORD [r15 + LOADED + 2 * line]
                 ; and eax, i32::from(rest)
-                ; cmp eax, i32::from(rest)
-                ; jne =>fail
             );
+            self.fused(|ops| asm!(ops ; cmp eax, i32::from(rest)), |ops| asm!(ops ; jne =>fail));
         }
         self.loaded_bits(target, !self.mc1, fail);
         if self.mc1 {
@@ -2534,9 +2526,8 @@ impl Em<'_> {
                     if t & 15 == 0 {
                         asm!(self.ops ; mov BYTE [r15 + FILLING], line);
                     } else {
+                        self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FILLING], line), |ops| asm!(ops ; je >same));
                         asm!(self.ops
-                            ; cmp BYTE [r15 + FILLING], line
-                            ; je >same
                             ; mov BYTE [r15 + FILLING], NO_LINE as i8
                             ; same:
                         );
@@ -2548,10 +2539,10 @@ impl Em<'_> {
                         ; mov eax, ecx
                         ; shr eax, 4
                         ; and eax, (CACHE_SIZE / 16 - 1) as i32
-                        ; test ecx, 15
-                        ; jz >first
-                        ; cmp BYTE [r15 + FILLING], al
-                        ; je >done
+                    );
+                    self.fused(|ops| asm!(ops ; test ecx, 15), |ops| asm!(ops ; jz >first));
+                    self.fused(|ops| asm!(ops ; cmp BYTE [r15 + FILLING], al), |ops| asm!(ops ; je >done));
+                    asm!(self.ops
                         ; mov al, NO_LINE as i8
                         ; first:
                         ; mov BYTE [r15 + FILLING], al
@@ -2569,9 +2560,8 @@ impl Em<'_> {
         asm!(self.ops
             ; mov eax, ecx
             ; sub ax, WORD [r15 + CBR]
-            ; cmp ax, CACHE_SIZE as i16
-            ; jae =>fail
         );
+        self.fused(|ops| asm!(ops ; cmp ax, CACHE_SIZE as i16), |ops| asm!(ops ; jae =>fail));
         match target {
             Val::Imm(t) => {
                 let line = line_of(t) as i32;
@@ -2580,9 +2570,8 @@ impl Em<'_> {
                 asm!(self.ops
                     ; movzx eax, WORD [r15 + LOADED + 2 * line]
                     ; and eax, mask as i32
-                    ; cmp eax, mask as i32
-                    ; jne =>fail
                 );
+                self.fused(|ops| asm!(ops ; cmp eax, mask as i32), |ops| asm!(ops ; jne =>fail));
             }
             Val::R15(_) => {
                 // ecx holds the target.
@@ -2600,11 +2589,8 @@ impl Em<'_> {
                         ; lea eax, [rax * 2 - 1]
                     );
                 }
-                asm!(self.ops
-                    ; and edx, eax
-                    ; cmp edx, eax
-                    ; jne =>fail
-                );
+                asm!(self.ops ; and edx, eax);
+                self.fused(|ops| asm!(ops ; cmp edx, eax), |ops| asm!(ops ; jne =>fail));
             }
         }
     }
@@ -2646,29 +2632,29 @@ impl Em<'_> {
         // Leaving for these, it tells the dispatcher to give the key a block of its own.
         let replace =
             if r.due != Due::Maybe || !r.chained || mode.rom && !mode.inside { self.replace_exit(fail) } else { fail };
+        let due = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + ROM_DUE], 0);
         match r.due {
-            Due::No => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; jne =>replace),
-            Due::Yes => asm!(self.ops ; cmp BYTE [r15 + ROM_DUE], 0 ; je =>replace),
+            Due::No => self.fused(due, |ops| asm!(ops ; jne =>replace)),
+            Due::Yes => self.fused(due, |ops| asm!(ops ; je =>replace)),
             Due::Maybe => {}
         }
         if !r.chained {
-            asm!(self.ops ; cmp BYTE [r15 + CHAINED], 0 ; jne =>replace);
+            self.fused(|ops| asm!(ops ; cmp BYTE [r15 + CHAINED], 0), |ops| asm!(ops ; jne =>replace));
         }
         // The stretch that the instruction is in.
         let k = block.stretches.iter().rposition(|&(first, _)| first <= r.index).unwrap_or(0);
         let last = self.stretch_end(k);
         if mode.rom {
-            asm!(self.ops
-                ; cmp BYTE [r15 + PBR], mode.pbr as i8
-                ; jne =>fail
-            );
+            let pbr = mode.pbr as i8;
+            self.fused(|ops| asm!(ops ; cmp BYTE [r15 + PBR], pbr), |ops| asm!(ops ; jne =>fail));
             self.check_rom(a, last, 1, fail, replace);
             if self.mc1 && mode.inside && next & 15 != 0 {
-                asm!(self.ops ; cmp BYTE [r15 + FILLING], line_of(next) as i8);
+                let line = line_of(next) as i8;
+                let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
                 if mode.fills {
-                    asm!(self.ops ; jne =>fail);
+                    self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
-                    asm!(self.ops ; je =>fail);
+                    self.fused(cmp, |ops| asm!(ops ; je =>fail));
                 }
             }
             if self.mc1 && r.unfilled {
@@ -2678,7 +2664,7 @@ impl Em<'_> {
             self.check_window(a, last, fail);
             self.check_bytes(a, last, fail);
         }
-        asm!(self.ops ; jmp =>r.label);
+        self.jmp(r.label);
         (GsuKey { addr: a, prefix: insn.prefix, mode }, offset)
     }
 
@@ -2690,20 +2676,17 @@ impl Em<'_> {
             entries.push(self.resume_entry(r));
         }
         for (label, room, fail) in std::mem::take(&mut self.windows) {
-            asm!(self.ops
-                ; =>label
-                ; cmp ecx, room
-                ; ja =>fail
-                ; mov QWORD [r14 + off::REPLACE], 1
-                ; jmp =>fail
-            );
+            asm!(self.ops ; =>label);
+            self.fused(|ops| asm!(ops ; cmp ecx, room), |ops| asm!(ops ; ja =>fail));
+            asm!(self.ops ; mov QWORD [r14 + off::REPLACE], 1);
+            self.jmp(fail);
         }
         for (label, fail) in std::mem::take(&mut self.replaces) {
             asm!(self.ops
                 ; =>label
                 ; mov QWORD [r14 + off::REPLACE], 1
-                ; jmp =>fail
             );
+            self.jmp(fail);
         }
         for (label, at, reason) in std::mem::take(&mut self.exits) {
             asm!(self.ops ; =>label);
@@ -2755,12 +2738,14 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         ; xor r12d, r12d
         ; test eax, i32::from(sfr::Z)
         ; setz r12b
-        ; test eax, i32::from(sfr::S)
-        ; jz >ns
+    );
+    align_fused(&mut ops, base, |ops| asm!(ops ; test eax, i32::from(sfr::S)), |ops| asm!(ops ; jz >ns));
+    asm!(ops
         ; or r12d, 0x10000
         ; ns:
-        ; jmp rsi
     );
+    align_jump(&mut ops, base, 2);
+    asm!(ops ; jmp rsi);
     ops.align(16, 0xCC);
     let exit = ops.offset().0;
     asm!(ops
@@ -2774,12 +2759,14 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         ; mov ecx, ebp
         ; shl ecx, 4
         ; or edx, ecx
-        ; test r12d, 0xFFFF
-        ; jnz >nz
+    );
+    align_fused(&mut ops, base, |ops| asm!(ops ; test r12d, 0xFFFF), |ops| asm!(ops ; jnz >nz));
+    asm!(ops
         ; or edx, i32::from(sfr::Z)
         ; nz:
-        ; test r12d, 0x18000
-        ; jz >ns
+    );
+    align_fused(&mut ops, base, |ops| asm!(ops ; test r12d, 0x18000), |ops| asm!(ops ; jz >ns));
+    asm!(ops
         ; or edx, i32::from(sfr::S)
         ; ns:
         ; mov WORD [r15 + SFR], dx
@@ -2790,8 +2777,9 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         ; pop r12
         ; pop rbp
         ; pop rbx
-        ; ret
     );
+    align_jump(&mut ops, base, 1);
+    asm!(ops ; ret);
     ops.align(16, 0xCC);
     let exit_before = ops.offset().0;
     asm!(ops
@@ -2831,8 +2819,9 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         ; cmp r13, rax
         ; cmovb r13, rax
         ; add r13, fetch_21
-        ; ret
     );
+    align_jump(&mut ops, base, 1);
+    asm!(ops ; ret);
     // At 10 MHz, fetched ahead, then the next fetched (for `pay_fetch`).
     for (k, fetch) in [(0, false), (1, false), (0, true), (1, true)] {
         ops.align(16, 0xCC);
@@ -2842,11 +2831,8 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         } else {
             rom.pay[k] = at;
         }
-        asm!(ops
-            ; cmp r13, QWORD [r15 + FETCH_FROM]
-            ; jbe >ready
-            ; lea rax, [r13 + pause]
-        );
+        align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [r15 + FETCH_FROM]), |ops| asm!(ops ; jbe >ready));
+        asm!(ops ; lea rax, [r13 + pause]);
         if k == 1 {
             asm!(ops
                 ; cmp BYTE [r15 + CHAINED], 0
@@ -2864,15 +2850,20 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
             ; cmp rax, rcx
             ; cmovb rax, rcx
             ; lea r13, [rax + fetch_10]
+        );
+        align_jump(&mut ops, base, 5);
+        asm!(ops
             ; jmp >paid
             ; ready:
             ; mov r13, QWORD [r15 + FETCH_READY]
             ; paid:
         );
         if !fetch {
+            align_jump(&mut ops, base, 1);
             asm!(ops ; ret);
             continue;
         }
+        align_jump(&mut ops, base, 5);
         asm!(ops ; jmp ->fetch);
     }
     ops.align(16, 0xCC);
@@ -2888,7 +2879,110 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         ; add rax, fetch_10
         ; mov QWORD [r15 + FETCH_READY], rax
         ; mov QWORD [r15 + FETCH_FROM], r13
-        ; ret
     );
+    align_jump(&mut ops, base, 1);
+    asm!(ops ; ret);
     (ops.finalize().expect("global routines assemble"), enter, exit, exit_before, rom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_jit_x64::split_jumps;
+
+    /// Blocks with every kind of jump and call that the emitter makes, of code in the cache and
+    /// in ROM, in the cache's window and out of it, on the GSU-2 and the MC1, compiled at every
+    /// alignment, and the global routines at every alignment: no jump but those to the exit
+    /// routines crosses or ends at a 32-byte boundary.
+    #[test]
+    fn jumps_stay_inside_32_byte_chunks() {
+        let (exit, exit_before, helper) = (0x3F00_0000, 0x3F00_0100, 0x3F00_1000);
+        let rom = RomRoutines {
+            pay: [0x3F00_2000, 0x3F00_2040, 0x3F00_2080],
+            pay_fetch: [0x3F00_20C0, 0x3F00_2100],
+            fetch: 0x3F00_2140,
+        };
+        let env = Env {
+            exit,
+            exit_before,
+            rom,
+            rom_buffer: helper,
+            wait_ram: helper,
+            load: helper,
+            store: helper,
+            plot: helper,
+            rpix: helper,
+            read_code: helper,
+            execute: helper,
+        };
+        let timing =
+            Timing { cache: 2, fetch: 6, multiply: 2, multiply_long: 8, ram_byte: 6, ram_word: 8, rom_buffer: 6 };
+        #[rustfmt::skip]
+        let programs: &[(u16, &[u8])] = &[
+            // IWT R14 (the ROM buffer's read), GETB, GETC (across a line), IWT R1, LDW (R1),
+            // STW (R1), DIV2, MERGE, PLOT, RPIX, COLOR, FMULT, LOOP, every conditional branch,
+            // JMP R11, each jump with a NOP after it.
+            (0x800C, &[0xFE, 0x00, 0x80, 0xEF, 0xDF, 0xF1, 0x34, 0x12, 0x41, 0x31, 0x3D, 0x96,
+                0x70, 0x4C, 0x3D, 0x4C, 0x4E, 0x9F, 0x3C, 0x01, 0x06, 0xFE, 0x01, 0x07, 0xFE, 0x01,
+                0x08, 0xFE, 0x01, 0x09, 0xFE, 0x01, 0x0A, 0xFE, 0x01, 0x0B, 0xFE, 0x01, 0x0C, 0xFE,
+                0x01, 0x0D, 0xFE, 0x01, 0x0E, 0xFE, 0x01, 0x0F, 0xFE, 0x01, 0x9B, 0x01]),
+            // Inside a line: the same without the jumps, read up to its end.
+            (0x8000, &[0xFE, 0x00, 0x80, 0xEF, 0xDF, 0x41, 0x31, 0x3D, 0x96, 0x70, 0x4C, 0x4E, 0x01]),
+            // BNE, LOOP and JMP R11 inside a line.
+            (0x8000, &[0x08, 0xFE, 0x01, 0x3C, 0x01, 0x9B, 0x01]),
+            (0x8000, &[0x05, 0xFE, 0x01]),             // BRA
+            (0x8000, &[0x05, 0xFE, 0xF1, 0x34, 0x12]), // BRA, then what the interpreter runs
+            (0x8000, &[0xFF, 0x00, 0x90, 0x01]),       // IWT R15
+            (0x8000, &[0x02, 0x01]),                   // CACHE
+        ];
+        let cache = Mode {
+            mc1: false,
+            fast_clock: false,
+            fast_multiplier: false,
+            rom: false,
+            inside: false,
+            fills: false,
+            pbr: 0x01,
+            refill: false,
+        };
+        let (rom_in, rom_out) = (Mode { rom: true, inside: true, ..cache }, Mode { rom: true, ..cache });
+        let modes = [
+            cache,
+            Mode { mc1: true, ..cache },
+            Mode { mc1: true, refill: true, ..cache },
+            Mode { pbr: 0x70, ..cache },
+            rom_in,
+            rom_out,
+            Mode { fast_clock: true, ..rom_in },
+            Mode { fast_clock: true, ..rom_out },
+            Mode { mc1: true, ..rom_in },
+            Mode { mc1: true, fills: true, ..rom_in },
+            Mode { mc1: true, ..rom_out },
+        ];
+        let exits = |target: u64| target == exit as u64 || target == exit_before as u64;
+        for &(addr, code) in programs {
+            let byte = |a: u16| code.get(usize::from(a.wrapping_sub(addr))).copied();
+            let rom_byte = |a: u16| byte(a).unwrap_or(0);
+            for mode in modes {
+                let block = decode_block(GsuKey { addr, prefix: Prefix::default(), mode }, byte);
+                assert!(!block.insns.is_empty(), "${addr:04X} {mode:?} compiles");
+                // Code in ROM is compiled with the masks only.
+                let masks = [Some(Masks { rom: 0x1F_FFFF, ram: 0xFFFF }), None];
+                for &m in &masks[..if mode.rom { 1 } else { 2 }] {
+                    for misalign in 0..32 {
+                        let base = 0x4000_0000 + misalign;
+                        let emitted = emit_block(&block, base, &env, timing, m, |n| 0x8000 + u16::from(n), &rom_byte);
+                        let split = split_jumps(base as u64, &emitted.code, exits);
+                        assert!(split.is_empty(), "${addr:04X} {mode:?} {m:?} at +{misalign}: {split:?}");
+                    }
+                }
+            }
+        }
+        for misalign in 0..32 {
+            let base = 0x4000_0000 + misalign;
+            let (code, _, exit, ..) = emit_globals(base);
+            let split = split_jumps(base as u64, &code, |target| target == (base + exit) as u64);
+            assert!(split.is_empty(), "the global routines at +{misalign}: {split:?}");
+        }
+    }
 }
