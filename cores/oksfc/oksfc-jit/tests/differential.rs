@@ -2011,6 +2011,71 @@ fn reads_of_the_s_rtc_go_on_alike() {
     }
 }
 
+/// A 2 MiB LoROM cartridge with the OBC1 whose program writes the 128 sprites' entries through
+/// its ports over and over, in each table in turn, reading two bytes of each back into WRAM.
+fn obc1_program() -> Cartridge {
+    let mut rom = vec![0u8; 0x20_0000];
+    let code: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI / CLC / XCE
+        0xE2, 0x30, // SEP #$30
+        0x9C, 0xF5, 0x7F, // STZ $7FF5
+        // start:
+        0xA2, 0x00, // LDX #$00
+        // loop:
+        0x8E, 0xF6, 0x7F, // STX $7FF6
+        0x8A, 0x8D, 0xF0, 0x7F, // TXA / STA $7FF0
+        0x0A, 0x8D, 0xF1, 0x7F, // ASL A / STA $7FF1
+        0x49, 0xFF, 0x8D, 0xF2, 0x7F, // EOR #$FF / STA $7FF2
+        0x8D, 0xF4, 0x7F, // STA $7FF4
+        0xAD, 0xF4, 0x7F, 0x9D, 0x00, 0x02, // LDA $7FF4 / STA $0200,X
+        0xAD, 0xF1, 0x7F, 0x9D, 0x00, 0x03, // LDA $7FF1 / STA $0300,X
+        0xE8, 0x10, 0xDE, // INX / BPL loop
+        0xEE, 0xF5, 0x7F, // INC $7FF5
+        0x80, 0xD7, // BRA start
+    ];
+    rom[..code.len()].copy_from_slice(code);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT OBC1       ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x16] = 0x25;
+    rom[h + 0x17] = 0x0B;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn programs_that_reach_the_obc1_s_ports_run_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = obc1_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..4 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    let ys: Vec<u8> = (0x300..0x380).map(|a| jitted.bus.peek(a)).collect();
+    assert_eq!(ys, (0..128).map(|i| (i * 2) as u8).collect::<Vec<_>>(), "Y read back from the ports");
+    // Sprite 127's entry in both tables.
+    for table in [0x7C00, 0x7800] {
+        let entry: Vec<u8> = (0..4).map(|i| jitted.bus.peek(table + 127 * 4 + i)).collect();
+        assert_eq!(entry[..3], [127, 254, 1], "at ${table:04X}");
+        assert_eq!(jitted.bus.peek(table + 0x200 + 31) >> 6, 1, "its high bits");
+    }
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..2 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
 /// A loop in ROM whose block reads a register in its middle, which leaves the read to the
 /// interpreter: the run goes on after it in the block's own code.
 fn read_inside_a_block_program() -> Cartridge {

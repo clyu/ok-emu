@@ -19,6 +19,7 @@ use crate::cx4::{Cx4, Cx4Engine};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
+use crate::obc1;
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
@@ -1682,6 +1683,10 @@ impl SysBus {
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
+            // The page of the OBC1's ports.
+            Some(CartTarget::Sram(o)) if self.board.map == MapMode::Obc1 => {
+                obc1::read(self.arena.region(Region::Sram), o)
+            }
             Some(CartTarget::Sram(o)) if self.gsu.is_some() => {
                 let reached = self.gsu_before_ram();
                 let v = self.arena.region(Region::Sram)[o];
@@ -1780,6 +1785,9 @@ impl SysBus {
         }
         match self.board.target(addr) {
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_write(addr, value),
+            Some(CartTarget::Sram(o)) if self.board.map == MapMode::Obc1 => {
+                obc1::write(self.arena.region_mut(Region::Sram), o, value);
+            }
             Some(CartTarget::Sram(o)) if self.gsu.is_some() => {
                 let reached = self.gsu_before_ram();
                 self.arena.region_mut(Region::Sram)[o] = value;
@@ -2543,6 +2551,10 @@ impl SysBus {
         }
         match self.board.target(addr) {
             Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
+            // Reads of the OBC1's ports have no effects.
+            Some(CartTarget::Sram(o)) if self.board.map == MapMode::Obc1 => {
+                obc1::read(self.arena.region(Region::Sram), o)
+            }
             Some(CartTarget::Sram(o)) => self.arena.region(Region::Sram)[o],
             // Its reads have no effects: as the chip has run so far.
             Some(CartTarget::Cx4) => {
@@ -2952,10 +2964,12 @@ fn map_memories(arena: &mut Arena, board: &Board) -> std::io::Result<()> {
                     Some((Region::Rom, o, false))
                 }
                 // The SA-1's BW-RAM and the GSU's RAM go the slow way, where the chip catches up
-                // first, and the SPC7110's SRAM, which its register $4830 turns on and off.
+                // first, the SPC7110's SRAM, which its register $4830 turns on and off, and the
+                // page of the OBC1's ports.
                 (Some(CartTarget::Sram(o)), Some(CartTarget::Sram(e)))
                     if e == o + PAGE_SIZE - 1
-                        && !matches!(board.map, MapMode::Sa1 | MapMode::Spc7110 | MapMode::SuperFx) =>
+                        && !matches!(board.map, MapMode::Sa1 | MapMode::Spc7110 | MapMode::SuperFx)
+                        && !(board.map == MapMode::Obc1 && (o..=e).contains(&obc1::PORTS)) =>
                 {
                     Some((Region::Sram, o, true))
                 }

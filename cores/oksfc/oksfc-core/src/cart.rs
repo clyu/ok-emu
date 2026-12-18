@@ -59,13 +59,17 @@ pub enum MapMode {
     /// $80-$BF; the Cx4's RAM and ports at $6000-$7FFF of those banks, and its space for the
     /// RAM that no board has in banks $70-$77 (fullsnes, "CX4 Memory Map"; see [`crate::cx4`]).
     Cx4,
+    /// The OBC1's board, whose header says LoROM: ROM and SRAM as on LoROM boards, and the 8 KiB
+    /// of SRAM also at $6000-$7FFF of banks $00-$3F and $80-$BF, through the OBC1, whose ports are
+    /// among its last bytes (fullsnes, "SNES Cart OBC1"; see [`crate::obc1`]).
+    Obc1,
 }
 
 impl MapMode {
     /// File offset of the header at $00:FFC0 of the bus.
     fn header_offset(self) -> usize {
         match self {
-            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 => 0x7FC0,
+            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 | MapMode::Obc1 => 0x7FC0,
             MapMode::HiRom | MapMode::Spc7110 => 0xFFC0,
             MapMode::ExHiRom => 0x40_FFC0,
         }
@@ -74,7 +78,7 @@ impl MapMode {
     /// The low nibble of the map mode byte that names it.
     fn code(self) -> u8 {
         match self {
-            MapMode::LoRom | MapMode::SuperFx | MapMode::Cx4 => 0,
+            MapMode::LoRom | MapMode::SuperFx | MapMode::Cx4 | MapMode::Obc1 => 0,
             MapMode::HiRom => 1,
             MapMode::Sdd1 => 2,
             MapMode::Sa1 => 3,
@@ -95,6 +99,7 @@ impl fmt::Display for MapMode {
             MapMode::SuperFx => "Super FX",
             MapMode::Sdd1 => "S-DD1",
             MapMode::Cx4 => "Cx4",
+            MapMode::Obc1 => "OBC1",
         })
     }
 }
@@ -329,7 +334,7 @@ impl Cartridge {
         let mut header = parse_header(rom, map);
         if matches!(map, MapMode::LoRom | MapMode::Sa1) {
             // The SA-1 maps the board whose chipset names it, whatever map mode the header
-            // gives; and only such a board. So do the Super FX, the S-DD1 and the Cx4.
+            // gives; and only such a board. So do the Super FX, the S-DD1, the Cx4 and the OBC1.
             header.map = if is_sa1(&header) {
                 MapMode::Sa1
             } else if is_superfx(&header) {
@@ -338,6 +343,8 @@ impl Cartridge {
                 MapMode::Sdd1
             } else if is_cx4(rom, &header) {
                 MapMode::Cx4
+            } else if is_obc1(&header) {
+                MapMode::Obc1
             } else {
                 MapMode::LoRom
             };
@@ -346,6 +353,10 @@ impl Cartridge {
             header.sram_size = superfx_ram(rom);
             // $x5: "ROM+GSU+RAM+Battery"; $xA: Stunt Race FX's, which has one.
             header.battery = matches!(header.chipset & 0x0F, 0x5 | 0xA);
+        }
+        if header.map == MapMode::Obc1 {
+            // The board's, which the chip's ports take, whatever the header says.
+            header.sram_size = crate::obc1::SRAM;
         }
         if matches!(map, MapMode::HiRom | MapMode::Spc7110) {
             // Only the board whose chipset names the SPC7110 has it, whatever the map mode.
@@ -456,10 +467,19 @@ impl Board {
         };
         let system = bank & 0x40 == 0 && a < 0x8000;
         match self.map {
-            MapMode::LoRom => {
+            // The OBC1 decodes SRAM's addresses ([`crate::obc1`]).
+            MapMode::Obc1 if system => {
+                if (0x6000..0x8000).contains(&a) {
+                    sram(a - 0x6000)
+                } else {
+                    None
+                }
+            }
+            MapMode::LoRom | MapMode::Obc1 => {
                 let b = bank & 0x7F;
                 if (0x70..0x7E).contains(&b) && a < 0x8000 {
-                    // SRAM; a LoROM board with none leaves the space open.
+                    // SRAM; a LoROM board with none leaves the space open. The OBC1's game keeps
+                    // its saved data at $70:6000.
                     if self.sram_size > 0 { sram((b - 0x70) * 0x8000 + a) } else { None }
                 } else if (0x7E..0x80).contains(&bank) || (system && a < 0x8000) {
                     None
@@ -693,6 +713,12 @@ fn is_spc7110(rom: &[u8], h: &Header) -> bool {
     rom[at + 0x15] & 0xEF == 0x20 | MapMode::Spc7110.code() && matches!(h.chipset, 0xF5 | 0xF9) && rom[at - 1] == 0
 }
 
+/// The chipset byte names the OBC1 (high nibble 2) with the ROM (low nibble 3 or more; $25,
+/// "ROM+OBC1+RAM+Battery", is the one game's).
+fn is_obc1(h: &Header) -> bool {
+    h.chipset >> 4 == 2 && h.chipset & 0x0F >= 3
+}
+
 /// The chipset byte names the S-RTC (high nibble 5) with the ROM (low nibble 3 or more; $55,
 /// "ROM+S-RTC+RAM+Battery", is the one game's).
 fn is_srtc(h: &Header) -> bool {
@@ -704,7 +730,7 @@ fn is_srtc(h: &Header) -> bool {
 fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
     if h.chipset & 0x0F < 3
         || h.map == MapMode::Sa1 && is_sa1(h)
-        || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4)
+        || matches!(h.map, MapMode::Spc7110 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 | MapMode::Obc1)
         || is_srtc(h)
     {
         return Ok(None);
@@ -715,7 +741,6 @@ fn coprocessor(h: &Header) -> Result<Option<DspChip>, CartError> {
     Err(CartError::Coprocessor(match h.chipset >> 4 {
         0x0 => "DSP coprocessor on an ExHiROM board",
         0x1 => "Super FX",
-        0x2 => "OBC1",
         0x3 => "SA-1",
         0x4 => "S-DD1",
         0xE => "Super Game Boy or Satellaview interface",
@@ -801,7 +826,9 @@ fn score(rom: &[u8], map: MapMode) -> Option<i32> {
     }
     // The first instruction at the reset vector, in this mode's ROM at bank $00.
     let offset = match map {
-        MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 => usize::from(reset) - 0x8000,
+        MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 | MapMode::Obc1 => {
+            usize::from(reset) - 0x8000
+        }
         MapMode::HiRom | MapMode::Spc7110 => usize::from(reset),
         MapMode::ExHiRom => 0x40_0000 + usize::from(reset),
     };
@@ -838,7 +865,7 @@ mod tests {
         rom[at + 0x1C..at + 0x20].copy_from_slice(&[0x34, 0x12, 0xCB, 0xED]);
         rom[at + 0x3C..at + 0x3E].copy_from_slice(&[0x00, 0x80]);
         let code = match map {
-            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 => 0,
+            MapMode::LoRom | MapMode::Sa1 | MapMode::SuperFx | MapMode::Sdd1 | MapMode::Cx4 | MapMode::Obc1 => 0,
             MapMode::HiRom | MapMode::Spc7110 => 0x8000,
             MapMode::ExHiRom => 0x40_8000,
         };
@@ -870,8 +897,8 @@ mod tests {
 
     #[test]
     fn coprocessors_are_refused() {
-        let rom = image(MapMode::LoRom, 0x8_0000, 0x25, 0x05);
-        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("OBC1")));
+        let rom = image(MapMode::LoRom, 0x8_0000, 0xF5, 0x05);
+        assert_eq!(Cartridge::from_bytes(&rom), Err(CartError::Coprocessor("custom chip (ST010, ST011 or ST018)")));
         assert_eq!(Cartridge::from_bytes(&[0; 100]), Err(CartError::TooSmall(100)));
     }
 
@@ -889,6 +916,32 @@ mod tests {
         assert_eq!(lorom.header.map, MapMode::LoRom);
         assert!(lorom.has_srtc());
         assert!(!Cartridge::from_bytes(&image(MapMode::ExHiRom, 0x50_0000, 0x02, 0x01)).unwrap().has_srtc());
+    }
+
+    #[test]
+    fn the_obc1_s_board_has_its_sram_in_the_system_banks_and_where_lorom_boards_have_it() {
+        // Metal Combat: LoROM of 2 MiB, 8 KiB of SRAM with a battery.
+        let cart = Cartridge::from_bytes(&image(MapMode::LoRom, 0x20_0000, 0x25, 0x03)).unwrap();
+        assert_eq!(cart.header.map, MapMode::Obc1);
+        assert!(cart.header.battery);
+        assert_eq!(cart.header.sram_size, 8 * 1024);
+        assert_eq!(cart.dsp, None);
+        assert_eq!(cart.target(0x00_6000), Some(CartTarget::Sram(0)));
+        assert_eq!(
+            cart.target(0xBF_7FF0),
+            Some(CartTarget::Sram(0x1FF0)),
+            "the ports, which the bus sends to the chip"
+        );
+        assert_eq!(cart.target(0x20_5FFF), None);
+        assert_eq!(cart.target(0x70_6002), Some(CartTarget::Sram(2)), "where the game keeps its saved data");
+        assert_eq!(cart.target(0xFD_7FFF), Some(CartTarget::Sram(0x1FFF)));
+        assert_eq!(cart.target(0x7E_0000), None, "WRAM's");
+        assert_eq!(cart.target(0x80_8000), Some(CartTarget::Rom(0)));
+        assert_eq!(cart.target(0x3F_FFFF), Some(CartTarget::Rom(0x1F_FFFF)));
+        assert_eq!(cart.target(0x40_1234), Some(CartTarget::Rom(0x20_1234 % 0x20_0000)));
+        // A header that says less SRAM: the chip's ports still reach the table at $7C00.
+        let small = Cartridge::from_bytes(&image(MapMode::LoRom, 0x20_0000, 0x25, 0x01)).unwrap();
+        assert_eq!(small.header.sram_size, 8 * 1024);
     }
 
     #[test]
