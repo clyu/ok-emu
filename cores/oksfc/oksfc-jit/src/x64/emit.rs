@@ -29,9 +29,14 @@
 //! but the clock as it started, which it keeps in the context. Its cycles are those the
 //! interpreter's would take, cycle by cycle: for the SA-1, cycles of 2 master cycles, or 4
 //! for an access of BW-RAM.
+//!
+//! No jump, call or return (with the compare or test fused with it) crosses or ends at a
+//! 32-byte boundary, but the jumps to the exit routine ([`align_jump`]); nor does a site,
+//! which the fault handler may make a jump.
 
 use dynasmrt::x64::{Rq, X64Relocation};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
+use ok_jit_x64::{align_fused, align_jump};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
 use oksfc_core::bus::{FAST, REFRESH_CYCLES, speed};
 use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
@@ -293,6 +298,18 @@ impl Em<'_> {
         if self.x8 { 1 } else { 2 }
     }
 
+    /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
+    /// a 32-byte chunk ([`align_fused`]).
+    fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
+        align_fused(&mut self.ops, self.base, cmp, jcc);
+    }
+
+    /// Pad so that the next `len` bytes, which end with a jump, stay inside a 32-byte chunk
+    /// ([`align_jump`]).
+    fn align_jump(&mut self, len: usize) {
+        align_jump(&mut self.ops, self.base, len);
+    }
+
     /// Jump to the exit routine with the reason in eax.
     fn jump_exit(&mut self) {
         let at = self.ops.offset().0;
@@ -309,10 +326,11 @@ impl Em<'_> {
         let unlinked = self.ops.new_dynamic_label();
         if self.alu_running() {
             self.call_alu(self.alu_at() | ALU_SYNC);
-            asm!(self.ops ; test eax, eax ; jnz =>unlinked);
+            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>unlinked));
         } else {
             self.alu_sync();
         }
+        self.align_jump(5);
         self.ops.extend([0xE9, 0, 0, 0, 0]);
         let rel32 = self.ops.offset().0 - 4;
         self.links.push(Link { rel32, target: BlockKey { pc, m8: self.m8, x8: self.x8, memsel: self.memsel } });
@@ -364,6 +382,7 @@ impl Em<'_> {
     fn call_alu(&mut self, at: u32) {
         let Processor::Cpu { alu, .. } = self.env.processor else { unreachable!("only the S-CPU's code has them") };
         asm!(self.ops ; mov edx, at as i32);
+        self.align_jump(5);
         let from = self.ops.offset().0;
         let rel = alu as i64 - (self.base + from + 5) as i64;
         self.ops.push(0xE8);
@@ -394,11 +413,8 @@ impl Em<'_> {
                 let p = addr as u32 >> SA1_PAGE_BITS;
                 if page != Some(p) {
                     let entry = (p << SA1_PAGE_SHIFT) as i32 + off::PAGE_READ;
-                    asm!(self.ops
-                        ; mov rdx, QWORD [r15 + entry]
-                        ; test rdx, rdx
-                        ; jz =>modified
-                    );
+                    asm!(self.ops ; mov rdx, QWORD [r15 + entry]);
+                    self.fused(|ops| asm!(ops ; test rdx, rdx), |ops| asm!(ops ; jz =>modified));
                     page = Some(p);
                 }
                 let in_page = sa1::PAGE_SIZE - addr as usize % sa1::PAGE_SIZE;
@@ -415,24 +431,24 @@ impl Em<'_> {
     /// they differ: as many as one access compares, which it returns.
     fn compare_code(&mut self, modified: DynamicLabel, addr: i32, rest: &[u8], paged: bool) -> usize {
         let base = if paged { Rq::RDX } else { Rq::R15 };
-        let at = if let Some(eight) = rest.first_chunk::<8>() {
-            asm!(self.ops
-                ; mov r11, QWORD u64::from_le_bytes(*eight) as i64
-                ; cmp QWORD [Rq(base) + addr], r11
-            );
+        let jne = |ops: &mut Asm| asm!(ops ; jne =>modified);
+        if let Some(eight) = rest.first_chunk::<8>() {
+            asm!(self.ops ; mov r11, QWORD u64::from_le_bytes(*eight) as i64);
+            self.fused(|ops| asm!(ops ; cmp QWORD [Rq(base) + addr], r11), jne);
             8
         } else if let Some(four) = rest.first_chunk::<4>() {
-            asm!(self.ops ; cmp DWORD [Rq(base) + addr], u32::from_le_bytes(*four) as i32);
+            let v = u32::from_le_bytes(*four) as i32;
+            self.fused(|ops| asm!(ops ; cmp DWORD [Rq(base) + addr], v), jne);
             4
         } else if let Some(two) = rest.first_chunk::<2>() {
-            asm!(self.ops ; cmp WORD [Rq(base) + addr], u16::from_le_bytes(*two) as i16);
+            let v = u16::from_le_bytes(*two) as i16;
+            self.fused(|ops| asm!(ops ; cmp WORD [Rq(base) + addr], v), jne);
             2
         } else {
-            asm!(self.ops ; cmp BYTE [Rq(base) + addr], rest[0] as i8);
+            let v = rest[0] as i8;
+            self.fused(|ops| asm!(ops ; cmp BYTE [Rq(base) + addr], v), jne);
             1
-        };
-        asm!(self.ops ; jne =>modified);
-        at
+        }
     }
 
     /// Add a cycle without an access.
@@ -445,12 +461,8 @@ impl Em<'_> {
     fn direct_penalty(&mut self) {
         self.directs += 1;
         let idle = self.idle_cycles();
-        asm!(self.ops
-            ; test DWORD [r14 + off::D], 0xFF
-            ; jz >no
-            ; add r13, idle as i32
-            ; no:
-        );
+        self.fused(|ops| asm!(ops ; test DWORD [r14 + off::D], 0xFF), |ops| asm!(ops ; jz >no));
+        asm!(self.ops ; add r13, idle as i32 ; no:);
         self.most += idle;
     }
 
@@ -492,11 +504,14 @@ impl Em<'_> {
         let back = self.ops.new_dynamic_label();
         let exit = self.insn_exit();
         if let Some(s) = self.alu_site.take() {
+            self.align_jump(5);
             asm!(self.ops ; jmp =>label ; =>back);
             let alu = self.alu_access(s);
             self.cold.push(Cold::Alu { label, back, exit, width: access.width(), alu });
             return;
         }
+        // The fault handler may make it a jump to the thunk.
+        self.align_jump(5);
         let site = self.ops.offset().0;
         self.ops.extend(access.bytes());
         asm!(self.ops ; =>back);
@@ -534,9 +549,8 @@ impl Em<'_> {
             ; shr r10d, SA1_PAGE_BITS as i8
             ; shl r10d, SA1_PAGE_SHIFT as i8
             ; mov rdx, QWORD [r15 + r10 + field]
-            ; test rdx, rdx
-            ; jz =>exit
         );
+        self.fused(|ops| asm!(ops ; test rdx, rdx), |ops| asm!(ops ; jz =>exit));
         match access {
             Access::Read8 => asm!(self.ops ; movzx eax, BYTE [rdx + rcx]),
             Access::Read16 => asm!(self.ops ; movzx eax, WORD [rdx + rcx]),
@@ -554,12 +568,8 @@ impl Em<'_> {
         if w == 2 {
             let exit = self.insn_exit();
             let mask = self.page_mask() as i32;
-            asm!(self.ops
-                ; mov edx, ecx
-                ; and edx, mask
-                ; cmp edx, mask
-                ; je =>exit
-            );
+            asm!(self.ops ; mov edx, ecx ; and edx, mask);
+            self.fused(|ops| asm!(ops ; cmp edx, mask), |ops| asm!(ops ; je =>exit));
         }
     }
 
@@ -757,13 +767,9 @@ impl Em<'_> {
             self.idle();
         } else {
             let idle = self.idle_cycles();
-            asm!(self.ops
-                ; xor edx, ecx
-                ; test edx, 0xFF_FF00u32 as i32
-                ; jz >same
-                ; add r13, idle as i32
-                ; same:
-            );
+            asm!(self.ops ; xor edx, ecx);
+            self.fused(|ops| asm!(ops ; test edx, 0xFF_FF00u32 as i32), |ops| asm!(ops ; jz >same));
+            asm!(self.ops ; add r13, idle as i32 ; same:);
             self.most += idle;
         }
     }
@@ -802,11 +808,8 @@ impl Em<'_> {
         self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc, alu: self.insn_alu });
         self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
         let most_at = AssemblyOffset(self.ops.offset().0 - 4);
-        asm!(self.ops
-            ; cmp rax, QWORD [r14 + off::DEADLINE]
-            ; jae =>budget
-            ; =>back
-        );
+        self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + off::DEADLINE]), |ops| asm!(ops ; jae =>budget));
+        asm!(self.ops ; =>back);
         // While the multiplier or divider may run, an instruction of cycles not known before
         // it runs is the interpreter's, unless they are free: then they are until a write
         // starts them again.
@@ -818,7 +821,7 @@ impl Em<'_> {
         if unknown {
             let exit = self.insn_exit();
             self.call_alu(self.alu_at() | ALU_SYNC);
-            asm!(self.ops ; test eax, eax ; jnz =>exit);
+            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>exit));
             self.alu_until = 0;
         } else if self.alu_lags() && !self.alu_running() {
             // Free by now: they run to here, after which the code needs them to run no more.
@@ -975,7 +978,7 @@ impl Em<'_> {
             // Decimal arithmetic is the interpreter's: it is told before the operand is read,
             // which may have had the multiplier and divider run ([`Self::alu_access`]).
             let exit = self.insn_exit();
-            asm!(self.ops ; test DWORD [r14 + off::P], 8 ; jnz =>exit);
+            self.fused(|ops| asm!(ops ; test DWORD [r14 + off::P], 8), |ops| asm!(ops ; jnz =>exit));
         }
         self.load(insn, operand, w);
         match alu {
@@ -1195,15 +1198,11 @@ impl Em<'_> {
             ; mov edx, r9d
             ; shl edx, 6
             ; or ecx, edx
-            ; test di, di
-            ; jnz >nonzero
-            ; or ecx, 0x02
-            ; nonzero:
-            ; test edi, 0x18000
-            ; jz >positive
-            ; or ecx, 0x80
-            ; positive:
         );
+        self.fused(|ops| asm!(ops ; test di, di), |ops| asm!(ops ; jnz >nonzero));
+        asm!(self.ops ; or ecx, 0x02 ; nonzero:);
+        self.fused(|ops| asm!(ops ; test edi, 0x18000), |ops| asm!(ops ; jz >positive));
+        asm!(self.ops ; or ecx, 0x80 ; positive:);
     }
 
     fn rep_sep(&mut self, insn: &Insn) {
@@ -1335,16 +1334,21 @@ impl Em<'_> {
         let target = insn.branch_target();
         self.end_insn();
         let taken = self.ops.new_dynamic_label();
+        let jz = |ops: &mut Asm| asm!(ops ; jz =>taken);
+        let jnz = |ops: &mut Asm| asm!(ops ; jnz =>taken);
         match cond {
-            Cond::Always => asm!(self.ops ; jmp =>taken),
-            Cond::Eq => asm!(self.ops ; test di, di ; jz =>taken),
-            Cond::Ne => asm!(self.ops ; test di, di ; jnz =>taken),
-            Cond::Mi => asm!(self.ops ; test edi, 0x18000 ; jnz =>taken),
-            Cond::Pl => asm!(self.ops ; test edi, 0x18000 ; jz =>taken),
-            Cond::Cs => asm!(self.ops ; test r8d, r8d ; jnz =>taken),
-            Cond::Cc => asm!(self.ops ; test r8d, r8d ; jz =>taken),
-            Cond::Vs => asm!(self.ops ; test r9d, r9d ; jnz =>taken),
-            Cond::Vc => asm!(self.ops ; test r9d, r9d ; jz =>taken),
+            Cond::Always => {
+                self.align_jump(5);
+                asm!(self.ops ; jmp =>taken);
+            }
+            Cond::Eq => self.fused(|ops| asm!(ops ; test di, di), jz),
+            Cond::Ne => self.fused(|ops| asm!(ops ; test di, di), jnz),
+            Cond::Mi => self.fused(|ops| asm!(ops ; test edi, 0x18000), jnz),
+            Cond::Pl => self.fused(|ops| asm!(ops ; test edi, 0x18000), jz),
+            Cond::Cs => self.fused(|ops| asm!(ops ; test r8d, r8d), jnz),
+            Cond::Cc => self.fused(|ops| asm!(ops ; test r8d, r8d), jz),
+            Cond::Vs => self.fused(|ops| asm!(ops ; test r9d, r9d), jnz),
+            Cond::Vc => self.fused(|ops| asm!(ops ; test r9d, r9d), jz),
         }
         if cond != Cond::Always {
             self.exit_to(insn.next_pc());
@@ -1372,12 +1376,9 @@ impl Em<'_> {
             return false;
         }
         let exit = self.insn_exit();
-        asm!(self.ops
-            ; cmp DWORD [r14 + off::HEAD], target as i32
-            ; je =>exit
-            ; cmp DWORD [r14 + off::RETRY], 0
-            ; je =>exit
-        );
+        let je = |ops: &mut Asm| asm!(ops ; je =>exit);
+        self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::HEAD], target as i32), je);
+        self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
         true
     }
 
@@ -1406,11 +1407,9 @@ impl Em<'_> {
         // Three bytes below S, in one page: the bank, then the return address.
         let exit = self.insn_exit();
         let mask = self.page_mask() as i32;
+        asm!(self.ops ; mov edx, esi ; and edx, mask);
+        self.fused(|ops| asm!(ops ; cmp edx, 2), |ops| asm!(ops ; jb =>exit));
         asm!(self.ops
-            ; mov edx, esi
-            ; and edx, mask
-            ; cmp edx, 2
-            ; jb =>exit
             ; mov ecx, esi
             ; mov eax, (insn.pc >> 16) as i32
         );
@@ -1438,12 +1437,8 @@ impl Em<'_> {
             // Three bytes above S, in one page.
             let exit = self.insn_exit();
             let mask = self.page_mask() as i32;
-            asm!(self.ops
-                ; mov edx, ecx
-                ; and edx, mask
-                ; cmp edx, mask - 2
-                ; ja =>exit
-            );
+            asm!(self.ops ; mov edx, ecx ; and edx, mask);
+            self.fused(|ops| asm!(ops ; cmp edx, mask - 2), |ops| asm!(ops ; ja =>exit));
         }
         self.read(2);
         asm!(self.ops ; inc eax ; and eax, 0xFFFF ; mov r11d, eax);
@@ -1458,14 +1453,10 @@ impl Em<'_> {
         if self.sa1() {
             // A return back, as [`Self::jump_back`] has it.
             let exit = self.insn_exit();
-            asm!(self.ops
-                ; cmp r11d, insn.pc as i32
-                ; ja >forward
-                ; cmp r11d, DWORD [r14 + off::HEAD]
-                ; je =>exit
-                ; cmp DWORD [r14 + off::RETRY], 0
-                ; je =>exit
-            );
+            let je = |ops: &mut Asm| asm!(ops ; je =>exit);
+            self.fused(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja >forward));
+            self.fused(|ops| asm!(ops ; cmp r11d, DWORD [r14 + off::HEAD]), je);
+            self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
             self.count_back();
             asm!(self.ops ; forward:);
         }
@@ -1496,10 +1487,11 @@ impl Em<'_> {
                         ; mov edx, ecx
                         ; shr edx, 12
                         ; mov r10, QWORD attrs as i64
-                        ; test BYTE [r10 + rdx], access.attr() as i8
-                        ; jz =>exit
                     );
+                    let attr = access.attr() as i8;
+                    self.fused(|ops| asm!(ops ; test BYTE [r10 + rdx], attr), |ops| asm!(ops ; jz =>exit));
                     self.ops.extend(access.bytes());
+                    self.align_jump(5);
                     asm!(self.ops ; jmp =>back);
                 }
                 Cold::Alu { label, back, exit, width, alu } => {
@@ -1508,16 +1500,15 @@ impl Em<'_> {
                     let faster = (MEMORY - FAST as u32) * width;
                     asm!(self.ops ; =>label);
                     self.call_alu(alu);
+                    self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
+                    self.fused(|ops| asm!(ops ; test eax, ALU_REGISTERS as i32), |ops| asm!(ops ; jz >memory));
                     asm!(self.ops
-                        ; test eax, eax
-                        ; js =>exit
-                        ; test eax, ALU_REGISTERS as i32
-                        ; jz >memory
                         ; sub r13, faster as i32
                         ; memory:
                         ; and eax, 0xFFFF
-                        ; jmp =>back
                     );
+                    self.align_jump(5);
+                    asm!(self.ops ; jmp =>back);
                 }
                 Cold::Exit { label, pc, alu } => {
                     asm!(self.ops ; =>label);
@@ -1543,10 +1534,12 @@ impl Em<'_> {
                         }
                         // It returns only if the instruction may run.
                         asm!(self.ops ; mov ecx, pc as i32);
+                        self.align_jump(5);
                         let at = self.ops.offset().0;
                         let rel = pass as i64 - (self.base + at + 5) as i64;
                         self.ops.push(0xE8);
                         self.ops.extend((rel as i32).to_le_bytes());
+                        self.align_jump(5);
                         asm!(self.ops ; jmp =>back);
                     } else {
                         asm!(self.ops
@@ -1693,8 +1686,9 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
         ; setnz dl
         ; shl edx, 16
         ; or edi, edx
-        ; jmp rax
     );
+    align_jump(&mut ops, base, 2);
+    asm!(ops ; jmp rax);
     ops.align(16, 0xCC);
     let exit = ops.offset().0;
     asm!(ops
@@ -1710,12 +1704,11 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
         ; mov edx, r9d
         ; shl edx, 6
         ; or ecx, edx
-        ; test di, di
-        ; jnz >nonzero
-        ; or ecx, 0x02
-        ; nonzero:
-        ; test edi, 0x18000
-        ; jz >positive
+    );
+    align_fused(&mut ops, base, |ops| asm!(ops ; test di, di), |ops| asm!(ops ; jnz >nonzero));
+    asm!(ops ; or ecx, 0x02 ; nonzero:);
+    align_fused(&mut ops, base, |ops| asm!(ops ; test edi, 0x18000), |ops| asm!(ops ; jz >positive));
+    asm!(ops
         ; or ecx, 0x80
         ; positive:
         ; mov DWORD [r14 + off::P], ecx
@@ -1726,8 +1719,9 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
         ; pop r12
         ; pop rbp
         ; pop rbx
-        ; ret
     );
+    align_jump(&mut ops, base, 1);
+    asm!(ops ; ret);
     (ops.finalize().expect("global routines assemble"), enter, exit)
 }
 
@@ -1753,6 +1747,9 @@ pub fn emit_alu(base: usize, helper: usize) -> Vec<u8> {
         ; mov edx, eax
         ; mov rdi, r14
         ; mov rax, QWORD helper as i64
+    );
+    align_jump(&mut ops, base, 2);
+    asm!(ops
         ; call rax
         ; pop r11
         ; pop r10
@@ -1761,8 +1758,9 @@ pub fn emit_alu(base: usize, helper: usize) -> Vec<u8> {
         ; pop r8
         ; pop rdi
         ; pop rsi
-        ; ret
     );
+    align_jump(&mut ops, base, 1);
+    asm!(ops ; ret);
     ops.finalize().expect("the routine assembles")
 }
 
@@ -1781,12 +1779,12 @@ pub fn emit_alu(base: usize, helper: usize) -> Vec<u8> {
 /// here and the five pushes keep for the helper.
 pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
     let mut ops = Asm::new(base);
+    let jae = |ops: &mut Asm| asm!(ops ; jae >helper);
+    align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [r14 + off::DEADLINE]), jae);
+    asm!(ops ; lea rdx, [rax + REFRESH_CYCLES as i32]);
+    align_fused(&mut ops, base, |ops| asm!(ops ; cmp rdx, QWORD [r14 + off::CLEAR]), jae);
+    align_jump(&mut ops, base, 1);
     asm!(ops
-        ; cmp r13, QWORD [r14 + off::DEADLINE]
-        ; jae >helper
-        ; lea rdx, [rax + REFRESH_CYCLES as i32]
-        ; cmp rdx, QWORD [r14 + off::CLEAR]
-        ; jae >helper
         ; ret
         ; helper:
         ; push rsi
@@ -1799,6 +1797,9 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
         ; mov rsi, r13
         ; mov rdi, r14
         ; mov rax, QWORD helper as i64
+    );
+    align_jump(&mut ops, base, 2);
+    asm!(ops
         ; call rax
         ; pop rcx
         ; pop r9
@@ -1806,8 +1807,10 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
         ; pop rdi
         ; pop rsi
         ; mov r13, QWORD [r14 + off::CLOCK]
-        ; test eax, eax
-        ; jz >stop
+    );
+    align_fused(&mut ops, base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jz >stop));
+    align_jump(&mut ops, base, 1);
+    asm!(ops
         ; ret
         ; stop:
         // The instruction's return address.
@@ -1820,4 +1823,84 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
     ops.push(0xE9);
     ops.extend((rel as i32).to_le_bytes());
     ops.finalize().expect("the routine assembles")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::{CodeByte, decode_block, decode_sa1_block};
+    use ok_jit_x64::split_jumps;
+
+    const EXIT: usize = 0x3F00_0000;
+
+    /// Blocks with every kind of jump, call and fastmem site that the emitter makes, for the
+    /// S-CPU and the SA-1, compiled at every alignment, and the global routines at every
+    /// alignment: no jump but those to the exit routine, and no site, crosses or ends at a
+    /// 32-byte boundary.
+    #[test]
+    fn jumps_stay_inside_32_byte_chunks() {
+        #[rustfmt::skip]
+        let programs: &[(u32, bool, bool, bool, &[u8])] = &[
+            // pc, m8, x8, RAM, code
+            // LDA $10 (D's penalty), LDA $1234,X (a page crossed), ADC #$01 (decimal), PHP,
+            // STA $4203 (the multiplier's), LDA $2000,Y (while it runs), BEQ.
+            (0x80_8000, true, true, false, &[0xA5, 0x10, 0xBD, 0x34, 0x12, 0x69, 0x01, 0x08,
+                0x8D, 0x03, 0x42, 0xB9, 0x00, 0x20, 0xF0, 0xF0]),
+            // LDA $1234 of 16 bits (a page crossed), BNE back.
+            (0x80_8100, false, true, false, &[0xAD, 0x34, 0x12, 0xD0, 0xFB]),
+            (0x80_8200, true, true, false, &[0x30, 0xFE]), // BMI
+            (0x80_8210, true, true, false, &[0x10, 0xFE]), // BPL
+            (0x80_8220, true, true, false, &[0xB0, 0xFE]), // BCS
+            (0x80_8230, true, true, false, &[0x90, 0xFE]), // BCC
+            (0x80_8240, true, true, false, &[0x70, 0xFE]), // BVS
+            (0x80_8250, true, true, false, &[0x50, 0xFE]), // BVC
+            (0x80_8260, true, true, false, &[0x80, 0xFE]), // BRA
+            (0x80_8270, true, true, false, &[0x82, 0xFD, 0xFF]), // BRL
+            (0x80_8280, true, true, false, &[0x4C, 0x80, 0x82]), // JMP
+            (0x80_8290, true, true, false, &[0x5C, 0x00, 0x80, 0x80]), // JML
+            (0x80_82A0, true, true, false, &[0x20, 0xA0, 0x82]), // JSR
+            (0x80_82B0, true, true, false, &[0x22, 0xB0, 0x82, 0x80]), // JSL
+            (0x80_82C0, true, true, false, &[0x60]), // RTS
+            (0x80_82D0, true, true, false, &[0x6B]), // RTL
+            (0x80_82E0, true, true, false, &[0xC2, 0x30, 0xEA]), // REP #$30, NOP
+            // In WRAM: INC A, LDA $10, BRA back (the bytes compared first).
+            (0x7E_2000, true, true, true, &[0x1A, 0xA5, 0x10, 0x80, 0xFB]),
+        ];
+        let cpu = Env {
+            processor: Processor::Cpu { attrs: 0x1000, speeds: 0x2000, pass: 0x3F00_1000, alu: 0x3F00_2000 },
+            exit: EXIT,
+        };
+        let sa1 = Env { processor: Processor::Sa1, exit: EXIT };
+        for &(pc, m8, x8, ram, code) in programs {
+            for memsel in [false, true] {
+                let key = BlockKey { pc, m8, x8, memsel };
+                let byte = |a: u32| code.get(a.wrapping_sub(pc) as usize).map(|&value| CodeByte { value, ram });
+                for (env, block) in [(&cpu, decode_block(key, byte)), (&sa1, decode_sa1_block(key, byte))] {
+                    assert!(!block.insns.is_empty(), "${pc:06X} compiles");
+                    for misalign in 0..32 {
+                        let base = 0x4000_0000 + misalign;
+                        let emitted = emit_block(&block, base, env);
+                        let split = split_jumps(base as u64, &emitted.code, |target| target == EXIT as u64);
+                        assert!(split.is_empty(), "${pc:06X} at +{misalign} ({:?}): {split:?}", env.processor);
+                        // A site, which may become a jump.
+                        for &(site, _) in &emitted.sites {
+                            let (start, end) = (base + site, base + site + 5);
+                            assert!(
+                                start / 32 == (end - 1) / 32 && !end.is_multiple_of(32),
+                                "${pc:06X} at +{misalign}: the site at {start:X}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for misalign in 0..32 {
+            let base = 0x4000_0000 + misalign;
+            let routines = [emit_globals(base).0, emit_alu(base, 0x5000_0000), emit_pass(base, EXIT, 0x5000_0000)];
+            for (i, code) in routines.iter().enumerate() {
+                let split = split_jumps(base as u64, code, |target| target == EXIT as u64);
+                assert!(split.is_empty(), "routine {i} at +{misalign}: {split:?}");
+            }
+        }
+    }
 }
