@@ -911,7 +911,8 @@ impl Emitter<'_> {
 mod tests {
     use super::*;
     use crate::frontend::build_block;
-    use iced_x86::{Decoder, DecoderOptions, Mnemonic as Host};
+    use iced_x86::{Decoder, DecoderOptions};
+    use ok_jit_x64::split_jumps;
     use okfc_core::arena::{Access as PageAccess, Arena, ArenaLayout, Region};
 
     /// Blocks with every kind of jump the emitter makes, compiled at every alignment: no jump
@@ -951,7 +952,6 @@ mod tests {
                 emit_block(&mut out, &ir, base, &env, 0);
                 let code = &out.code;
                 let end = base as u64 + code.len() as u64;
-                let mut prev: Option<iced_x86::Instruction> = None;
                 for insn in Decoder::with_ip(64, code, base as u64, DecoderOptions::NONE) {
                     if insn.op0_kind() == iced_x86::OpKind::NearBranch64 {
                         let target = insn.near_branch_target();
@@ -960,26 +960,9 @@ mod tests {
                             "${pc:04X} at +{misalign}: {insn} leaves the block but not for the exit routine"
                         );
                     }
-                    let jcc = matches!(
-                        insn.mnemonic(),
-                        Host::Je | Host::Jne | Host::Jae | Host::Jb | Host::Js | Host::Jns | Host::Ja | Host::Jbe
-                    );
-                    let jmp = insn.mnemonic() == Host::Jmp && insn.near_branch_target() != exit as u64;
-                    let start = match prev {
-                        _ if !jcc && !jmp => {
-                            prev = Some(insn);
-                            continue;
-                        }
-                        Some(p) if jcc && matches!(p.mnemonic(), Host::Cmp | Host::Test) => p.ip(),
-                        _ => insn.ip(),
-                    };
-                    let end = insn.next_ip();
-                    assert!(
-                        start / 32 == (end - 1) / 32 && !end.is_multiple_of(32),
-                        "${pc:04X} at +{misalign}: {insn} spans {start:X}..{end:X}"
-                    );
-                    prev = Some(insn);
                 }
+                let split = split_jumps(base as u64, code, |target| target == exit as u64);
+                assert!(split.is_empty(), "${pc:04X} at +{misalign}: {split:?}");
             }
         }
     }

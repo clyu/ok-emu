@@ -43,7 +43,7 @@ use std::mem::offset_of;
 
 use dynasmrt::x64::{Rq, X64Relocation};
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::{CodeMemory, align_jump};
+use ok_jit_x64::{CodeMemory, align_fused, align_jump};
 use oksfc_core::cx4::{
     BusAccess, Cx4, Cx4Engine, DATA_ROM, Insn, Kind, MASK, P_MASK, PAGE_WORDS, RAM_SIZE, Regs, STACK, rom_byte, slot,
 };
@@ -641,16 +641,9 @@ impl Em<'_> {
     }
 
     /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
-    /// a 32-byte chunk ([`align_jump`]).
+    /// a 32-byte chunk ([`align_fused`]).
     fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
-        let mut probe = Asm::new(0);
-        cmp(&mut probe);
-        let len = probe.finalize().expect("compares assemble").len();
-        align_jump(&mut self.ops, self.base, len + 6);
-        cmp(&mut self.ops);
-        let at = self.ops.offset().0;
-        jcc(&mut self.ops);
-        debug_assert_eq!(self.ops.offset().0 - at, 6, "conditional jumps take a rel32");
+        align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
     /// Jump to `label`, inside a 32-byte chunk.

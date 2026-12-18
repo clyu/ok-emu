@@ -4,7 +4,8 @@
 //! - [`CodeMemory`]: the code cache's memory, writable and executable through two mappings.
 //! - [`fault`]: fastmem accesses that fault on a protected guest page, backpatched to a thunk
 //!   by a `SIGSEGV` handler that every code cache in the process shares.
-//! - [`align_jump`] and [`nops`]: jumps kept inside 32-byte chunks.
+//! - [`align_jump`], [`align_fused`] and [`nops`]: jumps kept inside 32-byte chunks, which
+//!   [`split_jumps`] checks.
 //! - [`disassemble`]: listings of generated code.
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -64,6 +65,55 @@ mod x64 {
         }
     }
 
+    /// Emit `cmp`, a compare or test, and `jcc`, the conditional jump that fuses with it, which
+    /// takes a rel32, inside a 32-byte chunk ([`align_jump`]). `base` is the host address of
+    /// `ops`. `cmp` is assembled once more apart, for its length.
+    pub fn align_fused(
+        ops: &mut VecAssembler<X64Relocation>,
+        base: usize,
+        cmp: impl Fn(&mut VecAssembler<X64Relocation>),
+        jcc: impl FnOnce(&mut VecAssembler<X64Relocation>),
+    ) {
+        let mut probe = VecAssembler::new(0);
+        cmp(&mut probe);
+        align_jump(ops, base, probe.offset().0 + 6);
+        cmp(ops);
+        let at = ops.offset().0;
+        jcc(ops);
+        debug_assert_eq!(ops.offset().0 - at, 6, "conditional jumps take a rel32");
+    }
+
+    /// The jumps of `code`, assembled for host address `base`, that cross or end at a 32-byte
+    /// boundary, as [`align_jump`] keeps them from, but those to an address for which `exempt`
+    /// holds: each as its listing and the span of its bytes. A jump is a conditional jump, from
+    /// the compare, test or arithmetic right before it, which may fuse with it; an
+    /// unconditional or indirect jump; a call; or a return.
+    pub fn split_jumps(base: u64, code: &[u8], exempt: impl Fn(u64) -> bool) -> Vec<String> {
+        use Mnemonic::*;
+        use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
+        const JCC: [Mnemonic; 16] = [Jo, Jno, Jb, Jae, Je, Jne, Jbe, Ja, Js, Jns, Jp, Jnp, Jl, Jge, Jle, Jg];
+        const FUSES: [Mnemonic; 7] = [Cmp, Test, And, Add, Sub, Inc, Dec];
+        let mut out = Vec::new();
+        let mut prev: Option<Instruction> = None;
+        for insn in Decoder::with_ip(64, code, base, DecoderOptions::NONE) {
+            let jcc = JCC.contains(&insn.mnemonic());
+            let jump = jcc || matches!(insn.mnemonic(), Jmp | Call | Ret);
+            let exempted = insn.op0_kind() == OpKind::NearBranch64 && exempt(insn.near_branch_target());
+            if jump && !exempted {
+                let start = match prev {
+                    Some(p) if jcc && FUSES.contains(&p.mnemonic()) => p.ip(),
+                    _ => insn.ip(),
+                };
+                let end = insn.next_ip();
+                if start / 32 != (end - 1) / 32 || end.is_multiple_of(32) {
+                    out.push(format!("{insn} spans {start:X}..{end:X}"));
+                }
+            }
+            prev = Some(insn);
+        }
+        out
+    }
+
     /// Intel-syntax listing of x86-64 machine code located at `addr`.
     pub fn disassemble(addr: u64, code: &[u8]) -> Vec<String> {
         use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, IntelFormatter};
@@ -79,5 +129,38 @@ mod x64 {
             out.push(format!("{:012X}  {text}", insn.ip()));
         }
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use dynasmrt::{DynasmLabelApi, dynasm};
+
+        /// A compare and the jump that fuses with it, 11 bytes, at every alignment:
+        /// [`split_jumps`] finds them where they cross or end at a 32-byte boundary, and
+        /// [`align_fused`] keeps them from it.
+        #[test]
+        fn fused_jumps_stay_inside_32_byte_chunks() {
+            let base = 0x1000;
+            for at in 0..32 {
+                for aligned in [false, true] {
+                    let mut ops = VecAssembler::<X64Relocation>::new(base);
+                    nops(&mut ops, at);
+                    let cmp = |ops: &mut VecAssembler<X64Relocation>| dynasm!(ops ; .arch x64 ; cmp eax, 0x1234);
+                    let jcc = |ops: &mut VecAssembler<X64Relocation>| dynasm!(ops ; .arch x64 ; jne >out);
+                    if aligned {
+                        align_fused(&mut ops, base, cmp, jcc);
+                    } else {
+                        cmp(&mut ops);
+                        jcc(&mut ops);
+                    }
+                    dynasm!(ops ; .arch x64 ; out: ; nop);
+                    let code = ops.finalize().unwrap();
+                    let split = split_jumps(base as u64, &code, |_| false);
+                    let expected = usize::from(!aligned && at + 11 >= 32);
+                    assert_eq!(split.len(), expected, "at +{at}, aligned: {aligned}: {split:?}");
+                }
+            }
+        }
     }
 }
