@@ -144,6 +144,9 @@ pub struct Ppu {
     /// CGRAM's palettes split for drawing BGs ([`render::PaletteCache`]).
     #[serde(skip)]
     palettes: Box<render::PaletteCache>,
+    /// Buffers a draw of a line works in ([`render::LineScratch`]).
+    #[serde(skip)]
+    scratch: render::LineScratch,
     /// What the PPU did since the emulator was built, in builds that keep counters (kept
     /// across state loads and power cycles).
     #[cfg(any(feature = "counters", debug_assertions))]
@@ -192,6 +195,7 @@ impl Ppu {
             frame_height: HEIGHT,
             sprite_lines: Box::default(),
             palettes: Box::default(),
+            scratch: render::LineScratch::default(),
             #[cfg(any(feature = "counters", debug_assertions))]
             counters: Uncompared::default(),
         }

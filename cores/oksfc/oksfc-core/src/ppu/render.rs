@@ -198,17 +198,17 @@ impl Ppu {
         // or colour math depends on it. Working out every layer's made games up to 2.5% slower.
         let looked_at = (tm & self.r.tmw | ts & self.r.tsw) & 0x1F
             | u8::from(matches!(clip, 1 | 2) || (math && matches!(no_math, 1 | 2))) << COLOUR_WINDOW;
-        let worked_out;
+        let mut buffers = self.scratch.0.take().unwrap_or_default();
         let (masks, covered) = if looked_at == 0 {
             (&NO_MASKS, 0)
         } else {
-            worked_out = self.windows(looked_at);
-            (&worked_out.0, worked_out.1)
+            let covered = self.windows(looked_at, &mut buffers.masks);
+            (&buffers.masks, covered)
         };
         crate::count!(self.count_windows(covered));
         // Where the windows mask a layer on a screen (TMW, TSW).
         let masked = |layer: usize, on: u8| (covered & on & 1 << layer != 0).then(|| &masks[layer]);
-        let mut slivers = [Dot(0); SLIVERS_LINE];
+        let slivers = &mut buffers.slivers;
         for bg in 0..4 {
             // Mode 7's BG1, and with EXTBG its BG2.
             let format = if mode == 7 {
@@ -232,10 +232,10 @@ impl Ppu {
             let z = order.bg[bg].map(|z| Dot::new(z, 0, bg as u8).0);
             let width = if true_hires { LINE_STRIDE } else { WIDTH };
             let line = if mode == 7 {
-                self.mode7_line(v_bg, bg == 1, z, &mut slivers);
+                self.mode7_line(v_bg, bg == 1, z, slivers);
                 &mut slivers[..WIDTH]
             } else {
-                let first = self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, z, &mut slivers);
+                let first = self.bg_line(bg, bpp, palette, direct, true_hires, v_bg, z, slivers);
                 &mut slivers[first..first + width]
             };
             if mosaic {
@@ -274,7 +274,8 @@ impl Ppu {
             }
         }
         // Colour math, and the main screen's dots made black, where the colour window says.
-        let inside = &masks[COLOUR_WINDOW];
+        // A mask not worked out for this draw holds an earlier one's.
+        let inside = if covered & 1 << COLOUR_WINDOW != 0 { &masks[COLOUR_WINDOW] } else { &NO_MASKS[COLOUR_WINDOW] };
         let subtract = self.r.cgadsub & 0x80 != 0;
         // In hi-res, a sub screen with nothing there shows colour 0, not the fixed colour.
         let colour0 = self.cgram[0];
@@ -318,6 +319,7 @@ impl Ppu {
             }
         }
         self.put_dots(v, from..to, hires, &main_out, &sub_out);
+        self.scratch.0 = Some(buffers);
     }
 
     /// Put dots `span` of line `v` into the lines drawn, the main screen's, and if `hires`
@@ -486,19 +488,18 @@ impl Ppu {
         }
     }
 
-    /// Where the windows cover each layer of `layers` (a bit each: BG1-BG4, OBJ, colour), and
-    /// the layers of those whose windows are enabled: the others' masks are clear. Worked out
-    /// in place: made as an `Option` of each mask and moved into an array of them, they took
-    /// games up to 1.6% more cycles.
-    fn windows(&self, layers: u8) -> ([[bool; WIDTH]; 6], u8) {
-        let mut masks = [[false; WIDTH]; 6];
+    /// Where the windows cover each layer of `layers` (a bit each: BG1-BG4, OBJ, colour), into
+    /// `masks`, and the layers of those whose windows are enabled: the others' masks are left
+    /// as they were. Worked out in place: made as an `Option` of each mask and moved into an
+    /// array of them, they took games up to 1.6% more cycles.
+    fn windows(&self, layers: u8, masks: &mut [[bool; WIDTH]; 6]) -> u8 {
         let mut covered = 0;
         for (layer, mask) in masks.iter_mut().enumerate() {
             if layers & 1 << layer != 0 && self.window(layer, mask) {
                 covered |= 1 << layer;
             }
         }
-        (masks, covered)
+        covered
     }
 
     /// Where the windows cover `layer` (BG1-BG4, OBJ, colour), into `mask`, or false for
@@ -551,6 +552,11 @@ impl Ppu {
     /// the field, M7SEL repeats it, leaves the dots transparent or shows tile 0. BG2 takes
     /// bit 7 of a dot as its priority and the rest as its colour. Each dot that of `z` by
     /// priority with its colour, 0 for none.
+    ///
+    /// A function of its own: inlined into [`Ppu::render_until`], the loop loaded the address
+    /// of `line` and M7A from the stack for each dot, which took games in Mode 7 up to 1.7%
+    /// more cycles.
+    #[inline(never)]
     fn mode7_line(&self, v: u16, extbg: bool, z: [u32; 2], line: &mut [Dot]) {
         let r = &self.r;
         let [a, _, c, _] = r.m7.map(i32::from);
@@ -803,6 +809,41 @@ impl PartialEq for PaletteCache {
 }
 
 impl Eq for PaletteCache {}
+
+/// The buffers [`Ppu::render_until`] works in, kept from draw to draw: made and cleared for
+/// each, they took games 1.7% more cycles on average and up to 2.7%. A draw writes the parts
+/// it reads: the dots of a BG's line ([`Ppu::bg_line`], [`Ppu::mode7_line`]) and the masks of
+/// the layers whose windows it works out ([`Ppu::windows`]). Taken out while a draw works in
+/// them, as it calls methods of the PPU. Not part of the PPU's state.
+#[derive(Debug, Clone)]
+pub(super) struct LineScratch(Option<Box<LineBuffers>>);
+
+/// The slivers of a BG's line, and the window masks of the layers.
+#[derive(Debug, Clone)]
+pub(super) struct LineBuffers {
+    slivers: [Dot; SLIVERS_LINE],
+    masks: [[bool; WIDTH]; 6],
+}
+
+impl Default for LineBuffers {
+    fn default() -> Self {
+        Self { slivers: [Dot(0); SLIVERS_LINE], masks: [[false; WIDTH]; 6] }
+    }
+}
+
+impl Default for LineScratch {
+    fn default() -> Self {
+        Self(Some(Box::default()))
+    }
+}
+
+impl PartialEq for LineScratch {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LineScratch {}
 
 /// Sprite `s`'s 4 bytes in the low table of OAM `oam`.
 fn oam_entry(oam: &[u8; 544], s: usize) -> [u8; 4] {
