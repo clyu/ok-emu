@@ -2,7 +2,7 @@
 
 use ok_run::{CoreUi, UiCtx};
 use ok_ui::{KeyEvent, PadEvent};
-use oksfc_emu::Emulator;
+use oksfc_emu::{Emulator, SnesShared};
 
 use crate::input::InputState;
 
@@ -32,7 +32,7 @@ impl CoreUi<Emulator> for SnesUi {
         }
     }
 
-    fn input(&self) -> [u16; 2] {
+    fn input(&self, _: &SnesShared) -> [u16; 2] {
         [self.input.port(0), self.input.port(1)]
     }
 

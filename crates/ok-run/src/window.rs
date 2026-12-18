@@ -11,7 +11,7 @@ use anyhow::Context;
 use ok_api::{Host, Machine};
 use ok_gfx::{Renderer, RendererConfig, Source};
 use ok_mcp::Transport;
-use ok_ui::{App, Event, Flow, Key, KeyEvent, Window, WindowOptions};
+use ok_ui::{App, Event, Flow, Key, KeyEvent, MouseEvent, Window, WindowOptions};
 
 use crate::console::{Console, CoreUi, UiCtx};
 use crate::emu_thread::{self, Command, Shared};
@@ -131,6 +131,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 frames_at_title: 0,
                 fps: None,
                 shown: TitleState::default(),
+                crosshair: false,
             }))
         }),
     )
@@ -161,6 +162,8 @@ struct WindowApp<C: Console> {
     /// None until measured.
     fps: Option<f64>,
     shown: TitleState,
+    /// The mouse pointer is a crosshair.
+    crosshair: bool,
 }
 
 /// What the title shows besides the speed and the frame of a movie.
@@ -211,6 +214,21 @@ impl<C: Console> WindowApp<C> {
             _ if fullscreen => window.set_fullscreen(!window.is_fullscreen()),
             _ => {}
         }
+    }
+
+    /// Give the core what the mouse did, at the point of the picture under the pointer.
+    fn mouse(&mut self, window: &dyn Window, event: MouseEvent) {
+        let event = match event {
+            MouseEvent::Moved(at) => MouseEvent::Moved(at.and_then(|(x, y)| {
+                let (w, h) = window.size_in_pixels();
+                let config = self.renderer.config();
+                let rect = ok_gfx::picture_rect(w, h, config.scale, &config.view);
+                ok_gfx::picture_point(&rect, &config.view, x, y)
+            })),
+            button => button,
+        };
+        let ctx = UiCtx { window, shared: &self.shared, commands: &self.commands, redraw: &self.redraw };
+        self.ui.mouse(&event, &ctx);
     }
 
     /// Stop the emulation thread, which then writes the battery save and completes a
@@ -290,6 +308,7 @@ impl<C: Console> App for WindowApp<C> {
             }
             Event::Key(k) => self.key(window, k),
             Event::Pad(p) => self.ui.pad(&p),
+            Event::Mouse(m) => self.mouse(window, m),
         }
     }
 
@@ -298,7 +317,12 @@ impl<C: Console> App for WindowApp<C> {
             self.stop()?;
             return Ok(Flow::Exit);
         }
-        *self.shared.input.lock().unwrap() = self.ui.input();
+        *self.shared.input.lock().unwrap() = self.ui.input(&self.shared.core);
+        let crosshair = self.ui.crosshair(&self.shared.core);
+        if crosshair != self.crosshair {
+            window.set_crosshair(crosshair);
+            self.crosshair = crosshair;
+        }
 
         // Pick up the newest frame.
         {

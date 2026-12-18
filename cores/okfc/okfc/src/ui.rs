@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use ok_run::{Command, CoreUi, MovieMode, Shared, UiCtx};
 use ok_ui::{Key, KeyEvent, PadEvent};
-use okfc_emu::{Emulator, Session, SessionExt};
+use okfc_emu::{Emulator, NesShared, Session, SessionExt};
 
 use crate::barcode_box::{BarcodeBox, BoxKey};
 use crate::input::InputState;
@@ -80,7 +80,7 @@ impl CoreUi<Emulator> for NesUi {
         }
     }
 
-    fn input(&self) -> [u8; 2] {
+    fn input(&self, _: &NesShared) -> [u8; 2] {
         [self.input.port(0), self.input.port(1)]
     }
 

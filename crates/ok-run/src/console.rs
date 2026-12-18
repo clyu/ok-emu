@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 use ok_api::Machine;
 use ok_gfx::View;
 use ok_mcp::{Handle, Transport};
-use ok_ui::{KeyEvent, PadEvent, Window};
+use ok_ui::{KeyEvent, MouseEvent, PadEvent, Window};
 
 use crate::emu_thread::{Command, Shared};
 use crate::session::Session;
@@ -87,8 +87,18 @@ pub trait CoreUi<M: Machine>: Default + 'static {
     /// Something a gamepad did.
     fn pad(&mut self, event: &PadEvent);
 
-    /// What the controllers hold now.
-    fn input(&self) -> M::Input;
+    /// Something the mouse did. It points at pixels of the machine's picture at its usual size
+    /// (the size of [`Machine::video`]), or at None outside the picture.
+    fn mouse(&mut self, _event: &MouseEvent, _ui: &UiCtx<'_, M>) {}
+
+    /// Whether the mouse pointer is a crosshair now, while the mouse aims a light gun.
+    fn crosshair(&self, _shared: &M::Shared) -> bool {
+        false
+    }
+
+    /// What the controllers hold now; `shared` is what the emulation thread publishes about
+    /// the machine.
+    fn input(&self, shared: &M::Shared) -> M::Input;
 
     /// Whether the core draws over the picture now.
     fn overlay(&self) -> bool;

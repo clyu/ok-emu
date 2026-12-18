@@ -9,5 +9,5 @@ pub mod layout;
 mod renderer;
 
 pub use ash;
-pub use layout::{Rect, Scale, View, picture_rect, window_size};
+pub use layout::{Rect, Scale, View, picture_point, picture_rect, window_size};
 pub use renderer::{Filter, GfxError, PALETTE_ENTRIES, PresentMode, Renderer, RendererConfig, Source};

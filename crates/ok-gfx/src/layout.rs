@@ -68,6 +68,14 @@ pub fn picture_rect(out_w: u32, out_h: u32, scale: Scale, view: &View) -> Rect {
     Rect { x: ((ow - w) / 2.0).floor(), y: ((oh - h) / 2.0).floor(), width: w, height: h }
 }
 
+/// The point of the source picture that output pixel (`x`, `y`) shows when `view` takes
+/// `rect`, in the source's pixels, or None outside `rect`.
+pub fn picture_point(rect: &Rect, view: &View, x: f32, y: f32) -> Option<(f32, f32)> {
+    let (u, v) = ((x - rect.x) / rect.width, (y - rect.y) / rect.height);
+    ((0.0..1.0).contains(&u) && (0.0..1.0).contains(&v))
+        .then_some((view.x as f32 + u * view.width as f32, view.y as f32 + v * view.height as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,6 +109,17 @@ mod tests {
     fn stretch_fills() {
         let r = picture_rect(640, 480, Scale::Stretch, &view(true));
         assert_eq!((r.x, r.y, r.width, r.height), (0.0, 0.0, 640.0, 480.0));
+    }
+
+    #[test]
+    fn output_pixels_show_points_of_the_view() {
+        let lines = View { y: 8, height: 224, ..view(false) };
+        // 1024×896 at (448, 92).
+        let r = picture_rect(1920, 1080, Scale::Integer, &lines);
+        assert_eq!(picture_point(&r, &lines, 448.0, 92.0), Some((0.0, 8.0)));
+        assert_eq!(picture_point(&r, &lines, 448.0 + 4.0 * 10.5, 92.0 + 4.0 * 100.25), Some((10.5, 108.25)));
+        assert_eq!(picture_point(&r, &lines, 447.0, 500.0), None, "left of the picture");
+        assert_eq!(picture_point(&r, &lines, 1000.0, 92.0 + 896.0), None, "below it");
     }
 
     #[test]

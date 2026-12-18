@@ -1,10 +1,10 @@
 //! What the window code of ok-emu and a UI backend (SDL3 today) see of each other.
 //!
-//! A backend owns the window system: it opens the window, runs the event loop, names keys
-//! and gamepad buttons, and plays audio. What the window shows and what its keys do is the
-//! [`App`]'s: the backend calls it for every event and between events. The picture is drawn
-//! with Vulkan into a surface that the [`Window`] creates, so a backend needs a window
-//! system that has one.
+//! A backend owns the window system: it opens the window, runs the event loop, names keys,
+//! mouse buttons and gamepad buttons, and plays audio. What the window shows and what its keys
+//! do is the [`App`]'s: the backend calls it for every event and between events. The picture
+//! is drawn with Vulkan into a surface that the [`Window`] creates, so a backend needs a
+//! window system that has one.
 //!
 //! A new backend is a crate that implements [`Backend`], [`Window`] and [`AudioOut`]; the
 //! executable chooses the backend in `crates/ok-emu/src/main.rs`, and nothing else names one.
@@ -53,6 +53,10 @@ pub trait Window {
     fn is_fullscreen(&self) -> bool;
 
     fn set_fullscreen(&self, on: bool);
+
+    /// Show the mouse pointer over the window as a crosshair, to aim with, or as the usual
+    /// arrow.
+    fn set_crosshair(&self, on: bool);
 
     /// The text on the clipboard, if any.
     fn clipboard_text(&self) -> Option<String>;
@@ -148,14 +152,35 @@ pub enum Flow {
 }
 
 /// An event for the [`App`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The user asked to close the window or to quit.
     CloseRequested,
     /// The size of the window changed, or its contents must be drawn again.
     Redraw,
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Pad(PadEvent),
+}
+
+/// Something the mouse did over the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MouseEvent {
+    /// The pointer moved to this place of the window's contents, in pixels as
+    /// [`Window::size_in_pixels`] counts them from the top-left corner; or it left them (`None`).
+    Moved(Option<(f32, f32)>),
+    Button {
+        button: MouseButton,
+        down: bool,
+    },
+}
+
+/// A mouse button; a backend sends no event for others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
 }
 
 /// A key pressed or released.

@@ -1,5 +1,5 @@
-//! The SDL3 UI backend of ok-emu: one window with a Vulkan surface, the keyboard, gamepads
-//! and an audio stream.
+//! The SDL3 UI backend of ok-emu: one window with a Vulkan surface, the keyboard, the mouse,
+//! gamepads and an audio stream.
 //!
 //! Gamepads use the mapping from `SDL_GAMECONTROLLERCONFIG` or
 //! `SDL_GAMECONTROLLERCONFIG_FILE`, else SDL's built-in one, else the one in
@@ -10,10 +10,14 @@ mod sdl;
 
 use std::path::PathBuf;
 
-use ok_ui::{Backend, Event, Flow, Key, KeyEvent, PadAxis, PadButton, PadEvent, Start, Window as _, WindowOptions};
+use ok_ui::{
+    Backend, Event, Flow, Key, KeyEvent, MouseButton, MouseEvent, PadAxis, PadButton, PadEvent, Start, Window as _,
+    WindowOptions,
+};
 use sdl3_sys::events::*;
 use sdl3_sys::gamepad::*;
 use sdl3_sys::keycode::{SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT};
+use sdl3_sys::mouse::{SDL_BUTTON_LEFT, SDL_BUTTON_MIDDLE, SDL_BUTTON_RIGHT};
 use sdl3_sys::scancode::*;
 
 use crate::gamepad_db::GamepadDb;
@@ -63,7 +67,7 @@ impl Backend for SdlBackend {
                 if sdl.is_wake(&ev) {
                     continue;
                 }
-                if let Some(event) = translate(&ev, &mut pads, &mut gamepad_db) {
+                if let Some(event) = translate(&ev, window.pixel_density(), &mut pads, &mut gamepad_db) {
                     app.event(&window, event);
                 }
             }
@@ -77,8 +81,9 @@ impl Backend for SdlBackend {
     }
 }
 
-/// The event that an SDL event is for the app, if any. Gamepads are opened and closed here.
-fn translate(ev: &SDL_Event, pads: &mut Vec<Gamepad>, gamepad_db: &mut GamepadDb) -> Option<Event> {
+/// The event that an SDL event is for the app, if any, with mouse positions in pixels of the
+/// window's `density`. Gamepads are opened and closed here.
+fn translate(ev: &SDL_Event, density: f32, pads: &mut Vec<Gamepad>, gamepad_db: &mut GamepadDb) -> Option<Event> {
     // SAFETY: every SDL_Event variant starts with the 32-bit event type.
     let ty = SDL_EventType(unsafe { ev.r#type });
     match ty {
@@ -97,6 +102,17 @@ fn translate(ev: &SDL_Event, pads: &mut Vec<Gamepad>, gamepad_db: &mut GamepadDb
                 shift: k.r#mod & SDL_KMOD_SHIFT != 0,
                 alt: k.r#mod & SDL_KMOD_ALT != 0,
             }))
+        }
+        SDL_EVENT_MOUSE_MOTION => {
+            // SAFETY: mouse motion events carry a motion event.
+            let m = unsafe { ev.motion };
+            Some(Event::Mouse(MouseEvent::Moved(Some((m.x * density, m.y * density)))))
+        }
+        SDL_EVENT_WINDOW_MOUSE_LEAVE => Some(Event::Mouse(MouseEvent::Moved(None))),
+        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+            // SAFETY: mouse button events carry a button event.
+            let b = unsafe { ev.button };
+            Some(Event::Mouse(MouseEvent::Button { button: mouse_button(b.button)?, down: b.down }))
         }
         SDL_EVENT_JOYSTICK_ADDED => {
             // SAFETY: joystick device events carry a device event.
@@ -220,6 +236,15 @@ fn key(sc: SDL_Scancode) -> Option<Key> {
     })
 }
 
+fn mouse_button(b: u8) -> Option<MouseButton> {
+    Some(match i32::from(b) {
+        SDL_BUTTON_LEFT => MouseButton::Left,
+        SDL_BUTTON_MIDDLE => MouseButton::Middle,
+        SDL_BUTTON_RIGHT => MouseButton::Right,
+        _ => return None,
+    })
+}
+
 fn pad_button(b: SDL_GamepadButton) -> Option<PadButton> {
     Some(match b {
         SDL_GAMEPAD_BUTTON_SOUTH => PadButton::South,
@@ -265,5 +290,7 @@ mod tests {
         assert_eq!(pad_button(SDL_GAMEPAD_BUTTON_EAST), Some(PadButton::East));
         assert_eq!(pad_button(SDL_GAMEPAD_BUTTON_MISC1), None);
         assert_eq!(pad_axis(SDL_GAMEPAD_AXIS_LEFTY), Some(PadAxis::LeftY));
+        assert_eq!(mouse_button(SDL_BUTTON_RIGHT as u8), Some(MouseButton::Right));
+        assert_eq!(mouse_button(4), None, "the side buttons");
     }
 }

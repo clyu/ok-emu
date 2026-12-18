@@ -4,6 +4,7 @@
 //! All functions except the audio stream methods and the waker must be called on the main
 //! thread.
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,10 @@ use sdl3_sys::guid::SDL_GUID;
 use sdl3_sys::hints::{SDL_GetHint, SDL_SetHint};
 use sdl3_sys::init::*;
 use sdl3_sys::joystick::{SDL_GetJoystickGUIDForID, SDL_GetJoystickNameForID, SDL_JoystickID, SDL_UpdateJoysticks};
+use sdl3_sys::mouse::{
+    SDL_CreateSystemCursor, SDL_Cursor, SDL_DestroyCursor, SDL_GetDefaultCursor, SDL_SYSTEM_CURSOR_CROSSHAIR,
+    SDL_SetCursor,
+};
 use sdl3_sys::platform::SDL_GetPlatform;
 use sdl3_sys::stdinc::SDL_free;
 use sdl3_sys::video::*;
@@ -173,6 +178,8 @@ impl Wake {
 pub struct Window {
     raw: *mut SDL_Window,
     wake: Arc<Wake>,
+    /// The crosshair pointer, once it was shown; null before.
+    crosshair: Cell<*mut SDL_Cursor>,
 }
 
 impl Window {
@@ -184,7 +191,14 @@ impl Window {
         if raw.is_null() {
             anyhow::bail!("SDL_CreateWindow failed: {}", error());
         }
-        Ok(Self { raw, wake: sdl.wake.clone() })
+        Ok(Self { raw, wake: sdl.wake.clone(), crosshair: Cell::new(std::ptr::null_mut()) })
+    }
+
+    /// Pixels to a unit of the coordinates in which mouse events come.
+    pub fn pixel_density(&self) -> f32 {
+        // SAFETY: valid window.
+        let density = unsafe { SDL_GetWindowPixelDensity(self.raw) };
+        if density > 0.0 { density } else { 1.0 }
     }
 }
 
@@ -211,6 +225,23 @@ impl ok_ui::Window for Window {
     fn set_fullscreen(&self, on: bool) {
         // SAFETY: valid window.
         unsafe { SDL_SetWindowFullscreen(self.raw, on) };
+    }
+
+    fn set_crosshair(&self, on: bool) {
+        let cursor = if on {
+            if self.crosshair.get().is_null() {
+                // SAFETY: SDL is initialized; the cursor is freed with the window.
+                self.crosshair.set(unsafe { SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR) });
+            }
+            self.crosshair.get()
+        } else {
+            // SAFETY: SDL is initialized; the default cursor is SDL's own.
+            unsafe { SDL_GetDefaultCursor() }
+        };
+        if !cursor.is_null() {
+            // SAFETY: a valid cursor.
+            unsafe { SDL_SetCursor(cursor) };
+        }
     }
 
     fn clipboard_text(&self) -> Option<String> {
@@ -248,6 +279,11 @@ impl ok_ui::Window for Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        let crosshair = self.crosshair.get();
+        if !crosshair.is_null() {
+            // SAFETY: the cursor is owned by self; SDL shows the default one in its place.
+            unsafe { SDL_DestroyCursor(crosshair) };
+        }
         // SAFETY: the window is owned by self.
         unsafe { SDL_DestroyWindow(self.raw) };
     }
