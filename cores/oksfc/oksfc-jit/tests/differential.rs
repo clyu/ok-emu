@@ -2076,6 +2076,68 @@ fn programs_that_reach_the_obc1_s_ports_run_alike() {
     }
 }
 
+/// A program that has the controllers read automatically and waits for $213F's latch flag,
+/// then keeps the counters and controller 2's high byte in WRAM, over and over.
+fn scope_program() -> Cartridge {
+    let mut rom = vec![0u8; 0x8_0000];
+    let code: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI / CLC / XCE
+        0xE2, 0x30, // SEP #$30
+        0xA9, 0x01, 0x8D, 0x00, 0x42, // LDA #$01 / STA $4200
+        0xA2, 0x00, // LDX #$00
+        // wait:
+        0xAD, 0x3F, 0x21, 0x29, 0x40, 0xF0, 0xF9, // LDA $213F / AND #$40 / BEQ wait
+        0xAD, 0x3C, 0x21, 0x9D, 0x00, 0x02, // LDA $213C / STA $0200,X
+        0xAD, 0x3D, 0x21, 0x9D, 0x00, 0x03, // LDA $213D / STA $0300,X
+        0xAD, 0x1B, 0x42, 0x9D, 0x00, 0x04, // LDA $421B / STA $0400,X
+        0xE8, 0x80, 0xE4, // INX / BRA wait
+    ];
+    rom[..code.len()].copy_from_slice(code);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SCOPE      ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x09;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn latches_of_the_super_scope_come_alike() {
+    use oksfc_core::scope::{ScopeInput, buttons};
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = scope_program();
+    let mut interp = Snes::new(&cart, None).unwrap();
+    let mut jitted = Snes::new(&cart, None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    // Cursor held, the gun moving down and right a frame at a time.
+    let input = |frame: u8| Some(ScopeInput { aim: Some((20 + frame, 40 + frame)), buttons: buttons::CURSOR });
+    for frame in 0..6 {
+        interp.set_scope(input(frame));
+        jitted.set_scope(input(frame));
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    // Each latch, from the frame after the first read: dot X + 40 of line Y as the frame before
+    // ended, as the gun aims where the frame's input set it, and Cursor with no Offscreen.
+    let kept = |page: u32| (0..4).map(|i| jitted.bus.peek(page << 8 | i)).collect::<Vec<_>>();
+    assert_eq!(kept(2), [61, 62, 63, 64], "H");
+    assert_eq!(kept(3), [41, 42, 43, 44], "V");
+    assert_eq!(kept(4), [0x40; 4]);
+    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    for frame in 0..2 {
+        interp.set_scope(input(6 + frame));
+        jitted.set_scope(input(6 + frame));
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
 /// A loop in ROM whose block reads a register in its middle, which leaves the read to the
 /// interpreter: the run goes on after it in the block's own code.
 fn read_inside_a_block_program() -> Cartridge {

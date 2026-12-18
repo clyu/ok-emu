@@ -5,6 +5,7 @@ mod common;
 use common::native;
 use oksfc_core::Snes;
 use oksfc_core::dsp::{EchoReads, EndxWrites, MainOut, PeriodReads, VoiceReads};
+use oksfc_core::scope::SuperScope;
 
 /// DIR, the S-DSP's register of the sample directory's page.
 const DIR: usize = 0x5D;
@@ -120,7 +121,7 @@ fn states_of_other_roms_and_damaged_ones_do_not_load() {
 }
 
 #[test]
-fn states_of_versions_8_to_21_load_as_they_were_saved() {
+fn states_of_versions_8_to_22_load_as_they_were_saved() {
     let mut snes = console();
     for _ in 0..3 {
         snes.run_frame();
@@ -134,13 +135,13 @@ fn states_of_versions_8_to_21_load_as_they_were_saved() {
     // The S-DSP's reads due, which a save makes.
     snes.bus.apu.mem.read_brr_due();
     let state = snes.save_state();
-    // Without a coprocessor, what versions 9 and 11 to 22 added comes last: the two empty halves
+    // Without a coprocessor, what versions 9 and 11 to 23 added comes last: the two empty halves
     // of an echo write, the S-DSP's BRR reads, ENVX and OUTX as the S-SMP accesses them, the loop
     // addresses that the voices have read, their registers as they read them, the steps that a
     // write may have them make again, their reads of VOLL and VOLR, the main output of the last
     // sample, the writes of ENDX of voices 0 and 1, PMON, NON, EON and FLG as the S-DSP has read
-    // them for the next sample, what the echo's filter and feedback take besides the entry, then
-    // DIR as the S-DSP has read it for the voices.
+    // them for the next sample, what the echo's filter and feedback take besides the entry, DIR as
+    // the S-DSP has read it for the voices, then the Super Scope in port 2, none.
     let dsp = &snes.bus.apu.mem.dsp;
     let mut rest = state.as_slice();
     let mut take = |record: Vec<u8>| {
@@ -149,6 +150,7 @@ fn states_of_versions_8_to_21_load_as_they_were_saved() {
         rest = before;
         before
     };
+    let version_22 = take(postcard::to_allocvec(&None::<SuperScope>).unwrap());
     let version_21 = take(postcard::to_allocvec(&Some(dsp.dir_latch)).unwrap());
     let version_20 = take(postcard::to_allocvec(&Some(dsp.echo_reads)).unwrap());
     let version_19 = take(postcard::to_allocvec(&Some(dsp.period)).unwrap());
@@ -174,7 +176,7 @@ fn states_of_versions_8_to_21_load_as_they_were_saved() {
     // Version 16 keeps the registers as the voices read them.
     let reads = VoiceReads::of_voices(([[5; 8]; 8], [[6; 8]; 8], [0x5A, 0xA5]));
     let version_16 = [before_16, &postcard::to_allocvec(&Some(reads)).unwrap(), &steps].concat();
-    let (brr, readouts, dir, regs, dsp_reads, dsp_steps, volumes, main, endx, period, echo_reads) = (
+    let (brr, readouts, dir, regs, dsp_reads, dsp_steps, volumes, main, endx, period, echo_reads, dir_latch) = (
         dsp.brr,
         dsp.readouts,
         dsp.dir,
@@ -186,6 +188,7 @@ fn states_of_versions_8_to_21_load_as_they_were_saved() {
         dsp.endx,
         dsp.period,
         dsp.echo_reads,
+        dsp.dir_latch,
     );
     let olds = [
         (8u32, before_9),
@@ -202,9 +205,11 @@ fn states_of_versions_8_to_21_load_as_they_were_saved() {
         (19, version_19),
         (20, version_20),
         (21, version_21),
+        (22, version_22),
     ];
     for (version, old) in olds {
-        // As the state with DIR as it is, before version 21 with EVOLL and EVOLR for the echo as
+        // As the state with a controller in port 2, before version 22 with DIR as it is, before
+        // version 21 with EVOLL and EVOLR for the echo as
         // they are too, before version 20 with nothing of PMON, NON, EON and FLG kept as the S-DSP
         // read them, before version 19 with no write of ENDX made ahead of its sample, before
         // version 18 with a silent main output for the last sample, before version 17 with nothing
@@ -235,7 +240,7 @@ fn states_of_versions_8_to_21_load_as_they_were_saved() {
             (version >= 19).then_some(endx),
             (version >= 20).then_some(period),
             (version >= 21).then_some(echo_reads),
-            None,
+            (version >= 22).then_some(dir_latch),
             version < 10,
         );
         let mut old = old.to_vec();

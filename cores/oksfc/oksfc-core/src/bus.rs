@@ -23,6 +23,7 @@ use crate::obc1;
 use crate::patch::RomPatch;
 use crate::ppu::Ppu;
 use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
+use crate::scope::{ScopeInput, SuperScope};
 use crate::sdd1::{Decompressor, Sdd1};
 use crate::spc7110::{PROGRAM_ROM, Rtc4513, Spc7110};
 use crate::srtc::{BATTERY as SRTC_BATTERY, Srtc};
@@ -176,6 +177,8 @@ pub struct SysBus {
     pub io: CpuIo,
     /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
     pub pads: [u16; 2],
+    /// The Super Scope, in port 2 in place of a controller.
+    pub scope: Option<SuperScope>,
     pub dma: [Channel; 8],
     /// The S-SMP, which runs behind the S-CPU until an access to the ports between them
     /// (or the end of a frame, or a debugger reading or writing memory) has it catch up.
@@ -334,6 +337,7 @@ impl SysBus {
             wram_port: 0,
             io: CpuIo::default(),
             pads: [0; 2],
+            scope: None,
             dma: [Channel::default(); 8],
             apu: Apu::new(),
             ppu: Ppu::new(region == VideoRegion::Pal),
@@ -433,6 +437,8 @@ impl SysBus {
             spc7110: _,
             sdd1: _,
             srtc: _,
+            // What versions 23 on added to the save states keeps it.
+            scope: _,
             gsu: _,
             gsu_engine: _,
             sa1_engine: _,
@@ -566,6 +572,7 @@ impl SysBus {
         if self.io.nmi_flag {
             self.nmi_set = u64::MAX;
         }
+        self.catch_up_scope();
         self.io.reset();
         self.memsel = false;
         self.dma_pending = 0;
@@ -757,7 +764,8 @@ impl SysBus {
                 self.joy_end = u64::MAX;
                 self.io.joy_busy = false;
                 // The two ports' controllers; the other two are on a multitap.
-                self.io.joy = [self.pads[0], self.pads[1], 0, 0];
+                let [one, two] = self.strobe_ports();
+                self.io.joy = [one, two, 0, 0];
                 self.io.latch([0xFFFF; 2]);
             }
             if self.clock >= self.sa1_sync {
@@ -856,6 +864,9 @@ impl SysBus {
         self.line_cycles = self.timing.line_cycles(self.v, self.interlace, self.field);
         self.refresh = self.line_start + REFRESH_AT;
         self.schedule_irq(self.line_start, false);
+        if self.scope.is_some() {
+            self.scope_line();
+        }
     }
 
     pub(crate) fn update_next_event(&mut self) {
@@ -1644,8 +1655,8 @@ impl SysBus {
                 0x4300..=0x437F => self.dma[(a as usize >> 4) & 7].read(a as u8),
                 // The controller ports: data lines 0 (bits 0 and 1 for a second controller of
                 // a multitap, not connected); $4017's bits 2-4 are tied high.
-                0x4016 => (self.mdr & 0xFC) | self.io.shift_out(0, self.pads),
-                0x4017 => (self.mdr & 0xE0) | 0x1C | self.io.shift_out(1, self.pads),
+                0x4016 => (self.mdr & 0xFC) | self.io.shift_out(0, self.port_words()),
+                0x4017 => (self.mdr & 0xE0) | 0x1C | self.io.shift_out(1, self.port_words()),
                 0x4210 => {
                     let v = (self.mdr & 0x70) | u8::from(self.io.nmi_flag) << 7 | CPU_VERSION;
                     // Not while the NMI line is to go active: with the flag set, the NMI's
@@ -1735,7 +1746,8 @@ impl SysBus {
                 0x4016 => {
                     let strobe = value & 1 != 0;
                     if self.io.strobe && !strobe {
-                        self.io.latch(self.pads);
+                        let words = self.strobe_ports();
+                        self.io.latch(words);
                     }
                     self.io.strobe = strobe;
                 }
@@ -1758,6 +1770,7 @@ impl SysBus {
                     self.set_timer(|io| io.nmitimen = value);
                 }
                 0x4201 => {
+                    self.catch_up_scope();
                     // The I/O port's bit 7 is the PPU's latch input: going low latches.
                     if self.io.wrio & 0x80 != 0 && value & 0x80 == 0 {
                         self.latch_counters();
@@ -2105,8 +2118,61 @@ impl SysBus {
         self.ppu.latch_counters(self.v, self.hcycle(), self.line_cycles);
     }
 
+    /// What the controller ports shift out while their latch signal is high: the controllers'
+    /// buttons, or the Super Scope's bits in port 2.
+    fn port_words(&self) -> [u16; 2] {
+        [self.pads[0], self.scope.as_ref().map_or(self.pads[1], SuperScope::peek)]
+    }
+
+    /// The latch signal falls: what the ports shift out from now on.
+    fn strobe_ports(&mut self) -> [u16; 2] {
+        [self.pads[0], self.scope.as_mut().map_or(self.pads[1], SuperScope::strobe)]
+    }
+
+    /// Plug the Super Scope with `input` into port 2, or have it hold it there if it is in
+    /// already; or with `None`, plug a controller, whose buttons are `pads[1]`.
+    pub fn set_scope(&mut self, input: Option<ScopeInput>) {
+        self.catch_up_scope();
+        match (input, &mut self.scope) {
+            (Some(input), Some(scope)) => scope.input = input,
+            (input, scope) => *scope = input.map(SuperScope::new),
+        }
+    }
+
+    /// The Super Scope as a line starts ([`SuperScope::line_starts`]): a latch of the line
+    /// before has come, and where the gun aims in this one, another may come.
+    #[cold]
+    fn scope_line(&mut self) {
+        self.catch_up_scope();
+        let (v, start, picture) = (self.v, self.line_start, self.v > 0 && !self.vblank);
+        if let Some(scope) = &mut self.scope {
+            scope.line_starts(v, start, picture);
+        }
+    }
+
+    /// The latch of the counters that the Super Scope's receiver made, if the beam has passed
+    /// where the gun aims by now. Its line's end or the next access that reads or latches the
+    /// counters, or changes $4201, calls this: none of them comes between.
+    fn catch_up_scope(&mut self) {
+        if let Some(scope) = &mut self.scope
+            && let Some(latch) = scope.pending
+            && self.clock >= latch.at
+        {
+            scope.pending = None;
+            // The receiver pulls the I/O line low, which latches if $4201 holds it high. The
+            // dot comes before the long ones, whatever the length of its line.
+            if self.io.wrio & 0x80 != 0 {
+                self.ppu.latch_counters(latch.v, latch.h, self.line_cycles);
+            }
+        }
+    }
+
     /// Read B-bus register $21xx.
     pub fn b_read(&mut self, b: u8) -> u8 {
+        // What reads or latches the counters.
+        if matches!(b, 0x37 | 0x3C | 0x3D | 0x3F) {
+            self.catch_up_scope();
+        }
         match b {
             0x37 => {
                 // Only while the I/O port's bit 7, the PPU's latch input, is high.

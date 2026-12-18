@@ -6,6 +6,7 @@ use crate::bus::{FAST, SLOW, SysBus};
 use crate::cart::{Cartridge, DspChip, Region};
 use crate::cpu::Cpu;
 use crate::cpu::disasm::Decoded;
+use crate::scope::ScopeInput;
 
 /// What keeps a console from being built.
 #[derive(Debug, Error)]
@@ -93,6 +94,12 @@ impl Snes {
     /// What the controllers in the two ports hold (see [`crate::io::buttons`]).
     pub fn set_pads(&mut self, pads: [u16; 2]) {
         self.bus.pads = pads;
+    }
+
+    /// The Super Scope in port 2 and what its user does, or a controller there (`None`; see
+    /// [`SysBus::set_scope`]).
+    pub fn set_scope(&mut self, scope: Option<ScopeInput>) {
+        self.bus.set_scope(scope);
     }
 
     /// Run one instruction (or take an interrupt). A processor that waits for an interrupt

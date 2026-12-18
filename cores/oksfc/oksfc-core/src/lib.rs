@@ -6,9 +6,10 @@
 //! ([`dma`]), the PPU ([`ppu`]), the SA-1 on cartridges that have one ([`sa1`]), the NEC µPD77C25 of the DSP-n cartridges
 //! ([`upd77c25`]), the SPC7110 and its board's clock ([`spc7110`]), the S-DD1 ([`sdd1`]), the
 //! Super FX's GSU ([`gsu`]), the Cx4's HG51B169 ([`cx4`]), the S-RTC clock ([`srtc`]), the OBJ
-//! controller OBC1 ([`obc1`]), the console ([`system`]), its save states ([`savestate`]), the
-//! accesses a debugger watches ([`watch`]), the bytes of ROM that cheats change ([`patch`]) and
-//! the counts of the work behind emulation ([`counters`]).
+//! controller OBC1 ([`obc1`]), the Super Scope light gun ([`scope`]), the console ([`system`]),
+//! its save states ([`savestate`]), the accesses a debugger watches ([`watch`]), the bytes of
+//! ROM that cheats change ([`patch`]) and the counts of the work behind emulation
+//! ([`counters`]).
 
 pub mod apu;
 pub mod arena;
@@ -27,6 +28,7 @@ pub mod patch;
 pub mod ppu;
 pub mod sa1;
 pub mod savestate;
+pub mod scope;
 pub mod sdd1;
 pub mod smp;
 pub mod spc7110;
