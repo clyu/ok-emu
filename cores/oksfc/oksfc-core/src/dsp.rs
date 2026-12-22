@@ -96,10 +96,11 @@ pub struct Voice {
     /// The low 12 bits of the pitch counter: the position between two samples.
     fraction: u16,
     /// A ring of decoded samples, in the first [`RING`]: the interpolator's four and those
-    /// fetched ahead of them. The rest is unused, and keeps the layout of the states of earlier
-    /// builds, whose ring had 16 ([`Dsp::loaded`]).
-    decoded: [i16; 16],
-    /// Where the next decoded sample goes in the ring: its start after a key-on.
+    /// fetched ahead of them. Past its end the ring's first group stands again, so that any four
+    /// samples of the ring in turn lie one after the other ([`Self::window`]). The states of
+    /// earlier builds hold other values there ([`Dsp::loaded`]).
+    decoded: [i16; RING + GROUP],
+    /// Where the next group of decoded samples goes in the ring: its start after a key-on.
     decoded_end: u8,
     /// How many decoded samples lie past the newest one the interpolator uses: 8 at a key-on's
     /// first sample of data, and 1 to 8 after each sample from then on. A key-on's empty samples
@@ -128,7 +129,9 @@ impl Voice {
     /// The four samples the interpolator is on, oldest first.
     fn window(&self) -> [i16; 4] {
         let oldest = usize::from(self.decoded_end) + RING - usize::from(self.spare) - 4;
-        std::array::from_fn(|i| self.decoded[(oldest + i) % RING])
+        let oldest = if oldest >= RING { oldest - RING } else { oldest };
+        let window = &self.decoded[oldest..oldest + 4];
+        std::array::from_fn(|i| window[i])
     }
 
     /// Decodes the four nibbles of `data`, the high one first, with `header`'s shift and
@@ -143,10 +146,14 @@ impl Voice {
         };
         let Filter { old_times, old_by, old_shift, older_times, older_by, older_shift } =
             FILTERS[usize::from(header >> 2 & 3)];
-        let mut end = usize::from(self.decoded_end);
-        let mut old = i32::from(self.decoded[(end + RING - 1) % RING]);
-        let mut older = i32::from(self.decoded[(end + RING - 2) % RING]);
-        for i in 0..4 {
+        let start = usize::from(self.decoded_end);
+        // For the ring's first group, the place after the ring's end: the samples before it are
+        // the ring's last, and it goes there as well.
+        let after = if start == 0 { RING } else { start };
+        let mut old = i32::from(self.decoded[after - 1]);
+        let mut older = i32::from(self.decoded[after - 2]);
+        let mut group = [0; GROUP];
+        for (i, decoded) in group.iter_mut().enumerate() {
             let nibble = i32::from((data << (4 * i)) as i16 >> 12) >> sign_only;
             let scaled = (nibble << shift) >> 1;
             let filtered = scaled
@@ -156,11 +163,13 @@ impl Voice {
                 + ((older * older_by) >> older_shift);
             // Saturated to 16 bits, then kept in 15, where a value out of range changes sign.
             let sample = sign15(clamp16(filtered));
-            self.decoded[end] = sample as i16;
-            end = (end + 1) % RING;
+            *decoded = sample as i16;
             (older, old) = (old, sample);
         }
-        self.decoded_end = end as u8;
+        self.decoded[start..][..GROUP].copy_from_slice(&group);
+        self.decoded[after..][..GROUP].copy_from_slice(&group);
+        let end = start + GROUP;
+        self.decoded_end = if end == RING { 0 } else { end as u8 };
     }
 }
 
@@ -267,7 +276,10 @@ const BRR_LEAD: u8 = 5;
 /// fewer than `BRR_LEAD` samples past the interpolator's four, and adds four to them, which the
 /// assertion below checks that it holds.
 const RING: usize = 12;
-const _: () = assert!(RING >= 4 + (BRR_LEAD as usize - 1) + 4 && RING <= 16);
+const _: () = assert!(RING >= 4 + (BRR_LEAD as usize - 1) + GROUP && RING.is_multiple_of(GROUP));
+
+/// The samples of a group, which are decoded together: those of two bytes of BRR data.
+const GROUP: usize = 4;
 
 /// The cycles before the next sample, 32 to 1, in which each voice reads RAM for its BRR in its
 /// steps of the chip's pipeline ([`KEY_POLL_LEAD`]): the header of its block with the first of
@@ -1583,7 +1595,8 @@ impl Dsp {
     /// or 14 keeps SRCN alone as the voices read it ([`VoiceReads::of_srcn`]), and one of version
     /// 15 the registers but FLG ([`VoiceReads::of_voices`]).
     /// The rings of decoded samples of a state from before version 10 have 16 (`rings_of_16`):
-    /// their last [`RING`] go to the ring, which then starts after them.
+    /// their last [`RING`] go to the ring, which then starts after them. The first group of any
+    /// goes after its end again, where the states of earlier builds hold other values.
     #[allow(clippy::too_many_arguments)]
     pub fn loaded(
         &mut self,
@@ -1636,6 +1649,9 @@ impl Dsp {
                 v.decoded = std::array::from_fn(|i| if i < RING { v.decoded[(first + i) % 16] } else { 0 });
                 v.decoded_end = 0;
             }
+        }
+        for v in &mut self.voices {
+            v.decoded.copy_within(..GROUP, RING);
         }
     }
 
@@ -3468,6 +3484,33 @@ mod tests {
     }
 
     #[test]
+    fn the_interpolator_s_samples_are_those_of_the_ring_in_turn() {
+        // Decoded as their groups' nibbles (shift 1, filter 0): 1 to 7 and 0, over and over.
+        let mut v = Voice::default();
+        for group in 1..=12 {
+            v.decode_group(0x10, if group % 2 == 1 { 0x1234 } else { 0x5670 });
+            let last = group * GROUP as u8;
+            // From the third group on the ring is full, and may lead by up to 8 samples.
+            for spare in 0..=8.min(last - 4) {
+                v.spare = spare;
+                let first = last - spare - 4;
+                let expected = std::array::from_fn(|i| i16::from((first + i as u8 + 1) % 8));
+                assert_eq!(v.window(), expected, "{spare} ahead after group {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_s_ring_goes_on_whatever_stands_after_its_end() {
+        let mut d = Dsp::new();
+        let v = &mut d.voices[0];
+        v.decoded = std::array::from_fn(|i| if i < RING { i as i16 * 10 } else { 0 });
+        (v.decoded_end, v.spare) = (4, 2);
+        d.loaded([None; 2], None, None, None, None, None, None, None, None, None, None, None, false);
+        assert_eq!(d.voices[0].window(), [100, 110, 0, 10]);
+    }
+
+    #[test]
     fn a_state_s_ring_of_16_samples_goes_on_from_its_last_12() {
         let mut d = Dsp::new();
         let v = &mut d.voices[0];
@@ -4106,21 +4149,22 @@ mod tests {
                 let data = (seed >> 8) as u16;
                 for (n, &old) in previous.iter().enumerate() {
                     let older = previous[(n + usize::from(header)) % previous.len()];
-                    let mut v = Voice { decoded_end: 1, ..Voice::default() };
-                    v.decoded[0] = old as i16;
-                    v.decoded[RING - 1] = older as i16;
+                    let start = n % 3 * GROUP;
+                    let mut v = Voice { decoded_end: start as u8, ..Voice::default() };
+                    v.decoded[(start + RING - 1) % RING] = old as i16;
+                    v.decoded[(start + RING - 2) % RING] = older as i16;
                     v.decode_group(header, data);
                     let (mut old, mut older) = (old, older);
                     for i in 0..4 {
                         let sample = nibble(header, i32::from((data << (4 * i)) as i16 >> 12), old, older);
                         assert_eq!(
-                            i32::from(v.decoded[1 + i]),
+                            i32::from(v.decoded[start + i]),
                             sample,
                             "header {header:02X}, data {data:04X}, nibble {i}"
                         );
                         (older, old) = (old, sample);
                     }
-                    assert_eq!(v.decoded_end, 5);
+                    assert_eq!(usize::from(v.decoded_end), (start + GROUP) % RING);
                 }
             }
         }
