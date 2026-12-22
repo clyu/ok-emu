@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::savestate::bytes;
 
+mod batch;
+
+pub use batch::Reach;
+
 // Register addresses: per voice in the low nibble, the voice in the high one, or global.
 const VOLL: usize = 0x0;
 const VOLR: usize = 0x1;
@@ -124,6 +128,71 @@ impl Voice {
     fn silence(&mut self) {
         self.env_mode = EnvMode::Release;
         self.set_env(0);
+    }
+
+    /// The voice is released to 0, where it stays whatever it reads until it is keyed on.
+    #[inline(always)]
+    fn silent(&self) -> bool {
+        self.env == 0 && self.env_mode == EnvMode::Release
+    }
+
+    /// The step that a sample computes for the envelope, by the voice's registers $x0 to $x7 in
+    /// `regs`: its rate and its value. Every sample computes the step that the mode gives, and
+    /// the rate decides only whether the envelope takes it ([`Self::step_envelope`]).
+    #[inline(always)]
+    fn next_envelope(&self, regs: &[u8; 8]) -> (u8, i32) {
+        let (adsr1, adsr2, gain) = (regs[ADSR1], regs[ADSR2], regs[GAIN]);
+        let env = self.env;
+        let exponential = env - (((env - 1) >> 8) + 1);
+        let use_adsr = adsr1 & 0x80 != 0;
+        match self.env_mode {
+            EnvMode::Release => (31, env - 8),
+            EnvMode::Attack if use_adsr => match adsr1 & 0x0F {
+                0x0F => (31, env + 0x400),
+                attack => (attack * 2 + 1, env + 32),
+            },
+            EnvMode::Decay if use_adsr => ((adsr1 >> 4 & 7) * 2 + 16, exponential),
+            EnvMode::Sustain if use_adsr => (adsr2 & 0x1F, exponential),
+            // Direct gain holds the level it sets, every sample.
+            _ if gain & 0x80 == 0 => (31, i32::from(gain & 0x7F) * 16),
+            _ => (
+                gain & 0x1F,
+                match gain >> 5 & 3 {
+                    0 => env - 32,
+                    1 => exponential,
+                    2 => env + 32,
+                    _ => env + if (0..0x600).contains(&self.env_computed) { 32 } else { 8 },
+                },
+            ),
+        }
+    }
+
+    /// Whether [`Self::next_envelope`] looks at the value that the sample before computed, not
+    /// at the envelope and its mode alone: under Bent Increase.
+    #[inline(always)]
+    fn bent(&self, regs: &[u8; 8]) -> bool {
+        regs[ADSR1] & 0x80 == 0 && regs[GAIN] >= 0xE0 && self.env_mode != EnvMode::Release
+    }
+
+    /// Makes the step that computed `next` ([`Self::next_envelope`]), which the envelope takes if
+    /// its rate `fires`. The moves between phases, which go on under GAIN as well as under ADSR,
+    /// and Bent Increase's next step look at the value computed.
+    #[inline(always)]
+    fn step_envelope(&mut self, regs: &[u8; 8], next: i32, fires: bool) {
+        if fires {
+            self.set_env(next);
+        } else {
+            self.env_computed = next;
+        }
+        // Under GAIN the hardware reads the sustain level from the GAIN register by accident.
+        let level = i32::from((if regs[ADSR1] & 0x80 != 0 { regs[ADSR2] } else { regs[GAIN] }) >> 5);
+        match self.env_mode {
+            // Attack ends with a value out of the 11 bits, which under GAIN a decrease below 0
+            // makes as well as an increase past $7FF.
+            EnvMode::Attack if !(0..=0x7FF).contains(&next) => self.env_mode = EnvMode::Decay,
+            EnvMode::Decay if next >> 8 == level => self.env_mode = EnvMode::Sustain,
+            _ => {}
+        }
     }
 
     /// The four samples the interpolator is on, oldest first.
@@ -491,6 +560,14 @@ pub struct DirLatch {
     /// What it has read before the next sample, where the S-SMP has written DIR since: DIR is
     /// as it read it otherwise.
     held: Option<u8>,
+}
+
+impl DirLatch {
+    /// Whether the voices read by `dir`, DIR as it stands, in this sample period and the next.
+    #[inline(always)]
+    fn settled(self, dir: u8) -> bool {
+        self.held.is_none() && self.last == dir
+    }
 }
 
 /// The cycles before the next sample in which each voice reads PITCHH, counted as
@@ -1443,12 +1520,14 @@ impl Dsp {
         }
     }
 
-    /// A sample period starts for the voices' reads of the sample directory ([`DirReads`]).
+    /// A sample period starts for the voices' reads of the sample directory ([`DirReads`]). What
+    /// is not kept is 0, so that two S-DSPs that do the same are alike.
     #[cold]
     #[inline(never)]
     fn next_dir_period(&mut self) {
         let d = &mut self.dir;
-        d.before = d.now;
+        let now = std::mem::take(&mut d.now);
+        d.before = std::array::from_fn(|n| if d.kept[0] >> n & 1 != 0 { now[n] } else { 0 });
         d.kept = [0, d.kept[0]];
     }
 
@@ -1930,7 +2009,7 @@ impl Dsp {
         let mut wet = [0; 2];
         let mut out = 0;
         let mut outs = [0; 8];
-        (self.steps.envelope, self.steps.position) = (0, 0);
+        self.steps = Steps::default();
         self.endx.unseen = 0;
         // An access that makes the writes of ENDX of voices 0 and 1 ahead foresees their raises.
         #[cfg(debug_assertions)]
@@ -2009,7 +2088,7 @@ impl Dsp {
             self.swap_period_reads();
             self.period = PeriodReads::default();
         }
-        if self.dir_latch.held.is_some() || self.dir_latch.last != self.regs[DIR] {
+        if !self.dir_latch.settled(self.regs[DIR]) {
             self.next_dir_latch();
         }
         self.key_on(key_on, ram);
@@ -2079,7 +2158,7 @@ impl Dsp {
         let v = &mut self.voices[n];
         // A voice released to 0 stays there: Release steps every sample, to -8, which clamps to
         // 0.
-        if v.env == 0 && v.env_mode == EnvMode::Release {
+        if v.silent() {
             v.set_env(-8);
         } else {
             if n >= 3 {
@@ -2114,8 +2193,7 @@ impl Dsp {
     /// sample may change.
     #[inline(always)]
     fn keep_envelope(&mut self, n: usize) {
-        let v = &self.voices[n];
-        if n >= 3 && !(v.env == 0 && v.env_mode == EnvMode::Release) {
+        if n >= 3 && !self.voices[n].silent() {
             self.save_envelope(n);
         }
     }
@@ -2226,50 +2304,11 @@ impl Dsp {
     }
 
     /// Applies one sample of voice `n`'s envelope, by its registers in `regs`
-    /// ([`Self::step_regs`]). Every sample computes the step that the mode gives, and the rate
-    /// decides only whether the envelope takes it: the moves between phases, which go on under
-    /// GAIN as well as under ADSR, and Bent Increase's next step look at the value computed.
+    /// ([`Self::step_regs`]).
     fn step_envelope(&mut self, n: usize, regs: [u8; 8]) {
-        let (adsr1, adsr2, gain) = (regs[ADSR1], regs[ADSR2], regs[GAIN]);
-        let counter = self.rate_counter;
         let v = &mut self.voices[n];
-        let env = v.env;
-        let exponential = env - (((env - 1) >> 8) + 1);
-        let use_adsr = adsr1 & 0x80 != 0;
-        let (rate, next) = match v.env_mode {
-            EnvMode::Release => (31, env - 8),
-            EnvMode::Attack if use_adsr => match adsr1 & 0x0F {
-                0x0F => (31, env + 0x400),
-                attack => (attack * 2 + 1, env + 32),
-            },
-            EnvMode::Decay if use_adsr => ((adsr1 >> 4 & 7) * 2 + 16, exponential),
-            EnvMode::Sustain if use_adsr => (adsr2 & 0x1F, exponential),
-            // Direct gain holds the level it sets, every sample.
-            _ if gain & 0x80 == 0 => (31, i32::from(gain & 0x7F) * 16),
-            _ => (
-                gain & 0x1F,
-                match gain >> 5 & 3 {
-                    0 => env - 32,
-                    1 => exponential,
-                    2 => env + 32,
-                    _ => env + if (0..0x600).contains(&v.env_computed) { 32 } else { 8 },
-                },
-            ),
-        };
-        if rate_fires(counter, rate) {
-            v.set_env(next);
-        } else {
-            v.env_computed = next;
-        }
-        // Under GAIN the hardware reads the sustain level from the GAIN register by accident.
-        let level = i32::from((if use_adsr { adsr2 } else { gain }) >> 5);
-        match v.env_mode {
-            // Attack ends with a value out of the 11 bits, which under GAIN a decrease below 0
-            // makes as well as an increase past $7FF.
-            EnvMode::Attack if !(0..=0x7FF).contains(&next) => v.env_mode = EnvMode::Decay,
-            EnvMode::Decay if next >> 8 == level => v.env_mode = EnvMode::Sustain,
-            _ => {}
-        }
+        let (rate, next) = v.next_envelope(&regs);
+        v.step_envelope(&regs, next, rate_fires(self.rate_counter, rate));
     }
 
     /// Reads field `offset` (0 start, 2 loop) of entry `srcn` of the sample directory at page
@@ -2395,19 +2434,25 @@ impl Dsp {
                 }
             }
             if c == 1 {
-                // A new EDL counts only when the index passes through 0.
-                if self.echo_index == 0 {
-                    self.echo_entries = u16::from(self.regs[EDL] & 0x0F) * 512;
-                }
-                self.echo_index += 1;
-                if self.echo_index >= self.echo_entries {
-                    self.echo_index = 0;
-                }
-                // The next entry's accesses use ESA as it is now.
-                self.echo_page = self.regs[ESA];
-                self.echo_block = self.echo_entry() & 0xFFF0;
+                self.next_echo_entry();
             }
         }
+    }
+
+    /// The echo buffer moves on to its next entry.
+    #[inline(always)]
+    fn next_echo_entry(&mut self) {
+        // A new EDL counts only when the index passes through 0.
+        if self.echo_index == 0 {
+            self.echo_entries = u16::from(self.regs[EDL] & 0x0F) * 512;
+        }
+        self.echo_index += 1;
+        if self.echo_index >= self.echo_entries {
+            self.echo_index = 0;
+        }
+        // The next entry's accesses use ESA as it is now.
+        self.echo_page = self.regs[ESA];
+        self.echo_block = self.echo_entry() & 0xFFF0;
     }
 
     /// The noise generator's shift register as the next sample takes it: the chip shifts it in

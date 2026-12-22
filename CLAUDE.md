@@ -12,10 +12,11 @@ SA-1's code in ROM, I-RAM and BW-RAM, the GSU's from its code cache, the Cx4's p
 page at a time) as they catch up with it, the DSP-n's µPD77C25 running its firmware as it
 catches up with it, the S-DD1 unpacking what DMA reads from ROM, a PPU that draws a line at a
 time, or up to a register write in its middle (BG modes 0-7 with hi-res and interlace, sprites,
-windows, colour math and mosaic), the S-DSP making a sample at a time, and the same kinds of
-MCP tools. okfc's supported mappers are the arms of `Mapper::new` in
-`cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with what adding one touches
-besides its module (hooks that silently default for boards they leave out, tests).
+windows, colour math and mosaic), the S-DSP making a sample at a time, or several at once where
+nothing comes between them, and the same kinds of MCP tools. okfc's supported mappers are the
+arms of `Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with
+what adding one touches besides its module (hooks that silently default for boards they leave
+out, tests).
 
 Shared crates, in `crates/`: `ok-emu` (binary: chooses the core by the extension of the ROM's
 file name or `--core <name>` before the command, and the UI backend), `ok-api` (`Machine`, what

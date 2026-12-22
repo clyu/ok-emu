@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::dsp::Dsp;
+use crate::dsp::{Dsp, Reach};
 use crate::savestate::bytes;
 use crate::smp::{Regs, SmpBus, Spc700};
 
@@ -177,7 +177,7 @@ impl SmpMemory {
     /// The cycles up to `end` pass without an access, as [`SmpMemory::cycle`] has each pass.
     fn pass_to(&mut self, end: u64) {
         self.count(self.cycles, end);
-        self.sample_to(end);
+        self.sample_to(end, None);
     }
 
     /// The timers count the stages of the cycles from `start` to `end`, in which nothing looks at
@@ -190,14 +190,21 @@ impl SmpMemory {
         }
     }
 
-    /// The S-DSP makes the samples of the cycles up to `end`, which then have passed.
+    /// The S-DSP makes the samples of the cycles up to `end`, which then have passed: what they
+    /// may read and write of RAM is `reach`, where it is known.
     #[inline]
-    fn sample_to(&mut self, end: u64) {
-        while self.cycles / SAMPLE_CYCLES != end / SAMPLE_CYCLES {
-            self.cycles = (self.cycles / SAMPLE_CYCLES + 1) * SAMPLE_CYCLES;
-            self.sample();
+    fn sample_to(&mut self, end: u64, reach: Option<&Reach>) {
+        let due = self.samples_due(end);
+        if due > 0 {
+            self.dsp.samples(due, reach, &mut self.ram, &mut self.samples);
         }
         self.cycles = end;
+    }
+
+    /// The samples of the cycles up to `end` that the S-DSP has not made.
+    #[inline(always)]
+    fn samples_due(&self, end: u64) -> usize {
+        (end / SAMPLE_CYCLES - self.cycles / SAMPLE_CYCLES) as usize
     }
 
     /// As [`Self::pass_to`], with RAM that changes in the cycles as `seen` has it ([`Seen`]).
@@ -445,7 +452,9 @@ const WRITES: usize = 32;
 ///
 /// The S-DSP reads RAM as it is in the cycles of its reads. So the processor's writes are kept
 /// with what they wrote over: to catch up, they are taken back and made again, each in its cycle
-/// as the S-DSP comes to it.
+/// as the S-DSP comes to it. But most often several samples are due, and none of them reads what
+/// the writes before the last wrote ([`Dsp::reach_apart_from`]): they are made at once
+/// ([`Dsp::samples`]), and only the writes after them are made again.
 #[derive(Debug, Clone)]
 struct Behind {
     /// The S-SMP's cycles since power-on at the start of the run.
@@ -541,16 +550,34 @@ impl Behind {
     fn catch_up(&mut self, mem: &mut SmpMemory, at: u64) {
         self.count(mem, at);
         let now = self.start + at;
-        let writes = &self.writes[..self.len];
+        let mut writes = &self.writes[..self.len];
         self.len = 0;
-        for w in writes.iter().rev() {
-            mem.ram[usize::from(w.addr)] = w.old;
+        let take_back = |mem: &mut SmpMemory, writes: &[Write]| {
+            for w in writes.iter().rev() {
+                mem.ram[usize::from(w.addr)] = w.old;
+            }
+        };
+        let due = mem.samples_due(now);
+        if due > 1 {
+            // A write in the cycle of a sample comes after it.
+            let last = now - now % SAMPLE_CYCLES;
+            let (before, after) = writes.split_at(writes.partition_point(|w| w.cycle < last));
+            take_back(mem, after);
+            let reach = mem.dsp.reach_apart_from(due, before.iter().map(|w| w.addr), &mem.ram);
+            if reach.is_some() {
+                mem.sample_to(last, reach.as_ref());
+                writes = after;
+            } else {
+                take_back(mem, before);
+            }
+        } else {
+            take_back(mem, writes);
         }
         for w in writes {
-            mem.sample_to(w.cycle);
+            mem.sample_to(w.cycle, None);
             mem.write_ram(w.addr, w.value);
         }
-        mem.sample_to(now);
+        mem.sample_to(now, None);
     }
 
     /// The processor writes `value` at `addr` in RAM in cycle `at` of the run.
