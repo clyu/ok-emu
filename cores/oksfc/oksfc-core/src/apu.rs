@@ -856,16 +856,29 @@ impl Loop {
         if self.interim.iter().any(|w| mem.dsp.directory_watched(w.addr) || mem.dsp.echo_may_read(w.addr)) {
             return Some(0);
         }
-        if self.interim.is_empty() {
-            mem.pass_to(start + n * self.period);
+        let end = start + n * self.period;
+        if self.apart_from_samples(mem, end) {
+            mem.pass_to(end);
         } else {
             let lo = self.interim.iter().map(|w| w.addr).min().unwrap_or(0);
             let hi = self.interim.iter().map(|w| w.addr).max().unwrap_or(0);
             let show = &mut |ram: &mut [u8; 0x1_0000], cycle| self.show(ram, (cycle - start - 1) % self.period + 1);
-            mem.pass_seen(start + n * self.period, Seen { show, lo, hi });
+            mem.pass_seen(end, Seen { show, lo, hi });
             self.show(&mut mem.ram, 0);
         }
         Some(n * self.period)
+    }
+
+    /// Whether the S-DSP, up to cycle `end`, looks at none of the bytes that hold other values
+    /// within the iterations: neither its samples ([`Dsp::reach_apart_from`]) nor the reads of
+    /// silent voices, which are to no effect but are part of its state. Most loops that write
+    /// keep a counter or call a routine, and the voices play from elsewhere: Star Ocean took 13%
+    /// fewer cycles in play with the samples of such loops made at once.
+    fn apart_from_samples(&self, mem: &SmpMemory, end: u64) -> bool {
+        let addrs = self.interim.iter().map(|w| w.addr);
+        self.interim.is_empty()
+            || !addrs.clone().any(|addr| mem.dsp.brr_watched(addr))
+                && mem.dsp.reach_apart_from(mem.samples_due(end), addrs, &mem.ram).is_some()
     }
 
     /// Have RAM as an iteration has it `at` cycles from its start (0 as it starts), the
@@ -1395,7 +1408,7 @@ mod tests {
         let program = [
             // Timer 0 every 16 stages, timer 2 (which counts on unread) every 5, both on.
             0x8F, 0x10, 0xFA, 0x8F, 0x05, 0xFC, 0x8F, 0x05, 0xF1,
-            // Voice 0 plays the BRR block at $01E7 over and over, as loud as it goes.
+            // Voice 0 plays a BRR block over and over, as loud as it goes.
             0x8F, 0x5D, 0xF2, 0x8F, 0x03, 0xF3, // DIR $0300
             0x8F, 0x00, 0xF2, 0x8F, 0x7F, 0xF3, // VOLL
             0x8F, 0x01, 0xF2, 0x8F, 0x7F, 0xF3, // VOLR
@@ -1407,7 +1420,7 @@ mod tests {
             0x8F, 0x6C, 0xF2, 0x8F, 0x20, 0xF3, // FLG: no echo writes
             0x8F, 0x4C, 0xF2, 0x8F, 0x01, 0xF3, // KON
             // $0245: wait for timer 0 or port 0; each iteration's calls write their returns
-            // over one another where the voice reads its samples.
+            // over one another, where the voice reads its samples if its last block is at $01E7.
             0xE8, 0x00,       // MOV A,#0
             0x2E, 0xFD, 0x1E, // CBNE $FD,$0268
             0x2E, 0xF4, 0x1F, // CBNE $F4,$026C
@@ -1429,12 +1442,41 @@ mod tests {
             0xC4, 0xF7,       // MOV $F7,A
             0x2F, 0xD1,       // BRA $0245
         ];
-        // A block of BRR, shift 12, that loops; the stack ends it.
-        let mut a = apu(&program, &[(0x0300, &[0xE7, 0x01, 0xE7, 0x01]), (0x01E7, &[0xC3])]);
-        run_alike(&mut a, 600, 4000, &[0, 0, 0x35, 0x35, 0, 0x9A, 0]);
-        let l = a.poll.marks.first().expect("a polling loop");
-        assert!(!l.interim.is_empty(), "its iterations write their returns: {l:?}");
-        assert!(a.mem.samples.iter().any(|&s| s != 0), "the voice plays");
+        // Blocks of BRR, shift 12, the last of which loops to the first: the stack ends the first,
+        // or the second, or they are away from it.
+        const BLOCKS: [u8; 10] = [0xC0, 0x12, 0x34, 0x56, 0, 0, 0, 0, 0, 0xC3];
+        for (block, blocks, apart) in
+            [(0x01E7u16, &BLOCKS[9..], false), (0x01DE, &BLOCKS[..], false), (0x0400, &BLOCKS[..], true)]
+        {
+            let [low, high] = block.to_le_bytes();
+            let mut a = apu(&program, &[(0x0300, &[low, high, low, high]), (block, blocks)]);
+            run_alike(&mut a, 600, 4000, &[0, 0, 0x35, 0x35, 0, 0x9A, 0]);
+            // Past the sample whose reads were made for the comparison.
+            a.run_until(a.mem.cycles + 64);
+            let l = a.poll.marks.first().expect("a polling loop");
+            assert!(!l.interim.is_empty(), "its iterations write their returns: {l:?}");
+            assert_eq!(l.apart_from_samples(&a.mem, a.mem.cycles + 1000), apart, "the block at {block:04X}");
+            assert!(a.mem.samples.iter().any(|&s| s != 0), "the voice plays the block at {block:04X}");
+        }
+    }
+
+    #[test]
+    fn a_polling_loop_writes_where_silent_voices_read() {
+        #[rustfmt::skip]
+        let program = [
+            // The header of the block at $0000, where voices that were never keyed on read.
+            0x8F, 0x01, 0x00, // MOV $00,#1
+            0x8F, 0x00, 0x00, // MOV $00,#0
+            0xE4, 0xF4,       // MOV A,$F4
+            0xF0, 0xF6,       // BEQ $0200
+            0x2F, 0xFE,       // BRA $020A
+        ];
+        let mut a = apu(&program, &[]);
+        // Not where the sample directory and the echo buffer are too.
+        a.mem.dsp.write(0x5D, 0x03);
+        a.mem.dsp.write(0x6D, 0x80);
+        run_alike(&mut a, 60, 700, &[0, 0, 1]);
+        assert_eq!(a.smp.r.pc, 0x020A, "the S-CPU ends the loop");
     }
 
     #[test]
