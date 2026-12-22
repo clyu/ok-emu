@@ -518,6 +518,10 @@ struct Poll {
     /// The latest first, each with a head of its own.
     marks: Vec<Loop>,
     rec: Option<Recording>,
+    /// The loops kept no more and those of recordings that made none, whose vectors the next
+    /// recordings fill: games record 2 to 7 iterations a frame. A new one is made only with
+    /// none here, so that there are never more than [`POLL_LOOPS`] and one in all.
+    spare: Vec<Loop>,
     /// Jumps back to let go by before recording.
     retry: u8,
 }
@@ -531,7 +535,7 @@ impl PartialEq for Poll {
 impl Eq for Poll {}
 
 /// A polling loop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Loop {
     /// The registers at its head, where each iteration starts and ends.
     head: Regs,
@@ -552,6 +556,17 @@ struct Loop {
 }
 
 impl Loop {
+    /// A loop that starts from `head`, with nothing recorded yet.
+    fn restart(&mut self, head: Regs) {
+        self.head = head;
+        self.steps.clear();
+        self.period = 0;
+        self.reads.clear();
+        self.writes.clear();
+        self.interim.clear();
+        self.counters = [None; 3];
+    }
+
     /// Go past the iterations from its head, where the processor is, up to the first that
     /// would read a counter that has counted or end after `left` cycles: the cycles passed; or
     /// `None` if a byte it reads or writes no longer holds its value.
@@ -634,29 +649,32 @@ struct Recording {
 }
 
 impl Recording {
-    /// The polling loop it makes, ended at cycle `end` with the processor at `r`, back at its
-    /// head's program counter: if the registers and the bytes written are back as they were at
-    /// the head, and it read each byte with one value.
-    fn finish(self, r: &Regs, end: u64) -> Option<Loop> {
-        let mut l = self.l;
+    /// Whether the iteration makes a polling loop, which `l` then is, ended at cycle `end` with
+    /// the processor at `r`, back at its head's program counter: if the registers and the bytes
+    /// written are back as they were at the head, and it read each byte with one value.
+    fn finish(&mut self, r: &Regs, end: u64) -> bool {
+        let l = &mut self.l;
         l.period = end - self.start;
         l.steps.sort_unstable();
         l.steps.dedup();
         l.reads.sort_unstable();
         l.reads.dedup();
         if *r != l.head || l.reads.windows(2).any(|w| w[0].0 == w[1].0) {
-            return None;
+            return false;
         }
         // Each byte written holds at the end what it held at the head; only the writes of
         // those that hold other values in between show.
         let last = |addr| l.interim.iter().rev().find(|w| w.addr == addr).map(|w| w.value);
         if !l.writes.iter().all(|&(addr, v)| last(addr) == Some(v)) {
-            return None;
+            return false;
         }
-        let changed: Vec<u16> = l.interim.iter().filter(|w| w.value != w.before).map(|w| w.addr).collect();
-        l.interim.retain(|w| changed.contains(&w.addr));
+        for &(addr, _) in &l.writes {
+            if l.interim.iter().all(|w| w.addr != addr || w.value == w.before) {
+                l.interim.retain(|w| w.addr != addr);
+            }
+        }
         l.writes.sort_unstable();
-        Some(l)
+        true
     }
 }
 
@@ -681,15 +699,8 @@ impl Poll {
             self.retry -= 1;
             return Some(0);
         }
-        let l = Loop {
-            head: *r,
-            steps: Vec::new(),
-            period: 0,
-            reads: Vec::new(),
-            writes: Vec::new(),
-            interim: Vec::new(),
-            counters: [None; 3],
-        };
+        let mut l = self.spare.pop().unwrap_or_default();
+        l.restart(*r);
         let smp = Spc700 { r: *r, partial: None };
         self.rec = Some(Recording { start: mem.cycles, l, smp, cycles: mem.cycles, pure: true });
         None
@@ -722,30 +733,34 @@ impl Poll {
         if smp.r.pc != rec.l.head.pc {
             return;
         }
-        let Some(rec) = self.rec.take() else { return };
-        let head = rec.l.head.pc;
-        let Some(l) = rec.finish(&smp.r, mem.cycles) else {
-            self.forget(head);
+        if !rec.finish(&smp.r, mem.cycles) {
+            self.drop_recording();
             return;
-        };
-        self.marks.retain(|m| m.head.pc != head);
-        self.marks.insert(0, l);
-        self.marks.truncate(POLL_LOOPS);
+        }
+        let Some(rec) = self.rec.take() else { return };
+        self.unmark(rec.l.head.pc);
+        self.marks.insert(0, rec.l);
+        if self.marks.len() > POLL_LOOPS {
+            self.spare.extend(self.marks.pop());
+        }
         let _ = self.looped(&smp.r, mem, end - mem.cycles);
     }
 
-    /// End the recording.
+    /// End the recording, which has made no polling loop: forget the one kept with its head, if
+    /// one is, and let [`POLL_RETRY`] jumps back go by before the next.
     fn drop_recording(&mut self) {
         if let Some(rec) = self.rec.take() {
-            self.forget(rec.l.head.pc);
+            self.unmark(rec.l.head.pc);
+            self.spare.push(rec.l);
+            self.retry = POLL_RETRY;
         }
     }
 
-    /// A recording from `head` has made no polling loop: forget the one there, if one was,
-    /// and let [`POLL_RETRY`] jumps back go by before the next.
-    fn forget(&mut self, head: u16) {
-        self.marks.retain(|l| l.head.pc != head);
-        self.retry = POLL_RETRY;
+    /// Keep the loop from `head` no more, if one is kept.
+    fn unmark(&mut self, head: u16) {
+        if let Some(i) = self.marks.iter().position(|l| l.head.pc == head) {
+            self.spare.push(self.marks.remove(i));
+        }
     }
 }
 
@@ -1097,6 +1112,40 @@ mod tests {
             0x2F, 0xEF,       // BRA $0206
         ];
         run_alike(&mut apu(&program, &[]), 100, 4000, &[0]);
+    }
+
+    #[test]
+    fn polling_loops_in_turn_go_by_in_the_vectors_of_those_before_them() {
+        #[rustfmt::skip]
+        let program = [
+            0x8F, 0x10, 0xFA, 0x8F, 0x01, 0xF1, // timer 0 every 16 stages
+            // $0206: more loops than are kept, each until timer 0 counts, of several lengths.
+            0xE4, 0xFD,                         // MOV A,$FD
+            0xF0, 0xFC,                         // BEQ $0206
+            0xE4, 0x10, 0xE4, 0x11, 0xE4, 0xFD, // MOV A,$10; MOV A,$11; MOV A,$FD
+            0xF0, 0xF8,                         // BEQ $020A
+            0xD8, 0x12, 0xE4, 0xFD,             // MOV $12,X; MOV A,$FD
+            0xF0, 0xFA,                         // BEQ $0212
+            0xAB, 0x13, 0x8B, 0x13, 0xE4, 0xFD, // INC $13; DEC $13; MOV A,$FD
+            0xF0, 0xF8,                         // BEQ $0218
+            0xE4, 0xF4, 0xE4, 0xFD,             // MOV A,$F4; MOV A,$FD
+            0xF0, 0xFA,                         // BEQ $0220
+            0xE4, 0x14, 0xE4, 0xFD,             // MOV A,$14; MOV A,$FD
+            0xF0, 0xFA,                         // BEQ $0226
+            // $022C: one that reads a register of the S-DSP makes no polling loop.
+            0xE4, 0xF3, 0xE4, 0xFD,             // MOV A,$F3; MOV A,$FD
+            0xF0, 0xFA,                         // BEQ $022C
+            0x2F, 0xD2,                         // BRA $0206
+        ];
+        let mut a = apu(&program, &[]);
+        let mut most = 0;
+        for port in 0..100 {
+            run_alike(&mut a, 16, 4000, &[port]);
+            let Poll { marks, rec, spare, .. } = &a.poll;
+            most = most.max(marks.len());
+            assert!(marks.len() + usize::from(rec.is_some()) + spare.len() <= POLL_LOOPS + 1, "{:?}", a.poll);
+        }
+        assert_eq!(most, POLL_LOOPS);
     }
 
     #[test]
