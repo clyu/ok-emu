@@ -1,12 +1,13 @@
 //! The PPU (the two chips, PPU1 and PPU2): its memories (VRAM with its tiles' rows decoded,
-//! [`vram`], and CGRAM with its colours as the dots of BGs take them, [`cgram`]), the registers
-//! the S-CPU reaches at $2100-$213F, the counters it latches, and the picture it draws
-//! ([`render`]).
+//! [`vram`], CGRAM with its colours as the dots of BGs take them, [`cgram`], and OAM with the
+//! lines it places the sprites on, [`oam`]), the registers the S-CPU reaches at $2100-$213F,
+//! the counters it latches, and the picture it draws ([`render`]).
 //!
 //! References: fullsnes ("SNES Picture Processing Unit"), the SNESdev wiki ("PPU registers",
 //! "Timing").
 
 pub mod cgram;
+pub mod oam;
 pub mod render;
 pub mod vram;
 
@@ -16,7 +17,7 @@ use crate::clock::LINE_CYCLES;
 use crate::counters::PpuCounters;
 #[cfg(any(feature = "counters", debug_assertions))]
 use crate::counters::Uncompared;
-use crate::savestate::{bytes, words};
+use crate::savestate::words;
 
 /// Width and lines of the picture: 256 dots, lines 0-239 (line 0 is never drawn).
 pub const WIDTH: usize = 256;
@@ -82,8 +83,7 @@ pub struct Ppu {
     /// 256 colours, BGR555.
     pub cgram: cgram::Cgram,
     /// 544 bytes: 128 sprites of 4 bytes, then 2 bits more of each.
-    #[serde(with = "bytes")]
-    pub oam: Box<[u8; 544]>,
+    pub oam: oam::Oam,
     /// $2115: address increment and remapping.
     pub vmain: u8,
     /// $2116-$2117: the word address.
@@ -139,9 +139,6 @@ pub struct Ppu {
     pub frame: Box<[u16]>,
     pub frame_width: usize,
     pub frame_height: usize,
-    /// The sprites on each line, as OAM places them ([`render::SpriteLines`]).
-    #[serde(skip)]
-    sprite_lines: Box<render::SpriteLines>,
     /// Buffers a draw of a line works in ([`render::LineScratch`]).
     #[serde(skip)]
     scratch: render::LineScratch,
@@ -158,7 +155,7 @@ impl Ppu {
             r: Regs { inidisp: 0x80, ..Regs::default() },
             vram: vram::Vram::new(),
             cgram: cgram::Cgram::new(),
-            oam: Box::new([0; 544]),
+            oam: oam::Oam::new(),
             vmain: 0x80,
             vram_addr: 0,
             vram_latch: 0,
@@ -191,7 +188,6 @@ impl Ppu {
             frame: vec![0; render::LINE_STRIDE * render::MAX_ROWS].into_boxed_slice(),
             frame_width: WIDTH,
             frame_height: HEIGHT,
-            sprite_lines: Box::default(),
             scratch: render::LineScratch::default(),
             #[cfg(any(feature = "counters", debug_assertions))]
             counters: Uncompared::default(),
@@ -396,11 +392,11 @@ impl Ppu {
         }
         if addr >= 0x200 {
             // The high table: written at once, repeated over the rest of the 1 KiB space.
-            self.oam[0x200 + (addr & 0x1F)] = value;
+            self.oam.set(0x200 + (addr & 0x1F), value);
         } else if addr & 1 == 1 {
             // The low table: a word at a time.
-            self.oam[addr - 1] = self.oam_latch;
-            self.oam[addr] = value;
+            self.oam.set(addr - 1, self.oam_latch);
+            self.oam.set(addr, value);
         }
         self.oam_addr = (self.oam_addr + 1) & 0x3FF;
     }

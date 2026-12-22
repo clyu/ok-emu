@@ -128,7 +128,7 @@ pub fn poke(snes: &mut Snes, space: MemSpace, addr: usize, value: u8) -> bool {
             false
         }
         MemSpace::Oam => {
-            bus.ppu.oam[addr] = value;
+            bus.ppu.oam.set(addr, value);
             false
         }
         MemSpace::Aram => {
