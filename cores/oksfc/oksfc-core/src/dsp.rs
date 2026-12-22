@@ -144,8 +144,7 @@ impl Voice {
             shift @ 0..=12 => (shift, 0),
             _ => (12, 3),
         };
-        let Filter { old_times, old_by, old_shift, older_times, older_by, older_shift } =
-            FILTERS[usize::from(header >> 2 & 3)];
+        let Filter { old_by, old_shift, older_by } = FILTERS[usize::from(header >> 2 & 3)];
         let start = usize::from(self.decoded_end);
         // For the ring's first group, the place after the ring's end: the samples before it are
         // the ring's last, and it goes there as well.
@@ -156,11 +155,7 @@ impl Voice {
         for (i, decoded) in group.iter_mut().enumerate() {
             let nibble = i32::from((data << (4 * i)) as i16 >> 12) >> sign_only;
             let scaled = (nibble << shift) >> 1;
-            let filtered = scaled
-                + old * old_times
-                + ((old * old_by) >> old_shift)
-                + older * older_times
-                + ((older * older_by) >> older_shift);
+            let filtered = scaled + ((old * old_by) >> old_shift) + ((older * older_by) >> 4);
             // Saturated to 16 bits, then kept in 15, where a value out of range changes sign.
             let sample = sign15(clamp16(filtered));
             *decoded = sample as i16;
@@ -173,42 +168,32 @@ impl Voice {
     }
 }
 
-/// A BRR filter: the sample it adds to a nibble is `old_times` times the last sample decoded
-/// plus its product with `old_by` shifted right by `old_shift`, and the same of the sample
-/// before it.
+/// A BRR filter: the sample it adds to a nibble is the last sample decoded times `old_by`,
+/// shifted right by `old_shift`, plus the one before it times `older_by`, shifted right by 4.
 #[derive(Debug, Clone, Copy)]
 struct Filter {
-    old_times: i32,
     old_by: i32,
     old_shift: i32,
-    older_times: i32,
     older_by: i32,
-    older_shift: i32,
 }
 
-/// The four filters, which a header's bits 2-3 pick. Taken from this table rather than by a
-/// branch on the filter for each nibble, and with ENDX set without a branch, a fetch
-/// mispredicts about one branch less, as the voices' blocks change filters: games that
-/// fetched 480-870 groups a frame took 0.4-1.2% fewer cycles.
+/// The four filters, which a header's bits 2-3 pick, each with what the hardware adds: whole
+/// multiples of the two samples, and products of them that it shifts right. The shift would drop
+/// no bit of the multiples, so a multiple and a product come out the same as one product.
+///
+/// Taken from this table rather than by a branch on the filter for each nibble, and with ENDX
+/// set without a branch, a fetch mispredicts about one branch less, as the voices' blocks change
+/// filters: games that fetched 480-870 groups a frame took 0.4-1.2% fewer cycles.
 const FILTERS: [Filter; 4] = [
     // The nibble alone.
-    Filter::new([0, 0, 0], [0, 0, 0]),
+    Filter { old_by: 0, old_shift: 0, older_by: 0 },
     // old + (-old >> 4)
-    Filter::new([1, -1, 4], [0, 0, 0]),
+    Filter { old_by: 16 - 1, old_shift: 4, older_by: 0 },
     // old * 2 + ((-old * 3) >> 5) - older + (older >> 4)
-    Filter::new([2, -3, 5], [-1, 1, 4]),
+    Filter { old_by: 2 * 32 - 3, old_shift: 5, older_by: 1 - 16 },
     // old * 2 + ((-old * 13) >> 6) - older + ((older * 3) >> 4)
-    Filter::new([2, -13, 6], [-1, 3, 4]),
+    Filter { old_by: 2 * 64 - 13, old_shift: 6, older_by: 3 - 16 },
 ];
-
-impl Filter {
-    /// The filter of the terms of the last sample and of the one before, each times, by and
-    /// shift.
-    const fn new(old: [i32; 3], older: [i32; 3]) -> Self {
-        let ([old_times, old_by, old_shift], [older_times, older_by, older_shift]) = (old, older);
-        Self { old_times, old_by, old_shift, older_times, older_by, older_shift }
-    }
-}
 
 /// Samples between two steps of each 5-bit envelope or noise rate. Rate 0 never steps.
 const RATE_PERIODS: [u16; 32] = [
