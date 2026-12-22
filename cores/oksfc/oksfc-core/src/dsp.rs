@@ -1876,9 +1876,12 @@ impl Dsp {
     /// page it has taken from ESA; the ones after it those of ESA's buffer, which is as long as
     /// the longer of the one now and the one of EDL.
     pub fn echo_may_write(&self, addr: u16) -> bool {
-        if self.regs[FLG] & 0x20 != 0 {
-            return false;
-        }
+        self.regs[FLG] & 0x20 == 0 && self.echo_may_read(addr)
+    }
+
+    /// Whether the samples to come may read byte `addr` of RAM for their echo: as
+    /// [`Self::echo_may_write`], but whether FLG has them write or not.
+    pub fn echo_may_read(&self, addr: u16) -> bool {
         let within = |page: u8, from: u16, len: u32| {
             let start = (u16::from(page) << 8).wrapping_add(from);
             u32::from(addr.wrapping_sub(start)) < len

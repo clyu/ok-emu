@@ -804,9 +804,9 @@ impl Loop {
         if self.reads.iter().chain(&self.writes).any(|&(addr, _)| mem.dsp.echo_may_write(addr)) {
             return Some(0);
         }
-        // The S-DSP's reads of the sample directory see the bytes that change at their writes
-        // ([`Dsp::write_directory`]).
-        if self.interim.iter().any(|w| mem.dsp.directory_watched(w.addr)) {
+        // The S-DSP's reads of the sample directory and of the echo buffer see the bytes that
+        // change at their writes ([`Dsp::write_directory`], [`Dsp::wrote_echo_entry`]).
+        if self.interim.iter().any(|w| mem.dsp.directory_watched(w.addr) || mem.dsp.echo_may_read(w.addr)) {
             return Some(0);
         }
         if self.interim.is_empty() {
@@ -1318,6 +1318,28 @@ mod tests {
         a.mem.dsp.write(0x6C, 0x20);
         run_alike(&mut a, 20, 4000, &[0]);
         assert!(a.smp.r.x > 32, "the envelope rises: {:X?}", &a.mem.ram[0x0400..0x0440]);
+    }
+
+    #[test]
+    fn a_polling_loop_writes_where_the_echo_reads() {
+        #[rustfmt::skip]
+        let program = [
+            // The high byte of the left half of the echo entry at $0000.
+            0x8F, 0x40, 0x01, // MOV $01,#$40
+            0x8F, 0x00, 0x01, // MOV $01,#0
+            0xE4, 0xF4,       // MOV A,$F4
+            0xF0, 0xF6,       // BEQ $0200
+            0x2F, 0xFE,       // BRA $020A
+        ];
+        let mut a = apu(&program, &[]);
+        // A buffer of an entry, which the filter reads though the echo's writes are off: heard as
+        // it is read. Not where the sample directory is too.
+        for (reg, value) in [(0x6C, 0x20), (0x5D, 0x03), (0x2C, 0x7F), (0x7F, 0x7F)] {
+            a.mem.dsp.write(reg, value);
+        }
+        run_alike(&mut a, 60, 700, &[0, 0, 1]);
+        assert_eq!(a.smp.r.pc, 0x020A, "the S-CPU ends the loop");
+        assert!(a.mem.samples.iter().any(|&s| s != 0), "the echo is heard");
     }
 
     #[test]
