@@ -15,7 +15,7 @@
 //! may see or be seen by ([`SmpBus::shared`]); it stops before such an access. The S-CPU then
 //! sees nothing of the rest, which runs once rather than cut and run again. A bus that runs it
 //! further ahead of the S-CPU has it stop before such an access wherever it comes
-//! ([`SmpBus::AHEAD`]).
+//! ([`SmpBus::ahead`]).
 //!
 //! The order and addresses of each instruction's cycles, its dummy reads among them, follow
 //! the SingleStepTests SPC700 vectors (tests/single_step_spc700.rs).
@@ -26,6 +26,8 @@
 mod exec;
 
 use serde::{Deserialize, Serialize};
+
+use exec::Running;
 
 /// Status flags (PSW).
 pub mod flags {
@@ -70,7 +72,9 @@ pub trait SmpBus {
     /// The run goes ahead of what runs beside the processor: it stops before a shared access
     /// wherever it comes, inside the instruction, not only past its cycles. Each instruction
     /// then runs through the [`Gate`].
-    const AHEAD: bool = false;
+    fn ahead(&self) -> bool {
+        false
+    }
 }
 
 /// The cycles of an instruction, one after another, each a call: the [`Whole`] or the [`Gate`].
@@ -149,7 +153,7 @@ impl<B: SmpBus> Gate<'_, B> {
             return false;
         }
         if self.left > 0 {
-            if B::AHEAD && shared(self.bus) {
+            if self.bus.ahead() && shared(self.bus) {
                 self.cut_at = Some(i);
                 return false;
             }
@@ -167,7 +171,10 @@ impl<B: SmpBus> Gate<'_, B> {
     }
 }
 
+/// Called, not inlined into each instruction: the instructions through the gate are few, and
+/// together would take as much of the host's caches as those run whole.
 impl<B: SmpBus> Cycles for Gate<'_, B> {
+    #[inline(never)]
     fn read(&mut self, addr: u16) -> u8 {
         let replayed = self.cycle < self.replay;
         let n = self.read_count;
@@ -185,12 +192,14 @@ impl<B: SmpBus> Cycles for Gate<'_, B> {
         v
     }
 
+    #[inline(never)]
     fn write(&mut self, addr: u16, value: u8) {
         if self.real(|b| b.shared(addr, true)) {
             self.bus.write(self.at, addr, value);
         }
     }
 
+    #[inline(never)]
     fn idle(&mut self) {
         if self.real(|_| false) {
             self.bus.idle(self.at);
@@ -200,8 +209,7 @@ impl<B: SmpBus> Cycles for Gate<'_, B> {
 
 /// The bus as an instruction sees it while [`Spc700::run`] runs it whole: from its start,
 /// with room for all its cycles, as nearly all instructions run. Each cycle goes to the bus,
-/// counted, without the [`Gate`]'s tests, which took 1.8% of Star Fox's cycles and 2.6% of
-/// its instructions.
+/// counted, without the [`Gate`]'s tests.
 struct Whole<'a, B: SmpBus> {
     bus: &'a mut B,
     /// The run's cycles so far.
@@ -240,103 +248,119 @@ impl Spc700 {
 
     /// Run for `cycles` cycles, stopping inside an instruction if they end there.
     pub fn run(&mut self, bus: &mut impl SmpBus, cycles: u64) {
-        self.run_for(bus, cycles, u64::MAX, 0);
-    }
-
-    /// Run for `cycles` cycles, then on to the end of the instruction they end inside, by
-    /// `slack` cycles at most, unless an access of it past them is shared ([`SmpBus::shared`]):
-    /// it stops before that access instead, inside the instruction. Returns the cycles run.
-    pub fn run_past(&mut self, bus: &mut impl SmpBus, cycles: u64, slack: u64) -> u64 {
-        self.run_for(bus, cycles, u64::MAX, slack)
+        self.run_past(bus, cycles, 0);
     }
 
     /// Run one whole instruction (the rest of a stopped one), or a pair of waiting cycles
     /// while stopped.
     pub fn step(&mut self, bus: &mut impl SmpBus) {
-        self.run_for(bus, u64::MAX, 1, 0);
+        if self.partial.is_some() || self.r.stopped {
+            self.run_one(bus, 0, u64::MAX, 0);
+            return;
+        }
+        let mut r = Running::from(self.r);
+        r.instruction(&mut Whole { bus, at: 0 });
+        self.r = r.into();
     }
 
-    /// Run until `cycles` cycles or `instructions` instructions have run, or the bus ends the
-    /// run after a jump back ([`SmpBus::looped`]), or for a bus that runs ahead, before a
-    /// shared access ([`SmpBus::AHEAD`]); past `cycles`, on as [`Spc700::run_past`] does with
-    /// `slack`. Returns the cycles run.
-    pub fn run_for<B: SmpBus>(&mut self, bus: &mut B, cycles: u64, instructions: u64, slack: u64) -> u64 {
+    /// Run for `cycles` cycles, then on to the end of the instruction they end inside, by
+    /// `slack` cycles at most, unless an access of it past them is shared ([`SmpBus::shared`]):
+    /// it stops before that access instead, inside the instruction. The run ends before if the
+    /// bus ends it after a jump back ([`SmpBus::looped`]), or for a bus that runs ahead, before
+    /// a shared access ([`SmpBus::ahead`]). Returns the cycles run.
+    ///
+    /// It is inlined into its caller, for the bus to be in the host's registers too, and takes
+    /// the registers for its loop of instructions run whole out of `self` ([`Running`]). In
+    /// `self`, with the tests of all that ends a run after every instruction, not only after the
+    /// jumps, games took 0.2-2.8% more cycles in play.
+    #[inline(always)]
+    pub fn run_past<B: SmpBus>(&mut self, bus: &mut B, cycles: u64, slack: u64) -> u64 {
+        let mut at = 0;
+        while at < cycles {
+            if self.partial.is_none() && !self.r.stopped && cycles - at >= MAX_CYCLES && !bus.ahead() {
+                let ended;
+                (at, ended) = self.run_whole(bus, at, cycles);
+                if ended {
+                    break;
+                }
+                continue;
+            }
+            let start_pc = self.partial.map_or(self.r.pc, |p| p.start.pc);
+            at += self.run_one(bus, at, cycles - at, slack);
+            if self.partial.is_some() {
+                break;
+            }
+            if self.r.pc < start_pc && at < cycles {
+                match bus.looped(&self.r, at, cycles - at) {
+                    Some(passed) => at += passed,
+                    None => break,
+                }
+            }
+        }
+        at
+    }
+
+    /// Run whole instructions from cycle `at` of the run, while it has room for any, or until
+    /// one stops the processor: the run's cycles by then, and whether the bus has ended it.
+    #[inline(always)]
+    fn run_whole<B: SmpBus>(&mut self, bus: &mut B, at: u64, cycles: u64) -> (u64, bool) {
+        let mut r = Running::from(self.r);
+        let mut whole = Whole { bus, at };
+        let mut ended = false;
+        while cycles - whole.at >= MAX_CYCLES {
+            let start_pc = r.pc;
+            r.instruction(&mut whole);
+            if !r.jumped {
+                continue;
+            }
+            if r.stopped {
+                break;
+            }
+            if r.pc < start_pc {
+                match whole.bus.looped(&r.into(), whole.at, cycles - whole.at) {
+                    Some(passed) => whole.at += passed,
+                    None => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.r = r.into();
+        (whole.at, ended)
+    }
+
+    /// Run one instruction, the rest of a stopped one, or a pair of waiting cycles while
+    /// stopped, through the [`Gate`], from cycle `at` of a run that has `left` cycles to go and
+    /// `slack` past them ([`Spc700::run_past`]). Returns the cycles run.
+    #[inline(never)]
+    pub fn run_one<B: SmpBus>(&mut self, bus: &mut B, at: u64, left: u64, slack: u64) -> u64 {
+        let Partial { start, cycles: replay, reads: replay_reads } =
+            self.partial.take().unwrap_or_else(|| Partial { start: self.r, ..Partial::default() });
         let mut gate = Gate {
             bus,
-            at: 0,
-            left: cycles,
+            at,
+            left,
             slack,
-            replay: 0,
-            replay_reads: [0; MAX_READS],
+            replay,
+            replay_reads,
             cycle: 0,
             reads: [0; MAX_READS],
             read_count: 0,
             cut_at: None,
         };
-        let mut done = 0;
-        while gate.left > 0 && done < instructions {
-            // Only the program counter is kept of an instruction run whole. A copy of all the
-            // registers, which the instruction before has just written a byte at a time, was
-            // read as wider words, which waited for those writes: a fifth of the time of
-            // `Apu::run_until`, where this loop runs, went to that read, and games took
-            // 0.5-1.2% more cycles.
-            let mut start_pc = self.r.pc;
-            if self.partial.is_none() && gate.left >= MAX_CYCLES && !B::AHEAD {
-                let mut whole = Whole { bus: &mut *gate.bus, at: gate.at };
-                self.instruction(&mut whole);
-                gate.left -= whole.at - gate.at;
-                gate.at = whole.at;
-            } else {
-                let start = match self.partial.take() {
-                    Some(p) => {
-                        self.r = p.start;
-                        gate.replay = p.cycles;
-                        gate.replay_reads = p.reads;
-                        p.start
-                    }
-                    None => {
-                        gate.replay = 0;
-                        self.r
-                    }
-                };
-                start_pc = start.pc;
-                gate.cycle = 0;
-                gate.read_count = 0;
-                self.instruction(&mut gate);
-                if let Some(cycles) = gate.cut_at {
-                    // The reads past this instruction's hold those of the ones before.
-                    let mut reads = [0; MAX_READS];
-                    reads[..gate.read_count].copy_from_slice(&gate.reads[..gate.read_count]);
-                    self.partial = Some(Partial { start, cycles, reads });
-                    self.r = start;
-                    return gate.at;
-                }
-            }
-            done += 1;
-            if self.r.pc < start_pc {
-                match gate.bus.looped(&self.r, gate.at, gate.left) {
-                    Some(passed) => {
-                        gate.left -= passed;
-                        gate.at += passed;
-                    }
-                    None => break,
-                }
-            }
+        let mut r = Running::from(start);
+        if r.stopped {
+            gate.read(r.pc);
+            gate.idle();
+        } else {
+            r.instruction(&mut gate);
         }
-        gate.at
-    }
-
-    /// One instruction, or a pair of waiting cycles while stopped. It and
-    /// [`Spc700::execute`] are inlined into the loop of [`Spc700::run_for`], once for the
-    /// instructions run whole and once for those run through the [`Gate`].
-    #[inline(always)]
-    fn instruction(&mut self, bus: &mut impl Cycles) {
-        if self.r.stopped {
-            bus.read(self.r.pc);
-            bus.idle();
-            return;
+        self.r = r.into();
+        if let Some(cycles) = gate.cut_at {
+            self.partial = Some(Partial { start, cycles, reads: gate.reads });
+            self.r = start;
         }
-        let op = self.fetch(bus);
-        self.execute(bus, op);
+        gate.at - at
     }
 }

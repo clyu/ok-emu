@@ -1,7 +1,7 @@
 //! The instructions of the SPC700.
 
 use super::flags::{B, C, H, I, N, P, V, Z};
-use super::{Cycles, Spc700};
+use super::{Cycles, Regs};
 
 // The addressing modes and the ALU operations are inlined into `execute`, the operations
 // passed to the modes as functions of their own types rather than as pointers, and the flags
@@ -10,17 +10,101 @@ use super::{Cycles, Spc700};
 // instructions.
 
 /// An ALU operation on A (or another register) and an operand.
-trait Alu: Fn(&mut Spc700, u8, u8) -> u8 {}
-impl<F: Fn(&mut Spc700, u8, u8) -> u8> Alu for F {}
+trait Alu: Fn(&mut Running, u8, u8) -> u8 {}
+impl<F: Fn(&mut Running, u8, u8) -> u8> Alu for F {}
 /// A shift, rotate, increment or decrement.
-trait Unary: Fn(&mut Spc700, u8) -> u8 {}
-impl<F: Fn(&mut Spc700, u8) -> u8> Unary for F {}
+trait Unary: Fn(&mut Running, u8) -> u8 {}
+impl<F: Fn(&mut Running, u8) -> u8> Unary for F {}
 
-impl Spc700 {
+/// The registers while instructions run: a copy of [`Regs`] that belongs to the run's loop, which
+/// has it in the host's registers and on its stack. Through a reference, every instruction
+/// loaded the registers that it might use and stored those it changed.
+///
+/// The flags that most instructions set are apart from PSW, as what they follow from: a result
+/// goes to N and Z whole, and only an instruction that tests one of them or takes PSW works it
+/// out.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Running {
+    a: u8,
+    x: u8,
+    y: u8,
+    sp: u8,
+    pub(super) pc: u16,
+    /// N is its bit 7.
+    n: u8,
+    /// Z is set while it is 0.
+    z: u8,
+    c: bool,
+    /// The address of the direct page, by P: $0000 or $0100.
+    page: u16,
+    /// V, B, H and I, in their places.
+    flags: u8,
+    pub(super) stopped: bool,
+    /// The last instruction has jumped, perhaps back, or stopped the processor: few do, and only
+    /// after those does the run's loop look at more than its cycles.
+    pub(super) jumped: bool,
+}
+
+impl From<Regs> for Running {
+    #[inline(always)]
+    fn from(r: Regs) -> Self {
+        let mut running = Self {
+            a: r.a,
+            x: r.x,
+            y: r.y,
+            sp: r.sp,
+            pc: r.pc,
+            n: 0,
+            z: 0,
+            c: false,
+            page: 0,
+            flags: 0,
+            stopped: r.stopped,
+            jumped: false,
+        };
+        running.set_psw(r.psw);
+        running
+    }
+}
+
+impl From<Running> for Regs {
+    #[inline(always)]
+    fn from(r: Running) -> Self {
+        Self { a: r.a, x: r.x, y: r.y, sp: r.sp, psw: r.psw(), pc: r.pc, stopped: r.stopped }
+    }
+}
+
+impl Running {
+    #[inline(always)]
+    fn psw(&self) -> u8 {
+        let mut psw = self.flags;
+        for f in [N, Z, C, P] {
+            psw |= if self.flag(f) { f } else { 0 };
+        }
+        psw
+    }
+
+    #[inline(always)]
+    fn set_psw(&mut self, psw: u8) {
+        self.flags = psw & (V | B | H | I);
+        for f in [N, Z, C, P] {
+            self.set(f, psw & f != 0);
+        }
+    }
+
+    /// One instruction. It and [`Running::execute`] are inlined into the loop of the instructions
+    /// run whole, for these registers to be in the host's.
+    #[inline(always)]
+    pub(super) fn instruction(&mut self, bus: &mut impl Cycles) {
+        self.jumped = false;
+        let op = self.fetch(bus);
+        self.execute(bus, op);
+    }
+
     #[inline(always)]
     pub(super) fn fetch(&mut self, bus: &mut impl Cycles) -> u8 {
-        let v = bus.read(self.r.pc);
-        self.r.pc = self.r.pc.wrapping_add(1);
+        let v = bus.read(self.pc);
+        self.pc = self.pc.wrapping_add(1);
         v
     }
 
@@ -33,7 +117,7 @@ impl Spc700 {
     /// The direct page address of `offset`: page 0, or page 1 with P set.
     #[inline(always)]
     fn dp(&self, offset: u8) -> u16 {
-        u16::from(self.r.psw & P != 0) << 8 | u16::from(offset)
+        self.page | u16::from(offset)
     }
 
     #[inline(always)]
@@ -48,38 +132,49 @@ impl Spc700 {
 
     #[inline(always)]
     fn push(&mut self, bus: &mut impl Cycles, v: u8) {
-        bus.write(0x0100 | u16::from(self.r.sp), v);
-        self.r.sp = self.r.sp.wrapping_sub(1);
+        bus.write(0x0100 | u16::from(self.sp), v);
+        self.sp = self.sp.wrapping_sub(1);
     }
 
     #[inline(always)]
     fn pull(&mut self, bus: &mut impl Cycles) -> u8 {
-        self.r.sp = self.r.sp.wrapping_add(1);
-        bus.read(0x0100 | u16::from(self.r.sp))
+        self.sp = self.sp.wrapping_add(1);
+        bus.read(0x0100 | u16::from(self.sp))
     }
 
     #[inline(always)]
     fn flag(&self, f: u8) -> bool {
-        self.r.psw & f != 0
+        match f {
+            N => self.n & 0x80 != 0,
+            Z => self.z == 0,
+            C => self.c,
+            P => self.page != 0,
+            _ => self.flags & f != 0,
+        }
     }
 
     #[inline(always)]
     fn set(&mut self, f: u8, on: bool) {
-        // Without a branch, which the flags' values would mispredict.
-        self.r.psw = self.r.psw & !f | if on { f } else { 0 };
+        match f {
+            N => self.n = u8::from(on) << 7,
+            Z => self.z = u8::from(!on),
+            C => self.c = on,
+            P => self.page = u16::from(on) << 8,
+            // Without a branch, which the flags' values would mispredict.
+            _ => self.flags = self.flags & !f | if on { f } else { 0 },
+        }
     }
 
     #[inline(always)]
     fn nz(&mut self, v: u8) {
-        self.set(Z, v == 0);
-        self.set(N, v & 0x80 != 0);
+        (self.n, self.z) = (v, v);
     }
 
     /// The dummy read of the byte after the opcode, which instructions without an operand
     /// make.
     #[inline(always)]
     fn dummy(&mut self, bus: &mut impl Cycles) {
-        bus.read(self.r.pc);
+        bus.read(self.pc);
     }
 
     /// Executes the instruction of opcode `op`, which has been fetched. Called rather than
@@ -88,7 +183,8 @@ impl Spc700 {
     /// 0.9% more cycles in play on average, and up to 2.3%, for 1.7% more instructions.
     #[inline(always)]
     pub(super) fn execute(&mut self, bus: &mut impl Cycles, op: u8) {
-        let r = self.r;
+        let r = *self;
+        // Every opcode has an arm, and no guard, so that the jump to it has nothing to test first.
         match op {
             // ---------------------------------------------------------------- ALU group
             // The six ALU instructions of A, by the high nibble's upper bits, in their twelve
@@ -174,18 +270,18 @@ impl Spc700 {
             0xE6 => {
                 self.dummy(bus);
                 let v = self.load(bus, r.x);
-                self.r.a = self.ld(r.a, v);
+                self.a = self.ld(r.a, v);
             }
             0xE7 => {
                 let offset = self.fetch(bus);
                 bus.idle();
                 let addr = self.pointer(bus, offset.wrapping_add(r.x));
                 let v = bus.read(addr);
-                self.r.a = self.ld(r.a, v);
+                self.a = self.ld(r.a, v);
             }
             0xE8 => {
                 let v = self.fetch(bus);
-                self.r.a = self.ld(r.a, v);
+                self.a = self.ld(r.a, v);
             }
             0xF4 => self.direct_indexed_read(bus, Self::ld, Reg::A, r.x),
             0xF5 => self.absolute_indexed_read(bus, Self::ld, r.x),
@@ -195,26 +291,26 @@ impl Spc700 {
                 bus.idle();
                 let base = self.pointer(bus, offset);
                 let v = bus.read(base.wrapping_add(u16::from(r.y)));
-                self.r.a = self.ld(r.a, v);
+                self.a = self.ld(r.a, v);
             }
             0xBF => {
                 // MOV A, (X)+
                 self.dummy(bus);
                 let v = self.load(bus, r.x);
-                self.r.x = r.x.wrapping_add(1);
+                self.x = r.x.wrapping_add(1);
                 bus.idle();
-                self.r.a = self.ld(r.a, v);
+                self.a = self.ld(r.a, v);
             }
             0xCD => {
                 let v = self.fetch(bus);
-                self.r.x = self.ld(r.x, v);
+                self.x = self.ld(r.x, v);
             }
             0xF8 => self.direct_read(bus, Self::ld, Reg::X),
             0xF9 => self.direct_indexed_read(bus, Self::ld, Reg::X, r.y),
             0xE9 => self.absolute_read(bus, Self::ld, Reg::X),
             0x8D => {
                 let v = self.fetch(bus);
-                self.r.y = self.ld(r.y, v);
+                self.y = self.ld(r.y, v);
             }
             0xEB => self.direct_read(bus, Self::ld, Reg::Y),
             0xFB => self.direct_indexed_read(bus, Self::ld, Reg::Y, r.x),
@@ -242,7 +338,7 @@ impl Spc700 {
                 self.dummy(bus);
                 bus.idle();
                 self.store(bus, r.x, r.a);
-                self.r.x = r.x.wrapping_add(1);
+                self.x = r.x.wrapping_add(1);
             }
             0xC7 => {
                 let offset = self.fetch(bus);
@@ -281,7 +377,7 @@ impl Spc700 {
             0x9D => self.transfer(bus, r.sp, Reg::X),
             0xBD => {
                 self.dummy(bus);
-                self.r.sp = r.x;
+                self.sp = r.x;
             }
 
             // ---------------------------------------------------------- compares of X and Y
@@ -346,7 +442,7 @@ impl Spc700 {
                     0x7A => self.addw(ya, data),
                     _ => self.subw(ya, data),
                 };
-                [self.r.a, self.r.y] = v.to_le_bytes();
+                [self.a, self.y] = v.to_le_bytes();
             }
             0x5A => {
                 // CMPW YA, dp
@@ -387,8 +483,8 @@ impl Spc700 {
                     bus.idle();
                 }
                 let ya = u16::from(r.y) * u16::from(r.a);
-                [self.r.a, self.r.y] = ya.to_le_bytes();
-                self.nz(self.r.y);
+                [self.a, self.y] = ya.to_le_bytes();
+                self.nz(self.y);
             }
             0x9E => {
                 self.dummy(bus);
@@ -408,7 +504,7 @@ impl Spc700 {
                 if self.flag(H) || a & 0x0F > 0x09 {
                     a = a.wrapping_add(0x06);
                 }
-                self.r.a = a;
+                self.a = a;
                 self.nz(a);
             }
             0xBE => {
@@ -422,7 +518,7 @@ impl Spc700 {
                 if !self.flag(H) || a & 0x0F > 0x09 {
                     a = a.wrapping_sub(0x06);
                 }
-                self.r.a = a;
+                self.a = a;
                 self.nz(a);
             }
             0x9F => {
@@ -430,8 +526,8 @@ impl Spc700 {
                 bus.idle();
                 bus.idle();
                 bus.idle();
-                self.r.a = r.a.rotate_left(4);
-                self.nz(self.r.a);
+                self.a = r.a.rotate_left(4);
+                self.nz(self.a);
             }
 
             // ---------------------------------------------------------- branches
@@ -444,7 +540,8 @@ impl Spc700 {
             0xB0 => self.branch(bus, self.flag(C)),
             0xD0 => self.branch(bus, !self.flag(Z)),
             0xF0 => self.branch(bus, self.flag(Z)),
-            _ if op & 0x0F == 0x03 => {
+            0x03 | 0x13 | 0x23 | 0x33 | 0x43 | 0x53 | 0x63 | 0x73 | 0x83 | 0x93 | 0xA3 | 0xB3 | 0xC3 | 0xD3 | 0xE3
+            | 0xF3 => {
                 // BBS (even high nibble) and BBC dp.bit
                 let addr = self.fetch(bus);
                 let v = self.load(bus, addr);
@@ -483,59 +580,63 @@ impl Spc700 {
                 self.dummy(bus);
                 bus.idle();
                 let rel = self.fetch(bus);
-                self.r.y = r.y.wrapping_sub(1);
-                self.take(bus, rel, self.r.y != 0);
+                self.y = r.y.wrapping_sub(1);
+                self.take(bus, rel, self.y != 0);
             }
 
             // ---------------------------------------------------------- jumps and calls
-            0x5F => self.r.pc = self.fetch16(bus),
+            0x5F => {
+                let target = self.fetch16(bus);
+                self.jump(target);
+            }
             0x1F => {
                 let base = self.fetch16(bus);
                 bus.idle();
                 let at = base.wrapping_add(u16::from(r.x));
                 let lo = bus.read(at);
                 let hi = bus.read(at.wrapping_add(1));
-                self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.jump(u16::from_le_bytes([lo, hi]));
             }
             0x3F => {
                 let target = self.fetch16(bus);
                 bus.idle();
-                self.push(bus, (self.r.pc >> 8) as u8);
-                self.push(bus, self.r.pc as u8);
+                self.push(bus, (self.pc >> 8) as u8);
+                self.push(bus, self.pc as u8);
                 bus.idle();
                 bus.idle();
-                self.r.pc = target;
+                self.jump(target);
             }
             0x4F => {
                 let low = self.fetch(bus);
                 bus.idle();
-                self.push(bus, (self.r.pc >> 8) as u8);
-                self.push(bus, self.r.pc as u8);
+                self.push(bus, (self.pc >> 8) as u8);
+                self.push(bus, self.pc as u8);
                 bus.idle();
-                self.r.pc = 0xFF00 | u16::from(low);
+                self.jump(0xFF00 | u16::from(low));
             }
-            _ if op & 0x0F == 0x01 => {
+            0x01 | 0x11 | 0x21 | 0x31 | 0x41 | 0x51 | 0x61 | 0x71 | 0x81 | 0x91 | 0xA1 | 0xB1 | 0xC1 | 0xD1 | 0xE1
+            | 0xF1 => {
                 // TCALL n
                 self.dummy(bus);
                 bus.idle();
-                self.push(bus, (self.r.pc >> 8) as u8);
-                self.push(bus, self.r.pc as u8);
+                self.push(bus, (self.pc >> 8) as u8);
+                self.push(bus, self.pc as u8);
                 bus.idle();
                 let vector = 0xFFDE - (u16::from(op >> 4) << 1);
                 let lo = bus.read(vector);
                 let hi = bus.read(vector + 1);
-                self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.jump(u16::from_le_bytes([lo, hi]));
             }
             0x0F => {
                 // BRK
                 self.dummy(bus);
-                self.push(bus, (self.r.pc >> 8) as u8);
-                self.push(bus, self.r.pc as u8);
-                self.push(bus, self.r.psw);
+                self.push(bus, (self.pc >> 8) as u8);
+                self.push(bus, self.pc as u8);
+                self.push(bus, self.psw());
                 bus.idle();
                 let lo = bus.read(0xFFDE);
                 let hi = bus.read(0xFFDF);
-                self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.jump(u16::from_le_bytes([lo, hi]));
                 self.set(I, false);
                 self.set(B, true);
             }
@@ -544,15 +645,16 @@ impl Spc700 {
                 bus.idle();
                 let lo = self.pull(bus);
                 let hi = self.pull(bus);
-                self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.jump(u16::from_le_bytes([lo, hi]));
             }
             0x7F => {
                 self.dummy(bus);
                 bus.idle();
-                self.r.psw = self.pull(bus);
+                let psw = self.pull(bus);
+                self.set_psw(psw);
                 let lo = self.pull(bus);
                 let hi = self.pull(bus);
-                self.r.pc = u16::from_le_bytes([lo, hi]);
+                self.jump(u16::from_le_bytes([lo, hi]));
             }
 
             // ---------------------------------------------------------- stack
@@ -562,7 +664,7 @@ impl Spc700 {
                     0x2D => r.a,
                     0x4D => r.x,
                     0x6D => r.y,
-                    _ => r.psw,
+                    _ => r.psw(),
                 };
                 self.push(bus, v);
                 bus.idle();
@@ -572,15 +674,16 @@ impl Spc700 {
                 bus.idle();
                 let v = self.pull(bus);
                 match op {
-                    0xAE => self.r.a = v,
-                    0xCE => self.r.x = v,
-                    0xEE => self.r.y = v,
-                    _ => self.r.psw = v,
+                    0xAE => self.a = v,
+                    0xCE => self.x = v,
+                    0xEE => self.y = v,
+                    _ => self.set_psw(v),
                 }
             }
 
             // ---------------------------------------------------------- bits
-            _ if op & 0x0F == 0x02 => {
+            0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x82 | 0x92 | 0xA2 | 0xB2 | 0xC2 | 0xD2 | 0xE2
+            | 0xF2 => {
                 // SET1 (even high nibble) and CLR1 dp.bit
                 let addr = self.fetch(bus);
                 let v = self.load(bus, addr);
@@ -655,34 +758,33 @@ impl Spc700 {
                 // SLEEP and STOP: nothing on the S-SMP wakes it.
                 self.dummy(bus);
                 bus.idle();
-                self.r.stopped = true;
+                (self.stopped, self.jumped) = (true, true);
             }
-            _ => unreachable!("opcode ${op:02X} has no arm"),
         }
     }
 
     /// An instruction of the ALU group: `alu` in the mode of opcode `op`.
     #[inline(always)]
     fn alu_mode(&mut self, bus: &mut impl Cycles, op: u8, alu: impl Alu) {
-        let r = self.r;
+        let r = *self;
         match op & 0x1F {
             0x04 => self.direct_read(bus, alu, Reg::A),
             0x05 => self.absolute_read(bus, alu, Reg::A),
             0x06 => {
                 self.dummy(bus);
                 let v = self.load(bus, r.x);
-                self.r.a = alu(self, r.a, v);
+                self.a = alu(self, r.a, v);
             }
             0x07 => {
                 let offset = self.fetch(bus);
                 bus.idle();
                 let addr = self.pointer(bus, offset.wrapping_add(r.x));
                 let v = bus.read(addr);
-                self.r.a = alu(self, r.a, v);
+                self.a = alu(self, r.a, v);
             }
             0x08 => {
                 let v = self.fetch(bus);
-                self.r.a = alu(self, r.a, v);
+                self.a = alu(self, r.a, v);
             }
             0x09 => {
                 let src = self.fetch(bus);
@@ -704,7 +806,7 @@ impl Spc700 {
                 bus.idle();
                 let base = self.pointer(bus, offset);
                 let v = bus.read(base.wrapping_add(u16::from(r.y)));
-                self.r.a = alu(self, r.a, v);
+                self.a = alu(self, r.a, v);
             }
             0x18 => {
                 let imm = self.fetch(bus);
@@ -745,9 +847,9 @@ impl Spc700 {
     #[inline(always)]
     fn reg(&mut self, reg: Reg) -> &mut u8 {
         match reg {
-            Reg::A => &mut self.r.a,
-            Reg::X => &mut self.r.x,
-            Reg::Y => &mut self.r.y,
+            Reg::A => &mut self.a,
+            Reg::X => &mut self.x,
+            Reg::Y => &mut self.y,
         }
     }
 
@@ -784,7 +886,7 @@ impl Spc700 {
         let base = self.fetch16(bus);
         bus.idle();
         let v = bus.read(base.wrapping_add(u16::from(index)));
-        self.r.a = alu(self, self.r.a, v);
+        self.a = alu(self, self.a, v);
     }
 
     #[inline(always)]
@@ -825,7 +927,7 @@ impl Spc700 {
 
     #[inline(always)]
     fn direct_indexed_modify(&mut self, bus: &mut impl Cycles, f: impl Unary) {
-        let addr = self.fetch(bus).wrapping_add(self.r.x);
+        let addr = self.fetch(bus).wrapping_add(self.x);
         bus.idle();
         let v = self.load(bus, addr);
         let out = f(self, v);
@@ -862,6 +964,11 @@ impl Spc700 {
     }
 
     #[inline(always)]
+    fn jump(&mut self, target: u16) {
+        (self.pc, self.jumped) = (target, true);
+    }
+
+    #[inline(always)]
     fn branch(&mut self, bus: &mut impl Cycles, taken: bool) {
         let rel = self.fetch(bus);
         self.take(bus, rel, taken);
@@ -873,7 +980,7 @@ impl Spc700 {
         if taken {
             bus.idle();
             bus.idle();
-            self.r.pc = self.r.pc.wrapping_add_signed(i16::from(rel as i8));
+            self.jump(self.pc.wrapping_add_signed(i16::from(rel as i8)));
         }
     }
 
@@ -989,19 +1096,19 @@ impl Spc700 {
     /// DIV YA, X: the quotient in A and the remainder in Y, with the S-SMP's results where
     /// the quotient does not fit in 9 bits.
     fn divide(&mut self) {
-        let (x, y) = (u32::from(self.r.x), u32::from(self.r.y));
-        let ya = u32::from(u16::from_le_bytes([self.r.a, self.r.y]));
+        let (x, y) = (u32::from(self.x), u32::from(self.y));
+        let ya = u32::from(u16::from_le_bytes([self.a, self.y]));
         self.set(H, y & 15 >= x & 15);
         self.set(V, y >= x);
         if y < x << 1 {
             // The quotient fits in 9 bits (V and A).
-            self.r.a = (ya / x) as u8;
-            self.r.y = (ya % x) as u8;
+            self.a = (ya / x) as u8;
+            self.y = (ya % x) as u8;
         } else {
-            self.r.a = (255 - (ya - (x << 9)) / (256 - x)) as u8;
-            self.r.y = (x + (ya - (x << 9)) % (256 - x)) as u8;
+            self.a = (255 - (ya - (x << 9)) / (256 - x)) as u8;
+            self.y = (x + (ya - (x << 9)) % (256 - x)) as u8;
         }
-        self.nz(self.r.a);
+        self.nz(self.a);
     }
 }
 
