@@ -794,13 +794,22 @@ fn scale(value: i32, volume: u8) -> i32 {
 /// table's weights can sum to $801: the third term wraps at 16 bits, which turns three samples
 /// of -$4000 into +$3FF8, and only the last one saturates.
 fn interpolate(history: &[i16; 4], fraction: u16) -> i32 {
-    let i = usize::from(fraction >> 4) & 0xFF;
-    let term = |weight: usize, sample: i16| (i32::from(GAUSS[weight]) * i32::from(sample)) >> 10;
-    let [oldest, older, old, new] = *history;
-    let sum = term(0xFF - i, oldest) + term(0x1FF - i, older);
-    let sum = i32::from((sum + term(0x100 + i, old)) as i16);
-    clamp16(sum + term(i, new)) >> 1
+    let weights = &WEIGHTS[usize::from(fraction >> 4) & 0xFF];
+    let term = |i: usize| (i32::from(weights[i]) * i32::from(history[i])) >> 10;
+    let sum = i32::from((term(0) + term(1) + term(2)) as i16);
+    clamp16(sum + term(3)) >> 1
 }
+
+/// The weights in [`GAUSS`] of the four samples, oldest first, at each 256th between two of them.
+static WEIGHTS: [[i16; 4]; 256] = {
+    let mut weights = [[0; 4]; 256];
+    let mut i = 0;
+    while i < 256 {
+        weights[i] = [GAUSS[0xFF - i], GAUSS[0x1FF - i], GAUSS[0x100 + i], GAUSS[i]];
+        i += 1;
+    }
+    weights
+};
 
 /// The S-DSP's state, saved in save states.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3494,6 +3503,21 @@ mod tests {
                 let first = last - spare - 4;
                 let expected = std::array::from_fn(|i| i16::from((first + i as u8 + 1) % 8));
                 assert_eq!(v.window(), expected, "{spare} ahead after group {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_interpolation_weighs_each_sample_by_its_distance_in_the_table() {
+        for fraction in 0..0x1000 {
+            let i = usize::from(fraction >> 4);
+            for (n, weight) in [0xFF - i, 0x1FF - i, 0x100 + i, i].into_iter().enumerate() {
+                for sample in [-0x4000, -0x123, 1, 0x3FFF] {
+                    let mut history = [0; 4];
+                    history[n] = sample;
+                    let expected = (i32::from(GAUSS[weight]) * i32::from(sample)) >> 10 >> 1;
+                    assert_eq!(interpolate(&history, fraction), expected, "sample {n} at {fraction:03X}");
+                }
             }
         }
     }
