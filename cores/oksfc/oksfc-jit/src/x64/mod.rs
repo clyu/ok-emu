@@ -14,14 +14,16 @@ use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES};
 use oksfc_core::bus::{Ahead, HblankPoll, SysBus, speed};
+use oksfc_core::cart::MapMode;
 use oksfc_core::cpu::{Cpu, flags};
+use oksfc_core::obc1;
 
 use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use cx4::X64Cx4Jit as Cx4Jit;
 use emit::{
-    ALU_DECLINE, ALU_REGISTERS, ALU_SYNC, ALU_WIDE, ALU_WRITE, Emitted, Env, Processor, emit_alu, emit_block,
+    ALU_REGISTERS, ALU_SYNC, CALL_DECLINE, CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call,
     emit_globals, emit_pass,
 };
 use gsu::X64GsuJit as GsuJit;
@@ -221,9 +223,11 @@ pub struct X64Jit {
     faults: Box<FaultTable>,
     enter: EnterFn,
     exit: usize,
-    /// The routines of [`emit_pass`] and [`emit_alu`].
+    /// The routines of [`emit_pass`] and of [`emit_call`] for the multiplier and divider
+    /// ([`alu_access`]) and for the OBC1 ([`obc1_access`]).
     pass: usize,
     alu: usize,
+    obc1: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
     /// What the dispatcher found last at the keys whose slots these are, for those that the
@@ -278,8 +282,10 @@ impl X64Jit {
         let exit = rx + base + exit;
         let pass = emit_pass(code.next_rx(), exit, pass_events as usize);
         let pass = rx + code.append(&pass).ok_or(JitError::Unsupported)?;
-        let alu = emit_alu(code.next_rx(), alu_access as usize);
+        let alu = emit_call(code.next_rx(), alu_access as usize);
         let alu = rx + code.append(&alu).ok_or(JitError::Unsupported)?;
+        let obc1 = emit_call(code.next_rx(), obc1_access as usize);
+        let obc1 = rx + code.append(&obc1).ok_or(JitError::Unsupported)?;
         let faults = Box::new(FaultTable::new(rx, code.rw_base()));
         let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
@@ -291,6 +297,7 @@ impl X64Jit {
             exit,
             pass,
             alu,
+            obc1,
             code,
             faults,
             enter,
@@ -552,7 +559,8 @@ impl X64Jit {
             return Entry::Compiled(Compiled { entry, len, pages, incoming: Vec::new() });
         }
         let (attrs, speeds) = (bus.arena.attrs_ptr() as usize, self.speeds.as_ptr() as usize);
-        let processor = Processor::Cpu { attrs, speeds, pass: self.pass, alu: self.alu };
+        let obc1 = (bus.board.map == MapMode::Obc1).then_some(self.obc1);
+        let processor = Processor::Cpu { attrs, speeds, pass: self.pass, alu: self.alu, obc1 };
         let env = Env { processor, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
             self.flush();
@@ -873,17 +881,17 @@ impl X64Jit {
     }
 }
 
-/// Called by the routine of [`emit_alu`] in the S-CPU's compiled code: have the multiplier and
-/// divider run to the cycle of the block that `at` gives, which they have run to
+/// Called by the multiplier's and divider's routine of [`emit_call`] in the S-CPU's compiled
+/// code: have them run to the cycle of the block that `at` gives, which they have run to
 /// ([`JitCtx::alu_at`]) since a write of the block may have started them; then with
 /// [`ALU_SYNC`], whether they are still busy, or else the read or write of their registers at
 /// `addr` that `at` gives, of the value `value`: the value read or written, or
-/// [`ALU_DECLINE`] for the interpreter to do it, which a debugger's watch needs.
+/// [`CALL_DECLINE`] for the interpreter to do it, which a debugger's watch needs.
 ///
 /// Compiled code runs with them free, and keeps them free unless it starts them; it tells where
 /// it is by the cycles of the instructions of its block, which it knows but for those of the
 /// direct page while D's low byte is not 0, the instructions before it that `at` also gives
-/// ([`emit_alu`]).
+/// ([`ALU_SYNC`]).
 ///
 /// # Safety
 ///
@@ -899,15 +907,15 @@ unsafe extern "sysv64" fn alu_access(ctx: *mut JitCtx, addr: u32, value: u32, at
         alu_run_to(ctx, bus, cycle);
         return bus.io.alu_busy().into();
     }
-    let (write, registers) = (at & ALU_WRITE != 0, addr & 0x40_0000 == 0);
+    let (write, registers) = (at & CALL_WRITE != 0, addr & 0x40_0000 == 0);
     // Out of the system banks, the address is the memory's: the code's own access, which
     // leaves what is not memory to the interpreter. Both bytes of one of two are in a page.
     let memory = |a: u32| if write { bus.arena.attr(a) & ATTR_WRITE != 0 } else { bus.arena.read(a).is_some() };
     if registers && bus.watch.is_some() || !registers && !memory(addr) {
-        return ALU_DECLINE;
+        return CALL_DECLINE;
     }
     let mut read = 0;
-    for k in 0..1 + u32::from(at & ALU_WIDE != 0) {
+    for k in 0..1 + u32::from(at & CALL_WIDE != 0) {
         // A cycle that writes has them run its step first, one that reads after.
         let (a, v) = (addr + k, (value >> (8 * k)) as u8);
         if write {
@@ -924,6 +932,51 @@ unsafe extern "sysv64" fn alu_access(ctx: *mut JitCtx, addr: u32, value: u32, at
         }
     }
     (if write { value } else { read }) | if registers { ALU_REGISTERS } else { 0 }
+}
+
+/// Called by the OBC1's routine of [`emit_call`] in the S-CPU's compiled code, on its board,
+/// for an access that may reach the page of its ports: the read or write at `addr` that `how`
+/// gives, of the value `value`, of memory or of the SRAM behind the OBC1
+/// ([`SysBus::obc1_sram`]): the value read or written, or [`CALL_DECLINE`] for the interpreter
+/// to do it, where it reaches neither, or a debugger's watch needs it. Metal Combat: Falcon's
+/// Revenge, which makes some 200 a frame for its sprites, took 1.9% more cycles while the
+/// interpreter did them all.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Jit::run`], whose bus
+/// it holds.
+unsafe extern "sysv64" fn obc1_access(ctx: *mut JitCtx, addr: u32, value: u32, how: u32) -> u32 {
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
+    let bus = unsafe { &mut *(ctx.bus as *mut SysBus) };
+    let write = how & CALL_WRITE != 0;
+    let bytes = 0..1 + u32::from(how & CALL_WIDE != 0);
+    let mut read = 0;
+    // Both bytes of one of two are in a page, which is wholly memory, the OBC1's or neither.
+    if bus.arena.attr(addr) & if write { ATTR_WRITE } else { ATTR_READ } != 0 {
+        for k in bytes {
+            if write {
+                bus.arena.write(addr + k, (value >> (8 * k)) as u8);
+            } else {
+                read |= u32::from(bus.arena.read(addr + k).unwrap_or_default()) << (8 * k);
+            }
+        }
+    } else if bus.watch.is_none()
+        && let Some((sram, o)) = bus.obc1_sram(addr)
+    {
+        for k in bytes {
+            if write {
+                obc1::write(sram, o + k as usize, (value >> (8 * k)) as u8);
+            } else {
+                read |= u32::from(obc1::read(sram, o + k as usize)) << (8 * k);
+            }
+        }
+    } else {
+        return CALL_DECLINE;
+    }
+    if write { value } else { read }
 }
 
 /// Have the multiplier and divider, if busy, run to the cycle `to` of the block of compiled

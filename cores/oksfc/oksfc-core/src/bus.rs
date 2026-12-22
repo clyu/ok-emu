@@ -1603,6 +1603,18 @@ impl SysBus {
         }
     }
 
+    /// The SRAM that an access to `addr` reaches through the OBC1, if it does, and the offset
+    /// in it that [`obc1::read`] or [`obc1::write`] is to take. The access changes nothing but
+    /// that SRAM, whenever it comes.
+    pub fn obc1_sram(&mut self, addr: u32) -> Option<(&mut [u8], usize)> {
+        match self.board.target(addr) {
+            Some(CartTarget::Sram(o)) if self.board.map == MapMode::Obc1 => {
+                Some((self.arena.region_mut(Region::Sram), o))
+            }
+            _ => None,
+        }
+    }
+
     /// Keep an access if it is watched.
     #[cold]
     fn note_watched(&mut self, addr: u32, value: u8, write: bool) {

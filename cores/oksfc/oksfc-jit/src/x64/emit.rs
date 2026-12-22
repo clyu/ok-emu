@@ -64,18 +64,21 @@ const SA1_IDLE: u32 = sa1::CYCLE as u32;
 const SA1_MEMORY: u32 = sa1::BWRAM_CYCLE as u32;
 const SA1_PAGE_BITS: u32 = sa1::PAGE_SIZE.trailing_zeros();
 
-/// What the routine of [`emit_alu`] is to do, in edx: the cycle of the block at which, counted
-/// from its start as if D's low byte were 0 (bits 0-15), with the instructions before it that
-/// take a cycle more otherwise ([`Em::direct_penalty`], bits 16-23); and with these flags, a
-/// write rather than a read, of two bytes, or neither but having the multiplier and divider
-/// run to the cycle.
-pub const ALU_WRITE: u32 = 1 << 24;
-pub const ALU_WIDE: u32 = 1 << 25;
+/// What a routine of [`emit_call`] is to do, in edx: an access with these flags, a write
+/// rather than a read, of two bytes.
+pub const CALL_WRITE: u32 = 1 << 24;
+pub const CALL_WIDE: u32 = 1 << 25;
+/// What it returns, rather than the value read or written, to leave the access to the
+/// interpreter.
+pub const CALL_DECLINE: u32 = 1 << 31;
+/// The multiplier's and divider's routine takes in edx also the cycle of the block at which,
+/// counted from its start as if D's low byte were 0 (bits 0-15), with the instructions before
+/// it that take a cycle more otherwise ([`Em::direct_penalty`], bits 16-23); and rather than
+/// either flag this one, to have them run to the cycle and do nothing more.
 pub const ALU_SYNC: u32 = 1 << 26;
-/// What the routine returns with the value read or written: the access was of the registers,
-/// not of memory; or it leaves the access to the interpreter.
+/// What their routine returns with the value read or written: the access was of the
+/// registers, not of memory.
 pub const ALU_REGISTERS: u32 = 1 << 30;
-pub const ALU_DECLINE: u32 = 1 << 31;
 
 /// Host addresses baked into generated code.
 #[derive(Debug, Clone, Copy)]
@@ -89,9 +92,10 @@ pub struct Env {
 #[derive(Debug, Clone, Copy)]
 pub enum Processor {
     /// The S-CPU, with the arena's page attributes at `attrs`, the master cycles of an
-    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, and the routines
-    /// of [`emit_pass`] at `pass` and of [`emit_alu`] at `alu`.
-    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize },
+    /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, the routine of
+    /// [`emit_pass`] at `pass`, and those of [`emit_call`] for the multiplier and divider at
+    /// `alu` and, on the OBC1's board, for the page of its ports at `obc1`.
+    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize> },
     /// The SA-1.
     Sa1,
 }
@@ -156,13 +160,15 @@ impl Access {
     }
 }
 
-/// The code out of the blocks' way. `alu` is for the routine of [`emit_alu`]: for an access
-/// that may reach the multiplier's and divider's registers, what it is; for an exit or a
-/// budget's stop, the cycle that they are to run to first.
+/// The code out of the blocks' way. `alu` is for the multiplier's and divider's routine
+/// ([`Em::call_alu`]): for an access that may reach their registers, what it is; for an exit
+/// or a budget's stop, the cycle that they are to run to first. `how` is for the routine of
+/// the page of the OBC1's ports ([`obc1_site`]): the access.
 #[derive(Debug)]
 enum Cold {
     Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize },
     Alu { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, width: u32, alu: u32 },
+    Obc1 { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, how: u32 },
     Exit { label: DynamicLabel, pc: u32, alu: Option<u32> },
     Budget { label: DynamicLabel, back: DynamicLabel, pc: u32, alu: Option<u32> },
     Modified { label: DynamicLabel, pc: u32 },
@@ -225,6 +231,8 @@ struct Em<'a> {
     insn_alu: Option<u32>,
     /// The instruction's site that may reach their registers.
     alu_site: Option<AluSite>,
+    /// The instruction's site may reach the OBC1's ports ([`obc1_site`]).
+    obc1_site: bool,
 }
 
 /// Compile `block` for the host address `base`.
@@ -251,6 +259,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         alu_synced: 0,
         insn_alu: None,
         alu_site: None,
+        obc1_site: false,
     };
     if let Some(bytes) = &block.check {
         em.check_code(block.key.pc, bytes);
@@ -373,18 +382,24 @@ impl Em<'_> {
         matches!(self.env.processor, Processor::Cpu { .. }) && self.alu_synced < self.alu_until
     }
 
-    /// The cycle here, for the routine of [`emit_alu`].
+    /// The cycle here, for the multiplier's and divider's routine ([`Self::call_alu`]).
     fn alu_at(&self) -> u32 {
         self.cycles | self.directs << 16
     }
 
-    /// Call the routine of [`emit_alu`] with `at` (clobbers rax, rdx).
+    /// Call the multiplier's and divider's routine of [`emit_call`] with `at` (clobbers rax,
+    /// rdx).
     fn call_alu(&mut self, at: u32) {
         let Processor::Cpu { alu, .. } = self.env.processor else { unreachable!("only the S-CPU's code has them") };
-        asm!(self.ops ; mov edx, at as i32);
+        self.call_routine(alu, at);
+    }
+
+    /// Call the routine of [`emit_call`] at `routine` with `how` (clobbers rax, rdx).
+    fn call_routine(&mut self, routine: usize, how: u32) {
+        asm!(self.ops ; mov edx, how as i32);
         self.align_jump(5);
         let from = self.ops.offset().0;
-        let rel = alu as i64 - (self.base + from + 5) as i64;
+        let rel = routine as i64 - (self.base + from + 5) as i64;
         self.ops.push(0xE8);
         self.ops.extend((rel as i32).to_le_bytes());
     }
@@ -497,8 +512,9 @@ impl Em<'_> {
         }
     }
 
-    /// The fastmem access `access` at ecx, with eax the value; or the access of the routine of
-    /// [`emit_alu`] for one that may reach the multiplier's and divider's registers.
+    /// The fastmem access `access` at ecx, with eax the value; or the access of a routine of
+    /// [`emit_call`] for one that may reach the multiplier's and divider's registers or the
+    /// OBC1's ports.
     fn site(&mut self, access: Access) {
         let label = self.ops.new_dynamic_label();
         let back = self.ops.new_dynamic_label();
@@ -510,6 +526,14 @@ impl Em<'_> {
             self.cold.push(Cold::Alu { label, back, exit, width: access.width(), alu });
             return;
         }
+        if std::mem::take(&mut self.obc1_site) {
+            self.align_jump(5);
+            asm!(self.ops ; jmp =>label ; =>back);
+            let write = if access.attr() == ATTR_WRITE { CALL_WRITE } else { 0 };
+            let how = write | if access.width() == 2 { CALL_WIDE } else { 0 };
+            self.cold.push(Cold::Obc1 { label, back, exit, how });
+            return;
+        }
         // The fault handler may make it a jump to the thunk.
         self.align_jump(5);
         let site = self.ops.offset().0;
@@ -519,11 +543,11 @@ impl Em<'_> {
         self.cold.push(Cold::Thunk { label, back, access, exit, site });
     }
 
-    /// The access `s` here, for the routine of [`emit_alu`], which has the multiplier and
-    /// divider run to its cycles: a write of $4203 or $4206 starts an operation, which runs for
-    /// the cycles after it ([`MUL_BUSY`], [`DIV_BUSY`]), if they are free.
+    /// The access `s` here, for the multiplier's and divider's routine, which has them run to
+    /// its cycles: a write of $4203 or $4206 starts an operation, which runs for the cycles
+    /// after it ([`MUL_BUSY`], [`DIV_BUSY`]), if they are free.
     fn alu_access(&mut self, s: AluSite) -> u32 {
-        let at = self.alu_at() | if s.write { ALU_WRITE } else { 0 } | if s.wide { ALU_WIDE } else { 0 };
+        let at = self.alu_at() | if s.write { CALL_WRITE } else { 0 } | if s.wide { CALL_WIDE } else { 0 };
         let last = self.cycles + u32::from(s.wide);
         for k in 0..if s.write { 1 + u32::from(s.wide) } else { 0 } {
             let busy = match s.addr + k {
@@ -796,8 +820,9 @@ impl Em<'_> {
         self.most = 0;
         self.exit = None;
         self.insn_alu = self.alu_lags().then(|| self.alu_at() | ALU_SYNC);
-        if let Processor::Cpu { .. } = self.env.processor {
+        if let Processor::Cpu { obc1, .. } = self.env.processor {
             self.alu_site = alu_site(insn, self.m8, self.x8);
+            self.obc1_site = obc1.is_some() && obc1_site(insn);
         }
         // Leave the instruction to the interpreter if it might not end before the next event:
         // if the clock after the most master cycles it may take is not below it, unless the
@@ -1510,6 +1535,16 @@ impl Em<'_> {
                     self.align_jump(5);
                     asm!(self.ops ; jmp =>back);
                 }
+                Cold::Obc1 { label, back, exit, how } => {
+                    let Processor::Cpu { obc1: Some(obc1), .. } = self.env.processor else {
+                        unreachable!("only the S-CPU's code on the OBC1's board has them")
+                    };
+                    asm!(self.ops ; =>label);
+                    self.call_routine(obc1, how);
+                    self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
+                    self.align_jump(5);
+                    asm!(self.ops ; jmp =>back);
+                }
                 Cold::Exit { label, pc, alu } => {
                     asm!(self.ops ; =>label);
                     if let Some(at) = alu {
@@ -1583,13 +1618,11 @@ fn is_jump(kind: Kind) -> bool {
     matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
 }
 
-/// The access of `insn`, with the widths `m8` and `x8`, that reaches the multiplier's and
-/// divider's registers if the bank of its address is a system bank: a read of $4214-$4217 or
-/// a write of $4202-$4206, of an instruction that only reads or writes its operand, at an
-/// absolute or long address.
-fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
+/// The access of `insn`, with the widths `m8` and `x8`, of an instruction that only reads or
+/// writes its operand: the operand's mode, whether it writes, and its bytes.
+fn operand_access(insn: &Insn, m8: bool, x8: bool) -> Option<(Mode, bool, u32)> {
     let (wa, wx) = (2 - u32::from(m8), 2 - u32::from(x8));
-    let (mode, write, w) = match insn.kind {
+    Some(match insn.kind {
         Kind::Alu(Alu::Sta, Operand::Mem(m)) | Kind::Stz(m) => (m, true, wa),
         Kind::Stx(m) | Kind::Sty(m) => (m, true, wx),
         Kind::Alu(_, Operand::Mem(m)) | Kind::Bit(Operand::Mem(m)) => (m, false, wa),
@@ -1598,7 +1631,15 @@ fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
         | Kind::Cpx(Operand::Mem(m))
         | Kind::Cpy(Operand::Mem(m)) => (m, false, wx),
         _ => return None,
-    };
+    })
+}
+
+/// The access of `insn`, with the widths `m8` and `x8`, that reaches the multiplier's and
+/// divider's registers if the bank of its address is a system bank: a read of $4214-$4217 or
+/// a write of $4202-$4206, of an instruction that only reads or writes its operand, at an
+/// absolute or long address.
+fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
+    let (mode, write, w) = operand_access(insn, m8, x8)?;
     let addr = match mode {
         Mode::Abs => insn.operand(),
         Mode::Long if insn.operand() & 0x40_0000 == 0 => insn.operand() & 0xFFFF,
@@ -1606,6 +1647,21 @@ fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
     };
     let registers = if write { 0x4202..=0x4206 } else { 0x4214..=0x4217 };
     (registers.contains(&addr) && registers.contains(&(addr + w - 1))).then_some(AluSite { write, wide: w == 2, addr })
+}
+
+/// Whether the access of `insn` may reach the OBC1's ports, on its board, whose page compiled
+/// code does not reach with a plain load or store, as it is not all memory
+/// ([`oksfc_core::obc1`]): that of an instruction that only reads or writes its operand, at an
+/// absolute address in the page, $7000-$7FFF, or at a long one there in a system bank. Its
+/// routine ([`emit_call`]) makes accesses to memory too, which an absolute address reaches in
+/// other banks.
+fn obc1_site(insn: &Insn) -> bool {
+    let in_page = |addr: u32| (0x7000..0x8000).contains(&(addr & 0xFFFF));
+    match operand_access(insn, true, true) {
+        Some((Mode::Abs, ..)) => in_page(insn.operand()),
+        Some((Mode::Long, ..)) => insn.operand() & 0x40_0000 == 0 && in_page(insn.operand()),
+        _ => false,
+    }
 }
 
 /// Whether the cycles of `insn`, with index registers of 8 bits if `x8`, are not known before
@@ -1725,14 +1781,16 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
     (ops.finalize().expect("global routines assemble"), enter, exit)
 }
 
-/// Emit at host address `base` the routine that the S-CPU's code calls to have the multiplier
-/// and divider run to a cycle of its block, and then to read or write their registers there,
-/// with the address in ecx, the value to write in eax and what to do in edx ([`ALU_SYNC`]):
-/// `helper(ctx, addr, value, at) -> eax`, the value read or written, [`ALU_DECLINE`], or for
-/// [`ALU_SYNC`] whether they are still busy. It keeps the registers but rax and rdx, which
-/// hold no guest state, and the address for the access's cycles after it. Block code runs
-/// with rsp 16-byte aligned, which the call here and the seven pushes keep for the helper.
-pub fn emit_alu(base: usize, helper: usize) -> Vec<u8> {
+/// Emit at host address `base` a routine that the S-CPU's code calls for an access that
+/// `helper` makes, with the address in ecx, the value to write in eax and what to do in edx
+/// ([`CALL_WRITE`], [`CALL_WIDE`]): `helper(ctx, addr, value, how) -> eax`, the value read or
+/// written or [`CALL_DECLINE`]. The multiplier's and divider's (`alu_access` in
+/// [`crate::x64`]) has them run to a cycle of the block first, and with [`ALU_SYNC`] only
+/// that, returning whether they are still busy; the OBC1's (`obc1_access`) reaches the page
+/// of its ports. It keeps the registers but rax and rdx, which hold no guest state, and the
+/// address for the access's cycles after it. Block code runs with rsp 16-byte aligned, which
+/// the call here and the seven pushes keep for the helper.
+pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
     let mut ops = Asm::new(base);
     asm!(ops
         ; push rsi
@@ -1863,19 +1921,28 @@ mod tests {
             (0x80_82C0, true, true, false, &[0x60]), // RTS
             (0x80_82D0, true, true, false, &[0x6B]), // RTL
             (0x80_82E0, true, true, false, &[0xC2, 0x30, 0xEA]), // REP #$30, NOP
+            // STA $7FF0, LDA $807FF3 of 16 bits (the OBC1's ports, on its board), BNE back.
+            (0x80_82F0, false, true, false, &[0x8D, 0xF0, 0x7F, 0xAF, 0xF3, 0x7F, 0x80, 0xD0, 0xF7]),
             // In WRAM: INC A, LDA $10, BRA back (the bytes compared first).
             (0x7E_2000, true, true, true, &[0x1A, 0xA5, 0x10, 0x80, 0xFB]),
         ];
-        let cpu = Env {
-            processor: Processor::Cpu { attrs: 0x1000, speeds: 0x2000, pass: 0x3F00_1000, alu: 0x3F00_2000 },
+        let cpu = |obc1| Env {
+            processor: Processor::Cpu { attrs: 0x1000, speeds: 0x2000, pass: 0x3F00_1000, alu: 0x3F00_2000, obc1 },
             exit: EXIT,
         };
+        // On the OBC1's board too.
+        let (cpu, obc1) = (cpu(None), cpu(Some(0x3F00_3000)));
         let sa1 = Env { processor: Processor::Sa1, exit: EXIT };
         for &(pc, m8, x8, ram, code) in programs {
             for memsel in [false, true] {
                 let key = BlockKey { pc, m8, x8, memsel };
                 let byte = |a: u32| code.get(a.wrapping_sub(pc) as usize).map(|&value| CodeByte { value, ram });
-                for (env, block) in [(&cpu, decode_block(key, byte)), (&sa1, decode_sa1_block(key, byte))] {
+                let blocks = [
+                    (&cpu, decode_block(key, byte)),
+                    (&obc1, decode_block(key, byte)),
+                    (&sa1, decode_sa1_block(key, byte)),
+                ];
+                for (env, block) in blocks {
                     assert!(!block.insns.is_empty(), "${pc:06X} compiles");
                     for misalign in 0..32 {
                         let base = 0x4000_0000 + misalign;
@@ -1896,7 +1963,7 @@ mod tests {
         }
         for misalign in 0..32 {
             let base = 0x4000_0000 + misalign;
-            let routines = [emit_globals(base).0, emit_alu(base, 0x5000_0000), emit_pass(base, EXIT, 0x5000_0000)];
+            let routines = [emit_globals(base).0, emit_call(base, 0x5000_0000), emit_pass(base, EXIT, 0x5000_0000)];
             for (i, code) in routines.iter().enumerate() {
                 let split = split_jumps(base as u64, code, |target| target == EXIT as u64);
                 assert!(split.is_empty(), "routine {i} at +{misalign}: {split:?}");

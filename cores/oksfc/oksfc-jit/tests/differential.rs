@@ -8,6 +8,7 @@ use oksfc_core::Snes;
 use oksfc_core::cart::{Cartridge, DspChip};
 use oksfc_core::upd77c25::Firmware;
 use oksfc_core::upd77c25::asm::{alu, brch, dst, jp, mov, op, p, src};
+use oksfc_core::watch::BusWatch;
 use oksfc_jit::{Jit, JitConfig, lockstep};
 
 /// xorshift64*.
@@ -2012,7 +2013,9 @@ fn reads_of_the_s_rtc_go_on_alike() {
 }
 
 /// A 2 MiB LoROM cartridge with the OBC1 whose program writes the 128 sprites' entries through
-/// its ports over and over, in each table in turn, reading two bytes of each back into WRAM.
+/// its ports over and over, a byte or two at a time, in each table in turn, reading bytes of
+/// each back into WRAM; and counts its passes in two at the same address of WRAM, bank $7E as
+/// its data bank.
 fn obc1_program() -> Cartridge {
     let mut rom = vec![0u8; 0x20_0000];
     let code: &[u8] = &[
@@ -2029,9 +2032,17 @@ fn obc1_program() -> Cartridge {
         0x8D, 0xF4, 0x7F, // STA $7FF4
         0xAD, 0xF4, 0x7F, 0x9D, 0x00, 0x02, // LDA $7FF4 / STA $0200,X
         0xAD, 0xF1, 0x7F, 0x9D, 0x00, 0x03, // LDA $7FF1 / STA $0300,X
-        0xE8, 0x10, 0xDE, // INX / BPL loop
+        // Of 16 bits: entry byte 3 and the high table's bits, then bytes 2 and 3.
+        0xC2, 0x20, 0x8A, 0xEB, 0x09, 0x03, 0x00, // REP #$20 / TXA / XBA / ORA #$0003
+        0x8D, 0xF3, 0x7F, // STA $7FF3
+        0xAF, 0xF2, 0x7F, 0x80, 0xE2, 0x20, // LDA $807FF2 / SEP #$20
+        0x9D, 0x00, 0x05, 0xEB, 0x9D, 0x00, 0x06, // STA $0500,X / XBA / STA $0600,X
+        0xE8, 0x10, 0xC7, // INX / BPL loop
         0xEE, 0xF5, 0x7F, // INC $7FF5
-        0x80, 0xD7, // BRA start
+        0x8B, 0xA9, 0x7E, 0x48, 0xAB, // PHB / LDA #$7E / PHA / PLB
+        0xAD, 0xF5, 0x7F, 0x1A, 0x1A, 0x8D, 0xF5, 0x7F, // LDA $7FF5 / INC A / INC A / STA $7FF5
+        0xAB, // PLB
+        0x80, 0xB2, // BRA start
     ];
     rom[..code.len()].copy_from_slice(code);
     let h = 0x7FC0;
@@ -2062,18 +2073,39 @@ fn programs_that_reach_the_obc1_s_ports_run_alike() {
     }
     let ys: Vec<u8> = (0x300..0x380).map(|a| jitted.bus.peek(a)).collect();
     assert_eq!(ys, (0..128).map(|i| (i * 2) as u8).collect::<Vec<_>>(), "Y read back from the ports");
+    let bytes_2: Vec<u8> = (0x500..0x580).map(|a| jitted.bus.peek(a)).collect();
+    assert_eq!(bytes_2, (0..128).map(|i| !(i * 2) as u8).collect::<Vec<_>>(), "byte 2, read with byte 3");
+    assert!((0x600..0x680).all(|a| jitted.bus.peek(a) == 3), "byte 3");
     // Sprite 127's entry in both tables.
     for table in [0x7C00, 0x7800] {
         let entry: Vec<u8> = (0..4).map(|i| jitted.bus.peek(table + 127 * 4 + i)).collect();
-        assert_eq!(entry[..3], [127, 254, 1], "at ${table:04X}");
-        assert_eq!(jitted.bus.peek(table + 0x200 + 31) >> 6, 1, "its high bits");
+        assert_eq!(entry, [127, 254, 1, 3], "at ${table:04X}");
+        assert_eq!(jitted.bus.peek(table + 0x200 + 31) >> 6, 3, "its high bits");
     }
+    let passes = jitted.bus.peek(0x7FF5);
+    assert!(passes > 4, "{passes} passes");
+    let counted = jitted.bus.peek(0x7E_7FF5).wrapping_sub(oksfc_core::arena::WRAM_POWER_ON);
+    assert_eq!(counted, passes.wrapping_mul(2), "passes counted in WRAM");
+    // Of the ports' accesses, the compiled code made all but INC's.
+    let s = jit.stats();
+    assert!(s.interpreted < u64::from(passes) * 4, "{passes} passes: {s:?}");
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
         }
     }
+    // A watch of a port sees its accesses, at the moments they are made.
+    for snes in [&mut interp, &mut jitted] {
+        let mut watch = BusWatch::default();
+        watch.add(0x7FF2, 0x7FF2, true, true);
+        snes.bus.set_watch(Some(watch)).unwrap();
+    }
+    interp.run_frame();
+    jit.run_frame(&mut jitted);
+    let hit = |snes: &Snes| snes.bus.watch.as_ref().and_then(|w| w.hit);
+    assert!(hit(&interp).is_some());
+    assert_eq!(hit(&interp), hit(&jitted));
 }
 
 /// A program that has the controllers read automatically and waits for $213F's latch flag,
