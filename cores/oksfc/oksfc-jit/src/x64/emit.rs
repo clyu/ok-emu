@@ -170,7 +170,7 @@ enum Cold {
     Alu { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, width: u32, alu: u32 },
     Obc1 { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, how: u32 },
     Exit { label: DynamicLabel, pc: u32, alu: Option<u32> },
-    Budget { label: DynamicLabel, back: DynamicLabel, pc: u32, alu: Option<u32> },
+    Budget { label: DynamicLabel, back: DynamicLabel, pc: u32, widths: u32, alu: Option<u32> },
     Modified { label: DynamicLabel, pc: u32 },
 }
 
@@ -830,7 +830,8 @@ impl Em<'_> {
         // instruction's code is emitted, which then patches it in: the lea is
         // `lea rax, [r13 + disp32]`.
         let (budget, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
-        self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc, alu: self.insn_alu });
+        let widths = u32::from(self.m8) | u32::from(self.x8) << 1;
+        self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc, widths, alu: self.insn_alu });
         self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
         let most_at = AssemblyOffset(self.ops.offset().0 - 4);
         self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + off::DEADLINE]), |ops| asm!(ops ; jae =>budget));
@@ -1557,7 +1558,7 @@ impl Em<'_> {
                     );
                     self.jump_exit();
                 }
-                Cold::Budget { label, back, pc, alu } => {
+                Cold::Budget { label, back, pc, widths, alu } => {
                     asm!(self.ops ; =>label);
                     if let Processor::Cpu { pass, .. } = self.env.processor {
                         if let Some(at) = alu {
@@ -1568,7 +1569,7 @@ impl Em<'_> {
                             asm!(self.ops ; add rsp, 8 ; pop rax);
                         }
                         // It returns only if the instruction may run.
-                        asm!(self.ops ; mov ecx, pc as i32);
+                        asm!(self.ops ; mov ecx, (pc | widths << 24) as i32);
                         self.align_jump(5);
                         let at = self.ops.offset().0;
                         let rel = pass as i64 - (self.base + at + 5) as i64;
@@ -1823,18 +1824,19 @@ pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
 }
 
 /// Emit at host address `base` the routine that the S-CPU's code calls at an instruction that
-/// may reach the deadline, with the instruction's address in ecx and the clock after the most
-/// master cycles it may take in rax (its check's). It returns if the instruction may run, or
-/// else leaves it to the interpreter through the exit routine at `exit`. Before the deadline,
-/// the instruction may run if it ends, with a refresh's stop, before the first event that it
-/// may not run through, as the context has it ([`crate::ctx::JitCtx::clear`]): an
-/// instruction that comes near an event goes on so, until one meets it. Otherwise it calls
-/// `helper(ctx, clock, most) -> go` ([`oksfc_core::bus::SysBus::pass_events`]), which has
-/// the events due happen and puts the clock, the deadline and that first event that they
-/// leave in the context. The helper may change the registers that the System V ABI leaves to
-/// the callee, of which the guest state has S, N, Z, C and V; at an instruction's start, the
-/// scratch registers hold nothing. Block code runs with rsp 16-byte aligned, which the call
-/// here and the five pushes keep for the helper.
+/// may reach the deadline, with the instruction's address in ecx, M and X in its bits 24 and
+/// 25, and the clock after the most master cycles it may take in rax (its check's). It returns
+/// if the instruction may run, or else leaves it to the interpreter through the exit routine
+/// at `exit`. Before the deadline, the instruction may run if it ends, with a refresh's stop,
+/// before the first event that it may not run through, as the context has it
+/// ([`crate::ctx::JitCtx::clear`]): an instruction that comes near an event goes on so, until
+/// one meets it. Otherwise it calls `helper(ctx, clock, most, insn) -> go`, with `insn` as in
+/// ecx ([`oksfc_core::bus::SysBus::pass_events`]), which has the events due happen and puts
+/// the clock, the deadline and that first event that they leave in the context. The helper may
+/// change the registers that the System V ABI leaves to the callee, of which the guest state
+/// has S, N, Z, C and V; at an instruction's start, the scratch registers hold nothing. Block
+/// code runs with rsp 16-byte aligned, which the call here and the five pushes keep for the
+/// helper.
 pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
     let mut ops = Asm::new(base);
     let jae = |ops: &mut Asm| asm!(ops ; jae >helper);
@@ -1873,6 +1875,7 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
         ; stop:
         // The instruction's return address.
         ; add rsp, 8
+        ; and ecx, 0xFF_FFFF
         ; mov DWORD [r14 + off::EXIT_PC], ecx
         ; mov eax, ExitReason::Budget as i32
     );

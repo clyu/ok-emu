@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::apu::Apu;
-use crate::arena::{Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
+use crate::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, sdd1_bank_register};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
@@ -57,6 +57,11 @@ pub const DMA_CHANNEL: u64 = 8;
 /// Master cycles that HDMA takes more in the middle of general DMA than when it stops the
 /// processor.
 pub const HDMA_IN_DMA: u64 = 8;
+/// The most bytes that the HDMA of a line reads of a channel's table: a direct transfer's 4 and
+/// the next line count.
+const HDMA_TABLE_BYTES: u16 = 5;
+/// The most that it reads of a channel's indirect data.
+const HDMA_DATA_BYTES: u16 = 4;
 /// DMA's clock ticks every 8 master cycles, at those (counted from power-on) that leave this
 /// remainder: DMA and HDMA start at a tick.
 pub const DMA_CLOCK_PHASE: u64 = 6;
@@ -306,7 +311,36 @@ pub struct SysBus {
     /// channels are enabled ($420C), as DMA and HDMA run, which end HDMA channels and may write
     /// $2133, and as overscan is set or cleared ($2133).
     pass_until: Option<u64>,
+    /// Where [`SysBus::pass_until`] is the HDMA of a line, the master cycle before which an
+    /// instruction must end, the time that the HDMA takes aside, for compiled code to run it
+    /// though the HDMA comes in it ([`SysBus::pass_hdma`]); else 0.
+    hdma_limit: u64,
+    hdma_reach: HdmaReach,
 }
+
+/// What the HDMA of a line reaches. Once found, it holds for the lines that follow, until the
+/// channels or their registers change, a channel comes to read another page, or a page goes the
+/// slow way or no longer ([`SysBus::forget_hdma_reach`]): it takes longer to find than the
+/// HDMA of a line to run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HdmaReach {
+    /// The channels that do HDMA; 0 if what they reach is to be found.
+    channels: u8,
+    /// The most master cycles by which it puts off the end of the instruction that it comes in,
+    /// with a refresh's stop; `u64::MAX` if it does more than write registers that compiled
+    /// code does not see ([`Channel::quiet`]) with what plain loads read.
+    most: u64,
+    /// The writes that may change what it reads: [`WRITES`], [`WRITES_LOW`].
+    written_by: u64,
+}
+
+/// What an instruction writes ([`SysBus::pass_hdma`]): memory at any address,
+pub const WRITES: u64 = 1 << 63;
+/// or in bank 0, which shows no more of WRAM than its first 8 KiB.
+pub const WRITES_LOW: u64 = 1 << 62;
+
+/// A cycle of [`SysBus::replay`] accesses memory.
+pub const ACCESS: u64 = 8;
 
 impl SysBus {
     pub fn new(cart: &Cartridge, region: VideoRegion) -> std::io::Result<Self> {
@@ -394,6 +428,8 @@ impl SysBus {
             joy_end: u64::MAX,
             next_event: 0,
             pass_until: None,
+            hdma_limit: 0,
+            hdma_reach: HdmaReach::default(),
         };
         bus.io.reset();
         bus.update_next_event();
@@ -453,6 +489,8 @@ impl SysBus {
             frame_done: _,
             next_event: _,
             pass_until: _,
+            hdma_limit: _,
+            hdma_reach: _,
             clock,
             v,
             line_start,
@@ -565,6 +603,7 @@ impl SysBus {
         ] = events;
         self.frame_done = false;
         self.update_next_event();
+        self.forget_hdma_reach();
     }
 
     /// The reset button: the S-CPU's registers go back to their state at power-on.
@@ -789,8 +828,9 @@ impl SysBus {
         }
         self.update_next_event();
         // The refresh and the line drawn in a horizontal blanking without HDMA, before the
-        // first event that compiled code may not run through, leave it as it was.
-        if until.is_some_and(|until| self.clock < until) && self.line_start == line {
+        // first event that compiled code may not run through, leave it as it was; and so does
+        // the HDMA of a line until it runs, that event itself.
+        if until.is_some_and(|until| self.clock < until || self.hdma_line_due) && self.line_start == line {
             self.pass_until = until;
         }
     }
@@ -1361,9 +1401,10 @@ impl SysBus {
     /// that [`SysBus::events_pass`] has a polling loop go past, but the SA-1's periodic event,
     /// which has the SA-1 catch up or moves on from the clock as it comes: the refresh, the
     /// line drawn in a horizontal blanking without HDMA, and the start of a line with nothing
-    /// else in it. Which these are changes only as events happen and registers are written,
-    /// which compiled code leaves to the interpreter; the events of a line that starts come
-    /// later than an instruction and the refresh's stop reach.
+    /// else in it. It may still run most of the instructions that the HDMA of a line comes in
+    /// ([`SysBus::pass_hdma`]). Which these events are changes only as events happen and
+    /// registers are written, which compiled code leaves to the interpreter; the events of a
+    /// line that starts come later than an instruction and the refresh's stop reach.
     pub fn pass_until(&mut self) -> u64 {
         if let Some(until) = self.pass_until {
             return until;
@@ -1383,16 +1424,110 @@ impl SysBus {
         .into_iter()
         .min()
         .unwrap_or(u64::MAX);
-        // The line's HDMA and its end, if they come first.
-        if self.hblank < until && self.hdma_active() != 0 {
-            until = self.hblank;
-        }
+        // The line's end and its HDMA, if they come first.
         let end = self.line_start + self.line_cycles;
         if end < until && !self.plain_line_next() {
             until = end;
         }
+        self.hdma_limit = 0;
+        if self.hblank < until {
+            let active = self.hdma_active();
+            if active != 0 {
+                if self.hdma_reach.channels != active {
+                    self.hdma_reach = self.find_hdma_reach(active);
+                }
+                debug_assert_eq!(self.hdma_reach, self.find_hdma_reach(active), "kept from an earlier line");
+                self.hdma_limit = until.saturating_sub(self.hdma_reach.most);
+                until = self.hblank;
+            }
+        }
         self.pass_until = Some(until);
         until
+    }
+
+    /// For the S-CPU's compiled code at an instruction of at most `most` master cycles that
+    /// [`SysBus::pass_events`] has it stop before: if nothing but the HDMA of a line keeps it
+    /// from running it, the writes ([`WRITES`], [`WRITES_LOW`]) that the instruction may not do
+    /// for it to run it all the same. The HDMA stops the processor between two of its cycles
+    /// and does nothing that the instruction sees; what it reads is as it was before the
+    /// instruction. So compiled code may run the instruction whole and have its cycles pass on
+    /// the bus afterwards ([`SysBus::replay`]), and the HDMA with them.
+    pub fn pass_hdma(&self, most: u64) -> Option<u64> {
+        let end = self.clock + most;
+        (end < self.hdma_limit).then(|| {
+            // It starts with the second cycle after the one it comes due in at the earliest.
+            let after = !self.edge_due && end < self.hblank.saturating_add(2 * FAST);
+            if after { 0 } else { self.hdma_reach.written_by }
+        })
+    }
+
+    /// The HDMA of a line that waits at the start of an instruction ([`SysBus::dma_due`]) runs,
+    /// if nothing else comes in the instruction, which takes at most `most` master cycles:
+    /// whether it did. It waits for the first cycle, or for the second, which is a fetch as the
+    /// first is, of `speed` master cycles, if the instruction is `long`: more than its opcode.
+    /// Then it runs before both, which leaves all as the instruction, whatever runs it, would
+    /// have it, but for the clock, which goes back by the first cycle.
+    pub fn hdma_before(&mut self, most: u64, speed: u64, long: bool) -> bool {
+        if self.hdma_wait && !long || self.pass_hdma(most).is_none() {
+            return false;
+        }
+        let first = if std::mem::take(&mut self.hdma_wait) { speed } else { 0 };
+        self.tick(first);
+        self.edge(speed);
+        self.clock -= first;
+        true
+    }
+
+    /// The cycles of an instruction that compiled code ran whole from master cycle `start` on
+    /// ([`SysBus::pass_hdma`]) pass, with the events and the HDMA that come in them: 4 bits of
+    /// `cycles` each, the first the lowest, of half its master cycles and [`ACCESS`].
+    pub fn replay(&mut self, start: u64, mut cycles: u64) {
+        self.clock = start;
+        // The open bus after the instruction's last access, unless HDMA comes after it.
+        let mdr = self.mdr;
+        while cycles != 0 {
+            let speed = 2 * (cycles & 7);
+            if self.edge_due {
+                self.edge(speed);
+            }
+            self.tick(speed);
+            if cycles & ACCESS != 0 {
+                self.mdr = mdr;
+            }
+            cycles >>= 4;
+        }
+    }
+
+    /// [`HdmaReach`] with the channels `active` as they are.
+    #[cold]
+    fn find_hdma_reach(&self, active: u8) -> HdmaReach {
+        // From DMA's clock back to the processor's, at the most, and the refresh.
+        let most = HDMA_OVERHEAD + 2 * DMA_BYTE + REFRESH_CYCLES;
+        let mut reach = HdmaReach { channels: active, most, written_by: 0 };
+        for c in (0..8).filter(|ch| active & 1 << ch != 0).map(|ch| &self.dma[ch]) {
+            let table = Some((c.a_bank, c.table, HDMA_TABLE_BYTES));
+            let data = c.indirect().then_some((c.indirect_bank, c.count, HDMA_DATA_BYTES));
+            for (bank, from, bytes) in [table, data].into_iter().flatten() {
+                let to = from.wrapping_add(bytes - 1);
+                let [a, b] = [from, to].map(|o| self.arena.attr(u32::from(bank) << 16 | u32::from(o)));
+                if a & b & ATTR_READ == 0 || !c.quiet() {
+                    return HdmaReach { most: u64::MAX, ..reach };
+                }
+                if (a | b) & ATTR_WRITE != 0 {
+                    let high = matches!(bank, 0x7E | 0x7F) && from.min(to) >= 0x2000;
+                    reach.written_by |= if high { WRITES } else { WRITES | WRITES_LOW };
+                }
+            }
+            let bytes = c.pattern().len() as u64 + if c.indirect() { 2 } else { 0 };
+            reach.most += DMA_CHANNEL + bytes * DMA_BYTE;
+        }
+        reach
+    }
+
+    /// Find [`HdmaReach`] anew, and [`SysBus::pass_until`] with it.
+    fn forget_hdma_reach(&mut self) {
+        self.pass_until = None;
+        self.hdma_reach.channels = 0;
     }
 
     /// [`SysBus::pass_until`] if it is known, else 0.
@@ -1531,10 +1666,9 @@ impl SysBus {
         // the line count and the indirect address.
         !(0..8).filter(|ch| active & 1 << ch != 0).any(|ch| {
             let c = &self.dma[ch];
-            c.b_to_a()
-                || c.pattern().iter().any(|&o| matches!(c.b_addr.wrapping_add(o), 0x33 | 0x80..=0x83))
-                || reach(c.a_bank, c.table, 5)
-                || c.indirect() && reach(c.indirect_bank, c.count, 4)
+            !c.quiet()
+                || reach(c.a_bank, c.table, HDMA_TABLE_BYTES)
+                || c.indirect() && reach(c.indirect_bank, c.count, HDMA_DATA_BYTES)
         })
     }
 
@@ -1629,6 +1763,7 @@ impl SysBus {
     /// Watch the accesses that `watch` names, or none. The pages of its ranges go the slow
     /// way, and every other page that shows the same memory (WRAM's in the system banks).
     pub fn set_watch(&mut self, watch: Option<BusWatch>) -> std::io::Result<()> {
+        self.forget_hdma_reach();
         for page in std::mem::take(&mut self.watch_pages) {
             self.arena.set_slow(page, false)?;
         }
@@ -1752,9 +1887,15 @@ impl SysBus {
                 }
                 0x420C => {
                     self.hdma_enable = value;
-                    self.pass_until = None;
+                    self.forget_hdma_reach();
                 }
-                0x4300..=0x437F => self.dma[(a as usize >> 4) & 7].write(a as u8, value),
+                0x4300..=0x437F => {
+                    let ch = (a as usize >> 4) & 7;
+                    self.dma[ch].write(a as u8, value);
+                    if self.hdma_enable & 1 << ch != 0 {
+                        self.forget_hdma_reach();
+                    }
+                }
                 0x4016 => {
                     let strobe = value & 1 != 0;
                     if self.io.strobe && !strobe {
@@ -2264,8 +2405,6 @@ impl SysBus {
     /// processor.
     #[cold]
     fn edge(&mut self, speed: u64) {
-        // HDMA's channels end as it runs, and DMA and HDMA may write $2133.
-        self.pass_until = None;
         let waits = std::mem::take(&mut self.dma_wait);
         let dma = self.dma_pending != 0 && !waits;
         let holds = std::mem::take(&mut self.hdma_wait) && !dma;
@@ -2273,10 +2412,14 @@ impl SysBus {
         if holds || (!self.hdma_init_due && !self.hdma_line_due && !dma) {
             return;
         }
+        // HDMA's channels end as it runs, and DMA and HDMA may write $2133.
+        self.pass_until = None;
         let start = self.clock;
         self.tick(to_dma_clock(self.clock));
         self.run_hdma();
         if dma {
+            // It counts in the register of a channel's indirect address.
+            self.hdma_reach.channels = 0;
             self.tick(DMA_OVERHEAD);
             for ch in 0..8 {
                 if self.dma_pending & 1 << ch != 0 {
@@ -2545,6 +2688,7 @@ impl SysBus {
             return;
         }
         self.tick(HDMA_OVERHEAD);
+        self.hdma_reach.channels = 0;
         let last = Self::hdma_last(self.hdma_enable);
         for ch in 0..8 {
             if self.hdma_enable & 1 << ch == 0 {
@@ -2572,6 +2716,7 @@ impl SysBus {
         let (start, stalled, last) = (self.clock, self.stalled, Self::hdma_last(active));
         self.tick(HDMA_OVERHEAD);
         let channels = move || (0..8).filter(move |ch| active & 1 << ch != 0);
+        let before = self.dma;
         for ch in channels() {
             self.dma_pending &= !(1 << ch);
             let c = self.dma[ch];
@@ -2601,6 +2746,16 @@ impl SysBus {
             c.do_transfer = c.line_counter & 0x80 != 0;
             if c.line_counter & 0x7F == 0 {
                 self.hdma_load(ch, ch == last);
+            }
+            // From the first byte that it read of its table and its data to the last that it
+            // may read of them in the next line: in one page, or [`HdmaReach`] may change.
+            let (old, new) = (&before[ch], &self.dma[ch]);
+            let mut moved = old.table ^ new.table.wrapping_add(HDMA_TABLE_BYTES - 1);
+            if new.indirect() {
+                moved |= old.count ^ new.count.wrapping_add(HDMA_DATA_BYTES - 1);
+            }
+            if usize::from(moved) >= PAGE_SIZE {
+                self.hdma_reach.channels = 0;
             }
         }
         // The refresh, if it came in between, stopped it too.
@@ -3929,6 +4084,81 @@ mod tests {
             assert!(!b.hdma_line_due && b.clock - before > FAST, "the HDMA stops the second");
         }
         assert_eq!((bus.clock, bus.wram_port), (other.clock, other.wram_port));
+    }
+
+    /// What the HDMA of a line reaches, kept from line to line, is found anew when it changes:
+    /// whether compiled code may run an instruction that it comes in, and the writes that this
+    /// may not do.
+    #[test]
+    fn what_hdma_reaches_is_found_anew_when_it_changes() {
+        // An instruction of 40 master cycles that starts as the HDMA of a line is about to come.
+        let through = |bus: &mut SysBus| {
+            idle_until(bus, |b| (HDMA_AT - 2 * FAST..HDMA_AT).contains(&b.hcycle()));
+            assert!(!bus.pass_events(40));
+            let found = bus.pass_hdma(40);
+            idle_until(bus, |b| b.hcycle() < HDMA_AT / 2);
+            found
+        };
+        let set = |bus: &mut SysBus, regs: &[(u32, u8)]| regs.iter().for_each(|&(reg, v)| bus.write(reg, v));
+        let any = WRITES | WRITES_LOW;
+        type Change<'a> = (&'a str, &'a dyn Fn(&mut SysBus), Option<u64>);
+        let changes: [Change; 8] = [
+            ("nothing", &|_| {}, Some(WRITES)),
+            ("the table, in low WRAM", &|b| set(b, &[(0x4309, 0x10)]), Some(any)),
+            ("the port, WRAM's", &|b| set(b, &[(0x4301, 0x80)]), None),
+            ("the table, in the registers", &|b| set(b, &[(0x4304, 0x00)]), None),
+            ("the same with HDMA off", &|b| set(b, &[(0x420C, 0), (0x4304, 0x00), (0x420C, 1)]), None),
+            (
+                "a watch of the table",
+                &|b| {
+                    let mut watch = BusWatch::default();
+                    watch.add(0x7E_4000, 0x7E_40FF, true, false);
+                    b.set_watch(Some(watch)).unwrap();
+                },
+                None,
+            ),
+            (
+                "a state",
+                &|b| {
+                    let mut state = b.state();
+                    state.dma[0].a_bank = 0x00;
+                    b.restore(state);
+                },
+                None,
+            ),
+            (
+                // Until the HDMA of the line takes the channel: its address goes down to WRAM.
+                "general DMA of a channel with indirect HDMA",
+                &|b| {
+                    set(b, &[(0x4300, 0x40), (0x4305, 0x08), (0x4306, 0x20), (0x4307, 0x00)]);
+                    assert_eq!(through(b), None, "data in the registers");
+                    set(b, &[(0x420B, 1)]);
+                },
+                Some(any),
+            ),
+        ];
+        // Channel 0 writes a byte to COLDATA in each line, from a table in WRAM of $FF.
+        let running = || {
+            let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+            bus.arena.region_mut(Region::Wram)[..0x5000].fill(0xFF);
+            set(&mut bus, &[(0x4300, 0x00), (0x4301, 0x32), (0x4302, 0x00), (0x4303, 0x40), (0x4304, 0x7E)]);
+            idle_until(&mut bus, |b| b.v == 225);
+            set(&mut bus, &[(0x420C, 0x01)]);
+            idle_until(&mut bus, |b| b.v == 10);
+            assert_eq!(through(&mut bus), Some(WRITES));
+            bus
+        };
+        for (what, change, expected) in changes {
+            let mut bus = running();
+            change(&mut bus);
+            assert_eq!(through(&mut bus), expected, "{what}");
+        }
+        // A table that runs on from WRAM into the registers.
+        let mut bus = running();
+        set(&mut bus, &[(0x4304, 0x00), (0x4308, 0xF0), (0x4309, 0x1F)]);
+        let lines: Vec<bool> = (0..20).map(|_| through(&mut bus).is_some()).collect();
+        assert_eq!(lines.iter().position(|&found| !found), Some(12), "$1FFC and the 4 bytes after it: {lines:?}");
+        assert!(lines[12..].iter().all(|&found| !found));
     }
 
     /// HDMA that comes in the middle of general DMA takes 8 master cycles more than it does

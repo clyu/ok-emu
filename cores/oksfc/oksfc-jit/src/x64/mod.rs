@@ -2,6 +2,7 @@
 //! interpreter's instructions.
 
 pub mod cx4;
+mod cycles;
 mod emit;
 pub mod gsu;
 pub mod sa1;
@@ -22,6 +23,7 @@ use crate::ctx::{ExitReason, JitCtx};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use cx4::X64Cx4Jit as Cx4Jit;
+use cycles::Cycles;
 use emit::{
     ALU_REGISTERS, ALU_SYNC, CALL_DECLINE, CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call,
     emit_globals, emit_pass,
@@ -866,7 +868,9 @@ impl X64Jit {
         // now, at its end. Due events at the clock it started at, with nothing run (it stopped
         // before them or before its block), are an I/O write's, for the next cycle to make
         // happen.
-        if b.clock != start && b.clock >= b.next_event() {
+        if ctx.through != 0 {
+            finish_through(ctx, b);
+        } else if b.clock != start && b.clock >= b.next_event() {
             let passed = b.pass_events(0);
             debug_assert!(passed, "compiled code ran only through events that it may run through");
             ctx.passed += 1;
@@ -994,8 +998,9 @@ fn alu_run_to(ctx: &mut JitCtx, bus: &mut SysBus, to: u32) {
 
 /// Called by the routine of [`emit_pass`] at an instruction of the S-CPU's compiled code that
 /// may reach the deadline, at master cycle `clock`, which takes at most `most`: whether it may
-/// run it ([`SysBus::pass_events`]). The clock and the deadline that the events it has happen
-/// leave go into the context, and the first event that compiled code may not run through
+/// run it ([`SysBus::pass_events`]), with the HDMA of a line in it if need be
+/// ([`run_through`]). The clock and the deadline that the events it has happen leave go into
+/// the context, and the first event that compiled code may not run through
 /// ([`SysBus::pass_until`]): found here, it lets the instructions that come near the next
 /// event go on without a call, which took games longer than finding it.
 ///
@@ -1003,19 +1008,66 @@ fn alu_run_to(ctx: &mut JitCtx, bus: &mut SysBus, to: u32) {
 ///
 /// `ctx` is the context of the compiled code that calls it, from [`X64Jit::run`], whose bus
 /// it holds.
-unsafe extern "sysv64" fn pass_events(ctx: *mut JitCtx, clock: u64, most: u64) -> u32 {
+unsafe extern "sysv64" fn pass_events(ctx: *mut JitCtx, clock: u64, most: u64, insn: u32) -> u32 {
     // SAFETY: the caller's.
     let ctx = unsafe { &mut *ctx };
     // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
     let bus = unsafe { &mut *(ctx.bus as *mut SysBus) };
     bus.clock = clock;
-    let due = clock >= bus.next_event();
-    let go = bus.pass_events(most);
+    let waits = ctx.through != 0 && hdma_waits(ctx, bus, most, insn);
+    let due = bus.clock >= bus.next_event();
+    let go = !waits && bus.pass_events(most);
     if due && bus.clock < bus.next_event() {
         ctx.passed += 1;
     }
     (ctx.clock, ctx.deadline, ctx.clear) = (bus.clock, bus.next_event(), bus.pass_until());
-    go.into()
+    (go || run_through(ctx, bus, most, insn)).into()
+}
+
+/// After an instruction that ran through the HDMA of a line ([`run_through`]), at the
+/// instruction `insn` ([`emit_pass`]), of at most `most` master cycles: the cycles of the one
+/// before pass, and HDMA that waits for this one runs, if it may before it
+/// ([`SysBus::hdma_before`]). Whether it still waits.
+#[cold]
+#[inline(never)]
+fn hdma_waits(ctx: &mut JitCtx, bus: &mut SysBus, most: u64, insn: u32) -> bool {
+    bus.mdr = ctx.mdr as u8;
+    finish_through(ctx, bus);
+    ctx.mdr = bus.mdr.into();
+    let speed = bus.speed(insn & 0xFF_FFFF);
+    bus.dma_due() && !cycles(bus, insn).is_some_and(|c| bus.hdma_before(most, speed, c.long()))
+}
+
+/// The cycles of the instruction `insn` ([`emit_pass`]).
+fn cycles(bus: &SysBus, insn: u32) -> Option<Cycles> {
+    let op = bus.arena.read(insn & 0xFF_FFFF)?;
+    Some(Cycles::of(op, insn >> 24 & 1 != 0, insn >> 25 & 1 != 0))
+}
+
+/// Whether compiled code may run the instruction `insn` ([`emit_pass`]), of at most `most`
+/// master cycles, at the bus's clock though the HDMA of a line comes in it
+/// ([`SysBus::pass_hdma`]). Its cycles then pass after it ([`finish_through`]): at the next
+/// instruction, which a deadline of 0 has call [`pass_events`], or at the exit.
+#[cold]
+#[inline(never)]
+fn run_through(ctx: &mut JitCtx, bus: &SysBus, most: u64, insn: u32) -> bool {
+    let Some(conflicts) = bus.pass_hdma(most) else { return false };
+    let Some(cycles) = cycles(bus, insn).filter(|c| c.writes() & conflicts == 0) else { return false };
+    (ctx.through, ctx.through_at) = (cycles.fetched(bus.speed(insn & 0xFF_FFFF)), bus.clock);
+    ctx.deadline = 0;
+    true
+}
+
+/// The cycles of the instruction that ran through the HDMA of a line ([`run_through`]), which
+/// ended at the bus's clock, pass on the bus.
+fn finish_through(ctx: &mut JitCtx, bus: &mut SysBus) {
+    let cycles = std::mem::take(&mut ctx.through);
+    let took = bus.clock - ctx.through_at;
+    // None if it left itself to the interpreter.
+    if took != 0 {
+        bus.replay(ctx.through_at, cycles::taken(cycles, took, ctx.d & 0xFF != 0));
+        ctx.passed += 1;
+    }
 }
 
 /// The master cycle up to which a polling loop's reads of `addrs` read the same bytes from

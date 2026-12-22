@@ -26,19 +26,20 @@ pub fn run_frame_compared(reference: &mut Snes, snes: &mut Snes, jit: &mut Jit) 
         reference.bus.frame_done = false;
         let mut before = reference.cpu.clone();
         inner.drive(snes, |snes, run| {
-            match run {
-                None => reference.step(),
-                Some(_) => {
-                    while reference.bus.clock < snes.bus.clock && !reference.bus.frame_done {
-                        reference.step();
-                    }
-                }
+            while reference.bus.clock < snes.bus.clock && !reference.bus.frame_done {
+                reference.step();
+            }
+            // Compiled code may have had the HDMA of a line run before an instruction that it
+            // then left to the interpreter ([`oksfc_core::bus::SysBus::hdma_before`]), which
+            // the reference has run with it: they are alike again once that has run it.
+            let left = matches!(run, Some((_, ExitReason::Interpret)));
+            if left && reference.bus.clock > snes.bus.clock {
+                return Ok(());
             }
             // An instruction that compiled code leaves to the interpreter may have put bytes on
             // the bus before leaving; the interpreter runs it next, whose first access, the
             // fetch of its opcode, puts another there.
-            let open_bus = !matches!(run, Some((_, ExitReason::Interpret)));
-            if let Some(found) = differences(reference, snes, open_bus) {
+            if let Some(found) = differences(reference, snes, !left) {
                 let what = match run {
                     Some((key, reason)) => format!(
                         "after the {} at {:02X}:{:04X} ({}-bit A, {}-bit X and Y):\n  {}",

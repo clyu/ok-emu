@@ -264,8 +264,19 @@ const RAM_BODY_IN_ROM: usize = 0x2000;
 
 /// A LoROM image of the program from seed `seed`, which runs in ROM or in `ram`.
 fn program(seed: u64, ram: bool) -> Cartridge {
+    program_after(seed, ram, &[], 0x00, &[])
+}
+
+/// Where the data of [`program_after`] is, in ROM and in the S-CPU's space.
+const DATA_IN_ROM: usize = 0x3000;
+const DATA: u16 = 0x8000 + DATA_IN_ROM as u16;
+
+/// [`program`] that first runs the code `setup`, which leaves the registers as it finds them
+/// and goes on in bank `bank`, with `data` at [`DATA`].
+fn program_after(seed: u64, ram: bool, setup: &[u8], bank: u8, data: &[u8]) -> Cartridge {
     let mut rng = Rng(seed | 1);
-    let origin = if ram { RAM_ORIGIN } else { 0x8000 + PRELUDE.len() as u32 };
+    let in_rom = u32::from_be_bytes([0, bank, 0x80, 0x00]) + (PRELUDE.len() + setup.len()) as u32;
+    let origin = if ram { RAM_ORIGIN } else { in_rom };
     let mut g = Gen { rng: &mut rng, code: Vec::new(), m8: false, x8: false, origin, ram };
     for _ in 0..120 {
         g.insn();
@@ -276,6 +287,8 @@ fn program(seed: u64, ram: bool) -> Cartridge {
     body.extend_from_slice(&[0xC2, 0x30, 0x4C, origin as u8, (origin >> 8) as u8]);
     assert!(body.len() < 0x1000, "{} bytes", body.len());
     let mut code = PRELUDE.to_vec();
+    code.extend_from_slice(setup);
+    assert!(code.len() + if ram { 0 } else { body.len() } < 0x1000, "the subroutines' place");
     if ram {
         // MVN copies the body to WRAM, and INY; RTS to $7E:9000 for JSR $9000 there; MVN
         // leaves DB the destination's bank.
@@ -290,6 +303,7 @@ fn program(seed: u64, ram: bool) -> Cartridge {
     rom[..code.len()].copy_from_slice(&code);
     rom[0x1000..0x1002].copy_from_slice(&[0xC8, 0x60]);
     rom[0x1100..0x1102].copy_from_slice(&[0x88, 0x6B]);
+    rom[DATA_IN_ROM..DATA_IN_ROM + data.len()].copy_from_slice(data);
     let h = 0x7FC0;
     rom[h..h + 21].copy_from_slice(b"OKSFC JIT DIFF       ");
     rom[h + 0x15] = 0x20;
@@ -348,6 +362,97 @@ fn random_programs_run_alike_block_by_block() {
         }
         assert!(interp.save_state() == jitted.save_state(), "seed {seed}: the consoles differ after their frames");
         assert_eq!(jit.stats().links, 0);
+    }
+}
+
+/// Code for a setup of [`program_after`] that has the four channels do HDMA in most lines, with
+/// random transfers and random tables, direct and indirect, and the data with these: in ROM, and
+/// copied to WRAM, over the program's variables too, which its stores change as HDMA reads them;
+/// some cross pages of 4 KiB. Now and then a channel reads the B-bus, or writes WRAM's port or
+/// SETINI. With `fast`, it sets MEMSEL and goes on in bank $80.
+fn hdma_setup(rng: &mut Rng, fast: bool) -> (Vec<u8>, Vec<u8>) {
+    let (mut code, mut data) = (Vec::new(), Vec::new());
+    let poke = |addr: u16, v: u8| [0xA9, v, 0x8F, addr as u8, (addr >> 8) as u8, 0x00];
+    // The tables are $400 bytes apart, and those in WRAM lie as they do in ROM.
+    let mut pokes = Vec::new();
+    for ch in 0..4u16 {
+        let indirect = rng.below(2) == 0;
+        let to_a = rng.below(12) == 0;
+        let params = rng.below(6) as u8 | u8::from(indirect) << 6 | u8::from(to_a) << 7;
+        let port = rng.pick(&[0x00, 0x05, 0x0D, 0x21, 0x22, 0x26, 0x2C, 0x32, 0x32, 0x40, 0x33, 0x80]);
+        let unit = [1, 2, 2, 4, 4, 4][usize::from(params & 7)];
+        let from = DATA + data.len() as u16;
+        // At $00:0240, among the direct page's variables; at $7F:0E00, among those of the data
+        // bank; at $7E:5E00.
+        let (bank, table) = rng.pick(&[(0x00, from), (0x00, from), (0x00, 0x0240), (0x7F, 0x0E00), (0x7E, 0x5E00)]);
+        let table = if table == from { from } else { table + ch * 0x20 };
+        if table != from {
+            // LDX #from / LDY #table / LDA #$03FF / MVN bank,$00 / PEA $7F7F / PLB / PLB
+            let ([a, b], [c, d]) = (from.to_le_bytes(), table.to_le_bytes());
+            code.extend_from_slice(&[0xA2, a, b, 0xA0, c, d, 0xA9, 0xFF, 0x03, 0x54, bank, 0x00]);
+            code.extend_from_slice(&[0xF4, 0x7F, 0x7F, 0xAB, 0xAB]);
+        }
+        let (mut lines, end) = (0, data.len() + 0x400);
+        while lines < 224 && end - data.len() > 0x100 {
+            // Up to 40 lines, with a transfer in each or in the first alone.
+            let (n, each) = (1 + rng.below(40) as u8, rng.below(4) != 0);
+            data.push(n | u8::from(each) << 7);
+            lines += u32::from(n);
+            if indirect {
+                data.extend_from_slice(&(rng.next() as u16 & 0x1FFF).to_le_bytes());
+            } else {
+                data.extend((0..unit * if each { usize::from(n) } else { 1 }).map(|_| rng.byte()));
+            }
+        }
+        data.resize(end, 0);
+        let [lo, hi] = table.to_le_bytes();
+        let regs = [params, port, lo, hi, bank, 0, 0, rng.pick(&[0x7E, 0x7F])];
+        pokes.extend((0..8).filter(|r| !(5..7).contains(r)).map(|r| (0x4300 + ch * 0x10 + r, regs[usize::from(r)])));
+    }
+    code.extend_from_slice(&[0xE2, 0x20]);
+    for (addr, v) in pokes {
+        code.extend_from_slice(&poke(addr, v));
+    }
+    code.extend_from_slice(&poke(0x420C, 1 + rng.below(15) as u8));
+    code.extend_from_slice(&poke(0x420D, u8::from(fast)));
+    code.extend_from_slice(&[0xC2, 0x20]);
+    if fast {
+        let next = 0x8000 + (PRELUDE.len() + code.len()) as u16 + 4;
+        code.extend_from_slice(&[0x5C, next as u8, (next >> 8) as u8, 0x80]);
+    }
+    (code, data)
+}
+
+/// Compiled code runs the instructions that the HDMA of a line comes in: with whatever cycles
+/// they take and whatever they write, it comes in them as in the interpreter's.
+#[test]
+fn random_programs_run_alike_with_hdma_in_their_lines() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let setups = (1..=40u64).flat_map(|seed| [false, true].map(|ram| (seed, ram)));
+    for (seed, ram) in setups {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let fast = seed % 2 == 0;
+        let (setup, data) = hdma_setup(&mut rng, fast);
+        let cart = program_after(rng.next(), ram, &setup, if fast { 0x80 } else { 0x00 }, &data);
+        let new = || Snes::new(&cart, None).unwrap();
+        let at = format!("seed {seed} (in RAM: {ram})");
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+        for frame in 0..6 {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            assert!(interp.save_state() == jitted.save_state(), "{at}, frame {frame}: the consoles differ");
+        }
+        // Block by block.
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig { linking: false }).unwrap());
+        for frame in 0..3 {
+            if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+                panic!("{at}, frame {frame}: {detail}");
+            }
+        }
+        assert!(interp.save_state() == jitted.save_state(), "{at}: the consoles differ after their frames");
     }
 }
 
@@ -2226,7 +2331,7 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
 
 /// A loop in ROM of instructions that reach nothing but memory, at several speeds, while
 /// NMIs, the timer's IRQs at line 100, the automatic controller read and HDMA in the first 64
-/// lines come: compiled code runs through the other events of lines. Every 256 times round,
+/// lines come: compiled code runs through this HDMA and the other events of lines. Every 256 times round,
 /// the loop turns HDMA on or off, overscan on or off and the timer's IRQ at line 100 or at its
 /// dot 128, which change the events that compiled code may run through.
 fn events_program() -> Cartridge {
@@ -2295,11 +2400,67 @@ fn compiled_code_runs_through_the_events_that_it_does_not_see_alike() {
     // HDMA: some 650 a frame.
     let s = jit.stats();
     assert!(s.passed > 500 * frames, "{s:?}");
+    // Nor do its lines with HDMA, 32 a frame, have the interpreter run any instruction: what it
+    // runs are those that reach the registers.
+    assert!(s.interpreted < 40 * frames, "{s:?}");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
+        }
+    }
+}
+
+/// A loop that changes, in half its instructions, the two bytes that HDMA writes to CGRAM in
+/// each line, which so holds what it read in all of them: from the direct page, or from high
+/// WRAM with `high`.
+fn hdma_source_program(high: bool) -> Cartridge {
+    let mut c = Code(Vec::new());
+    // Native mode, 8-bit A, X and Y; HDMA channel 0 from the table at $00:9000, indirect, twice
+    // to $2122.
+    c.op(&[0x78, 0x18, 0xFB, 0xE2, 0x30, 0xA9, 0x42, 0x8D, 0x00, 0x43, 0xA9, 0x22, 0x8D, 0x01, 0x43]);
+    c.op(&[0x9C, 0x02, 0x43, 0xA9, 0x90, 0x8D, 0x03, 0x43, 0x9C, 0x04, 0x43, 0xA9, 0x7E, 0x8D, 0x07, 0x43]);
+    c.op(&[0xA9, 0x01, 0x8D, 0x0C, 0x42]);
+    let main = c.here();
+    // INC A / STA $7E4000 / NOP / STA $7E4001 or, in the direct page, INC $10 / INX / INC $11.
+    if high {
+        c.op(&[0x1A, 0x8F, 0x00, 0x40, 0x7E, 0xEA, 0x8F, 0x01, 0x40, 0x7E]);
+    } else {
+        c.op(&[0xE6, 0x10, 0xE8, 0xE6, 0x11]);
+    }
+    c.branch(0x80, main);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    // A transfer in each of 224 lines, of the same two bytes.
+    let [lo, hi] = if high { [0x00, 0x40] } else { [0x10, 0x00] };
+    for line in rom[0x1000..].chunks_exact_mut(3).take(224) {
+        line.copy_from_slice(&[0x01, lo, hi]);
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT HDMA SOURCE");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn hdma_reads_what_compiled_code_wrote_before_it() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    for high in [false, true] {
+        let cart = hdma_source_program(high);
+        let mut interp = Snes::new(&cart, None).unwrap();
+        let mut jitted = Snes::new(&cart, None).unwrap();
+        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        for frame in 0..6 {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            assert!(interp.save_state() == jitted.save_state(), "high {high}, frame {frame}: the consoles differ");
         }
     }
 }

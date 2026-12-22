@@ -67,6 +67,11 @@ pub struct JitCtx {
     /// multiplier and divider have run while compiled code runs, once a write of the block may
     /// have started them (`alu_access` in [`crate::x64`]).
     pub alu_at: u32,
+    /// The S-CPU's instruction that compiled code runs through the HDMA of a line, whose cycles
+    /// then pass on the bus ([`oksfc_core::bus::SysBus::pass_hdma`]): those that it may take
+    /// (`Cycles` in [`crate::x64`]), 0 for none, and the master cycle that it starts at.
+    pub through: u64,
+    pub through_at: u64,
 }
 
 /// An entry of the SA-1's pages as generated code reads them (`r15` points at the first):

@@ -60,6 +60,12 @@ impl Channel {
         self.params & 0x40 != 0
     }
 
+    /// Whether its HDMA writes registers of the B-bus alone, and none that reaches further:
+    /// WRAM's port, or SETINI, which may move vblank.
+    pub fn quiet(&self) -> bool {
+        !self.b_to_a() && !self.pattern().iter().any(|&o| matches!(self.b_addr.wrapping_add(o), 0x33 | 0x80..=0x83))
+    }
+
     /// The bytes of one transfer unit, and the B-bus offset of each.
     pub fn pattern(&self) -> &'static [u8] {
         match self.params & 7 {
