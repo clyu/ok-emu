@@ -176,15 +176,16 @@ impl SmpMemory {
 
     /// The cycles up to `end` pass without an access, as [`SmpMemory::cycle`] has each pass.
     fn pass_to(&mut self, end: u64) {
-        self.count_to(end);
+        self.count(self.cycles, end);
         self.sample_to(end);
     }
 
-    /// The timers count the stages of the cycles up to `end`, in which nothing looks at them.
-    fn count_to(&mut self, end: u64) {
-        if self.cycles / FAST_TIMER != end / FAST_TIMER {
+    /// The timers count the stages of the cycles from `start` to `end`, in which nothing looks at
+    /// them.
+    fn count(&mut self, start: u64, end: u64) {
+        if start / FAST_TIMER != end / FAST_TIMER {
             for (timer, stage) in self.timers.iter_mut().zip(STAGES) {
-                timer.pass(end / stage - self.cycles / stage);
+                timer.pass(end / stage - start / stage);
             }
         }
     }
@@ -431,9 +432,10 @@ const WRITES: usize = 32;
 ///
 /// Nearly all that the processor does is no concern of theirs, and the other way round. So they
 /// stand still in [`SmpMemory`] while the processor runs on, on RAM as it writes it, and catch
-/// up at once ([`Behind::catch_up`]): where it reads or writes one of their registers or reads
-/// RAM that the echo may have written by then, before a polling loop goes by or is recorded, and
-/// at the end of the run, so that nothing else ever finds them behind.
+/// up at once ([`Behind::catch_up`]): where it reads or writes one of the S-DSP's registers or
+/// reads RAM that the echo may have written by then, before a polling loop goes by or is
+/// recorded, and at the end of the run, so that nothing else ever finds them behind. Where it
+/// reads or writes a register of the timers, they catch up alone ([`Behind::count`]).
 ///
 /// In step with it, games took 1.5-6.7% more cycles in play: each cycle tested whether a stage of
 /// the timers or a sample ended there, which the host's branch predictor could not foresee, each
@@ -448,9 +450,11 @@ const WRITES: usize = 32;
 struct Behind {
     /// The S-SMP's cycles since power-on at the start of the run.
     start: u64,
-    /// The writes of RAM that the S-DSP has not come to, the first [`Self::count`].
+    /// Those that the timers have come to.
+    counted: u64,
+    /// The writes of RAM that the S-DSP has not come to, the first [`Self::len`].
     writes: [Write; WRITES],
-    count: usize,
+    len: usize,
     /// What [`Self::special`] is made from.
     shown: Option<Shown>,
     /// The blocks of 16 bytes whose reads are not only of RAM as the processor's writes have
@@ -477,7 +481,8 @@ struct Shown {
 
 impl Default for Behind {
     fn default() -> Self {
-        Self { start: 0, writes: [Write::default(); WRITES], count: 0, shown: None, special: [false; 0x1000] }
+        let writes = [Write::default(); WRITES];
+        Self { start: 0, counted: 0, writes, len: 0, shown: None, special: [false; 0x1000] }
     }
 }
 
@@ -493,7 +498,7 @@ impl Eq for Behind {}
 impl Behind {
     /// A run starts from `mem`.
     fn start(&mut self, mem: &SmpMemory) {
-        self.start = mem.cycles;
+        (self.start, self.counted) = (mem.cycles, mem.cycles);
         self.look(mem);
     }
 
@@ -522,14 +527,22 @@ impl Behind {
         }
     }
 
+    /// The timers catch up to cycle `at` of the run without the S-DSP: they have nothing to do
+    /// with RAM nor with it.
+    #[inline(always)]
+    fn count(&mut self, mem: &mut SmpMemory, at: u64) {
+        let now = self.start + at;
+        mem.count(self.counted, now);
+        self.counted = now;
+    }
+
     /// The S-DSP and the timers catch up to cycle `at` of the run.
     #[inline(never)]
     fn catch_up(&mut self, mem: &mut SmpMemory, at: u64) {
+        self.count(mem, at);
         let now = self.start + at;
-        // The timers have nothing to do with RAM.
-        mem.count_to(now);
-        let writes = &self.writes[..self.count];
-        self.count = 0;
+        let writes = &self.writes[..self.len];
+        self.len = 0;
         for w in writes.iter().rev() {
             mem.ram[usize::from(w.addr)] = w.old;
         }
@@ -545,10 +558,10 @@ impl Behind {
     fn write(&mut self, mem: &mut SmpMemory, at: u64, addr: u16, value: u8) {
         let byte = &mut mem.ram[usize::from(addr)];
         // There is always room for one more.
-        self.writes[self.count % WRITES] = Write { cycle: self.start + at, addr, old: *byte, value };
+        self.writes[self.len % WRITES] = Write { cycle: self.start + at, addr, old: *byte, value };
         *byte = value;
-        self.count += 1;
-        if self.count == WRITES {
+        self.len += 1;
+        if self.len == WRITES {
             self.catch_up(mem, at);
         }
     }
@@ -557,9 +570,12 @@ impl Behind {
     /// run.
     #[inline(never)]
     fn read_special(&mut self, mem: &mut SmpMemory, at: u64, addr: u16) -> u8 {
-        // The S-DSP's registers and the timers' counters, and what the echo may have written.
-        if matches!(addr, 0xF3 | 0xFD..=0xFF) || !mem.shadowed(addr) {
-            self.catch_up(mem, at);
+        match addr {
+            // The timers' counters.
+            0xFD..=0xFF => self.count(mem, at),
+            // The S-DSP's registers, and what the echo may have written.
+            _ if addr == 0xF3 || !mem.shadowed(addr) => self.catch_up(mem, at),
+            _ => {}
         }
         mem.read_shadowed(addr)
     }
@@ -568,13 +584,14 @@ impl Behind {
     #[inline(never)]
     fn write_register(&mut self, mem: &mut SmpMemory, at: u64, addr: u16, value: u8) {
         self.write(mem, at, addr, value);
-        // CONTROL turns the timers on and off.
-        let acts = matches!(addr, 0xF1 | 0xF3 | 0xFA..=0xFC);
-        if acts {
-            self.catch_up(mem, at);
+        match addr {
+            // CONTROL, which turns the timers on and off, and their targets.
+            0xF1 | 0xFA..=0xFC => self.count(mem, at),
+            0xF3 => self.catch_up(mem, at),
+            _ => {}
         }
         mem.write_io(addr, value);
-        if acts {
+        if matches!(addr, 0xF1 | 0xF3) {
             self.look(mem);
         }
     }
@@ -584,7 +601,10 @@ impl Behind {
     #[inline(never)]
     fn looped(&mut self, poll: &mut Poll, mem: &mut SmpMemory, r: &Regs, at: u64, left: u64) -> Option<u64> {
         self.catch_up(mem, at);
-        poll.looped(r, mem, left)
+        let passed = poll.looped(r, mem, left);
+        // The timers have counted in the iterations that went by.
+        self.counted = mem.cycles;
+        passed
     }
 }
 
