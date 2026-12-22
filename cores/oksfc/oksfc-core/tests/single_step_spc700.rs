@@ -50,18 +50,18 @@ struct TestBus {
 }
 
 impl SmpBus for TestBus {
-    fn read(&mut self, addr: u16) -> u8 {
+    fn read(&mut self, _: u64, addr: u16) -> u8 {
         let v = self.ram.get(&addr).copied();
         self.cycles.push(Cycle::Read(addr, v));
         v.unwrap_or(0)
     }
 
-    fn write(&mut self, addr: u16, value: u8) {
+    fn write(&mut self, _: u64, addr: u16, value: u8) {
         self.ram.insert(addr, value);
         self.cycles.push(Cycle::Write(addr, value));
     }
 
-    fn idle(&mut self) {
+    fn idle(&mut self, _: u64) {
         self.cycles.push(Cycle::Wait);
     }
 }

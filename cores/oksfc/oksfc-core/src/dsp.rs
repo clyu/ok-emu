@@ -1887,6 +1887,16 @@ impl Dsp {
         within(self.echo_page, self.echo_index * 4, 4) || within(self.regs[ESA], 0, u32::from(entries) * 4)
     }
 
+    /// Where the echo may write RAM, unless FLG disables it, as long as the S-SMP writes no
+    /// register: this many entries from the start of each of two pages, that of the entry the
+    /// buffer is at and ESA's. More than [`Self::echo_may_write`] has, which is less later: the
+    /// buffer moves on through its entries, and to ESA's page with the next one.
+    #[inline]
+    pub fn echo_area(&self) -> Option<([u8; 2], u16)> {
+        let entries = self.echo_entries.max(u16::from(self.regs[EDL] & 0x0F) * 512).max(1);
+        (self.regs[FLG] & 0x20 == 0).then_some(([self.echo_page, self.regs[ESA]], entries))
+    }
+
     /// Makes a sample, called every 32 S-SMP cycles, and returns the main output of the one
     /// before, [left, right], at 32 kHz: the chip sends it out once voices 2 to 7 have read VOLL
     /// and VOLR for it ([`MainOut`]). The work follows the chip's order: first what it does in the

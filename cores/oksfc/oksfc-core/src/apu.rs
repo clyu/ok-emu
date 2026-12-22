@@ -8,6 +8,10 @@
 //! changes. [`Apu::run_until`] records such an iteration and goes past those that follow at
 //! once, the timers counting and the S-DSP making its samples as they would have ([`Poll`]).
 //!
+//! Nor does the rest of the S-SMP keep in step with the processor: its timers and the S-DSP fall
+//! behind while it runs, and catch up where it looks at them or acts on them, and at the end of
+//! each run ([`Behind`]).
+//!
 //! References: fullsnes ("SNES APU Main CPU Communication Port", "SNES APU SPC700 I/O
 //! Ports"), the SNESdev wiki ("S-SMP").
 
@@ -49,15 +53,25 @@ pub struct Timer {
 }
 
 impl Timer {
-    fn tick(&mut self) {
+    /// `stages` stages pass.
+    fn pass(&mut self, stages: u64) {
         if !self.enabled {
             return;
         }
-        self.stage = self.stage.wrapping_add(1);
-        if self.stage == self.target {
-            self.stage = 0;
-            self.counter = (self.counter + 1) & 0x0F;
+        let first = self.stages_to_count();
+        if stages < first {
+            self.stage = self.stage.wrapping_add(stages as u8);
+            return;
         }
+        // From the first count on, one every `target` stages.
+        let (past, target) = (stages - first, u64::from(self.target.wrapping_sub(1)) + 1);
+        self.stage = (past % target) as u8;
+        self.counter = ((u64::from(self.counter) + 1 + past / target) & 0x0F) as u8;
+    }
+
+    /// The stages until it counts, 1 to 256: the stage wraps at 256 on its way to the target.
+    fn stages_to_count(&self) -> u64 {
+        u64::from(self.target.wrapping_sub(self.stage).wrapping_sub(1)) + 1
     }
 
     /// The cycle at which the counter counts next, from cycle `cycles` with a stage every
@@ -66,12 +80,7 @@ impl Timer {
         if !self.enabled {
             return u64::MAX;
         }
-        // The stage wraps at 256 on its way to the target.
-        let stages = match self.target.wrapping_sub(self.stage) {
-            0 => 256,
-            n => u64::from(n),
-        };
-        (cycles / stage + stages) * stage
+        (cycles / stage + self.stages_to_count()) * stage
     }
 }
 
@@ -148,34 +157,50 @@ impl SmpMemory {
     /// [`SAMPLE_CYCLES`].
     #[inline(never)]
     fn stage(&mut self) {
-        self.timers[2].tick();
+        self.timers[2].pass(1);
         if self.cycles.is_multiple_of(SLOW_TIMER) {
-            self.timers[0].tick();
-            self.timers[1].tick();
+            self.timers[0].pass(1);
+            self.timers[1].pass(1);
         }
         if self.cycles.is_multiple_of(SAMPLE_CYCLES) {
-            let sample = self.dsp.sample(&mut self.ram);
-            self.samples.extend_from_slice(&sample);
+            self.sample();
         }
     }
 
-    /// `n` cycles pass without an access, each as [`SmpMemory::cycle`] has it pass.
-    fn pass(&mut self, n: u64) {
-        let end = self.cycles + n;
-        loop {
-            let next = (self.cycles / FAST_TIMER + 1) * FAST_TIMER;
-            if next > end {
-                break;
+    /// The S-DSP makes a sample.
+    #[inline(always)]
+    fn sample(&mut self) {
+        let sample = self.dsp.sample(&mut self.ram);
+        self.samples.extend_from_slice(&sample);
+    }
+
+    /// The cycles up to `end` pass without an access, as [`SmpMemory::cycle`] has each pass.
+    fn pass_to(&mut self, end: u64) {
+        self.count_to(end);
+        self.sample_to(end);
+    }
+
+    /// The timers count the stages of the cycles up to `end`, in which nothing looks at them.
+    fn count_to(&mut self, end: u64) {
+        if self.cycles / FAST_TIMER != end / FAST_TIMER {
+            for (timer, stage) in self.timers.iter_mut().zip(STAGES) {
+                timer.pass(end / stage - self.cycles / stage);
             }
-            self.cycles = next;
-            self.stage();
+        }
+    }
+
+    /// The S-DSP makes the samples of the cycles up to `end`, which then have passed.
+    #[inline]
+    fn sample_to(&mut self, end: u64) {
+        while self.cycles / SAMPLE_CYCLES != end / SAMPLE_CYCLES {
+            self.cycles = (self.cycles / SAMPLE_CYCLES + 1) * SAMPLE_CYCLES;
+            self.sample();
         }
         self.cycles = end;
     }
 
-    /// As [`Self::pass`], with RAM that changes in the cycles as `seen` has it ([`Seen`]).
-    fn pass_seen(&mut self, n: u64, seen: Seen) {
-        let end = self.cycles + n;
+    /// As [`Self::pass_to`], with RAM that changes in the cycles as `seen` has it ([`Seen`]).
+    fn pass_seen(&mut self, end: u64, seen: Seen) {
         // Whether the reads of the sample period come between the bytes that change.
         let mut stops = self.dsp.brr_reads_within(seen.lo, seen.hi);
         if stops {
@@ -239,8 +264,8 @@ impl SmpMemory {
     }
 
     /// A write of `value` at `addr` among the 16 bytes that hold the echo entry that the S-DSP
-    /// writes next, as [`SmpBus::write`] makes the others: one to the entry in the cycles of the
-    /// echo write comes after the write, and one before the S-DSP's read of the entry for its
+    /// writes next, as [`Self::write_ram`] makes the others: one to the entry in the cycles of
+    /// the echo write comes after the write, and one before the S-DSP's read of the entry for its
     /// FIR filter has the filter made again ([`Dsp::wrote_echo_entry`]).
     #[inline(never)]
     fn write_echo_block(&mut self, addr: u16, value: u8) {
@@ -249,9 +274,6 @@ impl SmpMemory {
             self.write_watched(addr, value);
         }
         self.ram[usize::from(addr)] = value;
-        if addr & 0xFFF0 == 0x00F0 {
-            self.write_io(addr, value);
-        }
         let cycles = SAMPLE_CYCLES - self.cycles % SAMPLE_CYCLES;
         self.dsp.wrote_echo_entry(addr, cycles, &self.ram);
     }
@@ -296,7 +318,7 @@ impl SmpMemory {
     /// or of the 16 bytes that hold the next echo entry.
     #[inline(never)]
     fn read_shadowed(&mut self, addr: u16) -> u8 {
-        if addr & 0xFFF0 == self.dsp.echo_block {
+        if addr & 0xFFF0 == self.dsp.echo_block && !self.shadowed(addr) && self.dsp.echo_area().is_some() {
             self.access_echo_block(addr);
         }
         if addr == 0xF3 {
@@ -349,13 +371,10 @@ impl SmpMemory {
     }
 }
 
-/// A read tests first for RAM, which nearly all accesses are, and leaves the registers and
-/// the IPL ROM to a function of its own, as a write leaves its registers: with the match of
-/// [`SmpMemory::peek`] in each read, games took 0.5-1.1% more instructions and up to 1.1%
-/// more cycles.
-impl SmpBus for SmpMemory {
-    #[inline]
-    fn read(&mut self, addr: u16) -> u8 {
+/// The accesses in step, a cycle at a time, as the recording of a polling loop makes them
+/// ([`Poll`]).
+impl SmpMemory {
+    pub fn read(&mut self, addr: u16) -> u8 {
         self.cycle();
         let block = addr & 0xFFF0;
         if block != 0x00F0 && block != self.dsp.echo_block && addr < 0xFFC0 {
@@ -364,27 +383,208 @@ impl SmpBus for SmpMemory {
         self.read_shadowed(addr)
     }
 
-    #[inline]
-    fn write(&mut self, addr: u16, value: u8) {
+    pub fn write(&mut self, addr: u16, value: u8) {
         self.cycle();
-        let block = addr & 0xFFF0;
-        if block == self.dsp.echo_block {
+        self.write_ram(addr, value);
+        if addr & 0xFFF0 == 0x00F0 {
+            self.write_io(addr, value);
+        }
+    }
+
+    pub fn idle(&mut self) {
+        self.cycle();
+    }
+
+    /// A write of RAM, which writes reach under the registers and the IPL ROM too, in the cycle
+    /// that has just passed.
+    #[inline]
+    fn write_ram(&mut self, addr: u16, value: u8) {
+        if addr & 0xFFF0 == self.dsp.echo_block {
             self.write_echo_block(addr, value);
             return;
         }
         if self.dsp.brr_watched(addr) {
             self.write_watched(addr, value);
         }
-        // Writes reach RAM under the registers and the IPL ROM too.
         self.ram[usize::from(addr)] = value;
-        if block == 0x00F0 {
-            self.write_io(addr, value);
+    }
+}
+
+impl SmpBus for SmpMemory {
+    fn read(&mut self, _: u64, addr: u16) -> u8 {
+        self.read(addr)
+    }
+
+    fn write(&mut self, _: u64, addr: u16, value: u8) {
+        self.write(addr, value);
+    }
+
+    fn idle(&mut self, _: u64) {
+        self.idle();
+    }
+}
+
+/// The writes of RAM that the S-DSP may be behind by at most ([`Behind`]).
+const WRITES: usize = 32;
+
+/// How far the S-DSP and the timers are behind the processor while it runs.
+///
+/// Nearly all that the processor does is no concern of theirs, and the other way round. So they
+/// stand still in [`SmpMemory`] while the processor runs on, on RAM as it writes it, and catch
+/// up at once ([`Behind::catch_up`]): where it reads or writes one of their registers or reads
+/// RAM that the echo may have written by then, before a polling loop goes by or is recorded, and
+/// at the end of the run, so that nothing else ever finds them behind.
+///
+/// In step with it, games took 1.5-6.7% more cycles in play: each cycle tested whether a stage of
+/// the timers or a sample ended there, which the host's branch predictor could not foresee, each
+/// access whether the S-DSP was about to read or write its byte, and a sample, some two thousand
+/// of the host's instructions, came after every eight of the processor's, for which the host's
+/// caches and predictors then had to start over.
+///
+/// The S-DSP reads RAM as it is in the cycles of its reads. So the processor's writes are kept
+/// with what they wrote over: to catch up, they are taken back and made again, each in its cycle
+/// as the S-DSP comes to it.
+#[derive(Debug, Clone)]
+struct Behind {
+    /// The S-SMP's cycles since power-on at the start of the run.
+    start: u64,
+    /// The writes of RAM that the S-DSP has not come to, the first [`Self::count`].
+    writes: [Write; WRITES],
+    count: usize,
+    /// What [`Self::special`] is made from.
+    shown: Option<Shown>,
+    /// The blocks of 16 bytes whose reads are not only of RAM as the processor's writes have
+    /// left it: the registers', the IPL ROM's while it shows, and those that the echo may write.
+    special: [bool; 0x1000],
+}
+
+/// A write of RAM by the processor.
+#[derive(Debug, Clone, Copy, Default)]
+struct Write {
+    /// In S-SMP cycles since power-on.
+    cycle: u64,
+    addr: u16,
+    old: u8,
+    value: u8,
+}
+
+/// Whether the IPL ROM shows, and where the echo may write RAM ([`Dsp::echo_area`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    ipl: bool,
+    echo: Option<([u8; 2], u16)>,
+}
+
+impl Default for Behind {
+    fn default() -> Self {
+        Self { start: 0, writes: [Write::default(); WRITES], count: 0, shown: None, special: [false; 0x1000] }
+    }
+}
+
+/// Between runs, nothing is behind: two S-SMPs are alike whatever theirs hold.
+impl PartialEq for Behind {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Behind {}
+
+impl Behind {
+    /// A run starts from `mem`.
+    fn start(&mut self, mem: &SmpMemory) {
+        self.start = mem.cycles;
+        self.look(mem);
+    }
+
+    /// Look at what `mem` shows besides RAM, at the start of a run and after a write that may
+    /// change it.
+    fn look(&mut self, mem: &SmpMemory) {
+        let shown = Shown { ipl: mem.ipl(), echo: mem.dsp.echo_area() };
+        if self.shown != Some(shown) {
+            self.shown = Some(shown);
+            self.mark(shown);
         }
     }
 
-    #[inline]
-    fn idle(&mut self) {
-        self.cycle();
+    #[cold]
+    #[inline(never)]
+    fn mark(&mut self, shown: Shown) {
+        self.special.fill(false);
+        self.special[0x00F] = true;
+        self.special[0xFFC..].fill(shown.ipl);
+        if let Some((pages, entries)) = shown.echo {
+            for page in pages {
+                for block in 0..usize::from(entries).div_ceil(4) {
+                    self.special[((usize::from(page) << 4) + block) & 0xFFF] = true;
+                }
+            }
+        }
+    }
+
+    /// The S-DSP and the timers catch up to cycle `at` of the run.
+    #[inline(never)]
+    fn catch_up(&mut self, mem: &mut SmpMemory, at: u64) {
+        let now = self.start + at;
+        // The timers have nothing to do with RAM.
+        mem.count_to(now);
+        let writes = &self.writes[..self.count];
+        self.count = 0;
+        for w in writes.iter().rev() {
+            mem.ram[usize::from(w.addr)] = w.old;
+        }
+        for w in writes {
+            mem.sample_to(w.cycle);
+            mem.write_ram(w.addr, w.value);
+        }
+        mem.sample_to(now);
+    }
+
+    /// The processor writes `value` at `addr` in RAM in cycle `at` of the run.
+    #[inline(always)]
+    fn write(&mut self, mem: &mut SmpMemory, at: u64, addr: u16, value: u8) {
+        let byte = &mut mem.ram[usize::from(addr)];
+        // There is always room for one more.
+        self.writes[self.count % WRITES] = Write { cycle: self.start + at, addr, old: *byte, value };
+        *byte = value;
+        self.count += 1;
+        if self.count == WRITES {
+            self.catch_up(mem, at);
+        }
+    }
+
+    /// The processor reads `addr`, in a block marked in [`Self::special`], in cycle `at` of the
+    /// run.
+    #[inline(never)]
+    fn read_special(&mut self, mem: &mut SmpMemory, at: u64, addr: u16) -> u8 {
+        // The S-DSP's registers and the timers' counters, and what the echo may have written.
+        if matches!(addr, 0xF3 | 0xFD..=0xFF) || !mem.shadowed(addr) {
+            self.catch_up(mem, at);
+        }
+        mem.read_shadowed(addr)
+    }
+
+    /// The processor writes `value` to the register at `addr` in cycle `at` of the run.
+    #[inline(never)]
+    fn write_register(&mut self, mem: &mut SmpMemory, at: u64, addr: u16, value: u8) {
+        self.write(mem, at, addr, value);
+        // CONTROL turns the timers on and off.
+        let acts = matches!(addr, 0xF1 | 0xF3 | 0xFA..=0xFC);
+        if acts {
+            self.catch_up(mem, at);
+        }
+        mem.write_io(addr, value);
+        if acts {
+            self.look(mem);
+        }
+    }
+
+    /// The processor at `r` has jumped back in cycle `at` of the run, with `left` to go
+    /// ([`Poll::looped`]).
+    #[inline(never)]
+    fn looped(&mut self, poll: &mut Poll, mem: &mut SmpMemory, r: &Regs, at: u64, left: u64) -> Option<u64> {
+        self.catch_up(mem, at);
+        poll.looped(r, mem, left)
     }
 }
 
@@ -396,6 +596,9 @@ pub struct Apu {
     /// The polling loops that the S-SMP ran last: two S-SMPs are alike whatever it holds.
     #[serde(skip)]
     poll: Poll,
+    /// What its runs keep of the S-DSP and the timers behind it, which nothing is between them.
+    #[serde(skip)]
+    behind: Box<Behind>,
 }
 
 impl Default for Apu {
@@ -407,7 +610,8 @@ impl Default for Apu {
 impl Apu {
     /// Powered on: running the IPL ROM.
     pub fn new() -> Self {
-        let mut apu = Self { smp: Spc700::default(), mem: SmpMemory::new(), poll: Poll::default() };
+        let mut apu =
+            Self { smp: Spc700::default(), mem: SmpMemory::new(), poll: Poll::default(), behind: Box::default() };
         apu.reset();
         apu
     }
@@ -450,9 +654,7 @@ impl Apu {
             if self.poll.rec.is_some() {
                 self.poll.record_step::<false>(&mut self.smp, &mut self.mem, cycles);
             } else {
-                let left = cycles - self.mem.cycles;
-                let slack = limit.saturating_sub(cycles);
-                self.smp.run_past(&mut Run::<false> { mem: &mut self.mem, poll: &mut self.poll }, left, slack);
+                self.run::<false>(cycles, limit.saturating_sub(cycles));
             }
         }
     }
@@ -468,8 +670,7 @@ impl Apu {
             if self.poll.rec.is_some() {
                 self.poll.record_step::<true>(&mut self.smp, &mut self.mem, cycles);
             } else {
-                let left = cycles - self.mem.cycles;
-                self.smp.run_for(&mut Run::<true> { mem: &mut self.mem, poll: &mut self.poll }, left, u64::MAX, 0);
+                self.run::<true>(cycles, 0);
             }
             // Stopped inside an instruction before the cycles end: before its write of a port.
             if self.smp.partial.is_some() && cycles > self.mem.cycles {
@@ -477,6 +678,18 @@ impl Apu {
             }
         }
         self.mem.cycles
+    }
+
+    /// Run the processor up to cycle `cycles` and up to `slack` past it
+    /// ([`Spc700::run_past`]), or until a polling loop is to be recorded; with `AHEAD`, as
+    /// [`Apu::run_ahead`] does. The S-DSP and the timers catch up at the end ([`Behind`]).
+    #[inline(always)]
+    fn run<const AHEAD: bool>(&mut self, cycles: u64, slack: u64) {
+        let Self { smp, mem, poll, behind } = self;
+        behind.start(mem);
+        let left = cycles - mem.cycles;
+        let ran = smp.run_past(&mut Run::<AHEAD> { mem, poll, behind }, left, slack);
+        behind.catch_up(mem, ran);
     }
 
     /// The S-CPU reads port `port` ($2140-$2143).
@@ -597,12 +810,12 @@ impl Loop {
             return Some(0);
         }
         if self.interim.is_empty() {
-            mem.pass(n * self.period);
+            mem.pass_to(start + n * self.period);
         } else {
             let lo = self.interim.iter().map(|w| w.addr).min().unwrap_or(0);
             let hi = self.interim.iter().map(|w| w.addr).max().unwrap_or(0);
             let show = &mut |ram: &mut [u8; 0x1_0000], cycle| self.show(ram, (cycle - start - 1) % self.period + 1);
-            mem.pass_seen(n * self.period, Seen { show, lo, hi });
+            mem.pass_seen(start + n * self.period, Seen { show, lo, hi });
             self.show(&mut mem.ram, 0);
         }
         Some(n * self.period)
@@ -679,26 +892,34 @@ impl Recording {
 }
 
 impl Poll {
+    /// The processor at `r` has jumped back, to the head of no loop that is kept, and there is
+    /// nothing to record: one was recorded from a loop not long ago, or it is within an iteration
+    /// of a polling loop.
+    #[inline(never)]
+    fn lets_go_by(&mut self, r: &Regs) -> bool {
+        if self.marks.iter().any(|l| l.head.pc == r.pc) {
+            return false;
+        }
+        if self.retry > 0 {
+            self.retry -= 1;
+            return true;
+        }
+        self.marks.iter().any(|l| l.steps.binary_search(&r.pc).is_ok())
+    }
+
     /// The processor at `r` has jumped back ([`SmpBus::looped`]): at the head of a polling
     /// loop, go past its iterations; else record an iteration from here (`None`, which ends the
-    /// run), unless the processor is within an iteration of a polling loop, or one was recorded
-    /// from a loop not long ago.
+    /// run). [`Self::lets_go_by`] has told the jumps from which there is nothing to record.
     #[cold]
     #[inline(never)]
     fn looped(&mut self, r: &Regs, mem: &mut SmpMemory, left: u64) -> Option<u64> {
-        if let Some(l) = self.marks.iter().find(|l| l.head.pc == r.pc) {
-            if l.head == *r
-                && let Some(passed) = l.go_past(mem, left)
-            {
-                return Some(passed);
-            }
-            // Other registers, or memory has changed: the loop may wait on with other values.
-        } else if self.marks.iter().any(|l| l.steps.binary_search(&r.pc).is_ok()) {
-            return Some(0);
-        } else if self.retry > 0 {
-            self.retry -= 1;
-            return Some(0);
+        if let Some(l) = self.marks.iter().find(|l| l.head == *r)
+            && let Some(passed) = l.go_past(mem, left)
+        {
+            return Some(passed);
         }
+        // With other registers at its head, or memory that has changed, a loop kept may wait on
+        // with other values.
         let mut l = self.spare.pop().unwrap_or_default();
         l.restart(*r);
         let smp = Spc700 { r: *r, partial: None };
@@ -769,28 +990,37 @@ impl Poll {
 struct Run<'a, const AHEAD: bool> {
     mem: &'a mut SmpMemory,
     poll: &'a mut Poll,
+    behind: &'a mut Behind,
 }
 
 impl<const AHEAD: bool> SmpBus for Run<'_, AHEAD> {
     const AHEAD: bool = AHEAD;
 
     #[inline(always)]
-    fn read(&mut self, addr: u16) -> u8 {
-        self.mem.read(addr)
+    fn read(&mut self, at: u64, addr: u16) -> u8 {
+        if self.behind.special[usize::from(addr >> 4)] {
+            return self.behind.read_special(self.mem, at, addr);
+        }
+        self.mem.ram[usize::from(addr)]
     }
 
     #[inline(always)]
-    fn write(&mut self, addr: u16, value: u8) {
-        self.mem.write(addr, value);
+    fn write(&mut self, at: u64, addr: u16, value: u8) {
+        if addr & 0xFFF0 == 0x00F0 {
+            self.behind.write_register(self.mem, at, addr, value);
+        } else {
+            self.behind.write(self.mem, at, addr, value);
+        }
     }
 
     #[inline(always)]
-    fn idle(&mut self) {
-        self.mem.idle();
-    }
+    fn idle(&mut self, _: u64) {}
 
-    fn looped(&mut self, r: &Regs, left: u64) -> Option<u64> {
-        self.poll.looped(r, self.mem, left)
+    fn looped(&mut self, r: &Regs, at: u64, left: u64) -> Option<u64> {
+        if self.poll.lets_go_by(r) {
+            return Some(0);
+        }
+        self.behind.looped(self.poll, self.mem, r, at, left)
     }
 
     #[inline(always)]
@@ -820,7 +1050,7 @@ impl<const AHEAD: bool> SmpBus for Probe<'_, AHEAD> {
         ahead_stop(addr, write)
     }
 
-    fn read(&mut self, addr: u16) -> u8 {
+    fn read(&mut self, _: u64, addr: u16) -> u8 {
         let v = self.mem.read(addr);
         let rec = &mut *self.rec;
         match addr {
@@ -836,7 +1066,7 @@ impl<const AHEAD: bool> SmpBus for Probe<'_, AHEAD> {
         v
     }
 
-    fn write(&mut self, addr: u16, value: u8) {
+    fn write(&mut self, _: u64, addr: u16, value: u8) {
         let rec = &mut *self.rec;
         // The registers only take the values they hold.
         if (0xF0..=0xFF).contains(&addr) && !self.mem.keeps(addr, value) {
@@ -854,7 +1084,7 @@ impl<const AHEAD: bool> SmpBus for Probe<'_, AHEAD> {
         rec.l.interim.push(Interim { at: self.mem.cycles - rec.start, addr, value, before });
     }
 
-    fn idle(&mut self) {
+    fn idle(&mut self, _: u64) {
         self.mem.idle();
     }
 }
@@ -863,13 +1093,13 @@ impl<const AHEAD: bool> SmpBus for Probe<'_, AHEAD> {
 struct Peek<'a>(&'a mut SmpMemory);
 
 impl SmpBus for Peek<'_> {
-    fn read(&mut self, addr: u16) -> u8 {
+    fn read(&mut self, _: u64, addr: u16) -> u8 {
         self.0.peek(addr)
     }
 
-    fn write(&mut self, _: u16, _: u8) {}
+    fn write(&mut self, _: u64, _: u16, _: u8) {}
 
-    fn idle(&mut self) {}
+    fn idle(&mut self, _: u64) {}
 }
 
 #[cfg(test)]
@@ -998,6 +1228,88 @@ mod tests {
                 b.cpu_write(0, port);
             }
         }
+    }
+
+    #[test]
+    fn a_timer_passes_stages_at_once_as_one_by_one() {
+        for target in [0, 1, 2, 16, 255] {
+            for stage in [0, 1, 15, 16, 17, 254, 255] {
+                for stages in [0, 1, 2, 15, 16, 31, 255, 256, 257, 511, 5000] {
+                    let timer = Timer { enabled: true, target, stage, counter: 14 };
+                    let (mut at_once, mut one_by_one) = (timer, timer);
+                    at_once.pass(stages);
+                    for _ in 0..stages {
+                        one_by_one.stage = one_by_one.stage.wrapping_add(1);
+                        if one_by_one.stage == target {
+                            one_by_one.stage = 0;
+                            one_by_one.counter = (one_by_one.counter + 1) & 0x0F;
+                        }
+                    }
+                    assert_eq!(at_once, one_by_one, "{stages} stages from {timer:?}");
+                }
+            }
+        }
+    }
+
+    /// The S-DSP and the timers that catch up ([`Behind`]) end where those in step do, whatever
+    /// the S-SMP does: it runs through random bytes, with random registers of the S-DSP.
+    #[test]
+    fn what_falls_behind_the_s_smp_catches_up_as_if_in_step() {
+        let mut echoed = 0;
+        for seed in 1..=150u32 {
+            let mut state = seed;
+            let mut random = || {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (state >> 16) as u8
+            };
+            let mut a = apu(&[], &[]);
+            // Not SLEEP and STOP, which would end it; one byte in 8 is the address of a register.
+            a.mem.ram.fill_with(|| match (random(), random()) {
+                (0..0x20, v) => [0xF2, 0xF3, 0xF3, 0xF3, 0xF1, 0xFA, 0xFD, 0xF4][usize::from(v & 7)],
+                (_, 0xEF | 0xFF) => 0x00,
+                (_, v) => v,
+            });
+            for reg in 0..0x80 {
+                a.mem.dsp.write(reg, random());
+            }
+            // Not in soft reset, the echo on in three of four, of a page or two, and all voices keyed.
+            a.mem.dsp.write(0x6C, if seed % 4 == 0 { 0x20 } else { 0 });
+            a.mem.dsp.write(0x7D, random() & 1);
+            a.mem.dsp.write(0x5C, 0);
+            a.mem.dsp.write(0x4C, 0xFF);
+            a.mem.control = random();
+            for timer in &mut a.mem.timers {
+                *timer = Timer { enabled: true, target: random() & 0x0F, stage: 0, counter: 0 };
+            }
+            let before = a.mem.ram.clone();
+            let ports = std::array::from_fn::<u8, 4, _>(|_| random());
+            run_alike(&mut a, 40, 700, &ports);
+            let page = usize::from(a.mem.dsp.regs[0x6D]) << 8;
+            echoed += usize::from(before[page..page + 0x100] != a.mem.ram[page..page + 0x100]);
+        }
+        assert!(echoed > 50, "the echo writes RAM: {echoed}");
+    }
+
+    #[test]
+    fn the_s_smp_reads_the_s_dsp_registers_as_its_samples_change_them() {
+        #[rustfmt::skip]
+        let program = [
+            0x8F, 0x07, 0xF2, 0x8F, 0xD8, 0xF3, // GAIN of voice 0: a linear increase
+            0x8F, 0x4C, 0xF2, 0x8F, 0x01, 0xF3, // KON: voice 0
+            0x8F, 0x08, 0xF2,                   // ENVX of voice 0
+            // $020F: keep each value that it reads anew.
+            0xE4, 0xF3,                         // MOV A,$F3
+            0x64, 0x10,                         // CMP A,$10
+            0xF0, 0xFA,                         // BEQ $020F
+            0xC4, 0x10,                         // MOV $10,A
+            0xD5, 0x00, 0x04,                   // MOV !$0400+X,A
+            0x3D,                               // INC X
+            0x2F, 0xF2,                         // BRA $020F
+        ];
+        let mut a = apu(&program, &[]);
+        a.mem.dsp.write(0x6C, 0x20);
+        run_alike(&mut a, 20, 4000, &[0]);
+        assert!(a.smp.r.x > 32, "the envelope rises: {:X?}", &a.mem.ram[0x0400..0x0440]);
     }
 
     #[test]

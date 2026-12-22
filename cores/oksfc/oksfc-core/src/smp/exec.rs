@@ -1,7 +1,7 @@
 //! The instructions of the SPC700.
 
 use super::flags::{B, C, H, I, N, P, V, Z};
-use super::{SmpBus, Spc700};
+use super::{Cycles, Spc700};
 
 // The addressing modes and the ALU operations are inlined into `execute`, the operations
 // passed to the modes as functions of their own types rather than as pointers, and the flags
@@ -18,14 +18,14 @@ impl<F: Fn(&mut Spc700, u8) -> u8> Unary for F {}
 
 impl Spc700 {
     #[inline(always)]
-    pub(super) fn fetch(&mut self, bus: &mut impl SmpBus) -> u8 {
+    pub(super) fn fetch(&mut self, bus: &mut impl Cycles) -> u8 {
         let v = bus.read(self.r.pc);
         self.r.pc = self.r.pc.wrapping_add(1);
         v
     }
 
     #[inline(always)]
-    fn fetch16(&mut self, bus: &mut impl SmpBus) -> u16 {
+    fn fetch16(&mut self, bus: &mut impl Cycles) -> u16 {
         let lo = self.fetch(bus);
         u16::from(lo) | u16::from(self.fetch(bus)) << 8
     }
@@ -37,23 +37,23 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn load(&mut self, bus: &mut impl SmpBus, offset: u8) -> u8 {
+    fn load(&mut self, bus: &mut impl Cycles, offset: u8) -> u8 {
         bus.read(self.dp(offset))
     }
 
     #[inline(always)]
-    fn store(&mut self, bus: &mut impl SmpBus, offset: u8, v: u8) {
+    fn store(&mut self, bus: &mut impl Cycles, offset: u8, v: u8) {
         bus.write(self.dp(offset), v);
     }
 
     #[inline(always)]
-    fn push(&mut self, bus: &mut impl SmpBus, v: u8) {
+    fn push(&mut self, bus: &mut impl Cycles, v: u8) {
         bus.write(0x0100 | u16::from(self.r.sp), v);
         self.r.sp = self.r.sp.wrapping_sub(1);
     }
 
     #[inline(always)]
-    fn pull(&mut self, bus: &mut impl SmpBus) -> u8 {
+    fn pull(&mut self, bus: &mut impl Cycles) -> u8 {
         self.r.sp = self.r.sp.wrapping_add(1);
         bus.read(0x0100 | u16::from(self.r.sp))
     }
@@ -78,7 +78,7 @@ impl Spc700 {
     /// The dummy read of the byte after the opcode, which instructions without an operand
     /// make.
     #[inline(always)]
-    fn dummy(&mut self, bus: &mut impl SmpBus) {
+    fn dummy(&mut self, bus: &mut impl Cycles) {
         bus.read(self.r.pc);
     }
 
@@ -87,7 +87,7 @@ impl Spc700 {
     /// and epilogue that saved and restored the host's registers, and the return: games took
     /// 0.9% more cycles in play on average, and up to 2.3%, for 1.7% more instructions.
     #[inline(always)]
-    pub(super) fn execute(&mut self, bus: &mut impl SmpBus, op: u8) {
+    pub(super) fn execute(&mut self, bus: &mut impl Cycles, op: u8) {
         let r = self.r;
         match op {
             // ---------------------------------------------------------------- ALU group
@@ -663,7 +663,7 @@ impl Spc700 {
 
     /// An instruction of the ALU group: `alu` in the mode of opcode `op`.
     #[inline(always)]
-    fn alu_mode(&mut self, bus: &mut impl SmpBus, op: u8, alu: impl Alu) {
+    fn alu_mode(&mut self, bus: &mut impl Cycles, op: u8, alu: impl Alu) {
         let r = self.r;
         match op & 0x1F {
             0x04 => self.direct_read(bus, alu, Reg::A),
@@ -736,7 +736,7 @@ impl Spc700 {
 
     /// A 16-bit pointer at direct page `offset`; its high byte wraps within the page.
     #[inline(always)]
-    fn pointer(&mut self, bus: &mut impl SmpBus, offset: u8) -> u16 {
+    fn pointer(&mut self, bus: &mut impl Cycles, offset: u8) -> u16 {
         let lo = self.load(bus, offset);
         let hi = self.load(bus, offset.wrapping_add(1));
         u16::from_le_bytes([lo, hi])
@@ -752,7 +752,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn direct_read(&mut self, bus: &mut impl SmpBus, alu: impl Alu, reg: Reg) {
+    fn direct_read(&mut self, bus: &mut impl Cycles, alu: impl Alu, reg: Reg) {
         let addr = self.fetch(bus);
         let v = self.load(bus, addr);
         let r = *self.reg(reg);
@@ -761,7 +761,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn direct_indexed_read(&mut self, bus: &mut impl SmpBus, alu: impl Alu, reg: Reg, index: u8) {
+    fn direct_indexed_read(&mut self, bus: &mut impl Cycles, alu: impl Alu, reg: Reg, index: u8) {
         let addr = self.fetch(bus);
         bus.idle();
         let v = self.load(bus, addr.wrapping_add(index));
@@ -771,7 +771,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn absolute_read(&mut self, bus: &mut impl SmpBus, alu: impl Alu, reg: Reg) {
+    fn absolute_read(&mut self, bus: &mut impl Cycles, alu: impl Alu, reg: Reg) {
         let addr = self.fetch16(bus);
         let v = bus.read(addr);
         let r = *self.reg(reg);
@@ -780,7 +780,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn absolute_indexed_read(&mut self, bus: &mut impl SmpBus, alu: impl Alu, index: u8) {
+    fn absolute_indexed_read(&mut self, bus: &mut impl Cycles, alu: impl Alu, index: u8) {
         let base = self.fetch16(bus);
         bus.idle();
         let v = bus.read(base.wrapping_add(u16::from(index)));
@@ -788,14 +788,14 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn direct_write(&mut self, bus: &mut impl SmpBus, v: u8) {
+    fn direct_write(&mut self, bus: &mut impl Cycles, v: u8) {
         let addr = self.fetch(bus);
         self.load(bus, addr);
         self.store(bus, addr, v);
     }
 
     #[inline(always)]
-    fn direct_indexed_write(&mut self, bus: &mut impl SmpBus, v: u8, index: u8) {
+    fn direct_indexed_write(&mut self, bus: &mut impl Cycles, v: u8, index: u8) {
         let addr = self.fetch(bus).wrapping_add(index);
         bus.idle();
         self.load(bus, addr);
@@ -805,7 +805,7 @@ impl Spc700 {
     /// A store to !abs, or !abs+`index` with a cycle more to add it, after a read of the
     /// address.
     #[inline(always)]
-    fn absolute_write(&mut self, bus: &mut impl SmpBus, v: u8, index: Option<u8>) {
+    fn absolute_write(&mut self, bus: &mut impl Cycles, v: u8, index: Option<u8>) {
         let mut addr = self.fetch16(bus);
         if let Some(index) = index {
             bus.idle();
@@ -816,7 +816,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn direct_modify(&mut self, bus: &mut impl SmpBus, f: impl Unary) {
+    fn direct_modify(&mut self, bus: &mut impl Cycles, f: impl Unary) {
         let addr = self.fetch(bus);
         let v = self.load(bus, addr);
         let out = f(self, v);
@@ -824,7 +824,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn direct_indexed_modify(&mut self, bus: &mut impl SmpBus, f: impl Unary) {
+    fn direct_indexed_modify(&mut self, bus: &mut impl Cycles, f: impl Unary) {
         let addr = self.fetch(bus).wrapping_add(self.r.x);
         bus.idle();
         let v = self.load(bus, addr);
@@ -833,7 +833,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn absolute_modify(&mut self, bus: &mut impl SmpBus, f: impl Unary) {
+    fn absolute_modify(&mut self, bus: &mut impl Cycles, f: impl Unary) {
         let addr = self.fetch16(bus);
         let v = bus.read(addr);
         let out = f(self, v);
@@ -841,7 +841,7 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn implied(&mut self, bus: &mut impl SmpBus, f: impl Unary, reg: Reg) {
+    fn implied(&mut self, bus: &mut impl Cycles, f: impl Unary, reg: Reg) {
         self.dummy(bus);
         let r = *self.reg(reg);
         let out = f(self, r);
@@ -849,27 +849,27 @@ impl Spc700 {
     }
 
     #[inline(always)]
-    fn transfer(&mut self, bus: &mut impl SmpBus, v: u8, to: Reg) {
+    fn transfer(&mut self, bus: &mut impl Cycles, v: u8, to: Reg) {
         self.dummy(bus);
         *self.reg(to) = v;
         self.nz(v);
     }
 
     #[inline(always)]
-    fn flag_op(&mut self, bus: &mut impl SmpBus, f: u8, on: bool) {
+    fn flag_op(&mut self, bus: &mut impl Cycles, f: u8, on: bool) {
         self.dummy(bus);
         self.set(f, on);
     }
 
     #[inline(always)]
-    fn branch(&mut self, bus: &mut impl SmpBus, taken: bool) {
+    fn branch(&mut self, bus: &mut impl Cycles, taken: bool) {
         let rel = self.fetch(bus);
         self.take(bus, rel, taken);
     }
 
     /// The two cycles more of a branch taken, which moves the PC by `rel`.
     #[inline(always)]
-    fn take(&mut self, bus: &mut impl SmpBus, rel: u8, taken: bool) {
+    fn take(&mut self, bus: &mut impl Cycles, rel: u8, taken: bool) {
         if taken {
             bus.idle();
             bus.idle();
