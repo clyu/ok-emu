@@ -1,10 +1,12 @@
 //! The PPU (the two chips, PPU1 and PPU2): its memories (VRAM with its tiles' rows decoded,
-//! [`vram`]), the registers the S-CPU reaches at $2100-$213F, the counters it latches, and the
-//! picture it draws ([`render`]).
+//! [`vram`], and CGRAM with its colours as the dots of BGs take them, [`cgram`]), the registers
+//! the S-CPU reaches at $2100-$213F, the counters it latches, and the picture it draws
+//! ([`render`]).
 //!
 //! References: fullsnes ("SNES Picture Processing Unit"), the SNESdev wiki ("PPU registers",
 //! "Timing").
 
+pub mod cgram;
 pub mod render;
 pub mod vram;
 
@@ -78,8 +80,7 @@ pub struct Ppu {
     /// 32K words of video memory.
     pub vram: vram::Vram,
     /// 256 colours, BGR555.
-    #[serde(with = "words")]
-    pub cgram: Box<[u16; 256]>,
+    pub cgram: cgram::Cgram,
     /// 544 bytes: 128 sprites of 4 bytes, then 2 bits more of each.
     #[serde(with = "bytes")]
     pub oam: Box<[u8; 544]>,
@@ -141,9 +142,6 @@ pub struct Ppu {
     /// The sprites on each line, as OAM places them ([`render::SpriteLines`]).
     #[serde(skip)]
     sprite_lines: Box<render::SpriteLines>,
-    /// CGRAM's palettes split for drawing BGs ([`render::PaletteCache`]).
-    #[serde(skip)]
-    palettes: Box<render::PaletteCache>,
     /// Buffers a draw of a line works in ([`render::LineScratch`]).
     #[serde(skip)]
     scratch: render::LineScratch,
@@ -159,7 +157,7 @@ impl Ppu {
         Self {
             r: Regs { inidisp: 0x80, ..Regs::default() },
             vram: vram::Vram::new(),
-            cgram: Box::new([0; 256]),
+            cgram: cgram::Cgram::new(),
             oam: Box::new([0; 544]),
             vmain: 0x80,
             vram_addr: 0,
@@ -194,7 +192,6 @@ impl Ppu {
             frame_width: WIDTH,
             frame_height: HEIGHT,
             sprite_lines: Box::default(),
-            palettes: Box::default(),
             scratch: render::LineScratch::default(),
             #[cfg(any(feature = "counters", debug_assertions))]
             counters: Uncompared::default(),
@@ -359,7 +356,8 @@ impl Ppu {
             }
             0x22 => {
                 if self.cg_high {
-                    self.cgram[usize::from(self.cg_addr)] = u16::from_le_bytes([self.cg_latch, value & 0x7F]);
+                    let c = u16::from_le_bytes([self.cg_latch, value & 0x7F]);
+                    self.cgram.set(usize::from(self.cg_addr), c);
                     self.cg_addr = self.cg_addr.wrapping_add(1);
                 } else {
                     self.cg_latch = value;

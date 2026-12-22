@@ -69,10 +69,6 @@ fn with_byte(w: u16, addr: usize, value: u8) -> u16 {
     (w & !(0xFF << shift)) | u16::from(value) << shift
 }
 
-fn set_word_byte(words: &mut [u16], addr: usize, value: u8) {
-    words[addr / 2] = with_byte(words[addr / 2], addr, value);
-}
-
 /// Read a byte without effects.
 pub fn peek(snes: &Snes, space: MemSpace, addr: usize) -> u8 {
     let (bus, ppu) = (&snes.bus, &snes.bus.ppu);
@@ -127,7 +123,8 @@ pub fn poke(snes: &mut Snes, space: MemSpace, addr: usize, value: u8) -> bool {
         MemSpace::Cgram => {
             // Colours have 15 bits.
             let value = if addr & 1 == 1 { value & 0x7F } else { value };
-            set_word_byte(&mut bus.ppu.cgram[..], addr, value);
+            let cgram = &mut bus.ppu.cgram;
+            cgram.set(addr / 2, with_byte(cgram[addr / 2], addr, value));
             false
         }
         MemSpace::Oam => {

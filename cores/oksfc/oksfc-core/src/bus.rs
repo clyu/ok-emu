@@ -3108,7 +3108,7 @@ mod tests {
         let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
         // The backdrop, colour 1, at full brightness from line 1, forced blank from dot 100.
         bus.ppu.r.inidisp = 0x0F;
-        bus.ppu.cgram[0] = 1;
+        bus.ppu.cgram.set(0, 1);
         while bus.v != 1 {
             bus.tick(2);
         }
@@ -3130,11 +3130,11 @@ mod tests {
         let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
         // The backdrop, colour 1, at full brightness, then colour 2 from the next frame.
         bus.ppu.r.inidisp = 0x0F;
-        bus.ppu.cgram[0] = 1;
+        bus.ppu.cgram.set(0, 1);
         while bus.v != 225 {
             bus.tick(2);
         }
-        bus.ppu.cgram[0] = 2;
+        bus.ppu.cgram.set(0, 2);
         // BG1's horizontal scroll, in vblank at the dot where 40 dots would have been drawn.
         let at = bus.line_start + DRAW_AT + 4 * 40;
         bus.tick(at - FAST - bus.clock);

@@ -76,7 +76,7 @@ const COLOUR: u32 = 0x7FFF;
 /// ANDed with a `Dot` of a layer and depth and the `COLOUR` bits it gives the `Dot` of the
 /// colour there. Their tables of colours have 0 for the first colour of each palette, which is
 /// transparent, and so gives 0.
-fn opaque(c: u16) -> u32 {
+pub(super) fn opaque(c: u16) -> u32 {
     u32::from(c) & COLOUR | !COLOUR
 }
 
@@ -437,20 +437,11 @@ impl Ppu {
         let tiles = BgTiles::new(self, bg, hires, v, first, z);
         let out = &mut slivers[..8 * count];
         match bpp {
-            2 | 4 => {
-                let split = self.split_palettes(bpp, palette);
-                if bpp == 2 {
-                    tiles.draw::<2, _>(&self.vram, &split, &scroll, per_tile, out);
-                } else {
-                    tiles.draw::<4, _>(&self.vram, &split, &scroll, per_tile, out);
-                }
-            }
+            2 => tiles.draw::<2, _>(&self.vram, self.cgram.of_2_bits(palette), &scroll, per_tile, out),
+            // The BGs of 4 and 8 bits take their colours from CGRAM index 0 on.
+            4 => tiles.draw::<4, _>(&self.vram, self.cgram.of_4_bits(), &scroll, per_tile, out),
             _ if direct => tiles.draw::<8, _>(&self.vram, &DirectColour, &scroll, per_tile, out),
-            _ => {
-                // The BGs of 8 bits take their colours from CGRAM index 0 on.
-                debug_assert_eq!(palette, 0);
-                tiles.draw::<8, _>(&self.vram, &ColourTable(self.colour_table(bpp)), &scroll, per_tile, out);
-            }
+            _ => tiles.draw::<8, _>(&self.vram, self.cgram.of_8_bits(), &scroll, per_tile, out),
         }
         first
     }
@@ -620,38 +611,6 @@ impl Ppu {
         (u16::from(sc & 0xFC) << 8, sc & 1 != 0, sc & 2 != 0)
     }
 
-    /// CGRAM's colours as dots of BGs take them ([`opaque`]) for a BG of `bpp`-bit tiles, by
-    /// CGRAM index: 0 for the first colour of each palette, which is transparent. A dot of a
-    /// tile is then one lookup, without a test of whether it has a colour. Made for each line
-    /// of a BG of 8-bit tiles: copied whole, then with the first colours taken out, it takes a
-    /// few dozen vector instructions, where a test of each entry made games about 2% slower.
-    fn colour_table(&self, bpp: u16) -> [u32; 256] {
-        let mut table = self.cgram.map(opaque);
-        for first in table.iter_mut().step_by(1 << bpp) {
-            *first = 0;
-        }
-        table
-    }
-
-    /// The palettes of a BG of `bpp`-bit tiles (2 or 4) whose first colour is at CGRAM index
-    /// `palette` (0, or 32, 64 or 96 for mode 0's BGs of 2), split for byte shuffles: made
-    /// again when CGRAM has changed since. Made for each line, they took most of what the
-    /// shuffles save: games ran 0.1-0.9% faster than with each dot looked up in a
-    /// [`Self::colour_table`], rather than 3-7%.
-    fn split_palettes(&mut self, bpp: u16, palette: u16) -> SplitPalettes {
-        let cache = &mut *self.palettes;
-        if cache.cgram != *self.cgram {
-            cache.cgram = *self.cgram;
-            cache.made = 0;
-        }
-        let k = if bpp == 4 { 4 } else { usize::from(palette / 32) };
-        if cache.made & 1 << k == 0 {
-            cache.split[k] = SplitPalettes::new(&cache.cgram, bpp, usize::from(palette));
-            cache.made |= 1 << k;
-        }
-        cache.split[k]
-    }
-
     /// The sprites of line `v`: the first 32 on the line from the first sprite on (sprite 0,
     /// or with OAM priority rotation the one at the OAM address), then their tiles' slivers,
     /// from the last sprite's to the first's, up to 34. A sprite in front of another is the
@@ -784,31 +743,6 @@ impl SpriteLines {
         }
     }
 }
-
-/// The palettes of BGs of 2-bit and 4-bit tiles split for byte shuffles
-/// ([`Ppu::split_palettes`]), as CGRAM was when they were made: those of 4 colours from CGRAM
-/// index 0, 32, 64 and 96, then those of 16. Not part of the PPU's state, which CGRAM is.
-#[derive(Debug, Clone)]
-pub(super) struct PaletteCache {
-    cgram: [u16; 256],
-    /// Which of `split` are made for `cgram`: bit k for `split[k]`.
-    made: u8,
-    split: [SplitPalettes; 5],
-}
-
-impl Default for PaletteCache {
-    fn default() -> Self {
-        Self { cgram: [0; 256], made: 0, split: [SplitPalettes { low: [[0; 16]; 8], high: [[0; 16]; 8] }; 5] }
-    }
-}
-
-impl PartialEq for PaletteCache {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for PaletteCache {}
 
 /// The buffers [`Ppu::render_until`] works in, kept from draw to draw: made and cleared for
 /// each, they took games 1.7% more cycles on average and up to 2.7%. A draw writes the parts
@@ -1150,14 +1084,12 @@ impl SliverColours for SplitPalettes {
     }
 }
 
-/// For tiles of 8 bits, by CGRAM index ([`Ppu::colour_table`]).
-struct ColourTable([u32; 256]);
-
-impl SliverColours for ColourTable {
+/// For tiles of 8 bits, by CGRAM index ([`Cgram::of_8_bits`](super::cgram::Cgram::of_8_bits)).
+impl SliverColours for [u32; 256] {
     #[inline(always)]
     fn dots(&self, _: u32, pixels: u64, keep: u32) -> [Dot; 8] {
         // With the number of dots known, the compiler does the lookups side by side.
-        std::array::from_fn(|i| Dot(self.0[usize::from((pixels >> (8 * i)) as u8)] & keep))
+        std::array::from_fn(|i| Dot(self[usize::from((pixels >> (8 * i)) as u8)] & keep))
     }
 }
 
@@ -1177,33 +1109,29 @@ impl SliverColours for DirectColour {
 /// The 8 palettes of a BG of tiles of 2 or 4 bits, the low 16 bits of each colour as dots of
 /// BGs take it ([`opaque`]), 0 for each first colour, which is transparent: the low bytes and
 /// the high bytes of each palette's colours (up to 16), so that a byte shuffle looks up the 8
-/// dots of a sliver at once, without reading memory a dot at a time. Bit 15 of a colour stands
-/// for the bits above it.
+/// dots of a sliver at once, without reading memory a dot at a time: games ran 3-7% faster than
+/// with each dot looked up in a table of the colours. Bit 15 of a colour stands for the bits
+/// above it. [`Cgram`](super::cgram::Cgram) keeps them.
 #[derive(Debug, Clone, Copy)]
-struct SplitPalettes {
+pub(super) struct SplitPalettes {
     low: [[u8; 16]; 8],
     high: [[u8; 16]; 8],
 }
 
 impl SplitPalettes {
-    /// The palettes of `cgram` of `bpp`-bit tiles, the first at index `first`.
-    fn new(cgram: &[u16; 256], bpp: u16, first: usize) -> SplitPalettes {
-        let colours = 1 << bpp;
-        let mut s = SplitPalettes { low: [[0; 16]; 8], high: [[0; 16]; 8] };
-        for pal in 0..8 {
-            for i in 1..colours {
-                let c = opaque(cgram[first + pal * colours + i]);
-                s.low[pal][i] = c as u8;
-                s.high[pal][i] = (c >> 8) as u8;
-            }
-        }
-        s
+    /// No colours: every dot transparent.
+    pub(super) const TRANSPARENT: SplitPalettes = SplitPalettes { low: [[0; 16]; 8], high: [[0; 16]; 8] };
+
+    /// Make colour `c` of palette `pal` that of `dot`, as dots of BGs take it ([`opaque`]).
+    pub(super) fn set(&mut self, pal: usize, c: usize, dot: u32) {
+        self.low[pal][c] = dot as u8;
+        self.high[pal][c] = (dot >> 8) as u8;
     }
 
     /// Colour `c` of palette `pal`, as dots of BGs take it ([`opaque`]).
     #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
     #[inline(always)]
-    fn look_up(&self, pal: usize, c: u8) -> u32 {
+    pub(super) fn look_up(&self, pal: usize, c: u8) -> u32 {
         let c = usize::from(c & 15);
         // Bit 15 copied into the bits above.
         i32::from(i16::from_le_bytes([self.low[pal][c], self.high[pal][c]])) as u32
@@ -1352,9 +1280,9 @@ mod tests {
         p.vram.set(0x1000 + 2 * 32, 0x0C01);
         p.vram.set(0x1000 + 2 * 32 + 1, 0x4C01);
         for c in 0..16 {
-            p.cgram[3 * 16 + c] = 0x100 + c as u16;
+            p.cgram.set(3 * 16 + c, 0x100 + c as u16);
         }
-        p.cgram[0] = 0x7FFF;
+        p.cgram.set(0, 0x7FFF);
         // Line 20 with VOFS -4 shows row 16, the tilemap's row 2; HOFS 3.
         p.r.vofs[0] = 0x3FC;
         p.r.hofs[0] = 3;
@@ -1366,28 +1294,17 @@ mod tests {
     }
 
     #[test]
-    fn split_palettes_give_the_dots_that_the_colour_table_gives() {
-        let mut p = ppu();
-        for (i, c) in p.cgram.iter_mut().enumerate() {
-            *c = (i as u16).wrapping_mul(0x9E37) & 0x7FFF;
+    fn split_palettes_look_8_dots_up_as_each() {
+        let mut split = SplitPalettes::TRANSPARENT;
+        for i in (0..128usize).filter(|i| i % 16 != 0) {
+            split.set(i / 16, i % 16, opaque((i as u16).wrapping_mul(0x9E37)));
         }
-        // Mode 0's BGs of 2 bits from CGRAM index 0, 32, 64 and 96, the others from 0.
-        for (bpp, palette) in [(2, 0), (2, 32), (2, 64), (2, 96), (4, 0)] {
-            let table = p.colour_table(bpp);
-            let split = p.split_palettes(bpp, palette);
-            for pal in 0..8u16 {
-                let first = palette + pal * (1 << bpp);
-                for c in 0..1u16 << bpp {
-                    let want = table[usize::from(first + c)];
-                    assert_eq!(split.look_up(usize::from(pal), c as u8), want, "{bpp} bits, palette {pal}, colour {c}");
-                }
-                let pixels = 0x0703_0201_0005_0300 & (0x0101_0101_0101_0101 * ((1 << bpp) - 1));
-                let keep = Dot::new(5, 0, 1).0 | COLOUR;
-                let eight = split.look_up_8(usize::from(pal), pixels, keep).map(|d| d.0);
-                let each: [u32; 8] =
-                    std::array::from_fn(|i| split.look_up(usize::from(pal), (pixels >> (8 * i)) as u8) & keep);
-                assert_eq!(eight, each, "{bpp} bits, palette {pal}");
-            }
+        let pixels = 0x0F0B_0201_0005_0C00;
+        let keep = Dot::new(5, 0, 1).0 | COLOUR;
+        for pal in 0..8 {
+            let eight = split.look_up_8(pal, pixels, keep).map(|d| d.0);
+            let each: [u32; 8] = std::array::from_fn(|i| split.look_up(pal, (pixels >> (8 * i)) as u8) & keep);
+            assert_eq!(eight, each, "palette {pal}");
         }
     }
 
@@ -1397,7 +1314,7 @@ mod tests {
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 1);
         // Changed without a write to the port, as by a debugger or a state loaded.
-        p.cgram[1] = 0x1234;
+        p.cgram.set(1, 0x1234);
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 0x1234);
     }
@@ -1423,7 +1340,7 @@ mod tests {
             tile4(&mut p, 0, n, |_, _| c);
         }
         for c in 0..5 {
-            p.cgram[c] = c as u16;
+            p.cgram.set(c, c as u16);
         }
         p.vram.set(0x1000, 0x0000);
         p.vram.set(0x1001, 0xC000);
@@ -1448,14 +1365,14 @@ mod tests {
         }
         p.vram.set(0x1000, 0x0001);
         p.vram.set(0x1400, 0x2001);
-        p.cgram[1] = 0x0011;
-        p.cgram[3] = 0x0033;
+        p.cgram.set(1, 0x0011);
+        p.cgram.set(3, 0x0033);
         // Sprite 0 at (0, 0): tile 0 of the sprite table, colour 1 of palette 0.
         tile4(&mut p, 0x4000, 0, |_, _| 1);
         p.r.obsel = 0x02;
         p.oam[0..4].copy_from_slice(&[0, 0, 0, 0x10]);
         p.oam[0x200] = 0;
-        p.cgram[129] = 0x0055;
+        p.cgram.set(129, 0x0055);
         let front = |p: &mut Ppu, attr: u8| {
             p.oam[3] = attr;
             p.render_line(1);
@@ -1476,8 +1393,8 @@ mod tests {
         p.r.tm = 0x10;
         tile4(&mut p, 0, 0, |_, _| 1);
         tile4(&mut p, 0, 1, |_, _| 2);
-        p.cgram[129] = 0x0101;
-        p.cgram[130] = 0x0202;
+        p.cgram.set(129, 0x0101);
+        p.cgram.set(130, 0x0202);
         // Sprite 1 (tile 1) at X 4 covers sprite 2 (tile 0) at X 0, priority aside.
         p.oam[4..8].copy_from_slice(&[4, 9, 1, 0x00]);
         p.oam[8..12].copy_from_slice(&[0, 9, 0, 0x30]);
@@ -1506,7 +1423,7 @@ mod tests {
                 tile4(&mut p, 0, r * 16 + t, |_, _| 1);
             }
         }
-        p.cgram[129] = 0x7C00;
+        p.cgram.set(129, 0x7C00);
         for s in 0..16 {
             p.oam[s * 4..s * 4 + 4].copy_from_slice(&[(s * 16) as u8, 0, 0, 0]);
         }
@@ -1526,7 +1443,8 @@ mod tests {
         for row in 1..16 {
             tile4(&mut p, 0x4000, 16 * row, |_, _| 1);
         }
-        (p.r.tm, p.cgram[129]) = (0x10, 0x0010);
+        p.r.tm = 0x10;
+        p.cgram.set(129, 0x0010);
         let first_dot = |p: &mut Ppu, v: u16| {
             p.render_line(v);
             p.lines[p.row(v) * LINE_STRIDE]
@@ -1565,7 +1483,7 @@ mod tests {
         // BBGGGRRR = 11 010 101, palette 5.
         tile8(&mut p, 0, 1, 0xD5);
         p.vram.set(0x1000, 0x1401);
-        p.cgram[0xD5] = 0x1234;
+        p.cgram.set(0xD5, 0x1234);
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 0x1234, "through CGRAM");
         p.r.cgwsel = 0x01;
@@ -1642,8 +1560,8 @@ mod tests {
         for a in 0..crate::ppu::vram::WORDS {
             p.vram.set(a, next() as u16);
         }
-        for c in p.cgram.iter_mut() {
-            *c = next() as u16 & 0x7FFF;
+        for i in 0..256 {
+            p.cgram.set(i, next() as u16 & 0x7FFF);
         }
         let mut slivers = [Dot(0); SLIVERS_LINE];
         for round in 0..400u32 {
@@ -1690,7 +1608,7 @@ mod tests {
             p.vram.set(0x1020 + n, 20);
         }
         for c in 0..16 {
-            p.cgram[c] = c as u16;
+            p.cgram.set(c, c as u16);
         }
         // BG3's tilemap: entry 0 of row 0 scrolls column 1 of BG1 by 40 dots, entry 2 of row
         // 1 column 3 down 8 lines; entry 1 does not apply to BG1.
@@ -1727,9 +1645,9 @@ mod tests {
         tile4(&mut p, 0, 3, |_, _| 9);
         p.vram.set(0x1000, 2);
         for c in 1..16 {
-            p.cgram[c] = c as u16;
+            p.cgram.set(c, c as u16);
         }
-        p.cgram[0] = 0x7C00;
+        p.cgram.set(0, 0x7C00);
         p.render_line(1);
         p.finish_frame(225);
         let (picture, width, height) = p.picture();
@@ -1760,7 +1678,7 @@ mod tests {
         for t in 0..32 {
             p.vram.set(0x1400 + t, 2);
         }
-        p.cgram[10] = 10;
+        p.cgram.set(10, 10);
         (p.r.cgwsel, p.r.cgadsub) = (0x02, 0x41);
         p.render_line(1);
         p.finish_frame(225);
@@ -1783,7 +1701,7 @@ mod tests {
     #[test]
     fn interlaced_frames_draw_each_field_s_lines() {
         let mut p = ppu();
-        p.cgram[0] = 0x7FFF;
+        p.cgram.set(0, 0x7FFF);
         p.frame_start(true, true);
         p.render_line(10);
         p.finish_frame(225);
@@ -1800,7 +1718,7 @@ mod tests {
     fn an_interlaced_frame_s_other_field_is_the_frame_before() {
         let mut p = ppu();
         let draw = |p: &mut Ppu, v: u16, colour: u16| {
-            p.cgram[0] = colour;
+            p.cgram.set(0, colour);
             p.render_line(v);
         };
         let rows = |p: &Ppu, rows: [usize; 3]| rows.map(|r| p.picture().0[r * LINE_STRIDE]);
@@ -1825,7 +1743,8 @@ mod tests {
     #[test]
     fn the_other_field_s_hi_res_lines_show_their_main_screen() {
         let mut p = striped();
-        (p.r.setini, p.cgram[0]) = (0x08, 0x7C00);
+        p.r.setini = 0x08;
+        p.cgram.set(0, 0x7C00);
         p.frame_start(true, true);
         p.render_line(5);
         p.finish_frame(225);
@@ -1851,7 +1770,7 @@ mod tests {
             p.vram.set(0x1000 + t, 1);
         }
         for c in 1..9 {
-            p.cgram[c] = c as u16;
+            p.cgram.set(c, c as u16);
         }
         p
     }
@@ -1859,7 +1778,7 @@ mod tests {
     #[test]
     fn windows_mask_a_layer_on_a_screen() {
         let mut p = striped();
-        p.cgram[0] = 0x7FFF;
+        p.cgram.set(0, 0x7FFF);
         // Window 1 over dots 10-19 masks BG1 on the main screen.
         (p.r.w12sel, p.r.wh[0], p.r.wh[1], p.r.tmw) = (0x02, 10, 19, 0x01);
         p.render_line(1);
@@ -1918,7 +1837,7 @@ mod tests {
     fn colour_math_adds_or_subtracts_the_fixed_colour_or_the_sub_screen() {
         let mut p = ppu();
         let bgr = |b: u16, g: u16, r: u16| b << 10 | g << 5 | r;
-        p.cgram[0] = bgr(10, 10, 10);
+        p.cgram.set(0, bgr(10, 10, 10));
         p.r.coldata = bgr(31, 4, 20);
         // The backdrop takes part, halved.
         p.r.cgadsub = 0x60;
@@ -1934,7 +1853,7 @@ mod tests {
         // The sub screen as the operand: BG1 there, halved; where it has nothing, the fixed
         // colour, not halved.
         let mut p = striped();
-        p.cgram[0] = bgr(10, 10, 10);
+        p.cgram.set(0, bgr(10, 10, 10));
         p.r.coldata = bgr(0, 0, 2);
         (p.r.tm, p.r.ts, p.r.cgwsel, p.r.cgadsub) = (0, 0x01, 0x02, 0x60);
         p.vram.set(0x1001, 0);
@@ -1961,7 +1880,9 @@ mod tests {
     #[test]
     fn only_sprites_of_palettes_4_7_take_part_in_colour_math() {
         let mut p = one_sprite();
-        (p.cgram[129], p.cgram[193], p.r.coldata) = (0x0010, 0x0020, 0x0001);
+        p.cgram.set(129, 0x0010);
+        p.cgram.set(193, 0x0020);
+        p.r.coldata = 0x0001;
         // The fixed colour added to the sprites.
         (p.r.tm, p.r.cgadsub) = (0x10, 0x10);
         p.render_line(1);
@@ -1974,7 +1895,9 @@ mod tests {
     #[test]
     fn the_sub_screen_s_windows_mask_its_sprites() {
         let mut p = one_sprite();
-        (p.cgram[0], p.cgram[129], p.r.coldata) = (0x0400, 0x0010, 0x0001);
+        p.cgram.set(0, 0x0400);
+        p.cgram.set(129, 0x0010);
+        p.r.coldata = 0x0001;
         // The sub screen's sprite added to the backdrop; where it has nothing there, the
         // fixed colour. Window 1 over dot 0 for the sprites, on the main screen only.
         (p.r.tm, p.r.ts, p.r.cgwsel, p.r.cgadsub) = (0, 0x10, 0x02, 0x20);
@@ -2030,7 +1953,7 @@ mod tests {
         tile4(&mut p, 0, 3, |_, _| 9);
         p.vram.set(0x1000, 2);
         for c in 1..16 {
-            p.cgram[c] = c as u16;
+            p.cgram.set(c, c as u16);
         }
         // Size 4: blocks of 4 dots of the 512, not 8.
         p.r.mosaic = 0x31;
@@ -2047,7 +1970,8 @@ mod tests {
         p.r.bgmode = 1;
         p.r.bgsc[0] = 0x10;
         tile4(&mut p, 0, 0, |_, _| 1);
-        (p.cgram[0], p.cgram[1]) = (1, 2);
+        p.cgram.set(0, 1);
+        p.cgram.set(1, 2);
         p.render_until(1, 100);
         p.r.tm = 0x01;
         p.render_until(1, 200);
@@ -2069,7 +1993,8 @@ mod tests {
         p.r.bgmode = 1;
         (p.r.ts, p.r.bgsc[0]) = (0x01, 0x10);
         tile4(&mut p, 0, 0, |_, _| 1);
-        (p.cgram[0], p.cgram[1]) = (1, 2);
+        p.cgram.set(0, 1);
+        p.cgram.set(1, 2);
         p.render_until(1, 10);
         // Pseudo-hires from dot 10: the sub screen's dots before the main screen's.
         p.r.setini = 0x08;
@@ -2097,7 +2022,7 @@ mod tests {
             p.vram.set(i, p.vram[i] | 200 << 8);
         }
         for c in 0..=255 {
-            p.cgram[c] = c as u16;
+            p.cgram.set(c, c as u16);
         }
         p
     }
@@ -2134,7 +2059,7 @@ mod tests {
     #[test]
     fn brightness_scales_and_forced_blank_blacks_out() {
         let mut p = ppu();
-        p.cgram[0] = 0x7FFF;
+        p.cgram.set(0, 0x7FFF);
         p.r.inidisp = 0x07;
         p.render_line(1);
         assert_eq!(line(&p, 1)[0], 15 << 10 | 15 << 5 | 15);
