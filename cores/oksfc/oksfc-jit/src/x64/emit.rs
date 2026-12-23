@@ -45,8 +45,8 @@ use oksfc_core::sa1::{self, poll_slot};
 
 use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, TARGET_BITS, TARGET_HASH, TARGET_SHIFT, off};
 use crate::frontend::{
-    Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Pointer, Rmw, StackReg, Transfer,
-    arithmetic_access,
+    Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Pointer, Rmw, StackReg, Transfer, Unit,
+    unit_access,
 };
 
 type Asm = VecAssembler<X64Relocation>;
@@ -107,8 +107,9 @@ pub enum Processor {
     /// `alu`, on the OBC1's board, for the page of its ports at `obc1`, and for all else that
     /// is not memory at `io`, but the block moves', at `moves`.
     Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize>, io: usize, moves: usize },
-    /// The SA-1, with the routine of [`emit_call`] for its arithmetic unit at `arithmetic`.
-    Sa1 { arithmetic: usize },
+    /// The SA-1, with the routines of [`emit_call`] for the registers of its arithmetic unit at
+    /// `arithmetic` and of its DMA at `dma`.
+    Sa1 { arithmetic: usize, dma: usize },
 }
 
 /// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), its
@@ -249,9 +250,8 @@ struct Em<'a> {
     alu_site: Option<AluSite>,
     /// The instruction's site may reach the OBC1's ports ([`obc1_site`]).
     obc1_site: bool,
-    /// The SA-1's instruction accesses the registers of its arithmetic unit
-    /// ([`arithmetic_access`]).
-    arithmetic: bool,
+    /// The unit of the SA-1 whose registers its instruction accesses ([`unit_access`]).
+    unit: Option<Unit>,
     /// The next site is the access that ends an instruction which only reads or writes its
     /// operand: where it reaches something but memory, a routine of [`emit_call`] does it.
     last: bool,
@@ -282,7 +282,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         insn_alu: None,
         alu_site: None,
         obc1_site: false,
-        arithmetic: false,
+        unit: None,
         last: false,
     };
     if let Some(bytes) = &block.check {
@@ -537,10 +537,11 @@ impl Em<'_> {
                 self.site(access);
                 self.data_cost(access.width(), speeds);
             }
-            Processor::Sa1 { arithmetic } if std::mem::take(&mut self.arithmetic) => {
-                self.arithmetic_access(access, arithmetic);
-            }
-            Processor::Sa1 { .. } => self.sa1_access(access),
+            Processor::Sa1 { arithmetic, dma } => match self.unit.take() {
+                Some(Unit::Arithmetic) => self.unit_access(access, arithmetic, false),
+                Some(Unit::Dma) => self.unit_access(access, dma, true),
+                None => self.sa1_access(access),
+            },
         }
     }
 
@@ -626,14 +627,17 @@ impl Em<'_> {
         self.most += SA1_MEMORY * access.width();
     }
 
-    /// The access `access` at ecx, with eax the value, of the registers of the SA-1's arithmetic
-    /// unit, which the routine at `routine` does; the interpreter's if its bank has no registers
-    /// (clobbers rdx).
-    fn arithmetic_access(&mut self, access: Access, routine: usize) {
+    /// The access `access` at ecx, with eax the value, of the registers of a unit of the SA-1,
+    /// which the routine at `routine` does; the interpreter's if its bank has no registers, or if
+    /// the routine, which `may_decline`, leaves it to it (clobbers rdx).
+    fn unit_access(&mut self, access: Access, routine: usize, may_decline: bool) {
         let exit = self.insn_exit();
         self.fused(|ops| asm!(ops ; test ecx, 0x40_0000), |ops| asm!(ops ; jnz =>exit));
         let write = if access.attr() == ATTR_WRITE { CALL_WRITE } else { 0 };
         self.call_routine(routine, write | if access.width() == 2 { CALL_WIDE } else { 0 });
+        if may_decline {
+            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
+        }
         self.statics += SA1_IDLE * access.width();
     }
 
@@ -887,7 +891,7 @@ impl Em<'_> {
             self.alu_site = alu_site(insn);
             self.obc1_site = obc1.is_some() && obc1_site(insn);
         } else {
-            self.arithmetic = arithmetic_access(insn).is_some();
+            self.unit = unit_access(insn);
         }
         let (budget, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
         let widths = u32::from(self.m8) | u32::from(self.x8) << 1;
@@ -2111,12 +2115,12 @@ pub fn emit_globals(base: usize) -> Globals {
 /// written or [`CALL_DECLINE`]. The multiplier's and divider's (`alu_access` in
 /// [`crate::x64`]) has them run to a cycle of the block first, and with [`ALU_SYNC`] only
 /// that, returning whether they are still busy; the OBC1's (`obc1_access`) reaches the page
-/// of its ports; the SA-1's code calls that of its arithmetic unit (`arithmetic_access` in
-/// [`crate::x64::sa1`]); and that for all else that is not memory (`io_access`), with
-/// `clock`, has the clock in the context, and changes it there. It keeps the registers but
-/// rax and rdx, which hold no guest state, and the address for the access's cycles after it.
-/// Block code runs with rsp 16-byte aligned, which the call here and the seven pushes keep
-/// for the helper.
+/// of its ports; that for all else that is not memory is `io_access`; the SA-1's code calls
+/// those of its arithmetic unit and its DMA (`arithmetic_access` and `dma_access` in
+/// [`crate::x64::sa1`]). With `clock`, for the helpers of the last and of all else, the clock is in
+/// the context, and the helper changes it there. The routine keeps the registers but rax and
+/// rdx, which hold no guest state, and the address for the access's cycles after it. Block code
+/// runs with rsp 16-byte aligned, which the call here and the seven pushes keep for the helper.
 pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
     let mut ops = Asm::new(base);
     if clock {
@@ -2268,6 +2272,8 @@ mod tests {
             (0x80_8300, true, false, false, &[0x54, 0x7F, 0x7E]), // MVN
             // STA $2251, LDA $002306 of 16 bits (the SA-1's arithmetic unit), BNE back.
             (0x80_8360, false, true, false, &[0x8D, 0x51, 0x22, 0xAF, 0x06, 0x23, 0x00, 0xD0, 0xF7]),
+            // STA $2235 of 16 bits, STX $2237 (the SA-1's DMA), BNE back.
+            (0x80_8380, false, true, false, &[0x8D, 0x35, 0x22, 0x8E, 0x37, 0x22, 0xD0, 0xF8]),
             // STA $7FF0, LDA $807FF3 of 16 bits (the OBC1's ports, on its board), BNE back.
             (0x80_82F0, false, true, false, &[0x8D, 0xF0, 0x7F, 0xAF, 0xF3, 0x7F, 0x80, 0xD0, 0xF7]),
             // In WRAM: INC A, LDA $10, BRA back (the bytes compared first).
@@ -2289,7 +2295,8 @@ mod tests {
         };
         // On the OBC1's board too.
         let (cpu, obc1) = (cpu(None), cpu(Some(0x3F00_3000)));
-        let sa1 = Env { processor: Processor::Sa1 { arithmetic: 0x3F00_6000 }, exit: EXIT, not_found: 0x3F00_7000 };
+        let sa1 = Processor::Sa1 { arithmetic: 0x3F00_6000, dma: 0x3F00_8000 };
+        let sa1 = Env { processor: sa1, exit: EXIT, not_found: 0x3F00_7000 };
         for &(pc, m8, x8, ram, code) in programs {
             for memsel in [false, true] {
                 let key = BlockKey { pc, m8, x8, memsel };

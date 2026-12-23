@@ -44,15 +44,17 @@
 //! The SA-1's blocks are made alike, of its code in ROM, or in I-RAM and BW-RAM, its RAM
 //! ([`decode_sa1_block`]); an instruction whose operand is one of the chip's registers is left
 //! to the interpreter, which runs it anyway, but for those that only read or write the
-//! arithmetic unit's ([`arithmetic_access`]), and so are one that wraps in its bank, after
+//! arithmetic unit's or write DMA's ([`unit_access`]), and so are one that wraps in its bank, after
 //! which the interpreter looks for a polling loop as after a jump back, JSR (abs,X), which has
 //! written its return address when it learns whether it jumps back, and PLP, CLI and SEI, which
 //! change whether an IRQ may come.
 
+use std::ops::RangeInclusive;
+
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Region};
 use oksfc_core::cpu::disasm::{Decoded, Mode as DisasmMode};
-use oksfc_core::sa1::{ARITHMETIC_READS, ARITHMETIC_WRITES};
+use oksfc_core::sa1::{ARITHMETIC_READS, ARITHMETIC_WRITES, DMA_WRITES};
 
 /// Instructions in a block, at most.
 pub const MAX_BLOCK_INSNS: usize = 32;
@@ -496,27 +498,41 @@ pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Bl
 
 /// The block of the SA-1's code at `key`, whose bytes `code(addr)` gives as
 /// [`decode_block`]'s: its instructions up to one whose operand is one of the chip's
-/// registers, at $2200-$23FF of the banks that have them ([`register_operand`]), but for the
-/// arithmetic unit's ([`arithmetic_access`]), or one whose
-/// next instruction is back at the start of its bank, or JSR (abs,X): the finder of polling
-/// loops may have the interpreter undo a jump back, but not what compiled code wrote before; or
-/// PLP, CLI or SEI, after which the core looks for an interrupt.
+/// registers, at $2200-$23FF of the banks that have them ([`register_operand`]), but for those
+/// that compiled code reaches ([`unit_access`]), or one whose next instruction is back at the
+/// start of its bank, or JSR (abs,X): the finder of polling loops may have the interpreter undo a
+/// jump back, but not what compiled code wrote before; or PLP, CLI or SEI, after which the core
+/// looks for an interrupt.
 pub fn decode_sa1_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
     let left = |i: &Insn| matches!(i.kind, Kind::JsrInd | Kind::Pull(StackReg::P) | Kind::Cli | Kind::Sei);
-    let registers = |i: &Insn| register_operand(i) && arithmetic_access(i).is_none();
+    let registers = |i: &Insn| register_operand(i) && unit_access(i).is_none();
     decode(key, code, |i| !registers(i) && i.next_pc() > i.pc && !left(i))
 }
 
-/// The access of the SA-1's instruction `i` that reaches the registers of its arithmetic unit
-/// if the bank of its address has registers: a read of its result or a write of its operation or
-/// operands, of an instruction that only reads or writes its operand, at an absolute or long
-/// address; whether it writes, and its bytes.
-pub fn arithmetic_access(i: &Insn) -> Option<(bool, u32)> {
+/// A unit of the SA-1 whose registers its compiled code reaches, by a routine for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// The arithmetic unit: writes of its operation and operands, and reads of its result.
+    Arithmetic,
+    /// DMA: writes of its registers.
+    Dma,
+}
+
+/// The unit whose registers the SA-1's instruction `i` reaches if the bank of its address has
+/// registers: by an access of an instruction that only reads or writes its operand, at an
+/// absolute or long address.
+pub fn unit_access(i: &Insn) -> Option<Unit> {
     let (mode, write, w) = i.operand_access()?;
-    let registers = if write { ARITHMETIC_WRITES } else { ARITHMETIC_READS };
     let a = i.operand() as u16;
+    let within = |r: RangeInclusive<u16>| r.contains(&a) && r.contains(&(a + w as u16 - 1));
     let bank = mode == Mode::Abs || mode == Mode::Long && i.operand() & 0x40_0000 == 0;
-    (bank && registers.contains(&a) && registers.contains(&(a + w as u16 - 1))).then_some((write, w))
+    if !bank {
+        None
+    } else if within(if write { ARITHMETIC_WRITES } else { ARITHMETIC_READS }) {
+        Some(Unit::Arithmetic)
+    } else {
+        (write && within(DMA_WRITES)).then_some(Unit::Dma)
+    }
 }
 
 /// The instruction `i` reads or writes the SA-1's registers at an absolute address: $2200-$23FF

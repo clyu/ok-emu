@@ -63,9 +63,9 @@
 //!
 //! With the JIT, an engine runs the SA-1's code compiled where it can ([`Sa1Engine`]), as it
 //! catches up and as it runs ahead: whole instructions in native mode that reach nothing but
-//! ROM, I-RAM, BW-RAM and the registers of the arithmetic unit, with no interrupt to take, up
-//! to the one that reaches the end of the run; the interpreter runs the others, and those in
-//! which the timer's next match may come. Of the jumps back, after which the interpreter looks
+//! ROM, I-RAM, BW-RAM and the registers of the arithmetic unit and of DMA, with no interrupt to
+//! take, up to the one that reaches the end of the run; the interpreter runs the others, and
+//! those in which the timer's next match may come. Of the jumps back, after which the interpreter looks
 //! for polling loops ([`Poll::looped`]), it leaves those that would have it look into one to the
 //! interpreter, and counts the others as the interpreter does: the SA-1 goes past the same
 //! loops' iterations, stops before them running ahead, and catches up when it does without
@@ -126,6 +126,10 @@ pub const PAGE_SIZE: usize = 0x800;
 /// than these writes, and nothing else on it.
 pub const ARITHMETIC_READS: RangeInclusive<u16> = 0x2306..=0x230B;
 pub const ARITHMETIC_WRITES: RangeInclusive<u16> = 0x2250..=0x2254;
+
+/// The registers of DMA and of character conversion that the SA-1 writes, but for the bitmap's
+/// dots: the operation, the source, the destination and the length.
+pub const DMA_WRITES: RangeInclusive<u16> = 0x2230..=0x2239;
 
 /// Master cycles of an access of the SA-1 to `addr`: [`BWRAM_CYCLE`] for BW-RAM and its bitmap
 /// view, [`CYCLE`] for anything else.
@@ -709,7 +713,8 @@ impl Sa1 {
                 let deadline = target.min(chip.r.timer_next.saturating_sub(INSN_CYCLES));
                 let head = poll.mark.as_ref().map_or(NO_HEAD, |l| l.steps[0].cpu.pc24());
                 let retries = &mut poll.retries.left;
-                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id: map_id.0, head, retries };
+                let map_id = map_id.0;
+                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id, head, retries, ahead: AHEAD };
                 compiled_from = match e.run(&mut run, deadline) {
                     Sa1Stop::Next => chip.r.clock + 1,
                     Sa1Stop::Deadline => {
@@ -870,9 +875,9 @@ pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
     /// Run instructions of `sa1` from where its processor is, in native mode with no interrupt
     /// to take, each that starts before master cycle `deadline` (the end of the run, or
     /// [`INSN_CYCLES`] before the timer's next match) and reaches nothing but memory
-    /// ([`Sa1Run::page`]) and the arithmetic unit ([`Sa1Run::arithmetic_read`],
-    /// [`Sa1Run::arithmetic_write`]): where it stops before `deadline`, the interpreter runs the
-    /// next instruction.
+    /// ([`Sa1Run::page`]), the arithmetic unit ([`Sa1Run::arithmetic_read`],
+    /// [`Sa1Run::arithmetic_write`]) and DMA ([`Sa1Run::dma_write`]): where it stops before
+    /// `deadline`, the interpreter runs the next instruction.
     ///
     /// After an instruction whose next is at an address no later than its own (a jump back),
     /// but for a block move that goes on, the interpreter looks for a polling loop: it stops
@@ -912,6 +917,8 @@ pub struct Sa1Run<'c, 'a> {
     map_id: u64,
     head: u32,
     retries: &'c mut [u16; POLL_SLOTS],
+    /// It runs ahead of the S-CPU ([`Sa1::run_ahead`]).
+    ahead: bool,
 }
 
 /// What a page of [`PAGE_SIZE`] bytes of the SA-1's space holds, from an address that is a
@@ -1029,6 +1036,31 @@ impl Sa1Run<'_, '_> {
     pub fn arithmetic_write(&mut self, a: u16, v: u8) {
         debug_assert!(ARITHMETIC_WRITES.contains(&a), "{a:04X}");
         self.chip.write_reg(a, v, Side::Sa1);
+    }
+
+    /// Write the `n` low bytes of `value` to the registers of DMA from `a` on ([`DMA_WRITES`]),
+    /// as an instruction of the SA-1 does that started at master cycle `clock`; the clock past
+    /// the DMA that they start, if any. `None`, with none written, for an instruction that the
+    /// interpreter is to run: running ahead, one that writes what the S-CPU sees ([`shown`]), or
+    /// where DMA may go on to the timer's next match or requests an interrupt that is enabled.
+    pub fn dma_write(&mut self, a: u16, value: u16, n: u16, clock: u64) -> Option<u64> {
+        debug_assert!(DMA_WRITES.contains(&a) && DMA_WRITES.contains(&(a + n - 1)), "{n} at {a:04X}");
+        let chip = &mut *self.chip;
+        if self.ahead && (a..a + n).any(shown) {
+            return None;
+        }
+        if (a..a + n).any(|a| chip.dma_starts(a)) {
+            let room = chip.r.timer_next.saturating_sub(clock + INSN_CYCLES);
+            if u64::from(chip.r.dtc) * chip.dma_cycles() >= room || chip.r.cie & irq::DMA != 0 {
+                return None;
+            }
+        }
+        chip.r.clock = clock;
+        for (a, v) in (a..a + n).zip(value.to_le_bytes()) {
+            chip.r.mdr = v;
+            chip.write_reg(a, v, Side::Sa1);
+        }
+        Some(chip.r.clock)
     }
 }
 
@@ -1537,35 +1569,39 @@ impl Chip<'_> {
 
     // ------------------------------------------------------------------ DMA
 
-    /// DDA's byte at `a` was written: normal DMA to I-RAM starts with its middle byte, to
-    /// BW-RAM with its high byte; character conversion of type 1 with the middle byte.
+    /// Writing the register `a` starts normal DMA: that to I-RAM starts with DDA's middle byte,
+    /// that to BW-RAM with its high byte.
+    fn dma_starts(&self, a: u16) -> bool {
+        let to_bwram = self.r.dcnt & 0x04 != 0;
+        self.r.dcnt & 0xB0 == 0x80 && a == if to_bwram { 0x2237 } else { 0x2236 }
+    }
+
+    /// Master cycles that normal DMA takes for a byte: a cycle, or two with BW-RAM.
+    fn dma_cycles(&self) -> u64 {
+        if self.r.dcnt & 0x07 == 0 { CYCLE } else { BWRAM_CYCLE }
+    }
+
+    /// DDA's byte at `a` was written, which may start normal DMA ([`Chip::dma_starts`]), or, its
+    /// middle byte, character conversion of type 1.
     fn dda_written(&mut self, a: u16) {
-        let dcnt = self.r.dcnt;
-        if dcnt & 0x80 == 0 {
-            return;
-        }
-        let to_bwram = dcnt & 0x04 != 0;
-        match (dcnt & 0x30, a) {
-            (0x00, 0x2236) if !to_bwram => self.normal_dma(),
-            (0x00, 0x2237) if to_bwram => self.normal_dma(),
-            (0x30, 0x2236) => {
-                // The S-CPU's DMA reads the characters from BW-RAM from now on, which an IRQ
-                // tells it.
-                self.r.cc1 = true;
-                self.r.cc1_chars = 0;
-                self.r.cpu_cc_irq = true;
-            }
-            _ => {}
+        if self.dma_starts(a) {
+            self.normal_dma();
+        } else if self.r.dcnt & 0xB0 == 0xB0 && a == 0x2236 {
+            // The S-CPU's DMA reads the characters from BW-RAM from now on, which an IRQ tells
+            // it.
+            self.r.cc1 = true;
+            self.r.cc1_chars = 0;
+            self.r.cpu_cc_irq = true;
         }
     }
 
-    /// Normal DMA: DTC bytes from SDA (ROM, BW-RAM or I-RAM) to DDA (I-RAM or BW-RAM), at a
-    /// cycle a byte, or two with BW-RAM, while the SA-1 waits; then its interrupt. A transfer
-    /// between two places of the same memory moves nothing.
+    /// Normal DMA: DTC bytes from SDA (ROM, BW-RAM or I-RAM) to DDA (I-RAM or BW-RAM), in
+    /// [`Chip::dma_cycles`] each, while the SA-1 waits; then its interrupt. A transfer between two
+    /// places of the same memory moves nothing.
     fn normal_dma(&mut self) {
         let (src, to_bwram) = (self.r.dcnt & 3, self.r.dcnt & 0x04 != 0);
         let valid = matches!((src, to_bwram), (0, _) | (1, false) | (2, true));
-        let cycles = if src == 0 && !to_bwram { CYCLE } else { BWRAM_CYCLE };
+        let cycles = self.dma_cycles();
         for _ in 0..self.r.dtc {
             let (s, d) = (self.r.sda, self.r.dda);
             if valid {
@@ -2833,7 +2869,7 @@ mod tests {
                     let Sa1 { cpu, r, iram, rom_map, map_id, poll } = &mut b.sa1;
                     let mut chip = Chip { r, iram, rom_map, rom: &b.rom, bwram: &mut b.bwram };
                     let retries = &mut poll.retries.left;
-                    let run = Sa1Run { cpu, chip: &mut chip, map_id: map_id.0, head: NO_HEAD, retries };
+                    let run = Sa1Run { cpu, chip: &mut chip, map_id: map_id.0, head: NO_HEAD, retries, ahead: false };
                     run.page(base)
                 };
                 for addr in [base, base + 0x123, base + PAGE_SIZE as u32 - 1] {

@@ -16,7 +16,7 @@ use oksfc_core::sa1::{
     BWRAM_CYCLE, CYCLE, PAGE_SIZE, Sa1Engine, Sa1Layout, Sa1Page as Page, Sa1Run, Sa1Stop, access_cycles,
 };
 
-use super::emit::{CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
+use super::emit::{CALL_DECLINE, CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
 use super::{EnterFn, KeyMap};
 use crate::ctx::{ExitReason, JitCtx, Sa1Page, Targets};
 use crate::frontend::{BlockKey, CodeByte, decode_sa1_block};
@@ -54,8 +54,10 @@ pub struct X64Sa1Jit {
     /// The routines of [`emit_globals`].
     exit: usize,
     not_found: usize,
-    /// The routine of [`emit_call`] for the arithmetic unit ([`arithmetic_access`]).
+    /// The routines of [`emit_call`] for the registers of the arithmetic unit
+    /// ([`arithmetic_access`]) and of DMA ([`dma_access`]).
     arithmetic: usize,
+    dma: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
@@ -85,13 +87,17 @@ impl X64Sa1Jit {
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
         // calling convention that `EnterFn` declares.
         let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
-        let arithmetic = emit_call(code.next_rx(), arithmetic_access as usize, false);
-        let arithmetic = rx + code.append(&arithmetic).ok_or(JitError::Unsupported)?;
+        let mut call = |helper: usize, clock| {
+            let routine = emit_call(code.next_rx(), helper, clock);
+            code.append(&routine).map(|at| rx + at).ok_or(JitError::Unsupported)
+        };
+        let (arithmetic, dma) = (call(arithmetic_access as usize, false)?, call(dma_access as usize, true)?);
         Ok(Self {
             globals_end: code.cursor(),
             exit: rx + base + globals.exit,
             not_found: rx + base + globals.not_found,
             arithmetic,
+            dma,
             code,
             enter,
             blocks: KeyMap::default(),
@@ -203,7 +209,7 @@ impl X64Sa1Jit {
             self.flush();
         }
         let env = Env {
-            processor: Processor::Sa1 { arithmetic: self.arithmetic },
+            processor: Processor::Sa1 { arithmetic: self.arithmetic, dma: self.dma },
             exit: self.exit,
             not_found: self.not_found,
         };
@@ -351,6 +357,28 @@ unsafe extern "sysv64" fn arithmetic_access(ctx: *mut JitCtx, addr: u32, value: 
     if write { value } else { read }
 }
 
+/// Called by the routine of [`emit_call`] for DMA's registers in the SA-1's compiled code: the write
+/// of `value` to them at `addr` that `how` gives, by an instruction that started at the clock in
+/// the context, which the DMA it starts takes on: the value, or [`CALL_DECLINE`] to leave it to
+/// the interpreter ([`Sa1Run::dma_write`]). Jumpin' Derby makes some 280 of these writes a frame,
+/// for 40 DMAs.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Sa1Jit::run`], whose chip
+/// it holds.
+unsafe extern "sysv64" fn dma_access(ctx: *mut JitCtx, addr: u32, value: u32, how: u32) -> u32 {
+    // SAFETY: the caller's; `X64Sa1Jit::run` put the chip there, and leaves it and the context to
+    // compiled code while it runs.
+    let (sa1, clock) = unsafe { (&mut *((*ctx).sa1 as *mut Sa1Run<'_, '_>), &mut (*ctx).clock) };
+    debug_assert!(how & CALL_WRITE != 0, "compiled code only writes them");
+    let Some(after) = sa1.dma_write(addr as u16, value as u16, 1 + u16::from(how & CALL_WIDE != 0), *clock) else {
+        return CALL_DECLINE;
+    };
+    *clock = after;
+    value
+}
+
 /// The byte of code at `addr` of the SA-1's space, with `pages` as its pages: in ROM, or in
 /// I-RAM or BW-RAM, its RAM; none where it is not memory.
 fn code(pages: &[Sa1Page], sa1: &Sa1Run<'_, '_>, addr: u32) -> Option<CodeByte> {
@@ -421,7 +449,7 @@ mod tests {
 
     /// `len` bytes of code for `pc` made of `ops`, with operands that reach the SA-1's parts,
     /// branches mostly forward, calls of the routines at `calls` (bank $00), jumps to `pc`,
-    /// accesses of the arithmetic unit, writes of BMAP and of the timer's registers now and then,
+    /// accesses of the arithmetic unit, DMA, writes of BMAP and of the timer's registers now and then,
     /// jumps through pointers in I-RAM to what follows or back to `pc`; and `end` (a jump back or
     /// a return).
     fn program(rng: &mut Rng, ops: &[u8], pc: u32, len: usize, calls: &[u32], end: &[u8]) -> Vec<u8> {
@@ -440,6 +468,17 @@ mod tests {
                 // LDA #$01 / STA $2210 / LDA #h / STA $2212, with A of 8 bits: it matches on every
                 // line.
                 code.extend([0xE2, 0x20, 0xA9, 0x01, 0x8D, 0x10, 0x22, 0xA9, rng.byte(), 0x8D, 0x12, 0x22]);
+                m8 = true;
+                continue;
+            }
+            if rng.below(60) == 0 {
+                // LDA #dcnt / STA $2230 / LDA #n / STA $2238 / STZ $2239 / LDA #to / STA $2235 / LDA #1 /
+                // STA $2236 / STZ $2237, with A of 8 bits: from ROM, BW-RAM or I-RAM to a page of
+                // I-RAM or BW-RAM without code.
+                let dcnt = [0x80, 0x81, 0x84, 0x86, 0xB0][rng.below(5) as usize];
+                code.extend([0xE2, 0x20, 0xA9, dcnt, 0x8D, 0x30, 0x22, 0xA9, rng.byte(), 0x8D, 0x38, 0x22]);
+                code.extend([0x9C, 0x39, 0x22, 0xA9, rng.byte(), 0x8D, 0x35, 0x22, 0xA9, 0x01, 0x8D, 0x36, 0x22]);
+                code.extend([0x9C, 0x37, 0x22]);
                 m8 = true;
                 continue;
             }
@@ -672,6 +711,59 @@ mod tests {
                 (sa1.iram[0x10], sa1.iram[0x11]) = (step as u8, (step >> 5) as u8);
             }
         });
+    }
+
+    /// DMA of every kind, started by writes of 8 bits and of 16, by itself and with the timer's
+    /// matches and the interrupts of both in it, in compiled code where it may be.
+    #[test]
+    fn dma_runs_in_compiled_code() {
+        // LDA #$01 / STA $2210 / LDA #$40 / STA $2212 / CLI: the timer matches on every line.
+        let start = [0xA9, 0x01, 0x8D, 0x10, 0x22, 0xA9, 0x40, 0x8D, 0x12, 0x22, 0x58];
+        #[rustfmt::skip]
+        let code = [
+            // INC $3010 / LDA $3012 / STA $2230 / REP #$20 / LDA $3014 / STA $2238 / LDA $3010 / STA $2232
+            0xEE, 0x10, 0x30, 0xAD, 0x12, 0x30, 0x8D, 0x30, 0x22, 0xC2, 0x20, 0xAD, 0x14, 0x30, 0x8D, 0x38, 0x22,
+            0xAD, 0x10, 0x30, 0x8D, 0x32, 0x22,
+            // SEP #$20 / STZ $2234 / LDX $3010 / STX $2235 / LDA #$01 / STA $2236 / STZ $2237
+            0xE2, 0x20, 0x9C, 0x34, 0x22, 0xAE, 0x10, 0x30, 0x8E, 0x35, 0x22, 0xA9, 0x01, 0x8D, 0x36, 0x22,
+            0x9C, 0x37, 0x22,
+            // LDA $3014 / STA $002238 / REP #$20 / LDA #$2000 / STA $2234 / LDA #$0140 / STA $2235 /
+            // LDA #$0001 / STA $2236
+            0xAD, 0x14, 0x30, 0x8F, 0x38, 0x22, 0x00, 0xC2, 0x20, 0xA9, 0x00, 0x20, 0x8D, 0x34, 0x22,
+            0xA9, 0x40, 0x01, 0x8D, 0x35, 0x22, 0xA9, 0x01, 0x00, 0x8D, 0x36, 0x22,
+            // SEP #$20 / JMP $800B
+            0xE2, 0x20, 0x4C, 0x0B, 0x80,
+        ];
+        let key = BlockKey { pc: 0, m8: true, x8: true, memsel: false };
+        let block = decode_sa1_block(key, |a| code.get(a as usize).map(|&value| CodeByte { value, ram: false }));
+        assert_eq!((block.insns.len(), block.end), (26, BlockEnd::Control), "through all its registers");
+        let main = [&start[..], &code].concat();
+        // SEP #$20 / PHA / LDA #$60 / STA $220B / INC $3018 / PLA / RTI
+        let irq = [0xE2, 0x20, 0x48, 0xA9, 0x60, 0x8D, 0x0B, 0x22, 0xEE, 0x18, 0x30, 0x68, 0x40];
+        // From ROM or open bus, BW-RAM and I-RAM to I-RAM and BW-RAM, two that move nothing,
+        // character conversion of type 1, and none.
+        let kinds = [0x80, 0x84, 0x81, 0x86, 0x85, 0x83, 0xB0, 0x00];
+        assert_runs_alike(&[(0x8000, &main), (0x9000, &irq)], |step, sa1| {
+            sa1.r.civ = 0x9000;
+            sa1.r.cie = [0, irq::TIMER, irq::DMA, irq::TIMER | irq::DMA][step as usize / 100 % 4];
+            sa1.iram[0x11] = if step % 3 == 0 { 0x50 } else { 0x80 };
+            sa1.iram[0x12] = kinds[step as usize / 7 % kinds.len()];
+            let len = [3u16, 40, 0x155, 0][step as usize / 5 % 4];
+            sa1.iram[0x14..0x16].copy_from_slice(&len.to_le_bytes());
+        });
+        let mut rom = vec![0; 0x10_0000];
+        rom[..main.len()].copy_from_slice(&main);
+        let mut sa1 = Sa1::new(rom.len(), 262);
+        sa1.r.held = false;
+        restart(&mut sa1, &mut Rng(1));
+        sa1.cpu.p = 0x34;
+        (sa1.iram[0x11], sa1.iram[0x12], sa1.iram[0x14], sa1.iram[0x15]) = (0x80, 0x84, 40, 0);
+        let (mut engine, mut bwram) = (X64Sa1Jit::new(true).unwrap(), [0; 0x4000]);
+        sa1.run_compiled(1_000_000, &rom, &mut bwram, &mut engine);
+        assert!(bwram[0x100..0x200].iter().any(|&b| b != 0), "DMA moved ROM");
+        // The program takes some 500 master cycles, and the timer matches 733 times.
+        let s = engine.stats();
+        assert!(s.runs < 1000, "compiled code ran {} times", s.runs);
     }
 
     /// Code in RAM that changes before each run goes to the interpreter in the end, but not the
