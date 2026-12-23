@@ -213,18 +213,18 @@ impl X64Sa1Jit {
             exit: self.exit,
             not_found: self.not_found,
         };
-        self.emitted = emit_block(&block, self.code.next_rx(), &env);
+        emit_block(&mut self.emitted, &block, self.code.next_rx(), &env);
         debug_assert!(self.emitted.sites.is_empty(), "the SA-1's accesses have no sites");
         let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(None) };
-        for link in std::mem::take(&mut self.emitted.links) {
-            if !self.linking {
-                break;
-            }
-            let rel32 = offset + link.rel32;
-            match self.blocks.get(&link.target) {
-                Some(Entry::Compiled { .. }) => self.link(rel32, link.target),
-                Some(_) => {}
-                None => self.unlinked.entry(link.target).or_default().push(rel32),
+        if self.linking {
+            for i in 0..self.emitted.links.len() {
+                let link = self.emitted.links[i];
+                let rel32 = offset + link.rel32;
+                match self.blocks.get(&link.target) {
+                    Some(Entry::Compiled { .. }) => self.link(rel32, link.target),
+                    Some(_) => {}
+                    None => self.unlinked.entry(link.target).or_default().push(rel32),
+                }
             }
         }
         let entry = self.code.rx_base() + offset;
@@ -233,9 +233,8 @@ impl X64Sa1Jit {
         // which would be more code for the host's caches to hold. Code in RAM compares its
         // bytes at the block's start.
         if block.check.is_none() {
-            let starts = std::mem::take(&mut self.emitted.starts);
-            for (insn, start) in block.insns.iter().zip(starts).skip(1) {
-                let within = insn.key(key);
+            for (i, insn) in block.insns.iter().enumerate().skip(1) {
+                let (within, start) = (insn.key(key), self.emitted.starts[i]);
                 if let hash_map::Entry::Vacant(e) = self.blocks.entry(within) {
                     e.insert(Entry::Compiled { entry: entry + start, incoming: Vec::new() });
                     for rel32 in self.unlinked.remove(&within).unwrap_or_default() {

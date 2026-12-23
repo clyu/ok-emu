@@ -593,20 +593,20 @@ impl X64Jit {
             self.flush();
         }
         let base = self.code.next_rx();
-        self.emitted = emit_block(&block, base, &env);
+        emit_block(&mut self.emitted, &block, base, &env);
         let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(pages) };
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
         }
-        for link in std::mem::take(&mut self.emitted.links) {
-            if !self.linking {
-                break;
-            }
-            let rel32 = offset + link.rel32;
-            match self.blocks.get(&link.target) {
-                Some(Entry::Compiled(_)) => self.link(rel32, link.target),
-                Some(_) => {}
-                None => self.unlinked.entry(link.target).or_default().push(rel32),
+        if self.linking {
+            for i in 0..self.emitted.links.len() {
+                let link = self.emitted.links[i];
+                let rel32 = offset + link.rel32;
+                match self.blocks.get(&link.target) {
+                    Some(Entry::Compiled(_)) => self.link(rel32, link.target),
+                    Some(_) => {}
+                    None => self.unlinked.entry(link.target).or_default().push(rel32),
+                }
             }
         }
         self.stats.blocks_compiled += 1;

@@ -115,13 +115,29 @@ pub enum Processor {
 /// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), its
 /// exits that can jump to the block they go on in, and where the code of each instruction
 /// starts (offsets in the code, in the block's order): there, the code of a block without
-/// [`Block::check`] runs the block from that instruction on.
-#[derive(Debug, Default)]
+/// [`Block::check`] runs the block from that instruction on. The rest is the buffers that
+/// [`emit_block`] assembles it in: the dispatcher keeps them all from one block to the next, as
+/// with buffers of their own, blocks spent a good part of their compilation growing them.
+#[derive(Debug)]
 pub struct Emitted {
     pub code: Vec<u8>,
     pub sites: Vec<(usize, usize)>,
     pub links: Vec<Link>,
     pub starts: Vec<usize>,
+    /// Assembler for address 0, whatever the block's: it encodes only the jumps inside the
+    /// block, and the emitter itself those that leave it.
+    ops: Asm,
+    /// What a block's instructions leave to emit after them; empty between two blocks.
+    cold: Vec<Cold>,
+    /// Where the code of each of `cold` that is a site's thunk starts.
+    thunks: Vec<usize>,
+}
+
+impl Default for Emitted {
+    fn default() -> Self {
+        let (code, sites, links, starts, cold, thunks) = Default::default();
+        Self { code, sites, links, starts, ops: Asm::new(0), cold, thunks }
+    }
 }
 
 /// An exit to a known address: the offset of the rel32 of its jump, which goes on to the
@@ -257,19 +273,23 @@ struct Em<'a> {
     last: bool,
 }
 
-/// Compile `block` for the host address `base`.
-pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
+/// Compile `block` for the host address `base` into `out`, in place of what it held.
+pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
+    out.sites.clear();
+    out.links.clear();
+    out.starts.clear();
     let mut em = Em {
-        ops: Asm::new(0),
+        // Taken for the time being; an empty assembler allocates nothing.
+        ops: std::mem::replace(&mut out.ops, Asm::new(0)),
         base,
         env,
         memsel: block.key.memsel,
         m8: block.key.m8,
         x8: block.key.x8,
-        cold: Vec::new(),
-        sites: Vec::new(),
-        links: Vec::new(),
-        starts: Vec::new(),
+        cold: std::mem::take(&mut out.cold),
+        sites: std::mem::take(&mut out.sites),
+        links: std::mem::take(&mut out.links),
+        starts: std::mem::take(&mut out.starts),
         statics: 0,
         most: 0,
         exit: None,
@@ -297,7 +317,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         BlockEnd::Next(pc) => em.exit_to(pc),
         BlockEnd::Interpret(pc) => em.exit_unlinked(pc),
     }
-    em.finish()
+    em.finish(out);
 }
 
 impl Em<'_> {
@@ -1782,9 +1802,11 @@ impl Em<'_> {
 
     // ------------------------------------------------------------------ the cold code
 
-    fn finish(mut self) -> Emitted {
-        let cold = std::mem::take(&mut self.cold);
-        let mut thunks = vec![0; cold.len()];
+    fn finish(mut self, out: &mut Emitted) {
+        let mut cold = std::mem::take(&mut self.cold);
+        let thunks = &mut out.thunks;
+        thunks.clear();
+        thunks.resize(cold.len(), 0);
         for (i, c) in cold.iter().enumerate() {
             match *c {
                 Cold::Thunk { label, back, access, exit, io, .. } => {
@@ -1897,16 +1919,16 @@ impl Em<'_> {
                 }
             }
         }
-        let sites = self
-            .sites
-            .iter()
-            .map(|&(site, i)| {
-                debug_assert!(matches!(cold[i], Cold::Thunk { site: s, .. } if s == site));
-                (site, thunks[i])
-            })
-            .collect();
-        let code = self.ops.finalize().expect("blocks assemble");
-        Emitted { code, sites, links: std::mem::take(&mut self.links), starts: std::mem::take(&mut self.starts) }
+        for (site, thunk) in &mut self.sites {
+            debug_assert!(matches!(cold[*thunk], Cold::Thunk { site: s, .. } if s == *site));
+            *thunk = thunks[*thunk];
+        }
+        cold.clear();
+        out.code.clear();
+        // Resolves the relocations and empties the assembler, which keeps its buffers.
+        out.code.extend(self.ops.drain().expect("blocks assemble"));
+        (out.ops, out.cold) = (self.ops, cold);
+        (out.sites, out.links, out.starts) = (self.sites, self.links, self.starts);
     }
 }
 
@@ -2297,6 +2319,7 @@ mod tests {
         let (cpu, obc1) = (cpu(None), cpu(Some(0x3F00_3000)));
         let sa1 = Processor::Sa1 { arithmetic: 0x3F00_6000, dma: 0x3F00_8000 };
         let sa1 = Env { processor: sa1, exit: EXIT, not_found: 0x3F00_7000 };
+        let mut emitted = Emitted::default();
         for &(pc, m8, x8, ram, code) in programs {
             for memsel in [false, true] {
                 let key = BlockKey { pc, m8, x8, memsel };
@@ -2310,7 +2333,7 @@ mod tests {
                     assert!(!block.insns.is_empty(), "${pc:06X} compiles");
                     for misalign in 0..32 {
                         let base = 0x4000_0000 + misalign;
-                        let emitted = emit_block(&block, base, env);
+                        emit_block(&mut emitted, &block, base, env);
                         let split = split_jumps(base as u64, &emitted.code, |target| target == EXIT as u64);
                         assert!(split.is_empty(), "${pc:06X} at +{misalign} ({:?}): {split:?}", env.processor);
                         // A site, which may become a jump.
@@ -2332,6 +2355,43 @@ mod tests {
             for (i, code) in routines.iter().enumerate() {
                 let split = split_jumps(base as u64, code, |target| target == EXIT as u64);
                 assert!(split.is_empty(), "routine {i} at +{misalign}: {split:?}");
+            }
+        }
+    }
+
+    /// Whatever a block leaves in the buffers, the next is compiled in them as in new ones.
+    #[test]
+    fn kept_buffers_change_no_block() {
+        let processor = Processor::Cpu {
+            attrs: 0x1000,
+            speeds: 0x2000,
+            pass: 0x3F00_1000,
+            alu: 0x3F00_2000,
+            obc1: None,
+            io: 0x3F00_4000,
+            moves: 0x3F00_5000,
+        };
+        let env = Env { processor, exit: EXIT, not_found: 0x3F00_7000 };
+        let block = |code: &[u8]| {
+            let key = BlockKey { pc: 0x80_8000, m8: true, x8: true, memsel: false };
+            let byte = |a: u32| code.get(a.wrapping_sub(key.pc) as usize).map(|&value| CodeByte { value, ram: false });
+            decode_block(key, byte)
+        };
+        let blocks = [
+            // LDA $1234, STA $4203, LDA $2000,Y (sites, the multiplier's routine), BNE back.
+            block(&[0xAD, 0x34, 0x12, 0x8D, 0x03, 0x42, 0xB9, 0x00, 0x20, 0xD0, 0xF5]),
+            block(&[0xA5, 0x10, 0x60]), // LDA $10, RTS
+            block(&[0xE8, 0x80, 0xFD]), // INX, BRA back
+        ];
+        let base = 0x4000_0000;
+        for first in &blocks {
+            for block in &blocks {
+                let (mut new, mut kept) = (Emitted::default(), Emitted::default());
+                emit_block(&mut new, block, base, &env);
+                emit_block(&mut kept, first, base, &env);
+                emit_block(&mut kept, block, base, &env);
+                assert_eq!(kept.code, new.code);
+                assert_eq!((kept.sites, kept.links, kept.starts), (new.sites, new.links, new.starts));
             }
         }
     }
