@@ -250,6 +250,12 @@ impl Cpu {
         self.pending = bus.interrupt().and_then(|i| Self::takes(i, masked));
     }
 
+    /// The end of an instruction that compiled code ran with its last cycles on `bus`: the
+    /// interrupt that they polled is taken next.
+    pub fn poll_interrupts(&mut self, bus: &mut impl Bus) {
+        self.pending = bus.interrupt().and_then(|i| Self::takes(i, self.flag(flags::I)));
+    }
+
     /// `i` if the processor takes it with I as `masked`: an NMI, or an IRQ with I clear.
     fn takes(i: Interrupt, masked: bool) -> Option<Interrupt> {
         (i == Interrupt::Nmi || !masked).then_some(i)

@@ -7,12 +7,14 @@
 //! console's events comes but those that it does not see
 //! ([`oksfc_core::bus::SysBus::pass_events`], [`oksfc_core::bus::SysBus::pass_hdma`]), with no
 //! interrupt to take and no DMA or multiplication going on: for it, nothing but the processor
-//! changes while it runs, and the multiplier and divider once it starts them. Its accesses to
-//! memory go to the fastmem arena; one that reaches anything else (the registers, open bus, a
-//! page that a debugger watches) leaves the instruction, undone, to the interpreter, but for
-//! the multiplier's and divider's registers at an absolute or long address, which it reads and
-//! writes itself, having them run first to the cycle of the access: it knows the cycles of its
-//! block, and has them run as far at the exits from it while they may be busy.
+//! changes while it runs, unless by its own accesses. Those to memory go to the fastmem arena.
+//! One that reaches anything else (the registers, a chip, open bus) is the bus's, if the
+//! instruction only reads or writes its operand and so ends with it, at the master cycle at
+//! which it comes; if it leaves an interrupt to take, DMA to run, or code mapped otherwise or
+//! fetched at another speed, compiled code stops after the instruction. Other accesses leave the
+//! instruction, undone, to the interpreter. For the multiplier's and divider's registers at an
+//! absolute or long address, it has them run first to the cycle of the access: it knows the
+//! cycles of its block, and has them run as far at the exits from it while they may be busy.
 //!
 //! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI,
 //! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), move blocks
@@ -575,7 +577,7 @@ const MAX_POLL_INSNS: usize = 4;
 /// [`oksfc_core::bus::SysBus::apu_polled`], [`oksfc_core::bus::SysBus::cx4_polled`]), or for
 /// $4212's hblank flag, as long as they end alike whatever they read there
 /// ([`oksfc_core::bus::SysBus::hblank_poll`]).
-/// Compiled, the loop would leave every read to the interpreter.
+/// Compiled, the loop would run every iteration.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
     let (first, rest) = block.insns.split_first()?;
     let (last, body) = rest.split_last()?;

@@ -22,13 +22,13 @@
 //! Every access of the S-CPU to guest memory is a 5-byte instruction at `[r15 + rcx]` (a site)
 //! with a thunk in the block's cold code: a site whose page is not mapped faults, the fault
 //! handler patches it into a jump to the thunk, and the thunk does the access if the page's
-//! attributes allow it, or leaves the instruction to the interpreter. The SA-1's code finds
-//! the page of each access among its pages, at r15 ([`crate::ctx::Sa1Page`]), and leaves the
-//! instruction to the interpreter where the page is not memory. An instruction changes guest
-//! state only after its last access that may fail, so that leaving it undone needs nothing
-//! but the clock as it started, which it keeps in the context. Its cycles are those the
-//! interpreter's would take, cycle by cycle: for the SA-1, cycles of 2 master cycles, or 4
-//! for an access of BW-RAM.
+//! attributes allow it, or else calls a routine that does it on the bus ([`emit_call`]) or
+//! leaves the instruction to the interpreter. The SA-1's code finds the page of each access
+//! among its pages, at r15 ([`crate::ctx::Sa1Page`]), and leaves the instruction to the
+//! interpreter where the page is not memory. An instruction changes guest state only after its
+//! last access that may fail, so that leaving it undone needs nothing but the clock as it
+//! started, which it keeps in the context. Its cycles are those the interpreter's would take,
+//! cycle by cycle: for the SA-1, cycles of 2 master cycles, or 4 for an access of BW-RAM.
 //!
 //! No jump, call or return (with the compare or test fused with it) crosses or ends at a
 //! 32-byte boundary, but the jumps to the exit routine ([`align_jump`]); nor does a site,
@@ -71,6 +71,11 @@ pub const CALL_WIDE: u32 = 1 << 25;
 /// What it returns, rather than the value read or written, to leave the access to the
 /// interpreter.
 pub const CALL_DECLINE: u32 = 1 << 31;
+/// The routine for what is not memory takes in edx also the master cycles of the instruction
+/// before the access that its code has not added to the clock yet (bits 0-7); and with this
+/// flag, the byte on the bus before the access (bits 8-15), the last of the instruction's own,
+/// which its code has not put in the context.
+pub const IO_FETCHED: u32 = 1 << 26;
 /// The multiplier's and divider's routine takes in edx also the cycle of the block at which,
 /// counted from its start as if D's low byte were 0 (bits 0-15), with the instructions before
 /// it that take a cycle more otherwise ([`Em::direct_penalty`], bits 16-23); and rather than
@@ -94,8 +99,9 @@ pub enum Processor {
     /// The S-CPU, with the arena's page attributes at `attrs`, the master cycles of an
     /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, the routine of
     /// [`emit_pass`] at `pass`, and those of [`emit_call`] for the multiplier and divider at
-    /// `alu` and, on the OBC1's board, for the page of its ports at `obc1`.
-    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize> },
+    /// `alu`, on the OBC1's board, for the page of its ports at `obc1`, and for all else that
+    /// is not memory at `io`.
+    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize>, io: usize },
     /// The SA-1.
     Sa1,
 }
@@ -160,13 +166,15 @@ impl Access {
     }
 }
 
-/// The code out of the blocks' way. `alu` is for the multiplier's and divider's routine
-/// ([`Em::call_alu`]): for an access that may reach their registers, what it is; for an exit
-/// or a budget's stop, the cycle that they are to run to first. `how` is for the routine of
-/// the page of the OBC1's ports ([`obc1_site`]): the access.
+/// The code out of the blocks' way. `io` is for the routine that does a site's access where it
+/// reaches something but memory, if one does ([`Em::last`]): the access, and what the routine
+/// is to know of its instruction ([`IO_FETCHED`]). `alu` is for the multiplier's and divider's
+/// routine ([`Em::call_alu`]): for an access that may reach their registers, what it is; for
+/// an exit or a budget's stop, the cycle that they are to run to first. `how` is for the
+/// routine of the page of the OBC1's ports ([`obc1_site`]): the access.
 #[derive(Debug)]
 enum Cold {
-    Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize },
+    Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize, io: Option<u32> },
     Alu { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, width: u32, alu: u32 },
     Obc1 { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, how: u32 },
     Exit { label: DynamicLabel, pc: u32, alu: Option<u32> },
@@ -233,6 +241,9 @@ struct Em<'a> {
     alu_site: Option<AluSite>,
     /// The instruction's site may reach the OBC1's ports ([`obc1_site`]).
     obc1_site: bool,
+    /// The next site is the access that ends an instruction which only reads or writes its
+    /// operand: where it reaches something but memory, a routine of [`emit_call`] does it.
+    last: bool,
 }
 
 /// Compile `block` for the host address `base`.
@@ -260,6 +271,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         insn_alu: None,
         alu_site: None,
         obc1_site: false,
+        last: false,
     };
     if let Some(bytes) = &block.check {
         em.check_code(block.key.pc, bytes);
@@ -519,6 +531,7 @@ impl Em<'_> {
         let label = self.ops.new_dynamic_label();
         let back = self.ops.new_dynamic_label();
         let exit = self.insn_exit();
+        let last = std::mem::take(&mut self.last);
         if let Some(s) = self.alu_site.take() {
             self.align_jump(5);
             asm!(self.ops ; jmp =>label ; =>back);
@@ -540,7 +553,13 @@ impl Em<'_> {
         self.ops.extend(access.bytes());
         asm!(self.ops ; =>back);
         self.sites.push((site, self.cold.len()));
-        self.cold.push(Cold::Thunk { label, back, access, exit, site });
+        let io = last.then(|| {
+            debug_assert!(self.statics < 0x100, "{} master cycles before the access", self.statics);
+            let write = if access.attr() == ATTR_WRITE { CALL_WRITE } else { 0 };
+            let wide = if access.width() == 2 { CALL_WIDE } else { 0 };
+            write | wide | self.statics | self.mdr.map_or(0, |b| IO_FETCHED | u32::from(b) << 8)
+        });
+        self.cold.push(Cold::Thunk { label, back, access, exit, site, io });
     }
 
     /// The access `s` here, for the multiplier's and divider's routine, which has them run to
@@ -807,6 +826,7 @@ impl Em<'_> {
             }
             Operand::Mem(mode) => {
                 self.address(mode, insn.operand(), Use::Read);
+                self.last = true;
                 self.read(w);
             }
         }
@@ -881,6 +901,7 @@ impl Em<'_> {
                     Kind::Sty(_) => asm!(self.ops ; mov eax, ebp),
                     _ => asm!(self.ops ; xor eax, eax),
                 }
+                self.last = true;
                 self.write(w, false);
             }
             Kind::Cpx(operand) | Kind::Cpy(operand) => {
@@ -997,6 +1018,7 @@ impl Em<'_> {
             let Operand::Mem(mode) = operand else { unreachable!("STA has no immediate mode") };
             self.address(mode, insn.operand(), Use::Write);
             asm!(self.ops ; mov eax, r12d);
+            self.last = true;
             self.write(w, false);
             return;
         }
@@ -1503,8 +1525,8 @@ impl Em<'_> {
         let mut thunks = vec![0; cold.len()];
         for (i, c) in cold.iter().enumerate() {
             match *c {
-                Cold::Thunk { label, back, access, exit, .. } => {
-                    let Processor::Cpu { attrs, .. } = self.env.processor else {
+                Cold::Thunk { label, back, access, exit, io, .. } => {
+                    let Processor::Cpu { attrs, io: routine, .. } = self.env.processor else {
                         unreachable!("only the S-CPU's accesses have sites")
                     };
                     thunks[i] = self.ops.offset().0;
@@ -1515,10 +1537,18 @@ impl Em<'_> {
                         ; mov r10, QWORD attrs as i64
                     );
                     let attr = access.attr() as i8;
-                    self.fused(|ops| asm!(ops ; test BYTE [r10 + rdx], attr), |ops| asm!(ops ; jz =>exit));
+                    let other = if io.is_some() { self.ops.new_dynamic_label() } else { exit };
+                    self.fused(|ops| asm!(ops ; test BYTE [r10 + rdx], attr), |ops| asm!(ops ; jz =>other));
                     self.ops.extend(access.bytes());
                     self.align_jump(5);
                     asm!(self.ops ; jmp =>back);
+                    if let Some(how) = io {
+                        asm!(self.ops ; =>other);
+                        self.call_routine(routine, how);
+                        self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
+                        self.align_jump(5);
+                        asm!(self.ops ; jmp =>back);
+                    }
                 }
                 Cold::Alu { label, back, exit, width, alu } => {
                     // The registers' accesses take fewer cycles than the code counts for
@@ -1788,11 +1818,15 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
 /// written or [`CALL_DECLINE`]. The multiplier's and divider's (`alu_access` in
 /// [`crate::x64`]) has them run to a cycle of the block first, and with [`ALU_SYNC`] only
 /// that, returning whether they are still busy; the OBC1's (`obc1_access`) reaches the page
-/// of its ports. It keeps the registers but rax and rdx, which hold no guest state, and the
-/// address for the access's cycles after it. Block code runs with rsp 16-byte aligned, which
-/// the call here and the seven pushes keep for the helper.
-pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
+/// of its ports; and that for all else that is not memory (`io_access`), with `clock`, has the
+/// clock in the context, and changes it there. It keeps the registers but rax and rdx, which
+/// hold no guest state, and the address for the access's cycles after it. Block code runs with
+/// rsp 16-byte aligned, which the call here and the seven pushes keep for the helper.
+pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
     let mut ops = Asm::new(base);
+    if clock {
+        asm!(ops ; mov QWORD [r14 + off::CLOCK], r13);
+    }
     asm!(ops
         ; push rsi
         ; push rdi
@@ -1818,6 +1852,9 @@ pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
         ; pop rdi
         ; pop rsi
     );
+    if clock {
+        asm!(ops ; mov r13, QWORD [r14 + off::CLOCK]);
+    }
     align_jump(&mut ops, base, 1);
     asm!(ops ; ret);
     ops.finalize().expect("the routine assembles")
@@ -1930,7 +1967,14 @@ mod tests {
             (0x7E_2000, true, true, true, &[0x1A, 0xA5, 0x10, 0x80, 0xFB]),
         ];
         let cpu = |obc1| Env {
-            processor: Processor::Cpu { attrs: 0x1000, speeds: 0x2000, pass: 0x3F00_1000, alu: 0x3F00_2000, obc1 },
+            processor: Processor::Cpu {
+                attrs: 0x1000,
+                speeds: 0x2000,
+                pass: 0x3F00_1000,
+                alu: 0x3F00_2000,
+                obc1,
+                io: 0x3F00_4000,
+            },
             exit: EXIT,
         };
         // On the OBC1's board too.
@@ -1966,7 +2010,8 @@ mod tests {
         }
         for misalign in 0..32 {
             let base = 0x4000_0000 + misalign;
-            let routines = [emit_globals(base).0, emit_call(base, 0x5000_0000), emit_pass(base, EXIT, 0x5000_0000)];
+            let routines =
+                [emit_globals(base).0, emit_call(base, 0x5000_0000, true), emit_pass(base, EXIT, 0x5000_0000)];
             for (i, code) in routines.iter().enumerate() {
                 let split = split_jumps(base as u64, code, |target| target == EXIT as u64);
                 assert!(split.is_empty(), "routine {i} at +{misalign}: {split:?}");

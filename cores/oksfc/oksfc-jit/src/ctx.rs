@@ -8,12 +8,13 @@ use std::mem::offset_of;
 pub enum ExitReason {
     /// The block ended: go on at `exit_pc`.
     Next = 0,
-    /// The instruction at `exit_pc` is the interpreter's: it reached something but memory, or
-    /// needs decimal arithmetic or a page crossing that compiled code does not do. Nothing of
-    /// it was done.
+    /// The instruction at `exit_pc` is the interpreter's: it reached something but memory by an
+    /// access that compiled code does not do there, or needs decimal arithmetic or a page
+    /// crossing that it does not do. Nothing of it was done.
     Interpret = 1,
     /// The instruction at `exit_pc` might not end before the next event, which it may not run
-    /// through ([`oksfc_core::bus::SysBus::pass_events`]): the interpreter runs it.
+    /// through ([`oksfc_core::bus::SysBus::pass_events`]), or comes after one that leaves
+    /// something to be done before it ([`JitCtx::stop`]): the interpreter runs it.
     Budget = 2,
     /// The block's code in RAM is no longer what it was compiled from: nothing of it ran, and
     /// it goes on at `exit_pc`, its start, in a block compiled anew.
@@ -72,6 +73,15 @@ pub struct JitCtx {
     /// (`Cycles` in [`crate::x64`]), 0 for none, and the master cycle that it starts at.
     pub through: u64,
     pub through_at: u64,
+    /// The S-CPU's: the master cycle at which the bus last was where compiled code is, as that
+    /// started or at the end of its last instruction that reached something but memory
+    /// (`io_access` in [`crate::x64`]). An event due there is one that it scheduled, for the
+    /// processor's next cycle.
+    pub synced: u64,
+    /// The S-CPU's: the last instruction left something that compiled code does not do or see
+    /// before the next, which is not to run: a request of an interrupt, DMA that waits, code
+    /// mapped otherwise or fetched at another speed, the frame's end.
+    pub stop: u32,
 }
 
 /// An entry of the SA-1's pages as generated code reads them (`r15` points at the first):

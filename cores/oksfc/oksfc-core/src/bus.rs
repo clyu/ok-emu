@@ -1368,15 +1368,15 @@ impl SysBus {
         skipped
     }
 
-    /// For the S-CPU's compiled code, which reaches nothing but memory and runs whole
-    /// instructions, at one that ends at most `most` master cycles after the clock: whether it
-    /// may run it, and the events that the instructions before met, if any, happen first, as
-    /// they then do. It may if it can meet no event, by its end, which the refresh puts off,
-    /// that it may not run through ([`SysBus::pass_until`]). The time of its accesses changes
-    /// only by the refresh's stop, which adds as much to its end wherever it comes, so it ends
-    /// as it would have, and the events, happening after it, leave all as they would have in
-    /// it. With `most` 0, after the last instruction that compiled code ran: the events it met
-    /// happen.
+    /// For the S-CPU's compiled code, which runs whole instructions, at one that ends at most
+    /// `most` master cycles after the clock: whether it may run it, and the events that the
+    /// instructions before met, if any, happen first, as they then do. It may if it can meet no
+    /// event, by its end, which the refresh puts off, that it may not run through
+    /// ([`SysBus::pass_until`]). If it reaches nothing but memory, the time of its accesses
+    /// changes only by the refresh's stop, which adds as much to its end wherever it comes, so
+    /// it ends as it would have, and the events, happening after it, leave all as they would
+    /// have in it; an access of anything else has the events before it happen first. With
+    /// `most` 0, after the last instruction that compiled code ran: the events it met happen.
     pub fn pass_events(&mut self, most: u64) -> bool {
         let stop = |bus: &Self, end: u64| end + if bus.refresh <= end { REFRESH_CYCLES } else { 0 };
         // Those met before, and through the refresh's stop if it is among them.
@@ -1402,9 +1402,9 @@ impl SysBus {
     /// which has the SA-1 catch up or moves on from the clock as it comes: the refresh, the
     /// line drawn in a horizontal blanking without HDMA, and the start of a line with nothing
     /// else in it. It may still run most of the instructions that the HDMA of a line comes in
-    /// ([`SysBus::pass_hdma`]). Which these events are changes only as events happen and
-    /// registers are written, which compiled code leaves to the interpreter; the events of a
-    /// line that starts come later than an instruction and the refresh's stop reach.
+    /// ([`SysBus::pass_hdma`]). Which these events are changes only as events happen and as the
+    /// registers and the chips are accessed, after which compiled code asks anew; the events of
+    /// a line that starts come later than an instruction and the refresh's stop reach.
     pub fn pass_until(&mut self) -> u64 {
         if let Some(until) = self.pass_until {
             return until;

@@ -456,6 +456,246 @@ fn random_programs_run_alike_with_hdma_in_their_lines() {
     }
 }
 
+/// PHP, `v` into the register at `addr`, PLP: whatever the widths, which stay.
+fn poke(addr: u16, v: u8) -> [u8; 12] {
+    let [lo, hi] = addr.to_le_bytes();
+    // PHP / SEP #$20 / PHA / LDA #v / STA $00addr / PLA / PLP
+    [0x08, 0xE2, 0x20, 0x48, 0xA9, v, 0x8F, lo, hi, 0x00, 0x68, 0x28]
+}
+
+/// An access of the register at `reg`, a write or a read whose value (or the flags it leaves)
+/// goes to WRAM, for a program with DB at a system bank `bank` and D at `d`: 8 or 16 bits, as
+/// the widths are, in any mode that reaches it, or in some through a pointer at $10 if D is 0.
+fn access_register(rng: &mut Rng, reg: u16, write: bool, (m8, x8): (bool, bool), bank: u8, d: u16) -> Vec<u8> {
+    let abs = |op: u8, a: u16| vec![op, a as u8, (a >> 8) as u8];
+    // LDA, LDX or LDY of a value.
+    let load = |op: u8, v: u16, w8: bool| if w8 { vec![op, v as u8] } else { abs(op, v) };
+    let keep = 0x0800 + rng.below(0x400) as u16;
+    let (value, index) = (rng.next() as u16, rng.below(3) as u16);
+    // PHP / SEP #$20 / PLA / STA keep / REP #$20, if A has 16 bits.
+    let flags = [vec![0x08, 0xE2, 0x20, 0x68], abs(0x8D, keep), if m8 { vec![] } else { vec![0xC2, 0x20] }].concat();
+    let direct = reg.wrapping_sub(d);
+    if rng.below(4) == 0 {
+        // The instructions but the accumulator's, in the direct page or not.
+        let (op, before, after) = match (write, rng.below(3)) {
+            (true, 0) => (0x86, load(0xA2, value, x8), vec![]),       // STX
+            (true, 1) => (0x84, load(0xA0, value, x8), vec![]),       // STY
+            (true, _) => (0x64, vec![], vec![]),                      // STZ
+            (_, 0) => (0xA6, vec![], abs(0x8E, keep)),                // LDX / STX
+            (_, 1) => (0xA4, vec![], abs(0x8C, keep)),                // LDY / STY
+            (_, _) => (rng.pick(&[0x24, 0xE4, 0xC4]), vec![], flags), // BIT, CPX, CPY
+        };
+        let access = match op {
+            _ if direct < 0x100 => vec![op, direct as u8],
+            0x64 => abs(0x9C, reg),
+            _ => abs(op | 0x08, reg),
+        };
+        return [before, access, after].concat();
+    }
+    // STA, or LDA, CMP, AND, ORA and ADC, then STA.
+    let op = if write { 0x80 } else { rng.pick(&[0xA0u8, 0xA0, 0xC0, 0x20, 0x00, 0x60]) };
+    let mut code = if write { load(0xA9, value, m8) } else { vec![] };
+    let mode = rng.below(if d == 0 { 8 } else { 5 });
+    if mode >= 5 {
+        // PHP / REP #$20 / LDA #reg / STA $10 / LDA #bank / STA $12 / PLP / LDA #value
+        code =
+            [&[0x08, 0xC2, 0x20][..], &abs(0xA9, reg), &[0x85, 0x10, 0xA9, bank, 0, 0x85, 0x12, 0x28], &code].concat();
+    }
+    code.extend(match mode {
+        0 if direct < 0x100 => vec![op | 0x05, direct as u8],
+        0 | 1 => abs(op | 0x0D, reg),
+        2 => [load(0xA2, index, x8), abs(op | 0x1D, reg - index)].concat(),
+        3 => [load(0xA0, index, x8), abs(op | 0x19, reg - index)].concat(),
+        4 => [abs(op | 0x0F, reg), vec![bank]].concat(),
+        5 => vec![op | 0x12, 0x10],
+        6 => [load(0xA0, 0, x8), vec![op | 0x11, 0x10]].concat(),
+        _ => vec![op | 0x07, 0x10],
+    });
+    if !write {
+        code.extend(abs(0x8D, keep));
+    }
+    code
+}
+
+/// A LoROM cartridge whose program, from seed `seed`, reads and writes registers in random
+/// instructions ([`access_register`]), over and over: the PPU's, the S-SMP's and WRAM's ports,
+/// the S-CPU's own, its DMA's, and open bus, with the direct page at some of them for some
+/// seeds. NMIs and the timer's IRQs come as its writes of $4200-$420A have them, counted at
+/// $7E:1FE0 and $7E:1FE1, the HDMA of four channels as those of $420C do, and DMA of some
+/// bytes.
+fn registers_program(seed: u64) -> Cartridge {
+    let mut rng = Rng(seed | 1);
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[0x4000..0x7F00].fill_with(|| rng.byte());
+    let d = rng.pick(&[0x0000u16, 0x0000, 0x2100, 0x2118, 0x4200]);
+    let bank = rng.pick(&[0x00, 0x80]);
+    // SEI / CLC / XCE / REP #$30 / LDX #$1F00 / TXS / DB and D by the stack
+    let mut code = vec![0x78, 0x18, 0xFB, 0xC2, 0x30, 0xA2, 0x00, 0x1F, 0x9A];
+    code.extend_from_slice(&[0xF4, bank, bank, 0xAB, 0xAB, 0xF4, d as u8, (d >> 8) as u8, 0x2B]);
+    // Channels 4-7 do HDMA from ROM; WRAM's port is in bank $7F.
+    for ch in 4..8 {
+        let port = rng.pick(&[0x00, 0x05, 0x0D, 0x21, 0x22, 0x32, 0x40, 0x80]);
+        for (r, v) in [rng.byte() & 0x47, port, 0, 0xC0 + rng.byte() % 0x3F, 0, 0, 0, 0].into_iter().enumerate() {
+            code.extend(poke(0x4300 + ch * 0x10 + r as u16, v));
+        }
+    }
+    code.extend(poke(0x2183, 1));
+    code.push(rng.pick(&[0x58, 0x78])); // CLI or SEI
+    // JML to the next instruction in the bank, whose ROM MEMSEL makes faster if it is $80.
+    let start = 0x8000 + code.len() as u16 + 4;
+    code.extend_from_slice(&[0x5C, start as u8, (start >> 8) as u8, bank]);
+    code.extend_from_slice(&[0xC2, 0x30]);
+    let (mut m8, mut x8) = (false, false);
+    for _ in 0..100 {
+        match rng.below(24) {
+            0..=2 => {
+                let (v, set) = (rng.pick(&[0x20u8, 0x10, 0x30]), rng.below(3) != 0);
+                code.extend_from_slice(&[if set { 0xE2 } else { 0xC2 }, v]);
+                m8 = if v & 0x20 != 0 { set } else { m8 };
+                x8 = if v & 0x10 != 0 { set } else { x8 };
+            }
+            // Time without an access: NOP, XBA, INC A, CLC.
+            3..=6 => code.extend((0..1 + rng.below(6)).map(|_| rng.pick(&[0xEAu8, 0xEB, 0x1A, 0x18]))),
+            7 => code.extend(poke(0x420C, rng.byte() & rng.pick(&[0x00, 0xF0]))),
+            8 => code.extend(poke(0x4200, rng.byte() & 0xB1)),
+            9 => {
+                // DMA of up to 32 bytes of ROM.
+                let port = rng.pick(&[0x18, 0x22, 0x04, 0x80, 0x26]);
+                let regs = [rng.byte() & 7, port, rng.byte(), 0xC0, 0, 1 + rng.byte() % 32, 0];
+                for (r, v) in regs.into_iter().enumerate() {
+                    code.extend(poke(0x4300 + r as u16, v));
+                }
+                code.extend(poke(0x420B, 1));
+            }
+            n => {
+                let write = n >= 17;
+                let ppu = if write { 0x2100 + rng.below(0x34) } else { 0x2134 + rng.below(12) } as u16;
+                let cpu = if write { 0x4200 + rng.below(11) } else { 0x4210 + rng.below(16) } as u16;
+                let other = rng.pick(if write {
+                    &[0x2118, 0x2119, 0x2140, 0x2141, 0x2142, 0x2143, 0x2180, 0x4016, 0x420D, 0x5000][..]
+                } else {
+                    &[0x2050, 0x2140, 0x2141, 0x2142, 0x2143, 0x2180, 0x4016, 0x4017, 0x420C, 0x4344][..]
+                });
+                let reg = rng.pick(&[ppu, cpu, other]);
+                code.extend(access_register(&mut rng, reg, write, (m8, x8), bank, d));
+            }
+        }
+    }
+    code.extend_from_slice(&[0x4C, start as u8, (start >> 8) as u8]);
+    assert!(code.len() < 0x3000, "{} bytes", code.len());
+    rom[..code.len()].copy_from_slice(&code);
+    // REP #$20 / PHA / SEP #$20 / LDA $004210 or $004211 / LDA count / INC A / STA count /
+    // REP #$20 / PLA / RTI
+    for (at, flag, count) in [(0x3000, 0x10, 0xE0), (0x3100, 0x11, 0xE1)] {
+        let read = [0xC2, 0x20, 0x48, 0xE2, 0x20, 0xAF, flag, 0x42, 0x00];
+        let counts = [0xAF, count, 0x1F, 0x7E, 0x1A, 0x8F, count, 0x1F, 0x7E, 0xC2, 0x20, 0x68, 0x40];
+        rom[at..at + 22].copy_from_slice(&[&read[..], &counts].concat());
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT REGISTERS  ");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&0xB000u16.to_le_bytes());
+    rom[h + 0x2E..h + 0x30].copy_from_slice(&0xB100u16.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// Compiled code reads and writes the registers as the interpreter does: at the same master
+/// cycles, with the events, the DMA and the interrupts that come around the accesses or of
+/// them.
+#[test]
+fn random_programs_that_reach_the_registers_run_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let (mut nmis, mut irqs) = (0, 0);
+    for seed in 1..=40u64 {
+        let cart = registers_program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let new = || Snes::new(&cart, None).unwrap();
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+        for frame in 0..4 {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            assert!(interp.save_state() == jitted.save_state(), "seed {seed}, frame {frame}: the consoles differ");
+        }
+        let count = |a| u64::from(jitted.bus.peek(a).wrapping_sub(oksfc_core::arena::WRAM_POWER_ON));
+        (nmis, irqs) = (nmis + count(0x7E_1FE0), irqs + count(0x7E_1FE1));
+        // Block by block.
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig { linking: false }).unwrap());
+        for frame in 0..2 {
+            if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+                panic!("seed {seed}, frame {frame}: {detail}");
+            }
+        }
+        assert!(interp.save_state() == jitted.save_state(), "seed {seed}: the consoles differ after their frames");
+        // A watch of the registers sees their accesses, at the moments they are made.
+        for snes in [&mut interp, &mut jitted] {
+            let mut watch = BusWatch::default();
+            watch.add(0x2100, 0x43FF, true, true);
+            snes.bus.set_watch(Some(watch)).unwrap();
+        }
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        let hit = |snes: &Snes| snes.bus.watch.as_ref().and_then(|w| w.hit);
+        assert!(hit(&interp).is_some() && hit(&interp) == hit(&jitted), "seed {seed}: the watch's hits");
+    }
+    assert!(nmis > 40 && irqs > 200, "{nmis} NMIs and {irqs} IRQs");
+}
+
+/// A loop that reads the controllers' ports, 16 bits at a time, whose accesses take longer than
+/// those of memory: frames end in some of them. NMIs come with `nmi`.
+fn controller_program(nmi: bool) -> Cartridge {
+    let mut c = Code(Vec::new());
+    // Native mode, 16-bit A, the stack at $1F00; NMI on or off.
+    let on = u8::from(nmi) << 7;
+    c.op(&[0x78, 0x18, 0xFB, 0xC2, 0x30, 0xA2, 0x00, 0x1F, 0x9A, 0xA9, on, 0x00, 0x8D, 0x00, 0x42]);
+    let main = c.here();
+    // LDA $4016 / BRA main
+    c.op(&[0xAD, 0x16, 0x40]);
+    c.branch(0x80, main);
+    let nmi = c.here();
+    c.op(&[0xE6, 0x20, 0x40]); // INC $20 / RTI
+    let mut rom = vec![0u8; 0x2_0000];
+    rom[..c.0.len()].copy_from_slice(&c.0);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT CONTROLLERS");
+    rom[h + 0x15] = 0x20;
+    rom[h + 0x17] = 0x07;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2A..h + 0x2C].copy_from_slice(&nmi.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+#[test]
+fn frames_that_end_in_an_access_of_the_controllers_ports_end_alike() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    for nmi in [true, false] {
+        let cart = controller_program(nmi);
+        let mut interp = Snes::new(&cart, None).unwrap();
+        let mut jitted = Snes::new(&cart, None).unwrap();
+        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let frames = 120;
+        for frame in 0..frames {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            assert!(interp.save_state() == jitted.save_state(), "NMI {nmi}, frame {frame}: the consoles differ");
+        }
+        let nmis = u64::from(interp.bus.peek(0x20).wrapping_sub(oksfc_core::arena::WRAM_POWER_ON));
+        assert_eq!(nmis >= frames - 2, nmi, "{nmis} NMIs");
+        // Compiled code makes the accesses, but for some near the events that it may not run
+        // through.
+        let s = jit.stats();
+        assert!(s.interpreted < 20 * frames, "{s:?}");
+    }
+}
+
 /// A program that multiplies and divides, in random instructions: writes of $4202-$4206 and
 /// reads of $4214-$4217 of 8 and 16 bits, at absolute addresses of the data bank $00 (or for a
 /// while $7E, WRAM) and at long ones, at random distances from each other in cycles, among
@@ -1399,9 +1639,9 @@ fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
     }
     let rounds = jitted.bus.peek(0x7E_0010);
     assert!(rounds >= 10, "the processors went around {rounds} times");
-    // Compiled, the loop would be entered some 2000 times a frame, its reads interpreted.
+    // Unskipped, the loop would make some 2000 iterations a frame.
     let s = jit.stats();
-    assert!(s.dispatches < 100 * frames && s.interpreted < 2500 * frames, "{s:?}");
+    assert!(s.skipped > 2000 * frames, "{s:?}");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {
@@ -1608,8 +1848,7 @@ fn polling_loops_of_the_gsus_sfr_run_alike_on_both_engines() {
     }
     let (rounds, nmis) = (jitted.bus.peek(0x7E_0010), jitted.bus.peek(0x7E_0012));
     assert!(rounds >= 12 && nmis >= 10, "the program went around {rounds} times, with {nmis} NMIs");
-    // Unskipped, the loops of BIT would be entered some 2000 times a frame, their reads
-    // interpreted.
+    // Unskipped, the loops of BIT would make some 2000 iterations a frame.
     let s = jit.stats();
     assert!(s.skipped > 2000 * frames, "{s:?}");
     // Block by block.
@@ -1987,7 +2226,9 @@ fn programs_with_a_dsp1_run_alike_on_both_engines() {
     assert!(rounds > 100, "{rounds} rounds");
     let dsp = jitted.bus.upd77c25.as_deref().unwrap();
     assert!(dsp.r.flags[0].ov1 || dsp.r.flags[0].s1, "the sum overflowed: {:?}", dsp.r.flags[0]);
-    assert!(jit.stats().dispatches > 100, "{:?}", jit.stats());
+    // Compiled code makes the accesses of the DSP-1.
+    let s = jit.stats();
+    assert!(s.dispatches > 0 && s.interpreted < 100, "{s:?}");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..2 {
@@ -2275,15 +2516,15 @@ fn latches_of_the_super_scope_come_alike() {
     }
 }
 
-/// A loop in ROM whose block reads a register in its middle, which leaves the read to the
+/// A loop in ROM whose block increments a register in its middle, which it leaves to the
 /// interpreter: the run goes on after it in the block's own code.
-fn read_inside_a_block_program() -> Cartridge {
+fn increment_inside_a_block_program() -> Cartridge {
     let mut c = Code(Vec::new());
     // Native mode, 8-bit registers.
     c.op(&[0x78, 0x18, 0xFB]);
     let main = c.here();
-    // INC $10 / LDA $4212 / INC $11 / INC $12 / BRA main
-    c.op(&[0xE6, 0x10, 0xAD, 0x12, 0x42, 0xE6, 0x11, 0xE6, 0x12]);
+    // INC $10 / INC $4212 / INC $11 / INC $12 / BRA main
+    c.op(&[0xE6, 0x10, 0xEE, 0x12, 0x42, 0xE6, 0x11, 0xE6, 0x12]);
     c.branch(0x80, main);
     let mut rom = vec![0u8; 0x2_0000];
     rom[..c.0.len()].copy_from_slice(&c.0);
@@ -2302,7 +2543,7 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let cart = read_inside_a_block_program();
+    let cart = increment_inside_a_block_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
     let mut jit = Jit::new(JitConfig::default()).unwrap();
@@ -2313,12 +2554,12 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
     }
     assert!(jit.stats().interpreted > 1000, "{:?}", jit.stats());
     let host = |pc: u32| jit.block_info(&jitted, pc).and_then(|b| b.host).expect("compiled");
-    let (block, after_read) = (host(0x00_8003), host(0x00_8008));
+    let (block, after) = (host(0x00_8003), host(0x00_8008));
     let span = |h: &oksfc_jit::HostCode| (h.addr, h.addr + h.bytes.len() as u64);
-    let ((start, end), (rest, rest_end)) = (span(&block), span(&after_read));
+    let ((start, end), (rest, rest_end)) = (span(&block), span(&after));
     assert!(
         start < rest && rest_end == end,
-        "the code after the read, at {rest:X}-{rest_end:X}, is not the end of its block's, at {start:X}-{end:X}"
+        "the code after the increment, at {rest:X}-{rest_end:X}, is not the end of its block's, at {start:X}-{end:X}"
     );
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
@@ -2400,9 +2641,9 @@ fn compiled_code_runs_through_the_events_that_it_does_not_see_alike() {
     // HDMA: some 650 a frame.
     let s = jit.stats();
     assert!(s.passed > 500 * frames, "{s:?}");
-    // Nor do its lines with HDMA, 32 a frame, have the interpreter run any instruction: what it
-    // runs are those that reach the registers.
-    assert!(s.interpreted < 40 * frames, "{s:?}");
+    // Nor do its lines with HDMA, 32 a frame, have the interpreter run any instruction, nor the
+    // loop's writes of registers.
+    assert!(s.interpreted < 20 * frames, "{s:?}");
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
     for frame in 0..4 {
