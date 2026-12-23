@@ -30,15 +30,15 @@
 //! by the interpreter's read ([`Em::read_code`], [`Em::after_read`]). Between two
 //! instructions, an exit leaves the rest to the dispatcher once the clock reaches the target,
 //! as [`Gsu::run_until`] would stop there; a run that starts again there enters the block at a
-//! resume entry, which checks what the code after it takes as known. An exit linked to a
-//! resume entry may reach it with the ROM buffer's read due or `chained` set otherwise, as a
-//! loop's jump back to the instruction after one that wrote R14 does on every iteration: the
-//! key then gets a block of its own, whose start takes neither as known, and the dispatcher
-//! and those exits go to it ([`X64GsuJit::replace`]). So does the key of an entry of code in
-//! ROM out of the cache's window whose end the window has come to hold since it was compiled,
-//! as code that runs up to a CACHE that moves the window there does on its next pass: its new
-//! block ends before the window; and that of an entry of the cache whose end the window no
-//! longer holds: its new block ends at the window's edge.
+//! resume entry, compiled as the first such run starts, which checks what the code after it
+//! takes as known. An exit linked to a resume entry may reach it with the ROM buffer's read
+//! due or `chained` set otherwise, as a loop's jump back to the instruction after one that
+//! wrote R14 does on every iteration: the key then gets a block of its own, whose start takes
+//! neither as known, and the dispatcher and those exits go to it ([`X64GsuJit::replace`]). So
+//! does the key of an entry of code in ROM out of the cache's window whose end the window has
+//! come to hold since it was compiled, as code that runs up to a CACHE that moves the window
+//! there does on its next pass: its new block ends before the window; and that of an entry of
+//! the cache whose end the window no longer holds: its new block ends at the window's edge.
 //!
 //! No jump, call or return (with the compare or test fused with it) crosses or ends at a
 //! 32-byte boundary, but the jumps to the exit routines ([`align_jump`]).
@@ -65,8 +65,9 @@ macro_rules! asm {
     };
 }
 
-/// The code cache's size.
+/// The code cache's size, and what is left of it as it is flushed: more than a block takes.
 const CODE_SIZE: usize = 32 << 20;
+const ROOM: usize = 256 << 10;
 
 /// What generated code reads besides the chip (`r14` points here).
 #[derive(Debug, Default)]
@@ -262,8 +263,11 @@ fn recent_slot(packed: u64) -> usize {
 enum Entry {
     /// A compiled block, at this entry.
     Compiled(usize),
-    /// A resume entry of a block that holds the instruction there ([`Em::resume_entry`]).
+    /// A resume entry of a block that holds the instruction there ([`emit_resume_entry`]).
     Resume(usize),
+    /// A block holds the instruction there, but no run has started there yet: the resume entry
+    /// is to compile, for this one of [`X64GsuJit::points`].
+    Point(usize),
     /// The interpreter runs the instruction there.
     Interpret,
 }
@@ -284,6 +288,10 @@ pub struct X64GsuJit {
     /// Exits linked to blocks and resume entries, by their keys, to link again to a block that
     /// replaces them.
     linked: KeyMap<Vec<usize>>,
+    /// The blocks compiled, and the points in them where a run may start again, each with its
+    /// block's index: what their resume entries are compiled from.
+    sources: Vec<Block>,
+    points: Vec<(usize, Resume)>,
     ctx: Box<GsuCtx>,
     /// The sizes of ROM and RAM that the code was compiled for, and their masks.
     sizes: (usize, usize),
@@ -329,6 +337,8 @@ impl X64GsuJit {
             recent: Box::new([(0, 0); RECENT]),
             unlinked: KeyMap::default(),
             linked: KeyMap::default(),
+            sources: Vec::new(),
+            points: Vec::new(),
             ctx: Box::default(),
             sizes: (0, 0),
             masks: None,
@@ -347,17 +357,20 @@ impl X64GsuJit {
         self.recent.fill((0, 0));
         self.unlinked.clear();
         self.linked.clear();
+        self.sources.clear();
+        self.points.clear();
         self.code.truncate(self.globals_end);
         self.stats.flushes += 1;
     }
 
-    /// The entry of the block of `key`, compiled now if it is new; `None` if the interpreter
-    /// runs the instruction there.
+    /// The entry of the block of `key`, or its resume entry in another, compiled now if it is
+    /// new; `None` if the interpreter runs the instruction there.
     fn block(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
         match self.blocks.get(&key) {
             Some(&(Entry::Compiled(entry) | Entry::Resume(entry))) => return Some(entry),
             Some(Entry::Interpret) => return None,
-            None => {}
+            Some(&Entry::Point(point)) if self.code.remaining() >= ROOM => return self.resume_entry(key, point),
+            Some(Entry::Point(_)) | None => {}
         }
         let block = if key.mode.rom {
             // Code in ROM is compiled where generated code reads ROM itself.
@@ -374,7 +387,7 @@ impl X64GsuJit {
             self.blocks.insert(key, Entry::Interpret);
             return None;
         }
-        if self.code.remaining() < 256 * 1024 {
+        if self.code.remaining() < ROOM {
             self.flush();
         }
         let timing = Timing {
@@ -400,21 +413,34 @@ impl X64GsuJit {
             match self.blocks.get(&link.target) {
                 Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
                 Some(Entry::Interpret) => {}
-                None => self.unlinked.entry(link.target).or_default().push(rel32),
+                Some(Entry::Point(_)) | None => self.unlinked.entry(link.target).or_default().push(rel32),
             }
         }
         for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
             self.link(rel32, key);
         }
-        for &(k, at) in &emitted.entries {
+        for &(k, r) in &emitted.resumes {
             if let std::collections::hash_map::Entry::Vacant(v) = self.blocks.entry(k) {
-                v.insert(Entry::Resume(self.code.rx_base() + offset + at));
-                for rel32 in self.unlinked.remove(&k).unwrap_or_default() {
-                    self.link(rel32, k);
-                }
+                v.insert(Entry::Point(self.points.len()));
+                self.points.push((self.sources.len(), Resume { at: offset + r.at, ..r }));
             }
         }
+        self.sources.push(block);
         self.emitted = emitted;
+        Some(entry)
+    }
+
+    /// Compile the resume entry of `key`, for `point` of [`X64GsuJit::points`].
+    fn resume_entry(&mut self, key: GsuKey, point: usize) -> Option<usize> {
+        let (source, resume) = self.points[point];
+        let (base, to) = (self.code.next_rx(), self.code.rx_base() + resume.at);
+        emit_resume_entry(&mut self.emitted, &self.sources[source], base, &self.env, resume, to);
+        let entry = self.code.rx_base() + self.code.append(&self.emitted.code)?;
+        self.stats.code_bytes += self.emitted.code.len() as u64;
+        self.blocks.insert(key, Entry::Resume(entry));
+        for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
+            self.link(rel32, key);
+        }
         Some(entry)
     }
 
@@ -556,7 +582,7 @@ struct RomRoutines {
 }
 
 /// Master cycles of the chip's mode.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Timing {
     /// A byte of code from the cache, and from ROM or RAM.
     cache: i32,
@@ -594,9 +620,9 @@ struct Emitted {
     code: Vec<u8>,
     /// The block's exits that can jump to the block they go on in.
     links: Vec<Link>,
-    /// Entries into the block before its instructions after the first, by their keys, at
-    /// these offsets ([`Em::resume`]).
-    entries: Vec<(GsuKey, usize)>,
+    /// The points before the block's instructions after the first, by their keys
+    /// ([`Em::resume`]).
+    resumes: Vec<(GsuKey, Resume)>,
     /// Assembler for address 0, whatever the block's: it encodes only the jumps inside the
     /// block, and the emitter itself those that leave it.
     ops: Asm,
@@ -605,7 +631,7 @@ struct Emitted {
 
 impl Default for Emitted {
     fn default() -> Self {
-        Self { code: Vec::new(), links: Vec::new(), entries: Vec::new(), ops: Asm::new(0), later: Later::default() }
+        Self { code: Vec::new(), links: Vec::new(), resumes: Vec::new(), ops: Asm::new(0), later: Later::default() }
     }
 }
 
@@ -621,18 +647,16 @@ struct Later {
     windows: Vec<(DynamicLabel, i32, DynamicLabel)>,
     taken: Vec<Taken>,
     stretch_reads: Vec<StretchRead>,
-    resumes: Vec<Resume>,
 }
 
 impl Later {
     fn clear(&mut self) {
-        let Self { exits, replaces, windows, taken, stretch_reads, resumes } = self;
+        let Self { exits, replaces, windows, taken, stretch_reads } = self;
         exits.clear();
         replaces.clear();
         windows.clear();
         taken.clear();
         stretch_reads.clear();
-        resumes.clear();
     }
 }
 
@@ -640,11 +664,15 @@ impl Later {
 /// there: the instruction after it, and what the code after it takes as known.
 #[derive(Debug, Clone, Copy)]
 struct Resume {
-    label: DynamicLabel,
+    /// Where the code after it is: an offset in the block's code, and in
+    /// [`X64GsuJit::points`] in the code cache.
+    at: usize,
     index: usize,
     due: Due,
     chained: bool,
-    filled: Option<usize>,
+    /// In code in ROM, whether the MC1 fills the line of the byte after the instruction's
+    /// first, and whether FILLING is known to be [`NO_LINE`].
+    fills: bool,
     unfilled: bool,
 }
 
@@ -763,6 +791,7 @@ struct Em<'a> {
     refill: bool,
     later: Later,
     links: Vec<Link>,
+    resumes: Vec<(GsuKey, Resume)>,
     /// The ROM buffer is to read as the next instruction starts.
     due: Due,
     /// The instruction before read RAM: it set `chained`, which the next byte's cycle clears.
@@ -783,33 +812,7 @@ fn emit_block(
     guess: impl Fn(u8) -> u16,
     code: &dyn Fn(u16) -> u8,
 ) {
-    let mode = block.key.mode;
-    let mut em = Em {
-        // Taken for the time being; an empty assembler allocates nothing.
-        ops: std::mem::replace(&mut out.ops, Asm::new(0)),
-        base,
-        env,
-        timing,
-        masks,
-        mc1: mode.mc1,
-        rom: mode.rom,
-        ahead: !mode.fast_clock,
-        block,
-        code,
-        cursor: block.key.addr.wrapping_add(1),
-        filled: mode.fills.then(|| line_of(block.key.addr.wrapping_add(1))),
-        unfilled: false,
-        read_next: match block.end {
-            BlockEnd::Read(addr, _) => Some(addr),
-            _ => None,
-        },
-        refill: mode.refill,
-        later: std::mem::take(&mut out.later),
-        links: std::mem::take(&mut out.links),
-        due: Due::Maybe,
-        chained: true,
-    };
-    em.links.clear();
+    let mut em = Em { timing, masks, code, ..Em::new(out, block, base, env) };
     let start = block.key.addr;
     em.check_entry();
     // Registers that the block sets to values it knows, for the guesses of jumps.
@@ -951,15 +954,70 @@ fn emit_block(
     em.finish(out);
 }
 
-impl Em<'_> {
+/// Compile the entry of resume point `r` of `block` for the host address `base` into `out`, in
+/// place of what it held; the code after the point is at the host address `to`. The entry
+/// checks what that code takes as known, as a block's start does ([`Em::check_entry`]) for the
+/// rest of the stretch, and that the ROM buffer is due to read, `chained` set and, in code in
+/// ROM, the line that the MC1 fills, as they were there; leaving for the first two, or as the
+/// cache's window holds the end of code in ROM out of it, or not the end of a block of the
+/// cache, it sets [`GsuCtx::replace`].
+fn emit_resume_entry(out: &mut Emitted, block: &Block, base: usize, env: &Env, r: Resume, to: usize) {
+    let mut em = Em::new(out, block, base, env);
+    em.check_resume(r);
+    em.align_jump(5);
+    em.jump_to(to);
+    em.finish(out);
+}
+
+impl<'a> Em<'a> {
+    /// An emitter for code of `block` at the host address `base`, in the buffers of `out`,
+    /// which [`Em::finish`] gives back. Code that runs instructions needs `timing`, `masks` and
+    /// `code` set too.
+    fn new(out: &mut Emitted, block: &'a Block, base: usize, env: &'a Env) -> Self {
+        let mode = block.key.mode;
+        out.links.clear();
+        out.resumes.clear();
+        Em {
+            // Taken for the time being; an empty assembler allocates nothing.
+            ops: std::mem::replace(&mut out.ops, Asm::new(0)),
+            base,
+            env,
+            timing: Timing::default(),
+            masks: None,
+            mc1: mode.mc1,
+            rom: mode.rom,
+            ahead: !mode.fast_clock,
+            block,
+            code: &|_| 0,
+            cursor: block.key.addr.wrapping_add(1),
+            filled: mode.fills.then(|| line_of(block.key.addr.wrapping_add(1))),
+            unfilled: false,
+            read_next: match block.end {
+                BlockEnd::Read(addr, _) => Some(addr),
+                _ => None,
+            },
+            refill: mode.refill,
+            later: std::mem::take(&mut out.later),
+            links: std::mem::take(&mut out.links),
+            resumes: std::mem::take(&mut out.resumes),
+            due: Due::Maybe,
+            chained: true,
+        }
+    }
+
     // ------------------------------------------------------------------ plumbing
+
+    /// Jump to the host address `target`, out of the block.
+    fn jump_to(&mut self, target: usize) {
+        let at = self.ops.offset().0;
+        let rel = target as i64 - (self.base + at + 5) as i64;
+        self.ops.push(0xE9);
+        self.ops.extend((rel as i32).to_le_bytes());
+    }
 
     /// Jump to the exit routine (the reason in eax, the prefixes' bits in ecx).
     fn jump_exit(&mut self) {
-        let at = self.ops.offset().0;
-        let rel = self.env.exit as i64 - (self.base + at + 5) as i64;
-        self.ops.push(0xE9);
-        self.ops.extend((rel as i32).to_le_bytes());
+        self.jump_to(self.env.exit);
     }
 
     /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
@@ -1039,10 +1097,7 @@ impl Em<'_> {
                 Ok(d) => asm!(self.ops ; mov ecx, d as i32),
                 Err(_) => asm!(self.ops ; mov rcx, QWORD d as i64),
             }
-            let at = self.ops.offset().0;
-            let rel = self.env.exit_before as i64 - (self.base + at + 5) as i64;
-            self.ops.push(0xE9);
-            self.ops.extend((rel as i32).to_le_bytes());
+            self.jump_to(self.env.exit_before);
             return;
         }
         // The address in the pipeline first: it may come from R15, which follows.
@@ -2644,30 +2699,29 @@ impl Em<'_> {
 
     /// Mark the point before instruction `index` (after the exit for the clock there) as one
     /// where a run may start again: runs that stop between two instructions, as the S-CPU
-    /// has the GSU catch up, start again there, and would otherwise each need a block.
+    /// has the GSU catch up, start again there, and would otherwise each need a block. The
+    /// first run that does has the entry there compiled ([`emit_resume_entry`]): the entries of
+    /// all points would take half of the code, and runs start at a few percent of them in the
+    /// frames that compile hundreds of blocks, as a game's 3D engine starts.
     fn resume(&mut self, index: usize) {
-        let label = self.ops.new_dynamic_label();
-        asm!(self.ops ; =>label);
-        let (due, chained, filled, unfilled) = (self.due, self.chained, self.filled, self.unfilled);
-        self.later.resumes.push(Resume { label, index, due, chained, filled, unfilled });
+        let insn = self.block.insns[index];
+        let next = insn.addr.wrapping_add(1);
+        let mut mode = Mode { refill: false, ..self.block.key.mode };
+        if mode.rom {
+            mode.fills = mode.inside && self.mc1 && next & 15 != 0 && self.filled == Some(line_of(next));
+        }
+        let key = GsuKey { addr: insn.addr, prefix: insn.prefix, mode };
+        let (due, chained, unfilled) = (self.due, self.chained, self.unfilled);
+        self.resumes.push((key, Resume { at: self.ops.offset().0, index, due, chained, fills: mode.fills, unfilled }));
     }
 
-    /// The entry of resume point `r`, and its key: it checks what the code after the point
-    /// takes as known, as a block's start does ([`Em::check_entry`]) for the rest of the
-    /// stretch, and that the ROM buffer is due to read, `chained` set and, in code in ROM, the
-    /// line that the MC1 fills, as they were there; leaving for the first two, or as the
-    /// cache's window holds the end of code in ROM out of it, or not the end of a block of the
-    /// cache, it sets [`GsuCtx::replace`].
-    fn resume_entry(&mut self, r: Resume) -> (GsuKey, usize) {
+    /// The checks of [`emit_resume_entry`].
+    fn check_resume(&mut self, r: Resume) {
         let block = self.block;
+        let mode = block.key.mode;
         let insn = block.insns[r.index];
         let (a, start) = (insn.addr, block.key.addr);
         let next = a.wrapping_add(1);
-        let mut mode = Mode { refill: false, ..block.key.mode };
-        if mode.rom {
-            mode.fills = mode.inside && self.mc1 && next & 15 != 0 && r.filled == Some(line_of(next));
-        }
-        let offset = self.ops.offset().0;
         let mut at = At::before(a, block.bytes[usize::from(a - start)], insn.prefix);
         if !mode.rom {
             // The cache may no longer hold the byte as compiled.
@@ -2696,7 +2750,7 @@ impl Em<'_> {
             if self.mc1 && mode.inside && next & 15 != 0 {
                 let line = line_of(next) as i8;
                 let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
-                if mode.fills {
+                if r.fills {
                     self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
                     self.fused(cmp, |ops| asm!(ops ; je =>fail));
@@ -2709,18 +2763,11 @@ impl Em<'_> {
             self.check_window(a, last, fail);
             self.check_bytes(a, last, fail);
         }
-        self.jmp(r.label);
-        (GsuKey { addr: a, prefix: insn.prefix, mode }, offset)
     }
 
     // ------------------------------------------------------------------ the end
 
     fn finish(mut self, out: &mut Emitted) {
-        out.entries.clear();
-        for i in 0..self.later.resumes.len() {
-            let entry = self.resume_entry(self.later.resumes[i]);
-            out.entries.push(entry);
-        }
         for i in 0..self.later.windows.len() {
             let (label, room, fail) = self.later.windows[i];
             asm!(self.ops ; =>label);
@@ -2745,7 +2792,7 @@ impl Em<'_> {
         out.code.clear();
         // Resolves the relocations and empties the assembler, which keeps its buffers.
         out.code.extend(self.ops.drain().expect("blocks assemble"));
-        (out.ops, out.later, out.links) = (self.ops, self.later, self.links);
+        (out.ops, out.later, out.links, out.resumes) = (self.ops, self.later, self.links, self.resumes);
     }
 }
 
@@ -2943,9 +2990,9 @@ mod tests {
     use ok_jit_x64::split_jumps;
 
     /// Blocks with every kind of jump and call that the emitter makes, of code in the cache and
-    /// in ROM, in the cache's window and out of it, on the GSU-2 and the MC1, compiled at every
-    /// alignment, and the global routines at every alignment: no jump but those to the exit
-    /// routines crosses or ends at a 32-byte boundary.
+    /// in ROM, in the cache's window and out of it, on the GSU-2 and the MC1, and the resume
+    /// entries of their points, compiled at every alignment, and the global routines at every
+    /// alignment: no jump but those to the exit routines crosses or ends at a 32-byte boundary.
     #[test]
     fn jumps_stay_inside_32_byte_chunks() {
         let (exit, exit_before, helper) = (0x3F00_0000, 0x3F00_0100, 0x3F00_1000);
@@ -3012,7 +3059,7 @@ mod tests {
             Mode { mc1: true, ..rom_out },
         ];
         let exits = |target: u64| target == exit as u64 || target == exit_before as u64;
-        let mut emitted = Emitted::default();
+        let (mut emitted, mut entry) = (Emitted::default(), Emitted::default());
         for &(addr, code) in programs {
             let byte = |a: u16| code.get(usize::from(a.wrapping_sub(addr))).copied();
             let rom_byte = |a: u16| byte(a).unwrap_or(0);
@@ -3027,6 +3074,11 @@ mod tests {
                         emit_block(&mut emitted, &block, base, &env, timing, m, |n| 0x8000 + u16::from(n), &rom_byte);
                         let split = split_jumps(base as u64, &emitted.code, exits);
                         assert!(split.is_empty(), "${addr:04X} {mode:?} {m:?} at +{misalign}: {split:?}");
+                        for &(key, r) in &emitted.resumes {
+                            emit_resume_entry(&mut entry, &block, base, &env, r, base + r.at);
+                            let split = split_jumps(base as u64, &entry.code, exits);
+                            assert!(split.is_empty(), "{key:?} of ${addr:04X} at +{misalign}: {split:?}");
+                        }
                     }
                 }
             }
@@ -3037,5 +3089,45 @@ mod tests {
             let split = split_jumps(base as u64, &code, |target| target == (base + exit) as u64);
             assert!(split.is_empty(), "the global routines at +{misalign}: {split:?}");
         }
+    }
+
+    /// A run that starts again inside a block has the resume entry there compiled, no block, and
+    /// the next run that does compiles nothing.
+    #[test]
+    fn resume_entries_are_compiled_as_runs_start_there() {
+        // From the cache: INC R0 eight times, STOP.
+        let (rom, mut ram) = (vec![0; 0x10000], vec![0; 0x20000]);
+        let mut gsu = Gsu::new(oksfc_core::gsu::GSU2);
+        for i in 0..8 {
+            gsu.write(0x3100 + i, 0xD0, &rom, &mut ram);
+        }
+        for i in 8..16 {
+            gsu.write(0x3100 + i, 0x00, &rom, &mut ram);
+        }
+        for (addr, value) in [(0x303A, 0x18), (0x301E, 0x00), (0x301F, 0x00)] {
+            gsu.write(addr, value, &rom, &mut ram);
+        }
+        // Up to where compiled code may run, the interpreter.
+        while !gsu.compiled_may_run(&rom) {
+            gsu.run_until(gsu.clock + 1, &rom, &mut ram);
+        }
+        let mut jit = X64GsuJit::new().unwrap();
+        // The block whole, then twice in two runs, the second of which starts in its middle.
+        let mut compiled = Vec::new();
+        for halves in [false, true, true] {
+            let mut gsu = gsu.clone();
+            if halves {
+                let target = gsu.clock + 3;
+                assert!(jit.run(&mut gsu, target, &rom, &mut ram));
+                assert!((1..7).contains(&gsu.r[0]), "stopped inside the block: R0 = {}", gsu.r[0]);
+            }
+            assert!(jit.run(&mut gsu, u64::MAX, &rom, &mut ram));
+            assert_eq!(gsu.r[0], 8);
+            compiled.push((jit.stats().blocks_compiled, jit.stats().code_bytes));
+        }
+        let [whole, first, second] = compiled[..] else { unreachable!() };
+        assert_eq!((whole.0, first.0), (1, 1));
+        assert!(first.1 > whole.1, "the entry is compiled: {compiled:?}");
+        assert_eq!(first, second);
     }
 }
