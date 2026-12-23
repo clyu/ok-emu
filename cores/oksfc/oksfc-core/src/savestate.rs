@@ -211,12 +211,13 @@ impl Snes {
         }
     }
 
-    /// The state and what versions 9 and 11 to 23 added to it. The S-DSP's BRR reads due are
-    /// made in them, which leaves it as however the S-SMP has run
-    /// ([`crate::apu::SmpMemory::read_brr_due`]).
+    /// The state and what versions 9 and 11 to 23 added to it. The S-DSP has caught up with the
+    /// S-SMP in them ([`Apu::settle`]), and its BRR reads due are made, which leaves it as however
+    /// the S-SMP has run ([`crate::apu::SmpMemory::read_brr_due`]).
     fn machine_state(&self) -> (State, Added) {
         let b = &self.bus;
         let mut apu = b.apu.clone();
+        apu.settle();
         apu.mem.read_brr_due();
         let dsp = &apu.mem.dsp;
         let added = Added {

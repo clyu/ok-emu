@@ -9,8 +9,8 @@
 //! once, the timers counting and the S-DSP making its samples as they would have ([`Poll`]).
 //!
 //! Nor does the rest of the S-SMP keep in step with the processor: its timers and the S-DSP fall
-//! behind while it runs, and catch up where it looks at them or acts on them, and at the end of
-//! each run ([`Behind`]).
+//! behind while it runs, and catch up where it looks at them or acts on them. The timers also do
+//! at the end of each run, the S-DSP only where something else looks at it ([`Behind`]).
 //!
 //! References: fullsnes ("SNES APU Main CPU Communication Port", "SNES APU SPC700 I/O
 //! Ports"), the SNESdev wiki ("S-SMP").
@@ -113,7 +113,7 @@ pub struct SmpMemory {
     /// $F8-$F9.
     pub aux: [u8; 2],
     pub timers: [Timer; 3],
-    /// S-SMP cycles since power-on.
+    /// S-SMP cycles since power-on, as far as the S-DSP has come ([`Apu::cycles`]).
     pub cycles: u64,
     /// Samples sent out, two (left, right) each, since they were last taken
     /// ([`crate::dsp::Dsp::sample`]): output, which states do not keep.
@@ -435,14 +435,21 @@ impl SmpBus for SmpMemory {
 /// The writes of RAM that the S-DSP may be behind by at most ([`Behind`]).
 const WRITES: usize = 32;
 
-/// How far the S-DSP and the timers are behind the processor while it runs.
+/// The cycles that the S-DSP may be behind by at most at the end of a run and after the
+/// iterations of a polling loop ([`Behind::stay`]): of two of its batches, which are full by
+/// then, while what the samples may read grows with their number.
+const LAG: u64 = 32 * SAMPLE_CYCLES;
+
+/// How far the S-DSP and the timers are behind the processor.
 ///
 /// Nearly all that the processor does is no concern of theirs, and the other way round. So they
 /// stand still in [`SmpMemory`] while the processor runs on, on RAM as it writes it, and catch
 /// up at once ([`Behind::catch_up`]): where it reads or writes one of the S-DSP's registers or
-/// reads RAM that the echo may have written by then, before a polling loop goes by or is
-/// recorded, and at the end of the run, so that nothing else ever finds them behind. Where it
-/// reads or writes a register of the timers, they catch up alone ([`Behind::count`]).
+/// reads RAM that the echo may have written by then, before a polling loop is recorded or goes by
+/// whose bytes they may look at, and before anything else looks at them ([`Apu::settle`]). Where
+/// it reads or writes a register of the timers, at the end of a run and where a polling loop goes
+/// by, the timers catch up alone ([`Behind::count`]), and the S-DSP stays behind, by [`LAG`] at
+/// most: the S-CPU, for whose accesses to the ports the runs end, sees nothing of it.
 ///
 /// In step with it, games took 1.5-6.7% more cycles in play: each cycle tested whether a stage of
 /// the timers or a sample ended there, which the host's branch predictor could not foresee, each
@@ -454,9 +461,13 @@ const WRITES: usize = 32;
 /// with what they wrote over: to catch up, they are taken back and made again, each in its cycle
 /// as the S-DSP comes to it. But most often several samples are due, and none of them reads what
 /// the writes before the last wrote ([`Dsp::reach_apart_from`]): they are made at once
-/// ([`Dsp::samples`]), and only the writes after them are made again.
+/// ([`Dsp::samples`]), and only the writes after them are made again. While the S-DSP caught up
+/// at the end of each run and before each polling loop too, 17% of the samples were made alone
+/// rather than 11%, and games took 2.1% more cycles in play on average, and up to 5%.
 #[derive(Debug, Clone)]
 struct Behind {
+    /// The cycles that the S-DSP is behind the processor and the timers between runs.
+    lag: u64,
     /// The S-SMP's cycles since power-on at the start of the run.
     start: u64,
     /// Those that the timers have come to.
@@ -472,7 +483,7 @@ struct Behind {
 }
 
 /// A write of RAM by the processor.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Write {
     /// In S-SMP cycles since power-on.
     cycle: u64,
@@ -491,23 +502,25 @@ struct Shown {
 impl Default for Behind {
     fn default() -> Self {
         let writes = [Write::default(); WRITES];
-        Self { start: 0, counted: 0, writes, len: 0, shown: None, special: [false; 0x1000] }
+        Self { lag: 0, start: 0, counted: 0, writes, len: 0, shown: None, special: [false; 0x1000] }
     }
 }
 
-/// Between runs, nothing is behind: two S-SMPs are alike whatever theirs hold.
+/// Between runs, only what the S-DSP is behind by counts: an S-SMP with it behind is alike
+/// another with it as far behind, not one that has settled ([`Apu::settle`]).
 impl PartialEq for Behind {
-    fn eq(&self, _: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        self.lag == other.lag && self.writes[..self.len] == other.writes[..other.len]
     }
 }
 
 impl Eq for Behind {}
 
 impl Behind {
-    /// A run starts from `mem`.
+    /// A run starts from `mem`, and from where the last left the S-DSP.
     fn start(&mut self, mem: &SmpMemory) {
-        (self.start, self.counted) = (mem.cycles, mem.cycles);
+        self.start = mem.cycles + self.lag;
+        self.counted = self.start;
         self.look(mem);
     }
 
@@ -545,10 +558,22 @@ impl Behind {
         self.counted = now;
     }
 
+    /// The timers catch up to cycle `at` of the run, where the processor stops or a polling loop
+    /// has gone by, and the S-DSP stays behind, unless it is by [`LAG`].
+    #[inline(always)]
+    fn stay(&mut self, mem: &mut SmpMemory, at: u64) {
+        self.count(mem, at);
+        self.lag = self.counted - mem.cycles;
+        if self.lag >= LAG {
+            self.catch_up(mem, at);
+        }
+    }
+
     /// The S-DSP and the timers catch up to cycle `at` of the run.
     #[inline(never)]
     fn catch_up(&mut self, mem: &mut SmpMemory, at: u64) {
         self.count(mem, at);
+        self.lag = 0;
         let now = self.start + at;
         let mut writes = &self.writes[..self.len];
         self.len = 0;
@@ -627,6 +652,13 @@ impl Behind {
     /// ([`Poll::looped`]).
     #[inline(never)]
     fn looped(&mut self, poll: &mut Poll, mem: &mut SmpMemory, r: &Regs, at: u64, left: u64) -> Option<u64> {
+        self.count(mem, at);
+        if let Some(l) = poll.marks.iter().find(|l| l.head == *r)
+            && let Some(passed) = l.go_past_behind(mem, self.counted, left, &self.writes[..self.len])
+        {
+            self.stay(mem, at + passed);
+            return Some(passed);
+        }
         self.catch_up(mem, at);
         let passed = poll.looped(r, mem, left);
         // The timers have counted in the iterations that went by.
@@ -643,7 +675,8 @@ pub struct Apu {
     /// The polling loops that the S-SMP ran last: two S-SMPs are alike whatever it holds.
     #[serde(skip)]
     poll: Poll,
-    /// What its runs keep of the S-DSP and the timers behind it, which nothing is between them.
+    /// What the S-DSP is behind the rest by, nothing in one that has settled ([`Apu::settle`]), as
+    /// those are that states keep.
     #[serde(skip)]
     behind: Box<Behind>,
 }
@@ -666,6 +699,7 @@ impl Apu {
     /// The reset of the S-SMP, which the console's reset button makes too: the IPL ROM shows
     /// and runs again; RAM keeps what it holds.
     pub fn reset(&mut self) {
+        self.settle();
         self.poll = Poll::default();
         let m = &mut self.mem;
         m.control = 0xB0;
@@ -681,23 +715,40 @@ impl Apu {
         self.smp.reset(&mut peek);
     }
 
-    /// Run the S-SMP until it has run `cycles` cycles since power-on, going past the
-    /// iterations of its polling loops ([`Poll`]).
-    pub fn run_until(&mut self, cycles: u64) {
-        self.run_past(cycles, cycles);
+    /// The cycles that the S-SMP has run since power-on: its processor and its timers, which the
+    /// S-DSP may be behind ([`Behind`]).
+    #[inline(always)]
+    pub fn cycles(&self) -> u64 {
+        self.mem.cycles + self.behind.lag
     }
 
-    /// Run the S-SMP as [`Apu::run_until`] does, then on to the end of the instruction in
-    /// progress, but not past cycle `limit`, nor into an access of it to the ports or a write
-    /// of CONTROL, which may clear them: it stops before that one. The S-CPU, which reads and
-    /// writes the ports at cycle `cycles`, sees nothing of the rest.
+    /// The S-DSP catches up with the rest of the S-SMP, before anything but a run looks at it or
+    /// at RAM.
+    pub fn settle(&mut self) {
+        if self.behind.lag > 0 {
+            let at = self.cycles() - self.behind.start;
+            self.behind.catch_up(&mut self.mem, at);
+        }
+    }
+
+    /// Run the S-SMP, the S-DSP with it, until it has run `cycles` cycles since power-on, going
+    /// past the iterations of its polling loops ([`Poll`]).
+    pub fn run_until(&mut self, cycles: u64) {
+        self.run_past(cycles, cycles);
+        self.settle();
+    }
+
+    /// Run the S-SMP as [`Apu::run_until`] does, but leaving the S-DSP behind ([`Behind`]), then on
+    /// to the end of the instruction in progress, but not past cycle `limit`, nor into an access
+    /// of it to the ports or a write of CONTROL, which may clear them: it stops before that one.
+    /// The S-CPU, which reads and writes the ports at cycle `cycles`, sees nothing of the rest.
     ///
     /// Run up to `cycles` alone, an instruction that the S-CPU's access fell inside was cut
     /// there and run again from its start by the next run, and as often as the S-CPU polled a
     /// port while the instruction lasted: games took 0.8% more cycles in play on average,
     /// and up to 3.3%, for 0.7% more instructions.
     pub fn run_past(&mut self, cycles: u64, limit: u64) {
-        while cycles > self.mem.cycles {
+        while cycles > self.cycles() {
             if self.poll.rec.is_some() {
                 self.poll.record_step(&mut self.smp, &mut self.mem, cycles, false);
             } else {
@@ -706,37 +757,37 @@ impl Apu {
         }
     }
 
-    /// Run the S-SMP as [`Apu::run_until`] does, ahead of the S-CPU while the S-CPU only reads
+    /// Run the S-SMP as [`Apu::run_past`] does, ahead of the S-CPU while the S-CPU only reads
     /// the ports, but stopping before a write of them, inside its instruction: the cycles it
     /// has run since power-on, up to `cycles`. Up to there, the S-CPU reads the ports as they
     /// are now. Its reads of the ports and writes of CONTROL, which may clear them, do what
     /// they would have in step with the S-CPU, as long as the S-CPU writes the ports only
     /// past where it stops: the caller's to make sure.
     pub fn run_ahead(&mut self, cycles: u64) -> u64 {
-        while cycles > self.mem.cycles {
+        while cycles > self.cycles() {
             if self.poll.rec.is_some() {
                 self.poll.record_step(&mut self.smp, &mut self.mem, cycles, true);
             } else {
                 self.run(cycles, 0, true);
             }
             // Stopped inside an instruction before the cycles end: before its write of a port.
-            if self.smp.partial.is_some() && cycles > self.mem.cycles {
+            if self.smp.partial.is_some() && cycles > self.cycles() {
                 break;
             }
         }
-        self.mem.cycles
+        self.cycles()
     }
 
     /// Run the processor up to cycle `cycles` and up to `slack` past it
     /// ([`Spc700::run_past`]), or until a polling loop is to be recorded; if `ahead`, as
-    /// [`Apu::run_ahead`] does. The S-DSP and the timers catch up at the end ([`Behind`]).
+    /// [`Apu::run_ahead`] does. The timers catch up at the end ([`Behind`]).
     #[inline(never)]
     fn run(&mut self, cycles: u64, slack: u64, ahead: bool) {
+        let left = cycles - self.cycles();
         let Self { smp, mem, poll, behind } = self;
         behind.start(mem);
-        let left = cycles - mem.cycles;
         let ran = smp.run_past(&mut Run { mem, poll, behind, ahead }, left, slack);
-        behind.catch_up(mem, ran);
+        behind.stay(mem, ran);
     }
 
     /// The S-CPU reads port `port` ($2140-$2143).
@@ -827,21 +878,45 @@ impl Loop {
         self.counters = [None; 3];
     }
 
-    /// Go past the iterations from its head, where the processor is, up to the first that
-    /// would read a counter that has counted or end after `left` cycles: the cycles passed; or
-    /// `None` if a byte it reads or writes no longer holds its value.
-    fn go_past(&self, mem: &mut SmpMemory, left: u64) -> Option<u64> {
-        let start = mem.cycles;
+    /// The iterations from cycle `start`, to which the timers have come, up to the first that
+    /// would read a counter that has counted or end after `left` cycles.
+    fn iterations(&self, timers: &[Timer; 3], start: u64, left: u64) -> u64 {
         let mut n = left / self.period;
         for (i, at) in self.counters.iter().enumerate() {
             if let Some(at) = *at {
                 // One that has counted since it was last read reads so at once.
-                let t = &mem.timers[i];
+                let t = &timers[i];
                 let count = if t.counter != 0 { start } else { t.next_count(start, STAGES[i]) };
                 // The iterations whose last read of it ends before it counts.
                 n = n.min(count.saturating_sub(start + at).div_ceil(self.period));
             }
         }
+        n
+    }
+
+    /// As [`Self::go_past`], from cycle `start`, to which the timers have come, but not the S-DSP,
+    /// which has not come to `writes` either: the cycles for the timers to pass, with the S-DSP
+    /// left behind; or `None` if it has to catch up first, as its samples up to the last
+    /// iteration's end may write the bytes that the iterations read or write, or look at those
+    /// that hold other values within them, or if a byte no longer holds its value.
+    fn go_past_behind(&self, mem: &SmpMemory, start: u64, left: u64, writes: &[Write]) -> Option<u64> {
+        let n = self.iterations(&mem.timers, start, left);
+        if n == 0 {
+            return Some(0);
+        }
+        if self.reads.iter().chain(&self.writes).any(|&(addr, _)| mem.dsp.echo_may_write(addr)) || !self.holds(mem) {
+            return None;
+        }
+        let passed = n * self.period;
+        self.apart_from_samples(mem, start + passed, writes).then_some(passed)
+    }
+
+    /// Go past the iterations from its head, where the processor is, up to the first that
+    /// would read a counter that has counted or end after `left` cycles: the cycles passed; or
+    /// `None` if a byte it reads or writes no longer holds its value.
+    fn go_past(&self, mem: &mut SmpMemory, left: u64) -> Option<u64> {
+        let start = mem.cycles;
+        let n = self.iterations(&mem.timers, start, left);
         if n == 0 {
             return Some(0);
         }
@@ -857,7 +932,7 @@ impl Loop {
             return Some(0);
         }
         let end = start + n * self.period;
-        if self.apart_from_samples(mem, end) {
+        if self.apart_from_samples(mem, end, &[]) {
             mem.pass_to(end);
         } else {
             let lo = self.interim.iter().map(|w| w.addr).min().unwrap_or(0);
@@ -871,13 +946,16 @@ impl Loop {
 
     /// Whether the S-DSP, up to cycle `end`, looks at none of the bytes that hold other values
     /// within the iterations: neither its samples ([`Dsp::reach_apart_from`]) nor the reads of
-    /// silent voices, which are to no effect but are part of its state. Most loops that write
-    /// keep a counter or call a routine, and the voices play from elsewhere: Star Ocean took 13%
-    /// fewer cycles in play with the samples of such loops made at once.
-    fn apart_from_samples(&self, mem: &SmpMemory, end: u64) -> bool {
-        let addrs = self.interim.iter().map(|w| w.addr);
+    /// silent voices, which are to no effect but are part of its state. What it looks at is known
+    /// only if that has none of `writes` either, which it has not come to: one may have changed
+    /// the loop address of a voice after the voice has read it. Most loops that write keep a
+    /// counter or call a routine, and the voices play from elsewhere: Star Ocean took 13% fewer
+    /// cycles in play with the samples of such loops made at once.
+    fn apart_from_samples(&self, mem: &SmpMemory, end: u64, writes: &[Write]) -> bool {
+        let interim = self.interim.iter().map(|w| w.addr);
+        let addrs = interim.clone().chain(writes.iter().map(|w| w.addr));
         self.interim.is_empty()
-            || !addrs.clone().any(|addr| mem.dsp.brr_watched(addr))
+            || !interim.clone().any(|addr| mem.dsp.brr_watched(addr))
                 && mem.dsp.reach_apart_from(mem.samples_due(end), addrs, &mem.ram).is_some()
     }
 
@@ -1238,7 +1316,7 @@ mod tests {
         for program in [&echo[..], &wait] {
             let mut past = apu(program, &[]);
             let mut exact = past.clone();
-            let mut at = past.mem.cycles;
+            let mut at = past.cycles();
             let mut seed = 1u32;
             for access in 0..4000 {
                 seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -1253,7 +1331,7 @@ mod tests {
                     exact.cpu_write(0, v);
                 }
                 if access % 16 == 15 {
-                    at = past.mem.cycles.max(at) + 1;
+                    at = past.cycles().max(at) + 1;
                     past.run_until(at);
                     exact.run_until(at);
                     past.mem.read_brr_due();
@@ -1277,25 +1355,34 @@ mod tests {
 
     /// Run `a`, going past the iterations of its polling loops, and a copy of it one
     /// instruction at a time, in runs of pseudo-random lengths of up to `longest` cycles, the
-    /// S-CPU writing `ports` to port 0 between runs, one after another: they stay alike.
-    fn run_alike(a: &mut Apu, runs: usize, longest: u64, ports: &[u8]) {
+    /// S-CPU writing `ports` to port 0 between runs, one after another: they stay alike, once
+    /// the S-DSP that `a` leaves behind catches up, in a copy after each run and in `a` at the
+    /// end. The runs that left it behind.
+    fn run_alike(a: &mut Apu, runs: usize, longest: u64, ports: &[u8]) -> usize {
         let mut b = a.clone();
         let mut seed = 1u32;
+        let mut behind = 0;
         for run in 0..runs {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            let end = a.mem.cycles + 1 + u64::from(seed >> 16) % longest;
-            a.run_until(end);
+            let end = a.cycles() + 1 + u64::from(seed >> 16) % longest;
+            a.run_past(end, end);
+            assert_eq!(a.cycles(), end);
+            behind += usize::from(a.mem.cycles < end);
+            let mut settled = a.clone();
+            settled.settle();
             let left = end - b.mem.cycles;
             b.smp.run(&mut b.mem, left);
-            a.mem.read_brr_due();
+            settled.mem.read_brr_due();
             b.mem.read_brr_due();
-            assert!(a.smp == b.smp && a.mem == b.mem, "run {run}, to cycle {end}: {:?}, {:?}", a.smp, b.smp);
+            assert!(a.smp == b.smp && settled.mem == b.mem, "run {run}, to cycle {end}: {:?}, {:?}", a.smp, b.smp);
             if run % 16 == 15 {
                 let port = ports[run / 16 % ports.len()];
                 a.cpu_write(0, port);
                 b.cpu_write(0, port);
             }
         }
+        a.settle();
+        behind
     }
 
     #[test]
@@ -1323,7 +1410,7 @@ mod tests {
     /// the S-SMP does: it runs through random bytes, with random registers of the S-DSP.
     #[test]
     fn what_falls_behind_the_s_smp_catches_up_as_if_in_step() {
-        let mut echoed = 0;
+        let (mut echoed, mut behind) = (0, 0);
         for seed in 1..=150u32 {
             let mut state = seed;
             let mut random = || {
@@ -1351,11 +1438,79 @@ mod tests {
             }
             let before = a.mem.ram.clone();
             let ports = std::array::from_fn::<u8, 4, _>(|_| random());
-            run_alike(&mut a, 40, 700, &ports);
+            behind += run_alike(&mut a, 40, 700, &ports);
             let page = usize::from(a.mem.dsp.regs[0x6D]) << 8;
             echoed += usize::from(before[page..page + 0x100] != a.mem.ram[page..page + 0x100]);
         }
         assert!(echoed > 50, "the echo writes RAM: {echoed}");
+        assert!(behind > 3000, "runs start with the S-DSP behind: {behind}");
+    }
+
+    /// An S-SMP with the S-DSP behind is another than one where it has caught up, and is reset as
+    /// that one is.
+    #[test]
+    fn an_s_smp_is_compared_and_reset_with_what_its_s_dsp_is_behind_by() {
+        // INC $01EF; BRA $0200: at the stack's end, where the IPL ROM starts from.
+        let mut behind = apu(&[0xAC, 0xEF, 0x01, 0x2F, 0xFB], &[]);
+        behind.run_past(1000, 1000);
+        let mut settled = behind.clone();
+        assert!(settled == behind && behind.cycles() == 1000 && behind.mem.cycles < 1000, "{}", behind.mem.cycles);
+        settled.settle();
+        assert!(settled != behind && settled.cycles() == 1000 && settled.mem.cycles == 1000);
+        behind.reset();
+        settled.reset();
+        assert!(settled == behind, "after a reset");
+
+        // BRA $0200, a polling loop of 4 cycles: only the cycles tell an iteration from the next.
+        let mut a = apu(&[0x2F, 0xFE], &[]);
+        a.run_past(1000, 1000);
+        let mut b = a.clone();
+        b.run_past(1004, 1004);
+        assert!(a.smp == b.smp && a.mem == b.mem && a != b, "{} and {} cycles", a.cycles(), b.cycles());
+        // MOV $10,#5 over 0 and over 1, which the S-DSP has still to see there.
+        let [a, b] = [0, 1].map(|old| {
+            let mut a = apu(&[0x8F, 0x05, 0x10], &[(0x0010, &[old])]);
+            a.run_past(5, 5);
+            a
+        });
+        assert!(a.smp == b.smp && a.mem == b.mem && a != b, "what the writes wrote over");
+    }
+
+    #[test]
+    fn a_polling_loop_writes_where_a_voice_went_before_its_loop_address_was_written() {
+        #[rustfmt::skip]
+        let program = [
+            0x8F, 0x10, 0xFA, 0x8F, 0x01, 0xF1, // timer 0 every 16 stages
+            // Voice 0 plays a block in 4 samples and goes to its loop address.
+            0x8F, 0x5D, 0xF2, 0x8F, 0x03, 0xF3, // DIR $0300
+            0x8F, 0x00, 0xF2, 0x8F, 0x7F, 0xF3, // VOLL
+            0x8F, 0x02, 0xF2, 0x8F, 0xFF, 0xF3, // PITCHL
+            0x8F, 0x03, 0xF2, 0x8F, 0x3F, 0xF3, // PITCHH
+            0x8F, 0x07, 0xF2, 0x8F, 0x7F, 0xF3, // GAIN
+            0x8F, 0x0C, 0xF2, 0x8F, 0x7F, 0xF3, // MVOLL
+            0x8F, 0x6C, 0xF2, 0x8F, 0x20, 0xF3, // FLG: no echo writes
+            0x8F, 0x4C, 0xF2, 0x8F, 0x01, 0xF3, // KON
+            // $0236: wait for timer 0; the calls write their returns over one another.
+            0xE8, 0x00,       // MOV A,#0
+            0x2E, 0xFD, 0x08, // CBNE $FD,$0243
+            0x3F, 0x65, 0x02, // CALL $0265
+            0x3F, 0x65, 0x02, // CALL $0265
+            0x2F, 0xF3,       // BRA $0236
+            // $0243: the loop address is $01E7, whose block ends with the returns, for some 6
+            // samples, without a jump back.
+            0xE8, 0x01, 0xC5, 0x03, 0x03, // MOV A,#1; MOV !$0303,A
+            0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, // MUL YA
+            0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, 0xCF, // MUL YA
+            0xE8, 0x04, 0xC5, 0x03, 0x03, // MOV A,#4; MOV !$0303,A
+            0x2F, 0xD1,                   // BRA $0236
+            0x6F,                         // $0265: RET
+        ];
+        const BLOCK: [u8; 9] = [0xC3, 0x12, 0x34, 0x56, 0x12, 0x34, 0x56, 0x12, 0x34];
+        let ram: [(u16, &[u8]); 3] = [(0x0300, &[0xE7, 0x04, 0xE7, 0x04]), (0x01E7, &BLOCK), (0x04E7, &BLOCK)];
+        let mut a = apu(&program, &ram);
+        run_alike(&mut a, 600, 4000, &[0]);
+        assert!(a.poll.marks.iter().any(|l| !l.interim.is_empty()), "the wait is a polling loop: {:?}", a.poll);
+        assert!(a.mem.samples.iter().any(|&s| s != 0), "the voice plays");
     }
 
     #[test]
@@ -1451,11 +1606,9 @@ mod tests {
             let [low, high] = block.to_le_bytes();
             let mut a = apu(&program, &[(0x0300, &[low, high, low, high]), (block, blocks)]);
             run_alike(&mut a, 600, 4000, &[0, 0, 0x35, 0x35, 0, 0x9A, 0]);
-            // Past the sample whose reads were made for the comparison.
-            a.run_until(a.mem.cycles + 64);
             let l = a.poll.marks.first().expect("a polling loop");
             assert!(!l.interim.is_empty(), "its iterations write their returns: {l:?}");
-            assert_eq!(l.apart_from_samples(&a.mem, a.mem.cycles + 1000), apart, "the block at {block:04X}");
+            assert_eq!(l.apart_from_samples(&a.mem, a.mem.cycles + 1000, &[]), apart, "the block at {block:04X}");
             assert!(a.mem.samples.iter().any(|&s| s != 0), "the voice plays the block at {block:04X}");
         }
     }

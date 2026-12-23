@@ -173,9 +173,10 @@ impl Dsp {
     pub fn samples(&mut self, mut n: usize, reach: Option<&Reach>, ram: &mut [u8; 0x1_0000], out: &mut Vec<i16>) {
         while n > 0 {
             let samples = n.min(BATCH);
-            // The voices of a batch read RAM before its echo writes any.
+            // The voices of a batch read RAM before its echo writes any. What all the samples may
+            // write may meet what they may read where that of a batch does not.
             let echo_meets_voices =
-                || reach.map_or_else(|| self.reach(samples, ram).echo_meets_voices, |r| r.echo_meets_voices);
+                || reach.is_none_or(|r| r.echo_meets_voices) && self.reach(samples, ram).echo_meets_voices;
             if samples >= LEAST && self.settled() && !echo_meets_voices() {
                 self.batch(samples, ram, out);
                 n -= samples;

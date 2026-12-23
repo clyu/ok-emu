@@ -184,7 +184,7 @@ impl Emulator {
 
     /// The console's master cycles, S-SMP cycles and frames.
     fn counts(&self) -> [u64; 3] {
-        [self.snes.bus.clock, self.snes.bus.apu.mem.cycles, self.snes.bus.frame]
+        [self.snes.bus.clock, self.snes.bus.apu.cycles(), self.snes.bus.frame]
     }
 
     /// Run `change`, which sets the console's counts to other values, with

@@ -75,6 +75,7 @@ fn a_loaded_state_goes_on_as_the_console_that_saved_it() {
     let mut cycles = 0;
     while !(1..=2).contains(&cycles) {
         snes.step();
+        snes.bus.apu.settle();
         cycles = 32 - snes.bus.apu.mem.cycles % 32;
     }
     let mem = &mut snes.bus.apu.mem;
@@ -102,6 +103,26 @@ fn a_loaded_state_goes_on_as_the_console_that_saved_it() {
     let (other_after, other_picture) = run(&mut other);
     assert!(other_after == after, "the states differ after five frames");
     assert!(other_picture == picture, "the pictures differ after five frames");
+}
+
+/// In the middle of a frame, the S-DSP may be behind the rest of the S-SMP, as no state has it.
+#[test]
+fn a_state_saved_while_the_s_dsp_is_behind_goes_on_as_the_console_that_saved_it() {
+    let mut snes = console();
+    snes.run_frame();
+    let behind = |snes: &Snes| snes.bus.apu.cycles() - snes.bus.apu.mem.cycles;
+    for _ in 0..1000 {
+        if behind(&snes) < 200 {
+            snes.step();
+        }
+    }
+    assert!(behind(&snes) >= 200, "the S-DSP is {} cycles behind", behind(&snes));
+    let state = snes.save_state();
+    let mut other = console();
+    other.load_state(&state).unwrap();
+    assert_eq!((behind(&other), other.bus.apu.cycles()), (0, snes.bus.apu.cycles()));
+    assert!(other.save_state() == state, "the state loads as it was saved");
+    assert!(run(&mut other) == run(&mut snes), "they differ after five frames");
 }
 
 #[test]
