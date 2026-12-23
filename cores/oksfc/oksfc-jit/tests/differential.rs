@@ -179,9 +179,32 @@ impl Gen<'_> {
         self.emit(&load);
     }
 
+    /// A status register pulled: any flags, but decimal mode only now and then, and with 16-bit
+    /// index registers now and then with something in their high bytes, which 8 bits lose.
+    fn pull_status(&mut self) {
+        let p = self.rng.byte() & if self.rng.below(4) == 0 { 0xFF } else { 0xF7 };
+        if !self.x8 && self.rng.below(2) == 0 {
+            let (x, y) = (self.imm_16(), self.imm_16());
+            self.emit(&[&[0xA2][..], &x, &[0xA0], &y].concat());
+        }
+        // LDA #p / PHA, with 8-bit A for them / PLP
+        self.emit(if self.m8 { &[] } else { &[0xE2, 0x20] });
+        self.emit(&[0xA9, p, 0x48]);
+        self.emit(if self.m8 { &[] } else { &[0xC2, 0x20] });
+        self.emit(&[0x28]);
+        (self.m8, self.x8) = (p & 0x20 != 0, p & 0x10 != 0);
+        // STX and STY of what is left of them, then small ones again.
+        self.emit(&[0x86, 0x20, 0x84, 0x22]);
+        self.emit(if self.x8 { &[0xA2, 0x05, 0xA0, 0x09] } else { &[0xA2, 0x05, 0x00, 0xA0, 0x09, 0x00] });
+    }
+
+    fn imm_16(&mut self) -> [u8; 2] {
+        (self.rng.next() as u16).to_le_bytes()
+    }
+
     /// One instruction (or a few that belong together).
     fn insn(&mut self) {
-        let r = self.rng.below(108);
+        let r = self.rng.below(111);
         let alu = [0x00u8, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0];
         match r {
             0..=34 => {
@@ -330,6 +353,7 @@ impl Gen<'_> {
             }
             98..=100 => self.block_move(),
             101..=103 => self.pointer_jump(),
+            104..=106 => self.pull_status(),
             _ if self.ram && self.rng.below(2) == 0 => {
                 // Code that changes itself: STA into the operand of the LDA # after it, of the
                 // accumulator's width.
@@ -671,6 +695,27 @@ fn block_moves_run_compiled() {
     assert_runs_compiled(&moves_program());
 }
 
+/// Compiled code goes on after a PLP, in the widths it pulls, whichever they are.
+#[test]
+fn routines_that_keep_the_flags_run_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xC2, 0x30, // SEI / CLC / XCE / REP #$30
+        0x20, 0x1E, 0x80, // $8005: JSR $801E
+        0xE2, 0x20, 0x20, 0x1E, 0x80, // SEP #$20 / JSR $801E
+        0xE2, 0x10, 0x20, 0x1E, 0x80, // SEP #$10 / JSR $801E
+        0xC2, 0x20, 0x20, 0x1E, 0x80, // REP #$20 / JSR $801E
+        0xC2, 0x30, 0x80, 0xEA, 0xEA, 0xEA, 0xEA, // REP #$30 / BRA $8005
+        0x08, 0xE2, 0x30, 0xE6, 0x10, 0x28, // $801E: PHP / SEP #$30 / INC $10 / PLP
+        0xA9, 0xEA, 0xEA, 0xA2, 0xEA, 0xEA, 0x60, // LDA # and LDX # of $EAEA, or of $EA / NOP / RTS
+    ];
+    assert_runs_compiled(&small_program(&code, vec![0; 0x2_0000]));
+}
+
 /// Compiled code jumps and calls through pointers in ROM and WRAM.
 #[test]
 fn jumps_through_pointers_run_compiled() {
@@ -952,8 +997,28 @@ fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
     let mut store = 0x0400u16;
     let imm = |rng: &mut Rng, w8: bool| -> Vec<u8> { if w8 { vec![rng.byte()] } else { vec![rng.byte(), rng.byte()] } };
     for _ in 0..160 {
-        match rng.below(106) {
-            100.. => {
+        match rng.below(110) {
+            106.. => {
+                // PHP / SEI / some cycles, in which an IRQ may come, or else what skips the next
+                // instruction every other time: INC $16 / LDA $16 / LSR A / BCS / then STA $4203
+                // or $4206 / a few cycles / PLP / LDA of the product or the quotient, kept.
+                let nops = |n: u64| vec![0xEA; n as usize];
+                let (some, few) = (nops(rng.below(16)), nops(rng.below(9)));
+                let (start, result) = rng.pick(&[(0x03u8, 0x16u8), (0x06, 0x14)]);
+                body.push(0x08);
+                if rng.below(2) == 0 {
+                    body.push(0x78);
+                    body.extend(some);
+                } else {
+                    body.extend([0xE6, 0x16, 0xA5, 0x16, 0x4A, 0xB0, 0x03]);
+                }
+                body.extend([0x8D, start, 0x42]);
+                body.extend(few);
+                body.push(0x28);
+                body.extend([0xAD, result, 0x42, 0x8D, store as u8, (store >> 8) as u8]);
+                store += 2;
+            }
+            100..=105 => {
                 // A block move from WRAM to the registers, whose last byte may start them, then
                 // a read; or one from them, right after a write of 8 bits that starts a division.
                 let widths = (true, false);

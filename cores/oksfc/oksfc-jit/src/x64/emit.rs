@@ -121,7 +121,7 @@ pub struct Emitted {
     pub starts: Vec<usize>,
 }
 
-/// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the
+/// An exit to a known address: the offset of the rel32 of its jump, which goes on to the
 /// exit sequence until the block it leads to is compiled and the jump made to go there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Link {
@@ -978,6 +978,7 @@ impl Em<'_> {
             }
             Kind::Rep | Kind::Sep => self.rep_sep(insn),
             Kind::Push(reg) => self.push(insn, reg),
+            Kind::Pull(StackReg::P) => self.pull_p(insn),
             Kind::Pull(reg) => self.pull(reg),
             Kind::Pea | Kind::Pei | Kind::Per => self.push_word(insn),
             Kind::Branch(cond) => self.branch(insn, cond),
@@ -1285,15 +1286,9 @@ impl Em<'_> {
         asm!(self.ops ; or ecx, 0x80 ; positive:);
     }
 
-    fn rep_sep(&mut self, insn: &Insn) {
-        self.idle();
-        let v = i32::from(insn.d.bytes[1]);
-        self.materialize_p();
-        if matches!(insn.kind, Kind::Rep) {
-            asm!(self.ops ; and ecx, !v);
-        } else {
-            asm!(self.ops ; or ecx, v);
-        }
+    /// Set the status register from ecx (clobbers edx), but for what 8-bit index registers
+    /// lose.
+    fn set_p(&mut self) {
         asm!(self.ops
             ; mov DWORD [r14 + off::P], ecx
             ; mov r8d, ecx
@@ -1310,6 +1305,18 @@ impl Em<'_> {
             ; shl edx, 16
             ; or edi, edx
         );
+    }
+
+    fn rep_sep(&mut self, insn: &Insn) {
+        self.idle();
+        let v = i32::from(insn.d.bytes[1]);
+        self.materialize_p();
+        if matches!(insn.kind, Kind::Rep) {
+            asm!(self.ops ; and ecx, !v);
+        } else {
+            asm!(self.ops ; or ecx, v);
+        }
+        self.set_p();
         // Index registers of 8 bits lose their high bytes.
         if matches!(insn.kind, Kind::Sep) && v & 0x10 != 0 {
             asm!(self.ops ; and ebx, 0xFF ; and ebp, 0xFF);
@@ -1386,8 +1393,45 @@ impl Em<'_> {
                 asm!(self.ops ; mov DWORD [r14 + off::D], eax);
                 self.nz_eax(2);
             }
-            StackReg::P | StackReg::Pb => unreachable!("PLP is the interpreter's; there is no PLK"),
+            StackReg::P | StackReg::Pb => unreachable!("PLP is apart; there is no PLK"),
         }
+    }
+
+    /// PLP: on to the block of the next instruction with the widths that P has now, or to the
+    /// dispatcher, until that is compiled, or where I is no longer set, for it to look for an
+    /// IRQ that waits. The PLP itself has polled with I as it was.
+    fn pull_p(&mut self, insn: &Insn) {
+        self.idle();
+        self.idle();
+        asm!(self.ops ; lea ecx, [rsi + 1] ; and ecx, 0xFFFF);
+        self.read(1);
+        asm!(self.ops ; inc esi ; and esi, 0xFFFF);
+        self.end_insn();
+        let dispatcher = self.ops.new_dynamic_label();
+        // In r11d, the flags that it clears.
+        asm!(self.ops ; mov ecx, eax ; mov r11d, ecx ; not r11d ; and r11d, DWORD [r14 + off::P]);
+        self.set_p();
+        self.fused(|ops| asm!(ops ; test ecx, 0x10), |ops| asm!(ops ; jz >wide));
+        asm!(self.ops ; and ebx, 0xFF ; and ebp, 0xFF ; wide:);
+        self.fused(|ops| asm!(ops ; test r11d, 0x04), |ops| asm!(ops ; jnz =>dispatcher));
+        if self.alu_running() {
+            // As in [`Self::exit_to`].
+            self.call_alu(self.alu_at() | ALU_SYNC);
+            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>dispatcher));
+        } else {
+            self.alu_sync();
+        }
+        let pc = insn.next_pc();
+        asm!(self.ops ; and ecx, 0x30);
+        for (m8, x8) in [(true, true), (true, false), (false, false), (false, true)] {
+            let widths = i32::from(m8) << 5 | i32::from(x8) << 4;
+            // To the next of them, until the jump is made to go to the block.
+            self.fused(|ops| asm!(ops ; cmp ecx, widths), |ops| ops.extend([0x0F, 0x84, 0, 0, 0, 0]));
+            let rel32 = self.ops.offset().0 - 4;
+            self.links.push(Link { rel32, target: BlockKey { pc, m8, x8, memsel: self.memsel } });
+        }
+        asm!(self.ops ; =>dispatcher);
+        self.exit_unlinked(pc);
     }
 
     /// PEA, PEI and PER: a word on the stack.
@@ -1786,7 +1830,7 @@ enum Reg {
 }
 
 /// The instruction of `kind` jumps, calls, returns or branches, or moves a block, which it goes
-/// back to itself for.
+/// back to itself for, or is PLP, whose exits are by the widths.
 fn is_jump(kind: Kind) -> bool {
     matches!(
         kind,
@@ -1801,6 +1845,7 @@ fn is_jump(kind: Kind) -> bool {
             | Kind::Rts
             | Kind::Rtl
             | Kind::Move
+            | Kind::Pull(StackReg::P)
     )
 }
 
@@ -2124,6 +2169,8 @@ mod tests {
             // NOP, JSR (abs,X)
             (0x80_8340, true, true, false, &[0xEA, 0xFC, 0x34, 0x12]),
             (0x80_82E0, true, true, false, &[0xC2, 0x30, 0xEA]), // REP #$30, NOP
+            // STA $4203, INX, PLP (while the multiplier runs).
+            (0x80_8350, true, true, false, &[0x8D, 0x03, 0x42, 0xE8, 0x28]),
             (0x80_8300, true, false, false, &[0x54, 0x7F, 0x7E]), // MVN
             // STA $7FF0, LDA $807FF3 of 16 bits (the OBC1's ports, on its board), BNE back.
             (0x80_82F0, false, true, false, &[0x8D, 0xF0, 0x7F, 0xAF, 0xF3, 0x7F, 0x80, 0xD0, 0xF7]),

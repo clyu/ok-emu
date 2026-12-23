@@ -310,7 +310,7 @@ impl Jit {
             })
             .collect();
         guest.push(match block.end {
-            BlockEnd::Control => "(ends with its jump, call, return or branch)".into(),
+            BlockEnd::Control => "(ends with its jump, call, return, branch, block move or PLP)".into(),
             BlockEnd::Next(pc) => format!("(goes on at {} in another block)", at(pc)),
             BlockEnd::Interpret(pc) => format!("(leaves the instruction at {} to the interpreter)", at(pc)),
         });

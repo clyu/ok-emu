@@ -311,7 +311,7 @@ fn first_bytes(pages: &[Sa1Page], sa1: &Sa1Run<'_, '_>, pc: u32) -> Vec<Option<C
 #[cfg(test)]
 mod tests {
     use oksfc_core::cpu::disasm::Decoded;
-    use oksfc_core::sa1::Sa1;
+    use oksfc_core::sa1::{Sa1, irq};
 
     use super::*;
     use crate::frontend::classify;
@@ -343,7 +343,7 @@ mod tests {
         let compiled = (0..=255u8)
             .filter(|&op| classify(&Decoded::decode(0, true, true, |a| [op, 0, 0, 0][a as usize])).is_some())
             .filter(|op| !matches!(op, 0x60 | 0x6B | 0x6C | 0x7C | 0xDC | 0xFC));
-        compiled.chain([0x28, 0x58, 0x78, 0x42]).collect()
+        compiled.chain([0x58, 0x78, 0x42]).collect()
     }
 
     /// A 16-bit address of bank $00, where the SA-1 has I-RAM (the most), its registers, open
@@ -448,6 +448,29 @@ mod tests {
         (c.a, c.x, c.y) = (rng.next() as u16, rng.next() as u16 & 0xFF, rng.next() as u16 & 0xFF);
         c.p = [0x34, 0x04, 0x24, 0x14][rng.below(4) as usize];
         (sa1.r.cie, sa1.r.tmc, sa1.r.nmi_due) = (0, 0, false);
+    }
+
+    /// The S-CPU's IRQs come while the SA-1 has them masked, and are taken after the
+    /// instruction that follows the PLP.
+    #[test]
+    fn irqs_masked_come_after_a_plp() {
+        // LDA #$80 / STA $220A / CLI / PHP / SEI / six NOPs / PLP / four INC $3010 / BRA to PHP
+        let main = [
+            &[0xA9, 0x80, 0x8D, 0x0A, 0x22, 0x58, 0x08, 0x78][..],
+            &[0xEA; 6],
+            &[0x28],
+            &[0xEE, 0x10, 0x30].repeat(4),
+            &[0x80, 0xE9],
+        ]
+        .concat();
+        // PHA / LDA #$80 / STA $220B / LDA $3010 / STA $3011 / PLA / RTI
+        let irq = [0x48, 0xA9, 0x80, 0x8D, 0x0B, 0x22, 0xAD, 0x10, 0x30, 0x8D, 0x11, 0x30, 0x68, 0x40];
+        assert_runs_alike(&[(0x8000, &main), (0x9000, &irq)], |step, sa1| {
+            sa1.r.civ = 0x9000;
+            if step % 5 == 0 {
+                sa1.r.cfr |= irq::CPU;
+            }
+        });
     }
 
     /// The SA-1 stays alike by the interpreter and with compiled code, running `code` at
