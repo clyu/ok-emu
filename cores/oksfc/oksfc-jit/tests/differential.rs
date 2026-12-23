@@ -9,7 +9,7 @@ use oksfc_core::cart::{Cartridge, DspChip};
 use oksfc_core::upd77c25::Firmware;
 use oksfc_core::upd77c25::asm::{alu, brch, dst, jp, mov, op, p, src};
 use oksfc_core::watch::BusWatch;
-use oksfc_jit::{Jit, JitConfig, lockstep};
+use oksfc_jit::{Dispatched, Jit, JitConfig, lockstep};
 
 /// xorshift64*.
 struct Rng(u64);
@@ -683,6 +683,32 @@ fn assert_runs_compiled(cart: &Cartridge) {
     }
     let s = jit.stats();
     assert!(s.interpreted < 10 * frames, "{} instructions interpreted in {frames} frames", s.interpreted);
+}
+
+/// Code in WRAM that changes before each run goes to the interpreter in the end, but not the code
+/// in ROM that jumps to it.
+#[test]
+fn code_that_goes_on_in_changed_code_stays_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0xA9, 0xA9, 0x8D, 0x00, 0x02, 0xA9, 0x60, 0x8D, 0x02, 0x02, // LDA # / RTS to $0200
+        0xEE, 0x01, 0x02, 0x20, 0x00, 0x02, 0x80, 0xF8, // $800F: INC $0201 / JSR $0200 / BRA $800F
+    ];
+    let mut snes = Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for _ in 0..4 {
+        jit.run_frame(&mut snes);
+    }
+    let dispatched = |pc| jit.block_info(&snes, pc).map(|b| b.dispatched);
+    assert_eq!(dispatched(0x0200), Some(Dispatched::Interpreter));
+    for pc in [0x800F, 0x8015] {
+        assert_eq!(dispatched(pc), Some(Dispatched::Compiled), "${pc:04X}");
+    }
 }
 
 /// Compiled code moves blocks, an instruction for each byte, wherever they are.

@@ -267,8 +267,9 @@ impl Sa1Engine for X64Sa1Jit {
         (ctx.deadline, ctx.head, ctx.retry) = (deadline, sa1.head(), sa1.retry().into());
         ctx.fastmem = self.pages.as_ptr() as u64;
         let (mut pc, mut p) = (c.pc24(), c.p);
+        let key_of = |pc, p| BlockKey { pc, m8: p & flags::M != 0, x8: p & flags::X != 0, memsel: false };
         let stop = loop {
-            let key = BlockKey { pc, m8: p & flags::M != 0, x8: p & flags::X != 0, memsel: false };
+            let key = key_of(pc, p);
             let Some(entry) = self.block(sa1, key) else { break Sa1Stop::Next };
             // SAFETY: `entry` is a block of this cache, compiled against the pages that the
             // context points at, which `refresh` has made those of the memories now; generated
@@ -278,7 +279,8 @@ impl Sa1Engine for X64Sa1Jit {
             (pc, p) = (self.ctx.exit_pc, self.ctx.p as u8);
             match reason {
                 r if r == ExitReason::Next as u32 => {}
-                r if r == ExitReason::Modified as u32 => self.modified(key),
+                // The code of the block entered, or of one that it went on in.
+                r if r == ExitReason::Modified as u32 => self.modified(key_of(pc, p)),
                 r if r == ExitReason::Budget as u32 => break Sa1Stop::Deadline,
                 _ => break Sa1Stop::Next,
             }
@@ -537,6 +539,39 @@ mod tests {
                     sa1.iram[0] = 1;
                 }
             });
+        }
+    }
+
+    /// Code in RAM that changes before each run goes to the interpreter in the end, but not the
+    /// code in ROM that jumps to it.
+    #[test]
+    fn code_that_goes_on_in_changed_code_stays_compiled() {
+        // JSR $8020 / BRA $8000
+        let main = [0x20, 0x20, 0x80, 0x80, 0xFB];
+        // INC $3401 / INC $3411 / LDA $3401 / LSR A / BCS to the last / JMP $3400 / JMP $3410
+        let jump = [
+            0xEE, 0x01, 0x34, 0xEE, 0x11, 0x34, 0xAD, 0x01, 0x34, 0x4A, 0xB0, 0x03, 0x4C, 0x00, 0x34, 0x4C, 0x10, 0x34,
+        ];
+        // LDA #$00 / STA $3010 / RTS
+        let sub = [0xA9, 0x00, 0x8D, 0x10, 0x30, 0x60];
+        let mut rom = vec![0; 0x10_0000];
+        rom[..main.len()].copy_from_slice(&main);
+        rom[0x20..][..jump.len()].copy_from_slice(&jump);
+        let mut sa1 = Sa1::new(rom.len(), 262);
+        sa1.r.held = false;
+        restart(&mut sa1, &mut Rng(1));
+        sa1.cpu.p = 0x34;
+        for at in [0x400, 0x410] {
+            sa1.iram[at..][..sub.len()].copy_from_slice(&sub);
+        }
+        let mut engine = X64Sa1Jit::new(true).unwrap();
+        sa1.run_compiled(100_000, &rom, &mut [0; 0x4000], &mut engine);
+        let at = |pc| engine.blocks.get(&BlockKey { pc, m8: true, x8: true, memsel: false });
+        for pc in [0x3400, 0x3410] {
+            assert!(matches!(at(pc), Some(Entry::Interpret(None))), "${pc:04X}: {:?}", at(pc));
+        }
+        for pc in [0x8000, 0x8003, 0x8020] {
+            assert!(matches!(at(pc), Some(Entry::Compiled { .. })), "${pc:04X}: {:?}", at(pc));
         }
     }
 

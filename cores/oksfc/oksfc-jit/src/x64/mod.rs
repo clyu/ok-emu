@@ -376,6 +376,12 @@ impl X64Jit {
         !(bus.io.nmi_pending || bus.irq_line() && p & flags::I == 0 || bus.dma_due())
     }
 
+    /// The key of the block where the processor is.
+    fn key(snes: &Snes) -> BlockKey {
+        let c = &snes.cpu;
+        BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel }
+    }
+
     /// The pages of ROM were mapped otherwise since the last look: drop what the dispatcher
     /// has for code whose pages changed. A block linked to another runs it without the
     /// dispatcher's look at its pages, and the exits linked to a block dropped go to the
@@ -676,8 +682,7 @@ impl X64Jit {
                 self.map_generation = snes.bus.map_generation;
             }
             if !interpret && Self::may_enter(snes) {
-                let c = &snes.cpu;
-                let key = BlockKey { pc: c.pc24(), m8: c.m8(), x8: c.x8(), memsel: snes.bus.memsel };
+                let key = Self::key(snes);
                 let entry = match self.dispatch(snes, key) {
                     Dispatch::Run(entry) => Some(entry),
                     Dispatch::Poll(l) => {
@@ -692,7 +697,8 @@ impl X64Jit {
                     match reason {
                         ExitReason::Next | ExitReason::Skipped => {}
                         ExitReason::Interpret => interpret = true,
-                        ExitReason::Modified => self.modified(key),
+                        // The code of the block entered, or of one that it went on in.
+                        ExitReason::Modified => self.modified(Self::key(snes)),
                         ExitReason::Budget => {
                             // Up to the event that compiled code stopped short of, and at least
                             // an instruction, unless the frame ended in the last: the clock can
