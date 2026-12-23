@@ -604,7 +604,7 @@ impl X64Jit {
         let entry = self.code.rx_base() + offset;
         if block.check.is_none() {
             for (insn, &start) in block.insns.iter().zip(&self.emitted.starts).skip(1) {
-                self.within.insert(BlockKey { pc: insn.pc, ..key }, Within { block: key, entry, start });
+                self.within.insert(insn.key(key), Within { block: key, entry, start });
             }
         }
         Entry::Compiled(Compiled { entry, len: self.emitted.code.len(), pages, incoming: Vec::new() })

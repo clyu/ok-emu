@@ -211,7 +211,7 @@ impl X64Sa1Jit {
         if block.check.is_none() {
             let starts = std::mem::take(&mut self.emitted.starts);
             for (insn, start) in block.insns.iter().zip(starts).skip(1) {
-                let within = BlockKey { pc: insn.pc, ..key };
+                let within = insn.key(key);
                 if let hash_map::Entry::Vacant(e) = self.blocks.entry(within) {
                     e.insert(Entry::Compiled { entry: entry + start, incoming: Vec::new() });
                     for rel32 in self.unlinked.remove(&within).unwrap_or_default() {
@@ -495,6 +495,16 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// Code that a block goes through with a REP before it is entered with 8-bit A too.
+    #[test]
+    fn code_runs_in_the_widths_it_is_entered_with() {
+        // SEP #$30 / JSR $8020 / JSR $8022 / BRA $8002
+        let main = [0xE2, 0x30, 0x20, 0x20, 0x80, 0x20, 0x22, 0x80, 0x80, 0xF8];
+        // REP #$20 / LDA #$EAEA, or LDA #$EA / NOP / STA $3010 / SEP #$30 / RTS
+        let sub = [0xC2, 0x20, 0xA9, 0xEA, 0xEA, 0x8D, 0x10, 0x30, 0xE2, 0x30, 0x60];
+        assert_runs_alike(&[(0x8000, &main), (0x8020, &sub)], |_, _| ());
     }
 
     /// The SA-1 run by the interpreter and with compiled code, from the same state, in steps

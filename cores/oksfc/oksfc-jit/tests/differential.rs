@@ -574,26 +574,24 @@ fn moves_program() -> Cartridge {
     ]
     .concat();
     let mut rng = Rng(1);
-    let mut rom: Vec<u8> = (0..0x2_0000).map(|_| rng.byte()).collect();
-    rom[..code.len()].copy_from_slice(&code);
+    small_program(&code, (0..0x2_0000).map(|_| rng.byte()).collect())
+}
+
+/// A LoROM cartridge of the image `rom` with `code` at its start, where reset goes.
+fn small_program(code: &[u8], mut rom: Vec<u8>) -> Cartridge {
+    rom[..code.len()].copy_from_slice(code);
     let h = 0x7FC0;
-    rom[h..h + 21].copy_from_slice(b"OKSFC JIT MOVES      ");
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SMALL      ");
     rom[h + 0x15..h + 0x1C].copy_from_slice(&[0x20, 0, 0x07, 0, 0, 0, 0]);
     rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
     rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
     Cartridge::from_bytes(&rom).unwrap()
 }
 
-/// Compiled code moves blocks, an instruction for each byte, wherever they are; the interpreter
-/// runs those that come at an event.
-#[test]
-fn block_moves_run_compiled() {
-    if !Jit::supported() {
-        eprintln!("skipping: no JIT on this platform");
-        return;
-    }
-    let cart = moves_program();
-    let new = || Snes::new(&cart, None).unwrap();
+/// `cart`'s program runs alike on both engines, in compiled code but for the few instructions
+/// that come at an event.
+fn assert_runs_compiled(cart: &Cartridge) {
+    let new = || Snes::new(cart, None).unwrap();
     let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
     let frames = 6;
     for frame in 0..frames {
@@ -603,6 +601,54 @@ fn block_moves_run_compiled() {
     }
     let s = jit.stats();
     assert!(s.interpreted < 10 * frames, "{} instructions interpreted in {frames} frames", s.interpreted);
+}
+
+/// Compiled code moves blocks, an instruction for each byte, wherever they are.
+#[test]
+fn block_moves_run_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    assert_runs_compiled(&moves_program());
+}
+
+/// Code that a block goes through with a REP before it is entered with 8-bit A too.
+#[test]
+fn code_runs_in_the_widths_it_is_entered_with() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0x20, 0x0D, 0x80, 0x20, 0x0F, 0x80, 0x80, 0xF8, // $8005: JSR $800D / JSR $800F / BRA $8005
+        0xC2, 0x20, // $800D: REP #$20
+        0xA9, 0xEA, 0xEA, // $800F: LDA #$EAEA, or LDA #$EA / NOP
+        0x85, 0x10, 0xE2, 0x30, 0x60, // STA $10 / SEP #$30 / RTS
+    ];
+    assert_runs_compiled(&small_program(&code, vec![0; 0x2_0000]));
+}
+
+/// Compiled code goes on through REP and SEP while the divider runs, when no block of it would
+/// be entered.
+#[test]
+fn divisions_run_compiled_as_the_widths_change() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xC2, 0x30, // SEI / CLC / XCE / REP #$30
+        0xA9, 0x34, 0x12, 0x8D, 0x04, 0x42, // LDA #$1234 / STA $4204
+        0xE2, 0x20, 0xA9, 0x07, 0x8D, 0x06, 0x42, // SEP #$20 / LDA #$07 / STA $4206
+        0xC2, 0x20, 0xEB, 0xEB, 0xEA, // REP #$20 / XBA / XBA / NOP
+        0xA9, 0x80, 0x00, 0x38, 0xED, 0x14, 0x42, 0x85, 0x10, // LDA #$0080 / SEC / SBC $4214 / STA $10
+        0x4C, 0x05, 0x80, // JMP $8005
+    ];
+    assert_runs_compiled(&small_program(&code, vec![0; 0x2_0000]));
 }
 
 /// A LoROM cartridge whose program, from seed `seed`, reads and writes registers in random

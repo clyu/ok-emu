@@ -1304,7 +1304,7 @@ impl Em<'_> {
         if matches!(insn.kind, Kind::Sep) && v & 0x10 != 0 {
             asm!(self.ops ; and ebx, 0xFF ; and ebp, 0xFF);
         }
-        // The widths from here on (the block ends here if they changed).
+        // The widths from here on.
         (self.m8, self.x8) = insn.d.widths_after();
     }
 

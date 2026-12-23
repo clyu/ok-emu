@@ -20,9 +20,11 @@
 //! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI,
 //! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), jump through a
 //! pointer, and WDM are left to the interpreter: a block ends before them. A block ends after a
-//! jump, a call, a return or a branch, after a block move (MVN, MVP), which is an instruction
-//! for each byte and goes back to itself until the last, and after a REP or SEP that changes
-//! the widths, whose blocks are other blocks.
+//! jump, a call, a return or a branch, and after a block move (MVN, MVP), which is an
+//! instruction for each byte and goes back to itself until the last. It goes on through a REP
+//! or SEP that changes the widths, which tells those of the instructions after it: programs do
+//! so often, some right after they start the multiplier or divider, and no block is entered
+//! while those run.
 //!
 //! A loop that polls one of the S-CPU's registers is not compiled: the dispatcher skips its
 //! iterations ([`poll_loop`]).
@@ -225,6 +227,11 @@ pub struct Insn {
 }
 
 impl Insn {
+    /// The key of a block that starts at this instruction, of a block of `key`.
+    pub fn key(&self, key: BlockKey) -> BlockKey {
+        BlockKey { pc: self.pc, m8: self.d.m8, x8: self.d.x8, ..key }
+    }
+
     /// The operand bytes as a number.
     pub fn operand(&self) -> u32 {
         self.d.operand()
@@ -246,8 +253,8 @@ impl Insn {
 pub enum BlockEnd {
     /// Its last instruction jumps, calls, returns, branches or moves a block.
     Control,
-    /// It goes on at this address in another block (its widths changed, or it was long
-    /// enough).
+    /// It goes on at this address in another block (it was long enough, or in RAM stored
+    /// something).
     Next(u32),
     /// The instruction at this address is the interpreter's.
     Interpret(u32),
@@ -490,17 +497,11 @@ fn decode(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>, takes: impl Fn(
         if ram && (stores(kind) || pc & 0xFFFF < insn.pc & 0xFFFF) && !is_control(kind) {
             break BlockEnd::Next(pc);
         }
-        match kind {
-            _ if is_control(kind) => break BlockEnd::Control,
-            Kind::Rep | Kind::Sep => {
-                let widths = d.widths_after();
-                if widths != (m8, x8) {
-                    break BlockEnd::Next(pc);
-                }
-                (m8, x8) = widths;
-            }
-            _ => {}
+        if is_control(kind) {
+            break BlockEnd::Control;
         }
+        // REP and SEP change them.
+        (m8, x8) = d.widths_after();
     };
     // Instructions follow each other without a gap, from key.pc on.
     let check = ram.then(|| {
@@ -714,12 +715,12 @@ mod tests {
         // NOP, then SEI.
         let b = block(&[0xEA, 0x78], true, true);
         assert_eq!((b.insns.len(), b.end), (1, BlockEnd::Interpret(0x80_8001)));
-        // REP #$20 changes the accumulator's width: another block goes on.
-        let b = block(&[0xC2, 0x20, 0xA9, 0x00, 0x00], true, true);
-        assert_eq!((b.insns.len(), b.end), (1, BlockEnd::Next(0x80_8002)));
-        // REP #$30 with both 16 bits already changes nothing.
-        let b = block(&[0xC2, 0x30, 0xA9, 0x00, 0x00, 0x60], false, false);
-        assert_eq!((b.insns.len(), b.end), (3, BlockEnd::Control));
+        // REP #$20 / LDA #$0000 / SEP #$30 / LDX #$00 / RTS: each immediate has the width there.
+        let b = block(&[0xC2, 0x20, 0xA9, 0x00, 0x00, 0xE2, 0x30, 0xA2, 0x00, 0x60], true, false);
+        assert_eq!((b.insns.len(), b.end), (5, BlockEnd::Control));
+        let widths: Vec<_> = b.insns.iter().map(|i| i.key(b.key)).map(|k| (k.pc & 0xFF, k.m8, k.x8)).collect();
+        let expected = [(0, true, false), (2, false, false), (5, false, false), (7, true, true), (9, true, true)];
+        assert_eq!(widths, expected);
         // Code that runs out of ROM.
         let b = block(&[0xA9], false, true);
         assert_eq!((b.insns.len(), b.end), (0, BlockEnd::Interpret(0x80_8000)));
