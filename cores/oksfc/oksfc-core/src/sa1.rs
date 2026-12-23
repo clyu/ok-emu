@@ -63,8 +63,9 @@
 //!
 //! With the JIT, an engine runs the SA-1's code compiled where it can ([`Sa1Engine`]), as it
 //! catches up and as it runs ahead: whole instructions in native mode that reach nothing but
-//! ROM, I-RAM and BW-RAM, with no interrupt to take, each ending before the timer's next
-//! match and the end of the run; the interpreter runs the others. Of the jumps back, after
+//! ROM, I-RAM, BW-RAM and the registers of the arithmetic unit, with no interrupt to take, each
+//! ending before the timer's next match and the end of the run; the interpreter runs the
+//! others. Of the jumps back, after
 //! which the interpreter looks for polling loops ([`Poll::looped`]), it leaves those that
 //! would have it look into one to the interpreter, and counts the others as the interpreter
 //! does: the SA-1 goes past the same loops' iterations, stops before them running ahead, and
@@ -78,6 +79,8 @@
 //! of the arithmetic unit beyond its 32-bit products and quotients (the fifth byte after a
 //! multiplication, a division by zero, the overflow flag) are not documented there: see
 //! `Chip::arithmetic`.
+
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +117,12 @@ const NO_ROM: u32 = u32::MAX;
 /// Bytes of the pages by which compiled code finds the SA-1's memories ([`Sa1Run::page`]):
 /// I-RAM's size, the smallest piece of the space that is all one thing.
 pub const PAGE_SIZE: usize = 0x800;
+
+/// The registers of the arithmetic unit that the SA-1 reads, the result and its overflow, and
+/// those that it writes, the operation and the operands. What they hold depends on nothing else
+/// than these writes, and nothing else on it.
+pub const ARITHMETIC_READS: RangeInclusive<u16> = 0x2306..=0x230B;
+pub const ARITHMETIC_WRITES: RangeInclusive<u16> = 0x2250..=0x2254;
 
 /// Master cycles of an access of the SA-1 to `addr`: [`BWRAM_CYCLE`] for BW-RAM and its bitmap
 /// view, [`CYCLE`] for anything else.
@@ -852,8 +861,9 @@ impl Sa1 {
 pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
     /// Run instructions of `sa1` from where its processor is, in native mode with no interrupt
     /// to take, each that ends before master cycle `deadline` (the end of the run, or the
-    /// timer's next match) and reaches nothing but memory ([`Sa1Run::page`]): where it stops,
-    /// the interpreter runs the next instruction, or the instructions up to `deadline`.
+    /// timer's next match) and reaches nothing but memory ([`Sa1Run::page`]) and the arithmetic
+    /// unit ([`Sa1Run::arithmetic_read`], [`Sa1Run::arithmetic_write`]): where it stops, the
+    /// interpreter runs the next instruction, or the instructions up to `deadline`.
     ///
     /// After an instruction whose next is at an address no later than its own (a jump back),
     /// the interpreter looks for a polling loop: it stops before one that goes to the head of
@@ -999,6 +1009,20 @@ impl Sa1Run<'_, '_> {
     /// The byte at `addr`, without effects, if it is memory (not the registers or open bus).
     pub fn peek(&self, addr: u32) -> Option<u8> {
         self.chip.memory(addr)
+    }
+
+    /// The register `a` of the arithmetic unit's result ([`ARITHMETIC_READS`]), as the SA-1
+    /// reads it.
+    pub fn arithmetic_read(&mut self, a: u16) -> u8 {
+        debug_assert!(ARITHMETIC_READS.contains(&a), "{a:04X}");
+        self.chip.sa1_read_reg(a)
+    }
+
+    /// Write `v` to the register `a` of the arithmetic unit's operation and operands
+    /// ([`ARITHMETIC_WRITES`]), as the SA-1 does.
+    pub fn arithmetic_write(&mut self, a: u16, v: u8) {
+        debug_assert!(ARITHMETIC_WRITES.contains(&a), "{a:04X}");
+        self.chip.write_reg(a, v, Side::Sa1);
     }
 }
 

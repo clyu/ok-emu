@@ -42,14 +42,16 @@
 //!
 //! The SA-1's blocks are made alike, of its code in ROM, or in I-RAM and BW-RAM, its RAM
 //! ([`decode_sa1_block`]); an instruction whose operand is one of the chip's registers is left
-//! to the interpreter, which runs it anyway, and so are one that wraps in its bank, after which
-//! the interpreter looks for a polling loop as after a jump back, JSR (abs,X), which has
+//! to the interpreter, which runs it anyway, but for those that only read or write the
+//! arithmetic unit's ([`arithmetic_access`]), and so are one that wraps in its bank, after
+//! which the interpreter looks for a polling loop as after a jump back, JSR (abs,X), which has
 //! written its return address when it learns whether it jumps back, and PLP, after which an IRQ
 //! may come.
 
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Region};
 use oksfc_core::cpu::disasm::{Decoded, Mode as DisasmMode};
+use oksfc_core::sa1::{ARITHMETIC_READS, ARITHMETIC_WRITES};
 
 /// Instructions in a block, at most.
 pub const MAX_BLOCK_INSNS: usize = 32;
@@ -254,6 +256,22 @@ impl Insn {
     /// The operand bytes as a number.
     pub fn operand(&self) -> u32 {
         self.d.operand()
+    }
+
+    /// The access of an instruction that only reads or writes its operand: the operand's mode,
+    /// whether it writes, and its bytes.
+    pub fn operand_access(&self) -> Option<(Mode, bool, u32)> {
+        let (wa, wx) = (2 - u32::from(self.d.m8), 2 - u32::from(self.d.x8));
+        Some(match self.kind {
+            Kind::Alu(Alu::Sta, Operand::Mem(m)) | Kind::Stz(m) => (m, true, wa),
+            Kind::Stx(m) | Kind::Sty(m) => (m, true, wx),
+            Kind::Alu(_, Operand::Mem(m)) | Kind::Bit(Operand::Mem(m)) => (m, false, wa),
+            Kind::Ldx(Operand::Mem(m))
+            | Kind::Ldy(Operand::Mem(m))
+            | Kind::Cpx(Operand::Mem(m))
+            | Kind::Cpy(Operand::Mem(m)) => (m, false, wx),
+            _ => return None,
+        })
     }
 
     /// The address of the next instruction: the program counter wraps in its bank.
@@ -466,13 +484,27 @@ pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Bl
 
 /// The block of the SA-1's code at `key`, whose bytes `code(addr)` gives as
 /// [`decode_block`]'s: its instructions up to one whose operand is one of the chip's
-/// registers, at $2200-$23FF of the banks that have them ([`register_operand`]), or one whose
+/// registers, at $2200-$23FF of the banks that have them ([`register_operand`]), but for the
+/// arithmetic unit's ([`arithmetic_access`]), or one whose
 /// next instruction is back at the start of its bank, or JSR (abs,X): the finder of polling
 /// loops may have the interpreter undo a jump back, but not what compiled code wrote before; or
 /// PLP, after which the core looks for an interrupt.
 pub fn decode_sa1_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
     let left = |i: &Insn| matches!(i.kind, Kind::JsrInd | Kind::Pull(StackReg::P));
-    decode(key, code, |i| !register_operand(i) && i.next_pc() > i.pc && !left(i))
+    let registers = |i: &Insn| register_operand(i) && arithmetic_access(i).is_none();
+    decode(key, code, |i| !registers(i) && i.next_pc() > i.pc && !left(i))
+}
+
+/// The access of the SA-1's instruction `i` that reaches the registers of its arithmetic unit
+/// if the bank of its address has registers: a read of its result or a write of its operation or
+/// operands, of an instruction that only reads or writes its operand, at an absolute or long
+/// address; whether it writes, and its bytes.
+pub fn arithmetic_access(i: &Insn) -> Option<(bool, u32)> {
+    let (mode, write, w) = i.operand_access()?;
+    let registers = if write { ARITHMETIC_WRITES } else { ARITHMETIC_READS };
+    let a = i.operand() as u16;
+    let bank = mode == Mode::Abs || mode == Mode::Long && i.operand() & 0x40_0000 == 0;
+    (bank && registers.contains(&a) && registers.contains(&(a + w as u16 - 1))).then_some((write, w))
 }
 
 /// The instruction `i` reads or writes the SA-1's registers at an absolute address: $2200-$23FF

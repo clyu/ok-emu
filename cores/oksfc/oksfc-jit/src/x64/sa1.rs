@@ -16,7 +16,7 @@ use oksfc_core::sa1::{
     BWRAM_CYCLE, CYCLE, PAGE_SIZE, Sa1Engine, Sa1Layout, Sa1Page as Page, Sa1Run, Sa1Stop, access_cycles,
 };
 
-use super::emit::{Emitted, Env, Processor, emit_block, emit_globals};
+use super::emit::{CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
 use super::{EnterFn, KeyMap};
 use crate::ctx::{ExitReason, JitCtx, Sa1Page};
 use crate::frontend::{BlockKey, CodeByte, decode_sa1_block};
@@ -52,6 +52,8 @@ pub struct X64Sa1Jit {
     code: CodeMemory,
     enter: EnterFn,
     exit: usize,
+    /// The routine of [`emit_call`] for the arithmetic unit ([`arithmetic_access`]).
+    arithmetic: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
@@ -77,9 +79,12 @@ impl X64Sa1Jit {
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
         // calling convention that `EnterFn` declares.
         let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + enter) };
+        let arithmetic = emit_call(code.next_rx(), arithmetic_access as usize, false);
+        let arithmetic = rx + code.append(&arithmetic).ok_or(JitError::Unsupported)?;
         Ok(Self {
             globals_end: code.cursor(),
             exit: rx + base + exit,
+            arithmetic,
             code,
             enter,
             blocks: KeyMap::default(),
@@ -188,7 +193,7 @@ impl X64Sa1Jit {
         if self.code.remaining() < 64 * 1024 {
             self.flush();
         }
-        let env = Env { processor: Processor::Sa1, exit: self.exit };
+        let env = Env { processor: Processor::Sa1 { arithmetic: self.arithmetic }, exit: self.exit };
         self.emitted = emit_block(&block, self.code.next_rx(), &env);
         debug_assert!(self.emitted.sites.is_empty(), "the SA-1's accesses have no sites");
         let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(None) };
@@ -271,9 +276,11 @@ impl Sa1Engine for X64Sa1Jit {
         let stop = loop {
             let key = key_of(pc, p);
             let Some(entry) = self.block(sa1, key) else { break Sa1Stop::Next };
+            self.ctx.sa1 = (&raw mut *sa1) as u64;
             // SAFETY: `entry` is a block of this cache, compiled against the pages that the
             // context points at, which `refresh` has made those of the memories now; generated
-            // code reaches guest memory only through them and the context.
+            // code reaches guest memory only through them and the context, and the chip only
+            // through the helper that it calls, while nothing else here holds it.
             let reason = unsafe { (self.enter)(&mut *self.ctx, entry as *const u8) };
             self.stats.runs += 1;
             (pc, p) = (self.ctx.exit_pc, self.ctx.p as u8);
@@ -293,6 +300,30 @@ impl Sa1Engine for X64Sa1Jit {
         sa1.set_retry(ctx.retry as u8);
         stop
     }
+}
+
+/// Called by the arithmetic unit's routine of [`emit_call`] in the SA-1's compiled code: the read
+/// or write of its registers at `addr` that `how` gives, of the value `value`: the value read or
+/// written. Kirby Super Deluxe makes some 420 of these accesses a frame, for 140 products.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Sa1Jit::run`], whose chip
+/// it holds.
+unsafe extern "sysv64" fn arithmetic_access(ctx: *mut JitCtx, addr: u32, value: u32, how: u32) -> u32 {
+    // SAFETY: the caller's; `X64Sa1Jit::run` put the chip there, and leaves it to compiled code
+    // while it runs.
+    let sa1 = unsafe { &mut *((*ctx).sa1 as *mut Sa1Run<'_, '_>) };
+    let (write, mut read) = (how & CALL_WRITE != 0, 0);
+    for k in 0..1 + u32::from(how & CALL_WIDE != 0) {
+        let a = (addr + k) as u16;
+        if write {
+            sa1.arithmetic_write(a, (value >> (8 * k)) as u8);
+        } else {
+            read |= u32::from(sa1.arithmetic_read(a)) << (8 * k);
+        }
+    }
+    if write { value } else { read }
 }
 
 /// The byte of code at `addr` of the SA-1's space, with `pages` as its pages: in ROM, or in
@@ -316,7 +347,7 @@ mod tests {
     use oksfc_core::sa1::{Sa1, irq};
 
     use super::*;
-    use crate::frontend::classify;
+    use crate::frontend::{BlockEnd, classify};
 
     /// xorshift64*.
     struct Rng(u64);
@@ -365,8 +396,8 @@ mod tests {
 
     /// `len` bytes of code for `pc` made of `ops`, with operands that reach the SA-1's parts,
     /// branches mostly forward, calls of the routines at `calls` (bank $00), jumps to `pc`,
-    /// writes of BMAP now and then, jumps through pointers in I-RAM to what follows or back to
-    /// `pc`; and `end` (a jump back or a return).
+    /// accesses of the arithmetic unit, writes of BMAP now and then, jumps through pointers in
+    /// I-RAM to what follows or back to `pc`; and `end` (a jump back or a return).
     fn program(rng: &mut Rng, ops: &[u8], pc: u32, len: usize, calls: &[u32], end: &[u8]) -> Vec<u8> {
         let (mut m8, mut x8) = (rng.below(2) == 0, rng.below(2) == 0);
         let mut code = Vec::new();
@@ -395,6 +426,25 @@ mod tests {
                     code.push(0x68);
                 }
                 (m8, x8) = (false, false);
+                continue;
+            }
+            if rng.below(16) == 0 {
+                // Accesses of the arithmetic unit's registers, at absolute and long addresses:
+                // STA, STX, STY, STZ, or LDA, LDX, LDY, ADC, CMP, CPX, BIT.
+                for _ in 0..4 + rng.below(4) {
+                    let long = rng.below(4) == 0;
+                    if rng.below(2) == 0 {
+                        let op = if long { 0x8F } else { [0x8D, 0x8E, 0x8C, 0x9C][rng.below(4) as usize] };
+                        code.extend([op, 0x50 + rng.below(5) as u8, 0x22]);
+                    } else {
+                        let ops = [0xAD, 0xAE, 0xAC, 0x6D, 0xCD, 0xEC, 0x2C];
+                        let op = if long { 0x6F } else { ops[rng.below(7) as usize] };
+                        code.extend([op, 0x06 + rng.below(6) as u8, 0x23]);
+                    }
+                    if long {
+                        code.push([0x00, 0x3F, 0x40, 0x80][rng.below(4) as usize]);
+                    }
+                }
                 continue;
             }
             let op = ops[rng.below(ops.len() as u32) as usize];
@@ -523,10 +573,11 @@ mod tests {
         // LDA #$00 / PHK / PEA $800F / RTL
         let rtl_back = [0xA9, 0x00, 0x4B, 0xF4, 0x0F, 0x80, 0x6B];
         // STA $2209 / LDA $3000 / BEQ to that / REP #$10 / LDX #$2209 / STX $3010 / LDA #$01 /
-        // STA ($10) / STA [$10] / BEQ to that, never taken / STA $2209 / STZ $3000 / BRA to $8000
+        // STA ($10) / STA [$10] / BEQ to that, never taken / STA $2251 / STA $2209 / STZ $3000 /
+        // BRA to $8000
         let stores = [
             0x8D, 0x09, 0x22, 0xAD, 0x00, 0x30, 0xF0, 0xFB, 0xC2, 0x10, 0xA2, 0x09, 0x22, 0x8E, 0x10, 0x30, 0xA9, 0x01,
-            0x92, 0x10, 0x87, 0x10, 0xF0, 0xFC, 0x8D, 0x09, 0x22, 0x9C, 0x00, 0x30, 0x80, 0xE0,
+            0x92, 0x10, 0x87, 0x10, 0xF0, 0xFC, 0x8D, 0x51, 0x22, 0x8D, 0x09, 0x22, 0x9C, 0x00, 0x30, 0x80, 0xDD,
         ];
         let programs: [&[(usize, &[u8])]; 3] = [
             &[(0x8000, &start), (0x8010, &near), (0x9000, &rts), (0x9100, &rts_back)],
@@ -540,6 +591,34 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The products, quotients and sums of the arithmetic unit, its registers written and read by
+    /// 8 bits and by 16, in one block and with a data bank that has no registers too.
+    #[test]
+    fn the_arithmetic_unit_runs_in_compiled_code() {
+        #[rustfmt::skip]
+        let code = [
+            // INC $3010 / LDA $3010 / STA $2250 / REP #$20 / LDA $3010 / STA $2251 / LDX $3011
+            0xEE, 0x10, 0x30, 0xAD, 0x10, 0x30, 0x8D, 0x50, 0x22, 0xC2, 0x20,
+            0xAD, 0x10, 0x30, 0x8D, 0x51, 0x22, 0xAE, 0x11, 0x30,
+            // STX $2253 / STX $2254 / LDA $2306 / ADC $002308 / STA $3012 / SEP #$20
+            0x8E, 0x53, 0x22, 0x8E, 0x54, 0x22, 0xAD, 0x06, 0x23, 0x6F, 0x08, 0x23, 0x00, 0x8D, 0x12, 0x30, 0xE2, 0x20,
+            // LDA $230B / EOR $230A / STA $002252 / LDY #$05 / STY $2253 / STZ $2254 / LDA $2306
+            0xAD, 0x0B, 0x23, 0x4D, 0x0A, 0x23, 0x8F, 0x52, 0x22, 0x00,
+            0xA0, 0x05, 0x8C, 0x53, 0x22, 0x9C, 0x54, 0x22, 0xAD, 0x06, 0x23,
+            // PHB / LDA #$40 / PHA / PLB / STA $2251 / LDA $2307 / PLB / INC $3012 / JMP $8000
+            0x8B, 0xA9, 0x40, 0x48, 0xAB, 0x8D, 0x51, 0x22, 0xAD, 0x07, 0x23, 0xAB, 0xEE, 0x12, 0x30, 0x4C, 0x00, 0x80,
+        ];
+        let key = BlockKey { pc: 0, m8: true, x8: true, memsel: false };
+        let block = decode_sa1_block(key, |a| code.get(a as usize).map(|&value| CodeByte { value, ram: false }));
+        assert_eq!((block.insns.len(), block.end), (29, BlockEnd::Control), "through all its registers");
+        assert_runs_alike(&[(0x8000, &code)], |step, sa1| {
+            // Operands with their high bits set, and other operations.
+            if step % 64 == 0 {
+                (sa1.iram[0x10], sa1.iram[0x11]) = (step as u8, (step >> 5) as u8);
+            }
+        });
     }
 
     /// Code in RAM that changes before each run goes to the interpreter in the end, but not the

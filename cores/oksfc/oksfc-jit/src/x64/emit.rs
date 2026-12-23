@@ -46,6 +46,7 @@ use oksfc_core::sa1;
 use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, off};
 use crate::frontend::{
     Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Pointer, Rmw, StackReg, Transfer,
+    arithmetic_access,
 };
 
 type Asm = VecAssembler<X64Relocation>;
@@ -105,8 +106,8 @@ pub enum Processor {
     /// `alu`, on the OBC1's board, for the page of its ports at `obc1`, and for all else that
     /// is not memory at `io`, but the block moves', at `moves`.
     Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize>, io: usize, moves: usize },
-    /// The SA-1.
-    Sa1,
+    /// The SA-1, with the routine of [`emit_call`] for its arithmetic unit at `arithmetic`.
+    Sa1 { arithmetic: usize },
 }
 
 /// A compiled block: its code, its fastmem sites with their thunks (offsets in the code), its
@@ -247,6 +248,9 @@ struct Em<'a> {
     alu_site: Option<AluSite>,
     /// The instruction's site may reach the OBC1's ports ([`obc1_site`]).
     obc1_site: bool,
+    /// The SA-1's instruction accesses the registers of its arithmetic unit
+    /// ([`arithmetic_access`]).
+    arithmetic: bool,
     /// The next site is the access that ends an instruction which only reads or writes its
     /// operand: where it reaches something but memory, a routine of [`emit_call`] does it.
     last: bool,
@@ -277,6 +281,7 @@ pub fn emit_block(block: &Block, base: usize, env: &Env) -> Emitted {
         insn_alu: None,
         alu_site: None,
         obc1_site: false,
+        arithmetic: false,
         last: false,
     };
     if let Some(bytes) = &block.check {
@@ -298,7 +303,7 @@ impl Em<'_> {
     // ------------------------------------------------------------------ plumbing
 
     fn sa1(&self) -> bool {
-        matches!(self.env.processor, Processor::Sa1)
+        matches!(self.env.processor, Processor::Sa1 { .. })
     }
 
     /// Master cycles of a cycle without an access.
@@ -526,7 +531,10 @@ impl Em<'_> {
                 self.site(access);
                 self.data_cost(access.width(), speeds);
             }
-            Processor::Sa1 => self.sa1_access(access),
+            Processor::Sa1 { arithmetic } if std::mem::take(&mut self.arithmetic) => {
+                self.arithmetic_access(access, arithmetic);
+            }
+            Processor::Sa1 { .. } => self.sa1_access(access),
         }
     }
 
@@ -610,6 +618,17 @@ impl Em<'_> {
             asm!(self.ops ; add r13, QWORD [r15 + r10 + off::PAGE_CYCLES]);
         }
         self.most += SA1_MEMORY * access.width();
+    }
+
+    /// The access `access` at ecx, with eax the value, of the registers of the SA-1's arithmetic
+    /// unit, which the routine at `routine` does; the interpreter's if its bank has no registers
+    /// (clobbers rdx).
+    fn arithmetic_access(&mut self, access: Access, routine: usize) {
+        let exit = self.insn_exit();
+        self.fused(|ops| asm!(ops ; test ecx, 0x40_0000), |ops| asm!(ops ; jnz =>exit));
+        let write = if access.attr() == ATTR_WRITE { CALL_WRITE } else { 0 };
+        self.call_routine(routine, write | if access.width() == 2 { CALL_WIDE } else { 0 });
+        self.statics += SA1_IDLE * access.width();
     }
 
     /// Leave the instruction to the interpreter if `w` bytes at ecx cross a page.
@@ -859,8 +878,10 @@ impl Em<'_> {
         self.exit = None;
         self.insn_alu = self.alu_lags().then(|| self.alu_at() | ALU_SYNC);
         if let Processor::Cpu { obc1, .. } = self.env.processor {
-            self.alu_site = alu_site(insn, self.m8, self.x8);
+            self.alu_site = alu_site(insn);
             self.obc1_site = obc1.is_some() && obc1_site(insn);
+        } else {
+            self.arithmetic = arithmetic_access(insn).is_some();
         }
         // Leave the instruction to the interpreter if it might not end before the next event:
         // if the clock after the most master cycles it may take is not below it, unless the
@@ -1849,28 +1870,11 @@ fn is_jump(kind: Kind) -> bool {
     )
 }
 
-/// The access of `insn`, with the widths `m8` and `x8`, of an instruction that only reads or
-/// writes its operand: the operand's mode, whether it writes, and its bytes.
-fn operand_access(insn: &Insn, m8: bool, x8: bool) -> Option<(Mode, bool, u32)> {
-    let (wa, wx) = (2 - u32::from(m8), 2 - u32::from(x8));
-    Some(match insn.kind {
-        Kind::Alu(Alu::Sta, Operand::Mem(m)) | Kind::Stz(m) => (m, true, wa),
-        Kind::Stx(m) | Kind::Sty(m) => (m, true, wx),
-        Kind::Alu(_, Operand::Mem(m)) | Kind::Bit(Operand::Mem(m)) => (m, false, wa),
-        Kind::Ldx(Operand::Mem(m))
-        | Kind::Ldy(Operand::Mem(m))
-        | Kind::Cpx(Operand::Mem(m))
-        | Kind::Cpy(Operand::Mem(m)) => (m, false, wx),
-        _ => return None,
-    })
-}
-
-/// The access of `insn`, with the widths `m8` and `x8`, that reaches the multiplier's and
-/// divider's registers if the bank of its address is a system bank: a read of $4214-$4217 or
-/// a write of $4202-$4206, of an instruction that only reads or writes its operand, at an
-/// absolute or long address.
-fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
-    let (mode, write, w) = operand_access(insn, m8, x8)?;
+/// The access of `insn` that reaches the multiplier's and divider's registers if the bank of
+/// its address is a system bank: a read of $4214-$4217 or a write of $4202-$4206, of an
+/// instruction that only reads or writes its operand, at an absolute or long address.
+fn alu_site(insn: &Insn) -> Option<AluSite> {
+    let (mode, write, w) = insn.operand_access()?;
     let addr = match mode {
         Mode::Abs => insn.operand(),
         Mode::Long if insn.operand() & 0x40_0000 == 0 => insn.operand() & 0xFFFF,
@@ -1888,7 +1892,7 @@ fn alu_site(insn: &Insn, m8: bool, x8: bool) -> Option<AluSite> {
 /// other banks.
 fn obc1_site(insn: &Insn) -> bool {
     let in_page = |addr: u32| (0x7000..0x8000).contains(&(addr & 0xFFFF));
-    match operand_access(insn, true, true) {
+    match insn.operand_access() {
         Some((Mode::Abs, ..)) => in_page(insn.operand()),
         Some((Mode::Long, ..)) => insn.operand() & 0x40_0000 == 0 && in_page(insn.operand()),
         _ => false,
@@ -2015,16 +2019,18 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
     (ops.finalize().expect("global routines assemble"), enter, exit)
 }
 
-/// Emit at host address `base` a routine that the S-CPU's code calls for an access that
+/// Emit at host address `base` a routine that compiled code calls for an access that
 /// `helper` makes, with the address in ecx, the value to write in eax and what to do in edx
 /// ([`CALL_WRITE`], [`CALL_WIDE`]): `helper(ctx, addr, value, how) -> eax`, the value read or
 /// written or [`CALL_DECLINE`]. The multiplier's and divider's (`alu_access` in
 /// [`crate::x64`]) has them run to a cycle of the block first, and with [`ALU_SYNC`] only
 /// that, returning whether they are still busy; the OBC1's (`obc1_access`) reaches the page
-/// of its ports; and that for all else that is not memory (`io_access`), with `clock`, has the
-/// clock in the context, and changes it there. It keeps the registers but rax and rdx, which
-/// hold no guest state, and the address for the access's cycles after it. Block code runs with
-/// rsp 16-byte aligned, which the call here and the seven pushes keep for the helper.
+/// of its ports; the SA-1's code calls that of its arithmetic unit (`arithmetic_access` in
+/// [`crate::x64::sa1`]); and that for all else that is not memory (`io_access`), with
+/// `clock`, has the clock in the context, and changes it there. It keeps the registers but
+/// rax and rdx, which hold no guest state, and the address for the access's cycles after it.
+/// Block code runs with rsp 16-byte aligned, which the call here and the seven pushes keep
+/// for the helper.
 pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
     let mut ops = Asm::new(base);
     if clock {
@@ -2172,6 +2178,8 @@ mod tests {
             // STA $4203, INX, PLP (while the multiplier runs).
             (0x80_8350, true, true, false, &[0x8D, 0x03, 0x42, 0xE8, 0x28]),
             (0x80_8300, true, false, false, &[0x54, 0x7F, 0x7E]), // MVN
+            // STA $2251, LDA $002306 of 16 bits (the SA-1's arithmetic unit), BNE back.
+            (0x80_8360, false, true, false, &[0x8D, 0x51, 0x22, 0xAF, 0x06, 0x23, 0x00, 0xD0, 0xF7]),
             // STA $7FF0, LDA $807FF3 of 16 bits (the OBC1's ports, on its board), BNE back.
             (0x80_82F0, false, true, false, &[0x8D, 0xF0, 0x7F, 0xAF, 0xF3, 0x7F, 0x80, 0xD0, 0xF7]),
             // In WRAM: INC A, LDA $10, BRA back (the bytes compared first).
@@ -2192,7 +2200,7 @@ mod tests {
         };
         // On the OBC1's board too.
         let (cpu, obc1) = (cpu(None), cpu(Some(0x3F00_3000)));
-        let sa1 = Env { processor: Processor::Sa1, exit: EXIT };
+        let sa1 = Env { processor: Processor::Sa1 { arithmetic: 0x3F00_6000 }, exit: EXIT };
         for &(pc, m8, x8, ram, code) in programs {
             for memsel in [false, true] {
                 let key = BlockKey { pc, m8, x8, memsel };

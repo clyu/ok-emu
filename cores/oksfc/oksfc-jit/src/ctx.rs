@@ -57,6 +57,8 @@ pub struct JitCtx {
     /// ([`oksfc_core::sa1::Sa1Run::head`], [`oksfc_core::sa1::Sa1Run::retry`]).
     pub head: u32,
     pub retry: u32,
+    /// The SA-1's: the chip (`*mut Sa1Run`) while compiled code runs.
+    pub sa1: u64,
     /// The S-CPU's: the bus (`*mut SysBus`) while compiled code runs, the master cycle before
     /// which it may run through the events, 0 where the bus has not found it
     /// ([`oksfc_core::bus::SysBus::pass_until`]), and the times it ran through events
