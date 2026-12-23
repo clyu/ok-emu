@@ -21,6 +21,8 @@ pub use x64::*;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod x64 {
+    use std::cell::RefCell;
+
     use dynasmrt::x64::X64Relocation;
     use dynasmrt::{DynasmApi, VecAssembler};
 
@@ -65,19 +67,28 @@ mod x64 {
         }
     }
 
+    thread_local! {
+        /// Where [`align_fused`] assembles compares, kept for its buffer: blocks have dozens of
+        /// them, and with an assembler of its own, each called the allocator.
+        static COMPARE: RefCell<VecAssembler<X64Relocation>> = RefCell::new(VecAssembler::new(0));
+    }
+
     /// Emit `cmp`, a compare or test, and `jcc`, the conditional jump that fuses with it, which
     /// takes a rel32, inside a 32-byte chunk ([`align_jump`]). `base` is the host address of
-    /// `ops`. `cmp` is assembled once more apart, for its length.
+    /// `ops`. `cmp` is assembled apart, for its length, and copied, so its bytes may not depend
+    /// on where it is: it refers to no label.
     pub fn align_fused(
         ops: &mut VecAssembler<X64Relocation>,
         base: usize,
-        cmp: impl Fn(&mut VecAssembler<X64Relocation>),
+        cmp: impl FnOnce(&mut VecAssembler<X64Relocation>),
         jcc: impl FnOnce(&mut VecAssembler<X64Relocation>),
     ) {
-        let mut probe = VecAssembler::new(0);
-        cmp(&mut probe);
-        align_jump(ops, base, probe.offset().0 + 6);
-        cmp(ops);
+        COMPARE.with_borrow_mut(|compare| {
+            cmp(compare);
+            align_jump(ops, base, compare.offset().0 + 6);
+            // Empties the assembler, which keeps its buffer.
+            ops.extend(compare.drain().expect("compares refer to no label"));
+        });
         let at = ops.offset().0;
         jcc(ops);
         debug_assert_eq!(ops.offset().0 - at, 6, "conditional jumps take a rel32");
