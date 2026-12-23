@@ -22,6 +22,8 @@ use crate::savestate::words;
 /// Width and lines of the picture: 256 dots, lines 0-239 (line 0 is never drawn).
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 240;
+/// The line at which vblank starts with overscan, and at the latest.
+pub const OVERSCAN_VBLANK: u16 = 240;
 
 /// The PPUs' versions in $213E and $213F.
 pub const PPU1_VERSION: u8 = 1;
@@ -219,7 +221,7 @@ impl Ppu {
 
     /// The line at which vblank starts.
     pub fn vblank_line(&self) -> u16 {
-        if self.overscan() { 240 } else { 225 }
+        if self.overscan() { OVERSCAN_VBLANK } else { 225 }
     }
 
     /// The VRAM word address of the CPU's accesses: the address with its bits rearranged by

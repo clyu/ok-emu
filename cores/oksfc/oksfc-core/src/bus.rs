@@ -21,7 +21,7 @@ use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
 use crate::obc1;
 use crate::patch::RomPatch;
-use crate::ppu::Ppu;
+use crate::ppu::{OVERSCAN_VBLANK, Ppu};
 use crate::sa1::{self, IRAM_SIZE, Sa1, Sa1Engine, Sa1Step, Sa1Watch};
 use crate::scope::{ScopeInput, SuperScope};
 use crate::sdd1::{Decompressor, Sdd1};
@@ -637,6 +637,13 @@ impl SysBus {
         self.ppu.vblank_line()
     }
 
+    /// Vblank starts with line `v`, which starts next, or now: at its line, or at line 240 if
+    /// overscan was cleared past line 225, which would leave the frame without vblank, and so
+    /// without an end.
+    fn vblank_starts(&self, v: u16) -> bool {
+        !self.vblank && (v == self.vblank_line() || v == OVERSCAN_VBLANK)
+    }
+
     /// Master cycle of the next event: compiled code runs only up to before it.
     pub fn next_event(&self) -> u64 {
         self.next_event
@@ -886,7 +893,7 @@ impl SysBus {
             self.ppu.frame_start(self.interlace, self.field);
         }
         // Overscan set after vblank started at line 225 does not start it again at 240.
-        if !self.vblank && self.v == self.vblank_line() {
+        if self.vblank_starts(self.v) {
             self.vblank = true;
             self.ppu.vblank();
             self.frame += 1;
@@ -1681,7 +1688,7 @@ impl SysBus {
             2 | 3 => v == self.io.vtime,
             _ => true,
         };
-        v < self.timing.lines(self.interlace, self.field) && (self.vblank || v != self.vblank_line()) && !irq
+        v < self.timing.lines(self.interlace, self.field) && !self.vblank_starts(v) && !irq
     }
 
     /// What a read of `addr` by a polling loop that reads the same through events
@@ -4412,6 +4419,12 @@ mod tests {
         idle_until(&mut bus, |b| b.v == 1);
         assert_eq!(bus.frame, frame, "vblank started at 225");
         assert!(!bus.vblank);
+        // Cleared past line 225, before line 240: vblank comes there all the same.
+        idle_until(&mut bus, |b| b.v == 230);
+        assert!(!bus.vblank);
+        bus.write(0x2133, 0x00);
+        idle_until(&mut bus, |b| b.frame > frame);
+        assert_eq!((bus.v, bus.vblank), (240, true));
     }
 
     #[test]
