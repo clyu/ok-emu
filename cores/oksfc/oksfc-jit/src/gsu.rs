@@ -87,7 +87,7 @@ impl Prefix {
 }
 
 /// What the compiled code of a block depends on besides its bytes and the prefixes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Mode {
     pub mc1: bool,
     /// CLSR: the GSU runs at 21 MHz.
@@ -136,7 +136,7 @@ pub fn in_window(gsu: &Gsu, addr: u16) -> bool {
 
 /// A block's key: the address of its first instruction, the prefixes in effect there and the
 /// mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GsuKey {
     pub addr: u16,
     pub prefix: Prefix,
@@ -298,9 +298,10 @@ pub fn insn_len(op: u8) -> u8 {
 }
 
 /// How a block ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlockEnd {
     /// Its last instruction jumps or stops compiled code.
+    #[default]
     Control,
     /// It goes on at `addr` with the prefixes `prefix`, in another block.
     Next(u16, Prefix),
@@ -316,7 +317,7 @@ pub enum BlockEnd {
 
 /// A block of instructions: those that run one after the other, the branches among them
 /// leaving it where they jump.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Block {
     pub key: GsuKey,
     pub insns: Vec<Insn>,
@@ -338,20 +339,19 @@ pub struct Block {
     pub end: BlockEnd,
 }
 
-/// Decode the block of `key`, its bytes given by `byte` (`None` for those that the block may
-/// not read: out of the cache's window, or on the other side of its edge for code in ROM). It
-/// is empty if its first instruction is not compiled.
-pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Block {
+/// Decode the block of `key` into `block`, in place of what it held, whose buffers it keeps;
+/// the block's bytes are given by `byte` (`None` for those that the block may not read: out of
+/// the cache's window, or on the other side of its edge for code in ROM). It is empty if its
+/// first instruction is not compiled.
+pub fn decode_block(block: &mut Block, key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) {
     let start = key.addr;
     let (mut addr, mut prefix) = (start, key.prefix);
-    let mut block = Block {
-        key,
-        insns: Vec::new(),
-        bytes: Vec::new(),
-        delay: Vec::new(),
-        stretches: vec![(0, start)],
-        end: BlockEnd::Control,
-    };
+    block.key = key;
+    block.insns.clear();
+    block.bytes.clear();
+    block.delay.clear();
+    block.stretches.clear();
+    block.stretches.push((0, start));
     let bytes = &mut block.bytes;
     // Read the bytes from `start` up to `last`: false if the block may not read one.
     let mut read = |bytes: &mut Vec<u8>, last: u16| -> bool {
@@ -365,7 +365,7 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
     };
     if !read(bytes, start) {
         block.end = BlockEnd::Interpret(start, prefix);
-        return block;
+        return;
     }
     block.end = loop {
         let op = bytes[usize::from(addr - start)];
@@ -433,7 +433,6 @@ pub fn decode_block(key: GsuKey, mut byte: impl FnMut(u16) -> Option<u8>) -> Blo
         }
         (addr, prefix) = (next, after);
     };
-    block
 }
 
 #[cfg(test)]
@@ -470,5 +469,23 @@ mod tests {
         packed.sort_unstable();
         packed.dedup();
         assert_eq!(packed.len(), others.len() + 1);
+    }
+
+    #[test]
+    fn a_block_decoded_in_place_of_another_keeps_nothing_of_it() {
+        // INC R0, BEQ, a NOP after it, IWT R15, a NOP after it; and INC R1, STOP.
+        let programs: [&[u8]; 2] = [&[0xD0, 0x09, 0x10, 0x01, 0xFF, 0x00, 0x90, 0x01], &[0xD1, 0x00, 0x00]];
+        let decode = |block: &mut Block, code: &[u8]| {
+            let key = GsuKey { addr: 0x0002, ..GsuKey::default() };
+            decode_block(block, key, |addr| code.get(usize::from(addr - 2)).copied());
+        };
+        let mut block = Block::default();
+        for code in [programs[0], programs[1], programs[0]] {
+            let mut alone = Block::default();
+            decode(&mut alone, code);
+            decode(&mut block, code);
+            assert_eq!(block, alone);
+            assert_eq!(block.insns.len(), if code == programs[0] { 4 } else { 1 });
+        }
     }
 }

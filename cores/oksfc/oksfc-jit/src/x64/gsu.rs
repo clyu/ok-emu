@@ -297,7 +297,8 @@ pub struct X64GsuJit {
     sizes: (usize, usize),
     masks: Option<Masks>,
     stats: GsuStats,
-    /// The last block compiled, whose buffers the next is compiled in.
+    /// The last block compiled, decoded and as code, whose buffers the next is compiled in.
+    decoded: Block,
     emitted: Emitted,
 }
 
@@ -343,6 +344,7 @@ impl X64GsuJit {
             sizes: (0, 0),
             masks: None,
             stats: GsuStats::default(),
+            decoded: Block::default(),
             emitted: Emitted::default(),
         })
     }
@@ -372,18 +374,19 @@ impl X64GsuJit {
             Some(&Entry::Point(point)) if self.code.remaining() >= ROOM => return self.resume_entry(key, point),
             Some(Entry::Point(_)) | None => {}
         }
-        let block = if key.mode.rom {
+        if key.mode.rom {
             // Code in ROM is compiled where generated code reads ROM itself.
             if self.masks.is_none() {
                 self.blocks.insert(key, Entry::Interpret);
                 return None;
             }
             let inside = key.mode.inside;
-            decode_block(key, |addr| (in_window(gsu, addr) == inside).then(|| gsu.rom_code_byte(addr, rom)))
+            let byte = |addr| (in_window(gsu, addr) == inside).then(|| gsu.rom_code_byte(addr, rom));
+            decode_block(&mut self.decoded, key, byte);
         } else {
-            decode_block(key, |addr| gsu.code_byte(addr, rom, ram))
-        };
-        if block.insns.is_empty() {
+            decode_block(&mut self.decoded, key, |addr| gsu.code_byte(addr, rom, ram));
+        }
+        if self.decoded.insns.is_empty() {
             self.blocks.insert(key, Entry::Interpret);
             return None;
         }
@@ -402,7 +405,7 @@ impl X64GsuJit {
         let guess = |n: u8| gsu.r[usize::from(n)];
         let code = |addr: u16| gsu.rom_code_byte(addr, rom);
         let mut emitted = std::mem::take(&mut self.emitted);
-        emit_block(&mut emitted, &block, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
+        emit_block(&mut emitted, &self.decoded, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
         let offset = self.code.append(&emitted.code)?;
         let entry = self.code.rx_base() + offset;
         self.stats.blocks_compiled += 1;
@@ -425,7 +428,7 @@ impl X64GsuJit {
                 self.points.push((self.sources.len(), Resume { at: offset + r.at, ..r }));
             }
         }
-        self.sources.push(block);
+        self.sources.push(self.decoded.clone());
         self.emitted = emitted;
         Some(entry)
     }
@@ -3059,12 +3062,12 @@ mod tests {
             Mode { mc1: true, ..rom_out },
         ];
         let exits = |target: u64| target == exit as u64 || target == exit_before as u64;
-        let (mut emitted, mut entry) = (Emitted::default(), Emitted::default());
+        let (mut block, mut emitted, mut entry) = (Block::default(), Emitted::default(), Emitted::default());
         for &(addr, code) in programs {
             let byte = |a: u16| code.get(usize::from(a.wrapping_sub(addr))).copied();
             let rom_byte = |a: u16| byte(a).unwrap_or(0);
             for mode in modes {
-                let block = decode_block(GsuKey { addr, prefix: Prefix::default(), mode }, byte);
+                decode_block(&mut block, GsuKey { addr, prefix: Prefix::default(), mode }, byte);
                 assert!(!block.insns.is_empty(), "${addr:04X} {mode:?} compiles");
                 // Code in ROM is compiled with the masks only.
                 let masks = [Some(Masks { rom: 0x1F_FFFF, ram: 0xFFFF }), None];
