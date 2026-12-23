@@ -50,7 +50,7 @@ use std::mem::offset_of;
 
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::{CodeMemory, align_fused, align_jump};
+use ok_jit_x64::{CodeMemory, Compare, align_fused, align_jump};
 use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, layout, por, sfr};
 
 use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Mode, Prefix, decode_block, in_window};
@@ -1022,7 +1022,7 @@ impl<'a> Em<'a> {
 
     /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
     /// a 32-byte chunk ([`align_fused`]).
-    fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
+    fn fused(&mut self, cmp: impl Fn(&mut Compare), jcc: impl FnOnce(&mut Asm)) {
         align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
@@ -1230,7 +1230,7 @@ impl<'a> Em<'a> {
             if self.mc1 && block.key.mode.inside && next & 15 != 0 {
                 // Whether the MC1 fills the line of the next byte, from its first byte on.
                 let line = line_of(next) as i8;
-                let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
+                let cmp = |ops: &mut Compare| asm!(ops ; cmp BYTE [r15 + FILLING], line);
                 if block.key.mode.fills {
                     self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
@@ -2298,7 +2298,7 @@ impl<'a> Em<'a> {
                     ; setnz al
                     ; movzx eax, al
                 );
-                let cmp = |ops: &mut Asm| asm!(ops ; cmp eax, ebp);
+                let cmp = |ops: &mut Compare| asm!(ops ; cmp eax, ebp);
                 if op == 0x06 {
                     self.fused(cmp, |ops| asm!(ops ; je =>taken));
                 } else {
@@ -2731,7 +2731,7 @@ impl<'a> Em<'a> {
         // Leaving for these, it tells the dispatcher to give the key a block of its own.
         let replace =
             if r.due != Due::Maybe || !r.chained || mode.rom && !mode.inside { self.replace_exit(fail) } else { fail };
-        let due = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + ROM_DUE], 0);
+        let due = |ops: &mut Compare| asm!(ops ; cmp BYTE [r15 + ROM_DUE], 0);
         match r.due {
             Due::No => self.fused(due, |ops| asm!(ops ; jne =>replace)),
             Due::Yes => self.fused(due, |ops| asm!(ops ; je =>replace)),
@@ -2749,7 +2749,7 @@ impl<'a> Em<'a> {
             self.check_rom(a, last, 1, fail, replace);
             if self.mc1 && mode.inside && next & 15 != 0 {
                 let line = line_of(next) as i8;
-                let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
+                let cmp = |ops: &mut Compare| asm!(ops ; cmp BYTE [r15 + FILLING], line);
                 if r.fills {
                     self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
