@@ -643,12 +643,13 @@ fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
             }
             assert_eq!(gsu, alone, "version {version}, CLSR {clsr}");
             assert_eq!(gsu.r[..3], [64, 64, 64], "version {version}, CLSR {clsr}");
-            // Each pass would leave the instructions at $8006-$800F to the interpreter, which
-            // runs them now on the MC1 never, on the GSU-2 once, on the second pass, after the
-            // NOP after the first LOOP, whose read of $8006 loads the rest of the line it
-            // leaves: as it does, their keys get their blocks. Besides, the GSU-2 interprets
-            // the INC after the first CACHE, and both STOP.
-            let expected = if version == MC1 { 1 } else { 13 };
+            // Each pass would leave the instructions at $8006-$800F to the interpreter. Their
+            // keys get their blocks on the second pass, which runs them there at once: of these
+            // instructions, the interpreter runs only the first, once, on the GSU-2, where its
+            // read after the first LOOP loads the rest of the line that the loop leaves.
+            // Besides, the GSU-2 interprets the NOP after that LOOP and the INC after the first
+            // CACHE, and both STOP.
+            let expected = if version == MC1 { 1 } else { 4 };
             assert_eq!(interpreted, expected, "version {version}, CLSR {clsr}");
         }
     }

@@ -439,11 +439,11 @@ impl X64GsuJit {
     /// end of, one that ends before the window, and for an entry of the cache that the window
     /// does not hold the end of, one that ends at its edge, so shorter either way (its key gets
     /// a new block at most as many times as the block reads bytes). The dispatcher and the
-    /// exits linked to the key then go to the block.
-    fn replace(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) {
+    /// exits linked to the key then go to the block, whose entry it returns, if there is one.
+    fn replace(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
         let key = GsuKey::of(gsu);
         if !matches!(self.blocks.get(&key), Some(Entry::Compiled(_) | Entry::Resume(_))) {
-            return;
+            return None;
         }
         self.blocks.remove(&key);
         let entry = self.block(gsu, key, rom, ram);
@@ -453,6 +453,21 @@ impl X64GsuJit {
         for rel32 in self.linked.remove(&key).unwrap_or_default() {
             self.link(rel32, key);
         }
+        entry
+    }
+
+    /// Run generated code from `entry` until the clock reaches `target`: why it returned.
+    fn enter(&mut self, gsu: &mut Gsu, entry: usize, target: u64, rom: &[u8], ram: &mut [u8]) -> u32 {
+        let ctx = &mut *self.ctx;
+        ctx.gsu = std::ptr::from_mut(gsu) as u64;
+        (ctx.rom, ctx.rom_len) = (rom.as_ptr() as u64, rom.len() as u64);
+        (ctx.ram, ctx.ram_len) = (ram.as_mut_ptr() as u64, ram.len() as u64);
+        ctx.cache = gsu.cache.as_ptr() as u64;
+        ctx.target = target;
+        self.stats.runs += 1;
+        // SAFETY: `entry` is a block of this cache; generated code reaches the chip and the
+        // memories only through the context, while nothing else uses them.
+        unsafe { (self.enter)(ctx, entry as *const u8) }
     }
 }
 
@@ -468,7 +483,7 @@ impl GsuEngine for X64GsuJit {
         let key = GsuKey::of(gsu);
         let packed = key.packed();
         let slot = recent_slot(packed);
-        let entry = match self.recent[slot] {
+        let mut entry = match self.recent[slot] {
             (k, entry) if k == packed + 1 => entry,
             _ => {
                 let entry = self.block(gsu, key, rom, ram).unwrap_or(0);
@@ -480,26 +495,20 @@ impl GsuEngine for X64GsuJit {
             self.stats.declined += 1;
             return false;
         }
-        let ctx = &mut *self.ctx;
-        ctx.gsu = std::ptr::from_mut(gsu) as u64;
-        (ctx.rom, ctx.rom_len) = (rom.as_ptr() as u64, rom.len() as u64);
-        (ctx.ram, ctx.ram_len) = (ram.as_mut_ptr() as u64, ram.len() as u64);
-        ctx.cache = gsu.cache.as_ptr() as u64;
-        ctx.target = target;
-        self.stats.runs += 1;
         let clock = gsu.clock;
-        // SAFETY: `entry` is a block of this cache; generated code reaches the chip and the
-        // memories only through the context, while nothing else uses them.
-        let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
-        if reason == Reason::EntryFailed as u32 {
+        while self.enter(gsu, entry, target, rom, ram) == Reason::EntryFailed as u32 {
             self.stats.entries_failed += 1;
-            if std::mem::take(&mut self.ctx.replace) != 0 {
-                self.replace(gsu, rom, ram);
-            }
+            let replaced = if std::mem::take(&mut self.ctx.replace) != 0 { self.replace(gsu, rom, ram) } else { None };
             // Blocks that linked to the block may have run: then the run ran instructions, and
             // the next is the run's caller's to look at, which may be a STOP that it stops
             // before.
-            return gsu.clock != clock;
+            if gsu.clock != clock {
+                return true;
+            }
+            // Nothing ran: the run starts in the new block, if there is one, which is compiled
+            // for the chip as it is, so that its start asks for no other.
+            let Some(new) = replaced else { return false };
+            entry = new;
         }
         true
     }
