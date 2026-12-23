@@ -2456,12 +2456,13 @@ impl SysBus {
                     break;
                 }
             }
-            if unpacking.is_none() {
-                let moved = self.quiet_dma(ch, index);
-                index += moved;
-                if moved > 0 && self.dma[ch].count == 0 {
-                    break;
-                }
+            let moved = match &mut unpacking {
+                None => self.quiet_dma(ch, index),
+                Some(unpacking) => self.quiet_unpacking(ch, index, unpacking),
+            };
+            index += moved;
+            if moved > 0 && self.dma[ch].count == 0 {
+                break;
             }
             let c = self.dma[ch];
             let b = c.b_addr.wrapping_add(c.pattern()[index % c.pattern().len()]);
@@ -2490,20 +2491,12 @@ impl SysBus {
     /// while the SA-1 is quiet ([`SysBus::sa1_read`]): going a byte at a time, they took 13% of
     /// Jumpin' Derby's cycles in play and 5% of Super Mario RPG's.
     fn quiet_dma(&mut self, ch: usize, index: usize) -> usize {
-        let c = self.dma[ch];
-        let pattern = c.pattern();
-        // Writes to these ports draw nothing of the line first ([`SysBus::b_write`]).
-        let ports = |o: &u8| matches!(c.b_addr.wrapping_add(*o), 0x04 | 0x18 | 0x19 | 0x22);
-        if c.b_to_a() || self.watch.is_some() || !pattern.iter().all(ports) {
-            return 0;
-        }
-        // The bytes whose two halves both end before the next event.
-        let room = self.next_event.saturating_sub(self.clock + 1) / DMA_BYTE;
-        let left = if c.count == 0 { 0x1_0000 } else { u64::from(c.count) };
-        let mut n = room.min(left) as usize;
+        let mut n = self.quiet_bytes(ch);
         if n == 0 {
             return 0;
         }
+        let c = self.dma[ch];
+        let pattern = c.pattern();
         let step = match c.params >> 3 & 3 {
             0 => 1u16,
             2 => u16::MAX,
@@ -2551,6 +2544,44 @@ impl SysBus {
         c.a_addr = a;
         c.count = c.count.wrapping_sub(moved as u16);
         moved
+    }
+
+    /// [`SysBus::quiet_dma`] for a transfer whose bytes `unpacking` gives, from an address in
+    /// ROM that stays: the games leave the data's steps to the S-DD1. Going a byte at a time
+    /// took a fifth of Star Ocean's and Street Fighter Zero 2's slowest frames.
+    fn quiet_unpacking(&mut self, ch: usize, index: usize, unpacking: &mut Decompressor) -> usize {
+        let c = self.dma[ch];
+        let stays = c.params & 0x08 != 0;
+        let a = u32::from(c.a_bank) << 16 | u32::from(c.a_addr);
+        if !stays || !matches!(self.board.target(a), Some(CartTarget::Rom(_))) {
+            return 0;
+        }
+        let n = self.quiet_bytes(ch);
+        let pattern = c.pattern();
+        let (board, rom) = (&self.board, self.arena.region(Region::Rom));
+        for i in index..index + n {
+            self.mdr = unpacking.next(|addr| sdd1_fetch(board, rom, addr));
+            let b = c.b_addr.wrapping_add(pattern[i % pattern.len()]);
+            self.ppu.write(b, self.mdr, self.vblank);
+        }
+        self.clock += n as u64 * DMA_BYTE;
+        self.dma[ch].count = c.count.wrapping_sub(n as u16);
+        n
+    }
+
+    /// The bytes left of channel `ch`'s transfer that go before an event comes due, or 0 if it
+    /// goes elsewhere than to the data ports of the PPU's memories, or a debugger watches.
+    fn quiet_bytes(&self, ch: usize) -> usize {
+        let c = &self.dma[ch];
+        // Writes to these ports draw nothing of the line first ([`SysBus::b_write`]).
+        let ports = |o: &u8| matches!(c.b_addr.wrapping_add(*o), 0x04 | 0x18 | 0x19 | 0x22);
+        if c.b_to_a() || self.watch.is_some() || !c.pattern().iter().all(ports) {
+            return 0;
+        }
+        // The bytes whose two halves both end before the next event.
+        let room = self.next_event.saturating_sub(self.clock + 1) / DMA_BYTE;
+        let left = if c.count == 0 { 0x1_0000 } else { u64::from(c.count) };
+        room.min(left) as usize
     }
 
     /// Where memory outside the arena at A-bus address `addr` lies, if a read of it there has

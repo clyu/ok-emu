@@ -5,6 +5,7 @@ use oksfc_core::Snes;
 use oksfc_core::arena::Region;
 use oksfc_core::cart::Cartridge;
 use oksfc_core::cpu::Bus as _;
+use oksfc_core::watch::BusWatch;
 
 /// Compressed data at $C2:1000 (ROM offset $21000 with the banks of power-on): two planes, a
 /// less probable symbol and nothing but runs after it. Plane 0's first row is $AA, which makes
@@ -115,6 +116,54 @@ fn every_transfer_starts_the_data_anew() {
         snes.bus.write(0x4801, 0x02);
         dma_to_wram(&mut snes, PACKED, 2);
         assert_eq!(wram(&snes, 2), [0xAA, 0x00]);
+    }
+}
+
+/// Unpacked bytes go to the PPU's memories many at once, but one at a time while a debugger
+/// watches: both leave the console the same, with the HDMA of the lines meanwhile.
+#[test]
+fn unpacked_bytes_go_to_the_ppu_as_one_at_a_time() {
+    // Compressed data that does not repeat at $C2:2000, and channel 0's HDMA table at $00:9000,
+    // whose bytes go to $2100, a line's each, and keep the screen off.
+    let mut cart = cart();
+    let mut seed = 1u32;
+    for byte in &mut cart.rom[0x2_2000..0x2_A000] {
+        seed = seed.wrapping_mul(0x0801_0005).wrapping_add(1);
+        *byte = (seed >> 24) as u8;
+    }
+    cart.rom[0x1000..0x1003].copy_from_slice(&[0xFF, 0x80, 0x00]);
+    // B-bus address, parameters with a fixed A-bus address, and count.
+    for (b, params, count) in
+        [(0x18u8, 0x09u8, 0x6001u16), (0x19, 0x08, 0x123), (0x22, 0x0A, 0x200), (0x04, 0x08, 0x220)]
+    {
+        let [bulk, single] = [false, true].map(|watched| {
+            let mut snes = Snes::new(&cart, None).unwrap();
+            if watched {
+                let mut watch = BusWatch::default();
+                watch.add(0x00_5000, 0x00_5000, true, false);
+                snes.bus.set_watch(Some(watch)).unwrap();
+            }
+            for (reg, v) in [(0x2100, 0x80), (0x2115, 0x80), (0x4800, 0x02), (0x4801, 0x02)] {
+                snes.bus.write(reg, v);
+            }
+            for (reg, v) in [(0x4300, 0x00), (0x4301, 0x00), (0x4304, 0x00), (0x4308, 0x00), (0x4309, 0x90)] {
+                snes.bus.write(reg, v);
+            }
+            let [lo, hi] = count.to_le_bytes();
+            for (reg, v) in [(0x4310, params), (0x4311, b), (0x4312, 0x00), (0x4313, 0x20), (0x4314, 0xC2)] {
+                snes.bus.write(reg, v);
+            }
+            for (reg, v) in [(0x4315, lo), (0x4316, hi), (0x420C, 0x01), (0x420B, 0x02)] {
+                snes.bus.write(reg, v);
+            }
+            snes.bus.idle();
+            snes.bus.idle();
+            let open_bus = snes.bus.read(0x00_5000);
+            assert_eq!(snes.bus.read(0x4801), 0, "the transfer is over");
+            assert_ne!(snes.bus.read(0x4308), 0x00, "HDMA went on in its table meanwhile");
+            (snes.save_state(), open_bus)
+        });
+        assert!(bulk == single, "{count:X} bytes to $21{b:02X}");
     }
 }
 
