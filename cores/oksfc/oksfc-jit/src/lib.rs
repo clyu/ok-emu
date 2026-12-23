@@ -139,7 +139,7 @@ pub struct GsuStats {
     /// Entries left at once, as the first block's bytes were not as compiled, loaded or in
     /// the cache's window.
     pub entries_failed: u64,
-    /// Instructions where no block is compiled, which the interpreter ran.
+    /// Instructions where no block is compiled, or not yet, which the interpreter ran.
     pub declined: u64,
     pub links: u64,
     pub flushes: u64,
@@ -220,11 +220,12 @@ pub struct HostCode {
 
 /// The GSU's compiler, to give [`oksfc_core::gsu::Gsu::run_compiled`] ([`gsu`]); `None` on
 /// platforms without a backend, or if its code memory could not be had. [`Jit`] has one of
-/// its own, which it gives the bus while it runs a frame.
-pub fn gsu_engine() -> Option<Box<dyn oksfc_core::gsu::GsuEngine>> {
+/// its own, which it gives the bus while it runs a frame. With `eager`, it compiles code the
+/// first time it runs, not the second, as `Jit`'s does.
+pub fn gsu_engine(eager: bool) -> Option<Box<dyn oksfc_core::gsu::GsuEngine>> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        x64::gsu::X64GsuJit::new().ok().map(|j| Box::new(j) as Box<dyn oksfc_core::gsu::GsuEngine>)
+        x64::gsu::X64GsuJit::new(eager).ok().map(|j| Box::new(j) as Box<dyn oksfc_core::gsu::GsuEngine>)
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     {

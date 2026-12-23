@@ -1,8 +1,9 @@
 //! The Super FX's GSU compiled: blocks of its code, run where [`Gsu::compiled_may_run`]
 //! allows, the interpreter running the rest. [`decode_block`] says what a block holds.
 //!
-//! Code is compiled as it runs from the cache, or from ROM ([`Mode::rom`]); code read from
-//! RAM, or from the cache's window loading more than the byte read, is the interpreter's.
+//! Code is compiled as it runs from the cache, or from ROM ([`Mode::rom`]), the second time that
+//! a run starts at it (or the first: [`crate::gsu_engine`]); code read from RAM, or from the
+//! cache's window loading more than the byte read, is the interpreter's.
 //!
 //! A block of code in the cache runs only while its bytes are in the cache's window, loaded
 //! and as they were compiled, which it checks as it starts for those up to its first

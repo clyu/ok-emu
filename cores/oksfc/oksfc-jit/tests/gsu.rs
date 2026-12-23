@@ -359,9 +359,10 @@ fn first_difference(chip: &Gsu, ram: &[u8], rom: &[u8], target: u64, engine: &mu
 }
 
 /// Run the program of `rom` and `ram` set up by `s` on both chips for `slices` runs, the S-CPU
-/// meddling between them.
+/// meddling between them. Half of the programs have their code compiled the first time it runs,
+/// which has the most of it run compiled, half the second, as games do.
 fn compare(name: &str, rng: &mut Rng, s: &Setup, rom: &[u8], ram: Vec<u8>, slices: usize) {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(rng.below(2) == 0) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -452,7 +453,7 @@ fn random_bytes_run_alike_compiled() {
 /// interpreter runs only STOP.
 #[test]
 fn a_loop_back_to_after_a_write_of_r14_runs_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -485,7 +486,7 @@ fn a_loop_back_to_after_a_write_of_r14_runs_compiled() {
 /// the cache holds STOP there now, leaves the run as it is after the block that linked to it.
 #[test]
 fn a_run_stops_before_a_stop_where_a_block_linked_to_was_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -523,7 +524,7 @@ fn a_run_stops_before_a_stop_where_a_block_linked_to_was_compiled() {
 /// runs only STOP.
 #[test]
 fn a_loop_between_the_cache_and_rom_runs_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -564,7 +565,7 @@ fn a_loop_between_the_cache_and_rom_runs_compiled() {
 /// runs it alike.
 #[test]
 fn a_loop_from_rom_into_the_cache_runs_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -610,7 +611,7 @@ fn a_loop_from_rom_into_the_cache_runs_compiled() {
 /// the passes after, and its key gets a block that ends before the window.
 #[test]
 fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -661,7 +662,7 @@ fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
 /// run, is read from ROM.
 #[test]
 fn a_loop_past_what_the_cache_holds_of_a_line_runs_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -715,7 +716,7 @@ fn a_loop_past_what_the_cache_holds_of_a_line_runs_compiled() {
 /// one found the next line not loaded.
 #[test]
 fn code_after_a_loop_that_runs_into_a_line_not_loaded_runs_compiled() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };
@@ -761,7 +762,7 @@ fn code_after_a_loop_that_runs_into_a_line_not_loaded_runs_compiled() {
 /// that only the window's check keeps the block from running them from the cache.
 #[test]
 fn a_block_of_the_cache_that_the_window_no_longer_holds_the_end_of_is_compiled_again() {
-    let Some(mut engine) = oksfc_jit::gsu_engine() else {
+    let Some(mut engine) = oksfc_jit::gsu_engine(true) else {
         eprintln!("skipping: no GSU compiler on this platform");
         return;
     };

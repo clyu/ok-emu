@@ -30,7 +30,7 @@
 //! by the interpreter's read ([`Em::read_code`], [`Em::after_read`]). Between two
 //! instructions, an exit leaves the rest to the dispatcher once the clock reaches the target,
 //! as [`Gsu::run_until`] would stop there; a run that starts again there enters the block at a
-//! resume entry, compiled as the first such run starts, which checks what the code after it
+//! resume entry, compiled as the second such run starts, which checks what the code after it
 //! takes as known. An exit linked to a resume entry may reach it with the ROM buffer's read
 //! due or `chained` set otherwise, as a loop's jump back to the instruction after one that
 //! wrote R14 does on every iteration: the key then gets a block of its own, whose start takes
@@ -270,6 +270,9 @@ enum Entry {
     Resume(usize),
     /// The interpreter runs the instruction there.
     Interpret,
+    /// Nothing yet: a run started there once, which the interpreter ran. The next has the code
+    /// compiled ([`X64GsuJit::is_new`]).
+    Seen,
 }
 
 /// A block compiled: what the resume entries of its points are compiled from.
@@ -291,6 +294,11 @@ pub struct X64GsuJit {
     env: Env,
     globals_end: usize,
     blocks: KeyMap<Entry>,
+    /// Compile code the first time it runs, not the second.
+    eager: bool,
+    /// The address of the instruction that the last run left to the interpreter as its code was
+    /// new, if no compiled code ran since.
+    new_at: Option<u16>,
     /// The entries of keys looked up lately, in front of `blocks`: a packed key plus one (0
     /// for none), and its block's entry or 0 for the interpreter's.
     recent: Box<[(u64, usize); RECENT]>,
@@ -317,7 +325,8 @@ pub struct X64GsuJit {
 }
 
 impl X64GsuJit {
-    pub fn new() -> Result<Self, JitError> {
+    /// With `eager`, code is compiled the first time it runs, not the second.
+    pub fn new(eager: bool) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-gsu-jit-code", CODE_SIZE)?;
         let base = code.next_rx();
         let (globals, enter, exit, exit_before, rom) = emit_globals(base);
@@ -349,6 +358,8 @@ impl X64GsuJit {
             enter,
             env,
             blocks: KeyMap::default(),
+            eager,
+            new_at: None,
             recent: Box::new([(0, 0); RECENT]),
             unlinked: KeyMap::default(),
             linked: KeyMap::default(),
@@ -376,6 +387,7 @@ impl X64GsuJit {
     /// Drop all compiled code.
     pub fn flush(&mut self) {
         self.blocks.clear();
+        self.new_at = None;
         self.recent.fill((0, 0));
         self.unlinked.clear();
         self.linked.clear();
@@ -391,12 +403,28 @@ impl X64GsuJit {
         match self.blocks.get(&key) {
             Some(&(Entry::Compiled(entry) | Entry::Resume(entry))) => return Some(entry),
             Some(Entry::Interpret) => return None,
-            None => {}
+            Some(Entry::Seen) | None => {}
         }
         match self.point(key) {
             Some((source, index)) if self.code.remaining() >= ROOM => self.resume_entry(key, source, index),
             _ => self.block(gsu, key, rom, ram),
         }
+    }
+
+    /// Whether the interpreter is to run the instruction of `key`, as its code is new: a run has
+    /// not started there before, or the interpreter came to it from such an instruction without
+    /// a jump. Compiling code takes tens of times as long as interpreting it once, and most of
+    /// the blocks that a frame would compile as a game's 3D engine starts, hundreds, run once
+    /// in it: they are compiled in the frames after, as they run again.
+    fn is_new(&mut self, key: GsuKey) -> bool {
+        // Instructions have three bytes at most.
+        let goes_on = self.new_at.is_some_and(|at| (1..=3).contains(&key.addr.wrapping_sub(at)));
+        let new = !self.eager && (goes_on || !self.blocks.contains_key(&key));
+        if new && !goes_on {
+            self.blocks.insert(key, Entry::Seen);
+        }
+        self.new_at = new.then_some(key.addr);
+        new
     }
 
     /// The first block compiled that holds the instruction of `key` after its first, as its
@@ -455,7 +483,7 @@ impl X64GsuJit {
             match self.blocks.get(&link.target) {
                 Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
                 Some(Entry::Interpret) => {}
-                None => self.unlinked.entry(link.target).or_default().push(rel32),
+                Some(Entry::Seen) | None => self.unlinked.entry(link.target).or_default().push(rel32),
             }
         }
         for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
@@ -535,6 +563,7 @@ impl X64GsuJit {
         ctx.cache = gsu.cache.as_ptr() as u64;
         ctx.target = target;
         self.stats.runs += 1;
+        self.new_at = None;
         // SAFETY: `entry` is a block of this cache; generated code reaches the chip and the
         // memories only through the context, while nothing else uses them.
         unsafe { (self.enter)(ctx, entry as *const u8) }
@@ -556,6 +585,10 @@ impl GsuEngine for X64GsuJit {
         let mut entry = match self.recent[slot] {
             (k, entry) if k == packed + 1 => entry,
             _ => {
+                if self.is_new(key) {
+                    self.stats.declined += 1;
+                    return false;
+                }
                 let entry = self.entry(gsu, key, rom, ram).unwrap_or(0);
                 self.recent[slot] = (packed + 1, entry);
                 entry
@@ -2749,7 +2782,7 @@ impl<'a> Em<'a> {
     /// Mark the point before instruction `index` (after the exit for the clock there) as one
     /// where a run may start again: runs that stop between two instructions, as the S-CPU
     /// has the GSU catch up, start again there, and would otherwise each need a block. The
-    /// first run that does has the entry there compiled ([`emit_resume_entry`]): the entries of
+    /// second run that does has the entry there compiled ([`emit_resume_entry`]): the entries of
     /// all points would take half of the code, and runs start at a few percent of them in the
     /// frames that compile hundreds of blocks, as a game's 3D engine starts.
     fn resume(&mut self, index: usize) {
@@ -3161,7 +3194,7 @@ mod tests {
     fn points_are_found_by_their_keys() {
         // INC R0; IWT R1, #$1234; ALT1; INC R0; STOP.
         let (gsu, rom, mut ram) = chip(&[0xD0, 0xF1, 0x34, 0x12, 0x3D, 0xD0]);
-        let mut jit = X64GsuJit::new().unwrap();
+        let mut jit = X64GsuJit::new(true).unwrap();
         let first = GsuKey::of(&gsu);
         assert_eq!(first.addr, 0);
         assert!(jit.entry(&gsu, first, &rom, &mut ram).is_some());
@@ -3189,7 +3222,7 @@ mod tests {
     fn resume_entries_are_compiled_as_runs_start_there() {
         // INC R0 eight times, STOP.
         let (gsu, rom, mut ram) = chip(&[0xD0; 8]);
-        let mut jit = X64GsuJit::new().unwrap();
+        let mut jit = X64GsuJit::new(true).unwrap();
         // The block whole, then twice in two runs, the second of which starts in its middle.
         let mut compiled = Vec::new();
         for halves in [false, true, true] {
@@ -3207,5 +3240,30 @@ mod tests {
         assert_eq!((whole.0, first.0), (1, 1));
         assert!(first.1 > whole.1, "the entry is compiled: {compiled:?}");
         assert_eq!(first, second);
+    }
+
+    /// Code is compiled the second time a run starts there: the first time, the interpreter runs
+    /// it, to the jump that ends it, and a loop is compiled as it comes round again.
+    #[test]
+    fn code_is_compiled_the_second_time_it_runs() {
+        // IBT R12, #64; IBT R13, #$05; NOP; at $0005 INC R0, LOOP, NOP; STOP.
+        let (start, rom, mut ram) = chip(&[0xAC, 0x40, 0xAD, 0x05, 0x01, 0xD0, 0x3C, 0x01]);
+        let mut jit = X64GsuJit::new(false).unwrap();
+        let mut run = || {
+            let (mut gsu, mut interpreted) = (start.clone(), 0);
+            let before = jit.stats();
+            while gsu.running() {
+                if !(gsu.compiled_may_run(&rom) && jit.run(&mut gsu, u64::MAX, &rom, &mut ram)) {
+                    interpreted += 1;
+                    gsu.run_until(gsu.clock + 1, &rom, &mut ram);
+                }
+            }
+            assert_eq!(gsu.r[0], 64);
+            (interpreted, (jit.stats() - before).blocks_compiled)
+        };
+        // Up to the end of the loop's second iteration, STOP; then the code before the loop.
+        assert_eq!(run(), (10, 1));
+        assert_eq!(run(), (1, 1));
+        assert_eq!(run(), (1, 0));
     }
 }

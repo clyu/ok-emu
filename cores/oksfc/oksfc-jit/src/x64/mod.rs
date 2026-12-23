@@ -326,7 +326,7 @@ impl X64Jit {
             linking: config.linking,
             map_generation: 0,
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
-            gsu: GsuJit::new().ok().map(Box::new),
+            gsu: GsuJit::new(false).ok().map(Box::new),
             sa1: Sa1Jit::new(config.linking).ok().map(Box::new),
             cx4: Cx4Jit::new().ok().map(Box::new),
             hblank_declined: KeyMap::default(),
