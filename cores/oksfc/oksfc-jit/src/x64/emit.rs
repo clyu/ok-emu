@@ -43,7 +43,7 @@ use oksfc_core::bus::{FAST, REFRESH_CYCLES, speed};
 use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
 use oksfc_core::sa1;
 
-use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, off};
+use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, TARGET_BITS, TARGET_HASH, TARGET_SHIFT, off};
 use crate::frontend::{
     Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Pointer, Rmw, StackReg, Transfer,
     arithmetic_access,
@@ -93,8 +93,9 @@ pub const ALU_REGISTERS: u32 = 1 << 30;
 #[derive(Debug, Clone, Copy)]
 pub struct Env {
     pub processor: Processor,
-    /// The exit routine.
+    /// The exit routine, and that of the exits to an address that the code reads ([`emit_globals`]).
     pub exit: usize,
+    pub not_found: usize,
 }
 
 /// The processor whose code is compiled.
@@ -344,8 +345,13 @@ impl Em<'_> {
 
     /// Jump to the exit routine with the reason in eax.
     fn jump_exit(&mut self) {
+        self.jump_to(self.env.exit);
+    }
+
+    /// Jump to the routine at `routine`.
+    fn jump_to(&mut self, routine: usize) {
         let at = self.ops.offset().0;
-        let rel = self.env.exit as i64 - (self.base + at + 5) as i64;
+        let rel = routine as i64 - (self.base + at + 5) as i64;
         self.ops.push(0xE9);
         self.ops.extend((rel as i32).to_le_bytes());
     }
@@ -1659,16 +1665,42 @@ impl Em<'_> {
         self.mdr = None;
     }
 
-    /// End the instruction and leave the block to go on at the address in r11d in the
-    /// dispatcher.
+    /// End the instruction and leave the block to go on at the address in r11d, in its block if
+    /// the dispatcher has run it before ([`crate::ctx::Targets`]), as [`Self::exit_to`] does.
     fn exit_to_r11(&mut self) {
         self.end_insn();
-        self.alu_sync();
+        let running = self.alu_running();
+        let busy = self.ops.new_dynamic_label();
+        if running {
+            self.call_alu(self.alu_at() | ALU_SYNC);
+            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>busy));
+        } else {
+            self.alu_sync();
+        }
+        // A routine for all these exits, rather than a copy in each, made games take 0.25% longer.
+        let key = BlockKey { pc: 0, m8: self.m8, x8: self.x8, memsel: self.memsel };
+        let not_found = self.ops.new_dynamic_label();
         asm!(self.ops
-            ; mov DWORD [r14 + off::EXIT_PC], r11d
-            ; mov eax, ExitReason::Next as i32
+            ; or r11d, key.packed() as i32
+            ; imul edx, r11d, TARGET_HASH as i32
+            ; shr edx, 32 - TARGET_BITS as i8
+            ; shl edx, TARGET_SHIFT as i8
+            ; add rdx, QWORD [r14 + off::TARGETS]
         );
-        self.jump_exit();
+        let jne = |ops: &mut Asm| asm!(ops ; jne =>not_found);
+        self.fused(|ops| asm!(ops ; cmp DWORD [rdx + off::TARGET_KEY], r11d), jne);
+        self.align_jump(6);
+        asm!(self.ops ; jmp QWORD [rdx + off::TARGET_ENTRY] ; =>not_found);
+        self.align_jump(5);
+        self.jump_to(self.env.not_found);
+        if running {
+            asm!(self.ops
+                ; =>busy
+                ; mov DWORD [r14 + off::EXIT_PC], r11d
+                ; mov eax, ExitReason::Next as i32
+            );
+            self.jump_exit();
+        }
     }
 
     /// MVN and MVP: a byte from the bank of the second operand at X to that of the first, which
@@ -1944,10 +1976,20 @@ fn may_leave(kind: Kind) -> bool {
     )
 }
 
+/// The routines of [`emit_globals`]: their code, and where in it each starts.
+pub struct Globals {
+    pub code: Vec<u8>,
+    pub enter: usize,
+    pub exit: usize,
+    pub not_found: usize,
+}
+
 /// Emit the entry and exit routines at host address `base`: `enter(ctx, target) -> reason`
 /// loads the guest state from the context and jumps to `target`; the exit routine (reached
-/// with the reason in eax) stores the guest state back and returns the reason.
-pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
+/// with the reason in eax) stores the guest state back and returns the reason. The third is
+/// reached with the key ([`BlockKey::packed`]) in r11d of a block that is not among
+/// [`crate::ctx::Targets`]: it goes on there in the dispatcher, which it tells the key.
+pub fn emit_globals(base: usize) -> Globals {
     let mut ops = Asm::new(base);
     let enter = ops.offset().0;
     asm!(ops
@@ -2016,7 +2058,20 @@ pub fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
     );
     align_jump(&mut ops, base, 1);
     asm!(ops ; ret);
-    (ops.finalize().expect("global routines assemble"), enter, exit)
+    ops.align(16, 0xCC);
+    let not_found = ops.offset().0;
+    asm!(ops
+        ; mov DWORD [r14 + off::WANTED], r11d
+        ; and r11d, 0xFF_FFFF
+        ; mov DWORD [r14 + off::EXIT_PC], r11d
+        ; mov eax, ExitReason::Next as i32
+    );
+    align_jump(&mut ops, base, 5);
+    let at = ops.offset().0;
+    let rel = exit as i64 - (at + 5) as i64;
+    ops.push(0xE9);
+    ops.extend((rel as i32).to_le_bytes());
+    Globals { code: ops.finalize().expect("global routines assemble"), enter, exit, not_found }
 }
 
 /// Emit at host address `base` a routine that compiled code calls for an access that
@@ -2197,10 +2252,11 @@ mod tests {
                 moves: 0x3F00_5000,
             },
             exit: EXIT,
+            not_found: 0x3F00_7000,
         };
         // On the OBC1's board too.
         let (cpu, obc1) = (cpu(None), cpu(Some(0x3F00_3000)));
-        let sa1 = Env { processor: Processor::Sa1 { arithmetic: 0x3F00_6000 }, exit: EXIT };
+        let sa1 = Env { processor: Processor::Sa1 { arithmetic: 0x3F00_6000 }, exit: EXIT, not_found: 0x3F00_7000 };
         for &(pc, m8, x8, ram, code) in programs {
             for memsel in [false, true] {
                 let key = BlockKey { pc, m8, x8, memsel };
@@ -2232,7 +2288,7 @@ mod tests {
         for misalign in 0..32 {
             let base = 0x4000_0000 + misalign;
             let routines =
-                [emit_globals(base).0, emit_call(base, 0x5000_0000, true), emit_pass(base, EXIT, 0x5000_0000)];
+                [emit_globals(base).code, emit_call(base, 0x5000_0000, true), emit_pass(base, EXIT, 0x5000_0000)];
             for (i, code) in routines.iter().enumerate() {
                 let split = split_jumps(base as u64, code, |target| target == EXIT as u64);
                 assert!(split.is_empty(), "routine {i} at +{misalign}: {split:?}");

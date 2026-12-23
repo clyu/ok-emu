@@ -2,6 +2,8 @@
 
 use std::mem::offset_of;
 
+use crate::frontend::BlockKey;
+
 /// Why compiled code returned to the dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -57,6 +59,11 @@ pub struct JitCtx {
     /// ([`oksfc_core::sa1::Sa1Run::head`], [`oksfc_core::sa1::Sa1Run::retry`]).
     pub head: u32,
     pub retry: u32,
+    /// The blocks that compiled code goes on in after an instruction whose jump leads to an
+    /// address that it reads ([`Targets`]), and the key ([`BlockKey::packed`]) that it last did not
+    /// find among them.
+    pub targets: u64,
+    pub wanted: u32,
     /// The SA-1's: the chip (`*mut Sa1Run`) while compiled code runs.
     pub sa1: u64,
     /// The S-CPU's: the bus (`*mut SysBus`) while compiled code runs, the master cycle before
@@ -117,6 +124,74 @@ impl Sa1Page {
 pub const SA1_PAGE_SHIFT: u32 = 5;
 const _: () = assert!(size_of::<Sa1Page>() == 1 << SA1_PAGE_SHIFT);
 
+/// Log2 of the slots of [`Targets`].
+pub const TARGET_BITS: u32 = 10;
+
+/// Blocks by their keys ([`BlockKey::packed`]), one for each slot: where a return, or a jump
+/// through a pointer, finds the code of the block that it leads to. The dispatcher puts there
+/// the block that it runs after such an exit did not find it, or for the SA-1, whose runs find
+/// the block that they start in there too, any that it runs, and takes out those that it drops.
+#[derive(Debug)]
+pub struct Targets(Box<[Target; 1 << TARGET_BITS]>);
+
+/// A slot of [`Targets`]: a block's key, 0 in an empty slot, and its entry.
+#[derive(Debug, Default, Clone, Copy)]
+#[repr(C)]
+pub struct Target {
+    key: u32,
+    entry: u64,
+}
+
+/// Log2 of the size of [`Target`].
+pub const TARGET_SHIFT: u32 = 4;
+const _: () = assert!(size_of::<Target>() == 1 << TARGET_SHIFT);
+
+/// What a key is multiplied by to get its slot, the top bits of the product: consecutive
+/// addresses go to slots far apart.
+pub const TARGET_HASH: u32 = 0x9E37_79B1;
+
+impl Default for Targets {
+    fn default() -> Self {
+        Self(Box::new([Target::default(); 1 << TARGET_BITS]))
+    }
+}
+
+impl Targets {
+    pub fn as_ptr(&self) -> *const Target {
+        self.0.as_ptr()
+    }
+
+    fn slot(&mut self, key: u32) -> &mut Target {
+        &mut self.0[(key.wrapping_mul(TARGET_HASH) >> (32 - TARGET_BITS)) as usize]
+    }
+
+    /// The entry of the block of `key`, if it is there.
+    pub fn get(&mut self, key: BlockKey) -> Option<usize> {
+        let key = key.packed();
+        let slot = *self.slot(key);
+        (slot.key == key).then_some(slot.entry as usize)
+    }
+
+    /// The block of `key` is at `entry`.
+    pub fn put(&mut self, key: BlockKey, entry: usize) {
+        let key = key.packed();
+        *self.slot(key) = Target { key, entry: entry as u64 };
+    }
+
+    /// The block of `key` is dropped.
+    pub fn take(&mut self, key: BlockKey) {
+        let key = key.packed();
+        let slot = self.slot(key);
+        if slot.key == key {
+            *slot = Target::default();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.fill(Target::default());
+    }
+}
+
 /// Field offsets for the code generator.
 pub mod off {
     use super::*;
@@ -137,6 +212,10 @@ pub mod off {
     pub const HEAD: i32 = offset_of!(JitCtx, head) as i32;
     pub const RETRY: i32 = offset_of!(JitCtx, retry) as i32;
     pub const CLEAR: i32 = offset_of!(JitCtx, clear) as i32;
+    pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;
+    pub const WANTED: i32 = offset_of!(JitCtx, wanted) as i32;
+    pub const TARGET_KEY: i32 = offset_of!(Target, key) as i32;
+    pub const TARGET_ENTRY: i32 = offset_of!(Target, entry) as i32;
     pub const PAGE_READ: i32 = offset_of!(Sa1Page, read) as i32;
     pub const PAGE_WRITE: i32 = offset_of!(Sa1Page, write) as i32;
     pub const PAGE_CYCLES: i32 = offset_of!(Sa1Page, cycles) as i32;

@@ -18,7 +18,7 @@ use oksfc_core::sa1::{
 
 use super::emit::{CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
 use super::{EnterFn, KeyMap};
-use crate::ctx::{ExitReason, JitCtx, Sa1Page};
+use crate::ctx::{ExitReason, JitCtx, Sa1Page, Targets};
 use crate::frontend::{BlockKey, CodeByte, decode_sa1_block};
 use crate::{JitError, Sa1Stats};
 
@@ -51,13 +51,19 @@ enum Entry {
 pub struct X64Sa1Jit {
     code: CodeMemory,
     enter: EnterFn,
+    /// The routines of [`emit_globals`].
     exit: usize,
+    not_found: usize,
     /// The routine of [`emit_call`] for the arithmetic unit ([`arithmetic_access`]).
     arithmetic: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
+    /// The blocks that compiled code goes on in after a return or a jump through a pointer, and
+    /// that runs start in, none without [`X64Sa1Jit::linking`]: looking in `blocks` at the start
+    /// of each run, a few hundred times a frame, took games 0.7% of their time.
+    targets: Targets,
     /// The times the code of each block in RAM changed.
     recompiles: KeyMap<u32>,
     ctx: Box<JitCtx>,
@@ -73,22 +79,24 @@ pub struct X64Sa1Jit {
 impl X64Sa1Jit {
     pub fn new(linking: bool) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-sa1-jit-code", CACHE_SIZE)?;
-        let (globals, enter, exit) = emit_globals(code.next_rx());
-        let base = code.append(&globals).ok_or(JitError::Unsupported)?;
+        let globals = emit_globals(code.next_rx());
+        let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base();
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
         // calling convention that `EnterFn` declares.
-        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + enter) };
+        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
         let arithmetic = emit_call(code.next_rx(), arithmetic_access as usize, false);
         let arithmetic = rx + code.append(&arithmetic).ok_or(JitError::Unsupported)?;
         Ok(Self {
             globals_end: code.cursor(),
-            exit: rx + base + exit,
+            exit: rx + base + globals.exit,
+            not_found: rx + base + globals.not_found,
             arithmetic,
             code,
             enter,
             blocks: KeyMap::default(),
             unlinked: KeyMap::default(),
+            targets: Targets::default(),
             recompiles: KeyMap::default(),
             ctx: Box::default(),
             pages: vec![Sa1Page::default(); PAGES].into_boxed_slice(),
@@ -112,6 +120,7 @@ impl X64Sa1Jit {
     pub fn flush(&mut self) {
         self.blocks.clear();
         self.unlinked.clear();
+        self.targets.clear();
         self.recompiles.clear();
         self.code.truncate(self.globals_end);
         self.stats.flushes += 1;
@@ -193,7 +202,11 @@ impl X64Sa1Jit {
         if self.code.remaining() < 64 * 1024 {
             self.flush();
         }
-        let env = Env { processor: Processor::Sa1 { arithmetic: self.arithmetic }, exit: self.exit };
+        let env = Env {
+            processor: Processor::Sa1 { arithmetic: self.arithmetic },
+            exit: self.exit,
+            not_found: self.not_found,
+        };
         self.emitted = emit_block(&block, self.code.next_rx(), &env);
         debug_assert!(self.emitted.sites.is_empty(), "the SA-1's accesses have no sites");
         let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(None) };
@@ -246,6 +259,7 @@ impl X64Sa1Jit {
     /// again, and wait for the block compiled next for `key`.
     fn modified(&mut self, key: BlockKey) {
         self.stats.self_modified += 1;
+        self.targets.take(key);
         if let Some(Entry::Compiled { incoming, .. }) = self.blocks.remove(&key) {
             for &rel32 in &incoming {
                 // The jump's own next instruction: the exit to the engine.
@@ -271,11 +285,21 @@ impl Sa1Engine for X64Sa1Jit {
         (ctx.mdr, ctx.clock) = (sa1.mdr().into(), sa1.clock());
         (ctx.deadline, ctx.head, ctx.retry) = (deadline, sa1.head(), sa1.retry().into());
         ctx.fastmem = self.pages.as_ptr() as u64;
+        ctx.targets = self.targets.as_ptr() as u64;
         let (mut pc, mut p) = (c.pc24(), c.p);
         let key_of = |pc, p| BlockKey { pc, m8: p & flags::M != 0, x8: p & flags::X != 0, memsel: false };
         let stop = loop {
             let key = key_of(pc, p);
-            let Some(entry) = self.block(sa1, key) else { break Sa1Stop::Next };
+            let entry = match self.targets.get(key) {
+                Some(entry) => entry,
+                None => {
+                    let Some(entry) = self.block(sa1, key) else { break Sa1Stop::Next };
+                    if self.linking {
+                        self.targets.put(key, entry);
+                    }
+                    entry
+                }
+            };
             self.ctx.sa1 = (&raw mut *sa1) as u64;
             // SAFETY: `entry` is a block of this cache, compiled against the pages that the
             // context points at, which `refresh` has made those of the memories now; generated
@@ -652,6 +676,35 @@ mod tests {
         for pc in [0x8000, 0x8003, 0x8020] {
             assert!(matches!(at(pc), Some(Entry::Compiled { .. })), "${pc:04X}: {:?}", at(pc));
         }
+    }
+
+    /// Returns to code in RAM go on in it without the engine, also after all the code was dropped,
+    /// and as it is now, compiled anew only where it changed.
+    #[test]
+    fn returns_go_on_in_the_code_as_it_is_now() {
+        // INC $3010 / BNE to PEA / INC $3401 / PEA $33FF / RTS / PEA $340F / RTS, and in I-RAM
+        // LDA #0 / JMP to the second PEA and LDA #0 / JMP $8000
+        let main = [0xEE, 0x10, 0x30, 0xD0, 0x03, 0xEE, 0x01, 0x34, 0xF4, 0xFF, 0x33, 0x60, 0xF4, 0x0F, 0x34, 0x60];
+        let routines = [(0x400, [0xA9, 0x00, 0x4C, 0x0C, 0x80]), (0x410, [0xA9, 0x00, 0x4C, 0x00, 0x80])];
+        let mut rom = vec![0; 0x10_0000];
+        rom[..main.len()].copy_from_slice(&main);
+        let mut sa1 = Sa1::new(rom.len(), 262);
+        sa1.r.held = false;
+        restart(&mut sa1, &mut Rng(1));
+        sa1.cpu.p = 0x34;
+        sa1.iram[0x10] = 0;
+        for (at, code) in routines {
+            sa1.iram[at..][..5].copy_from_slice(&code);
+        }
+        let mut engine = X64Sa1Jit::new(true).unwrap();
+        for half in [100_000, 200_000] {
+            sa1.run_compiled(half, &rom, &mut [0; 0x4000], &mut engine);
+            engine.flush();
+        }
+        let (changes, s) = (sa1.iram[0x401].into(), engine.stats());
+        assert!((3..16).contains(&changes) && s.self_modified == changes, "{changes} changes, {s:?}");
+        // Its polling loops' finder has a run stop at one of 16 jumps back, and what it looks into.
+        assert!(s.runs < 200_000 / 80 / 4, "compiled code ran {} times", s.runs);
     }
 
     /// Code that a block goes through with a REP before it is entered with 8-bit A too.

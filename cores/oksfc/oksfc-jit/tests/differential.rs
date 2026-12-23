@@ -721,6 +721,70 @@ fn block_moves_run_compiled() {
     assert_runs_compiled(&moves_program());
 }
 
+/// Compiled code goes on after a return or a jump through a pointer without the dispatcher, in the
+/// widths that A, X and Y have then, and after all the code was dropped, in the code compiled
+/// since.
+#[test]
+fn returns_go_on_in_compiled_code() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xC2, 0x30, 0xA2, 0xFF, 0x1F, 0x9A, // SEI / CLC / XCE / REP #$30 / S = $1FFF
+        0xE2, 0x20, 0x20, 0x28, 0x80, // $8009: SEP #$20 / JSR $8028
+        0x22, 0x2B, 0x80, 0x00, // JSL $00802B
+        0xC2, 0x20, 0x20, 0x28, 0x80, 0x20, 0x28, 0x80, // REP #$20 / JSR $8028 / JSR $8028
+        0xA2, 0x02, 0x00, 0xFC, 0x2E, 0x80, // LDX #2 / JSR ($802E,X)
+        0xF4, 0x23, 0x80, 0x60, // PEA $8023 / RTS
+        0xEA, 0x7C, 0x30, 0x80, // $8024: NOP / JMP ($8030,X)
+        0xE6, 0x10, 0x60, // $8028: INC $10 / RTS
+        0xE6, 0x12, 0x6B, // $802B: INC $12 / RTL
+        0x00, 0x00, 0x28, 0x80, 0x09, 0x80, // $802E
+    ];
+    let new = || Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
+    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+    let frames = 6;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+        if frame % 2 == 0 {
+            jit.flush();
+        }
+    }
+    let s = jit.stats();
+    assert!(s.dispatches < 40 * frames, "compiled code was entered {} times in {frames} frames", s.dispatches);
+}
+
+/// Code in WRAM that a return leads to, changed now and then, is compiled anew each time, not
+/// at each return.
+#[test]
+fn returns_go_on_in_the_code_as_it_is_now() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0x9C, 0x01, 0x02, 0xA9, 0xA9, 0x8D, 0x00, 0x02, // LDA #0 / JMP $801C to $0200
+        0xA9, 0x4C, 0x8D, 0x02, 0x02, 0xA9, 0x1C, 0x8D, 0x03, 0x02, 0xA9, 0x80, 0x8D, 0x04, 0x02,
+        0x85, 0x12, 0xE6, 0x10, 0xD0, 0x03, // $801C: STA $12 / INC $10 / BNE to PEA
+        0xEE, 0x01, 0x02, // INC $0201
+        0xF4, 0xFF, 0x01, 0x60, // PEA $01FF / RTS
+    ];
+    let new = || Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
+    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+    interp.run_frame();
+    jit.run_frame(&mut jitted);
+    assert!(interp.save_state() == jitted.save_state(), "the consoles differ");
+    let changes = jitted.bus.peek(0x7E_0201).into();
+    assert!((3..16).contains(&changes), "the code changed {changes} times");
+    assert_eq!(jit.stats().self_modified, changes);
+}
+
 /// Compiled code goes on after a PLP, in the widths it pulls, whichever they are.
 #[test]
 fn routines_that_keep_the_flags_run_compiled() {
@@ -844,7 +908,9 @@ fn registers_program(seed: u64) -> Cartridge {
                 x8 = if v & 0x10 != 0 { set } else { x8 };
             }
             // Time without an access: NOP, XBA, INC A, CLC.
-            3..=6 => code.extend((0..1 + rng.below(6)).map(|_| rng.pick(&[0xEAu8, 0xEB, 0x1A, 0x18]))),
+            3..=5 => code.extend((0..1 + rng.below(6)).map(|_| rng.pick(&[0xEAu8, 0xEB, 0x1A, 0x18]))),
+            // A return to what follows it: PER / RTS.
+            6 => code.extend_from_slice(&[0x62, 0x00, 0x00, 0x60]),
             7 => code.extend(poke(0x420C, rng.byte() & rng.pick(&[0x00, 0xF0]))),
             8 => code.extend(poke(0x4200, rng.byte() & 0xB1)),
             9 => {
@@ -1170,7 +1236,16 @@ fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
                 let op = rng.pick(&[0xD0u8, 0xF0, 0x80, 0x90, 0xB0]);
                 body.extend([op, 0x01, 0xEA]);
             }
-            94..=95 => body.extend([0x20, 0x00, 0x90]),
+            94 => body.extend([0x20, 0x00, 0x90]),
+            95 => {
+                // PER to what follows the RTS / STA $4203 or $4206 / RTS / some cycles / LDA of the
+                // product or the quotient, kept.
+                let (start, result) = rng.pick(&[(0x03u8, 0x16u8), (0x06, 0x14)]);
+                body.extend([0x62, 0x03, 0x00, 0x8D, start, 0x42, 0x60]);
+                body.extend(vec![0xEA; rng.below(6) as usize]);
+                body.extend([0xAD, result, 0x42, 0x8D, store as u8, (store >> 8) as u8]);
+                store += 2;
+            }
             96..=97 => {
                 // A division, then before its end an indexed read that crosses a page with
                 // 8-bit index registers, or a change of D before a read of the direct page;
@@ -2610,8 +2685,15 @@ fn spc7110_program() -> Cartridge {
         0xA9, 0x01, 0x8D, 0x31, 0x48, // LDA #$01 / STA $4831
         0x22, 0x00, 0x10, 0xD0, // JSL $D01000
         0x8F, 0x11, 0x00, 0x7E, // STA $7E0011
+        // And with a jump through a pointer, PHK / PEA to the STA / JML [$0020]:
+        0x9C, 0x20, 0x00, 0xA9, 0x10, 0x85, 0x21, 0xA9, 0xD0, 0x85, 0x22, // $D01000 to $20
+        0x4B, 0xF4, 0x3E, 0x80, 0xDC, 0x20, 0x00, // $8038
+        0x8F, 0x16, 0x00, 0x7E, // $803F: STA $7E0016
+        0xA9, 0x00, 0x8D, 0x31, 0x48, // LDA #$00 / STA $4831
+        0x4B, 0xF4, 0x4E, 0x80, 0xDC, 0x20, 0x00, // $8048
+        0x8F, 0x15, 0x00, 0x7E, // $804F: STA $7E0015
         0xE6, 0x14, // INC $14
-        0x80, 0xDA, // BRA loop
+        0x80, 0xB4, // BRA loop
     ];
     rom[0x8000..0x8000 + code.len()].copy_from_slice(code);
     rom[0x10_1000..0x10_1003].copy_from_slice(&[0xA9, 0x11, 0x6B]); // LDA #$11 / RTL
@@ -2645,6 +2727,7 @@ fn code_in_a_window_of_the_spc7110_follows_its_bank() {
     assert_eq!(jitted.bus.peek(0x7E_0010), 0x11, "the routine of the first MiB");
     assert_eq!(jitted.bus.peek(0x7E_0011), 0x22, "the routine of the second MiB");
     assert_eq!(jitted.bus.peek(0x7E_0012), 0x11, "data read through the window");
+    assert_eq!([0x7E_0015, 0x7E_0016].map(|a| jitted.bus.peek(a)), [0x11, 0x22], "as a pointer leads there");
     assert!(jitted.bus.map_generation > 100, "the bank changed {} times", jitted.bus.map_generation);
     // Block by block.
     let mut jit = Jit::new(JitConfig { linking: false }).unwrap();

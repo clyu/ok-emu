@@ -66,6 +66,13 @@ pub struct BlockKey {
     pub memsel: bool,
 }
 
+impl BlockKey {
+    /// The key in a word, never 0.
+    pub fn packed(self) -> u32 {
+        self.pc | u32::from(self.m8) << 24 | u32::from(self.x8) << 25 | u32::from(self.memsel) << 26 | 1 << 31
+    }
+}
+
 impl std::hash::Hash for BlockKey {
     /// As one word, which the code cache's hasher mixes in one step: written field by field,
     /// it would take four.

@@ -19,7 +19,7 @@ use oksfc_core::cart::MapMode;
 use oksfc_core::cpu::{self, Cpu, flags};
 use oksfc_core::obc1;
 
-use crate::ctx::{ExitReason, JitCtx};
+use crate::ctx::{ExitReason, JitCtx, Targets};
 use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use cx4::X64Cx4Jit as Cx4Jit;
@@ -120,7 +120,7 @@ impl Entry {
 /// Slots of [`X64Jit::recent`]: 128 KiB of them.
 const RECENT: usize = 4096;
 
-/// A slot of [`X64Jit::recent`]: a block's key ([`recent_key`], 0 in an empty slot), the tag
+/// A slot of [`X64Jit::recent`]: a block's key ([`BlockKey::packed`], 0 in an empty slot), the tag
 /// of the page of its code when the dispatcher found what to do there, and that.
 #[derive(Debug, Clone, Copy)]
 struct Recent {
@@ -150,12 +150,7 @@ enum Found {
     PollInRam(PollLoop, u64),
 }
 
-/// `key` in a word, with a bit that no slot of [`X64Jit::recent`] has empty.
-fn recent_key(key: BlockKey) -> u32 {
-    key.pc | u32::from(key.m8) << 24 | u32::from(key.x8) << 25 | u32::from(key.memsel) << 26 | 1 << 31
-}
-
-/// The slot of a key from [`recent_key`] in [`X64Jit::recent`].
+/// The slot of a key from [`BlockKey::packed`] in [`X64Jit::recent`].
 fn recent_slot(key: u32) -> usize {
     (u64::from(key).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - RECENT.trailing_zeros())) as usize
 }
@@ -198,7 +193,7 @@ fn remember(recent: &mut [Recent; RECENT], arena: &Arena, key: BlockKey, entry: 
         }
         _ => return,
     };
-    let key = recent_key(key);
+    let key = key.packed();
     recent[recent_slot(key)] = Recent { key, tag, found };
 }
 
@@ -224,7 +219,9 @@ pub struct X64Jit {
     code: CodeMemory,
     faults: Box<FaultTable>,
     enter: EnterFn,
+    /// The routines of [`emit_globals`].
     exit: usize,
+    not_found: usize,
     /// The routines of [`emit_pass`] and of [`emit_call`] for the multiplier and divider
     /// ([`alu_access`]), for the OBC1 ([`obc1_access`]) and for the rest of what is not memory
     /// ([`io_access`]).
@@ -242,6 +239,9 @@ pub struct X64Jit {
     recent: Box<[Recent; RECENT]>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
+    /// The blocks that compiled code goes on in after a return or a jump through a pointer, none
+    /// without [`X64Jit::linking`].
+    targets: Targets,
     /// The instructions inside compiled blocks of code in ROM, by their keys: what the
     /// dispatcher finds at one is the rest of its block's code ([`X64Jit::compile`]).
     within: KeyMap<Within>,
@@ -278,13 +278,13 @@ pub struct X64Jit {
 impl X64Jit {
     pub fn new(config: JitConfig) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-jit-code", CACHE_SIZE)?;
-        let (globals, enter, exit) = emit_globals(code.next_rx());
-        let base = code.append(&globals).ok_or(JitError::Unsupported)?;
+        let globals = emit_globals(code.next_rx());
+        let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base();
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
         // calling convention that `EnterFn` declares.
-        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + enter) };
-        let exit = rx + base + exit;
+        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
+        let (exit, not_found) = (rx + base + globals.exit, rx + base + globals.not_found);
         let pass = emit_pass(code.next_rx(), exit, pass_events as usize);
         let pass = rx + code.append(&pass).ok_or(JitError::Unsupported)?;
         let alu = emit_call(code.next_rx(), alu_access as usize, false);
@@ -304,6 +304,7 @@ impl X64Jit {
             _registration: registration,
             globals_end: code.cursor(),
             exit,
+            not_found,
             pass,
             alu,
             obc1,
@@ -315,6 +316,7 @@ impl X64Jit {
             blocks: KeyMap::default(),
             recent: Box::new([Recent::default(); RECENT]),
             unlinked: KeyMap::default(),
+            targets: Targets::default(),
             within: KeyMap::default(),
             recompiles: KeyMap::default(),
             ctx: Box::default(),
@@ -353,6 +355,7 @@ impl X64Jit {
         self.blocks.clear();
         self.recent.fill(Recent::default());
         self.unlinked.clear();
+        self.targets.clear();
         self.within.clear();
         self.recompiles.clear();
         self.hblank_declined.clear();
@@ -408,7 +411,7 @@ impl X64Jit {
     /// What to do at `key`, as [`X64Jit::recent`] has it, or else [`X64Jit::block`].
     #[inline]
     fn dispatch(&mut self, snes: &Snes, key: BlockKey) -> Dispatch {
-        let (packed, arena) = (recent_key(key), &snes.bus.arena);
+        let (packed, arena) = (key.packed(), &snes.bus.arena);
         let r = self.recent[recent_slot(packed)];
         if r.key == packed && r.tag == arena.tag(first_page(key)) {
             match r.found {
@@ -493,7 +496,8 @@ impl X64Jit {
         if self.hblank_found.as_ref().is_some_and(|(k, _)| *k == key) {
             self.hblank_found = None;
         }
-        let packed = recent_key(key);
+        self.targets.take(key);
+        let packed = key.packed();
         let slot = &mut self.recent[recent_slot(packed)];
         if slot.key == packed {
             *slot = Recent::default();
@@ -584,7 +588,7 @@ impl X64Jit {
         let obc1 = (bus.board.map == MapMode::Obc1).then_some(self.obc1);
         let (pass, alu, io, moves) = (self.pass, self.alu, self.io, self.moves);
         let processor = Processor::Cpu { attrs, speeds, pass, alu, obc1, io, moves };
-        let env = Env { processor, exit: self.exit };
+        let env = Env { processor, exit: self.exit, not_found: self.not_found };
         if self.code.remaining() < 64 * 1024 {
             self.flush();
         }
@@ -692,6 +696,9 @@ impl X64Jit {
                     Dispatch::Interpret => None,
                 };
                 if let Some(entry) = entry {
+                    if key.packed() == self.ctx.wanted && self.linking {
+                        self.targets.put(key, entry);
+                    }
                     let reason = self.run(snes, entry);
                     after(snes, Some((key, reason)))?;
                     match reason {
@@ -871,6 +878,7 @@ impl X64Jit {
         ctx.clock = b.clock;
         ctx.deadline = b.next_event();
         ctx.fastmem = b.arena.base() as u64;
+        ctx.targets = self.targets.as_ptr() as u64;
         // As the bus last found it, if nothing it depends on has changed since.
         ctx.clear = b.known_pass_until();
         (ctx.synced, ctx.stop) = (b.clock, 0);
