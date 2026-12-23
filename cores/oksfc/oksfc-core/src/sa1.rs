@@ -63,13 +63,13 @@
 //!
 //! With the JIT, an engine runs the SA-1's code compiled where it can ([`Sa1Engine`]), as it
 //! catches up and as it runs ahead: whole instructions in native mode that reach nothing but
-//! ROM, I-RAM, BW-RAM and the registers of the arithmetic unit, with no interrupt to take, each
-//! ending before the timer's next match and the end of the run; the interpreter runs the
-//! others. Of the jumps back, after
-//! which the interpreter looks for polling loops ([`Poll::looped`]), it leaves those that
-//! would have it look into one to the interpreter, and counts the others as the interpreter
-//! does: the SA-1 goes past the same loops' iterations, stops before them running ahead, and
-//! catches up when it does without compiled code.
+//! ROM, I-RAM, BW-RAM and the registers of the arithmetic unit, with no interrupt to take, up
+//! to the one that reaches the end of the run; the interpreter runs the others, and those in
+//! which the timer's next match may come. Of the jumps back, after which the interpreter looks
+//! for polling loops ([`Poll::looped`]), it leaves those that would have it look into one to the
+//! interpreter, and counts the others as the interpreter does: the SA-1 goes past the same
+//! loops' iterations, stops before them running ahead, and catches up when it does without
+//! compiled code.
 //!
 //! What is not emulated: the write protection of BW-RAM and I-RAM (SBWE, CBWE, BWPA, SIWP and
 //! CIWP are kept but protect nothing), and DMA's sharing of the bus with the SA-1, which
@@ -98,6 +98,9 @@ pub const IRAM_SIZE: usize = 0x800;
 pub const CYCLE: u64 = 2;
 /// Master cycles of an access to BW-RAM.
 pub const BWRAM_CYCLE: u64 = 4;
+/// The most master cycles that an instruction of the SA-1 takes in compiled code: a shift of 16
+/// bits at an absolute address indexed by X, of BW-RAM and in it.
+pub const INSN_CYCLES: u64 = 3 * BWRAM_CYCLE + CYCLE + 2 * BWRAM_CYCLE + CYCLE + 2 * BWRAM_CYCLE;
 /// Master cycles between the events of the bus at which the SA-1 catches up with the S-CPU: a
 /// quarter of a line. They come at its multiples, not a period after the end of the S-CPU's
 /// cycle that met the last one: where one comes does not depend on where the S-CPU met those
@@ -677,8 +680,8 @@ impl Sa1 {
         }
         poll.on_cycle = parked.is_some();
         // The clock from which compiled code may run again: past the instruction after the
-        // last it ran, which it left to the interpreter, or the instructions up to where it
-        // stopped short of the timer's match or the target.
+        // last it ran, which it left to the interpreter, or the timer's match, which it stopped
+        // short of.
         let mut compiled_from = 0;
         while chip.r.clock < target {
             if chip.r.held || chip.r.waiting {
@@ -703,13 +706,18 @@ impl Sa1 {
                 && let Some(e) = engine.as_deref_mut()
                 && compiled_may_run(cpu, chip.r)
             {
-                let deadline = target.min(chip.r.timer_next);
+                let deadline = target.min(chip.r.timer_next.saturating_sub(INSN_CYCLES));
                 let head = poll.mark.as_ref().map_or(NO_HEAD, |l| l.steps[0].cpu.pc24());
                 let retry = &mut poll.retry;
                 let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id: map_id.0, head, retry };
                 compiled_from = match e.run(&mut run, deadline) {
                     Sa1Stop::Next => chip.r.clock + 1,
-                    Sa1Stop::Deadline => deadline,
+                    Sa1Stop::Deadline => {
+                        // Short of the match, or the engine would run again from here for ever.
+                        let (clock, timer) = (chip.r.clock, chip.r.timer_next);
+                        debug_assert!((deadline..timer).contains(&clock), "{clock} not in {deadline}..{timer}");
+                        timer
+                    }
                 };
                 continue;
             }
@@ -860,10 +868,11 @@ impl Sa1 {
 /// byte on the bus and memory as the interpreter would.
 pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
     /// Run instructions of `sa1` from where its processor is, in native mode with no interrupt
-    /// to take, each that ends before master cycle `deadline` (the end of the run, or the
-    /// timer's next match) and reaches nothing but memory ([`Sa1Run::page`]) and the arithmetic
-    /// unit ([`Sa1Run::arithmetic_read`], [`Sa1Run::arithmetic_write`]): where it stops, the
-    /// interpreter runs the next instruction, or the instructions up to `deadline`.
+    /// to take, each that starts before master cycle `deadline` (the end of the run, or
+    /// [`INSN_CYCLES`] before the timer's next match) and reaches nothing but memory
+    /// ([`Sa1Run::page`]) and the arithmetic unit ([`Sa1Run::arithmetic_read`],
+    /// [`Sa1Run::arithmetic_write`]): where it stops before `deadline`, the interpreter runs the
+    /// next instruction.
     ///
     /// After an instruction whose next is at an address no later than its own (a jump back),
     /// the interpreter looks for a polling loop: it stops before one that goes to the head of
@@ -881,7 +890,7 @@ pub const NO_HEAD: u32 = u32::MAX;
 pub enum Sa1Stop {
     /// Before an instruction that its compiled code does not run.
     Next,
-    /// Before an instruction that might not end before the deadline.
+    /// At the deadline or past it.
     Deadline,
 }
 

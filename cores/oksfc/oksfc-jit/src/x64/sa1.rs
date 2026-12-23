@@ -420,8 +420,9 @@ mod tests {
 
     /// `len` bytes of code for `pc` made of `ops`, with operands that reach the SA-1's parts,
     /// branches mostly forward, calls of the routines at `calls` (bank $00), jumps to `pc`,
-    /// accesses of the arithmetic unit, writes of BMAP now and then, jumps through pointers in
-    /// I-RAM to what follows or back to `pc`; and `end` (a jump back or a return).
+    /// accesses of the arithmetic unit, writes of BMAP and of the timer's registers now and then,
+    /// jumps through pointers in I-RAM to what follows or back to `pc`; and `end` (a jump back or
+    /// a return).
     fn program(rng: &mut Rng, ops: &[u8], pc: u32, len: usize, calls: &[u32], end: &[u8]) -> Vec<u8> {
         let (mut m8, mut x8) = (rng.below(2) == 0, rng.below(2) == 0);
         let mut code = Vec::new();
@@ -431,6 +432,13 @@ mod tests {
                 // LDA #bmap; STA $2225, with A of 8 bits.
                 let bmap = [0x00, 0x01, 0x02, 0x80, 0x81][rng.below(5) as usize];
                 code.extend([0xE2, 0x20, 0xA9, bmap, 0x8D, 0x25, 0x22]);
+                m8 = true;
+                continue;
+            }
+            if rng.below(60) == 0 {
+                // LDA #$01 / STA $2210 / LDA #h / STA $2212, with A of 8 bits: it matches on every
+                // line.
+                code.extend([0xE2, 0x20, 0xA9, 0x01, 0x8D, 0x10, 0x22, 0xA9, rng.byte(), 0x8D, 0x12, 0x22]);
                 m8 = true;
                 continue;
             }
@@ -579,6 +587,26 @@ mod tests {
         }
         let s = engine.stats();
         assert!(s.runs > 100, "compiled code ran {} times", s.runs);
+    }
+
+    /// The timer's IRQs come between the longest instructions, which compiled code runs up to
+    /// them, wherever in these they are due.
+    #[test]
+    fn the_timer_matches_as_the_longest_instructions_run() {
+        // LDA #$01 / STA $2210 / LDA #$40 / STA $220A / REP #$30 / LDA #$0020 / LDX #$8100 /
+        // LDY #$6000 / MVN $00,$00 / LDX #$0000 / CLI / JMP $6000
+        let start = [
+            0xA9, 0x01, 0x8D, 0x10, 0x22, 0xA9, 0x40, 0x8D, 0x0A, 0x22, 0xC2, 0x30, 0xA9, 0x20, 0x00, 0xA2, 0x00, 0x81,
+            0xA0, 0x00, 0x60, 0x54, 0x00, 0x00, 0xA2, 0x00, 0x00, 0x58, 0x4C, 0x00, 0x60,
+        ];
+        // In BW-RAM: six LSR $6800,X / INC $6900 / LDA $6900 / AND #$00FF / STA $2212 / NOP / BRA to
+        // the first; the NOP has the next six start 2 master cycles off from these, by the timer's
+        // dots of 4
+        let rest = [0xEE, 0x00, 0x69, 0xAD, 0x00, 0x69, 0x29, 0xFF, 0x00, 0x8D, 0x12, 0x22, 0xEA, 0x80, 0xDF];
+        let main = [&[0x5E, 0x00, 0x68].repeat(6)[..], &rest].concat();
+        // SEP #$20 / PHA / LDA #$40 / STA $220B / PLA / RTI
+        let irq = [0xE2, 0x20, 0x48, 0xA9, 0x40, 0x8D, 0x0B, 0x22, 0x68, 0x40];
+        assert_runs_alike(&[(0x8000, &start), (0x8100, &main), (0x9000, &irq)], |_, sa1| sa1.r.civ = 0x9000);
     }
 
     /// Running ahead, an instruction that goes to the head of the polling loop as an iteration of

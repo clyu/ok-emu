@@ -889,17 +889,24 @@ impl Em<'_> {
         } else {
             self.arithmetic = arithmetic_access(insn).is_some();
         }
-        // Leave the instruction to the interpreter if it might not end before the next event:
-        // if the clock after the most master cycles it may take is not below it, unless the
-        // S-CPU's may run through the events ([`emit_pass`]). That most is known once the
-        // instruction's code is emitted, which then patches it in: the lea is
-        // `lea rax, [r13 + disp32]`.
         let (budget, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
         let widths = u32::from(self.m8) | u32::from(self.x8) << 1;
         self.cold.push(Cold::Budget { label: budget, back, pc: insn.pc, widths, alu: self.insn_alu });
-        self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
-        let most_at = AssemblyOffset(self.ops.offset().0 - 4);
-        self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + off::DEADLINE]), |ops| asm!(ops ; jae =>budget));
+        let jae = |ops: &mut Asm| asm!(ops ; jae =>budget);
+        let most_at = if self.sa1() {
+            // The SA-1's run ends with the first instruction to reach the deadline.
+            self.fused(|ops| asm!(ops ; cmp r13, QWORD [r14 + off::DEADLINE]), jae);
+            None
+        } else {
+            // Leave the instruction to the interpreter if it might not end before the next event:
+            // if the clock after the most master cycles it may take is not below it, unless it may
+            // run through the events ([`emit_pass`]). That most is known once the instruction's
+            // code is emitted, which then patches it in: the lea is `lea rax, [r13 + disp32]`.
+            self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
+            let most_at = AssemblyOffset(self.ops.offset().0 - 4);
+            self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + off::DEADLINE]), jae);
+            Some(most_at)
+        };
         asm!(self.ops ; =>back);
         // While the multiplier or divider may run, an instruction of cycles not known before
         // it runs is the interpreter's, unless they are free: then they are until a write
@@ -1060,9 +1067,13 @@ impl Em<'_> {
             self.end_insn();
         }
         debug_assert_eq!(self.statics, 0, "the static cycles are all added to the clock");
-        let mut lea = self.ops.alter();
-        lea.goto(most_at);
-        lea.extend(self.most.to_le_bytes());
+        if let Some(at) = most_at {
+            let mut lea = self.ops.alter();
+            lea.goto(at);
+            lea.extend(self.most.to_le_bytes());
+        } else {
+            debug_assert!(u64::from(self.most) <= sa1::INSN_CYCLES, "{insn:?}: {} master cycles", self.most);
+        }
     }
 
     /// The instruction's static cycles and its last byte on the bus, once it has run.

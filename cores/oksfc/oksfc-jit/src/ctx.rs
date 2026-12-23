@@ -16,7 +16,8 @@ pub enum ExitReason {
     Interpret = 1,
     /// The instruction at `exit_pc` might not end before the next event, which it may not run
     /// through ([`oksfc_core::bus::SysBus::pass_events`]), or comes after one that leaves
-    /// something to be done before it ([`JitCtx::stop`]): the interpreter runs it.
+    /// something to be done before it ([`JitCtx::stop`]): the interpreter runs it. Or it is the
+    /// SA-1's, which has run as far as it was to.
     Budget = 2,
     /// The block's code in RAM is no longer what it was compiled from: nothing of it ran, and
     /// it goes on at `exit_pc`, its start, in a block compiled anew.
@@ -47,9 +48,9 @@ pub struct JitCtx {
     pub fastmem: u64,
     /// The clock as the instruction being run started, for an exit that leaves it undone.
     pub insn_clock: u64,
-    /// The next event: compiled code runs an instruction that may reach this master cycle only
-    /// if the S-CPU's may run through the events ([`oksfc_core::bus::SysBus::pass_events`]),
-    /// and the SA-1's never.
+    /// The next event: the S-CPU's compiled code runs an instruction that may reach this master
+    /// cycle only if it may run through the events ([`oksfc_core::bus::SysBus::pass_events`]).
+    /// The SA-1's runs those that start before it ([`oksfc_core::sa1::Sa1Engine::run`]).
     pub deadline: u64,
     /// The 24-bit address to go on at.
     pub exit_pc: u32,
