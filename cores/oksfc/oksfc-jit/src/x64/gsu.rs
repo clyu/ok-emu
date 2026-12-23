@@ -289,6 +289,8 @@ pub struct X64GsuJit {
     sizes: (usize, usize),
     masks: Option<Masks>,
     stats: GsuStats,
+    /// The last block compiled, whose buffers the next is compiled in.
+    emitted: Emitted,
 }
 
 impl X64GsuJit {
@@ -331,6 +333,7 @@ impl X64GsuJit {
             sizes: (0, 0),
             masks: None,
             stats: GsuStats::default(),
+            emitted: Emitted::default(),
         })
     }
 
@@ -385,13 +388,14 @@ impl X64GsuJit {
         };
         let guess = |n: u8| gsu.r[usize::from(n)];
         let code = |addr: u16| gsu.rom_code_byte(addr, rom);
-        let emitted = emit_block(&block, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
+        let mut emitted = std::mem::take(&mut self.emitted);
+        emit_block(&mut emitted, &block, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
         let offset = self.code.append(&emitted.code)?;
         let entry = self.code.rx_base() + offset;
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
         self.blocks.insert(key, Entry::Compiled(entry));
-        for link in emitted.links {
+        for link in &emitted.links {
             let rel32 = offset + link.rel32;
             match self.blocks.get(&link.target) {
                 Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
@@ -402,7 +406,7 @@ impl X64GsuJit {
         for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
             self.link(rel32, key);
         }
-        for (k, at) in emitted.entries {
+        for &(k, at) in &emitted.entries {
             if let std::collections::hash_map::Entry::Vacant(v) = self.blocks.entry(k) {
                 v.insert(Entry::Resume(self.code.rx_base() + offset + at));
                 for rel32 in self.unlinked.remove(&k).unwrap_or_default() {
@@ -410,6 +414,7 @@ impl X64GsuJit {
                 }
             }
         }
+        self.emitted = emitted;
         Some(entry)
     }
 
@@ -572,13 +577,54 @@ impl Masks {
     }
 }
 
-/// A compiled block: its code, and its exits that can jump to the block they go on in.
+/// A compiled block, and the buffers that [`emit_block`] assembles it in: the dispatcher keeps
+/// them from one block to the next, as with buffers of their own, blocks spent a good part of
+/// their compilation growing them.
+#[derive(Debug)]
 struct Emitted {
     code: Vec<u8>,
+    /// The block's exits that can jump to the block they go on in.
     links: Vec<Link>,
     /// Entries into the block before its instructions after the first, by their keys, at
     /// these offsets ([`Em::resume`]).
     entries: Vec<(GsuKey, usize)>,
+    /// Assembler for address 0, whatever the block's: it encodes only the jumps inside the
+    /// block, and the emitter itself those that leave it.
+    ops: Asm,
+    later: Later,
+}
+
+impl Default for Emitted {
+    fn default() -> Self {
+        Self { code: Vec::new(), links: Vec::new(), entries: Vec::new(), ops: Asm::new(0), later: Later::default() }
+    }
+}
+
+/// What a block's instructions leave to emit after them; empty between two blocks.
+#[derive(Debug, Default)]
+struct Later {
+    exits: Vec<(DynamicLabel, At, Reason)>,
+    /// Paths that set [`GsuCtx::replace`] and go to an exit.
+    replaces: Vec<(DynamicLabel, DynamicLabel)>,
+    /// Paths of entries of the cache whose window does not hold the block's last byte, with
+    /// ecx the offset in it of the entry's first, and the most that has the window hold the
+    /// entry's stretch ([`Em::check_window`]).
+    windows: Vec<(DynamicLabel, i32, DynamicLabel)>,
+    taken: Vec<Taken>,
+    stretch_reads: Vec<StretchRead>,
+    resumes: Vec<Resume>,
+}
+
+impl Later {
+    fn clear(&mut self) {
+        let Self { exits, replaces, windows, taken, stretch_reads, resumes } = self;
+        exits.clear();
+        replaces.clear();
+        windows.clear();
+        taken.clear();
+        stretch_reads.clear();
+        resumes.clear();
+    }
 }
 
 /// A point between two instructions of a block where a run may start again, as one stopped
@@ -608,6 +654,7 @@ struct StretchRead {
 
 /// An exit to a known address: the offset of the rel32 of its `jmp`, which goes on to the exit
 /// until the block it leads to is compiled.
+#[derive(Debug)]
 struct Link {
     rel32: usize,
     target: GsuKey,
@@ -705,28 +752,20 @@ struct Em<'a> {
     /// The block's first byte, from the cache, was read again from ROM ([`Mode::refill`]),
     /// which the first instruction's step pays.
     refill: bool,
-    exits: Vec<(DynamicLabel, At, Reason)>,
-    /// Paths that set [`GsuCtx::replace`] and go to an exit.
-    replaces: Vec<(DynamicLabel, DynamicLabel)>,
-    /// Paths of entries of the cache whose window does not hold the block's last byte, with
-    /// ecx the offset in it of the entry's first, and the most that has the window hold the
-    /// entry's stretch ([`Em::check_window`]).
-    windows: Vec<(DynamicLabel, i32, DynamicLabel)>,
-    taken: Vec<Taken>,
-    stretch_reads: Vec<StretchRead>,
+    later: Later,
     links: Vec<Link>,
-    resumes: Vec<Resume>,
     /// The ROM buffer is to read as the next instruction starts.
     due: Due,
     /// The instruction before read RAM: it set `chained`, which the next byte's cycle clears.
     chained: bool,
 }
 
-/// Compile `block` for the host address `base`; `guess(n)` is register `n` as it is, a guess
-/// for the targets of jumps to it that the block does not know; `code(addr)` is the byte of
-/// code in ROM at `addr`, for a block of code there.
+/// Compile `block` for the host address `base` into `out`, in place of what it held; `guess(n)`
+/// is register `n` as it is, a guess for the targets of jumps to it that the block does not
+/// know; `code(addr)` is the byte of code in ROM at `addr`, for a block of code there.
 #[allow(clippy::too_many_arguments)]
 fn emit_block(
+    out: &mut Emitted,
     block: &Block,
     base: usize,
     env: &Env,
@@ -734,10 +773,11 @@ fn emit_block(
     masks: Option<Masks>,
     guess: impl Fn(u8) -> u16,
     code: &dyn Fn(u16) -> u8,
-) -> Emitted {
+) {
     let mode = block.key.mode;
     let mut em = Em {
-        ops: Asm::new(base),
+        // Taken for the time being; an empty assembler allocates nothing.
+        ops: std::mem::replace(&mut out.ops, Asm::new(0)),
         base,
         env,
         timing,
@@ -755,16 +795,12 @@ fn emit_block(
             _ => None,
         },
         refill: mode.refill,
-        exits: Vec::new(),
-        replaces: Vec::new(),
-        windows: Vec::new(),
-        taken: Vec::new(),
-        stretch_reads: Vec::new(),
-        links: Vec::new(),
-        resumes: Vec::new(),
+        later: std::mem::take(&mut out.later),
+        links: std::mem::take(&mut out.links),
         due: Due::Maybe,
         chained: true,
     };
+    em.links.clear();
     let start = block.key.addr;
     em.check_entry();
     // Registers that the block sets to values it knows, for the guesses of jumps.
@@ -795,7 +831,7 @@ fn emit_block(
                     due: em.due,
                     chained: em.chained,
                 };
-                em.taken.push(t);
+                em.later.taken.push(t);
                 if always {
                     em.jmp(taken);
                     break;
@@ -814,7 +850,7 @@ fn emit_block(
                     due: em.due,
                     chained: em.chained,
                 };
-                em.taken.push(t);
+                em.later.taken.push(t);
                 em.fused(|ops| asm!(ops ; test WORD [r15 + reg(12)], -1i16), |ops| asm!(ops ; jz >stay));
                 asm!(em.ops
                     ; movzx eax, WORD [r15 + reg(13)]
@@ -835,7 +871,7 @@ fn emit_block(
                     }
                 };
                 let label = em.ops.new_dynamic_label();
-                em.taken.push(Taken {
+                em.later.taken.push(Taken {
                     label,
                     jump: *insn,
                     target,
@@ -897,13 +933,13 @@ fn emit_block(
         }
         BlockEnd::Read(addr, prefix) => em.after_read(Val::Imm(addr), addr, prefix),
     }
-    for t in std::mem::take(&mut em.taken) {
-        em.taken_path(t);
+    for i in 0..em.later.taken.len() {
+        em.taken_path(em.later.taken[i]);
     }
-    for r in std::mem::take(&mut em.stretch_reads) {
-        em.stretch_read(r);
+    for i in 0..em.later.stretch_reads.len() {
+        em.stretch_read(em.later.stretch_reads[i]);
     }
-    em.finish()
+    em.finish(out);
 }
 
 impl Em<'_> {
@@ -953,7 +989,7 @@ impl Em<'_> {
     /// An exit with state `at`, in the cold code.
     fn exit(&mut self, at: At, reason: Reason) -> DynamicLabel {
         let label = self.ops.new_dynamic_label();
-        self.exits.push((label, at, reason));
+        self.later.exits.push((label, at, reason));
         label
     }
 
@@ -961,7 +997,7 @@ impl Em<'_> {
     /// block compiled for it now ([`GsuCtx::replace`]) and goes to the entry's exit `fail`.
     fn replace_exit(&mut self, fail: DynamicLabel) -> DynamicLabel {
         let label = self.ops.new_dynamic_label();
-        self.replaces.push((label, fail));
+        self.later.replaces.push((label, fail));
         label
     }
 
@@ -1159,7 +1195,7 @@ impl Em<'_> {
         let room = |to: u16| CACHE_SIZE as i32 - i32::from(to - first + 1);
         let short = if end > last {
             let label = self.ops.new_dynamic_label();
-            self.windows.push((label, room(last), fail));
+            self.later.windows.push((label, room(last), fail));
             label
         } else {
             fail
@@ -1205,7 +1241,7 @@ impl Em<'_> {
         let fail = if insn.len == 1 && insn.flow() == Flow::Next {
             let label = self.ops.new_dynamic_label();
             let (due, chained) = (self.due, self.chained);
-            self.stretch_reads.push(StretchRead { label, index, at: fail, due, chained });
+            self.later.stretch_reads.push(StretchRead { label, index, at: fail, due, chained });
             label
         } else {
             self.exit(fail, Reason::Next)
@@ -2604,7 +2640,7 @@ impl Em<'_> {
         let label = self.ops.new_dynamic_label();
         asm!(self.ops ; =>label);
         let (due, chained, filled, unfilled) = (self.due, self.chained, self.filled, self.unfilled);
-        self.resumes.push(Resume { label, index, due, chained, filled, unfilled });
+        self.later.resumes.push(Resume { label, index, due, chained, filled, unfilled });
     }
 
     /// The entry of resume point `r`, and its key: it checks what the code after the point
@@ -2670,30 +2706,37 @@ impl Em<'_> {
 
     // ------------------------------------------------------------------ the end
 
-    fn finish(mut self) -> Emitted {
-        let mut entries = Vec::new();
-        for r in std::mem::take(&mut self.resumes) {
-            entries.push(self.resume_entry(r));
+    fn finish(mut self, out: &mut Emitted) {
+        out.entries.clear();
+        for i in 0..self.later.resumes.len() {
+            let entry = self.resume_entry(self.later.resumes[i]);
+            out.entries.push(entry);
         }
-        for (label, room, fail) in std::mem::take(&mut self.windows) {
+        for i in 0..self.later.windows.len() {
+            let (label, room, fail) = self.later.windows[i];
             asm!(self.ops ; =>label);
             self.fused(|ops| asm!(ops ; cmp ecx, room), |ops| asm!(ops ; ja =>fail));
             asm!(self.ops ; mov QWORD [r14 + off::REPLACE], 1);
             self.jmp(fail);
         }
-        for (label, fail) in std::mem::take(&mut self.replaces) {
+        for i in 0..self.later.replaces.len() {
+            let (label, fail) = self.later.replaces[i];
             asm!(self.ops
                 ; =>label
                 ; mov QWORD [r14 + off::REPLACE], 1
             );
             self.jmp(fail);
         }
-        for (label, at, reason) in std::mem::take(&mut self.exits) {
+        for i in 0..self.later.exits.len() {
+            let (label, at, reason) = self.later.exits[i];
             asm!(self.ops ; =>label);
             self.exit_code(at, reason);
         }
-        let code = self.ops.finalize().expect("blocks assemble");
-        Emitted { code, links: self.links, entries }
+        self.later.clear();
+        out.code.clear();
+        // Resolves the relocations and empties the assembler, which keeps its buffers.
+        out.code.extend(self.ops.drain().expect("blocks assemble"));
+        (out.ops, out.later, out.links) = (self.ops, self.later, self.links);
     }
 }
 
@@ -2960,6 +3003,7 @@ mod tests {
             Mode { mc1: true, ..rom_out },
         ];
         let exits = |target: u64| target == exit as u64 || target == exit_before as u64;
+        let mut emitted = Emitted::default();
         for &(addr, code) in programs {
             let byte = |a: u16| code.get(usize::from(a.wrapping_sub(addr))).copied();
             let rom_byte = |a: u16| byte(a).unwrap_or(0);
@@ -2971,7 +3015,7 @@ mod tests {
                 for &m in &masks[..if mode.rom { 1 } else { 2 }] {
                     for misalign in 0..32 {
                         let base = 0x4000_0000 + misalign;
-                        let emitted = emit_block(&block, base, &env, timing, m, |n| 0x8000 + u16::from(n), &rom_byte);
+                        emit_block(&mut emitted, &block, base, &env, timing, m, |n| 0x8000 + u16::from(n), &rom_byte);
                         let split = split_jumps(base as u64, &emitted.code, exits);
                         assert!(split.is_empty(), "${addr:04X} {mode:?} {m:?} at +{misalign}: {split:?}");
                     }
