@@ -10,17 +10,19 @@
 //! changes while it runs, unless by its own accesses. Those to memory go to the fastmem arena.
 //! One that reaches anything else (the registers, a chip, open bus) is the bus's, if the
 //! instruction only reads or writes its operand and so ends with it, at the master cycle at
-//! which it comes; if it leaves an interrupt to take, DMA to run, or code mapped otherwise or
-//! fetched at another speed, compiled code stops after the instruction. Other accesses leave the
-//! instruction, undone, to the interpreter. For the multiplier's and divider's registers at an
-//! absolute or long address, it has them run first to the cycle of the access: it knows the
-//! cycles of its block, and has them run as far at the exits from it while they may be busy.
+//! which it comes, or if it is a block move's, which the bus then runs to its end; if it leaves
+//! an interrupt to take, DMA to run, or code mapped otherwise or fetched at another speed,
+//! compiled code stops after the instruction. Other accesses leave the instruction, undone, to
+//! the interpreter. For the multiplier's and divider's registers at an absolute or long address,
+//! it has them run first to the cycle of the access: it knows the cycles of its block, and has
+//! them run as far at the exits from it while they may be busy.
 //!
 //! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI,
-//! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), move blocks
-//! (MVN, MVP), jump through a pointer, and WDM are left to the interpreter: a block ends
-//! before them. A block ends after a jump, a call, a return or a branch, and after a REP or
-//! SEP that changes the widths, whose blocks are other blocks.
+//! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), jump through a
+//! pointer, and WDM are left to the interpreter: a block ends before them. A block ends after a
+//! jump, a call, a return or a branch, after a block move (MVN, MVP), which is an instruction
+//! for each byte and goes back to itself until the last, and after a REP or SEP that changes
+//! the widths, whose blocks are other blocks.
 //!
 //! A loop that polls one of the S-CPU's registers is not compiled: the dispatcher skips its
 //! iterations ([`poll_loop`]).
@@ -208,6 +210,8 @@ pub enum Kind {
     Jsl,
     Rts,
     Rtl,
+    /// MVN and MVP.
+    Move,
     Nop,
 }
 
@@ -240,7 +244,7 @@ impl Insn {
 /// How a block ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockEnd {
-    /// Its last instruction jumps, calls, returns or branches.
+    /// Its last instruction jumps, calls, returns, branches or moves a block.
     Control,
     /// It goes on at this address in another block (its widths changed, or it was long
     /// enough).
@@ -383,6 +387,7 @@ pub fn classify(d: &Decoded) -> Option<Kind> {
         "JSL" => Kind::Jsl,
         "RTS" => Kind::Rts,
         "RTL" => Kind::Rtl,
+        "MVN" | "MVP" => Kind::Move,
         "NOP" => Kind::Nop,
         _ => return None,
     })
@@ -416,6 +421,7 @@ fn stores(kind: Kind) -> bool {
             | Kind::Per
             | Kind::Jsr
             | Kind::Jsl
+            | Kind::Move
     )
 }
 
@@ -639,7 +645,18 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
 
 /// The instruction of `kind` ends its block, going on elsewhere.
 fn is_control(kind: Kind) -> bool {
-    matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
+    matches!(
+        kind,
+        Kind::Branch(_)
+            | Kind::Brl
+            | Kind::Jmp
+            | Kind::Jml
+            | Kind::Jsr
+            | Kind::Jsl
+            | Kind::Rts
+            | Kind::Rtl
+            | Kind::Move
+    )
 }
 
 #[cfg(test)]
@@ -773,8 +790,8 @@ mod tests {
             .collect();
         assert_eq!(
             left,
-            [0x00, 0x02, 0x28, 0x40, 0x42, 0x44, 0x54, 0x58, 0x6C, 0x78, 0x7C, 0xCB, 0xDB, 0xDC, 0xFB, 0xFC],
-            "BRK COP PLP RTI WDM MVP MVN CLI JMP() SEI JMP(,X) WAI STP JML[] XCE JSR(,X)"
+            [0x00, 0x02, 0x28, 0x40, 0x42, 0x58, 0x6C, 0x78, 0x7C, 0xCB, 0xDB, 0xDC, 0xFB, 0xFC],
+            "BRK COP PLP RTI WDM CLI JMP() SEI JMP(,X) WAI STP JML[] XCE JSR(,X)"
         );
         let sep_i = Decoded::decode(0, true, true, |a| [0xE2, 0x04][a as usize]);
         assert_eq!(classify(&sep_i), None);

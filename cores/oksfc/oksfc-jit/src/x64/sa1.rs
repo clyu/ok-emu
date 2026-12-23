@@ -376,6 +376,15 @@ mod tests {
                 continue;
             }
             let op = ops[rng.below(ops.len() as u32) as usize];
+            if matches!(op, 0x44 | 0x54) {
+                // REP #$30 / LDA #n / LDX #from / LDY #to / MVP or MVN / PHK / PLB
+                let banks = [0x00, 0x00, 0x00, 0x40, 0x80, 0xC0];
+                let [from, to] = [(); 2].map(|_| (address(rng).to_le_bytes(), banks[rng.below(6) as usize]));
+                code.extend([0xC2, 0x30, 0xA9, rng.below(24) as u8, 0x00, 0xA2, from.0[0], from.0[1]]);
+                code.extend([0xA0, to.0[0], to.0[1], op, to.1, from.1, 0x4B, 0xAB]);
+                (m8, x8) = (false, false);
+                continue;
+            }
             let d = Decoded::decode(at, m8, x8, |a| if a == at { op } else { 0 });
             let mut bytes = vec![op];
             let operand: u32 = match d.mnemonic() {

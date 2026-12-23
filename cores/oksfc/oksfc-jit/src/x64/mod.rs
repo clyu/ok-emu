@@ -232,6 +232,7 @@ pub struct X64Jit {
     alu: usize,
     obc1: usize,
     io: usize,
+    moves: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
     /// What the dispatcher found last at the keys whose slots these are, for those that the
@@ -292,6 +293,8 @@ impl X64Jit {
         let obc1 = rx + code.append(&obc1).ok_or(JitError::Unsupported)?;
         let io = emit_call(code.next_rx(), io_access as usize, true);
         let io = rx + code.append(&io).ok_or(JitError::Unsupported)?;
+        let moves = emit_call(code.next_rx(), move_access as usize, true);
+        let moves = rx + code.append(&moves).ok_or(JitError::Unsupported)?;
         let faults = Box::new(FaultTable::new(rx, code.rw_base()));
         let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
@@ -305,6 +308,7 @@ impl X64Jit {
             alu,
             obc1,
             io,
+            moves,
             code,
             faults,
             enter,
@@ -572,7 +576,8 @@ impl X64Jit {
         }
         let (attrs, speeds) = (bus.arena.attrs_ptr() as usize, self.speeds.as_ptr() as usize);
         let obc1 = (bus.board.map == MapMode::Obc1).then_some(self.obc1);
-        let processor = Processor::Cpu { attrs, speeds, pass: self.pass, alu: self.alu, obc1, io: self.io };
+        let (pass, alu, io, moves) = (self.pass, self.alu, self.io, self.moves);
+        let processor = Processor::Cpu { attrs, speeds, pass, alu, obc1, io, moves };
         let env = Env { processor, exit: self.exit };
         if self.code.remaining() < 64 * 1024 {
             self.flush();
@@ -1020,8 +1025,7 @@ unsafe extern "sysv64" fn io_access(ctx: *mut JitCtx, addr: u32, value: u32, how
     // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
     let bus = unsafe { &mut *(ctx.bus as *mut SysBus) };
     let (write, bytes) = (how & CALL_WRITE != 0, 1 + u32::from(how & CALL_WIDE != 0));
-    let alu = write && addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x4202..=0x4206);
-    if ctx.through != 0 || bus.io.alu_busy() || alu {
+    if ctx.through != 0 || bus.io.alu_busy() || write && starts_alu(addr) {
         return CALL_DECLINE;
     }
     // What the code adds to the clock after this: the cycles before the access, and those that
@@ -1041,6 +1045,19 @@ unsafe extern "sysv64" fn io_access(ctx: *mut JitCtx, addr: u32, value: u32, how
         }
     }
     (ctx.clock, ctx.synced) = (bus.clock - before - counted, bus.clock);
+    after_io(ctx, bus, code);
+    if write { value } else { read }
+}
+
+/// A write at `addr` reaches the multiplier's and divider's registers, which may start them.
+fn starts_alu(addr: u32) -> bool {
+    addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x4202..=0x4206)
+}
+
+/// After an instruction of compiled code that `bus` ran to the end of: where compiled code goes
+/// on up to, or that it stops ([`JitCtx::stop`]). `code` tells how code was mapped and fetched
+/// before.
+fn after_io(ctx: &mut JitCtx, bus: &SysBus, code: (u64, bool)) {
     // An access of $4000-$41FF takes longer than the code counts: the frame may end in it.
     let same = code == (bus.map_generation, bus.memsel) && !bus.frame_done;
     if same && X64Jit::may_go_on(ctx.p as u8, bus) {
@@ -1049,7 +1066,37 @@ unsafe extern "sysv64" fn io_access(ctx: *mut JitCtx, addr: u32, value: u32, how
         // The next instruction's check of the deadline calls [`pass_events`].
         (ctx.stop, ctx.deadline, ctx.clear) = (1, 0, 0);
     }
-    if write { value } else { read }
+}
+
+/// Called by the routine of [`emit_call`] for the block moves of the S-CPU's compiled code, at
+/// one from `from` or to `to` that is not memory: the bus reads and writes the byte and passes
+/// the instruction's last cycles, all but its fetches, which `how` gives, at their master
+/// cycles, and is then where the interpreter would leave it ([`io_access`]). The context has
+/// the clock at the instruction's start ([`JitCtx::insn_clock`]), and is left that at its end.
+/// It returns [`CALL_DECLINE`] for the interpreter to run the instruction, where [`io_access`]
+/// would.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Jit::run`], whose bus
+/// it holds.
+unsafe extern "sysv64" fn move_access(ctx: *mut JitCtx, from: u32, to: u32, how: u32) -> u32 {
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
+    let bus = unsafe { &mut *(ctx.bus as *mut SysBus) };
+    if bus.io.alu_busy() || starts_alu(to) {
+        return CALL_DECLINE;
+    }
+    let code = (bus.map_generation, bus.memsel);
+    (bus.clock, bus.mdr) = (ctx.insn_clock + u64::from(how & 0xFF), (how >> 8) as u8);
+    let v = cpu::Bus::read(bus, from);
+    cpu::Bus::write(bus, to, v);
+    cpu::Bus::idle(bus);
+    cpu::Bus::idle(bus);
+    (ctx.clock, ctx.synced, ctx.mdr) = (bus.clock, bus.clock, bus.mdr.into());
+    after_io(ctx, bus, code);
+    0
 }
 
 /// Have the multiplier and divider, if busy, run to the cycle `to` of the block of compiled
@@ -1114,6 +1161,10 @@ fn hdma_waits(ctx: &mut JitCtx, bus: &mut SysBus, most: u64, insn: u32) -> bool 
 /// The cycles of the instruction `insn` ([`emit_pass`]).
 fn cycles(bus: &SysBus, insn: u32) -> Option<Cycles> {
     let op = bus.arena.read(insn & 0xFF_FFFF)?;
+    // A block move's two accesses may take different times: the interpreter runs it.
+    if matches!(op, 0x44 | 0x54) {
+        return None;
+    }
     Some(Cycles::of(op, insn >> 24 & 1 != 0, insn >> 25 & 1 != 0))
 }
 

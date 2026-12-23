@@ -100,8 +100,8 @@ pub enum Processor {
     /// access by 32 KiB of the address space (with MEMSEL set) at `speeds`, the routine of
     /// [`emit_pass`] at `pass`, and those of [`emit_call`] for the multiplier and divider at
     /// `alu`, on the OBC1's board, for the page of its ports at `obc1`, and for all else that
-    /// is not memory at `io`.
-    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize>, io: usize },
+    /// is not memory at `io`, but the block moves', at `moves`.
+    Cpu { attrs: usize, speeds: usize, pass: usize, alu: usize, obc1: Option<usize>, io: usize, moves: usize },
     /// The SA-1.
     Sa1,
 }
@@ -171,13 +171,16 @@ impl Access {
 /// is to know of its instruction ([`IO_FETCHED`]). `alu` is for the multiplier's and divider's
 /// routine ([`Em::call_alu`]): for an access that may reach their registers, what it is; for
 /// an exit or a budget's stop, the cycle that they are to run to first. `how` is for the
-/// routine of the page of the OBC1's ports ([`obc1_site`]): the access.
+/// routine of the page of the OBC1's ports ([`obc1_site`]): the access; and for that of the
+/// block moves between the banks `src` and `dst` ([`Em::block_move`]): the master cycles of the
+/// instruction's fetches (bits 0-7) and its last byte (bits 8-15).
 #[derive(Debug)]
 enum Cold {
     Thunk { label: DynamicLabel, back: DynamicLabel, access: Access, exit: DynamicLabel, site: usize, io: Option<u32> },
     Alu { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, width: u32, alu: u32 },
     Obc1 { label: DynamicLabel, back: DynamicLabel, exit: DynamicLabel, how: u32 },
     Exit { label: DynamicLabel, pc: u32, alu: Option<u32> },
+    Move { label: DynamicLabel, moved: DynamicLabel, exit: DynamicLabel, src: i32, dst: i32, how: u32 },
     Budget { label: DynamicLabel, back: DynamicLabel, pc: u32, widths: u32, alu: Option<u32> },
     Modified { label: DynamicLabel, pc: u32 },
 }
@@ -989,6 +992,7 @@ impl Em<'_> {
             }
             Kind::Jsr | Kind::Jsl => self.call(insn),
             Kind::Rts | Kind::Rtl => self.ret(insn),
+            Kind::Move => self.block_move(insn),
             Kind::Nop => self.idle(),
         }
         if !is_jump(insn.kind) {
@@ -1518,6 +1522,49 @@ impl Em<'_> {
         self.jump_exit();
     }
 
+    /// MVN and MVP: a byte from the bank of the second operand at X to that of the first, which
+    /// DB becomes, at Y; then the instruction again, until C goes past 0. For the S-CPU, where
+    /// either address is not memory, a routine of [`emit_call`] does the whole of it.
+    fn block_move(&mut self, insn: &Insn) {
+        let (dst, src) = (i32::from(insn.d.bytes[1]) << 16, i32::from(insn.d.bytes[2]) << 16);
+        let moved = self.ops.new_dynamic_label();
+        if self.sa1() {
+            // It jumps back but for the last byte.
+            self.fused(|ops| asm!(ops ; test r12d, r12d), |ops| asm!(ops ; jz >last));
+            self.jump_back(insn, insn.pc);
+            asm!(self.ops ; last:);
+        } else {
+            let (label, exit) = (self.ops.new_dynamic_label(), self.insn_exit());
+            let how = self.statics | u32::from(insn.d.bytes[2]) << 8;
+            self.cold.push(Cold::Move { label, moved, exit, src, dst, how });
+            self.exit = Some(label);
+        }
+        // What is read is on the bus after the write too: it is put there then, and so is as it
+        // was if the write leaves the instruction to the interpreter.
+        asm!(self.ops ; lea ecx, [rbx + src]);
+        self.access(Access::Read8);
+        asm!(self.ops ; lea ecx, [rbp + dst]);
+        self.write(1, true);
+        self.idle();
+        self.idle();
+        self.end_insn();
+        asm!(self.ops ; =>moved ; mov DWORD [r14 + off::DB], dst >> 16);
+        if insn.d.opcode() == 0x54 {
+            asm!(self.ops ; inc ebx ; inc ebp);
+        } else {
+            asm!(self.ops ; dec ebx ; dec ebp);
+        }
+        let mask = if self.x8 { 0xFF } else { 0xFFFF };
+        asm!(self.ops ; and ebx, mask ; and ebp, mask);
+        self.fused(|ops| asm!(ops ; sub r12d, 1), |ops| asm!(ops ; jc >done));
+        if self.sa1() {
+            self.count_back();
+        }
+        self.exit_to(insn.pc);
+        asm!(self.ops ; done: ; mov r12d, 0xFFFF);
+        self.exit_to(insn.next_pc());
+    }
+
     // ------------------------------------------------------------------ the cold code
 
     fn finish(mut self) -> Emitted {
@@ -1575,6 +1622,16 @@ impl Em<'_> {
                     self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
                     self.align_jump(5);
                     asm!(self.ops ; jmp =>back);
+                }
+                Cold::Move { label, moved, exit, src, dst, how } => {
+                    let Processor::Cpu { moves, .. } = self.env.processor else {
+                        unreachable!("only the S-CPU's block moves have a routine")
+                    };
+                    asm!(self.ops ; =>label ; lea ecx, [rbx + src] ; lea eax, [rbp + dst]);
+                    self.call_routine(moves, how);
+                    self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
+                    self.align_jump(5);
+                    asm!(self.ops ; jmp =>moved);
                 }
                 Cold::Exit { label, pc, alu } => {
                     asm!(self.ops ; =>label);
@@ -1644,9 +1701,21 @@ enum Reg {
     Y,
 }
 
-/// The instruction of `kind` jumps, calls, returns or branches.
+/// The instruction of `kind` jumps, calls, returns or branches, or moves a block, which it goes
+/// back to itself for.
 fn is_jump(kind: Kind) -> bool {
-    matches!(kind, Kind::Branch(_) | Kind::Brl | Kind::Jmp | Kind::Jml | Kind::Jsr | Kind::Jsl | Kind::Rts | Kind::Rtl)
+    matches!(
+        kind,
+        Kind::Branch(_)
+            | Kind::Brl
+            | Kind::Jmp
+            | Kind::Jml
+            | Kind::Jsr
+            | Kind::Jsl
+            | Kind::Rts
+            | Kind::Rtl
+            | Kind::Move
+    )
 }
 
 /// The access of `insn`, with the widths `m8` and `x8`, of an instruction that only reads or
@@ -1734,6 +1803,7 @@ fn may_leave(kind: Kind) -> bool {
             | Kind::Jsl
             | Kind::Rts
             | Kind::Rtl
+            | Kind::Move
     )
 }
 
@@ -1961,10 +2031,12 @@ mod tests {
             (0x80_82C0, true, true, false, &[0x60]), // RTS
             (0x80_82D0, true, true, false, &[0x6B]), // RTL
             (0x80_82E0, true, true, false, &[0xC2, 0x30, 0xEA]), // REP #$30, NOP
+            (0x80_8300, true, false, false, &[0x54, 0x7F, 0x7E]), // MVN
             // STA $7FF0, LDA $807FF3 of 16 bits (the OBC1's ports, on its board), BNE back.
             (0x80_82F0, false, true, false, &[0x8D, 0xF0, 0x7F, 0xAF, 0xF3, 0x7F, 0x80, 0xD0, 0xF7]),
             // In WRAM: INC A, LDA $10, BRA back (the bytes compared first).
             (0x7E_2000, true, true, true, &[0x1A, 0xA5, 0x10, 0x80, 0xFB]),
+            (0x7E_2010, false, true, true, &[0x1A, 0x44, 0x7F, 0x00]), // INC A, MVP
         ];
         let cpu = |obc1| Env {
             processor: Processor::Cpu {
@@ -1974,6 +2046,7 @@ mod tests {
                 alu: 0x3F00_2000,
                 obc1,
                 io: 0x3F00_4000,
+                moves: 0x3F00_5000,
             },
             exit: EXIT,
         };

@@ -35,6 +35,17 @@ impl Rng {
     }
 }
 
+/// MVN, or MVP if `down`, of `n` bytes from `from` to `to`, 24-bit addresses, with C, X and Y
+/// loaded for it; the widths are `m8` and `x8`, and stay. It leaves DB at the bank of `to`.
+fn block_move(down: bool, from: u32, to: u32, n: u16, (m8, x8): (bool, bool)) -> Vec<u8> {
+    let load = |op: u8, v: u16, w8: bool| if w8 { vec![op, v as u8] } else { vec![op, v as u8, (v >> 8) as u8] };
+    // REP #$20 / LDA #n-1 / SEP #$20, if A has 8 bits / LDX #from / LDY #to / MVN or MVP
+    let count = [vec![0xC2, 0x20], load(0xA9, n - 1, false), if m8 { vec![0xE2, 0x20] } else { vec![] }].concat();
+    let op = if down { 0x44 } else { 0x54 };
+    let moves = vec![op, (to >> 16) as u8, (from >> 16) as u8];
+    [count, load(0xA2, from as u16, x8), load(0xA0, to as u16, x8), moves].concat()
+}
+
 /// A program's code, with the widths of A and X/Y it leaves.
 struct Gen<'a> {
     rng: &'a mut Rng,
@@ -79,9 +90,41 @@ impl Gen<'_> {
         [lo, hi, bank]
     }
 
+    /// A block move of up to 40 bytes: from WRAM, ROM or anything else to the data bank, or now
+    /// and then to anything; or over the byte before it, which fills. In WRAM, also of what
+    /// follows into the banks of the move itself, or into the operand of an instruction after
+    /// it.
+    fn block_move(&mut self) {
+        let (down, n) = (self.rng.below(4) == 0, 1 + self.rng.below(40) as u16);
+        let anything = u32::from_le_bytes([&self.long()[..], &[0]].concat().try_into().unwrap());
+        let wram = |rng: &mut Rng| 0x7F_0000 | rng.next() as u32 & 0x1FFF;
+        let to = if self.rng.below(8) == 0 { anything } else { wram(self.rng) };
+        let from = match self.rng.below(4) {
+            0 => to & 0xFF_0000 | if down { to + 1 } else { to.wrapping_sub(1) } & 0xFFFF,
+            1 => self.rng.pick(&[0x00_8000, 0x80_8000, 0x01_8000]) | self.rng.next() as u32 & 0x7FFF,
+            2 => anything,
+            _ => wram(self.rng),
+        };
+        let widths = (self.m8, self.x8);
+        let mut code = block_move(down, from, to, n, widths);
+        if self.ram && !self.x8 && self.rng.below(3) == 0 {
+            // The move's own banks, or the operand of the LDA # after it and what follows it.
+            let end = self.origin + (self.code.len() + code.len()) as u32;
+            let to = self.rng.pick(&[end - 2, end + 12]);
+            code = block_move(false, wram(self.rng), to, 1 + u16::from(to < end || !self.m8), widths);
+        }
+        self.emit(&code);
+        // DB at $7F, and X and Y small; LDA #.
+        self.emit(&[0xF4, 0x7F, 0x7F, 0xAB, 0xAB]);
+        self.emit(if self.x8 { &[0xA2, 0x05, 0xA0, 0x09] } else { &[0xA2, 0x05, 0x00, 0xA0, 0x09, 0x00] });
+        self.emit(&[0xA9]);
+        let v = self.imm_m();
+        self.emit(&v);
+    }
+
     /// One instruction (or a few that belong together).
     fn insn(&mut self) {
-        let r = self.rng.below(100);
+        let r = self.rng.below(103);
         let alu = [0x00u8, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0];
         match r {
             0..=34 => {
@@ -228,6 +271,7 @@ impl Gen<'_> {
                     self.emit(&[0x5C, next as u8, (next >> 8) as u8, (next >> 16) as u8]);
                 }
             }
+            98..=100 => self.block_move(),
             _ if self.ram && self.rng.below(2) == 0 => {
                 // Code that changes itself: STA into the operand of the LDA # after it, of the
                 // accumulator's width.
@@ -517,6 +561,50 @@ fn access_register(rng: &mut Rng, reg: u16, write: bool, (m8, x8): (bool, bool),
     code
 }
 
+/// A LoROM cartridge whose program moves blocks, over and over: up in WRAM over the byte
+/// before, which fills it, down from ROM to WRAM, and from the PPU's registers.
+fn moves_program() -> Cartridge {
+    let widths = (false, false);
+    let code = [
+        &[0x78, 0x18, 0xFB, 0xC2, 0x30][..], // SEI / CLC / XCE / REP #$30
+        &block_move(false, 0x7E_2000, 0x7E_2001, 0x1000, widths),
+        &block_move(true, 0x00_9FFF, 0x7F_4FFF, 0x1000, widths),
+        &block_move(false, 0x00_2134, 0x7E_4000, 0x40, widths),
+        &[0x4C, 0x03, 0x80], // JMP $8003
+    ]
+    .concat();
+    let mut rng = Rng(1);
+    let mut rom: Vec<u8> = (0..0x2_0000).map(|_| rng.byte()).collect();
+    rom[..code.len()].copy_from_slice(&code);
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT MOVES      ");
+    rom[h + 0x15..h + 0x1C].copy_from_slice(&[0x20, 0, 0x07, 0, 0, 0, 0]);
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// Compiled code moves blocks, an instruction for each byte, wherever they are; the interpreter
+/// runs those that come at an event.
+#[test]
+fn block_moves_run_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = moves_program();
+    let new = || Snes::new(&cart, None).unwrap();
+    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+    let frames = 6;
+    for frame in 0..frames {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    let s = jit.stats();
+    assert!(s.interpreted < 10 * frames, "{} instructions interpreted in {frames} frames", s.interpreted);
+}
+
 /// A LoROM cartridge whose program, from seed `seed`, reads and writes registers in random
 /// instructions ([`access_register`]), over and over: the PPU's, the S-SMP's and WRAM's ports,
 /// the S-CPU's own, its DMA's, and open bus, with the direct page at some of them for some
@@ -547,7 +635,7 @@ fn registers_program(seed: u64) -> Cartridge {
     code.extend_from_slice(&[0xC2, 0x30]);
     let (mut m8, mut x8) = (false, false);
     for _ in 0..100 {
-        match rng.below(24) {
+        match rng.below(26) {
             0..=2 => {
                 let (v, set) = (rng.pick(&[0x20u8, 0x10, 0x30]), rng.below(3) != 0);
                 code.extend_from_slice(&[if set { 0xE2 } else { 0xC2 }, v]);
@@ -565,10 +653,32 @@ fn registers_program(seed: u64) -> Cartridge {
                 for (r, v) in regs.into_iter().enumerate() {
                     code.extend(poke(0x4300 + r as u16, v));
                 }
-                code.extend(poke(0x420B, 1));
+                if rng.below(2) == 0 {
+                    code.extend(poke(0x420B, 1));
+                } else {
+                    // A block move starts it: of the 1 poked at $0B00.
+                    code.extend(poke(0x0B00, 1));
+                    let to = u32::from(bank) << 16 | 0x420B;
+                    code.extend_from_slice(&[0xC2, 0x10]);
+                    code.extend(block_move(false, 0x7E_0B00, to, 1, (m8, false)));
+                    code.extend_from_slice(if x8 { &[0xE2, 0x10] } else { &[] });
+                }
+            }
+            10 | 11 => {
+                // A block move from registers, or to them, or in WRAM. PEA / PLB / PLB
+                let (down, wram) = (rng.below(4) == 0, 0x7E_0900 + rng.below(0x100) as u32);
+                let regs = [0x2100 + rng.below(0x31), 0x2134 + rng.below(8), 0x4200 + rng.below(9), 0x4310];
+                let reg = u32::from(bank) << 16 | rng.pick(&regs) as u32;
+                let (from, to, n) = match rng.below(3) {
+                    0 => (reg, wram, 1 + rng.below(3)),
+                    1 => (wram, reg, 1 + rng.below(3)),
+                    _ => (wram, wram + 0x200, 1 + rng.below(60)),
+                };
+                code.extend(block_move(down, from, to, n as u16, (m8, x8)));
+                code.extend_from_slice(&[0xF4, bank, bank, 0xAB, 0xAB]);
             }
             n => {
-                let write = n >= 17;
+                let write = n >= 19;
                 let ppu = if write { 0x2100 + rng.below(0x34) } else { 0x2134 + rng.below(12) } as u16;
                 let cpu = if write { 0x4200 + rng.below(11) } else { 0x4210 + rng.below(16) } as u16;
                 let other = rng.pick(if write {
@@ -699,11 +809,11 @@ fn frames_that_end_in_an_access_of_the_controllers_ports_end_alike() {
 /// A program that multiplies and divides, in random instructions: writes of $4202-$4206 and
 /// reads of $4214-$4217 of 8 and 16 bits, at absolute addresses of the data bank $00 (or for a
 /// while $7E, WRAM) and at long ones, at random distances from each other in cycles, among
-/// instructions of the direct page (D's low byte 0, or not with `odd_d`), changes of D,
-/// indexed reads that may cross a page, decimal ADC, changes of the widths, branches and calls,
-/// while the timer's IRQ comes at each line's dot `htime`, whose handler reads the product. It
-/// runs from ROM in bank $00, or with `fast` with MEMSEL set in bank $80. What each read gets
-/// goes to WRAM.
+/// instructions of the direct page (D's low byte 0, or not with `odd_d`), changes of D, block
+/// moves to the registers and from them, indexed reads that may cross a page, decimal ADC,
+/// changes of the widths, branches and calls, while the timer's IRQ comes at each line's dot
+/// `htime`, whose handler reads the product. It runs from ROM in bank $00, or with `fast` with
+/// MEMSEL set in bank $80. What each read gets goes to WRAM.
 fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
     let mut rng = Rng(seed | 1);
     let mut body: Vec<u8> = Vec::new();
@@ -712,7 +822,32 @@ fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
     let mut store = 0x0400u16;
     let imm = |rng: &mut Rng, w8: bool| -> Vec<u8> { if w8 { vec![rng.byte()] } else { vec![rng.byte(), rng.byte()] } };
     for _ in 0..160 {
-        match rng.below(100) {
+        match rng.below(106) {
+            100.. => {
+                // A block move from WRAM to the registers, whose last byte may start them, then
+                // a read; or one from them, right after a write of 8 bits that starts a division.
+                let widths = (true, false);
+                body.extend([0xE2, 0x20, 0xC2, 0x10]);
+                if rng.below(2) == 0 {
+                    // Up to $4203 or $4206, or down to them.
+                    let (reg, down) = (rng.pick(&[0x4203u32, 0x4206]), rng.below(2) == 0);
+                    let n = 1 + rng.below(if down { 1 + u64::from(0x4206 - reg) } else { 2 }) as u16;
+                    let to = if down { reg + u32::from(n) - 1 } else { reg + 1 - u32::from(n) };
+                    body.extend(block_move(down, 0x7E_0204, to, n, widths));
+                    body.extend([0xAD, rng.pick(&[0x14, 0x16]), 0x42, 0x8D, store as u8, (store >> 8) as u8]);
+                } else {
+                    let mut code = block_move(false, 0x00_4214, 0x7E_0000 | u32::from(store), 4, widths);
+                    // STA $4206, right before the move.
+                    let at = code.len() - 3;
+                    code.splice(at..at, [0x8D, 0x06, 0x42]);
+                    body.extend(code);
+                    body.extend([0xF4, 0x00, 0x00, 0xAB, 0xAB]);
+                }
+                store += 4;
+                // LDX #3 / LDY #5, and the widths as they were.
+                body.extend([0xA2, 0x03, 0x00, 0xA0, 0x05, 0x00]);
+                body.extend([0xC2, 0x30, 0xE2, u8::from(m8) << 5 | u8::from(x8) << 4]);
+            }
             0..=24 => {
                 // A write: a value first, now and then.
                 let (op, w8) = rng.pick(&[(0x8Du8, m8), (0x8E, x8), (0x8C, x8), (0x9C, m8), (0x8F, m8)]);
