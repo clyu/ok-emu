@@ -55,11 +55,11 @@ pub struct JitCtx {
     /// The 24-bit address to go on at.
     pub exit_pc: u32,
     pub reason: u32,
-    /// The SA-1's: the 24-bit address of the head of its polling loop, and the jumps back that
-    /// its finder of polling loops lets go by before it looks into the next
-    /// ([`oksfc_core::sa1::Sa1Run::head`], [`oksfc_core::sa1::Sa1Run::retry`]).
+    /// The SA-1's: the 24-bit address of the head of its polling loop, and the host address of the
+    /// jumps back that its finder of polling loops lets go by before it looks into a loop
+    /// ([`oksfc_core::sa1::Sa1Run::head`], [`oksfc_core::sa1::Sa1Run::retries`]).
     pub head: u32,
-    pub retry: u32,
+    pub retries: u64,
     /// The blocks that compiled code goes on in after an instruction whose jump leads to an
     /// address that it reads ([`Targets`]), and the key ([`BlockKey::packed`]) that it last did not
     /// find among them.
@@ -211,7 +211,7 @@ pub mod off {
     pub const EXIT_PC: i32 = offset_of!(JitCtx, exit_pc) as i32;
     pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
     pub const HEAD: i32 = offset_of!(JitCtx, head) as i32;
-    pub const RETRY: i32 = offset_of!(JitCtx, retry) as i32;
+    pub const RETRIES: i32 = offset_of!(JitCtx, retries) as i32;
     pub const CLEAR: i32 = offset_of!(JitCtx, clear) as i32;
     pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;
     pub const WANTED: i32 = offset_of!(JitCtx, wanted) as i32;

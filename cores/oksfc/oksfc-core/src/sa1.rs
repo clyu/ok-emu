@@ -708,8 +708,8 @@ impl Sa1 {
             {
                 let deadline = target.min(chip.r.timer_next.saturating_sub(INSN_CYCLES));
                 let head = poll.mark.as_ref().map_or(NO_HEAD, |l| l.steps[0].cpu.pc24());
-                let retry = &mut poll.retry;
-                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id: map_id.0, head, retry };
+                let retries = &mut poll.retries.left;
+                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id: map_id.0, head, retries };
                 compiled_from = match e.run(&mut run, deadline) {
                     Sa1Stop::Next => chip.r.clock + 1,
                     Sa1Stop::Deadline => {
@@ -749,7 +749,7 @@ impl Sa1 {
                 chip.timer_matched();
                 poll.on_cycle = false;
             }
-            if cpu.pc24() <= pc {
+            if cpu.pc24() < pc || cpu.pc24() == pc && !chip.moves(pc) {
                 poll.looped(cpu, &mut chip, target);
             }
         }
@@ -875,10 +875,11 @@ pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
     /// next instruction.
     ///
     /// After an instruction whose next is at an address no later than its own (a jump back),
-    /// the interpreter looks for a polling loop: it stops before one that goes to the head of
-    /// the polling loop found ([`Sa1Run::head`]), or that comes when the jumps back to let go
-    /// by before the next look have run out ([`Sa1Run::retry`]), which the interpreter runs
-    /// and then looks; the others it counts down from `retry`.
+    /// but for a block move that goes on, the interpreter looks for a polling loop: it stops
+    /// before one that goes to the head of the polling loop found ([`Sa1Run::head`]), or to a
+    /// head whose jumps back to let go by before the next look have run out
+    /// ([`Sa1Run::retries`]), which the interpreter runs and then looks; the others it counts
+    /// down there.
     fn run(&mut self, sa1: &mut Sa1Run<'_, '_>, deadline: u64) -> Sa1Stop;
 }
 
@@ -910,7 +911,7 @@ pub struct Sa1Run<'c, 'a> {
     chip: &'c mut Chip<'a>,
     map_id: u64,
     head: u32,
-    retry: &'c mut u8,
+    retries: &'c mut [u16; POLL_SLOTS],
 }
 
 /// What a page of [`PAGE_SIZE`] bytes of the SA-1's space holds, from an address that is a
@@ -971,14 +972,10 @@ impl Sa1Run<'_, '_> {
         self.head
     }
 
-    /// The jumps back that the finder of polling loops lets go by before it looks into the
-    /// next loop ([`Poll::retry`]).
-    pub fn retry(&self) -> u8 {
-        *self.retry
-    }
-
-    pub fn set_retry(&mut self, retry: u8) {
-        *self.retry = retry;
+    /// The jumps back to a loop's head that the finder of polling loops lets go by before it
+    /// looks into the loop, at the head's slot ([`poll_slot`]).
+    pub fn retries(&mut self) -> &mut [u16; POLL_SLOTS] {
+        self.retries
     }
 
     /// What tells where the pages are now.
@@ -1261,6 +1258,12 @@ impl Chip<'_> {
     /// The byte at `addr`, without effects, if it is memory.
     fn memory(&self, addr: u32) -> Option<u8> {
         peek(self.r, self.iram, self.rom_map, self.rom, self.bwram, addr)
+    }
+
+    /// The instruction at `pc` is MVN or MVP, which goes back to itself until it is done: no
+    /// polling loop, as it writes.
+    fn moves(&self, pc: u32) -> bool {
+        matches!(self.peek(pc), 0x44 | 0x54)
     }
 
     /// The bytes that the polling loop `l` reads hold the values they had.
@@ -1917,9 +1920,19 @@ impl cpu::Bus for Reach<'_> {
 const POLL_INSNS: usize = 16;
 /// Bytes of memory that an iteration of a polling loop reads, at most.
 const POLL_READS: usize = 24;
-/// Jumps back to let go by, after an iteration that turned out not to be one of a polling
-/// loop, before recording another: most loops are not, and run slower while recorded.
-const POLL_RETRY: u8 = 16;
+/// Jumps back to a loop's head to let go by, after an iteration that turned out not to be one of
+/// a polling loop, before recording another: most loops are not, and run slower while recorded.
+/// Each such iteration doubles them for the next, up to the second.
+const POLL_RETRY: u16 = 16;
+const POLL_RETRY_MAX: u16 = 1024;
+/// Loops that count them apart, by the addresses of their heads ([`poll_slot`]).
+pub const POLL_SLOTS: usize = 256;
+
+/// Where the loop whose head is at `head` (24 bits) counts its jumps back: loops that share a
+/// slot share the count.
+pub fn poll_slot(head: u32) -> usize {
+    (head ^ head >> 8) as usize % POLL_SLOTS
+}
 
 /// The polling loop that the SA-1 last ran, by which it goes past the iterations that would
 /// do what the one recorded did, and the iteration it records.
@@ -1947,8 +1960,7 @@ const POLL_RETRY: u8 = 16;
 struct Poll {
     mark: Option<Loop>,
     rec: Option<Recording>,
-    /// Jumps back to let go by before recording.
-    retry: u8,
+    retries: Retries,
     /// Where the last catching up ended, if the processor was parked there.
     parked: Option<Parked>,
     /// While it runs: the processor has come to the loop's head, or started parked; else it is
@@ -1956,6 +1968,42 @@ struct Poll {
     on_cycle: bool,
     /// The steps of a recording that ended, to record the next into.
     spare: Vec<Step>,
+}
+
+/// The jumps back to let go by before recording an iteration, by the slots of the loops' heads
+/// ([`poll_slot`]). Games go from loop to loop many times a frame: with one count for all of them,
+/// Kirby Super Deluxe had its loop over the game's objects recorded again and again, and its
+/// polling loop go on unrecorded for a while each time.
+#[derive(Debug, Clone)]
+struct Retries {
+    /// Those to let go by now, which compiled code counts down too ([`Sa1Run::retries`]).
+    left: [u16; POLL_SLOTS],
+    /// Those to let go by after the next iteration recorded that is not a polling loop's.
+    next: [u16; POLL_SLOTS],
+}
+
+impl Default for Retries {
+    fn default() -> Self {
+        Self { left: [0; POLL_SLOTS], next: [POLL_RETRY; POLL_SLOTS] }
+    }
+}
+
+impl Retries {
+    /// A jump back to `head`: let it go by, or else an iteration is to be recorded.
+    fn let_by(&mut self, head: u32) -> bool {
+        let left = &mut self.left[poll_slot(head)];
+        let by = *left > 0;
+        *left -= u16::from(by);
+        by
+    }
+
+    /// An iteration from `head` was one of a polling loop, or one recorded was not. A loop that
+    /// has polled is likely to poll again with other values, and then lets few go by at first.
+    fn recorded(&mut self, head: u32, polls: bool) {
+        let slot = poll_slot(head);
+        let (left, next) = (&mut self.left[slot], &mut self.next[slot]);
+        (*left, *next) = if polls { (0, 0) } else { (*next, (2 * *next).clamp(1, POLL_RETRY_MAX)) };
+    }
 }
 
 /// At which step of the polling loop the SA-1 was parked ([`Loop::steps`]), and when.
@@ -2094,7 +2142,7 @@ impl Poll {
     /// The processor has just jumped back, to the head of a loop: go past the iterations of
     /// the polling loop that it is the head of, up to `target` and before the timer's next
     /// match, if the bytes it reads still hold their values; else record an iteration from
-    /// here, unless one was recorded from a loop not long ago.
+    /// here, unless one was recorded from it not long ago ([`Retries`]).
     #[cold]
     #[inline(never)]
     fn looped(&mut self, cpu: &Cpu, chip: &mut Chip, target: u64) {
@@ -2115,11 +2163,11 @@ impl Poll {
             // takes none. One that comes takes a write or the timer.
             if chip.holds(l) {
                 chip.r.clock += skip * l.period;
+                self.retries.recorded(cpu.pc24(), true);
                 return;
             }
             // Memory has changed: the loop may wait on with other values.
-        } else if self.retry > 0 {
-            self.retry -= 1;
+        } else if self.retries.let_by(cpu.pc24()) {
             return;
         }
         let start = chip.r.clock;
@@ -2173,7 +2221,7 @@ impl Poll {
     fn record_step(&mut self, cpu: &mut Cpu, chip: &mut Chip, target: u64, mut ahead: Option<&mut Undo>) -> bool {
         let Some(rec) = self.rec.as_mut() else { return false };
         if *cpu != rec.cpu || chip.r.clock != rec.clock {
-            self.drop_recording(self.retry);
+            self.end_recording();
             return false;
         }
         // The step only adds to the bytes read, and was pure before it.
@@ -2188,23 +2236,27 @@ impl Poll {
             rec.pure = false;
             self.on_cycle = false;
         }
+        let head = rec.steps[0].cpu.pc24();
         if !rec.pure || cpu.waiting || cpu.stopped || rec.steps.len() == POLL_INSNS {
-            self.drop_recording(POLL_RETRY);
+            self.retries.recorded(head, false);
+            self.end_recording();
             return false;
         }
-        if cpu.pc24() != rec.steps[0].cpu.pc24() {
+        if cpu.pc24() != head {
             (rec.cpu, rec.clock) = (cpu.clone(), chip.r.clock);
             rec.steps.push(Step { at: chip.r.clock - rec.start, cpu: cpu.clone(), mdr: chip.r.mdr });
             return false;
         }
         if !rec.steps[0].is(cpu, chip.r) {
-            self.drop_recording(POLL_RETRY);
+            self.retries.recorded(head, false);
+            self.end_recording();
             return false;
         }
         if ahead.is_some() {
             rec.reads.len = reads;
             return true;
         }
+        self.retries.recorded(head, true);
         let Some(rec) = self.rec.take() else { return false };
         let period = chip.r.clock - rec.start;
         let old = self.mark.replace(Loop::new(rec.steps, period, &rec.reads));
@@ -2213,12 +2265,11 @@ impl Poll {
         false
     }
 
-    /// End the recording, letting `retry` jumps back go by before the next.
-    fn drop_recording(&mut self, retry: u8) {
+    /// End the recording, keeping nothing of it.
+    fn end_recording(&mut self) {
         if let Some(rec) = self.rec.take() {
             self.spare = rec.steps;
         }
-        self.retry = retry;
     }
 
     /// The catching up has ended: the processor is parked if it is as at a step of the loop and
@@ -2781,7 +2832,8 @@ mod tests {
                 let found = {
                     let Sa1 { cpu, r, iram, rom_map, map_id, poll } = &mut b.sa1;
                     let mut chip = Chip { r, iram, rom_map, rom: &b.rom, bwram: &mut b.bwram };
-                    let run = Sa1Run { cpu, chip: &mut chip, map_id: map_id.0, head: NO_HEAD, retry: &mut poll.retry };
+                    let retries = &mut poll.retries.left;
+                    let run = Sa1Run { cpu, chip: &mut chip, map_id: map_id.0, head: NO_HEAD, retries };
                     run.page(base)
                 };
                 for addr in [base, base + 0x123, base + PAGE_SIZE as u32 - 1] {
@@ -3041,6 +3093,48 @@ mod tests {
         b.sa1.run_until(b.sa1.r.clock + 1, &b.rom, &mut b.bwram);
         assert_eq!((b.sa1.cpu.pending, b.sa1.r.nmi_due), (Some(Interrupt::Nmi), false));
         assert_eq!(quiet(&b), None, "an NMI to take");
+    }
+
+    /// A loop that waits for bit 7 of $3000 is found again within two iterations whenever another
+    /// value without it leaves the loop other registers, also after it ended.
+    #[test]
+    fn a_polling_loop_is_found_at_once_with_other_values() {
+        // CLC, XCE; LDA $3000; BPL back to it; STZ $3000; INC $3003; BRA back to the LDA.
+        let code = [0x18, 0xFB, 0xAD, 0x00, 0x30, 0x10, 0xFB, 0x9C, 0x00, 0x30, 0xEE, 0x03, 0x30, 0x80, 0xF3];
+        let mut b = Board::new(&code);
+        (b.sa1.r.held, b.sa1.r.reset_due, b.sa1.r.crv) = (false, true, 0x8000);
+        b.sa1.run_until(1000, &b.rom, &mut b.bwram);
+        for v in 1..=60 {
+            let ends = v % 5 == 0;
+            b.sa1.iram[0] = if ends { 0x80 } else { v };
+            // LDA and BPL take 14 master cycles; the rest of the program 28, and it reads $3000
+            // cleared.
+            b.sa1.run_until(b.sa1.r.clock + if ends { 14 + 28 + 5 * 14 } else { 4 * 14 }, &b.rom, &mut b.bwram);
+            assert_eq!(b.sa1.quiet_until(&b.rom, &b.bwram), Some(u64::MAX), "with {:02X}", b.sa1.iram[0]);
+        }
+        assert_eq!(b.sa1.iram[3], 12, "the times it ended");
+    }
+
+    /// A loop that never polls is recorded after twice as many jumps back each time, whatever
+    /// polling loop is found meanwhile, and a block move neither recorded nor counted.
+    #[test]
+    fn a_loop_that_does_not_poll_is_recorded_less_and_less() {
+        // CLC, XCE; INC $3000; REP #$20, LDA #$0020, LDX #0, LDY #$80, MVN, SEP #$20; LDX #0; DEX;
+        // BNE back to it; LDA $3001; BEQ back to it; STZ $3001; BRA back to the INC.
+        let code = [
+            0x18, 0xFB, 0xEE, 0x00, 0x30, 0xC2, 0x20, 0xA9, 0x20, 0x00, 0xA2, 0x00, 0xA0, 0x80, 0x54, 0x00, 0x00, 0xE2,
+            0x20, 0xA2, 0x00, 0xCA, 0xD0, 0xFD, 0xAD, 0x01, 0x30, 0xF0, 0xFB, 0x9C, 0x01, 0x30, 0x80, 0xE0,
+        ];
+        let mut b = Board::new(&code);
+        (b.sa1.r.held, b.sa1.r.reset_due, b.sa1.r.crv) = (false, true, 0x8000);
+        for _ in 0..40 {
+            b.sa1.run_until(b.sa1.r.clock + 5000, &b.rom, &mut b.bwram);
+            assert!(b.sa1.quiet_until(&b.rom, &b.bwram).is_some(), "waiting for $3001");
+            b.sa1.iram[1] = 1;
+        }
+        let next = |head| b.sa1.poll.retries.next[poll_slot(head)];
+        assert_eq!((b.sa1.iram[0], next(0x8015), next(0x8018)), (40, POLL_RETRY_MAX, 0));
+        assert_eq!((next(0x800E), b.sa1.poll.retries.left[poll_slot(0x800E)]), (POLL_RETRY, 0), "the MVN");
     }
 
     /// A program that works for the S-CPU: it clears $3006 and counts $3004 down from 8,

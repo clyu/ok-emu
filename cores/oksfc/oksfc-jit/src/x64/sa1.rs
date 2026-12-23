@@ -283,7 +283,7 @@ impl Sa1Engine for X64Sa1Jit {
         (ctx.a, ctx.x, ctx.y, ctx.s) = (c.a.into(), c.x.into(), c.y.into(), c.s.into());
         (ctx.d, ctx.db, ctx.p) = (c.d.into(), c.db.into(), c.p.into());
         (ctx.mdr, ctx.clock) = (sa1.mdr().into(), sa1.clock());
-        (ctx.deadline, ctx.head, ctx.retry) = (deadline, sa1.head(), sa1.retry().into());
+        (ctx.deadline, ctx.head) = (deadline, sa1.head());
         ctx.fastmem = self.pages.as_ptr() as u64;
         ctx.targets = self.targets.as_ptr() as u64;
         let (mut pc, mut p) = (c.pc24(), c.p);
@@ -300,11 +300,13 @@ impl Sa1Engine for X64Sa1Jit {
                     entry
                 }
             };
+            self.ctx.retries = sa1.retries().as_mut_ptr() as u64;
             self.ctx.sa1 = (&raw mut *sa1) as u64;
             // SAFETY: `entry` is a block of this cache, compiled against the pages that the
             // context points at, which `refresh` has made those of the memories now; generated
-            // code reaches guest memory only through them and the context, and the chip only
-            // through the helper that it calls, while nothing else here holds it.
+            // code reaches guest memory only through them and the context, as it does the counts
+            // of jumps back, and the chip only through the helper that it calls, while nothing
+            // else here holds it.
             let reason = unsafe { (self.enter)(&mut *self.ctx, entry as *const u8) };
             self.stats.runs += 1;
             (pc, p) = (self.ctx.exit_pc, self.ctx.p as u8);
@@ -321,7 +323,6 @@ impl Sa1Engine for X64Sa1Jit {
         (c.d, c.db, c.p) = (ctx.d as u16, ctx.db as u8, ctx.p as u8);
         (c.pb, c.pc) = ((pc >> 16) as u8, pc as u16);
         sa1.ran(ctx.clock, ctx.mdr as u8);
-        sa1.set_retry(ctx.retry as u8);
         stop
     }
 }
@@ -731,8 +732,39 @@ mod tests {
         }
         let (changes, s) = (sa1.iram[0x401].into(), engine.stats());
         assert!((3..16).contains(&changes) && s.self_modified == changes, "{changes} changes, {s:?}");
-        // Its polling loops' finder has a run stop at one of 16 jumps back, and what it looks into.
+        // Its polling loops' finder has a run stop at some jumps back, and what it looks into.
         assert!(s.runs < 200_000 / 80 / 4, "compiled code ran {} times", s.runs);
+    }
+
+    /// Loops that do not poll, a block move among them, hardly leave compiled code, though the
+    /// finder of polling loops looks into them, and the polling loop between them is found.
+    #[test]
+    fn loops_run_on_without_the_engine() {
+        // REP #$30 / LDA #$02FF / LDX #$3000 / LDY #$6000 / MVN $00,$00 / LDX #$0300 / DEX / BNE to
+        // it / SEP #$20 / LDA $3000 / BPL to it / STZ $3000 / BRA to $8000
+        let code = [
+            0xC2, 0x30, 0xA9, 0xFF, 0x02, 0xA2, 0x00, 0x30, 0xA0, 0x00, 0x60, 0x54, 0x00, 0x00, 0xA2, 0x00, 0x03, 0xCA,
+            0xD0, 0xFD, 0xE2, 0x20, 0xAD, 0x00, 0x30, 0x10, 0xFB, 0x9C, 0x00, 0x30, 0x80, 0xE0,
+        ];
+        assert_runs_alike(&[(0x8000, &code)], |step, sa1| {
+            if step % 3 == 0 {
+                sa1.iram[0] = (step / 3) as u8;
+            }
+        });
+        let mut rom = vec![0; 0x10_0000];
+        rom[..code.len()].copy_from_slice(&code);
+        let mut sa1 = Sa1::new(rom.len(), 262);
+        sa1.r.held = false;
+        restart(&mut sa1, &mut Rng(1));
+        let mut engine = X64Sa1Jit::new(true).unwrap();
+        for _ in 0..50 {
+            sa1.run_compiled(sa1.r.clock + 40_000, &rom, &mut [0; 0x4000], &mut engine);
+            assert!(sa1.cpu.pc >= 0x8014, "waiting for $3000: {:?}", sa1.cpu);
+            sa1.iram[0] = 0x80;
+        }
+        // 50 times 768 jumps back of each of the loops that do not poll.
+        let s = engine.stats();
+        assert!(s.runs < 500, "compiled code ran {} times", s.runs);
     }
 
     /// Code that a block goes through with a REP before it is entered with 8-bit A too.

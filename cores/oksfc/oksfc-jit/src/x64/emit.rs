@@ -41,7 +41,7 @@ use ok_jit_x64::{align_fused, align_jump};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
 use oksfc_core::bus::{FAST, REFRESH_CYCLES, speed};
 use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
-use oksfc_core::sa1;
+use oksfc_core::sa1::{self, poll_slot};
 
 use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, TARGET_BITS, TARGET_HASH, TARGET_SHIFT, off};
 use crate::frontend::{
@@ -1031,7 +1031,7 @@ impl Em<'_> {
                 self.idle();
                 let target = insn.pc & 0xFF_0000 | (insn.next_pc() + insn.operand()) & 0xFFFF;
                 if self.jump_back(insn, target) {
-                    self.count_back();
+                    self.count_back(target);
                 }
                 self.end_insn();
                 self.exit_to(target);
@@ -1039,17 +1039,18 @@ impl Em<'_> {
             Kind::Jmp => {
                 let target = insn.pc & 0xFF_0000 | insn.operand();
                 if self.jump_back(insn, target) {
-                    self.count_back();
+                    self.count_back(target);
                 }
                 self.end_insn();
                 self.exit_to(target);
             }
             Kind::Jml => {
-                if self.jump_back(insn, insn.operand()) {
-                    self.count_back();
+                let target = insn.operand();
+                if self.jump_back(insn, target) {
+                    self.count_back(target);
                 }
                 self.end_insn();
-                self.exit_to(insn.operand());
+                self.exit_to(target);
             }
             Kind::JmpInd(pointer) => self.jump_through(insn, pointer),
             Kind::JsrInd => {
@@ -1536,7 +1537,7 @@ impl Em<'_> {
         }
         asm!(self.ops ; =>taken);
         if self.jump_back(insn, target) {
-            self.count_back();
+            self.count_back(target);
         }
         self.bus_holds(last);
         // A cycle more to take it.
@@ -1550,9 +1551,9 @@ impl Em<'_> {
     /// For the SA-1, before its jump `insn` to `target` (24 bits) takes effect: if it jumps
     /// back, to an address no later than its own, after which the interpreter looks for a
     /// polling loop ([`oksfc_core::sa1::Sa1Engine`]), leave it to the interpreter if it goes
-    /// to the head of the polling loop found ([`off::HEAD`]), or if the jumps back to let go
-    /// by have run out ([`off::RETRY`]); else it is one more of them, which
-    /// [`Self::count_back`] counts. Whether it jumps back.
+    /// to the head of the polling loop found ([`off::HEAD`]), or to one whose jumps back to let
+    /// go by have run out ([`off::RETRIES`]); else it is one more of them, which
+    /// [`Self::count_back`] counts. Whether it jumps back (clobbers rdx).
     fn jump_back(&mut self, insn: &Insn, target: u32) -> bool {
         if !self.sa1() || target > insn.pc {
             return false;
@@ -1560,14 +1561,18 @@ impl Em<'_> {
         let exit = self.insn_exit();
         let je = |ops: &mut Asm| asm!(ops ; je =>exit);
         self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::HEAD], target as i32), je);
-        self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
+        asm!(self.ops ; mov rdx, QWORD [r14 + off::RETRIES]);
+        self.fused(|ops| asm!(ops ; cmp WORD [rdx + 2 * poll_slot(target) as i32], 0), je);
         true
     }
 
-    /// Count a jump back let go by ([`Self::jump_back`]), once nothing can leave the
-    /// instruction to the interpreter any more.
-    fn count_back(&mut self) {
-        asm!(self.ops ; dec DWORD [r14 + off::RETRY]);
+    /// Count a jump back to `target` let go by ([`Self::jump_back`]), once nothing can leave the
+    /// instruction to the interpreter any more (clobbers rdx).
+    fn count_back(&mut self, target: u32) {
+        asm!(self.ops
+            ; mov rdx, QWORD [r14 + off::RETRIES]
+            ; dec WORD [rdx + 2 * poll_slot(target) as i32]
+        );
     }
 
     /// JSR and JSL: the return address (and for JSL the bank) on the stack, then the jump.
@@ -1580,7 +1585,7 @@ impl Em<'_> {
             asm!(self.ops ; mov eax, ret as i32);
             self.push_value(2);
             if back {
-                self.count_back();
+                self.count_back(target);
             }
             self.end_insn();
             self.exit_to(target);
@@ -1603,7 +1608,7 @@ impl Em<'_> {
         self.write(2, true);
         asm!(self.ops ; sub esi, 3 ; and esi, 0xFFFF);
         if back {
-            self.count_back();
+            self.count_back(target);
         }
         self.end_insn();
         self.exit_to(target);
@@ -1676,9 +1681,19 @@ impl Em<'_> {
         let je = |ops: &mut Asm| asm!(ops ; je =>exit);
         self.fused(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja >forward));
         self.fused(|ops| asm!(ops ; cmp r11d, DWORD [r14 + off::HEAD]), je);
-        self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
-        self.count_back();
+        // The head's slot ([`poll_slot`]).
+        const _: () = assert!(sa1::POLL_SLOTS == 0x100);
         asm!(self.ops
+            ; mov edx, r11d
+            ; shr edx, 8
+            ; xor edx, r11d
+            ; movzx edx, dl
+            ; add edx, edx
+            ; add rdx, QWORD [r14 + off::RETRIES]
+        );
+        self.fused(|ops| asm!(ops ; cmp WORD [rdx], 0), je);
+        asm!(self.ops
+            ; dec WORD [rdx]
             ; forward:
             ; lea edx, [r11 - i32::from(insn.kind == Kind::Rts)]
             ; shr edx, if long { 16 } else { 8 }
@@ -1726,17 +1741,13 @@ impl Em<'_> {
     }
 
     /// MVN and MVP: a byte from the bank of the second operand at X to that of the first, which
-    /// DB becomes, at Y; then the instruction again, until C goes past 0. For the S-CPU, where
+    /// DB becomes, at Y; then the instruction again, until C goes past 0, which for the SA-1 is no
+    /// jump back that the interpreter looks at ([`Self::jump_back`]). For the S-CPU, where
     /// either address is not memory, a routine of [`emit_call`] does the whole of it.
     fn block_move(&mut self, insn: &Insn) {
         let (dst, src) = (i32::from(insn.d.bytes[1]) << 16, i32::from(insn.d.bytes[2]) << 16);
         let moved = self.ops.new_dynamic_label();
-        if self.sa1() {
-            // It jumps back but for the last byte.
-            self.fused(|ops| asm!(ops ; test r12d, r12d), |ops| asm!(ops ; jz >last));
-            self.jump_back(insn, insn.pc);
-            asm!(self.ops ; last:);
-        } else {
+        if !self.sa1() {
             let (label, exit) = (self.ops.new_dynamic_label(), self.insn_exit());
             let how = self.statics | u32::from(insn.d.bytes[2]) << 8;
             self.cold.push(Cold::Move { label, moved, exit, src, dst, how });
@@ -1760,9 +1771,6 @@ impl Em<'_> {
         let mask = if self.x8 { 0xFF } else { 0xFFFF };
         asm!(self.ops ; and ebx, mask ; and ebp, mask);
         self.fused(|ops| asm!(ops ; sub r12d, 1), |ops| asm!(ops ; jc >done));
-        if self.sa1() {
-            self.count_back();
-        }
         self.exit_to(insn.pc);
         asm!(self.ops ; done: ; mov r12d, 0xFFFF);
         self.exit_to(insn.next_pc());
