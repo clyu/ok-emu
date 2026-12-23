@@ -122,9 +122,66 @@ impl Gen<'_> {
         self.emit(&v);
     }
 
+    /// A jump through a pointer to what follows, or a call: JMP (abs) or JML [abs] of one in
+    /// WRAM, which may cross a page, or in the divider's quotient; JMP (abs,X) or JSR (abs,X)
+    /// of a table in the code; or JSR (abs,X) of its own return address, on the stack.
+    fn pointer_jump(&mut self) {
+        let word = |a: u32| [a as u8, (a >> 8) as u8];
+        // LDA of 16 bits, STA long.
+        let set = |v: u32, to: u32| [&[0xA9][..], &word(v), &[0x8F], &word(to), &[0x00]].concat();
+        let ldx = |x8: bool, v: u32| if x8 { vec![0xA2, v as u8] } else { [&[0xA2][..], &word(v)].concat() };
+        let at = self.origin + self.code.len() as u32;
+        // X, of 16 bits now and then with an address that wraps in the bank.
+        let (small, pick) = (self.rng.below(0x40) as u32, self.rng.below(4) as u32);
+        let index = if !self.x8 && self.rng.below(3) == 0 { 0xFF80 + small } else { small };
+        match self.rng.below(6) {
+            0 | 1 => {
+                // REP #$20 / the pointer to what follows, in two words / SEP #$20, if A has 8
+                // bits / JMP (abs) or JML [abs]
+                let (long, p) = (self.rng.below(2) == 0, self.rng.pick(&[0x1F10u32, 0x0FFE, 0x0FFF]));
+                let next = at + 2 + 14 + if self.m8 { 2 } else { 0 } + 3;
+                self.emit(&[&[0xC2, 0x20][..], &set(next, p), &set(next >> 16, p + 2)].concat());
+                self.emit(if self.m8 { &[0xE2, 0x20] } else { &[] });
+                self.emit(&[&[if long { 0xDC } else { 0x6C }][..], &word(p)].concat());
+            }
+            2 => {
+                // REP #$20 / the address of what follows, to divide / SEP #$20 / LDA #1 /
+                // STA $004206 / NOPs until it is done / REP #$20, if A has 16 bits / JMP ($4214)
+                let next = at + 2 + 7 + 2 + 2 + 4 + 9 + if self.m8 { 0 } else { 2 } + 3;
+                self.emit(&[&[0xC2, 0x20][..], &set(next, 0x4204), &[0xE2, 0x20, 0xA9, 1]].concat());
+                self.emit(&[0x8F, 0x06, 0x42, 0x00]);
+                self.emit(&[0xEA; 9]);
+                self.emit(if self.m8 { &[] } else { &[0xC2, 0x20] });
+                self.emit(&[0x6C, 0x14, 0x42]);
+            }
+            3 | 4 => {
+                // LDX # / JMP (abs,X) over the table, to one of the NOPs after it
+                let load = ldx(self.x8, index + 2 * pick);
+                let table = at + load.len() as u32 + 3;
+                self.emit(&[&load[..], &[0x7C], &word(table.wrapping_sub(index))].concat());
+                self.emit(&(0..4).flat_map(|i| word(table + 8 + i)).collect::<Vec<_>>());
+                self.emit(&[0xEA; 4]);
+            }
+            _ if self.rng.below(2) == 0 => {
+                // LDX # / BRA over the table / JSR (abs,X), to INY; RTS at $9000 or its RTS
+                let load = ldx(self.x8, index + 2 * pick);
+                let table = at + load.len() as u32 + 2;
+                self.emit(&[&load[..], &[0x80, 8], &[0x00, 0x90, 0x01, 0x90].repeat(2)].concat());
+                self.emit(&[&[0xFC][..], &word(table.wrapping_sub(index))].concat());
+            }
+            _ => {
+                // LDX # / JSR (abs,X) to its last byte, of an ASL $0500,X / the return address off
+                self.emit(&[&ldx(self.x8, small)[..], &[0xFC], &word(0x1EFF - small), &[0x00, 0x05]].concat());
+                self.emit(if self.m8 { &[0x68, 0x68] } else { &[0x68] });
+            }
+        }
+        let load = ldx(self.x8, 5);
+        self.emit(&load);
+    }
+
     /// One instruction (or a few that belong together).
     fn insn(&mut self) {
-        let r = self.rng.below(103);
+        let r = self.rng.below(108);
         let alu = [0x00u8, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0];
         match r {
             0..=34 => {
@@ -272,6 +329,7 @@ impl Gen<'_> {
                 }
             }
             98..=100 => self.block_move(),
+            101..=103 => self.pointer_jump(),
             _ if self.ram && self.rng.below(2) == 0 => {
                 // Code that changes itself: STA into the operand of the LDA # after it, of the
                 // accumulator's width.
@@ -611,6 +669,32 @@ fn block_moves_run_compiled() {
         return;
     }
     assert_runs_compiled(&moves_program());
+}
+
+/// Compiled code jumps and calls through pointers in ROM and WRAM.
+#[test]
+fn jumps_through_pointers_run_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xC2, 0x30, // SEI / CLC / XCE / REP #$30
+        0xA9, 0x20, 0x80, 0x85, 0x10, 0xA9, 0x00, 0x00, 0x85, 0x12, // $00:8020 to $10-$13
+        0xA2, 0x02, 0x00, 0x7C, 0x40, 0x80, // $800F: LDX #2 / JMP ($8040,X)
+        0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA,
+        0xFC, 0x44, 0x80, // $8020: JSR ($8044,X)
+        0xDC, 0x48, 0x80, // JML [$8048]
+        0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA,
+        0x1A, 0x60, // $8030: INC A / RTS
+        0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA,
+        0x00, 0x00, 0x4B, 0x80, // $8040
+        0x00, 0x00, 0x30, 0x80, // $8044
+        0x0F, 0x80, 0x00, // $8048
+        0x6C, 0x10, 0x00, // $804B: JMP ($0010)
+    ];
+    assert_runs_compiled(&small_program(&code, vec![0; 0x2_0000]));
 }
 
 /// Code that a block goes through with a REP before it is entered with 8-bit A too.

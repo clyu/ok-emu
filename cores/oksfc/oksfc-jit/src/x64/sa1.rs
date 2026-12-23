@@ -336,12 +336,13 @@ mod tests {
         }
     }
 
-    /// Opcodes that compiled code runs but returns, and some that it leaves to the interpreter
-    /// (PLP, CLI, SEI, WDM); not those that would stop the SA-1 or leave native mode.
+    /// Opcodes that compiled code runs but returns and jumps through pointers, and some that it
+    /// leaves to the interpreter (PLP, CLI, SEI, WDM); not those that would stop the SA-1 or
+    /// leave native mode.
     fn opcodes() -> Vec<u8> {
         let compiled = (0..=255u8)
             .filter(|&op| classify(&Decoded::decode(0, true, true, |a| [op, 0, 0, 0][a as usize])).is_some())
-            .filter(|op| !matches!(op, 0x60 | 0x6B));
+            .filter(|op| !matches!(op, 0x60 | 0x6B | 0x6C | 0x7C | 0xDC | 0xFC));
         compiled.chain([0x28, 0x58, 0x78, 0x42]).collect()
     }
 
@@ -362,7 +363,8 @@ mod tests {
 
     /// `len` bytes of code for `pc` made of `ops`, with operands that reach the SA-1's parts,
     /// branches mostly forward, calls of the routines at `calls` (bank $00), jumps to `pc`,
-    /// writes of BMAP now and then; and `end` (a jump back or a return).
+    /// writes of BMAP now and then, jumps through pointers in I-RAM to what follows or back to
+    /// `pc`; and `end` (a jump back or a return).
     fn program(rng: &mut Rng, ops: &[u8], pc: u32, len: usize, calls: &[u32], end: &[u8]) -> Vec<u8> {
         let (mut m8, mut x8) = (rng.below(2) == 0, rng.below(2) == 0);
         let mut code = Vec::new();
@@ -373,6 +375,24 @@ mod tests {
                 let bmap = [0x00, 0x01, 0x02, 0x80, 0x81][rng.below(5) as usize];
                 code.extend([0xE2, 0x20, 0xA9, bmap, 0x8D, 0x25, 0x22]);
                 m8 = true;
+                continue;
+            }
+            if rng.below(40) == 0 {
+                // REP #$30 / LDA #to / STA $003010 / LDA #bank / STA $003012 / LDX #x, then JMP
+                // (abs), JML [abs], JMP (abs,X) or JSR (abs,X), whose return address goes off.
+                let x = rng.below(0x40);
+                let op = [0x6C, 0xDC, 0x7C, 0xFC][rng.below(4) as usize];
+                let (to, p) = (
+                    if rng.below(4) == 0 { pc } else { at + 22 },
+                    if op & 0x10 == 0 || op == 0xDC { 0x3010 } else { 0x3010 - x },
+                );
+                code.extend([0xC2, 0x30, 0xA9, to as u8, (to >> 8) as u8, 0x8F, 0x10, 0x30, 0x00]);
+                code.extend([0xA9, (to >> 16) as u8, 0x00, 0x8F, 0x12, 0x30, 0x00]);
+                code.extend([0xA2, x as u8, 0x00, op, p as u8, (p >> 8) as u8]);
+                if op == 0xFC {
+                    code.push(0x68);
+                }
+                (m8, x8) = (false, false);
                 continue;
             }
             let op = ops[rng.below(ops.len() as u32) as usize];
@@ -505,6 +525,33 @@ mod tests {
         // REP #$20 / LDA #$EAEA, or LDA #$EA / NOP / STA $3010 / SEP #$30 / RTS
         let sub = [0xC2, 0x20, 0xA9, 0xEA, 0xEA, 0x8D, 0x10, 0x30, 0xE2, 0x30, 0x60];
         assert_runs_alike(&[(0x8000, &main), (0x8020, &sub)], |_, _| ());
+    }
+
+    /// Running ahead, a jump or call through a pointer to the head of the polling loop is undone,
+    /// with the byte on the bus, and for JSR (abs,X) with what it wrote on the stack.
+    #[test]
+    fn jumps_through_pointers_to_a_polling_loop_are_undone() {
+        // Loops at $8010: LDA $3000 / BNE to STZ / JMP $8010 or JML $008010, which leaves $80 or
+        // $00 on the bus as the pointer does / STZ $3000 / JMP $9000 or RTS
+        let near = [0xAD, 0x00, 0x30, 0xD0, 0x03, 0x4C, 0x10, 0x80, 0x9C, 0x00, 0x30, 0x4C, 0x00, 0x90];
+        let far = [0xAD, 0x00, 0x30, 0xD0, 0x04, 0x5C, 0x10, 0x80, 0x00, 0x9C, 0x00, 0x30, 0x4C, 0x00, 0x90];
+        let routine = [0xAD, 0x00, 0x30, 0xD0, 0x03, 0x4C, 0x10, 0x80, 0x9C, 0x00, 0x30, 0x60];
+        // REP #$10 / LDX #$0000 / LDA #$55 / PHA / PHA / PLA / PLA / LDA #$00 / NOP, then the jump
+        // or call / JMP $9000
+        let main = |op: u8| {
+            let start = [0xC2, 0x10, 0xA2, 0x00, 0x00, 0xA9, 0x55, 0x48, 0x48, 0x68, 0x68, 0xA9, 0x00, 0xEA];
+            [&start[..], &[op, 0x00, 0x81, 0x4C, 0x00, 0x90]].concat()
+        };
+        let programs = [(0x6C, &near[..]), (0x7C, &near), (0xDC, &far), (0xFC, &routine)];
+        for (op, wait) in programs {
+            let code: [(usize, &[u8]); 4] =
+                [(0x8000, &[0x4C, 0x00, 0x90]), (0x8010, wait), (0x8100, &[0x10, 0x80, 0x00]), (0x9000, &main(op))];
+            assert_runs_alike(&code, |step, sa1| {
+                if step % 7 == 0 {
+                    sa1.iram[0] = 1;
+                }
+            });
+        }
     }
 
     /// The SA-1 run by the interpreter and with compiled code, from the same state, in steps

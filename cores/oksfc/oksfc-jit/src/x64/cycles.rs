@@ -108,7 +108,7 @@ struct Recorder {
     op: u8,
     n: u32,
     cycles: u64,
-    /// Those that access the data bank.
+    /// Those that access the data bank, or read a pointer in the bank of the code.
     data: u64,
     writes: u64,
 }
@@ -147,7 +147,7 @@ impl Recorder {
     }
 
     fn access(&mut self, addr: u32) {
-        if (addr >> 16) as u8 == Self::BYTE && self.n < 10 {
+        if matches!((addr >> 16) as u8, Self::BYTE | Self::CODE) && self.n < 10 {
             self.data |= 1 << self.n;
         }
         self.cycle(MEMORY);
@@ -156,7 +156,7 @@ impl Recorder {
 
 impl Bus for Recorder {
     fn read(&mut self, addr: u32) -> u8 {
-        let code = (addr >> 16) as u8 == Self::CODE;
+        let code = (addr >> 16) as u8 == Self::CODE && (addr & 0xFFFF) < 4;
         if code {
             self.cycle(FETCH);
         } else {
@@ -227,12 +227,13 @@ mod tests {
     #[test]
     fn an_instruction_s_cycles_come_in_order_with_what_it_writes() {
         let of = |op, m8, x8| (Cycles::of(op, m8, x8).0 & CYCLES, Cycles::of(op, m8, x8).writes());
-        // LDA abs of 8 and of 16 bits, STA long, PHA, ASL dp of 16 bits, JSL.
+        // LDA abs of 8 and of 16 bits, STA long, PHA, ASL dp of 16 bits, JSL, JSR (abs,X).
         assert_eq!(of(0xAD, true, true), (0xCBBB, 0));
         assert_eq!(of(0xAD, false, true), (0xC_CBBB, 0));
         assert_eq!(of(0x8F, true, true), (0xC_BBBB, WRITES));
         assert_eq!(of(0x48, true, true), (0xC3B, WRITES_LOW));
         assert_eq!(of(0x06, false, true), (0xCC3_CCBB, WRITES_LOW));
         assert_eq!(of(0x22, true, true), (0xCCB3_CBBB, WRITES_LOW));
+        assert_eq!(of(0xFC, true, true), (0xCC3B_CCBB, WRITES_LOW));
     }
 }

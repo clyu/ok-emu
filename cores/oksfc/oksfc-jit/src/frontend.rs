@@ -17,14 +17,13 @@
 //! it has them run first to the cycle of the access: it knows the cycles of its block, and has
 //! them run as far at the exits from it while they may be busy.
 //!
-//! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI,
-//! XCE, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), jump through a
-//! pointer, and WDM are left to the interpreter: a block ends before them. A block ends after a
-//! jump, a call, a return or a branch, and after a block move (MVN, MVP), which is an
-//! instruction for each byte and goes back to itself until the last. It goes on through a REP
-//! or SEP that changes the widths, which tells those of the instructions after it: programs do
-//! so often, some right after they start the multiplier or divider, and no block is entered
-//! while those run.
+//! The instructions that change the interrupt flag or emulation mode (SEI, CLI, PLP, RTI, XCE,
+//! REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), and WDM are left to
+//! the interpreter: a block ends before them. A block ends after a jump, a call, a return or a
+//! branch, and after a block move (MVN, MVP), which is an instruction for each byte and goes
+//! back to itself until the last. It goes on through a REP or SEP that changes the widths,
+//! which tells those of the instructions after it: programs do so often, some right after they
+//! start the multiplier or divider, and no block is entered while those run.
 //!
 //! A loop that polls one of the S-CPU's registers is not compiled: the dispatcher skips its
 //! iterations ([`poll_loop`]).
@@ -40,8 +39,9 @@
 //!
 //! The SA-1's blocks are made alike, of its code in ROM, or in I-RAM and BW-RAM, its RAM
 //! ([`decode_sa1_block`]); an instruction whose operand is one of the chip's registers is left
-//! to the interpreter, which runs it anyway, and so is one that wraps in its bank, after which
-//! the interpreter looks for a polling loop as after a jump back.
+//! to the interpreter, which runs it anyway, and so are one that wraps in its bank, after which
+//! the interpreter looks for a polling loop as after a jump back, and JSR (abs,X), which has
+//! written its return address when it learns whether it jumps back.
 
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Region};
@@ -158,6 +158,17 @@ pub enum StackReg {
     Pb,
 }
 
+/// Where a jump finds the address to go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pointer {
+    /// (abs), in bank 0
+    Abs,
+    /// [abs], in bank 0, of 24 bits
+    AbsLong,
+    /// (abs,X), in the program bank
+    AbsX,
+}
+
 /// The conditions of branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cond {
@@ -208,7 +219,11 @@ pub enum Kind {
     Brl,
     Jmp,
     Jml,
+    /// JMP and JML through a pointer.
+    JmpInd(Pointer),
     Jsr,
+    /// JSR (abs,X).
+    JsrInd,
     Jsl,
     Rts,
     Rtl,
@@ -390,7 +405,11 @@ pub fn classify(d: &Decoded) -> Option<Kind> {
         "BRL" => Kind::Brl,
         "JMP" if op == 0x4C => Kind::Jmp,
         "JML" if op == 0x5C => Kind::Jml,
+        "JMP" if mode == DisasmMode::AbsInd => Kind::JmpInd(Pointer::Abs),
+        "JMP" => Kind::JmpInd(Pointer::AbsX),
+        "JML" => Kind::JmpInd(Pointer::AbsLong),
         "JSR" if op == 0x20 => Kind::Jsr,
+        "JSR" => Kind::JsrInd,
         "JSL" => Kind::Jsl,
         "RTS" => Kind::Rts,
         "RTL" => Kind::Rtl,
@@ -427,6 +446,7 @@ fn stores(kind: Kind) -> bool {
             | Kind::Pei
             | Kind::Per
             | Kind::Jsr
+            | Kind::JsrInd
             | Kind::Jsl
             | Kind::Move
     )
@@ -442,9 +462,10 @@ pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Bl
 /// The block of the SA-1's code at `key`, whose bytes `code(addr)` gives as
 /// [`decode_block`]'s: its instructions up to one whose operand is one of the chip's
 /// registers, at $2200-$23FF of the banks that have them ([`register_operand`]), or one whose
-/// next instruction is back at the start of its bank.
+/// next instruction is back at the start of its bank, or JSR (abs,X): the finder of polling
+/// loops may have the interpreter undo a jump back, but not what compiled code wrote before.
 pub fn decode_sa1_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
-    decode(key, code, |i| !register_operand(i) && i.next_pc() > i.pc)
+    decode(key, code, |i| !register_operand(i) && i.next_pc() > i.pc && i.kind != Kind::JsrInd)
 }
 
 /// The instruction `i` reads or writes the SA-1's registers at an absolute address: $2200-$23FF
@@ -652,7 +673,9 @@ fn is_control(kind: Kind) -> bool {
             | Kind::Brl
             | Kind::Jmp
             | Kind::Jml
+            | Kind::JmpInd(_)
             | Kind::Jsr
+            | Kind::JsrInd
             | Kind::Jsl
             | Kind::Rts
             | Kind::Rtl
@@ -791,8 +814,8 @@ mod tests {
             .collect();
         assert_eq!(
             left,
-            [0x00, 0x02, 0x28, 0x40, 0x42, 0x58, 0x6C, 0x78, 0x7C, 0xCB, 0xDB, 0xDC, 0xFB, 0xFC],
-            "BRK COP PLP RTI WDM CLI JMP() SEI JMP(,X) WAI STP JML[] XCE JSR(,X)"
+            [0x00, 0x02, 0x28, 0x40, 0x42, 0x58, 0x78, 0xCB, 0xDB, 0xFB],
+            "BRK COP PLP RTI WDM CLI SEI WAI STP XCE"
         );
         let sep_i = Decoded::decode(0, true, true, |a| [0xE2, 0x04][a as usize]);
         assert_eq!(classify(&sep_i), None);

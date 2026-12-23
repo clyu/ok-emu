@@ -27,7 +27,8 @@
 //! among its pages, at r15 ([`crate::ctx::Sa1Page`]), and leaves the instruction to the
 //! interpreter where the page is not memory. An instruction changes guest state only after its
 //! last access that may fail, so that leaving it undone needs nothing but the clock as it
-//! started, which it keeps in the context. Its cycles are those the interpreter's would take,
+//! started, which it keeps in the context; but JSR (abs,X) writes its return address first,
+//! as the interpreter then does again. Its cycles are those the interpreter's would take,
 //! cycle by cycle: for the SA-1, cycles of 2 master cycles, or 4 for an access of BW-RAM.
 //!
 //! No jump, call or return (with the compare or test fused with it) crosses or ends at a
@@ -43,7 +44,9 @@ use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
 use oksfc_core::sa1;
 
 use crate::ctx::{ExitReason, SA1_PAGE_SHIFT, off};
-use crate::frontend::{Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Rmw, StackReg, Transfer};
+use crate::frontend::{
+    Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Pointer, Rmw, StackReg, Transfer,
+};
 
 type Asm = VecAssembler<X64Relocation>;
 
@@ -1002,6 +1005,13 @@ impl Em<'_> {
                 self.end_insn();
                 self.exit_to(insn.operand());
             }
+            Kind::JmpInd(pointer) => self.jump_through(insn, pointer),
+            Kind::JsrInd => {
+                // The return address first: a pointer on the stack is what it leaves there.
+                asm!(self.ops ; mov eax, (insn.next_pc().wrapping_sub(1) & 0xFFFF) as i32);
+                self.store_below_s(2);
+                self.jump_through(insn, Pointer::AbsX);
+            }
             Kind::Jsr | Kind::Jsl => self.call(insn),
             Kind::Rts | Kind::Rtl => self.ret(insn),
             Kind::Move => self.block_move(insn),
@@ -1310,9 +1320,14 @@ impl Em<'_> {
 
     /// Write eax of `w` bytes on the stack below S (the high byte first) and move S.
     fn push_value(&mut self, w: u32) {
+        self.store_below_s(w);
+        asm!(self.ops ; sub esi, w as i32 ; and esi, 0xFFFF);
+    }
+
+    /// Write eax of `w` bytes on the stack below S (the high byte first), which stays.
+    fn store_below_s(&mut self, w: u32) {
         asm!(self.ops ; lea ecx, [rsi + 1 - w as i32] ; and ecx, 0xFFFF);
         self.write(w, true);
-        asm!(self.ops ; sub esi, w as i32 ; and esi, 0xFFFF);
     }
 
     fn push(&mut self, insn: &Insn, reg: StackReg) {
@@ -1524,24 +1539,64 @@ impl Em<'_> {
             self.idle();
             asm!(self.ops ; or r11d, (insn.pc & 0xFF_0000) as i32);
         }
-        if self.sa1() {
-            // A return back, as [`Self::jump_back`] has it.
-            let exit = self.insn_exit();
-            let je = |ops: &mut Asm| asm!(ops ; je =>exit);
-            self.fused(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja >forward));
-            self.fused(|ops| asm!(ops ; cmp r11d, DWORD [r14 + off::HEAD]), je);
-            self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
-            self.count_back();
-            // The last byte pulled: the bank, or the high byte of the address less 1.
-            asm!(self.ops
-                ; forward:
-                ; lea edx, [r11 - i32::from(!rtl)]
-                ; shr edx, if rtl { 16 } else { 8 }
-                ; mov BYTE [r14 + off::MDR], dl
-            );
-            self.mdr = None;
-        }
+        self.back_to_r11(insn, rtl);
         asm!(self.ops ; add esi, if rtl { 3 } else { 2 } ; and esi, 0xFFFF);
+        self.exit_to_r11();
+    }
+
+    /// JMP, JML and JSR through a pointer, JSR with its return address stored below S.
+    fn jump_through(&mut self, insn: &Insn, pointer: Pointer) {
+        let (operand, bank) = (insn.operand(), insn.pc & 0xFF_0000);
+        if pointer == Pointer::AbsX {
+            self.idle();
+            asm!(self.ops ; lea ecx, [rbx + operand as i32] ; and ecx, 0xFFFF);
+            if bank != 0 {
+                asm!(self.ops ; or ecx, bank as i32);
+            }
+        } else {
+            asm!(self.ops ; mov ecx, operand as i32);
+        }
+        self.read_on(2);
+        asm!(self.ops ; mov r11d, eax);
+        if pointer == Pointer::AbsLong {
+            asm!(self.ops ; mov ecx, ((operand + 2) & 0xFFFF) as i32);
+            self.read_on(1);
+            asm!(self.ops ; shl eax, 16 ; or r11d, eax);
+        } else if bank != 0 {
+            asm!(self.ops ; or r11d, bank as i32);
+        }
+        self.back_to_r11(insn, pointer == Pointer::AbsLong);
+        if insn.kind == Kind::JsrInd {
+            asm!(self.ops ; sub esi, 2 ; and esi, 0xFFFF);
+        }
+        self.exit_to_r11();
+    }
+
+    /// For the SA-1, before `insn` goes to the address in r11d: a jump back, as
+    /// [`Self::jump_back`] has it, counted if the code goes on; then the last byte read on the
+    /// bus, the address's bank if it is `long`, else the high byte (which a return pulls less 1).
+    fn back_to_r11(&mut self, insn: &Insn, long: bool) {
+        if !self.sa1() {
+            return;
+        }
+        let exit = self.insn_exit();
+        let je = |ops: &mut Asm| asm!(ops ; je =>exit);
+        self.fused(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja >forward));
+        self.fused(|ops| asm!(ops ; cmp r11d, DWORD [r14 + off::HEAD]), je);
+        self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
+        self.count_back();
+        asm!(self.ops
+            ; forward:
+            ; lea edx, [r11 - i32::from(insn.kind == Kind::Rts)]
+            ; shr edx, if long { 16 } else { 8 }
+            ; mov BYTE [r14 + off::MDR], dl
+        );
+        self.mdr = None;
+    }
+
+    /// End the instruction and leave the block to go on at the address in r11d in the
+    /// dispatcher.
+    fn exit_to_r11(&mut self) {
         self.end_insn();
         self.alu_sync();
         asm!(self.ops
@@ -1739,7 +1794,9 @@ fn is_jump(kind: Kind) -> bool {
             | Kind::Brl
             | Kind::Jmp
             | Kind::Jml
+            | Kind::JmpInd(_)
             | Kind::Jsr
+            | Kind::JsrInd
             | Kind::Jsl
             | Kind::Rts
             | Kind::Rtl
@@ -1828,7 +1885,9 @@ fn may_leave(kind: Kind) -> bool {
             | Kind::Pea
             | Kind::Pei
             | Kind::Per
+            | Kind::JmpInd(_)
             | Kind::Jsr
+            | Kind::JsrInd
             | Kind::Jsl
             | Kind::Rts
             | Kind::Rtl
@@ -2059,6 +2118,11 @@ mod tests {
             (0x80_82B0, true, true, false, &[0x22, 0xB0, 0x82, 0x80]), // JSL
             (0x80_82C0, true, true, false, &[0x60]), // RTS
             (0x80_82D0, true, true, false, &[0x6B]), // RTL
+            (0x80_8310, true, true, false, &[0x6C, 0x34, 0x12]), // JMP (abs)
+            (0x80_8320, true, true, false, &[0xDC, 0x34, 0x12]), // JML [abs]
+            (0x80_8330, true, true, false, &[0x7C, 0x34, 0x12]), // JMP (abs,X)
+            // NOP, JSR (abs,X)
+            (0x80_8340, true, true, false, &[0xEA, 0xFC, 0x34, 0x12]),
             (0x80_82E0, true, true, false, &[0xC2, 0x30, 0xEA]), // REP #$30, NOP
             (0x80_8300, true, false, false, &[0x54, 0x7F, 0x7E]), // MVN
             // STA $7FF0, LDA $807FF3 of 16 bits (the OBC1's ports, on its board), BNE back.
