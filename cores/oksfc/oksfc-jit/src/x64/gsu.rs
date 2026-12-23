@@ -68,6 +68,9 @@ macro_rules! asm {
 /// The code cache's size, and what is left of it as it is flushed: more than a block takes.
 const CODE_SIZE: usize = 32 << 20;
 const ROOM: usize = 256 << 10;
+/// How much of the code cache [`X64GsuJit::prepare`] has ready: about what Doom and Star Fox
+/// have compiled once their 3D engines run.
+const READY: usize = 4 << 20;
 
 /// What generated code reads besides the chip (`r14` points here).
 #[derive(Debug, Default)]
@@ -358,6 +361,12 @@ impl X64GsuJit {
             decoded: Block::default(),
             emitted: Emitted::default(),
         })
+    }
+
+    /// Have the code cache's first pages ready, for a cartridge with the chip: a frame that
+    /// compiles hundreds of blocks would otherwise spend a sixth of its time waiting for them.
+    pub fn prepare(&self) {
+        self.code.populate(READY);
     }
 
     pub fn stats(&self) -> GsuStats {

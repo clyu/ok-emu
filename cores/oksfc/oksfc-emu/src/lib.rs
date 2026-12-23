@@ -140,9 +140,10 @@ pub struct Emulator {
 
 impl Emulator {
     pub fn new(cart: Cartridge, config: Config) -> Result<Self, EmuError> {
+        let snes = Snes::new(&cart, config.region)?;
         Ok(Self {
-            snes: Snes::new(&cart, config.region)?,
-            engine: Engine::new(config.engine),
+            engine: Engine::new(config.engine, &snes),
+            snes,
             debugger: Debugger::default(),
             search: None,
             watches: Vec::new(),
@@ -199,7 +200,7 @@ impl Emulator {
 
     /// Switch engines (compiled code is dropped).
     pub fn set_engine(&mut self, kind: EngineKind) {
-        self.engine = Engine::new(kind);
+        self.engine = Engine::new(kind, &self.snes);
     }
 
     /// Drop the JIT's compiled code.

@@ -26,6 +26,14 @@ impl CodeMemory {
         Ok(Self { _mem: mem, rw, rx, len, cursor: 0 })
     }
 
+    /// Have the pages of the first `len` bytes ready: the first code written to each, and the
+    /// first of it to run, would otherwise wait for the kernel to map the page. Where the kernel
+    /// cannot, they do.
+    pub fn populate(&self, len: usize) {
+        let len = (len.div_ceil(page_size()) * page_size()).min(self.len);
+        let _ = self.rw.populate(0, len, true).and_then(|()| self.rx.populate(0, len, false));
+    }
+
     /// Executable address of offset 0.
     pub fn rx_base(&self) -> usize {
         self.rx.as_ptr() as usize

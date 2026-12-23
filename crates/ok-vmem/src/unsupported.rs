@@ -55,6 +55,9 @@ impl Mapping {
     pub fn protect(&self, _offset: usize, _len: usize, _prot: Prot) -> io::Result<()> {
         match self.never {}
     }
+    pub fn populate(&self, _offset: usize, _len: usize, _write: bool) -> io::Result<()> {
+        match self.never {}
+    }
 }
 
 #[derive(Debug)]

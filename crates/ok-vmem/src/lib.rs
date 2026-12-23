@@ -53,6 +53,34 @@ mod tests {
         res.map_inaccessible(0, ps).unwrap();
     }
 
+    /// Whether each page of `map` is in memory.
+    fn resident(map: &Mapping) -> Vec<bool> {
+        let mut pages = vec![0u8; map.len() / page_size()];
+        // SAFETY: `pages` has a byte for each page of the mapping.
+        let r = unsafe { libc::mincore(map.as_ptr().cast(), map.len(), pages.as_mut_ptr()) };
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+        pages.iter().map(|p| p & 1 != 0).collect()
+    }
+
+    #[test]
+    fn populated_pages_are_in_memory_and_keep_their_bytes() {
+        let ps = page_size();
+        let mem = SharedMemory::new("ok-vmem-test", 4 * ps).unwrap();
+        let (rw, rx) = (mem.map(0, 4 * ps, Prot::ReadWrite).unwrap(), mem.map(0, 4 * ps, Prot::ReadExec).unwrap());
+        // SAFETY: the byte is inside the mapping.
+        unsafe { rw.as_ptr().write(0xA5) };
+        if let Err(e) = rw.populate(0, 2 * ps, true) {
+            eprintln!("skipping: the kernel does not populate pages ({e})");
+            return;
+        }
+        rx.populate(0, 2 * ps, false).unwrap();
+        assert_eq!(resident(&rx)[..2], [true, true]);
+        // SAFETY: the bytes are inside the mapping.
+        assert_eq!(unsafe { [rx.as_ptr().read(), rx.as_ptr().add(ps).read()] }, [0xA5, 0]);
+        assert!(rw.populate(0, 5 * ps, true).is_err());
+        assert!(rw.populate(1, ps, true).is_err());
+    }
+
     #[test]
     fn misaligned_requests_are_rejected() {
         let ps = page_size();

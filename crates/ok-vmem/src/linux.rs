@@ -135,6 +135,16 @@ impl Mapping {
         let r = unsafe { libc::mprotect(self.ptr.as_ptr().add(offset).cast(), len, prot_bits(prot)) };
         if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
+
+    /// Have the pages of a page-aligned sub-range ready to read, or to write too, which the first
+    /// access to each would otherwise fault in. Fails before Linux 5.14, which has no call for it.
+    pub fn populate(&self, offset: usize, len: usize, write: bool) -> io::Result<()> {
+        check_range(offset, len, self.len)?;
+        let advice = if write { libc::MADV_POPULATE_WRITE } else { libc::MADV_POPULATE_READ };
+        // SAFETY: the range lies inside this mapping, and its bytes stay as they are.
+        let r = unsafe { libc::madvise(self.ptr.as_ptr().add(offset).cast(), len, advice) };
+        if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
 }
 
 impl Drop for Mapping {

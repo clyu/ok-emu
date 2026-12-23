@@ -271,6 +271,15 @@ impl Jit {
         }
     }
 
+    /// Have ready what the first frames of `snes` would otherwise wait for: with a Super FX, a
+    /// millisecond or two and 4 MB of memory for the GSU's code.
+    pub fn prepare(&self, snes: &Snes) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        self.inner.prepare(snes);
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let _ = snes;
+    }
+
     /// Run the console until the picture of a frame is done.
     pub fn run_frame(&mut self, snes: &mut Snes) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

@@ -334,6 +334,15 @@ impl X64Jit {
         })
     }
 
+    /// [`crate::Jit::prepare`].
+    pub fn prepare(&self, snes: &Snes) {
+        if snes.bus.gsu.is_some()
+            && let Some(gsu) = &self.gsu
+        {
+            gsu.prepare();
+        }
+    }
+
     pub fn stats(&self) -> JitStats {
         let gsu = self.gsu.as_ref().map(|g| g.stats()).unwrap_or_default();
         let sa1 = self.sa1.as_ref().map(|s| s.stats()).unwrap_or_default();

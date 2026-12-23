@@ -22,11 +22,15 @@ pub enum Engine {
 }
 
 impl Engine {
-    pub fn new(kind: EngineKind) -> Self {
+    /// The engine of `kind`, to run `snes`.
+    pub fn new(kind: EngineKind, snes: &Snes) -> Self {
         match kind {
             EngineKind::Interp => Engine::Interp,
             EngineKind::Jit => match Jit::new(JitConfig::default()) {
-                Ok(jit) => Engine::Jit(Box::new(jit)),
+                Ok(jit) => {
+                    jit.prepare(snes);
+                    Engine::Jit(Box::new(jit))
+                }
                 Err(e) => {
                     tracing::warn!("cannot start the JIT ({e}); using the interpreter");
                     Engine::Interp
