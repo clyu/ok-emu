@@ -17,16 +17,17 @@
 //! it has them run first to the cycle of the access: it knows the cycles of its block, and has
 //! them run as far at the exits from it while they may be busy.
 //!
-//! The instructions that change the interrupt flag or emulation mode (SEI, CLI, RTI, XCE, REP
-//! and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), and WDM are left to the
-//! interpreter: a block ends before them. A block ends after a jump, a call, a return or a
+//! The instructions that change emulation mode (XCE), change the interrupt flag with others
+//! (RTI, REP and SEP of bit 2), interrupt (BRK, COP), stop or wait (STP, WAI), and WDM are left
+//! to the interpreter: a block ends before them. A block ends after a jump, a call, a return or a
 //! branch, and after a block move (MVN, MVP), which is an instruction for each byte and goes
 //! back to itself until the last. It goes on through a REP or SEP that changes the widths,
 //! which tells those of the instructions after it: programs do so often, some right after they
 //! start the multiplier or divider, and no block is entered while those run. After a PLP, only
 //! the byte it pulls tells the widths, and whether the interrupt flag lets an IRQ come: it
 //! ends its block, and goes on in the block of the widths, or where it clears the flag, in the
-//! dispatcher, which looks for an IRQ that waits.
+//! dispatcher, which looks for an IRQ that waits. So does a CLI; at a SEI none waits, and its
+//! block goes on.
 //!
 //! A loop that polls one of the S-CPU's registers is not compiled: the dispatcher skips its
 //! iterations ([`poll_loop`]).
@@ -45,8 +46,8 @@
 //! to the interpreter, which runs it anyway, but for those that only read or write the
 //! arithmetic unit's ([`arithmetic_access`]), and so are one that wraps in its bank, after
 //! which the interpreter looks for a polling loop as after a jump back, JSR (abs,X), which has
-//! written its return address when it learns whether it jumps back, and PLP, after which an IRQ
-//! may come.
+//! written its return address when it learns whether it jumps back, and PLP, CLI and SEI, which
+//! change whether an IRQ may come.
 
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, Region};
@@ -221,6 +222,8 @@ pub enum Kind {
     Cld,
     Sed,
     Clv,
+    Cli,
+    Sei,
     Rep,
     Sep,
     Push(StackReg),
@@ -295,7 +298,7 @@ impl Insn {
 /// How a block ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockEnd {
-    /// Its last instruction jumps, calls, returns, branches or moves a block, or is PLP.
+    /// Its last instruction jumps, calls, returns, branches or moves a block, or is PLP or CLI.
     Control,
     /// It goes on at this address in another block (it was long enough, or in RAM stored
     /// something).
@@ -404,7 +407,9 @@ pub fn classify(d: &Decoded) -> Option<Kind> {
         "CLD" => Kind::Cld,
         "SED" => Kind::Sed,
         "CLV" => Kind::Clv,
-        // Not of the interrupt flag.
+        "CLI" => Kind::Cli,
+        "SEI" => Kind::Sei,
+        // Not of the interrupt flag, which programs hardly ever change with them.
         "REP" if d.bytes[1] & 0x04 == 0 => Kind::Rep,
         "SEP" if d.bytes[1] & 0x04 == 0 => Kind::Sep,
         "PHA" => Kind::Push(StackReg::A),
@@ -495,9 +500,9 @@ pub fn decode_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Bl
 /// arithmetic unit's ([`arithmetic_access`]), or one whose
 /// next instruction is back at the start of its bank, or JSR (abs,X): the finder of polling
 /// loops may have the interpreter undo a jump back, but not what compiled code wrote before; or
-/// PLP, after which the core looks for an interrupt.
+/// PLP, CLI or SEI, after which the core looks for an interrupt.
 pub fn decode_sa1_block(key: BlockKey, code: impl Fn(u32) -> Option<CodeByte>) -> Block {
-    let left = |i: &Insn| matches!(i.kind, Kind::JsrInd | Kind::Pull(StackReg::P));
+    let left = |i: &Insn| matches!(i.kind, Kind::JsrInd | Kind::Pull(StackReg::P) | Kind::Cli | Kind::Sei);
     let registers = |i: &Insn| register_operand(i) && arithmetic_access(i).is_none();
     decode(key, code, |i| !registers(i) && i.next_pc() > i.pc && !left(i))
 }
@@ -712,7 +717,7 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
 }
 
 /// The instruction of `kind` ends its block, going on elsewhere, or after PLP, with widths that
-/// only running it tells.
+/// only running it tells, or after CLI, where an IRQ may wait.
 fn is_control(kind: Kind) -> bool {
     matches!(
         kind,
@@ -728,6 +733,7 @@ fn is_control(kind: Kind) -> bool {
             | Kind::Rtl
             | Kind::Move
             | Kind::Pull(StackReg::P)
+            | Kind::Cli
     )
 }
 
@@ -783,9 +789,11 @@ mod tests {
         assert_eq!(b.insns.len(), 3);
         assert_eq!(b.end, BlockEnd::Control);
         assert_eq!(b.insns[1].kind, Kind::Alu(Alu::Sta, Operand::Mem(Mode::Dp)));
-        // NOP, then SEI.
-        let b = block(&[0xEA, 0x78], true, true);
+        // SEI, then WDM; CLI.
+        let b = block(&[0x78, 0x42, 0x00], true, true);
         assert_eq!((b.insns.len(), b.end), (1, BlockEnd::Interpret(0x80_8001)));
+        let b = block(&[0x58, 0xEA], true, true);
+        assert_eq!((b.insns.len(), b.end), (1, BlockEnd::Control));
         // REP #$20 / LDA #$0000 / SEP #$30 / LDX #$00 / RTS: each immediate has the width there.
         let b = block(&[0xC2, 0x20, 0xA9, 0x00, 0x00, 0xE2, 0x30, 0xA2, 0x00, 0x60], true, false);
         assert_eq!((b.insns.len(), b.end), (5, BlockEnd::Control));
@@ -860,7 +868,7 @@ mod tests {
                 classify(&d).is_none()
             })
             .collect();
-        assert_eq!(left, [0x00, 0x02, 0x40, 0x42, 0x58, 0x78, 0xCB, 0xDB, 0xFB], "BRK COP RTI WDM CLI SEI WAI STP XCE");
+        assert_eq!(left, [0x00, 0x02, 0x40, 0x42, 0xCB, 0xDB, 0xFB], "BRK COP RTI WDM WAI STP XCE");
         let sep_i = Decoded::decode(0, true, true, |a| [0xE2, 0x04][a as usize]);
         assert_eq!(classify(&sep_i), None);
     }

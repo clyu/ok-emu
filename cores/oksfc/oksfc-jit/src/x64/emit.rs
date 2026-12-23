@@ -1003,6 +1003,17 @@ impl Em<'_> {
                 self.idle();
                 asm!(self.ops ; or DWORD [r14 + off::P], 8);
             }
+            Kind::Sei => {
+                self.idle();
+                asm!(self.ops ; or DWORD [r14 + off::P], 4);
+            }
+            Kind::Cli => {
+                // An IRQ that waits comes after the next instruction: the dispatcher looks for one.
+                self.idle();
+                self.end_insn();
+                asm!(self.ops ; and DWORD [r14 + off::P], !4);
+                self.exit_unlinked(insn.next_pc());
+            }
             Kind::Rep | Kind::Sep => self.rep_sep(insn),
             Kind::Push(reg) => self.push(insn, reg),
             Kind::Pull(StackReg::P) => self.pull_p(insn),
@@ -1883,7 +1894,7 @@ enum Reg {
 }
 
 /// The instruction of `kind` jumps, calls, returns or branches, or moves a block, which it goes
-/// back to itself for, or is PLP, whose exits are by the widths.
+/// back to itself for, or is PLP, whose exits are by the widths, or CLI, which leaves its block.
 fn is_jump(kind: Kind) -> bool {
     matches!(
         kind,
@@ -1899,6 +1910,7 @@ fn is_jump(kind: Kind) -> bool {
             | Kind::Rtl
             | Kind::Move
             | Kind::Pull(StackReg::P)
+            | Kind::Cli
     )
 }
 
@@ -2230,7 +2242,9 @@ mod tests {
             // NOP, JSR (abs,X)
             (0x80_8340, true, true, false, &[0xEA, 0xFC, 0x34, 0x12]),
             (0x80_82E0, true, true, false, &[0xC2, 0x30, 0xEA]), // REP #$30, NOP
-            // STA $4203, INX, PLP (while the multiplier runs).
+            // STA $4203, SEI, CLI (while the multiplier runs).
+            (0x80_8370, true, true, false, &[0x8D, 0x03, 0x42, 0x78, 0x58]),
+            // STA $4203, INX, PLP (likewise).
             (0x80_8350, true, true, false, &[0x8D, 0x03, 0x42, 0xE8, 0x28]),
             (0x80_8300, true, false, false, &[0x54, 0x7F, 0x7E]), // MVN
             // STA $2251, LDA $002306 of 16 bits (the SA-1's arithmetic unit), BNE back.

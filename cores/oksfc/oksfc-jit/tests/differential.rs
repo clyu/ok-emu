@@ -273,7 +273,7 @@ impl Gen<'_> {
                 // Implied: increments, transfers, flags.
                 let op = self.rng.pick(&[
                     0xE8u8, 0xC8, 0xCA, 0x88, 0xAA, 0xA8, 0x8A, 0x98, 0x9B, 0xBB, 0xBA, 0x3B, 0x7B, 0xEB, 0x18, 0x38,
-                    0xB8, 0xD8, 0xEA,
+                    0xB8, 0xD8, 0xEA, 0x78, 0x58,
                 ]);
                 self.emit(&[op]);
                 // Keep X and Y small, so that indexing stays in WRAM mostly.
@@ -363,9 +363,9 @@ impl Gen<'_> {
                 self.emit(&v);
             }
             _ => {
-                // An instruction of the interpreter's.
-                let op = self.rng.pick(&[0x78u8, 0x58, 0xEA]);
-                self.emit(&[op]);
+                // An instruction of the interpreter's: SEP #$04, REP #$04 or WDM.
+                let op = self.rng.pick(&[0xE2u8, 0xC2, 0x42]);
+                self.emit(&[op, 0x04]);
             }
         }
     }
@@ -785,6 +785,22 @@ fn returns_go_on_in_the_code_as_it_is_now() {
     assert_eq!(jit.stats().self_modified, changes);
 }
 
+/// Compiled code masks IRQs and lets them come.
+#[test]
+fn sei_and_cli_run_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0x58, 0x08, 0xE6, 0x10, 0x78, 0x08, 0xE6, 0x12, // $8005: CLI / PHP / INC $10 / SEI / PHP / INC $12
+        0x68, 0x85, 0x14, 0x68, 0x85, 0x16, 0x80, 0xF0, // PLA / STA $14 / PLA / STA $16 / BRA $8005
+    ];
+    assert_runs_compiled(&small_program(&code, vec![0; 0x2_0000]));
+}
+
 /// Compiled code goes on after a PLP, in the widths it pulls, whichever they are.
 #[test]
 fn routines_that_keep_the_flags_run_compiled() {
@@ -1093,7 +1109,8 @@ fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
             106.. => {
                 // PHP / SEI / some cycles, in which an IRQ may come, or else what skips the next
                 // instruction every other time: INC $16 / LDA $16 / LSR A / BCS / then STA $4203
-                // or $4206 / a few cycles / PLP / LDA of the product or the quotient, kept.
+                // or $4206 / a few cycles / PLP / LDA of the product or the quotient, kept; or CLI
+                // in place of the PLP, which then comes last.
                 let nops = |n: u64| vec![0xEA; n as usize];
                 let (some, few) = (nops(rng.below(16)), nops(rng.below(9)));
                 let (start, result) = rng.pick(&[(0x03u8, 0x16u8), (0x06, 0x14)]);
@@ -1106,8 +1123,15 @@ fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
                 }
                 body.extend([0x8D, start, 0x42]);
                 body.extend(few);
-                body.push(0x28);
-                body.extend([0xAD, result, 0x42, 0x8D, store as u8, (store >> 8) as u8]);
+                let read = [0xAD, result, 0x42, 0x8D, store as u8, (store >> 8) as u8];
+                if rng.below(2) == 0 {
+                    body.push(0x28);
+                    body.extend(read);
+                } else {
+                    body.push(0x58);
+                    body.extend(read);
+                    body.push(0x28);
+                }
                 store += 2;
             }
             100..=105 => {
@@ -1195,6 +1219,8 @@ fn alu_program(seed: u64, odd_d: bool, fast: bool) -> Cartridge {
                 let filler: &[&[u8]] = &[
                     &[0xEA],
                     &[0x18],
+                    &[0x78],
+                    &[0x58],
                     &[0xEB],
                     &[0xA8],
                     &[0xA5, 0x10],

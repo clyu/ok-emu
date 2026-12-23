@@ -400,7 +400,7 @@ mod tests {
         let compiled = (0..=255u8)
             .filter(|&op| classify(&Decoded::decode(0, true, true, |a| [op, 0, 0, 0][a as usize])).is_some())
             .filter(|op| !matches!(op, 0x60 | 0x6B | 0x6C | 0x7C | 0xDC | 0xFC));
-        compiled.chain([0x58, 0x78, 0x42]).collect()
+        compiled.chain([0x42]).collect()
     }
 
     /// A 16-bit address of bank $00, where the SA-1 has I-RAM (the most), its registers, open
