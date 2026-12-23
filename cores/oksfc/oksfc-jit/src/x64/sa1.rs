@@ -430,6 +430,73 @@ mod tests {
         (sa1.r.cie, sa1.r.tmc, sa1.r.nmi_due) = (0, 0, false);
     }
 
+    /// The SA-1 stays alike by the interpreter and with compiled code, running `code` at
+    /// $00:8000 of a ROM of zeros in 4000 steps of up to 100 master cycles, half of them ahead;
+    /// `poke` does something to it before each step.
+    fn assert_runs_alike(code: &[(usize, &[u8])], poke: impl Fn(u32, &mut Sa1)) {
+        let mut rom = vec![0; 0x10_0000];
+        for &(at, bytes) in code {
+            rom[at - 0x8000..][..bytes.len()].copy_from_slice(bytes);
+        }
+        let rng = &mut Rng(0x9E37_79B9_7F4A_7C15);
+        let mut a = Sa1::new(rom.len(), 262);
+        a.r.held = false;
+        restart(&mut a, rng);
+        (a.cpu.p, a.cpu.d) = (0x34, 0x3000);
+        let (mut b, mut engine) = (a.clone(), X64Sa1Jit::new(true).unwrap());
+        let (mut bw_a, mut bw_b, mut target) = (vec![0; 0x4000], vec![0; 0x4000], 0);
+        for step in 0..4000 {
+            poke(step, &mut a);
+            poke(step, &mut b);
+            target = target.max(a.r.clock) + u64::from(rng.below(100)) + 1;
+            if rng.below(2) == 0 {
+                a.run_ahead(target, &rom, &mut bw_a, None);
+                b.run_ahead(target, &rom, &mut bw_b, Some(&mut engine));
+            } else {
+                a.run_until(target, &rom, &mut bw_a);
+                b.run_compiled(target, &rom, &mut bw_b, &mut engine);
+            }
+            assert!(a == b && bw_a == bw_b, "step {step} to master cycle {target}:\n  {:?}\n  {:?}", a.cpu, b.cpu);
+        }
+        let s = engine.stats();
+        assert!(s.runs > 100, "compiled code ran {} times", s.runs);
+    }
+
+    /// Running ahead, an instruction that goes to the head of the polling loop as an iteration of
+    /// it would, or writes a register that the S-CPU sees, is undone, with the byte on the bus.
+    #[test]
+    fn instructions_undone_leave_the_bus_as_it_was() {
+        // Two loops at $8010: LDA $3000 / BNE to STZ / JMP $8010 or JML $008010, which leaves $80
+        // or $00 on the bus / STZ $3000 / JMP $9000
+        let near = [0xAD, 0x00, 0x30, 0xD0, 0x03, 0x4C, 0x10, 0x80, 0x9C, 0x00, 0x30, 0x4C, 0x00, 0x90];
+        let far = [0xAD, 0x00, 0x30, 0xD0, 0x04, 0x5C, 0x10, 0x80, 0x00, 0x9C, 0x00, 0x30, 0x4C, 0x00, 0x90];
+        // JMP $9000
+        let start = [0x4C, 0x00, 0x90];
+        // LDA #$00 / PEA $90FF / RTS, to STA $2209 / PEA $800F / RTS; the second returns back.
+        let rts = [0xA9, 0x00, 0xF4, 0xFF, 0x90, 0x60];
+        let rts_back = [0x8D, 0x09, 0x22, 0xF4, 0x0F, 0x80, 0x60];
+        // LDA #$00 / PHK / PEA $800F / RTL
+        let rtl_back = [0xA9, 0x00, 0x4B, 0xF4, 0x0F, 0x80, 0x6B];
+        // STA $2209 / LDA $3000 / BEQ to that / REP #$10 / LDX #$2209 / STX $3010 / LDA #$01 /
+        // STA ($10) / STA [$10] / BEQ to that, never taken / STA $2209 / STZ $3000 / BRA to $8000
+        let stores = [
+            0x8D, 0x09, 0x22, 0xAD, 0x00, 0x30, 0xF0, 0xFB, 0xC2, 0x10, 0xA2, 0x09, 0x22, 0x8E, 0x10, 0x30, 0xA9, 0x01,
+            0x92, 0x10, 0x87, 0x10, 0xF0, 0xFC, 0x8D, 0x09, 0x22, 0x9C, 0x00, 0x30, 0x80, 0xE0,
+        ];
+        let programs: [&[(usize, &[u8])]; 3] = [
+            &[(0x8000, &start), (0x8010, &near), (0x9000, &rts), (0x9100, &rts_back)],
+            &[(0x8000, &start), (0x8010, &far), (0x9000, &rtl_back)],
+            &[(0x8000, &stores)],
+        ];
+        for code in programs {
+            assert_runs_alike(code, |step, sa1| {
+                if step % 7 == 0 {
+                    sa1.iram[0] = 1;
+                }
+            });
+        }
+    }
+
     /// The SA-1 run by the interpreter and with compiled code, from the same state, in steps
     /// of a few hundred master cycles, catching up or running ahead: they stay alike.
     #[test]

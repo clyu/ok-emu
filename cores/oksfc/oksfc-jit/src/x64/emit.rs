@@ -632,6 +632,18 @@ impl Em<'_> {
         self.mdr = None;
     }
 
+    /// Read `w` bytes at ecx into eax, for an instruction that may still leave the block to the
+    /// interpreter. The SA-1's leaves with the byte on the bus from before it, as the interpreter
+    /// may undo it ([`oksfc_core::sa1::Sa1::run_ahead`]): what follows puts the last there.
+    fn read_on(&mut self, w: u32) {
+        if self.sa1() {
+            self.page_check(w);
+            self.access(if w == 1 { Access::Read8 } else { Access::Read16 });
+        } else {
+            self.read(w);
+        }
+    }
+
     /// Write `w` bytes of eax at ecx; `high_first` for the accesses that write the high byte
     /// first, whose last byte is the low one.
     fn write(&mut self, w: u32, high_first: bool) {
@@ -737,20 +749,20 @@ impl Em<'_> {
                     ; and ecx, 0xFFFF
                 );
                 // Three bytes from bank 0, wrapping in it.
-                self.read(1);
+                self.read_on(1);
                 asm!(self.ops
                     ; mov r11d, eax
                     ; inc ecx
                     ; and ecx, 0xFFFF
                 );
-                self.read(1);
+                self.read_on(1);
                 asm!(self.ops
                     ; shl eax, 8
                     ; or r11d, eax
                     ; inc ecx
                     ; and ecx, 0xFFFF
                 );
-                self.read(1);
+                self.read_on(1);
                 asm!(self.ops
                     ; shl eax, 16
                     ; or eax, r11d
@@ -784,13 +796,13 @@ impl Em<'_> {
     /// Read a 16-bit pointer from bank 0 at ecx (the second byte wrapping in the bank) and
     /// make ecx the address it points to in the data bank.
     fn pointer16(&mut self) {
-        self.read(1);
+        self.read_on(1);
         asm!(self.ops
             ; mov r11d, eax
             ; inc ecx
             ; and ecx, 0xFFFF
         );
-        self.read(1);
+        self.read_on(1);
         asm!(self.ops
             ; shl eax, 8
             ; or r11d, eax
@@ -1011,7 +1023,13 @@ impl Em<'_> {
             asm!(self.ops ; add r13, self.statics as i32);
             self.statics = 0;
         }
-        if let Some(b) = self.mdr.take() {
+        let last = self.mdr.take();
+        self.bus_holds(last);
+    }
+
+    /// The last byte on the bus, if it is known here and not there yet.
+    fn bus_holds(&mut self, byte: Option<u8>) {
+        if let Some(b) = byte {
             asm!(self.ops ; mov BYTE [r14 + off::MDR], b as i8);
         }
     }
@@ -1139,7 +1157,7 @@ impl Em<'_> {
             }
             Some(mode) => {
                 self.address(mode, insn.operand(), Use::Modify);
-                self.read(w);
+                self.read_on(w);
                 self.idle();
             }
         }
@@ -1368,9 +1386,9 @@ impl Em<'_> {
                     ; add ecx, insn.operand() as i32
                     ; and ecx, 0xFFFF
                 );
-                self.read(1);
+                self.read_on(1);
                 asm!(self.ops ; mov r11d, eax ; inc ecx ; and ecx, 0xFFFF);
-                self.read(1);
+                self.read_on(1);
                 asm!(self.ops ; shl eax, 8 ; or eax, r11d);
             }
             _ => {
@@ -1384,6 +1402,8 @@ impl Em<'_> {
 
     fn branch(&mut self, insn: &Insn, cond: Cond) {
         let target = insn.branch_target();
+        // The SA-1's branch back may still be left to the interpreter where it is taken.
+        let last = if self.sa1() && target <= insn.pc { self.mdr.take() } else { None };
         self.end_insn();
         let taken = self.ops.new_dynamic_label();
         let jz = |ops: &mut Asm| asm!(ops ; jz =>taken);
@@ -1403,12 +1423,14 @@ impl Em<'_> {
             Cond::Vc => self.fused(|ops| asm!(ops ; test r9d, r9d), jz),
         }
         if cond != Cond::Always {
+            self.bus_holds(last);
             self.exit_to(insn.next_pc());
         }
         asm!(self.ops ; =>taken);
         if self.jump_back(insn, target) {
             self.count_back();
         }
+        self.bus_holds(last);
         // A cycle more to take it.
         let idle = self.idle_cycles();
         asm!(self.ops ; add r13, idle as i32);
@@ -1492,11 +1514,11 @@ impl Em<'_> {
             asm!(self.ops ; mov edx, ecx ; and edx, mask);
             self.fused(|ops| asm!(ops ; cmp edx, mask - 2), |ops| asm!(ops ; ja =>exit));
         }
-        self.read(2);
+        self.read_on(2);
         asm!(self.ops ; inc eax ; and eax, 0xFFFF ; mov r11d, eax);
         if rtl {
             asm!(self.ops ; lea ecx, [rsi + 3] ; and ecx, 0xFFFF);
-            self.read(1);
+            self.read_on(1);
             asm!(self.ops ; shl eax, 16 ; or r11d, eax);
         } else {
             self.idle();
@@ -1510,7 +1532,14 @@ impl Em<'_> {
             self.fused(|ops| asm!(ops ; cmp r11d, DWORD [r14 + off::HEAD]), je);
             self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::RETRY], 0), je);
             self.count_back();
-            asm!(self.ops ; forward:);
+            // The last byte pulled: the bank, or the high byte of the address less 1.
+            asm!(self.ops
+                ; forward:
+                ; lea edx, [r11 - i32::from(!rtl)]
+                ; shr edx, if rtl { 16 } else { 8 }
+                ; mov BYTE [r14 + off::MDR], dl
+            );
+            self.mdr = None;
         }
         asm!(self.ops ; add esi, if rtl { 3 } else { 2 } ; and esi, 0xFFFF);
         self.end_insn();
