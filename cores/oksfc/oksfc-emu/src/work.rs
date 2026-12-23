@@ -56,9 +56,11 @@ fn percent(part: u64, whole: u64) -> String {
 }
 
 impl ok_api::Work for Work {
-    // Blocks compiled, entries into compiled code and instructions interpreted by the JIT,
-    // parts of lines drawn up to a register written in their middle (counters).
-    const SLOWEST_COLUMNS: &'static str = "  S-SMP cycles  compiled  entries  interpreted  line parts";
+    // The S-CPU's blocks compiled and the cartridge's processor's, the S-CPU's entries into
+    // compiled code and instructions interpreted by the JIT, parts of lines drawn up to a
+    // register written in their middle (counters).
+    const SLOWEST_COLUMNS: &'static str =
+        "  S-SMP cycles  compiled  SA-1/GSU compiled  entries  interpreted  line parts";
 
     fn cycles(&self) -> u64 {
         self.cycles
@@ -99,6 +101,13 @@ impl ok_api::Work for Work {
             ("sa1_self_modified", j.sa1.self_modified),
             ("sa1_flushes", j.sa1.flushes),
             ("sa1_remaps", j.sa1.remaps),
+            ("gsu_blocks_compiled", j.gsu.blocks_compiled),
+            ("gsu_code_bytes", j.gsu.code_bytes),
+            ("gsu_runs", j.gsu.runs),
+            ("gsu_entries_failed", j.gsu.entries_failed),
+            ("gsu_declined", j.gsu.declined),
+            ("gsu_links", j.gsu.links),
+            ("gsu_flushes", j.gsu.flushes),
         ]);
         fields
     }
@@ -125,6 +134,16 @@ impl ok_api::Work for Work {
                     "  SA-1 JIT: {} entries into compiled code, {} layouts of its space worked out",
                     n(j.sa1.runs),
                     n(j.sa1.remaps)
+                );
+            }
+            if j.gsu.runs > 0 {
+                let _ = writeln!(
+                    out,
+                    "  GSU JIT : {} entries into compiled code, {} of them left at once as the code was not as \
+                     compiled, {} instructions interpreted",
+                    n(j.gsu.runs),
+                    n(j.gsu.entries_failed),
+                    n(j.gsu.declined)
                 );
             }
         }
@@ -154,6 +173,14 @@ impl ok_api::Work for Work {
                     s.blocks_compiled, s.code_bytes, s.self_modified, s.flushes
                 );
             }
+            if j.gsu.runs > 0 {
+                let g = &j.gsu;
+                let _ = writeln!(
+                    out,
+                    "GSU       : {} blocks compiled ({} bytes), {} flushes of compiled code",
+                    g.blocks_compiled, g.code_bytes, g.flushes
+                );
+            }
         }
         out
     }
@@ -162,9 +189,10 @@ impl ok_api::Work for Work {
         let j = &self.jit;
         let shown = |kept: bool, count: u64| if kept { count.to_string() } else { "-".to_string() };
         format!(
-            "{:>14}{:>10}{:>9}{:>13}{:>12}",
+            "{:>14}{:>10}{:>19}{:>9}{:>13}{:>12}",
             self.smp_cycles,
             shown(self.jit_on, j.blocks_compiled),
+            shown(self.jit_on, j.sa1.blocks_compiled + j.gsu.blocks_compiled),
             shown(self.jit_on, j.dispatches),
             shown(self.jit_on, j.interpreted),
             shown(counters::ENABLED, self.ppu.line_parts)
