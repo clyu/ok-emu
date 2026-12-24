@@ -145,7 +145,7 @@ mod tests {
     /// usual size hashes as its pixels alone.
     #[test]
     fn a_picture_of_another_size_hashes_apart() {
-        let video = Video { width: 8, height: 2, max_scale: [2, 2], palette: Vec::new() };
+        let video = Video { width: 8, height: 2, max_scale: [2, 2], other_widths: &[], palette: Vec::new() };
         let px: Vec<u16> = (0..32).collect();
         let hash = |w: u32, h: u32| {
             let mut f = FrameHashes::new();
@@ -164,7 +164,7 @@ mod tests {
     /// to each other.
     #[test]
     fn a_picture_hashes_as_its_lines() {
-        let video = Video { width: 16, height: 2, max_scale: [1, 1], palette: Vec::new() };
+        let video = Video { width: 16, height: 2, max_scale: [1, 1], other_widths: &[], palette: Vec::new() };
         let px: Vec<u16> = (0..48).collect();
         let packed: Vec<u16> = px[..16].iter().chain(&px[32..]).copied().collect();
         let hash = |picture| {

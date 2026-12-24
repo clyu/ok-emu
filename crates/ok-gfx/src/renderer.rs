@@ -87,19 +87,22 @@ impl PresentMode {
 ///
 /// A picture can also have its columns and its lines each a whole number of times as many, up
 /// to `max_scale`, for a console that draws some frames finer than others: the view stays in
-/// the pixels of `width`×`height`, and a finer picture fills the same area of the output.
+/// the pixels of `width`×`height`, and a finer picture fills the same area of the output, as
+/// does one with another number of columns, one of `other_widths`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Source {
     pub width: u32,
     pub height: u32,
     /// At most how many times as many columns and lines a picture has.
     pub max_scale: [u32; 2],
+    /// Other counts of columns that a picture can have, none above those of the largest above.
+    pub other_widths: &'static [u32],
 }
 
 impl Source {
     /// Pictures of `width`×`height` pixels, all of them.
     pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height, max_scale: [1, 1] }
+        Self { width, height, max_scale: [1, 1], other_widths: &[] }
     }
 
     /// The size of the largest picture.
@@ -110,7 +113,8 @@ impl Source {
     /// Whether a picture of `width`×`height` pixels is one of the source's.
     fn allows(self, width: u32, height: u32) -> bool {
         let fits = |n: u32, of: u32, max: u32| n.is_multiple_of(of) && (1..=max).contains(&(n / of));
-        fits(width, self.width, self.max_scale[0]) && fits(height, self.height, self.max_scale[1])
+        (fits(width, self.width, self.max_scale[0]) || self.other_widths.contains(&width))
+            && fits(height, self.height, self.max_scale[1])
     }
 }
 
@@ -1066,10 +1070,11 @@ impl Renderer {
             // its pixels; then the frame's size.
             let view = &self.config.view;
             let (w, h) = self.picture;
-            let (kx, ky) = (w / self.source.width, h / self.source.height);
-            let visible = [view.x * kx, view.y * ky, view.width * kx, view.height * ky, w, h];
+            let x = |n: u32| (n * w) as f32 / self.source.width as f32;
+            let y = |n: u32| (n * h) as f32 / self.source.height as f32;
+            let visible = [x(view.x), y(view.y), x(view.width), y(view.height), w as f32, h as f32];
             for (chunk, v) in push[16..40].chunks_exact_mut(4).zip(visible) {
-                chunk.copy_from_slice(&(v as f32).to_le_bytes());
+                chunk.copy_from_slice(&v.to_le_bytes());
             }
             d.cmd_push_constants(cmd, self.present_pipeline_layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
             d.cmd_draw(cmd, 3, 1, 0, 0);

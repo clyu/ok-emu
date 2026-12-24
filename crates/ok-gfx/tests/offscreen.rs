@@ -174,6 +174,27 @@ fn finer_frames_fill_the_same_area() {
     }
 }
 
+/// A frame with another number of columns fills the area of the usual ones, as one of a source
+/// whose usual frames have that many, wider ones, does.
+#[test]
+fn frames_with_other_widths_fill_the_same_area() {
+    let (pal, frame) = (palette(), frame());
+    let usual = View { x: 0, y: 8, width: 320, height: 224, pixel_aspect: 0.8 };
+    let wider = View { width: 256, pixel_aspect: 1.0, ..usual };
+    for filter in [Filter::Nearest, Filter::SharpBilinear] {
+        let draw = |source, view| {
+            let config = RendererConfig { filter, scale: Scale::Fit, ..RendererConfig::new(view) };
+            let mut r = renderer_with(700, 672, source, config)?;
+            r.set_palette(&pal);
+            r.draw(&frame, 256, 240).unwrap();
+            Some(r.read_offscreen().unwrap())
+        };
+        let Some(expected) = draw(SOURCE, wider) else { return };
+        let source = Source { width: 320, max_scale: [1, 2], other_widths: &[256], ..SOURCE };
+        assert!(draw(source, usual) == Some(expected), "{filter:?}");
+    }
+}
+
 #[test]
 #[should_panic(expected = "none of")]
 fn frames_of_other_sizes_are_refused() {

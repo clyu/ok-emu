@@ -245,6 +245,10 @@ pub struct Video {
     /// How many times as many columns and lines a picture can have at most: `[1, 1]` for a
     /// console whose pictures keep the size above.
     pub max_scale: [u32; 2],
+    /// Other counts of columns that a picture can have, at most as many as the largest above: for
+    /// a console whose lines can also hold another number of dots, wider or narrower ones, in the
+    /// same part of the screen.
+    pub other_widths: &'static [u32],
     /// The colour of every value that a pixel can have, from 0 on.
     pub palette: Vec<[u8; 3]>,
 }
@@ -253,8 +257,8 @@ pub struct Video {
 /// [`Video`] with the columns and the lines each repeated a whole number of times, up to
 /// [`Video::max_scale`]: a console that draws some frames with twice as many pixels to a line,
 /// or interlaced with twice as many lines, gives those frames that size, and its others the
-/// usual one. What is shown of it ([`Video`]'s part that a view chooses) covers the same part of
-/// the screen either way.
+/// usual one. Its columns can also be as many as one of [`Video::other_widths`]. What is shown of
+/// it ([`Video`]'s part that a view chooses) covers the same part of the screen either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Picture<'a> {
     /// From the first pixel of the first line to the last pixel of the last.
@@ -289,7 +293,7 @@ impl Video {
     /// The pixels of a picture of this size, `[columns, lines]` times as many, are allowed.
     pub fn allows(&self, picture: Picture<'_>) -> bool {
         let fits = |n: u32, of: u32, max: u32| of > 0 && n.is_multiple_of(of) && (1..=max).contains(&(n / of));
-        fits(picture.width, self.width, self.max_scale[0])
+        (fits(picture.width, self.width, self.max_scale[0]) || self.other_widths.contains(&picture.width))
             && fits(picture.height, self.height, self.max_scale[1])
             && picture.stride >= picture.width
             && picture.pixels.len() == ((picture.height - 1) * picture.stride + picture.width) as usize
@@ -340,18 +344,19 @@ mod tests {
 
     #[test]
     fn pixels_without_a_colour_are_black() {
-        let video = Video { width: 2, height: 1, max_scale: [1, 1], palette: vec![[1, 2, 3]] };
+        let video = Video { width: 2, height: 1, max_scale: [1, 1], other_widths: &[], palette: vec![[1, 2, 3]] };
         assert_eq!(video.rgba(Picture::packed(&[0, 7], 2, 1)), [1, 2, 3, 255, 0, 0, 0, 255]);
     }
 
     #[test]
     fn pictures_repeat_the_usual_size() {
-        let video = Video { width: 4, height: 2, max_scale: [2, 1], palette: Vec::new() };
+        let video = Video { width: 4, height: 2, max_scale: [2, 1], other_widths: &[3], palette: Vec::new() };
         let px = [0u16; 16];
         let picture = |w: u32, h: u32| Picture::packed(&px[..(w * h) as usize], w, h);
         assert!(video.allows(picture(4, 2)) && video.is_usual(picture(4, 2)));
         assert!(video.allows(picture(8, 2)) && !video.is_usual(picture(8, 2)));
         assert!(!video.allows(picture(6, 2)), "not a whole number of times");
+        assert!(video.allows(picture(3, 2)) && !video.is_usual(picture(3, 2)), "one of the other widths");
         assert!(!video.allows(picture(4, 4)), "lines cannot double");
         assert!(!video.allows(Picture { pixels: &px[..3], ..picture(4, 2) }), "too few pixels");
         let wider = Picture { pixels: &px[..12], width: 4, height: 2, stride: 8 };
@@ -366,7 +371,13 @@ mod tests {
         let px: Vec<u16> = (0..10).collect();
         let picture = Picture { pixels: &px, width: 3, height: 2, stride: 7 };
         assert_eq!(picture.lines().collect::<Vec<_>>(), [&[0, 1, 2], &[7, 8, 9]]);
-        let video = Video { width: 3, height: 2, max_scale: [1, 1], palette: (0..10).map(|i| [i, 0, 0]).collect() };
+        let video = Video {
+            width: 3,
+            height: 2,
+            max_scale: [1, 1],
+            other_widths: &[],
+            palette: (0..10).map(|i| [i, 0, 0]).collect(),
+        };
         let reds: Vec<u8> = video.rgba(picture).chunks(4).map(|px| px[0]).collect();
         assert_eq!(reds, [0, 1, 2, 7, 8, 9]);
     }

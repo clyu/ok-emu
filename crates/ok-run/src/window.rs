@@ -82,7 +82,12 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 |_, instance| window.create_vulkan_surface(instance.handle()),
                 w,
                 h,
-                Source { width: video.width, height: video.height, max_scale: video.max_scale },
+                Source {
+                    width: video.width,
+                    height: video.height,
+                    max_scale: video.max_scale,
+                    other_widths: video.other_widths,
+                },
                 opts.renderer,
             )?;
             tracing::info!(device = renderer.device_name(), "renderer ready");

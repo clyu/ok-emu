@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn png_signature() {
-        let video = Video { width: 4, height: 2, max_scale: [2, 1], palette: vec![[1, 2, 3]; 0x40] };
+        let video = Video { width: 4, height: 2, max_scale: [2, 1], other_widths: &[], palette: vec![[1, 2, 3]; 0x40] };
         let png = picture_to_png(&video, Picture::packed(&[0x30u16; 16], 8, 2)).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[16..24], [0, 0, 0, 8, 0, 0, 0, 2], "the picture's size, not the usual one");

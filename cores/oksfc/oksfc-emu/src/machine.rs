@@ -141,7 +141,13 @@ impl Machine for Emulator {
     /// Pictures of 256 × 240 (line 0 is never drawn), BGR555 pixels with the brightness
     /// applied; frames of the hi-res modes and of interlace have twice the columns or lines.
     fn video() -> Video {
-        Video { width: WIDTH as u32, height: HEIGHT as u32, max_scale: [2, 2], palette: (0..0x8000).map(rgb).collect() }
+        Video {
+            width: WIDTH as u32,
+            height: HEIGHT as u32,
+            max_scale: [2, 2],
+            other_widths: &[],
+            palette: (0..0x8000).map(rgb).collect(),
+        }
     }
 
     fn engine(&self) -> &'static str {
