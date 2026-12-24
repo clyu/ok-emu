@@ -1,0 +1,19 @@
+[package]
+name = "okmd-jit"
+description = "68000 to x86-64 JIT compiler for OK-MD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+okmd-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+ok-jit-x64.workspace = true
+dynasmrt.workspace = true
+
+[lints]
+workspace = true

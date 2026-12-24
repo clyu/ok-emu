@@ -1,0 +1,392 @@
+//! The JIT against the interpreter: random programs run on two consoles, one on each engine, which
+//! must be alike after every frame (their whole save states). The programs work in RAM mostly, but
+//! reach ROM, devices and nothing too, at odd addresses as well, so that blocks leave
+//! instructions to the interpreter and take exceptions. They run from ROM, and from RAM, where
+//! they also change their own code.
+
+use okmd_core::arena::Region as Memory;
+use okmd_core::cart::{Cartridge, Region};
+use okmd_core::io::Pad;
+use okmd_core::m68k::decode::{Ea, Op, Size, decode};
+use okmd_core::system::MegaDrive;
+use okmd_jit::frontend::compiles;
+use okmd_jit::{Jit, JitConfig, lockstep};
+
+/// The JIT with the most code run compiled: as games run it, but that it compiles code the first
+/// time it runs; and with blocks that do not jump to each other either, which comparing the
+/// consoles after each needs ([`lockstep`]).
+const LINKED: JitConfig = JitConfig { linking: true, eager: true };
+const UNLINKED: JitConfig = JitConfig { linking: false, eager: true };
+
+/// Where the routine of all exceptions is, which starts the next program, and the table of the
+/// registers and the address that each starts with.
+const RESTART: usize = 0x200;
+const TABLE: usize = 0x1000;
+const PROGRAMS: usize = 64;
+const CODE: usize = 0x2000;
+const ROM: usize = 0x2_0000;
+
+/// xorshift64*.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len() as u64) as usize]
+    }
+
+    /// An address to work at, mostly in RAM.
+    fn address(&mut self) -> u32 {
+        let odd = u32::from(self.below(12) == 0);
+        let at = self.next() as u32 & 0xFFFE;
+        let base = match self.below(24) {
+            0 => 0x0000_0000,
+            1 => 0x0001_0000,
+            2 => 0x0040_0000,
+            3 => return 0xC0_0000 + self.below(0x20) as u32,
+            4 => return 0xA0_0000 + self.below(0x4000) as u32,
+            5 => return 0xA1_0000 + self.below(0x20) as u32,
+            // Its upper byte is not connected.
+            6 => 0x12E3_0000,
+            7..=9 => 0x00FF_0000,
+            _ => 0xFFFF_0000,
+        };
+        (base | at) + odd
+    }
+
+    fn value(&mut self) -> u32 {
+        match self.below(6) {
+            0 => self.pick(&[0, 1, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF]),
+            1 => self.below(64) as u32,
+            2 => self.address(),
+            _ => self.next() as u32,
+        }
+    }
+
+    fn even(&mut self) -> u16 {
+        let odd = self.below(40) == 0;
+        self.next() as u16 & !1 | u16::from(odd)
+    }
+
+    /// The words of an operand.
+    fn operand(&mut self, ea: Ea, sz: Size, out: &mut Vec<u16>) {
+        match ea {
+            Ea::Disp(_) | Ea::PcDisp => out.push((self.even() as i16 >> self.below(12)) as u16),
+            Ea::Index(_) | Ea::PcIndex => out.push(self.next() as u16 & 0xF8FF),
+            // The lower half is ROM, the upper one RAM.
+            Ea::AbsW => {
+                let rom = self.below(5) == 0;
+                out.push(if rom { self.even() & 0x7FFF } else { self.even() | 0x8000 });
+            }
+            Ea::AbsL => {
+                let addr = self.address();
+                out.extend([(addr >> 16) as u16, addr as u16]);
+            }
+            Ea::Imm => {
+                let v = self.value();
+                if sz == Size::L {
+                    out.push((v >> 16) as u16);
+                }
+                out.push(v as u16);
+            }
+            _ => {}
+        }
+    }
+
+    /// An instruction, of those that are compiled mostly.
+    fn instruction(&mut self, out: &mut Vec<u16>) {
+        let any = self.below(25) == 0;
+        let (mut opcode, mut op);
+        loop {
+            opcode = self.next() as u16;
+            op = decode(opcode);
+            // MOVE and branches take a third of the opcodes, and MOVEQ.
+            let common = matches!(op, Op::Move { .. } | Op::Moveq { .. });
+            if common && self.below(3) != 0 || matches!(op, Op::Stop | Op::Reset | Op::Illegal | Op::LineA | Op::LineF)
+            {
+                continue;
+            }
+            if any || compiles(op) {
+                break;
+            }
+        }
+        let line = opcode >> 12;
+        if line == 6 && opcode & 0xFF != 0 {
+            opcode &= if self.below(40) == 0 { !0 } else { !1 };
+            if self.below(2) == 0 {
+                // Near, and forward.
+                opcode &= 0xFF1E;
+            }
+        }
+        out.push(opcode);
+        match op {
+            Op::Move { sz, src, dst } => {
+                self.operand(src, sz, out);
+                self.operand(dst, sz, out);
+            }
+            Op::AluImm { sz, dst, .. } => {
+                self.operand(Ea::Imm, sz, out);
+                self.operand(dst, sz, out);
+            }
+            Op::Movea { sz, src: ea, .. }
+            | Op::AluReg { sz, src: ea, .. }
+            | Op::AluAddr { sz, src: ea, .. }
+            | Op::AluEa { sz, dst: ea, .. }
+            | Op::Quick { sz, dst: ea, .. }
+            | Op::Unary { sz, ea, .. } => self.operand(ea, sz, out),
+            Op::MovemStore { ea, .. } | Op::MovemLoad { ea, .. } => {
+                let list = self.next() as u16 & self.next() as u16;
+                out.push(list);
+                self.operand(ea, Size::W, out);
+            }
+            Op::Bit { dn, ea, .. } => {
+                if dn.is_none() {
+                    out.push(self.below(40) as u16);
+                }
+                self.operand(ea, Size::B, out);
+            }
+            Op::Bcc { .. } | Op::Bsr if opcode & 0xFF == 0 => {
+                let far = self.even() as i16 >> self.below(12);
+                out.push(far as u16);
+            }
+            Op::Dbcc { .. } => {
+                let back = -(self.below(16) as i16) * 2;
+                out.push(back as u16);
+            }
+            Op::Jmp { ea } | Op::Jsr { ea } => match ea {
+                Ea::AbsW => out.push(CODE as u16 + self.even() % 0x5000),
+                Ea::AbsL => {
+                    let ram = self.below(3) == 0;
+                    let addr = if ram { 0xFFFF_0000 } else { CODE as u32 } + u32::from(self.even()) / 2;
+                    out.extend([(addr >> 16) as u16, addr as u16]);
+                }
+                _ => self.operand(ea, Size::W, out),
+            },
+            _ => {
+                // What is left has an operand of a word at most.
+                let words = op.words(opcode) as usize;
+                for _ in 1..words {
+                    let v = self.even();
+                    out.push(v);
+                }
+            }
+        }
+        // Programs do not end by address errors alone.
+        if self.below(20) == 0 {
+            let r = self.below(8) as u16;
+            let addr = self.address();
+            out.extend([0x207C | r << 9, (addr >> 16) as u16, addr as u16]);
+        }
+    }
+
+    fn code(&mut self, bytes: usize) -> Vec<u8> {
+        let mut words = Vec::new();
+        while words.len() * 2 < bytes {
+            self.instruction(&mut words);
+        }
+        words.truncate(bytes / 2);
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+}
+
+fn put(rom: &mut [u8], at: usize, words: &[u16]) {
+    for (i, w) in words.iter().enumerate() {
+        rom[at + 2 * i..at + 2 * i + 2].copy_from_slice(&w.to_be_bytes());
+    }
+}
+
+fn rom(rng: &mut Rng) -> Vec<u8> {
+    let mut rom = vec![0; ROM];
+    for vector in 0..64 {
+        put(&mut rom, 4 * vector, &[0, RESTART as u16]);
+    }
+    put(&mut rom, 0, &[0xFFFF, 0xF000]);
+    #[rustfmt::skip]
+    let restart = [
+        0x46FC, 0x2700,                 // move   #$2700,sr
+        0x4FF8, 0xF000,                 // lea    ($F000).w,a7
+        0x3038, 0xF800,                 // move.w ($F800).w,d0
+        0x0640, 0x0040,                 // addi.w #$40,d0
+        0x0240, (PROGRAMS as u16 - 1) << 6, // andi.w #...,d0
+        0x31C0, 0xF800,                 // move.w d0,($F800).w
+        0x41F8, TABLE as u16,           // lea    (TABLE).w,a0
+        0xD0C0,                         // adda.w d0,a0
+        0x2F28, 0x003C,                 // move.l $3C(a0),-(a7)
+        0x4CD8, 0x7FFF,                 // movem.l (a0)+,d0-a6
+        0x4E75,                         // rts
+    ];
+    put(&mut rom, RESTART, &restart);
+    for program in 0..PROGRAMS {
+        for r in 0..16 {
+            let v = match r {
+                0..8 => rng.value(),
+                8..15 => rng.address(),
+                _ if rng.below(2) == 0 => 0xFFFF_0000 + rng.below(0x3000) as u32 * 2,
+                _ => (CODE + 2 * rng.below((ROM - CODE) as u64 / 2) as usize) as u32,
+            };
+            put(&mut rom, TABLE + 64 * program + 4 * r, &[(v >> 16) as u16, v as u16]);
+        }
+    }
+    let code = rng.code(ROM - CODE);
+    rom[CODE..].copy_from_slice(&code);
+    rom
+}
+
+fn console(seed: u64) -> MegaDrive {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let rom = rom(&mut rng);
+    let cart = Cartridge::parse(&rom).unwrap();
+    let mut console = MegaDrive::new(&cart, Some(Region::Americas), [Pad::ThreeButtons; 2]).unwrap();
+    let code = rng.code(0xE000);
+    console.bus.arena.region_mut(Memory::Ram)[..0xE000].copy_from_slice(&code);
+    if seed.is_multiple_of(2) {
+        // The Z80 has the 68000 wait at the bus, reading ROM all the time: ld a,($8000); jr to it.
+        console.bus.sub.ram[..5].copy_from_slice(&[0x3A, 0x00, 0x80, 0x18, 0xFB]);
+        console.bus.sub.reset = false;
+    }
+    console
+}
+
+fn same_state(a: &MegaDrive, b: &MegaDrive) -> bool {
+    a.cpu == b.cpu && a.save_state() == b.save_state()
+}
+
+/// Runs a program a block at a time, and then again with the blocks linked and as games run.
+fn check(seed: u64, frames: u32) {
+    let (mut reference, mut tested) = (console(seed), console(seed));
+    let mut jit = Jit::new(UNLINKED).unwrap();
+    for frame in 0..frames {
+        if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut tested, &mut jit) {
+            panic!("seed {seed}, frame {frame}: {e}");
+        }
+        assert!(same_state(&reference, &tested), "seed {seed}, frame {frame}: {}", lockstep::NOT_FOUND);
+    }
+    for config in [LINKED, JitConfig::default()] {
+        let mut linked = console(seed);
+        let mut jit = Jit::new(config).unwrap();
+        for _ in 0..frames {
+            jit.run_frame(&mut linked);
+        }
+        assert!(same_state(&reference, &linked), "seed {seed}: {config:?} leaves another state");
+    }
+}
+
+/// Checks the seeds from `first` on, as many as `OKMD_SEEDS` says; `OKMD_SEED` checks one alone.
+fn check_seeds(first: u64) {
+    if !Jit::supported() {
+        return;
+    }
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(seed) = number("OKMD_SEED") {
+        return check(seed, 2);
+    }
+    for seed in first..first + number("OKMD_SEEDS").unwrap_or(12) {
+        check(seed, 2);
+    }
+}
+
+macro_rules! seeds {
+    ($($name:ident = $first:expr;)*) => {
+        $(#[test]
+        fn $name() {
+            check_seeds($first);
+        })*
+    };
+}
+
+seeds! {
+    random_programs_run_alike_1 = 10_000;
+    random_programs_run_alike_2 = 20_000;
+    random_programs_run_alike_3 = 30_000;
+    random_programs_run_alike_4 = 40_000;
+    random_programs_run_alike_5 = 50_000;
+    random_programs_run_alike_6 = 60_000;
+}
+
+/// A console with the program `words` at [`CODE`], to run from there.
+fn program(words: &[u16]) -> MegaDrive {
+    let mut rom = vec![0; ROM];
+    put(&mut rom, 0, &[0xFFFF, 0xF000, 0, CODE as u16]);
+    put(&mut rom, CODE, words);
+    let cart = Cartridge::parse(&rom).unwrap();
+    MegaDrive::new(&cart, Some(Region::Americas), [Pad::ThreeButtons; 2]).unwrap()
+}
+
+/// addq.l #1,($FF1000).l; bra.s to it: a loop in linked code.
+const COUNT: [u16; 4] = [0x52B9, 0x00FF, 0x1000, 0x60F8];
+
+#[test]
+fn code_is_compiled_anew_as_its_memory_changes() {
+    if !Jit::supported() {
+        return;
+    }
+    // jmp $FFFF2000
+    let mut console = program(&[0x4EF9, 0xFFFF, 0x2000]);
+    let ram = |words: &[u16]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    console.bus.arena.region_mut(Memory::Ram)[0x2000..0x2008].copy_from_slice(&ram(&COUNT));
+    let mut jit = Jit::new(LINKED).unwrap();
+    let count =
+        |console: &MegaDrive| u32::from(console.bus.peek16(0xFF_1000)) << 16 | u32::from(console.bus.peek16(0xFF_1002));
+    jit.run_frame(&mut console);
+    let counted = count(&console);
+    assert!(counted > 2000, "{counted} in a frame");
+    assert!(jit.stats().dispatches < 1000, "{:?}", jit.stats());
+    // subq instead.
+    console.bus.arena.region_mut(Memory::Ram)[0x2000] = 0x53;
+    jit.run_frame(&mut console);
+    let left = count(&console) as i32;
+    assert!(left < counted as i32 / 2, "{counted} counted down to {left}");
+    assert!(jit.stats().self_modified >= 1);
+}
+
+#[test]
+fn a_watch_on_the_data_and_on_the_code_leaves_the_same() {
+    if !Jit::supported() {
+        return;
+    }
+    use okmd_core::watch::BusWatch;
+    let (mut a, mut b) = (program(&COUNT), program(&COUNT));
+    let mut jit = Jit::new(LINKED).unwrap();
+    for watched in [None, Some(0xFF_1000), Some(CODE as u32), None] {
+        for console in [&mut a, &mut b] {
+            let watch = watched.map(|addr| {
+                let mut watch = BusWatch::default();
+                watch.add(addr, addr + 3, true, true);
+                watch
+            });
+            console.bus.set_watch(watch).unwrap();
+        }
+        for _ in 0..2 {
+            a.run_frame();
+            jit.run_frame(&mut b);
+        }
+        assert!(same_state(&a, &b), "watching {watched:X?}");
+        assert_eq!(a.bus.take_watch_hits(), b.bus.take_watch_hits());
+    }
+}
+
+#[test]
+fn a_listing_shows_both_codes() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut console = program(&COUNT);
+    let mut jit = Jit::new(LINKED).unwrap();
+    jit.run_frame(&mut console);
+    let info = jit.block_info(&console, CODE as u32).unwrap();
+    assert_eq!(info.guest.len(), 3, "{info:?}");
+    assert!(info.guest[0].contains("addq.l"), "{info:?}");
+    assert_eq!(info.dispatched, okmd_jit::Dispatched::Compiled);
+    let host = info.host.unwrap();
+    assert!(host.listing.iter().any(|l| l.contains("movbe")), "{host:?}");
+}

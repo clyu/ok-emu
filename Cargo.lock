@@ -1241,6 +1241,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "okmd-jit"
+version = "0.1.0"
+dependencies = [
+ "dynasmrt",
+ "ok-jit-x64",
+ "okmd-core",
+ "thiserror",
+]
+
+[[package]]
 name = "oksfc"
 version = "0.1.0"
 dependencies = [

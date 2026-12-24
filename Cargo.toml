@@ -22,6 +22,7 @@ members = [
     "cores/oksfc/oksfc-mcp",
     "cores/oksfc/oksfc",
     "cores/okmd/okmd-core",
+    "cores/okmd/okmd-jit",
 ]
 default-members = ["crates/ok-emu"]
 
@@ -53,6 +54,7 @@ oksfc-jit = { path = "cores/oksfc/oksfc-jit" }
 oksfc-mcp = { path = "cores/oksfc/oksfc-mcp" }
 oksfc = { path = "cores/oksfc/oksfc" }
 okmd-core = { path = "cores/okmd/okmd-core" }
+okmd-jit = { path = "cores/okmd/okmd-jit" }
 
 thiserror = "2"
 anyhow = "1"

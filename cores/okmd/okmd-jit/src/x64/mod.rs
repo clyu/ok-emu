@@ -1,0 +1,577 @@
+//! The x86-64 backend: the code cache, and the dispatcher that runs compiled blocks between the
+//! interpreter's instructions.
+
+mod emit;
+mod seen;
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+use ok_jit_x64::CodeMemory;
+use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
+use okmd_core::arena::{Arena, PAGES};
+use okmd_core::m68k::{Bus as _, TRACE, alu};
+use okmd_core::system::MegaDrive;
+
+use crate::ctx::{ExitReason, JitCtx, Targets};
+use crate::frontend::{code_word, decode_block, page};
+use crate::{Dispatched, JitConfig, JitError, JitStats};
+use emit::{Emitted, Env, emit_block, emit_globals};
+use seen::Seen;
+
+type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8);
+
+/// The code cache's size.
+const CACHE_SIZE: usize = 32 << 20;
+/// How much of it [`X64Jit::prepare`] has ready.
+const READY: usize = 2 << 20;
+/// Room for the largest block.
+const LARGEST: usize = 64 << 10;
+
+/// The times the code of a block in RAM may change before it is left to the interpreter: code
+/// that the program changes as it runs would otherwise be compiled again and again.
+const MAX_RECOMPILES: u32 = 16;
+
+/// [`X64Jit::code_tags`] of a page that no code was decoded from.
+const NO_CODE: u64 = u64::MAX;
+/// [`X64Jit::code_tags`] of a page that code was decoded from with different tags: some of it is
+/// stale.
+const MIXED: u64 = u64::MAX - 1;
+
+/// A map by addresses.
+type PcMap<V> = HashMap<u32, V, BuildHasherDefault<PcHasher>>;
+
+/// The hasher of [`PcMap`]: addresses need only be spread. The multiplication mixes each bit into
+/// those above it, and the rotation brings the best-mixed ones down to where the map takes a key's
+/// bucket from.
+#[derive(Debug, Default)]
+struct PcHasher(u64);
+
+impl Hasher for PcHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b.into());
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (self.0 ^ u64::from(v)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
+/// A compiled block: its entry, and the exits linked to it (the cache offsets of their jumps'
+/// rel32).
+#[derive(Debug)]
+struct Compiled {
+    entry: usize,
+    len: usize,
+    incoming: Vec<usize>,
+}
+
+/// What the dispatcher does at an address.
+#[derive(Debug)]
+enum Kind {
+    Compiled(Compiled),
+    /// The interpreter runs the instruction there.
+    Interpret,
+}
+
+/// With the pages that the code was decoded from and their tags then: a page mapped otherwise
+/// since makes it stale. None for code in RAM that changed too often.
+#[derive(Debug)]
+struct Entry {
+    kind: Kind,
+    pages: Vec<(usize, u32)>,
+}
+
+/// The pages still show what they did when their tags were taken.
+fn fresh(arena: &Arena, pages: &[(usize, u32)]) -> bool {
+    pages.iter().all(|&(p, tag)| arena.tag(p) == tag)
+}
+
+/// Slots of [`X64Jit::recent`].
+const RECENT: usize = 4096;
+
+/// What the dispatcher found last at an address.
+#[derive(Debug, Clone, Copy)]
+struct Recent {
+    /// Odd for an empty slot.
+    pc: u32,
+    /// How many of the last runs that began here were [`SHORT`],
+    short: u16,
+    /// and how many times more the interpreter runs the code from here for that.
+    rest: u16,
+    /// The entry of the compiled code, or 0 for the interpreter.
+    entry: usize,
+}
+
+const NOTHING: Recent = Recent { pc: 1, short: 0, rest: 0, entry: 0 };
+
+/// Compiled code that runs for fewer cycles before it leaves takes longer, with what it takes to
+/// enter it, than the interpreter would: a loop does that waits for the VDP, or writes to it.
+/// After [`SHORT_RUNS`] such runs in a row the interpreter has [`REST`].
+const SHORT: u32 = 48;
+const SHORT_RUNS: u16 = 32;
+const REST: u16 = 64;
+/// How far from where it began, either way, the interpreter then goes on, up to the next event: a
+/// loop that waits is within, and what follows it may be worth entering.
+const NEAR: u32 = 64;
+
+fn recent_slot(pc: u32) -> usize {
+    ((pc >> 1 ^ pc >> 13) as usize) % RECENT
+}
+
+/// What [`X64Jit::find`] found.
+#[derive(Debug, Clone, Copy)]
+enum Dispatch {
+    /// Compiled code, at this entry.
+    Run(usize),
+    /// The interpreter runs the instruction there.
+    Interpret,
+    /// New code, which the interpreter runs up to a jump.
+    New,
+    /// Code not worth entering, which it runs as long as it stays near ([`NEAR`]).
+    Rest,
+}
+
+#[derive(Debug)]
+pub struct X64Jit {
+    /// First, as fields drop in order: the fault handler must stop matching the cache's range
+    /// before `code` unmaps it and `faults` is freed.
+    _registration: Registration,
+    code: CodeMemory,
+    faults: Box<FaultTable>,
+    enter: EnterFn,
+    env: Env,
+    globals_end: usize,
+    blocks: PcMap<Entry>,
+    /// The code that is new, which the interpreter runs; `None` to compile it at once
+    /// ([`JitConfig::eager`]).
+    seen: Option<Seen>,
+    /// What was found last at the addresses whose slots these are.
+    recent: Box<[Recent; RECENT]>,
+    /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
+    unlinked: PcMap<Vec<usize>>,
+    /// Where jumps to addresses worked out find their blocks: empty without
+    /// [`JitConfig::linking`].
+    targets: Targets,
+    /// The times the code of each block in RAM changed.
+    recompiles: PcMap<u32>,
+    ctx: Box<JitCtx>,
+    emitted: Emitted,
+    stats: JitStats,
+    linking: bool,
+    /// The bus's [`okmd_core::bus::Bus::map_generation`] that the code was last checked against
+    /// ([`X64Jit::drop_stale`]).
+    map_generation: u64,
+    /// The tag of each page that the dispatcher's entries were decoded from, [`NO_CODE`] or
+    /// [`MIXED`].
+    code_tags: Box<[u64]>,
+}
+
+impl X64Jit {
+    pub fn new(config: JitConfig) -> Result<Self, JitError> {
+        let mut code = CodeMemory::new("okmd-jit-code", CACHE_SIZE)?;
+        let globals = emit_globals(code.next_rx());
+        let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
+        let rx = code.rx_base();
+        // SAFETY: `enter` points at the entry routine just written, which follows the System V
+        // calling convention that `EnterFn` declares.
+        let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
+        let faults = Box::new(FaultTable::new(rx, code.rw_base()));
+        let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
+            std::io::Error::other("too many JIT instances registered with the fault handler"),
+        ))?;
+        Ok(Self {
+            _registration: registration,
+            globals_end: code.cursor(),
+            code,
+            faults,
+            enter,
+            env: globals.env,
+            blocks: PcMap::default(),
+            seen: (!config.eager).then(Seen::default),
+            recent: Box::new([NOTHING; RECENT]),
+            unlinked: PcMap::default(),
+            targets: Targets::default(),
+            recompiles: PcMap::default(),
+            ctx: Box::default(),
+            emitted: Emitted::default(),
+            stats: JitStats::default(),
+            linking: config.linking,
+            map_generation: 0,
+            code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
+        })
+    }
+
+    /// [`crate::Jit::prepare`].
+    pub fn prepare(&self) {
+        self.code.populate(READY);
+    }
+
+    pub fn stats(&self) -> JitStats {
+        JitStats { fastmem_faults: self.faults.faults(), ..self.stats }
+    }
+
+    /// Drops all compiled code.
+    pub fn flush(&mut self) {
+        self.blocks.clear();
+        if let Some(seen) = &mut self.seen {
+            seen.clear();
+        }
+        self.recent.fill(NOTHING);
+        self.unlinked.clear();
+        self.targets.clear();
+        self.recompiles.clear();
+        self.code.truncate(self.globals_end);
+        self.faults.truncate(self.globals_end as u32);
+        self.code_tags.fill(NO_CODE);
+        self.stats.flushes += 1;
+    }
+
+    /// Pages were mapped otherwise since the last look: drops what the dispatcher has for code
+    /// whose pages changed, as a block linked to another runs it without a look at its pages.
+    fn drop_stale(&mut self, arena: &Arena) {
+        let changed = |(p, &tag): (usize, &u64)| tag != NO_CODE && tag != u64::from(arena.tag(p));
+        if !self.code_tags.iter().enumerate().any(changed) {
+            return;
+        }
+        let stale: Vec<u32> = self.blocks.iter().filter(|(_, e)| !fresh(arena, &e.pages)).map(|(&pc, _)| pc).collect();
+        for pc in stale {
+            self.invalidate(pc);
+        }
+        self.code_tags.fill(NO_CODE);
+        for &(p, tag) in self.blocks.values().flat_map(|e| &e.pages) {
+            self.code_tags[p] = tag.into();
+        }
+    }
+
+    /// What to do at `pc`, as [`X64Jit::recent`] has it, or else [`X64Jit::find`].
+    #[inline]
+    fn dispatch(&mut self, arena: &Arena, pc: u32) -> Dispatch {
+        let slot = &mut self.recent[recent_slot(pc)];
+        if slot.pc == pc {
+            if slot.rest != 0 {
+                slot.rest -= 1;
+                return Dispatch::Rest;
+            }
+            return if slot.entry == 0 { Dispatch::Interpret } else { Dispatch::Run(slot.entry) };
+        }
+        let found = self.find(arena, pc);
+        let entry = match found {
+            Dispatch::Run(entry) => entry,
+            Dispatch::Interpret => 0,
+            Dispatch::New | Dispatch::Rest => return found,
+        };
+        self.recent[recent_slot(pc)] = Recent { pc, entry, ..NOTHING };
+        found
+    }
+
+    /// The code at `pc` ran for `cycles`.
+    #[inline]
+    fn ran(&mut self, pc: u32, cycles: u32) {
+        let slot = &mut self.recent[recent_slot(pc)];
+        if cycles >= SHORT || slot.pc != pc {
+            slot.short = 0;
+            return;
+        }
+        slot.short += 1;
+        // Not where the most code is to run compiled.
+        if slot.short == SHORT_RUNS && self.linking && self.seen.is_some() {
+            (slot.short, slot.rest) = (SHORT_RUNS / 2, REST);
+        }
+    }
+
+    /// What to do at `pc`: its block is compiled now if there is none, unless its code is new
+    /// ([`Seen`]).
+    fn find(&mut self, arena: &Arena, pc: u32) -> Dispatch {
+        match self.blocks.get(&pc) {
+            Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
+            Some(Entry { kind: Kind::Interpret, .. }) => return Dispatch::Interpret,
+            None if self.seen.as_mut().is_some_and(|s| s.is_new(pc)) => return Dispatch::New,
+            None => {}
+        }
+        let entry = self.compile(arena, pc);
+        for &(p, tag) in &entry.pages {
+            let t = &mut self.code_tags[p];
+            *t = if *t == NO_CODE || *t == u64::from(tag) { tag.into() } else { MIXED };
+        }
+        let found = match &entry.kind {
+            Kind::Compiled(b) => Dispatch::Run(b.entry),
+            Kind::Interpret => Dispatch::Interpret,
+        };
+        self.blocks.insert(pc, entry);
+        if let Dispatch::Run(_) = found {
+            // The exits that wait for this block go to it now.
+            for rel32 in self.unlinked.remove(&pc).unwrap_or_default() {
+                self.link(rel32, pc);
+            }
+        }
+        found
+    }
+
+    /// What the dispatcher has at `pc`, and the code compiled for it: its address and bytes.
+    pub fn lookup(&self, arena: &Arena, pc: u32) -> (Dispatched, Option<(u64, Vec<u8>)>) {
+        match self.blocks.get(&pc) {
+            None => (Dispatched::Nothing, None),
+            Some(e) if !fresh(arena, &e.pages) => (Dispatched::Stale, None),
+            Some(Entry { kind: Kind::Interpret, .. }) => (Dispatched::Interpreter, None),
+            Some(Entry { kind: Kind::Compiled(b), .. }) => {
+                // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the
+                // mapped, readable view of the code cache.
+                let bytes = unsafe { std::slice::from_raw_parts(b.entry as *const u8, b.len) }.to_vec();
+                (Dispatched::Compiled, Some((b.entry as u64, bytes)))
+            }
+        }
+    }
+
+    /// Drops the block at `pc`: the exits linked to it go to the dispatcher again, and wait for the
+    /// block compiled next there.
+    fn invalidate(&mut self, pc: u32) {
+        self.targets.take(pc);
+        let slot = &mut self.recent[recent_slot(pc)];
+        if slot.pc == pc {
+            *slot = NOTHING;
+        }
+        if let Some(Entry { kind: Kind::Compiled(b), .. }) = self.blocks.remove(&pc) {
+            for &rel32 in &b.incoming {
+                // The jump's own next instruction: the exit to the dispatcher.
+                self.code.patch(rel32, &0i32.to_le_bytes());
+            }
+            self.unlinked.entry(pc).or_default().extend(b.incoming);
+        }
+    }
+
+    /// The code of the block at `pc`, in RAM, changed: it is compiled anew, or left to the
+    /// interpreter once it has changed too often.
+    fn modified(&mut self, pc: u32) {
+        self.stats.self_modified += 1;
+        self.invalidate(pc);
+        let times = self.recompiles.entry(pc).or_default();
+        *times += 1;
+        if *times >= MAX_RECOMPILES {
+            self.blocks.insert(pc, Entry { kind: Kind::Interpret, pages: Vec::new() });
+        }
+    }
+
+    /// The block at `pc` compiled, or else the interpreter's.
+    fn compile(&mut self, arena: &Arena, pc: u32) -> Entry {
+        let block = decode_block(arena, pc);
+        // An instruction that is the interpreter's is so for the words that it has at most.
+        let bytes = if block.insns.is_empty() { 10 } else { block.end_pc().wrapping_sub(pc) + 4 };
+        let (first, last) = (page(pc), page(pc.wrapping_add(bytes - 1)));
+        let pages: Vec<(usize, u32)> = (first..=last.max(first)).map(|p| (p, arena.tag(p))).collect();
+        if block.insns.is_empty() {
+            return Entry { kind: Kind::Interpret, pages };
+        }
+        if self.code.remaining() < LARGEST {
+            self.flush();
+        }
+        emit_block(&mut self.emitted, &block, self.code.next_rx(), &self.env);
+        let Some(offset) = self.code.append(&self.emitted.code) else {
+            return Entry { kind: Kind::Interpret, pages };
+        };
+        for &(site, thunk) in &self.emitted.sites {
+            self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
+        }
+        if self.linking {
+            for i in 0..self.emitted.links.len() {
+                let link = self.emitted.links[i];
+                let rel32 = offset + link.rel32;
+                match self.blocks.get(&link.target) {
+                    Some(Entry { kind: Kind::Compiled(_), .. }) => self.link(rel32, link.target),
+                    _ => self.unlinked.entry(link.target).or_default().push(rel32),
+                }
+            }
+        }
+        let len = self.emitted.code.len();
+        self.stats.blocks_compiled += 1;
+        self.stats.code_bytes += len as u64;
+        let entry = self.code.rx_base() + offset;
+        Entry { kind: Kind::Compiled(Compiled { entry, len, incoming: Vec::new() }), pages }
+    }
+
+    /// Makes the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block at
+    /// `target`.
+    fn link(&mut self, rel32: usize, target: u32) {
+        let Some(Entry { kind: Kind::Compiled(b), .. }) = self.blocks.get_mut(&target) else { return };
+        b.incoming.push(rel32);
+        let from = self.code.rx_base() + rel32 + 4;
+        let rel = (b.entry as i64 - from as i64) as i32;
+        self.code.patch(rel32, &rel.to_le_bytes());
+        self.stats.links += 1;
+    }
+
+    /// Whether compiled code may run now. It would run the words that are in memory: the processor
+    /// has fetched two already, which the program may have changed since.
+    fn may_enter(console: &MegaDrive) -> bool {
+        let (regs, arena) = (&console.cpu.regs, &console.bus.arena);
+        regs.pc & 1 == 0
+            && regs.system & TRACE == 0
+            && code_word(arena, regs.pc) == Some(regs.ir)
+            && code_word(arena, regs.pc.wrapping_add(2)) == Some(regs.irc)
+    }
+
+    /// Runs the console until the picture of a frame is done.
+    pub fn run_frame(&mut self, console: &mut MegaDrive) {
+        let Ok(()) = self.drive(console, |_, _| Ok::<(), std::convert::Infallible>(()));
+    }
+
+    /// [`X64Jit::run_frame`], calling `after` after each step of the interpreter (with `None`) and
+    /// each run of compiled code (with where it was entered and why it ended), and stopping at its
+    /// first error.
+    pub fn drive<E>(
+        &mut self,
+        console: &mut MegaDrive,
+        mut after: impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let frame = console.bus.vdp.frames;
+        // The instruction is the interpreter's whatever is compiled there, and its successor is
+        // where a jump of compiled code may go again.
+        let (mut interpret, mut jumped) = (false, false);
+        while console.bus.vdp.frames == frame {
+            let ready = console.prepare();
+            if !ready || console.bus.vdp.frames != frame {
+                if ready {
+                    console.cpu.step(&mut console.bus);
+                }
+                self.stats.interpreted += 1;
+                after(console, None)?;
+                interpret = false;
+                continue;
+            }
+            if console.bus.map_generation != self.map_generation {
+                self.drop_stale(&console.bus.arena);
+                self.map_generation = console.bus.map_generation;
+            }
+            let pc = console.cpu.regs.pc;
+            if !interpret && Self::may_enter(console) {
+                match self.dispatch(&console.bus.arena, pc) {
+                    Dispatch::Run(entry) => {
+                        if jumped && self.linking {
+                            self.targets.put(pc, entry);
+                        }
+                        let clock = console.bus.clock;
+                        let reason = self.run(console, entry);
+                        if reason != ExitReason::Budget {
+                            self.ran(pc, (console.bus.clock - clock) as u32);
+                        }
+                        after(console, Some((pc, reason)))?;
+                        jumped = reason == ExitReason::Interpret;
+                        match reason {
+                            ExitReason::Next => {}
+                            ExitReason::Interpret => interpret = true,
+                            // The code of the block entered, or of one that it went on in.
+                            ExitReason::Modified => self.modified(console.cpu.regs.pc),
+                            ExitReason::Budget => self.up_to_event(console, u32::MAX, &mut after)?,
+                        }
+                        continue;
+                    }
+                    Dispatch::Interpret => {}
+                    Dispatch::Rest => {
+                        self.up_to_event(console, NEAR, &mut after)?;
+                        continue;
+                    }
+                    Dispatch::New => {
+                        loop {
+                            let pc = console.cpu.regs.pc;
+                            console.cpu.step(&mut console.bus);
+                            self.stats.interpreted += 1;
+                            after(console, None)?;
+                            let on = console.cpu.regs.pc.wrapping_sub(pc);
+                            let stops = !(2..=10).contains(&on) || console.bus.clock >= console.bus.deadline;
+                            if stops || !console.prepare() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            interpret = false;
+            console.cpu.step(&mut console.bus);
+            self.stats.interpreted += 1;
+            after(console, None)?;
+        }
+        console.bus.end_frame();
+        Ok(())
+    }
+
+    /// Runs the interpreter up to the next event, or until it is more than `near` bytes away.
+    fn up_to_event<E>(
+        &mut self,
+        console: &mut MegaDrive,
+        near: u32,
+        after: &mut impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (event, first) = (console.bus.deadline, console.cpu.regs.pc.wrapping_sub(near));
+        while console.bus.clock < event
+            && console.bus.deadline == event
+            && console.cpu.regs.pc.wrapping_sub(first) <= near.saturating_mul(2)
+            && console.prepare()
+        {
+            console.cpu.step(&mut console.bus);
+            self.stats.interpreted += 1;
+            after(console, None)?;
+        }
+        Ok(())
+    }
+
+    /// Runs compiled code from `entry` on, and gives why it ended.
+    fn run(&mut self, console: &mut MegaDrive, entry: usize) -> ExitReason {
+        let (regs, bus) = (&mut console.cpu.regs, &mut console.bus);
+        let ctx = &mut *self.ctx;
+        ctx.d = regs.d;
+        ctx.a = regs.a;
+        ctx.x = u32::from(regs.ccr & alu::X != 0);
+        ctx.flags = host_flags(regs.ccr);
+        let left = i32::try_from(bus.deadline.saturating_sub(bus.clock)).unwrap_or(i32::MAX);
+        ctx.left = left;
+        ctx.fastmem = bus.arena.base() as u64;
+        ctx.attrs = bus.arena.attrs_ptr() as u64;
+        ctx.targets = self.targets.as_ptr() as u64;
+        self.stats.dispatches += 1;
+        // SAFETY: `entry` is that of a block in the code cache, compiled for this arena's mapping
+        // ([`X64Jit::drop_stale`]). It reaches what the context points to, which outlives the
+        // call, and guest memory through plain accesses that the fault handler catches where
+        // there is none.
+        unsafe { (self.enter)(ctx, entry as *const u8) };
+        regs.d = ctx.d;
+        regs.a = ctx.a;
+        regs.ccr = guest_flags(ctx.flags) | if ctx.x != 0 { alu::X } else { 0 };
+        bus.clock += u64::from(left.wrapping_sub(ctx.left) as u32);
+        regs.pc = ctx.pc;
+        // The words that the processor has fetched.
+        if let (Some(ir), Some(irc)) = (code_word(&bus.arena, ctx.pc), code_word(&bus.arena, ctx.pc.wrapping_add(2))) {
+            (regs.ir, regs.irc) = (ir, irc);
+            bus.open = irc;
+        } else {
+            // Its page was taken away from under a jump to it that is in the code.
+            let clock = bus.clock;
+            regs.ir = bus.fetch(ctx.pc);
+            regs.irc = bus.fetch(ctx.pc.wrapping_add(2));
+            bus.clock = clock;
+        }
+        match ctx.reason {
+            0 => ExitReason::Next,
+            1 => ExitReason::Interpret,
+            2 => ExitReason::Budget,
+            _ => ExitReason::Modified,
+        }
+    }
+}
+
+/// N, Z, V and C as LAHF and SETO AL leave them.
+fn host_flags(ccr: u8) -> u32 {
+    let bit = |flag: u8, at: u32| u32::from(ccr & flag != 0) << at;
+    bit(alu::V, 0) | bit(alu::C, 8) | bit(alu::Z, 14) | bit(alu::N, 15)
+}
+
+fn guest_flags(flags: u32) -> u8 {
+    let bit = |at: u32, flag: u8| if flags >> at & 1 != 0 { flag } else { 0 };
+    bit(0, alu::V) | bit(8, alu::C) | bit(14, alu::Z) | bit(15, alu::N)
+}
