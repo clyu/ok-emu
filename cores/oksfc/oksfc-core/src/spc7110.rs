@@ -41,55 +41,109 @@ fn data_byte(data: &[u8], offset: u32) -> u8 {
     if data.is_empty() { 0 } else { data[offset as usize % data.len()] }
 }
 
-/// How likely a context takes its less probable symbol, in the high byte, and its state: the
+/// How likely a context takes its less probable symbol, in the highest byte, and its state: the
 /// index in the tables above, times 2, plus whether its symbols are inverted.
-const fn context(index: u8, invert: u8) -> u16 {
-    (EVOLUTION_PROB[index as usize] as u16) << 8 | (index << 1 | invert) as u16
+const fn context(index: u8, invert: u8) -> u64 {
+    (EVOLUTION_PROB[index as usize] as u64) << 56 | (index << 1 | invert) as u64
 }
 
-/// A context after a bit, by its state, plus 128 for the less probable symbol, plus 256 when
+/// A context after a bit, by its state times 4, plus 2 for the more probable symbol, plus 1 when
 /// the interval stays wide enough for the context to stay as it is.
-static NEXT_CONTEXT: [u16; 512] = {
+static NEXT_CONTEXT: [u64; 512] = {
     let mut next = [0; 512];
     let mut state = 0;
     while state < 2 * EVOLUTION_PROB.len() {
         let (i, invert) = (state / 2, (state % 2) as u8);
-        next[state] = context(EVOLUTION_NEXT_MPS[i], invert);
-        next[state | 128] = context(EVOLUTION_NEXT_LPS[i], invert ^ (EVOLUTION_PROB[i] > 80) as u8);
-        next[state | 256] = context(i as u8, invert);
+        next[state * 4] = context(EVOLUTION_NEXT_LPS[i], invert ^ (EVOLUTION_PROB[i] > 80) as u8);
+        next[state * 4 + 2] = context(EVOLUTION_NEXT_MPS[i], invert);
+        next[state * 4 + 3] = context(i as u8, invert);
         state += 1;
     }
     next
 };
 
-/// The context of a pixel from its neighbours ("get_con").
+/// Which of a pixel's neighbours are alike: a == b, b == c and a == c, in bits 0 to 2.
 #[inline(always)]
-fn get_con(a: u32, b: u32, c: u32) -> usize {
-    // By a == b, b == c and a == c, in bits 0 to 2: 0 when all are alike, 4 when none are.
-    const CON: [u8; 8] = [4, 1, 2, 0, 3, 0, 0, 0];
-    usize::from(CON[usize::from(a == b) | usize::from(b == c) << 1 | usize::from(a == c) << 2])
+fn alike(a: u32, b: u32, c: u32) -> usize {
+    usize::from(a == b) | usize::from(b == c) << 1 | usize::from(a == c) << 2
 }
 
-/// Bits `high`, `high - step`, ... of `out`, eight of them, the first the highest.
+/// The context of a pixel from its neighbours ("get_con"), by [`alike`]: 0 when all are alike,
+/// 4 when none are.
+const CON: [u8; 8] = [4, 1, 2, 0, 3, 0, 0, 0];
+
+/// Mode 2: the context of a pixel's third bit, and that of its fourth when the third is 0 (the
+/// next one when it is 1), by [`alike`] plus the two bits before them times 8.
+static MODE2_CONTEXTS: [[u8; 2]; 32] = {
+    let mut contexts = [[0; 2]; 32];
+    let mut i = 0;
+    while i < 32 {
+        let decoded = i as u8 >> 3;
+        let con = if decoded >= 2 { decoded + 11 } else { CON[i & 7] + 3 + decoded * 5 };
+        contexts[i] = [con, MODE2_CONTEXT[con as usize]];
+        i += 1;
+    }
+    contexts
+};
+
+/// Swap the bits of `v` that `low` names with those `by` higher.
 #[inline(always)]
-fn plane(out: u32, high: u32, step: u32) -> u8 {
-    (0..8).fold(0, |v, i| v << 1 | (out >> (high - i * step) & 1) as u8)
+fn swap_bits(v: u32, by: u32, low: u32) -> u32 {
+    let differ = (v ^ v >> by) & low;
+    v ^ differ ^ differ << by
+}
+
+/// Bits 0 and 1 of each of the 8 pixels of 2 bits in the low half of `out`, in a byte each,
+/// the first pixel in the highest bits.
+#[inline(always)]
+fn planes2(out: u32) -> [u8; 2] {
+    // A bit's number goes from 2 * pixel + plane to 8 * plane + pixel: each line swaps two of
+    // its 4 bits.
+    let v = swap_bits(out & 0xFFFF, 1, 0x2222);
+    let v = swap_bits(v, 2, 0x0C0C);
+    let v = swap_bits(v, 4, 0x00F0);
+    [v as u8, (v >> 8) as u8]
+}
+
+/// Bits 0 to 3 of each of the 8 pixels of 4 bits in `out`, in a byte each, the first pixel in
+/// the highest bits.
+#[inline(always)]
+fn planes4(out: u32) -> [u8; 4] {
+    // As in `planes2`, with 5 bits: from 4 * pixel + plane.
+    let v = swap_bits(out, 3, 0x0A0A_0A0A);
+    let v = swap_bits(v, 6, 0x00CC_00CC);
+    let v = swap_bits(v, 12, 0x0000_F0F0);
+    let v = swap_bits(v, 8, 0x0000_FF00);
+    v.to_le_bytes()
 }
 
 /// The nibbles of a number, each 1.
 const NIBBLES: u64 = 0x1111_1111_1111_1111;
+
+/// The nibbles of `order`, a list of nibbles from the lowest, up to the one that is `value`.
+#[inline(always)]
+fn through(order: u64, value: u32) -> u64 {
+    let x = order ^ (u64::from(value) * NIBBLES);
+    // The highest bit of the nibble that is `value`: the lowest set, as no nibble below it is
+    // 0 and borrows.
+    let found = x.wrapping_sub(NIBBLES) & !x & NIBBLES << 3;
+    found ^ found.wrapping_sub(1)
+}
 
 /// Bring `value` to the front of `order`, a list of nibbles from the lowest, the others keeping
 /// their order ("do_pixel_order": `m=0, x=value, repeat, exchange(x, order[m]), m=m+1, until
 /// x=value`).
 #[inline(always)]
 fn to_front(order: u64, value: u32) -> u64 {
-    let x = order ^ (u64::from(value) * NIBBLES);
-    // The highest bit of the nibble that is `value`: the lowest set, as no nibble below it is
-    // 0 and borrows.
-    let found = x.wrapping_sub(NIBBLES) & !x & NIBBLES << 3;
-    let through = found ^ found.wrapping_sub(1);
+    let through = through(order, value);
     order & !through | (order << 4 | u64::from(value)) & through
+}
+
+/// Bring `value` in `order` right behind `first`, the one in front, unless it is that.
+#[inline(always)]
+fn to_second(order: u64, value: u32, first: u32) -> u64 {
+    let through = through(order, value) & !0xF;
+    order & !through | ((order ^ u64::from(first ^ value)) << 4) & through
 }
 
 /// "do_pixel_order": the pixel that `decoded` stands for, given its neighbours: `a` to the left,
@@ -98,7 +152,7 @@ fn to_front(order: u64, value: u32) -> u64 {
 #[inline(always)]
 fn pixel(order: &mut u64, a: u32, b: u32, c: &mut u32, decoded: usize) -> u32 {
     *order = to_front(*order, a);
-    let real = to_front(to_front(to_front(*order, *c), b), a);
+    let real = to_second(to_second(*order, *c, a), b, a);
     *c = b;
     (real >> (4 * decoded)) as u32 & 0xF
 }
@@ -110,11 +164,12 @@ struct Bits<'a> {
     val: u64,
     /// The bits of `val` after its highest byte that hold data.
     ahead: u32,
-    /// The width of the interval: 128 to 256 between bits.
-    range: u32,
+    /// The width of the interval, in the highest byte: 128 to 255 between bits, and 0 for the
+    /// 256 that a stream starts with.
+    range: u64,
     src: u32,
     data: &'a [u8],
-    contexts: &'a mut [u16; 32],
+    contexts: &'a mut [u64; 32],
 }
 
 impl Bits<'_> {
@@ -144,22 +199,20 @@ impl Bits<'_> {
     #[inline(always)]
     fn bit(&mut self, con: usize, decoded: usize) -> usize {
         let context = &mut self.contexts[con & 31];
-        let (prob, state) = (u32::from(*context >> 8), usize::from(*context & 0x7F));
-        let rest = self.range - prob;
+        let (prob, state) = (*context >> 56 << 56, (*context & 0x7F) as usize);
         // The chapter's pseudocode subtracts top-1 for the less probable symbol; its own worked
         // examples ("SNES Cart SPC7110 Notes") only decompress with top+1, which is `rest`, the
         // start of the upper interval.
-        let (upper, lower) = self.val.overflowing_sub(u64::from(rest) << 56);
-        let lps = !lower;
-        let range = select_unpredictable(lps, prob, rest);
-        self.val = select_unpredictable(lps, upper, self.val);
-        // Never 0, which counting its zeros would take care of.
-        let shift = (range | 1).leading_zeros() - 24;
-        *context = NEXT_CONTEXT[state | usize::from(lps) << 7 | (range as usize & 128) << 1];
-        self.range = range << shift;
-        self.val <<= shift;
+        let rest = self.range.wrapping_sub(prob);
+        let (upper, mps) = self.val.overflowing_sub(rest);
+        let range = select_unpredictable(mps, rest, prob);
+        self.val = select_unpredictable(mps, self.val, upper);
+        let shift = range.leading_zeros();
+        *context = NEXT_CONTEXT[(state << 1 | usize::from(mps)) << 1 | (range >> 63) as usize];
+        self.range = range.wrapping_shl(shift);
+        self.val = self.val.wrapping_shl(shift);
         self.ahead -= shift;
-        decoded << 1 | (state & 1 ^ usize::from(lps))
+        decoded << 1 | (state & 1 ^ usize::from(!mps))
     }
 }
 
@@ -180,7 +233,7 @@ pub struct Decompressor {
     /// The 16 pixel values, the first in the lowest nibble.
     order: u64,
     /// See [`context`].
-    contexts: [u16; 32],
+    contexts: [u64; 32],
     /// Modes 1 and 2: the second plane of the last group of pixels.
     plane1: u8,
     /// Mode 2: planes 2 and 3 of the tile's 8 rows, which come after its planes 0 and 1.
@@ -286,7 +339,7 @@ impl Decompressor {
         let mut bits = Bits {
             val: u64::from(self.val) << 48,
             ahead: u32::from(self.in_count),
-            range: u32::from(self.top) + 1,
+            range: (u64::from(self.top) + 1) << 56,
             src: self.src,
             data,
             contexts: &mut self.contexts,
@@ -299,7 +352,7 @@ impl Decompressor {
         self.in_count = (ahead % 8) as u8;
         self.src = src.wrapping_sub(ahead / 8);
         self.val = (val >> 48) as u16 & !(0xFF >> self.in_count);
-        self.top = (range - 1) as u8;
+        self.top = ((range >> 56) as u8).wrapping_sub(1);
         (self.out, self.c, self.order) = (out, c as u8, order);
     }
 
@@ -325,14 +378,15 @@ impl Decompressor {
             for _ in 0..8 {
                 bits.refill();
                 let (a, b) = (*out >> 2 & 3, *out >> 14 & 3);
-                let con = get_con(a, b, *c);
+                let con = usize::from(CON[alike(a, b, *c)]);
                 let decoded = bits.bit(con, 0);
                 let decoded = bits.bit(con * 2 + 5 + decoded, decoded);
                 *out = *out << 2 | pixel(order, a, b, c, decoded);
             }
         });
-        self.plane1 = plane(self.out, 14, 2);
-        plane(self.out, 15, 2)
+        let planes = planes2(self.out);
+        self.plane1 = planes[0];
+        planes[1]
     }
 
     fn mode2(&mut self, data: &[u8]) -> u8 {
@@ -349,17 +403,17 @@ impl Decompressor {
                 let (a, b) = (*out & 0xF, *out >> 28);
                 let first = bits.bit(0, 0);
                 let decoded = bits.bit(first + 1, first);
-                let con = select_unpredictable(first == 1, decoded + 11, get_con(a, b, *c) + 3 + decoded * 5);
-                let decoded = bits.bit(con, decoded);
-                let con = usize::from(MODE2_CONTEXT[con]) + (decoded & 1);
-                let decoded = bits.bit(con, decoded);
+                let [third, fourth] = MODE2_CONTEXTS[alike(a, b, *c) | decoded << 3];
+                let decoded = bits.bit(third.into(), decoded);
+                let decoded = bits.bit(usize::from(fourth) + (decoded & 1), decoded);
                 *out = *out << 4 | pixel(order, a, b, c, decoded);
             }
         });
-        self.buffer[i as usize & 0x0F] = plane(self.out, 29, 4);
-        self.buffer[(i as usize + 1) & 0x0F] = plane(self.out, 28, 4);
-        self.plane1 = plane(self.out, 30, 4);
-        plane(self.out, 31, 4)
+        let planes = planes4(self.out);
+        self.buffer[i as usize & 0x0F] = planes[1];
+        self.buffer[(i as usize + 1) & 0x0F] = planes[0];
+        self.plane1 = planes[2];
+        planes[3]
     }
 
     /// The next byte of the stream.
