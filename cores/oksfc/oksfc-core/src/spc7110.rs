@@ -984,7 +984,7 @@ impl Spc7110 {
     }
 
     /// $4800, which bank $50 reads as: the next byte of the stream.
-    fn stream(&mut self, data: &[u8]) -> u8 {
+    pub(crate) fn stream(&mut self, data: &[u8]) -> u8 {
         self.length = self.length.wrapping_sub(1);
         if self.started { self.decompressor.next_byte(data) } else { 0 }
     }

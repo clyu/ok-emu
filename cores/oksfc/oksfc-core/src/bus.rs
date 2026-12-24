@@ -2504,6 +2504,9 @@ impl SysBus {
         };
         let bank = u32::from(c.a_bank) << 16;
         let first = bank | u32::from(c.a_addr);
+        if self.spc7110.is_some() && self.board.target(first) == Some(CartTarget::Decompressed) {
+            return self.quiet_decompressed(ch, index, n, step);
+        }
         let shown = if self.arena.read(first).is_some() { None } else { self.quiet_block(first) };
         // Each byte is read halfway through its cycles, the SA-1's while it is quiet.
         let sa1 = shown.is_some() && self.sa1.is_some();
@@ -2566,6 +2569,27 @@ impl SysBus {
         }
         self.clock += n as u64 * DMA_BYTE;
         self.dma[ch].count = c.count.wrapping_sub(n as u16);
+        n
+    }
+
+    /// [`SysBus::quiet_dma`] for `n` bytes from bank $50, all of whose addresses read the next
+    /// byte of the SPC7110's stream, the A-bus address going on by `step`. Going a byte at a time
+    /// took almost a quarter of the slowest frame of Far East of Eden Zero, which moves 25 KB so.
+    fn quiet_decompressed(&mut self, ch: usize, index: usize, n: usize, step: u16) -> usize {
+        let c = self.dma[ch];
+        let pattern = c.pattern();
+        let rom = self.arena.region(Region::Rom);
+        let data = &rom[PROGRAM_ROM.min(self.board.rom_size)..];
+        let Some(chip) = self.spc7110.as_deref_mut() else { return 0 };
+        for i in index..index + n {
+            self.mdr = chip.stream(data);
+            let b = c.b_addr.wrapping_add(pattern[i % pattern.len()]);
+            self.ppu.write(b, self.mdr, self.vblank);
+        }
+        self.clock += n as u64 * DMA_BYTE;
+        let c = &mut self.dma[ch];
+        c.a_addr = c.a_addr.wrapping_add(step.wrapping_mul(n as u16));
+        c.count = c.count.wrapping_sub(n as u16);
         n
     }
 
