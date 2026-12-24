@@ -230,6 +230,22 @@ impl Insn {
         }
     }
 
+    /// Whether the instruction writes register `n`.
+    pub fn writes(&self, n: u8) -> bool {
+        let too = match self.op {
+            // LINK.
+            0x91..=0x94 => 11,
+            // LOOP.
+            0x3C => 12,
+            // LMULT.
+            0x9F if self.alt1() => 4,
+            // PLOT.
+            0x4C if !self.alt1() => 1,
+            _ => return self.dest() == Some(n),
+        };
+        n == too || self.dest() == Some(n)
+    }
+
     /// Whether the instruction reads R15, whose value is the address after its first byte
     /// (but the jump's target in the instruction after a jump).
     pub fn reads_r15(&self) -> bool {
@@ -338,6 +354,25 @@ pub struct Block {
     /// jump leaves it, so that the line after one that a loop has loaded is often not loaded.
     pub stretches: Vec<(usize, u16)>,
     pub end: BlockEnd,
+}
+
+impl Block {
+    /// The value that the instructions before the one at `index` leave in register `n`, if they
+    /// set it to one that their bytes tell.
+    pub fn known(&self, index: usize, n: u8) -> Option<u16> {
+        let last = self.insns[..index].iter().rposition(|insn| insn.writes(n))?;
+        let insn = &self.insns[last];
+        match (insn.op, insn.prefix.alt) {
+            (0xF0..=0xFF, 0) => Some(u16::from_le_bytes(insn.operand)),
+            (0xA0..=0xAF, 0) => Some(insn.operand[0] as i8 as u16),
+            // MOVE, often of R15 to R13 before a LOOP.
+            (0x10..=0x1F, _) if insn.prefix.b => match insn.prefix.sreg {
+                15 => Some(insn.addr.wrapping_add(1)),
+                s => self.known(last, s),
+            },
+            _ => None,
+        }
+    }
 }
 
 /// Decode the block of `key` into `block`, in place of what it held, whose buffers it keeps;
@@ -470,6 +505,25 @@ mod tests {
         packed.sort_unstable();
         packed.dedup();
         assert_eq!(packed.len(), others.len() + 1);
+    }
+
+    #[test]
+    fn a_block_knows_what_its_bytes_put_in_registers() {
+        // IWT R1, #$1234; MOVE R2, R1; MOVE R13, R15; INC R1; IBT R3, #-2; LOOP; NOP.
+        let code = [0xF1, 0x34, 0x12, 0x21, 0x12, 0x2F, 0x1D, 0xD1, 0xA3, 0xFE, 0x3C, 0x01];
+        let mut block = Block::default();
+        decode_block(&mut block, GsuKey { addr: 0x8000, ..GsuKey::default() }, |addr| {
+            code.get(usize::from(addr - 0x8000)).copied()
+        });
+        let at = |op| block.insns.iter().position(|insn| insn.op == op).unwrap();
+        let end = at(0x3C);
+        let known = [(1, None), (2, Some(0x1234)), (3, Some(0xFFFE)), (4, None), (13, Some(0x8007))];
+        for (n, value) in known {
+            assert_eq!(block.known(end, n), value, "R{n} before LOOP");
+        }
+        assert_eq!(block.known(at(0xD1), 1), Some(0x1234), "R1 before INC R1");
+        assert_eq!(block.known(end, 12), None);
+        assert_eq!(block.known(0, 1), None, "R1 as the block starts");
     }
 
     #[test]

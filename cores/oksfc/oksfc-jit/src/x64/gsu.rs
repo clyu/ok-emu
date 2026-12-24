@@ -823,6 +823,9 @@ impl Default for Emitted {
 /// What a block's instructions leave to emit after them; empty between two blocks.
 #[derive(Debug, Default)]
 struct Later {
+    /// The exits of [`Em::budget`] before an instruction run after one that did not jump: the
+    /// offset of the rel32 of the jump there, and [`before`]'s description of the instruction.
+    budgets: Vec<(usize, u64)>,
     exits: Vec<(DynamicLabel, At, Reason)>,
     /// Paths that set [`GsuCtx::replace`] and go to an exit.
     replaces: Vec<(DynamicLabel, DynamicLabel)>,
@@ -836,7 +839,8 @@ struct Later {
 
 impl Later {
     fn clear(&mut self) {
-        let Self { exits, replaces, windows, taken, paths } = self;
+        let Self { budgets, exits, replaces, windows, taken, paths } = self;
+        budgets.clear();
         exits.clear();
         replaces.clear();
         windows.clear();
@@ -934,6 +938,16 @@ impl At {
         Self { r15: Val::Imm(addr.wrapping_add(1)), origin: Val::Imm(addr), pipe: Pipe::Imm(op), jumped: false, prefix }
     }
 
+    /// The state's description if it is that of [`At::before`], for [`Env::exit_before`].
+    fn before_insn(&self) -> Option<u64> {
+        match (self.r15, self.origin, self.pipe, self.jumped) {
+            (Val::Imm(r15), Val::Imm(origin), Pipe::Imm(op), false) if r15 == origin.wrapping_add(1) => {
+                Some(before(origin, op, self.prefix))
+            }
+            _ => None,
+        }
+    }
+
     /// Before the instruction at `target`, after the one after a jump there.
     fn target(target: Val, prefix: Prefix) -> Self {
         let r15 = match target {
@@ -1018,18 +1032,22 @@ fn emit_block(
     let mut em = Em { timing, masks, code, ..Em::new(out, block, base, env) };
     let start = block.key.addr;
     em.check_entry();
-    // Registers that the block sets to values it knows, for the guesses of jumps.
-    let mut known: [Option<u16>; 16] = [None; 16];
+    // The register as the block sets it, or as it is.
+    let guess = |index: usize, n: u8| block.known(index, n).unwrap_or_else(|| guess(n));
+    // The next stretch.
+    let mut k = 1;
     for (i, insn) in block.insns.iter().enumerate() {
-        if let Some(k) = block.stretches.iter().position(|&(first, _)| first == i).filter(|&k| k > 0) {
+        if block.stretches.get(k).is_some_and(|&(first, _)| first == i) {
             em.check_stretch(k, At::before(insn.addr, insn.op, insn.prefix));
+            k += 1;
         }
+        let flow = insn.flow();
         em.prologue(insn);
         em.body(insn, Val::Imm(insn.addr.wrapping_add(1)));
         let next = insn.addr.wrapping_add(u16::from(insn.len));
         let after = insn.prefix.after(insn.op);
         let at_next = || At::before(next, block.bytes[usize::from(next - start)], after);
-        match insn.flow() {
+        match flow {
             Flow::Next => {}
             Flow::Interpreted => {
                 em.exit_exact();
@@ -1054,11 +1072,10 @@ fn emit_block(
             }
             Flow::Loop => {
                 let taken = em.ops.new_dynamic_label();
-                let guess = known[13].unwrap_or_else(|| guess(13));
                 let t = Taken {
                     jump: *insn,
                     target: Val::R15(0),
-                    guess,
+                    guess: guess(i, 13),
                     delay: block.delay[i],
                     due: em.due,
                     chained: em.chained,
@@ -1077,8 +1094,8 @@ fn emit_block(
                     Some(t) => (Val::Imm(t), t),
                     None => {
                         let g = match insn.op {
-                            0x98..=0x9D => known[usize::from(insn.op & 15)].unwrap_or_else(|| guess(insn.op & 15)),
-                            _ => guess(15),
+                            0x98..=0x9D => guess(i, insn.op & 15),
+                            _ => guess(i, 15),
                         };
                         (Val::R15(0), g)
                     }
@@ -1091,35 +1108,7 @@ fn emit_block(
                 break;
             }
         }
-        // What the block knows of the registers it set.
-        match (insn.op, insn.prefix.alt) {
-            (0xF0..=0xFF, 0) => known[usize::from(insn.op & 15)] = Some(u16::from_le_bytes(insn.operand)),
-            (0xA0..=0xAF, 0) => known[usize::from(insn.op & 15)] = Some(insn.operand[0] as i8 as u16),
-            // MOVE, often of R15 to R13 before a LOOP.
-            (0x10..=0x1F, _) if insn.prefix.b => {
-                let s = insn.prefix.sreg;
-                known[usize::from(insn.op & 15)] =
-                    if s == 15 { Some(insn.addr.wrapping_add(1)) } else { known[usize::from(s)] };
-            }
-            _ => {
-                if let Some(d) = insn.dest() {
-                    known[usize::from(d)] = None;
-                }
-                if matches!(insn.op, 0x91..=0x94) {
-                    known[11] = None;
-                }
-                if insn.op == 0x3C {
-                    known[12] = None;
-                }
-                if insn.op == 0x9F && insn.prefix.alt & 1 != 0 {
-                    known[4] = None;
-                }
-                if insn.op == 0x4C && insn.prefix.alt & 1 == 0 {
-                    known[1] = None;
-                }
-            }
-        }
-        if matches!(insn.flow(), Flow::Next | Flow::Branch { .. } | Flow::Loop)
+        if matches!(flow, Flow::Next | Flow::Branch { .. } | Flow::Loop)
             && (i + 1 < block.insns.len() || em.read_next.is_none())
         {
             em.budget(at_next());
@@ -1292,6 +1281,16 @@ impl<'a> Em<'a> {
 
     /// Leave if the clock has reached the target, with state `at`.
     fn budget(&mut self, at: At) {
+        if let Some(d) = at.before_insn() {
+            // An instruction has one, most of a block's exits: its jump is known by its place.
+            self.align_jump(13);
+            let start = self.ops.offset().0;
+            asm!(self.ops ; cmp r13, QWORD [r14 + off::TARGET]);
+            self.ops.extend([0x0F, 0x83, 0, 0, 0, 0]);
+            debug_assert_eq!(self.ops.offset().0, start + 13, "what it aligned");
+            self.later.budgets.push((start + 9, d));
+            return;
+        }
         let exit = self.exit(at, Reason::Next);
         self.fused(|ops| asm!(ops ; cmp r13, QWORD [r14 + off::TARGET]), |ops| asm!(ops ; jae =>exit));
     }
@@ -1308,18 +1307,19 @@ impl<'a> Em<'a> {
         }
     }
 
+    /// Leave before the instruction that `d` describes ([`before`]).
+    fn exit_before(&mut self, d: u64) {
+        match u32::try_from(d) {
+            Ok(d) => asm!(self.ops ; mov ecx, d as i32),
+            Err(_) => asm!(self.ops ; mov rcx, QWORD d as i64),
+        }
+        self.jump_to(self.env.exit_before);
+    }
+
     /// Write back state `at` and leave for `reason`.
     fn exit_code(&mut self, at: At, reason: Reason) {
-        if let (Val::Imm(r15), Val::Imm(origin), Pipe::Imm(op), false, Reason::Next) =
-            (at.r15, at.origin, at.pipe, at.jumped, reason)
-            && r15 == origin.wrapping_add(1)
-        {
-            let d = before(origin, op, at.prefix);
-            match u32::try_from(d) {
-                Ok(d) => asm!(self.ops ; mov ecx, d as i32),
-                Err(_) => asm!(self.ops ; mov rcx, QWORD d as i64),
-            }
-            self.jump_to(self.env.exit_before);
+        if let Some(d) = at.before_insn().filter(|_| reason == Reason::Next) {
+            self.exit_before(d);
             return;
         }
         // The address in the pipeline first: it may come from R15, which follows.
@@ -3004,6 +3004,11 @@ impl<'a> Em<'a> {
                 ; xor ecx, ecx
             );
             self.jump_exit();
+        }
+        for i in 0..self.later.budgets.len() {
+            let (rel32, d) = self.later.budgets[i];
+            self.ops.set_u32(rel32, (self.ops.offset().0 - (rel32 + 4)) as u32);
+            self.exit_before(d);
         }
         for i in 0..self.later.exits.len() {
             let (label, at, reason) = self.later.exits[i];
