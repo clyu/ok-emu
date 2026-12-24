@@ -1267,6 +1267,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "okmd-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ok-api",
+ "ok-debug",
+ "ok-mcp",
+ "ok-run",
+ "okmd-core",
+ "okmd-emu",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oksfc"
 version = "0.1.0"
 dependencies = [
