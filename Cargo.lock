@@ -1051,6 +1051,7 @@ dependencies = [
  "ok-run",
  "schemars",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1156,6 +1157,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ok-api",
+ "ok-debug",
  "ok-gfx",
  "ok-mcp",
  "ok-run",
@@ -1164,7 +1166,6 @@ dependencies = [
  "okfc-emu",
  "okfc-jit",
  "okfc-mcp",
- "serde_json",
  "tracing",
 ]
 
@@ -1234,6 +1235,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ok-api",
+ "ok-debug",
  "ok-gfx",
  "ok-mcp",
  "ok-run",
@@ -1242,7 +1244,6 @@ dependencies = [
  "oksfc-emu",
  "oksfc-jit",
  "oksfc-mcp",
- "serde_json",
  "tracing",
 ]
 

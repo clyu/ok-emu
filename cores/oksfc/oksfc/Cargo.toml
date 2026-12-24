@@ -13,6 +13,7 @@ counters = ["oksfc-core/counters"]
 
 [dependencies]
 ok-api.workspace = true
+ok-debug.workspace = true
 ok-run.workspace = true
 ok-ui.workspace = true
 ok-gfx.workspace = true
@@ -23,7 +24,6 @@ oksfc-jit.workspace = true
 oksfc-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-serde_json.workspace = true
 tracing.workspace = true
 
 [lints]

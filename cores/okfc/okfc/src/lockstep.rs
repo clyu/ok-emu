@@ -11,13 +11,13 @@ use std::time::Instant;
 
 use anyhow::bail;
 use ok_api::FrameCommand;
+use ok_debug::Differences;
 use okfc_core::Nes;
 use okfc_core::cart::Cartridge;
 use okfc_core::ppu::WIDTH;
 use okfc_emu::Emulator;
 use okfc_emu::movie::{FrameInput, Movie, MovieHeader};
 use okfc_jit::{Jit, JitConfig, lockstep};
-use serde_json::Value;
 
 /// Options of a lockstep run.
 #[derive(Debug, Clone)]
@@ -29,9 +29,6 @@ pub struct LockstepOptions {
     /// Where to write a movie of the run from the frame in which the consoles differ.
     pub save_movie: Option<PathBuf>,
 }
-
-/// Differences listed per pair of consoles; the rest are only counted.
-const SHOWN: usize = 16;
 
 /// The input of a run: a movie's, or pseudo-random input on controller 1.
 enum Input {
@@ -212,70 +209,18 @@ fn save_movie(
 
 /// Print the fields of the machine state and the pixels in which `b` differs from `a`.
 fn print_differences(a: &Nes, b: &Nes) -> anyhow::Result<()> {
-    let (va, vb) = (serde_json::to_value(a.state_contents())?, serde_json::to_value(b.state_contents())?);
-    let mut lines = Vec::new();
-    let mut count = diff_values(String::new(), &va, &vb, &mut lines);
+    let mut found = Differences::between(&a.state_contents(), &b.state_contents())?;
     let (pa, pb) = (a.frame_buffer(), b.frame_buffer());
     let pixels = pa.iter().zip(pb).filter(|(x, y)| x != y).count();
     if let Some(i) = pa.iter().zip(pb).position(|(x, y)| x != y) {
         let (x, y) = (i % WIDTH, i / WIDTH);
-        lines.push(format!("pixels: {pixels} differ, the first at ({x}, {y}): ${:03X} vs ${:03X}", pa[i], pb[i]));
-        count += 1;
+        found.push(format!("pixels: {pixels} differ, the first at ({x}, {y}): ${:03X} vs ${:03X}", pa[i], pb[i]));
     }
-    if count == 0 {
-        lines.push("the picture being drawn (only its pixels differ)".to_owned());
+    if found.is_empty() {
+        found.push("the picture being drawn (only its pixels differ)".to_owned());
     }
-    for line in &lines {
-        println!("  {line}");
-    }
-    if count > lines.len() {
-        println!("  and {} more", count - lines.len());
-    }
+    println!("{found}");
     Ok(())
-}
-
-/// Collect the leaves in which `b` differs from `a` as `path: a vs b` lines (up to [`SHOWN`]
-/// of them); returns how many differ in all. Indexes into long arrays, such as RAM, are hex.
-fn diff_values(path: String, a: &Value, b: &Value, lines: &mut Vec<String>) -> usize {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) if x.keys().eq(y.keys()) => x
-            .iter()
-            .zip(y.values())
-            .map(|((key, x), y)| {
-                let path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
-                diff_values(path, x, y, lines)
-            })
-            .sum(),
-        (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
-            let hex = x.len() > 256;
-            x.iter()
-                .zip(y)
-                .enumerate()
-                .map(|(i, (x, y))| {
-                    let path = if hex { format!("{path}[${i:04X}]") } else { format!("{path}[{i}]") };
-                    diff_values(path, x, y, lines)
-                })
-                .sum()
-        }
-        _ if a == b => 0,
-        _ => {
-            if lines.len() < SHOWN {
-                lines.push(format!("{path}: {} vs {}", show(a), show(b)));
-            }
-            1
-        }
-    }
-}
-
-/// A leaf value: numbers also in hex, anything else as (shortened) JSON.
-fn show(v: &Value) -> String {
-    match v.as_u64() {
-        Some(n) if n >= 10 => format!("{n} (${n:X})"),
-        _ => {
-            let s = v.to_string();
-            if s.chars().count() > 80 { format!("{}...", s.chars().take(80).collect::<String>()) } else { s }
-        }
-    }
 }
 
 /// Find the instruction where the JIT departs from the interpreter in `frame`, which starts
@@ -318,31 +263,4 @@ fn locate_in_jit(
         Err(detail) => format!("with the code compiled since the start of the run, {detail}"),
         Ok(()) => lockstep::NOT_FOUND.to_owned(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Differences are named by their path (fields in alphabetical order, as serde_json keeps
-    /// them), with hex indexes into long arrays such as RAM, and counted beyond those shown.
-    #[test]
-    fn differences_are_named_by_path() {
-        let ram = |changes: &[(usize, u8)]| {
-            let mut ram = vec![0u8; 0x800];
-            for &(i, v) in changes {
-                ram[i] = v;
-            }
-            ram
-        };
-        let a = serde_json::json!({ "cpu": { "a": 1, "x": 2 }, "ram": ram(&[]), "oam": [0, 0] });
-        let b = serde_json::json!({ "cpu": { "a": 1, "x": 3 }, "ram": ram(&[(0x42, 0x80)]), "oam": [0, 7] });
-        let mut lines = Vec::new();
-        assert_eq!(diff_values(String::new(), &a, &b, &mut lines), 3);
-        assert_eq!(lines, ["cpu.x: 2 vs 3", "oam[1]: 0 vs 7", "ram[$0042]: 0 vs 128 ($80)"]);
-        let many = serde_json::json!({ "ram": ram(&(0..40).map(|i| (i, 1)).collect::<Vec<_>>()) });
-        let mut lines = Vec::new();
-        assert_eq!(diff_values(String::new(), &serde_json::json!({ "ram": ram(&[]) }), &many, &mut lines), 40);
-        assert_eq!(lines.len(), SHOWN);
-    }
 }
