@@ -48,6 +48,11 @@ const READY: usize = 2 << 20;
 /// otherwise be compiled again and again.
 const MAX_RECOMPILES: u32 = 16;
 
+/// The instructions that the interpreter runs before the pages of ROM whose mapping the bus put
+/// off are mapped, for compiled code to go on: these take a fraction of the time that mapping
+/// the pages does, and Star Ocean has its banks back after 11 to 45.
+const PUT_OFF: usize = 64;
+
 /// [`X64Jit::code_tags`] of a page that no code was decoded from.
 const NO_CODE: u64 = u64::MAX;
 /// [`X64Jit::code_tags`] of a page that code was decoded from with different tags: some of it is
@@ -762,6 +767,19 @@ impl X64Jit {
         snes.bus.frame_done = false;
         let mut interpret = false;
         while !snes.bus.frame_done {
+            if snes.bus.rom_put_off() {
+                // Compiled code would read what the pages showed before.
+                for _ in 0..PUT_OFF {
+                    snes.step();
+                    self.stats.interpreted += 1;
+                    after(snes, None)?;
+                    if snes.bus.frame_done || !snes.bus.rom_put_off() {
+                        break;
+                    }
+                }
+                snes.bus.map_rom().expect("the ROM's pages can be mapped");
+                continue;
+            }
             if snes.bus.map_generation != self.map_generation {
                 self.drop_stale(&snes.bus.arena);
                 self.map_generation = snes.bus.map_generation;
@@ -975,6 +993,7 @@ impl X64Jit {
 
     /// Run the block at `entry` and the state back into the console.
     fn run(&mut self, snes: &mut Snes, entry: usize) -> ExitReason {
+        debug_assert!(!snes.bus.rom_put_off(), "compiled code reads the pages as they are mapped");
         let (c, b) = (&snes.cpu, &snes.bus);
         let ctx = &mut *self.ctx;
         (ctx.a, ctx.x, ctx.y, ctx.s) = (c.a.into(), c.x.into(), c.y.into(), c.s.into());
@@ -1178,7 +1197,7 @@ fn starts_alu(addr: u32) -> bool {
 /// before.
 fn after_io(ctx: &mut JitCtx, bus: &SysBus, code: (u64, bool)) {
     // An access of $4000-$41FF takes longer than the code counts: the frame may end in it.
-    let same = code == (bus.map_generation, bus.memsel) && !bus.frame_done;
+    let same = code == (bus.map_generation, bus.memsel) && !bus.rom_put_off() && !bus.frame_done;
     if same && X64Jit::may_go_on(ctx.p as u8, bus) {
         (ctx.deadline, ctx.clear) = (bus.next_event(), bus.known_pass_until());
     } else {

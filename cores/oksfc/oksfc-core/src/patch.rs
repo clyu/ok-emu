@@ -20,6 +20,7 @@ impl SysBus {
     /// Show `patches`, and no other, in ROM. Patches at addresses that are not ROM are left
     /// out; they may change bytes of at most [`PATCH_PAGES`] pages.
     pub fn set_rom_patches(&mut self, patches: &[RomPatch]) -> io::Result<()> {
+        self.map_rom()?;
         for (page, target) in std::mem::take(&mut self.patched) {
             self.arena.map(page, Some(target), false)?;
         }

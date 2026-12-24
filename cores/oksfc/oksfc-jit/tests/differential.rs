@@ -3103,6 +3103,106 @@ fn code_in_a_window_of_the_spc7110_follows_its_bank() {
     }
 }
 
+/// A 4 MiB cartridge with an S-DD1 whose program runs `body` over and over, with 8 bits of A and
+/// 16 of X and Y. At $1000, the second and the third MiB have a routine that loads $11 or $22,
+/// and at $2000 an HDMA table of a byte a line, the brightness: up to 7, or from 8 on.
+fn sdd1_program(body: &[u8]) -> Cartridge {
+    let mut rom = vec![0u8; 0x40_0000];
+    let start: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI / CLC / XCE
+        0xC2, 0x30, 0xA2, 0xFF, 0x1F, 0x9A, 0xE2, 0x20, // REP #$30 / LDX #$1FFF / TXS / SEP #$20
+    ];
+    let again = [0x4C, start.len() as u8, 0x80]; // JMP to the body
+    let code = [start, body, &again].concat();
+    rom[..code.len()].copy_from_slice(&code);
+    rom[0x10_1000..0x10_1003].copy_from_slice(&[0xA9, 0x11, 0x6B]); // LDA #$11 / RTL
+    rom[0x20_1000..0x20_1003].copy_from_slice(&[0xA9, 0x22, 0x6B]); // LDA #$22 / RTL
+    for line in 0..224 {
+        for (mib, brightness) in [(1, line & 7), (2, 8 | line & 7)] {
+            let at = mib * 0x10_0000 + 0x2000 + 2 * line;
+            rom[at..at + 2].copy_from_slice(&[1, brightness as u8]);
+        }
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT S-DD1      ");
+    rom[h + 0x15] = 0x32;
+    rom[h + 0x16] = 0x45;
+    rom[h + 0x17] = 0x0C;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// Run `cart` for some frames on both engines, which must do alike, and block by block for some
+/// more; the console that ran on the JIT.
+fn run_alike(cart: &Cartridge) -> Snes {
+    let mut interp = Snes::new(cart, None).unwrap();
+    let mut jitted = Snes::new(cart, None).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
+    for frame in 0..6 {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+    }
+    assert!(jit.stats().dispatches > 500, "{:?}", jit.stats());
+    let mut jit = Jit::new(UNLINKED).unwrap();
+    for frame in 0..2 {
+        if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+            panic!("frame {frame}: {detail}");
+        }
+    }
+    jitted
+}
+
+/// The pages of the S-DD1's banks are mapped some time after the program switches them, which it
+/// never sees: in what it reads and runs right after a switch, in both banks of a write of 16
+/// bits, after a switch there and back, or long after one. Nor does HDMA, whose table is there.
+#[test]
+fn code_and_data_in_the_banks_of_the_s_dd1_follow_a_switch() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let jitted = run_alike(&sdd1_program(&[
+        0x9C, 0x00, 0x43, 0x9C, 0x01, 0x43, 0x9C, 0x02, 0x43, // STZ $4300 / STZ $4301 / STZ $4302
+        0xA9, 0x20, 0x8D, 0x03, 0x43, 0xA9, 0xE0, 0x8D, 0x04, 0x43, // the table: $E02000
+        0xA9, 0x01, 0x8D, 0x0C, 0x42, // LDA #$01 / STA $420C
+        0xC2, 0x20, 0xA9, 0x01, 0x02, 0x8D, 0x06, 0x48, 0xE2,
+        0x20, // REP #$20 / LDA #$0201 / STA $4806 / SEP #$20
+        0xAF, 0x01, 0x10, 0xF0, 0x8D, 0x10, 0x00, // LDA $F01001 / STA $0010
+        0x22, 0x00, 0x10, 0xE0, 0x8D, 0x11, 0x00, // JSL $E01000 / STA $0011
+        0xA9, 0x02, 0x8D, 0x06, 0x48, // LDA #$02 / STA $4806
+        0x22, 0x00, 0x10, 0xE0, 0x8D, 0x12, 0x00, // JSL $E01000 / STA $0012
+        0xA9, 0x01, 0x8D, 0x06, 0x48, // LDA #$01 / STA $4806
+        0xA9, 0x02, 0x8D, 0x06, 0x48, // LDA #$02 / STA $4806
+        0xAF, 0x01, 0x10, 0xE0, 0x8D, 0x13, 0x00, // LDA $E01001 / STA $0013
+        0xA9, 0x01, 0x8D, 0x06, 0x48, // LDA #$01 / STA $4806
+        0xA0, 0x40, 0x00, 0x88, 0xD0, 0xFD, // LDY #$0040 / DEY / BNE to the DEY
+        0xAF, 0x01, 0x10, 0xE0, 0x8D, 0x14, 0x00, // LDA $E01001 / STA $0014
+    ]));
+    let read = [0x10, 0x11, 0x12, 0x13, 0x14].map(|a| jitted.bus.peek(0x7E_0000 | a));
+    assert_eq!(read, [0x22, 0x11, 0x22, 0x22, 0x11]);
+    assert!(jitted.bus.map_generation > 100, "mapped {} times", jitted.bus.map_generation);
+}
+
+#[test]
+fn banks_of_the_s_dd1_that_are_soon_back_are_not_mapped() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let jitted = run_alike(&sdd1_program(&[
+        0xA9, 0x01, 0x8D, 0x06, 0x48, // LDA #$01 / STA $4806
+        0xEE, 0x10, 0x00, // INC $0010
+        0xA9, 0x02, 0x8D, 0x06, 0x48, // LDA #$02 / STA $4806
+        0xA0, 0x40, 0x00, 0x88, 0xD0, 0xFD, // LDY #$0040 / DEY / BNE to the DEY
+        0xAF, 0x01, 0x10, 0xE0, 0x8D, 0x11, 0x00, // LDA $E01001 / STA $0011
+    ]));
+    assert_eq!(jitted.bus.peek(0x7E_0011), 0x22);
+    assert_eq!(jitted.bus.map_generation, 0);
+}
+
 /// A 5 MiB ExHiROM cartridge with the S-RTC whose program sets the time as Dai Kaiju Monogatari
 /// 2 does, from a table, and then reads $2800 over and over into $0100-$01FF.
 fn srtc_program() -> Cartridge {

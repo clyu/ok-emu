@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::apu::Apu;
-use crate::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
+use crate::arena::{ATTR_READ, ATTR_WRITE, Arena, BANK_PAGES, PAGE_SHIFT, PAGE_SIZE, PAGES, Region, WRAM_SIZE};
 use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, sdd1_bank_register};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
@@ -244,6 +244,9 @@ pub struct SysBus {
     /// SA-1's Super MMC, the SPC7110's banks or the S-DD1's): code compiled from them before is
     /// stale.
     pub map_generation: u64,
+    /// The banks of [`Board::banks`] that the pages of ROM are mapped by
+    /// ([`SysBus::rom_put_off`]).
+    mapped_banks: [u8; 4],
     /// $420B: channels whose general DMA is to run; $420C: channels that do HDMA.
     pub dma_pending: u8,
     pub hdma_enable: u8,
@@ -405,6 +408,7 @@ impl SysBus {
             stalled: 0,
             cart_irq: false,
             map_generation: 0,
+            mapped_banks: board.banks,
             dma_pending: 0,
             hdma_enable: 0,
             hdma_init_due: false,
@@ -447,6 +451,7 @@ impl SysBus {
             patched: _,
             rom_patches: _,
             map_generation: _,
+            mapped_banks: _,
             // The SA-1's own state keeps these ([`SysBus::sa1_state`]), so that the states of
             // consoles without one are as before.
             sa1: _,
@@ -1877,6 +1882,7 @@ impl SysBus {
     /// Watch the accesses that `watch` names, or none. The pages of its ranges go the slow
     /// way, and every other page that shows the same memory (WRAM's in the system banks).
     pub fn set_watch(&mut self, watch: Option<BusWatch>) -> std::io::Result<()> {
+        self.map_rom()?;
         self.forget_hdma_reach();
         for page in std::mem::take(&mut self.watch_pages) {
             self.arena.set_slow(page, false)?;
@@ -1953,7 +1959,11 @@ impl SysBus {
             };
         }
         match self.board.target(addr) {
-            Some(CartTarget::Rom(o)) => self.arena.region(Region::Rom)[o],
+            Some(CartTarget::Rom(o)) => {
+                // More reads may follow in the pages whose mapping was put off.
+                self.map_rom().expect("the ROM's pages can be mapped");
+                self.arena.region(Region::Rom)[o]
+            }
             Some(CartTarget::Sram(_)) if self.sa1.is_some() => self.sa1_read(addr),
             // The page of the OBC1's ports.
             Some(CartTarget::Sram(o)) if self.board.map == MapMode::Obc1 => {
@@ -2093,11 +2103,30 @@ impl SysBus {
         self.remap_rom_banks(|_| true)
     }
 
+    /// The board's registers changed what some pages of ROM show, and they are yet to be mapped
+    /// so: [`SysBus::map_rom`] does it, or the registers change back. Meanwhile, the bus reads
+    /// them right, the slow way, but compiled code must not run ([`Arena::put_aside`]).
+    pub fn rom_put_off(&self) -> bool {
+        self.mapped_banks != self.board.banks
+    }
+
+    /// Map the pages of ROM whose mapping was put off, if any.
+    pub fn map_rom(&mut self) -> std::io::Result<()> {
+        if !self.rom_put_off() {
+            return Ok(());
+        }
+        let (mapped, banks) = (self.mapped_banks, self.board.banks);
+        self.remap_rom_banks(|bank| sdd1_bank_register(bank).is_some_and(|r| mapped[r] != banks[r]))
+    }
+
     /// [`SysBus::remap_rom`] for the banks that `banks` holds, those whose pages may show
-    /// other ROM: a game that switches banks four times a frame (Star Ocean) spent a tenth of
-    /// its time finding the pages that changed among all 2048 of ROM.
+    /// other ROM.
     fn remap_rom_banks(&mut self, banks: impl Fn(usize) -> bool) -> std::io::Result<()> {
-        const BANK_PAGES: usize = PAGES >> 8;
+        if self.rom_put_off() {
+            self.mapped_banks = self.board.banks;
+            self.arena.put_aside(0xC0 * BANK_PAGES, 0x40 * BANK_PAGES, false);
+            self.forget_hdma_reach();
+        }
         // What each page showed before the cheats patched it.
         let unpatched = |bus: &SysBus, page: usize| {
             bus.patched.iter().find(|&&(p, _)| p == page).map_or(bus.arena.page(page).target, |&(_, t)| Some(t))
@@ -2269,13 +2298,27 @@ impl SysBus {
         self.set_sdd1_banks(banks);
     }
 
-    /// Map ROM as the S-DD1's `banks` choose.
+    /// Have ROM show as the S-DD1's `banks` choose. The pages of banks $C0-$FF are mapped only
+    /// once something needs them to be ([`SysBus::rom_put_off`]): in every frame, Star Ocean
+    /// has two of the registers choose other banks for some 200 master cycles, in which it
+    /// seldom reads them, and mapping ROM four times a frame took 14% of its time.
     fn set_sdd1_banks(&mut self, banks: [u8; 4]) {
-        if self.board.banks != banks {
-            let old = std::mem::replace(&mut self.board.banks, banks);
-            let follows_a_change = |bank| sdd1_bank_register(bank).is_some_and(|r| old[r] != banks[r]);
-            self.remap_rom_banks(follows_a_change).expect("the ROM's pages can be mapped");
+        let old = std::mem::replace(&mut self.board.banks, banks);
+        if old == banks {
+            return;
         }
+        let mapped = self.mapped_banks;
+        // Bit 7 is of banks with other pages than ROM's. The pages that cheats patch and those of
+        // a watch are not what the board alone tells.
+        let elsewhere = (0..4).any(|r| (banks[r] ^ mapped[r]) & 0x80 != 0);
+        if elsewhere || !self.rom_patches.is_empty() || self.watch.is_some() {
+            self.map_rom().expect("the ROM's pages can be mapped");
+            return;
+        }
+        for r in (0..4).filter(|&r| old[r] != banks[r]) {
+            self.arena.put_aside((0xC0 + 0x10 * r) * BANK_PAGES, 0x10 * BANK_PAGES, banks[r] != mapped[r]);
+        }
+        self.forget_hdma_reach();
     }
 
     /// The reset button, on the S-DD1: its registers and so its banks go back to power-on's.
@@ -4721,6 +4764,30 @@ mod tests {
         let lines: Vec<bool> = (0..20).map(|_| through(&mut bus).is_some()).collect();
         assert_eq!(lines.iter().position(|&found| !found), Some(12), "$1FFC and the 4 bytes after it: {lines:?}");
         assert!(lines[12..].iter().all(|&found| !found));
+    }
+
+    #[test]
+    fn what_hdma_reaches_is_found_anew_as_banks_are_switched_and_mapped() {
+        let mut image = cart().rom;
+        (image[0x7FD5], image[0x7FD6]) = (0x32, 0x43);
+        let cart = Cartridge::from_bytes(&image).unwrap();
+        assert_eq!(cart.header.map, MapMode::Sdd1);
+        let mut bus = SysBus::new(&cart, VideoRegion::Ntsc).unwrap();
+        // Channel 0's table is in bank $E0, and it writes to COLDATA.
+        for (reg, v) in [(0x4300, 0x00), (0x4301, 0x32), (0x4302, 0x00), (0x4303, 0x10), (0x4304, 0xE0)] {
+            bus.write(reg, v);
+        }
+        let in_memory = |bus: &mut SysBus| bus.hdma_reach(1).most != u64::MAX;
+        assert!(in_memory(&mut bus));
+        bus.write(0x4806, 4);
+        assert!(!in_memory(&mut bus), "yet to be mapped");
+        bus.write(0x4806, 2);
+        assert!(in_memory(&mut bus), "the bank is back");
+        bus.write(0x4806, 4);
+        assert!(!in_memory(&mut bus));
+        bus.map_rom().unwrap();
+        assert!(in_memory(&mut bus), "the ROM, smaller than a bank's block, shows there again");
+        assert_eq!(bus.map_generation, 0);
     }
 
     /// HDMA that comes in the middle of general DMA takes 8 master cycles more than it does

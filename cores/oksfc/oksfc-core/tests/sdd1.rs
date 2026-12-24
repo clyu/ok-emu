@@ -5,6 +5,7 @@ use oksfc_core::Snes;
 use oksfc_core::arena::Region;
 use oksfc_core::cart::Cartridge;
 use oksfc_core::cpu::Bus as _;
+use oksfc_core::patch::RomPatch;
 use oksfc_core::watch::BusWatch;
 
 /// Compressed data at $C2:1000 (ROM offset $21000 with the banks of power-on): two planes, a
@@ -75,6 +76,7 @@ fn fastmem_follows_the_banks() {
     assert_eq!(snes.bus.arena.read(0xF0_0010), Some(3));
     assert_eq!(snes.bus.map_generation, 0);
     snes.bus.write(0x4804, 3);
+    snes.bus.map_rom().unwrap();
     assert_eq!(snes.bus.map_generation, 1, "code compiled from the old pages is stale");
     assert_eq!(snes.bus.arena.read(0xC0_0010), Some(3));
     assert_eq!(snes.bus.arena.read(0x00_8010), Some(0), "LoROM stays");
@@ -86,6 +88,80 @@ fn fastmem_follows_the_banks() {
     snes.bus.write(0x4806, 2);
     assert_eq!(snes.bus.map_generation, 2, "the same bank maps nothing anew");
     assert_eq!(snes.bus.arena.read(0x40_8000), None, "no ROM in $40-$7D");
+}
+
+/// The 4 MiB of ROM repeat in the blocks from 4 on.
+#[test]
+fn banks_are_mapped_once_they_are_read_unless_they_are_back_by_then() {
+    let mut snes = Snes::new(&cart(), None).unwrap();
+    let shown = |snes: &Snes| [0xC0_0010, 0xD0_0010, 0xE0_0010, 0xF0_0010].map(|a| snes.bus.arena.read(a));
+    let at_first = shown(&snes);
+    assert_eq!(at_first, [0, 1, 2, 3].map(Some));
+    snes.bus.write(0x4806, 1);
+    snes.bus.write(0x4807, 0);
+    assert!(snes.bus.rom_put_off());
+    assert_eq!(shown(&snes), [Some(0), Some(1), None, None], "not what the banks showed before");
+    assert_eq!([0xE0_0010, 0xF0_0010].map(|a| snes.bus.peek(a)), [1, 0], "a debugger sees the new banks");
+    assert_eq!(snes.bus.map_generation, 0);
+    snes.bus.write(0x4807, 3);
+    assert_eq!(shown(&snes), [Some(0), Some(1), None, Some(3)], "$F0-$FF are back");
+    snes.bus.write(0x4806, 2);
+    assert!(!snes.bus.rom_put_off());
+    assert_eq!((shown(&snes), snes.bus.map_generation), (at_first, 0), "back without a mapping");
+
+    snes.bus.write(0x4806, 1);
+    snes.bus.write(0x4807, 4);
+    assert_eq!(snes.bus.read(0xE0_0010), 1, "a read has them all mapped");
+    assert!(!snes.bus.rom_put_off());
+    assert_eq!((shown(&snes), snes.bus.map_generation), ([0, 1, 1, 0].map(Some), 1));
+    snes.bus.write(0x4807, 0);
+    assert_eq!(shown(&snes)[3], None);
+    snes.bus.map_rom().unwrap();
+    assert_eq!((shown(&snes)[3], snes.bus.map_generation), (Some(0), 1), "the same ROM needs no mapping");
+}
+
+/// DMA from pages that are yet to be mapped reads what the banks show now.
+#[test]
+fn dma_reads_the_banks_that_were_just_switched() {
+    let mut snes = Snes::new(&cart(), None).unwrap();
+    snes.bus.write(0x4806, 1);
+    dma_to_wram(&mut snes, 0xE0_0010, 4);
+    assert_eq!(wram(&snes, 4), [1; 4]);
+    snes.bus.write(0x4806, 0);
+    snes.bus.write(0x4800, 0x02);
+    snes.bus.write(0x4801, 0x02);
+    dma_to_wram(&mut snes, PACKED + 0x20_0000, 4);
+    assert_eq!(wram(&snes, 4), [0xAA, 0x00, 0x00, 0x00], "unpacked");
+}
+
+/// Cheats and watches are of the pages as they are mapped.
+#[test]
+fn cheats_and_watches_hold_in_banks_that_are_switched() {
+    let mut snes = Snes::new(&cart(), None).unwrap();
+    let patch = RomPatch { addr: 0xE0_0010, value: 0x77, compare: Some(1) };
+    snes.bus.write(0x4806, 1);
+    snes.bus.set_rom_patches(&[patch]).unwrap();
+    assert_eq!([0xE0_0010, 0xE0_0011].map(|a| snes.bus.read(a)), [0x77, 1], "patched after the switch");
+    snes.bus.write(0x4806, 3);
+    assert_eq!([0xE0_0010, 0xE0_0011].map(|a| snes.bus.read(a)), [3, 3], "the patch is of another bank's byte");
+    snes.bus.write(0x4806, 1);
+    assert_eq!([0xE0_0010, 0xE0_0011].map(|a| snes.bus.peek(a)), [0x77, 1], "a debugger sees the patch");
+    snes.bus.set_rom_patches(&[]).unwrap();
+
+    snes.bus.write(0x4806, 3);
+    let mut watch = BusWatch::default();
+    watch.add(0xE0_0010, 0xE0_0010, true, false);
+    snes.bus.set_watch(Some(watch)).unwrap();
+    for (bank, value) in [(None, 3), (Some(1), 1)] {
+        if let Some(bank) = bank {
+            snes.bus.write(0x4806, bank);
+        }
+        assert_eq!(snes.bus.read(0xE0_0010), value);
+        let hit = snes.bus.watch.as_mut().unwrap().hit.take();
+        assert_eq!(hit.map(|h| (h.addr, h.value)), Some((0xE0_0010, value)));
+    }
+    snes.bus.set_watch(None).unwrap();
+    assert_eq!(snes.bus.arena.read(0xE0_0010), Some(1), "the fast way again");
 }
 
 #[test]

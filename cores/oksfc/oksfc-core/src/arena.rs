@@ -25,6 +25,8 @@ pub const PAGE_SHIFT: u32 = 12;
 pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 /// Pages of the 24-bit address space.
 pub const PAGES: usize = 1 << (24 - PAGE_SHIFT);
+/// Pages of a bank.
+pub const BANK_PAGES: usize = PAGES >> 8;
 /// Pages mapped: the space and bank $00 again.
 const MAPPED_PAGES: usize = PAGES + 0x1_0000 / PAGE_SIZE;
 
@@ -176,6 +178,17 @@ impl Arena {
         Ok(())
     }
 
+    /// Put aside the `count` pages from `first` on, which are to show other memory: until they
+    /// are mapped to it, or taken back with `aside` false, their accesses go the slow way and
+    /// [`Arena::resolve`] tells nothing of them. The host's mapping stays as it is, which costs
+    /// no call to the kernel but leaves compiled code to reach what they showed: none may run
+    /// meanwhile.
+    pub fn put_aside(&mut self, first: usize, count: usize, aside: bool) {
+        for page in first..first + count {
+            self.attrs[page] = if aside { 0 } else { self.pages[page].attr() };
+        }
+    }
+
     /// Map the `n` pages from `page` on with one call to the kernel: the first as `p` shows,
     /// and each of the others as the page of its memory that follows the last one's.
     fn set(&mut self, page: usize, n: usize, p: Page) -> io::Result<()> {
@@ -196,7 +209,7 @@ impl Arena {
         Ok(())
     }
 
-    /// What `page` shows.
+    /// What `page` shows, or showed last if it is put aside.
     pub fn page(&self, page: usize) -> Page {
         self.pages[page]
     }
@@ -252,9 +265,12 @@ impl Arena {
         ok
     }
 
-    /// The memory and offset that `addr` shows, whichever way it goes.
+    /// The memory and offset that `addr` shows, whichever way it goes; none if its page is put
+    /// aside ([`Arena::put_aside`]).
     pub fn resolve(&self, addr: u32) -> Option<(Region, usize)> {
-        let (region, offset) = self.pages[(addr >> PAGE_SHIFT) as usize].target?;
+        let page = (addr >> PAGE_SHIFT) as usize;
+        let shown = self.pages[page];
+        let (region, offset) = shown.target.filter(|_| self.attrs[page] == shown.attr())?;
         Some((region, offset + (addr as usize & (PAGE_SIZE - 1))))
     }
 
@@ -323,6 +339,23 @@ mod tests {
         assert_eq!(a.tag(0x7E0), tag);
         a.map(0x7E0, Some((Region::Wram, PAGE_SIZE)), true).unwrap();
         assert_ne!(a.tag(0x7E0), tag);
+    }
+
+    #[test]
+    fn pages_put_aside_show_nothing_until_they_are_mapped_or_taken_back() {
+        let mut a = Arena::new(0x8000, 0).unwrap();
+        a.region_mut(Region::Rom)[0x1234] = 0x42;
+        a.map_run(0xC00, 2, Some((Region::Rom, 0)), false).unwrap();
+        let tag = a.tag(0xC01);
+        a.put_aside(0xC00, 2, true);
+        assert_eq!((a.read(0xC0_1234), a.resolve(0xC0_1234)), (None, None));
+        a.put_aside(0xC00, 2, false);
+        assert_eq!((a.read(0xC0_1234), a.resolve(0xC0_1234)), (Some(0x42), Some((Region::Rom, 0x1234))));
+        assert_eq!(a.tag(0xC01), tag, "as it was mapped");
+        a.put_aside(0xC00, 2, true);
+        a.map(0xC00, Some((Region::Rom, PAGE_SIZE)), false).unwrap();
+        assert_eq!(a.read(0xC0_0234), Some(0x42), "mapped to other memory");
+        assert_eq!(a.read(0xC0_1234), None);
     }
 
     #[test]
