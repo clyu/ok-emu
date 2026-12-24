@@ -2,8 +2,8 @@
 # Download the third-party test ROMs that the cores' extended tests use: fetch-test-roms.sh
 # [--large] [CORE...], every core's by default. They are not committed; each core's land in
 # cores/<core>/tests/roms/external/ (gitignored), which the download replaces. --large also
-# fetches the whole of the suites that take gigabytes (the 65816 SingleStepTests), of which
-# the tests use a sample otherwise.
+# fetches the whole of the suites that take gigabytes (the SingleStepTests of the 65816 and
+# the 68000), of which the tests use a sample otherwise.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -172,7 +172,40 @@ curl -sSf -o "$DEST/cx4test/cx4test.sfc" \
 echo "oksfc: installed $(find "$DEST" -type f | wc -l) files into $DEST"
 }
 
-CORES=(okfc oksfc)
+# okmd: Mega Drive test suites.
+fetch_okmd() {
+local DEST="$ROOT/cores/okmd/tests/roms/external"
+rm -rf "$DEST"
+# SingleStepTests 680x0 (MIT): 8,065 instructions of each operation of the 68000, as JSON with
+# every bus cycle, compressed. The whole set takes 1 GB; without --large only the start of each
+# file, which the tests cut at its last whole instruction.
+local SST="https://raw.githubusercontent.com/SingleStepTests/680x0/main/68000/v1" name
+mkdir -p "$DEST/singlestep/68000" "$TMP/okmd-68000"
+local config="$TMP/okmd-68000.curl"
+for name in ABCD ADD.b ADD.l ADD.w ADDA.l ADDA.w ADDX.b ADDX.l ADDX.w AND.b AND.l AND.w ANDItoCCR ANDItoSR \
+  ASL.b ASL.l ASL.w ASR.b ASR.l ASR.w BCHG BCLR BSET BSR BTST Bcc CHK CLR.b CLR.l CLR.w CMP.b CMP.l CMP.w \
+  CMPA.l CMPA.w DBcc DIVS DIVU EOR.b EOR.l EOR.w EORItoCCR EORItoSR EXG EXT.l EXT.w JMP JSR LEA LINK LSL.b \
+  LSL.l LSL.w LSR.b LSR.l LSR.w MOVE.b MOVE.l MOVE.q MOVE.w MOVEA.l MOVEA.w MOVEM.l MOVEM.w MOVEP.l MOVEP.w \
+  MOVEfromSR MOVEfromUSP MOVEtoCCR MOVEtoSR MOVEtoUSP MULS MULU NBCD NEG.b NEG.l NEG.w NEGX.b NEGX.l NEGX.w \
+  NOP NOT.b NOT.l NOT.w OR.b OR.l OR.w ORItoCCR ORItoSR PEA RESET ROL.b ROL.l ROL.w ROR.b ROR.l ROR.w \
+  ROXL.b ROXL.l ROXL.w ROXR.b ROXR.l ROXR.w RTE RTR RTS SBCD SUB.b SUB.l SUB.w SUBA.l SUBA.w SUBX.b SUBX.l \
+  SUBX.w SWAP Scc TAS TRAP TRAPV TST.b TST.l TST.w UNLINK; do
+  printf 'url = "%s/%s.json.gz"\noutput = "%s/%s.json.gz"\n' "$SST" "$name" "$TMP/okmd-68000" "$name" >> "$config"
+done
+echo "Downloading SingleStepTests 680x0$( ((LARGE)) || echo ' (the first 256 KiB of each file)')"
+if ((LARGE)); then
+  curl -sSf --parallel --parallel-max 16 -K "$config"
+else
+  curl -sSf --parallel --parallel-max 16 -r 0-262143 -K "$config"
+fi
+for name in "$TMP"/okmd-68000/*.gz; do
+  # A cut file ends in the middle of a block: gunzip gives what there is, and complains.
+  gunzip -c "$name" > "$DEST/singlestep/68000/$(basename "$name" .gz)" 2> /dev/null || ((!LARGE))
+done
+echo "okmd: installed $(find "$DEST" -type f | wc -l) files into $DEST"
+}
+
+CORES=(okfc oksfc okmd)
 for core in "${@:-${CORES[@]}}"; do
   case " ${CORES[*]} " in
     *" $core "*) "fetch_$core" ;;
