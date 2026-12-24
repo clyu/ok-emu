@@ -239,7 +239,10 @@ enum Dispatch {
     /// Compiled code, at this entry.
     Run(usize),
     Poll(PollLoop),
+    /// The interpreter runs the instruction there.
     Interpret,
+    /// New code, which the interpreter runs up to a jump.
+    New,
 }
 
 #[derive(Debug)]
@@ -501,7 +504,13 @@ impl X64Jit {
                 return Dispatch::Poll(l);
             }
             Some(_) => self.invalidate(key),
-            None if self.seen.as_mut().is_some_and(|s| s.is_new(key)) => return Dispatch::Interpret,
+            None if self.seen.as_mut().is_some_and(|s| s.is_new(key)) => {
+                // Where a run stopped inside a block, the rest of it is compiled already, and may
+                // be long: Planet's Champ TG 3000 ran 45% more instructions in the interpreter
+                // with this left out.
+                let within = self.within.contains_key(&key);
+                return if within { Dispatch::Interpret } else { Dispatch::New };
+            }
             None => {}
         }
         let entry = self.compile(snes, key);
@@ -766,6 +775,21 @@ impl X64Jit {
                         continue;
                     }
                     Dispatch::Interpret => None,
+                    Dispatch::New => {
+                        // Looking at each instruction, and compiling the code that starts at some
+                        // of them once they have run a few times, took a fifth to two fifths of
+                        // the slowest frames of Tales of Phantasia and Seiken Densetsu 3.
+                        loop {
+                            let pc = snes.cpu.pc24();
+                            snes.step();
+                            self.stats.interpreted += 1;
+                            after(snes, None)?;
+                            if snes.bus.frame_done || !snes.cpu.went_on_from(pc) {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                 };
                 if let Some(entry) = entry {
                     if key.packed() == self.ctx.wanted && self.linking {

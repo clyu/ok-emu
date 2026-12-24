@@ -4,8 +4,8 @@
 use crate::ctx::TARGET_HASH;
 use crate::frontend::BlockKey;
 
-/// The times that the interpreter runs an instruction before it is compiled, which takes a few
-/// times as long. A frame in which a game starts a scene runs much code for the first time, and
+/// The times that the interpreter runs code before it is compiled, which takes a few times as
+/// long. A frame in which a game starts a scene runs much code for the first time, and
 /// most of it no more than a few times: one of Super Mario RPG's compiled 705 blocks and took
 /// 2.7 ms while code was compiled the first time it ran. After one run it took 2.0 ms, after four
 /// 1.6 ms, with 226 blocks; after more, games took no less time in all.
@@ -15,9 +15,10 @@ const RUNS: u8 = 4;
 const BITS: u32 = 18;
 const LINE_BITS: u32 = 6;
 
-/// How often the instructions have run, up to [`RUNS`], but for those that compiled code ran: a
-/// count each by their keys, some of which share one, whose code is then compiled sooner.
-/// Instructions that follow each other mostly have theirs in the same cache line.
+/// How often the interpreter has run code from each instruction on, up to [`RUNS`], not counting
+/// where it came to one from the instruction before: a count each by their keys, some of which
+/// share one, whose code is then compiled sooner. Instructions that follow each other mostly have
+/// theirs in the same cache line.
 #[derive(Debug)]
 pub struct Seen(Box<[u8]>);
 
@@ -28,7 +29,7 @@ impl Default for Seen {
 }
 
 impl Seen {
-    /// Whether the interpreter is to run the instruction of `key` now, which counts.
+    /// Whether the interpreter is to run the code from `key` on now, up to a jump, which counts.
     pub fn is_new(&mut self, key: BlockKey) -> bool {
         let key = key.packed();
         let line = (key >> LINE_BITS).wrapping_mul(TARGET_HASH) >> (32 - (BITS - LINE_BITS));

@@ -452,7 +452,7 @@ fn random_programs_run_alike_on_both_engines() {
         return;
     }
     let (mut compiled, mut modified) = (0, 0);
-    for (seed, ram) in (1..=60u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+    for (seed, ram) in (1..=100u64).flat_map(|seed| [(seed, false), (seed, true)]) {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
@@ -746,6 +746,57 @@ fn code_that_runs_once_is_not_compiled() {
             assert_eq!(dispatched(pc), Some(Dispatched::Compiled), "eager: {eager}, ${pc:04X}");
         }
     }
+}
+
+/// Code that has only run on from what comes before it is new where a jump leads to it.
+#[test]
+fn new_code_is_the_interpreter_s_up_to_a_jump() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0x20, 0x16, 0x80, 0x20, 0x16, 0x80, 0x20, 0x16, 0x80, 0x20, 0x16, 0x80, // JSR $8016 four times
+        0x20, 0x18, 0x80, 0x80, 0xFE, // JSR $8018 / BRA to itself
+        0xE6, 0x10, 0xE6, 0x12, 0x60, // $8016: INC $10 / $8018: INC $12 / RTS
+    ];
+    let new = || Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
+    for (eager, found) in [(false, Dispatched::Nothing), (true, Dispatched::Compiled)] {
+        let (mut interp, mut jitted) = (new(), new());
+        let mut jit = Jit::new(JitConfig { eager, ..LINKED }).unwrap();
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "eager: {eager}: the consoles differ");
+        for pc in [0x8016, 0x8018] {
+            assert_eq!(jit.block_info(&jitted, pc).map(|b| b.dispatched), Some(found), "eager: {eager}, ${pc:04X}");
+        }
+    }
+}
+
+/// Where an event stops a run inside a long block, the interpreter does not run the rest of it.
+#[test]
+fn a_block_goes_on_where_an_event_stopped_it() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    // SEI / CLC / XCE / SEP #$30, and $8005: INC $10 300 times / JMP $8005
+    let mut code = vec![0x78, 0x18, 0xFB, 0xE2, 0x30];
+    code.extend([0xE6, 0x10].repeat(300));
+    code.extend([0x4C, 0x05, 0x80]);
+    let mut snes = Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
+    let mut jit = Jit::new(JitConfig { eager: false, ..LINKED }).unwrap();
+    for _ in 0..4 {
+        jit.run_frame(&mut snes);
+    }
+    let warm = jit.stats();
+    for _ in 0..16 {
+        jit.run_frame(&mut snes);
+    }
+    let s = jit.stats() - warm;
+    assert!(s.interpreted < 2000, "{} instructions interpreted in 16 frames", s.interpreted);
 }
 
 /// Accesses of the registers do not fault first, at addresses that are known as their code is
