@@ -246,8 +246,11 @@ unsafe extern "sysv64" fn h_execute(gsu: *mut Gsu, ctx: *const GsuCtx, op: u32) 
 
 // ---------------------------------------------------------------------- the dispatcher
 
-/// A map keyed by [`GsuKey`], hashed as the S-CPU's blocks' keys are.
-type KeyMap<V> = HashMap<GsuKey, V, BuildHasherDefault<KeyHasher>>;
+/// A map keyed by [`GsuKey::packed`], hashed as the S-CPU's blocks' keys are. The dispatcher has
+/// its keys as such numbers alone, and takes them apart only for the code that it compiles: a
+/// [`GsuKey`] in memory, its bytes just written one by one, holds up the loads of several at once
+/// that hash or compare it, which took 1% of a frame that looks for thousands of new keys.
+type KeyMap<V> = HashMap<u64, V, BuildHasherDefault<KeyHasher>>;
 
 #[derive(Debug, Default)]
 struct KeyHasher(u64);
@@ -259,7 +262,6 @@ impl Hasher for KeyHasher {
         }
     }
 
-    /// [`GsuKey::packed`].
     fn write_u64(&mut self, v: u64) {
         self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
@@ -445,7 +447,7 @@ impl X64GsuJit {
     /// The entry of the block of `key`, or its resume entry in another, compiled now if it is
     /// new; `None` if the interpreter runs the instruction there.
     fn entry(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
-        match self.places.get(&key).map(|place| place.entry) {
+        match self.places.get(&key.packed()).map(|place| place.entry) {
             Some(Entry::Compiled(entry)) => return Some(entry),
             Some(Entry::Interpret) => return None,
             Some(Entry::None | Entry::Seen) | None => {}
@@ -467,16 +469,16 @@ impl X64GsuJit {
         self.masks = Masks::of(rom, ram);
     }
 
-    /// The entry of `key`, which `recent` does not have, or 0 if the interpreter runs the
-    /// instruction there; `None` if the code is new, which the interpreter runs up to a jump.
+    /// The entry of the key of the instruction in `gsu`'s pipeline, `packed`, which `recent` does
+    /// not have, or 0 if the interpreter runs the instruction there; `None` if the code is new,
+    /// which the interpreter runs up to a jump.
     #[cold]
     #[inline(never)]
-    fn find(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
-        if self.is_new(key) {
+    fn find(&mut self, gsu: &Gsu, packed: u64, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
+        if self.is_new(packed) {
             return None;
         }
-        let entry = self.entry(gsu, key, rom, ram).unwrap_or(0);
-        let packed = key.packed();
+        let entry = self.entry(gsu, GsuKey::of(gsu), rom, ram).unwrap_or(0);
         self.recent[recent_slot(packed)] = (packed + 1, entry);
         Some(entry)
     }
@@ -509,16 +511,17 @@ impl X64GsuJit {
         Ran::Compiled
     }
 
-    /// Whether the interpreter is to run the code from `key` on, as it is new: a run has not
+    /// Whether the interpreter is to run the code from key `packed` on, as it is new: a run has not
     /// started there before, or the interpreter came to it in new code without a jump. Compiling
     /// code takes tens of times as long as interpreting it once, and most of the blocks that a
     /// frame would compile as a game's 3D engine starts, hundreds, run once in it: they are
     /// compiled in the frames after, as they run again.
-    fn is_new(&mut self, key: GsuKey) -> bool {
-        if self.eager || self.new_at.take() == Some(key.addr) {
+    fn is_new(&mut self, packed: u64) -> bool {
+        // The key's low bits are its address.
+        if self.eager || self.new_at.take() == Some(packed as u16) {
             return !self.eager;
         }
-        let entry = &mut self.places.entry(key).or_default().entry;
+        let entry = &mut self.places.entry(packed).or_default().entry;
         let new = matches!(entry, Entry::None);
         if new {
             *entry = Entry::Seen;
@@ -543,7 +546,7 @@ impl X64GsuJit {
         if key.mode.rom {
             // Code in ROM is compiled where generated code reads ROM itself.
             if self.masks.is_none() {
-                self.places.entry(key).or_default().entry = Entry::Interpret;
+                self.places.entry(key.packed()).or_default().entry = Entry::Interpret;
                 return None;
             }
             let inside = key.mode.inside;
@@ -553,7 +556,7 @@ impl X64GsuJit {
             decode_block(&mut self.decoded, key, |addr| gsu.code_byte(addr, rom, ram));
         }
         if self.decoded.insns.is_empty() {
-            self.places.entry(key).or_default().entry = Entry::Interpret;
+            self.places.entry(key.packed()).or_default().entry = Entry::Interpret;
             return None;
         }
         if self.code.remaining() < ROOM {
@@ -623,7 +626,7 @@ impl X64GsuJit {
 
     /// Have the exits that lead to `key` jump to `entry`, compiled for it, as those to come do.
     fn set_entry(&mut self, key: GsuKey, entry: usize) {
-        let place = self.places.entry(key).or_default();
+        let place = self.places.entry(key.packed()).or_default();
         place.entry = Entry::Compiled(entry);
         let mut next = place.exits;
         while let Some(&Exit { rel32, before }) = next.checked_sub(1).map(|i| &self.exits[i as usize]) {
@@ -667,7 +670,7 @@ impl X64GsuJit {
     /// exits linked to the key then go to the block, whose entry it returns, if there is one.
     fn replace(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
         let key = GsuKey::of(gsu);
-        if !matches!(self.places.get(&key), Some(Place { entry: Entry::Compiled(_), .. })) {
+        if !matches!(self.places.get(&key.packed()), Some(Place { entry: Entry::Compiled(_), .. })) {
             return None;
         }
         let entry = self.block(gsu, key, rom, ram);
@@ -697,11 +700,10 @@ impl GsuEngine for X64GsuJit {
         if self.sizes != (rom.len(), ram.len()) {
             self.resize(rom.len(), ram.len());
         }
-        let key = GsuKey::of(gsu);
-        let packed = key.packed();
+        let packed = GsuKey::of(gsu).packed();
         let entry = match self.recent[recent_slot(packed)] {
             (k, entry) if k == packed + 1 => entry,
-            _ => match self.find(gsu, key, rom, ram) {
+            _ => match self.find(gsu, packed, rom, ram) {
                 Some(entry) => entry,
                 None => return Ran::New,
             },
@@ -923,7 +925,8 @@ struct StretchRead {
 #[derive(Debug)]
 struct Link {
     rel32: usize,
-    target: GsuKey,
+    /// [`GsuKey::packed`].
+    target: u64,
 }
 
 /// An address as the code knows it: a value, or R15 in the chip plus a number (after a jump
@@ -1423,7 +1426,7 @@ impl<'a> Em<'a> {
         self.align_jump(5);
         self.ops.extend([0xE9, 0, 0, 0, 0]);
         let rel32 = self.ops.offset().0 - 4;
-        self.links.push(Link { rel32, target: GsuKey { addr, prefix, mode } });
+        self.links.push(Link { rel32, target: GsuKey { addr, prefix, mode }.packed() });
         self.exit_inline(at, Reason::Next);
     }
 

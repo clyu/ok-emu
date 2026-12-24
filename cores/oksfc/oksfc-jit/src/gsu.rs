@@ -171,12 +171,6 @@ impl GsuKey {
     }
 }
 
-impl std::hash::Hash for GsuKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.packed());
-    }
-}
-
 /// An instruction of a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Insn {
