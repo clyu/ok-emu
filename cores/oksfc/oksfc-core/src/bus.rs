@@ -2592,8 +2592,9 @@ impl SysBus {
     /// Move the bytes of channel `ch`'s transfer, from the `index`th of its pattern on, that
     /// go before an event comes due, from memory that reads without effects to the data ports
     /// of the PPU's memories (OAM, VRAM, CGRAM), as [`SysBus::transfer`] would: the count of
-    /// bytes moved. Its tests of what each byte's addresses reach, made here once for them all,
-    /// took 5% of Star Fox's cycles, which moves its picture from the Super FX's RAM to VRAM.
+    /// bytes moved. Its tests of what each byte's addresses reach, made here once for those that
+    /// lie in a row in memory, took 5% of Star Fox's cycles, which moves its picture from the Super
+    /// FX's RAM to VRAM, and the PPU's tests of each byte's register 4%.
     /// The SA-1's BW-RAM and I-RAM, where its games keep their tiles and sprites, read so
     /// while the SA-1 is quiet ([`SysBus::sa1_read`]): going a byte at a time, they took 13% of
     /// Jumpin' Derby's cycles in play and 5% of Super Mario RPG's.
@@ -2614,7 +2615,15 @@ impl SysBus {
         if self.spc7110.is_some() && self.board.target(first) == Some(CartTarget::Decompressed) {
             return self.quiet_decompressed(ch, index, n, step);
         }
-        let shown = if self.arena.read(first).is_some() { None } else { self.quiet_block(first) };
+        let shown = if self.arena.read(first).is_some() {
+            None
+        } else {
+            match self.quiet_block(first) {
+                // Such as the Cx4's RAM, which is tried again for each byte.
+                None => return 0,
+                shown => shown,
+            }
+        };
         // Each byte is read halfway through its cycles, the SA-1's while it is quiet.
         let sa1 = shown.is_some() && self.sa1.is_some();
         if sa1 {
@@ -2625,27 +2634,37 @@ impl SysBus {
             Some((Shown::Iram, ..)) => self.sa1.as_deref().map_or(&[][..], |sa1| &sa1.iram[..]),
             _ => self.arena.region(Region::Sram),
         };
+        let words = c.b_addr == 0x18 && pattern == [0, 1];
         let mut a = c.a_addr;
         let mut moved = 0;
         while moved < n {
             let addr = bank | u32::from(a);
-            let v = match shown {
-                None => match self.arena.read(addr) {
-                    Some(v) => v,
+            // The bytes from there on, as far as they lie in a row.
+            let bytes = match shown {
+                None => match self.arena.read_page_from(addr) {
+                    Some(bytes) => bytes,
                     None => break,
                 },
                 Some((_, block, offset)) if addr & !block == first & !block => {
-                    memory[offset + (addr & block) as usize - (first & block) as usize]
+                    let start = offset - (first & block) as usize;
+                    &memory[start + (addr & block) as usize..=start + block as usize]
                 }
                 Some(_) => break,
             };
-            self.clock += DMA_BYTE;
-            self.mdr = v;
-            let b = c.b_addr.wrapping_add(pattern[(index + moved) % pattern.len()]);
-            self.ppu.write(b, v, self.vblank);
-            a = a.wrapping_add(step);
-            moved += 1;
+            let bytes = &bytes[..if step == 1 { bytes.len().min(n - moved) } else { 1 }];
+            let i = index + moved;
+            if words {
+                self.ppu.write_vram(i % 2 == 1, bytes, self.vblank);
+            } else {
+                for (i, &v) in (i..).zip(bytes) {
+                    self.ppu.write(c.b_addr.wrapping_add(pattern[i % pattern.len()]), v, self.vblank);
+                }
+            }
+            self.mdr = bytes[bytes.len() - 1];
+            a = a.wrapping_add(step.wrapping_mul(bytes.len() as u16));
+            moved += bytes.len();
         }
+        self.clock += moved as u64 * DMA_BYTE;
         if sa1 && moved > 0 {
             // As the last byte's read would have left it.
             self.sa1_caught_up = self.clock - DMA_BYTE / 2;
@@ -4310,6 +4329,10 @@ mod tests {
             (&lorom, 0x70_0F00, 6000, high),
             (&lorom, 0x7E_0100, 544, oam),
             (&lorom, 0x7F_0100, 512, cgram),
+            // From one address, and from one down across a bank's start.
+            (&lorom, 0x7E_1234, 700, [0x09, 0x18]),
+            (&lorom, 0x7E_0234, 5000, [0x11, 0x18]),
+            (&superfx, 0x70_1234, 5000, [0x11, 0x18]),
             (&superfx, 0x70_0F00, 9000, vram),
             (&superfx, 0x00_7F00, 700, vram),
             (&superfx, 0x71_7FF0, 0, vram),

@@ -232,6 +232,15 @@ impl Arena {
         (self.attr(addr) & ATTR_READ != 0).then(|| unsafe { self.base().add(addr as usize).read() })
     }
 
+    /// The bytes from `addr` to the end of its page, if that can be read with plain loads.
+    pub fn read_page_from(&self, addr: u32) -> Option<&[u8]> {
+        let len = PAGE_SIZE - (addr as usize & (PAGE_SIZE - 1));
+        // SAFETY: a page with ATTR_READ is mapped readable, whole, and `addr` is below 2^24; the
+        // guest's views of memory are only written through `&mut self`, which the slice keeps out.
+        (self.attr(addr) & ATTR_READ != 0)
+            .then(|| unsafe { std::slice::from_raw_parts(self.base().add(addr as usize), len) })
+    }
+
     /// Write `addr` if its page can be written with a plain store.
     #[inline(always)]
     pub fn write(&mut self, addr: u32, value: u8) -> bool {

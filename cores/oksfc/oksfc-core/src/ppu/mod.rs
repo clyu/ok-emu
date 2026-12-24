@@ -535,6 +535,28 @@ fn m7_value(high: u8, low: u8) -> i16 {
 mod tests {
     use super::*;
 
+    /// With every step and remapping of the address, from either port, in vblank and out of it.
+    #[test]
+    fn vram_takes_bytes_at_once_as_one_at_a_time() {
+        let bytes: Vec<u8> = (0..301).map(|i| (i * 7 + i / 256 + 1) as u8).collect();
+        for vmain in (0..0x10).chain(0x80..0x90) {
+            for (vblank, high, len) in [(true, false, 301), (true, true, 300), (true, true, 1), (false, false, 300)] {
+                let mut p = Ppu::new(false);
+                p.write(0x00, 0x0F, true);
+                p.write(0x15, vmain, true);
+                // Up to the last word and on from the first.
+                p.write(0x16, 0xC0, true);
+                p.write(0x17, 0x7F, true);
+                let mut one = p.clone();
+                p.write_vram(high, &bytes[..len], vblank);
+                for (i, &v) in bytes[..len].iter().enumerate() {
+                    one.write(0x18 + u8::from(high != (i % 2 == 1)), v, vblank);
+                }
+                assert!(p == one, "VMAIN {vmain:02X}, vblank {vblank}, {len} bytes, high first: {high}");
+            }
+        }
+    }
+
     #[test]
     fn vram_takes_writes_in_vblank_and_steps_its_address() {
         let mut p = Ppu::new(false);
