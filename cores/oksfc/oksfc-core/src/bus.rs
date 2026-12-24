@@ -1379,63 +1379,39 @@ impl SysBus {
         };
         let mut skipped = 0;
         loop {
-            // The iteration that starts now, without an event but the SA-1's, or through those
-            // that it meets; the events of a line that starts in it come after.
-            let start = self.clock;
-            let until = start + period + REFRESH_CYCLES;
-            let changed = if start + period < self.next_event_but_sa1() {
-                match self.sa1_iteration_alike(&l, start) {
-                    Some(changed) => changed,
-                    None => {
-                        self.clock = start + period;
-                        skipped += u64::from(insns);
-                        continue;
-                    }
-                }
-            } else if until - start < REFRESH_AT && self.events_pass(until, false, false) {
-                Sa1Change { at: start, line: self.cart_irq }
-            } else {
-                break;
-            };
-            self.clock = start;
+            // The iterations that meet no event but the SA-1's, then through those that the next
+            // meets; the events of a line that starts in it come after.
+            let (iterations, changed) = self.sa1_iterations_alike(&l, self.next_event_but_sa1());
+            skipped += iterations * u64::from(insns);
             self.update_next_event();
+            let changed = match changed {
+                Some(changed) => changed,
+                None => {
+                    let until = self.clock + period + REFRESH_CYCLES;
+                    if period + REFRESH_CYCLES >= REFRESH_AT || !self.events_pass(until, false, false) {
+                        return skipped;
+                    }
+                    Sa1Change { at: self.clock, line: self.cart_irq }
+                }
+            };
             match self.run_sa1_iteration(cpu, &l, changed) {
                 Some(n) => return skipped + n,
                 None => skipped += u64::from(insns),
             }
         }
-        self.update_next_event();
-        skipped
     }
 
-    /// Have the SA-1 catch up as the iteration of `l` that starts at master cycle `start` would,
-    /// which meets no event but the SA-1's: at its reads and at that event. The first after
-    /// which a byte read has another value or the S-CPU's IRQ line has changed, if any, or before
-    /// which a read would convert by character conversion of type 1: the line is left as it was.
-    fn sa1_iteration_alike(&mut self, l: &Sa1Loop, start: u64) -> Option<Sa1Change> {
-        let (line, end) = (self.cart_irq, start + l.ticks.until(l.ticks.len));
-        let mut reads = l.reads().iter();
-        loop {
-            // The next read, or the iteration's end; the event comes first if it comes by then,
-            // as it does in the tick after which a read has its access.
-            let read = reads.next();
-            let at = read.map_or(end, |r| start + l.ticks.until(r.tick + 1));
-            while self.sa1_sync <= at {
-                self.clock = start + l.ticks.until(l.ticks.ending_by(self.sa1_sync - start) + 1);
-                self.sa1_event();
-                if self.cart_irq != line {
-                    return Some(Sa1Change { at: self.clock, line: std::mem::replace(&mut self.cart_irq, line) });
-                }
-            }
-            let r = read?;
-            if self.sa1_converts(r.addr) {
-                return Some(Sa1Change { at, line });
-            }
-            self.sa1_read_sync(at, false);
-            if self.cart_irq != line || self.sa1_cpu_peek(r.addr, 0) != r.value {
-                return Some(Sa1Change { at, line: std::mem::replace(&mut self.cart_irq, line) });
-            }
+    /// Have the SA-1 catch up as the iterations of `l` from the clock on would, which end before
+    /// master cycle `limit` and meet no event but the SA-1's: at their reads and at that event.
+    /// The iterations that go on alike, past which the clock is then, and what has the next go
+    /// otherwise, if anything does; the S-CPU's IRQ line is left as it was.
+    fn sa1_iterations_alike(&mut self, l: &Sa1Loop, limit: u64) -> (u64, Option<Sa1Change>) {
+        let mut syncs = Sa1Syncs::new(l, self, limit);
+        while self.sa1_go_on(&mut syncs) {
+            self.sync_sa1_through(&mut syncs);
         }
+        (self.clock, self.sa1_sync) = (syncs.start, syncs.event);
+        (syncs.iterations, syncs.changed)
     }
 
     /// Run the iteration of `l` that starts now in its ticks, through the events that it meets,
@@ -3314,6 +3290,9 @@ struct Sa1LoopInsn {
 struct Sa1LoopRead {
     tick: usize,
     addr: u32,
+    /// The address is BW-RAM's, at an offset in it, or else I-RAM's.
+    bwram: bool,
+    offset: usize,
     value: u8,
 }
 
@@ -3323,6 +3302,124 @@ struct Sa1LoopRead {
 struct Sa1Change {
     at: u64,
     line: bool,
+}
+
+/// The catching up of the SA-1 that the iterations of a [`Sa1Loop`] have it do, which meet no
+/// event but its own: at their reads, and at that event, one after another
+/// ([`SysBus::sa1_iterations_alike`]). The SA-1 may run through those that leave the S-CPU alone
+/// without coming back for each ([`Sa1Syncs::go_on`]).
+#[derive(Debug)]
+pub(crate) struct Sa1Syncs {
+    /// The loop's, with the reads' master cycles from the start of the iteration.
+    ticks: PollTicks,
+    reads: [(u64, Sa1LoopRead); 2],
+    n_reads: usize,
+    period: u64,
+    /// The iterations that end before this master cycle.
+    limit: u64,
+    /// The iteration, by where it starts, and those before it.
+    start: u64,
+    iterations: u64,
+    /// The next read in it, by its number.
+    read: usize,
+    /// The SA-1's event ([`SysBus::next_sa1_sync`]), which comes in the tick that ends there or
+    /// after; none does if `periodic` is unset.
+    event: u64,
+    periodic: bool,
+    /// The catching up that is due: where, and whether it is the event's. None at first, and
+    /// once the iterations do not go on.
+    due: Option<(u64, bool)>,
+    /// The S-CPU's IRQ line, and what has the iteration go otherwise.
+    line: bool,
+    changed: Option<Sa1Change>,
+}
+
+/// What the S-CPU's reads and events see of the SA-1 where it has run to ([`Sa1Syncs::go_on`]):
+/// its clock, up to where it stays quiet ([`SysBus::sa1_quiet`]), the S-CPU's IRQ line, whether
+/// character conversion of type 1 runs, and the memories.
+pub(crate) struct Sa1Seen<'m> {
+    pub clock: u64,
+    pub quiet: u64,
+    pub line: bool,
+    pub converts: bool,
+    pub iram: &'m [u8],
+    pub bwram: &'m [u8],
+}
+
+impl Sa1Syncs {
+    /// Those of the iterations of `l` from the clock of `bus` on that end before master cycle
+    /// `limit`.
+    fn new(l: &Sa1Loop, bus: &SysBus, limit: u64) -> Self {
+        Self {
+            ticks: l.ticks.clone(),
+            reads: l.reads.map(|r| (l.ticks.until(r.tick + 1), r)),
+            n_reads: l.n_reads,
+            period: l.ticks.until(l.ticks.len),
+            limit,
+            start: bus.clock,
+            iterations: 0,
+            read: 0,
+            event: bus.sa1_sync,
+            periodic: bus.sa1_event_comes(),
+            due: None,
+            line: bus.cart_irq,
+            changed: None,
+        }
+    }
+
+    /// The master cycle up to which the SA-1 is to catch up now, if the iterations go on.
+    pub fn due(&self) -> Option<u64> {
+        self.due.map(|(at, _)| at)
+    }
+
+    /// The SA-1, which the S-CPU sees as `seen`, has caught up as was due, if anything was: look
+    /// at what the S-CPU sees there, and go on to the next catching up that has the SA-1 run,
+    /// past those that leave it where it is, as it has run past them already or stays quiet: up
+    /// to where, if the iterations go on alike up to there.
+    #[inline]
+    pub fn go_on(&mut self, seen: &Sa1Seen) -> Option<u64> {
+        loop {
+            if let Some((at, event)) = self.due.take() {
+                let r = (!event).then(|| self.reads[self.read].1);
+                let byte = |r: Sa1LoopRead| if r.bwram { seen.bwram[r.offset] } else { seen.iram[r.offset] };
+                if seen.line != self.line || r.is_some_and(|r| byte(r) != r.value) {
+                    self.changed = Some(Sa1Change { at, line: seen.line });
+                    return None;
+                }
+                if event {
+                    self.event = sa1::event_after(at, self.periodic, seen.quiet);
+                } else {
+                    self.read += 1;
+                }
+            }
+            // The next read, or the iteration's end; the event comes first if it comes by then,
+            // as it does in the tick after which a read has its access.
+            let (at, event) = loop {
+                if self.read == 0 && self.start + self.period >= self.limit {
+                    return None;
+                }
+                let r = self.reads[..self.n_reads].get(self.read);
+                let at = self.start + r.map_or(self.period, |r| r.0);
+                if self.event <= at {
+                    let tick = self.ticks.ending_by(self.event - self.start);
+                    break (self.start + self.ticks.until(tick + 1), true);
+                }
+                if let Some((_, r)) = r {
+                    if seen.converts && r.bwram {
+                        self.changed = Some(Sa1Change { at, line: self.line });
+                        return None;
+                    }
+                    break (at, false);
+                }
+                (self.start, self.read) = (self.start + self.period, 0);
+                self.iterations += 1;
+            };
+            self.due = Some((at, event));
+            if at > seen.clock && at >= seen.quiet {
+                return Some(at);
+            }
+        }
+    }
 }
 
 impl Sa1Loop {
@@ -3386,7 +3483,8 @@ impl cpu::Bus for Sa1Probe<'_> {
         let tick = p.ticks.len;
         let value = p.read_value(addr, found.map(|(_, v)| v));
         if let Some(r) = self.reads.get_mut(self.n_reads) {
-            *r = Sa1LoopRead { tick, addr, value };
+            let (bwram, offset) = p.bus.sa1_memory(addr);
+            *r = Sa1LoopRead { tick, addr, bwram, offset, value };
         }
         self.n_reads += 1;
         value

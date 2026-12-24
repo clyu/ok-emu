@@ -87,7 +87,7 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
 
 use crate::arena::Region;
-use crate::bus::{FAST, REFRESH_CYCLES, SysBus};
+use crate::bus::{FAST, REFRESH_CYCLES, Sa1Seen, Sa1Syncs, SysBus};
 use crate::cart::{CartTarget, SA1_BANKS, mirror, sa1_rom_offset};
 use crate::clock::LINE_CYCLES;
 use crate::cpu::disasm::Decoded;
@@ -112,6 +112,19 @@ pub const SYNC_PERIOD: u64 = 341;
 /// The first of the SA-1's periodic events after master cycle `t`.
 pub(crate) fn sync_after(t: u64) -> u64 {
     (t / SYNC_PERIOD + 1) * SYNC_PERIOD
+}
+
+/// The one of them that comes next after master cycle `t`, if they come (`u64::MAX` if not), with
+/// the SA-1 quiet up to `quiet`: the last before that ends ([`SysBus::next_sa1_sync`]).
+pub(crate) fn event_after(t: u64, comes: bool, quiet: u64) -> u64 {
+    let next = sync_after(t);
+    if !comes {
+        u64::MAX
+    } else if quiet > next {
+        (quiet - 1) / SYNC_PERIOD * SYNC_PERIOD
+    } else {
+        next
+    }
 }
 
 /// 32 KiB pieces of the 24-bit address space, by which the SA-1's ROM map goes.
@@ -624,7 +637,7 @@ impl Sa1 {
     /// Run the SA-1 until its clock reaches master cycle `target`, in whole instructions; then
     /// [`Sa1::quiet_until`], if it found that on the way.
     pub fn run_until(&mut self, target: u64, rom: &[u8], bwram: &mut [u8]) -> Option<u64> {
-        self.run::<false>(target, rom, bwram, None)
+        self.run::<false>(target, rom, bwram, None, None)
     }
 
     /// [`Sa1::run_until`], with `engine` running the instructions that its compiled code can
@@ -636,7 +649,21 @@ impl Sa1 {
         bwram: &mut [u8],
         engine: &mut dyn Sa1Engine,
     ) -> Option<u64> {
-        self.run::<false>(target, rom, bwram, Some(engine))
+        self.run::<false>(target, rom, bwram, Some(engine), None)
+    }
+
+    /// [`Sa1::run_compiled`] up to the catching up due of `syncs`, and on through those that
+    /// follow as far as compiled code runs through them ([`Sa1Run::go_on`]): it leaves the SA-1
+    /// as the last that is due then does.
+    pub(crate) fn run_through(
+        &mut self,
+        syncs: &mut Sa1Syncs,
+        rom: &[u8],
+        bwram: &mut [u8],
+        engine: &mut dyn Sa1Engine,
+    ) -> Option<u64> {
+        let target = syncs.due().unwrap_or(0);
+        self.run::<false>(target, rom, bwram, Some(engine), Some(syncs))
     }
 
     /// [`Sa1::run_until`] ahead of the S-CPU, which only reads SFR meanwhile: it stops before
@@ -659,7 +686,7 @@ impl Sa1 {
         if self.poll.parked(&self.cpu, &self.r).is_some() {
             return None;
         }
-        self.run::<true>(target, rom, bwram, engine);
+        self.run::<true>(target, rom, bwram, engine, None);
         Some(self.r.clock)
     }
 
@@ -667,13 +694,15 @@ impl Sa1 {
     /// should not have run, the polling loop's head being where an iteration of the loop
     /// [`Poll::mark`] starts (which leaves it unparked, and so [`Poll::on_cycle`] unset). With
     /// `engine`, compiled code runs what it can between the interpreter's steps, none of which
-    /// it undoes: it stops before the steps that the interpreter could undo.
+    /// it undoes: it stops before the steps that the interpreter could undo. With `syncs`, it
+    /// goes on past `target` where it reaches it ([`Sa1::run_through`]).
     fn run<const AHEAD: bool>(
         &mut self,
-        target: u64,
+        mut target: u64,
         rom: &[u8],
         bwram: &mut [u8],
         mut engine: Option<&mut dyn Sa1Engine>,
+        mut syncs: Option<&mut Sa1Syncs>,
     ) -> Option<u64> {
         let Sa1 { cpu, r, iram, rom_map, map_id, poll } = self;
         let mut undo = Undo::default();
@@ -716,8 +745,15 @@ impl Sa1 {
                 let head = poll.mark.as_ref().map_or(NO_HEAD, |l| l.steps[0].cpu.pc24());
                 let retries = &mut poll.retries.left;
                 let map_id = map_id.0;
-                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id, head, retries, ahead: AHEAD };
-                compiled_from = match e.run(&mut run, deadline) {
+                // Where the catching up started parked, where it ends tells whether it is again.
+                let through = syncs.as_deref_mut().filter(|_| !poll.on_cycle);
+                let mut run = Sa1Run { cpu: &mut *cpu, chip: &mut chip, map_id, head, retries, ahead: AHEAD, through };
+                let stop = e.run(&mut run, deadline);
+                // The catching up that is due now, past which the SA-1 is once none is.
+                if let Some(s) = &syncs {
+                    target = s.due().unwrap_or(0);
+                }
+                compiled_from = match stop {
                     Sa1Stop::Next => chip.r.clock + 1,
                     Sa1Stop::Deadline => {
                         // Short of the match, or the engine would run again from here for ever.
@@ -879,7 +915,8 @@ pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
     /// [`INSN_CYCLES`] before the timer's next match) and reaches nothing but memory
     /// ([`Sa1Run::page`]), the arithmetic unit ([`Sa1Run::arithmetic_read`],
     /// [`Sa1Run::arithmetic_write`]) and DMA ([`Sa1Run::dma_write`]): where it stops before
-    /// `deadline`, the interpreter runs the next instruction.
+    /// `deadline`, the interpreter runs the next instruction. At the deadline, it goes on up to
+    /// the one that [`Sa1Run::go_on`] gives, if it does.
     ///
     /// After an instruction whose next is at an address no later than its own (a jump back),
     /// but for a block move that goes on, the interpreter looks for a polling loop: it stops
@@ -921,6 +958,8 @@ pub struct Sa1Run<'c, 'a> {
     retries: &'c mut [u16; POLL_SLOTS],
     /// It runs ahead of the S-CPU ([`Sa1::run_ahead`]).
     ahead: bool,
+    /// The catching up to run through ([`Sa1Run::go_on`]).
+    through: Option<&'c mut Sa1Syncs>,
 }
 
 /// What a page of [`PAGE_SIZE`] bytes of the SA-1's space holds, from an address that is a
@@ -961,6 +1000,22 @@ impl Sa1Run<'_, '_> {
     /// Master cycles since power-on that the SA-1 has run to.
     pub fn clock(&self) -> u64 {
         self.chip.r.clock
+    }
+
+    /// Compiled code has run to the deadline, to master cycle `clock`: the deadline up to which
+    /// it is to go on from there, if it is, where the SA-1 catches up with a polling loop of the
+    /// S-CPU that goes on alike ([`SysBus::skip_sa1_polling`]). Ending the catching up there and
+    /// starting the next would leave the SA-1 as it is: it is not parked in a polling loop of its
+    /// own ([`Poll::park`]), and neither the processor nor its interrupts have changed otherwise
+    /// than by compiled code.
+    pub fn go_on(&mut self, clock: u64) -> Option<u64> {
+        let syncs = self.through.as_deref_mut()?;
+        // It may have stopped short of the timer's match instead.
+        if syncs.due().is_none_or(|at| clock < at) {
+            return None;
+        }
+        let next = syncs.go_on(&self.chip.seen(clock, 0))?;
+        (next <= self.chip.r.timer_next.saturating_sub(INSN_CYCLES)).then_some(next)
     }
 
     /// The last byte on its data bus.
@@ -1170,6 +1225,14 @@ struct Chip<'a> {
     rom_map: &'a [u32; CHUNKS],
     rom: &'a [u8],
     bwram: &'a mut [u8],
+}
+
+impl Chip<'_> {
+    /// What the S-CPU sees of it with the SA-1 at master cycle `clock` and quiet up to `quiet`.
+    fn seen(&self, clock: u64, quiet: u64) -> Sa1Seen<'_> {
+        let r = &*self.r;
+        Sa1Seen { clock, quiet, line: r.cpu_irq_line(), converts: r.cc1, iram: self.iram, bwram: self.bwram }
+    }
 }
 
 /// The registers' writes by the SA-1 that change what the S-CPU sees of the chip: SCNT
@@ -2411,15 +2474,15 @@ impl SysBus {
     /// has it catch up, the events would change nothing the S-CPU sees; one that writes the
     /// chip, or a reset, has them come again ([`SysBus::forget_sa1_quiet`]).
     pub(crate) fn next_sa1_sync(&self) -> u64 {
-        let next = sync_after(self.clock);
         let debugged = self.sa1_trace.is_some() || self.sa1_watch.is_some();
-        if !debugged && self.sa1.as_deref().is_some_and(|sa1| !sa1.r.may_raise_cpu_irq()) {
-            return u64::MAX;
-        }
-        match self.sa1_quiet {
-            Some(quiet) if quiet > next && !debugged => (quiet - 1) / SYNC_PERIOD * SYNC_PERIOD,
-            _ => next,
-        }
+        let quiet = self.sa1_quiet.filter(|_| !debugged).unwrap_or(0);
+        event_after(self.clock, debugged || self.sa1_event_comes(), quiet)
+    }
+
+    /// The SA-1's periodic event comes, as nothing but a debugger has it come otherwise
+    /// ([`SysBus::next_sa1_sync`]).
+    pub(crate) fn sa1_event_comes(&self) -> bool {
+        self.sa1.as_deref().is_none_or(|sa1| sa1.r.may_raise_cpu_irq())
     }
 
     /// What the SA-1 sees may have changed: [`SysBus::sa1_quiet`] is no longer known, and the
@@ -2519,9 +2582,31 @@ impl SysBus {
             && !registers
     }
 
-    /// A read of the S-CPU at `addr` of the SA-1's converts, by character conversion of type 1.
-    pub(crate) fn sa1_converts(&self, addr: u32) -> bool {
-        self.sa1.as_deref().is_some_and(|sa1| sa1.r.cc1) && self.sa1_place(addr).is_some()
+    /// Where the byte at `addr` of the S-CPU's space is, of I-RAM or BW-RAM: whether it is
+    /// BW-RAM's, and its offset there.
+    pub(crate) fn sa1_memory(&self, addr: u32) -> (bool, usize) {
+        self.sa1_place(addr).map_or((false, addr as usize & (IRAM_SIZE - 1)), |o| (true, o))
+    }
+
+    /// [`Sa1Syncs::go_on`] with the SA-1 as it is now: whether it is to catch up as is due then.
+    pub(crate) fn sa1_go_on(&mut self, syncs: &mut Sa1Syncs) -> bool {
+        let quiet = self.sa1_quiet_now();
+        let Some(sa1) = self.sa1.as_deref_mut() else { return false };
+        let (rom, bwram) = self.arena.rom_and_sram();
+        let (_, chip) = sa1.chip(rom, bwram);
+        syncs.go_on(&chip.seen(chip.r.clock, quiet)).is_some()
+    }
+
+    /// Have the SA-1 catch up as is due of `syncs`, and through those that follow as far as it
+    /// does so at once, leaving the S-CPU's IRQ line as it is.
+    pub(crate) fn sync_sa1_through(&mut self, syncs: &mut Sa1Syncs) {
+        let Some(sa1) = self.sa1.as_deref_mut() else { return };
+        let (rom, bwram) = self.arena.rom_and_sram();
+        let quiet = match self.sa1_engine.as_deref_mut() {
+            Some(engine) => sa1.run_through(syncs, rom, bwram, engine),
+            None => sa1.run_until(syncs.due().unwrap_or(0), rom, bwram),
+        };
+        self.sa1_quiet = Some(quiet.unwrap_or(0));
     }
 
     /// Run the SA-1 ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
@@ -2621,7 +2706,7 @@ impl SysBus {
     /// that `converts` by character conversion of type 1 or not: catch it up, or while it
     /// leaves the S-CPU alone, count it as caught up, as it reads the same as after that and
     /// catches up to the same later.
-    pub(crate) fn sa1_read_sync(&mut self, at: u64, converts: bool) {
+    fn sa1_read_sync(&mut self, at: u64, converts: bool) {
         if !converts && at < self.sa1_quiet_now() {
             self.sa1_caught_up = at;
         } else {
@@ -2845,7 +2930,15 @@ mod tests {
                     let Sa1 { cpu, r, iram, rom_map, map_id, poll } = &mut b.sa1;
                     let mut chip = Chip { r, iram, rom_map, rom: &b.rom, bwram: &mut b.bwram };
                     let retries = &mut poll.retries.left;
-                    let run = Sa1Run { cpu, chip: &mut chip, map_id: map_id.0, head: NO_HEAD, retries, ahead: false };
+                    let run = Sa1Run {
+                        cpu,
+                        chip: &mut chip,
+                        map_id: map_id.0,
+                        head: NO_HEAD,
+                        retries,
+                        ahead: false,
+                        through: None,
+                    };
                     run.page(base)
                 };
                 for addr in [base, base + 0x123, base + PAGE_SIZE as u32 - 1] {

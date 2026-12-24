@@ -334,7 +334,10 @@ impl Sa1Engine for X64Sa1Jit {
                 r if r == ExitReason::Next as u32 => {}
                 // The code of the block entered, or of one that it went on in.
                 r if r == ExitReason::Modified as u32 => self.modified(key_of(pc, p)),
-                r if r == ExitReason::Budget as u32 => break Sa1Stop::Deadline,
+                r if r == ExitReason::Budget as u32 => match sa1.go_on(self.ctx.clock) {
+                    Some(deadline) => self.ctx.deadline = deadline,
+                    None => break Sa1Stop::Deadline,
+                },
                 _ => break Sa1Stop::Next,
             }
         };
