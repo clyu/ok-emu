@@ -54,7 +54,8 @@
 //! Where the loop reads a byte of I-RAM instead (Super Mario RPG's, from WRAM), which the SA-1
 //! writes as it works, the JIT has the SA-1 catch up as each read and each periodic event would,
 //! and looks at the byte, up to the first read that sees it changed
-//! ([`SysBus::skip_sa1_polling`]).
+//! ([`SysBus::skip_sa1_polling`]); so it does for loops that read two of them, one after the
+//! other (the same game's, which end as the SA-1 is done or has something for the S-CPU).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are

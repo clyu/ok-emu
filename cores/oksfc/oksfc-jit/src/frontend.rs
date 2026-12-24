@@ -616,6 +616,8 @@ pub struct PollLoop {
     pub mask: u16,
     /// The read is BIT's.
     pub bit: bool,
+    /// The iteration reads another byte after this one ([`poll_loop_of_two`]).
+    pub two: bool,
 }
 
 impl PollLoop {
@@ -674,6 +676,26 @@ const MAX_POLL_INSNS: usize = 4;
 /// ([`oksfc_core::bus::SysBus::hblank_poll`]).
 /// Compiled, the loop would run every iteration.
 pub fn poll_loop(block: &Block) -> Option<PollLoop> {
+    poll_part(block).filter(|_| block.insns.last().is_some_and(|i| i.branch_target() == block.key.pc))
+}
+
+/// The polling loop that the blocks `first` and `next` are, if the code of `next` follows that of
+/// `first` and they are one: each reads a byte and goes on as [`poll_loop`]'s does, `first` up to
+/// a conditional branch out of the loop and `next` up to one back to `first`; with it, the read
+/// of `next`. Super Mario RPG waits this way in WRAM for one of two bytes of I-RAM to change,
+/// for most of a frame while the SA-1 works; the dispatcher skips the iterations of a loop that
+/// waits so ([`oksfc_core::bus::SysBus::skip_sa1_polling`]).
+pub fn poll_loop_of_two(first: &Block, next: &Block) -> Option<(PollLoop, PollLoop)> {
+    let (l, second) = (poll_part(first)?, poll_part(next)?);
+    let follows = first.insns.last()?.next_pc() == next.key.pc && next.insns.last()?.branch_target() == first.key.pc;
+    let insns = l.insns + second.insns;
+    let one = follows && !l.wide && !second.wide && usize::from(insns) <= MAX_POLL_INSNS;
+    one.then_some((PollLoop { insns, two: true, ..l }, second))
+}
+
+/// `block` as a part of a polling loop: a read, then instructions that use only the registers
+/// and immediate operands, and a conditional branch, wherever it goes ([`poll_loop`]).
+fn poll_part(block: &Block) -> Option<PollLoop> {
     let (first, rest) = block.insns.split_first()?;
     let (last, body) = rest.split_last()?;
     let (mode, byte) = match first.kind {
@@ -715,13 +737,13 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
                 | Kind::Nop
         )
     });
-    let back = matches!(last.kind, Kind::Branch(c) if c != Cond::Always) && last.branch_target() == block.key.pc;
+    let branch = matches!(last.kind, Kind::Branch(c) if c != Cond::Always);
     // A value loaded and masked at once: the iteration uses only the bits kept.
     let mask = match (first.kind, body.first().map(|i| i.kind)) {
         (Kind::Alu(Alu::Lda, _), Some(Kind::Alu(Alu::And, Operand::Imm))) => body[0].operand() as u16,
         _ => u16::MAX,
     };
-    (registers_only && back && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
+    (registers_only && branch && block.insns.len() <= MAX_POLL_INSNS).then(|| PollLoop {
         insns: block.insns.len() as u8,
         addr: first.operand(),
         long,
@@ -729,6 +751,7 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
         wide: !byte,
         mask,
         bit: matches!(first.kind, Kind::Bit(_)),
+        two: false,
     })
 }
 
@@ -874,6 +897,35 @@ mod tests {
         let l = poll_loop(&block(&[0x2C, 0x30, 0x30, 0xD0, 0xFB], false, true)).unwrap();
         assert_eq!((l.wide, l.used(0x0020)), (true, 0xC020));
         assert_eq!(poll_loop(&ram_block(&[0xAD, 0x30, 0x30, 0x29, 0x20, 0xD0, 0xF9])).map(|l| l.used(0)), Some(0x20));
+    }
+
+    #[test]
+    fn polling_loops_of_two_bytes_go_on_past_a_branch_out() {
+        let found = |code: &[u8], m8| {
+            let first = block(code, m8, true);
+            let at = first.insns.last()?.next_pc();
+            let next = decode_block(BlockKey { pc: at, ..first.key }, |a| {
+                code.get((a - 0x80_8000) as usize).map(|&value| CodeByte { value, ram: false })
+            });
+            assert_eq!(poll_loop(&first), None, "{code:02X?}");
+            poll_loop_of_two(&first, &next).map(|(l, second)| (l.insns, l.two, l.addr, second.addr))
+        };
+        // LDA $01; BNE out; LDA $4D; BEQ back to the first LDA.
+        assert_eq!(found(&[0xA5, 0x01, 0xD0, 0x28, 0xA5, 0x4D, 0xF0, 0xF8], true), Some((4, true, 0x01, 0x4D)));
+        // LDX $3001; BMI out; LDA $3002; BPL.
+        let code = [0xAE, 0x01, 0x30, 0x30, 0x10, 0xAD, 0x02, 0x30, 0x10, 0xF6];
+        assert_eq!(found(&code, true), Some((4, true, 0x3001, 0x3002)));
+        for (code, m8) in [
+            // 16-bit reads.
+            (&[0xA5, 0x01, 0xD0, 0x28, 0xA5, 0x4D, 0xF0, 0xF8][..], false),
+            // BRA; a branch back to the second LDA; a store in the second part; five instructions.
+            (&[0xA5, 0x01, 0xD0, 0x28, 0xA5, 0x4D, 0x80, 0xF8], true),
+            (&[0xA5, 0x01, 0xD0, 0x28, 0xA5, 0x4D, 0xF0, 0xFC], true),
+            (&[0xA5, 0x01, 0xD0, 0x28, 0x85, 0x4D, 0xF0, 0xF8], true),
+            (&[0xA5, 0x01, 0xD0, 0x28, 0xA5, 0x4D, 0xEA, 0xF0, 0xF7], true),
+        ] {
+            assert_eq!(found(code, m8), None, "{code:02X?}");
+        }
     }
 
     #[test]

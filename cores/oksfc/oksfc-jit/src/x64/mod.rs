@@ -21,7 +21,9 @@ use oksfc_core::cpu::{self, Cpu, flags};
 use oksfc_core::obc1;
 
 use crate::ctx::{ExitReason, JitCtx, Targets};
-use crate::frontend::{BlockKey, Insn, Kind, Mode, PollLoop, StackReg, Transfer, code_byte, decode_block, poll_loop};
+use crate::frontend::{
+    BlockKey, Insn, Kind, Mode, PollLoop, StackReg, Transfer, code_byte, decode_block, poll_loop, poll_loop_of_two,
+};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use cx4::X64Cx4Jit as Cx4Jit;
 use cycles::Cycles;
@@ -622,6 +624,23 @@ impl X64Jit {
         if let Some(l) = poll_loop(&block).filter(taken) {
             return Entry::Poll(l, pages, block.check);
         }
+        // One of two bytes of the SA-1's memories (Super Mario RPG's, from WRAM) goes on past a
+        // branch, in the next block.
+        if bus.sa1.is_some()
+            && let Some(last) = block.insns.last()
+        {
+            let next = decode_block(BlockKey { pc: last.next_pc(), ..key }, |addr| code_byte(snes, addr));
+            if let Some((l, second)) = poll_loop_of_two(&block, &next)
+                && block.check.is_some() == next.check.is_some()
+                && [l, second].iter().all(|read| sa1_memory_polled(bus, read, cpu))
+            {
+                for insn in &next.insns {
+                    add(insn.pc, insn.d.len);
+                }
+                let check = block.check.zip(next.check).map(|(a, b)| [a, b].concat());
+                return Entry::Poll(l, pages, check);
+            }
+        }
         // A run that stops inside a block (at the deadline, or at an access left to the
         // interpreter) goes on in the rest of the block's code, rather than in code of its
         // own: blocks of their own for such keys were 55-75% of the blocks that games
@@ -851,8 +870,10 @@ impl X64Jit {
         let (db, d) = (snes.cpu.db, snes.cpu.d);
         // The SA-1 catches up as each read of its memories would only where it is not quiet past
         // this iteration, which leaves them as they are.
-        let sa1 = sa1_memory_polled(&snes.bus, &l, &snes.cpu)
-            && steady_until(&snes.bus, l.addrs(db, d), start).is_some_and(|steady| steady < now);
+        // `l` tells only the first of two bytes, which go this way whether it is quiet or not.
+        let sa1 = l.two
+            || sa1_memory_polled(&snes.bus, &l, &snes.cpu)
+                && steady_until(&snes.bus, l.addrs(db, d), start).is_some_and(|steady| steady < now);
         // The instructions gone past.
         let skip = if sa1 {
             snes.bus.skip_sa1_polling(&mut snes.cpu, l.insns, start)

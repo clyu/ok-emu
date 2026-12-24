@@ -2282,7 +2282,7 @@ struct Sa1Wait {
     values: [u8; 8],
 }
 
-const SA1_WAITS: [Sa1Wait; 2] = [
+const SA1_WAITS: [Sa1Wait; 4] = [
     Sa1Wait {
         what: "a byte, from ROM",
         // LDA $3001; BEQ; REP #$20; AND #$00FF; RTS.
@@ -2297,6 +2297,29 @@ const SA1_WAITS: [Sa1Wait; 2] = [
         code: &[0xC2, 0x20, 0xAD, 0x01, 0x30, 0xF0, 0xFB, 0x60],
         wram: true,
         d: 0,
+        values: [1, 1, 2, 0, 0, 3, 4, 4],
+    },
+    Sa1Wait {
+        what: "one of two bytes, from ROM",
+        // LDA $3001; BNE; LDA $3002; BEQ back to the first LDA; REP #$20; AND #$00FF; XBA; RTS; and
+        // for the first byte, REP #$20; AND #$00FF; RTS.
+        code: &[
+            0xAD, 0x01, 0x30, 0xD0, 0x0C, 0xAD, 0x02, 0x30, 0xF0, 0xF6, 0xC2, 0x20, 0x29, 0xFF, 0x00, 0xEB, 0x60, 0xC2,
+            0x20, 0x29, 0xFF, 0x00, 0x60,
+        ],
+        wram: false,
+        d: 0,
+        values: [1, 1, 2, 0, 0, 3, 4, 4],
+    },
+    Sa1Wait {
+        what: "one of two bytes in the direct page, from WRAM",
+        // The same with LDA $01 and LDA $02.
+        code: &[
+            0xA5, 0x01, 0xD0, 0x0B, 0xA5, 0x02, 0xF0, 0xF8, 0xC2, 0x20, 0x29, 0xFF, 0x00, 0xEB, 0x60, 0xC2, 0x20, 0x29,
+            0xFF, 0x00, 0x60,
+        ],
+        wram: true,
+        d: 0x3000,
         values: [1, 1, 2, 0, 0, 3, 4, 4],
     },
 ];
