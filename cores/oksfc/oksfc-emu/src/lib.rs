@@ -605,7 +605,7 @@ impl Emulator {
         }
         for w in &self.watches {
             if let Some(v) = w.freeze {
-                for (i, b) in w.ty.encode(v).into_iter().enumerate() {
+                for (i, b) in w.ty.encode(&Space(&self.snes, w.space), v).into_iter().enumerate() {
                     memory::poke(&mut self.snes, w.space, w.addr as usize + i, b);
                 }
             }

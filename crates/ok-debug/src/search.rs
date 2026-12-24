@@ -8,6 +8,10 @@ pub trait Memory {
     fn size(&self) -> usize;
     /// Side-effect-free read of the byte at `addr`.
     fn peek(&self, addr: usize) -> u8;
+    /// Whether the processor of the space keeps the high byte of a value at the lower address.
+    fn big_endian(&self) -> bool {
+        false
+    }
 }
 
 /// How a searched/watched value is stored.
@@ -17,9 +21,12 @@ pub enum ValueType {
     #[default]
     U8,
     I8,
-    /// Little-endian 16-bit.
+    /// 16 bits, in the byte order of the memory space's processor.
     U16,
     I16,
+    /// 32 bits, in the byte order of the memory space's processor.
+    U32,
+    I32,
     /// Two decimal digits in one byte ($42 = 42).
     Bcd,
 }
@@ -27,34 +34,43 @@ pub enum ValueType {
 impl ValueType {
     pub fn width(self) -> usize {
         match self {
+            ValueType::U8 | ValueType::I8 | ValueType::Bcd => 1,
             ValueType::U16 | ValueType::I16 => 2,
-            _ => 1,
+            ValueType::U32 | ValueType::I32 => 4,
         }
     }
 
-    /// The value at `addr`; the second byte of a 16-bit one wraps to the start of the space.
+    /// The value at `addr`; bytes of a wider one past the end wrap to the start of the space.
     pub fn read(self, mem: &dyn Memory, addr: usize) -> i64 {
         let b0 = mem.peek(addr);
+        let byte = |i: usize| u32::from(mem.peek((addr + i) % mem.size().max(1)));
+        let wide = |n: usize| {
+            (1..n).fold(u32::from(b0), |v, i| if mem.big_endian() { v << 8 | byte(i) } else { v | byte(i) << (8 * i) })
+        };
         match self {
             ValueType::U8 => i64::from(b0),
             ValueType::I8 => i64::from(b0 as i8),
-            ValueType::U16 | ValueType::I16 => {
-                let w = u16::from_le_bytes([b0, mem.peek((addr + 1) % mem.size().max(1))]);
-                if self == ValueType::I16 { i64::from(w as i16) } else { i64::from(w) }
-            }
+            ValueType::U16 => i64::from(wide(2)),
+            ValueType::I16 => i64::from(wide(2) as i16),
+            ValueType::U32 => i64::from(wide(4)),
+            ValueType::I32 => i64::from(wide(4) as i32),
             ValueType::Bcd => i64::from((b0 >> 4) * 10 + (b0 & 0x0F)),
         }
     }
 
-    pub fn encode(self, value: i64) -> Vec<u8> {
-        match self {
-            ValueType::U8 | ValueType::I8 => vec![value as u8],
-            ValueType::U16 | ValueType::I16 => (value as u16).to_le_bytes().to_vec(),
+    /// The bytes that hold `value` in `mem`, from the lowest address on.
+    pub fn encode(self, mem: &dyn Memory, value: i64) -> Vec<u8> {
+        let mut bytes = match self {
             ValueType::Bcd => {
                 let v = value.clamp(0, 99) as u8;
                 vec![((v / 10) << 4) | (v % 10)]
             }
+            _ => value.to_le_bytes()[..self.width()].to_vec(),
+        };
+        if mem.big_endian() {
+            bytes.reverse();
         }
+        bytes
     }
 }
 
@@ -171,7 +187,7 @@ mod tests {
 
     #[test]
     fn bcd_round_trip() {
-        assert_eq!(ValueType::Bcd.encode(42), vec![0x42]);
+        assert_eq!(ValueType::Bcd.encode(&Bytes(Vec::new()), 42), vec![0x42]);
     }
 
     struct Bytes(Vec<u8>);
@@ -198,5 +214,36 @@ mod tests {
         assert_eq!(ValueType::U16.read(&mem, 3), 0x0105);
         // 16-bit candidates stop where a whole value fits.
         assert_eq!(MemSearch::start((), &mem, ValueType::I16, &[(0, 3)]).count(), 3);
+    }
+
+    #[test]
+    fn wide_values_take_the_byte_order_of_the_space() {
+        struct BigEndian(Vec<u8>);
+        impl Memory for BigEndian {
+            fn size(&self) -> usize {
+                self.0.len()
+            }
+            fn peek(&self, addr: usize) -> u8 {
+                self.0[addr]
+            }
+            fn big_endian(&self) -> bool {
+                true
+            }
+        }
+        let bytes = vec![0xFF, 0x02, 0x03, 0x04, 0x05];
+        let (little, big) = (Bytes(bytes.clone()), BigEndian(bytes));
+        for (ty, le, be) in [
+            (ValueType::U16, 0x02FF, 0xFF02),
+            (ValueType::I16, 0x02FF, -0xFE),
+            (ValueType::U32, 0x0403_02FF, 0xFF02_0304),
+            (ValueType::I32, 0x0403_02FF, 0xFF02_0304 - (1 << 32)),
+        ] {
+            for (mem, value) in [(&little as &dyn Memory, le), (&big, be)] {
+                assert_eq!(ty.read(mem, 0), value, "{ty:?}");
+                assert_eq!(ty.encode(mem, value), little.0[..ty.width()], "{ty:?}");
+            }
+        }
+        assert_eq!(ValueType::U32.read(&big, 3), 0x0405_FF02, "across the end");
+        assert_eq!(MemSearch::start((), &big, ValueType::U32, &[(0, 4)]).count(), 2);
     }
 }

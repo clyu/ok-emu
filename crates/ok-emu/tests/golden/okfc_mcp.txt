@@ -520,13 +520,19 @@
                 "enum": [
                   "u8",
                   "i8",
-                  "i16"
+                  "i16",
+                  "i32"
                 ],
                 "type": "string"
               },
               {
                 "const": "u16",
-                "description": "Little-endian 16-bit.",
+                "description": "16 bits, in the byte order of the memory space's processor.",
+                "type": "string"
+              },
+              {
+                "const": "u32",
+                "description": "32 bits, in the byte order of the memory space's processor.",
                 "type": "string"
               },
               {
@@ -1000,13 +1006,19 @@
                 "enum": [
                   "u8",
                   "i8",
-                  "i16"
+                  "i16",
+                  "i32"
                 ],
                 "type": "string"
               },
               {
                 "const": "u16",
-                "description": "Little-endian 16-bit.",
+                "description": "16 bits, in the byte order of the memory space's processor.",
+                "type": "string"
+              },
+              {
+                "const": "u32",
+                "description": "32 bits, in the byte order of the memory space's processor.",
                 "type": "string"
               },
               {
