@@ -16,7 +16,7 @@ use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, 
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::cx4::{Activity, Cx4, Cx4Engine};
-use crate::dma::{Channel, a_bus_reachable};
+use crate::dma::{Channel, WRAM_PORT, a_bus_reachable, a_bus_reaches_wram};
 use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
 use crate::obc1;
@@ -2458,7 +2458,7 @@ impl SysBus {
                 }
                 self.apu.cpu_read(usize::from(b & 3))
             }
-            0x80 => {
+            WRAM_PORT => {
                 let v = self.arena.region(Region::Wram)[self.wram_port as usize];
                 self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
                 v
@@ -2497,7 +2497,7 @@ impl SysBus {
                 self.sync_apu_for_ports();
                 self.apu.cpu_write(usize::from(b & 3), value);
             }
-            0x80 => {
+            WRAM_PORT => {
                 self.arena.region_mut(Region::Wram)[self.wram_port as usize] = value;
                 self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
             }
@@ -2506,6 +2506,17 @@ impl SysBus {
             0x83 => self.wram_port = (self.wram_port & 0x0FFFF) | u32::from(value & 1) << 16,
             _ => {}
         }
+    }
+
+    /// Write `bytes`, no more than WRAM holds, to its port at $2180 as [`SysBus::b_write`] would
+    /// one after the other.
+    fn wram_port_write(&mut self, bytes: &[u8]) {
+        let at = self.wram_port as usize;
+        let (to_end, from_start) = bytes.split_at(bytes.len().min(WRAM_SIZE - at));
+        let wram = self.arena.region_mut(Region::Wram);
+        wram[at..at + to_end.len()].copy_from_slice(to_end);
+        wram[..from_start.len()].copy_from_slice(from_start);
+        self.wram_port = ((at + bytes.len()) % WRAM_SIZE) as u32;
     }
 
     // ------------------------------------------------------------------ DMA and HDMA
@@ -2591,10 +2602,11 @@ impl SysBus {
 
     /// Move the bytes of channel `ch`'s transfer, from the `index`th of its pattern on, that
     /// go before an event comes due, from memory that reads without effects to the data ports
-    /// of the PPU's memories (OAM, VRAM, CGRAM), as [`SysBus::transfer`] would: the count of
-    /// bytes moved. Its tests of what each byte's addresses reach, made here once for those that
-    /// lie in a row in memory, took 5% of Star Fox's cycles, which moves its picture from the Super
-    /// FX's RAM to VRAM, and the PPU's tests of each byte's register 4%.
+    /// of the PPU's memories (OAM, VRAM, CGRAM) or of WRAM, as [`SysBus::transfer`] would: the
+    /// count of bytes moved. Its tests of what each byte's addresses reach, made here once for
+    /// those that lie in a row in memory, took 5% of Star Fox's cycles, which moves its picture from
+    /// the Super FX's RAM to VRAM, and the PPU's tests of each byte's register 4%; they took 2% of
+    /// Yoshi's Island's, which moves 800 bytes a frame to WRAM.
     /// The SA-1's BW-RAM and I-RAM, where its games keep their tiles and sprites, read so
     /// while the SA-1 is quiet ([`SysBus::sa1_read`]): going a byte at a time, they took 13% of
     /// Jumpin' Derby's cycles in play and 5% of Super Mario RPG's. So does the Cx4's RAM while the
@@ -2614,7 +2626,8 @@ impl SysBus {
         };
         let bank = u32::from(c.a_bank) << 16;
         let first = bank | u32::from(c.a_addr);
-        if self.spc7110.is_some() && self.board.target(first) == Some(CartTarget::Decompressed) {
+        let to_wram = c.b_addr == WRAM_PORT;
+        if self.spc7110.is_some() && !to_wram && self.board.target(first) == Some(CartTarget::Decompressed) {
             return self.quiet_decompressed(ch, index, n, step);
         }
         let shown = if self.arena.read(first).is_some() {
@@ -2633,16 +2646,19 @@ impl SysBus {
             let quiet = self.sa1_quiet_now();
             n = n.min(quiet.saturating_sub(self.clock + DMA_BYTE / 2).div_ceil(DMA_BYTE) as usize);
         }
-        let memory = match shown {
-            Some((Shown::Iram, ..)) => self.sa1.as_deref().map_or(&[][..], |sa1| &sa1.iram[..]),
-            Some((Shown::Cx4, ..)) => self.cx4.as_deref().map_or(&[][..], |chip| &chip.r.ram[..]),
-            _ => self.arena.region(Region::Sram),
-        };
         let words = c.b_addr == 0x18 && pattern == [0, 1];
         let mut a = c.a_addr;
         let mut moved = 0;
         while moved < n {
             let addr = bank | u32::from(a);
+            if to_wram && a_bus_reaches_wram(addr) {
+                break;
+            }
+            let memory = match shown {
+                Some((Shown::Iram, ..)) => self.sa1.as_deref().map_or(&[][..], |sa1| &sa1.iram[..]),
+                Some((Shown::Cx4, ..)) => self.cx4.as_deref().map_or(&[][..], |chip| &chip.r.ram[..]),
+                _ => self.arena.region(Region::Sram),
+            };
             // The bytes from there on, as far as they lie in a row.
             let bytes = match shown {
                 None => match self.arena.read_page_from(addr) {
@@ -2655,9 +2671,17 @@ impl SysBus {
                 }
                 Some(_) => break,
             };
-            let bytes = &bytes[..if step == 1 { bytes.len().min(n - moved) } else { 1 }];
+            let mut bytes = &bytes[..if step == 1 { bytes.len().min(n - moved) } else { 1 }];
             let i = index + moved;
-            if words {
+            let mut copy;
+            if to_wram {
+                // By way of a copy, as the arena, where most of the bytes are, holds WRAM too.
+                copy = [0; 256];
+                let copy = &mut copy[..bytes.len().min(256)];
+                copy.copy_from_slice(&bytes[..copy.len()]);
+                bytes = copy;
+                self.wram_port_write(bytes);
+            } else if words {
                 self.ppu.write_vram(i % 2 == 1, bytes, self.vblank);
             } else {
                 for (i, &v) in (i..).zip(bytes) {
@@ -2686,9 +2710,8 @@ impl SysBus {
     }
 
     /// [`SysBus::quiet_dma`] for a transfer whose bytes `unpacking` gives, from an address in
-    /// ROM that stays: the games leave the data's steps to the S-DD1. It may also go to WRAM,
-    /// through its port. Going a byte at a time took a fifth of Star Ocean's and Street Fighter
-    /// Zero 2's slowest frames.
+    /// ROM that stays: the games leave the data's steps to the S-DD1. Going a byte at a time took a
+    /// fifth of Star Ocean's and Street Fighter Zero 2's slowest frames.
     fn quiet_unpacking(&mut self, ch: usize, index: usize, unpacking: &mut Decompressor) -> usize {
         let c = self.dma[ch];
         let stays = c.params & 0x08 != 0;
@@ -2698,8 +2721,8 @@ impl SysBus {
         }
         let pattern = c.pattern();
         // Its port takes them, as the A-bus reaches ROM and not WRAM ([`SysBus::transfer`]).
-        let to_wram = c.b_addr == 0x80 && pattern.iter().all(|&o| o == 0);
-        let n = if to_wram { self.bytes_before_event(ch) } else { self.quiet_bytes(ch) };
+        let to_wram = c.b_addr == WRAM_PORT;
+        let n = self.quiet_bytes(ch);
         let mut bytes = [0; 256];
         let mut i = index;
         while i < index + n {
@@ -2708,11 +2731,7 @@ impl SysBus {
             unpacking.unpack(bytes, |addr| sdd1_fetch(board, rom, addr));
             self.mdr = bytes[bytes.len() - 1];
             if to_wram {
-                let wram = self.arena.region_mut(Region::Wram);
-                for &v in &*bytes {
-                    wram[self.wram_port as usize] = v;
-                    self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
-                }
+                self.wram_port_write(bytes);
             } else if c.b_addr == 0x18 && pattern == [0, 1] {
                 self.ppu.write_vram(i % 2 == 1, bytes, self.vblank);
             } else {
@@ -2750,19 +2769,14 @@ impl SysBus {
     }
 
     /// The bytes left of channel `ch`'s transfer that go before an event comes due, or 0 if it
-    /// goes elsewhere than to the data ports of the PPU's memories, or a debugger watches.
+    /// goes elsewhere than to the data ports of the PPU's memories or, alone, of WRAM, or a
+    /// debugger watches.
     fn quiet_bytes(&self, ch: usize) -> usize {
         let c = &self.dma[ch];
-        // Writes to these ports draw nothing of the line first ([`SysBus::b_write`]).
-        let ports = |o: &u8| matches!(c.b_addr.wrapping_add(*o), 0x04 | 0x18 | 0x19 | 0x22);
-        if c.pattern().iter().all(ports) { self.bytes_before_event(ch) } else { 0 }
-    }
-
-    /// The bytes left of channel `ch`'s transfer to the B-bus that go before an event comes due,
-    /// or 0 if it goes to the A-bus, or a debugger watches.
-    fn bytes_before_event(&self, ch: usize) -> usize {
-        let c = &self.dma[ch];
-        if c.b_to_a() || self.watch.is_some() {
+        let to = |port: fn(u8) -> bool| c.pattern().iter().all(|&o| port(c.b_addr.wrapping_add(o)));
+        // Writes to the PPU's ports among these draw nothing of the line first ([`SysBus::b_write`]).
+        let quiet = to(|b| matches!(b, 0x04 | 0x18 | 0x19 | 0x22)) || to(|b| b == WRAM_PORT);
+        if !quiet || c.b_to_a() || self.watch.is_some() {
             return 0;
         }
         // The bytes whose two halves both end before the next event.
@@ -2816,8 +2830,7 @@ impl SysBus {
         // While the A-bus reaches WRAM, its port at $2180 does not answer the B-bus: it is
         // neither read nor written, and its address does not step. The A-bus's write to WRAM
         // still happens, of the data bus that nothing drives, which writes $00.
-        let wram = (a & 0xFE_0000) == 0x7E_0000 || (a & 0x40_E000) == 0;
-        let valid = b != 0x80 || !wram;
+        let valid = b != WRAM_PORT || !a_bus_reaches_wram(a);
         self.tick(DMA_BYTE / 2);
         if b_to_a {
             let v = if valid { self.b_read(b) } else { 0 };
@@ -4277,7 +4290,8 @@ mod tests {
     /// HDMA on channel 1 to $2126 in between. With `watched`, a watch on an address the transfer
     /// does not reach has each byte go as [`SysBus::transfer`] moves it. An SA-1 is released and
     /// waits ([`sa1_cart`]); a Cx4 copies 512 bytes of ROM to its RAM as the transfer starts.
-    fn ppu_dma(cart: &Cartridge, from: u32, count: u16, port: [u8; 2], watched: bool) -> SysBus {
+    /// WRAM's port is at the last 256 bytes.
+    fn after_dma(cart: &Cartridge, from: u32, count: u16, port: [u8; 2], watched: bool) -> SysBus {
         let mut bus = SysBus::new(cart, VideoRegion::Ntsc).unwrap();
         if watched {
             let mut w = BusWatch::default();
@@ -4316,6 +4330,7 @@ mod tests {
         for (reg, v) in [(0x2100, 0x80), (0x2115, 0x80), (0x2116, 0x00), (0x2117, 0x01)] {
             bus.write(reg, v);
         }
+        wram_port(&mut bus, 0x1_FF00);
         let [pattern, b] = port;
         for (reg, v) in [(0x4300, pattern), (0x4301, b), (0x4302, from as u8), (0x4303, (from >> 8) as u8)] {
             bus.write(reg, v);
@@ -4345,7 +4360,7 @@ mod tests {
     }
 
     #[test]
-    fn dma_to_the_ppu_s_memories_moves_its_bytes_as_one_at_a_time() {
+    fn dma_to_the_ports_of_memories_moves_its_bytes_as_one_at_a_time() {
         let lorom = cart();
         let mut image = cart().rom;
         // The same board with a GSU, whose RAM goes the slow way.
@@ -4357,6 +4372,7 @@ mod tests {
         let cx4 = cx4_cart();
         // VRAM's two ports by turns, VRAM's high one, OAM's and CGRAM's.
         let (vram, high, oam, cgram) = ([0x01, 0x18], [0x00, 0x19], [0x00, 0x04], [0x02, 0x22]);
+        let wram = [0x00, 0x80];
         for (cart, from, count, port) in [
             (&lorom, 0x7E_1234, 5000, vram),
             (&lorom, 0x01_8010, 3001, vram),
@@ -4383,11 +4399,27 @@ mod tests {
             (&cx4, 0x3F_7280, 700, [0x09, 0x18]),
             (&cx4, 0x00_7BF0, 5000, [0x11, 0x18]),
             (&cx4, 0x70_6000, 700, cgram),
+            // WRAM's port, from all of these, from one address and down; not while the A-bus
+            // reaches WRAM: past the end of bank $00, throughout or never; and with the register
+            // that follows it.
+            (&lorom, 0x01_8010, 5000, wram),
+            (&lorom, 0x70_0F00, 3000, [0x02, 0x80]),
+            (&lorom, 0x01_8010, 700, [0x08, 0x80]),
+            (&superfx, 0x70_1234, 5000, [0x10, 0x80]),
+            (&timed, 0x40_0F00, 9000, wram),
+            (&timed, 0x00_3700, 700, wram),
+            (&cx4, 0x00_6000, 9000, wram),
+            (&lorom, 0x00_FE00, 700, wram),
+            (&lorom, 0x7E_0100, 700, wram),
+            (&lorom, 0x40_8000, 700, wram),
+            (&lorom, 0x01_8010, 300, [0x01, 0x80]),
         ] {
-            let (quick, slow) = (ppu_dma(cart, from, count, port, false), ppu_dma(cart, from, count, port, true));
+            let (quick, slow) = (after_dma(cart, from, count, port, false), after_dma(cart, from, count, port, true));
             let what = format!("from ${from:06X}, {count} bytes to {port:02X?}");
             assert_eq!((quick.clock, quick.mdr, quick.dma[0]), (slow.clock, slow.mdr, slow.dma[0]), "{what}");
             assert!(quick.ppu == slow.ppu, "{what}: the PPU");
+            assert_eq!(quick.wram_port, slow.wram_port, "{what}: WRAM's port");
+            assert!(quick.arena.region(Region::Wram) == slow.arena.region(Region::Wram), "{what}: WRAM");
             let sa1 = |bus: &SysBus| (bus.sa1_caught_up, bus.sa1.as_deref().map(|sa1| sa1.r.clock));
             assert_eq!(sa1(&quick), sa1(&slow), "{what}: the SA-1");
             assert_eq!(quick.cx4_read_at, slow.cx4_read_at, "{what}: the Cx4's last read");

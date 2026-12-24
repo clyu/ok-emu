@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The B-bus address of WRAM's port, $2180.
+pub const WRAM_PORT: u8 = 0x80;
+
 /// One channel's registers ($43x0-$43xF) and HDMA state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -132,6 +135,12 @@ pub fn a_bus_reachable(addr: u32) -> bool {
     let bank = addr >> 16;
     let a = addr & 0xFFFF;
     !(bank & 0x40 == 0 && ((0x2100..0x2200).contains(&a) || (0x4000..0x4400).contains(&a)))
+}
+
+/// Whether the A-bus at `addr` reaches WRAM, or its first 8 KiB in the system banks: its port on
+/// the B-bus does not answer meanwhile ([`WRAM_PORT`]).
+pub fn a_bus_reaches_wram(addr: u32) -> bool {
+    addr & 0xFE_0000 == 0x7E_0000 || addr & 0x40_E000 == 0
 }
 
 #[cfg(test)]
