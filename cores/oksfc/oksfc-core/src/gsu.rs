@@ -84,6 +84,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::arena::Region;
 use crate::bus::SysBus;
 use crate::cart::{CartTarget, mirror};
 use crate::savestate::bytes;
@@ -1827,7 +1828,7 @@ impl SysBus {
     /// up to the S-CPU's moment. Once the S-CPU has got there, it no longer goes back.
     fn catch_up_gsu(&mut self) {
         let Some(gsu) = self.gsu.as_deref_mut() else { return };
-        let (rom, ram) = self.arena.rom_and_sram();
+        let (rom, ram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let ahead = self.clock < self.gsu_from;
         if std::mem::take(&mut self.gsu_backed) {
             match self.gsu_back.as_deref() {
@@ -1874,7 +1875,7 @@ impl SysBus {
             (**back).clone_from(gsu);
             self.gsu_backed = true;
             gsu.record();
-            let (rom, ram) = self.arena.rom_and_sram();
+            let (rom, ram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
             gsu.run_ahead(to, rom, ram, self.gsu_engine.as_deref_mut());
             gsu.pause();
             self.gsu_from = to.min(gsu.clock);
@@ -1965,7 +1966,7 @@ impl SysBus {
             }
             gsu.record();
         }
-        let (rom, ram) = self.arena.rom_and_sram();
+        let (rom, ram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let stop = gsu.run_before_stop(to, rom, ram, self.gsu_engine.as_deref_mut());
         gsu.pause();
         let steady = stop.unwrap_or(gsu.clock);
@@ -2052,7 +2053,7 @@ impl SysBus {
     pub(crate) fn gsu_write(&mut self, addr: u32, value: u8) {
         self.sync_gsu();
         let Some(gsu) = self.gsu.as_deref_mut() else { return };
-        let (rom, ram) = self.arena.rom_and_sram();
+        let (rom, ram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         gsu.write(addr as u16, value, rom, ram);
         self.cart_irq = gsu.irq_line();
         self.look_ahead_gsu();
@@ -2087,8 +2088,8 @@ impl SysBus {
     /// ([`SysBus::gsu_ahead`]) without its IRQ enabled.
     pub fn gsu_seen(&self) -> Option<(Gsu, Vec<u8>)> {
         let gsu = self.gsu.as_deref()?;
-        let rom = self.arena.region(crate::arena::Region::Rom);
-        let mut ram = self.arena.region(crate::arena::Region::Sram).to_vec();
+        let rom = self.arena.region(Region::Rom);
+        let mut ram = self.arena.region(Region::Sram).to_vec();
         let mut seen = match self.gsu_back.as_deref() {
             Some(back) if self.gsu_backed => {
                 gsu.unwrite(&mut ram);
@@ -2104,7 +2105,7 @@ impl SysBus {
     pub(crate) fn sram_state(&self) -> Vec<u8> {
         match self.gsu_seen() {
             Some((_, ram)) => ram,
-            None => self.arena.region(crate::arena::Region::Sram).to_vec(),
+            None => self.arena.region(Region::Sram).to_vec(),
         }
     }
 

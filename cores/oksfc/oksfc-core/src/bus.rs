@@ -345,7 +345,7 @@ pub const ACCESS: u64 = 8;
 impl SysBus {
     pub fn new(cart: &Cartridge, region: VideoRegion) -> std::io::Result<Self> {
         let board = cart.board();
-        let mut arena = Arena::new(cart.rom.len(), board.sram_size)?;
+        let mut arena = crate::arena::new(cart.rom.len(), board.sram_size)?;
         arena.region_mut(Region::Wram).fill(crate::arena::WRAM_POWER_ON);
         arena.region_mut(Region::Rom).copy_from_slice(&cart.rom);
         map_memories(&mut arena, &board)?;

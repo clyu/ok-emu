@@ -2519,7 +2519,7 @@ impl SysBus {
             self.debug_sa1(until, false, false);
             Some(0)
         } else {
-            let (rom, bwram) = self.arena.rom_and_sram();
+            let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
             let quiet = match self.sa1_engine.as_deref_mut() {
                 Some(engine) => sa1.run_compiled(until, rom, bwram, engine),
                 None => sa1.run_until(until, rom, bwram),
@@ -2601,7 +2601,7 @@ impl SysBus {
     pub(crate) fn sa1_go_on(&mut self, syncs: &mut Sa1Syncs) -> bool {
         let quiet = self.sa1_quiet_now();
         let Some(sa1) = self.sa1.as_deref_mut() else { return false };
-        let (rom, bwram) = self.arena.rom_and_sram();
+        let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let (_, chip) = sa1.chip(rom, bwram);
         syncs.go_on(&chip.seen(chip.r.clock, quiet)).is_some()
     }
@@ -2610,7 +2610,7 @@ impl SysBus {
     /// does so at once, leaving the S-CPU's IRQ line as it is.
     pub(crate) fn sync_sa1_through(&mut self, syncs: &mut Sa1Syncs) {
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
-        let (rom, bwram) = self.arena.rom_and_sram();
+        let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let quiet = match self.sa1_engine.as_deref_mut() {
             Some(engine) => sa1.run_through(syncs, rom, bwram, engine),
             None => sa1.run_until(syncs.due().unwrap_or(0), rom, bwram),
@@ -2629,7 +2629,7 @@ impl SysBus {
         if sa1.r.clock >= to {
             return sa1.r.clock;
         }
-        let (rom, bwram) = self.arena.rom_and_sram();
+        let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         match sa1.run_ahead(to, rom, bwram, self.sa1_engine.as_deref_mut()) {
             Some(at) => {
                 // Not parked: it is not quiet.
@@ -2679,7 +2679,7 @@ impl SysBus {
     #[inline(never)]
     fn debug_sa1(&mut self, until: u64, stop: bool, skip_exec: bool) -> Option<Sa1Hit> {
         let sa1 = self.sa1.as_deref_mut()?;
-        let (rom, bwram) = self.arena.rom_and_sram();
+        let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let traced = self.sa1_trace.as_ref().map_or(0, Vec::len);
         let passed = self.sa1_watch.as_ref().map_or(0, |w| w.passed.len());
         let (trace, watch) = (self.sa1_trace.as_mut(), self.sa1_watch.as_deref_mut());
@@ -2732,7 +2732,7 @@ impl SysBus {
         self.sa1_read_sync(self.clock, converts);
         let open = self.mdr;
         let Some(sa1) = self.sa1.as_deref_mut() else { return open };
-        let (rom, bwram) = self.arena.rom_and_sram();
+        let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let (_, mut chip) = sa1.chip(rom, bwram);
         let a = addr as u16;
         match bw {
@@ -2769,7 +2769,7 @@ impl SysBus {
         self.sync_sa1();
         let Some(sa1) = self.sa1.as_deref_mut() else { return };
         let rom_size = self.board.rom_size;
-        let (rom, bwram) = self.arena.rom_and_sram();
+        let (rom, bwram) = self.arena.region_and_region_mut(Region::Rom, Region::Sram);
         let (_, mut chip) = sa1.chip(rom, bwram);
         let a = addr as u16;
         let mut banks = false;

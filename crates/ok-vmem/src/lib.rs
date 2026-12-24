@@ -5,10 +5,13 @@
 //! * [`Mapping`]: an owned view of a range of a [`SharedMemory`].
 //! * [`Reservation`]: a reserved, initially inaccessible range of address space into which
 //!   views can be placed at fixed offsets.
+//! * [`arena`]: the memories of a guest with 24-bit addresses, laid out in host memory.
 //!
 //! Only Linux is implemented today; other targets get a stub whose constructors return
 //! [`std::io::ErrorKind::Unsupported`]. A Windows port would use `CreateFileMapping` plus
 //! `VirtualAlloc2`/`MapViewOfFile3` placeholders.
+
+pub mod arena;
 
 /// Page protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
