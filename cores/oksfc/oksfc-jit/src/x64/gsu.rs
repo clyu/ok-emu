@@ -468,22 +468,17 @@ impl X64GsuJit {
     }
 
     /// The entry of `key`, which `recent` does not have, or 0 if the interpreter runs the
-    /// instruction there; what the run comes to if its code is new, which the interpreter runs:
-    /// up to a jump, or the instruction alone where a block holds it, as the next may have an
-    /// entry.
+    /// instruction there; `None` if the code is new, which the interpreter runs up to a jump.
     #[cold]
     #[inline(never)]
-    fn find(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Result<usize, Ran> {
+    fn find(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
         if self.is_new(key) {
-            let Some((source, index)) = self.point(key) else { return Err(Ran::New) };
-            let insn = self.sources[source].block.insns[index];
-            self.ran_new(1, Some(insn.addr.wrapping_add(u16::from(insn.len))));
-            return Err(Ran::Nothing);
+            return None;
         }
         let entry = self.entry(gsu, key, rom, ram).unwrap_or(0);
         let packed = key.packed();
         self.recent[recent_slot(packed)] = (packed + 1, entry);
-        Ok(entry)
+        Some(entry)
     }
 
     /// Go on with a run that started at `clock` and left compiled code for the reason `left`, not
@@ -707,8 +702,8 @@ impl GsuEngine for X64GsuJit {
         let entry = match self.recent[recent_slot(packed)] {
             (k, entry) if k == packed + 1 => entry,
             _ => match self.find(gsu, key, rom, ram) {
-                Ok(entry) => entry,
-                Err(ran) => return ran,
+                Some(entry) => entry,
+                None => return Ran::New,
             },
         };
         if entry == 0 {
@@ -3495,6 +3490,24 @@ mod tests {
             assert_eq!(run(stop), (8, 1), "stopped after {stop} cycles");
             assert_eq!(run(1000), (1, 1), "stopped after {stop} cycles");
             assert_eq!(run(1000), (1, 0), "stopped after {stop} cycles");
+        }
+    }
+
+    /// A run that first starts inside a block is the interpreter's up to a jump, as in other new
+    /// code, not an instruction at a time, and the second has the resume entry there compiled.
+    #[test]
+    fn a_run_that_first_starts_inside_a_block_is_new_code() {
+        // INC R0 eight times, STOP.
+        let (start, rom, mut ram) = chip(&[0xD0; 8]);
+        let mut jit = X64GsuJit::new(false).unwrap();
+        let mut inside = start.clone();
+        inside.run_until(start.clock + 3, &rom, &mut ram);
+        assert!((1..7).contains(&inside.r[0]), "stopped inside the block: R0 = {}", inside.r[0]);
+        for (from, blocks) in [(&start, 1), (&inside, 1)] {
+            assert_eq!(jit.run(&mut from.clone(), u64::MAX, &rom, &mut ram), Ran::New);
+            jit.ran_new(1, None);
+            assert_eq!(jit.run(&mut from.clone(), u64::MAX, &rom, &mut ram), Ran::Compiled);
+            assert_eq!(jit.stats().blocks_compiled, blocks);
         }
     }
 }
