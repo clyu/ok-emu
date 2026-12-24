@@ -2270,6 +2270,164 @@ fn polling_loops_of_i_ram_see_the_sa1_as_of_their_reads() {
     }
 }
 
+/// A loop in which the S-CPU waits for the SA-1 to set the two bytes at $3001 of I-RAM, or one of
+/// them ([`sa1_waits_program`]).
+struct Sa1Wait {
+    what: &'static str,
+    /// Called with 8-bit A and D holding `d`, it returns with 16-bit A holding what it has seen.
+    code: &'static [u8],
+    wram: bool,
+    d: u16,
+    /// The bytes that the SA-1 sets in turn, two by two.
+    values: [u8; 8],
+}
+
+const SA1_WAITS: [Sa1Wait; 2] = [
+    Sa1Wait {
+        what: "a byte, from ROM",
+        // LDA $3001; BEQ; REP #$20; AND #$00FF; RTS.
+        code: &[0xAD, 0x01, 0x30, 0xF0, 0xFB, 0xC2, 0x20, 0x29, 0xFF, 0x00, 0x60],
+        wram: false,
+        d: 0,
+        values: [1, 1, 2, 0, 3, 1, 4, 0],
+    },
+    Sa1Wait {
+        what: "a word, from WRAM",
+        // REP #$20; LDA $3001; BEQ; RTS.
+        code: &[0xC2, 0x20, 0xAD, 0x01, 0x30, 0xF0, 0xFB, 0x60],
+        wram: true,
+        d: 0,
+        values: [1, 1, 2, 0, 0, 3, 4, 4],
+    },
+];
+
+/// A 2 MiB SA-1 cartridge whose S-CPU sets a command in I-RAM over and over and waits for the
+/// SA-1's answer in the loop of `wait`, adding up what it has seen in WRAM at $0010 and counting
+/// the rounds at $0012. The SA-1 waits for the command, clears it, counts down twice, from two
+/// numbers that change from round to round, and sets both bytes of the answer at once: at any
+/// moment of the loop's iteration, among them those between two of its reads. With `irq`, it
+/// interrupts the S-CPU between its counts; the handler counts at $0014 and adds up at $0016
+/// where the S-CPU was, which tells the instruction after which it took the interrupt.
+fn sa1_waits_program(wait: &Sa1Wait, irq: bool) -> Cartridge {
+    let mut cpu = vec![
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x1F, 0x9A, // LDX #$1FFF; TXS
+        // The SA-1's reset vector: $C000; release it.
+        0xA9, 0x00, 0x8D, 0x03, 0x22, 0xA9, 0xC0, 0x8D, 0x04, 0x22, // CRV
+        0x9C, 0x00, 0x22, // STZ $2200
+    ];
+    if irq {
+        cpu.extend([0xA9, 0x80, 0x8D, 0x01, 0x22, 0x58]); // LDA #$80; STA $2201; CLI
+    }
+    if wait.wram {
+        for (i, &byte) in wait.code.iter().enumerate() {
+            cpu.extend([0xA9, byte, 0x8D, i as u8, 0x02]); // LDA #byte; STA $0200+i
+        }
+    }
+    let [d_lo, d_hi] = wait.d.to_le_bytes();
+    cpu.extend([0xF4, d_lo, d_hi, 0x2B]); // PEA d; PLD
+    let at = if wait.wram { 0x0200u16 } else { 0x9000 };
+    let round = 0x8000 + cpu.len() as u16;
+    let ([at_lo, at_hi], [lo, hi]) = (at.to_le_bytes(), round.to_le_bytes());
+    cpu.extend([
+        0x9C, 0x01, 0x30, 0x9C, 0x02, 0x30, // STZ $3001; STZ $3002
+        0xA9, 0x01, 0x8D, 0x00, 0x30, // LDA #$01; STA $3000
+        0x20, at_lo, at_hi, // JSR
+        0x18, 0x6D, 0x10, 0x00, 0x8D, 0x10, 0x00, // CLC; ADC $0010; STA $0010
+        0xEE, 0x12, 0x00, // INC $0012
+        0xE2, 0x20, 0x4C, lo, hi, // SEP #$20; JMP round
+    ]);
+    let handler: &[u8] = &[
+        0xC2, 0x20, 0x48, // REP #$20; PHA
+        0xA3, 0x04, 0x18, 0x6D, 0x16, 0x00, 0x8D, 0x16, 0x00, // LDA $04,S; CLC; ADC $0016; STA $0016
+        0xEE, 0x14, 0x00, // INC $0014
+        0xE2, 0x20, 0xA9, 0x80, 0x8D, 0x02, 0x22, // SEP #$20; LDA #$80; STA $2202
+        0xC2, 0x20, 0x68, 0x40, // REP #$20; PLA; RTI
+    ];
+    let mut sa1 = vec![
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x07, 0x9A, // LDX #$07FF; TXS
+        // loop ($C00B), with the direct page at I-RAM's start:
+        0xA5, 0x00, 0xF0, 0xFC, // LDA $00; BEQ loop
+        0x64, 0x00, // STZ $00
+        0xE6, 0x04, // INC $04
+        0xA6, 0x04, 0xE8, 0xCA, 0xD0, 0xFD, // LDX $04 (and $05, 0); INX; DEX; BNE
+    ];
+    sa1.extend(if irq { [0xA9, 0x80, 0x8D, 0x09, 0x22] } else { [0xEA; 5] }); // LDA #$80; STA $2209
+    sa1.extend([
+        0xE6, 0x06, 0xE6, 0x06, 0xE6, 0x06, // INC $06 three times
+        0xA6, 0x06, 0xE8, 0xCA, 0xD0, 0xFD, // LDX $06; INX; DEX; BNE
+        0xA5, 0x04, 0x29, 0x03, 0x0A, 0xC2, 0x20, // LDA $04; AND #$03; ASL; REP #$20
+        0x29, 0x06, 0x00, 0xAA, // AND #$0006; TAX
+        0xBD, 0x00, 0xC1, 0x85, 0x01, // LDA $C100,X; STA $01 (and $02)
+        0xE2, 0x20, 0x80, 0xCD, // SEP #$20; BRA loop
+    ]);
+    let mut rom = vec![0u8; 0x20_0000];
+    let parts = [(0, &cpu[..]), (0x1000, wait.code), (0x1800, handler), (0x4000, &sa1), (0x4100, &wait.values)];
+    for (at, bytes) in parts {
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SA-1 WAITS ");
+    rom[h + 0x15] = 0x23;
+    rom[h + 0x16] = 0x34;
+    rom[h + 0x17] = 0x0B;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x2E..h + 0x30].copy_from_slice(&0x9800u16.to_le_bytes());
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// Where the S-CPU waits for bytes of I-RAM, the JIT goes past the iterations up to the end of
+/// the instruction that finds one changed, or in which the SA-1's IRQ comes, through its periodic
+/// events: the S-CPU sees each byte as of its own read, though the SA-1 sets two between two
+/// reads, and takes the interrupt after the same instruction.
+#[test]
+fn polling_loops_of_i_ram_end_in_the_instruction_that_sees_the_sa1() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    for (wait, irq) in SA1_WAITS.iter().flat_map(|w| [(w, false), (w, true)]) {
+        let what = format!("{}{}", wait.what, if irq { ", with IRQs" } else { "" });
+        let cart = sa1_waits_program(wait, irq);
+        let mut interp = Snes::new(&cart, None).unwrap();
+        let mut jitted = Snes::new(&cart, None).unwrap();
+        let mut jit = Jit::new(LINKED).unwrap();
+        let frames = 40;
+        for frame in 0..frames {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            assert!(
+                interp.save_state() == jitted.save_state(),
+                "{what}, frame {frame}: the consoles differ\n  interpreter: {:?} clock {}\n  JIT:         {:?} clock {}",
+                interp.cpu,
+                interp.bus.clock,
+                jitted.cpu,
+                jitted.bus.clock
+            );
+        }
+        let count = |a| u16::from_le_bytes([jitted.bus.peek(a), jitted.bus.peek(a + 1)]);
+        let (rounds, irqs) = (count(0x7E_0012), count(0x7E_0014));
+        assert!(rounds > 2000, "{what}: {rounds} rounds");
+        assert!(irqs >= if irq { rounds } else { 0 }, "{what}: {irqs} interrupts in {rounds} rounds");
+        // Most of the waits' instructions, some 10,000 a frame.
+        let s = jit.stats();
+        assert!(s.skipped > 5000 * frames, "{what}: {s:?}");
+        // Block by block.
+        let mut jit = Jit::new(UNLINKED).unwrap();
+        for frame in 0..4 {
+            if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
+                panic!("{what}, frame {frame}: {detail}");
+            }
+        }
+        assert!(jit.stats().skipped > 0);
+    }
+}
+
 /// A 128 KiB Super FX cartridge whose S-CPU starts the GSU and waits for it to stop in
 /// polling loops of SFR, mostly from WRAM (where games run them while the GSU has ROM), as
 /// NMIs come: by a 16-bit BIT with A holding GO, which reads $3031 too and clears IRQ (as

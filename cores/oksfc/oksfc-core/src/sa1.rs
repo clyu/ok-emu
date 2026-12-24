@@ -52,8 +52,9 @@
 //! as the S-CPU reads it, and the reads that the interpreter's S-CPU makes meanwhile have its
 //! SA-1 run the same instructions, as far as that or less, the next one leaving both alike.
 //! Where the loop reads a byte of I-RAM instead (Super Mario RPG's, from WRAM), which the SA-1
-//! writes as it works, the JIT has the SA-1 catch up as each read would, and looks at the
-//! byte, up to the first read that sees it changed ([`SysBus::sa1_reads_alike`]).
+//! writes as it works, the JIT has the SA-1 catch up as each read and each periodic event would,
+//! and looks at the byte, up to the first read that sees it changed
+//! ([`SysBus::skip_sa1_polling`]).
 //!
 //! An access of the SA-1 takes a cycle of 2 master cycles (I-RAM, ROM, the registers), or two
 //! for BW-RAM; the cycles it waits while the S-CPU uses ROM or BW-RAM at the same moment are
@@ -2506,7 +2507,7 @@ impl SysBus {
 
     /// Whether a polling loop's reads of `addr` are of a byte of I-RAM or BW-RAM, whose reads
     /// that follow the JIT has catch the SA-1 up as they would, for as long as they read the
-    /// same ([`SysBus::sa1_reads_alike`]). Not where a debugger meets either processor.
+    /// same ([`SysBus::skip_sa1_polling`]). Not where a debugger meets either processor.
     pub fn sa1_memory_polled(&self, addr: u32) -> bool {
         let registers = addr & 0x40_0000 == 0 && matches!(addr & 0xFFFF, 0x2200..=0x23FF);
         self.sa1.is_some()
@@ -2517,35 +2518,9 @@ impl SysBus {
             && !registers
     }
 
-    /// For a polling loop of the S-CPU that reads a byte of I-RAM or BW-RAM at `addr`
-    /// ([`SysBus::sa1_memory_polled`]), once in each iteration, and nothing else of the chip:
-    /// have the SA-1 catch up as the loop's reads at master cycles `reads` would, one after
-    /// another ([`SysBus::sa1_read`]), while they read `value`, leave the S-CPU's IRQ line as it
-    /// was and would not convert by character conversion of type 1. The first read that would
-    /// not, if any, whose catching up has run unless it converts: up to the master cycle before
-    /// it, the loop's reads read the same and change nothing but where the SA-1 has run to,
-    /// and the SA-1 is no further than that read has it catch up.
-    ///
-    /// Where the SA-1 is left depends on each catching up it has had, as once found waiting
-    /// quiet, it stays behind the reads that follow ([`SysBus::sa1_quiet_now`]): here it has
-    /// those that the reads would have given it, at their master cycles and in their order,
-    /// which the caller does not put a periodic event of the SA-1 among. With two reads in an
-    /// iteration (two bytes, or a 16-bit word), the second could find the SA-1 changed past
-    /// the first, in the iteration that the S-CPU then runs, whose first read would see the
-    /// SA-1 as it is at the second: hence one byte.
-    pub(crate) fn sa1_reads_alike(&mut self, addr: u32, value: u8, reads: impl Iterator<Item = u64>) -> Option<u64> {
-        let bw = self.sa1_place(addr).is_some();
-        let irq = self.cart_irq;
-        for at in reads {
-            if bw && self.sa1.as_deref().is_some_and(|sa1| sa1.r.cc1) {
-                return Some(at);
-            }
-            self.sa1_read_sync(at, false);
-            if self.cart_irq != irq || self.sa1_cpu_peek(addr, 0) != value {
-                return Some(at);
-            }
-        }
-        None
+    /// A read of the S-CPU at `addr` of the SA-1's converts, by character conversion of type 1.
+    pub(crate) fn sa1_converts(&self, addr: u32) -> bool {
+        self.sa1.as_deref().is_some_and(|sa1| sa1.r.cc1) && self.sa1_place(addr).is_some()
     }
 
     /// Run the SA-1 ahead of the S-CPU up to master cycle `to`, while the S-CPU does nothing
@@ -2645,7 +2620,7 @@ impl SysBus {
     /// that `converts` by character conversion of type 1 or not: catch it up, or while it
     /// leaves the S-CPU alone, count it as caught up, as it reads the same as after that and
     /// catches up to the same later.
-    fn sa1_read_sync(&mut self, at: u64, converts: bool) {
+    pub(crate) fn sa1_read_sync(&mut self, at: u64, converts: bool) {
         if !converts && at < self.sa1_quiet_now() {
             self.sa1_caught_up = at;
         } else {

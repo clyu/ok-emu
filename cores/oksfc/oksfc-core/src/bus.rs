@@ -142,9 +142,6 @@ pub enum Ahead {
     Gsu,
     /// The S-SMP, whose ports $2140-$2143 the loop reads ([`SysBus::apu_polled`]).
     Apu,
-    /// The SA-1, whose I-RAM or BW-RAM the loop reads at this address, a byte an iteration
-    /// ([`SysBus::sa1_memory_polled`]): it catches up as each read would, not further.
-    Sa1Memory(u32),
     /// The Cx4, whose busy flag the loop reads ([`SysBus::cx4_polled`]).
     Cx4,
 }
@@ -815,11 +812,7 @@ impl SysBus {
                 self.io.latch([0xFFFF; 2]);
             }
             if self.clock >= self.sa1_sync {
-                // While it leaves the S-CPU alone, the SA-1 may stay behind.
-                if self.clock >= self.sa1_quiet_now() {
-                    self.sync_sa1();
-                }
-                self.sa1_sync = self.next_sa1_sync();
+                self.sa1_event();
             }
             if self.clock >= self.gsu_sync {
                 self.gsu_event();
@@ -880,6 +873,15 @@ impl SysBus {
         self.io.irq_flag || self.clock >= self.irq_fire.saturating_sub(IRQ_LINE_DELAY)
     }
 
+    /// The SA-1's periodic event.
+    fn sa1_event(&mut self) {
+        // While it leaves the S-CPU alone, the SA-1 may stay behind.
+        if self.clock >= self.sa1_quiet_now() {
+            self.sync_sa1();
+        }
+        self.sa1_sync = self.next_sa1_sync();
+    }
+
     fn next_line(&mut self) {
         self.line_start += self.line_cycles;
         self.v += 1;
@@ -923,6 +925,12 @@ impl SysBus {
 
     /// The master cycle of the next event but the GSU's.
     pub fn next_event_but_gsu(&self) -> u64 {
+        self.next_event_but_sa1().min(self.sa1_sync)
+    }
+
+    /// The master cycle of the next event but the GSU's and the SA-1's, of which a cartridge has
+    /// one at most.
+    fn next_event_but_sa1(&self) -> u64 {
         [
             self.refresh,
             self.nmi_set,
@@ -933,7 +941,6 @@ impl SysBus {
             self.irq_fire,
             self.joy_start,
             self.joy_end,
-            self.sa1_sync,
             self.cx4_sync,
             self.line_start + self.line_cycles,
         ]
@@ -1080,10 +1087,7 @@ impl SysBus {
     /// the chip ran that far. The next iteration's first instruction reads SFR or the ports
     /// past there (but for the GSU's stop below), and so has the chip catch up from there
     /// before an event can end the frame or interrupt the S-CPU, and before any other access
-    /// to the chip. For a loop of a byte of the SA-1's memories, the SA-1 catches up instead as
-    /// each read of those iterations would, up to the first that reads otherwise
-    /// ([`SysBus::sa1_reads_alike`]), before which `steady` then is: the next iteration's read
-    /// is that one.
+    /// to the chip.
     ///
     /// The loop uses only bits of the GSU's SFR that change as it stops, but loads the others
     /// too, which the iteration that the interpreter runs next must see as they are at its
@@ -1134,9 +1138,8 @@ impl SysBus {
         let (mut ticks, mut cycles, mut quiet) = (None, None, None);
         let ahead = ahead.filter(|_| read_at.is_some() && steady < self.clock);
         // The S-SMP has run no further than the iteration's read had it, which reads the ports
-        // as they are, or the rest of its instruction, which does not write them, and the SA-1
-        // for a loop of its memories no further than the read: the ticks are found only to go
-        // through an event, as for a loop without a chip ahead.
+        // as they are, or the rest of its instruction, which does not write them: the ticks are
+        // found only to go through an event, as for a loop without a chip ahead.
         if matches!(ahead, Some(Ahead::Sa1 | Ahead::Gsu)) {
             // The iteration may have had the SA-1 change SFR after reading it: one that reads
             // it as it is now ends as it started.
@@ -1156,11 +1159,6 @@ impl SysBus {
                 return 0;
             }
         }
-        // The byte that a loop of the SA-1's memories reads.
-        let polled = match ahead {
-            Some(Ahead::Sa1Memory(addr)) => self.sa1_cpu_peek(addr, self.mdr),
-            _ => 0,
-        };
         // The hblank flag that the last iteration gone past read, for a loop of $4212.
         let mut flag = None;
         let mut steady = steady;
@@ -1219,23 +1217,6 @@ impl SysBus {
                         through = through
                             && steady >= end
                             && (self.sa1_sync > until || *quiet.get_or_insert_with(|| self.sa1_quiet_now()) >= until);
-                    }
-                    Ahead::Sa1Memory(addr) => {
-                        // The reads of the iterations to go past before the event, up to the
-                        // first that reads otherwise; then, if the loop may go through, the
-                        // read of the one that meets it. The SA-1's periodic event as the
-                        // loop's without a chip ahead, with the SA-1 quiet or not as the reads
-                        // before have left it: one that comes in the iteration, before the
-                        // read perhaps, would have the SA-1 catch up there, and the read then
-                        // leave it behind if it was left quiet.
-                        let first = t + read_at.unwrap_or(0);
-                        let mut stop = self.sa1_reads_alike(addr, polled, (0..whole).map(|i| first + i * period));
-                        through = through && stop.is_none() && (self.sa1_sync > until || self.sa1_quiet_now() >= until);
-                        if through {
-                            stop = self.sa1_reads_alike(addr, polled, std::iter::once(at));
-                            through = stop.is_none();
-                        }
-                        steady = stop.map_or(u64::MAX, |at| at - 1);
                     }
                     Ahead::Gsu => {
                         // Past the iteration's read, and with its IRQ enabled, in one go past
@@ -1363,9 +1344,8 @@ impl SysBus {
         if let Some(read) = read {
             match ahead {
                 Some(Ahead::Gsu) => self.gsu_polled_past(read, period),
-                // Where the S-SMP or the Cx4 has run to is all their reads leave, and where
-                // the SA-1 has caught up to all those of its memories do.
-                Some(Ahead::Apu | Ahead::Cx4 | Ahead::Sa1Memory(_)) => {}
+                // Where the S-SMP or the Cx4 has run to is all their reads leave.
+                Some(Ahead::Apu | Ahead::Cx4) => {}
                 _ => self.sa1_caught_up = read,
             }
         }
@@ -1373,6 +1353,129 @@ impl SysBus {
             *cpu = h.after[usize::from(flag)].clone();
         }
         skipped
+    }
+
+    /// For a polling loop of bytes of the SA-1's I-RAM or BW-RAM ([`SysBus::sa1_memory_polled`]),
+    /// one or two in an iteration, that writes nothing and reads nothing else but memory, as the
+    /// SA-1 works: go past the iterations that follow the one of `insns` instructions that the
+    /// processor, as `cpu`, has just run from master cycle `from`, which met no event and changed
+    /// nothing but the clock. The instructions gone past.
+    ///
+    /// The SA-1 catches up as each read would have it, and as its periodic event would, one after
+    /// another at their master cycles: where it is left depends on each, as once found waiting
+    /// quiet, it stays behind those that follow ([`SysBus::sa1_quiet_now`]). The iterations go on
+    /// alike while the bytes read hold their values and the S-CPU's IRQ line stays as it was,
+    /// through the events that change nothing the loop sees or does ([`SysBus::events_pass`]).
+    /// The SA-1 cannot be taken back to before the catching up that finds another value or raises
+    /// the line, and may have changed by then what the iteration has read before. So the
+    /// processor goes on from where it is there, not from the iteration's start: at the end of
+    /// the instruction in which the catching up comes, with what its reads have read.
+    pub fn skip_sa1_polling(&mut self, cpu: &mut cpu::Cpu, insns: u8, from: u64) -> u64 {
+        let period = self.clock - from;
+        let Some(l) = Sa1Loop::of(self, cpu, insns)
+            .filter(|l| l.ticks.fits(period, self.sa1_caught_up.checked_sub(from).filter(|&at| at > 0)))
+        else {
+            return 0;
+        };
+        let mut skipped = 0;
+        loop {
+            // The iteration that starts now, without an event but the SA-1's, or through those
+            // that it meets; the events of a line that starts in it come after.
+            let start = self.clock;
+            let until = start + period + REFRESH_CYCLES;
+            let changed = if start + period < self.next_event_but_sa1() {
+                match self.sa1_iteration_alike(&l, start) {
+                    Some(changed) => changed,
+                    None => {
+                        self.clock = start + period;
+                        skipped += u64::from(insns);
+                        continue;
+                    }
+                }
+            } else if until - start < REFRESH_AT && self.events_pass(until, false, false) {
+                Sa1Change { at: start, line: self.cart_irq }
+            } else {
+                break;
+            };
+            self.clock = start;
+            self.update_next_event();
+            match self.run_sa1_iteration(cpu, &l, changed) {
+                Some(n) => return skipped + n,
+                None => skipped += u64::from(insns),
+            }
+        }
+        self.update_next_event();
+        skipped
+    }
+
+    /// Have the SA-1 catch up as the iteration of `l` that starts at master cycle `start` would,
+    /// which meets no event but the SA-1's: at its reads and at that event. The first after
+    /// which a byte read has another value or the S-CPU's IRQ line has changed, if any, or before
+    /// which a read would convert by character conversion of type 1: the line is left as it was.
+    fn sa1_iteration_alike(&mut self, l: &Sa1Loop, start: u64) -> Option<Sa1Change> {
+        let (line, end) = (self.cart_irq, start + l.ticks.until(l.ticks.len));
+        let mut reads = l.reads().iter();
+        loop {
+            // The next read, or the iteration's end; the event comes first if it comes by then,
+            // as it does in the tick after which a read has its access.
+            let read = reads.next();
+            let at = read.map_or(end, |r| start + l.ticks.until(r.tick + 1));
+            while self.sa1_sync <= at {
+                self.clock = start + l.ticks.until(l.ticks.ending_by(self.sa1_sync - start) + 1);
+                self.sa1_event();
+                if self.cart_irq != line {
+                    return Some(Sa1Change { at: self.clock, line: std::mem::replace(&mut self.cart_irq, line) });
+                }
+            }
+            let r = read?;
+            if self.sa1_converts(r.addr) {
+                return Some(Sa1Change { at, line });
+            }
+            self.sa1_read_sync(at, false);
+            if self.cart_irq != line || self.sa1_cpu_peek(r.addr, 0) != r.value {
+                return Some(Sa1Change { at, line: std::mem::replace(&mut self.cart_irq, line) });
+            }
+        }
+    }
+
+    /// Run the iteration of `l` that starts now in its ticks, through the events that it meets,
+    /// which change nothing it sees or does but for the SA-1's. The SA-1 has caught up already
+    /// as those before `changed` would have it, and as that one, if it is after the start: the
+    /// reads before have found their values, and the S-CPU's IRQ line is then as `changed` has
+    /// it. Where a read finds another value or the line changes, the processor, `cpu`, is left at
+    /// the end of that instruction: the instructions that it has run.
+    fn run_sa1_iteration(&mut self, cpu: &mut cpu::Cpu, l: &Sa1Loop, changed: Sa1Change) -> Option<u64> {
+        let line = self.cart_irq;
+        let (mut ahead, mut i) = (changed.at > self.clock, 0);
+        for (n, insn) in (1..).zip(l.insns()) {
+            let mut values = l.reads.map(|r| r.value);
+            let mut alike = true;
+            while i < insn.end {
+                self.clock += l.ticks.tick(i);
+                if self.clock >= self.next_event {
+                    self.events();
+                }
+                if ahead && self.clock >= changed.at {
+                    (self.cart_irq, ahead) = (changed.line, false);
+                }
+                if !ahead && let Some(k) = l.reads().iter().position(|r| r.tick == i) {
+                    values[k] = self.sa1_read(l.reads[k].addr);
+                    alike &= values[k] == l.reads[k].value;
+                }
+                i += 1;
+            }
+            debug_assert!(!self.edge_due, "HDMA in the iteration");
+            if !alike || self.cart_irq != line {
+                let mut probe = Sa1Probe::new(self, insn.mdr);
+                probe.values = Some((l, values));
+                *cpu = insn.cpu.clone();
+                cpu.step(&mut probe);
+                self.mdr = probe.probe.mdr;
+                cpu.poll_interrupts(self);
+                return Some(n);
+            }
+        }
+        None
     }
 
     /// For the S-CPU's compiled code, which runs whole instructions, at one that ends at most
@@ -3047,13 +3150,7 @@ impl PollTicks {
         cycles: Option<PollCycles>,
         hblank: Option<bool>,
     ) -> Option<(Self, cpu::Cpu, Option<PollCycles>)> {
-        let mut probe = TickProbe {
-            bus,
-            ticks: PollTicks { ends: [u16::MAX; POLL_TICKS], len: 0, sync: None, flag: None },
-            mdr: bus.mdr,
-            plain: true,
-            cycles,
-        };
+        let mut probe = TickProbe::new(bus, cycles);
         let mut c = cpu.clone();
         match hblank {
             None => (0..insns).for_each(|_| c.step(&mut probe)),
@@ -3101,6 +3198,14 @@ struct TickProbe<'a> {
     plain: bool,
     /// What going through HDMA takes, if noted.
     cycles: Option<PollCycles>,
+}
+
+impl<'a> TickProbe<'a> {
+    /// At the start of an iteration, with the byte that `bus` has on it.
+    fn new(bus: &'a SysBus, cycles: Option<PollCycles>) -> Self {
+        let ticks = PollTicks { ends: [u16::MAX; POLL_TICKS], len: 0, sync: None, flag: None };
+        Self { bus, ticks, mdr: bus.mdr, plain: true, cycles }
+    }
 }
 
 impl TickProbe<'_> {
@@ -3178,6 +3283,133 @@ impl cpu::Bus for TickProbe<'_> {
 
     fn peek_interrupt(&self) -> Option<Interrupt> {
         None
+    }
+}
+
+/// Instructions in an iteration of a loop that [`SysBus::skip_sa1_polling`] goes past, at most.
+const SA1_LOOP_INSNS: usize = 4;
+
+/// An iteration of a polling loop of bytes of the SA-1's memories
+/// ([`SysBus::skip_sa1_polling`]).
+struct Sa1Loop {
+    ticks: PollTicks,
+    insns: [Sa1LoopInsn; SA1_LOOP_INSNS],
+    len: usize,
+    reads: [Sa1LoopRead; 2],
+    n_reads: usize,
+}
+
+/// An instruction of a [`Sa1Loop`]: the processor and the byte on the bus as it starts, and the
+/// ticks of the iteration up to its end.
+#[derive(Debug, Clone, Default)]
+struct Sa1LoopInsn {
+    cpu: cpu::Cpu,
+    mdr: u8,
+    end: usize,
+}
+
+/// A read of a [`Sa1Loop`]: the tick after which it has its access, and the value that it reads as
+/// long as the loop goes on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sa1LoopRead {
+    tick: usize,
+    addr: u32,
+    value: u8,
+}
+
+/// Where the iterations of a [`Sa1Loop`] end going on alike: the master cycle of the catching up
+/// of the SA-1 after which they do not, and the S-CPU's IRQ line then.
+#[derive(Debug, Clone, Copy)]
+struct Sa1Change {
+    at: u64,
+    line: bool,
+}
+
+impl Sa1Loop {
+    /// The iteration of `insns` instructions that `cpu` starts, if it reads one or two bytes of
+    /// the SA-1's memories, nothing else but memory, and writes nothing, and ends as it started
+    /// when the bytes are as they are now. (The SA-1 may have changed the first after the
+    /// iteration that has just run read it: those that follow go on alike with it as it is.)
+    fn of(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<Self> {
+        if usize::from(insns) > SA1_LOOP_INSNS {
+            return None;
+        }
+        let (mut states, len) = (<[Sa1LoopInsn; SA1_LOOP_INSNS]>::default(), usize::from(insns));
+        let (mut probe, mut c) = (Sa1Probe::new(bus, bus.mdr), cpu.clone());
+        for s in &mut states[..len] {
+            (s.cpu, s.mdr) = (c.clone(), probe.probe.mdr);
+            c.step(&mut probe);
+            s.end = probe.probe.ticks.len;
+        }
+        let Sa1Probe { probe, reads, n_reads, .. } = probe;
+        let alike = probe.plain && probe.mdr == bus.mdr && c == *cpu && (1..=2).contains(&n_reads);
+        let polled = alike && reads[..n_reads].iter().all(|r| bus.sa1_memory_polled(r.addr));
+        polled.then_some(Self { ticks: probe.ticks, insns: states, len, reads, n_reads })
+    }
+
+    fn insns(&self) -> &[Sa1LoopInsn] {
+        &self.insns[..self.len]
+    }
+
+    fn reads(&self) -> &[Sa1LoopRead] {
+        &self.reads[..self.n_reads]
+    }
+}
+
+/// The bus of [`Sa1Loop::of`]: [`TickProbe`]'s, noting the first two reads of the SA-1's, and how
+/// many there are; or for an instruction of the loop, with the values that its reads have found.
+struct Sa1Probe<'a> {
+    probe: TickProbe<'a>,
+    reads: [Sa1LoopRead; 2],
+    n_reads: usize,
+    values: Option<(&'a Sa1Loop, [u8; 2])>,
+}
+
+impl<'a> Sa1Probe<'a> {
+    /// With `mdr` on the bus.
+    fn new(bus: &'a SysBus, mdr: u8) -> Self {
+        let probe = TickProbe { mdr, ..TickProbe::new(bus, None) };
+        Self { probe, reads: Default::default(), n_reads: 0, values: None }
+    }
+}
+
+impl cpu::Bus for Sa1Probe<'_> {
+    fn read(&mut self, addr: u32) -> u8 {
+        let p = &mut self.probe;
+        if !p.bus.reaches_sa1(addr) {
+            // The bus does not forecast here what is not memory.
+            p.plain &= p.bus.arena.read(addr).is_some();
+            return p.read_value(addr, None);
+        }
+        let found = self.values.and_then(|(l, v)| l.reads().iter().zip(v).find(|(r, _)| r.addr == addr));
+        // Its access comes after the first of the read's ticks.
+        let tick = p.ticks.len;
+        let value = p.read_value(addr, found.map(|(_, v)| v));
+        if let Some(r) = self.reads.get_mut(self.n_reads) {
+            *r = Sa1LoopRead { tick, addr, value };
+        }
+        self.n_reads += 1;
+        value
+    }
+
+    fn write(&mut self, addr: u32, value: u8) {
+        self.probe.write(addr, value);
+    }
+
+    fn idle(&mut self) {
+        self.probe.idle();
+    }
+
+    fn vector(&mut self, addr: u32) -> u8 {
+        self.probe.vector(addr)
+    }
+
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        self.probe.interrupt()
+    }
+
+    fn peek_interrupt(&self) -> Option<Interrupt> {
+        self.probe.peek_interrupt()
     }
 }
 

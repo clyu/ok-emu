@@ -611,7 +611,7 @@ impl X64Jit {
             if block.check.is_some() {
                 let sa1 = bus.sa1.is_some() && l.addrs(cpu.db, cpu.d).any(|addr| bus.reaches_sa1(addr));
                 if sa1 {
-                    sa1_polled(bus, l, cpu) || sa1_memory_polled(bus, l, cpu).is_some()
+                    sa1_polled(bus, l, cpu) || sa1_memory_polled(bus, l, cpu)
                 } else {
                     forecast(bus, l, cpu, bus.clock)
                 }
@@ -803,9 +803,10 @@ impl X64Jit {
     /// SFR, of the S-SMP's ports or of the Cx4's busy flag, as far as the chip, running ahead,
     /// leaves it as read ([`oksfc_core::bus::SysBus::sa1_polled`],
     /// [`oksfc_core::bus::SysBus::gsu_polled`], [`oksfc_core::bus::SysBus::apu_polled`],
-    /// [`oksfc_core::bus::SysBus::cx4_polled`]); one of a byte of the SA-1's memories, as far
-    /// as the SA-1, catching up as each read would, leaves it as read
-    /// ([`oksfc_core::bus::SysBus::sa1_memory_polled`]); one
+    /// [`oksfc_core::bus::SysBus::cx4_polled`]); one of the SA-1's memories, as far as the SA-1,
+    /// catching up as each read would, leaves them as read
+    /// ([`oksfc_core::bus::SysBus::skip_sa1_polling`]), and to the end of the instruction that
+    /// finds them changed; one
     /// of $4212 that goes on alike whatever hblank flag it reads, as one waiting for vblank
     /// does, past the flag's changes too, ending as the last iteration skipped would have
     /// ([`oksfc_core::bus::SysBus::hblank_poll`]).
@@ -848,45 +849,51 @@ impl X64Jit {
             return Ok(());
         }
         let (db, d) = (snes.cpu.db, snes.cpu.d);
-        let skip = if gsu {
-            // Nothing tells how long the reads see the bits they use as they did but the GSU
-            // run ahead.
-            snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Gsu), None)
-        } else if cx4_polled(&snes.bus, &l, &snes.cpu) {
-            // Nor how long they find the Cx4 busy but the chip run ahead.
-            snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Cx4), None)
+        // The SA-1 catches up as each read of its memories would only where it is not quiet past
+        // this iteration, which leaves them as they are.
+        let sa1 = sa1_memory_polled(&snes.bus, &l, &snes.cpu)
+            && steady_until(&snes.bus, l.addrs(db, d), start).is_some_and(|steady| steady < now);
+        // The instructions gone past.
+        let skip = if sa1 {
+            snes.bus.skip_sa1_polling(&mut snes.cpu, l.insns, start)
         } else {
-            let Some(steady) = steady_until(&snes.bus, l.addrs(db, d), start) else { return Ok(()) };
-            let through = |addr| snes.bus.poll_through_events(addr);
-            if l.addrs(db, d).all(through) {
-                // The SA-1 catches up as each read of its memories would only where it is not
-                // quiet past this iteration, which leaves them as they are.
-                let ahead = if sa1_polled(&snes.bus, &l, &snes.cpu) {
-                    Some(Ahead::Sa1)
-                } else if l.addrs(db, d).all(|addr| snes.bus.apu_polled(addr)) {
-                    Some(Ahead::Apu)
-                } else if steady < now {
-                    sa1_memory_polled(&snes.bus, &l, &snes.cpu).map(Ahead::Sa1Memory)
-                } else {
-                    None
-                };
-                snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, ahead, None)
-            } else if l.addrs(db, d).all(|addr| through(addr) || SysBus::polls_hblank(addr))
-                && let Some(hblank) = self.hblank_poll(snes, key, l.insns)
-            {
-                // The reads of $4212 read the same but for the hblank flag.
-                let others = l.addrs(db, d).filter(|&addr| !SysBus::polls_hblank(addr));
-                let Some(steady) = steady_until(&snes.bus, others, start) else { return Ok(()) };
-                snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, None, Some(&hblank))
+            let iterations = if gsu {
+                // Nothing tells how long the reads see the bits they use as they did but the GSU
+                // run ahead.
+                snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Gsu), None)
+            } else if cx4_polled(&snes.bus, &l, &snes.cpu) {
+                // Nor how long they find the Cx4 busy but the chip run ahead.
+                snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, start, Some(Ahead::Cx4), None)
             } else {
-                let (period, room) = (now - start, (event - 1 - now) / (now - start));
-                let skip = room.min(steady.saturating_sub(now) / period);
-                snes.bus.skip_polling(skip * period, start);
-                skip
-            }
+                let Some(steady) = steady_until(&snes.bus, l.addrs(db, d), start) else { return Ok(()) };
+                let through = |addr| snes.bus.poll_through_events(addr);
+                if l.addrs(db, d).all(through) {
+                    let ahead = if sa1_polled(&snes.bus, &l, &snes.cpu) {
+                        Some(Ahead::Sa1)
+                    } else if l.addrs(db, d).all(|addr| snes.bus.apu_polled(addr)) {
+                        Some(Ahead::Apu)
+                    } else {
+                        None
+                    };
+                    snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, ahead, None)
+                } else if l.addrs(db, d).all(|addr| through(addr) || SysBus::polls_hblank(addr))
+                    && let Some(hblank) = self.hblank_poll(snes, key, l.insns)
+                {
+                    // The reads of $4212 read the same but for the hblank flag.
+                    let others = l.addrs(db, d).filter(|&addr| !SysBus::polls_hblank(addr));
+                    let Some(steady) = steady_until(&snes.bus, others, start) else { return Ok(()) };
+                    snes.bus.skip_polling_through(&mut snes.cpu, l.insns, start, steady, None, Some(&hblank))
+                } else {
+                    let (period, room) = (now - start, (event - 1 - now) / (now - start));
+                    let skip = room.min(steady.saturating_sub(now) / period);
+                    snes.bus.skip_polling(skip * period, start);
+                    skip
+                }
+            };
+            iterations * u64::from(l.insns)
         };
         if skip > 0 {
-            self.stats.skipped += skip * u64::from(l.insns);
+            self.stats.skipped += skip;
             after(snes, Some((key, ExitReason::Skipped)))?;
         }
         Ok(())
@@ -1288,12 +1295,11 @@ fn sa1_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
     bus.sa1_polled(l.addr(cpu.db, cpu.d))
 }
 
-/// The address of the byte of the SA-1's I-RAM or BW-RAM that the polling loop `l`, run by
-/// `cpu`, reads, as the bus has the SA-1 catch up for each read
-/// ([`oksfc_core::bus::SysBus::sa1_memory_polled`]): of 8 bits, as two would not do.
-fn sa1_memory_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> Option<u32> {
-    let addr = l.addr(cpu.db, cpu.d);
-    (!l.wide && bus.sa1_memory_polled(addr)).then_some(addr)
+/// The polling loop `l` reads, run by `cpu`, a byte or two of the SA-1's I-RAM or BW-RAM, whose
+/// reads that follow the bus has catch the SA-1 up as they would
+/// ([`oksfc_core::bus::SysBus::sa1_memory_polled`]).
+fn sa1_memory_polled(bus: &SysBus, l: &PollLoop, cpu: &Cpu) -> bool {
+    l.addrs(cpu.db, cpu.d).all(|addr| bus.sa1_memory_polled(addr))
 }
 
 /// The bus forecasts the reads of the polling loop `l`, run by `cpu`, from master cycle `from`
