@@ -28,11 +28,12 @@ pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// - an entry for `CoreOf` of that type in `CORES` in `crates/ok-emu/src/main.rs`, and the
 ///   crate among the dependencies of `crates/ok-emu` (and its `counters` feature, if the core
 ///   has counters to keep);
-/// - for the scripts that compare builds (`scripts/check-regression.py`,
-///   `scripts/bench-compare.py`), the ROM extensions in their `ROM_SUFFIXES`, and the
-///   machine's `MOVIE_MAGIC` in check-regression's `MOVIE_MAGICS`, without which it takes the
-///   core's movies for no movies of ok-emu; they run `info` (which prints a `SHA-1 :` line),
-///   `run --headless --hash` (also with `--engine interp`) and `bench`.
+/// - for the scripts that run the cores' ROMs and movies, the ROM extensions and the machine's
+///   `MOVIE_MAGIC` in the `CORES` of `scripts/check-regression.py` and of
+///   `scripts/slowest-frames.py`, and the extensions in the `ROM_SUFFIXES` of
+///   `scripts/bench-compare.py`, without which they leave the core's ROMs and movies out; they
+///   run `info` (which prints a `SHA-1 :` line), `run --headless --hash` (also with
+///   `--engine interp`) and `bench`.
 pub trait Console: Sized + Send + Sync + 'static {
     type Machine: Machine;
     /// The options of `run` and `bench` that say how to build the machine.
