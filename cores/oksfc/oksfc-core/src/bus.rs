@@ -15,7 +15,7 @@ use crate::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES, R
 use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, sdd1_bank_register};
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
-use crate::cx4::{Cx4, Cx4Engine};
+use crate::cx4::{Activity, Cx4, Cx4Engine};
 use crate::dma::{Channel, a_bus_reachable};
 use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
@@ -2597,7 +2597,9 @@ impl SysBus {
     /// FX's RAM to VRAM, and the PPU's tests of each byte's register 4%.
     /// The SA-1's BW-RAM and I-RAM, where its games keep their tiles and sprites, read so
     /// while the SA-1 is quiet ([`SysBus::sa1_read`]): going a byte at a time, they took 13% of
-    /// Jumpin' Derby's cycles in play and 5% of Super Mario RPG's.
+    /// Jumpin' Derby's cycles in play and 5% of Super Mario RPG's. So does the Cx4's RAM while the
+    /// chip is idle: the sprites that it lays out there for Mega Man X2 and X3, half a KiB in most
+    /// frames, took 4-5% of their cycles.
     fn quiet_dma(&mut self, ch: usize, index: usize) -> usize {
         let mut n = self.quiet_bytes(ch);
         if n == 0 {
@@ -2619,19 +2621,21 @@ impl SysBus {
             None
         } else {
             match self.quiet_block(first) {
-                // Such as the Cx4's RAM, which is tried again for each byte.
+                // Such as the RAM of a busy Cx4, which is tried again for each byte.
                 None => return 0,
                 shown => shown,
             }
         };
         // Each byte is read halfway through its cycles, the SA-1's while it is quiet.
         let sa1 = shown.is_some() && self.sa1.is_some();
+        let cx4 = matches!(shown, Some((Shown::Cx4, ..)));
         if sa1 {
             let quiet = self.sa1_quiet_now();
             n = n.min(quiet.saturating_sub(self.clock + DMA_BYTE / 2).div_ceil(DMA_BYTE) as usize);
         }
         let memory = match shown {
             Some((Shown::Iram, ..)) => self.sa1.as_deref().map_or(&[][..], |sa1| &sa1.iram[..]),
+            Some((Shown::Cx4, ..)) => self.cx4.as_deref().map_or(&[][..], |chip| &chip.r.ram[..]),
             _ => self.arena.region(Region::Sram),
         };
         let words = c.b_addr == 0x18 && pattern == [0, 1];
@@ -2665,9 +2669,15 @@ impl SysBus {
             moved += bytes.len();
         }
         self.clock += moved as u64 * DMA_BYTE;
-        if sa1 && moved > 0 {
-            // As the last byte's read would have left it.
-            self.sa1_caught_up = self.clock - DMA_BYTE / 2;
+        if moved > 0 {
+            // As the last byte's read would have left the chips.
+            let read_at = self.clock - DMA_BYTE / 2;
+            if sa1 {
+                self.sa1_caught_up = read_at;
+            }
+            if cx4 {
+                self.cx4_read_idle(read_at);
+            }
         }
         let c = &mut self.dma[ch];
         c.a_addr = a;
@@ -2763,9 +2773,10 @@ impl SysBus {
 
     /// Where memory outside the arena at A-bus address `addr` lies, if a read of it there has
     /// no effect, or one only on where the SA-1 has run to while it is quiet
-    /// ([`SysBus::sa1_read`]): SRAM (the SA-1's BW-RAM, but while character conversion of type
-    /// 1 converts what is read of it) or the SA-1's I-RAM, the mask of the aligned block of
-    /// addresses around `addr` that show it in order, and the byte's offset in it.
+    /// ([`SysBus::sa1_read`]) or the Cx4 while it is idle: SRAM (the SA-1's BW-RAM, but while
+    /// character conversion of type 1 converts what is read of it), the SA-1's I-RAM or the
+    /// Cx4's RAM, the mask of the aligned block of addresses around `addr` that show it in
+    /// order, and the byte's offset in it.
     fn quiet_block(&self, addr: u32) -> Option<(Shown, u32, usize)> {
         if self.sram_disabled() || self.gsu.as_deref().is_some_and(|g| g.owns(false)) {
             return None;
@@ -2780,7 +2791,16 @@ impl SysBus {
                 return None;
             }
         }
-        let Some(CartTarget::Sram(offset)) = self.board.target(addr) else { return None };
+        let offset = match self.board.target(addr) {
+            Some(CartTarget::Sram(offset)) => offset,
+            Some(CartTarget::Cx4) => {
+                // An idle chip leaves its RAM alone until the S-CPU has it do something. The RAM's
+                // 3 KiB are in order in blocks of 1 KiB.
+                let chip = self.cx4.as_deref().filter(|chip| chip.r.activity == Activity::Idle)?;
+                return Some((Shown::Cx4, 0x3FF, chip.ram_offset(addr)?));
+            }
+            _ => return None,
+        };
         let size = self.arena.region_len(Region::Sram);
         if !size.is_power_of_two() {
             return None;
@@ -3105,6 +3125,8 @@ enum Shown {
     Sram,
     /// The SA-1's.
     Iram,
+    /// The Cx4's RAM.
+    Cx4,
 }
 
 /// Ticks of the clock in an iteration of a polling loop, at most: two for each read, one for
@@ -4241,19 +4263,21 @@ mod tests {
         cart
     }
 
-    /// The PPU, the clock, the bus, channel 0 and where the SA-1 has caught up to and run to,
-    /// if the cartridge has one, after general DMA of `count` bytes (0 for 65536) on `cart`,
-    /// from A-bus address `from` to `port` (the pattern and the B-bus register), through lines
-    /// of forced blank, with HDMA on channel 1 to $2126 in between. With `watched`, a watch on
-    /// an address the transfer does not reach has each byte go as [`SysBus::transfer`] moves
-    /// it. An SA-1 is released and waits ([`sa1_cart`]).
-    fn ppu_dma(
-        cart: &Cartridge,
-        from: u32,
-        count: u16,
-        port: [u8; 2],
-        watched: bool,
-    ) -> (Ppu, u64, u8, Channel, u64, Option<u64>) {
+    /// [`cart`] with a Cx4 in place of its SRAM.
+    fn cx4_cart() -> Cartridge {
+        let mut image = cart().rom;
+        (image[0x7FD6], image[0x7FBF]) = (0xF3, 0x10);
+        let cart = Cartridge::from_bytes(&image).unwrap();
+        assert_eq!(cart.header.map, MapMode::Cx4);
+        cart
+    }
+
+    /// The bus after general DMA of `count` bytes (0 for 65536) on `cart`, from A-bus address
+    /// `from` to `port` (the pattern and the B-bus register), through lines of forced blank, with
+    /// HDMA on channel 1 to $2126 in between. With `watched`, a watch on an address the transfer
+    /// does not reach has each byte go as [`SysBus::transfer`] moves it. An SA-1 is released and
+    /// waits ([`sa1_cart`]); a Cx4 copies 512 bytes of ROM to its RAM as the transfer starts.
+    fn ppu_dma(cart: &Cartridge, from: u32, count: u16, port: [u8; 2], watched: bool) -> SysBus {
         let mut bus = SysBus::new(cart, VideoRegion::Ntsc).unwrap();
         if watched {
             let mut w = BusWatch::default();
@@ -4304,11 +4328,20 @@ mod tests {
             bus.read(0x00_3000);
             assert!(bus.sa1_quiet_now() > bus.clock, "the SA-1 is quiet");
         }
+        if let Some(chip) = bus.cx4.as_deref_mut() {
+            for (i, v) in chip.r.ram.iter_mut().enumerate() {
+                *v = (i * 11 + i / 256 + 4) as u8;
+            }
+            // From $01:8003, 512 bytes, to $00:6100, which starts it.
+            for (i, v) in [0x03, 0x80, 0x01, 0x00, 0x02, 0x00, 0x61, 0x00].into_iter().enumerate() {
+                bus.write(0x00_7F40 + i as u32, v);
+            }
+            assert!(bus.cx4.as_deref().unwrap().r.activity != Activity::Idle, "the Cx4 is busy");
+        }
         bus.write(0x420B, 0x01);
         bus.idle();
         bus.idle();
-        let sa1_clock = bus.sa1.as_deref().map(|sa1| sa1.r.clock);
-        (bus.ppu.clone(), bus.clock, bus.mdr, bus.dma[0], bus.sa1_caught_up, sa1_clock)
+        bus
     }
 
     #[test]
@@ -4321,6 +4354,7 @@ mod tests {
         assert_eq!(superfx.header.map, MapMode::SuperFx);
         // With an SA-1 quiet throughout, and one quiet up to its timer's match on each line.
         let (sa1, timed) = (sa1_cart(false), sa1_cart(true));
+        let cx4 = cx4_cart();
         // VRAM's two ports by turns, VRAM's high one, OAM's and CGRAM's.
         let (vram, high, oam, cgram) = ([0x01, 0x18], [0x00, 0x19], [0x00, 0x04], [0x02, 0x22]);
         for (cart, from, count, port) in [
@@ -4342,9 +4376,22 @@ mod tests {
             (&timed, 0x00_6F80, 3000, high),
             (&sa1, 0x00_3000, 544, oam),
             (&timed, 0x00_3700, 700, cgram),
+            // The RAM as the Cx4 writes it and after; its ends, with the open bus between them;
+            // from one address and down; and its space in bank $70, which reads 0.
+            (&cx4, 0x00_6000, 544, oam),
+            (&cx4, 0x80_60F0, 9000, vram),
+            (&cx4, 0x3F_7280, 700, [0x09, 0x18]),
+            (&cx4, 0x00_7BF0, 5000, [0x11, 0x18]),
+            (&cx4, 0x70_6000, 700, cgram),
         ] {
             let (quick, slow) = (ppu_dma(cart, from, count, port, false), ppu_dma(cart, from, count, port, true));
-            assert!(quick == slow, "from ${from:06X}, {count} bytes to {port:02X?}: clock {} and {}", quick.1, slow.1);
+            let what = format!("from ${from:06X}, {count} bytes to {port:02X?}");
+            assert_eq!((quick.clock, quick.mdr, quick.dma[0]), (slow.clock, slow.mdr, slow.dma[0]), "{what}");
+            assert!(quick.ppu == slow.ppu, "{what}: the PPU");
+            let sa1 = |bus: &SysBus| (bus.sa1_caught_up, bus.sa1.as_deref().map(|sa1| sa1.r.clock));
+            assert_eq!(sa1(&quick), sa1(&slow), "{what}: the SA-1");
+            assert_eq!(quick.cx4_read_at, slow.cx4_read_at, "{what}: the Cx4's last read");
+            assert!(quick.cx4 == slow.cx4, "{what}: the Cx4");
         }
     }
 

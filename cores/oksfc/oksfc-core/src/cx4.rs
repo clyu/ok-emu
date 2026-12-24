@@ -952,6 +952,12 @@ impl Cx4 {
         })
     }
 
+    /// Where `addr` of the chip's space reaches its RAM ([`Cx4::read`]).
+    pub(crate) fn ram_offset(&self, addr: u32) -> Option<usize> {
+        let offset = addr as usize & 0xFFF;
+        (addr & 0x40_E000 == 0x6000 && offset < RAM_SIZE).then_some(offset)
+    }
+
     /// The S-CPU writes `value` to `addr` of the chip's space at the chip's cycle `now`, the
     /// chip caught up to it ([`Cx4::read`]). Writes of $7F47, $7F48 and $7F4F start DMA, the
     /// loading of a cache page and the program, from `now` or where the chip has got to past it.
@@ -1774,6 +1780,16 @@ impl SysBus {
         let (now, open) = (self.timing.cx4_cycles(self.clock), self.mdr);
         self.cx4_read_at = self.clock;
         self.catch_up_cx4().and_then(|chip| chip.read(addr, now)).unwrap_or(open)
+    }
+
+    /// Leave the idle chip as the S-CPU's read of its RAM at master cycle `at` would, for DMA
+    /// that read it otherwise ([`SysBus::quiet_dma`]).
+    pub(crate) fn cx4_read_idle(&mut self, at: u64) {
+        let cycles = self.timing.cx4_cycles(at);
+        let Some(chip) = self.cx4.as_deref_mut() else { return };
+        debug_assert_eq!(chip.r.activity, Activity::Idle);
+        chip.run_until(cycles, self.arena.region(Region::Rom));
+        self.cx4_read_at = at;
     }
 
     /// Whether the S-CPU's access to `addr` goes to the chip's RAM or ports, having it catch
