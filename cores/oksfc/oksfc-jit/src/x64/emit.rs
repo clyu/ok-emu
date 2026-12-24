@@ -23,7 +23,8 @@
 //! with a thunk in the block's cold code: a site whose page is not mapped faults, the fault
 //! handler patches it into a jump to the thunk, and the thunk does the access if the page's
 //! attributes allow it, or else calls a routine that does it on the bus ([`emit_call`]) or
-//! leaves the instruction to the interpreter. The SA-1's code finds the page of each access
+//! leaves the instruction to the interpreter. A site that would fault as soon as it runs is a
+//! jump to its thunk from the start. The SA-1's code finds the page of each access
 //! among its pages, at r15 ([`crate::ctx::Sa1Page`]), and leaves the instruction to the
 //! interpreter where the page is not memory. An instruction changes guest state only after its
 //! last access that may fail, so that leaving it undone needs nothing but the clock as it
@@ -271,10 +272,14 @@ struct Em<'a> {
     /// The next site is the access that ends an instruction which only reads or writes its
     /// operand: where it reaches something but memory, a routine of [`emit_call`] does it.
     last: bool,
+    /// The site that `last` is about would fault as soon as it runs ([`emit_block`]).
+    faults: bool,
 }
 
-/// Compile `block` for the host address `base` into `out`, in place of what it held.
-pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
+/// Compile `block` for the host address `base` into `out`, in place of what it held. `faults`
+/// tells, for each instruction in turn, whether the site of an access that ends one which only
+/// reads or writes its operand ([`Insn::operand_access`]) would fault as soon as it runs.
+pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env, mut faults: impl FnMut(&Insn) -> bool) {
     out.sites.clear();
     out.links.clear();
     out.starts.clear();
@@ -304,12 +309,14 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
         obc1_site: false,
         unit: None,
         last: false,
+        faults: false,
     };
     if let Some(bytes) = &block.check {
         em.check_code(block.key.pc, bytes);
     }
     for insn in &block.insns {
         em.starts.push(em.ops.offset().0);
+        em.faults = faults(insn);
         em.insn(insn);
     }
     match block.end {
@@ -591,9 +598,13 @@ impl Em<'_> {
         // The fault handler may make it a jump to the thunk.
         self.align_jump(5);
         let site = self.ops.offset().0;
-        self.ops.extend(access.bytes());
+        if last && self.faults {
+            asm!(self.ops ; jmp =>label);
+        } else {
+            self.ops.extend(access.bytes());
+            self.sites.push((site, self.cold.len()));
+        }
         asm!(self.ops ; =>back);
-        self.sites.push((site, self.cold.len()));
         let io = last.then(|| {
             debug_assert!(self.statics < 0x100, "{} master cycles before the access", self.statics);
             let write = if access.attr() == ATTR_WRITE { CALL_WRITE } else { 0 };
@@ -2325,15 +2336,16 @@ mod tests {
                 let key = BlockKey { pc, m8, x8, memsel };
                 let byte = |a: u32| code.get(a.wrapping_sub(pc) as usize).map(|&value| CodeByte { value, ram });
                 let blocks = [
-                    (&cpu, decode_block(key, byte)),
-                    (&obc1, decode_block(key, byte)),
-                    (&sa1, decode_sa1_block(key, byte)),
+                    (&cpu, decode_block(key, byte), false),
+                    (&cpu, decode_block(key, byte), true),
+                    (&obc1, decode_block(key, byte), false),
+                    (&sa1, decode_sa1_block(key, byte), false),
                 ];
-                for (env, block) in blocks {
+                for (env, block, faults) in blocks {
                     assert!(!block.insns.is_empty(), "${pc:06X} compiles");
                     for misalign in 0..32 {
                         let base = 0x4000_0000 + misalign;
-                        emit_block(&mut emitted, &block, base, env);
+                        emit_block(&mut emitted, &block, base, env, |_| faults);
                         let split = split_jumps(base as u64, &emitted.code, |target| target == EXIT as u64);
                         assert!(split.is_empty(), "${pc:06X} at +{misalign} ({:?}): {split:?}", env.processor);
                         // A site, which may become a jump.
@@ -2387,9 +2399,9 @@ mod tests {
         for first in &blocks {
             for block in &blocks {
                 let (mut new, mut kept) = (Emitted::default(), Emitted::default());
-                emit_block(&mut new, block, base, &env);
-                emit_block(&mut kept, first, base, &env);
-                emit_block(&mut kept, block, base, &env);
+                emit_block(&mut new, block, base, &env, |_| false);
+                emit_block(&mut kept, first, base, &env, |_| false);
+                emit_block(&mut kept, block, base, &env, |_| false);
                 assert_eq!(kept.code, new.code);
                 assert_eq!((kept.sites, kept.links, kept.starts), (new.sites, new.links, new.starts));
             }

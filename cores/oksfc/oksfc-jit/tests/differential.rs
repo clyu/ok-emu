@@ -748,6 +748,37 @@ fn code_that_runs_once_is_not_compiled() {
     }
 }
 
+/// Accesses of the registers do not fault first, at addresses that are known as their code is
+/// compiled; one through the data bank does that the block itself has just loaded.
+#[test]
+fn accesses_of_the_registers_do_not_fault_first() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = |load: u8| [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0xF4, 0x00, 0x21, 0x2B, 0x80, 0x00, // PEA $2100 / PLD / BRA to the next
+        0xAD, 0x40, 0x21, 0x85, 0x10, // $800B: LDA $2140 / STA $10, of the direct page at $2100
+        0x8F, 0x22, 0x21, 0x00, 0x9C, 0x22, 0x21, // STA $002122 / STZ $2122
+        0x4B, load, 0xAD, 0x3F, 0x21, // PHK / PLB or PLA / LDA $213F
+        0x80, 0xEB, // BRA $800B
+    ];
+    for (load, faults) in [(0x68, 0), (0xAB, 1)] {
+        let new = || Snes::new(&small_program(&code(load), vec![0; 0x2_0000]), None).unwrap();
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
+        for frame in 0..4 {
+            interp.run_frame();
+            jit.run_frame(&mut jitted);
+            assert!(interp.save_state() == jitted.save_state(), "frame {frame}: the consoles differ");
+        }
+        let s = jit.stats();
+        assert_eq!(s.fastmem_faults, faults, "{s:?}");
+        assert!(s.interpreted < 40, "{} instructions interpreted", s.interpreted);
+    }
+}
+
 /// Compiled code moves blocks, an instruction for each byte, wherever they are.
 #[test]
 fn block_moves_run_compiled() {

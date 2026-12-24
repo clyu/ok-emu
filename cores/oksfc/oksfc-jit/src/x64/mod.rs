@@ -21,7 +21,7 @@ use oksfc_core::cpu::{self, Cpu, flags};
 use oksfc_core::obc1;
 
 use crate::ctx::{ExitReason, JitCtx, Targets};
-use crate::frontend::{BlockKey, PollLoop, code_byte, decode_block, poll_loop};
+use crate::frontend::{BlockKey, Insn, Kind, Mode, PollLoop, StackReg, Transfer, code_byte, decode_block, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use cx4::X64Cx4Jit as Cx4Jit;
 use cycles::Cycles;
@@ -205,6 +205,30 @@ fn remember(recent: &mut [Recent; RECENT], arena: &Arena, key: BlockKey, entry: 
 /// The pages still show what they did when their tags were taken.
 fn fresh(arena: &Arena, pages: &[(usize, u32)]) -> bool {
     pages.iter().all(|&(p, tag)| arena.tag(p) == tag)
+}
+
+/// Whether the plain access of the operand of each instruction of a block, in their order, faults
+/// as `cpu` enters the block, where its address is known: with the data bank and the direct page
+/// that `cpu` has, until an instruction loads others. Its site then goes to its thunk from the
+/// start ([`emit_block`]), as a fault, which takes some 1.5 µs, would have it do: the frames in
+/// which Tales of Phantasia starts a scene had up to 191, and took 1.1 ms rather than 0.8 ms.
+fn faults(arena: &Arena, cpu: &Cpu) -> impl FnMut(&Insn) -> bool {
+    let (mut db, mut d) = (Some(cpu.db), Some(cpu.d));
+    move |insn| {
+        match insn.kind {
+            Kind::Pull(StackReg::Db) => db = None,
+            Kind::Pull(StackReg::D) | Kind::Transfer(Transfer::Tcd) => d = None,
+            _ => {}
+        }
+        let Some((mode, write, _)) = insn.operand_access() else { return false };
+        let addr = match mode {
+            Mode::Abs => db.map(|db| u32::from(db) << 16 | insn.operand()),
+            Mode::Long => Some(insn.operand()),
+            Mode::Dp => d.map(|d| d.wrapping_add(insn.operand() as u16).into()),
+            _ => None,
+        };
+        addr.is_some_and(|addr| arena.attr(addr) & if write { ATTR_WRITE } else { ATTR_READ } == 0)
+    }
 }
 
 /// What [`X64Jit::block`] found.
@@ -622,7 +646,7 @@ impl X64Jit {
             self.flush();
         }
         let base = self.code.next_rx();
-        emit_block(&mut self.emitted, &block, base, &env);
+        emit_block(&mut self.emitted, &block, base, &env, faults(&bus.arena, cpu));
         let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(pages) };
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
@@ -1288,6 +1312,7 @@ fn intact(snes: &Snes, pc: u32, check: &Option<Vec<u8>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::CodeByte;
     use oksfc_core::cart::Cartridge;
     use oksfc_core::watch::BusWatch;
 
@@ -1302,6 +1327,34 @@ mod tests {
         rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
         rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
         Snes::new(&Cartridge::from_bytes(&rom).unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn accesses_that_fault_are_told_as_long_as_their_address_is_known() {
+        let mut snes = console();
+        (snes.cpu.db, snes.cpu.d) = (0x00, 0x2100);
+        #[rustfmt::skip]
+        let code: [(&[u8], bool); 13] = [
+            (&[0xAD, 0x40, 0x21], true), // LDA $2140
+            (&[0xAD, 0x00, 0x10], false), // LDA $1000
+            (&[0x8D, 0x00, 0x80], true), // STA $8000, in ROM
+            (&[0xAD, 0x00, 0x80], false), // LDA $8000
+            (&[0xAF, 0x40, 0x21, 0x7E], false), // LDA $7E2140
+            (&[0xBD, 0x40, 0x21], false), // LDA $2140,X, which X may take elsewhere
+            (&[0xA5, 0x40], true), // LDA $40, of the direct page at $2100
+            (&[0xAB], false), // PLB
+            (&[0xAD, 0x40, 0x21], false), // LDA $2140
+            (&[0xA5, 0x40], true), // LDA $40
+            (&[0x5B], false), // TCD
+            (&[0xA5, 0x40], false), // LDA $40
+            (&[0xAF, 0x40, 0x21, 0x00], true), // LDA $002140
+        ];
+        let bytes = code.map(|(insn, _)| insn).concat();
+        let key = BlockKey { pc: 0x00_8000, m8: true, x8: true, memsel: false };
+        let byte = |a: u32| bytes.get(a as usize - 0x8000).map(|&value| CodeByte { value, ram: false });
+        let block = decode_block(key, byte);
+        let told: Vec<bool> = block.insns.iter().map(faults(&snes.bus.arena, &snes.cpu)).collect();
+        assert_eq!(told, code.map(|(_, faults)| faults));
     }
 
     #[test]

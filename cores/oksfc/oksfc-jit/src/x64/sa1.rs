@@ -228,7 +228,7 @@ impl X64Sa1Jit {
             exit: self.exit,
             not_found: self.not_found,
         };
-        emit_block(&mut self.emitted, &block, self.code.next_rx(), &env);
+        emit_block(&mut self.emitted, &block, self.code.next_rx(), &env, |_| false);
         debug_assert!(self.emitted.sites.is_empty(), "the SA-1's accesses have no sites");
         let Some(offset) = self.code.append(&self.emitted.code) else { return Entry::Interpret(None) };
         if self.linking {
