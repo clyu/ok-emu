@@ -37,6 +37,9 @@ type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
 /// The code cache's size.
 const CACHE_SIZE: usize = 32 << 20;
+/// How much of the S-CPU's code cache, and of the SA-1's, [`X64Jit::prepare`] has ready: more than
+/// most games have compiled after a minute.
+const READY: usize = 2 << 20;
 
 /// The times the code of a block in RAM may change before it is left to the interpreter: code
 /// that the program changes as it runs (an operand rewritten on each pass of a loop) would
@@ -342,6 +345,12 @@ impl X64Jit {
 
     /// [`crate::Jit::prepare`].
     pub fn prepare(&self, snes: &Snes) {
+        self.code.populate(READY);
+        if snes.bus.sa1.is_some()
+            && let Some(sa1) = &self.sa1
+        {
+            sa1.prepare();
+        }
         if snes.bus.gsu.is_some()
             && let Some(gsu) = &self.gsu
         {

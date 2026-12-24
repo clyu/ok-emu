@@ -17,7 +17,7 @@ use oksfc_core::sa1::{
 };
 
 use super::emit::{CALL_DECLINE, CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
-use super::{EnterFn, KeyMap, Seen};
+use super::{EnterFn, KeyMap, READY, Seen};
 use crate::ctx::{ExitReason, JitCtx, Sa1Page, Targets};
 use crate::frontend::{BlockKey, CodeByte, decode_sa1_block};
 use crate::{JitError, Sa1Stats};
@@ -120,6 +120,13 @@ impl X64Sa1Jit {
     /// The engine that the bus had, given back.
     pub fn from_engine(engine: Box<dyn Sa1Engine>) -> Option<Box<Self>> {
         (engine as Box<dyn Any>).downcast().ok()
+    }
+
+    /// Have the code cache's first pages ready, for a cartridge with the chip: a frame that
+    /// compiles hundreds of blocks would otherwise spend up to a tenth of its time waiting for
+    /// them.
+    pub fn prepare(&self) {
+        self.code.populate(READY);
     }
 
     pub fn stats(&self) -> Sa1Stats {
