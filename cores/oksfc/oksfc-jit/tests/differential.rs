@@ -11,6 +11,11 @@ use oksfc_core::upd77c25::asm::{alu, brch, dst, jp, mov, op, p, src};
 use oksfc_core::watch::BusWatch;
 use oksfc_jit::{Dispatched, Jit, JitConfig, lockstep};
 
+/// The JIT as games run it, and with blocks that do not jump to each other, which comparing the
+/// consoles after each needs ([`lockstep`]).
+const LINKED: JitConfig = JitConfig { linking: true };
+const UNLINKED: JitConfig = JitConfig { linking: false };
+
 /// xorshift64*.
 struct Rng(u64);
 
@@ -450,7 +455,7 @@ fn random_programs_run_alike_on_both_engines() {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let mut jit = Jit::new(LINKED).unwrap();
         for frame in 0..8 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
@@ -480,7 +485,7 @@ fn random_programs_run_alike_block_by_block() {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+        let mut jit = Jit::new(UNLINKED).unwrap();
         for frame in 0..4 {
             if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
                 panic!("seed {seed} (in RAM: {ram}), frame {frame}: {detail}");
@@ -565,14 +570,14 @@ fn random_programs_run_alike_with_hdma_in_their_lines() {
         let cart = program_after(rng.next(), ram, &setup, if fast { 0x80 } else { 0x00 }, &data);
         let new = || Snes::new(&cart, None).unwrap();
         let at = format!("seed {seed} (in RAM: {ram})");
-        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
         for frame in 0..6 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
             assert!(interp.save_state() == jitted.save_state(), "{at}, frame {frame}: the consoles differ");
         }
         // Block by block.
-        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig { linking: false }).unwrap());
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(UNLINKED).unwrap());
         for frame in 0..3 {
             if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
                 panic!("{at}, frame {frame}: {detail}");
@@ -674,7 +679,7 @@ fn small_program(code: &[u8], mut rom: Vec<u8>) -> Cartridge {
 /// that come at an event.
 fn assert_runs_compiled(cart: &Cartridge) {
     let new = || Snes::new(cart, None).unwrap();
-    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
     let frames = 6;
     for frame in 0..frames {
         interp.run_frame();
@@ -700,7 +705,7 @@ fn code_that_goes_on_in_changed_code_stays_compiled() {
         0xEE, 0x01, 0x02, 0x20, 0x00, 0x02, 0x80, 0xF8, // $800F: INC $0201 / JSR $0200 / BRA $800F
     ];
     let mut snes = Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for _ in 0..4 {
         jit.run_frame(&mut snes);
     }
@@ -744,7 +749,7 @@ fn returns_go_on_in_compiled_code() {
         0x00, 0x00, 0x28, 0x80, 0x09, 0x80, // $802E
     ];
     let new = || Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
-    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
     let frames = 6;
     for frame in 0..frames {
         interp.run_frame();
@@ -776,7 +781,7 @@ fn returns_go_on_in_the_code_as_it_is_now() {
         0xF4, 0xFF, 0x01, 0x60, // PEA $01FF / RTS
     ];
     let new = || Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
-    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+    let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
     interp.run_frame();
     jit.run_frame(&mut jitted);
     assert!(interp.save_state() == jitted.save_state(), "the consoles differ");
@@ -1008,7 +1013,7 @@ fn random_programs_that_reach_the_registers_run_alike() {
     for seed in 1..=40u64 {
         let cart = registers_program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let new = || Snes::new(&cart, None).unwrap();
-        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig::default()).unwrap());
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
         for frame in 0..4 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
@@ -1017,7 +1022,7 @@ fn random_programs_that_reach_the_registers_run_alike() {
         let count = |a| u64::from(jitted.bus.peek(a).wrapping_sub(oksfc_core::arena::WRAM_POWER_ON));
         (nmis, irqs) = (nmis + count(0x7E_1FE0), irqs + count(0x7E_1FE1));
         // Block by block.
-        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(JitConfig { linking: false }).unwrap());
+        let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(UNLINKED).unwrap());
         for frame in 0..2 {
             if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
                 panic!("seed {seed}, frame {frame}: {detail}");
@@ -1073,7 +1078,7 @@ fn frames_that_end_in_an_access_of_the_controllers_ports_end_alike() {
         let cart = controller_program(nmi);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let mut jit = Jit::new(LINKED).unwrap();
         let frames = 120;
         for frame in 0..frames {
             interp.run_frame();
@@ -1362,7 +1367,7 @@ fn programs_that_multiply_and_divide_run_alike_on_both_engines() {
         let cart = alu_program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), odd_d, fast);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let mut jit = Jit::new(LINKED).unwrap();
         for frame in 0..6 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
@@ -1374,7 +1379,7 @@ fn programs_that_multiply_and_divide_run_alike_on_both_engines() {
             }
         }
         // Block by block.
-        let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+        let mut jit = Jit::new(UNLINKED).unwrap();
         for frame in 0..2 {
             if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
                 panic!("seed {seed} (D odd: {odd_d}, fast: {fast}), frame {frame}: {detail}");
@@ -1501,7 +1506,7 @@ fn polling_loops_run_alike_on_both_engines() {
     let cart = polling_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..24 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -1518,7 +1523,7 @@ fn polling_loops_run_alike_on_both_engines() {
     assert!(s.skipped > s.interpreted, "{s:?}");
     assert!(interp.bus.peek(0x10) > 8, "the program went around {} times", interp.bus.peek(0x10));
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..8 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -1572,7 +1577,7 @@ fn polling_loops_of_the_ports_see_a_write_between_their_reads() {
             let cart = handshake_program(nops, bits);
             let mut interp = Snes::new(&cart, None).unwrap();
             let mut jitted = Snes::new(&cart, None).unwrap();
-            let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+            let mut jit = Jit::new(UNLINKED).unwrap();
             if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
                 panic!("{nops} NOPs and {bits} BITs: {detail}");
             }
@@ -1625,7 +1630,7 @@ fn polling_loops_go_past_the_events_of_lines_alike() {
     let cart = long_polling_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 12;
     for frame in 0..frames {
         interp.run_frame();
@@ -1644,7 +1649,7 @@ fn polling_loops_go_past_the_events_of_lines_alike() {
     let s = jit.stats();
     assert!(s.interpreted < 500 * frames, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -1715,7 +1720,7 @@ fn polling_loops_of_4212_go_past_its_hblank_flag_alike() {
     let cart = hblank_polling_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 24;
     for frame in 0..frames {
         interp.run_frame();
@@ -1736,7 +1741,7 @@ fn polling_loops_of_4212_go_past_its_hblank_flag_alike() {
     assert!(s.interpreted < 500 * frames, "{s:?}");
     // Block by block, which compares the processors after each skip: one that left A or V
     // as an iteration other than the last read them would differ.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..10 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -1831,7 +1836,7 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
     let cart = sa1_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..12 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -1852,7 +1857,7 @@ fn programs_with_an_sa1_run_alike_on_both_engines() {
     let s = jit.stats();
     assert!(s.dispatches > 1000 && s.blocks_compiled < jitted.bus.map_generation, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -1998,7 +2003,7 @@ fn polling_loops_of_the_sa1s_memories_run_alike_on_both_engines() {
     let cart = sa1_polling_program(true, false);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..12 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -2018,7 +2023,7 @@ fn polling_loops_of_the_sa1s_memories_run_alike_on_both_engines() {
     let irqs = jitted.bus.sa1.as_deref().unwrap().iram[0x10];
     assert!(irqs > 0, "the SA-1's timer interrupted it");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2039,7 +2044,7 @@ fn polling_loops_go_past_the_lines_in_which_the_sa1_waits_alike() {
     let cart = sa1_polling_program(false, false);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 12;
     for frame in 0..frames {
         interp.run_frame();
@@ -2060,7 +2065,7 @@ fn polling_loops_go_past_the_lines_in_which_the_sa1_waits_alike() {
     let s = jit.stats();
     assert!(s.interpreted < 1000 * frames, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2080,7 +2085,7 @@ fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
     let cart = sa1_polling_program(true, true);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 12;
     for frame in 0..frames {
         interp.run_frame();
@@ -2100,7 +2105,7 @@ fn polling_loops_of_sfr_in_wram_run_alike_on_both_engines() {
     let s = jit.stats();
     assert!(s.skipped > 2000 * frames, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2176,7 +2181,7 @@ fn polling_loops_of_i_ram_see_the_sa1_as_of_their_reads() {
     let cart = sa1_handshake_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 120;
     for frame in 0..frames {
         interp.run_frame();
@@ -2194,7 +2199,7 @@ fn polling_loops_of_i_ram_see_the_sa1_as_of_their_reads() {
     let rounds = jitted.bus.peek(0x7E_0010);
     assert!(rounds >= frames - 2, "the processors went around {rounds} times");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2289,7 +2294,7 @@ fn polling_loops_of_the_gsus_sfr_run_alike_on_both_engines() {
     let cart = gsu_polling_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 12;
     for frame in 0..frames {
         interp.run_frame();
@@ -2309,7 +2314,7 @@ fn polling_loops_of_the_gsus_sfr_run_alike_on_both_engines() {
     let s = jit.stats();
     assert!(s.skipped > 2000 * frames, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2418,7 +2423,7 @@ fn polling_loops_of_sfr_see_the_gsu_as_of_their_reads() {
     let cart = gsu_irq_polling_program(false);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     let frames = 16;
     for frame in 0..frames {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
@@ -2449,7 +2454,7 @@ fn polling_loops_of_sfr_go_through_hdma_as_the_bus_runs_it() {
     let cart = gsu_irq_polling_program(true);
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     let frames = 16;
     for frame in 0..frames {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
@@ -2554,7 +2559,7 @@ fn polling_loops_of_the_cx4s_busy_flag_run_alike_on_both_engines() {
     let cart = cx4_polling_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 12;
     for frame in 0..frames {
         interp.run_frame();
@@ -2574,7 +2579,7 @@ fn polling_loops_of_the_cx4s_busy_flag_run_alike_on_both_engines() {
     let s = jit.stats();
     assert!(s.skipped > 6000 * frames, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2664,7 +2669,7 @@ fn programs_with_a_dsp1_run_alike_on_both_engines() {
     let cart = dsp1_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..6 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -2687,7 +2692,7 @@ fn programs_with_a_dsp1_run_alike_on_both_engines() {
     let s = jit.stats();
     assert!(s.dispatches > 0 && s.interpreted < 100, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2744,7 +2749,7 @@ fn code_in_a_window_of_the_spc7110_follows_its_bank() {
     let cart = spc7110_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..6 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -2756,7 +2761,7 @@ fn code_in_a_window_of_the_spc7110_follows_its_bank() {
     assert_eq!([0x7E_0015, 0x7E_0016].map(|a| jitted.bus.peek(a)), [0x11, 0x22], "as a pointer leads there");
     assert!(jitted.bus.map_generation > 100, "the bank changed {} times", jitted.bus.map_generation);
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2805,7 +2810,7 @@ fn reads_of_the_s_rtc_go_on_alike() {
     let cart = srtc_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..6 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -2815,7 +2820,7 @@ fn reads_of_the_s_rtc_go_on_alike() {
     let reads: Vec<u8> = (0x100..0x200).map(|a| jitted.bus.peek(a)).collect();
     assert!(reads.windows(5).any(|w| w == [0x2F, 0x28, 0x25, 0x29, 0x25]), "{reads:02X?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2876,7 +2881,7 @@ fn programs_that_reach_the_obc1_s_ports_run_alike() {
     let cart = obc1_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..4 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -2900,7 +2905,7 @@ fn programs_that_reach_the_obc1_s_ports_run_alike() {
     // Of the ports' accesses, the compiled code made all but INC's.
     let s = jit.stats();
     assert!(s.interpreted < u64::from(passes) * 4, "{passes} passes: {s:?}");
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -2955,7 +2960,7 @@ fn latches_of_the_super_scope_come_alike() {
     let cart = scope_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     // Cursor held, the gun moving down and right a frame at a time.
     let input = |frame: u8| Some(ScopeInput { aim: Some((20 + frame, 40 + frame)), buttons: buttons::CURSOR });
     for frame in 0..6 {
@@ -2971,7 +2976,7 @@ fn latches_of_the_super_scope_come_alike() {
     assert_eq!(kept(2), [61, 62, 63, 64], "H");
     assert_eq!(kept(3), [41, 42, 43, 44], "V");
     assert_eq!(kept(4), [0x40; 4]);
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..2 {
         interp.set_scope(input(6 + frame));
         jitted.set_scope(input(6 + frame));
@@ -3011,7 +3016,7 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
     let cart = increment_inside_a_block_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..4 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -3027,7 +3032,7 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
         "the code after the increment, at {rest:X}-{rest_end:X}, is not the end of its block's, at {start:X}-{end:X}"
     );
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..2 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -3093,7 +3098,7 @@ fn compiled_code_runs_through_the_events_that_it_does_not_see_alike() {
     let cart = events_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     let frames = 12;
     for frame in 0..frames {
         interp.run_frame();
@@ -3110,7 +3115,7 @@ fn compiled_code_runs_through_the_events_that_it_does_not_see_alike() {
     // loop's writes of registers.
     assert!(s.interpreted < 20 * frames, "{s:?}");
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..4 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
@@ -3162,7 +3167,7 @@ fn hdma_reads_what_compiled_code_wrote_before_it() {
         let cart = hdma_source_program(high);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let mut jit = Jit::new(LINKED).unwrap();
         for frame in 0..6 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
@@ -3217,7 +3222,7 @@ fn compiled_code_stops_where_overscan_turned_off_starts_vblank() {
     let cart = overscan_program();
     let mut interp = Snes::new(&cart, None).unwrap();
     let mut jitted = Snes::new(&cart, None).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(LINKED).unwrap();
     for frame in 0..6 {
         interp.run_frame();
         jit.run_frame(&mut jitted);
@@ -3228,7 +3233,7 @@ fn compiled_code_stops_where_overscan_turned_off_starts_vblank() {
         }
     }
     // Block by block.
-    let mut jit = Jit::new(JitConfig { linking: false }).unwrap();
+    let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..3 {
         if let Err(detail) = lockstep::run_frame_compared(&mut interp, &mut jitted, &mut jit) {
             panic!("frame {frame}: {detail}");
