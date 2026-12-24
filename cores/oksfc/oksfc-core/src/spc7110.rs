@@ -11,6 +11,8 @@
 //! mostly the check program that all three games carry ("SPC7110 CHECK PROGRAM", run on first
 //! power-up), whose addresses below are those of Far East of Eden Zero.
 
+use std::hint::select_unpredictable;
+
 use serde::{Deserialize, Serialize};
 
 /// The program ROM before the data ROM in the image ("ROM-Image Format").
@@ -39,41 +41,132 @@ fn data_byte(data: &[u8], offset: u32) -> u8 {
     if data.is_empty() { 0 } else { data[offset as usize % data.len()] }
 }
 
-/// The context of a pixel from its neighbours ("get_con").
-fn get_con(a: u8, b: u8, c: u8) -> usize {
-    if a == b && b == c {
-        0
-    } else if a == b {
-        1
-    } else if b == c {
-        2
-    } else if a == c {
-        3
-    } else {
-        4
+/// How likely a context takes its less probable symbol, in the high byte, and its state: the
+/// index in the tables above, times 2, plus whether its symbols are inverted.
+const fn context(index: u8, invert: u8) -> u16 {
+    (EVOLUTION_PROB[index as usize] as u16) << 8 | (index << 1 | invert) as u16
+}
+
+/// A context after a bit, by its state, plus 128 for the less probable symbol, plus 256 when
+/// the interval stays wide enough for the context to stay as it is.
+static NEXT_CONTEXT: [u16; 512] = {
+    let mut next = [0; 512];
+    let mut state = 0;
+    while state < 2 * EVOLUTION_PROB.len() {
+        let (i, invert) = (state / 2, (state % 2) as u8);
+        next[state] = context(EVOLUTION_NEXT_MPS[i], invert);
+        next[state | 128] = context(EVOLUTION_NEXT_LPS[i], invert ^ (EVOLUTION_PROB[i] > 80) as u8);
+        next[state | 256] = context(i as u8, invert);
+        state += 1;
     }
+    next
+};
+
+/// The context of a pixel from its neighbours ("get_con").
+#[inline(always)]
+fn get_con(a: u32, b: u32, c: u32) -> usize {
+    // By a == b, b == c and a == c, in bits 0 to 2: 0 when all are alike, 4 when none are.
+    const CON: [u8; 8] = [4, 1, 2, 0, 3, 0, 0, 0];
+    usize::from(CON[usize::from(a == b) | usize::from(b == c) << 1 | usize::from(a == c) << 2])
 }
 
 /// Bits `high`, `high - step`, ... of `out`, eight of them, the first the highest.
+#[inline(always)]
 fn plane(out: u32, high: u32, step: u32) -> u8 {
     (0..8).fold(0, |v, i| v << 1 | (out >> (high - i * step) & 1) as u8)
 }
 
-/// Bring `value` to the front of `order`, the others keeping their order
-/// ("do_pixel_order": `m=0, x=value, repeat, exchange(x, order[m]), m=m+1, until x=value`).
-fn to_front(order: &mut [u8], value: u8) {
-    let mut x = value;
-    for slot in order {
-        std::mem::swap(&mut x, slot);
-        if x == value {
-            break;
+/// The nibbles of a number, each 1.
+const NIBBLES: u64 = 0x1111_1111_1111_1111;
+
+/// Bring `value` to the front of `order`, a list of nibbles from the lowest, the others keeping
+/// their order ("do_pixel_order": `m=0, x=value, repeat, exchange(x, order[m]), m=m+1, until
+/// x=value`).
+#[inline(always)]
+fn to_front(order: u64, value: u32) -> u64 {
+    let x = order ^ (u64::from(value) * NIBBLES);
+    // The highest bit of the nibble that is `value`: the lowest set, as no nibble below it is
+    // 0 and borrows.
+    let found = x.wrapping_sub(NIBBLES) & !x & NIBBLES << 3;
+    let through = found ^ found.wrapping_sub(1);
+    order & !through | (order << 4 | u64::from(value)) & through
+}
+
+/// "do_pixel_order": the pixel that `decoded` stands for, given its neighbours: `a` to the left,
+/// `b` above and `c` left of that, which becomes `b` for the next pixel. In mode 1 the values
+/// above 3 stay behind the others in `order`.
+#[inline(always)]
+fn pixel(order: &mut u64, a: u32, b: u32, c: &mut u32, decoded: usize) -> u32 {
+    *order = to_front(*order, a);
+    let real = to_front(to_front(to_front(*order, *c), b), a);
+    *c = b;
+    (real >> (4 * decoded)) as u32 & 0xF
+}
+
+/// The arithmetic decoder while it decodes a group of pixels. Compressed data is close to
+/// random, and so is any branch on a decoded bit: there is none.
+struct Bits<'a> {
+    /// The value compared with the interval in the highest byte, and the data after it.
+    val: u64,
+    /// The bits of `val` after its highest byte that hold data.
+    ahead: u32,
+    /// The width of the interval: 128 to 256 between bits.
+    range: u32,
+    src: u32,
+    data: &'a [u8],
+    contexts: &'a mut [u16; 32],
+}
+
+impl Bits<'_> {
+    /// Have 28 bits ahead, all that four bits of output can take at 7 each.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.ahead < 28 {
+            let at = self.src as usize;
+            let next = match self.data.get(at..at + 8) {
+                Some(bytes) => u64::from_be_bytes(bytes.try_into().expect("8 bytes")),
+                None => self.next_wrapping(),
+            };
+            // The bits beyond the whole bytes counted here come again next time, alike.
+            self.val |= next >> (8 + self.ahead);
+            let bytes = (56 - self.ahead) / 8;
+            self.ahead += bytes * 8;
+            self.src = self.src.wrapping_add(bytes);
         }
+    }
+
+    #[cold]
+    fn next_wrapping(&self) -> u64 {
+        (0..8).fold(0, |v, i| v << 8 | u64::from(data_byte(self.data, self.src.wrapping_add(i))))
+    }
+
+    /// "decompression_core": one more bit after those of `decoded`, in context `con`.
+    #[inline(always)]
+    fn bit(&mut self, con: usize, decoded: usize) -> usize {
+        let context = &mut self.contexts[con & 31];
+        let (prob, state) = (u32::from(*context >> 8), usize::from(*context & 0x7F));
+        let rest = self.range - prob;
+        // The chapter's pseudocode subtracts top-1 for the less probable symbol; its own worked
+        // examples ("SNES Cart SPC7110 Notes") only decompress with top+1, which is `rest`, the
+        // start of the upper interval.
+        let (upper, lower) = self.val.overflowing_sub(u64::from(rest) << 56);
+        let lps = !lower;
+        let range = select_unpredictable(lps, prob, rest);
+        self.val = select_unpredictable(lps, upper, self.val);
+        // Never 0, which counting its zeros would take care of.
+        let shift = (range | 1).leading_zeros() - 24;
+        *context = NEXT_CONTEXT[state | usize::from(lps) << 7 | (range as usize & 128) << 1];
+        self.range = range << shift;
+        self.val <<= shift;
+        self.ahead -= shift;
+        decoded << 1 | (state & 1 ^ usize::from(lps))
     }
 }
 
 /// The decompression unit ("SNES Cart SPC7110 Decompression Algorithm"): an endless stream of
 /// bytes from compressed data in the data ROM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DecompressorState", into = "DecompressorState")]
 pub struct Decompressor {
     mode: u8,
     /// The next byte of compressed data, in the data ROM.
@@ -84,13 +177,80 @@ pub struct Decompressor {
     top: u8,
     val: u16,
     in_count: u8,
-    order: [u8; 16],
-    context_index: [u8; 32],
-    context_invert: [u8; 32],
+    /// The 16 pixel values, the first in the lowest nibble.
+    order: u64,
+    /// See [`context`].
+    contexts: [u16; 32],
     /// Modes 1 and 2: the second plane of the last group of pixels.
     plane1: u8,
     /// Mode 2: planes 2 and 3 of the tile's 8 rows, which come after its planes 0 and 1.
     buffer: [u8; 16],
+}
+
+/// A [`Decompressor`] as save states keep it.
+#[derive(Clone, Serialize, Deserialize)]
+struct DecompressorState {
+    mode: u8,
+    src: u32,
+    buf_index: u32,
+    out: u32,
+    c: u8,
+    top: u8,
+    val: u16,
+    in_count: u8,
+    order: [u8; 16],
+    context_index: [u8; 32],
+    context_invert: [u8; 32],
+    plane1: u8,
+    buffer: [u8; 16],
+}
+
+impl From<Decompressor> for DecompressorState {
+    fn from(d: Decompressor) -> Self {
+        let Decompressor { mode, src, buf_index, out, c, top, val, in_count, order, contexts, plane1, buffer } = d;
+        Self {
+            mode,
+            src,
+            buf_index,
+            out,
+            c,
+            top,
+            val,
+            in_count,
+            order: std::array::from_fn(|i| (order >> (4 * i)) as u8 & 0xF),
+            context_index: contexts.map(|context| context as u8 >> 1),
+            context_invert: contexts.map(|context| context as u8 & 1),
+            plane1,
+            buffer,
+        }
+    }
+}
+
+impl TryFrom<DecompressorState> for Decompressor {
+    type Error = &'static str;
+
+    fn try_from(s: DecompressorState) -> Result<Self, Self::Error> {
+        let DecompressorState { mode, src, buf_index, out, c, top, val, in_count, plane1, buffer, .. } = s;
+        let contexts = s.context_index.iter().all(|&i| usize::from(i) < EVOLUTION_PROB.len())
+            && s.context_invert.iter().all(|&invert| invert < 2);
+        if top < 127 || in_count > 7 || !contexts || s.order.iter().any(|&value| value > 0xF) {
+            return Err("no state of the SPC7110's decompressor");
+        }
+        Ok(Self {
+            mode,
+            src,
+            buf_index,
+            out,
+            c,
+            top,
+            val,
+            in_count,
+            order: s.order.iter().rev().fold(0, |order, &value| order << 4 | u64::from(value)),
+            contexts: std::array::from_fn(|i| context(s.context_index[i], s.context_invert[i])),
+            plane1,
+            buffer,
+        })
+    }
 }
 
 impl Default for Decompressor {
@@ -104,9 +264,8 @@ impl Default for Decompressor {
             top: 255,
             val: 0,
             in_count: 0,
-            order: std::array::from_fn(|i| i as u8),
-            context_index: [0; 32],
-            context_invert: [0; 32],
+            order: 0xFEDC_BA98_7654_3210,
+            contexts: [context(0, 0); 32],
             plane1: 0,
             buffer: [0; 16],
         }
@@ -121,60 +280,40 @@ impl Decompressor {
         self.val = u16::from(data_byte(data, src)) << 8;
     }
 
-    /// "decompression_core": one more bit of `decoded`, in context `con`.
-    fn bit(&mut self, con: usize, decoded: &mut u32, data: &[u8]) {
-        *decoded = *decoded << 1 ^ u32::from(self.context_invert[con]);
-        let evl = usize::from(self.context_index[con]);
-        let prob = EVOLUTION_PROB[evl];
-        self.top -= prob;
-        let msb = (self.val >> 8) as u8;
-        if msb > self.top {
-            // The chapter's pseudocode subtracts top-1 here; its own worked examples ("SNES
-            // Cart SPC7110 Notes") only decompress with top+1, the start of the upper interval.
-            self.val = u16::from(msb - (self.top + 1)) << 8 | self.val & 0xFF;
-            self.top = prob - 1;
-            if self.top > 79 {
-                self.context_invert[con] ^= 1;
-            }
-            *decoded ^= 1;
-            self.context_index[con] = EVOLUTION_NEXT_LPS[evl];
-        } else if self.top <= 126 {
-            self.context_index[con] = EVOLUTION_NEXT_MPS[evl];
-        }
-        while self.top <= 126 {
-            if self.in_count == 0 {
-                self.val = self.val & 0xFF00 | u16::from(data_byte(data, self.src));
-                self.src = self.src.wrapping_add(1);
-                self.in_count = 8;
-            }
-            self.top = (self.top << 1) + 1;
-            self.val <<= 1;
-            self.in_count -= 1;
-        }
-    }
-
-    /// "do_pixel_order": the pixel that `decoded` stands for, given its neighbours.
-    fn pixel(&mut self, a: u8, b: u8, shift: u32, decoded: u32) {
-        let colours = 1usize << shift;
-        to_front(&mut self.order[..colours], a);
-        let mut real = self.order;
-        for value in [self.c, b, a] {
-            to_front(&mut real[..colours], value);
-        }
-        self.out = (self.out << shift).wrapping_add(u32::from(real[decoded as usize]));
-        self.c = b;
+    /// Have `decode` decode a group of pixels, given `out`, `c` and `order` as well.
+    #[inline(always)]
+    fn group(&mut self, data: &[u8], decode: impl FnOnce(&mut Bits, &mut u32, &mut u32, &mut u64)) {
+        let mut bits = Bits {
+            val: u64::from(self.val) << 48,
+            ahead: u32::from(self.in_count),
+            range: u32::from(self.top) + 1,
+            src: self.src,
+            data,
+            contexts: &mut self.contexts,
+        };
+        // In variables of their own, which the compiler keeps in registers.
+        let (mut out, mut c, mut order) = (self.out, u32::from(self.c), self.order);
+        decode(&mut bits, &mut out, &mut c, &mut order);
+        let Bits { val, ahead, range, src, .. } = bits;
+        // The whole bytes ahead have not been fetched yet, as the chip's registers count it.
+        self.in_count = (ahead % 8) as u8;
+        self.src = src.wrapping_sub(ahead / 8);
+        self.val = (val >> 48) as u16 & !(0xFF >> self.in_count);
+        self.top = (range - 1) as u8;
+        (self.out, self.c, self.order) = (out, c as u8, order);
     }
 
     fn mode0(&mut self, data: &[u8]) -> u8 {
-        for base in [0, 15] {
-            let mut decoded = 0;
-            self.bit(base, &mut decoded, data);
-            for add in [1, 3, 7] {
-                let con = base + add + decoded as usize;
-                self.bit(con, &mut decoded, data);
+        self.group(data, |bits, out, _, _| {
+            for base in [0, 15] {
+                bits.refill();
+                let mut decoded = bits.bit(base, 0);
+                for add in [1, 3, 7] {
+                    decoded = bits.bit(base + add + decoded, decoded);
+                }
+                *out = (*out << 4) ^ ((*out >> 12 ^ decoded as u32) & 0xF);
             }
-            self.out = (self.out << 4) ^ ((self.out >> 12 ^ decoded) & 0xF);
-        }
+        });
         self.out as u8
     }
 
@@ -182,15 +321,16 @@ impl Decompressor {
         if self.buf_index & 1 != 0 {
             return self.plane1;
         }
-        for _ in 0..8 {
-            let (a, b) = ((self.out >> 2) as u8 & 3, (self.out >> 14) as u8 & 3);
-            let mut decoded = 0;
-            let con = get_con(a, b, self.c);
-            self.bit(con, &mut decoded, data);
-            let con = con * 2 + 5 + decoded as usize;
-            self.bit(con, &mut decoded, data);
-            self.pixel(a, b, 2, decoded);
-        }
+        self.group(data, |bits, out, c, order| {
+            for _ in 0..8 {
+                bits.refill();
+                let (a, b) = (*out >> 2 & 3, *out >> 14 & 3);
+                let con = get_con(a, b, *c);
+                let decoded = bits.bit(con, 0);
+                let decoded = bits.bit(con * 2 + 5 + decoded, decoded);
+                *out = *out << 2 | pixel(order, a, b, c, decoded);
+            }
+        });
         self.plane1 = plane(self.out, 14, 2);
         plane(self.out, 15, 2)
     }
@@ -203,18 +343,19 @@ impl Decompressor {
         if i & 1 != 0 {
             return self.plane1;
         }
-        for _ in 0..8 {
-            let (a, b) = (self.out as u8 & 0xF, (self.out >> 28) as u8 & 0xF);
-            let mut decoded = 0;
-            self.bit(0, &mut decoded, data);
-            let con = decoded as usize + 1;
-            self.bit(con, &mut decoded, data);
-            let con = if con == 2 { decoded as usize + 11 } else { get_con(a, b, self.c) + 3 + decoded as usize * 5 };
-            self.bit(con, &mut decoded, data);
-            let con = usize::from(MODE2_CONTEXT[con]) + (decoded & 1) as usize;
-            self.bit(con, &mut decoded, data);
-            self.pixel(a, b, 4, decoded);
-        }
+        self.group(data, |bits, out, c, order| {
+            for _ in 0..8 {
+                bits.refill();
+                let (a, b) = (*out & 0xF, *out >> 28);
+                let first = bits.bit(0, 0);
+                let decoded = bits.bit(first + 1, first);
+                let con = select_unpredictable(first == 1, decoded + 11, get_con(a, b, *c) + 3 + decoded * 5);
+                let decoded = bits.bit(con, decoded);
+                let con = usize::from(MODE2_CONTEXT[con]) + (decoded & 1);
+                let decoded = bits.bit(con, decoded);
+                *out = *out << 4 | pixel(order, a, b, c, decoded);
+            }
+        });
         self.buffer[i as usize & 0x0F] = plane(self.out, 29, 4);
         self.buffer[(i as usize + 1) & 0x0F] = plane(self.out, 28, 4);
         self.plane1 = plane(self.out, 30, 4);
