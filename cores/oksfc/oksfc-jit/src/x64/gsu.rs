@@ -429,6 +429,64 @@ impl X64GsuJit {
         }
     }
 
+    /// Have the code compiled for ROM and RAM of these sizes.
+    #[cold]
+    #[inline(never)]
+    fn resize(&mut self, rom: usize, ram: usize) {
+        if !self.blocks.is_empty() {
+            self.flush();
+        }
+        self.sizes = (rom, ram);
+        self.masks = Masks::of(rom, ram);
+    }
+
+    /// The entry of `key`, which `recent` does not have, or 0 if the interpreter runs the
+    /// instruction there; what the run comes to if its code is new, which the interpreter runs:
+    /// up to a jump, or the instruction alone where a block holds it, as the next may have an
+    /// entry.
+    #[cold]
+    #[inline(never)]
+    fn find(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Result<usize, Ran> {
+        if self.is_new(key) {
+            let Some((source, index)) = self.point(key) else { return Err(Ran::New) };
+            let insn = self.sources[source].block.insns[index];
+            self.ran_new(1, Some(insn.addr.wrapping_add(u16::from(insn.len))));
+            return Err(Ran::Nothing);
+        }
+        let entry = self.entry(gsu, key, rom, ram).unwrap_or(0);
+        let packed = key.packed();
+        self.recent[recent_slot(packed)] = (packed + 1, entry);
+        Ok(entry)
+    }
+
+    /// Go on with a run that started at `clock` and left compiled code for the reason `left`, not
+    /// [`Reason::Next`].
+    #[cold]
+    #[inline(never)]
+    fn go_on(&mut self, gsu: &mut Gsu, mut left: u32, clock: u64, target: u64, rom: &[u8], ram: &mut [u8]) -> Ran {
+        while left != Reason::Next as u32 {
+            let entry = if left >= Reason::Path as u32 {
+                self.path(gsu, (left - Reason::Path as u32) as usize)
+            } else {
+                self.stats.entries_failed += 1;
+                let replace = std::mem::take(&mut self.ctx.replace) != 0;
+                let replaced = if replace { self.replace(gsu, rom, ram) } else { None };
+                // Blocks that linked to the block may have run: then the run ran instructions, and
+                // the next is the run's caller's to look at, which may be a STOP that it stops
+                // before.
+                if gsu.clock != clock {
+                    return Ran::Compiled;
+                }
+                // Nothing ran: the run starts in the new block, if there is one, which is compiled
+                // for the chip as it is, so that its start asks for no other.
+                let Some(new) = replaced else { return Ran::Nothing };
+                new
+            };
+            left = self.enter(gsu, entry, target, rom, ram);
+        }
+        Ran::Compiled
+    }
+
     /// Whether the interpreter is to run the code from `key` on, as it is new: a run has not
     /// started there before, or the interpreter came to it in new code without a jump. Compiling
     /// code takes tens of times as long as interpreting it once, and most of the blocks that a
@@ -614,57 +672,25 @@ impl X64GsuJit {
 impl GsuEngine for X64GsuJit {
     fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> Ran {
         if self.sizes != (rom.len(), ram.len()) {
-            if !self.blocks.is_empty() {
-                self.flush();
-            }
-            self.sizes = (rom.len(), ram.len());
-            self.masks = Masks::of(rom.len(), ram.len());
+            self.resize(rom.len(), ram.len());
         }
         let key = GsuKey::of(gsu);
         let packed = key.packed();
-        let slot = recent_slot(packed);
-        let mut entry = match self.recent[slot] {
+        let entry = match self.recent[recent_slot(packed)] {
             (k, entry) if k == packed + 1 => entry,
-            _ => {
-                if self.is_new(key) {
-                    // Up to a jump, or the instruction alone where a block holds it, as the next
-                    // may have an entry.
-                    let Some((source, index)) = self.point(key) else { return Ran::New };
-                    let insn = self.sources[source].block.insns[index];
-                    self.ran_new(1, Some(insn.addr.wrapping_add(u16::from(insn.len))));
-                    return Ran::Nothing;
-                }
-                let entry = self.entry(gsu, key, rom, ram).unwrap_or(0);
-                self.recent[slot] = (packed + 1, entry);
-                entry
-            }
+            _ => match self.find(gsu, key, rom, ram) {
+                Ok(entry) => entry,
+                Err(ran) => return ran,
+            },
         };
         if entry == 0 {
             self.stats.declined += 1;
             return Ran::Nothing;
         }
         let clock = gsu.clock;
-        loop {
-            match self.enter(gsu, entry, target, rom, ram) {
-                n if n == Reason::Next as u32 => return Ran::Compiled,
-                n if n >= Reason::Path as u32 => {
-                    entry = self.path(gsu, (n - Reason::Path as u32) as usize);
-                    continue;
-                }
-                _ => {}
-            }
-            self.stats.entries_failed += 1;
-            let replaced = if std::mem::take(&mut self.ctx.replace) != 0 { self.replace(gsu, rom, ram) } else { None };
-            // Blocks that linked to the block may have run: then the run ran instructions, and
-            // the next is the run's caller's to look at, which may be a STOP that it stops
-            // before.
-            if gsu.clock != clock {
-                return Ran::Compiled;
-            }
-            // Nothing ran: the run starts in the new block, if there is one, which is compiled
-            // for the chip as it is, so that its start asks for no other.
-            let Some(new) = replaced else { return Ran::Nothing };
-            entry = new;
+        match self.enter(gsu, entry, target, rom, ram) {
+            left if left == Reason::Next as u32 => Ran::Compiled,
+            left => self.go_on(gsu, left, clock, target, rom, ram),
         }
     }
 
