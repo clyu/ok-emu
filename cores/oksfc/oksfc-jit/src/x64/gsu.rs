@@ -40,6 +40,9 @@
 //! there does on its next pass: its new block ends before the window; and that of an entry of
 //! the cache whose end the window no longer holds: its new block ends at the window's edge.
 //!
+//! A block leaves out what it seldom runs, where the interpreter's read reads a byte of code
+//! ([`Path`]): compiled as the first run comes to it, from a stub that jumps there from then on.
+//!
 //! No jump, call or return (with the compare or test fused with it) crosses or ends at a
 //! 32-byte boundary, but the jumps to the exit routines ([`align_jump`]).
 
@@ -157,6 +160,9 @@ enum Reason {
     /// The block's bytes are not what it was compiled from, or not all loaded, or not in the
     /// cache's window: nothing of it ran (the blocks that linked to it may have).
     EntryFailed = 1,
+    /// Plus a path's index in [`X64GsuJit::paths`]: a run came to the path's stub, and goes on
+    /// in the path once it is compiled. The chip holds the clock and the flags only.
+    Path = 2,
 }
 
 // ---------------------------------------------------------------------- the interpreter's side
@@ -281,6 +287,16 @@ struct Source {
     points: Vec<Resume>,
 }
 
+/// A path that a block left to compile as a run comes to it.
+#[derive(Debug, Clone, Copy)]
+struct Left {
+    /// The block's index in [`X64GsuJit::sources`].
+    source: usize,
+    /// The path's stub, in the code cache, whose first five bytes a jump to the path replaces.
+    stub: usize,
+    path: Path,
+}
+
 /// The bytes of the address space that each of [`X64GsuJit::holding`]'s lists is for.
 const SPAN: usize = 64;
 
@@ -312,6 +328,8 @@ pub struct X64GsuJit {
     /// block has some twenty points, few of which a run ever starts at, and a map of the keys
     /// of all took longer to fill.
     holding: Box<[Vec<u32>]>,
+    /// The paths that the blocks left, compiled since or not.
+    paths: Vec<Left>,
     ctx: Box<GsuCtx>,
     /// The sizes of ROM and RAM that the code was compiled for, and their masks.
     sizes: (usize, usize),
@@ -363,6 +381,7 @@ impl X64GsuJit {
             linked: KeyMap::default(),
             sources: Vec::new(),
             holding: vec![Vec::new(); (1 << 16) / SPAN].into_boxed_slice(),
+            paths: Vec::new(),
             ctx: Box::default(),
             sizes: (0, 0),
             masks: None,
@@ -391,6 +410,7 @@ impl X64GsuJit {
         self.linked.clear();
         self.sources.clear();
         self.holding.iter_mut().for_each(Vec::clear);
+        self.paths.clear();
         self.code.truncate(self.globals_end);
         self.stats.flushes += 1;
     }
@@ -458,32 +478,18 @@ impl X64GsuJit {
         if self.code.remaining() < ROOM {
             self.flush();
         }
-        let timing = Timing {
-            cache: gsu.cache_cycles() as i32,
-            fetch: gsu.fetch_cycles() as i32,
-            multiply: gsu.multiply_wait(false) as i32,
-            multiply_long: gsu.multiply_wait(true) as i32,
-            ram_byte: gsu.ram_cycles(true) as i32,
-            ram_word: gsu.ram_cycles(false) as i32,
-            rom_buffer: gsu.rom_buffer_cycles() as i32,
-        };
+        let timing = Timing::of(gsu);
         let guess = |n: u8| gsu.r[usize::from(n)];
         let code = |addr: u16| gsu.rom_code_byte(addr, rom);
         let mut emitted = std::mem::take(&mut self.emitted);
+        emitted.first_path = self.paths.len() as u32;
         emit_block(&mut emitted, &self.decoded, self.code.next_rx(), &self.env, timing, self.masks, guess, &code);
         let offset = self.code.append(&emitted.code)?;
         let entry = self.code.rx_base() + offset;
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
         self.blocks.insert(key, Entry::Compiled(entry));
-        for link in &emitted.links {
-            let rel32 = offset + link.rel32;
-            match self.blocks.get(&link.target) {
-                Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
-                Some(Entry::Interpret) => {}
-                Some(Entry::Seen) | None => self.unlinked.entry(link.target).or_default().push(rel32),
-            }
-        }
+        self.link_exits(offset, &emitted.links);
         for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
             self.link(rel32, key);
         }
@@ -492,6 +498,8 @@ impl X64GsuJit {
         for list in &mut self.holding[usize::from(key.addr) / SPAN..=usize::from(last) / SPAN] {
             list.push(self.sources.len() as u32);
         }
+        let source = self.sources.len();
+        self.paths.extend(emitted.paths.iter().map(|&(at, path)| Left { source, stub: offset + at, path }));
         let points = emitted.resumes.iter().map(|&r| Resume { at: offset as u32 + r.at, ..r }).collect();
         self.sources.push(Source { block, points });
         self.emitted = emitted;
@@ -512,6 +520,43 @@ impl X64GsuJit {
             self.link(rel32, key);
         }
         Some(entry)
+    }
+
+    /// Compile path `index` of `paths`, which a run has come to, for the chip as it is, and have
+    /// its stub jump there: its entry.
+    fn path(&mut self, gsu: &Gsu, index: usize) -> usize {
+        let Left { source, stub, path } = self.paths[index];
+        let block = std::mem::take(&mut self.sources[source].block);
+        if self.code.remaining() < ROOM {
+            // The path goes on without its block.
+            self.flush();
+        }
+        let mut emitted = std::mem::take(&mut self.emitted);
+        emit_path(&mut emitted, &block, self.code.next_rx(), &self.env, Timing::of(gsu), self.masks, path);
+        let offset = self.code.append(&emitted.code).expect("a path takes less than the room left");
+        self.stats.code_bytes += emitted.code.len() as u64;
+        if let Some(source) = self.sources.get_mut(source) {
+            source.block = block;
+            let rel = (offset as i64 - (stub + 5) as i64) as i32;
+            self.code.patch(stub + 1, &rel.to_le_bytes());
+            self.code.patch(stub, &[0xE9]);
+        }
+        self.link_exits(offset, &emitted.links);
+        self.emitted = emitted;
+        self.code.rx_base() + offset
+    }
+
+    /// Have `links`, the exits of code at cache offset `offset`, jump to the blocks they lead to,
+    /// now or once those are compiled.
+    fn link_exits(&mut self, offset: usize, links: &[Link]) {
+        for link in links {
+            let rel32 = offset + link.rel32;
+            match self.blocks.get(&link.target) {
+                Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
+                Some(Entry::Interpret) => {}
+                Some(Entry::Seen) | None => self.unlinked.entry(link.target).or_default().push(rel32),
+            }
+        }
     }
 
     /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the block of
@@ -597,7 +642,15 @@ impl GsuEngine for X64GsuJit {
             return false;
         }
         let clock = gsu.clock;
-        while self.enter(gsu, entry, target, rom, ram) == Reason::EntryFailed as u32 {
+        loop {
+            match self.enter(gsu, entry, target, rom, ram) {
+                n if n == Reason::Next as u32 => return true,
+                n if n >= Reason::Path as u32 => {
+                    entry = self.path(gsu, (n - Reason::Path as u32) as usize);
+                    continue;
+                }
+                _ => {}
+            }
             self.stats.entries_failed += 1;
             let replaced = if std::mem::take(&mut self.ctx.replace) != 0 { self.replace(gsu, rom, ram) } else { None };
             // Blocks that linked to the block may have run: then the run ran instructions, and
@@ -611,7 +664,6 @@ impl GsuEngine for X64GsuJit {
             let Some(new) = replaced else { return false };
             entry = new;
         }
-        true
     }
 }
 
@@ -672,6 +724,20 @@ struct Timing {
     rom_buffer: i32,
 }
 
+impl Timing {
+    fn of(gsu: &Gsu) -> Self {
+        Self {
+            cache: gsu.cache_cycles() as i32,
+            fetch: gsu.fetch_cycles() as i32,
+            multiply: gsu.multiply_wait(false) as i32,
+            multiply_long: gsu.multiply_wait(true) as i32,
+            ram_byte: gsu.ram_cycles(true) as i32,
+            ram_word: gsu.ram_cycles(false) as i32,
+            rom_buffer: gsu.rom_buffer_cycles() as i32,
+        }
+    }
+}
+
 /// The masks of the offsets in ROM and RAM, whose sizes are powers of two, for code that
 /// reads and writes them itself; without them it has the helpers do so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,6 +763,10 @@ struct Emitted {
     links: Vec<Link>,
     /// The point before each of the block's instructions after the first ([`Em::resume`]).
     resumes: Vec<Resume>,
+    /// The paths that the block leaves to compile as a run comes to them, each with its stub's
+    /// offset in the code, and the index in [`X64GsuJit::paths`] of the first.
+    paths: Vec<(usize, Path)>,
+    first_path: u32,
     /// Assembler for address 0, whatever the block's: it encodes only the jumps inside the
     /// block, and the emitter itself those that leave it.
     ops: Asm,
@@ -705,7 +775,15 @@ struct Emitted {
 
 impl Default for Emitted {
     fn default() -> Self {
-        Self { code: Vec::new(), links: Vec::new(), resumes: Vec::new(), ops: Asm::new(), later: Later::default() }
+        Self {
+            code: Vec::new(),
+            links: Vec::new(),
+            resumes: Vec::new(),
+            paths: Vec::new(),
+            first_path: 0,
+            ops: Asm::new(),
+            later: Later::default(),
+        }
     }
 }
 
@@ -719,18 +797,18 @@ struct Later {
     /// ecx the offset in it of the entry's first, and the most that has the window hold the
     /// entry's stretch ([`Em::check_window`]).
     windows: Vec<(DynamicLabel, i32, DynamicLabel)>,
-    taken: Vec<Taken>,
-    stretch_reads: Vec<StretchRead>,
+    taken: Vec<(DynamicLabel, Taken)>,
+    paths: Vec<(DynamicLabel, Path)>,
 }
 
 impl Later {
     fn clear(&mut self) {
-        let Self { exits, replaces, windows, taken, stretch_reads } = self;
+        let Self { exits, replaces, windows, taken, paths } = self;
         exits.clear();
         replaces.clear();
         windows.clear();
         taken.clear();
-        stretch_reads.clear();
+        paths.clear();
     }
 }
 
@@ -756,15 +834,26 @@ impl Resume {
     }
 }
 
+/// A path of a block that runs come to seldom: an instruction whose step has the interpreter's
+/// read read the byte after it, and then on in the block of where the byte came from. Compiled
+/// with their blocks, the paths took a quarter of the code, and runs came to one in five of them
+/// in the frames in which Star Fox's 3D engine starts, which compile a hundred blocks.
+#[derive(Debug, Clone, Copy)]
+enum Path {
+    /// The instruction after a jump, whose target the block does not read itself
+    /// ([`Em::taken_read`]).
+    Taken(Taken),
+    /// The first of a stretch of the cache whose bytes are not as compiled
+    /// ([`Em::stretch_read`]).
+    Stretch(StretchRead),
+}
+
 /// The start of a stretch of a block of the cache whose bytes are not as compiled: its first
 /// instruction runs with the byte after it read by the interpreter's read
 /// ([`Em::check_stretch`]).
 #[derive(Debug, Clone, Copy)]
 struct StretchRead {
-    label: DynamicLabel,
     index: usize,
-    /// The state before the instruction, to leave with.
-    at: At,
     due: Due,
     chained: bool,
 }
@@ -834,7 +923,6 @@ enum Due {
 /// A jump, which the block takes out of its straight line.
 #[derive(Debug, Clone, Copy)]
 struct Taken {
-    label: DynamicLabel,
     jump: Insn,
     target: Val,
     /// The value guessed for an unknown target.
@@ -872,6 +960,8 @@ struct Em<'a> {
     later: Later,
     links: Vec<Link>,
     resumes: Vec<Resume>,
+    paths: Vec<(usize, Path)>,
+    first_path: u32,
     /// The ROM buffer is to read as the next instruction starts.
     due: Due,
     /// The instruction before read RAM: it set `chained`, which the next byte's cycle clears.
@@ -915,7 +1005,6 @@ fn emit_block(
             Flow::Branch { target, always } => {
                 let taken = em.ops.new_dynamic_label();
                 let t = Taken {
-                    label: taken,
                     jump: *insn,
                     target: Val::Imm(target),
                     guess: target,
@@ -923,7 +1012,7 @@ fn emit_block(
                     due: em.due,
                     chained: em.chained,
                 };
-                em.later.taken.push(t);
+                em.later.taken.push((taken, t));
                 if always {
                     em.jmp(taken);
                     break;
@@ -934,7 +1023,6 @@ fn emit_block(
                 let taken = em.ops.new_dynamic_label();
                 let guess = known[13].unwrap_or_else(|| guess(13));
                 let t = Taken {
-                    label: taken,
                     jump: *insn,
                     target: Val::R15(0),
                     guess,
@@ -942,7 +1030,7 @@ fn emit_block(
                     due: em.due,
                     chained: em.chained,
                 };
-                em.later.taken.push(t);
+                em.later.taken.push((taken, t));
                 em.fused(|ops| asm!(ops ; test WORD [r15 + reg(12)], -1i16), |ops| asm!(ops ; jz >stay));
                 asm!(em.ops
                     ; movzx eax, WORD [r15 + reg(13)]
@@ -963,15 +1051,9 @@ fn emit_block(
                     }
                 };
                 let label = em.ops.new_dynamic_label();
-                em.later.taken.push(Taken {
-                    label,
-                    jump: *insn,
-                    target,
-                    guess: g,
-                    delay: block.delay[i],
-                    due: em.due,
-                    chained: em.chained,
-                });
+                let t =
+                    Taken { jump: *insn, target, guess: g, delay: block.delay[i], due: em.due, chained: em.chained };
+                em.later.taken.push((label, t));
                 em.jmp(label);
                 break;
             }
@@ -1026,10 +1108,27 @@ fn emit_block(
         BlockEnd::Read(addr, prefix) => em.after_read(Val::Imm(addr), addr, prefix),
     }
     for i in 0..em.later.taken.len() {
-        em.taken_path(em.later.taken[i]);
+        let (label, t) = em.later.taken[i];
+        asm!(em.ops ; =>label);
+        em.taken_path(t);
     }
-    for i in 0..em.later.stretch_reads.len() {
-        em.stretch_read(em.later.stretch_reads[i]);
+    em.finish(out);
+}
+
+/// Compile `path` of `block` for the host address `base` into `out`, in place of what it held.
+fn emit_path(
+    out: &mut Emitted,
+    block: &Block,
+    base: usize,
+    env: &Env,
+    timing: Timing,
+    masks: Option<Masks>,
+    path: Path,
+) {
+    let mut em = Em { timing, masks, ..Em::new(out, block, base, env) };
+    match path {
+        Path::Taken(t) => em.taken_read(t),
+        Path::Stretch(r) => em.stretch_read(r),
     }
     em.finish(out);
 }
@@ -1057,6 +1156,7 @@ impl<'a> Em<'a> {
         let mode = block.key.mode;
         out.links.clear();
         out.resumes.clear();
+        out.paths.clear();
         Em {
             // Taken for the time being; an empty assembler allocates nothing.
             ops: std::mem::replace(&mut out.ops, Asm::new()),
@@ -1080,6 +1180,8 @@ impl<'a> Em<'a> {
             later: std::mem::take(&mut out.later),
             links: std::mem::take(&mut out.links),
             resumes: std::mem::take(&mut out.resumes),
+            paths: std::mem::take(&mut out.paths),
+            first_path: out.first_path,
             due: Due::Maybe,
             chained: true,
         }
@@ -1137,6 +1239,13 @@ impl<'a> Em<'a> {
     fn exit(&mut self, at: At, reason: Reason) -> DynamicLabel {
         let label = self.ops.new_dynamic_label();
         self.later.exits.push((label, at, reason));
+        label
+    }
+
+    /// The stub of `path`, in the cold code.
+    fn path(&mut self, path: Path) -> DynamicLabel {
+        let label = self.ops.new_dynamic_label();
+        self.later.paths.push((label, path));
         label
     }
 
@@ -1368,7 +1477,7 @@ impl<'a> Em<'a> {
     /// block's start has checked that the cache's window holds them, [`Em::check_window`]);
     /// for code in ROM, unless they read ROM alone. In the cache, where the stretch's first
     /// instruction is one byte long and goes on, it runs instead, the byte after it read by
-    /// the interpreter's read: the bytes are often those of a line that the MC1 filled up to
+    /// the interpreter's read ([`Path::Stretch`]): the bytes are often those of a line that the MC1 filled up to
     /// the branch's instruction after it, as the loop that the branch closes jumps back to the
     /// middle of the line on every pass, or of a line that the GSU-2 has not run into yet,
     /// which it loads as it reads its bytes ([`Em::stretch_read`]).
@@ -1382,11 +1491,8 @@ impl<'a> Em<'a> {
             return;
         }
         let insn = self.block.insns[index];
-        let fail = if insn.len == 1 && insn.flow() == Flow::Next {
-            let label = self.ops.new_dynamic_label();
-            let (due, chained) = (self.due, self.chained);
-            self.later.stretch_reads.push(StretchRead { label, index, at: fail, due, chained });
-            label
+        let fail = if insn.len == 1 && insn.flow() == Flow::Next && self.reads_code() {
+            self.path(Path::Stretch(StretchRead { index, due: self.due, chained: self.chained }))
         } else {
             self.exit(fail, Reason::Next)
         };
@@ -2398,21 +2504,29 @@ impl<'a> Em<'a> {
 
     // ------------------------------------------------------------------ jumps
 
+    /// Whether the interpreter's read may read a byte of code in a block of the cache: from ROM,
+    /// in the block's bank. (Code fetched ahead from RAM would hold up the instruction's
+    /// accesses there, which compiled code does not do.)
+    fn reads_code(&self) -> bool {
+        self.block.key.mode.pbr & 0x7F < 0x60
+    }
+
+    /// The state after the jump of `t`, before the instruction after it.
+    fn after_jump(&self, t: Taken) -> At {
+        let slot = t.jump.addr.wrapping_add(u16::from(t.jump.len));
+        At {
+            r15: t.target,
+            origin: Val::Imm(slot),
+            pipe: Pipe::Imm(self.block.bytes[usize::from(slot - self.block.key.addr)]),
+            jumped: true,
+            prefix: t.jump.prefix.after(t.jump.op),
+        }
+    }
+
     /// The jump of `t` taken: the instruction after it runs, its next byte read from the
     /// target, and the block of the target goes on.
     fn taken_path(&mut self, t: Taken) {
-        let start = self.block.key.addr;
-        let jump = t.jump;
-        let slot = jump.addr.wrapping_add(u16::from(jump.len));
-        let after = jump.prefix.after(jump.op);
-        let after_jump = At {
-            r15: t.target,
-            origin: Val::Imm(slot),
-            pipe: Pipe::Imm(self.block.bytes[usize::from(slot - start)]),
-            jumped: true,
-            prefix: after,
-        };
-        asm!(self.ops ; =>t.label);
+        let after_jump = self.after_jump(t);
         self.budget(after_jump);
         let Some(delay) = t.delay else {
             // The interpreter runs the instruction after the jump.
@@ -2423,8 +2537,8 @@ impl<'a> Em<'a> {
             self.taken_rom(t, delay, after_jump);
             return;
         }
-        let fail = self.ops.new_dynamic_label();
-        self.read_target(slot, t.target, fail);
+        let fail = if self.reads_code() { self.path(Path::Taken(t)) } else { self.exit(after_jump, Reason::Next) };
+        self.read_target(delay.addr, t.target, fail);
         // The instruction after the jump.
         (self.due, self.chained) = (t.due, t.chained);
         asm!(self.ops ; add r13, self.timing.cache);
@@ -2443,29 +2557,6 @@ impl<'a> Em<'a> {
                 self.link_to(t.guess, prefix, At::target(Val::Imm(t.guess), prefix));
             }
         }
-        // The target is not read from the cache as it is: the interpreter's read reads it, from
-        // ROM in the block's bank. (Code fetched ahead from RAM would hold up the instruction's
-        // accesses there, which compiled code does not do.)
-        asm!(self.ops ; =>fail);
-        if self.block.key.mode.pbr & 0x7F >= 0x60 {
-            self.exit_inline(after_jump, Reason::Next);
-            return;
-        }
-        if !self.mc1 {
-            // The GSU-2 loads the bytes before the target in its line, and the code after
-            // would read them from the cache: only a target out of the window goes on.
-            let other = self.exit(after_jump, Reason::Next);
-            self.val_ecx(t.target);
-            asm!(self.ops ; sub cx, WORD [r15 + CBR]);
-            self.fused(|ops| asm!(ops ; cmp cx, CACHE_SIZE as i16), |ops| asm!(ops ; jb =>other));
-        }
-        (self.due, self.chained) = (t.due, t.chained);
-        asm!(self.ops ; add r13, self.timing.cache);
-        self.clear_chained();
-        self.rom_buffer();
-        self.read_code(slot, t.target);
-        self.body(&delay, t.target);
-        self.after_read(t.target, t.guess, delay.prefix.after(delay.op));
     }
 
     /// [`Em::taken_path`] in code read from ROM, from the instruction after the jump on, which
@@ -2479,7 +2570,7 @@ impl<'a> Em<'a> {
             self.exit_inline(after_jump, Reason::Next);
             return;
         }
-        let fail = self.ops.new_dynamic_label();
+        let fail = self.path(Path::Taken(t));
         self.rom_target(t.target, fail);
         (self.due, self.chained) = (t.due, t.chained);
         self.pay_rom();
@@ -2515,14 +2606,29 @@ impl<'a> Em<'a> {
             asm!(self.ops ; =>out);
         }
         self.link_in(target, prefix, Mode { inside: false, fills: false, ..mode }, at);
-        // The target is read otherwise: the interpreter's read reads it.
-        let slot = t.jump.addr.wrapping_add(u16::from(t.jump.len));
-        asm!(self.ops ; =>fail);
+    }
+
+    /// The rest of [`Em::taken_path`], from the instruction after the jump on, where the block
+    /// does not read the jump's target itself: the interpreter's read reads it.
+    fn taken_read(&mut self, t: Taken) {
+        let Some(delay) = t.delay else { unreachable!("the interpreter runs the instruction after the jump") };
         (self.due, self.chained) = (t.due, t.chained);
-        self.pay_rom();
+        if self.rom {
+            self.pay_rom();
+        } else {
+            if !self.mc1 {
+                // The GSU-2 loads the bytes before the target in its line, and the code after
+                // would read them from the cache: only a target out of the window goes on.
+                let other = self.exit(self.after_jump(t), Reason::Next);
+                self.val_ecx(t.target);
+                asm!(self.ops ; sub cx, WORD [r15 + CBR]);
+                self.fused(|ops| asm!(ops ; cmp cx, CACHE_SIZE as i16), |ops| asm!(ops ; jb =>other));
+            }
+            asm!(self.ops ; add r13, self.timing.cache);
+        }
         self.clear_chained();
         self.rom_buffer();
-        self.read_code(slot, t.target);
+        self.read_code(delay.addr, t.target);
         self.body(&delay, t.target);
         self.after_read(t.target, t.guess, delay.prefix.after(delay.op));
     }
@@ -2533,12 +2639,6 @@ impl<'a> Em<'a> {
     fn stretch_read(&mut self, r: StretchRead) {
         let insn = self.block.insns[r.index];
         let next = insn.addr.wrapping_add(1);
-        asm!(self.ops ; =>r.label);
-        // As at a jump's target (`Em::taken_path`).
-        if self.block.key.mode.pbr & 0x7F >= 0x60 {
-            self.exit_inline(r.at, Reason::Next);
-            return;
-        }
         (self.due, self.chained) = (r.due, r.chained);
         asm!(self.ops ; add r13, self.timing.cache);
         self.clear_chained();
@@ -2860,6 +2960,18 @@ impl<'a> Em<'a> {
             );
             self.jmp(fail);
         }
+        for i in 0..self.later.paths.len() {
+            let (label, path) = self.later.paths[i];
+            // The jump to the path takes the place of the first instruction.
+            self.align_jump(5);
+            self.paths.push((self.ops.offset().0, path));
+            asm!(self.ops
+                ; =>label
+                ; mov eax, (Reason::Path as u32 + self.first_path + i as u32) as i32
+                ; xor ecx, ecx
+            );
+            self.jump_exit();
+        }
         for i in 0..self.later.exits.len() {
             let (label, at, reason) = self.later.exits[i];
             asm!(self.ops ; =>label);
@@ -2867,7 +2979,8 @@ impl<'a> Em<'a> {
         }
         self.later.clear();
         self.ops.finish(&mut out.code);
-        (out.ops, out.later, out.links, out.resumes) = (self.ops, self.later, self.links, self.resumes);
+        (out.ops, out.later) = (self.ops, self.later);
+        (out.links, out.resumes, out.paths) = (self.links, self.resumes, self.paths);
     }
 }
 
@@ -3066,9 +3179,10 @@ mod tests {
     use ok_jit_x64::split_jumps;
 
     /// Blocks with every kind of jump and call that the emitter makes, of code in the cache and
-    /// in ROM, in the cache's window and out of it, on the GSU-2 and the MC1, and the resume
-    /// entries of their points, compiled at every alignment, and the global routines at every
-    /// alignment: no jump but those to the exit routines crosses or ends at a 32-byte boundary.
+    /// in ROM, in the cache's window and out of it, on the GSU-2 and the MC1, the resume entries
+    /// of their points and the paths they leave, compiled at every alignment, and the global
+    /// routines at every alignment: no jump but those to the exit routines crosses or ends at a
+    /// 32-byte boundary, nor do those that take the place of the paths' stubs.
     #[test]
     fn jumps_stay_inside_32_byte_chunks() {
         let (exit, exit_before, helper) = (0x3F00_0000, 0x3F00_0100, 0x3F00_1000);
@@ -3155,6 +3269,15 @@ mod tests {
                             let split = split_jumps(base as u64, &entry.code, exits);
                             assert!(split.is_empty(), "point {i} of ${addr:04X} {mode:?} at +{misalign}: {split:?}");
                         }
+                        let mut linked = emitted.code.clone();
+                        for &(at, path) in &emitted.paths {
+                            linked[at..at + 5].copy_from_slice(&[0xE9, 0, 0, 0, 0]);
+                            emit_path(&mut entry, &block, base, &env, timing, m, path);
+                            let split = split_jumps(base as u64, &entry.code, exits);
+                            assert!(split.is_empty(), "{path:?} of ${addr:04X} {mode:?} at +{misalign}: {split:?}");
+                        }
+                        let split = split_jumps(base as u64, &linked, exits);
+                        assert!(split.is_empty(), "${addr:04X} {mode:?} {m:?} at +{misalign}, linked: {split:?}");
                     }
                 }
             }
@@ -3237,6 +3360,41 @@ mod tests {
         assert_eq!((whole.0, first.0), (1, 1));
         assert!(first.1 > whole.1, "the entry is compiled: {compiled:?}");
         assert_eq!(first, second);
+    }
+
+    /// A path is compiled as the first run comes to it, and the run goes on there, as the next
+    /// does without the dispatcher; also where the code cache has no room left for it.
+    #[test]
+    fn paths_are_compiled_as_runs_come_to_them() {
+        // INC R0; BRA $FFFB, out of the cache's window; INC R0. ROM holds STOP there.
+        let (start, rom, mut ram) = chip(&[0xD0, 0x05, 0xF8, 0xD0]);
+        let run = |jit: &mut X64GsuJit, ram: &mut [u8]| {
+            let (mut gsu, before) = (start.clone(), jit.stats());
+            assert!(jit.run(&mut gsu, u64::MAX, &rom, ram));
+            assert_eq!(gsu.r[0], 2);
+            let mut interpreted = start.clone();
+            interpreted.run_until(gsu.clock, &rom, ram);
+            assert_eq!(gsu, interpreted);
+            let stats = jit.stats() - before;
+            (stats.runs, stats.code_bytes > 0, stats.flushes)
+        };
+        let compiled = |ram: &mut [u8]| {
+            // A run of the block's first instruction.
+            let (mut jit, mut gsu) = (X64GsuJit::new(true).unwrap(), start.clone());
+            assert!(jit.run(&mut gsu, start.clock + 1, &rom, ram));
+            assert_eq!(gsu.r[0], 1);
+            jit
+        };
+        let mut jit = compiled(&mut ram);
+        assert_eq!(run(&mut jit, &mut ram), (2, true, 0));
+        assert_eq!(run(&mut jit, &mut ram), (1, false, 0));
+        let mut jit = compiled(&mut ram);
+        while jit.code.remaining() >= ROOM {
+            jit.code.append(&[0xCC; 0x1000]).unwrap();
+        }
+        assert_eq!(run(&mut jit, &mut ram), (2, true, 1));
+        // The flush has dropped the block, which the next run compiles again, and its path.
+        assert_eq!(run(&mut jit, &mut ram), (2, true, 0));
     }
 
     /// Code is compiled the second time a run starts there: the first time, the interpreter runs
