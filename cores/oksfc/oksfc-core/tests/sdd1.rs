@@ -119,10 +119,10 @@ fn every_transfer_starts_the_data_anew() {
     }
 }
 
-/// Unpacked bytes go to the PPU's memories many at once, but one at a time while a debugger
-/// watches: both leave the console the same, with the HDMA of the lines meanwhile.
+/// Unpacked bytes go to the PPU's memories and WRAM many at once, but one at a time while a
+/// debugger watches: both leave the console the same, with the HDMA of the lines meanwhile.
 #[test]
-fn unpacked_bytes_go_to_the_ppu_as_one_at_a_time() {
+fn unpacked_bytes_go_out_as_one_at_a_time() {
     // Compressed data that does not repeat at $C2:2000, and channel 0's HDMA table at $00:9000,
     // whose bytes go to $2100, a line's each, and keep the screen off.
     let mut cart = cart();
@@ -132,10 +132,18 @@ fn unpacked_bytes_go_to_the_ppu_as_one_at_a_time() {
         *byte = (seed >> 24) as u8;
     }
     cart.rom[0x1000..0x1003].copy_from_slice(&[0xFF, 0x80, 0x00]);
-    // B-bus address, parameters with a fixed A-bus address, and count.
-    for (b, params, count) in
-        [(0x18u8, 0x09u8, 0x6001u16), (0x19, 0x08, 0x123), (0x22, 0x0A, 0x200), (0x04, 0x08, 0x220)]
-    {
+    // B-bus address, parameters with a fixed A-bus address, count, and VRAM's step ($2115): of a
+    // word after its high byte, its low one, of 32 words, and with the address's bits moved.
+    for (b, params, count, vmain) in [
+        (0x18u8, 0x09u8, 0x6001u16, 0x80u8),
+        (0x18, 0x09, 0x1235, 0x00),
+        (0x18, 0x09, 0x1235, 0x81),
+        (0x18, 0x09, 0x1235, 0x84),
+        (0x19, 0x08, 0x123, 0x80),
+        (0x22, 0x0A, 0x200, 0x80),
+        (0x04, 0x08, 0x220, 0x80),
+        (0x80, 0x08, 0x6001, 0x80),
+    ] {
         let [bulk, single] = [false, true].map(|watched| {
             let mut snes = Snes::new(&cart, None).unwrap();
             if watched {
@@ -143,7 +151,11 @@ fn unpacked_bytes_go_to_the_ppu_as_one_at_a_time() {
                 watch.add(0x00_5000, 0x00_5000, true, false);
                 snes.bus.set_watch(Some(watch)).unwrap();
             }
-            for (reg, v) in [(0x2100, 0x80), (0x2115, 0x80), (0x4800, 0x02), (0x4801, 0x02)] {
+            for (reg, v) in [(0x2100, 0x80), (0x2115, vmain), (0x4800, 0x02), (0x4801, 0x02)] {
+                snes.bus.write(reg, v);
+            }
+            // The ends of VRAM and WRAM, which the longest transfers pass.
+            for (reg, v) in [(0x2117, 0x70), (0x2182, 0xF0), (0x2183, 0x01)] {
                 snes.bus.write(reg, v);
             }
             for (reg, v) in [(0x4300, 0x00), (0x4301, 0x00), (0x4304, 0x00), (0x4308, 0x00), (0x4309, 0x90)] {
@@ -163,7 +175,7 @@ fn unpacked_bytes_go_to_the_ppu_as_one_at_a_time() {
             assert_ne!(snes.bus.read(0x4308), 0x00, "HDMA went on in its table meanwhile");
             (snes.save_state(), open_bus)
         });
-        assert!(bulk == single, "{count:X} bytes to $21{b:02X}");
+        assert!(bulk == single, "{count:X} bytes to $21{b:02X}, $2115 {vmain:02X}");
     }
 }
 

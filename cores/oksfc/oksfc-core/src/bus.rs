@@ -2550,8 +2550,9 @@ impl SysBus {
     }
 
     /// [`SysBus::quiet_dma`] for a transfer whose bytes `unpacking` gives, from an address in
-    /// ROM that stays: the games leave the data's steps to the S-DD1. Going a byte at a time
-    /// took a fifth of Star Ocean's and Street Fighter Zero 2's slowest frames.
+    /// ROM that stays: the games leave the data's steps to the S-DD1. It may also go to WRAM,
+    /// through its port. Going a byte at a time took a fifth of Star Ocean's and Street Fighter
+    /// Zero 2's slowest frames.
     fn quiet_unpacking(&mut self, ch: usize, index: usize, unpacking: &mut Decompressor) -> usize {
         let c = self.dma[ch];
         let stays = c.params & 0x08 != 0;
@@ -2559,18 +2560,30 @@ impl SysBus {
         if !stays || !matches!(self.board.target(a), Some(CartTarget::Rom(_))) {
             return 0;
         }
-        let n = self.quiet_bytes(ch);
         let pattern = c.pattern();
-        let (board, rom) = (&self.board, self.arena.region(Region::Rom));
+        // Its port takes them, as the A-bus reaches ROM and not WRAM ([`SysBus::transfer`]).
+        let to_wram = c.b_addr == 0x80 && pattern.iter().all(|&o| o == 0);
+        let n = if to_wram { self.bytes_before_event(ch) } else { self.quiet_bytes(ch) };
         let mut bytes = [0; 256];
         let mut i = index;
         while i < index + n {
             let bytes = &mut bytes[..(index + n - i).min(256)];
+            let (board, rom) = (&self.board, self.arena.region(Region::Rom));
             unpacking.unpack(bytes, |addr| sdd1_fetch(board, rom, addr));
-            for (i, &v) in (i..).zip(&*bytes) {
-                self.mdr = v;
-                let b = c.b_addr.wrapping_add(pattern[i % pattern.len()]);
-                self.ppu.write(b, v, self.vblank);
+            self.mdr = bytes[bytes.len() - 1];
+            if to_wram {
+                let wram = self.arena.region_mut(Region::Wram);
+                for &v in &*bytes {
+                    wram[self.wram_port as usize] = v;
+                    self.wram_port = (self.wram_port + 1) % WRAM_SIZE as u32;
+                }
+            } else if c.b_addr == 0x18 && pattern == [0, 1] {
+                self.ppu.write_vram(i % 2 == 1, bytes, self.vblank);
+            } else {
+                for (i, &v) in (i..).zip(&*bytes) {
+                    let b = c.b_addr.wrapping_add(pattern[i % pattern.len()]);
+                    self.ppu.write(b, v, self.vblank);
+                }
             }
             i += bytes.len();
         }
@@ -2606,7 +2619,14 @@ impl SysBus {
         let c = &self.dma[ch];
         // Writes to these ports draw nothing of the line first ([`SysBus::b_write`]).
         let ports = |o: &u8| matches!(c.b_addr.wrapping_add(*o), 0x04 | 0x18 | 0x19 | 0x22);
-        if c.b_to_a() || self.watch.is_some() || !c.pattern().iter().all(ports) {
+        if c.pattern().iter().all(ports) { self.bytes_before_event(ch) } else { 0 }
+    }
+
+    /// The bytes left of channel `ch`'s transfer to the B-bus that go before an event comes due,
+    /// or 0 if it goes to the A-bus, or a debugger watches.
+    fn bytes_before_event(&self, ch: usize) -> usize {
+        let c = &self.dma[ch];
+        if c.b_to_a() || self.watch.is_some() {
             return 0;
         }
         // The bytes whose two halves both end before the next event.

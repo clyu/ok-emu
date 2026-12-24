@@ -237,6 +237,28 @@ impl Ppu {
         usize::from(remapped & 0x7FFF)
     }
 
+    /// Write `bytes` to $2118 and $2119 in turn, the first to $2119 if `high`, as [`Ppu::write`]
+    /// would one at a time.
+    pub fn write_vram(&mut self, mut high: bool, mut bytes: &[u8], vblank: bool) {
+        // Whole words, one address after another: a step of 1 after the high byte.
+        if self.vmain & 0x8F == 0x80 && (vblank || self.forced_blank()) {
+            if let (true, [first, rest @ ..]) = (high, bytes) {
+                self.write(0x19, *first, vblank);
+                (high, bytes) = (false, rest);
+            }
+            let (words, rest) = bytes.as_chunks();
+            for &word in words {
+                self.vram.set(usize::from(self.vram_addr & 0x7FFF), u16::from_le_bytes(word));
+                self.vram_addr = self.vram_addr.wrapping_add(1);
+            }
+            bytes = rest;
+        }
+        for &v in bytes {
+            self.write(0x18 + u8::from(high), v, vblank);
+            high = !high;
+        }
+    }
+
     fn vram_step(&mut self) {
         let step = match self.vmain & 3 {
             0 => 1,
