@@ -2562,10 +2562,17 @@ impl SysBus {
         let n = self.quiet_bytes(ch);
         let pattern = c.pattern();
         let (board, rom) = (&self.board, self.arena.region(Region::Rom));
-        for i in index..index + n {
-            self.mdr = unpacking.next(|addr| sdd1_fetch(board, rom, addr));
-            let b = c.b_addr.wrapping_add(pattern[i % pattern.len()]);
-            self.ppu.write(b, self.mdr, self.vblank);
+        let mut bytes = [0; 256];
+        let mut i = index;
+        while i < index + n {
+            let bytes = &mut bytes[..(index + n - i).min(256)];
+            unpacking.unpack(bytes, |addr| sdd1_fetch(board, rom, addr));
+            for (i, &v) in (i..).zip(&*bytes) {
+                self.mdr = v;
+                let b = c.b_addr.wrapping_add(pattern[i % pattern.len()]);
+                self.ppu.write(b, v, self.vblank);
+            }
+            i += bytes.len();
         }
         self.clock += n as u64 * DMA_BYTE;
         self.dma[ch].count = c.count.wrapping_sub(n as u16);
@@ -2671,7 +2678,8 @@ impl SysBus {
     #[cold]
     fn sdd1_byte(&mut self, a: u32, unpacking: &mut Decompressor) -> u8 {
         let (board, rom) = (&self.board, self.arena.region(Region::Rom));
-        let v = unpacking.next(|addr| sdd1_fetch(board, rom, addr));
+        let mut v = 0;
+        unpacking.unpack(std::slice::from_mut(&mut v), |addr| sdd1_fetch(board, rom, addr));
         if self.watch.is_some() {
             self.note_watched(a, v, false);
         }
@@ -3220,13 +3228,22 @@ pub fn speed(addr: u32, memsel: bool) -> u64 {
     }
 }
 
-/// The byte of compressed data that the S-DD1 reads at `addr` of the A-bus, through its map;
-/// 0 where its map has no ROM, where no game points it.
-fn sdd1_fetch(board: &Board, rom: &[u8], addr: u32) -> u8 {
-    match board.target(addr) {
+/// The 4 bytes of compressed data that the S-DD1 reads from `addr` of the A-bus on, through its
+/// map; 0 where its map has no ROM, where no game points it.
+fn sdd1_fetch(board: &Board, rom: &[u8], addr: u32) -> [u8; 4] {
+    let byte = |addr| match board.target(addr & 0xFF_FFFF) {
         Some(CartTarget::Rom(o)) => rom[o],
         _ => 0,
+    };
+    // Mostly one after another in ROM as well.
+    if addr <= 0xFF_FFFC
+        && let (Some(CartTarget::Rom(o)), Some(CartTarget::Rom(e))) = (board.target(addr), board.target(addr + 3))
+        && e == o + 3
+        && let Some(&bytes) = rom[o..].first_chunk()
+    {
+        return bytes;
     }
+    [0, 1, 2, 3].map(|i| byte(addr + i))
 }
 
 /// What a page of ROM at `addr` shows, if its bytes are one page of ROM.

@@ -87,47 +87,29 @@ impl Sdd1 {
     }
 }
 
-/// A context, in state `state` with the more probable symbol `mps`: the code size of its symbols
-/// in bits 8-10, the state in bits 1-6 and the symbol in bit 0.
-const fn context(state: u8, mps: u8) -> u16 {
-    (CODE_SIZE[state as usize] as u16) << 8 | (state as u16) << 1 | mps as u16
+/// A context, in state `state` with the more probable symbol `mps`: in byte 0 the length of a
+/// codeword that starts with 1, the code size and 1; in byte 1 the mask of as many bits; in byte
+/// 2 its row of [`STEPS`]; and in bit 31 the more probable symbol.
+const fn context(state: u8, mps: u8) -> u32 {
+    let len = CODE_SIZE[state as usize] as u32 + 1;
+    len | ((1 << len) - 1) << 8 | (state as u32 * 2 + mps as u32) << 16 | (mps as u32) << 31
 }
 
-/// What a symbol makes of its context, by the context's bits 0-6: the same while its codeword
-/// goes on (0) or moved on by the end of a run without the less probable symbol (1) or by the
-/// less probable symbol (2), which in state 0 or 1 becomes the more probable. The last row is
-/// only there for any two bits to index the table without a check of its bounds.
-const STEPS: [[u16; 128]; 4] = {
-    let mut steps = [[0; 128]; 4];
+/// What the end of a codeword makes of the context whose symbol was its last, by the context's
+/// state times 2 plus its more probable symbol: the context after a run without the less
+/// probable symbol, and after the less probable symbol, which in state 0 or 1 becomes the more
+/// probable. The last rows are only there for any 7 bits to index the table without a check of
+/// its bounds.
+static STEPS: [[u32; 2]; 128] = {
+    let mut steps = [[0; 2]; 128];
     let mut i = 0;
     while i < 2 * CODE_SIZE.len() {
         let (state, mps) = (i >> 1, (i & 1) as u8);
-        steps[0][i] = context(state as u8, mps);
-        steps[1][i] = context(MPS_NEXT[state], mps);
-        steps[2][i] = context(LPS_NEXT[state], if state < 2 { mps ^ 1 } else { mps });
+        steps[i][0] = context(MPS_NEXT[state], mps);
+        steps[i][1] = context(LPS_NEXT[state], if state < 2 { mps ^ 1 } else { mps });
         i += 1;
     }
     steps
-};
-
-/// The codeword of each code size that the next 8 bits of the data start with ("GetCodeword"):
-/// 0 for 2^size more probable symbols, or 1 and `size` bits more for as many as they give,
-/// inverted, the first the lowest, before a less probable one. Its length is in bits 12-15,
-/// and what it stands for in bits 0-11, as in [`Symbols::runs`].
-const CODEWORDS: [[u16; 256]; 8] = {
-    let mut words = [[0; 256]; 8];
-    let mut i = 0;
-    while i < 8 * 256 {
-        let (size, bits) = (i >> 8, i as u8);
-        words[size][bits as usize] = if bits < 0x80 {
-            1 << 12 | 2 << size
-        } else {
-            let mps = !(bits << 1).reverse_bits() as u16 & ((1 << size) - 1);
-            (1 + size as u16) << 12 | mps << 1 | 1
-        };
-        i += 1;
-    }
-    words
 };
 
 /// The unpacking of one transfer ("SNES Cart S-DD1 Decompression Algorithm"): the bytes that
@@ -148,17 +130,17 @@ pub struct Decompressor {
     odd: Option<u8>,
     /// The earlier bits of a plane that choose its context: bits 8-6 or fewer, to bits 3-1 of
     /// the context, and bit 0 or bits 1-0, as they are.
-    high_bits: u16,
-    low_bits: u16,
+    high_bits: u32,
+    low_bits: u32,
     /// The bits of each pair's planes so far, the last in bit 0.
     prev: [[u16; 2]; 4],
 }
 
 impl Decompressor {
-    /// Start on the compressed data at `src` ("decompress_init"), which `fetch` reads a byte
-    /// at a time by its address.
-    pub fn new(src: u32, fetch: impl FnOnce(u32) -> u8) -> Self {
-        let header = fetch(src);
+    /// Start on the compressed data at `src` ("decompress_init"), of which `fetch` reads the
+    /// 4 bytes from an address on.
+    pub fn new(src: u32, fetch: impl FnOnce(u32) -> [u8; 4]) -> Self {
+        let [header, ..] = fetch(src);
         let (high_bits, low_bits) = match header >> 4 & 3 {
             0 => (0x01C0, 0x0001),
             1 => (0x0180, 0x0001),
@@ -168,9 +150,9 @@ impl Decompressor {
         Self {
             symbols: Symbols {
                 src: next_address(src),
-                bits: u64::from(header) << 60,
-                len: 4,
-                runs: [0; 8],
+                // Its bits 3-0 and the 1 above them.
+                bits: u64::from((header << 4).reverse_bits() ^ 0x1F),
+                runs: [0; 16],
                 contexts: [context(0, 0); 32],
             },
             pairs: [1, 4, 2, 0][usize::from(header >> 6)],
@@ -182,61 +164,86 @@ impl Decompressor {
         }
     }
 
-    /// The next byte ("decompress_byte"). Bytes of planes come in pairs, an even plane's 8
-    /// bits of a row of a tile, the first the highest, and the next plane's. After the 8 rows
-    /// of a pair of planes, the next pair, back to planes 0 and 1 after the last. Bytes of 8
-    /// bits of a pixel have them from planes 0 to 7, the first in bit 0.
+    /// The next bytes, as many as `out` holds ("decompress_byte"). Bytes of planes come in pairs,
+    /// an even plane's 8 bits of a row of a tile, the first the highest, and the next plane's.
+    /// After the 8 rows of a pair of planes, the next pair, back to planes 0 and 1 after the
+    /// last. Bytes of 8 bits of a pixel have them from planes 0 to 7, the first in bit 0.
     ///
-    /// `fetch` is asked for up to 8 bytes of data before their bits are due.
-    pub fn next(&mut self, fetch: impl Fn(u32) -> u8) -> u8 {
+    /// `fetch`, which reads 4 bytes as for [`Decompressor::new`], is asked for up to 8 bytes of
+    /// data before their bits are due.
+    pub fn unpack(&mut self, mut out: &mut [u8], fetch: impl Fn(u32) -> [u8; 4]) {
         if self.pairs == 0 {
-            return self.pixel(fetch);
+            for v in out {
+                *v = self.pixel(&fetch);
+            }
+            return;
         }
-        if let Some(v) = self.odd.take() {
-            return v;
+        if let Some(v) = self.odd.take_if(|_| !out.is_empty()) {
+            out[0] = v;
+            out = &mut out[1..];
         }
-        let [even, odd] = self.row(fetch);
-        self.odd = Some(odd);
-        even
+        let mut rows = out.chunks_exact_mut(2);
+        for row in &mut rows {
+            row.copy_from_slice(&self.row(&fetch));
+        }
+        if let [last] = rows.into_remainder() {
+            let [even, odd] = self.row(&fetch);
+            *last = even;
+            self.odd = Some(odd);
+        }
     }
 
     /// The next row of a pair of planes: 16 bits, which alternate between the two.
-    fn row(&mut self, fetch: impl Fn(u32) -> u8) -> [u8; 2] {
+    #[inline(always)]
+    fn row(&mut self, fetch: &impl Fn(u32) -> [u8; 4]) -> [u8; 2] {
         let pair = &mut self.prev[usize::from(self.row >> 3 & (self.pairs - 1))];
         self.row = self.row.wrapping_add(1);
-        let [mut even, mut odd] = *pair;
+        let [mut even, mut odd] = pair.map(u32::from);
         if (even | odd) & 0x1FF == 0 && self.symbols.zeros() {
             *pair = [0; 2];
             return [0; 2];
         }
         let (high, low) = (self.high_bits, self.low_bits);
-        for _ in 0..8 {
-            self.symbols.fill(&fetch);
-            even = even << 1 | self.symbols.next(plane_context(even, high, low));
-            odd = odd << 1 | self.symbols.next(16 | plane_context(odd, high, low));
+        // In a register, which the bits read by every symbol are worth.
+        let mut bits = self.symbols.bits;
+        for _ in 0..4 {
+            self.symbols.fill(&mut bits, fetch);
+            for _ in 0..2 {
+                even = even << 1 | self.symbols.next(&mut bits, plane_context(even, high, low));
+                odd = odd << 1 | self.symbols.next(&mut bits, 16 | plane_context(odd, high, low));
+            }
         }
-        *pair = [even, odd];
+        self.symbols.bits = bits;
+        *pair = [even as u16, odd as u16];
         [even as u8, odd as u8]
     }
 
     /// The next byte of 8 bits of a pixel.
-    fn pixel(&mut self, fetch: impl Fn(u32) -> u8) -> u8 {
+    #[inline(always)]
+    fn pixel(&mut self, fetch: &impl Fn(u32) -> [u8; 4]) -> u8 {
+        let (high, low) = (self.high_bits, self.low_bits);
+        let mut bits = self.symbols.bits;
         let mut v = 0;
-        for [even, odd] in &mut self.prev {
-            self.symbols.fill(&fetch);
-            *even = *even << 1 | self.symbols.next(plane_context(*even, self.high_bits, self.low_bits));
-            *odd = *odd << 1 | self.symbols.next(16 | plane_context(*odd, self.high_bits, self.low_bits));
-            v = v >> 2 | (*even as u8 & 1) << 6 | (*odd as u8) << 7;
+        for pairs in self.prev.as_chunks_mut::<2>().0 {
+            self.symbols.fill(&mut bits, fetch);
+            for [even, odd] in pairs {
+                let e = self.symbols.next(&mut bits, plane_context(u32::from(*even), high, low));
+                let o = self.symbols.next(&mut bits, 16 | plane_context(u32::from(*odd), high, low));
+                *even = *even << 1 | e as u16;
+                *odd = *odd << 1 | o as u16;
+                v = v >> 2 | e << 6 | o << 7;
+            }
         }
-        v
+        self.symbols.bits = bits;
+        v as u8
     }
 }
 
 /// The context of the next bit of an even plane ("GetBit"), which its earlier bits `prev`
 /// choose by the masks `high` and `low`; an odd plane's is 16 further.
 #[inline(always)]
-fn plane_context(prev: u16, high: u16, low: u16) -> usize {
-    usize::from((prev & high) >> 5 | prev & low)
+fn plane_context(prev: u32, high: u32, low: u32) -> usize {
+    ((prev & high) >> 5 | prev & low) as usize
 }
 
 /// The symbols that the codewords stand for, by contexts. Each of the 32 contexts has a state,
@@ -246,53 +253,64 @@ fn plane_context(prev: u16, high: u16, low: u16) -> usize {
 struct Symbols {
     /// The address of the next byte of compressed data, on the A-bus.
     src: u32,
-    /// The bits of compressed data before it that are still to be read, the next in bit 63,
-    /// and how many they are.
+    /// The bits of compressed data before it that are still to be read, inverted, the next in
+    /// bit 0, with a 1 above the last.
     bits: u64,
-    len: u32,
-    /// What is left of each code size's last codeword: twice the more probable symbols still
-    /// to come, and 1 more if the less probable one follows them.
-    runs: [u16; 8],
+    /// What is left of each code size's last codeword, by [`context`]'s byte 0: 1 more than the
+    /// symbols still to come times 2 if they are all the more probable, and if the less probable
+    /// one follows them, 2 more than theirs times 2; so 0 and 1 for nothing, after a codeword
+    /// that ended with the less probable symbol and without.
+    runs: [u8; 16],
     /// The contexts, as [`context`] has them.
-    contexts: [u16; 32],
+    contexts: [u32; 32],
 }
 
 impl Symbols {
-    /// Have the bits for two symbols, whose codewords are of 8 bits at the most.
+    /// Have `bits`, a copy of the field, hold those of four symbols, whose codewords are of 8
+    /// bits at the most.
     #[inline(always)]
-    fn fill(&mut self, fetch: &impl Fn(u32) -> u8) {
-        if self.len >= 16 {
+    fn fill(&mut self, bits: &mut u64, fetch: &impl Fn(u32) -> [u8; 4]) {
+        if *bits >> 32 != 0 {
             return;
         }
-        while self.len <= 56 {
-            self.bits |= u64::from(fetch(self.src)) << (56 - self.len);
-            self.src = next_address(self.src);
-            self.len += 8;
-        }
+        let len = bits.ilog2();
+        let data = !u32::from_be_bytes(fetch(self.src)).reverse_bits();
+        // The data's lowest bit takes the place of the 1 above the last.
+        *bits = *bits ^ 1 << len | (1 << 32 | u64::from(data)) << len;
+        self.src = self.src.wrapping_add(4) & 0xFF_FFFF;
     }
 
     /// The next bit of context `context` ("ProbGetBit"): the next symbol of its code size's
     /// codeword, which is its more probable symbol or the other. The codeword's end moves the
     /// state of the context whose symbol it was.
     ///
+    /// The codeword of a code size ("GetCodeword") is 0 for 2^size more probable symbols, or 1
+    /// and `size` bits more for as many as they give, inverted, the first the lowest, before a
+    /// less probable one. As `bits` has them inverted, the codeword is a number that is 2 times
+    /// theirs, or odd: what `runs` holds once the codeword's first symbol is taken, which this
+    /// does, with the mask of the code size for the odd one.
+    ///
     /// Nothing here branches on the data: compressed as it is, no branch predictor foretells
     /// it, and with branches, mispredictions took a good part of Star Ocean's slowest frames.
     #[inline(always)]
-    fn next(&mut self, context: usize) -> u16 {
-        let state = self.contexts[context];
-        let size = usize::from(state >> 8 & 7);
-        let run = self.runs[size];
-        let word = CODEWORDS[size][(self.bits >> 56) as usize];
-        let read = select_unpredictable(run == 0, u32::from(word >> 12), 0);
-        let run = select_unpredictable(run == 0, word & 0xFFF, run);
-        self.bits <<= read;
-        self.len -= read;
-        let lps = u16::from(run == 1);
-        let left = run.saturating_sub(2);
-        self.runs[size] = left;
-        let end = u16::from(left == 0) + lps;
-        self.contexts[context] = STEPS[usize::from(end)][usize::from(state & 0x7F)];
-        state & 1 ^ lps
+    fn next(&mut self, bits: &mut u64, context: usize) -> u32 {
+        // It is below 32, which the compiler does not see: this spares the bounds' check.
+        let context = context & 31;
+        let c = self.contexts[context];
+        let (len, mask) = (c & 0xFF, c >> 8 & 0xFF);
+        let all_mps = *bits & 1 != 0;
+        let word = select_unpredictable(all_mps, mask, *bits as u32 & mask);
+        let word_len = select_unpredictable(all_mps, 1, len);
+        let run = &mut self.runs[(c & 15) as usize];
+        let (left, ended) = u32::from(*run).overflowing_sub(2);
+        let left = select_unpredictable(ended, word, left);
+        *bits >>= select_unpredictable(ended, word_len, 0);
+        *run = left as u8;
+        let [after_run, after_lps] = STEPS[(c >> 16 & 0x7F) as usize];
+        let lps = left == 0;
+        let next = select_unpredictable(left == 1, after_run, c);
+        self.contexts[context] = select_unpredictable(lps, after_lps, next);
+        c >> 31 ^ u32::from(lps)
     }
 
     /// Whether the next 16 symbols, 8 of context 0 and 8 of context 16 in turn, are 0 and end
@@ -301,9 +319,9 @@ impl Symbols {
     #[inline(always)]
     fn zeros(&mut self) -> bool {
         let (even, odd) = (self.contexts[0], self.contexts[16]);
-        let sizes = [even, odd].map(|c| usize::from(c >> 8 & 7));
+        let sizes = [even, odd].map(|c| c as usize & 15);
         let symbols = if sizes[0] == sizes[1] { 16 } else { 8 };
-        if (even | odd) & 1 != 0 || sizes.iter().any(|&s| self.runs[s] <= 2 * symbols) {
+        if (even | odd) >> 31 != 0 || sizes.iter().any(|&s| self.runs[s] < 2 * symbols + 2) {
             return false;
         }
         for s in sizes {
@@ -325,9 +343,18 @@ mod tests {
 
     /// The first `n` bytes that `data`, at address 0, unpacks to; bytes after it read as 0.
     fn unpack(data: &[u8], n: usize) -> Vec<u8> {
-        let fetch = |addr: u32| data.get(addr as usize).copied().unwrap_or(0);
+        let fetch = |addr: u32| [0, 1, 2, 3].map(|i| data.get(addr as usize + i).copied().unwrap_or(0));
         let mut d = Decompressor::new(0, fetch);
-        (0..n).map(|_| d.next(fetch)).collect()
+        let mut out = vec![0; n];
+        // In pieces of 1 byte, 2, 3, ..., that start and end within rows as well.
+        let (mut rest, mut len) = (&mut out[..], 0);
+        while !rest.is_empty() {
+            len = rest.len().min(len + 1);
+            let (piece, after) = rest.split_at_mut(len);
+            d.unpack(piece, fetch);
+            rest = after;
+        }
+        out
     }
 
     /// The first `n` bytes that `data`, at address 0, unpacks to as the documentation's
