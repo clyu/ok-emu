@@ -10,6 +10,14 @@
 //! where an access that starts below the end and runs past it, or an indexed address past it,
 //! wraps.
 //!
+//! A guest whose registers hold addresses of 32 bits, of which the upper 8 are not connected, takes
+//! an arena made by [`Arena::wide`]: there the whole space appears a second time, where the upper
+//! 8 are all 1, and with any others the addresses reach nothing. So do those that an access
+//! computes as twice a register that has the address rotated right by 1 when that is odd, for a
+//! guest that does not access words there: compiled code finds both out by faulting. A negative
+//! displacement in the access would bring an odd address back below 4 GiB, so it has to be added
+//! before the rotation.
+//!
 //! Pages may change as the core has them mapped otherwise ([`Arena::map`]) or sends their
 //! accesses the slow way ([`Arena::set_slow`]); a page's tag ([`Arena::tag`]) changes with it, so
 //! that code compiled from what it showed is no longer used.
@@ -25,6 +33,12 @@ pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 pub const PAGES: usize = 1 << (24 - PAGE_SHIFT);
 /// Pages mapped: the space and its first 64 KiB again.
 const MAPPED_PAGES: usize = PAGES + 0x1_0000 / PAGE_SIZE;
+
+/// Where the space starts a second time in an arena made by [`Arena::wide`].
+const UPPER: usize = 0xFF00_0000;
+/// How far below its base and beyond twice 4 GiB such an arena still reaches nothing, which is
+/// more than a displacement of 16 bits adds.
+const GUARD: usize = 0x1_0000;
 
 /// The page can be read with a plain load.
 pub const ATTR_READ: u8 = 1;
@@ -72,6 +86,11 @@ pub struct Arena<R, const N: usize> {
     /// All the memories, mapped read-write, for the slow way and the debugger.
     backing: Mapping,
     space: Reservation,
+    /// The offset of guest address 0 in `space`, and its host address.
+    start: usize,
+    base: usize,
+    /// The space appears a second time at [`UPPER`].
+    wide: bool,
     offsets: [usize; N],
     sizes: [usize; N],
     pages: Box<[Page<R>]>,
@@ -83,6 +102,16 @@ impl<R: Region, const N: usize> Arena<R, N> {
     /// An arena of regions of `sizes` bytes, by their numbers, none of it mapped in the space.
     /// `name` names its memory object.
     pub fn new(name: &str, sizes: [usize; N]) -> io::Result<Self> {
+        Self::with(name, sizes, false)
+    }
+
+    /// An arena as [`Arena::new`] makes it, for addresses in registers of 32 bits: the documentation
+    /// of this module says how.
+    pub fn wide(name: &str, sizes: [usize; N]) -> io::Result<Self> {
+        Self::with(name, sizes, true)
+    }
+
+    fn with(name: &str, sizes: [usize; N], wide: bool) -> io::Result<Self> {
         assert!(N < 15, "a tag has 4 bits for the region");
         let mut offsets = [0; N];
         let mut total = 0;
@@ -92,11 +121,15 @@ impl<R: Region, const N: usize> Arena<R, N> {
         }
         let mem = SharedMemory::new(name, total)?;
         let backing = mem.map(0, total, Prot::ReadWrite)?;
-        let space = Reservation::new(MAPPED_PAGES * PAGE_SIZE)?;
+        let (start, length) = if wide { (GUARD, (2 << 32) + 2 * GUARD) } else { (0, MAPPED_PAGES * PAGE_SIZE) };
+        let space = Reservation::new(length)?;
         let mut arena = Self {
             _mem: mem,
             backing,
+            base: space.as_ptr() as usize + start,
             space,
+            start,
+            wide,
             offsets,
             sizes,
             pages: vec![Page::SLOW; MAPPED_PAGES].into_boxed_slice(),
@@ -171,13 +204,16 @@ impl<R: Region, const N: usize> Arena<R, N> {
     /// Map the `n` pages from `page` on with one call to the kernel: the first as `p` shows,
     /// and each of the others as the page of its memory that follows the last one's.
     fn set(&mut self, page: usize, n: usize, p: Page<R>) -> io::Result<()> {
-        let (at, len) = (page * PAGE_SIZE, n * PAGE_SIZE);
-        match p.target {
-            Some((region, offset)) if !p.slow => {
-                let prot = if p.writable { Prot::ReadWrite } else { Prot::Read };
-                self.space.map_shared(at, &self._mem, self.offsets[region.index()] + offset, len, prot)?;
+        let (at, len) = (self.start + page * PAGE_SIZE, n * PAGE_SIZE);
+        let upper = (self.wide && page < PAGES).then_some(at + UPPER);
+        for at in [Some(at), upper].into_iter().flatten() {
+            match p.target {
+                Some((region, offset)) if !p.slow => {
+                    let prot = if p.writable { Prot::ReadWrite } else { Prot::Read };
+                    self.space.map_shared(at, &self._mem, self.offsets[region.index()] + offset, len, prot)?;
+                }
+                _ => self.space.map_inaccessible(at, len)?,
             }
-            _ => self.space.map_inaccessible(at, len)?,
         }
         for i in 0..n {
             let q = Page { target: p.target.map(|(r, o)| (r, o + i * PAGE_SIZE)), ..p };
@@ -194,8 +230,9 @@ impl<R: Region, const N: usize> Arena<R, N> {
     }
 
     /// Host address of guest address 0.
+    #[inline(always)]
     pub fn base(&self) -> *mut u8 {
-        self.space.as_ptr()
+        self.base as *mut u8
     }
 
     /// [`ATTR_READ`] and [`ATTR_WRITE`] of the page of `addr`.
@@ -322,6 +359,20 @@ mod tests {
         assert_eq!(a.resolve(0x7E_0FFF), Some((Mem::Wram, 0xFFF)));
         // SAFETY: the start is mapped again past the end.
         assert_eq!(unsafe { a.base().add(0x100_0010).read() }, 0x99);
+    }
+
+    #[test]
+    fn a_wide_arena_shows_the_space_again_at_its_upper_end() {
+        let mut a = Arena::wide("ok-vmem-test", [0x2_0000, 0x8000]).unwrap();
+        a.map(0xFF0, Some((Mem::Wram, 0)), true).unwrap();
+        a.map(0x000, Some((Mem::Rom, 0)), false).unwrap();
+        a.region_mut(Mem::Rom)[5] = 7;
+        assert!(a.write(0xFF_0010, 0x99));
+        // SAFETY: the pages are mapped at both places.
+        unsafe {
+            assert_eq!(a.base().add(0xFFFF_0010).read(), 0x99);
+            assert_eq!((a.base().add(5).read(), a.base().add(0xFF00_0005).read()), (7, 7));
+        }
     }
 
     #[test]
