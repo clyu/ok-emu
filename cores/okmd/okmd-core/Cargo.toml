@@ -1,11 +1,15 @@
 [package]
 name = "okmd-core"
-description = "OK-MD emulation core: 68000 and Z80 interpreters"
+description = "OK-MD emulation core: 68000 and Z80 interpreters, VDP"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# Keep the counters of src/counters.rs in release builds too (dev builds always keep them).
+counters = []
 
 [dependencies]
 serde.workspace = true

@@ -1,0 +1,1067 @@
+//! The VDP: its ports, memories, FIFO and DMA, the counters and interrupts, and the picture
+//! ([`render`]).
+//!
+//! The chip is run up to a time whenever something reaches for it ([`Vdp::run`]) and at the end
+//! of every line. It uses the slots of a line ([`timing`]) as they come: what the processor
+//! writes waits in the FIFO of four words for a free one, and so do DMA and reads. A line is
+//! drawn when it ends, and up to where the beam is before something that shows changes.
+
+pub mod render;
+pub mod timing;
+
+use serde::{Deserialize, Serialize};
+
+use render::Renderer;
+use timing::{H32, H40, LINE, Timing};
+
+use crate::clock::CPU_DIVIDER;
+use crate::counters;
+
+pub const VRAM_SIZE: usize = 0x1_0000;
+
+/// Master clocks from a write to the data port until a slot can take the word.
+const FIFO_DELAY: u64 = 3 * 16;
+/// Master clocks from the command of a DMA from the processor's memory until its first word is
+/// fetched.
+const DMA_DELAY: u64 = 32;
+/// Master clocks from the end of the command of a read, or of the read before, until the slots can
+/// fetch a word, and from the slot that does until the processor has it.
+const READ_DELAY: u64 = 28;
+const READ_TIME: u64 = 20;
+
+/// Where DMA reads the processor's memory.
+pub trait DmaSource {
+    fn read(&self, addr: u32) -> u16;
+}
+
+/// The VDP's memories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    Vram,
+    Cram,
+    Vsram,
+}
+
+/// A word on its way to a memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct Entry {
+    data: u16,
+    address: u32,
+    code: u8,
+    /// VRAM takes a word in two slots: the first was.
+    half: bool,
+    /// When a slot can take it.
+    ready: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum Dma {
+    #[default]
+    None,
+    /// From the processor's memory, while the processor waits.
+    Bus,
+    /// Waits for a word at the data port,
+    FillWait,
+    /// or for that word to leave the FIFO,
+    FillStart,
+    /// and fills.
+    Fill,
+    /// Within VRAM, with the byte that it read.
+    Copy(Option<u8>),
+}
+
+/// What the processor waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Nothing,
+    /// Room in the FIFO.
+    Room,
+    /// A word to read.
+    Read,
+    /// The end of DMA from its memory.
+    Dma,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vdp {
+    pub regs: [u8; 24],
+    /// The undocumented register for tests, at $C0001C. Bit 6 hides the planes and the sprites,
+    /// and bits 7-8 have one of them seen everywhere: the sprites, plane A or plane B.
+    pub test: u16,
+    #[serde(with = "crate::arrays::bytes")]
+    pub vram: Box<[u8; VRAM_SIZE]>,
+    /// 64 colours of 9 bits: blue, green, red.
+    #[serde(with = "crate::arrays::items")]
+    pub cram: [u16; 64],
+    /// The vertical scroll of 20 columns of planes A and B, 11 bits.
+    #[serde(with = "crate::arrays::items")]
+    pub vsram: [u16; 40],
+    /// Position, size and link of 80 sprites, which the chip keeps a copy of and only updates
+    /// as VRAM is written.
+    #[serde(with = "crate::arrays::bytes")]
+    sprite_cache: Box<[u8; 320]>,
+    /// The address that the next access has, 17 bits,
+    address: u32,
+    /// and its code, 6 bits: which memory, reading or writing, and DMA.
+    code: u8,
+    /// The next word at the control port is the second half of a command.
+    second: bool,
+    fifo: [Entry; 4],
+    /// The entry that goes first, and how many wait.
+    first: u8,
+    waiting: u8,
+    dma: Dma,
+    /// When the DMA can start.
+    dma_ready: u64,
+    /// The word that a read gives, once it is fetched, and when the processor can have it.
+    read: Option<(u16, u64)>,
+    /// A read is to be fetched, in the slots from this time on.
+    reading: Option<u64>,
+    /// VRAM gives a word in two slots: the first was.
+    half_read: bool,
+    /// Of a European console: 313 lines of 50 frames a second.
+    pub pal: bool,
+    /// The master clock up to which the chip has run.
+    now: u64,
+    /// The master clock at which the line started,
+    line_start: u64,
+    /// its number, from the first of the picture on,
+    pub line: u16,
+    /// and its first slot that has not been used.
+    slot: u16,
+    hint_count: u8,
+    hint: bool,
+    vint: bool,
+    /// When they came.
+    hint_time: u64,
+    vint_time: u64,
+    /// The dot of this line at which the vertical interrupt may come is past.
+    vint_done: bool,
+    /// The border below the picture has started, which lasts until the next one.
+    border: bool,
+    /// The picture is finished: all lines that a screen shows are drawn.
+    finished: bool,
+    overflow: bool,
+    collision: bool,
+    /// The second field of an interlaced picture.
+    odd: bool,
+    /// The counters as latched, with register 0's bit 1.
+    latched: Option<u16>,
+    /// Frames finished.
+    pub frames: u64,
+    #[serde(skip)]
+    pub renderer: Renderer,
+}
+
+impl Vdp {
+    pub fn new(pal: bool) -> Self {
+        Self {
+            regs: [0; 24],
+            test: 0,
+            vram: vec![0; VRAM_SIZE].into_boxed_slice().try_into().expect("its size"),
+            cram: [0; 64],
+            vsram: [0; 40],
+            sprite_cache: Box::new([0; 320]),
+            address: 0,
+            code: 0,
+            second: false,
+            fifo: [Entry::default(); 4],
+            first: 0,
+            waiting: 0,
+            dma: Dma::None,
+            dma_ready: 0,
+            read: None,
+            reading: None,
+            half_read: false,
+            pal,
+            now: 0,
+            line_start: 0,
+            line: 0,
+            slot: 0,
+            hint_count: 0,
+            hint: false,
+            vint: false,
+            hint_time: 0,
+            vint_time: 0,
+            vint_done: false,
+            border: false,
+            finished: false,
+            overflow: false,
+            collision: false,
+            odd: false,
+            latched: None,
+            frames: 0,
+            renderer: Renderer::default(),
+        }
+    }
+
+    fn timing(&self) -> &'static Timing {
+        if self.h40() { &H40 } else { &H32 }
+    }
+
+    /// 40 cells to a line rather than 32.
+    pub fn h40(&self) -> bool {
+        self.regs[12] & 1 != 0
+    }
+
+    /// Lines of the picture.
+    pub fn height(&self) -> u16 {
+        if self.regs[1] & 8 != 0 { 240 } else { 224 }
+    }
+
+    /// Lines of a frame.
+    pub fn lines(&self) -> u16 {
+        if self.pal { 313 } else { 262 }
+    }
+
+    fn display(&self) -> bool {
+        self.regs[1] & 0x40 != 0
+    }
+
+    /// The chip is in the border, but not in its last line, which prepares the picture.
+    fn vertical_blank(&self) -> bool {
+        self.border && self.line != self.lines() - 1
+    }
+
+    /// The chip draws nothing now, and leaves its slots to the processor.
+    fn blank(&self) -> bool {
+        !self.display() || self.vertical_blank()
+    }
+
+    /// The border starts in the line after the picture, by the height that it has at any time in
+    /// that line. So a height that is 240 in line 224 and 224 in line 240 lets the picture go
+    /// on through all lines of the frame.
+    fn check_border(&mut self) {
+        self.border |= self.line == self.height();
+    }
+
+    /// The master clock at which something happens next that the processors may notice: the end
+    /// of the line, or the vertical interrupt.
+    pub fn next_event(&self) -> u64 {
+        let interrupt = self.interrupt_time();
+        if self.line == self.height() && !self.vint_done && interrupt > self.now {
+            return interrupt;
+        }
+        self.line_start + LINE
+    }
+
+    fn interrupt_time(&self) -> u64 {
+        let timing = self.timing();
+        self.line_start + timing.dot_time(timing.interrupt)
+    }
+
+    /// When the current frame's picture ended, if it has: the Z80's interrupt starts with the
+    /// 68000's vertical one, and lasts a line.
+    pub fn z80_interrupt(&self) -> u64 {
+        self.vint_time
+    }
+
+    /// The level of the interrupts that the chip requested before `before`, and asks for.
+    pub fn interrupt(&self, before: u64) -> u8 {
+        if self.vint && self.regs[1] & 0x20 != 0 && self.vint_time <= before {
+            6
+        } else if self.hint && self.regs[0] & 0x10 != 0 && self.hint_time <= before {
+            4
+        } else {
+            0
+        }
+    }
+
+    /// The processor took the interrupt of `level`.
+    pub fn acknowledge(&mut self, level: u8) {
+        if level == 6 { self.vint = false } else { self.hint = false }
+    }
+
+    /// Runs up to the master clock `until`.
+    pub fn run(&mut self, until: u64, source: &impl DmaSource) {
+        self.advance(until, Wait::Nothing, source);
+    }
+
+    /// Whether the processor waits for DMA from its memory.
+    pub fn holds_processor(&self) -> bool {
+        self.dma == Dma::Bus
+    }
+
+    /// Runs up to `until` or to the end of DMA from the processor's memory: gives when that
+    /// was.
+    pub fn run_dma(&mut self, until: u64, source: &impl DmaSource) -> u64 {
+        self.advance(until, Wait::Dma, source);
+        self.now
+    }
+
+    fn done(&self, wait: Wait) -> bool {
+        match wait {
+            Wait::Nothing => false,
+            Wait::Room => self.waiting < 4,
+            Wait::Read => self.read.is_some(),
+            Wait::Dma => self.dma != Dma::Bus,
+        }
+    }
+
+    /// Runs up to `until`, or to where what the processor waits for is there.
+    fn advance(&mut self, until: u64, wait: Wait, source: &impl DmaSource) {
+        while self.now < until && !self.done(wait) {
+            let busy = self.waiting != 0 || self.reading.is_some() || !matches!(self.dma, Dma::None | Dma::FillWait);
+            if !busy {
+                self.pass(until);
+                return;
+            }
+            let timing = self.timing();
+            if self.slot >= timing.slots {
+                self.pass(until.min(self.line_start + LINE));
+                continue;
+            }
+            let time = self.line_start + timing.slot_time(self.slot);
+            if time > until {
+                self.pass(until);
+                return;
+            }
+            let slot = self.slot;
+            self.slot += 1;
+            self.now = self.now.max(time);
+            if timing.free(self.blank(), slot) {
+                self.use_slot(time);
+            }
+            if self.dma == Dma::Bus && time >= self.dma_ready && self.waiting < 4 && !timing.stalls_dma(slot) {
+                self.fetch(time, source);
+            }
+        }
+        self.pass(self.now);
+    }
+
+    /// Lets time go by up to `until`, with the ends of lines and the vertical interrupt.
+    fn pass(&mut self, until: u64) {
+        loop {
+            if !self.vint_done && until >= self.interrupt_time() {
+                self.vint_done = true;
+                if self.line == self.height() {
+                    self.vint = true;
+                    self.vint_time = self.interrupt_time();
+                }
+            }
+            if until < self.line_start + LINE {
+                break;
+            }
+            self.next_line();
+        }
+        let timing = self.timing();
+        let slot = timing.slot_from(until - self.line_start);
+        self.slot = self.slot.max(slot);
+        self.now = until;
+    }
+
+    fn next_line(&mut self) {
+        self.finish_line();
+        self.line_start += LINE;
+        self.line += 1;
+        self.slot = 0;
+        self.vint_done = false;
+        if self.line >= self.lines() {
+            self.line = 0;
+            self.border = false;
+            self.finished = false;
+        }
+        // The line after the picture still counts.
+        if self.border {
+            self.hint_count = self.regs[10];
+        } else if self.hint_count == 0 {
+            self.hint_count = self.regs[10];
+            self.hint = true;
+            self.hint_time = self.line_start;
+        } else {
+            self.hint_count -= 1;
+        }
+        self.check_border();
+        if !self.finished && (self.border || usize::from(self.line) >= render::ROWS) {
+            self.finished = true;
+            self.finish_frame();
+        }
+        self.start_line();
+    }
+
+    /// Uses a free slot: for the word that has waited longest, or DMA within the chip, or a
+    /// read.
+    fn use_slot(&mut self, time: u64) {
+        if self.waiting != 0 {
+            let index = usize::from(self.first);
+            let entry = self.fifo[index];
+            if entry.ready > time {
+                return;
+            }
+            if entry.code & 7 == 1 && self.wide() {
+                if entry.code & 8 == 0 {
+                    self.write_wide(entry.address, entry.data, time);
+                }
+            } else if entry.code & 7 == 1 {
+                // Two bytes, of which the low one goes first, and nowhere with bit 3 of the code.
+                let [high, low] = entry.data.to_be_bytes();
+                let there = entry.code & 8 == 0;
+                if there {
+                    let (address, v) = if entry.half { (entry.address, high) } else { (entry.address ^ 1, low) };
+                    self.write_vram(address, v, time);
+                }
+                if !entry.half {
+                    self.fifo[index].half = true;
+                    return;
+                }
+            } else {
+                self.write_word(entry.code, entry.address, entry.data, time);
+            }
+            self.first = (self.first + 1) & 3;
+            self.waiting -= 1;
+            if self.waiting == 0 && self.dma == Dma::FillStart {
+                self.dma = Dma::Fill;
+            }
+            return;
+        }
+        match self.dma {
+            Dma::Fill => {
+                let last = self.fifo[usize::from((self.first + 3) & 3)];
+                if self.code & 0xF == 1 && self.wide() {
+                    self.write_wide(self.address, last.data >> 8, time);
+                } else if self.code & 0xF == 1 {
+                    self.write_vram(self.address ^ 1, (last.data >> 8) as u8, time);
+                } else {
+                    // The other memories take the word that the FIFO has next.
+                    let data = self.fifo[usize::from(self.first)].data;
+                    self.write_word(self.code, self.address, data, time);
+                }
+                self.step_address();
+                self.count_dma();
+                return;
+            }
+            Dma::Copy(None) => {
+                let from = u32::from(self.regs[22]) << 8 | u32::from(self.regs[21]);
+                self.dma = Dma::Copy(Some(self.vram[(from ^ 1) as usize]));
+                return;
+            }
+            Dma::Copy(Some(byte)) => {
+                self.write_vram(self.address ^ 1, byte, time);
+                self.dma = Dma::Copy(None);
+                self.step_address();
+                self.count_dma();
+                return;
+            }
+            _ => {}
+        }
+        if self.reading.is_some_and(|from| from <= time) {
+            if self.code & 0xF == 0 && !self.half_read {
+                self.half_read = true;
+                return;
+            }
+            self.half_read = false;
+            self.reading = None;
+            self.read = Some((self.fetch_read(), time + READ_TIME));
+            self.step_address();
+        }
+    }
+
+    fn step_address(&mut self) {
+        self.address = (self.address + u32::from(self.regs[15])) & 0x1_FFFF;
+    }
+
+    /// Counts a unit of DMA in the registers of its length and source.
+    fn count_dma(&mut self) {
+        let [low, high] = u16::from_le_bytes([self.regs[21], self.regs[22]]).wrapping_add(1).to_le_bytes();
+        (self.regs[21], self.regs[22]) = (low, high);
+        let length = u16::from_le_bytes([self.regs[19], self.regs[20]]).wrapping_sub(1);
+        [self.regs[19], self.regs[20]] = length.to_le_bytes();
+        if length == 0 {
+            self.dma = Dma::None;
+            self.code &= !0x20;
+        }
+    }
+
+    /// Fetches a word from the processor's memory into the FIFO.
+    fn fetch(&mut self, time: u64, source: &impl DmaSource) {
+        let [low, mid, high] = [self.regs[21], self.regs[22], self.regs[23]].map(u32::from);
+        let addr = (high & 0x7F) << 17 | mid << 9 | low << 1;
+        let data = source.read(addr);
+        if counters::ENABLED {
+            self.renderer.counters.dma_words += 1;
+        }
+        self.push(data, time);
+        self.count_dma();
+    }
+
+    /// Puts a word into the FIFO, which has room.
+    fn push(&mut self, data: u16, time: u64) {
+        let index = usize::from((self.first + self.waiting) & 3);
+        self.fifo[index] =
+            Entry { data, address: self.address, code: self.code, half: false, ready: time + FIFO_DELAY };
+        self.waiting += 1;
+        self.step_address();
+    }
+
+    fn write_vram(&mut self, address: u32, v: u8, time: u64) {
+        let at = (address & 0xFFFF) as usize;
+        self.cache_sprite(address, v, time);
+        if self.vram[at] != v {
+            self.draw_to(time);
+            self.vram[at] = v;
+        }
+    }
+
+    /// Keeps the copy of the sprites' table up to date. It heeds bit 16 of the addresses, which
+    /// VRAM lacks.
+    fn cache_sprite(&mut self, address: u32, v: u8, time: u64) {
+        let table = self.sprite_table() | u32::from(self.regs[5] & 0x80) << 9;
+        let sprite = (address & 0x1_FFFF).wrapping_sub(table) as usize;
+        if sprite < if self.h40() { 640 } else { 512 } && sprite & 4 == 0 {
+            let at = sprite >> 3 << 2 | sprite & 3;
+            if self.sprite_cache[at] != v {
+                self.sprites_to(time);
+                self.sprite_cache[at] = v;
+            }
+        }
+    }
+
+    /// The chip is set to 128 KiB of VRAM: chips side by side that take a word at once, of which
+    /// the console lacks the one of the upper bytes.
+    fn wide(&self) -> bool {
+        self.regs[1] & 0x80 != 0
+    }
+
+    /// Writes a word of the 128 KiB: its low byte gets to where [`wide_address`] says.
+    fn write_wide(&mut self, address: u32, data: u16, time: u64) {
+        let [high, low] = data.to_be_bytes();
+        self.cache_sprite(address & !1, high, time);
+        self.cache_sprite(address | 1, low, time);
+        self.write_vram(wide_address(address), low, time);
+    }
+
+    /// The address of the sprites' table.
+    pub fn sprite_table(&self) -> u32 {
+        let mask = if self.h40() { 0x7E } else { 0x7F };
+        u32::from(self.regs[5] & mask) << 9
+    }
+
+    /// Writes a word to CRAM or VSRAM.
+    fn write_word(&mut self, code: u8, address: u32, data: u16, time: u64) {
+        // An odd address does not swap the bytes, as it does in VRAM.
+        let index = (address >> 1 & 0x3F) as usize;
+        match code & 0xF {
+            3 => {
+                self.set_colour(index, data >> 1 & 7 | data >> 2 & 0x38 | data >> 3 & 0x1C0, time);
+            }
+            5 if index < 40 => {
+                self.draw_to(time);
+                self.vsram[index] = data & 0x7FF;
+            }
+            _ => {}
+        }
+    }
+
+    /// The word at the address that a read's command gave. Where the memory has fewer bits,
+    /// the others come from the FIFO.
+    fn fetch_read(&self) -> u16 {
+        let at = (self.address & 0xFFFE) as usize;
+        let index = (self.address >> 1 & 0x3F) as usize;
+        let rest = self.fifo[usize::from((self.first + self.waiting) & 3)].data;
+        match self.code & 0xF {
+            0 if self.wide() => u16::from(self.vram[wide_address(self.address) as usize]) * 0x101,
+            0 => u16::from_be_bytes([self.vram[at], self.vram[at + 1]]),
+            8 => rest & !0xEEE | colour_word(self.cram[index]),
+            4 => rest & !0x7FF | self.vsram.get(index).copied().unwrap_or(self.vsram[0]),
+            // Bytes of VRAM: an undocumented code.
+            12 => rest & 0xFF00 | u16::from(self.vram[(self.address & 0xFFFF ^ 1) as usize]),
+            _ => rest,
+        }
+    }
+
+    /// Writes a word to the data port at the master clock `now`; gives when the processor goes
+    /// on, which waits while the FIFO is full.
+    pub fn write_data(&mut self, now: u64, data: u16, source: &impl DmaSource) -> u64 {
+        self.advance(now, Wait::Nothing, source);
+        self.second = false;
+        if self.waiting == 4 {
+            self.advance(u64::MAX, Wait::Room, source);
+        }
+        self.cancel_read();
+        self.push(data, self.now);
+        if self.dma == Dma::FillWait {
+            self.dma = Dma::FillStart;
+        }
+        self.now
+    }
+
+    /// Reads a word from the data port.
+    pub fn read_data(&mut self, now: u64, source: &impl DmaSource) -> (u16, u64) {
+        self.advance(now, Wait::Nothing, source);
+        self.second = false;
+        if self.code & 1 != 0 {
+            // A console would wait forever for a read with the code of a write.
+            return (self.fifo[usize::from(self.first)].data, self.now);
+        }
+        if self.read.is_none() {
+            self.reading.get_or_insert(self.now);
+            self.advance(u64::MAX, Wait::Read, source);
+        }
+        let (data, from) = self.read.take().unwrap_or((0, 0));
+        let done = from.max(self.now).next_multiple_of(CPU_DIVIDER);
+        self.reading = Some(done + READ_DELAY);
+        (data, done)
+    }
+
+    /// Forgets the word that was fetched ahead, or is to be.
+    fn cancel_read(&mut self) {
+        self.read = None;
+        self.reading = None;
+        self.half_read = false;
+    }
+
+    /// Writes a word to the control port: a register, or half of a command.
+    pub fn write_control(&mut self, now: u64, v: u16, source: &impl DmaSource) {
+        self.advance(now, Wait::Nothing, source);
+        if self.second {
+            self.second = false;
+            self.address = self.address & 0x3FFF | u32::from(v & 7) << 14;
+            let dma = self.regs[1] & 0x10 != 0;
+            let code = self.code & 3 | (v >> 2) as u8 & 0x3C;
+            // Without DMA the bit for it keeps its value.
+            self.code = if dma { code } else { code & 0x1F | self.code & 0x20 };
+            self.command();
+            return;
+        }
+        // Either way the low halves of address and code change.
+        self.address = self.address & 0x1_C000 | u32::from(v & 0x3FFF);
+        self.code = self.code & 0x3C | (v >> 14) as u8;
+        if v >> 14 == 2 {
+            self.set_register(usize::from(v >> 8 & 0x1F), v as u8);
+        } else {
+            self.second = true;
+        }
+    }
+
+    /// Carries a whole command out.
+    fn command(&mut self) {
+        self.cancel_read();
+        if self.code & 0x20 != 0 && self.regs[1] & 0x10 != 0 {
+            match self.regs[23] >> 6 {
+                2 => self.dma = Dma::FillWait,
+                3 => self.dma = Dma::Copy(None),
+                _ => {
+                    self.dma = Dma::Bus;
+                    self.dma_ready = self.now + DMA_DELAY;
+                }
+            }
+        } else if self.code & 1 == 0 {
+            self.reading = Some(self.now + READ_DELAY);
+        }
+    }
+
+    pub fn set_register(&mut self, register: usize, v: u8) {
+        // In mode 4 there are only the first 11.
+        if register >= 24 || register > 10 && self.regs[1] & 4 == 0 || self.regs[register] == v {
+            return;
+        }
+        self.draw_to(self.now);
+        if register == 0 && v & 2 != self.regs[0] & 2 {
+            self.latched = if v & 2 != 0 { Some(self.counters()) } else { None };
+        }
+        if register == 12 && v & 1 != self.regs[12] & 1 {
+            // The line goes on with the other timing.
+            self.regs[12] = v;
+            self.slot = self.timing().slot_from(self.now - self.line_start);
+            self.renderer.sprite_slot = self.slot;
+        }
+        self.regs[register] = v;
+        self.check_border();
+        self.renderer.registers_changed();
+    }
+
+    /// Writes the register for tests.
+    pub fn write_test(&mut self, now: u64, v: u16, source: &impl DmaSource) {
+        self.advance(now, Wait::Nothing, source);
+        self.draw_to(self.now);
+        self.test = v;
+    }
+
+    /// Reads the status register, whose upper 6 bits are not connected.
+    pub fn read_status(&mut self, now: u64, source: &impl DmaSource) -> u16 {
+        self.advance(now, Wait::Nothing, source);
+        self.sprites_to(self.now);
+        let status = self.status();
+        self.second = false;
+        self.overflow = false;
+        self.collision = false;
+        status
+    }
+
+    /// The status register as it reads now.
+    pub fn status(&self) -> u16 {
+        let dot = self.timing().dot_at(self.now - self.line_start);
+        let (on, off) = self.timing().blank;
+        let busy = self.dma != Dma::None;
+        [
+            self.pal,
+            busy,
+            (on..off).contains(&dot),
+            self.blank(),
+            self.odd,
+            self.collision,
+            self.overflow,
+            self.vint,
+            self.waiting == 4,
+            self.waiting == 0,
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |status, (bit, on)| status | u16::from(on) << bit)
+    }
+
+    /// Reads the V counter and, below it, the H counter.
+    pub fn read_counters(&mut self, now: u64, source: &impl DmaSource) -> u16 {
+        self.advance(now, Wait::Nothing, source);
+        self.latched.unwrap_or_else(|| self.counters())
+    }
+
+    fn counters(&self) -> u16 {
+        let dot = self.timing().dot_at(self.now - self.line_start);
+        let h = self.timing().h_counter(dot) >> 1;
+        let v = self.v_counter(self.line);
+        let v = match self.regs[12] >> 1 & 3 {
+            1 => v & 0xFE | v >> 8 & 1,
+            3 => v << 1 & 0xFE | v >> 7 & 1,
+            _ => v & 0xFF,
+        };
+        v << 8 | h & 0xFF
+    }
+
+    /// The V counter in a line, 9 bits: it jumps back below the picture, so that the last line is
+    /// $1FF.
+    fn v_counter(&self, line: u16) -> u16 {
+        let last = match (self.pal, self.height()) {
+            (false, _) => 0xEA,
+            (true, 224) => 0x102,
+            _ => 0x10A,
+        };
+        if line > last { 0x200 + line - self.lines() } else { line }
+    }
+
+    /// Goes on with a renderer from before a state was loaded.
+    pub fn resume(&mut self, renderer: Renderer) {
+        self.renderer = renderer;
+        self.renderer.registers_changed();
+    }
+
+    /// The interrupts that wait, and what the chip does: for the debugger.
+    pub fn describe(&self) -> Description {
+        Description {
+            address: self.address,
+            code: self.code,
+            waiting: self.waiting,
+            dma: match self.dma {
+                Dma::None => "none",
+                Dma::Bus => "68000",
+                Dma::FillWait | Dma::FillStart | Dma::Fill => "fill",
+                Dma::Copy(_) => "copy",
+            },
+            hint: self.hint,
+            vint: self.vint,
+            dot: self.timing().dot_at(self.now.saturating_sub(self.line_start).min(LINE - 1)),
+        }
+    }
+
+    /// Changes a byte of a memory otherwise than through the ports.
+    pub fn poke(&mut self, memory: Memory, address: usize, v: u8) {
+        match memory {
+            Memory::Vram => self.write_vram(address as u32, v, self.now),
+            Memory::Cram => {
+                let mut bytes = colour_word(self.cram[address >> 1 & 63]).to_be_bytes();
+                bytes[address & 1] = v;
+                self.write_word(3, (address & 0x7E) as u32, u16::from_be_bytes(bytes), self.now);
+            }
+            Memory::Vsram => {
+                let mut bytes = self.vsram[(address >> 1) % 40].to_be_bytes();
+                bytes[address & 1] = v;
+                self.write_word(5, (address & 0x7E) as u32, u16::from_be_bytes(bytes), self.now);
+            }
+        }
+    }
+
+    pub fn peek(&self, memory: Memory, address: usize) -> u8 {
+        match memory {
+            Memory::Vram => self.vram[address & 0xFFFF],
+            Memory::Cram => colour_word(self.cram[address >> 1 & 63]).to_be_bytes()[address & 1],
+            Memory::Vsram => self.vsram[(address >> 1) % 40].to_be_bytes()[address & 1],
+        }
+    }
+}
+
+/// What the chip is doing, for the debugger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Description {
+    pub address: u32,
+    pub code: u8,
+    pub waiting: u8,
+    pub dma: &'static str,
+    pub hint: bool,
+    pub vint: bool,
+    pub dot: u32,
+}
+
+/// Where a byte of 128 KiB of VRAM with an even address or the one after it lies in the 64 KiB
+/// that there are: the chip gives the memory's rows and columns other bits of the address then.
+fn wide_address(address: u32) -> u32 {
+    let a = address;
+    (a >> 1 & 1 ^ 1) | (a & 0x400) >> 9 | a & 0x3FC | (a & 0x1_F800) >> 1
+}
+
+/// A colour of 9 bits as the word that CRAM is written with: `0000 bbb0 ggg0 rrr0`.
+pub fn colour_word(colour: u16) -> u16 {
+    (colour & 7) << 1 | (colour & 0x38) << 2 | (colour & 0x1C0) << 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nothing;
+
+    impl DmaSource for Nothing {
+        fn read(&self, _: u32) -> u16 {
+            0
+        }
+    }
+
+    /// The V counters of a frame that horizontal interrupts come with.
+    fn interrupts(every: u8) -> Vec<u16> {
+        let mut vdp = Vdp::new(false);
+        vdp.set_register(0, 0x14);
+        vdp.set_register(1, 0x44);
+        vdp.set_register(10, every);
+        let mut lines = Vec::new();
+        for line in 1..2 * 262 {
+            vdp.run(line * LINE, &Nothing);
+            if vdp.interrupt(vdp.now) == 4 {
+                vdp.acknowledge(4);
+                lines.extend((line >= 262).then_some(vdp.line));
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn the_first_horizontal_interrupt_comes_before_the_line_of_its_counter() {
+        assert_eq!(interrupts(0), (0..=224).collect::<Vec<_>>());
+        assert_eq!(interrupts(99), [99, 199]);
+        assert_eq!(interrupts(224), [224]);
+        assert_eq!(interrupts(225), [0; 0]);
+    }
+
+    #[test]
+    fn the_vertical_scroll_of_a_picture_holds_for_a_line() {
+        let mut vdp = Vdp::new(false);
+        for (register, v) in [(0, 0x04), (1, 0x44), (2, 0x30), (12, 0x81), (15, 2), (16, 0x01)] {
+            vdp.set_register(register, v);
+        }
+        // Tile 1 is colour 1, and covers the rows of plane A from 8 on.
+        vdp.vram[32..64].fill(0x11);
+        for cell in 64..128 {
+            vdp.vram[0xC000 + 2 * cell + 1] = 1;
+        }
+        vdp.poke(Memory::Cram, 3, 0x0E);
+        let picture = |vdp: &mut Vdp| {
+            let end = (vdp.frames + 1) * 262 * LINE;
+            vdp.run(end, &Nothing);
+        };
+        picture(&mut vdp);
+        // In the middle of line 3 of the picture the scroll becomes 5: line 4 shows row 9.
+        let start = vdp.line_start + (262 - u64::from(vdp.line)) * LINE;
+        let now = start + 3 * LINE + LINE / 2;
+        vdp.run(now, &Nothing);
+        vdp.write_control(now, 0x4000, &Nothing);
+        vdp.write_control(now, 0x0010, &Nothing);
+        vdp.write_data(now, 5, &Nothing);
+        picture(&mut vdp);
+        let (pixels, width, _) = vdp.renderer.picture();
+        let lit = |line: usize| {
+            let row = &pixels[(line + 8) * render::STRIDE..][..width as usize];
+            (row[0] != 0, row[width as usize - 1] != 0)
+        };
+        assert_eq!(
+            [2, 3, 4, 10, 11].map(lit),
+            [(false, false), (false, false), (true, true), (true, true), (false, false)]
+        );
+    }
+
+    /// A chip whose picture is on, and which draws what the test pokes into it.
+    fn chip(more: &[(usize, u8)]) -> Vdp {
+        let mut vdp = Vdp::new(false);
+        for &(register, v) in [(0, 0x04), (1, 0x44), (2, 0x30), (4, 7), (12, 0x81), (15, 2), (16, 1)].iter().chain(more)
+        {
+            vdp.set_register(register, v);
+        }
+        vdp
+    }
+
+    /// Runs to the start of a line, of the next frame if it is past.
+    fn run_to(vdp: &mut Vdp, line: u16) {
+        let left = (line + 262 - vdp.line - 1) % 262 + 1;
+        vdp.run(vdp.line_start + u64::from(left) * LINE, &Nothing);
+    }
+
+    /// The first and the last pixel of a line of the last picture. Negative ones are above it.
+    fn edges(vdp: &Vdp, line: i32) -> (u16, u16) {
+        let (pixels, width, _) = vdp.renderer.picture();
+        let row = &pixels[(line + 8) as usize * render::STRIDE..][..width as usize];
+        (row[0], row[width as usize - 1])
+    }
+
+    #[test]
+    fn a_height_that_changes_twice_opens_the_border() {
+        let mut vdp = chip(&[(0, 0x14)]);
+        // Everything is tile 0, of colour 1.
+        vdp.vram[..32].fill(0x11);
+        vdp.poke(Memory::Cram, 3, 0x0E);
+        run_to(&mut vdp, 225);
+        assert_eq!((edges(&vdp, 0), edges(&vdp, 223)), ((7, 7), (7, 7)));
+        assert_eq!((edges(&vdp, -1), edges(&vdp, 224)), ((0, 0), (0, 0)), "the border");
+        assert!(vdp.vint);
+
+        vdp.acknowledge(6);
+        for _ in 0..2 {
+            run_to(&mut vdp, 220);
+            vdp.set_register(1, 0x4C);
+            run_to(&mut vdp, 230);
+            vdp.set_register(1, 0x44);
+        }
+        assert!(!vdp.vint, "no line was the first below the picture");
+        let frames = vdp.frames;
+        let mut interrupts = 0;
+        for line in (231..262).chain(0..220) {
+            run_to(&mut vdp, line);
+            interrupts += u32::from(vdp.interrupt(vdp.now) == 4);
+            vdp.acknowledge(4);
+        }
+        assert_eq!(interrupts, 251, "one in every line");
+        assert_eq!(vdp.frames, frames + 1);
+        assert_eq!([-8, -1, 0, 223, 224, 231].map(|line| edges(&vdp, line)), [(7, 7); 6]);
+    }
+
+    #[test]
+    fn half_of_what_is_written_for_128_kib_gets_to_vram() {
+        assert_eq!([0, 2, 4, 0x400, 0x800, 0x1_F800].map(wide_address), [1, 0, 5, 3, 0x401, 0xFC01]);
+        let mut vdp = chip(&[(1, 0xD4), (5, 2)]);
+        // The sprites' table is at $400. The copy of it gets both bytes.
+        run_to(&mut vdp, 1);
+        let now = vdp.now;
+        vdp.write_control(now, 0x4404, &Nothing);
+        vdp.write_control(now, 0, &Nothing);
+        vdp.write_data(now, 0x1234, &Nothing);
+        vdp.write_control(now, 0x4400, &Nothing);
+        vdp.write_control(now, 0, &Nothing);
+        vdp.write_data(now, 0x0156, &Nothing);
+        run_to(&mut vdp, 2);
+        assert_eq!(vdp.vram[..8], [0, 0, 0, 0x56, 0, 0, 0, 0x34]);
+        assert_eq!(vdp.sprite_cache[..4], [1, 0x56, 0, 0]);
+    }
+
+    #[test]
+    fn a_word_for_128_kib_takes_one_slot() {
+        let slots = |mode: u8| {
+            let mut vdp = chip(&[(1, mode)]);
+            run_to(&mut vdp, 1);
+            let now = vdp.now;
+            vdp.write_control(now, 0x4000, &Nothing);
+            vdp.write_control(now, 0, &Nothing);
+            for _ in 0..4 {
+                vdp.write_data(now, 0x1111, &Nothing);
+            }
+            // The picture is on: few slots are free.
+            while vdp.waiting != 0 {
+                vdp.run(vdp.now + 8, &Nothing);
+            }
+            vdp.now - now
+        };
+        // The free slots are at dots 32, 84, 100, 116, 148 (one is for refresh), 164, 180, 212.
+        assert_eq!([slots(0x54), slots(0xD4)].map(|time| H40.dot_at(time) / 2 * 2), [212, 116]);
+    }
+
+    #[test]
+    fn the_test_register_hides_and_shows_layers() {
+        let mut vdp = chip(&[(13, 0x3F)]);
+        // Plane A has colour 3 everywhere, and plane B colour 5.
+        vdp.vram[32..64].fill(0x33);
+        vdp.vram[64..96].fill(0x55);
+        for cell in 0..0x800 {
+            vdp.vram[0xC001 + 2 * cell] = 1;
+            vdp.vram[0xE001 + 2 * cell] = 2;
+        }
+        for colour in 0..8 {
+            vdp.set_colour(colour, 0x10 + colour as u16, 0);
+        }
+        let mut seen = |test: u16| {
+            vdp.write_test(vdp.now, test, &Nothing);
+            run_to(&mut vdp, 224);
+            run_to(&mut vdp, 224);
+            edges(&vdp, 100).0
+        };
+        assert_eq!(seen(0), 0x13);
+        assert_eq!(seen(0x40), 0x10, "nothing but the background");
+        assert_eq!([seen(0x140), seen(0x1C0)], [0x13, 0x15], "one plane");
+        assert_eq!(seen(0x180), 0x11, "plane B, and what is seen in any case");
+    }
+
+    /// A line of a chip with sprites of 32 by 32 dots side by side, the first `count` of the
+    /// table, after `change` had its way with it at a dot of the line before: whether each shows.
+    fn sprites(count: u8, dot: u32, change: impl Fn(&mut Vdp, u64)) -> Vec<bool> {
+        let mut vdp = chip(&[(5, 0x60), (13, 0x3F), (2, 0x38), (16, 0)]);
+        vdp.vram[0x8000..0x8200].fill(0x11);
+        vdp.set_colour(1, 7, 0);
+        for i in 0..count {
+            let x = 128 + 32 * u16::from(i % 10);
+            let link = if i + 1 < count { i + 1 } else { 0 };
+            for (at, v) in [0, 228, 0xF, link, 4, 0].into_iter().chain(x.to_be_bytes()).enumerate() {
+                vdp.poke(Memory::Vram, 0xC000 + 8 * usize::from(i) + at, v);
+            }
+        }
+        run_to(&mut vdp, 224);
+        run_to(&mut vdp, 110);
+        let time = vdp.now + H40.dot_time(dot);
+        vdp.run(time, &Nothing);
+        change(&mut vdp, time);
+        run_to(&mut vdp, 224);
+        let (pixels, ..) = vdp.renderer.picture();
+        (0..usize::from(count)).map(|i| pixels[(111 + 8) * render::STRIDE + 32 * i + 16] != 0).collect()
+    }
+
+    #[test]
+    fn sprites_are_checked_and_fetched_while_the_line_before_is_drawn() {
+        let shown = |count: usize| (0..10).map(|i| i < count).collect::<Vec<_>>();
+        assert_eq!(sprites(10, 0, |_, _| {}), shown(10));
+        // Two are checked in every slot of two dots, the first ones right before the line.
+        let away = |vdp: &mut Vdp, time: u64| {
+            for i in 0..10 {
+                vdp.write_vram(0xC000 + 8 * i, 1, time);
+            }
+        };
+        assert_eq!(sprites(10, 0, away), shown(0));
+        assert_eq!(sprites(10, 4, away), shown(6));
+        // 10 of them are fetched in the last 10 of 20 places, 16 dots from each other.
+        let empty = |vdp: &mut Vdp, time: u64| {
+            for i in 0..10 {
+                vdp.write_vram(0xC004 + 8 * i, 3, time);
+            }
+        };
+        assert_eq!(sprites(10, 92 + 160, empty), shown(0));
+        assert_eq!(sprites(10, 92 + 160 + 1, empty), shown(0));
+        assert_eq!(sprites(10, 92 + 160 + 2, empty), shown(1));
+        assert_eq!(sprites(10, 92 + 160 + 16 * 5, empty), shown(5));
+    }
+
+    #[test]
+    fn a_display_that_is_off_costs_sprites() {
+        // Off from the line's right edge on: the 7 tiles before are fetched.
+        let off = |vdp: &mut Vdp, _: u64| {
+            run_to(vdp, 111);
+            vdp.set_register(1, 0x04);
+            let on = vdp.line_start + H40.dot_time(90);
+            vdp.run(on, &Nothing);
+            vdp.set_register(1, 0x44);
+        };
+        let shown = sprites(10, 0, off);
+        assert_eq!(shown, (0..10).map(|i| i < 2).collect::<Vec<_>>(), "4 tiles, and 3 of the next 4");
+    }
+}

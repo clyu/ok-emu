@@ -1,0 +1,737 @@
+//! Drawing a line: two planes, the window, sprites, priorities, shadow and highlight.
+//!
+//! Tiles are fetched two cells at a time, some 21 dots ahead of the beam, and colours looked up
+//! as the beam gets to a dot. So a line keeps how many columns of tiles it has and how many dots
+//! are drawn, and a write in its middle first brings both to where the beam is.
+
+use std::sync::LazyLock;
+
+use super::Vdp;
+use super::timing::LINE;
+use crate::counters::{self, VdpCounters};
+
+/// Lines of a finished picture, and dots from the start of one to the next.
+pub const ROWS: usize = 240;
+pub const STRIDE: usize = 320;
+
+/// The colour of a pixel is one of CRAM's 9 bits, with one of these above.
+pub const SHADOW: u16 = 0x200;
+pub const HIGHLIGHT: u16 = 0x400;
+/// What `MIXED` gives in bits 6-7.
+const SHADES: [u16; 4] = [0, SHADOW, HIGHLIGHT, 0];
+/// Values that a pixel can have.
+pub const COLOURS: usize = 0x600;
+
+/// The layers that the debugger can hide, as bits of [`Renderer::hidden`].
+pub const LAYERS: [&str; 4] = ["a", "b", "sprites", "window"];
+
+/// A dot of a plane or of the sprites: 4 bits of colour (0 lets through), 2 of palette, and
+/// the priority.
+const PRIORITY: u8 = 0x40;
+
+/// Dots of a plane's line that lie left of the picture.
+const MARGIN: usize = 16;
+
+/// Which of planes A (in the low bits) and B is seen: a dot, whose priority is that of what is
+/// seen, and in bit 7 whether either has priority, seen or not.
+static PLANES: LazyLock<Box<[u8; 0x4000]>> = LazyLock::new(|| {
+    let mut table = Box::new([0; 0x4000]);
+    for (i, seen) in table.iter_mut().enumerate() {
+        let (a, b) = (i as u8 & 0x7F, (i >> 7) as u8);
+        let solid = |dot: u8| dot & 0xF != 0;
+        let dot = if solid(a) && (a & PRIORITY != 0 || !(solid(b) && b & PRIORITY != 0)) {
+            a
+        } else if solid(b) {
+            b
+        } else {
+            0
+        };
+        *seen = dot | if (a | b) & PRIORITY != 0 { 0x80 } else { 0 };
+    }
+    table
+});
+
+/// The colour's index of a dot, 0 for the background, and in bits 6-7 whether it is normal,
+/// shadowed or highlighted: from what the planes show and the sprites' dot in the low bits. The
+/// second half is for the mode with shadow and highlight.
+static MIXED: LazyLock<Box<[u8; 0x1_0000]>> = LazyLock::new(|| {
+    const SHADOWED: u8 = 0x40;
+    const HIGHLIGHTED: u8 = 0x80;
+    let mut table = Box::new([0; 0x1_0000]);
+    for (i, mixed) in table.iter_mut().enumerate() {
+        let (sprite, planes) = (i as u8 & 0x7F, (i >> 7) as u8);
+        let over = sprite & 0xF != 0 && (sprite & PRIORITY != 0 || planes & PRIORITY == 0 || planes & 0xF == 0);
+        let (sprite_colour, plane_colour) = (sprite & 0x3F, planes & 0x3F);
+        *mixed = if i & 0x8000 == 0 {
+            if over { sprite_colour } else { plane_colour }
+        } else {
+            let shade = if planes & 0x80 != 0 { 0 } else { SHADOWED };
+            match (over, sprite_colour) {
+                (true, 62) => plane_colour | if shade == 0 { HIGHLIGHTED } else { 0 },
+                (true, 63) => plane_colour | SHADOWED,
+                (true, _) if sprite & PRIORITY != 0 || sprite & 0xF == 14 => sprite_colour,
+                (true, _) => sprite_colour | shade,
+                (false, _) => plane_colour | shade,
+            }
+        };
+    }
+    table
+});
+
+/// A sprite as fetched for a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Sprite {
+    y: u16,
+    size: u8,
+    entry: u16,
+    x: u16,
+}
+
+/// What drawing keeps from one line or part of a line to the next. None of it is in a saved
+/// state, as all of it is made anew in a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renderer {
+    /// The picture being drawn and the last finished one: rows of `STRIDE` pixels, twice as
+    /// many as [`ROWS`] for an interlaced one.
+    drawing: Box<[u16]>,
+    finished: Box<[u16]>,
+    /// The width of the picture being drawn, and the size of the finished one.
+    width: u32,
+    size: (u32, u32),
+    /// The row of its first line, and whether the rows above are drawn, too.
+    top: usize,
+    above: bool,
+    /// Columns of two cells that the line has, from the one left of the picture on.
+    columns: u32,
+    /// Dots of the line that are drawn.
+    drawn: u32,
+    /// The horizontal scroll of planes A and B on the line.
+    scroll: [u16; 2],
+    /// Their vertical scroll where the picture has one.
+    vertical: [u16; 2],
+    planes: [Box<[u8; MARGIN + STRIDE + 32]>; 2],
+    sprites: Box<[u8; STRIDE + 64]>,
+    /// The first slot of the line for which the work on sprites is not done.
+    pub(super) sprite_slot: u16,
+    /// The sprite of the table to check next for the next line, or an impossible one after the
+    /// last.
+    checking: u8,
+    /// Sprites on the next line, in their order.
+    visible: [u8; 20],
+    visible_count: u8,
+    /// Those that are fetched.
+    fetched: [Sprite; 20],
+    fetched_count: u8,
+    /// Tiles that there was time to fetch: for the line, and for the next.
+    cells: [u8; 2],
+    /// The last sprite that was fetched was not at position 0.
+    masks: bool,
+    /// The colours by what `MIXED` gives.
+    palette: Box<[u16; 0x100]>,
+    palette_stale: bool,
+    /// The colour just written to CRAM, which the next dot shows whatever its own is.
+    flash: Option<u16>,
+    /// Layers not to draw, for the debugger.
+    pub hidden: u8,
+    /// Nothing is drawn, for a run that nobody watches.
+    pub off: bool,
+    pub counters: VdpCounters,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        let picture = || vec![0; 2 * ROWS * STRIDE].into_boxed_slice();
+        Self {
+            drawing: picture(),
+            finished: picture(),
+            width: 320,
+            size: (320, ROWS as u32),
+            top: 8,
+            above: false,
+            columns: 0,
+            drawn: 0,
+            scroll: [0; 2],
+            vertical: [0; 2],
+            planes: [Box::new([0; MARGIN + STRIDE + 32]), Box::new([0; MARGIN + STRIDE + 32])],
+            sprites: Box::new([0; STRIDE + 64]),
+            sprite_slot: 0,
+            checking: 0,
+            visible: [0; 20],
+            visible_count: 0,
+            fetched: [Sprite::default(); 20],
+            fetched_count: 0,
+            cells: [0; 2],
+            masks: false,
+            palette: Box::new([0; 0x100]),
+            palette_stale: true,
+            flash: None,
+            hidden: 0,
+            off: false,
+            counters: VdpCounters::default(),
+        }
+    }
+}
+
+impl Renderer {
+    /// The last finished picture, its lines [`STRIDE`] pixels apart, and its size.
+    pub fn picture(&self) -> (&[u16], u32, u32) {
+        let (width, height) = self.size;
+        (&self.finished[..(height as usize - 1) * STRIDE + width as usize], width, height)
+    }
+
+    pub(super) fn registers_changed(&mut self) {
+        self.palette_stale = true;
+    }
+}
+
+/// Eight 4-bit pixels, the leftmost in the highest bits, as bytes with the leftmost first.
+fn spread(row: u32) -> u64 {
+    let v = u64::from(row);
+    let v = (v | v << 16) & 0x0000_FFFF_0000_FFFF;
+    let v = (v | v << 8) & 0x00FF_00FF_00FF_00FF;
+    let v = (v | v << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+    v.swap_bytes()
+}
+
+/// 0xFF in each byte of `dots` whose colour is not 0.
+fn solid(dots: u64) -> u64 {
+    let low = 0x0F0F_0F0F_0F0F_0F0F;
+    let bits = ((dots & low) + low) >> 4 & 0x0101_0101_0101_0101;
+    bits * 0xFF
+}
+
+/// How the sprites' table and the planes' maps give a tile its palette and priority.
+fn attributes(entry: u16) -> u8 {
+    ((entry >> 13 & 3) as u8 * 0x10) | if entry & 0x8000 != 0 { PRIORITY } else { 0 }
+}
+
+impl Vdp {
+    /// 1 for a picture whose two fields show different lines, whose tiles have 16.
+    fn doubled(&self) -> u32 {
+        u32::from(self.regs[12] >> 1 & 3 == 3)
+    }
+
+    fn word(&self, address: u32) -> u16 {
+        let at = (address & 0xFFFE) as usize;
+        u16::from_be_bytes([self.vram[at], self.vram[at + 1]])
+    }
+
+    /// Eight dots of a tile: its row `row`, mirrored as `entry` says.
+    fn tile(&self, entry: u16, row: u32) -> u64 {
+        let doubled = self.doubled();
+        let last = 7 + 8 * doubled;
+        let row = if entry & 0x1000 != 0 { last - row } else { row };
+        let at = (u32::from(entry & 0x7FF) << (5 + doubled) | row << 2) as usize & 0xFFFC;
+        let bytes: [u8; 4] = self.vram[at..at + 4].try_into().expect("four bytes");
+        let dots = spread(u32::from_be_bytes(bytes));
+        let dots = if entry & 0x800 != 0 { dots.swap_bytes() } else { dots };
+        dots | (u64::from(attributes(entry)) * 0x0101_0101_0101_0101)
+    }
+
+    /// The line has just started.
+    pub(super) fn start_line(&mut self) {
+        let r = &mut self.renderer;
+        r.columns = 0;
+        r.drawn = 0;
+        r.sprite_slot = 0;
+        r.checking = 0;
+        r.visible_count = 0;
+        r.cells = [r.cells[1], 0];
+        if self.line == 0 {
+            self.renderer.width = self.timing().width;
+            self.renderer.top = self.first_row();
+        }
+    }
+
+    /// Goes on with the sprites up to a master clock, before something changes that they depend
+    /// on. While the display is off none of this work is done, nor made up for later.
+    ///
+    /// Next to the left edge of a line's picture the last tiles of its sprites are fetched, and
+    /// meanwhile the chip checks which sprites are on the next line, two in a slot. Those are
+    /// fetched during the picture. Their tiles come from its right edge on.
+    pub(super) fn sprites_to(&mut self, time: u64) {
+        let timing = self.timing();
+        let dot = timing.dot_at(time.saturating_sub(self.line_start).min(LINE - 1));
+        self.sprites_to_slot((dot / 2) as u16);
+    }
+
+    fn sprites_to_slot(&mut self, to: u16) {
+        let from = self.renderer.sprite_slot;
+        if to <= from || self.vertical_blank() {
+            return;
+        }
+        self.renderer.sprite_slot = to;
+        let timing = self.timing();
+        let display = self.display();
+        if display {
+            let (this, next) = timing.sprite_tiles(from, to);
+            self.renderer.cells[0] += this;
+            self.renderer.cells[1] += next;
+        }
+        let most = if self.h40() { 20 } else { 16 };
+        let checks = 2 * most;
+        if from < checks {
+            if to >= checks {
+                // The last tile was fetched.
+                self.draw_sprites();
+            }
+            if display {
+                // The first two were checked right before the line.
+                let before = if from == 0 { 0 } else { from + 1 };
+                self.check_sprites(2 * (checks.min(to + 1) - before), most as u8);
+            }
+        }
+        if display && to > timing.sprite_slot {
+            // The places of sprites that the line lacks are gone through first.
+            let place = |slot: u16| slot.saturating_sub(timing.sprite_slot).div_ceil(8).min(most) as u8;
+            let missing = (most as u8).saturating_sub(self.renderer.visible_count);
+            for i in place(from).max(missing)..place(to) {
+                self.fetch_sprite(self.renderer.visible[usize::from(i - missing)]);
+            }
+        }
+    }
+
+    /// Checks the next `count` sprites, in the order of their links, for the first 20 on the next
+    /// line (16 with 32 cells).
+    fn check_sprites(&mut self, count: u16, most: u8) {
+        let doubled = self.doubled();
+        let next = if self.line == self.lines() - 1 { 0 } else { self.line + 1 };
+        let at = (u32::from(self.v_counter(next)) + 128) << doubled | u32::from(self.odd) & doubled;
+        for _ in 0..count {
+            let sprite = self.renderer.checking;
+            if sprite >= 4 * most {
+                return;
+            }
+            let [y, x, size, link] = self.cached(usize::from(sprite));
+            let y = u32::from(u16::from_be_bytes([y, x])) & (0x1FF << doubled | doubled);
+            let height = (u32::from(size & 3) + 1) << (3 + doubled);
+            let mut link = if link & 0x7F == 0 { 0xFF } else { link & 0x7F };
+            if at.wrapping_sub(y) & (0x1FF << doubled | doubled) < height {
+                if self.renderer.visible_count == most {
+                    self.overflow = true;
+                    link = 0xFF;
+                } else {
+                    self.renderer.visible[usize::from(self.renderer.visible_count)] = sprite;
+                    self.renderer.visible_count += 1;
+                }
+            }
+            self.renderer.checking = link;
+        }
+    }
+
+    /// Fetches what the table says about a sprite.
+    fn fetch_sprite(&mut self, sprite: u8) {
+        let [y, low, size, _] = self.cached(usize::from(sprite));
+        let at = self.sprite_table() + 8 * u32::from(sprite);
+        let sprite =
+            Sprite { y: u16::from_be_bytes([y, low]), size, entry: self.word(at + 4), x: self.word(at + 6) & 0x1FF };
+        let r = &mut self.renderer;
+        if let Some(place) = r.fetched.get_mut(usize::from(r.fetched_count)) {
+            *place = sprite;
+            r.fetched_count += 1;
+        }
+    }
+
+    fn cached(&self, sprite: usize) -> [u8; 4] {
+        self.sprite_cache[4 * sprite..][..4].try_into().expect("four bytes")
+    }
+
+    /// Draws the line's sprites into their buffer.
+    fn draw_sprites(&mut self) {
+        self.renderer.sprites.fill(0);
+        let count = usize::from(std::mem::take(&mut self.renderer.fetched_count));
+        let mut cells = self.renderer.cells[0];
+        if self.border || cells == 0 {
+            return;
+        }
+        let doubled = self.doubled();
+        let line = (u32::from(self.v_counter(self.line)) + 128) << doubled | u32::from(self.odd) & doubled;
+        let mut masked = false;
+        if counters::ENABLED {
+            self.renderer.counters.sprites += count as u64;
+        }
+        for i in 0..count {
+            let Sprite { y, size, entry, x } = self.renderer.fetched[i];
+            let (y, x) = (u32::from(y), usize::from(x));
+            if x == 0 {
+                // A sprite at 0 hides those after it, unless it is the first.
+                masked |= self.renderer.masks;
+            }
+            self.renderer.masks = x != 0;
+            let (wide, high) = (u32::from(size >> 2 & 3) + 1, u32::from(size & 3) + 1);
+            let rows = high << (3 + doubled);
+            let row = line.wrapping_sub(y) & ((32 << doubled) - 1);
+            let row = if entry & 0x1000 != 0 { (rows - 1).wrapping_sub(row) & ((32 << doubled) - 1) } else { row };
+            // The row is already turned over, which `tile` must not do again.
+            let (cell, row) = (row >> (3 + doubled), row & (7 + 8 * doubled));
+            let entry = entry & !0x1000;
+            for column in 0..wide {
+                if cells == 0 {
+                    self.overflow = true;
+                    return;
+                }
+                cells -= 1;
+                let left = (x + 8 * column as usize).wrapping_sub(128);
+                if masked || left.wrapping_add(8) >= STRIDE + 16 {
+                    continue;
+                }
+                let from = if entry & 0x800 != 0 { wide - 1 - column } else { column };
+                let number = u32::from(entry & 0x7FF) + from * high + cell;
+                let dots = self.tile(entry & 0xF800 | number as u16 & 0x7FF, row);
+                // Eight dots left of the picture are kept, too.
+                let place = &mut self.renderer.sprites[left.wrapping_add(8)..][..8];
+                let under = u64::from_le_bytes((&*place).try_into().expect("eight bytes"));
+                let (new, old) = (solid(dots), solid(under));
+                self.collision |= new & old != 0;
+                place.copy_from_slice(&(under | dots & new & !old).to_le_bytes());
+            }
+        }
+        if cells != 0 {
+            // The slots left over fetch sprites at 0.
+            self.renderer.masks = false;
+        }
+    }
+
+    /// Draws the line up to where the beam is at a master clock, before something changes that
+    /// shows.
+    pub(super) fn draw_to(&mut self, time: u64) {
+        self.sprites_to(time);
+        if !self.shows() {
+            return;
+        }
+        let timing = self.timing();
+        let dot = timing.dot_at(time.saturating_sub(self.line_start).min(LINE - 1));
+        self.draw(timing.columns_at(dot), dot.saturating_sub(timing.left).min(timing.width));
+    }
+
+    pub(super) fn finish_line(&mut self) {
+        self.sprites_to_slot(self.timing().slots);
+        if self.shows() {
+            let width = self.timing().width;
+            self.draw(width / 16 + 1, width);
+        }
+    }
+
+    fn draw(&mut self, columns: u32, dots: u32) {
+        let width = self.timing().width;
+        if columns > self.renderer.columns {
+            if self.renderer.columns == 0 {
+                self.fetch_scroll();
+            }
+            if counters::ENABLED {
+                self.renderer.counters.cell_pairs += 2 * u64::from(columns - self.renderer.columns);
+            }
+            for column in self.renderer.columns..columns {
+                self.fetch_column(column);
+            }
+            self.renderer.columns = columns;
+        }
+        if dots > self.renderer.drawn {
+            if counters::ENABLED {
+                let c = &mut self.renderer.counters;
+                *(if dots == width { &mut c.lines } else { &mut c.line_parts }) += 1;
+                c.blank_draws += u64::from(self.regs[1] & 0x40 == 0);
+            }
+            self.mix(self.renderer.drawn as usize, dots as usize);
+            self.renderer.drawn = dots;
+        }
+    }
+
+    /// Colour `index` of CRAM is written at `time`: the picture so far has the old one, and the
+    /// dot that is drawn shows the new one, as CRAM has no other output meanwhile.
+    fn draw_colour(&mut self, colour: u16, time: u64) {
+        self.draw_to(time);
+        let timing = self.timing();
+        let dot = timing.dot_at(time.saturating_sub(self.line_start).min(LINE - 1));
+        let drawing = self.shows() && dot >= timing.left;
+        self.renderer.flash = (drawing && self.renderer.drawn < timing.width).then_some(colour);
+    }
+
+    /// The scroll of the line: the horizontal one from a table with one for the picture, for each
+    /// cell or for each line, and the vertical one of the picture, which later writes no longer
+    /// change in this line.
+    fn fetch_scroll(&mut self) {
+        let line = u32::from(self.v_counter(self.line)) & 0xFF;
+        let index = match self.regs[11] & 3 {
+            0 => 0,
+            1 => line & 7,
+            2 => line & !7,
+            _ => line,
+        };
+        let table = (u32::from(self.regs[13] & 0x3F) << 10) + 4 * index;
+        self.renderer.scroll = [self.word(table) & 0x3FF, self.word(table + 2) & 0x3FF];
+        self.renderer.vertical = [self.vsram[0], self.vsram[1]];
+    }
+
+    /// Whether plane A shows the window in a column of the line.
+    fn in_window(&self, column: u32) -> bool {
+        let row = u32::from(self.v_counter(self.line)) >> 3;
+        let (h, v) = (self.regs[17], self.regs[18]);
+        let (across, down) = (u32::from(h & 31), u32::from(v & 31));
+        (row >= down) == (v & 0x80 != 0) || (column >= across) == (h & 0x80 != 0)
+    }
+
+    /// The vertical scroll of a plane in a column, counted from the one left of the picture.
+    fn vertical_scroll(&self, plane: usize, column: u32) -> u32 {
+        if self.regs[11] & 4 == 0 {
+            return u32::from(self.renderer.vertical[plane]);
+        }
+        if column == 0 {
+            // It has no entry of its own.
+            return if self.h40() { u32::from(self.vsram[38] & self.vsram[39]) } else { 0 };
+        }
+        u32::from(self.vsram[2 * (column as usize - 1) + plane])
+    }
+
+    /// Fetches two cells of each plane: those of a column of the picture, moved right by the
+    /// fine part of the scroll. Column 0 is left of the picture.
+    fn fetch_column(&mut self, column: u32) {
+        if !self.display() {
+            for plane in &mut self.renderer.planes {
+                plane[16 * column as usize..][..32].fill(0);
+            }
+            return;
+        }
+        let doubled = self.doubled();
+        let field = u32::from(self.odd) & doubled;
+        let line = u32::from(self.v_counter(self.line)) << doubled | field;
+        // A size of 2 is not one: it addresses like 32 cells across, or down.
+        let sizes = self.regs[16];
+        let (across, shift) = match sizes & 3 {
+            0 => (31, 5),
+            1 => (63, 6),
+            2 => (31, 5),
+            _ => (127, 7),
+        };
+        let down = match (sizes >> 4 & 3, shift) {
+            (_, 7) | (0 | 2, _) => 31,
+            (1, _) => 63,
+            (_, 6) => 63,
+            _ => 127,
+        };
+        for plane in 0..2 {
+            if plane == 0 && column > 0 && self.in_window(column - 1) {
+                self.fetch_window(column, line);
+                continue;
+            }
+            let base =
+                if plane == 0 { u32::from(self.regs[2] & 0x38) << 10 } else { u32::from(self.regs[4] & 7) << 13 };
+            let scroll = u32::from(self.renderer.scroll[plane]);
+            let fine = (scroll & 15) as usize;
+            let y = line + self.vertical_scroll(plane, column);
+            let (cell_y, row) = (y >> (3 + doubled) & down, y & (7 + 8 * doubled));
+            let cell_x = (2 * column).wrapping_sub(2).wrapping_sub(2 * (scroll >> 4)) & across;
+            let at = base + 2 * (cell_y << shift | cell_x);
+            let dots = [self.tile(self.word(at), row), self.tile(self.word(at + 2), row)];
+            let hidden = self.renderer.hidden >> plane & 1 != 0;
+            let dots = if hidden { [0; 2] } else { dots };
+            let to = 16 * column as usize + fine;
+            if plane == 0 && fine != 0 && column > 1 && self.in_window(column - 2) {
+                // Right of a window on the left the plane lacks the column before, and shows
+                // this one's tiles in its place.
+                let mut both = [0; 16];
+                both[..8].copy_from_slice(&dots[0].to_le_bytes());
+                both[8..].copy_from_slice(&dots[1].to_le_bytes());
+                self.renderer.planes[0][16 * column as usize..to].copy_from_slice(&both[16 - fine..]);
+            }
+            let to = &mut self.renderer.planes[plane][to..to + 16];
+            to[..8].copy_from_slice(&dots[0].to_le_bytes());
+            to[8..].copy_from_slice(&dots[1].to_le_bytes());
+        }
+    }
+
+    /// Fetches two cells of the window, which does not scroll.
+    fn fetch_window(&mut self, column: u32, line: u32) {
+        let doubled = self.doubled();
+        let (mask, shift) = if self.h40() { (0x3C, 6) } else { (0x3E, 5) };
+        let base = u32::from(self.regs[3] & mask) << 10;
+        let (cell_y, row) = (line >> (3 + doubled), line & (7 + 8 * doubled));
+        let at = base + 2 * ((cell_y << shift) | (2 * (column - 1)));
+        let hidden = self.renderer.hidden & 8 != 0;
+        for i in 0..2 {
+            let dots = if hidden { 0 } else { self.tile(self.word(at + 2 * i), row) };
+            let to = 16 * column as usize + 8 * i as usize;
+            self.renderer.planes[0][to..to + 8].copy_from_slice(&dots.to_le_bytes());
+        }
+    }
+
+    pub(super) fn set_colour(&mut self, index: usize, colour: u16, time: u64) {
+        self.draw_colour(colour, time);
+        self.cram[index] = colour;
+        // Colour 0 of any palette is only seen as the background.
+        let background = index == usize::from(self.regs[7] & 0x3F);
+        for (i, shade) in SHADES.iter().enumerate() {
+            let palette = &mut self.renderer.palette[i << 6..][..64];
+            if index & 15 != 0 {
+                palette[index] = shade | colour;
+            }
+            if background {
+                for transparent in palette.iter_mut().step_by(16) {
+                    *transparent = shade | colour;
+                }
+            }
+        }
+    }
+
+    fn update_palette(&mut self) {
+        self.renderer.palette_stale = false;
+        let background = self.cram[usize::from(self.regs[7] & 0x3F)];
+        for (i, colour) in self.renderer.palette.iter_mut().enumerate() {
+            let index = i & 0x3F;
+            let shade = SHADES[i >> 6];
+            *colour = shade | if index & 15 == 0 { background } else { self.cram[index] };
+        }
+    }
+
+    /// Puts the layers together from dot `from` to `to`, and writes the picture.
+    fn mix(&mut self, from: usize, to: usize) {
+        if self.renderer.palette_stale {
+            self.update_palette();
+        }
+        let Some(row) = self.row() else { return };
+        self.renderer.above |= usize::from(self.line) >= ROWS;
+        let row = if self.interlaced() { 2 * row + usize::from(self.odd) } else { row };
+        let width = self.timing().width;
+        let display = self.display();
+        let left_blank = self.regs[0] & 0x20 != 0;
+        let shaded = usize::from(self.regs[12] & 8) << 12;
+        let test = usize::from(self.test >> 6 & 7);
+        let r = &mut self.renderer;
+        let mut line = [0; STRIDE];
+        if display {
+            let sprites = r.hidden & 4 == 0;
+            let (planes, mixed) = (&**PLANES, &**MIXED);
+            let [a, b] = [0, 1].map(|plane| &r.planes[plane][MARGIN + from..MARGIN + to]);
+            let source = a.iter().zip(b).zip(&r.sprites[8 + from..8 + to]);
+            let source = source.map(|((&a, &b), &s)| (a & 0x7F, b & 0x7F, if sprites { s & 0x7F } else { 0 }));
+            let mix = |a: u8, b: u8, s: u8| {
+                let seen = planes[usize::from(b) << 7 | usize::from(a)];
+                usize::from(mixed[shaded | usize::from(seen) << 7 | usize::from(s)])
+            };
+            let dots = line[from..to].iter_mut().zip(source);
+            if test == 0 {
+                dots.for_each(|(dot, (a, b, s))| *dot = r.palette[mix(a, b, s)]);
+            } else {
+                dots.for_each(|(dot, (a, b, s))| {
+                    let everywhere = [0, s, a, b][test >> 1] & 0x3F;
+                    let mixed = if test & 1 != 0 { 0 } else { mix(a, b, s) };
+                    // The colours that are seen at once are combined; the background is not one.
+                    let normal = if mixed & 0xF == 0 { 0x3F } else { mixed & 0x3F };
+                    *dot = match test >> 1 {
+                        0 => r.palette[0],
+                        _ => SHADES[mixed >> 6] | self.cram[normal & usize::from(everywhere)],
+                    };
+                });
+            }
+            if left_blank && from < 8 {
+                line[from..to.min(8)].fill(r.palette[0]);
+            }
+        } else {
+            line[from..to].fill(r.palette[0]);
+        }
+        if let Some(colour) = r.flash.take() {
+            line[from] = colour;
+        }
+        let out = &mut r.drawing[row * STRIDE..][..STRIDE];
+        if r.width == width {
+            out[from..to].copy_from_slice(&line[from..to]);
+            return;
+        }
+        // The width changed in the picture, whose first line's it keeps.
+        for (x, out) in out[..r.width as usize].iter_mut().enumerate() {
+            let source = x * width as usize / r.width as usize;
+            if (from..to).contains(&source) {
+                *out = line[source];
+            }
+        }
+    }
+
+    fn interlaced(&self) -> bool {
+        self.regs[12] & 2 != 0
+    }
+
+    /// The row of a picture's first line.
+    fn first_row(&self) -> usize {
+        (ROWS - usize::from(self.height())) / 2
+    }
+
+    /// The row of the current line in the picture being drawn: the last lines of a frame lie
+    /// above the next one's picture.
+    fn row(&self) -> Option<usize> {
+        let (line, left) = (usize::from(self.line), usize::from(self.lines() - self.line));
+        if line < ROWS {
+            Some(self.renderer.top + line).filter(|&row| row < ROWS)
+        } else {
+            self.first_row().checked_sub(left)
+        }
+    }
+
+    /// Whether something of the line is to be drawn.
+    fn shows(&self) -> bool {
+        !self.border && !self.renderer.off && self.row().is_some()
+    }
+
+    /// The last line of the picture is drawn, the one before the current: the borders around it,
+    /// and the next picture.
+    pub(super) fn finish_frame(&mut self) {
+        self.frames += 1;
+        let interlaced = self.interlaced();
+        if !self.renderer.off {
+            if self.renderer.palette_stale {
+                self.update_palette();
+            }
+            let lines = if self.border { self.line.min(self.height()) } else { self.line };
+            let below = self.renderer.top + usize::from(lines);
+            let field = if interlaced { usize::from(self.odd) } else { 0 };
+            let r = &mut self.renderer;
+            let step = if interlaced { 2 } else { 1 };
+            let above = if std::mem::take(&mut r.above) { 0 } else { r.top };
+            for row in (0..above).chain(below..ROWS) {
+                r.drawing[(step * row + field) * STRIDE..][..STRIDE].fill(r.palette[0]);
+            }
+            r.size = (r.width, (step * ROWS) as u32);
+            if interlaced {
+                // The other field stays until it is drawn again.
+                r.finished.copy_from_slice(&r.drawing);
+            } else {
+                std::mem::swap(&mut r.drawing, &mut r.finished);
+            }
+        }
+        self.odd = interlaced && !self.odd;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dots_spread_from_the_left() {
+        assert_eq!(spread(0x1234_5678).to_le_bytes(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            solid(u64::from_le_bytes([0x10, 0x4F, 0, 1, 0x60, 8, 0x3E, 0])).to_le_bytes(),
+            [0, 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0]
+        );
+    }
+
+    #[test]
+    fn priorities_order_the_layers() {
+        let seen = |a: u8, b: u8, s: u8, shaded: usize| {
+            let planes = PLANES[usize::from(b) << 7 | usize::from(a)];
+            MIXED[shaded << 15 | usize::from(planes) << 7 | usize::from(s)]
+        };
+        assert_eq!(seen(0x01, 0x12, 0x23, 0), 0x23, "sprite, A, B");
+        assert_eq!(seen(0x01, 0x12, 0x00, 0), 0x01);
+        assert_eq!(seen(0x01, 0x52, 0x23, 0), 0x12, "B with priority");
+        assert_eq!(seen(0x41, 0x52, 0x63, 0), 0x23);
+        assert_eq!(seen(0x00, 0x00, 0x00, 0), 0);
+        // Shadow and highlight.
+        assert_eq!(seen(0x01, 0x12, 0x00, 1), 0x41, "both low: shadowed");
+        assert_eq!(seen(0x01, 0x50, 0x00, 1), 0x01, "one high, even where it is transparent");
+        assert_eq!(seen(0x01, 0x12, 0x3E, 1), 0x01, "highlighted in shadow");
+        assert_eq!(seen(0x01, 0x40, 0x3E, 1), 0x81);
+        assert_eq!(seen(0x01, 0x40, 0x3F, 1), 0x41);
+        assert_eq!(seen(0x01, 0x12, 0x23, 1), 0x63);
+        assert_eq!(seen(0x01, 0x12, 0x2E, 1), 0x2E);
+    }
+}
