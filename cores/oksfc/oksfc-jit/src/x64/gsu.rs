@@ -48,15 +48,13 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::offset_of;
 
-use dynasmrt::x64::X64Relocation;
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::{CodeMemory, Compare, align_fused, align_jump};
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
+use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_jump};
 use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, layout, por, sfr};
 
 use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Mode, Prefix, decode_block, in_window};
 use crate::{GsuStats, JitError};
 
-type Asm = VecAssembler<X64Relocation>;
 type EnterFn = unsafe extern "sysv64" fn(*mut GsuCtx, *const u8) -> u32;
 
 macro_rules! asm {
@@ -707,7 +705,7 @@ struct Emitted {
 
 impl Default for Emitted {
     fn default() -> Self {
-        Self { code: Vec::new(), links: Vec::new(), resumes: Vec::new(), ops: Asm::new(0), later: Later::default() }
+        Self { code: Vec::new(), links: Vec::new(), resumes: Vec::new(), ops: Asm::new(), later: Later::default() }
     }
 }
 
@@ -1061,7 +1059,7 @@ impl<'a> Em<'a> {
         out.resumes.clear();
         Em {
             // Taken for the time being; an empty assembler allocates nothing.
-            ops: std::mem::replace(&mut out.ops, Asm::new(0)),
+            ops: std::mem::replace(&mut out.ops, Asm::new()),
             base,
             env,
             timing: Timing::default(),
@@ -1104,7 +1102,7 @@ impl<'a> Em<'a> {
 
     /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
     /// a 32-byte chunk ([`align_fused`]).
-    fn fused(&mut self, cmp: impl Fn(&mut Compare), jcc: impl FnOnce(&mut Asm)) {
+    fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
         align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
@@ -1312,7 +1310,7 @@ impl<'a> Em<'a> {
             if self.mc1 && block.key.mode.inside && next & 15 != 0 {
                 // Whether the MC1 fills the line of the next byte, from its first byte on.
                 let line = line_of(next) as i8;
-                let cmp = |ops: &mut Compare| asm!(ops ; cmp BYTE [r15 + FILLING], line);
+                let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
                 if block.key.mode.fills {
                     self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
@@ -2380,7 +2378,7 @@ impl<'a> Em<'a> {
                     ; setnz al
                     ; movzx eax, al
                 );
-                let cmp = |ops: &mut Compare| asm!(ops ; cmp eax, ebp);
+                let cmp = |ops: &mut Asm| asm!(ops ; cmp eax, ebp);
                 if op == 0x06 {
                     self.fused(cmp, |ops| asm!(ops ; je =>taken));
                 } else {
@@ -2810,7 +2808,7 @@ impl<'a> Em<'a> {
         // Leaving for these, it tells the dispatcher to give the key a block of its own.
         let replace =
             if r.due != Due::Maybe || !r.chained || mode.rom && !mode.inside { self.replace_exit(fail) } else { fail };
-        let due = |ops: &mut Compare| asm!(ops ; cmp BYTE [r15 + ROM_DUE], 0);
+        let due = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + ROM_DUE], 0);
         match r.due {
             Due::No => self.fused(due, |ops| asm!(ops ; jne =>replace)),
             Due::Yes => self.fused(due, |ops| asm!(ops ; je =>replace)),
@@ -2828,7 +2826,7 @@ impl<'a> Em<'a> {
             self.check_rom(a, last, 1, fail, replace);
             if self.mc1 && mode.inside && next & 15 != 0 {
                 let line = line_of(next) as i8;
-                let cmp = |ops: &mut Compare| asm!(ops ; cmp BYTE [r15 + FILLING], line);
+                let cmp = |ops: &mut Asm| asm!(ops ; cmp BYTE [r15 + FILLING], line);
                 if r.fills {
                     self.fused(cmp, |ops| asm!(ops ; jne =>fail));
                 } else {
@@ -2868,9 +2866,7 @@ impl<'a> Em<'a> {
             self.exit_code(at, reason);
         }
         self.later.clear();
-        out.code.clear();
-        // Resolves the relocations and empties the assembler, which keeps its buffers.
-        out.code.extend(self.ops.drain().expect("blocks assemble"));
+        self.ops.finish(&mut out.code);
         (out.ops, out.later, out.links, out.resumes) = (self.ops, self.later, self.links, self.resumes);
     }
 }
@@ -2893,7 +2889,8 @@ fn before(addr: u16, op: u8, prefix: Prefix) -> u64 {
 /// and returns the reason; the exit before an instruction ([`before`]) writes that state and
 /// goes on to the exit routine.
 fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
-    let mut ops = Asm::new(base);
+    let mut ops = Asm::new();
+    let (to_exit, to_fetch) = (ops.new_dynamic_label(), ops.new_dynamic_label());
     let enter = ops.offset().0;
     asm!(ops
         ; push rbx
@@ -2927,7 +2924,7 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
     ops.align(16, 0xCC);
     let exit = ops.offset().0;
     asm!(ops
-        ; ->exit:
+        ; =>to_exit
         ; mov QWORD [r15 + CLOCK], r13
         ; movzx edx, WORD [r15 + SFR]
         ; and edx, !i32::from(FLAGS | PREFIXES)
@@ -2977,7 +2974,7 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
         ; mov BYTE [r15 + JUMPED], 0
         ; shr rcx, 32
         ; mov eax, Reason::Next as i32
-        ; jmp ->exit
+        ; jmp =>to_exit
     );
     // The cycles of a byte of code read from ROM, at 10 MHz and 21, and of a pause at 10 MHz.
     let mut gsu = Gsu::new(oksfc_core::gsu::GSU2);
@@ -3042,12 +3039,12 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
             continue;
         }
         align_jump(&mut ops, base, 5);
-        asm!(ops ; jmp ->fetch);
+        asm!(ops ; jmp =>to_fetch);
     }
     ops.align(16, 0xCC);
     rom.fetch = ops.offset().0;
     asm!(ops
-        ; ->fetch:
+        ; =>to_fetch
         ; mov rax, QWORD [r15 + ROM_READY]
         ; cmp rax, r13
         ; cmovb rax, r13
@@ -3060,7 +3057,7 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize, usize, RomRoutines) {
     );
     align_jump(&mut ops, base, 1);
     asm!(ops ; ret);
-    (ops.finalize().expect("global routines assemble"), enter, exit, exit_before, rom)
+    (ops.finalize(), enter, exit, exit_before, rom)
 }
 
 #[cfg(test)]

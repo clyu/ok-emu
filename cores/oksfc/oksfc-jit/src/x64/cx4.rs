@@ -41,16 +41,15 @@ use std::collections::HashMap;
 use std::fmt;
 use std::mem::offset_of;
 
-use dynasmrt::x64::{Rq, X64Relocation};
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::{CodeMemory, Compare, align_fused, align_jump};
+use dynasmrt::x64::Rq;
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
+use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_jump};
 use oksfc_core::cx4::{
     BusAccess, Cx4, Cx4Engine, DATA_ROM, Insn, Kind, MASK, P_MASK, PAGE_WORDS, RAM_SIZE, Regs, STACK, rom_byte, slot,
 };
 
 use crate::{Cx4Stats, JitError};
 
-type Asm = VecAssembler<X64Relocation>;
 type EnterFn = unsafe extern "sysv64" fn(*mut Cx4Ctx, *const u8) -> u32;
 
 macro_rules! asm {
@@ -201,7 +200,7 @@ fn next(r: &Regs) -> u64 {
 impl X64Cx4Jit {
     pub fn new() -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-cx4-jit-code", CODE_SIZE)?;
-        let (globals, enter, exit) = emit_globals(code.next_rx());
+        let (globals, enter, exit) = emit_globals();
         let offset = code.append(&globals).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base() + offset;
         // SAFETY: `enter` is the entry routine just written, which follows the System V calling
@@ -563,7 +562,7 @@ fn emit_page(words: &[u16; PAGE_WORDS], wait: u8, base: usize, env: &Env) -> (Ve
     for f in &info {
         last[f.stretch] = last[f.stretch].max(f.state.at);
     }
-    let mut ops = Asm::new(base);
+    let mut ops = Asm::new();
     let check = (0..PAGE_WORDS).map(|_| ops.new_dynamic_label()).collect();
     let body = (0..PAGE_WORDS).map(|_| ops.new_dynamic_label()).collect();
     let entries = ops.new_dynamic_label();
@@ -610,7 +609,7 @@ fn emit_page(words: &[u16; PAGE_WORDS], wait: u8, base: usize, env: &Env) -> (Ve
         asm!(em.ops ; jmp =>label);
         em.ops.align(ENTRY, 0xCC);
     }
-    (em.ops.finalize().expect("Cx4 pages assemble"), at)
+    (em.ops.finalize(), at)
 }
 
 impl Em<'_> {
@@ -642,7 +641,7 @@ impl Em<'_> {
 
     /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
     /// a 32-byte chunk ([`align_fused`]).
-    fn fused(&mut self, cmp: impl Fn(&mut Compare), jcc: impl FnOnce(&mut Asm)) {
+    fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
         align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
@@ -1199,8 +1198,8 @@ fn field(s: u8) -> (i32, u8) {
 
 /// The routines that enter generated code and leave it: their code, and the offsets of the
 /// entry and of the exit.
-fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
-    let mut ops = Asm::new(base);
+fn emit_globals() -> (Vec<u8>, usize, usize) {
+    let mut ops = Asm::new();
     let enter = ops.offset().0;
     asm!(ops
         ; push rbx
@@ -1242,7 +1241,7 @@ fn emit_globals(base: usize) -> (Vec<u8>, usize, usize) {
         ; pop rbx
         ; ret
     );
-    (ops.finalize().expect("global routines assemble"), enter, exit)
+    (ops.finalize(), enter, exit)
 }
 
 #[cfg(test)]

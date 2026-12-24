@@ -25,16 +25,13 @@
 //! No jump (with the compare or test fused with it) crosses or ends at a 32-byte boundary,
 //! except jumps to the exit routine (see [`align_jump`]).
 
-use dynasmrt::x64::X64Relocation;
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::align_jump;
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
+use ok_jit_x64::{Assembler as Asm, align_jump};
 use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT};
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
 use crate::ctx::{ExitReason, off};
 use crate::frontend::{BlockEnd, BlockIr, Insn, MemClass, STATUS_READ_CYCLE};
-
-type Asm = VecAssembler<X64Relocation>;
 
 macro_rules! asm {
     ($ops:expr ; $($t:tt)*) => {
@@ -85,7 +82,7 @@ pub struct Emitted {
 
 impl Default for Emitted {
     fn default() -> Self {
-        Self { code: Vec::new(), sites: Vec::new(), links: Vec::new(), ops: Asm::new(0), cold: Vec::new() }
+        Self { code: Vec::new(), sites: Vec::new(), links: Vec::new(), ops: Asm::new(), cold: Vec::new() }
     }
 }
 
@@ -103,7 +100,7 @@ pub struct Globals {
 /// context and jumps to `target`; the exit routine (reached with the reason in eax) stores the
 /// guest state back and returns the reason.
 pub fn emit_globals(base: usize) -> Globals {
-    let mut ops = Asm::new(base);
+    let mut ops = Asm::new();
     let enter = ops.offset().0;
     asm!(ops
         ; push rbx
@@ -159,7 +156,7 @@ pub fn emit_globals(base: usize) -> Globals {
         ; pop rbx
         ; ret
     );
-    Globals { code: ops.finalize().expect("global routines assemble"), enter, exit }
+    Globals { code: ops.finalize(), enter, exit }
 }
 
 /// Rebuild the 6502 status byte into ecx (clobbers edx). I and D come from `ctx.p`. `base` is
@@ -241,7 +238,7 @@ pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first
     out.links.clear();
     let mut e = Emitter {
         // Taken for the time being; an empty assembler allocates nothing.
-        ops: std::mem::replace(&mut out.ops, Asm::new(0)),
+        ops: std::mem::replace(&mut out.ops, Asm::new()),
         base,
         env,
         cold: std::mem::take(&mut out.cold),
@@ -258,9 +255,7 @@ pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first
     }
     e.epilogue(ir);
     e.emit_cold();
-    out.code.clear();
-    // Resolves the relocations and empties the assembler, which keeps its buffers.
-    out.code.extend(e.ops.drain().expect("block assembles"));
+    e.ops.finish(&mut out.code);
     let Emitter { ops, cold, sites, links, .. } = e;
     (out.ops, out.cold, out.sites, out.links) = (ops, cold, sites, links);
 }

@@ -36,9 +36,9 @@
 //! 32-byte boundary, but the jumps to the exit routine ([`align_jump`]); nor does a site,
 //! which the fault handler may make a jump.
 
-use dynasmrt::x64::{Rq, X64Relocation};
-use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler, dynasm};
-use ok_jit_x64::{Compare, align_fused, align_jump};
+use dynasmrt::x64::Rq;
+use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
+use ok_jit_x64::{Assembler as Asm, align_fused, align_jump};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
 use oksfc_core::bus::{FAST, REFRESH_CYCLES, speed};
 use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
@@ -49,8 +49,6 @@ use crate::frontend::{
     Alu, Block, BlockEnd, BlockKey, Cond, Insn, Kind, Mode, Operand, Pointer, Rmw, StackReg, Transfer, Unit,
     unit_access,
 };
-
-type Asm = VecAssembler<X64Relocation>;
 
 macro_rules! asm {
     ($ops:expr ; $($t:tt)*) => {
@@ -137,7 +135,7 @@ pub struct Emitted {
 impl Default for Emitted {
     fn default() -> Self {
         let (code, sites, links, starts, cold, thunks) = Default::default();
-        Self { code, sites, links, starts, ops: Asm::new(0), cold, thunks }
+        Self { code, sites, links, starts, ops: Asm::new(), cold, thunks }
     }
 }
 
@@ -285,7 +283,7 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env, mut 
     out.starts.clear();
     let mut em = Em {
         // Taken for the time being; an empty assembler allocates nothing.
-        ops: std::mem::replace(&mut out.ops, Asm::new(0)),
+        ops: std::mem::replace(&mut out.ops, Asm::new()),
         base,
         env,
         memsel: block.key.memsel,
@@ -360,7 +358,7 @@ impl Em<'_> {
 
     /// Emit `cmp`, a compare or test, and the conditional jump `jcc` that fuses with it, inside
     /// a 32-byte chunk ([`align_fused`]).
-    fn fused(&mut self, cmp: impl Fn(&mut Compare), jcc: impl FnOnce(&mut Asm)) {
+    fn fused(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
         align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
@@ -938,7 +936,7 @@ impl Em<'_> {
             // run through the events ([`emit_pass`]). That most is known once the instruction's
             // code is emitted, which then patches it in: the lea is `lea rax, [r13 + disp32]`.
             self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
-            let most_at = AssemblyOffset(self.ops.offset().0 - 4);
+            let most_at = self.ops.offset().0 - 4;
             self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + off::DEADLINE]), jae);
             Some(most_at)
         };
@@ -1104,9 +1102,7 @@ impl Em<'_> {
         }
         debug_assert_eq!(self.statics, 0, "the static cycles are all added to the clock");
         if let Some(at) = most_at {
-            let mut lea = self.ops.alter();
-            lea.goto(at);
-            lea.extend(self.most.to_le_bytes());
+            self.ops.set_u32(at, self.most);
         } else {
             debug_assert!(u64::from(self.most) <= sa1::INSN_CYCLES, "{insn:?}: {} master cycles", self.most);
         }
@@ -1935,9 +1931,7 @@ impl Em<'_> {
             *thunk = thunks[*thunk];
         }
         cold.clear();
-        out.code.clear();
-        // Resolves the relocations and empties the assembler, which keeps its buffers.
-        out.code.extend(self.ops.drain().expect("blocks assemble"));
+        self.ops.finish(&mut out.code);
         (out.ops, out.cold) = (self.ops, cold);
         (out.sites, out.links, out.starts) = (self.sites, self.links, self.starts);
     }
@@ -2058,7 +2052,7 @@ pub struct Globals {
 /// reached with the key ([`BlockKey::packed`]) in r11d of a block that is not among
 /// [`crate::ctx::Targets`]: it goes on there in the dispatcher, which it tells the key.
 pub fn emit_globals(base: usize) -> Globals {
-    let mut ops = Asm::new(base);
+    let mut ops = Asm::new();
     let enter = ops.offset().0;
     asm!(ops
         ; push rbx
@@ -2139,7 +2133,7 @@ pub fn emit_globals(base: usize) -> Globals {
     let rel = exit as i64 - (at + 5) as i64;
     ops.push(0xE9);
     ops.extend((rel as i32).to_le_bytes());
-    Globals { code: ops.finalize().expect("global routines assemble"), enter, exit, not_found }
+    Globals { code: ops.finalize(), enter, exit, not_found }
 }
 
 /// Emit at host address `base` a routine that compiled code calls for an access that
@@ -2155,7 +2149,7 @@ pub fn emit_globals(base: usize) -> Globals {
 /// rdx, which hold no guest state, and the address for the access's cycles after it. Block code
 /// runs with rsp 16-byte aligned, which the call here and the seven pushes keep for the helper.
 pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
-    let mut ops = Asm::new(base);
+    let mut ops = Asm::new();
     if clock {
         asm!(ops ; mov QWORD [r14 + off::CLOCK], r13);
     }
@@ -2189,7 +2183,7 @@ pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
     }
     align_jump(&mut ops, base, 1);
     asm!(ops ; ret);
-    ops.finalize().expect("the routine assembles")
+    ops.finalize()
 }
 
 /// Emit at host address `base` the routine that the S-CPU's code calls at an instruction that
@@ -2207,7 +2201,7 @@ pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
 /// code runs with rsp 16-byte aligned, which the call here and the five pushes keep for the
 /// helper.
 pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
-    let mut ops = Asm::new(base);
+    let mut ops = Asm::new();
     let jae = |ops: &mut Asm| asm!(ops ; jae >helper);
     align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [r14 + off::DEADLINE]), jae);
     asm!(ops ; lea rdx, [rax + REFRESH_CYCLES as i32]);
@@ -2252,7 +2246,7 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
     let rel = exit as i64 - (base + at + 5) as i64;
     ops.push(0xE9);
     ops.extend((rel as i32).to_le_bytes());
-    ops.finalize().expect("the routine assembles")
+    ops.finalize()
 }
 
 #[cfg(test)]
