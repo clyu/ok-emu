@@ -1,6 +1,6 @@
 [package]
 name = "okmd-core"
-description = "OK-MD emulation core: 68000 interpreter"
+description = "OK-MD emulation core: 68000 and Z80 interpreters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

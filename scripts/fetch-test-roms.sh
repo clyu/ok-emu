@@ -2,8 +2,8 @@
 # Download the third-party test ROMs that the cores' extended tests use: fetch-test-roms.sh
 # [--large] [CORE...], every core's by default. They are not committed; each core's land in
 # cores/<core>/tests/roms/external/ (gitignored), which the download replaces. --large also
-# fetches the whole of the suites that take gigabytes (the SingleStepTests of the 65816 and
-# the 68000), of which the tests use a sample otherwise.
+# fetches the whole of the suites that take gigabytes (the SingleStepTests of the 65816, the
+# 68000 and the Z80), of which the tests use a sample otherwise.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -180,7 +180,7 @@ rm -rf "$DEST"
 # every bus cycle, compressed. The whole set takes 1 GB; without --large only the start of each
 # file, which the tests cut at its last whole instruction.
 local SST="https://raw.githubusercontent.com/SingleStepTests/680x0/main/68000/v1" name
-mkdir -p "$DEST/singlestep/68000" "$TMP/okmd-68000"
+mkdir -p "$DEST/singlestep/68000" "$DEST/singlestep/z80" "$TMP/okmd-68000"
 local config="$TMP/okmd-68000.curl"
 for name in ABCD ADD.b ADD.l ADD.w ADDA.l ADDA.w ADDX.b ADDX.l ADDX.w AND.b AND.l AND.w ANDItoCCR ANDItoSR \
   ASL.b ASL.l ASL.w ASR.b ASR.l ASR.w BCHG BCLR BSET BSR BTST Bcc CHK CLR.b CLR.l CLR.w CMP.b CMP.l CMP.w \
@@ -202,6 +202,28 @@ for name in "$TMP"/okmd-68000/*.gz; do
   # A cut file ends in the middle of a block: gunzip gives what there is, and complains.
   gunzip -c "$name" > "$DEST/singlestep/68000/$(basename "$name" .gz)" 2> /dev/null || ((!LARGE))
 done
+# SingleStepTests Z80 (MIT): 1,000 instructions of each opcode, with every clock cycle.
+SST="https://raw.githubusercontent.com/SingleStepTests/z80/main/v1"
+config="$TMP/okmd-z80.curl"
+local prefix op
+z80() {
+  local file="$1"
+  printf 'url = "%s/%s.json"\noutput = "%s/singlestep/z80/%s.json"\n' "$SST" "${file// /%20}" "$DEST" \
+    "${file// /_}" >> "$config"
+}
+for op in $(seq 0 255); do
+  op=$(printf %02x "$op")
+  case $op in cb | dd | ed | fd) ;; *) z80 "$op"; z80 "dd $op"; z80 "fd $op" ;; esac
+  z80 "cb $op"
+  for prefix in dd fd; do z80 "$prefix cb __ $op"; done
+  case $op in [4-7]? | [ab][0-389ab]) z80 "ed $op" ;; esac
+done
+echo "Downloading SingleStepTests Z80$( ((LARGE)) || echo ' (the first 64 KiB of each file)')"
+if ((LARGE)); then
+  curl -sSf --parallel --parallel-max 16 -K "$config"
+else
+  curl -sSf --parallel --parallel-max 16 -r 0-65535 -K "$config"
+fi
 echo "okmd: installed $(find "$DEST" -type f | wc -l) files into $DEST"
 }
 
