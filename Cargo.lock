@@ -1232,8 +1232,12 @@ dependencies = [
 name = "okmd-core"
 version = "0.1.0"
 dependencies = [
+ "ok-vmem",
+ "postcard",
  "serde",
  "serde_json",
+ "sha1_smol",
+ "thiserror",
 ]
 
 [[package]]

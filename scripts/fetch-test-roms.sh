@@ -224,7 +224,48 @@ if ((LARGE)); then
 else
   curl -sSf --parallel --parallel-max 16 -r 0-65535 -K "$config"
 fi
-echo "okmd: installed $(find "$DEST" -type f | wc -l) files into $DEST"
+# Programs of the console's homebrew scene (most state no license: fetched, never committed):
+# tests that show what fails, and others and two demos, which the JIT is compared with the
+# interpreter on.
+local ROMS=(
+  vdpfifo:19vQuo8diG5OQMD5ythejtJByFzOwIl4i
+  spritemask:14qAO4_EKKN2bcumExkv-RgTcl9H_Auzq
+  bcd:1EgwX-T4g9bUcsGc6FywO_-4Irxjo1Vgn
+  opsizes:1VGTj6ZTLS7eVzqXuiCXmkdBBVnZ6KfJQ
+  illegal:1NKagoNVmUEZB9DojKcmXSsSlJY96xS8-
+  memtest:1btAFafip50yCpAV74R6hh0QOjN0XBv-L
+  test1536:1h5JZkMaq_43X4XTq5uYfBWIJg-cKtMrV
+  vctest:1OULXRZwJd11D4Y5vVtEX11EugzuUELqf
+  testreg:1W08doQKWZPEx7xJX4KlVgBsNMS--zzU3
+  shadow:1bmO4bE1NeDfIC1jxrC4GZc17xggthT3J
+  window:169ZUeEMrfYFLiKz1jpb53zJQJg1Wba00
+  winbug:1nDITsbkmo3BYRve6NX35Aqt7jo7FWtqP
+  cramflicker:1-FZqLceTxBnzJv8AR4bBTAUZqS_pyjT-
+  directcolor:1YdzJFkB4IrMxCwFfmunIb_hIHPvNZA_Y
+  fm_test:1QcnghG6jWM2MrxBbIuSrJvyvV0U1Pqtc
+  gems:1346VcpZgnOS7vBGPZzs1UxMaC7dpaSxr
+  gfx_joy:1WEbbh3S_oZ-T2TTULZd6EMCwI6k0TYWZ
+  io_sample:1NWsPdBrlWuVbmcLjfXZsWHpo-v92GawD
+  overdrive:1MLB7IJgmCf0UobsEke_9bwRVkDz9LHT6
+  overdrive2:1RAHRinL6gWFgD-RmmxAZJAc1UCcAqOHU
+)
+mkdir -p "$DEST/programs" "$TMP/okmd"
+config="$TMP/okmd-programs.curl"
+for name in "${ROMS[@]}"; do
+  printf 'url = "https://drive.usercontent.google.com/download?id=%s&export=download&confirm=t"\noutput = "%s/%s.zip"\n' \
+    "${name#*:}" "$TMP/okmd" "${name%%:*}" >> "$config"
+done
+echo "Downloading the homebrew programs"
+curl -sSfL --parallel --parallel-max 6 -K "$config"
+for name in "${ROMS[@]%%:*}"; do
+  mkdir "$TMP/okmd/$name"
+  unzip -q "$TMP/okmd/$name.zip" -d "$TMP/okmd/$name"
+  find "$TMP/okmd/$name" -type f \( -iname '*.bin' -o -iname '*.gen' -o -iname '*.md' \) -size +1000c | LC_ALL=C sort | head -1 |
+    xargs -d '\n' -I{} cp {} "$DEST/programs/$name.bin"
+done
+# The site of the forum lets browsers download only.
+echo "okmd: installed $(find "$DEST" -type f | wc -l) files into $DEST; for the test of the 68000's speed" \
+  "put test_inst_speed.bin, from https://gendev.spritesmind.net/forum/viewtopic.php?t=3321, into $DEST/programs too"
 }
 
 CORES=(okfc oksfc okmd)

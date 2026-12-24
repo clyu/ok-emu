@@ -1,6 +1,6 @@
 [package]
 name = "okmd-core"
-description = "OK-MD emulation core: 68000 and Z80 interpreters, VDP, YM2612, PSG"
+description = "OK-MD emulation core: cartridge, 68000 and Z80 interpreters, VDP, YM2612, PSG, fastmem arena"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,11 @@ publish.workspace = true
 counters = []
 
 [dependencies]
+ok-vmem.workspace = true
+thiserror.workspace = true
+sha1_smol.workspace = true
 serde.workspace = true
+postcard.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
