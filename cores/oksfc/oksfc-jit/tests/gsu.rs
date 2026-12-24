@@ -10,7 +10,7 @@
 //! after which the chips differ. Forms of loop that the compiled code once left to the
 //! interpreter on every iteration have tests of their own.
 
-use oksfc_core::gsu::{GSU2, Gsu, GsuEngine, MC1};
+use oksfc_core::gsu::{GSU2, Gsu, GsuEngine, MC1, Ran};
 
 /// xorshift64*.
 struct Rng(u64);
@@ -470,7 +470,7 @@ fn a_loop_back_to_after_a_write_of_r14_runs_compiled() {
     }
     let mut interpreted = 0;
     while gsu.running() {
-        if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+        if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
             continue;
         }
         interpreted += 1;
@@ -544,7 +544,7 @@ fn a_loop_between_the_cache_and_rom_runs_compiled() {
             }
             let mut interpreted = 0;
             while gsu.running() {
-                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
                     continue;
                 }
                 interpreted += 1;
@@ -585,7 +585,7 @@ fn a_loop_from_rom_into_the_cache_runs_compiled() {
             }
             let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
             while gsu.running() {
-                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
                     continue;
                 }
                 interpreted += 1;
@@ -631,7 +631,7 @@ fn a_loop_up_to_a_cache_that_moves_the_window_runs_compiled() {
             }
             let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
             while gsu.running() {
-                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
                     continue;
                 }
                 interpreted += 1;
@@ -684,7 +684,7 @@ fn a_loop_past_what_the_cache_holds_of_a_line_runs_compiled() {
             }
             let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
             while gsu.running() {
-                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
                     continue;
                 }
                 interpreted += 1;
@@ -736,7 +736,7 @@ fn code_after_a_loop_that_runs_into_a_line_not_loaded_runs_compiled() {
             }
             let (mut interpreted, mut alone, mut ram_alone) = (0, gsu.clone(), ram.clone());
             while gsu.running() {
-                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
                     continue;
                 }
                 interpreted += 1;
@@ -798,7 +798,7 @@ fn a_block_of_the_cache_that_the_window_no_longer_holds_the_end_of_is_compiled_a
             // The instructions that the interpreter runs in the last pass.
             let (mut last, mut alone, mut ram_alone) = (Vec::new(), gsu.clone(), ram.clone());
             while gsu.running() {
-                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) {
+                if gsu.compiled_may_run(&rom) && engine.run(&mut gsu, u64::MAX, &rom, &mut ram) == Ran::Compiled {
                     continue;
                 }
                 if gsu.r[11] == 0x20 + 7 * passes.len() as u16 {

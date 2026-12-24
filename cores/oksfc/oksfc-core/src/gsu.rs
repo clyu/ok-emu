@@ -388,9 +388,24 @@ fn place(bank: u8) -> Source {
 /// ([`Gsu::run_compiled`]). It must leave the chip, its clock and RAM as the interpreter would.
 pub trait GsuEngine: std::any::Any + std::fmt::Debug + Send {
     /// Run instructions from the GSU's state between two of them, which
-    /// [`Gsu::compiled_may_run`] allows, while the clock is before master cycle `target`;
-    /// whether it ran any (if not, the interpreter runs the next).
-    fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> bool;
+    /// [`Gsu::compiled_may_run`] allows, while the clock is before master cycle `target`.
+    fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> Ran;
+
+    /// The interpreter has run `count` instructions of new code ([`Ran::New`]), and will go on,
+    /// if not after a jump, with the one at `next`.
+    fn ran_new(&mut self, count: u64, next: Option<u16>);
+}
+
+/// What a [`GsuEngine`] ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ran {
+    /// One instruction or more.
+    Compiled,
+    /// None: the interpreter runs the next.
+    Nothing,
+    /// None, the code being new: the interpreter runs it up to the next jump, for which the
+    /// engine is not asked at each instruction.
+    New,
 }
 
 impl Gsu {
@@ -533,8 +548,25 @@ impl Gsu {
                     }
                     target.min(self.clock + RECORDED_RUN)
                 };
-                if e.run(self, to, rom, ram) {
-                    continue;
+                match e.run(self, to, rom, ram) {
+                    Ran::Compiled => continue,
+                    Ran::Nothing => {}
+                    Ran::New => {
+                        let mut count = 0;
+                        let goes_on = loop {
+                            self.step(&mut Mem { rom, ram });
+                            count += 1;
+                            if self.jumped {
+                                break false;
+                            }
+                            let stop = reach != Reach::Target && self.pipe == 0x00;
+                            if self.clock >= target || !self.running() || !self.granted() || stop {
+                                break true;
+                            }
+                        };
+                        e.ran_new(count, goes_on.then(|| self.r[15].wrapping_sub(1)));
+                        continue;
+                    }
                 }
             }
             self.step(&mut Mem { rom, ram });

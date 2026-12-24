@@ -53,7 +53,7 @@ use std::mem::offset_of;
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_jump};
-use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, layout, por, sfr};
+use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, Ran, layout, por, sfr};
 
 use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Mode, Prefix, decode_block, in_window};
 use crate::{GsuStats, JitError};
@@ -310,8 +310,8 @@ pub struct X64GsuJit {
     blocks: KeyMap<Entry>,
     /// Compile code the first time it runs, not the second.
     eager: bool,
-    /// The address of the instruction that the last run left to the interpreter as its code was
-    /// new, if no compiled code ran since.
+    /// The address of the instruction before which the interpreter's run of new code stopped, if
+    /// not after a jump, until the next run: it goes on there.
     new_at: Option<u16>,
     /// The entries of keys looked up lately, in front of `blocks`: a packed key plus one (0
     /// for none), and its block's entry or 0 for the interpreter's.
@@ -429,19 +429,17 @@ impl X64GsuJit {
         }
     }
 
-    /// Whether the interpreter is to run the instruction of `key`, as its code is new: a run has
-    /// not started there before, or the interpreter came to it from such an instruction without
-    /// a jump. Compiling code takes tens of times as long as interpreting it once, and most of
-    /// the blocks that a frame would compile as a game's 3D engine starts, hundreds, run once
-    /// in it: they are compiled in the frames after, as they run again.
+    /// Whether the interpreter is to run the code from `key` on, as it is new: a run has not
+    /// started there before, or the interpreter came to it in new code without a jump. Compiling
+    /// code takes tens of times as long as interpreting it once, and most of the blocks that a
+    /// frame would compile as a game's 3D engine starts, hundreds, run once in it: they are
+    /// compiled in the frames after, as they run again.
     fn is_new(&mut self, key: GsuKey) -> bool {
-        // Instructions have three bytes at most.
-        let goes_on = self.new_at.is_some_and(|at| (1..=3).contains(&key.addr.wrapping_sub(at)));
+        let goes_on = self.new_at.take() == Some(key.addr);
         let new = !self.eager && (goes_on || !self.blocks.contains_key(&key));
         if new && !goes_on {
             self.blocks.insert(key, Entry::Seen);
         }
-        self.new_at = new.then_some(key.addr);
         new
     }
 
@@ -614,7 +612,7 @@ impl X64GsuJit {
 }
 
 impl GsuEngine for X64GsuJit {
-    fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> bool {
+    fn run(&mut self, gsu: &mut Gsu, target: u64, rom: &[u8], ram: &mut [u8]) -> Ran {
         if self.sizes != (rom.len(), ram.len()) {
             if !self.blocks.is_empty() {
                 self.flush();
@@ -629,8 +627,12 @@ impl GsuEngine for X64GsuJit {
             (k, entry) if k == packed + 1 => entry,
             _ => {
                 if self.is_new(key) {
-                    self.stats.declined += 1;
-                    return false;
+                    // Up to a jump, or the instruction alone where a block holds it, as the next
+                    // may have an entry.
+                    let Some((source, index)) = self.point(key) else { return Ran::New };
+                    let insn = self.sources[source].block.insns[index];
+                    self.ran_new(1, Some(insn.addr.wrapping_add(u16::from(insn.len))));
+                    return Ran::Nothing;
                 }
                 let entry = self.entry(gsu, key, rom, ram).unwrap_or(0);
                 self.recent[slot] = (packed + 1, entry);
@@ -639,12 +641,12 @@ impl GsuEngine for X64GsuJit {
         };
         if entry == 0 {
             self.stats.declined += 1;
-            return false;
+            return Ran::Nothing;
         }
         let clock = gsu.clock;
         loop {
             match self.enter(gsu, entry, target, rom, ram) {
-                n if n == Reason::Next as u32 => return true,
+                n if n == Reason::Next as u32 => return Ran::Compiled,
                 n if n >= Reason::Path as u32 => {
                     entry = self.path(gsu, (n - Reason::Path as u32) as usize);
                     continue;
@@ -657,13 +659,18 @@ impl GsuEngine for X64GsuJit {
             // the next is the run's caller's to look at, which may be a STOP that it stops
             // before.
             if gsu.clock != clock {
-                return true;
+                return Ran::Compiled;
             }
             // Nothing ran: the run starts in the new block, if there is one, which is compiled
             // for the chip as it is, so that its start asks for no other.
-            let Some(new) = replaced else { return false };
+            let Some(new) = replaced else { return Ran::Nothing };
             entry = new;
         }
+    }
+
+    fn ran_new(&mut self, count: u64, next: Option<u16>) {
+        self.stats.declined += count;
+        self.new_at = next;
     }
 }
 
@@ -3349,10 +3356,10 @@ mod tests {
             let mut gsu = gsu.clone();
             if halves {
                 let target = gsu.clock + 3;
-                assert!(jit.run(&mut gsu, target, &rom, &mut ram));
+                assert_eq!(jit.run(&mut gsu, target, &rom, &mut ram), Ran::Compiled);
                 assert!((1..7).contains(&gsu.r[0]), "stopped inside the block: R0 = {}", gsu.r[0]);
             }
-            assert!(jit.run(&mut gsu, u64::MAX, &rom, &mut ram));
+            assert_eq!(jit.run(&mut gsu, u64::MAX, &rom, &mut ram), Ran::Compiled);
             assert_eq!(gsu.r[0], 8);
             compiled.push((jit.stats().blocks_compiled, jit.stats().code_bytes));
         }
@@ -3370,7 +3377,7 @@ mod tests {
         let (start, rom, mut ram) = chip(&[0xD0, 0x05, 0xF8, 0xD0]);
         let run = |jit: &mut X64GsuJit, ram: &mut [u8]| {
             let (mut gsu, before) = (start.clone(), jit.stats());
-            assert!(jit.run(&mut gsu, u64::MAX, &rom, ram));
+            assert_eq!(jit.run(&mut gsu, u64::MAX, &rom, ram), Ran::Compiled);
             assert_eq!(gsu.r[0], 2);
             let mut interpreted = start.clone();
             interpreted.run_until(gsu.clock, &rom, ram);
@@ -3381,7 +3388,7 @@ mod tests {
         let compiled = |ram: &mut [u8]| {
             // A run of the block's first instruction.
             let (mut jit, mut gsu) = (X64GsuJit::new(true).unwrap(), start.clone());
-            assert!(jit.run(&mut gsu, start.clock + 1, &rom, ram));
+            assert_eq!(jit.run(&mut gsu, start.clock + 1, &rom, ram), Ran::Compiled);
             assert_eq!(gsu.r[0], 1);
             jit
         };
@@ -3398,27 +3405,31 @@ mod tests {
     }
 
     /// Code is compiled the second time a run starts there: the first time, the interpreter runs
-    /// it, to the jump that ends it, and a loop is compiled as it comes round again.
+    /// it, to the jump that ends it, and a loop is compiled as it comes round again. A run that
+    /// stops in new code goes on in it.
     #[test]
     fn code_is_compiled_the_second_time_it_runs() {
         // IBT R12, #64; IBT R13, #$05; NOP; at $0005 INC R0, LOOP, NOP; STOP.
         let (start, rom, mut ram) = chip(&[0xAC, 0x40, 0xAD, 0x05, 0x01, 0xD0, 0x3C, 0x01]);
-        let mut jit = X64GsuJit::new(false).unwrap();
-        let mut run = || {
-            let (mut gsu, mut interpreted) = (start.clone(), 0);
-            let before = jit.stats();
-            while gsu.running() {
-                if !(gsu.compiled_may_run(&rom) && jit.run(&mut gsu, u64::MAX, &rom, &mut ram)) {
-                    interpreted += 1;
-                    gsu.run_until(gsu.clock + 1, &rom, &mut ram);
+        for stop in [1000, 1] {
+            let mut jit = X64GsuJit::new(false).unwrap();
+            // A run of `cycles`, then others to the end.
+            let mut run = |cycles| {
+                let (mut gsu, before) = (start.clone(), jit.stats());
+                gsu.run_compiled(gsu.clock + cycles, &rom, &mut ram, &mut jit);
+                while gsu.running() {
+                    gsu.run_compiled(gsu.clock + 1000, &rom, &mut ram, &mut jit);
                 }
-            }
-            assert_eq!(gsu.r[0], 64);
-            (interpreted, (jit.stats() - before).blocks_compiled)
-        };
-        // Up to the end of the loop's second iteration, STOP; then the code before the loop.
-        assert_eq!(run(), (10, 1));
-        assert_eq!(run(), (1, 1));
-        assert_eq!(run(), (1, 0));
+                assert_eq!(gsu.r[0], 64);
+                let stats = jit.stats() - before;
+                (stats.declined, stats.blocks_compiled)
+            };
+            // The instructions left to the interpreter, but those after a jump, for which the
+            // engine is not asked: up to the end of the loop's second iteration, and STOP; then
+            // the code before the loop.
+            assert_eq!(run(stop), (8, 1), "stopped after {stop} cycles");
+            assert_eq!(run(1000), (1, 1), "stopped after {stop} cycles");
+            assert_eq!(run(1000), (1, 0), "stopped after {stop} cycles");
+        }
     }
 }
