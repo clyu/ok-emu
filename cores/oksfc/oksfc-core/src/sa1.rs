@@ -716,7 +716,8 @@ impl Sa1 {
         poll.on_cycle = parked.is_some();
         // The clock from which compiled code may run again: past the instruction after the
         // last it ran, which it left to the interpreter, or the timer's match, which it stopped
-        // short of.
+        // short of; or `AT_A_JUMP`, past the next jump, where it left new code to the interpreter.
+        const AT_A_JUMP: u64 = u64::MAX;
         let mut compiled_from = 0;
         while chip.r.clock < target {
             if chip.r.held || chip.r.waiting {
@@ -755,6 +756,7 @@ impl Sa1 {
                 }
                 compiled_from = match stop {
                     Sa1Stop::Next => chip.r.clock + 1,
+                    Sa1Stop::New => AT_A_JUMP,
                     Sa1Stop::Deadline => {
                         // Short of the match, or the engine would run again from here for ever.
                         let (clock, timer) = (chip.r.clock, chip.r.timer_next);
@@ -791,6 +793,9 @@ impl Sa1 {
             if chip.r.clock >= chip.r.timer_next {
                 chip.timer_matched();
                 poll.on_cycle = false;
+            }
+            if compiled_from == AT_A_JUMP && !cpu.went_on_from(pc) {
+                compiled_from = 0;
             }
             if cpu.pc24() < pc || cpu.pc24() == pc && !chip.moves(pc) {
                 poll.looped(cpu, &mut chip, target);
@@ -915,8 +920,8 @@ pub trait Sa1Engine: std::any::Any + std::fmt::Debug + Send {
     /// [`INSN_CYCLES`] before the timer's next match) and reaches nothing but memory
     /// ([`Sa1Run::page`]), the arithmetic unit ([`Sa1Run::arithmetic_read`],
     /// [`Sa1Run::arithmetic_write`]) and DMA ([`Sa1Run::dma_write`]): where it stops before
-    /// `deadline`, the interpreter runs the next instruction. At the deadline, it goes on up to
-    /// the one that [`Sa1Run::go_on`] gives, if it does.
+    /// `deadline`, the interpreter runs the next instruction, or the next ones ([`Sa1Stop::New`]).
+    /// At the deadline, it goes on up to the one that [`Sa1Run::go_on`] gives, if it does.
     ///
     /// After an instruction whose next is at an address no later than its own (a jump back),
     /// but for a block move that goes on, the interpreter looks for a polling loop: it stops
@@ -935,6 +940,10 @@ pub const NO_HEAD: u32 = u32::MAX;
 pub enum Sa1Stop {
     /// Before an instruction that its compiled code does not run.
     Next,
+    /// Before code that is new to it, which it leaves to the interpreter up to a jump: asking it
+    /// at each instruction, and compiling the code that starts at some of them once they have run
+    /// a few times, took a sixth of Super Mario RPG's slowest frames.
+    New,
     /// At the deadline or past it.
     Deadline,
 }

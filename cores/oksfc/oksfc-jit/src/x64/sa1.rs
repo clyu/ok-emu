@@ -187,23 +187,25 @@ impl X64Sa1Jit {
     }
 
     /// The entry of the block of `key`, compiled now if there is none, unless its code is new
-    /// ([`Seen`]); `None` if the interpreter runs the instruction there.
-    fn block(&mut self, sa1: &Sa1Run<'_, '_>, key: BlockKey) -> Option<usize> {
+    /// ([`Seen`]); or where that leaves the run, if the interpreter runs the code there.
+    fn block(&mut self, sa1: &Sa1Run<'_, '_>, key: BlockKey) -> Result<usize, Sa1Stop> {
         match self.blocks.get(&key) {
-            Some(&Entry::Compiled { entry, .. }) => return Some(entry),
-            Some(Entry::Interpret(None)) => return None,
-            Some(Entry::Interpret(Some(bytes))) if *bytes == first_bytes(&self.pages, sa1, key.pc) => return None,
+            Some(&Entry::Compiled { entry, .. }) => return Ok(entry),
+            Some(Entry::Interpret(None)) => return Err(Sa1Stop::Next),
+            Some(Entry::Interpret(Some(bytes))) if *bytes == first_bytes(&self.pages, sa1, key.pc) => {
+                return Err(Sa1Stop::Next);
+            }
             Some(_) => _ = self.blocks.remove(&key),
-            None if self.seen.as_mut().is_some_and(|s| s.is_new(key)) => return None,
+            None if self.seen.as_mut().is_some_and(|s| s.is_new(key)) => return Err(Sa1Stop::New),
             None => {}
         }
         let entry = self.compile(sa1, key);
         let found = match entry {
-            Entry::Compiled { entry, .. } => Some(entry),
-            Entry::Interpret(_) => None,
+            Entry::Compiled { entry, .. } => Ok(entry),
+            Entry::Interpret(_) => Err(Sa1Stop::Next),
         };
         self.blocks.insert(key, entry);
-        if found.is_some() {
+        if found.is_ok() {
             // The exits that wait for this block go to it now.
             for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
                 self.link(rel32, key);
@@ -312,13 +314,15 @@ impl Sa1Engine for X64Sa1Jit {
             let key = key_of(pc, p);
             let entry = match self.targets.get(key) {
                 Some(entry) => entry,
-                None => {
-                    let Some(entry) = self.block(sa1, key) else { break Sa1Stop::Next };
-                    if self.linking {
-                        self.targets.put(key, entry);
+                None => match self.block(sa1, key) {
+                    Ok(entry) => {
+                        if self.linking {
+                            self.targets.put(key, entry);
+                        }
+                        entry
                     }
-                    entry
-                }
+                    Err(stop) => break stop,
+                },
             };
             self.ctx.retries = sa1.retries().as_mut_ptr() as u64;
             self.ctx.sa1 = (&raw mut *sa1) as u64;
@@ -835,6 +839,28 @@ mod tests {
             assert_eq!(sa1.iram[0x10], 1);
             let compiled = |pc| engine.blocks.contains_key(&BlockKey { pc, m8: true, x8: true, memsel: false });
             assert_eq!([0x8000, 0x8005, 0x800B].map(compiled), [eager, true, true], "eager: {eager}");
+        }
+    }
+
+    /// Code that has only run on from what comes before it is new where a jump leads to it.
+    #[test]
+    fn new_code_is_the_interpreter_s_up_to_a_jump() {
+        // JSR $8020 four times / JSR $8023 / BRA to itself, and INC $3010 / INC $3011 / RTS
+        let main = [0x20, 0x20, 0x80].repeat(4).into_iter().chain([0x20, 0x23, 0x80, 0x80, 0xFE]).collect::<Vec<u8>>();
+        let mut rom = vec![0; 0x10_0000];
+        rom[..main.len()].copy_from_slice(&main);
+        rom[0x20..][..7].copy_from_slice(&[0xEE, 0x10, 0x30, 0xEE, 0x11, 0x30, 0x60]);
+        for (eager, compiled) in [(false, [false; 2]), (true, [true; 2])] {
+            let mut sa1 = Sa1::new(rom.len(), 262);
+            sa1.r.held = false;
+            restart(&mut sa1, &mut Rng(1));
+            sa1.cpu.p = 0x34;
+            sa1.iram[0x10..0x12].fill(0);
+            let mut engine = X64Sa1Jit::new(true, eager).unwrap();
+            sa1.run_compiled(100_000, &rom, &mut [0; 0x4000], &mut engine);
+            assert_eq!(sa1.iram[0x10..0x12], [4, 5]);
+            let found = |pc| engine.blocks.contains_key(&BlockKey { pc, m8: true, x8: true, memsel: false });
+            assert_eq!([0x8020, 0x8023].map(found), compiled, "eager: {eager}");
         }
     }
 

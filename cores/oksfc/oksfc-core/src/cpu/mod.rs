@@ -127,6 +127,13 @@ impl Cpu {
         u32::from(self.pb) << 16 | u32::from(self.pc)
     }
 
+    /// Whether the processor, having run the instruction at `pc`, has gone on to the one that
+    /// follows it, as far as the addresses tell: a jump of no more than the longest instruction's
+    /// 4 bytes on goes for that too.
+    pub fn went_on_from(&self, pc: u32) -> bool {
+        (1..=4).contains(&self.pc24().wrapping_sub(pc))
+    }
+
     pub fn flag(&self, f: u8) -> bool {
         self.p & f != 0
     }
