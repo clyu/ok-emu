@@ -1269,7 +1269,7 @@ impl OksfcServer {
                 .ok_or_else(|| format!("no block at {}: its first instruction is the interpreter's", hex24(pc)))?;
             let c = &emu.snes.cpu;
             let state = match info.dispatched {
-                Dispatched::Nothing => "not run yet",
+                Dispatched::Nothing => "not compiled yet",
                 Dispatched::Compiled => "compiled",
                 Dispatched::PollLoop => "a polling loop, whose iterations the dispatcher skips",
                 Dispatched::Interpreter => "left to the interpreter",

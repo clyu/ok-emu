@@ -1,10 +1,10 @@
 //! 65816 → x86-64 JIT compiler for OK-SFC: runs the S-CPU's code in compiled blocks between the
 //! console's events, and leaves the rest to the core's cycle-exact interpreter, so that both
-//! engines produce the same results. [`frontend`] says what is compiled. The Super FX's GSU has
-//! a compiler of its own ([`gsu`]), which the JIT gives the chip as it runs the S-CPU; the
-//! SA-1's 65816 has its own code cache and engine, which compiles its code as the S-CPU's is
-//! ([`oksfc_core::sa1::Sa1Engine`]); and so has the Cx4, which compiles the program a cache page
-//! at a time ([`oksfc_core::cx4::Cx4Engine`]).
+//! engines produce the same results. [`frontend`] says what is compiled, once it has run a few
+//! times ([`JitConfig::eager`]). The Super FX's GSU has a compiler of its own ([`gsu`]), which the
+//! JIT gives the chip as it runs the S-CPU; the SA-1's 65816 has its own code cache and engine,
+//! which compiles its code as the S-CPU's is ([`oksfc_core::sa1::Sa1Engine`]); and so has the
+//! Cx4, which compiles the program a cache page at a time ([`oksfc_core::cx4::Cx4Engine`]).
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the
 //! interpreter.
@@ -35,11 +35,14 @@ pub struct JitConfig {
     /// Exits jump to the compiled blocks they lead to. Without it every block returns to the
     /// dispatcher, which [`lockstep`] needs to compare each with the interpreter.
     pub linking: bool,
+    /// Compile code the first time it runs, so that the most of it runs compiled, not once it has
+    /// run a few times, or the GSU's once. The Cx4's program always is.
+    pub eager: bool,
 }
 
 impl Default for JitConfig {
     fn default() -> Self {
-        Self { linking: true }
+        Self { linking: true, eager: false }
     }
 }
 
@@ -186,7 +189,8 @@ impl std::ops::Sub for JitStats {
 /// What the dispatcher has for a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dispatched {
-    /// Nothing: the code has not run with these widths and MEMSEL.
+    /// Nothing: the code has run a few times at most, where compiled code may run, with these
+    /// widths and MEMSEL.
     Nothing,
     Compiled,
     /// A polling loop, whose iterations it skips ([`frontend::poll_loop`]).
@@ -221,7 +225,7 @@ pub struct HostCode {
 /// The GSU's compiler, to give [`oksfc_core::gsu::Gsu::run_compiled`] ([`gsu`]); `None` on
 /// platforms without a backend, or if its code memory could not be had. [`Jit`] has one of
 /// its own, which it gives the bus while it runs a frame. With `eager`, it compiles code the
-/// first time it runs, not the second, as `Jit`'s does.
+/// first time it runs, not the second ([`JitConfig::eager`]).
 pub fn gsu_engine(eager: bool) -> Option<Box<dyn oksfc_core::gsu::GsuEngine>> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {

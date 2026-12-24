@@ -11,10 +11,11 @@ use oksfc_core::upd77c25::asm::{alu, brch, dst, jp, mov, op, p, src};
 use oksfc_core::watch::BusWatch;
 use oksfc_jit::{Dispatched, Jit, JitConfig, lockstep};
 
-/// The JIT as games run it, and with blocks that do not jump to each other, which comparing the
+/// The JIT with the most code run compiled: as games run it, but that it compiles code the first
+/// time it runs; and with blocks that do not jump to each other either, which comparing the
 /// consoles after each needs ([`lockstep`]).
-const LINKED: JitConfig = JitConfig { linking: true };
-const UNLINKED: JitConfig = JitConfig { linking: false };
+const LINKED: JitConfig = JitConfig { linking: true, eager: true };
+const UNLINKED: JitConfig = JitConfig { linking: false, eager: true };
 
 /// xorshift64*.
 struct Rng(u64);
@@ -455,7 +456,8 @@ fn random_programs_run_alike_on_both_engines() {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
-        let mut jit = Jit::new(LINKED).unwrap();
+        // Half of them have their code compiled once it has run a few times, as games do.
+        let mut jit = Jit::new(JitConfig { eager: seed % 2 == 0, ..LINKED }).unwrap();
         for frame in 0..8 {
             interp.run_frame();
             jit.run_frame(&mut jitted);
@@ -713,6 +715,36 @@ fn code_that_goes_on_in_changed_code_stays_compiled() {
     assert_eq!(dispatched(0x0200), Some(Dispatched::Interpreter));
     for pc in [0x800F, 0x8015] {
         assert_eq!(dispatched(pc), Some(Dispatched::Compiled), "${pc:04X}");
+    }
+}
+
+/// Code is compiled once it has run a few times: what runs once stays the interpreter's, and
+/// loops are compiled.
+#[test]
+fn code_that_runs_once_is_not_compiled() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0x18, 0xFB, 0xE2, 0x30, // SEI / CLC / XCE / SEP #$30
+        0xE6, 0x10, 0xA2, 0x00, // $8005: INC $10 / LDX #$00
+        0xE6, 0x12, 0xCA, 0xD0, 0xFB, // $8009: INC $12 / DEX / BNE $8009
+        0xE6, 0x14, 0x80, 0xFC, // $800E: INC $14 / BRA $800E
+    ];
+    let new = || Snes::new(&small_program(&code, vec![0; 0x2_0000]), None).unwrap();
+    for (eager, once) in [(false, Dispatched::Nothing), (true, Dispatched::Compiled)] {
+        let (mut interp, mut jitted) = (new(), new());
+        let mut jit = Jit::new(JitConfig { eager, ..LINKED }).unwrap();
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "eager: {eager}: the consoles differ");
+        let dispatched = |pc| jit.block_info(&jitted, pc).map(|b| b.dispatched);
+        assert_eq!(dispatched(0x8003), Some(once), "eager: {eager}");
+        for pc in [0x8009, 0x800E] {
+            assert_eq!(dispatched(pc), Some(Dispatched::Compiled), "eager: {eager}, ${pc:04X}");
+        }
     }
 }
 

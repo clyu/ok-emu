@@ -17,7 +17,7 @@ use oksfc_core::sa1::{
 };
 
 use super::emit::{CALL_DECLINE, CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
-use super::{EnterFn, KeyMap};
+use super::{EnterFn, KeyMap, Seen};
 use crate::ctx::{ExitReason, JitCtx, Sa1Page, Targets};
 use crate::frontend::{BlockKey, CodeByte, decode_sa1_block};
 use crate::{JitError, Sa1Stats};
@@ -60,6 +60,8 @@ pub struct X64Sa1Jit {
     dma: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
+    /// As the S-CPU's ([`super::X64Jit`]).
+    seen: Option<Seen>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: KeyMap<Vec<usize>>,
     /// The blocks that compiled code goes on in after a return or a jump through a pointer, and
@@ -79,7 +81,8 @@ pub struct X64Sa1Jit {
 }
 
 impl X64Sa1Jit {
-    pub fn new(linking: bool) -> Result<Self, JitError> {
+    /// With `linking` and `eager` as in [`crate::JitConfig`].
+    pub fn new(linking: bool, eager: bool) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("oksfc-sa1-jit-code", CACHE_SIZE)?;
         let globals = emit_globals(code.next_rx());
         let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
@@ -101,6 +104,7 @@ impl X64Sa1Jit {
             code,
             enter,
             blocks: KeyMap::default(),
+            seen: (!eager).then(Seen::default),
             unlinked: KeyMap::default(),
             targets: Targets::default(),
             recompiles: KeyMap::default(),
@@ -125,6 +129,9 @@ impl X64Sa1Jit {
     /// Drop all compiled code.
     pub fn flush(&mut self) {
         self.blocks.clear();
+        if let Some(seen) = &mut self.seen {
+            seen.clear();
+        }
         self.unlinked.clear();
         self.targets.clear();
         self.recompiles.clear();
@@ -172,14 +179,15 @@ impl X64Sa1Jit {
         }
     }
 
-    /// The entry of the block of `key`, compiled now if it is new; `None` if the interpreter
-    /// runs the instruction there.
+    /// The entry of the block of `key`, compiled now if there is none, unless its code is new
+    /// ([`Seen`]); `None` if the interpreter runs the instruction there.
     fn block(&mut self, sa1: &Sa1Run<'_, '_>, key: BlockKey) -> Option<usize> {
         match self.blocks.get(&key) {
             Some(&Entry::Compiled { entry, .. }) => return Some(entry),
             Some(Entry::Interpret(None)) => return None,
             Some(Entry::Interpret(Some(bytes))) if *bytes == first_bytes(&self.pages, sa1, key.pc) => return None,
             Some(_) => _ = self.blocks.remove(&key),
+            None if self.seen.as_mut().is_some_and(|s| s.is_new(key)) => return None,
             None => {}
         }
         let entry = self.compile(sa1, key);
@@ -609,7 +617,7 @@ mod tests {
         a.r.held = false;
         restart(&mut a, rng);
         (a.cpu.p, a.cpu.d) = (0x34, 0x3000);
-        let (mut b, mut engine) = (a.clone(), X64Sa1Jit::new(true).unwrap());
+        let (mut b, mut engine) = (a.clone(), X64Sa1Jit::new(true, true).unwrap());
         let (mut bw_a, mut bw_b, mut target) = (vec![0; 0x4000], vec![0; 0x4000], 0);
         for step in 0..4000 {
             poke(step, &mut a);
@@ -757,7 +765,7 @@ mod tests {
         restart(&mut sa1, &mut Rng(1));
         sa1.cpu.p = 0x34;
         (sa1.iram[0x11], sa1.iram[0x12], sa1.iram[0x14], sa1.iram[0x15]) = (0x80, 0x84, 40, 0);
-        let (mut engine, mut bwram) = (X64Sa1Jit::new(true).unwrap(), [0; 0x4000]);
+        let (mut engine, mut bwram) = (X64Sa1Jit::new(true, true).unwrap(), [0; 0x4000]);
         sa1.run_compiled(1_000_000, &rom, &mut bwram, &mut engine);
         assert!(bwram[0x100..0x200].iter().any(|&b| b != 0), "DMA moved ROM");
         // The program takes some 500 master cycles, and the timer matches 733 times.
@@ -787,7 +795,7 @@ mod tests {
         for at in [0x400, 0x410] {
             sa1.iram[at..][..sub.len()].copy_from_slice(&sub);
         }
-        let mut engine = X64Sa1Jit::new(true).unwrap();
+        let mut engine = X64Sa1Jit::new(true, true).unwrap();
         sa1.run_compiled(100_000, &rom, &mut [0; 0x4000], &mut engine);
         let at = |pc| engine.blocks.get(&BlockKey { pc, m8: true, x8: true, memsel: false });
         for pc in [0x3400, 0x3410] {
@@ -795,6 +803,28 @@ mod tests {
         }
         for pc in [0x8000, 0x8003, 0x8020] {
             assert!(matches!(at(pc), Some(Entry::Compiled { .. })), "${pc:04X}: {:?}", at(pc));
+        }
+    }
+
+    /// Code is compiled once it has run a few times: what runs once stays the interpreter's, and
+    /// loops are compiled.
+    #[test]
+    fn code_that_runs_once_is_not_compiled() {
+        // INC $3010 / LDX #$00 / INC $3011 / DEX / BNE to the last INC / INC $3012 / BRA to it
+        let main = [0xEE, 0x10, 0x30, 0xA2, 0x00, 0xEE, 0x11, 0x30, 0xCA, 0xD0, 0xFA, 0xEE, 0x12, 0x30, 0x80, 0xFB];
+        let mut rom = vec![0; 0x10_0000];
+        rom[..main.len()].copy_from_slice(&main);
+        for eager in [false, true] {
+            let mut sa1 = Sa1::new(rom.len(), 262);
+            sa1.r.held = false;
+            restart(&mut sa1, &mut Rng(1));
+            sa1.cpu.p = 0x34;
+            sa1.iram[0x10] = 0;
+            let mut engine = X64Sa1Jit::new(true, eager).unwrap();
+            sa1.run_compiled(100_000, &rom, &mut [0; 0x4000], &mut engine);
+            assert_eq!(sa1.iram[0x10], 1);
+            let compiled = |pc| engine.blocks.contains_key(&BlockKey { pc, m8: true, x8: true, memsel: false });
+            assert_eq!([0x8000, 0x8005, 0x800B].map(compiled), [eager, true, true], "eager: {eager}");
         }
     }
 
@@ -816,7 +846,7 @@ mod tests {
         for (at, code) in routines {
             sa1.iram[at..][..5].copy_from_slice(&code);
         }
-        let mut engine = X64Sa1Jit::new(true).unwrap();
+        let mut engine = X64Sa1Jit::new(true, true).unwrap();
         for half in [100_000, 200_000] {
             sa1.run_compiled(half, &rom, &mut [0; 0x4000], &mut engine);
             engine.flush();
@@ -847,7 +877,7 @@ mod tests {
         let mut sa1 = Sa1::new(rom.len(), 262);
         sa1.r.held = false;
         restart(&mut sa1, &mut Rng(1));
-        let mut engine = X64Sa1Jit::new(true).unwrap();
+        let mut engine = X64Sa1Jit::new(true, true).unwrap();
         for _ in 0..50 {
             sa1.run_compiled(sa1.r.clock + 40_000, &rom, &mut [0; 0x4000], &mut engine);
             assert!(sa1.cpu.pc >= 0x8014, "waiting for $3000: {:?}", sa1.cpu);
@@ -920,7 +950,8 @@ mod tests {
             restart(&mut a, rng);
             let mut b = a.clone();
             let mut bw_b = bwram.clone();
-            let mut engine = X64Sa1Jit::new(true).unwrap();
+            // Half of them have their code compiled once it has run a few times, as games do.
+            let mut engine = X64Sa1Jit::new(true, seed % 2 == 0).unwrap();
             let mut target = 0;
             for step in 0..2000 {
                 // Gone astray (in emulation mode, stopped, or out of the code): from the

@@ -310,21 +310,22 @@ fn locate_in_jit(
     input: &Input,
     frame: u64,
 ) -> anyhow::Result<String> {
-    let unlinked = || Jit::new(JitConfig { linking: false });
+    let unlinked = |eager| Jit::new(JitConfig { linking: false, eager });
     let at_frame_start = || -> anyhow::Result<Snes> {
         let mut snes = Snes::new(cart, None)?;
         snes.load_state(frame_start)?;
         begin_frame(&mut snes, cart, input.get(frame).expect("frames run so far have input"), None)?;
         Ok(snes)
     };
-    // From the start of the frame, with all code compiled anew: quick, and enough unless the
-    // code compiled before the frame matters.
-    if let Err(detail) = lockstep::run_frame_compared(&mut at_frame_start()?, &mut at_frame_start()?, &mut unlinked()?)
-    {
+    // From the start of the frame, with all code compiled anew, the first time it runs, as the
+    // frame may run it but once: quick, and enough unless the code compiled before the frame
+    // matters.
+    let mut jit = unlinked(true)?;
+    if let Err(detail) = lockstep::run_frame_compared(&mut at_frame_start()?, &mut at_frame_start()?, &mut jit) {
         return Ok(detail);
     }
     // With the code compiled since the start of the run.
-    let mut console = Console::new(cart, run_start, Some(unlinked()?))?;
+    let mut console = Console::new(cart, run_start, Some(unlinked(false)?))?;
     for f in 0..frame {
         console.run_frame(cart, input.get(f).expect("frames run so far have input"))?;
     }

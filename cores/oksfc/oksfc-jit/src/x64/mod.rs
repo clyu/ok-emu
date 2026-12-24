@@ -6,6 +6,7 @@ mod cycles;
 mod emit;
 pub mod gsu;
 pub mod sa1;
+mod seen;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -30,6 +31,7 @@ use emit::{
 };
 use gsu::X64GsuJit as GsuJit;
 use sa1::X64Sa1Jit as Sa1Jit;
+use seen::Seen;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
@@ -232,6 +234,9 @@ pub struct X64Jit {
     moves: usize,
     globals_end: usize,
     blocks: KeyMap<Entry>,
+    /// The code that is new, which the interpreter runs; `None` to compile it at once
+    /// ([`JitConfig::eager`]).
+    seen: Option<Seen>,
     /// What the dispatcher found last at the keys whose slots these are, for those that the
     /// page of their first instruction tells to be still so ([`remember`]). Looking in
     /// `blocks` took games 3-7% of their time, half of it waiting for the memory that holds a
@@ -314,6 +319,7 @@ impl X64Jit {
             faults,
             enter,
             blocks: KeyMap::default(),
+            seen: (!config.eager).then(Seen::default),
             recent: Box::new([Recent::default(); RECENT]),
             unlinked: KeyMap::default(),
             targets: Targets::default(),
@@ -326,8 +332,8 @@ impl X64Jit {
             linking: config.linking,
             map_generation: 0,
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
-            gsu: GsuJit::new(false).ok().map(Box::new),
-            sa1: Sa1Jit::new(config.linking).ok().map(Box::new),
+            gsu: GsuJit::new(config.eager).ok().map(Box::new),
+            sa1: Sa1Jit::new(config.linking, config.eager).ok().map(Box::new),
             cx4: Cx4Jit::new().ok().map(Box::new),
             hblank_declined: KeyMap::default(),
             hblank_found: None,
@@ -362,6 +368,9 @@ impl X64Jit {
             cx4.flush();
         }
         self.blocks.clear();
+        if let Some(seen) = &mut self.seen {
+            seen.clear();
+        }
         self.recent.fill(Recent::default());
         self.unlinked.clear();
         self.targets.clear();
@@ -437,7 +446,8 @@ impl X64Jit {
         self.block(snes, key)
     }
 
-    /// What to do at `key`: its block is compiled now if it is new or stale.
+    /// What to do at `key`: its block is compiled now if there is none, unless its code is new
+    /// ([`Seen`]), or if it is stale.
     #[inline(never)]
     fn block(&mut self, snes: &Snes, key: BlockKey) -> Dispatch {
         let arena = &snes.bus.arena;
@@ -456,6 +466,7 @@ impl X64Jit {
                 return Dispatch::Poll(l);
             }
             Some(_) => self.invalidate(key),
+            None if self.seen.as_mut().is_some_and(|s| s.is_new(key)) => return Dispatch::Interpret,
             None => {}
         }
         let entry = self.compile(snes, key);
@@ -1287,7 +1298,7 @@ mod tests {
     #[test]
     fn the_dispatcher_drops_code_whose_page_is_mapped_otherwise() {
         let mut snes = console();
-        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        let mut jit = X64Jit::new(JitConfig { eager: true, ..JitConfig::default() }).unwrap();
         let key = BlockKey { pc: 0x00_8000, m8: true, x8: true, memsel: false };
         let Dispatch::Run(entry) = jit.dispatch(&snes, key) else { panic!("NOPs in ROM, compiled") };
         assert!(matches!(jit.dispatch(&snes, key), Dispatch::Run(e) if e == entry));
@@ -1301,7 +1312,7 @@ mod tests {
     #[test]
     fn the_dispatcher_takes_a_polling_loop_in_ram_as_its_code_is_now() {
         let mut snes = console();
-        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        let mut jit = X64Jit::new(JitConfig { eager: true, ..JitConfig::default() }).unwrap();
         let key = BlockKey { pc: 0x7E_0200, m8: true, x8: true, memsel: false };
         for addr in [0x4210u16, 0x4212, 0x4210] {
             // LDA addr; AND #$80; BEQ to the LDA; RTL.

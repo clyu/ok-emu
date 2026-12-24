@@ -275,7 +275,10 @@ fn stdio_session() {
     if stats["engine"] == "jit" {
         assert_eq!(stats["blocks_compiled"], 0, "{stats}");
         let block = c.text("jit_block_info", json!({ "address": "$008000" }));
-        assert!(block.starts_with("block $008000 (8-bit A, 8-bit X and Y): 6 instructions, not run yet"), "{block}");
+        assert!(
+            block.starts_with("block $008000 (8-bit A, 8-bit X and Y): 6 instructions, not compiled yet"),
+            "{block}"
+        );
         assert!(block.contains("00:800C  80 FE        BRA $800C"), "{block}");
     }
     c.text("jit_flush", json!({}));
