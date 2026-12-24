@@ -1366,6 +1366,9 @@ impl SysBus {
     /// quiet, it stays behind those that follow ([`SysBus::sa1_quiet_now`]). The iterations go on
     /// alike while the bytes read hold their values and the S-CPU's IRQ line stays as it was,
     /// through the events that change nothing the loop sees or does ([`SysBus::events_pass`]).
+    /// So do they through the HDMA of a line, which runs at the start of a cycle of the processor
+    /// in the iteration that meets the horizontal blanking or in the next, if it only writes
+    /// registers that the loop does not see, with what plain loads read ([`HdmaReach`]).
     /// The SA-1 cannot be taken back to before the catching up that finds another value or raises
     /// the line, and may have changed by then what the iteration has read before. So the
     /// processor goes on from where it is there, not from the iteration's start: at the end of
@@ -1380,15 +1383,25 @@ impl SysBus {
         let mut skipped = 0;
         loop {
             // The iterations that meet no event but the SA-1's, then through those that the next
-            // meets; the events of a line that starts in it come after.
-            let (iterations, changed) = self.sa1_iterations_alike(&l, self.next_event_but_sa1());
-            skipped += iterations * u64::from(insns);
-            self.update_next_event();
+            // meets; the events of a line that starts in it come after. HDMA that the last one
+            // left waiting runs in the next.
+            let mut changed = None;
+            if !self.edge_due {
+                let iterations;
+                (iterations, changed) = self.sa1_iterations_alike(&l, self.next_event_but_sa1());
+                skipped += iterations * u64::from(insns);
+                self.update_next_event();
+            }
             let changed = match changed {
                 Some(changed) => changed,
                 None => {
-                    let until = self.clock + period + REFRESH_CYCLES;
-                    if period + REFRESH_CYCLES >= REFRESH_AT || !self.events_pass(until, false, false) {
+                    let mut until = self.clock + period + REFRESH_CYCLES;
+                    let active = self.hdma_active();
+                    let hdma = self.edge_due || self.hblank <= until && active != 0;
+                    if hdma {
+                        until = until.saturating_add(self.hdma_reach(active).most);
+                    }
+                    if period + REFRESH_CYCLES >= REFRESH_AT || !self.events_pass(until, false, hdma) {
                         return skipped;
                     }
                     Sa1Change { at: self.clock, line: self.cart_irq }
@@ -1415,7 +1428,8 @@ impl SysBus {
     }
 
     /// Run the iteration of `l` that starts now in its ticks, through the events that it meets,
-    /// which change nothing it sees or does but for the SA-1's. The SA-1 has caught up already
+    /// which change nothing it sees or does but for the SA-1's, and through HDMA, which runs
+    /// before one of the processor's cycles ([`SysBus::edge`]). The SA-1 has caught up already
     /// as those before `changed` would have it, and as that one, if it is after the start: the
     /// reads before have found their values, and the S-CPU's IRQ line is then as `changed` has
     /// it. Where a read finds another value or the line changes, the processor, `cpu`, is left at
@@ -1427,6 +1441,12 @@ impl SysBus {
             let mut values = l.reads.map(|r| r.value);
             let mut alike = true;
             while i < insn.end {
+                if self.edge_due
+                    && let Some(cycle) = l.cycles.cycle(&l.ticks, i)
+                {
+                    debug_assert!(!ahead, "HDMA in an iteration without an event");
+                    self.edge(cycle);
+                }
                 self.clock += l.ticks.tick(i);
                 if self.clock >= self.next_event {
                     self.events();
@@ -1434,19 +1454,22 @@ impl SysBus {
                 if ahead && self.clock >= changed.at {
                     (self.cart_irq, ahead) = (changed.line, false);
                 }
+                // HDMA leaves its last byte on the bus, which the reads after it replace.
+                if l.cycles.reads & 1 << i != 0 {
+                    self.mdr = l.cycles.values[i];
+                }
                 if !ahead && let Some(k) = l.reads().iter().position(|r| r.tick == i) {
                     values[k] = self.sa1_read(l.reads[k].addr);
                     alike &= values[k] == l.reads[k].value;
+                    self.mdr = values[k];
                 }
                 i += 1;
             }
-            debug_assert!(!self.edge_due, "HDMA in the iteration");
             if !alike || self.cart_irq != line {
-                let mut probe = Sa1Probe::new(self, insn.mdr);
+                let mut probe = Sa1Probe::new(self, insn.mdr, None);
                 probe.values = Some((l, values));
                 *cpu = insn.cpu.clone();
                 cpu.step(&mut probe);
-                self.mdr = probe.probe.mdr;
                 cpu.poll_interrupts(self);
                 return Some(n);
             }
@@ -1519,11 +1542,7 @@ impl SysBus {
         if self.hblank < until {
             let active = self.hdma_active();
             if active != 0 {
-                if self.hdma_reach.channels != active {
-                    self.hdma_reach = self.find_hdma_reach(active);
-                }
-                debug_assert_eq!(self.hdma_reach, self.find_hdma_reach(active), "kept from an earlier line");
-                self.hdma_limit = until.saturating_sub(self.hdma_reach.most);
+                self.hdma_limit = until.saturating_sub(self.hdma_reach(active).most);
                 until = self.hblank;
             }
         }
@@ -1584,6 +1603,15 @@ impl SysBus {
         }
     }
 
+    /// [`HdmaReach`] of the channels `active`: that of an earlier line, if it still holds.
+    fn hdma_reach(&mut self, active: u8) -> HdmaReach {
+        if self.hdma_reach.channels != active {
+            self.hdma_reach = self.find_hdma_reach(active);
+        }
+        debug_assert_eq!(self.hdma_reach, self.find_hdma_reach(active), "kept from an earlier line");
+        self.hdma_reach
+    }
+
     /// [`HdmaReach`] with the channels `active` as they are.
     #[cold]
     fn find_hdma_reach(&self, active: u8) -> HdmaReach {
@@ -1626,7 +1654,7 @@ impl SysBus {
     /// of its accesses but for the refresh's stop, if the SA-1 is left behind, or with
     /// `gsu_ahead`, the GSU has run ahead past them: those that
     /// [`SysBus::skip_polling_through`] goes past. With `hdma`, the HDMA of the line goes too,
-    /// as [`SysBus::through_hdma`] has found.
+    /// as [`SysBus::through_hdma`] has found or [`HdmaReach`] tells.
     fn events_pass(&self, until: u64, gsu_ahead: bool, hdma: bool) -> bool {
         let others = [
             self.nmi_set,
@@ -3094,6 +3122,8 @@ struct PollCycles {
 }
 
 impl PollCycles {
+    const NONE: Self = Self { starts: 0, reads: 0, values: [0; POLL_TICKS], open: false };
+
     /// The master cycles of the processor's cycle that starts with tick `i` of `p`, if one
     /// does: a read's two ticks, or an idle cycle's one.
     fn cycle(&self, p: &PollTicks, i: usize) -> Option<u64> {
@@ -3111,8 +3141,7 @@ impl PollTicks {
 
     /// [`PollTicks::of`], with what going through HDMA takes.
     fn with_cycles(bus: &SysBus, cpu: &cpu::Cpu, insns: u8) -> Option<(Self, PollCycles)> {
-        let cycles = PollCycles { starts: 0, reads: 0, values: [0; POLL_TICKS], open: false };
-        let probe = Self::probe(bus, cpu, insns, Some(cycles), None).filter(|(_, c, _)| c == cpu);
+        let probe = Self::probe(bus, cpu, insns, Some(PollCycles::NONE), None).filter(|(_, c, _)| c == cpu);
         probe.and_then(|(p, _, c)| Some((p, c?)))
     }
 
@@ -3269,6 +3298,7 @@ const SA1_LOOP_INSNS: usize = 4;
 /// ([`SysBus::skip_sa1_polling`]).
 struct Sa1Loop {
     ticks: PollTicks,
+    cycles: PollCycles,
     insns: [Sa1LoopInsn; SA1_LOOP_INSNS],
     len: usize,
     reads: [Sa1LoopRead; 2],
@@ -3432,7 +3462,7 @@ impl Sa1Loop {
             return None;
         }
         let (mut states, len) = (<[Sa1LoopInsn; SA1_LOOP_INSNS]>::default(), usize::from(insns));
-        let (mut probe, mut c) = (Sa1Probe::new(bus, bus.mdr), cpu.clone());
+        let (mut probe, mut c) = (Sa1Probe::new(bus, bus.mdr, Some(PollCycles::NONE)), cpu.clone());
         for s in &mut states[..len] {
             (s.cpu, s.mdr) = (c.clone(), probe.probe.mdr);
             c.step(&mut probe);
@@ -3441,7 +3471,8 @@ impl Sa1Loop {
         let Sa1Probe { probe, reads, n_reads, .. } = probe;
         let alike = probe.plain && probe.mdr == bus.mdr && c == *cpu && (1..=2).contains(&n_reads);
         let polled = alike && reads[..n_reads].iter().all(|r| bus.sa1_memory_polled(r.addr));
-        polled.then_some(Self { ticks: probe.ticks, insns: states, len, reads, n_reads })
+        let cycles = probe.cycles.filter(|_| polled)?;
+        Some(Self { ticks: probe.ticks, cycles, insns: states, len, reads, n_reads })
     }
 
     fn insns(&self) -> &[Sa1LoopInsn] {
@@ -3463,9 +3494,9 @@ struct Sa1Probe<'a> {
 }
 
 impl<'a> Sa1Probe<'a> {
-    /// With `mdr` on the bus.
-    fn new(bus: &'a SysBus, mdr: u8) -> Self {
-        let probe = TickProbe { mdr, ..TickProbe::new(bus, None) };
+    /// With `mdr` on the bus, noting `cycles`.
+    fn new(bus: &'a SysBus, mdr: u8, cycles: Option<PollCycles>) -> Self {
+        let probe = TickProbe { mdr, ..TickProbe::new(bus, cycles) };
         Self { probe, reads: Default::default(), n_reads: 0, values: None }
     }
 }

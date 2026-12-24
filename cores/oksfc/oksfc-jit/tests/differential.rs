@@ -2330,8 +2330,10 @@ const SA1_WAITS: [Sa1Wait; 4] = [
 /// numbers that change from round to round, and sets both bytes of the answer at once: at any
 /// moment of the loop's iteration, among them those between two of its reads. With `irq`, it
 /// interrupts the S-CPU between its counts; the handler counts at $0014 and adds up at $0016
-/// where the S-CPU was, which tells the instruction after which it took the interrupt.
-fn sa1_waits_program(wait: &Sa1Wait, irq: bool) -> Cartridge {
+/// where the S-CPU was, which tells the instruction after which it took the interrupt. With
+/// `hdma`, two channels run HDMA from tables in ROM in the picture's lines: one writes $210D
+/// twice in every line, from its table, and one $2132 in every fifth, from an indirect address.
+fn sa1_waits_program(wait: &Sa1Wait, irq: bool, hdma: bool) -> Cartridge {
     let mut cpu = vec![
         0x78, 0x18, 0xFB, // SEI; CLC; XCE
         0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
@@ -2342,6 +2344,18 @@ fn sa1_waits_program(wait: &Sa1Wait, irq: bool) -> Cartridge {
     ];
     if irq {
         cpu.extend([0xA9, 0x80, 0x8D, 0x01, 0x22, 0x58]); // LDA #$80; STA $2201; CLI
+    }
+    if hdma {
+        // The tables at $A000 and $A800, the data of the second at $B000.
+        let registers = [
+            [0x02, 0x10, 0x0D, 0x11, 0x00, 0x12, 0xA0, 0x13, 0x00, 0x14],
+            [0x40, 0x20, 0x32, 0x21, 0x00, 0x22, 0xA8, 0x23, 0x00, 0x24],
+        ];
+        for [value, register] in registers.as_flattened().as_chunks().0 {
+            cpu.extend([0xA9, *value, 0x8D, *register, 0x43]); // LDA #value; STA $43xx
+        }
+        cpu.extend([0x9C, 0x27, 0x43]); // STZ $4327
+        cpu.extend([0xA9, 0x06, 0x8D, 0x0C, 0x42]); // LDA #$06; STA $420C
     }
     if wait.wram {
         for (i, &byte) in wait.code.iter().enumerate() {
@@ -2387,8 +2401,24 @@ fn sa1_waits_program(wait: &Sa1Wait, irq: bool) -> Cartridge {
         0xBD, 0x00, 0xC1, 0x85, 0x01, // LDA $C100,X; STA $01 (and $02)
         0xE2, 0x20, 0x80, 0xCD, // SEP #$20; BRA loop
     ]);
+    // 127 lines and 97 with two bytes each, and five lines at a time with an address.
+    let scroll: Vec<u8> = [127u8, 97]
+        .iter()
+        .flat_map(|&n| std::iter::once(0x80 | n).chain((0..2 * n).map(|i| i.wrapping_mul(37))))
+        .collect();
+    let colors: Vec<u8> = (0..44u8).flat_map(|i| [5, i, 0xB0]).collect();
+    let data: Vec<u8> = (0..44u8).map(|i| (0x20 << (i % 3)) | (i % 32)).collect();
     let mut rom = vec![0u8; 0x20_0000];
-    let parts = [(0, &cpu[..]), (0x1000, wait.code), (0x1800, handler), (0x4000, &sa1), (0x4100, &wait.values)];
+    let parts = [
+        (0, &cpu[..]),
+        (0x1000, wait.code),
+        (0x1800, handler),
+        (0x2000, &scroll),
+        (0x2800, &colors),
+        (0x3000, &data),
+        (0x4000, &sa1),
+        (0x4100, &wait.values),
+    ];
     for (at, bytes) in parts {
         rom[at..at + bytes.len()].copy_from_slice(bytes);
     }
@@ -2406,17 +2436,19 @@ fn sa1_waits_program(wait: &Sa1Wait, irq: bool) -> Cartridge {
 
 /// Where the S-CPU waits for bytes of I-RAM, the JIT goes past the iterations up to the end of
 /// the instruction that finds one changed, or in which the SA-1's IRQ comes, through its periodic
-/// events: the S-CPU sees each byte as of its own read, though the SA-1 sets two between two
-/// reads, and takes the interrupt after the same instruction.
+/// events and the HDMA of the lines: the S-CPU sees each byte as of its own read, though the
+/// SA-1 sets two between two reads, and takes the interrupt after the same instruction.
 #[test]
 fn polling_loops_of_i_ram_end_in_the_instruction_that_sees_the_sa1() {
     if !Jit::supported() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    for (wait, irq) in SA1_WAITS.iter().flat_map(|w| [(w, false), (w, true)]) {
-        let what = format!("{}{}", wait.what, if irq { ", with IRQs" } else { "" });
-        let cart = sa1_waits_program(wait, irq);
+    let with = |w| [(w, false, false), (w, true, false), (w, false, true), (w, true, true)];
+    let mut interpreted = [0; 2];
+    for (wait, irq, hdma) in SA1_WAITS.iter().flat_map(with) {
+        let what = [wait.what, if irq { ", with IRQs" } else { "" }, if hdma { ", through HDMA" } else { "" }].concat();
+        let cart = sa1_waits_program(wait, irq, hdma);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
         let mut jit = Jit::new(LINKED).unwrap();
@@ -2440,6 +2472,13 @@ fn polling_loops_of_i_ram_end_in_the_instruction_that_sees_the_sa1() {
         // Most of the waits' instructions, some 10,000 a frame.
         let s = jit.stats();
         assert!(s.skipped > 5000 * frames, "{what}: {s:?}");
+        // HDMA has it interpret hardly more.
+        let without = &mut interpreted[usize::from(irq)];
+        if hdma {
+            assert!(s.interpreted < *without * 6 / 5, "{what}: {} interpreted, {without} without", s.interpreted);
+        } else {
+            *without = s.interpreted;
+        }
         // Block by block.
         let mut jit = Jit::new(UNLINKED).unwrap();
         for frame in 0..4 {
