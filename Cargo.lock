@@ -1241,6 +1241,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "okmd-emu"
+version = "0.1.0"
+dependencies = [
+ "ok-api",
+ "ok-debug",
+ "ok-run",
+ "okmd-core",
+ "okmd-jit",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "okmd-jit"
 version = "0.1.0"
 dependencies = [
