@@ -13,7 +13,12 @@ page at a time) as they catch up with it, the DSP-n's µPD77C25 running its firm
 catches up with it, the S-DD1 unpacking what DMA reads from ROM, a PPU that draws a line at a
 time, or up to a register write in its middle (BG modes 0-7 with hi-res and interlace, sprites,
 windows, colour math and mosaic), the S-DSP making a sample at a time, or several at once where
-nothing comes between them, and the same kinds of MCP tools. okfc's supported mappers are the
+nothing comes between them, and the same kinds of MCP tools. OK-MD (`okmd`), for the Mega
+Drive/Genesis, has a 68000 interpreter exact to the bus cycle plus an x86-64 JIT with host-mapped
+fastmem for code in ROM and RAM, the Z80, the YM2612 and the PSG run as they catch up with it, a VDP
+that draws a line at a time, or up to a change in its middle, while its FIFO, DMA and reads go slot
+by slot, and the same kinds of MCP tools; it has no EEPROM cartridges, Mega-CD or 32X. okfc's
+supported mappers are the
 arms of `Mapper::new` in `cores/okfc/okfc-core/src/mapper/mod.rs`, whose documentation ends with
 what adding one touches besides its module (hooks that silently default for boards they leave
 out, tests).
@@ -34,7 +39,8 @@ a `Machine`, debugger, memory search or spaces, cheats), `<core>-mcp` (MCP tools
 (its options, its own commands `info`, `trace`, `disasm` and `lockstep`, and its part of the
 window). `okfc-core` holds the cartridge, CPU, PPU, APU, mappers and arena; `oksfc-core` the
 cartridge, 65816, S-CPU bus with DMA, PPU, S-SMP, SA-1, Super FX's GSU, DSP-n's µPD77C25, Cx4,
-SPC7110, S-DD1, S-RTC, OBC1, arena, save states, watched accesses and ROM patches.
+SPC7110, S-DD1, S-RTC, OBC1, arena, save states, watched accesses and ROM patches; `okmd-core` the
+cartridge, 68000, its bus, VDP, Z80, YM2612, PSG, controllers and the same last four.
 
 This file is read at the start of every conversation, whatever its task; the tools' options
 and output are in their `--help` and docstrings.
@@ -93,8 +99,8 @@ emulation starts paused.
 
 - Call them with `scripts/ok_emu_mcp.py`, whose module docstring explains its commands, how it
   reads values and its Python interface, for batches such as a whole memsearch loop.
-- The native tools from `.mcp.json` (`ok-emu` on port 6502, `ok-emu-headless` and
-  `ok-emu-sfc-headless` over stdio) are
+- The native tools from `.mcp.json` (`ok-emu` on port 6502, `ok-emu-headless`,
+  `ok-emu-sfc-headless` and `ok-emu-md-headless` over stdio) are
   usually turned off, as Claude Code connects enabled servers at startup. Use them when
   `mcp__ok-emu*` tools are present (screenshots come back inline), and otherwise the script.
 
@@ -129,5 +135,5 @@ Which instance to use:
   --writes 079F` lists the instructions in PRG-ROM that write it, with the two before each.
 - Battery-backed PRG-RAM or SRAM (in-game saves, e.g. Zelda) goes to a `.sav` file next to
   the ROM about a second after it changes and on quit. Writes to it (NES: $6000-$7FFF on such
-  cartridges; SNES: the `sram` space or its addresses in the cpu space), and loading a state,
-  reach the user's save file.
+  cartridges; SNES and Mega Drive: the `sram` space or its addresses in the cpu space), and
+  loading a state, reach the user's save file.

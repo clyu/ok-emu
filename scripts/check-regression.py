@@ -94,6 +94,8 @@ HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
 CORES = {
     "okfc": ((".nes",), b"OKFCMOVI"),
     "oksfc": ((".sfc", ".smc"), b"OKSFCMOV"),
+    # Without .bin, which the core takes too: that may be a chip's firmware.
+    "okmd": ((".md", ".gen", ".smd"), b"OKMDMOVI"),
 }
 ROM_SUFFIXES = tuple(s for suffixes, _ in CORES.values() for s in suffixes)
 MOVIE_MAGICS = tuple(magic for _, magic in CORES.values())

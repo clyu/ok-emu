@@ -25,6 +25,7 @@ members = [
     "cores/okmd/okmd-jit",
     "cores/okmd/okmd-emu",
     "cores/okmd/okmd-mcp",
+    "cores/okmd/okmd",
 ]
 default-members = ["crates/ok-emu"]
 
@@ -59,6 +60,7 @@ okmd-core = { path = "cores/okmd/okmd-core" }
 okmd-jit = { path = "cores/okmd/okmd-jit" }
 okmd-emu = { path = "cores/okmd/okmd-emu" }
 okmd-mcp = { path = "cores/okmd/okmd-mcp" }
+okmd = { path = "cores/okmd/okmd" }
 
 thiserror = "2"
 anyhow = "1"

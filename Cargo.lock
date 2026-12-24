@@ -1065,6 +1065,7 @@ dependencies = [
  "ok-ui",
  "ok-ui-sdl",
  "okfc",
+ "okmd",
  "oksfc",
  "serde_json",
  "tracing",
@@ -1225,6 +1226,25 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "okmd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ok-api",
+ "ok-debug",
+ "ok-gfx",
+ "ok-mcp",
+ "ok-run",
+ "ok-ui",
+ "okmd-core",
+ "okmd-emu",
+ "okmd-jit",
+ "okmd-mcp",
  "tracing",
 ]
 

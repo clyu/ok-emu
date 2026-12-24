@@ -14,7 +14,7 @@ path = "src/main.rs"
 [features]
 # Keep the cores' counters of the work they do in release builds too (dev builds always keep
 # them); `ok-emu bench` then reports them.
-counters = ["okfc/counters", "oksfc/counters"]
+counters = ["okfc/counters", "oksfc/counters", "okmd/counters"]
 
 [dependencies]
 ok-api.workspace = true
@@ -22,6 +22,7 @@ ok-ui.workspace = true
 ok-ui-sdl.workspace = true
 okfc.workspace = true
 oksfc.workspace = true
+okmd.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tracing.workspace = true

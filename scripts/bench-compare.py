@@ -88,7 +88,7 @@ FRAMES_LINE = re.compile(r"^frames\s*:\s*\d+ in ", re.MULTILINE)
 EVENTS = ("cycles:u", "cycles:k", "instructions:u", "branch-misses:u")
 # The extensions of the cores' ROMs (`extensions` of each core's machine), as check-regression
 # has.
-ROM_SUFFIXES = (".nes", ".sfc", ".smc")
+ROM_SUFFIXES = (".nes", ".sfc", ".smc", ".md", ".gen", ".smd")
 
 
 @dataclass

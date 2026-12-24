@@ -13,6 +13,11 @@
       "type": "stdio",
       "command": "./target/debug/ok-emu",
       "args": ["--core", "oksfc", "run", "--headless", "--mcp", "stdio"]
+    },
+    "ok-emu-md-headless": {
+      "type": "stdio",
+      "command": "./target/debug/ok-emu",
+      "args": ["--core", "okmd", "run", "--headless", "--mcp", "stdio"]
     }
   }
 }
