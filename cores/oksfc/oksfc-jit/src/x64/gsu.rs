@@ -278,17 +278,36 @@ fn recent_slot(packed: u64) -> usize {
 }
 
 /// What the dispatcher has at a key.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, Default)]
 enum Entry {
-    /// A compiled block, at this entry.
-    Compiled(usize),
-    /// A resume entry of a block that holds the instruction there ([`emit_resume_entry`]).
-    Resume(usize),
-    /// The interpreter runs the instruction there.
-    Interpret,
+    /// Nothing yet: at most exits lead there.
+    #[default]
+    None,
     /// Nothing yet: a run started there once, which the interpreter ran. The next has the code
     /// compiled ([`X64GsuJit::is_new`]).
     Seen,
+    /// The interpreter runs the instruction there.
+    Interpret,
+    /// Compiled code, at this address: a block, or a resume entry of a block that holds the
+    /// instruction there ([`emit_resume_entry`]).
+    Compiled(usize),
+}
+
+/// A key's entry and the exits that lead to the key.
+#[derive(Debug, Default)]
+struct Place {
+    entry: Entry,
+    /// The last exit made, as its index in [`X64GsuJit::exits`] plus one, or 0 for none.
+    exits: u32,
+}
+
+/// An exit that jumps to the entry of the key that it leads to, once there is one.
+#[derive(Debug, Clone, Copy)]
+struct Exit {
+    /// The cache offset of its jump's rel32.
+    rel32: u32,
+    /// The exit made before it that leads to the same key, as [`Place::exits`].
+    before: u32,
 }
 
 /// A block compiled: what the resume entries of its points are compiled from.
@@ -319,20 +338,18 @@ pub struct X64GsuJit {
     enter: EnterFn,
     env: Env,
     globals_end: usize,
-    blocks: KeyMap<Entry>,
+    places: KeyMap<Place>,
     /// Compile code the first time it runs, not the second.
     eager: bool,
     /// The address of the instruction before which the interpreter's run of new code stopped, if
     /// not after a jump, until the next run: it goes on there.
     new_at: Option<u16>,
-    /// The entries of keys looked up lately, in front of `blocks`: a packed key plus one (0
+    /// The entries of keys looked up lately, in front of `places`: a packed key plus one (0
     /// for none), and its block's entry or 0 for the interpreter's.
     recent: Box<[(u64, usize); RECENT]>,
-    /// Exits waiting for the blocks they lead to.
-    unlinked: KeyMap<Vec<usize>>,
-    /// Exits linked to blocks and resume entries, by their keys, to link again to a block that
-    /// replaces them.
-    linked: KeyMap<Vec<usize>>,
+    /// The exits that lead to the keys in `places`, but for those that lead to an instruction
+    /// that the interpreter runs.
+    exits: Vec<Exit>,
     /// The blocks compiled.
     sources: Vec<Source>,
     /// For each [`SPAN`] bytes of the address space, the indices in `sources` of the blocks with
@@ -385,12 +402,11 @@ impl X64GsuJit {
             code,
             enter,
             env,
-            blocks: KeyMap::default(),
+            places: KeyMap::default(),
             eager,
             new_at: None,
             recent: Box::new([(0, 0); RECENT]),
-            unlinked: KeyMap::default(),
-            linked: KeyMap::default(),
+            exits: Vec::new(),
             sources: Vec::new(),
             holding: vec![Vec::new(); (1 << 16) / SPAN].into_boxed_slice(),
             paths: Vec::new(),
@@ -415,11 +431,10 @@ impl X64GsuJit {
 
     /// Drop all compiled code.
     pub fn flush(&mut self) {
-        self.blocks.clear();
+        self.places.clear();
         self.new_at = None;
         self.recent.fill((0, 0));
-        self.unlinked.clear();
-        self.linked.clear();
+        self.exits.clear();
         self.sources.clear();
         self.holding.iter_mut().for_each(Vec::clear);
         self.paths.clear();
@@ -430,10 +445,10 @@ impl X64GsuJit {
     /// The entry of the block of `key`, or its resume entry in another, compiled now if it is
     /// new; `None` if the interpreter runs the instruction there.
     fn entry(&mut self, gsu: &Gsu, key: GsuKey, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
-        match self.blocks.get(&key) {
-            Some(&(Entry::Compiled(entry) | Entry::Resume(entry))) => return Some(entry),
+        match self.places.get(&key).map(|place| place.entry) {
+            Some(Entry::Compiled(entry)) => return Some(entry),
             Some(Entry::Interpret) => return None,
-            Some(Entry::Seen) | None => {}
+            Some(Entry::None | Entry::Seen) | None => {}
         }
         match self.point(key) {
             Some((source, index)) if self.code.remaining() >= ROOM => self.resume_entry(key, source, index),
@@ -445,7 +460,7 @@ impl X64GsuJit {
     #[cold]
     #[inline(never)]
     fn resize(&mut self, rom: usize, ram: usize) {
-        if !self.blocks.is_empty() {
+        if !self.places.is_empty() {
             self.flush();
         }
         self.sizes = (rom, ram);
@@ -505,10 +520,13 @@ impl X64GsuJit {
     /// frame would compile as a game's 3D engine starts, hundreds, run once in it: they are
     /// compiled in the frames after, as they run again.
     fn is_new(&mut self, key: GsuKey) -> bool {
-        let goes_on = self.new_at.take() == Some(key.addr);
-        let new = !self.eager && (goes_on || !self.blocks.contains_key(&key));
-        if new && !goes_on {
-            self.blocks.insert(key, Entry::Seen);
+        if self.eager || self.new_at.take() == Some(key.addr) {
+            return !self.eager;
+        }
+        let entry = &mut self.places.entry(key).or_default().entry;
+        let new = matches!(entry, Entry::None);
+        if new {
+            *entry = Entry::Seen;
         }
         new
     }
@@ -530,7 +548,7 @@ impl X64GsuJit {
         if key.mode.rom {
             // Code in ROM is compiled where generated code reads ROM itself.
             if self.masks.is_none() {
-                self.blocks.insert(key, Entry::Interpret);
+                self.places.entry(key).or_default().entry = Entry::Interpret;
                 return None;
             }
             let inside = key.mode.inside;
@@ -540,7 +558,7 @@ impl X64GsuJit {
             decode_block(&mut self.decoded, key, |addr| gsu.code_byte(addr, rom, ram));
         }
         if self.decoded.insns.is_empty() {
-            self.blocks.insert(key, Entry::Interpret);
+            self.places.entry(key).or_default().entry = Entry::Interpret;
             return None;
         }
         if self.code.remaining() < ROOM {
@@ -556,11 +574,8 @@ impl X64GsuJit {
         let entry = self.code.rx_base() + offset;
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
-        self.blocks.insert(key, Entry::Compiled(entry));
+        self.set_entry(key, entry);
         self.link_exits(offset, &emitted.links);
-        for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
-            self.link(rel32, key);
-        }
         let block = self.decoded.clone();
         let last = block.insns[block.insns.len() - 1].addr;
         for list in &mut self.holding[usize::from(key.addr) / SPAN..=usize::from(last) / SPAN] {
@@ -583,10 +598,7 @@ impl X64GsuJit {
         emit_resume_entry(&mut self.emitted, block, base, &self.env, index, resume, to);
         let entry = self.code.rx_base() + self.code.append(&self.emitted.code)?;
         self.stats.code_bytes += self.emitted.code.len() as u64;
-        self.blocks.insert(key, Entry::Resume(entry));
-        for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
-            self.link(rel32, key);
-        }
+        self.set_entry(key, entry);
         Some(entry)
     }
 
@@ -614,30 +626,39 @@ impl X64GsuJit {
         self.code.rx_base() + offset
     }
 
-    /// Have `links`, the exits of code at cache offset `offset`, jump to the blocks they lead to,
-    /// now or once those are compiled.
+    /// Have the exits that lead to `key` jump to `entry`, compiled for it, as those to come do.
+    fn set_entry(&mut self, key: GsuKey, entry: usize) {
+        let place = self.places.entry(key).or_default();
+        place.entry = Entry::Compiled(entry);
+        let mut next = place.exits;
+        while let Some(&Exit { rel32, before }) = next.checked_sub(1).map(|i| &self.exits[i as usize]) {
+            self.link(rel32, entry);
+            next = before;
+        }
+    }
+
+    /// Have `links`, the exits of code at cache offset `offset`, jump to the entries of the keys
+    /// they lead to, now or once there are any ([`X64GsuJit::set_entry`]).
     fn link_exits(&mut self, offset: usize, links: &[Link]) {
         for link in links {
-            let rel32 = offset + link.rel32;
-            match self.blocks.get(&link.target) {
-                Some(Entry::Compiled(_) | Entry::Resume(_)) => self.link(rel32, link.target),
-                Some(Entry::Interpret) => {}
-                Some(Entry::Seen) | None => self.unlinked.entry(link.target).or_default().push(rel32),
+            let place = self.places.entry(link.target).or_default();
+            if matches!(place.entry, Entry::Interpret) {
+                continue;
+            }
+            let rel32 = (offset + link.rel32) as u32;
+            self.exits.push(Exit { rel32, before: place.exits });
+            place.exits = self.exits.len() as u32;
+            if let Entry::Compiled(entry) = place.entry {
+                self.link(rel32, entry);
             }
         }
     }
 
-    /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to the block of
-    /// `target`.
-    fn link(&mut self, rel32: usize, target: GsuKey) {
-        let entry = match self.blocks.get(&target) {
-            Some(&(Entry::Compiled(entry) | Entry::Resume(entry))) => entry,
-            _ => return,
-        };
-        self.linked.entry(target).or_default().push(rel32);
-        let from = self.code.rx_base() + rel32 + 4;
+    /// Make the exit whose jump's rel32 is at cache offset `rel32` jump to `entry`.
+    fn link(&mut self, rel32: u32, entry: usize) {
+        let from = self.code.rx_base() + rel32 as usize + 4;
         let rel = (entry as i64 - from as i64) as i32;
-        self.code.patch(rel32, &rel.to_le_bytes());
+        self.code.patch(rel32 as usize, &rel.to_le_bytes());
         self.stats.links += 1;
     }
 
@@ -651,17 +672,12 @@ impl X64GsuJit {
     /// exits linked to the key then go to the block, whose entry it returns, if there is one.
     fn replace(&mut self, gsu: &Gsu, rom: &[u8], ram: &mut [u8]) -> Option<usize> {
         let key = GsuKey::of(gsu);
-        if !matches!(self.blocks.get(&key), Some(Entry::Compiled(_) | Entry::Resume(_))) {
+        if !matches!(self.places.get(&key), Some(Place { entry: Entry::Compiled(_), .. })) {
             return None;
         }
-        self.blocks.remove(&key);
         let entry = self.block(gsu, key, rom, ram);
         let packed = key.packed();
         self.recent[recent_slot(packed)] = (packed + 1, entry.unwrap_or(0));
-        // Unless compiling it flushed the code that they are in.
-        for rel32 in self.linked.remove(&key).unwrap_or_default() {
-            self.link(rel32, key);
-        }
         entry
     }
 
