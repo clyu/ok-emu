@@ -817,13 +817,16 @@ impl Gsu {
         }
     }
 
-    /// Pay for a byte of code fetched. One fetched ahead at 10 MHz is there at its time,
-    /// unless the instruction before took more than its cycle: then it is fetched again once
-    /// that ends and the first fetch has, a cycle later unless the instruction ended reading
-    /// RAM.
+    /// Pay for the byte of code in the pipeline. One fetched ahead at 10 MHz is there at its
+    /// time, unless the instruction before took more than its cycle: then it is fetched again
+    /// once that ends and the first fetch has, a cycle later unless the instruction ended
+    /// reading RAM.
     #[inline]
-    fn pay(&mut self, f: Fetch) {
-        // Most bytes come from the cache, and cost its cycle only.
+    fn pay(&mut self) {
+        // Most bytes come from the cache, and cost its cycle only. The fields are read where
+        // they are: a copy of them all, which the instruction before has just written one by
+        // one, would wait for those writes to reach the host's cache.
+        let f = &self.fetch;
         if f.ready == 0 && f.loads == 0 && !f.refill {
             if f.cached {
                 self.wait(1);
@@ -831,12 +834,13 @@ impl Gsu {
             self.chained = false;
             return;
         }
-        self.pay_loads(f);
+        self.pay_loads();
     }
 
     /// [`Gsu::pay`] for a byte read from ROM or RAM, or after cache lines were loaded.
     #[inline(never)]
-    fn pay_loads(&mut self, f: Fetch) {
+    fn pay_loads(&mut self) {
+        let f = self.fetch;
         if f.ready != 0 {
             let mut ready = f.ready;
             if self.clock > f.from {
@@ -996,7 +1000,7 @@ impl Gsu {
     fn operand(&mut self, mem: &Mem) -> u8 {
         self.r[15] = self.r[15].wrapping_add(1);
         let v = self.pipe;
-        self.pay(self.fetch);
+        self.pay();
         self.read_code(self.r[15], mem);
         v
     }
@@ -1247,7 +1251,7 @@ impl Gsu {
     /// Run the instruction in the pipeline.
     fn step(&mut self, mem: &mut Mem) {
         let op = self.pipe;
-        self.pay(self.fetch);
+        self.pay();
         self.read_rom_buffer(mem);
         self.read_code(self.r[15], mem);
         self.finish(op, mem);
