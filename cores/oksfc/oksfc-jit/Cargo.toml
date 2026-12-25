@@ -15,5 +15,8 @@ thiserror.workspace = true
 ok-jit-x64.workspace = true
 dynasmrt.workspace = true
 
+[dev-dependencies]
+ok-test.workspace = true
+
 [lints]
 workspace = true

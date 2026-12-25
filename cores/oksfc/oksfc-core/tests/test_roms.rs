@@ -112,9 +112,8 @@ const LEMON: &[(&str, usize)] = &[
 /// A failed test shows FAIL until the end.
 #[test]
 fn peterlemon_cputest() {
-    let mut failed = Vec::new();
-    for &(rom, passes) in LEMON {
-        let Some(mut snes) = console(&format!("peterlemon/{rom}.sfc")) else { return };
+    let failed = ok_test::each(LEMON, |&(rom, passes)| {
+        let mut snes = console(&format!("peterlemon/{rom}.sfc"))?;
         let (mut total, mut shown, mut text) = (0, 0, String::new());
         let mut vram_addr = snes.bus.ppu.vram_addr;
         while snes.bus.frame < 3000 {
@@ -132,11 +131,13 @@ fn peterlemon_cputest() {
                 break;
             }
         }
-        if text.contains("FAIL") || total != passes {
+        let fails = text.contains("FAIL") || total != passes;
+        if fails {
             eprintln!("{rom}: {total} PASS of {passes}:\n{text}");
-            failed.push(rom);
         }
-    }
+        fails.then_some(rom)
+    });
+    let failed: Vec<&str> = failed.into_iter().flatten().collect();
     assert!(failed.is_empty(), "{} fail: {}", failed.len(), failed.join(", "));
 }
 

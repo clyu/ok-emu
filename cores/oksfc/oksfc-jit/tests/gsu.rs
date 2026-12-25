@@ -436,7 +436,8 @@ fn memories(rng: &mut Rng) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn random_bytes_run_alike_compiled() {
-    for seed in 1..=1000u64 {
+    let seeds: Vec<u64> = (1..=1000).collect();
+    ok_test::each(&seeds, |&seed| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let (rom, ram) = memories(&mut rng);
         let version = if seed % 3 == 0 { MC1 } else { GSU2 };
@@ -444,7 +445,7 @@ fn random_bytes_run_alike_compiled() {
         let start = rng.below(0x1F0) as u16;
         let s = setup(&mut rng, version, start, pbr);
         compare(&format!("random bytes, seed {seed}"), &mut rng, &s, &rom, ram, 400);
-    }
+    });
 }
 
 /// A loop whose jump goes back to the instruction after one that wrote R14, as Doom's loops of
@@ -825,7 +826,8 @@ fn a_block_of_the_cache_that_the_window_no_longer_holds_the_end_of_is_compiled_a
 
 #[test]
 fn programs_run_alike_compiled() {
-    for seed in 1..=1000u64 {
+    let seeds: Vec<u64> = (1..=1000).collect();
+    ok_test::each(&seeds, |&seed| {
         let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         // In the cache from its start, or in ROM out of the cache's window (at $0000-$01FF
         // until a CACHE moves it) from a byte that may be in the middle of a line.
@@ -850,5 +852,5 @@ fn programs_run_alike_compiled() {
         };
         let s = setup(&mut rng, version, base, pbr);
         compare(&format!("program, seed {seed}"), &mut rng, &s, &rom, ram, 600);
-    }
+    });
 }

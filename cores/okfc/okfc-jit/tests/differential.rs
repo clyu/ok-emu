@@ -162,11 +162,13 @@ fn test_roms_match_interpreter() {
         eprintln!("skipping: run scripts/fetch-test-roms.sh to enable");
         return;
     }
-    let mut total = okfc_jit::JitStats::default();
-    for path in &roms {
+    let stats = ok_test::each(&roms, |path| {
         let cart = Cartridge::load(path).unwrap();
         let name = path.strip_prefix(Path::new(ROOT)).unwrap_or(path).display().to_string();
-        let s = lockstep(&cart, 300, |_| 0, &name);
+        lockstep(&cart, 300, |_| 0, &name)
+    });
+    let mut total = okfc_jit::JitStats::default();
+    for s in stats {
         total.compiled_insns += s.compiled_insns;
         total.interpreted += s.interpreted;
         total.fastmem_faults += s.fastmem_faults;

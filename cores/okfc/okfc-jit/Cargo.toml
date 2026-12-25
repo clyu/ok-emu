@@ -20,6 +20,7 @@ dynasmrt.workspace = true
 iced-x86.workspace = true
 
 [dev-dependencies]
+ok-test.workspace = true
 proptest.workspace = true
 
 [lints]

@@ -1126,6 +1126,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok-test"
+version = "0.1.0"
+
+[[package]]
 name = "ok-ui"
 version = "0.1.0"
 dependencies = [
@@ -1174,6 +1178,7 @@ dependencies = [
 name = "okfc-core"
 version = "0.1.0"
 dependencies = [
+ "ok-test",
  "ok-vmem",
  "postcard",
  "serde",
@@ -1206,6 +1211,7 @@ dependencies = [
  "dynasmrt",
  "iced-x86",
  "ok-jit-x64",
+ "ok-test",
  "okfc-core",
  "proptest",
  "thiserror",
@@ -1326,6 +1332,7 @@ dependencies = [
 name = "oksfc-core"
 version = "0.1.0"
 dependencies = [
+ "ok-test",
  "ok-vmem",
  "postcard",
  "serde",
@@ -1356,6 +1363,7 @@ version = "0.1.0"
 dependencies = [
  "dynasmrt",
  "ok-jit-x64",
+ "ok-test",
  "oksfc-core",
  "thiserror",
 ]

@@ -451,8 +451,8 @@ fn random_programs_run_alike_on_both_engines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let (mut compiled, mut modified) = (0, 0);
-    for (seed, ram) in (1..=100u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+    let programs: Vec<(u64, bool)> = (1..=100).flat_map(|seed| [(seed, false), (seed, true)]).collect();
+    let stats = ok_test::each(&programs, |&(seed, ram)| {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
@@ -468,9 +468,10 @@ fn random_programs_run_alike_on_both_engines() {
                 );
             }
         }
-        compiled += jit.stats().dispatches;
-        modified += jit.stats().self_modified;
-    }
+        jit.stats()
+    });
+    let compiled: u64 = stats.iter().map(|s| s.dispatches).sum();
+    let modified: u64 = stats.iter().map(|s| s.self_modified).sum();
     assert!(compiled > 1000, "compiled code ran {compiled} times");
     assert!(modified > 100, "{modified} blocks in RAM changed");
 }
@@ -483,7 +484,8 @@ fn random_programs_run_alike_block_by_block() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    for (seed, ram) in (1..=20u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+    let programs: Vec<(u64, bool)> = (1..=20).flat_map(|seed| [(seed, false), (seed, true)]).collect();
+    ok_test::each(&programs, |&(seed, ram)| {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
         let mut jitted = Snes::new(&cart, None).unwrap();
@@ -495,7 +497,7 @@ fn random_programs_run_alike_block_by_block() {
         }
         assert!(interp.save_state() == jitted.save_state(), "seed {seed}: the consoles differ after their frames");
         assert_eq!(jit.stats().links, 0);
-    }
+    });
 }
 
 /// Code for a setup of [`program_after`] that has the four channels do HDMA in most lines, with
@@ -564,8 +566,8 @@ fn random_programs_run_alike_with_hdma_in_their_lines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let setups = (1..=40u64).flat_map(|seed| [false, true].map(|ram| (seed, ram)));
-    for (seed, ram) in setups {
+    let setups: Vec<(u64, bool)> = (1..=40).flat_map(|seed| [false, true].map(|ram| (seed, ram))).collect();
+    ok_test::each(&setups, |&(seed, ram)| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let fast = seed % 2 == 0;
         let (setup, data) = hdma_setup(&mut rng, fast);
@@ -586,7 +588,7 @@ fn random_programs_run_alike_with_hdma_in_their_lines() {
             }
         }
         assert!(interp.save_state() == jitted.save_state(), "{at}: the consoles differ after their frames");
-    }
+    });
 }
 
 /// PHP, `v` into the register at `addr`, PLP: whatever the widths, which stay.
@@ -1123,8 +1125,8 @@ fn random_programs_that_reach_the_registers_run_alike() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let (mut nmis, mut irqs) = (0, 0);
-    for seed in 1..=40u64 {
+    let seeds: Vec<u64> = (1..=40).collect();
+    let interrupts = ok_test::each(&seeds, |&seed| {
         let cart = registers_program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let new = || Snes::new(&cart, None).unwrap();
         let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(LINKED).unwrap());
@@ -1134,7 +1136,7 @@ fn random_programs_that_reach_the_registers_run_alike() {
             assert!(interp.save_state() == jitted.save_state(), "seed {seed}, frame {frame}: the consoles differ");
         }
         let count = |a| u64::from(jitted.bus.peek(a).wrapping_sub(oksfc_core::arena::WRAM_POWER_ON));
-        (nmis, irqs) = (nmis + count(0x7E_1FE0), irqs + count(0x7E_1FE1));
+        let interrupts = (count(0x7E_1FE0), count(0x7E_1FE1));
         // Block by block.
         let (mut interp, mut jitted, mut jit) = (new(), new(), Jit::new(UNLINKED).unwrap());
         for frame in 0..2 {
@@ -1153,7 +1155,9 @@ fn random_programs_that_reach_the_registers_run_alike() {
         jit.run_frame(&mut jitted);
         let hit = |snes: &Snes| snes.bus.watch.as_ref().and_then(|w| w.hit);
         assert!(hit(&interp).is_some() && hit(&interp) == hit(&jitted), "seed {seed}: the watch's hits");
-    }
+        interrupts
+    });
+    let (nmis, irqs) = interrupts.iter().fold((0, 0), |(n, i), (nmis, irqs)| (n + nmis, i + irqs));
     assert!(nmis > 40 && irqs > 200, "{nmis} NMIs and {irqs} IRQs");
 }
 
@@ -1476,7 +1480,8 @@ fn programs_that_multiply_and_divide_run_alike_on_both_engines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    for seed in 1..=48u64 {
+    let seeds: Vec<u64> = (1..=48).collect();
+    ok_test::each(&seeds, |&seed| {
         let (odd_d, fast) = (seed % 2 == 0, seed % 3 == 0);
         let cart = alu_program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), odd_d, fast);
         let mut interp = Snes::new(&cart, None).unwrap();
@@ -1499,7 +1504,7 @@ fn programs_that_multiply_and_divide_run_alike_on_both_engines() {
                 panic!("seed {seed} (D odd: {odd_d}, fast: {fast}), frame {frame}: {detail}");
             }
         }
-    }
+    });
 }
 
 /// Code at $8000 of a LoROM image, with labels.

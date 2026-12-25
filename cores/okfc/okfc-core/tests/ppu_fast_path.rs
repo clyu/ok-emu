@@ -63,10 +63,10 @@ fn test_roms() {
         return;
     }
     roms.sort();
-    for p in &roms {
+    ok_test::each(&roms, |p| {
         let cart = Cartridge::load(p).unwrap();
         compare(&cart, 200, |_| 0, &p.display().to_string());
-    }
+    });
 }
 
 /// xorshift64* generator, so that the cases are the same in every run.
@@ -156,20 +156,31 @@ impl Board {
     }
 }
 
-/// Catch-ups that end anywhere in a line, with PPU and board register writes between them
-/// (scroll and address writes, rendering and sprite size switched, VRAM and OAM written while
-/// rendering, bank switches): the batched PPU must end every one in the state the dot-by-dot
-/// PPU does.
-#[test]
-fn catch_ups_ending_anywhere_match_dot_by_dot() {
-    let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
-    for case in 0..72 {
-        let board = [Board::Nrom, Board::Mmc3, Board::Namco163, Board::Axrom, Board::Mmc5, Board::Vrc6][case % 6];
-        let cart = board.cart(&mut rng);
-        let mut fast = Nes::new(&cart).unwrap();
-        let mut slow = Nes::new(&cart).unwrap();
-        slow.bus.ppu.fast_path = false;
-        let div = fast.bus.timing.ppu_divider;
+/// A case of [`catch_ups_ending_anywhere_match_dot_by_dot`], drawn before any of them runs, as
+/// they all come from one generator.
+struct Case {
+    number: usize,
+    board: Board,
+    cart: Cartridge,
+    /// VRAM and palette addresses and what they hold.
+    setup: Vec<(u16, u8)>,
+    oam: Vec<u8>,
+    exram: Vec<u8>,
+    steps: Vec<Step>,
+}
+
+struct Step {
+    /// How far the catch-up goes.
+    dots: u64,
+    /// The register ($2000 + n) and board register written after it.
+    ppu_write: Option<(u16, u8)>,
+    board_write: Option<(u16, u8)>,
+}
+
+impl Case {
+    fn new(number: usize, rng: &mut Rng) -> Self {
+        let board = [Board::Nrom, Board::Mmc3, Board::Namco163, Board::Axrom, Board::Mmc5, Board::Vrc6][number % 6];
+        let cart = board.cart(rng);
         let mut setup = Vec::new();
         for addr in (0x0000..0x2000).step_by(3) {
             setup.push((addr, rng.byte()));
@@ -180,11 +191,51 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
         for addr in 0x3F00..0x3F20 {
             setup.push((addr, rng.byte()));
         }
-        let oam: Vec<u8> = (0..256).map(|_| rng.byte()).collect();
-        let exram: Vec<u8> = (0..0x400).map(|_| rng.byte()).collect();
+        let oam = (0..256).map(|_| rng.byte()).collect();
+        let exram = (0..0x400).map(|_| rng.byte()).collect();
+        let steps = (0..600).map(|_| Step::new(board, rng)).collect();
+        Self { number, board, cart, setup, oam, exram, steps }
+    }
+}
+
+impl Step {
+    fn new(board: Board, rng: &mut Rng) -> Self {
+        let dots = match rng.below(4) {
+            0 => rng.below(8),
+            1 => rng.below(64),
+            2 => rng.below(400),
+            _ => rng.below(3000),
+        } + 1;
+        let ppu_write = match rng.below(10) {
+            0..=2 => None,
+            3 => Some((0, rng.byte() & 0x3F)),
+            4 => Some((1, if rng.below(4) == 0 { rng.byte() } else { 0x18 | (rng.byte() & 0xE6) })),
+            5 | 6 => Some((5, rng.byte())),
+            7 => Some((6, rng.byte())),
+            8 => Some((7, rng.byte())),
+            _ => Some(([3, 4][rng.below(2) as usize], rng.byte())),
+        };
+        let board_write = if rng.below(4) == 0 { board.register_write(rng) } else { None };
+        Self { dots, ppu_write, board_write }
+    }
+}
+
+/// Catch-ups that end anywhere in a line, with PPU and board register writes between them
+/// (scroll and address writes, rendering and sprite size switched, VRAM and OAM written while
+/// rendering, bank switches): the batched PPU must end every one in the state the dot-by-dot
+/// PPU does.
+#[test]
+fn catch_ups_ending_anywhere_match_dot_by_dot() {
+    let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
+    let cases: Vec<Case> = (0..72).map(|number| Case::new(number, &mut rng)).collect();
+    ok_test::each(&cases, |Case { number: case, board, cart, setup, oam, exram, steps }| {
+        let mut fast = Nes::new(cart).unwrap();
+        let mut slow = Nes::new(cart).unwrap();
+        slow.bus.ppu.fast_path = false;
+        let div = fast.bus.timing.ppu_divider;
         for nes in [&mut fast, &mut slow] {
             let b = &mut nes.bus;
-            for &(addr, v) in &setup {
+            for &(addr, v) in setup {
                 b.ppu.poke_vram(&mut b.mapper, addr, v);
             }
             for (i, &v) in oam.iter().enumerate() {
@@ -207,23 +258,7 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
                 }
             }
         }
-        for step in 0..600 {
-            let dots = match rng.below(4) {
-                0 => rng.below(8),
-                1 => rng.below(64),
-                2 => rng.below(400),
-                _ => rng.below(3000),
-            } + 1;
-            let ppu_write = match rng.below(10) {
-                0..=2 => None,
-                3 => Some((0, rng.byte() & 0x3F)),
-                4 => Some((1, if rng.below(4) == 0 { rng.byte() } else { 0x18 | (rng.byte() & 0xE6) })),
-                5 | 6 => Some((5, rng.byte())),
-                7 => Some((6, rng.byte())),
-                8 => Some((7, rng.byte())),
-                _ => Some(([3, 4][rng.below(2) as usize], rng.byte())),
-            };
-            let board_write = if rng.below(4) == 0 { board.register_write(&mut rng) } else { None };
+        for (step, &Step { dots, ppu_write, board_write }) in steps.iter().enumerate() {
             for nes in [&mut fast, &mut slow] {
                 let b = &mut nes.bus;
                 let t = b.ppu.master + dots * div;
@@ -247,7 +282,7 @@ fn catch_ups_ending_anywhere_match_dot_by_dot() {
             );
         }
         assert!(fast.frame_buffer() == slow.frame_buffer(), "{board:?} case {case}: pixels differ");
-    }
+    });
 }
 
 /// A $2002 read keeps its forecast for the reads after it, but a CHR bank switch in between
