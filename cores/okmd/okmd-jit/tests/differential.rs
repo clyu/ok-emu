@@ -501,7 +501,7 @@ fn a_jump_into_a_block_brings_its_own_flags() {
 /// that the program waits for.
 ///
 /// The program: move.w #$8174,($C00004).l; move.w #$2000,sr; then forever clr.b ($1000).w; the
-/// loop `wait`; addq.w #1,d7; bra.s to the clr. The routine: addq.b #1,($1000).w; rte.
+/// loop `wait`; addq.w #1,d7; bra.w to the clr. The routine: addq.b #1,($1000).w; rte.
 fn waiting(wait: &[u16], sub: &[u8]) -> MegaDrive {
     let mut words = vec![0x33FC, 0x8174, 0x00C0, 0x0004, 0x46FC, 0x2000];
     let again = words.len();
@@ -509,7 +509,7 @@ fn waiting(wait: &[u16], sub: &[u8]) -> MegaDrive {
     words.extend(wait);
     words.push(0x5247);
     let back = 2 * (again as i16 - words.len() as i16 - 1);
-    words.push(0x6000 | u16::from(back as u8));
+    words.extend([0x6000, back as u16]);
     let mut console = program(&words);
     let rom = console.bus.arena.region_mut(Memory::Rom);
     put(rom, 0x78, &[0, RESTART as u16]);
@@ -570,6 +570,26 @@ fn polling_loops_are_skipped_up_to_the_interrupt() {
             assert!(stats.skipped > 8 * 5000, "{stats:?}");
             assert!(stats.dispatches + stats.interpreted < stats.skipped / 20, "{stats:?}");
         }
+    }
+}
+
+#[test]
+fn what_runs_once_a_frame_is_compiled_over_several() {
+    if !Jit::supported() {
+        return;
+    }
+    // A hundred blocks after the wait for the interrupt: bra.s past the next six words.
+    let wait = [&WAIT[..], &[0x600C, 0, 0, 0, 0, 0, 0].repeat(100)].concat();
+    let (waited, stats) = runs_alike(|| waiting(&wait, &[]), 24);
+    assert!((22..=24).contains(&waited), "{waited} waits in 24 frames");
+    assert!(stats.blocks_compiled > 100, "{stats:?}");
+    let mut console = waiting(&wait, &[]);
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for frame in 0..24 {
+        let before = jit.stats();
+        jit.run_frame(&mut console);
+        let blocks = (jit.stats() - before).blocks_compiled;
+        assert!(blocks <= 20, "{blocks} blocks compiled in frame {frame}");
     }
 }
 

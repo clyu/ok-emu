@@ -487,6 +487,9 @@ impl X64Jit {
         }
         emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env);
         self.stats.blocks_compiled += 1;
+        if let Some(seen) = &mut self.seen {
+            seen.compiled();
+        }
         for i in &self.emitted.inner {
             self.within.insert(i.pc, pc);
         }
@@ -612,6 +615,9 @@ impl X64Jit {
         mut after: impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
         let frame = console.bus.vdp.frames;
+        if let Some(seen) = &mut self.seen {
+            seen.frame();
+        }
         // The instruction is the interpreter's whatever is compiled there, and its successor is
         // where a jump of compiled code may go again.
         let (mut interpret, mut jumped) = (false, false);
