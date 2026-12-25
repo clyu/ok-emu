@@ -69,9 +69,12 @@ between the base (REV and the patches) and the working tree, untracked ones incl
 the core whose directory under cores/ holds them; a change to a workspace file (Cargo.toml,
 Cargo.lock, .cargo/ and the like) or under crates/ reaches every core, as do changes that
 reach none (scripts, documents). A line before the summary names the cores compared and
-counts the ROMs and movies left out. The cores do not depend on each other, so the hashes
-and the speed of another core's ROMs cannot change, and comparing them only takes time:
-after a change to oksfc's GSU, 79 of the 95 ROMs were the NES's.
+counts the ROMs and movies left out. It and the last line name the cores that the changes
+reach but that have no ROM in DIR, which are not checked: another run does that, with a
+directory of their ROMs (the Mega Drive's test programs are in
+cores/okmd/tests/roms/external/programs) and with the builds of this one. The cores do not
+depend on each other, so the hashes and the speed of another core's ROMs cannot change, and
+comparing them only takes time: after a change to oksfc's GSU, 79 of the 95 ROMs were the NES's.
 """
 
 from __future__ import annotations
@@ -501,7 +504,9 @@ def compare_speed(
     return p.returncode == 1 or int(marked[1]) > 0, int(busy[1]) if busy else 0
 
 
-def verdict(e: Emulation, benched: bool, speed_regressed: bool, busy: int, status: int) -> str:
+def verdict(
+    e: Emulation, benched: bool, speed_regressed: bool, busy: int, unchecked: list[str], status: int
+) -> str:
     """The last line of the output: the findings and the exit status, which a reader that
     keeps only the end of the output (or pipes it) would otherwise lose."""
     if e.regressed():
@@ -520,6 +525,8 @@ def verdict(e: Emulation, benched: bool, speed_regressed: bool, busy: int, statu
     if busy:
         roms = f"{busy} ROMs" if busy > 1 else "1 ROM"
         speed += f", but {roms} measured while other programs kept the machine busy"
+    if unchecked:
+        speed += f"; NOT CHECKED, without a ROM in --rom-path: {', '.join(unchecked)}"
     return f"check-regression: {found}; {speed}; exit status {status}"
 
 
@@ -587,11 +594,14 @@ def main() -> int:
         magics = tuple(CORES[core][1] for core in cores)
         kept = [r for r in roms if r.suffix.lower() in suffixes]
         kept_movies = [m for m in movies if movie_magic(m) in magics]
-        scope = f"ROMs and movies of {', '.join(cores)}: {why}"
+        unchecked = [c for c in cores if not any(r.suffix.lower() in CORES[c][0] for r in kept)]
+        scope = f"ROMs and movies of {', '.join(c for c in cores if c not in unchecked)}: {why}"
         left = [f"{n} {what}" for n, what in ((len(roms) - len(kept), "ROMs"),
                                               (len(movies) - len(kept_movies), "movies")) if n]
         if left:
             scope += f"; {' and '.join(left)} of other cores left out"
+        if unchecked:
+            scope += f"; NOT CHECKED, without a ROM in {args.rom_path}: {', '.join(unchecked)}"
         if not kept:
             raise Failure(f"no ROM of {', '.join(cores)} in {args.rom_path}")
         roms, movies = kept, kept_movies
@@ -614,7 +624,7 @@ def main() -> int:
         return 2
     status = 1 if emulation.regressed() or speed_regressed else 0
     print()
-    print(verdict(emulation, not args.no_bench, speed_regressed, busy, status))
+    print(verdict(emulation, not args.no_bench, speed_regressed, busy, unchecked, status))
     return status
 
 
