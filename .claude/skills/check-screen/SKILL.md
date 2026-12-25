@@ -11,6 +11,8 @@ The docstring of `scripts/ok_emu_mcp.py` tells how to explore a game from saved 
 - Look at the title, the start of play and the scenes that the change reaches, while the screen
   scrolls and when it changes (a new area, a cut scene, a menu): that is when games switch
   graphics banks and mirroring. 2000 to 5000 frames of play usually do.
+- `batch`'s step `sheet` shows a stretch of the game, or a whole movie, in one or a few pictures,
+  and the command `sheet` puts those of two builds side by side; the docstring explains both.
 - Games ignore input while a screen fades or loads, and often a button still held from the
   previous screen: press when a screenshot shows the screen waiting, for about 5 frames, with 30
   between taps. Holding Start for long pauses many games.

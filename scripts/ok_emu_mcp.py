@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Command-line MCP client for ok-emu's Streamable HTTP server (standard library only).
+"""Command-line MCP client for ok-emu's Streamable HTTP server (standard library only, but for
+sheets of pictures, which take Pillow).
 
 It connects only for the duration of a call, so an emulator can be driven without
 registering it as an MCP server in the MCP client (which would connect at startup).
@@ -11,6 +12,7 @@ Command line (the options may also follow the command):
                   [--ok-emu PATH]
     ok_emu_mcp.py [--port N] stop
     ok_emu_mcp.py batch ROM STEP... [--core NAME] [--play MOVIE] [--engine E] [--ok-emu PATH]
+    ok_emu_mcp.py sheet PICTURE... --to PATH [--cols N] [--crop X,Y,W,H] [--scale N]
 
 `start` runs a headless ok-emu of your own (port 6503 by default, as 6502 is normally the
 user's window) and `stop` ends it. While one runs, a call without a port is refused rather
@@ -42,6 +44,21 @@ hard=true` is `--press power@F`, after which the tools count frames from 0 again
 `frames` count down at every `step_frame`, also at one that a breakpoint stops within the frame:
 with breakpoints, hold without `frames` and release at a frame number.
 
+A sheet, many small pictures side by side in one, shows at a glance how a scene scrolls, where a
+picture breaks or how two builds differ. In `batch`, the step `sheet` makes one of the game's
+frames: it runs `every` frames and takes a screenshot, `count` times, and writes the frame's
+number above each. The end of the movie or a breakpoint ends it early, with the picture there:
+
+    ok_emu_mcp.py batch game.sfc --play a.okmv 'sheet every=300 count=100 to=play.png'
+
+The command `sheet` puts pictures that exist side by side, under their names, each cut to `--crop`
+and enlarged `--scale` times first: those of two builds, of several ROMs, or without some layers.
+
+    ok_emu_mcp.py sheet {old,new}-{100,200,300}.png --cols 3 --to pairs.png
+
+Pictures that do not fit in one sheet of 2000x2000, above which Claude Code shrinks what it
+reads, go on in the next: `play-0.png`, `play-1.png`...
+
 Values are read by the type of their parameter (see `parse_args`): addresses and register
 values are hex (`address=6000` is $6000; the shell expands a `$` outside single quotes, so
 `address=$6000` arrives as `address=000`, which is $0000), lists take names joined by `+` or
@@ -60,7 +77,7 @@ From Python:
 
 `Client.call` writes the images of a result to files under target/ok-emu-mcp/ and returns
 their paths in place of the base64 data; `save_images`, a method and a function of the
-module, renames them after a chosen stem.
+module, renames them after a chosen stem. `write_sheets` makes sheets.
 """
 
 from __future__ import annotations
@@ -93,6 +110,7 @@ IMAGE_DIR = REPO / "target" / "ok-emu-mcp"
 RUN_DIR = IMAGE_DIR
 OWN_PORT = 6503
 OK_EMU = REPO / "target" / "debug" / "ok-emu"
+SHEET_SIDE = 2000  # the longest side of a picture that Claude Code's Read does not shrink
 
 
 class McpError(Exception):
@@ -710,16 +728,103 @@ def describe(tool: dict) -> str:
     return f"{tool['name']}({', '.join(params)})\n    {summary}"
 
 
+def _numbered(path: Path, count: int) -> list[Path]:
+    """The paths of `count` files that go to `path`: `path-0`, `path-1`... if several."""
+    return [path] if count == 1 else [path.with_stem(f"{path.stem}-{i}") for i in range(count)]
+
+
 def _move_images(content: list[dict], path: Path) -> None:
     """Move the images of a result to `path` (`path-0`, `path-1`... if it has several)."""
     images = [b for b in content if b.get("type") == "image"]
     if not images:
         raise ToolError(f"to={path}: the result has no image")
     path.parent.mkdir(parents=True, exist_ok=True)
-    for i, block in enumerate(images):
-        target = path if len(images) == 1 else path.with_stem(f"{path.stem}-{i}")
+    for block, target in zip(images, _numbered(path, len(images))):
         shutil.move(block["path"], target)
         block["path"] = str(target)
+
+
+def write_sheets(
+    pictures: list[tuple[str, Path]],
+    path: Path,
+    cols: int | None = None,
+    crop: tuple[int, int, int, int] | None = None,
+    scale: int = 1,
+) -> list[Path]:
+    """Put `pictures`, each a label and a file, side by side in `path`; returns the files.
+
+    There are several, `path-0`, `path-1`..., if the pictures do not fit in a square of
+    SHEET_SIDE. `crop` is the left, top, width and height of the part to show of each.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        raise ToolError("a sheet takes Pillow, which is not installed (python3-pil)") from None
+    images = []
+    for _, file in pictures:
+        with Image.open(file) as image:
+            image = image.convert("RGB")
+        if crop:
+            x, y, width, height = crop
+            image = image.crop((x, y, x + width, y + height))
+        size = (image.width * scale, image.height * scale)
+        images.append(image.resize(size, Image.Resampling.NEAREST))
+    gap, title = 4, 18
+    width = max(i.width for i in images) + gap
+    height = max(i.height for i in images) + title
+    fit_cols, fit_rows = max(SHEET_SIDE // width, 1), max(SHEET_SIDE // height, 1)
+    if cols is None:  # as many as rows, or more where those do not fit
+        fewer = range(1, fit_cols)
+        cols = next((c for c in fewer if c * min(c, fit_rows) >= len(images)), fit_cols)
+    cells = [(label, image) for (label, _), image in zip(pictures, images)]
+    sheets = [cells[i : i + cols * fit_rows] for i in range(0, len(cells), cols * fit_rows)]
+    paths = _numbered(Path(path), len(sheets))
+    for cells, target in zip(sheets, paths):
+        rows = -(-len(cells) // cols)
+        # No picture's black or white, so that the edges of each show.
+        sheet = Image.new("RGB", (min(cols, len(cells)) * width, rows * height), (60, 0, 60))
+        draw = ImageDraw.Draw(sheet)
+        for i, (label, image) in enumerate(cells):
+            x, y = i % cols * width, i // cols * height
+            while draw.textlength(label, font_size=14) > width - gap:
+                label = label[1:]
+            draw.text((x + 1, y), label, fill=(255, 255, 0), font_size=14)
+            sheet.paste(image, (x, y + title))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        sheet.save(target)
+    return paths
+
+
+def _file_labels(files: list[Path]) -> list[tuple[str, Path]]:
+    """Each file with its name, from where the files' paths part."""
+    common = os.path.commonpath([f.absolute().parent for f in files])
+    return [(str(f.absolute().relative_to(common).with_suffix("")), f) for f in files]
+
+
+def _sheet_of_frames(client: Client, args: dict, path: Path | None) -> list[dict]:
+    """The step `sheet` of `batch`: its result, as a tool's."""
+    counts = [args.get("every"), args.get("count")]
+    if len(args) != 2 or not all(type(n) is int and n > 0 for n in counts):
+        raise ToolError("sheet takes every=FRAMES count=PICTURES [to=PATH]")
+    every, count = counts
+    pictures, end = [], ""
+    try:
+        while len(pictures) < count and not end:
+            ran = json.loads(client.text("step_frame", count=every))
+            if ran["outcome"]["stop"] != "frame":
+                end = f", ended by {json.dumps(ran['outcome'])}"
+            shot = client.call("screenshot")
+            image = next(b for b in shot if b.get("type") == "image")
+            pictures.append((str(ran["frame"]), Path(image["path"])))
+        if path is None:
+            path = _image_paths([{}], "sheet", client.image_dir)[0]
+        sheets = write_sheets(pictures, path)
+    finally:
+        for _, file in pictures:
+            file.unlink()
+    frames = f"from frame {pictures[0][0]} to {pictures[-1][0]}"
+    text = {"type": "text", "text": f"pictures: {len(pictures)}, {frames}{end}"}
+    return [text] + [{"type": "image", "path": str(p)} for p in sheets]
 
 
 def run_batch(steps: list[str], **instance) -> int:
@@ -730,11 +835,15 @@ def run_batch(steps: list[str], **instance) -> int:
         with StdioClient(**instance) as client:
             for step in steps:
                 tool, *items = shlex.split(step)
-                to = [i.removeprefix("to=") for i in items if i.startswith("to=")]
+                to = [Path(i.removeprefix("to=")) for i in items if i.startswith("to=")]
                 items = [i for i in items if not i.startswith("to=")]
-                content = client.call(tool, parse_args(items, client.tool(tool).get("inputSchema")))
-                if to:
-                    _move_images(content, Path(to[-1]))
+                if tool == "sheet":
+                    content = _sheet_of_frames(client, parse_args(items), to[-1] if to else None)
+                else:
+                    schema = client.tool(tool).get("inputSchema")
+                    content = client.call(tool, parse_args(items, schema))
+                    if to:
+                        _move_images(content, to[-1])
                 print(f"> {step}")
                 text = _joined_text(content).rstrip("\n")
                 if text:
@@ -749,6 +858,18 @@ def run_batch(steps: list[str], **instance) -> int:
         status, why = 1, f", stopped at `{step}`: {e}"
     print(f"batch: {done} of {len(steps)} steps done{why}; exit status {status}")
     return status
+
+
+def _positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise ValueError
+    return n
+
+
+def _rectangle(text: str) -> tuple[int, int, int, int]:
+    x, y, w, h = map(int, text.split(","))
+    return x, y, _positive(str(w)), _positive(str(h))
 
 
 def main() -> int:
@@ -797,7 +918,12 @@ def main() -> int:
         "batch", parents=[common], help="run tool calls on an ok-emu of their own, over stdio"
     )
     b.add_argument("rom", help="ROM to load")
-    b.add_argument("steps", nargs="+", metavar="STEP", help="'tool key=value ... [to=PATH]'")
+    b.add_argument(
+        "steps",
+        nargs="+",
+        metavar="STEP",
+        help="'tool key=value ... [to=PATH]', or 'sheet every=FRAMES count=PICTURES [to=PATH]'",
+    )
     for p in (s, b):
         p.add_argument("--play", metavar="MOVIE", help="input movie to play from its start state")
         p.add_argument("--engine", help="the core's --engine option")
@@ -805,7 +931,25 @@ def main() -> int:
         p.add_argument(
             "--core", help="core whose tools to serve (default: the one that takes the ROM)"
         )
+    h = sub.add_parser("sheet", help="put pictures side by side in one, under their names")
+    h.add_argument("pictures", nargs="+", type=Path, metavar="PICTURE")
+    h.add_argument("--to", type=Path, required=True, metavar="PATH", help="the sheet to write")
+    h.add_argument("--cols", type=_positive, metavar="N", help="columns (default: as many as rows)")
+    h.add_argument(
+        "--crop", type=_rectangle, metavar="X,Y,W,H", help="the part to show of each picture"
+    )
+    h.add_argument("--scale", type=_positive, default=1, metavar="N", help="enlarge N times")
     opts = vars(ap.parse_args())
+
+    if opts["cmd"] == "sheet":
+        try:
+            pictures = _file_labels(opts["pictures"])
+            sheets = write_sheets(pictures, opts["to"], opts["cols"], opts["crop"], opts["scale"])
+        except (ToolError, ValueError, OSError) as e:  # not a picture, or --to without .png
+            print(f"sheet: {e}", file=sys.stderr)
+            return 1
+        print("\n".join(f"image: {p}" for p in sheets))
+        return 0
 
     try:
         if opts["cmd"] == "batch":
