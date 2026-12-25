@@ -498,7 +498,7 @@ impl Vdp {
         }
         let (from, to) = (self.address & 0xFFFF, (self.address & 0xFFFF) + count);
         let words = from & !1..to.next_multiple_of(2);
-        if count != 0 && step == 1 && to <= 0x1_0000 && !self.line_reads(words) {
+        if count != 0 && step == 1 && to <= 0x1_0000 && !self.sprites_read(words.clone()) && !self.line_reads(words) {
             // Each byte goes to the other address of its word, of which the first and the last may take
             // one only.
             let (from, to) = (from as usize, to as usize);
@@ -577,9 +577,23 @@ impl Vdp {
         let at = (address & 0xFFFF) as usize;
         self.cache_sprite(address, v, time);
         if self.vram[at] != v {
-            self.draw_to(time);
+            let part = at as u32 >> 5;
+            if self.renderer.unread != Some(part) && self.line_reads(part << 5..(part + 1) << 5) {
+                self.draw_to(time);
+            } else {
+                self.renderer.unread = Some(part);
+                if self.sprites_read(at as u32..at as u32 + 1) {
+                    self.sprites_to(time);
+                }
+            }
             self.vram[at] = v;
         }
+    }
+
+    /// Whether the chip reads VRAM at `addresses` as the sprites' table.
+    fn sprites_read(&self, addresses: std::ops::Range<u32>) -> bool {
+        let table = self.sprite_table();
+        table < addresses.end && addresses.start < table + 640
     }
 
     /// The addresses of the sprites' table for the copy of it, which heeds bit 16 of them, which
@@ -1135,6 +1149,51 @@ mod tests {
         assert_eq!(seen(0x180), 0x11, "plane B, and what is seen in any case");
     }
 
+    /// Numbers below the one asked for, the same ones every time.
+    fn numbers() -> impl FnMut(u32) -> u32 {
+        let mut state = 1_u32;
+        move |below| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            // Its upper bits: the lower ones repeat soon.
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        }
+    }
+
+    /// A chip with a picture of planes, a window, sprites and scrolling of all kinds.
+    fn varied(mut random: impl FnMut(u32) -> u32) -> Vdp {
+        // The display on or off, 240 lines, VRAM of 128 KiB at times, 40 cells or 32, interlaced
+        // pictures, and the sprites' table where fills get to it.
+        let mode = [0x54, 0x54, 0x5C, 0x14, 0xD4][random(5) as usize];
+        let width = [0x80, 0x81, 0x81, 0x87][random(4) as usize];
+        let mut vdp = chip(&[(1, mode), (12, width), (5, 0x20), (13, 0x3F)]);
+        // A window, planes and scrolling of all kinds.
+        for register in [2, 3, 4, 13, 16, 17, 18] {
+            if random(3) == 0 {
+                vdp.set_register(register, random(0x100) as u8);
+            }
+        }
+        vdp.set_register(11, [0, 0, 2, 3, 7][random(5) as usize]);
+        for scroll in &mut vdp.vsram {
+            *scroll = random(0x400) as u16;
+        }
+        for (at, v) in vdp.vram.iter_mut().enumerate() {
+            // Some of it is what the fill writes.
+            *v = if at & 0x40 == 0 { 0x21 } else { random(0x100) as u8 };
+        }
+        for sprite in 0..20 {
+            // Some have the last tiles, after which come the first ones.
+            let entry = random(0x1_0000) | if random(4) == 0 { 0x7F8 } else { 0 };
+            let words = [128 + random(224), (random(16) << 8) | ((sprite + 1) % 20), entry, 100 + random(350)];
+            for (at, v) in words.iter().flat_map(|w| (*w as u16).to_be_bytes()).enumerate() {
+                vdp.poke(Memory::Vram, vdp.sprite_table() as usize + 8 * sprite as usize + at, v);
+            }
+        }
+        for colour in 0..64 {
+            vdp.set_colour(colour, 8 * colour as u16, 0);
+        }
+        vdp
+    }
+
     /// What [`Vdp::run`] does during a fill of VRAM, with each slot on its own.
     fn fill_by_slots(vdp: &mut Vdp, until: u64) {
         while vdp.now < until && vdp.dma == Dma::Fill {
@@ -1153,6 +1212,8 @@ mod tests {
                 if vdp.wide() {
                     vdp.write_wide(vdp.address, vdp.fill_byte().into(), time);
                 } else {
+                    // Whether the line reads the byte or not.
+                    vdp.draw_to(time);
                     vdp.write_vram(vdp.address ^ 1, vdp.fill_byte(), time);
                 }
                 vdp.step_address();
@@ -1164,42 +1225,9 @@ mod tests {
 
     #[test]
     fn a_fill_writes_a_byte_in_each_free_slot() {
-        let mut state = 1_u32;
-        let mut random = |below: u32| {
-            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
-            // Its upper bits: the lower ones repeat soon.
-            ((u64::from(state) * u64::from(below)) >> 32) as u32
-        };
+        let mut random = numbers();
         for round in 0..500 {
-            // The display on or off, VRAM of 128 KiB at times, 40 cells or 32, interlaced pictures, and
-            // the sprites' table where fills get to it.
-            let mode = [0x54, 0x54, 0x54, 0x14, 0xD4][random(5) as usize];
-            let width = [0x80, 0x81, 0x81, 0x87][random(4) as usize];
-            let mut vdp = chip(&[(1, mode), (12, width), (5, 0x20), (13, 0x3F)]);
-            // A window, planes and scrolling of all kinds.
-            for register in [2, 3, 4, 13, 16, 17, 18] {
-                if random(3) == 0 {
-                    vdp.set_register(register, random(0x100) as u8);
-                }
-            }
-            vdp.set_register(11, [0, 0, 2, 3, 7][random(5) as usize]);
-            for scroll in &mut vdp.vsram {
-                *scroll = random(0x400) as u16;
-            }
-            for (at, v) in vdp.vram.iter_mut().enumerate() {
-                // Some of it is what the fill writes.
-                *v = if at & 0x40 == 0 { 0x21 } else { random(0x100) as u8 };
-            }
-            for sprite in 0..20 {
-                let words =
-                    [128 + random(224), (random(16) << 8) | ((sprite + 1) % 20), random(0x1_0000), 100 + random(350)];
-                for (at, v) in words.iter().flat_map(|w| (*w as u16).to_be_bytes()).enumerate() {
-                    vdp.poke(Memory::Vram, vdp.sprite_table() as usize + 8 * sprite as usize + at, v);
-                }
-            }
-            for colour in 0..64 {
-                vdp.set_colour(colour, 8 * colour as u16, 0);
-            }
+            let mut vdp = varied(&mut random);
             run_to(&mut vdp, random(262) as u16);
             let now = vdp.now + u64::from(random(LINE as u32));
             let length = [0, 1, random(100), random(0x1_0000), random(0x2000)][random(5) as usize];
@@ -1233,8 +1261,8 @@ mod tests {
                 fill_by_slots(&mut by_slots, until);
                 let last = step == 1999 || vdp.dma == Dma::None;
                 if last {
-                    run_to(&mut vdp, 226);
-                    run_to(&mut by_slots, 226);
+                    run_to(&mut vdp, 242);
+                    run_to(&mut by_slots, 242);
                 }
                 // The one draws less at a time than the other: what tells them apart is what is read, and
                 // the pictures.
@@ -1254,6 +1282,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_a_line_does_not_read_changes_without_drawing_it() {
+        let mut random = numbers();
+        let mut undrawn = 0;
+        for round in 0..400 {
+            let mut vdp = varied(&mut random);
+            run_to(&mut vdp, random(262) as u16);
+            // This one draws what precedes every change.
+            let mut drawn = vdp.clone();
+            let gap = [40, 400, 4000][random(3) as usize];
+            let mut again = None;
+            for step in 0..1500 {
+                let time = vdp.now + u64::from(random(gap));
+                let frame = vdp.frames;
+                [&mut vdp, &mut drawn].iter_mut().for_each(|vdp| vdp.run(time, &Nothing));
+                if vdp.frames != frame {
+                    assert!(vdp.renderer.picture() == drawn.renderer.picture(), "round {round}, step {step}");
+                }
+                drawn.draw_to(time);
+                let v = random(0x100) as u8;
+                match random(40) {
+                    0 => {
+                        [&mut vdp, &mut drawn].iter_mut().for_each(|vdp| vdp.poke(Memory::Vsram, step % 80, v));
+                        continue;
+                    }
+                    1 => {
+                        let register = [1, 2, 3, 4, 5, 7, 11, 12, 13, 16, 17, 18][random(12) as usize];
+                        let v = if register == 1 { [0x44, 0x04, 0x4C, 0x4C][usize::from(v & 3)] } else { v };
+                        [&mut vdp, &mut drawn].iter_mut().for_each(|vdp| vdp.set_register(register, v));
+                        continue;
+                    }
+                    _ => {}
+                }
+                // Cells of a plane near the beam's line, any tile that such a cell may show, the sprites'
+                // table and the scroll, the first tiles, or anything.
+                let plane = random(2) as usize;
+                let column = if vdp.regs[11] & 4 != 0 { random(20) as usize } else { 0 };
+                let y = (u32::from(vdp.line + vdp.vsram[plane + 2 * column]) >> 3) + random(2);
+                let row = vdp.map_base(plane) + ((y & 31) << vdp.map_size().1 << 1);
+                let cell = (row + 2 * random(64)) & 0xFFFE;
+                let shown = (u32::from(vdp.vram[cell as usize] & 7) << 8 | u32::from(vdp.vram[cell as usize + 1])) << 5;
+                let places = [
+                    cell + random(2),
+                    shown + random(32),
+                    vdp.sprite_table() + random(160),
+                    vdp.scroll_entry() + random(4),
+                    random(0x200),
+                    random(0x1_0000),
+                ];
+                let at = again.take().unwrap_or(places[random(6) as usize] & 0xFFFF);
+                undrawn += u32::from(!vdp.vertical_blank() && !vdp.line_reads(at & 0xFFFE..(at & 0xFFFE) + 2));
+                let mut writes = vec![(at, v)];
+                if random(4) == 0 {
+                    // The cell gets to show what was just written, which changes again in the next step.
+                    writes.extend([(cell, (at >> 13) as u8), (cell + 1, (at >> 5) as u8)]);
+                    again = Some(at);
+                }
+                for (at, v) in writes {
+                    [&mut vdp, &mut drawn].iter_mut().for_each(|vdp| vdp.write_vram(at, v, time));
+                }
+            }
+            [&mut vdp, &mut drawn].iter_mut().for_each(|vdp| run_to(vdp, 242));
+            assert!(vdp.renderer.picture() == drawn.renderer.picture(), "round {round}");
+            let status = [&mut vdp, &mut drawn].map(|vdp| vdp.read_status(vdp.now, &Nothing));
+            assert!(status[0] == status[1] && vdp.vram == drawn.vram, "round {round}");
+
+            // A state is loaded in the middle of another line, which may read what this one does not.
+            vdp.renderer.unread = Some(random(0x800));
+            let mut loaded = varied(&mut random);
+            loaded.resume(vdp.renderer.clone());
+            assert_eq!(loaded.renderer.unread, None);
+        }
+        assert!(undrawn > 100_000, "{undrawn} without drawing");
     }
 
     #[test]

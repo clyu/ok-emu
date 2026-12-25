@@ -148,6 +148,10 @@ pub struct Renderer {
     cells: [u8; 2],
     /// The last sprite that was fetched was not at position 0.
     masks: bool,
+    /// Which of the parts of VRAM of 32 bytes, as games write one after the other, was the last that
+    /// [`Vdp::line_reads`] told not to be read. It is not until [`Vdp::draw_to`], as whatever has the
+    /// line read something else changes the picture, too, and has it drawn up to there first.
+    pub(super) unread: Option<u32>,
     /// The colours by what `MIXED` gives.
     palette: Box<[u16; 0x100]>,
     palette_stale: bool,
@@ -185,6 +189,7 @@ impl Default for Renderer {
             fetched_count: 0,
             cells: [0; 2],
             masks: false,
+            unread: None,
             palette: Box::new([0; 0x100]),
             palette_stale: true,
             flash: None,
@@ -202,8 +207,10 @@ impl Renderer {
         (&self.finished[..(height as usize - 1) * STRIDE + width as usize], width, height)
     }
 
+    /// The registers changed, or the renderer goes on with another chip.
     pub(super) fn registers_changed(&mut self) {
         self.palette_stale = true;
+        self.unread = None;
     }
 
     /// The copy of the sprites' table changed, or register 12, or the renderer goes on with another
@@ -305,6 +312,7 @@ impl Vdp {
         r.checking = 0;
         r.visible_count = 0;
         r.cells = [r.cells[1], 0];
+        r.unread = None;
         if self.line == 0 {
             self.renderer.width = self.timing().width;
             self.renderer.top = self.first_row();
@@ -517,29 +525,23 @@ impl Vdp {
         }
     }
 
-    /// Whether the chip may yet read VRAM at `addresses`, whole words, in the current line. If not,
-    /// what changes there needs nothing drawn before it ([`Vdp::draw_to`]). It looks at whole rows of
-    /// the maps, at whole tiles and at the whole of the sprites' table.
+    /// Whether the chip may yet read VRAM at `addresses`, whole words, in the current line, other than
+    /// as the sprites' table. If not, what changes there needs nothing drawn before it
+    /// ([`Vdp::draw_to`]). It looks at whole tiles, and at plane A where the window covers it, too.
     pub(super) fn line_reads(&self, addresses: Range<u32>) -> bool {
-        let meets = |from: u32, bytes: u32| from < addresses.end && addresses.start < from + bytes;
-        if meets(self.sprite_table(), 640) {
-            return true;
-        }
         if self.vertical_blank() {
             return false;
         }
-        // Rare in a game that fills VRAM meanwhile: a tile of 16 lines, and a scroll for each column.
-        if self.doubled() != 0 || self.regs[11] & 4 != 0 {
-            return true;
-        }
-        let (first, last) = (addresses.start >> 5, (addresses.end - 1) >> 5);
         let r = &self.renderer;
+        // Tiles of 16 lines only have half as many places.
+        let (shift, tiles) = (5 + self.doubled(), 0x800 >> self.doubled());
+        let (first, last) = (addresses.start >> shift, (addresses.end - 1) >> shift);
         if r.sprite_slot < self.sprite_checks() {
             // The line's sprites are not drawn.
             let meets = r.fetched[..usize::from(r.fetched_count)].iter().any(|sprite| {
-                let tile = u32::from(sprite.entry & 0x7FF);
-                let tiles = (u32::from(sprite.size >> 2 & 3) + 1) * (u32::from(sprite.size & 3) + 1);
-                tile + tiles > 0x800 || tile <= last && first < tile + tiles
+                let tile = u32::from(sprite.entry) & (tiles - 1);
+                let end = tile + (u32::from(sprite.size >> 2 & 3) + 1) * (u32::from(sprite.size & 3) + 1);
+                end > tiles || tile <= last && first < end
             });
             if meets {
                 return true;
@@ -548,36 +550,52 @@ impl Vdp {
         if !self.shows() {
             return false;
         }
-        if meets(self.scroll_entry(), 4) {
+        let meets = |from: u32, bytes: u32| from < addresses.end && addresses.start < from + bytes;
+        let table = self.scroll_entry();
+        if r.columns == 0 && meets(table, 4) {
             return true;
         }
-        if !self.display() {
+        // None if a line of 40 cells went on as one of 32.
+        let columns = (self.timing().width / 16 + 1).saturating_sub(r.columns);
+        if !self.display() || columns == 0 {
             return false;
         }
-        let row_reads = |map: u32, cells: u32| {
-            let row = &self.vram[map as usize..][..2 * cells as usize];
-            let meets_tile = |entry: &[u8; 2]| {
-                let tile = u32::from(u16::from_be_bytes(*entry) & 0x7FF);
-                (tile >= first) & (tile <= last)
-            };
-            // Without a branch for each: the compiler has many compared at once.
-            meets(map, 2 * cells) || row.as_chunks::<2>().0.iter().fold(false, |any, entry| any | meets_tile(entry))
+        if self.regs[11] & 4 != 0 {
+            // Rare: each column has a vertical scroll of its own.
+            return true;
+        }
+        let meets_tile = |entry: &[u8; 2]| {
+            let tile = u32::from(u16::from_be_bytes(*entry)) & (tiles - 1);
+            (tile >= first) & (tile <= last)
         };
-        let line = u32::from(self.v_counter(self.line));
-        let (across, shift, down) = self.map_size();
-        let vertical = if r.columns == 0 { [self.vsram[0], self.vsram[1]] } else { r.vertical };
+        // Without a branch for each: the compiler has many compared at once.
+        let any = |cells: &[u8]| cells.as_chunks::<2>().0.iter().fold(false, |any, entry| any | meets_tile(entry));
+        let cells_read =
+            |at: u32, bytes: u32| bytes != 0 && (meets(at, bytes) || any(&self.vram[at as usize..][..bytes as usize]));
+        let (scroll, vertical) = if r.columns == 0 {
+            ([self.word(table), self.word(table + 2)], [self.vsram[0], self.vsram[1]])
+        } else {
+            (r.scroll, r.vertical)
+        };
+        let cells = self.cells();
         (0..2).any(|plane| {
-            let y = line + u32::from(vertical[plane]);
-            row_reads((self.map_base(plane) + ((y >> 3 & down) << shift << 1)) & 0xFFFF, across + 1)
-        }) || !self.window().is_empty() && {
-            let (base, shift) = self.window_map();
-            row_reads((base + (line >> 3 << shift << 1)) & 0xFFFF, 1 << shift)
+            let row = cells.row(self.map_base(plane), u32::from(vertical[plane])).0;
+            // From the first cell on, and again from the start of a row that ends before the last.
+            let (from, bytes) = (cells.column(u32::from(scroll[plane] & 0x3FF), r.columns), 4 * columns);
+            let right = bytes.min(2 * cells.size.0 + 2 - from);
+            cells_read(row + from, right) || cells_read(row, (bytes - right).min(from))
+        }) || {
+            let window = self.window();
+            let columns = window.start.max(r.columns)..window.end;
+            let at = self.window_cells(columns.start, cells.line) & 0xFFFF;
+            !columns.is_empty() && cells_read(at, 4 * columns.len() as u32)
         }
     }
 
     /// Draws the line up to where the beam is at a master clock, before something changes that
     /// shows.
     pub(super) fn draw_to(&mut self, time: u64) {
+        self.renderer.unread = None;
         self.sprites_to(time);
         if !self.shows() {
             return;
