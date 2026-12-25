@@ -300,6 +300,11 @@ impl Vdp {
         self.sprites_to_slot((dot / 2) as u16);
     }
 
+    /// The slot of a line from which on its sprites are drawn, and those of the next one are checked.
+    fn sprite_checks(&self) -> u16 {
+        if self.h40() { 40 } else { 32 }
+    }
+
     fn sprites_to_slot(&mut self, to: u16) {
         let from = self.renderer.sprite_slot;
         if to <= from || self.vertical_blank() {
@@ -313,8 +318,8 @@ impl Vdp {
             self.renderer.cells[0] += this;
             self.renderer.cells[1] += next;
         }
-        let most = if self.h40() { 20 } else { 16 };
-        let checks = 2 * most;
+        let checks = self.sprite_checks();
+        let most = checks / 2;
         if from < checks {
             if to >= checks {
                 // The last tile was fetched.
@@ -489,6 +494,64 @@ impl Vdp {
         }
     }
 
+    /// Whether the chip may yet read VRAM at `addresses`, whole words, in the current line. If not,
+    /// what changes there needs nothing drawn before it ([`Vdp::draw_to`]). It looks at whole rows of
+    /// the maps, at whole tiles and at the whole of the sprites' table.
+    pub(super) fn line_reads(&self, addresses: Range<u32>) -> bool {
+        let meets = |from: u32, bytes: u32| from < addresses.end && addresses.start < from + bytes;
+        if meets(self.sprite_table(), 640) {
+            return true;
+        }
+        if self.vertical_blank() {
+            return false;
+        }
+        // Rare in a game that fills VRAM meanwhile: a tile of 16 lines, and a scroll for each column.
+        if self.doubled() != 0 || self.regs[11] & 4 != 0 {
+            return true;
+        }
+        let (first, last) = (addresses.start >> 5, (addresses.end - 1) >> 5);
+        let r = &self.renderer;
+        if r.sprite_slot < self.sprite_checks() {
+            // The line's sprites are not drawn.
+            let meets = r.fetched[..usize::from(r.fetched_count)].iter().any(|sprite| {
+                let tile = u32::from(sprite.entry & 0x7FF);
+                let tiles = (u32::from(sprite.size >> 2 & 3) + 1) * (u32::from(sprite.size & 3) + 1);
+                tile + tiles > 0x800 || tile <= last && first < tile + tiles
+            });
+            if meets {
+                return true;
+            }
+        }
+        if !self.shows() {
+            return false;
+        }
+        if meets(self.scroll_entry(), 4) {
+            return true;
+        }
+        if !self.display() {
+            return false;
+        }
+        let row_reads = |map: u32, cells: u32| {
+            let row = &self.vram[map as usize..][..2 * cells as usize];
+            let meets_tile = |entry: &[u8; 2]| {
+                let tile = u32::from(u16::from_be_bytes(*entry) & 0x7FF);
+                (tile >= first) & (tile <= last)
+            };
+            // Without a branch for each: the compiler has many compared at once.
+            meets(map, 2 * cells) || row.as_chunks::<2>().0.iter().fold(false, |any, entry| any | meets_tile(entry))
+        };
+        let line = u32::from(self.v_counter(self.line));
+        let (across, shift, down) = self.map_size();
+        let vertical = if r.columns == 0 { [self.vsram[0], self.vsram[1]] } else { r.vertical };
+        (0..2).any(|plane| {
+            let y = line + u32::from(vertical[plane]);
+            row_reads((self.map_base(plane) + ((y >> 3 & down) << shift << 1)) & 0xFFFF, across + 1)
+        }) || (0..self.timing().width / 16).any(|column| self.in_window(column)) && {
+            let (base, shift) = self.window_map();
+            row_reads((base + (line >> 3 << shift << 1)) & 0xFFFF, 1 << shift)
+        }
+    }
+
     /// Draws the line up to where the beam is at a master clock, before something changes that
     /// shows.
     pub(super) fn draw_to(&mut self, time: u64) {
@@ -542,10 +605,9 @@ impl Vdp {
         self.renderer.flash = (drawing && self.renderer.drawn < timing.width).then_some(colour);
     }
 
-    /// The scroll of the line: the horizontal one from a table with one for the picture, for each
-    /// cell or for each line, and the vertical one of the picture, which later writes no longer
-    /// change in this line.
-    fn fetch_scroll(&mut self) {
+    /// Where the line's horizontal scroll is: in a table with one for the picture, for each cell or
+    /// for each line.
+    pub(super) fn scroll_entry(&self) -> u32 {
         let line = u32::from(self.v_counter(self.line)) & 0xFF;
         let index = match self.regs[11] & 3 {
             0 => 0,
@@ -553,7 +615,13 @@ impl Vdp {
             2 => line & !7,
             _ => line,
         };
-        let table = (u32::from(self.regs[13] & 0x3F) << 10) + 4 * index;
+        (u32::from(self.regs[13] & 0x3F) << 10) + 4 * index
+    }
+
+    /// The scroll of the line: the horizontal one, and the vertical one of the picture, which later
+    /// writes no longer change in this line.
+    fn fetch_scroll(&mut self) {
+        let table = self.scroll_entry();
         self.renderer.scroll = [self.word(table) & 0x3FF, self.word(table + 2) & 0x3FF];
         self.renderer.vertical = [self.vsram[0], self.vsram[1]];
     }
@@ -578,18 +646,9 @@ impl Vdp {
         u32::from(self.vsram[2 * (column as usize - 1) + plane])
     }
 
-    /// Fetches two cells of each plane for each of `columns`: those of a column of the picture, moved
-    /// right by the fine part of the scroll. Column 0 is left of the picture.
-    fn fetch_columns(&mut self, columns: Range<u32>) {
-        if !self.display() {
-            for plane in &mut self.renderer.planes {
-                plane[16 * columns.start as usize..16 * columns.end as usize + 16].fill(0);
-            }
-            return;
-        }
-        let doubled = self.doubled();
-        let field = u32::from(self.odd) & doubled;
-        let line = u32::from(self.v_counter(self.line)) << doubled | field;
+    /// The size of the planes' maps: the mask of a cell's column, the shift that a row takes, and the
+    /// mask of a row.
+    pub(super) fn map_size(&self) -> (u32, u32, u32) {
         // A size of 2 is not one: it addresses like 32 cells across, or down.
         let sizes = self.regs[16];
         let (across, shift) = match sizes & 3 {
@@ -604,9 +663,35 @@ impl Vdp {
             (_, 6) => 63,
             _ => 127,
         };
+        (across, shift, down)
+    }
+
+    /// Where the map of a plane starts.
+    pub(super) fn map_base(&self, plane: usize) -> u32 {
+        if plane == 0 { u32::from(self.regs[2] & 0x38) << 10 } else { u32::from(self.regs[4] & 7) << 13 }
+    }
+
+    /// Where the window's map starts, and the shift that a row takes.
+    pub(super) fn window_map(&self) -> (u32, u32) {
+        let (mask, shift) = if self.h40() { (0x3C, 6) } else { (0x3E, 5) };
+        (u32::from(self.regs[3] & mask) << 10, shift)
+    }
+
+    /// Fetches two cells of each plane for each of `columns`: those of a column of the picture, moved
+    /// right by the fine part of the scroll. Column 0 is left of the picture.
+    fn fetch_columns(&mut self, columns: Range<u32>) {
+        if !self.display() {
+            for plane in &mut self.renderer.planes {
+                plane[16 * columns.start as usize..16 * columns.end as usize + 16].fill(0);
+            }
+            return;
+        }
+        let doubled = self.doubled();
+        let field = u32::from(self.odd) & doubled;
+        let line = u32::from(self.v_counter(self.line)) << doubled | field;
+        let (across, shift, down) = self.map_size();
         for plane in 0..2 {
-            let base =
-                if plane == 0 { u32::from(self.regs[2] & 0x38) << 10 } else { u32::from(self.regs[4] & 7) << 13 };
+            let base = self.map_base(plane);
             let scroll = u32::from(self.renderer.scroll[plane]);
             let fine = (scroll & 15) as usize;
             // The row of the plane's map, and that of its tiles.
@@ -650,8 +735,7 @@ impl Vdp {
     /// Fetches two cells of the window, which does not scroll.
     fn fetch_window(&mut self, column: u32, line: u32) {
         let doubled = self.doubled();
-        let (mask, shift) = if self.h40() { (0x3C, 6) } else { (0x3E, 5) };
-        let base = u32::from(self.regs[3] & mask) << 10;
+        let (base, shift) = self.window_map();
         let (cell_y, row) = (line >> (3 + doubled), line & (7 + 8 * doubled));
         let at = base + 2 * ((cell_y << shift) | (2 * (column - 1)));
         let hidden = self.renderer.hidden & 8 != 0;

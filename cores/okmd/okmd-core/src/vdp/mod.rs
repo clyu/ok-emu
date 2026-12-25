@@ -484,27 +484,45 @@ impl Vdp {
     /// Goes on with a fill of VRAM, of 64 KiB, to the end of the line or up to `until`: a byte in
     /// each free slot, as nothing waits in the FIFO. A game that clears VRAM as it starts has over
     /// 300 lines of them, which took three fifths of its first frame with each slot on its own.
+    ///
+    /// Bytes that the line does not read are written at once. Of the others each that changes has the
+    /// line drawn up to it first: with that for all of them, a game that clears the planes' maps with
+    /// the picture on drew its lines in 1400 parts, a third of the frame's time.
     fn fill_vram(&mut self, until: u64) {
         let (timing, blank, byte) = (self.timing(), self.blank(), self.fill_byte());
-        let (sprites, step) = (self.cached_sprites(), u32::from(self.regs[15]));
-        let end = timing.slot_after(until - self.line_start);
-        let length = self.dma_left();
-        let (mut slot, mut address, mut count) = (self.slot, self.address, 0);
-        while slot < end && count < length {
-            if timing.free(blank, slot) {
+        let (first, left, step) = (self.slot, self.dma_left(), u32::from(self.regs[15]));
+        let mut end = timing.slot_after(until - self.line_start).max(first);
+        let count = timing.free_slots(blank, first, end).min(left);
+        if let Some(last) = timing.free_slot(blank, first, left).filter(|&last| last < end) {
+            end = last + 1;
+        }
+        let (from, to) = (self.address & 0xFFFF, (self.address & 0xFFFF) + count);
+        let words = from & !1..to.next_multiple_of(2);
+        if count != 0 && step == 1 && to <= 0x1_0000 && !self.line_reads(words) {
+            // Each byte goes to the other address of its word, of which the first and the last may take
+            // one only.
+            let (from, to) = (from as usize, to as usize);
+            if from & 1 != 0 {
+                self.vram[from - 1] = byte;
+            }
+            if to & 1 != 0 {
+                self.vram[to] = byte;
+            }
+            self.vram[from.next_multiple_of(2)..to & !1].fill(byte);
+        } else {
+            let (sprites, mut address) = (self.cached_sprites(), self.address);
+            for slot in (first..end).filter(|&slot| timing.free(blank, slot)) {
                 let to = address ^ 1;
                 // Much of what a game clears is clear already.
                 if self.vram[(to & 0xFFFF) as usize] != byte || sprites.contains(&to) {
                     self.write_vram(to, byte, self.line_start + timing.slot_time(slot));
                 }
                 address = (address + step) & 0x1_FFFF;
-                count += 1;
             }
-            slot += 1;
         }
-        (self.slot, self.address) = (slot, address);
+        (self.slot, self.address) = (end, (self.address + count * step) & 0x1_FFFF);
         if count != 0 {
-            self.now = self.now.max(self.line_start + timing.slot_time(slot - 1));
+            self.now = self.now.max(self.line_start + timing.slot_time(end - 1));
             self.count_dma(count as u16);
         }
         if self.dma == Dma::Fill {
@@ -1152,23 +1170,49 @@ mod tests {
             // Its upper bits: the lower ones repeat soon.
             ((u64::from(state) * u64::from(below)) >> 32) as u32
         };
-        for round in 0..100 {
-            // The display on or off, VRAM of 128 KiB at times, 40 cells or 32, and the sprites'
-            // table where fills get to it.
-            let mode = [0x54, 0x54, 0x14, 0x14, 0xD4][random(5) as usize];
-            let mut vdp = chip(&[(1, mode), (12, 0x80 | random(2) as u8), (5, 0x20), (13, 0x3F)]);
+        for round in 0..500 {
+            // The display on or off, VRAM of 128 KiB at times, 40 cells or 32, interlaced pictures, and
+            // the sprites' table where fills get to it.
+            let mode = [0x54, 0x54, 0x54, 0x14, 0xD4][random(5) as usize];
+            let width = [0x80, 0x81, 0x81, 0x87][random(4) as usize];
+            let mut vdp = chip(&[(1, mode), (12, width), (5, 0x20), (13, 0x3F)]);
+            // A window, planes and scrolling of all kinds.
+            for register in [2, 3, 4, 13, 16, 17, 18] {
+                if random(3) == 0 {
+                    vdp.set_register(register, random(0x100) as u8);
+                }
+            }
+            vdp.set_register(11, [0, 0, 2, 3, 7][random(5) as usize]);
+            for scroll in &mut vdp.vsram {
+                *scroll = random(0x400) as u16;
+            }
             for (at, v) in vdp.vram.iter_mut().enumerate() {
                 // Some of it is what the fill writes.
                 *v = if at & 0x40 == 0 { 0x21 } else { random(0x100) as u8 };
+            }
+            for sprite in 0..20 {
+                let words =
+                    [128 + random(224), (random(16) << 8) | ((sprite + 1) % 20), random(0x1_0000), 100 + random(350)];
+                for (at, v) in words.iter().flat_map(|w| (*w as u16).to_be_bytes()).enumerate() {
+                    vdp.poke(Memory::Vram, vdp.sprite_table() as usize + 8 * sprite as usize + at, v);
+                }
             }
             for colour in 0..64 {
                 vdp.set_colour(colour, 8 * colour as u16, 0);
             }
             run_to(&mut vdp, random(262) as u16);
             let now = vdp.now + u64::from(random(LINE as u32));
-            let length = [0, 1, random(100), random(0x1_0000)][random(4) as usize];
-            let step = [0, 1, 1, 2, 0x80, random(0x100)][random(6) as usize];
-            let address = [0x3F00, random(0x1_0000)][random(2) as usize];
+            let length = [0, 1, random(100), random(0x1_0000), random(0x2000)][random(5) as usize];
+            let step = [0, 1, 1, 1, 1, 2, 0x80, random(0x100)][random(8) as usize];
+            // Near the sprites' table, anywhere, or close before what the line shows of a plane or of
+            // the window, or before its horizontal scroll.
+            let ((window, across), shift) = (vdp.window_map(), vdp.map_size().1);
+            let (map, scroll, shift) =
+                [(vdp.map_base(0), vdp.vsram[0], shift), (vdp.map_base(1), vdp.vsram[1], shift), (window, 0, across)]
+                    [random(3) as usize];
+            let row = map + ((u32::from(vdp.line + scroll) >> 3 & 31) << shift << 1);
+            let near = [0x3F00, row, vdp.scroll_entry()].map(|to| to.saturating_sub(random(0x100)));
+            let address = [near[0], near[1], near[2], random(0x1_0000)][random(4) as usize];
             for (register, v) in [(15, step), (19, length & 0xFF), (20, length >> 8), (23, 0x80)] {
                 vdp.set_register(register, v as u8);
             }
@@ -1180,14 +1224,32 @@ mod tests {
             }
             assert_eq!(vdp.dma, Dma::Fill, "round {round}: nothing is written yet");
             let mut by_slots = vdp.clone();
+            let mut picture = vdp.frames;
             // As far as a deadline, or as the processor looks again and again.
             let most = [40, 1000, 3 * LINE as u32][random(3) as usize];
-            for _ in 0..2000 {
+            for step in 0..2000 {
                 let until = vdp.now + u64::from(random(most));
                 vdp.run(until, &Nothing);
                 fill_by_slots(&mut by_slots, until);
-                assert!(vdp == by_slots, "round {round}, line {}, slot {}", vdp.line, vdp.slot);
-                if vdp.dma == Dma::None {
+                let last = step == 1999 || vdp.dma == Dma::None;
+                if last {
+                    run_to(&mut vdp, 226);
+                    run_to(&mut by_slots, 226);
+                }
+                // The one draws less at a time than the other: what tells them apart is what is read, and
+                // the pictures.
+                if last || random(8) == 0 {
+                    let status = [&mut vdp, &mut by_slots].map(|vdp| vdp.read_status(vdp.now, &Nothing));
+                    assert_eq!(status[0], status[1], "round {round}, line {}, slot {}", vdp.line, vdp.slot);
+                }
+                let state = |vdp: &Vdp| (vdp.now, vdp.slot, vdp.address, vdp.regs, vdp.dma, vdp.sprite_cache.clone());
+                assert!(state(&vdp) == state(&by_slots), "round {round}, line {}, slot {}", vdp.line, vdp.slot);
+                assert!(vdp.vram == by_slots.vram, "round {round}, line {}, slot {}", vdp.line, vdp.slot);
+                if vdp.frames != picture {
+                    picture = vdp.frames;
+                    assert!(vdp.renderer.picture() == by_slots.renderer.picture(), "round {round}, frame {picture}");
+                }
+                if last {
                     break;
                 }
             }

@@ -159,6 +159,12 @@ impl Timing {
         self.free[usize::from(blank)][usize::from(slot)]
     }
 
+    /// How many of the slots from `from` up to `to` are free.
+    pub fn free_slots(&self, blank: bool, from: u16, to: u16) -> u32 {
+        let frees = &self.frees[usize::from(blank)];
+        u32::from(frees[usize::from(to)] - frees[usize::from(from)])
+    }
+
     /// Which slot of the line is the `n`th free one, counted from 1, among those from `from` on.
     pub fn free_slot(&self, blank: bool, from: u16, n: u32) -> Option<u16> {
         let frees = &self.frees[usize::from(blank)][usize::from(from)..=usize::from(self.slots)];
@@ -214,6 +220,7 @@ mod tests {
             assert_eq!((0..slots).filter(|&s| !timing.stalls_dma(s)).count(), fetches);
             for (blank, from) in [false, true].into_iter().flat_map(|blank| (0..=slots).map(move |s| (blank, s))) {
                 let mut free = (from..slots).filter(|&s| timing.free(blank, s));
+                assert_eq!(timing.free_slots(blank, from, slots), free.clone().count() as u32);
                 for n in 1..=210 {
                     assert_eq!(timing.free_slot(blank, from, n), free.next());
                 }
