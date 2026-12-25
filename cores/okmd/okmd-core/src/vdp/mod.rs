@@ -328,20 +328,21 @@ impl Vdp {
                     continue;
                 }
             }
-            let timing = self.timing();
-            if self.slot >= timing.slots {
-                self.pass(until.min(self.line_start + LINE));
+            let (timing, blank) = (self.timing(), self.blank());
+            // Nothing happens before the next free slot, unless DMA has room for a word in the FIFO.
+            let fetches = self.dma == Dma::Bus && self.waiting < 4;
+            let slot = if fetches { self.slot } else { timing.next_free(blank, self.slot) };
+            let time = self.line_start + timing.slot_time(slot);
+            if slot >= timing.slots || time > until {
+                // The slots that start up to then are gone, too.
+                let until = until.min(self.line_start + LINE);
+                self.slot = self.slot.max(timing.slot_after(until - self.line_start));
+                self.pass(until);
                 continue;
             }
-            let time = self.line_start + timing.slot_time(self.slot);
-            if time > until {
-                self.pass(until);
-                return;
-            }
-            let slot = self.slot;
-            self.slot += 1;
+            self.slot = slot + 1;
             self.now = self.now.max(time);
-            if timing.free(self.blank(), slot) {
+            if timing.free(blank, slot) {
                 self.use_slot(time);
             }
             if self.dma == Dma::Bus && time >= self.dma_ready && self.waiting < 4 && !timing.stalls_dma(slot) {
@@ -1194,33 +1195,113 @@ mod tests {
         vdp
     }
 
-    /// What [`Vdp::run`] does during a fill of VRAM, with each slot on its own.
-    fn fill_by_slots(vdp: &mut Vdp, until: u64) {
-        while vdp.now < until && vdp.dma == Dma::Fill {
+    /// What [`Vdp::advance`] does, with each slot on its own and the line drawn up to each byte of a
+    /// fill.
+    fn advance_by_slots(vdp: &mut Vdp, until: u64, wait: Wait) {
+        while vdp.now < until && !vdp.done(wait) {
             let timing = vdp.timing();
-            if vdp.slot >= timing.slots {
+            let idle = vdp.waiting == 0 && vdp.reading.is_none() && matches!(vdp.dma, Dma::None | Dma::FillWait);
+            if idle || vdp.slot >= timing.slots {
                 vdp.pass(until.min(vdp.line_start + LINE));
                 continue;
             }
             let time = vdp.line_start + timing.slot_time(vdp.slot);
             if time > until {
-                break;
+                return vdp.pass(until);
             }
+            let slot = vdp.slot;
             vdp.slot += 1;
             vdp.now = vdp.now.max(time);
-            if timing.free(vdp.blank(), vdp.slot - 1) {
-                if vdp.wide() {
-                    vdp.write_wide(vdp.address, vdp.fill_byte().into(), time);
-                } else {
+            if timing.free(vdp.blank(), slot) {
+                if vdp.waiting == 0 && vdp.dma == Dma::Fill && vdp.code & 0xF == 1 && !vdp.wide() {
                     // Whether the line reads the byte or not.
                     vdp.draw_to(time);
                     vdp.write_vram(vdp.address ^ 1, vdp.fill_byte(), time);
+                    vdp.step_address();
+                    vdp.count_dma(1);
+                } else {
+                    vdp.use_slot(time);
                 }
-                vdp.step_address();
-                vdp.count_dma(1);
+            }
+            if vdp.dma == Dma::Bus && time >= vdp.dma_ready && vdp.waiting < 4 && !timing.stalls_dma(slot) {
+                vdp.fetch(time, &Words);
             }
         }
-        vdp.run(until, &Nothing);
+        vdp.pass(vdp.now);
+    }
+
+    /// Memory with a word of its own at each address.
+    struct Words;
+
+    impl DmaSource for Words {
+        fn read(&self, address: u32) -> u16 {
+            (address >> 1).wrapping_mul(0x6255) as u16
+        }
+    }
+
+    #[test]
+    fn slots_that_nothing_uses_are_passed_over() {
+        let mut random = numbers();
+        let mut held = 0;
+        for round in 0..300 {
+            let mut vdp = varied(&mut random);
+            run_to(&mut vdp, random(262) as u16);
+            let mut by_slots = vdp.clone();
+            let gap = [40, 400, 4000][random(3) as usize];
+            for step in 0..300 {
+                let now = vdp.now + u64::from(random(gap));
+                if vdp.holds_processor() {
+                    held += 1;
+                    advance_by_slots(&mut by_slots, now, Wait::Dma);
+                    let done = [&mut vdp, &mut by_slots].map(|vdp| vdp.run_dma(now, &Words));
+                    assert_eq!(done[0], done[1], "round {round}, step {step}");
+                    continue;
+                }
+                advance_by_slots(&mut by_slots, now, Wait::Nothing);
+                match random(9) {
+                    0..4 => {
+                        advance_by_slots(&mut by_slots, u64::MAX, Wait::Room);
+                        let v = random(0x1_0000) as u16;
+                        let done = [&mut vdp, &mut by_slots].map(|vdp| vdp.write_data(now, v, &Words));
+                        assert_eq!(done[0], done[1], "round {round}, step {step}");
+                    }
+                    4 if vdp.code & 1 == 0 => {
+                        if by_slots.read.is_none() {
+                            by_slots.reading.get_or_insert(now);
+                            advance_by_slots(&mut by_slots, u64::MAX, Wait::Read);
+                        }
+                        let read = [&mut vdp, &mut by_slots].map(|vdp| vdp.read_data(now, &Words));
+                        assert_eq!(read[0], read[1], "round {round}, step {step}");
+                    }
+                    5 | 6 => {
+                        // Writes, reads, and DMA of all kinds.
+                        let code = [1, 3, 5, 0, 4, 8, 0x21, 0x21, 0x23, 0x25, 0x30][random(11) as usize];
+                        let (source, length) = ([0, 0x80, 0xC0][random(3) as usize], random(200));
+                        let address = random(0x1_0000);
+                        let words = [
+                            0x9300 | length as u16,
+                            0x9400,
+                            0x9700 | source,
+                            (code << 14 | address & 0x3FFF) as u16,
+                            (code << 2 & 0xF0 | address >> 14) as u16,
+                        ];
+                        for v in words {
+                            [&mut vdp, &mut by_slots].iter_mut().for_each(|vdp| vdp.write_control(now, v, &Words));
+                        }
+                    }
+                    _ => vdp.run(now, &Words),
+                }
+                let state = |vdp: &Vdp| {
+                    let ports = (vdp.address, vdp.code, vdp.regs, vdp.fifo, vdp.waiting, vdp.read, vdp.reading);
+                    (vdp.now, vdp.line, vdp.slot, vdp.dma, vdp.vint, vdp.hint, ports)
+                };
+                assert_eq!(state(&vdp), state(&by_slots), "round {round}, step {step}");
+            }
+            assert!(vdp.vram == by_slots.vram && vdp.cram == by_slots.cram && vdp.vsram == by_slots.vsram);
+            [&mut vdp, &mut by_slots].iter_mut().for_each(|vdp| run_to(vdp, 242));
+            assert!(vdp.renderer.picture() == by_slots.renderer.picture(), "round {round}");
+        }
+        assert!(held > 1000, "{held} times held by DMA");
     }
 
     #[test]
@@ -1258,7 +1339,7 @@ mod tests {
             for step in 0..2000 {
                 let until = vdp.now + u64::from(random(most));
                 vdp.run(until, &Nothing);
-                fill_by_slots(&mut by_slots, until);
+                advance_by_slots(&mut by_slots, until, Wait::Nothing);
                 let last = step == 1999 || vdp.dma == Dma::None;
                 if last {
                     run_to(&mut vdp, 242);

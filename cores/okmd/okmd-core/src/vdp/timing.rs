@@ -58,6 +58,8 @@ pub struct Timing {
     free: [[bool; 210]; 2],
     /// How many free ones lie before each slot, likewise.
     frees: [[u8; 211]; 2],
+    /// The first free one from each slot on, or the end of the line, likewise.
+    next_free: [[u8; 211]; 2],
     /// Whether DMA cannot fetch a word from the processor's memory in it.
     stalls: [bool; 210],
     /// Master clocks from the start of the line to each slot.
@@ -88,6 +90,7 @@ impl Timing {
             sprite_tiles: [0; 211],
             free: [[false; 210]; 2],
             frees: [[0; 211]; 2],
+            next_free: [[slots as u8; 211]; 2],
             stalls: [false; 210],
             times: [LINE as u16; 211],
             counter: if h40 { 0x14A } else { 0x10A },
@@ -113,6 +116,11 @@ impl Timing {
             timing.times[slot] = timing.dot_time(2 * slot as u32) as u16;
             for (free, frees) in timing.free.iter().zip(&mut timing.frees) {
                 frees[slot + 1] = frees[slot] + u8::from(free[slot]);
+            }
+        }
+        for slot in (0..slots).rev() {
+            for (free, next) in timing.free.iter().zip(&mut timing.next_free) {
+                next[slot] = if free[slot] { slot as u8 } else { next[slot + 1] };
             }
         }
         timing
@@ -157,6 +165,11 @@ impl Timing {
     /// Whether a slot is free for the processor's accesses.
     pub fn free(&self, blank: bool, slot: u16) -> bool {
         self.free[usize::from(blank)][usize::from(slot)]
+    }
+
+    /// The first free slot from `slot` on, or the end of the line if there is none.
+    pub fn next_free(&self, blank: bool, slot: u16) -> u16 {
+        u16::from(self.next_free[usize::from(blank)][usize::from(slot)])
     }
 
     /// How many of the slots from `from` up to `to` are free.
@@ -221,6 +234,7 @@ mod tests {
             for (blank, from) in [false, true].into_iter().flat_map(|blank| (0..=slots).map(move |s| (blank, s))) {
                 let mut free = (from..slots).filter(|&s| timing.free(blank, s));
                 assert_eq!(timing.free_slots(blank, from, slots), free.clone().count() as u32);
+                assert_eq!(timing.next_free(blank, from), free.clone().next().unwrap_or(slots));
                 for n in 1..=210 {
                     assert_eq!(timing.free_slot(blank, from, n), free.next());
                 }
