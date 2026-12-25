@@ -577,14 +577,15 @@ impl Vdp {
         false
     }
 
-    /// Has VRAM take the words of the FIFO whose slots are over by `until`, which is in this line,
-    /// while there is no DMA and no read. The chip has then run up to the last of them, no further.
+    /// Has VRAM take the words of the FIFO whose slots are over by `until`, which is in this line, all
+    /// but `left` of them, while there is no DMA and no read. The chip has then run up to the last
+    /// that it took, no further.
     ///
     /// [`Vdp::advance`], which has more to look at, took half as long again for them, and a third of a
     /// frame in which the processor clears VRAM.
-    fn take_words(&mut self, until: u64) {
+    fn take_words(&mut self, until: u64, left: u8) {
         let (timing, blank, start) = (self.timing(), self.blank(), self.line_start);
-        while self.waiting != 0 && self.words_next() {
+        while self.waiting > left && self.words_next() {
             let entry = &mut self.fifo[usize::from(self.first)];
             let mut slot = timing.next_free(blank, self.slot);
             if start + timing.slot_time(slot) < entry.ready {
@@ -894,7 +895,12 @@ impl Vdp {
             && self.line != self.height()
             && now < self.line_start + LINE;
         if quiet && self.waiting == 4 {
-            self.take_words(now);
+            self.take_words(now, 0);
+            if self.waiting == 4 {
+                // The processor waits until there is room.
+                self.take_words(self.line_start + LINE - 1, 3);
+                now = now.max(self.now);
+            }
         }
         if !quiet || self.waiting == 4 {
             self.advance(now, Wait::Nothing, source);
