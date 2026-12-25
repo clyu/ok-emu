@@ -12,6 +12,10 @@ at. This is about finding the cause.
 - Profile and time release builds: dev inlines differently. The next build replaces
   `target/release/ok-emu`, so copy each one you measure, the unchanged one first, to a name of its
   own in `target/profile-game/`.
+- A build that fails leaves the last one's `target/release/ok-emu` in place, and `cargo build |
+  tail` exits with `tail`'s status, so that `cp` after it, by `&&` too, gives the old build the new
+  name. `set -o pipefail; cargo build --release 2>&1 | tail -1 && cp target/release/ok-emu
+  target/profile-game/<name>` copies only what was built.
 - What `ok-emu bench` reports per frame (compiled and interpreted cycles, skipped polling loops, how
   the video chip caught up, fastmem remaps) is documented in each core's `counters.rs` and in the
   `JitStats` of its JIT. Most of it is only kept by dev builds and by those with `--features
