@@ -3735,13 +3735,14 @@ fn rom_page(board: &Board, addr: u32) -> Option<(Region, usize)> {
 
 /// Map WRAM and the cartridge's memories into the arena: WRAM in banks $7E-$7F and its first
 /// 8 KiB at $0000-$1FFF of banks $00-$3F and $80-$BF; ROM and SRAM where the board puts them,
-/// a page at a time where a page's bytes are one page of the memory.
+/// in the pages whose bytes are one page of the memory.
 fn map_memories(arena: &mut Arena, board: &Board) -> std::io::Result<()> {
-    for page in 0..PAGES {
+    // What a page shows and whether it may be written.
+    let target = |page: usize| {
         let addr = (page << PAGE_SHIFT) as u32;
         let bank = addr >> 16;
         let a = addr & 0xFFFF;
-        let target = if bank == 0x7E || bank == 0x7F {
+        if bank == 0x7E || bank == 0x7F {
             Some((Region::Wram, (addr - 0x7E_0000) as usize, true))
         } else if bank & 0x40 == 0 && a < 0x2000 {
             Some((Region::Wram, a as usize, true))
@@ -3765,10 +3766,15 @@ fn map_memories(arena: &mut Arena, board: &Board) -> std::io::Result<()> {
                 }
                 _ => None,
             }
-        };
-        if let Some((region, offset, writable)) = target {
-            arena.map(page, Some((region, offset)), writable)?;
         }
+    };
+    let pages: Vec<_> = (0..PAGES).filter_map(|page| Some((page, target(page)?))).collect();
+    // A mapping for each run of pages that show pages of a memory that follow each other: one
+    // for each page took over 3000 calls to the kernel for a console.
+    let runs = pages.chunk_by(|&(p, (r, o, w)), &(q, next)| q == p + 1 && next == (r, o + PAGE_SIZE, w));
+    for run in runs {
+        let (first, (region, offset, writable)) = run[0];
+        arena.map_run(first, run.len(), Some((region, offset)), writable)?;
     }
     Ok(())
 }
