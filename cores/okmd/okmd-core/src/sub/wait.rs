@@ -20,7 +20,7 @@ use crate::z80::{B, Cpu};
 
 /// Bytes that a jump goes back at most in a loop looked at, and the instructions of one.
 pub(super) const LONGEST: u16 = 32;
-const MOST: usize = 8;
+const MOST: usize = 16;
 
 /// DJNZ to itself, and the time of one that jumps.
 const COUNT_DOWN: [u8; 2] = [0x10, 0xFE];
@@ -219,7 +219,7 @@ mod tests {
 
     /// Pieces of programs, each of which ends some time as long as interrupts come: the handler puts 1
     /// into E and at $1000.
-    const PIECES: [&[u8]; 20] = [
+    const PIECES: [&[u8]; 21] = [
         &[0x7A, 0xB3, 0x28, 0xFC],                   // ld a,d; or e; jr z,-4
         &[0x3A, 0x00, 0x10, 0xB7, 0x28, 0xFA],       // ld a,($1000); or a; jr z,-6
         &[0xDD, 0xCB, 0x01, 0x46, 0x28, 0xFA],       // bit 0,(ix+1); jr z,-6
@@ -240,7 +240,10 @@ mod tests {
         &[0x76, 0x7B, 0xB7, 0x28, 0xFB],                         // halt; ld a,e; or a; jr z,-5
         &[0xDD, 0x7D, 0xFD, 0x23, 0x7B, 0xB7, 0x28, 0xF8],       // ld a,ixl; inc iy; ld a,e; or a; jr z,-8
         &[0xDB, 0x00, 0x7B, 0xB7, 0x28, 0xFA],                   // in a,(0); ld a,e; or a; jr z,-6
-        &[0xAF, 0x7B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB7, 0x28, 0xF5], // more than are noted
+        // ld a,($1000); or a; exx; ld a,b; or c; exx; ld a,e; or a; jr z,-12
+        &[0x3A, 0x00, 0x10, 0xB7, 0xD9, 0x78, 0xB1, 0xD9, 0x7B, 0xB7, 0x28, 0xF4],
+        // More than are noted: ld a,e; sixteen times nop; or a; jr z,-20
+        &[0x7B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xB7, 0x28, 0xEC],
     ];
 
     #[test]
