@@ -119,7 +119,9 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         play: Option<PathBuf>,
         /// When the consoles differ, write a movie of the run from that frame on, to check it
-        /// again quickly or to examine it with `run --play`.
+        /// again quickly or to examine it with `run --play`. The JIT starts a movie with
+        /// nothing compiled, so a difference that takes code compiled before that frame may not
+        /// show in it.
         #[arg(long, value_name = "FILE")]
         save_movie: Option<PathBuf>,
     },

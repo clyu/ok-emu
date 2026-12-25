@@ -135,7 +135,11 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
                 Some(path) => {
                     let rest = (frame..frames).map_while(|f| input.get(f)).collect();
                     save_movie(path, &opts.rom, &cart, frame_start.clone(), rest)?;
-                    println!("movie of the run from this frame on written to {}", path.display());
+                    println!(
+                        "movie of the run from this frame on written to {} (it starts with nothing compiled: a \
+                         difference that takes code compiled earlier may not show in it)",
+                        path.display()
+                    );
                 }
                 None => println!("(--save-movie <file> writes a movie of the run from this frame on)"),
             }
