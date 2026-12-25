@@ -81,6 +81,12 @@ static MIXED: LazyLock<Box<[u8; 0x1_0000]>> = LazyLock::new(|| {
     table
 });
 
+/// Has the tables ready, which the first line with the display on would otherwise wait for.
+pub(super) fn prepare() {
+    LazyLock::force(&PLANES);
+    LazyLock::force(&MIXED);
+}
+
 /// A sprite as fetched for a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Sprite {

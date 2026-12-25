@@ -42,6 +42,12 @@ static SINE: LazyLock<[u16; 256]> = LazyLock::new(|| {
 static POWER: LazyLock<[u16; 256]> =
     LazyLock::new(|| std::array::from_fn(|i| (2048.0 * (-(i as f64 + 1.0) / 256.0).exp2()).round() as u16));
 
+/// Has the tables ready, which the first sample that is heard would otherwise wait for.
+pub fn prepare() {
+    LazyLock::force(&SINE);
+    LazyLock::force(&POWER);
+}
+
 /// What detune adds to the phase's step, by its size and key code.
 const DETUNE: [[u8; 32]; 4] = [
     [0; 32],

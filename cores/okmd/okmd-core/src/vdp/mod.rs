@@ -17,6 +17,8 @@
 pub mod render;
 pub mod timing;
 
+use std::sync::LazyLock;
+
 use serde::{Deserialize, Serialize};
 
 use render::Renderer;
@@ -159,6 +161,13 @@ pub struct Vdp {
     pub frames: u64,
     #[serde(skip)]
     pub renderer: Renderer,
+}
+
+/// Has the tables ready that lines are timed and drawn with.
+pub fn prepare() {
+    LazyLock::force(&H40);
+    LazyLock::force(&H32);
+    render::prepare();
 }
 
 impl Vdp {

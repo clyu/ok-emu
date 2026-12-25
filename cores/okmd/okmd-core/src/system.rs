@@ -4,8 +4,10 @@ use std::io;
 
 use crate::bus::Bus;
 use crate::cart::{Cartridge, Region};
+use crate::fm;
 use crate::io::Pad;
 use crate::m68k::{self, State};
+use crate::vdp;
 
 /// A Mega Drive with a cartridge in it.
 #[derive(Debug)]
@@ -18,8 +20,12 @@ pub struct MegaDrive {
 
 impl MegaDrive {
     /// Powers a console on with `cart`, one of `region` or, by default, of the region that the
-    /// cartridge's header asks for.
+    /// cartridge's header asks for. The tables that its chips look things up in are ready then: the
+    /// one of the opcodes took two fifths of a first frame that had to work it out.
     pub fn new(cart: &Cartridge, region: Option<Region>, pads: [Pad; 2]) -> io::Result<Self> {
+        m68k::decode::prepare();
+        vdp::prepare();
+        fm::prepare();
         let bus = Bus::new(cart, region.unwrap_or_else(|| cart.region()), pads)?;
         let mut console = Self { cpu: m68k::Cpu::default(), bus, rom_sha1: cart.sha1 };
         console.cpu.reset(&mut console.bus);

@@ -448,6 +448,11 @@ pub fn table() -> &'static [Op] {
     &TABLE
 }
 
+/// Has the table ready, which the first instruction would otherwise wait for.
+pub fn prepare() {
+    LazyLock::force(&TABLE);
+}
+
 /// What `opcode` does.
 pub fn decode(opcode: u16) -> Op {
     TABLE[usize::from(opcode)]
