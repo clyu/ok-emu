@@ -45,6 +45,9 @@ impl Cpu {
     }
 
     /// Runs an instruction, or 4 cycles when the processor is stopped.
+    ///
+    /// Interrupts and exceptions have functions of their own: inlined, they had each instruction save
+    /// all registers of the host.
     pub fn step(&mut self, bus: &mut impl Bus) {
         if self.regs.state != State::Running {
             bus.idle(4);
@@ -78,6 +81,8 @@ impl Cpu {
     }
 
     /// Takes the interrupt of `level`.
+    #[cold]
+    #[inline(never)]
     pub fn interrupt(&mut self, bus: &mut impl Bus, level: u8) {
         self.regs.state = State::Running;
         bus.idle(6);
@@ -100,6 +105,8 @@ impl Cpu {
     }
 
     /// Pushes `pc` and the status register, and goes to where `vector` points.
+    #[cold]
+    #[inline(never)]
     fn exception(&mut self, bus: &mut impl Bus, vector: u8, pc: u32) -> Access<()> {
         let sr = self.regs.sr();
         self.regs.set_system(self.regs.system & !TRACE | SUPERVISOR);
@@ -126,6 +133,8 @@ impl Cpu {
     }
 
     /// Takes the address error exception, for an access of the instruction `opcode`.
+    #[cold]
+    #[inline(never)]
     fn address_error(&mut self, bus: &mut impl Bus, fault: Fault, opcode: u16) {
         bus.idle(4);
         let sr = self.regs.sr();
@@ -708,6 +717,8 @@ impl Cpu {
     }
 
     /// Takes an exception instead of the instruction.
+    #[cold]
+    #[inline(never)]
     fn refuse(&mut self, bus: &mut impl Bus, vector: u8) -> Access<()> {
         bus.idle(4);
         self.exception(bus, vector, self.regs.pc)
