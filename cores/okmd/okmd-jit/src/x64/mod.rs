@@ -63,6 +63,16 @@ impl Hasher for PcHasher {
     }
 }
 
+/// Addresses that the maps have room for from the start: more than a game's first minutes have code
+/// at. A map that is full moves all that it holds to one twice as large, for which two frames of a
+/// game waited 40 and 230 µs.
+const ROOM: usize = 7 << 11;
+
+/// An empty map with [`ROOM`].
+fn roomy<V>() -> PcMap<V> {
+    PcMap::with_capacity_and_hasher(ROOM, BuildHasherDefault::default())
+}
+
 /// A compiled block, or an entry inside one.
 #[derive(Debug)]
 struct Compiled {
@@ -207,11 +217,11 @@ impl X64Jit {
             faults,
             enter,
             env: globals.env,
-            blocks: PcMap::default(),
+            blocks: roomy(),
             seen: (!config.eager).then(Seen::default),
             recent: Box::new([NOTHING; RECENT]),
-            unlinked: PcMap::default(),
-            within: PcMap::default(),
+            unlinked: roomy(),
+            within: roomy(),
             targets: Targets::default(),
             recompiles: PcMap::default(),
             ctx: Box::default(),
