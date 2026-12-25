@@ -293,6 +293,13 @@ impl Vdp {
         self.advance(until, Wait::Nothing, source);
     }
 
+    /// Runs up to the last access of a processor, which [`Vdp::write_data`] may have left undone.
+    pub fn settle(&mut self, source: &impl DmaSource) {
+        if self.due() > self.now {
+            self.advance(self.now, Wait::Nothing, source);
+        }
+    }
+
     /// Whether the processor waits for DMA from its memory.
     pub fn holds_processor(&self) -> bool {
         self.dma == Dma::Bus
@@ -314,8 +321,19 @@ impl Vdp {
         }
     }
 
+    /// The master clock up to which the chip is to have run, which [`Vdp::write_data`] may leave to
+    /// the next [`Vdp::advance`]: the time of the last word in the FIFO, if it has not run up to there.
+    fn due(&self) -> u64 {
+        if self.waiting == 0 {
+            return self.now;
+        }
+        let last = self.fifo[usize::from((self.first + self.waiting - 1) & 3)];
+        self.now.max(last.ready - FIFO_DELAY)
+    }
+
     /// Runs up to `until`, or to where what the processor waits for is there.
     fn advance(&mut self, until: u64, wait: Wait, source: &impl DmaSource) {
+        let until = until.max(self.due());
         while self.now < until && !self.done(wait) {
             if self.waiting == 0 {
                 if self.reading.is_none() && matches!(self.dma, Dma::None | Dma::FillWait) {
@@ -770,18 +788,27 @@ impl Vdp {
 
     /// Writes a word to the data port at the master clock `now`; gives when the processor goes
     /// on, which waits while the FIFO is full.
+    ///
+    /// While there is room in any case and nothing else goes on, the chip need not run up to `now`: the
+    /// words tell when they came, for the slots to take them as they would have. It then runs for a
+    /// few words at a time, and up to every event that another part of the console sees.
     pub fn write_data(&mut self, now: u64, data: u16, source: &impl DmaSource) -> u64 {
-        self.advance(now, Wait::Nothing, source);
-        self.second = false;
-        if self.waiting == 4 {
-            self.advance(u64::MAX, Wait::Room, source);
+        let mut now = now.max(self.due());
+        let quiet = self.waiting < 4 && self.dma == Dma::None && self.reading.is_none();
+        if !quiet || self.line == self.height() || now >= self.line_start + LINE {
+            self.advance(now, Wait::Nothing, source);
+            if self.waiting == 4 {
+                self.advance(u64::MAX, Wait::Room, source);
+            }
+            now = self.now;
         }
+        self.second = false;
         self.cancel_read();
-        self.push(data, self.now);
+        self.push(data, now);
         if self.dma == Dma::FillWait {
             self.dma = Dma::FillStart;
         }
-        self.now
+        now
     }
 
     /// Reads a word from the data port.
@@ -890,7 +917,7 @@ impl Vdp {
         status
     }
 
-    /// The status register as it reads now.
+    /// The status register as it reads at the time that the chip has run up to.
     pub fn status(&self) -> u16 {
         let dot = self.timing().dot_at(self.now - self.line_start);
         let (on, off) = self.timing().blank;
@@ -1339,7 +1366,7 @@ mod tests {
     #[test]
     fn slots_that_nothing_uses_are_passed_over() {
         let mut random = numbers();
-        let mut held = 0;
+        let (mut held, mut behind) = (0, 0);
         for round in 0..300 {
             let mut vdp = varied(&mut random);
             run_to(&mut vdp, random(262) as u16);
@@ -1391,15 +1418,27 @@ mod tests {
                 }
                 let state = |vdp: &Vdp| {
                     let ports = (vdp.address, vdp.code, vdp.regs, vdp.fifo, vdp.waiting, vdp.read, vdp.reading);
-                    (vdp.now, vdp.line, vdp.slot, vdp.dma, vdp.vint, vdp.hint, ports)
+                    // A slot that starts just now is of no use to words that wait: they had it, or are not ready.
+                    let gone = if vdp.waiting == 0 { 0 } else { vdp.timing().slot_after(vdp.now - vdp.line_start) };
+                    (vdp.now, vdp.line, vdp.slot.max(gone), vdp.dma, vdp.vint, vdp.hint, ports)
                 };
+                // What the rest of the console sees at any time.
+                let seen = |vdp: &Vdp| (vdp.due(), vdp.line, vdp.frames, vdp.vint, vdp.hint, vdp.dma);
+                assert_eq!(seen(&vdp), seen(&by_slots), "round {round}, step {step}");
+                if random(3) != 0 {
+                    // It may leave words to later steps.
+                    behind += u32::from(vdp.now != by_slots.now);
+                    continue;
+                }
+                vdp.settle(&Words);
                 assert_eq!(state(&vdp), state(&by_slots), "round {round}, step {step}");
             }
+            vdp.settle(&Words);
             assert!(vdp.vram == by_slots.vram && vdp.cram == by_slots.cram && vdp.vsram == by_slots.vsram);
             [&mut vdp, &mut by_slots].iter_mut().for_each(|vdp| run_to(vdp, 242));
             assert!(vdp.renderer.picture() == by_slots.renderer.picture(), "round {round}");
         }
-        assert!(held > 1000, "{held} times held by DMA");
+        assert!(held > 1000 && behind > 1000, "{held} times held by DMA, {behind} times behind");
     }
 
     #[test]

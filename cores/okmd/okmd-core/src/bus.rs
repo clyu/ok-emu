@@ -618,7 +618,10 @@ impl Bus {
                 self.note(addr, v, 2, false);
                 v
             }
-            0xC0..=0xDF if addr & 0x7_00E0 == 0 && addr & 0x1C != 0 => self.vdp.status(),
+            0xC0..=0xDF if addr & 0x7_00E0 == 0 && addr & 0x1C != 0 => {
+                self.vdp.settle(&source);
+                self.vdp.status()
+            }
             _ => 0xFFFF,
         }
     }
