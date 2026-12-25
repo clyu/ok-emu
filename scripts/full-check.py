@@ -10,6 +10,7 @@ The steps, all but `test` by default (`--steps fmt,clippy,clippy-release,test-de
   clippy-release  cargo clippy --profile quick --workspace --all-targets -- -D warnings
   test            cargo test --release --no-fail-fast -p PACKAGE... -- --show-output
   test-dev        cargo test --no-fail-fast -p PACKAGE... -- --show-output
+A test step has cargo build the tests and runs several of the test binaries at once.
 The test steps test the packages that the working tree's changes against HEAD (untracked
 files included) can reach: those holding a changed file and those that depend on them, tests
 included. A change to a workspace file (Cargo.toml, Cargo.lock, .cargo/ and the like) or to
@@ -18,7 +19,8 @@ a file under crates/ or cores/ outside every package (test ROMs) reaches them al
 (scripts/, documents) reach none, and the test steps then do not run. A line before the
 steps names the changed packages and counts those tested.
 Arguments after `--` take the place of the packages in both test steps, to run some of the
-tests the same way: `full-check.py --steps test-dev -- -p okfc-jit --test differential h3001`.
+tests the same way, one binary after the other, by cargo:
+`full-check.py --steps test-dev -- -p okfc-jit --test differential h3001`.
 When fmt or a clippy step fails, the test steps after it do not run; `--steps test-dev` runs
 them regardless.
 
@@ -71,7 +73,16 @@ Why it runs this way:
     whose results it can change. clippy runs on the whole workspace: cargo checks again only
     the packages a change reaches, which takes seconds.
   * clippy-release repeats the warnings of clippy for code both configurations compile; its
-    summary leaves those out and gives only how many there were.
+    summary leaves those out and gives only how many there were. The two do not run at the
+    same time, which would save some 10 s: when a change reaches every package, they left
+    0.6 GB of 8 free.
+  * cargo test runs one test binary after the other, and most of the 120 have a few short
+    tests or one long one, so that it kept 2 of 8 hardware threads busy. The binaries do not
+    depend on each other (their temporary files' names have their process ID, their ports are
+    free ones), so TEST_BINARIES of them run at once, with as many threads each as libtest
+    gives them: those that have work left use the whole machine. The ones that took longest in
+    the last run (DIR/test-times.json) start first, so that none is left running alone at the
+    end. cargo itself runs the documentation tests, meanwhile.
 """
 
 import argparse
@@ -80,9 +91,12 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -102,6 +116,8 @@ DEFAULT_STEPS = ("fmt", "clippy", "clippy-release", "test-dev")
 TESTS = ("test", "test-dev")
 # The steps whose failure keeps the test steps after them from running.
 LINTS = ("fmt", "clippy", "clippy-release")
+# How many test binaries run at once.
+TEST_BINARIES = 4
 
 # Limits that keep one bad change (a broken macro, a proptest's long input) from flooding the
 # summary; the logs have everything.
@@ -162,7 +178,7 @@ def git_paths(*args):
 
 def workspace_packages():
     """Package name -> (its directory relative to ROOT, the workspace packages it depends on,
-    tests and build scripts included)."""
+    tests and build scripts included, whether it has a library)."""
     out = subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--no-deps"],
         cwd=ROOT, stdout=subprocess.PIPE, check=True,
@@ -173,6 +189,7 @@ def workspace_packages():
         p["name"]: (
             Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(),
             {d["name"] for d in p["dependencies"] if d["name"] in names},
+            any("lib" in t["kind"] for t in p["targets"]),
         )
         for p in meta["packages"]
     }
@@ -190,7 +207,7 @@ def test_scope():
     owners = {}
     for path in sorted(changed):
         owner = max(
-            (name for name, (d, _) in packages.items() if path.startswith(d + "/")),
+            (name for name, (d, _, _) in packages.items() if path.startswith(d + "/")),
             key=lambda name: len(packages[name][0]),
             default=None,
         )
@@ -203,7 +220,7 @@ def test_scope():
     reached, todo = set(owners), list(owners)
     while todo:
         name = todo.pop()
-        for other, (_, deps) in packages.items():
+        for other, (_, deps, _) in packages.items():
             if name in deps and other not in reached:
                 reached.add(other)
                 todo.append(other)
@@ -275,6 +292,111 @@ def diagnostics(lines):
         if d not in unique:
             unique.append(d)
     return unique
+
+
+# --- running the steps ---
+
+
+def run_logged(cmd, env, log):
+    """Run cmd with its whole output in the file `log`; returns its exit status."""
+    with open(log, "w") as f:
+        f.write(f"$ {shlex.join(cmd)}\n")
+        f.flush()
+        return subprocess.run(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
+
+
+def test_binaries(messages, packages):
+    """The test binaries among cargo's JSON messages: (package, how cargo names the binary's
+    target in its output, and in arguments, the executable, the package's directory)."""
+    names = {ROOT / d: name for name, (d, _, _) in packages.items()}
+    found = []
+    for line in messages.splitlines():
+        m = json.loads(line)
+        if m["reason"] != "compiler-artifact" or not m["executable"] or not m["profile"]["test"]:
+            continue
+        target, directory = m["target"], Path(m["manifest_path"]).parent
+        kind, source = target["kind"][0], Path(target["src_path"]).relative_to(directory)
+        if kind == "test":
+            running, args = str(source), f"--test {target['name']}"
+        else:
+            running = f"unittests {source}"
+            args = f"--bin {target['name']}" if kind == "bin" else "--lib"
+        found.append((names[directory], running, args, m["executable"], directory))
+    return found
+
+
+def run_tests(step, tested, env, log, times_file):
+    """Do what `cargo test` does for the packages `tested` (None: the whole workspace), several
+    test binaries at once, with the output it would have in the file `log`, each binary's in
+    one piece; returns the exit status."""
+    packages = workspace_packages()
+    base = COMMANDS[step]
+    scope = ["--workspace"] if tested is None else [a for name in tested for a in ("-p", name)]
+    build = [*base, *scope, "--no-run", "--message-format=json-render-diagnostics"]
+    with open(log, "w") as f:
+        f.write(f"$ {shlex.join(build)}\n")
+        f.flush()
+        built = subprocess.run(build, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=f, text=True)
+    if built.returncode:
+        return built.returncode
+    try:
+        times = json.loads(times_file.read_text())
+    except (OSError, ValueError):
+        times = {}
+    lock = threading.Lock()
+    failed = []
+
+    def finished(text):
+        with lock, open(log, "a") as f:
+            f.write(text if text.endswith("\n") else text + "\n")
+
+    def key(binary):
+        return f"{step} {binary[0]} {binary[2]}"
+
+    def run_binary(binary):
+        package, running, args, executable, directory = binary
+        start = time.monotonic()
+        p = subprocess.run(
+            [executable, "--show-output"], cwd=directory, stdin=subprocess.DEVNULL,
+            env={**env, "CARGO_MANIFEST_DIR": str(directory)},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        )
+        times[key(binary)] = round(time.monotonic() - start, 2)
+        text = f"     Running {running} ({relative(executable)})\n{p.stdout}"
+        if p.returncode:
+            failed.append(binary)
+            text += f"\nerror: test failed, to rerun pass `-p {package} {args}`\n"
+        if p.returncode not in (0, 101):  # not libtest's status for failed tests
+            how = f"exit status: {p.returncode}"
+            if p.returncode < 0:
+                how = f"signal: {-p.returncode}, {signal.Signals(-p.returncode).name}"
+            text += f"\nCaused by:\n  process didn't exit successfully: `{executable}` ({how})\n"
+        finished(text)
+
+    def run_docs():
+        # cargo refuses --doc when none of the packages has a library.
+        if not any(packages[n][2] for n in tested or packages):
+            return 0
+        # The packages that the tests were built with: others, such as only those with a
+        # library, give the dependencies other features, with which cargo builds all again.
+        cmd = [*base, *scope, "--doc", "--", "--show-output"]
+        p = subprocess.run(
+            cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace",
+        )
+        finished(p.stdout)
+        return p.returncode
+
+    binaries = test_binaries(built.stdout, packages)
+    binaries.sort(key=lambda b: times.get(key(b), float("inf")), reverse=True)
+    with ThreadPoolExecutor(TEST_BINARIES) as pool, ThreadPoolExecutor(1) as docs:
+        doc_status = docs.submit(run_docs)
+        list(pool.map(run_binary, binaries))
+    times_file.write_text(json.dumps(times, indent=0, sort_keys=True))
+    return 101 if failed else doc_status.result()
+
+
+# --- the summary ---
 
 
 def fmt_report(lines):
@@ -403,6 +525,11 @@ def main():
     failed, not_run, sections = [], [], []
     unreached = []  # the test steps not run, as no change reaches a package
     clippy_found = []  # clippy's diagnostics, which clippy-release repeats
+
+    def timed(run, *args):
+        start = time.monotonic()
+        return run(*args), time.monotonic() - start
+
     for step in steps:
         log = log_dir / f"{step}.log"
         lints_failed = [s for s in failed if s in LINTS]
@@ -417,25 +544,17 @@ def main():
             unreached.append(step)
             print(f"{step:14} {'not run':16} {'':6}  the changes reach no package", flush=True)
             continue
-        cmd = list(COMMANDS[step])
-        if step in TESTS:
-            if test_args is not None:
-                args = list(test_args)
-            elif tested is None:
-                args = ["--workspace"]
-            else:
-                args = [a for name in tested for a in ("-p", name)]
+        if step in LINTS:
+            code, seconds = timed(run_logged, COMMANDS[step], env, log)
+        elif test_args is None:
+            code, seconds = timed(run_tests, step, tested, env, log, log_dir / "test-times.json")
+        else:
+            args = list(test_args)
             if "--" in args:
                 args.insert(args.index("--") + 1, "--show-output")
             else:
                 args += ["--", "--show-output"]
-            cmd += args
-        start = time.monotonic()
-        with open(log, "w") as f:
-            f.write(f"$ {shlex.join(cmd)}\n")
-            f.flush()
-            code = subprocess.run(cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT).returncode
-        seconds = time.monotonic() - start
+            code, seconds = timed(run_logged, COMMANDS[step] + args, env, log)
         lines = log.read_text(errors="replace").splitlines()
         if step in TESTS:
             # The build's output ends where the first test binary starts; what tests print
