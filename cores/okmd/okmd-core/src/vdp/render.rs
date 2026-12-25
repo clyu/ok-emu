@@ -245,6 +245,29 @@ fn mix_plain(a: &mut [u8], b: &[u8], sprites: &[u8]) {
     }
 }
 
+/// Where the planes' maps have the cells that a line shows: their size as in [`Vdp::map_size`], the
+/// line as in [`Vdp::picture_line`], and [`Vdp::doubled`].
+struct Cells {
+    size: (u32, u32, u32),
+    line: u32,
+    doubled: u32,
+}
+
+impl Cells {
+    /// Where the map that starts at `base` has the row that a vertical scroll brings to the line, and
+    /// which row of its tiles the line shows.
+    fn row(&self, base: u32, vertical: u32) -> (u32, u32) {
+        let ((_, shift, down), y) = (self.size, self.line + vertical);
+        (base + ((y >> (3 + self.doubled) & down) << shift << 1), y & (7 + 8 * self.doubled))
+    }
+
+    /// Where a row has the two cells that a horizontal scroll brings to a column, counted from the
+    /// one left of the picture.
+    fn column(&self, scroll: u32, column: u32) -> u32 {
+        2 * ((2 * column).wrapping_sub(2).wrapping_sub(2 * (scroll >> 4)) & self.size.0)
+    }
+}
+
 /// How the sprites' table and the planes' maps give a tile its palette and priority.
 fn attributes(entry: u16) -> u8 {
     ((entry >> 13 & 3) as u8 * 0x10) | if entry & 0x8000 != 0 { PRIORITY } else { 0 }
@@ -686,21 +709,14 @@ impl Vdp {
             }
             return;
         }
-        let doubled = self.doubled();
-        let field = u32::from(self.odd) & doubled;
-        let line = u32::from(self.v_counter(self.line)) << doubled | field;
-        let (across, shift, down) = self.map_size();
+        let cells = self.cells();
+        let (line, doubled) = (cells.line, cells.doubled);
         for plane in 0..2 {
             let base = self.map_base(plane);
             let scroll = u32::from(self.renderer.scroll[plane]);
             let fine = (scroll & 15) as usize;
-            // The row of the plane's map, and that of its tiles.
-            let rows = |vertical: u32| {
-                let y = line + vertical;
-                (base + (((y >> (3 + doubled) & down) << shift) << 1), y & (7 + 8 * doubled))
-            };
             let by_column = self.regs[11] & 4 != 0;
-            let (mut map, mut row) = rows(self.vertical_scroll(plane, 0));
+            let (mut map, mut row) = cells.row(base, self.vertical_scroll(plane, 0));
             let hidden = self.renderer.hidden >> plane & 1 != 0;
             let mut windowed = plane == 0 && columns.start > 1 && self.in_window(columns.start - 2);
             for column in columns.clone() {
@@ -711,10 +727,9 @@ impl Vdp {
                     continue;
                 }
                 if by_column {
-                    (map, row) = rows(self.vertical_scroll(plane, column));
+                    (map, row) = cells.row(base, self.vertical_scroll(plane, column));
                 }
-                let cell_x = (2 * column).wrapping_sub(2).wrapping_sub(2 * (scroll >> 4)) & across;
-                let at = map + 2 * cell_x;
+                let at = map + cells.column(scroll, column);
                 let mut dots = [0; 16];
                 if !hidden {
                     dots[..8].copy_from_slice(&self.tile(self.word(at), row, doubled).to_le_bytes());
@@ -732,12 +747,28 @@ impl Vdp {
         }
     }
 
+    /// The current line among those that the maps and tiles have for the picture: twice as many as
+    /// it has if its fields show different ones.
+    fn picture_line(&self) -> u32 {
+        let doubled = self.doubled();
+        u32::from(self.v_counter(self.line)) << doubled | u32::from(self.odd) & doubled
+    }
+
+    /// The cells that the current line shows.
+    fn cells(&self) -> Cells {
+        Cells { size: self.map_size(), line: self.picture_line(), doubled: self.doubled() }
+    }
+
+    /// Where the map has two cells of the window, in a column of the picture counted from 1.
+    fn window_cells(&self, column: u32, line: u32) -> u32 {
+        let (base, shift) = self.window_map();
+        base + 2 * ((line >> (3 + self.doubled()) << shift) | (2 * (column - 1)))
+    }
+
     /// Fetches two cells of the window, which does not scroll.
     fn fetch_window(&mut self, column: u32, line: u32) {
         let doubled = self.doubled();
-        let (base, shift) = self.window_map();
-        let (cell_y, row) = (line >> (3 + doubled), line & (7 + 8 * doubled));
-        let at = base + 2 * ((cell_y << shift) | (2 * (column - 1)));
+        let (at, row) = (self.window_cells(column, line), line & (7 + 8 * doubled));
         let hidden = self.renderer.hidden & 8 != 0;
         for i in 0..2 {
             let dots = if hidden { 0 } else { self.tile(self.word(at + 2 * i), row, doubled) };
