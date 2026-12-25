@@ -14,3 +14,8 @@
 # Setting RUSTFLAGS in the environment replaces it.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "llvm-args=-x86-branches-within-32B-boundaries", "-C", "target-cpu=x86-64-v3"]
+
+# Shows the code that cargo has read this file, also where RUSTFLAGS replaces the flags above:
+# ok-vmem, which every core uses, does not compile without it.
+[env]
+OK_EMU_CARGO_CONFIG = "read"

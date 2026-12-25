@@ -13,6 +13,19 @@
 
 pub mod arena;
 
+// Cargo looks for `.cargo/config.toml` from the directory it runs in, and says nothing when it
+// finds none: a program elsewhere that uses the cores would build without the flags for the
+// CPU and run slower than ok-emu does. The check is here as every core uses this crate.
+const _: () = assert!(
+    option_env!("OK_EMU_CARGO_CONFIG").is_some(),
+    concat!(
+        "cargo has not read ok-emu's .cargo/config.toml, whose flags its speed rests on: ",
+        "run cargo in ok-emu's repository (`--manifest-path` names a package elsewhere), or as `cargo --config ",
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.cargo/config.toml`"
+    )
+);
+
 /// Page protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Prot {
