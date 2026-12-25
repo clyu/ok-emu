@@ -526,12 +526,19 @@ impl Em<'_> {
         self.cycles += 1;
     }
 
+    /// Add `cycles` master cycles of an instruction, which has fewer than 128, to the clock.
+    fn add_clock(&mut self, cycles: u32) {
+        let cycles = i8::try_from(cycles).expect("an instruction's master cycles");
+        asm!(self.ops ; add r13, BYTE cycles);
+    }
+
     /// The penalty of the direct page modes when D's low byte is not zero.
     fn direct_penalty(&mut self) {
         self.directs += 1;
         let idle = self.idle_cycles();
         self.fused(|ops| asm!(ops ; test DWORD [BYTE r14 + off::D], 0xFF), |ops| asm!(ops ; jz >no));
-        asm!(self.ops ; add r13, idle as i32 ; no:);
+        self.add_clock(idle);
+        asm!(self.ops ; no:);
         self.most += idle;
     }
 
@@ -888,7 +895,8 @@ impl Em<'_> {
             let idle = self.idle_cycles();
             asm!(self.ops ; xor edx, ecx);
             self.fused(|ops| asm!(ops ; test edx, 0xFF_FF00u32 as i32), |ops| asm!(ops ; jz >same));
-            asm!(self.ops ; add r13, idle as i32 ; same:);
+            self.add_clock(idle);
+            asm!(self.ops ; same:);
             self.most += idle;
         }
     }
@@ -1114,7 +1122,7 @@ impl Em<'_> {
     fn end_insn(&mut self) {
         self.most += self.statics;
         if self.statics > 0 {
-            asm!(self.ops ; add r13, self.statics as i32);
+            self.add_clock(self.statics);
             self.statics = 0;
         }
         let last = self.mdr.take();
@@ -1575,7 +1583,7 @@ impl Em<'_> {
         self.bus_holds(last);
         // A cycle more to take it.
         let idle = self.idle_cycles();
-        asm!(self.ops ; add r13, idle as i32);
+        self.add_clock(idle);
         self.most += idle;
         self.cycles += 1;
         self.exit_to(target);
@@ -1846,13 +1854,13 @@ impl Em<'_> {
                 Cold::Alu { label, back, exit, width, alu } => {
                     // The registers' accesses take fewer cycles than the code counts for
                     // memory.
-                    let faster = (MEMORY - FAST as u32) * width;
+                    let faster = ((MEMORY - FAST as u32) * width) as i8;
                     asm!(self.ops ; =>label);
                     self.call_alu(alu);
                     self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
                     self.fused(|ops| asm!(ops ; test eax, ALU_REGISTERS as i32), |ops| asm!(ops ; jz >memory));
                     asm!(self.ops
-                        ; sub r13, faster as i32
+                        ; sub r13, BYTE faster
                         ; memory:
                         ; and eax, 0xFFFF
                     );
