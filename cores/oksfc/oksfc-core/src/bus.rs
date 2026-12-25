@@ -16,7 +16,7 @@ use crate::cart::{Board, CartTarget, Cartridge, MapMode, Region as VideoRegion, 
 use crate::clock::Timing;
 use crate::cpu::{self, Interrupt};
 use crate::cx4::{Activity, Cx4, Cx4Engine};
-use crate::dma::{Channel, WRAM_PORT, a_bus_reachable, a_bus_reaches_wram};
+use crate::dma::{B_BUS, Channel, WRAM_PORT, a_bus_reachable, a_bus_reaches_wram};
 use crate::gsu::{Gsu, GsuEngine};
 use crate::io::{AUTO_JOYPAD_AT, AUTO_JOYPAD_CYCLES, CPU_VERSION, CpuIo, IRQ_DELAY, IRQ_LINE_DELAY, NMI_AT, NMI_DELAY};
 use crate::obc1;
@@ -2877,6 +2877,9 @@ impl SysBus {
         self.tick(DMA_BYTE / 2);
         if b_to_a {
             let v = if valid { self.b_read(b) } else { 0 };
+            if valid && self.watch.is_some() {
+                self.note_watched(B_BUS | u32::from(b), v, false);
+            }
             self.mdr = v;
             self.tick(DMA_BYTE / 2);
             if a_bus_reachable(a) {
@@ -2892,6 +2895,9 @@ impl SysBus {
             self.tick(DMA_BYTE / 2);
             if valid {
                 self.b_write(b, v);
+                if self.watch.is_some() {
+                    self.note_watched(B_BUS | u32::from(b), v, true);
+                }
             }
         }
     }
@@ -4216,6 +4222,50 @@ mod tests {
         for (i, reg) in [0x2181, 0x2182, 0x2183].into_iter().enumerate() {
             bus.write(reg, (addr >> (8 * i)) as u8);
         }
+    }
+
+    /// DMA and HDMA give a register of the B-bus, not a bank: a watch sees it in bank $00.
+    #[test]
+    fn dma_s_and_hdma_s_accesses_to_the_b_bus_are_watched() {
+        let mut bus = SysBus::new(&cart(), VideoRegion::Ntsc).unwrap();
+        let mut w = BusWatch::default();
+        w.add(0x00_2121, 0x00_2121, false, true);
+        w.add(0x00_2180, 0x00_2180, true, false);
+        bus.set_watch(Some(w)).unwrap();
+        let take = |bus: &mut SysBus| bus.watch.as_mut().unwrap().hit.take().map(|h| (h.addr, h.value, h.write));
+        // Channel 0 between $70:0100, or $70:0200 from the B-bus, and $21`port`.
+        let channel_0 = |bus: &mut SysBus, params: u8, port: u8| {
+            let high = if params & 0x80 != 0 { 0x02 } else { 0x01 };
+            for (reg, v) in [(0x4300, params), (0x4301, port), (0x4302, 0x00), (0x4303, high), (0x4304, 0x70)] {
+                bus.write(reg, v);
+            }
+        };
+        let dma_of_a_byte = |bus: &mut SysBus| {
+            for (reg, v) in [(0x4305, 1), (0x4306, 0), (0x420B, 0x01)] {
+                bus.write(reg, v);
+            }
+            bus.idle();
+            bus.idle();
+        };
+        // For HDMA: a line with a byte, then the end.
+        for (i, v) in [0x81, 0x5A, 0x00].into_iter().enumerate() {
+            bus.write(0x70_0100 + i as u32, v);
+        }
+        channel_0(&mut bus, 0x00, 0x21);
+        dma_of_a_byte(&mut bus);
+        assert_eq!(take(&mut bus), Some((0x00_2121, 0x81, true)));
+        bus.write(0x7E_1000, 0x66);
+        wram_port(&mut bus, 0x1000);
+        channel_0(&mut bus, 0x80, 0x80);
+        dma_of_a_byte(&mut bus);
+        assert_eq!(take(&mut bus), Some((0x00_2180, 0x66, false)));
+        channel_0(&mut bus, 0x00, 0x21);
+        idle_until(&mut bus, |b| b.v == 225);
+        bus.write(0x420C, 0x01);
+        idle_until(&mut bus, |b| b.v == 10);
+        let hit = bus.watch.as_mut().unwrap().hit.take().unwrap();
+        assert_eq!((hit.addr, hit.value, hit.write, hit.v), (0x00_2121, 0x5A, true, 0));
+        assert!(hit.h > 1024, "in the horizontal blank: {}", hit.h);
     }
 
     #[test]

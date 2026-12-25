@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 /// The B-bus address of WRAM's port, $2180.
 pub const WRAM_PORT: u8 = 0x80;
 
+/// Where the S-CPU has the B-bus's registers in bank $00, as a watch names those that DMA
+/// accesses.
+pub const B_BUS: u32 = 0x00_2100;
+
 /// One channel's registers ($43x0-$43xF) and HDMA state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
