@@ -42,6 +42,13 @@ static SINE: LazyLock<[u16; 256]> = LazyLock::new(|| {
 static POWER: LazyLock<[u16; 256]> =
     LazyLock::new(|| std::array::from_fn(|i| (2048.0 * (-(i as f64 + 1.0) / 256.0).exp2()).round() as u16));
 
+/// The tables, for a sample to look up whether they are ready only once.
+#[derive(Clone, Copy)]
+struct Tables {
+    sine: &'static [u16; 256],
+    power: &'static [u16; 256],
+}
+
 /// Has the tables ready, which the first sample that is heard would otherwise wait for.
 pub fn prepare() {
     LazyLock::force(&SINE);
@@ -221,6 +228,10 @@ impl Operator {
 
     /// Moves the envelope on, at its `count`th update.
     fn envelope(&mut self, count: u32) {
+        // Most operators are silent most of the time.
+        if self.stage == Stage::Release && self.attenuation == SILENT {
+            return;
+        }
         let rate = match self.stage {
             Stage::Attack => self.rate(self.attack),
             Stage::Decay => self.rate(self.decay),
@@ -246,7 +257,8 @@ impl Operator {
     }
 
     /// The output with `modulation` added to the phase, 14 bits signed.
-    fn output(&mut self, modulation: i32, tremolo: u16) -> i16 {
+    #[inline(always)]
+    fn output(&mut self, tables: Tables, modulation: i32, tremolo: u16) -> i16 {
         let mut attenuation = self.attenuation;
         if self.ssg & 8 != 0 && self.shows_inverted() {
             attenuation = 0x200_u16.wrapping_sub(attenuation) & SILENT;
@@ -259,8 +271,8 @@ impl Operator {
         if attenuation < SILENT {
             let phase = (self.phase >> 10).wrapping_add_signed(modulation);
             let quarter = if phase & 0x100 != 0 { !phase } else { phase } & 0xFF;
-            let total = u32::from(SINE[quarter as usize]) + (u32::from(attenuation) << 2);
-            let size = u32::from(POWER[(total & 0xFF) as usize]) << 2 >> (total >> 8);
+            let total = u32::from(tables.sine[quarter as usize]) + (u32::from(attenuation) << 2);
+            let size = u32::from(tables.power[(total & 0xFF) as usize]) << 2 >> (total >> 8);
             out = if phase & 0x200 != 0 { -(size as i16) } else { size as i16 };
         }
         self.out = [out, self.out[0]];
@@ -284,7 +296,7 @@ struct Channel {
 
 impl Channel {
     /// The channel's sample, 14 bits signed.
-    fn output(&mut self, tremolo: u8) -> i32 {
+    fn output(&mut self, tables: Tables, tremolo: u8) -> i32 {
         let am = u16::from(tremolo >> TREMOLO[usize::from(self.tremolo)].min(7));
         let [o1, o2, o3, o4] = &mut self.ops;
         // Modulation is half of the output, in 1024ths of a period.
@@ -295,7 +307,7 @@ impl Channel {
         let before = o2.out[0];
         // As does operator 3 with algorithm 5, where it hears 1.
         let first_before = o1.out[0];
-        let v1 = o1.output(own, am);
+        let v1 = o1.output(tables, own, am);
         let sum = |a: i16, b: i16| (i32::from(a) + i32::from(b)) >> 1;
         let (mod3, mod2) = match self.algorithm {
             0 => (half(before), half(v1)),
@@ -307,8 +319,8 @@ impl Channel {
             6 => (0, half(v1)),
             _ => (0, 0),
         };
-        let v3 = o3.output(mod3, am);
-        let v2 = o2.output(mod2, am);
+        let v3 = o3.output(tables, mod3, am);
+        let v2 = o2.output(tables, mod2, am);
         let mod4 = match self.algorithm {
             0 | 1 | 4 => half(v3),
             2 => sum(v1, v3),
@@ -316,7 +328,7 @@ impl Channel {
             5 => half(v1),
             _ => 0,
         };
-        let v4 = o4.output(mod4, am);
+        let v4 = o4.output(tables, mod4, am);
         let [v1, v2, v3, v4] = [v1, v2, v3, v4].map(i32::from);
         let all = match self.algorithm {
             0..=3 => v4,
@@ -554,16 +566,20 @@ impl Fm {
         // An inverted triangle: 126 down to 0 and back.
         let ramp = self.lfo_step & 0x3F;
         let tremolo = if self.lfo_step & 0x40 != 0 { ramp } else { ramp ^ 0x3F } << 1;
+        let tables = Tables { sine: &SINE, power: &POWER };
         let mut sum = [0; 2];
         for index in 0..6 {
             let channel = &mut self.channels[index];
-            for op in &mut channel.ops {
-                op.turn();
-                if envelopes {
-                    op.envelope(self.envelope_count);
+            // SSG-EG acts between the envelopes' updates, too.
+            if envelopes || channel.ops.iter().any(|op| op.ssg & 8 != 0) {
+                for op in &mut channel.ops {
+                    op.turn();
+                    if envelopes {
+                        op.envelope(self.envelope_count);
+                    }
                 }
             }
-            let mut out = channel.output(tremolo);
+            let mut out = channel.output(tables, tremolo);
             let mut muted = self.muted >> index & 1 != 0;
             if index == 5 && self.dac_on {
                 out = (i32::from(self.dac) - 0x80) << 6;
@@ -592,16 +608,19 @@ impl Fm {
         let step = self.lfo_step >> 2;
         let quarter = u32::from(if step & 8 != 0 { !step } else { step } & 7);
         let depth = (u32::from(VIBRATO[vibrato]) * quarter * 2 + 7) / 14;
-        for op in 0..4 {
-            let mut by = self.channels[index].ops[op].step;
-            if depth != 0 {
-                let (frequency, block) = self.pitch(index, op);
-                let double = u32::from(frequency) << 1;
-                let turn = (u32::from(frequency >> 4) * depth) >> 4;
-                let turned = if step & 16 != 0 { double.wrapping_sub(turn) } else { double + turn } & 0xFFF;
-                by = self.channels[index].ops[op].phase_step(turned, block);
+        if depth == 0 {
+            for op in &mut self.channels[index].ops {
+                op.phase = op.phase.wrapping_add(op.step) & 0xF_FFFF;
             }
+            return;
+        }
+        for op in 0..4 {
+            let (frequency, block) = self.pitch(index, op);
+            let double = u32::from(frequency) << 1;
+            let turn = (u32::from(frequency >> 4) * depth) >> 4;
+            let turned = if step & 16 != 0 { double.wrapping_sub(turn) } else { double + turn } & 0xFFF;
             let op = &mut self.channels[index].ops[op];
+            let by = op.phase_step(turned, block);
             op.phase = op.phase.wrapping_add(by) & 0xF_FFFF;
         }
     }
@@ -688,6 +707,23 @@ mod tests {
             fm.sample();
         }
         assert!((0..100).all(|_| fm.sample() == [0, 0]));
+    }
+
+    #[test]
+    fn ssg_eg_turns_in_the_sample_after_half_of_the_range() {
+        let mut fm = sine();
+        // Operator 4 falls as fast as it can, again and again.
+        for (register, v) in [(0x28, 0), (0x6C, 31), (0x7C, 31), (0x8C, 0xFF), (0x9C, 8), (0x28, 0xF0)] {
+            write(&mut fm, register, v);
+        }
+        let low: Vec<bool> = (0..3000)
+            .map(|_| {
+                fm.sample();
+                fm.channels[0].ops[3].attenuation >= 0x200
+            })
+            .collect();
+        assert!(low.iter().filter(|&&l| l).count() > 10);
+        assert!(!low.windows(2).any(|w| w[0] && w[1]), "for more than a sample");
     }
 
     #[test]
