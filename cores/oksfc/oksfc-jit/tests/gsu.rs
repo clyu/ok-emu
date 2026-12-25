@@ -413,12 +413,13 @@ fn compare(name: &str, rng: &mut Rng, s: &Setup, rom: &[u8], ram: Vec<u8>, slice
             if recording {
                 for (chip, ram, by) in [(&mut a, &mut ram_a, "interpreted"), (&mut b, &mut ram_b, "compiled")] {
                     chip.go_back(&before, ram);
-                    let differs = ram.iter().zip(&ram_before).position(|(x, y)| x != y);
-                    assert!(
-                        *chip == before && differs.is_none(),
-                        "{name}: run {slice}, {by}, gone back: the chip {}, the first byte of RAM that differs {differs:?}",
-                        if *chip == before { "as before" } else { "differs" },
-                    );
+                    if *chip != before || *ram != ram_before {
+                        let differs = ram.iter().zip(&ram_before).position(|(x, y)| x != y);
+                        panic!(
+                            "{name}: run {slice}, {by}, gone back: the chip {}, the first byte of RAM that differs {differs:?}",
+                            if *chip == before { "as before" } else { "differs" },
+                        );
+                    }
                 }
             }
         }
