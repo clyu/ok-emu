@@ -131,13 +131,20 @@ impl Bus {
                 continue;
             }
             if requested && cpu.takes_interrupts() {
-                cpu.interrupt(&mut SubBus(self), 0xFF);
+                cpu.interrupt(self, 0xFF);
                 continue;
             }
-            let from = cpu.pc;
-            cpu.step(&mut SubBus(self));
-            if from.wrapping_sub(cpu.pc) < wait::LONGEST {
-                self.wait_in_loop(&mut cpu, until, &interrupt);
+            // As long as no interrupt comes, nothing else needs a look.
+            let end = if self.sub.time < interrupt.start { until.min(interrupt.start) } else { until };
+            loop {
+                let from = cpu.pc;
+                cpu.step(self);
+                if from.wrapping_sub(cpu.pc) < wait::LONGEST {
+                    self.wait_in_loop(&mut cpu, until, &interrupt);
+                }
+                if requested || cpu.halted || self.sub.time >= end {
+                    break;
+                }
             }
         }
         self.sub.cpu = cpu;
@@ -167,6 +174,39 @@ impl Bus {
         }
     }
 
+    fn window_addr(&self, addr: u16) -> u32 {
+        u32::from(self.sub.bank) << 15 | u32::from(addr & 0x7FFF)
+    }
+
+    /// What the Z80 reads.
+    #[inline(always)]
+    fn read_at(&mut self, addr: u16) -> u8 {
+        if addr < 0x4000 { self.sub.ram[usize::from(addr & 0x1FFF)] } else { self.read_outside(addr) }
+    }
+
+    /// What it reads outside of its RAM.
+    #[inline(never)]
+    fn read_outside(&mut self, addr: u16) -> u8 {
+        if addr < 0x8000 {
+            self.sub.wait.forget();
+            return self.read_sub(addr, self.sub.time);
+        }
+        self.window();
+        let from = self.window_addr(addr);
+        self.read16_for_sub(from & !1).to_be_bytes()[(from & 1) as usize]
+    }
+
+    #[inline(never)]
+    fn write_outside(&mut self, addr: u16, value: u8) {
+        if addr < 0x8000 {
+            self.write_sub(addr, value, self.sub.time);
+        } else {
+            self.window();
+            let to = self.window_addr(addr);
+            self.write8_for_sub(to, value, self.sub.time);
+        }
+    }
+
     /// Has the Z80 wait for the 68000's bus.
     fn window(&mut self) {
         self.sub.wait.forget();
@@ -179,63 +219,44 @@ impl Bus {
     }
 }
 
-/// The bus as the Z80 sees it.
-struct SubBus<'a>(&'a mut Bus);
-
-impl SubBus<'_> {
-    fn window_addr(&self, addr: u16) -> u32 {
-        u32::from(self.0.sub.bank) << 15 | u32::from(addr & 0x7FFF)
-    }
-
-    fn read_at(&mut self, addr: u16) -> u8 {
-        if addr < 0x4000 {
-            return self.0.sub.ram[usize::from(addr & 0x1FFF)];
-        }
-        if addr < 0x8000 {
-            self.0.sub.wait.forget();
-            return self.0.read_sub(addr, self.0.sub.time);
-        }
-        self.0.window();
-        let from = self.window_addr(addr);
-        self.0.read16_for_sub(from & !1).to_be_bytes()[(from & 1) as usize]
-    }
-}
-
-impl z80::Bus for SubBus<'_> {
+/// The bus as the Z80 sees it. Most accesses are to its RAM.
+impl z80::Bus for Bus {
+    #[inline(always)]
     fn fetch(&mut self, addr: u16) -> u8 {
         let v = self.read_at(addr);
-        self.0.sub.time += 4 * Z80_DIVIDER;
+        self.sub.time += 4 * Z80_DIVIDER;
         v
     }
 
+    #[inline(always)]
     fn read(&mut self, addr: u16) -> u8 {
-        self.0.sub.time += 3 * Z80_DIVIDER;
+        self.sub.time += 3 * Z80_DIVIDER;
         self.read_at(addr)
     }
 
+    #[inline(always)]
     fn write(&mut self, addr: u16, value: u8) {
-        self.0.sub.time += 3 * Z80_DIVIDER;
-        if addr < 0x8000 {
-            self.0.write_sub(addr, value, self.0.sub.time);
+        self.sub.time += 3 * Z80_DIVIDER;
+        if addr < 0x4000 {
+            self.sub.wait.forget();
+            self.sub.ram[usize::from(addr & 0x1FFF)] = value;
         } else {
-            self.0.window();
-            let to = self.window_addr(addr);
-            self.0.write8_for_sub(to, value, self.0.sub.time);
+            self.write_outside(addr, value);
         }
     }
 
     /// Nothing is connected to the ports.
     fn input(&mut self, _: u16) -> u8 {
-        self.0.sub.time += 4 * Z80_DIVIDER;
+        self.sub.time += 4 * Z80_DIVIDER;
         0xFF
     }
 
     fn output(&mut self, _: u16, _: u8) {
-        self.0.sub.time += 4 * Z80_DIVIDER;
+        self.sub.time += 4 * Z80_DIVIDER;
     }
 
     fn idle(&mut self, cycles: u32) {
-        self.0.sub.time += u64::from(cycles) * Z80_DIVIDER;
+        self.sub.time += u64::from(cycles) * Z80_DIVIDER;
     }
 }
 
