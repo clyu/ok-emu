@@ -92,6 +92,9 @@ pub struct Link {
     pub target: u32,
 }
 
+/// A compiled block or entry. The dispatcher keeps it from one to the next, for the buffers that they
+/// are assembled in: with buffers of their own, blocks spent a third of their compilation growing
+/// them.
 #[derive(Debug, Default)]
 pub struct Emitted {
     pub code: Vec<u8>,
@@ -100,6 +103,10 @@ pub struct Emitted {
     pub links: Vec<Link>,
     /// The instructions after the first at which the block can be entered too.
     pub inner: Vec<Inner>,
+    ops: Assembler,
+    /// Those of [`Gen`], empty between two blocks.
+    cold: Vec<Cold>,
+    leaves: Vec<(Pending, DynamicLabel)>,
 }
 
 /// An instruction inside a block, where [`emit_entry`] can compile an entry: what the code from
@@ -214,6 +221,7 @@ fn width(sz: Size) -> u8 {
 }
 
 /// Code that follows the block's.
+#[derive(Debug)]
 enum Cold {
     /// Leaves the instruction at `pc` to the interpreter, `spent` cycles into the block.
     Leave {
@@ -232,6 +240,7 @@ enum Cold {
     Thunk(Thunk),
 }
 
+#[derive(Debug)]
 struct Thunk {
     /// The index in [`Emitted::sites`].
     site: usize,
@@ -270,22 +279,23 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
     out.sites.clear();
     out.links.clear();
     out.inner.clear();
-    let mut ops = Assembler::new();
+    let mut ops = std::mem::take(&mut out.ops);
     let modified = ops.new_dynamic_label();
     let budget = ops.new_dynamic_label();
+    let (cold, leaves) = (std::mem::take(&mut out.cold), std::mem::take(&mut out.leaves));
     let mut g = Gen {
         ops,
         base,
         env,
         block,
         out,
-        cold: Vec::new(),
+        cold,
         pending: Pending::None,
         even: 0,
         spent: 0,
         insn: block.insns[0],
         moved: [0; 8],
-        leaves: Vec::new(),
+        leaves,
     };
     g.enter(budget, modified);
     let mut lead = block.lead;
@@ -320,8 +330,10 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
     } else {
         asm!(g.ops ; =>modified);
     }
-    let Gen { mut ops, out, .. } = g;
+    let Gen { mut ops, out, cold, mut leaves, .. } = g;
     ops.finish(&mut out.code);
+    leaves.clear();
+    (out.ops, out.cold, out.leaves) = (ops, cold, leaves);
 }
 
 /// Compiles an entry at the instruction `at` inside the block whose code is at the host address
@@ -331,7 +343,7 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
     out.sites.clear();
     out.links.clear();
     out.inner.clear();
-    let mut ops = Assembler::new();
+    let mut ops = std::mem::take(&mut out.ops);
     let (budget, leave) = (ops.new_dynamic_label(), ops.new_dynamic_label());
     align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13d, at.lead as i32), |ops| asm!(ops ; jle =>budget));
     if at.even != 0 {
@@ -359,6 +371,7 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
         jump_to(&mut ops, base, env.exits[reason as usize]);
     }
     ops.finish(&mut out.code);
+    out.ops = ops;
 }
 
 /// A jump to the host address `target`, in code for the address `base`.
@@ -740,7 +753,8 @@ impl Gen<'_> {
 
     /// The code after the block's.
     fn cold(&mut self) {
-        for cold in std::mem::take(&mut self.cold) {
+        let mut all = std::mem::take(&mut self.cold);
+        for cold in all.drain(..) {
             match cold {
                 Cold::Leave { label, pc, spent, save } => {
                     asm!(self.ops ; =>label);
@@ -755,6 +769,7 @@ impl Gen<'_> {
                 Cold::Thunk(t) => self.thunk(&t),
             }
         }
+        self.cold = all;
     }
 
     // ---- memory
