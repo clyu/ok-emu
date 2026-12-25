@@ -1388,7 +1388,7 @@ error
 the board has no barcode reader (only the Datach, mapper 157, has one)
 
 > jit_stats {}
-{"blocks_compiled":77,"code_bytes":15785,"dispatches":5932,"engine":"jit","fastmem_faults":0,"flushes":2,"interpreted_instructions":35489,"links":37,"self_modified":0}
+{"blocks_compiled":77,"code_bytes":12842,"dispatches":5932,"engine":"jit","fastmem_faults":0,"flushes":2,"interpreted_instructions":35489,"links":37,"self_modified":0}
 
 > jit_block_info {}
 block $0401: 1 instructions, max 3 cycles, self-checking (writable memory)

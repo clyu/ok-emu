@@ -27,7 +27,7 @@
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 use ok_jit_x64::{Assembler as Asm, align_jump};
-use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT};
+use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT, GUEST_PAGES};
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
 use crate::ctx::{ExitReason, off};
@@ -112,13 +112,13 @@ pub fn emit_globals(base: usize) -> Globals {
         ; sub rsp, 8
         ; mov r14, rdi
         ; mov rax, rsi
-        ; mov r15, QWORD [r14 + off::FASTMEM]
-        ; mov r13, QWORD [r14 + off::CYCLES]
-        ; mov r12d, DWORD [r14 + off::A]
-        ; mov ebx, DWORD [r14 + off::X]
-        ; mov ebp, DWORD [r14 + off::Y]
-        ; mov esi, DWORD [r14 + off::S]
-        ; mov ecx, DWORD [r14 + off::P]
+        ; mov r15, QWORD [BYTE r14 + off::FASTMEM]
+        ; mov r13, QWORD [BYTE r14 + off::CYCLES]
+        ; mov r12d, DWORD [BYTE r14 + off::A]
+        ; mov ebx, DWORD [BYTE r14 + off::X]
+        ; mov ebp, DWORD [BYTE r14 + off::Y]
+        ; mov esi, DWORD [BYTE r14 + off::S]
+        ; mov ecx, DWORD [BYTE r14 + off::P]
         ; mov r8d, ecx
         ; and r8d, 1
         ; mov r9d, ecx
@@ -137,16 +137,16 @@ pub fn emit_globals(base: usize) -> Globals {
     ops.align(16, 0xCC);
     let exit = ops.offset().0;
     asm!(ops
-        ; mov DWORD [r14 + off::REASON], eax
-        ; mov DWORD [r14 + off::A], r12d
-        ; mov DWORD [r14 + off::X], ebx
-        ; mov DWORD [r14 + off::Y], ebp
-        ; mov DWORD [r14 + off::S], esi
+        ; mov DWORD [BYTE r14 + off::REASON], eax
+        ; mov DWORD [BYTE r14 + off::A], r12d
+        ; mov DWORD [BYTE r14 + off::X], ebx
+        ; mov DWORD [BYTE r14 + off::Y], ebp
+        ; mov DWORD [BYTE r14 + off::S], esi
     );
     emit_materialize_p(&mut ops, base, false);
     asm!(ops
-        ; mov DWORD [r14 + off::P], ecx
-        ; mov QWORD [r14 + off::CYCLES], r13
+        ; mov DWORD [BYTE r14 + off::P], ecx
+        ; mov QWORD [BYTE r14 + off::CYCLES], r13
         ; add rsp, 8
         ; pop r15
         ; pop r14
@@ -164,7 +164,7 @@ pub fn emit_globals(base: usize) -> Globals {
 fn emit_materialize_p(ops: &mut Asm, base: usize, brk: bool) {
     let fixed = if brk { 0x30 } else { 0x20 };
     asm!(ops
-        ; mov ecx, DWORD [r14 + off::P]
+        ; mov ecx, DWORD [BYTE r14 + off::P]
         ; and ecx, 0x0C
         ; or ecx, fixed
         ; or ecx, r8d
@@ -296,12 +296,20 @@ impl Emitter<'_> {
             }
         }
         let budget = self.new_cold_exit(ExitReason::Budget, pc, 0, 0);
-        asm!(self.ops ; lea rax, [r13 + ir.max_cycles as i32]);
-        self.align_jump(13);
+        self.cycles_after(ir.max_cycles);
+        self.align_jump(10);
         asm!(self.ops
-            ; cmp rax, QWORD [r14 + off::DEADLINE]
+            ; cmp rax, QWORD [BYTE r14 + off::DEADLINE]
             ; jae =>budget
         );
+    }
+
+    /// The cycle counter `cycles` after its value into rax.
+    fn cycles_after(&mut self, cycles: u32) {
+        match i8::try_from(cycles) {
+            Ok(cycles) => asm!(self.ops ; lea rax, [BYTE r13 + cycles]),
+            Err(_) => asm!(self.ops ; lea rax, [r13 + cycles as i32]),
+        }
     }
 
     /// See [`align_jump`].
@@ -403,13 +411,12 @@ impl Emitter<'_> {
     /// read it.
     fn status_read(&mut self, insn: &Insn, insns: u32, cycles: u32) {
         let late = self.new_cold_exit(ExitReason::Status, insn.pc(), insns, cycles);
-        let read_cycle = (u64::from(cycles) + STATUS_READ_CYCLE) as i32;
-        asm!(self.ops ; lea rax, [r13 + read_cycle]);
-        self.align_jump(13);
+        self.cycles_after(cycles + STATUS_READ_CYCLE as u32);
+        self.align_jump(10);
         asm!(self.ops
-            ; cmp rax, QWORD [r14 + off::STATUS_UNTIL]
+            ; cmp rax, QWORD [BYTE r14 + off::STATUS_UNTIL]
             ; jae =>late
-            ; mov eax, DWORD [r14 + off::STATUS_VALUE]
+            ; mov eax, DWORD [BYTE r14 + off::STATUS_VALUE]
         );
     }
 
@@ -609,8 +616,8 @@ impl Emitter<'_> {
             CLC => asm!(self.ops ; xor r8d, r8d),
             SEC => asm!(self.ops ; mov r8d, 1),
             CLV => asm!(self.ops ; xor r9d, r9d),
-            CLD => asm!(self.ops ; and DWORD [r14 + off::P], !0x08),
-            SED => asm!(self.ops ; or DWORD [r14 + off::P], 0x08),
+            CLD => asm!(self.ops ; and DWORD [BYTE r14 + off::P], !0x08),
+            SED => asm!(self.ops ; or DWORD [BYTE r14 + off::P], 0x08),
             NOP => {}
             PHA => {
                 asm!(self.ops ; mov BYTE [r15 + rsi * 2 + 0x200], r12b ; dec sil ; mov eax, r12d);
@@ -719,11 +726,11 @@ impl Emitter<'_> {
     /// Store the last bus value into the context.
     fn store_bus(&mut self, bus: BusVal) {
         match bus {
-            BusVal::Static(v) => asm!(self.ops ; mov DWORD [r14 + off::OPEN_BUS], i32::from(v)),
-            BusVal::Eax => asm!(self.ops ; mov DWORD [r14 + off::OPEN_BUS], eax),
+            BusVal::Static(v) => asm!(self.ops ; mov DWORD [BYTE r14 + off::OPEN_BUS], i32::from(v)),
+            BusVal::Eax => asm!(self.ops ; mov DWORD [BYTE r14 + off::OPEN_BUS], eax),
             BusVal::Mem(a) => asm!(self.ops
                 ; movzx eax, BYTE [r15 + i32::from(a) * 2]
-                ; mov DWORD [r14 + off::OPEN_BUS], eax
+                ; mov DWORD [BYTE r14 + off::OPEN_BUS], eax
             ),
         }
     }
@@ -731,8 +738,8 @@ impl Emitter<'_> {
     fn exit(&mut self, reason: ExitReason, pc: u16, insns: u32, cycles: u32) {
         self.add_cycles(cycles);
         asm!(self.ops
-            ; mov DWORD [r14 + off::EXIT_PC], i32::from(pc)
-            ; mov DWORD [r14 + off::EXIT_INSNS], insns as i32
+            ; mov DWORD [BYTE r14 + off::EXIT_PC], i32::from(pc)
+            ; mov DWORD [BYTE r14 + off::EXIT_INSNS], insns as i32
         );
         self.jump_to_exit(reason);
     }
@@ -742,28 +749,28 @@ impl Emitter<'_> {
         self.add_cycles(cycles);
         let id = self.first_link_id + self.links.len() as u32;
         if self.env.chaining {
-            let page = u32::from(target >> GUEST_PAGE_SHIFT);
+            const _: () = assert!(4 * GUEST_PAGES <= 0x80, "a page's tag, out of a byte's reach");
+            let page = (target >> GUEST_PAGE_SHIFT) as u8;
             // mov r11, imm64 (tag table)
             self.ops.extend([0x49, 0xBB]);
             self.ops.extend((self.env.tags as u64).to_le_bytes());
             // The compare and both jumps in one chunk.
-            self.align_jump(22);
+            self.align_jump(19);
             // cmp dword [r11 + page*4], imm32 (expected tag, patched when linking)
             let cmp = self.ops.offset().0;
-            self.ops.extend([0x41, 0x81, 0xBB]);
-            self.ops.extend((page * 4).to_le_bytes());
+            self.ops.extend([0x41, 0x81, 0x7B, page * 4]);
             self.ops.extend(u32::MAX.to_le_bytes());
             // jne +5 (skip the link jump)
             self.ops.extend([0x0F, 0x85, 0x05, 0x00, 0x00, 0x00]);
             // jmp rel32 → target block (initially +0: fall into the unlinked exit)
             let jmp = self.ops.offset().0;
             self.ops.extend([0xE9, 0x00, 0x00, 0x00, 0x00]);
-            self.links.push(LinkSite { tag_imm: cmp + 7, jmp, target });
+            self.links.push(LinkSite { tag_imm: cmp + 4, jmp, target });
         }
         asm!(self.ops
-            ; mov DWORD [r14 + off::EXIT_PC], i32::from(target)
-            ; mov DWORD [r14 + off::EXIT_INSNS], insns as i32
-            ; mov DWORD [r14 + off::EXIT_ID], id as i32
+            ; mov DWORD [BYTE r14 + off::EXIT_PC], i32::from(target)
+            ; mov DWORD [BYTE r14 + off::EXIT_INSNS], insns as i32
+            ; mov DWORD [BYTE r14 + off::EXIT_ID], id as i32
         );
         self.jump_to_exit(ExitReason::Link);
     }
@@ -799,8 +806,8 @@ impl Emitter<'_> {
             );
         }
         asm!(self.ops
-            ; mov DWORD [r14 + off::EXIT_PC], ecx
-            ; mov DWORD [r14 + off::EXIT_INSNS], insns as i32
+            ; mov DWORD [BYTE r14 + off::EXIT_PC], ecx
+            ; mov DWORD [BYTE r14 + off::EXIT_INSNS], insns as i32
         );
         self.jump_to_exit(ExitReason::Lookup);
     }

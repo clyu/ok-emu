@@ -66,22 +66,28 @@ pub struct JitCtx {
     pub status_until: u64,
 }
 
-/// Field offsets for the code generator.
+/// Field offsets for the code generator, each a displacement of a byte.
 pub mod off {
     use super::*;
-    pub const A: i32 = offset_of!(JitCtx, a) as i32;
-    pub const X: i32 = offset_of!(JitCtx, x) as i32;
-    pub const Y: i32 = offset_of!(JitCtx, y) as i32;
-    pub const S: i32 = offset_of!(JitCtx, s) as i32;
-    pub const P: i32 = offset_of!(JitCtx, p) as i32;
-    pub const CYCLES: i32 = offset_of!(JitCtx, cycles) as i32;
-    pub const DEADLINE: i32 = offset_of!(JitCtx, deadline) as i32;
-    pub const FASTMEM: i32 = offset_of!(JitCtx, fastmem) as i32;
-    pub const EXIT_PC: i32 = offset_of!(JitCtx, exit_pc) as i32;
-    pub const EXIT_INSNS: i32 = offset_of!(JitCtx, exit_insns) as i32;
-    pub const EXIT_ID: i32 = offset_of!(JitCtx, exit_id) as i32;
-    pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
-    pub const OPEN_BUS: i32 = offset_of!(JitCtx, open_bus) as i32;
-    pub const STATUS_UNTIL: i32 = offset_of!(JitCtx, status_until) as i32;
-    pub const STATUS_VALUE: i32 = offset_of!(JitCtx, status_value) as i32;
+
+    const fn near(offset: usize) -> i8 {
+        assert!(offset <= i8::MAX as usize, "a field that compiled code uses, out of a byte's reach");
+        offset as i8
+    }
+
+    pub const A: i8 = near(offset_of!(JitCtx, a));
+    pub const X: i8 = near(offset_of!(JitCtx, x));
+    pub const Y: i8 = near(offset_of!(JitCtx, y));
+    pub const S: i8 = near(offset_of!(JitCtx, s));
+    pub const P: i8 = near(offset_of!(JitCtx, p));
+    pub const CYCLES: i8 = near(offset_of!(JitCtx, cycles));
+    pub const DEADLINE: i8 = near(offset_of!(JitCtx, deadline));
+    pub const FASTMEM: i8 = near(offset_of!(JitCtx, fastmem));
+    pub const EXIT_PC: i8 = near(offset_of!(JitCtx, exit_pc));
+    pub const EXIT_INSNS: i8 = near(offset_of!(JitCtx, exit_insns));
+    pub const EXIT_ID: i8 = near(offset_of!(JitCtx, exit_id));
+    pub const REASON: i8 = near(offset_of!(JitCtx, reason));
+    pub const OPEN_BUS: i8 = near(offset_of!(JitCtx, open_bus));
+    pub const STATUS_UNTIL: i8 = near(offset_of!(JitCtx, status_until));
+    pub const STATUS_VALUE: i8 = near(offset_of!(JitCtx, status_value));
 }
