@@ -569,7 +569,7 @@ impl Vdp {
         (0..2).any(|plane| {
             let y = line + u32::from(vertical[plane]);
             row_reads((self.map_base(plane) + ((y >> 3 & down) << shift << 1)) & 0xFFFF, across + 1)
-        }) || (0..self.timing().width / 16).any(|column| self.in_window(column)) && {
+        }) || !self.window().is_empty() && {
             let (base, shift) = self.window_map();
             row_reads((base + (line >> 3 << shift << 1)) & 0xFFFF, 1 << shift)
         }
@@ -649,12 +649,20 @@ impl Vdp {
         self.renderer.vertical = [self.vsram[0], self.vsram[1]];
     }
 
-    /// Whether plane A shows the window in a column of the line.
-    fn in_window(&self, column: u32) -> bool {
+    /// The columns of the line in which plane A shows the window, counted from the one left of the
+    /// picture, which never does.
+    fn window(&self) -> Range<u32> {
         let row = u32::from(self.v_counter(self.line)) >> 3;
         let (h, v) = (self.regs[17], self.regs[18]);
         let (across, down) = (u32::from(h & 31), u32::from(v & 31));
-        (row >= down) == (v & 0x80 != 0) || (column >= across) == (h & 0x80 != 0)
+        let end = self.timing().width / 16 + 1;
+        if (row >= down) == (v & 0x80 != 0) {
+            1..end
+        } else if h & 0x80 != 0 {
+            across + 1..end
+        } else {
+            1..across + 1
+        }
     }
 
     /// The vertical scroll of a plane in a column, counted from the one left of the picture.
@@ -718,10 +726,11 @@ impl Vdp {
             let by_column = self.regs[11] & 4 != 0;
             let (mut map, mut row) = cells.row(base, self.vertical_scroll(plane, 0));
             let hidden = self.renderer.hidden >> plane & 1 != 0;
-            let mut windowed = plane == 0 && columns.start > 1 && self.in_window(columns.start - 2);
+            let window = if plane == 0 { self.window() } else { 0..0 };
+            let mut windowed = columns.start > 0 && window.contains(&(columns.start - 1));
             for column in columns.clone() {
                 let after_window = windowed;
-                windowed = plane == 0 && column > 0 && self.in_window(column - 1);
+                windowed = window.contains(&column);
                 if windowed {
                     self.fetch_window(column, line);
                     continue;
@@ -759,7 +768,7 @@ impl Vdp {
         Cells { size: self.map_size(), line: self.picture_line(), doubled: self.doubled() }
     }
 
-    /// Where the map has two cells of the window, in a column of the picture counted from 1.
+    /// Where the map has the two cells of the window in a column that shows it.
     fn window_cells(&self, column: u32, line: u32) -> u32 {
         let (base, shift) = self.window_map();
         base + 2 * ((line >> (3 + self.doubled()) << shift) | (2 * (column - 1)))
