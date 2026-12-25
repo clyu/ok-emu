@@ -123,11 +123,13 @@ fn sprite_masks() {
     assert_eq!((narrow, hash(&md)), (0x3A44_EA6D_095F_7705, 0xBC97_6FE0_D577_140E), "{}", screen(&md, 0));
 }
 
-/// The test of the 68000's speed from the SpritesMind forum: how long each of 653 instructions
-/// takes in a loop, next to what a console takes. It shows those in red that differ by more than
-/// what the refresh of ROM does to it. Only an address error is, which takes a console 8 cycles
-/// more than the manual says; and accesses to RAM, whose refresh is not emulated, to the Z80's bus
-/// and to the VDP come to about the same: they depend on what a loop falls in step with.
+/// The test of the 68000's speed from the SpritesMind forum
+/// (<https://gendev.spritesmind.net/forum/viewtopic.php?t=3321>): how long each of 653
+/// instructions takes in a loop, next to what a console takes. It shows those in red that differ
+/// by more than what the refresh of ROM does to it. Only an address error is, which takes a
+/// console 8 cycles more than the manual says; and accesses to RAM, whose refresh is not
+/// emulated, to the Z80's bus and to the VDP come to about the same: they depend on what a loop
+/// falls in step with.
 #[test]
 fn instruction_times() {
     let Some(mut md) = console("test_inst_speed.bin") else { return };

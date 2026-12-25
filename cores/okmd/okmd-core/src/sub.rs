@@ -3,6 +3,9 @@
 //! The Z80 runs behind the 68000 and is brought up to it ([`Bus::catch_up_sub`]) before the 68000
 //! reaches for anything that both can, and at every line, or more often while it uses the window:
 //! so what that takes from the 68000 comes close to when it does.
+//!
+//! Reference: "The bus system" in Kabuto's notes on the hardware
+//! (<https://plutiedev.com/mirror/kabuto-hardware-notes>), for the time that the window takes
 
 use serde::{Deserialize, Serialize};
 

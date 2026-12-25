@@ -3,6 +3,9 @@
 //! Tiles are fetched two cells at a time, some 21 dots ahead of the beam, and colours looked up
 //! as the beam gets to a dot. So a line keeps how many columns of tiles it has and how many dots
 //! are drawn, and a write in its middle first brings both to where the beam is.
+//!
+//! Reference: "Precise details of sprite rendering", "S/H" and "The mighty debug register" in
+//! Kabuto's notes on the hardware (<https://plutiedev.com/mirror/kabuto-hardware-notes>)
 
 use std::sync::LazyLock;
 

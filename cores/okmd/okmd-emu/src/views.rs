@@ -5,7 +5,8 @@ use ok_debug::image::Image;
 use okmd_core::vdp::Vdp;
 use okmd_core::vdp::render::{HIGHLIGHT, SHADOW};
 
-/// The levels that a channel's 3 bits give, of 255: normal, shadowed and highlighted.
+/// The levels that a channel's 3 bits give, of 255: normal, shadowed and highlighted, as TmEE
+/// measured them (<https://gendev.spritesmind.net/forum/viewtopic.php?t=2188>).
 const LEVELS: [[u8; 8]; 3] = [
     [0, 52, 87, 116, 144, 172, 206, 255],
     [0, 29, 52, 70, 87, 101, 116, 130],

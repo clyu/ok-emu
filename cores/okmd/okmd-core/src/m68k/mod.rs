@@ -3,6 +3,11 @@
 //! [`Cpu::step`] runs an instruction on a [`Bus`], which sees every access in the order and at
 //! the cycle in which the processor makes it. [`decode`](decode()) says what an opcode does,
 //! to it, the disassembler and the JIT.
+//!
+//! References: the MC68000's user's manual
+//! (<https://www.nxp.com/docs/en/reference-manual/MC68000UM.pdf>) for the cycles of instructions
+//! and exceptions; for the order of the accesses, the vectors of `tests/single_step_68000.rs`,
+//! which says where they contradict the manual.
 
 pub mod alu;
 pub mod decode;

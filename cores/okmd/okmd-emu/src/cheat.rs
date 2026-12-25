@@ -8,6 +8,10 @@
 //!
 //! A Pro Action Replay code is ten hexadecimal digits, an address and a word; for work RAM, a word
 //! below $0100 is a byte.
+//!
+//! References: <https://cdn.preterhuman.net/texts/computing/internet_information/FAQ/videog2.faq>
+//! for the Game Genie, <https://gendev.spritesmind.net/forum/viewtopic.php?t=813> for the Pro
+//! Action Replay.
 
 use okmd_core::patch::RomPatch;
 use serde::{Deserialize, Serialize};

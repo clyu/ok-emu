@@ -4,6 +4,13 @@
 //! it, and at the [`Bus::deadline`], the next moment at which something comes of itself: the
 //! end of a line, the vertical interrupt, or what the Z80 takes from the bus. Both engines look at the deadline between
 //! instructions, so that all of it happens at the same cycles with either.
+//!
+//! References: "The bus system" in Kabuto's notes on the hardware
+//! (<https://plutiedev.com/mirror/kabuto-hardware-notes>) for the cycles that are stolen and those
+//! that the Z80 takes; <http://gendev.spritesmind.net/forum/viewtopic.php?p=28829> and
+//! <https://gendev.spritesmind.net/forum/viewtopic.php?t=1411> for the refresh of RAM, as seen on
+//! the bus. Which accesses the stolen cycles spare, and what one to the Z80's bus takes, come from
+//! a console's times in `instruction_times` of `tests/test_roms.rs`.
 
 use std::io;
 

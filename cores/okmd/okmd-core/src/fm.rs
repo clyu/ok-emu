@@ -5,6 +5,17 @@
 //! which attenuates it. A channel's algorithm says which operators modulate the phase of others
 //! and which are heard. The chip works on the operators in the order 1, 3, 2, 4, so that
 //! operator 3 hears what operator 2 made for the sample before.
+//!
+//! References:
+//! - the registers: the chip's chapter of the console's technical manual
+//!   (<https://www.smspower.org/maxim/Documents/YM2612>);
+//! - the envelopes, the sine, the power table and the phase's bits: Nemesis' tests of the chip in
+//!   the SpritesMind forum, <https://gendev.spritesmind.net/forum/viewtopic.php?t=386>, with
+//!   `&start=105` for the envelopes, 150 for the operators, 165 for the phase and 405 for SSG-EG;
+//! - detune and the LFO, which it gives in Hz, cents and dB for a clock of 8 MHz: the YM2608's
+//!   manual (<https://csclub.uwaterloo.ca/~pbarfuss/YM2608J_Translated.PDF>). It gives how far
+//!   the LFO turns the frequency at most; that the steps up to there are even is a guess;
+//! - the converter's 9 bits: <https://md.railgun.works/index.php?title=YM2612>.
 
 use std::sync::LazyLock;
 

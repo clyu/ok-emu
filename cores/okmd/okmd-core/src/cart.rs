@@ -1,4 +1,7 @@
 //! Cartridges: ROM images and what their header says.
+//!
+//! References: <https://plutiedev.com/rom-header>, and <https://plutiedev.com/beyond-4mb> for the
+//! banks.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

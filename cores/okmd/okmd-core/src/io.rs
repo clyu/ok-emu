@@ -1,4 +1,6 @@
 //! The I/O chip: the version register and the controllers' ports.
+//!
+//! References: <https://plutiedev.com/io-ports>, <https://plutiedev.com/controllers>
 
 use serde::{Deserialize, Serialize};
 

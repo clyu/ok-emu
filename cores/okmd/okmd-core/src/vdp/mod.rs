@@ -5,6 +5,14 @@
 //! of every line. It uses the slots of a line ([`timing`]) as they come: what the processor
 //! writes waits in the FIFO of four words for a free one, and so do DMA and reads. A line is
 //! drawn when it ends, and up to where the beam is before something that shows changes.
+//!
+//! References: Kabuto's notes on the hardware (<https://plutiedev.com/mirror/kabuto-hardware-notes>)
+//! for the counters, the slots, DMA, the mode with 128 KiB of VRAM and the test register;
+//! <https://md.railgun.works/index.php?title=VDP> for the registers;
+//! <https://gendev.spritesmind.net/forum/viewtopic.php?t=787> for the lines on which the counter
+//! of the horizontal interrupt goes on. The delays of the FIFO, of DMA and of reads below are
+//! those with which the programs of `vdp_ports` and `instruction_times` in `tests/test_roms.rs`
+//! find what they expect of a console.
 
 pub mod render;
 pub mod timing;

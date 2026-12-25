@@ -1,4 +1,6 @@
 //! The SN76489 in the VDP: three square waves and noise.
+//!
+//! Reference: <https://www.smspower.org/Development/SN76489>
 
 use serde::{Deserialize, Serialize};
 

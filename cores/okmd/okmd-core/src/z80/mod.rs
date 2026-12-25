@@ -3,6 +3,9 @@
 //! [`Cpu::step`] runs an instruction on a [`Bus`], which sees every access in its order and
 //! keeps the time: an opcode fetch takes 4 cycles, an access of memory 3 and one of a port 4,
 //! besides what the bus adds.
+//!
+//! The accesses, their order and their cycles are those of the vectors of
+//! `tests/single_step_z80.rs`, and so are the flags that Zilog leaves undefined.
 
 pub mod disasm;
 mod exec;

@@ -3,6 +3,9 @@
 //! A line here starts as the V counter goes on, a little after the right edge of the picture:
 //! with it come the horizontal interrupt, the sprites' patterns and then the tiles, a line's
 //! picture and the few accesses left to the processor among them. Dots are counted from there.
+//!
+//! Reference: "H/V counter values" and "Memory access pattern" in Kabuto's notes on the hardware
+//! (<https://plutiedev.com/mirror/kabuto-hardware-notes>)
 
 /// Master clocks of a line.
 pub const LINE: u64 = 3420;
