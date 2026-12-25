@@ -318,10 +318,15 @@ impl Vdp {
     /// Runs up to `until`, or to where what the processor waits for is there.
     fn advance(&mut self, until: u64, wait: Wait, source: &impl DmaSource) {
         while self.now < until && !self.done(wait) {
-            let busy = self.waiting != 0 || self.reading.is_some() || !matches!(self.dma, Dma::None | Dma::FillWait);
-            if !busy {
-                self.pass(until);
-                return;
+            if self.waiting == 0 {
+                if self.reading.is_none() && matches!(self.dma, Dma::None | Dma::FillWait) {
+                    self.pass(until);
+                    return;
+                }
+                if self.dma == Dma::Fill && self.code & 0xF == 1 && !self.wide() {
+                    self.fill_vram(until);
+                    continue;
+                }
             }
             let timing = self.timing();
             if self.slot >= timing.slots {
@@ -433,18 +438,16 @@ impl Vdp {
         }
         match self.dma {
             Dma::Fill => {
-                let last = self.fifo[usize::from((self.first + 3) & 3)];
-                if self.code & 0xF == 1 && self.wide() {
-                    self.write_wide(self.address, last.data >> 8, time);
-                } else if self.code & 0xF == 1 {
-                    self.write_vram(self.address ^ 1, (last.data >> 8) as u8, time);
+                // One of the 64 KiB of VRAM is `fill_vram`'s.
+                if self.code & 0xF == 1 {
+                    self.write_wide(self.address, self.fill_byte().into(), time);
                 } else {
                     // The other memories take the word that the FIFO has next.
                     let data = self.fifo[usize::from(self.first)].data;
                     self.write_word(self.code, self.address, data, time);
                 }
                 self.step_address();
-                self.count_dma();
+                self.count_dma(1);
                 return;
             }
             Dma::Copy(None) => {
@@ -456,7 +459,7 @@ impl Vdp {
                 self.write_vram(self.address ^ 1, byte, time);
                 self.dma = Dma::Copy(None);
                 self.step_address();
-                self.count_dma();
+                self.count_dma(1);
                 return;
             }
             _ => {}
@@ -473,15 +476,53 @@ impl Vdp {
         }
     }
 
+    /// The byte that a fill of VRAM writes: the upper one of the word that left the FIFO last.
+    fn fill_byte(&self) -> u8 {
+        (self.fifo[usize::from((self.first + 3) & 3)].data >> 8) as u8
+    }
+
+    /// Goes on with a fill of VRAM, of 64 KiB, to the end of the line or up to `until`: a byte in
+    /// each free slot, as nothing waits in the FIFO. A game that clears VRAM as it starts has over
+    /// 300 lines of them, which took three fifths of its first frame with each slot on its own.
+    fn fill_vram(&mut self, until: u64) {
+        let (timing, blank, byte) = (self.timing(), self.blank(), self.fill_byte());
+        let (sprites, step) = (self.cached_sprites(), u32::from(self.regs[15]));
+        let end = timing.slot_after(until - self.line_start);
+        // 0 stands for 64 KiB.
+        let length = u32::from(u16::from_le_bytes([self.regs[19], self.regs[20]]).wrapping_sub(1)) + 1;
+        let (mut slot, mut address, mut count) = (self.slot, self.address, 0);
+        while slot < end && count < length {
+            if timing.free(blank, slot) {
+                let to = address ^ 1;
+                // Much of what a game clears is clear already.
+                if self.vram[(to & 0xFFFF) as usize] != byte || sprites.contains(&to) {
+                    self.write_vram(to, byte, self.line_start + timing.slot_time(slot));
+                }
+                address = (address + step) & 0x1_FFFF;
+                count += 1;
+            }
+            slot += 1;
+        }
+        (self.slot, self.address) = (slot, address);
+        if count != 0 {
+            self.now = self.now.max(self.line_start + timing.slot_time(slot - 1));
+            self.count_dma(count as u16);
+        }
+        if self.dma == Dma::Fill {
+            self.pass(until.min(self.line_start + LINE));
+        }
+    }
+
     fn step_address(&mut self) {
         self.address = (self.address + u32::from(self.regs[15])) & 0x1_FFFF;
     }
 
-    /// Counts a unit of DMA in the registers of its length and source.
-    fn count_dma(&mut self) {
-        let [low, high] = u16::from_le_bytes([self.regs[21], self.regs[22]]).wrapping_add(1).to_le_bytes();
+    /// Counts units of DMA, one or more and no more than are left, in the registers of its length
+    /// and source.
+    fn count_dma(&mut self, units: u16) {
+        let [low, high] = u16::from_le_bytes([self.regs[21], self.regs[22]]).wrapping_add(units).to_le_bytes();
         (self.regs[21], self.regs[22]) = (low, high);
-        let length = u16::from_le_bytes([self.regs[19], self.regs[20]]).wrapping_sub(1);
+        let length = u16::from_le_bytes([self.regs[19], self.regs[20]]).wrapping_sub(units);
         [self.regs[19], self.regs[20]] = length.to_le_bytes();
         if length == 0 {
             self.dma = Dma::None;
@@ -498,7 +539,7 @@ impl Vdp {
             self.renderer.counters.dma_words += 1;
         }
         self.push(data, time);
-        self.count_dma();
+        self.count_dma(1);
     }
 
     /// Puts a word into the FIFO, which has room.
@@ -519,12 +560,18 @@ impl Vdp {
         }
     }
 
-    /// Keeps the copy of the sprites' table up to date. It heeds bit 16 of the addresses, which
+    /// The addresses of the sprites' table for the copy of it, which heeds bit 16 of them, which
     /// VRAM lacks.
-    fn cache_sprite(&mut self, address: u32, v: u8, time: u64) {
+    fn cached_sprites(&self) -> std::ops::Range<u32> {
         let table = self.sprite_table() | u32::from(self.regs[5] & 0x80) << 9;
-        let sprite = (address & 0x1_FFFF).wrapping_sub(table) as usize;
-        if sprite < if self.h40() { 640 } else { 512 } && sprite & 4 == 0 {
+        table..table + if self.h40() { 640 } else { 512 }
+    }
+
+    /// Keeps the copy of the sprites' table up to date.
+    fn cache_sprite(&mut self, address: u32, v: u8, time: u64) {
+        let (sprites, address) = (self.cached_sprites(), address & 0x1_FFFF);
+        if sprites.contains(&address) && address & 4 == 0 {
+            let sprite = (address - sprites.start) as usize;
             let at = sprite >> 3 << 2 | sprite & 3;
             if self.sprite_cache[at] != v {
                 self.sprites_to(time);
@@ -1019,6 +1066,83 @@ mod tests {
         assert_eq!(seen(0x40), 0x10, "nothing but the background");
         assert_eq!([seen(0x140), seen(0x1C0)], [0x13, 0x15], "one plane");
         assert_eq!(seen(0x180), 0x11, "plane B, and what is seen in any case");
+    }
+
+    /// What [`Vdp::run`] does during a fill of VRAM, with each slot on its own.
+    fn fill_by_slots(vdp: &mut Vdp, until: u64) {
+        while vdp.now < until && vdp.dma == Dma::Fill {
+            let timing = vdp.timing();
+            if vdp.slot >= timing.slots {
+                vdp.pass(until.min(vdp.line_start + LINE));
+                continue;
+            }
+            let time = vdp.line_start + timing.slot_time(vdp.slot);
+            if time > until {
+                break;
+            }
+            vdp.slot += 1;
+            vdp.now = vdp.now.max(time);
+            if timing.free(vdp.blank(), vdp.slot - 1) {
+                if vdp.wide() {
+                    vdp.write_wide(vdp.address, vdp.fill_byte().into(), time);
+                } else {
+                    vdp.write_vram(vdp.address ^ 1, vdp.fill_byte(), time);
+                }
+                vdp.step_address();
+                vdp.count_dma(1);
+            }
+        }
+        vdp.run(until, &Nothing);
+    }
+
+    #[test]
+    fn a_fill_writes_a_byte_in_each_free_slot() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            // Its upper bits: the lower ones repeat soon.
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        for round in 0..100 {
+            // The display on or off, VRAM of 128 KiB at times, 40 cells or 32, and the sprites'
+            // table where fills get to it.
+            let mode = [0x54, 0x54, 0x14, 0x14, 0xD4][random(5) as usize];
+            let mut vdp = chip(&[(1, mode), (12, 0x80 | random(2) as u8), (5, 0x20), (13, 0x3F)]);
+            for (at, v) in vdp.vram.iter_mut().enumerate() {
+                // Some of it is what the fill writes.
+                *v = if at & 0x40 == 0 { 0x21 } else { random(0x100) as u8 };
+            }
+            for colour in 0..64 {
+                vdp.set_colour(colour, 8 * colour as u16, 0);
+            }
+            run_to(&mut vdp, random(262) as u16);
+            let now = vdp.now + u64::from(random(LINE as u32));
+            let length = [0, 1, random(100), random(0x1_0000)][random(4) as usize];
+            let step = [0, 1, 1, 2, 0x80, random(0x100)][random(6) as usize];
+            let address = [0x3F00, random(0x1_0000)][random(2) as usize];
+            for (register, v) in [(15, step), (19, length & 0xFF), (20, length >> 8), (23, 0x80)] {
+                vdp.set_register(register, v as u8);
+            }
+            vdp.write_control(now, 0x4000 | address as u16 & 0x3FFF, &Nothing);
+            vdp.write_control(now, 0x80 | (address >> 14) as u16, &Nothing);
+            vdp.write_data(now, 0x2143, &Nothing);
+            while vdp.dma == Dma::FillStart {
+                vdp.run(vdp.now + 1, &Nothing);
+            }
+            assert_eq!(vdp.dma, Dma::Fill, "round {round}: nothing is written yet");
+            let mut by_slots = vdp.clone();
+            // As far as a deadline, or as the processor looks again and again.
+            let most = [40, 1000, 3 * LINE as u32][random(3) as usize];
+            for _ in 0..2000 {
+                let until = vdp.now + u64::from(random(most));
+                vdp.run(until, &Nothing);
+                fill_by_slots(&mut by_slots, until);
+                assert!(vdp == by_slots, "round {round}, line {}, slot {}", vdp.line, vdp.slot);
+                if vdp.dma == Dma::None {
+                    break;
+                }
+            }
+        }
     }
 
     /// A line of a chip with sprites of 32 by 32 dots side by side, the first `count` of the

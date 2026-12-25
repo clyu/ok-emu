@@ -143,6 +143,11 @@ impl Timing {
         if self.slot_time(slot) < time { slot + 1 } else { slot }
     }
 
+    /// The first slot that starts after a time in the line, or the line's end if none does.
+    pub fn slot_after(&self, time: u64) -> u16 {
+        self.slot_from(time.min(LINE - 1) + 1)
+    }
+
     /// Whether a slot is free for the processor's accesses.
     pub fn free(&self, blank: bool, slot: u16) -> bool {
         self.free[usize::from(blank)][usize::from(slot)]
