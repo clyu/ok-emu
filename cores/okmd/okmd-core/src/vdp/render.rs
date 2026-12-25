@@ -7,6 +7,7 @@
 //! Reference: "Precise details of sprite rendering", "S/H" and "The mighty debug register" in
 //! Kabuto's notes on the hardware (<https://plutiedev.com/mirror/kabuto-hardware-notes>)
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use super::Vdp;
@@ -241,9 +242,9 @@ impl Vdp {
         u16::from_be_bytes([self.vram[at], self.vram[at + 1]])
     }
 
-    /// Eight dots of a tile: its row `row`, mirrored as `entry` says.
-    fn tile(&self, entry: u16, row: u32) -> u64 {
-        let doubled = self.doubled();
+    /// Eight dots of a tile: its row `row`, mirrored as `entry` says. `doubled` is
+    /// [`Vdp::doubled`].
+    fn tile(&self, entry: u16, row: u32, doubled: u32) -> u64 {
         let last = 7 + 8 * doubled;
         let row = if entry & 0x1000 != 0 { last - row } else { row };
         let at = (u32::from(entry & 0x7FF) << (5 + doubled) | row << 2) as usize & 0xFFFC;
@@ -402,7 +403,7 @@ impl Vdp {
                 }
                 let from = if entry & 0x800 != 0 { wide - 1 - column } else { column };
                 let number = u32::from(entry & 0x7FF) + from * high + cell;
-                let dots = self.tile(entry & 0xF800 | number as u16 & 0x7FF, row);
+                let dots = self.tile(entry & 0xF800 | number as u16 & 0x7FF, row, doubled);
                 // Eight dots left of the picture are kept, too.
                 let place = &mut self.renderer.sprites[left.wrapping_add(8)..][..8];
                 let under = u64::from_le_bytes((&*place).try_into().expect("eight bytes"));
@@ -446,9 +447,7 @@ impl Vdp {
             if counters::ENABLED {
                 self.renderer.counters.cell_pairs += 2 * u64::from(columns - self.renderer.columns);
             }
-            for column in self.renderer.columns..columns {
-                self.fetch_column(column);
-            }
+            self.fetch_columns(self.renderer.columns..columns);
             self.renderer.columns = columns;
         }
         if dots > self.renderer.drawn {
@@ -508,12 +507,12 @@ impl Vdp {
         u32::from(self.vsram[2 * (column as usize - 1) + plane])
     }
 
-    /// Fetches two cells of each plane: those of a column of the picture, moved right by the
-    /// fine part of the scroll. Column 0 is left of the picture.
-    fn fetch_column(&mut self, column: u32) {
+    /// Fetches two cells of each plane for each of `columns`: those of a column of the picture, moved
+    /// right by the fine part of the scroll. Column 0 is left of the picture.
+    fn fetch_columns(&mut self, columns: Range<u32>) {
         if !self.display() {
             for plane in &mut self.renderer.planes {
-                plane[16 * column as usize..][..32].fill(0);
+                plane[16 * columns.start as usize..16 * columns.end as usize + 16].fill(0);
             }
             return;
         }
@@ -535,33 +534,45 @@ impl Vdp {
             _ => 127,
         };
         for plane in 0..2 {
-            if plane == 0 && column > 0 && self.in_window(column - 1) {
-                self.fetch_window(column, line);
-                continue;
-            }
             let base =
                 if plane == 0 { u32::from(self.regs[2] & 0x38) << 10 } else { u32::from(self.regs[4] & 7) << 13 };
             let scroll = u32::from(self.renderer.scroll[plane]);
             let fine = (scroll & 15) as usize;
-            let y = line + self.vertical_scroll(plane, column);
-            let (cell_y, row) = (y >> (3 + doubled) & down, y & (7 + 8 * doubled));
-            let cell_x = (2 * column).wrapping_sub(2).wrapping_sub(2 * (scroll >> 4)) & across;
-            let at = base + 2 * (cell_y << shift | cell_x);
-            let dots = [self.tile(self.word(at), row), self.tile(self.word(at + 2), row)];
+            // The row of the plane's map, and that of its tiles.
+            let rows = |vertical: u32| {
+                let y = line + vertical;
+                (base + (((y >> (3 + doubled) & down) << shift) << 1), y & (7 + 8 * doubled))
+            };
+            let by_column = self.regs[11] & 4 != 0;
+            let (mut map, mut row) = rows(self.vertical_scroll(plane, 0));
             let hidden = self.renderer.hidden >> plane & 1 != 0;
-            let dots = if hidden { [0; 2] } else { dots };
-            let to = 16 * column as usize + fine;
-            if plane == 0 && fine != 0 && column > 1 && self.in_window(column - 2) {
-                // Right of a window on the left the plane lacks the column before, and shows
-                // this one's tiles in its place.
-                let mut both = [0; 16];
-                both[..8].copy_from_slice(&dots[0].to_le_bytes());
-                both[8..].copy_from_slice(&dots[1].to_le_bytes());
-                self.renderer.planes[0][16 * column as usize..to].copy_from_slice(&both[16 - fine..]);
+            let mut windowed = plane == 0 && columns.start > 1 && self.in_window(columns.start - 2);
+            for column in columns.clone() {
+                let after_window = windowed;
+                windowed = plane == 0 && column > 0 && self.in_window(column - 1);
+                if windowed {
+                    self.fetch_window(column, line);
+                    continue;
+                }
+                if by_column {
+                    (map, row) = rows(self.vertical_scroll(plane, column));
+                }
+                let cell_x = (2 * column).wrapping_sub(2).wrapping_sub(2 * (scroll >> 4)) & across;
+                let at = map + 2 * cell_x;
+                let mut dots = [0; 16];
+                if !hidden {
+                    dots[..8].copy_from_slice(&self.tile(self.word(at), row, doubled).to_le_bytes());
+                    dots[8..].copy_from_slice(&self.tile(self.word(at + 2), row, doubled).to_le_bytes());
+                }
+                let from = 16 * column as usize;
+                let to = &mut self.renderer.planes[plane][from..from + 32];
+                if fine != 0 && after_window {
+                    // Right of a window on the left the plane lacks the column before, and shows
+                    // this one's tiles in its place.
+                    to[..fine].copy_from_slice(&dots[16 - fine..]);
+                }
+                to[fine..fine + 16].copy_from_slice(&dots);
             }
-            let to = &mut self.renderer.planes[plane][to..to + 16];
-            to[..8].copy_from_slice(&dots[0].to_le_bytes());
-            to[8..].copy_from_slice(&dots[1].to_le_bytes());
         }
     }
 
@@ -574,7 +585,7 @@ impl Vdp {
         let at = base + 2 * ((cell_y << shift) | (2 * (column - 1)));
         let hidden = self.renderer.hidden & 8 != 0;
         for i in 0..2 {
-            let dots = if hidden { 0 } else { self.tile(self.word(at + 2 * i), row) };
+            let dots = if hidden { 0 } else { self.tile(self.word(at + 2 * i), row, doubled) };
             let to = 16 * column as usize + 8 * i as usize;
             self.renderer.planes[0][to..to + 8].copy_from_slice(&dots.to_le_bytes());
         }
