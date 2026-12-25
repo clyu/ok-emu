@@ -44,7 +44,7 @@ impl MemSpace {
             MemSpace::Vram => VRAM_SIZE,
             MemSpace::Cram => 128,
             MemSpace::Vsram => 80,
-            MemSpace::Z80Ram => console.bus.sub.ram.len(),
+            MemSpace::Z80Ram => console.bus.sub.ram().len(),
         }
     }
 }
@@ -60,7 +60,7 @@ pub fn peek(console: &MegaDrive, space: MemSpace, addr: usize) -> u8 {
         MemSpace::Vram => bus.vdp.peek(VdpMemory::Vram, addr),
         MemSpace::Cram => bus.vdp.peek(VdpMemory::Cram, addr),
         MemSpace::Vsram => bus.vdp.peek(VdpMemory::Vsram, addr),
-        MemSpace::Z80Ram => bus.sub.ram[addr],
+        MemSpace::Z80Ram => bus.sub.ram()[addr],
     }
 }
 
@@ -76,7 +76,7 @@ pub fn poke(console: &mut MegaDrive, space: MemSpace, addr: usize, data: &[u8]) 
             bus.arena.region_mut(Region::Rom)[addr..addr + data.len()].copy_from_slice(data);
             return true;
         }
-        MemSpace::Z80Ram => bus.sub.ram[addr..addr + data.len()].copy_from_slice(data),
+        MemSpace::Z80Ram => bus.sub.ram_mut()[addr..addr + data.len()].copy_from_slice(data),
         MemSpace::Vram | MemSpace::Cram | MemSpace::Vsram => {
             let memory = match space {
                 MemSpace::Vram => VdpMemory::Vram,

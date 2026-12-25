@@ -7,12 +7,15 @@
 //! Reference: "The bus system" in Kabuto's notes on the hardware
 //! (<https://plutiedev.com/mirror/kabuto-hardware-notes>), for the time that the window takes
 
+mod wait;
+
 use serde::{Deserialize, Serialize};
 
 use crate::bus::Bus;
 use crate::clock::Z80_DIVIDER;
 use crate::vdp::timing::LINE;
 use crate::z80;
+use wait::Wait;
 
 /// What an access through the window to the 68000's bus takes from either on average: master
 /// clocks of the Z80, and cycles of the 68000.
@@ -26,11 +29,11 @@ const BUSY_STEP: u64 = 64;
 const BUSY_TIME: u64 = 0x8000;
 
 /// The Z80's side.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sub {
     pub cpu: z80::Cpu,
     #[serde(with = "crate::arrays::bytes")]
-    pub ram: Box<[u8; 0x2000]>,
+    ram: Box<[u8; 0x2000]>,
     /// The upper 9 bits of the addresses that the window shows.
     pub bank: u16,
     /// The 68000 asks for the bus,
@@ -46,6 +49,8 @@ pub struct Sub {
     /// The cycle of the 68000 until which the Z80 is to be brought up more often, and how often now.
     busy: u64,
     pub(crate) step: u64,
+    #[serde(skip)]
+    wait: Wait,
 }
 
 impl Default for Sub {
@@ -61,6 +66,7 @@ impl Default for Sub {
             recent: [0; 2],
             busy: 0,
             step: STEP,
+            wait: Wait::default(),
         }
     }
 }
@@ -69,6 +75,16 @@ impl Sub {
     /// The 68000 has the bus.
     pub fn stopped(&self) -> bool {
         self.requested && !self.reset
+    }
+
+    pub fn ram(&self) -> &[u8; 0x2000] {
+        &self.ram
+    }
+
+    /// For a change from outside: the loop that the Z80 waits in may be no more.
+    pub fn ram_mut(&mut self) -> &mut [u8; 0x2000] {
+        self.wait.forget();
+        &mut self.ram
     }
 
     /// Chooses at the 68000's cycle `clock` when to bring the Z80 up next, so that the 68000 loses the
@@ -102,6 +118,7 @@ impl Bus {
         let mut cpu = std::mem::take(&mut self.sub.cpu);
         let interrupt = self.vdp.z80_interrupt();
         let interrupt = interrupt..interrupt + LINE;
+        self.go_on_waiting(&mut cpu, until, &interrupt);
         while self.sub.time < until {
             let requested = interrupt.contains(&self.sub.time);
             if cpu.halted && !(requested && cpu.iff1) {
@@ -109,14 +126,18 @@ impl Bus {
                 let end = if self.sub.time < interrupt.start { until.min(interrupt.start) } else { until };
                 let times = (end - self.sub.time).div_ceil(4 * Z80_DIVIDER);
                 self.sub.time += times * 4 * Z80_DIVIDER;
-                cpu.refresh = cpu.refresh & 0x80 | cpu.refresh.wrapping_add(times as u8) & 0x7F;
+                cpu.refresh = wait::refreshed(cpu.refresh, times as u8);
                 cpu.hold = false;
                 continue;
             }
             if requested && cpu.takes_interrupts() {
                 cpu.interrupt(&mut SubBus(self), 0xFF);
-            } else {
-                cpu.step(&mut SubBus(self));
+                continue;
+            }
+            let from = cpu.pc;
+            cpu.step(&mut SubBus(self));
+            if from.wrapping_sub(cpu.pc) < wait::LONGEST {
+                self.wait_in_loop(&mut cpu, until, &interrupt);
             }
         }
         self.sub.cpu = cpu;
@@ -136,6 +157,7 @@ impl Bus {
     }
 
     pub(crate) fn write_sub(&mut self, addr: u16, v: u8, time: u64) {
+        self.sub.wait.forget();
         match addr >> 12 {
             0..=3 => self.sub.ram[usize::from(addr & 0x1FFF)] = v,
             4 | 5 => self.sound.write_fm(time, addr as u8 & 3, v),
@@ -147,6 +169,7 @@ impl Bus {
 
     /// Has the Z80 wait for the 68000's bus.
     fn window(&mut self) {
+        self.sub.wait.forget();
         let (from, until) = self.held;
         if (from..until).contains(&self.sub.time) {
             self.sub.time = until;
@@ -169,6 +192,7 @@ impl SubBus<'_> {
             return self.0.sub.ram[usize::from(addr & 0x1FFF)];
         }
         if addr < 0x8000 {
+            self.0.sub.wait.forget();
             return self.0.read_sub(addr, self.0.sub.time);
         }
         self.0.window();

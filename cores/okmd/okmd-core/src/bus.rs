@@ -581,7 +581,7 @@ impl Bus {
         }
         match addr >> 16 {
             0..=0x3F => self.board.sram_at(addr).map(|i| self.board.sram_bytes[i]),
-            0xA0 if addr & 0xFFFF < 0x4000 => Some(self.sub.ram[addr as usize & 0x1FFF]),
+            0xA0 if addr & 0xFFFF < 0x4000 => Some(self.sub.ram()[addr as usize & 0x1FFF]),
             0xA1 if addr & 0xFFE0 == 0 => Some(self.io.read((addr >> 1 & 0xF) as usize, self.clock, self.version())),
             _ => None,
         }
@@ -601,7 +601,7 @@ impl Bus {
         } else if let Some(at) = self.board.sram_at(addr) {
             self.board.sram_bytes[at] = v;
         } else if addr >> 16 == 0xA0 && addr & 0xFFFF < 0x4000 {
-            self.sub.ram[addr as usize & 0x1FFF] = v;
+            self.sub.ram_mut()[addr as usize & 0x1FFF] = v;
         } else {
             return false;
         }

@@ -251,7 +251,7 @@ fn console(seed: u64) -> MegaDrive {
     console.bus.arena.region_mut(Memory::Ram)[..0xE000].copy_from_slice(&code);
     if seed.is_multiple_of(2) {
         // The Z80 has the 68000 wait at the bus, reading ROM all the time: ld a,($8000); jr to it.
-        console.bus.sub.ram[..5].copy_from_slice(&[0x3A, 0x00, 0x80, 0x18, 0xFB]);
+        console.bus.sub.ram_mut()[..5].copy_from_slice(&[0x3A, 0x00, 0x80, 0x18, 0xFB]);
         console.bus.sub.reset = false;
     }
     console
@@ -465,7 +465,7 @@ fn waiting(wait: &[u16], sub: &[u8]) -> MegaDrive {
     let rom = console.bus.arena.region_mut(Memory::Rom);
     put(rom, 0x78, &[0, RESTART as u16]);
     put(rom, RESTART, &[0x5238, 0x1000 | 0x8000, 0x4E73]);
-    console.bus.sub.ram[..sub.len()].copy_from_slice(sub);
+    console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(sub);
     console.bus.sub.reset = sub.is_empty();
     console
 }
@@ -557,7 +557,7 @@ fn waiting_for_vdp(before: &[u16], wait: &[u16], sub: &[u8]) -> MegaDrive {
     put(rom, RESTART, &[0x3A15, 0x4E73]);
     // The sprites' tiles are solid.
     console.bus.vdp.vram[32..160].fill(0x11);
-    console.bus.sub.ram[..sub.len()].copy_from_slice(sub);
+    console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(sub);
     console.bus.sub.reset = sub.is_empty();
     console
 }

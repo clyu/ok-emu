@@ -232,7 +232,7 @@ fn z80_json(emu: &Emulator) -> Value {
         "interrupts_enabled": c.iff1,
         "interrupt_mode": c.im,
         "halted": c.halted,
-        "next": z80::disassemble(c.pc, &mut |a| s.ram[usize::from(a) & 0x1FFF]).0,
+        "next": z80::disassemble(c.pc, &mut |a| s.ram()[usize::from(a) & 0x1FFF]).0,
         "in_reset": s.reset,
         "bus_requested": s.requested,
         "window": hex24(u32::from(s.bank) << 15),
@@ -409,7 +409,7 @@ fn listing(emu: &Emulator, processor: Processor, address: Option<u32>, count: u6
     // Of its 16-bit space the Z80 runs code in RAM, or in what its window shows.
     let window = u32::from(bus.sub.bank) << 15;
     let z80_byte = |a: u16| match a {
-        0..0x4000 => bus.sub.ram[usize::from(a) & 0x1FFF],
+        0..0x4000 => bus.sub.ram()[usize::from(a) & 0x1FFF],
         0x8000.. => bus.peek(window | u32::from(a & 0x7FFF)).unwrap_or(0xFF),
         _ => 0xFF,
     };

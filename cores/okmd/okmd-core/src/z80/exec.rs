@@ -39,6 +39,7 @@ fn signed(v: u8) -> u16 {
 
 impl Cpu {
     /// Runs an instruction.
+    #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) {
         self.hold = false;
         self.iff_read = false;
