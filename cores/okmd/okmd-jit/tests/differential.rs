@@ -447,3 +447,89 @@ fn a_jump_into_a_block_brings_its_own_flags() {
         assert!(jit.stats().blocks_compiled > 1, "{:?}", jit.stats());
     }
 }
+
+/// A console with the display and the vertical interrupt on, whose routine changes a byte of RAM
+/// that the program waits for.
+///
+/// The program: move.w #$8174,($C00004).l; move.w #$2000,sr; then forever clr.b ($1000).w; the
+/// loop `wait`; addq.w #1,d7; bra.s to the clr. The routine: addq.b #1,($1000).w; rte.
+fn waiting(wait: &[u16], sub: &[u8]) -> MegaDrive {
+    let mut words = vec![0x33FC, 0x8174, 0x00C0, 0x0004, 0x46FC, 0x2000];
+    let again = words.len();
+    words.extend([0x4238, 0x1000 | 0x8000]);
+    words.extend(wait);
+    words.push(0x5247);
+    let back = 2 * (again as i16 - words.len() as i16 - 1);
+    words.push(0x6000 | u16::from(back as u8));
+    let mut console = program(&words);
+    let rom = console.bus.arena.region_mut(Memory::Rom);
+    put(rom, 0x78, &[0, RESTART as u16]);
+    put(rom, RESTART, &[0x5238, 0x1000 | 0x8000, 0x4E73]);
+    console.bus.sub.ram[..sub.len()].copy_from_slice(sub);
+    console.bus.sub.reset = sub.is_empty();
+    console
+}
+
+/// tst.b ($9000).w; beq.s to it.
+const WAIT: [u16; 3] = [0x4A38, 0x9000, 0x67FA];
+
+/// Runs `console` with the interpreter and with the JIT in all ways, for `frames`, and gives d7 and
+/// what the JIT did as games run it.
+fn runs_alike(console: impl Fn() -> MegaDrive, frames: usize) -> (u32, okmd_jit::JitStats) {
+    let (mut reference, mut tested) = (console(), console());
+    let mut jit = Jit::new(UNLINKED).unwrap();
+    for frame in 0..frames {
+        if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut tested, &mut jit) {
+            panic!("frame {frame}: {e}");
+        }
+    }
+    assert!(jit.stats().skipped > 0, "{:?}", jit.stats());
+    let mut stats = None;
+    for config in [LINKED, JitConfig::default()] {
+        let (mut a, mut b) = (console(), console());
+        let mut jit = Jit::new(config).unwrap();
+        for frame in 0..frames {
+            a.run_frame();
+            jit.run_frame(&mut b);
+            assert!(same_state(&a, &b), "{config:?}, frame {frame}");
+        }
+        assert!(same_state(&a, &reference));
+        stats = Some(jit.stats());
+    }
+    (reference.cpu.regs.d[7], stats.unwrap())
+}
+
+#[test]
+fn polling_loops_are_skipped_up_to_the_interrupt() {
+    if !Jit::supported() {
+        return;
+    }
+    // move.b ($9000).w,d0; andi.b #1,d0; beq.s out; bra.s to the first; out: tst.b ($9000).w; beq.s
+    // to the first: with a branch inside, and one that the wait takes.
+    let two = [0x1038, 0x9000, 0x0200, 0x0001, 0x6702, 0x4E71, 0x4A38, 0x9000, 0x67EE];
+    // The Z80 off, busy in its RAM, and reading ROM: ld a,($8000); jr to it.
+    for sub in [&[][..], &[0x18, 0xFE], &[0x3A, 0x00, 0x80, 0x18, 0xFB]] {
+        for wait in [&WAIT[..], &two] {
+            let (waited, stats) = runs_alike(|| waiting(wait, sub), 8);
+            assert!((6..=8).contains(&waited), "{waited} waits in 8 frames");
+            assert!(stats.skipped > 8 * 5000, "{stats:?}");
+            assert!(stats.dispatches + stats.interpreted < stats.skipped / 20, "{stats:?}");
+        }
+    }
+}
+
+#[test]
+fn a_polling_loop_sees_what_the_z80_writes() {
+    if !Jit::supported() {
+        return;
+    }
+    // The window shows $FF8000 after 9 writes of 1 to $6000. Then the Z80 changes $FF9000 again
+    // and again: ld hl,$6000; ld a,1; 9 times ld (hl),a; ld a,1; ld ($9000),a; djnz to itself, twice;
+    // jr to the second ld a.
+    let mut sub = vec![0x21, 0x00, 0x60, 0x3E, 0x01];
+    sub.extend([0x77; 9]);
+    sub.extend([0x3E, 0x01, 0x32, 0x00, 0x90, 0x10, 0xFE, 0x10, 0xFE, 0x18, 0xF5]);
+    let (waited, stats) = runs_alike(|| waiting(&WAIT, &sub), 4);
+    assert!(waited > 30, "{waited} waits in 4 frames");
+    assert!(stats.skipped > 4 * 2000, "{stats:?}");
+}

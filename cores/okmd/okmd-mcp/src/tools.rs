@@ -1063,7 +1063,7 @@ impl OkmdServer {
     // ------------------------------------------------------------------ JIT
 
     #[tool(
-        description = "Show the JIT's block at an address (default: the PC): its 68000 instructions, where it ends, whether it is compiled or left to the interpreter, and the x86-64 code compiled for it."
+        description = "Show the JIT's block at an address (default: the PC): its 68000 instructions, where it ends, whether it is compiled, a polling loop that the dispatcher skips, or left to the interpreter, and the x86-64 code compiled for it."
     )]
     async fn jit_block_info(&self, Parameters(p): Parameters<JitBlock>) -> ToolResult {
         self.emu(move |emu| {
@@ -1077,6 +1077,7 @@ impl OkmdServer {
             let state = match info.dispatched {
                 Dispatched::Nothing => "not compiled yet",
                 Dispatched::Compiled => "compiled",
+                Dispatched::PollLoop => "a polling loop, whose iterations the dispatcher skips",
                 Dispatched::Interpreter => "left to the interpreter",
                 Dispatched::Stale => "stale (its memory is mapped otherwise since): compiled anew when it runs",
             };

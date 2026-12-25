@@ -314,6 +314,15 @@ pub fn constant(ea: Ea, at: u32, words: &[u16]) -> Option<u32> {
     })
 }
 
+/// Which of an instruction's words is the first of its operands in memory ([`accesses`]).
+fn operand_word(op: Op) -> usize {
+    match op {
+        Op::AluImm { sz, .. } => 1 + Ea::Imm.words(sz) as usize,
+        Op::Bit { dn: None, .. } => 2,
+        _ => 1,
+    }
+}
+
 /// Whether what the instruction reaches at addresses that it has in itself is there for compiled
 /// code: memory for its operands, and code where it goes.
 fn reaches(arena: &Arena, insn: &Insn) -> bool {
@@ -325,11 +334,7 @@ fn reaches(arena: &Arena, insn: &Insn) -> bool {
         _ => {}
     }
     let sz = size(insn.op);
-    let mut word = match insn.op {
-        Op::AluImm { .. } => 1 + Ea::Imm.words(sz) as usize,
-        Op::Bit { dn: None, .. } => 2,
-        _ => 1,
-    };
+    let mut word = operand_word(insn.op);
     let mut moved = None;
     for (ea, reads, writes) in accesses(insn.op).into_iter().flatten() {
         let words = &insn.words[word..];
@@ -437,6 +442,95 @@ pub fn decode_block(arena: &Arena, pc: u32) -> Block {
     block
 }
 
+/// Instructions in a polling loop, at most.
+pub const MAX_POLL_INSNS: usize = 8;
+
+/// A loop that waits for something in memory to change, or for an interrupt ([`poll_loop`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollLoop {
+    /// The address after its last instruction.
+    pub end: u32,
+    pub reads: Vec<PolledRead>,
+}
+
+/// A read of a polling loop: `bytes` of them at `offset`, from an address register if `base` names
+/// one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolledRead {
+    base: Option<u8>,
+    offset: u32,
+    bytes: u32,
+}
+
+impl PolledRead {
+    /// What it reads with the address registers `a`, if it is all in memory that can be read with
+    /// a plain load.
+    pub fn value(&self, arena: &Arena, a: &[u32; 8]) -> Option<u32> {
+        let addr = self.base.map_or(0, |r| a[usize::from(r)]).wrapping_add(self.offset);
+        (0..self.bytes).try_fold(0, |v, i| Some(v << 8 | u32::from(arena.read(addr.wrapping_add(i) & 0xFF_FFFF)?)))
+    }
+}
+
+/// Whether a word within a polling loop's length from `pc` on may be a branch back to it: without
+/// one there is no loop to decode.
+pub fn branches_back(arena: &Arena, pc: u32) -> bool {
+    (0..(MAX_POLL_INSNS * WORDS) as u32).any(|i| {
+        let at = pc.wrapping_add(2 * i);
+        code_word(arena, at).is_some_and(|word| {
+            let to = |offset: u32| at.wrapping_add(2).wrapping_add(offset) == pc;
+            word >> 12 == 6
+                && match word as u8 {
+                    0 => code_word(arena, at.wrapping_add(2)).is_some_and(|w| to(w as i16 as u32)),
+                    short => to(short as i8 as u32),
+                }
+        })
+    })
+}
+
+/// The polling loop in ROM that `block` starts with, if it does: instructions that only read
+/// memory at the same addresses each time, test and compare it or load it into data registers,
+/// and a branch back to the first. Games wait so for the vertical interrupt's routine to change a
+/// byte of RAM, for most of a frame.
+///
+/// What such an iteration leaves in the registers is made of what it read and of constants: soon
+/// it leaves them as they were, and those after it do the same in the same time, until an
+/// interrupt comes or the Z80 writes to what they read, both of which only
+/// [`okmd_core::bus::Bus::events`] brings. The dispatcher skips them up to there.
+pub fn poll_loop(block: &Block) -> Option<PollLoop> {
+    if block.in_ram {
+        return None;
+    }
+    let back = |i: &Insn| matches!(i.op, Op::Bcc { .. }) && i.target() == block.pc;
+    let last = block.insns.iter().take(MAX_POLL_INSNS).position(back)?;
+    let mut reads = Vec::new();
+    for insn in &block.insns[..last] {
+        match insn.op {
+            Op::Bcc { .. } | Op::Moveq { .. } | Op::Nop => continue,
+            Op::AluImm { op: Alu::And | Alu::Or, dst: Ea::D(_), .. } => continue,
+            Op::Move { src, dst: Ea::D(_), .. } if src.memory() || src == Ea::Imm => {}
+            Op::Unary { op: Unary::Tst, .. }
+            | Op::Bit { op: BitOp::Tst, .. }
+            | Op::AluImm { op: Alu::Cmp, .. }
+            | Op::AluReg { op: Alu::Cmp, .. }
+            | Op::AluAddr { op: Alu::Cmp, .. } => {}
+            _ => return None,
+        }
+        let (Some((ea, ..)), sz) = (accesses(insn.op)[0], size(insn.op)) else { return None };
+        if !ea.memory() {
+            continue;
+        }
+        let word = operand_word(insn.op);
+        let words = &insn.words[word..];
+        let (base, offset) = match ea {
+            Ea::Ind(r) => (Some(r), 0),
+            Ea::Disp(r) => (Some(r), words[0] as i16 as u32),
+            _ => (None, constant(ea, insn.pc.wrapping_add(2 * word as u32), words)?),
+        };
+        reads.push(PolledRead { base, offset, bytes: sz.bytes() });
+    }
+    Some(PollLoop { end: block.insns[last].next_pc(), reads })
+}
+
 /// Finds out which flags something sees.
 fn see_flags(block: &mut Block) {
     // What comes after the block may see all.
@@ -460,13 +554,18 @@ mod tests {
 
     use super::*;
 
-    fn block(words: &[u16]) -> Block {
+    /// An arena with `words` in ROM at 0.
+    fn arena(words: &[u16]) -> Arena {
         let mut arena = arena::new(0x1000).unwrap();
         for (i, w) in words.iter().enumerate() {
             arena.region_mut(Region::Rom)[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
         }
         arena.map(0, Some((Region::Rom, 0)), false).unwrap();
-        decode_block(&arena, 0)
+        arena
+    }
+
+    fn block(words: &[u16]) -> Block {
+        decode_block(&arena(words), 0)
     }
 
     #[test]
@@ -480,6 +579,35 @@ mod tests {
         assert_eq!((b.end, b.lead), (BlockEnd::Control, 20));
         assert_eq!((b.insns[1].target(), b.insns[3].target()), (6, 0));
         assert!(b.insns[0].flags_seen, "by the branch");
+    }
+
+    #[test]
+    fn polling_loops_only_read_and_branch_back() {
+        let polls = |words: &[u16]| {
+            let l = poll_loop(&block(words));
+            assert!(l.is_none() || branches_back(&arena(words), 0), "{words:X?}");
+            l
+        };
+        let at = |base, offset, bytes| PolledRead { base, offset, bytes };
+        // tst.b ($F62A).w; bne.s to it; nop; illegal
+        let l = polls(&[0x4A38, 0xF62A, 0x66FA, 0x4E71, 0x4AFC]).unwrap();
+        assert_eq!(l, PollLoop { end: 6, reads: vec![at(None, 0xFFFF_F62A, 1)] });
+        // move.w (4,a5),d0; andi.w #3,d0; beq.s out; cmp.l (a0),d1; bne.s to the first
+        let l = polls(&[0x302D, 4, 0x0240, 3, 0x6704, 0xB290, 0x66F2, 0x4AFC]).unwrap();
+        assert_eq!(l, PollLoop { end: 14, reads: vec![at(Some(5), 4, 2), at(Some(0), 0, 4)] });
+        // btst #3,($FF1000).l; beq.s to it
+        let l = polls(&[0x0839, 3, 0x00FF, 0x1000, 0x67F6]).unwrap();
+        assert_eq!(l.reads, [at(None, 0xFF_1000, 1)]);
+        // bra.s to itself
+        assert_eq!(polls(&[0x60FE]).unwrap().reads, []);
+        for (what, words) in [
+            ("counts: addq.w #1,d0; tst.b ($F62A).w; bne.s", &[0x5240, 0x4A38, 0xF62A, 0x66F8][..]),
+            ("writes: clr.b ($F62A).w; bra.s", &[0x4238, 0xF62A, 0x60FA]),
+            ("reads on: tst.b (a0)+; bne.s", &[0x4A18, 0x66FC]),
+            ("goes elsewhere: tst.b ($F62A).w; bne.s to its second word", &[0x4A38, 0xF62A, 0x66FC]),
+        ] {
+            assert_eq!(polls(words), None, "{what}");
+        }
     }
 
     #[test]

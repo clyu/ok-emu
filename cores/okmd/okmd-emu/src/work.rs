@@ -72,6 +72,7 @@ impl ok_api::Work for Work {
             ("code_bytes", j.code_bytes),
             ("dispatches", j.dispatches),
             ("interpreted", j.interpreted),
+            ("skipped", j.skipped),
             ("links", j.links),
             ("fastmem_faults", j.fastmem_faults),
             ("self_modified", j.self_modified),
@@ -87,9 +88,10 @@ impl ok_api::Work for Work {
         if self.jit_on {
             let _ = writeln!(
                 out,
-                "  JIT     : {} entries into compiled code, {} instructions interpreted",
+                "  JIT     : {} entries into compiled code, {} instructions interpreted, {} skipped in polling loops",
                 n(j.dispatches),
-                n(j.interpreted)
+                n(j.interpreted),
+                n(j.skipped)
             );
         }
         if counters::ENABLED {

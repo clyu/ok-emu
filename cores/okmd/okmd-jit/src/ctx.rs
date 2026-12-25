@@ -16,6 +16,9 @@ pub enum ExitReason {
     Budget = 2,
     /// The code of the block at `pc` in RAM is no longer what it was compiled from.
     Modified = 3,
+    /// Not of compiled code: the dispatcher skipped iterations of the polling loop at the address
+    /// that was entered ([`crate::frontend::poll_loop`]).
+    Skipped = 4,
 }
 
 /// The state that generated code works on (`r14` points here).

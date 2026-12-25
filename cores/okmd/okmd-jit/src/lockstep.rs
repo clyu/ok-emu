@@ -26,7 +26,8 @@ pub fn run_frame_compared(reference: &mut MegaDrive, console: &mut MegaDrive, ji
         jit.inner.drive(console, |console, run| {
             // A block left before its first instruction: nothing ran but the events that were due,
             // which the reference has with its next instruction.
-            if matches!(run, Some((pc, reason)) if reason != ExitReason::Next && pc == console.cpu.regs.pc) {
+            let ran = |reason| matches!(reason, ExitReason::Next | ExitReason::Skipped);
+            if matches!(run, Some((pc, reason)) if !ran(reason) && pc == console.cpu.regs.pc) {
                 return Ok(());
             }
             while reference.bus.clock < console.bus.clock && reference.bus.vdp.frames == frame {
@@ -34,6 +35,9 @@ pub fn run_frame_compared(reference: &mut MegaDrive, console: &mut MegaDrive, ji
             }
             if let Some(found) = differences(reference, console) {
                 let what = match run {
+                    Some((pc, ExitReason::Skipped)) => {
+                        format!("after skipped iterations of the polling loop at {:06X}", pc & 0xFF_FFFF)
+                    }
                     Some((pc, reason)) => format!(
                         "after the compiled block at {:06X}:\n  {}",
                         pc & 0xFF_FFFF,
@@ -129,6 +133,7 @@ fn block_listing(console: &MegaDrive, pc: u32, reason: ExitReason) -> Vec<String
         ExitReason::Interpret => format!("(left the instruction at {at} to the interpreter)"),
         ExitReason::Budget => format!("(left the instruction at {at} to the interpreter, before the next event)"),
         ExitReason::Modified => format!("(its code had changed: compiled anew at {at})"),
+        ExitReason::Skipped => format!("(went on at {at} after the iterations)"),
     });
     lines
 }
