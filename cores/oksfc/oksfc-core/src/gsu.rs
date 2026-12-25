@@ -879,6 +879,11 @@ impl Gsu {
         usize::from(addr.wrapping_sub(self.cbr)) < CACHE_SIZE
     }
 
+    /// Whether the line of the cache that holds `addr`, if the cache does, has all its bytes.
+    fn line_loaded(&self, addr: u16) -> bool {
+        self.loaded[usize::from(addr >> 4) % LINES] == 0xFFFF
+    }
+
     /// Load the bytes `first..=last` of a line into the cache, those that are not there: how
     /// many were not.
     fn load(&mut self, first: u16, last: u16, mem: &Mem) -> u8 {
@@ -901,16 +906,26 @@ impl Gsu {
     #[inline]
     fn read_code(&mut self, addr: u16, mem: &Mem) {
         // Mostly, the byte after the last one, which the cache has: nothing to load. The MC1
-        // reads it again after a byte from ROM or RAM, and fills the line it enters.
-        let (i, bit) = (usize::from(addr) % CACHE_SIZE, 1 << (addr & 15));
-        if self.origin == u32::from(addr.wrapping_sub(1))
-            && self.cached(addr)
+        // reads it again after a byte from ROM or RAM, and fills the line it enters. On the
+        // GSU-2, a jump to a byte that the cache has loads nothing either if the line it
+        // leaves is all loaded, or not the cache's: most jumps of a loop, once it has run. The
+        // bytes before the one it goes to are there, as lines load from their first byte on.
+        let (i, bit) = (usize::from(addr) % CACHE_SIZE, 1u16 << (addr & 15));
+        let next = self.origin == u32::from(addr.wrapping_sub(1));
+        let there = self.cached(addr)
             && self.loaded[i >> 4] & bit != 0
-            && (self.version != MC1 || self.fetch.loads == 0)
-        {
-            if self.version == MC1 && bit == 1 {
-                self.filling = (i >> 4) as u8;
-            }
+            && if self.version == MC1 {
+                let there = next && self.fetch.loads == 0;
+                if there && bit == 1 {
+                    self.filling = (i >> 4) as u8;
+                }
+                there
+            } else {
+                debug_assert_eq!(!self.loaded[i >> 4] & (bit - 1), 0, "a line loaded from its middle, at {addr:04X}");
+                let from = self.origin as u16;
+                next || !self.cached(from) || self.line_loaded(from)
+            };
+        if there {
             self.origin = u32::from(addr);
             self.pipe = self.cache[i];
             self.fetch = Fetch { src: place(self.pbr), cached: true, ..Fetch::default() };
@@ -919,7 +934,8 @@ impl Gsu {
         self.read_code_loading(addr, mem);
     }
 
-    /// [`Gsu::read_code`] after a jump, or for a byte that the cache does not have.
+    /// [`Gsu::read_code`] after a jump that may load bytes, or for a byte that the cache does
+    /// not have.
     #[inline(never)]
     fn read_code_loading(&mut self, addr: u16, mem: &Mem) {
         if self.version == MC1 {
