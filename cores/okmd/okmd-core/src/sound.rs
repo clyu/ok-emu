@@ -1,6 +1,7 @@
 //! The two sound chips on the time of the console, and what comes out of them together.
 //!
-//! They are run up to a time when something reaches for them. A sample is made every 1008
+//! They are run up to a time when something reaches for them, and each makes its samples only when
+//! a write to it changes them, or [`Sound::settle`] puts them together. A sample is made every 1008
 //! master clocks, as the YM2612 does; the PSG's output is averaged over that time.
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,10 @@ pub struct Sound {
     busy: u64,
     /// The level that the sound swings around, which the console's amplifier takes away.
     level: [f32; 2],
+    /// Samples of the PSG that wait for the YM2612's,
+    #[serde(skip)]
+    psg_samples: Vec<i32>,
+    /// and of both together.
     #[serde(skip)]
     samples: Vec<[f32; 2]>,
     /// Samples made since power-on.
@@ -44,6 +49,7 @@ impl Default for Sound {
             psg_time: 0,
             busy: 0,
             level: [0.0; 2],
+            psg_samples: Vec::new(),
             samples: Vec::new(),
             made: 0,
         }
@@ -51,24 +57,46 @@ impl Default for Sound {
 }
 
 impl Sound {
-    /// Makes the samples up to a master clock.
+    /// Runs up to a master clock, for whatever the game can see of it.
     pub fn run(&mut self, until: u64) {
-        while self.time + SAMPLE <= until {
-            self.time += SAMPLE;
-            self.run_psg(self.time);
-            let psg = self.psg.sample();
-            let out = self.fm.sample();
-            self.made += 1;
-            if self.samples.len() >= KEPT {
-                self.samples.clear();
-            }
-            let sample = std::array::from_fn(|side| {
+        if until < self.time + SAMPLE {
+            return;
+        }
+        let samples = (until - self.time) / SAMPLE;
+        self.time += samples * SAMPLE;
+        self.made += samples;
+        self.fm.run(samples as u32);
+    }
+
+    /// Makes the samples that are left to make.
+    pub fn settle(&mut self) {
+        self.make_psg();
+        let sums = self.fm.take();
+        if self.samples.len() + sums.len() > KEPT {
+            self.samples.clear();
+        }
+        self.samples.extend(sums.zip(self.psg_samples.drain(..)).map(|(out, psg)| {
+            std::array::from_fn(|side| {
                 // Six channels of the YM2612 at their loudest are some 49,000.
                 let v = (out[side] + psg) as f32 / 40_000.0;
                 self.level[side] += (v - self.level[side]) * 0.000_7;
                 (v - self.level[side]).clamp(-1.0, 1.0)
-            });
-            self.samples.push(sample);
+            })
+        }));
+    }
+
+    /// The sound with all samples made, for what looks at it from outside.
+    pub fn settled(&self) -> Sound {
+        let mut sound = self.clone();
+        sound.settle();
+        sound
+    }
+
+    /// Makes the PSG's samples up to the time that the YM2612 has got to.
+    fn make_psg(&mut self) {
+        for left in (0..self.fm.due() - self.psg_samples.len()).rev() {
+            self.run_psg(self.time - left as u64 * SAMPLE);
+            self.psg_samples.push(self.psg.sample());
         }
     }
 
@@ -81,6 +109,7 @@ impl Sound {
 
     pub fn write_psg(&mut self, now: u64, v: u8) {
         self.run(now);
+        self.make_psg();
         self.run_psg(now);
         self.psg.write(v);
     }
@@ -104,6 +133,7 @@ impl Sound {
     /// frames a second runs its chips 1% slower: its samples are spread over
     /// [`SAMPLE_RATE`]'s.
     pub fn take(&mut self, pal: bool) -> Vec<f32> {
+        self.settle();
         let samples = std::mem::take(&mut self.samples);
         if !pal || samples.is_empty() {
             return samples.into_flattened();
@@ -124,5 +154,67 @@ impl Sound {
     /// Samples made since power-on.
     pub fn samples_made(&self) -> u64 {
         self.made
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_made_late_are_those_made_at_once() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        for round in 0..20 {
+            let mut late = Sound::default();
+            let mut at_once = Sound::default();
+            let mut now = 0;
+            for step in 0..5000 {
+                let most = [10, 3000, 40_000][random(3) as usize];
+                now += u64::from(random(most));
+                let (what, v) = (random(6), random(0x100) as u8);
+                at_once.run(now);
+                at_once.settle();
+                let read = [&mut late, &mut at_once].map(|sound| {
+                    match what {
+                        0 => sound.write_psg(now, v),
+                        1..=3 => sound.write_fm(now, what as u8, v),
+                        // Many of the values of the DAC, and the timers with short periods.
+                        4 => {
+                            let (register, v) =
+                                [(0x2A, v), (0x2B, 0x80), (0x24, 0xFF), (0x27, 0x05)][usize::from(v & 3)];
+                            sound.write_fm(now, 0, register);
+                            sound.write_fm(now, 1, v);
+                        }
+                        _ => return sound.read_fm(now),
+                    }
+                    0
+                });
+                assert_eq!(read[0], read[1], "round {round}, step {step}");
+                if random(100) == 0 {
+                    let settled = late.settled();
+                    assert_eq!(settled.samples, at_once.samples, "round {round}, step {step}");
+                    let state = |sound: &Sound| postcard::to_stdvec(sound).unwrap();
+                    assert_eq!(state(&settled), state(&at_once), "round {round}, step {step}");
+                }
+                if random(300) == 0 {
+                    assert_eq!(late.take(false), at_once.take(false), "round {round}, step {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_more_than_a_second_is_kept() {
+        let mut sound = Sound::default();
+        for _ in 0..100 {
+            sound.run(sound.time + 1000 * SAMPLE);
+            sound.settle();
+            assert!(sound.samples.len() <= KEPT);
+        }
+        assert_eq!(sound.samples_made(), 100_000);
     }
 }

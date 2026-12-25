@@ -353,6 +353,7 @@ impl Bus {
         let now = self.now();
         self.catch_up_sub(now);
         self.sound.run(now);
+        self.sound.settle();
     }
 
     /// Sees which interrupt is requested, and when to look again.

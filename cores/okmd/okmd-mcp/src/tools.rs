@@ -240,7 +240,7 @@ fn z80_json(emu: &Emulator) -> Value {
 }
 
 fn sound_json(emu: &Emulator) -> Value {
-    let sound = &emu.md.bus.sound;
+    let sound = emu.md.bus.sound.settled();
     let fm: Vec<Value> = (0..6)
         .map(|i| {
             let (frequency, block, attenuations, keys) = sound.fm.channel(i);
@@ -953,6 +953,7 @@ impl OkmdServer {
             }
             if let Some(mask) = channels {
                 let sound = &mut emu.md.bus.sound;
+                sound.settle();
                 (sound.fm.muted, sound.psg.muted) = (mask as u8 & 0x7F, (mask >> 7) as u8);
             }
             Ok(json!({

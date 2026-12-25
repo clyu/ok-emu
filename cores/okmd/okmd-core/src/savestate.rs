@@ -84,7 +84,7 @@ impl MegaDrive {
             ram: bus.arena.region(Region::Ram).to_vec().into_boxed_slice().try_into().expect("its size"),
             board: bus.board.clone(),
             vdp: bus.vdp.clone(),
-            sound: bus.sound.clone(),
+            sound: bus.sound.settled(),
             sub: bus.sub.clone(),
             io: bus.io.clone(),
         }
@@ -138,5 +138,36 @@ impl MegaDrive {
         bus.io.held = held;
         bus.map_rom()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cart::Cartridge;
+    use crate::io::Pad;
+
+    #[test]
+    fn a_state_has_the_samples_that_the_sound_owes() {
+        let cart = Cartridge::parse(&[0; 0x400]).unwrap();
+        let console = || MegaDrive::new(&cart, None, [Pad::ThreeButtons; 2]).unwrap();
+        let mut md = console();
+        // A tone on channel 1, at once and at full volume, that the other operators are silent in.
+        let tone = [(0x40, 0x7F), (0x44, 0x7F), (0x48, 0x7F), (0x4C, 0), (0x5C, 31), (0xB0, 7), (0xB4, 0xC0)];
+        for (register, v) in tone.into_iter().chain([(0xA4, 0x22), (0xA0, 0x69), (0x28, 0xF0)]) {
+            md.bus.sound.write_fm(0, 0, register);
+            md.bus.sound.write_fm(0, 1, v);
+        }
+        md.bus.sound.read_fm(100 * 1008);
+        let state = md.save_state();
+        let mut loaded = console();
+        loaded.load_state(&state).unwrap();
+        assert!(loaded.save_state() == state);
+        let [whole, rest] = [&mut md, &mut loaded].map(|md| {
+            md.bus.sound.run(300 * 1008);
+            md.bus.sound.take(false)
+        });
+        assert!(rest.iter().any(|&v| v != 0.0));
+        assert_eq!(whole[2 * 100..], rest);
     }
 }
