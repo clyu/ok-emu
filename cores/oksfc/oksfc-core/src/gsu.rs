@@ -1297,6 +1297,10 @@ impl Gsu {
     }
 
     /// Run instruction `op`; whether it ends the prefixes before it.
+    ///
+    /// The opcodes are listed one by one for the compiler to jump to an instruction by a table:
+    /// given ranges, it tests one after the other, a dozen before it gets to the last ones.
+    #[expect(clippy::manual_range_patterns, reason = "ranges are tested one after the other")]
     fn execute(&mut self, op: u8, mem: &mut Mem) -> bool {
         // ALT3 is ALT1 where it has no meaning of its own.
         let alt = (self.sfr >> 8) as u8 & 3;
@@ -1328,7 +1332,7 @@ impl Gsu {
                 self.set_flag(sfr::CY, s & 0x8000 != 0);
                 self.result(v);
             }
-            0x05..=0x0F => {
+            0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F => {
                 let offset = self.operand(mem) as i8;
                 let (sign, over) = (self.flag(sfr::S), self.flag(sfr::OV));
                 let taken = match op {
@@ -1349,7 +1353,8 @@ impl Gsu {
                 }
                 return false;
             }
-            0x10..=0x1F => {
+            0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x19 | 0x1A | 0x1B | 0x1C | 0x1D | 0x1E
+            | 0x1F => {
                 if !self.flag(sfr::B) {
                     // TO.
                     self.dreg = n;
@@ -1358,13 +1363,14 @@ impl Gsu {
                 // MOVE.
                 self.write_reg(n, s);
             }
-            0x20..=0x2F => {
+            0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E
+            | 0x2F => {
                 // WITH.
                 (self.sreg, self.dreg) = (n, n);
                 self.sfr |= sfr::B;
                 return false;
             }
-            0x30..=0x3B => {
+            0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B => {
                 self.wait_ram();
                 if alt1 {
                     self.store_byte(rn, s as u8, mem);
@@ -1393,7 +1399,7 @@ impl Gsu {
                 self.sfr |= sfr::ALT1 | sfr::ALT2;
                 return false;
             }
-            0x40..=0x4B => {
+            0x40 | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x47 | 0x48 | 0x49 | 0x4A | 0x4B => {
                 let v = if alt1 { u16::from(self.load_byte(rn, mem)) } else { self.load_word(rn, mem) };
                 self.write_reg(self.dreg, v);
             }
@@ -1406,7 +1412,8 @@ impl Gsu {
             0x4E if alt1 => self.por = s as u8 & 0x1F,
             0x4E => self.set_color(s as u8),
             0x4F => self.result(!s),
-            0x50..=0x5F => {
+            0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x58 | 0x59 | 0x5A | 0x5B | 0x5C | 0x5D | 0x5E
+            | 0x5F => {
                 let b = if alt & 2 != 0 { u16::from(n) } else { rn };
                 let carry = u32::from(alt1 && self.flag(sfr::CY));
                 let sum = u32::from(s) + u32::from(b) + carry;
@@ -1415,7 +1422,8 @@ impl Gsu {
                 self.set_flag(sfr::OV, !(s ^ b) & (s ^ v) & 0x8000 != 0);
                 self.result(v);
             }
-            0x60..=0x6F => {
+            0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 | 0x68 | 0x69 | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E
+            | 0x6F => {
                 // SUB, SBC, SUB #n, CMP.
                 let b = if alt == 2 { u16::from(n) } else { rn };
                 let borrow = i32::from(alt == 1 && !self.flag(sfr::CY));
@@ -1438,11 +1446,12 @@ impl Gsu {
                 self.set_flag(sfr::Z, v & 0xF0F0 != 0);
                 self.write_reg(self.dreg, v);
             }
-            0x71..=0x7F => {
+            0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79 | 0x7A | 0x7B | 0x7C | 0x7D | 0x7E | 0x7F => {
                 let b = if alt & 2 != 0 { u16::from(n) } else { rn };
                 self.result(if alt1 { s & !b } else { s & b });
             }
-            0x80..=0x8F => {
+            0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8A | 0x8B | 0x8C | 0x8D | 0x8E
+            | 0x8F => {
                 let b = if alt & 2 != 0 { u16::from(n) } else { rn };
                 let v = if alt1 {
                     (s & 0xFF) * (b & 0xFF)
@@ -1457,7 +1466,7 @@ impl Gsu {
                 self.wait_ram();
                 self.store_word(self.ram_addr, s, mem);
             }
-            0x91..=0x94 => self.write_reg(11, self.r[15].wrapping_add(u16::from(n))),
+            0x91 | 0x92 | 0x93 | 0x94 => self.write_reg(11, self.r[15].wrapping_add(u16::from(n))),
             0x95 => self.result(s as u8 as i8 as u16),
             0x96 => {
                 self.set_flag(sfr::CY, s & 1 != 0);
@@ -1469,7 +1478,7 @@ impl Gsu {
                 self.set_flag(sfr::CY, s & 1 != 0);
                 self.result(v);
             }
-            0x98..=0x9D if alt1 => {
+            0x98 | 0x99 | 0x9A | 0x9B | 0x9C | 0x9D if alt1 => {
                 // LJMP: the cache is emptied as the jump leaves, and the byte after it, in the
                 // pipeline already, fetched again.
                 self.pbr = rn as u8 & 0x7F;
@@ -1478,7 +1487,7 @@ impl Gsu {
                 self.fetch = Fetch { src: self.fetch.src, loads: 1, cached: false, ..Fetch::default() };
                 self.fetch_ahead();
             }
-            0x98..=0x9D => self.write_reg(15, rn),
+            0x98 | 0x99 | 0x9A | 0x9B | 0x9C | 0x9D => self.write_reg(15, rn),
             0x9E => {
                 let v = s & 0xFF;
                 self.set_flag(sfr::S, v & 0x80 != 0);
@@ -1494,7 +1503,8 @@ impl Gsu {
                 self.set_flag(sfr::CY, p & 0x8000 != 0);
                 self.result((p >> 16) as u16);
             }
-            0xA0..=0xAF => {
+            0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0xA6 | 0xA7 | 0xA8 | 0xA9 | 0xAA | 0xAB | 0xAC | 0xAD | 0xAE
+            | 0xAF => {
                 if alt == 2 {
                     self.wait_ram();
                 }
@@ -1508,7 +1518,8 @@ impl Gsu {
                     }
                 }
             }
-            0xB0..=0xBF => {
+            0xB0 | 0xB1 | 0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB6 | 0xB7 | 0xB8 | 0xB9 | 0xBA | 0xBB | 0xBC | 0xBD | 0xBE
+            | 0xBF => {
                 if !self.flag(sfr::B) {
                     // FROM.
                     self.sreg = n;
@@ -1524,11 +1535,11 @@ impl Gsu {
                 self.set_flag(sfr::Z, v == 0);
                 self.write_reg(self.dreg, v);
             }
-            0xC1..=0xCF => {
+            0xC1 | 0xC2 | 0xC3 | 0xC4 | 0xC5 | 0xC6 | 0xC7 | 0xC8 | 0xC9 | 0xCA | 0xCB | 0xCC | 0xCD | 0xCE | 0xCF => {
                 let b = if alt & 2 != 0 { u16::from(n) } else { rn };
                 self.result(if alt1 { s ^ b } else { s | b });
             }
-            0xD0..=0xDE => {
+            0xD0 | 0xD1 | 0xD2 | 0xD3 | 0xD4 | 0xD5 | 0xD6 | 0xD7 | 0xD8 | 0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE => {
                 let v = rn.wrapping_add(1);
                 self.sz(v);
                 self.write_reg(n, v);
@@ -1547,7 +1558,7 @@ impl Gsu {
                     self.set_color(v);
                 }
             },
-            0xE0..=0xEE => {
+            0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 | 0xE6 | 0xE7 | 0xE8 | 0xE9 | 0xEA | 0xEB | 0xEC | 0xED | 0xEE => {
                 let v = rn.wrapping_sub(1);
                 self.sz(v);
                 self.write_reg(n, v);
@@ -1562,7 +1573,8 @@ impl Gsu {
                 };
                 self.write_reg(self.dreg, v);
             }
-            0xF0..=0xFF => {
+            0xF0 | 0xF1 | 0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF7 | 0xF8 | 0xF9 | 0xFA | 0xFB | 0xFC | 0xFD | 0xFE
+            | 0xFF => {
                 // A store waits for RAM before its operands come.
                 if alt == 2 {
                     self.wait_ram();
