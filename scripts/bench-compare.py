@@ -5,8 +5,8 @@ Usage:
     bench-compare.py --old OLD_OK_EMU --new NEW_OK_EMU --rom-path DIR
                      [--suffix EXT ...] [--repeat N] [--threshold PERCENT] [--quiet]
 
-Each ROM (a file directly in DIR with an extension in ROM_SUFFIXES, those of the cores' ROMs,
-or in those that --suffix gives, such as .sfc and .smc for one core's) is benchmarked with
+Each ROM (a file directly in DIR that console_roms.py lists, or of those one with an extension
+that --suffix gives, such as .sfc and .smc for one core's) is benchmarked with
 `ok-emu bench ROM` under `perf stat`, which counts the CPU cycles that ok-emu spends in user
 space and in the kernel, and its instructions and mispredicted branches in user space. The
 builds take turns, N runs each, and each keeps its run with the fewest cycles. Several ROMs
@@ -97,13 +97,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from console_roms import ROM_SUFFIXES, roms_in
+
 # The line `ok-emu bench` prints once its runs have finished, e.g.
 # "frames    : 3000 in 0.384 s (7805.2 fps)": without it, they did not finish.
 FRAMES_LINE = re.compile(r"^frames\s*:\s*\d+ in ", re.MULTILINE)
 EVENTS = ("cycles:u", "cycles:k", "instructions:u", "branch-misses:u")
-# The extensions of the cores' ROMs (`extensions` of each core's machine), as check-regression
-# has.
-ROM_SUFFIXES = (".nes", ".sfc", ".smc", ".md", ".gen", ".smd")
 
 # Other programs on a run's core for more than this fraction of its time make it busy.
 BUSY = 0.25
@@ -409,8 +408,7 @@ def main() -> int:
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
     suffixes = tuple(args.suffix or ROM_SUFFIXES)
-    roms = [p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() in suffixes]
-    roms.sort(key=lambda p: p.name.lower())
+    roms = roms_in(args.rom_path, suffixes)
     if not roms:
         parser.error(f"--rom-path: no {'/'.join(suffixes)} files in {args.rom_path}")
 

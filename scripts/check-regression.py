@@ -60,11 +60,11 @@ Why it runs this way:
 
 Headless runs and `ok-emu bench` neither read nor write save files.
 
-The ROMs are the files in DIR with an extension in ROM_SUFFIXES, those of the cores whose
+The ROMs are the files in DIR that console_roms.py lists, those of the cores whose
 commands the comparison runs: `info` (for the `SHA-1 :` line that ties a movie to its ROM),
 `run --headless --hash [--play MOVIE] [--engine interp]` and, in bench-compare, `bench`.
 Of these it compares those of the cores that the changes reach, with the movies recorded on
-them (CORES gives a core's extensions and movies' magic number): the files that differ
+them (its CORES gives a core's extensions and movies' magic number): the files that differ
 between the base (REV and the patches) and the working tree, untracked ones included, reach
 the core whose directory under cores/ holds them; a change to a workspace file (Cargo.toml,
 Cargo.lock, .cargo/ and the like) or under crates/ reaches every core, as do changes that
@@ -89,6 +89,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from console_roms import CORES, MOVIE_MAGICS, ROM_SUFFIXES, roms_in
+
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_COMPARE = ROOT / "scripts" / "bench-compare.py"
 WORK = ROOT / "target" / "check-regression"
@@ -99,17 +101,6 @@ HASHES = WORK / "hashes.json"
 MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
 BUSY = re.compile(r"; (\d+) ROMs? measured while other programs")
 HASH = re.compile(r"^(video|audio) hash: (\w+)$", re.MULTILINE)
-# The extensions of the cores' ROMs (`extensions` of each core's machine), as bench-compare
-# has, and the magic numbers of their input movies (`MOVIE_MAGIC`), by the core's directory
-# under cores/.
-CORES = {
-    "okfc": ((".nes",), b"OKFCMOVI"),
-    "oksfc": ((".sfc", ".smc"), b"OKSFCMOV"),
-    # Without .bin, which the core takes too: that may be a chip's firmware.
-    "okmd": ((".md", ".gen", ".smd"), b"OKMDMOVI"),
-}
-ROM_SUFFIXES = tuple(s for suffixes, _ in CORES.values() for s in suffixes)
-MOVIE_MAGICS = tuple(magic for _, magic in CORES.values())
 # Files whose change reaches every core's build, as full-check has.
 WORKSPACE_FILES = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml",
@@ -575,9 +566,7 @@ def main() -> int:
 
     if not args.rom_path.is_dir():
         parser.error(f"--rom-path: {args.rom_path} is not a directory")
-    roms = [p.resolve() for p in args.rom_path.iterdir() if p.suffix.lower() in ROM_SUFFIXES]
-    roms = [p for p in roms if p.is_file()]
-    roms.sort(key=lambda p: p.name.lower())
+    roms = [p.resolve() for p in roms_in(args.rom_path)]
     if not roms:
         parser.error(f"--rom-path: no {'/'.join(ROM_SUFFIXES)} files in {args.rom_path}")
     patches = [p.resolve() for p in args.apply]

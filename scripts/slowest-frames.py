@@ -62,17 +62,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from console_roms import CORES, MOVIE_MAGICS, ROM_SUFFIXES, roms_in
+
 ROOT = Path(__file__).resolve().parent.parent
-# The extensions of the cores' ROMs and the magic numbers of their input movies, by the core's
-# directory under cores/ (as check-regression has them).
-CORES = {
-    "okfc": ((".nes",), b"OKFCMOVI"),
-    "oksfc": ((".sfc", ".smc"), b"OKSFCMOV"),
-    # Without .bin, which the core takes too: that may be a chip's firmware.
-    "okmd": ((".md", ".gen", ".smd"), b"OKMDMOVI"),
-}
-ROM_SUFFIXES = tuple(s for suffixes, _ in CORES.values() for s in suffixes)
-MOVIE_MAGICS = tuple(magic for _, magic in CORES.values())
 DEFAULT_SUFFIXES = CORES["oksfc"][0]
 # The line `ok-emu bench` prints once its runs have finished, e.g.
 # "frames    : 3000 in 0.384 s (7805.2 fps)": its frames, wall seconds and fps.
@@ -257,7 +249,7 @@ def main() -> int:
         return fail(f"{args.ok_emu} is not an executable file (build it with cargo build --release)")
     if not args.rom_path.is_dir():
         return fail(f"{args.rom_path} is not a directory")
-    roms = sorted(p for p in args.rom_path.iterdir() if p.is_file() and p.suffix.lower() in suffixes)
+    roms = roms_in(args.rom_path, suffixes)
     if not roms:
         return fail(f"no ROM with the extension {' or '.join(suffixes)} in {args.rom_path}")
     movies: dict[str, list[Path]] = {}
