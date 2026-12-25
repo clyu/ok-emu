@@ -60,6 +60,8 @@ pub struct Timing {
     frees: [[u8; 211]; 2],
     /// The first free one from each slot on, or the end of the line, likewise.
     next_free: [[u8; 211]; 2],
+    /// The free ones in their order, and then the end of the line, likewise.
+    free_slots: [[u8; 211]; 2],
     /// Whether DMA cannot fetch a word from the processor's memory in it.
     stalls: [bool; 210],
     /// Master clocks from the start of the line to each slot.
@@ -92,6 +94,7 @@ impl Timing {
             free: [[false; 210]; 2],
             frees: [[0; 211]; 2],
             next_free: [[slots as u8; 211]; 2],
+            free_slots: [[slots as u8; 211]; 2],
             stalls: [false; 210],
             times: [LINE as u16; 211],
             counter: if h40 { 0x14A } else { 0x10A },
@@ -117,8 +120,11 @@ impl Timing {
         for slot in 0..slots {
             timing.sprite_tiles[slot + 1] += timing.sprite_tiles[slot];
             timing.times[slot] = timing.dot_time(2 * slot as u32) as u16;
-            for (free, frees) in timing.free.iter().zip(&mut timing.frees) {
+            for ((free, frees), all) in timing.free.iter().zip(&mut timing.frees).zip(&mut timing.free_slots) {
                 frees[slot + 1] = frees[slot] + u8::from(free[slot]);
+                if free[slot] {
+                    all[usize::from(frees[slot])] = slot as u8;
+                }
             }
         }
         for slot in (0..slots).rev() {
@@ -183,10 +189,10 @@ impl Timing {
 
     /// Which slot of the line is the `n`th free one, counted from 1, among those from `from` on.
     pub fn free_slot(&self, blank: bool, from: u16, n: u32) -> Option<u16> {
-        let frees = &self.frees[usize::from(blank)][usize::from(from)..=usize::from(self.slots)];
-        let last = u32::from(frees[0]) + n;
-        let slot = frees.partition_point(|&f| u32::from(f) < last);
-        (slot < frees.len()).then(|| from + slot as u16 - 1)
+        let blank = usize::from(blank);
+        let index = u32::from(self.frees[blank][usize::from(from)]) + n - 1;
+        let slot = u16::from(*self.free_slots[blank].get(index as usize)?);
+        (slot < self.slots).then_some(slot)
     }
 
     /// Whether DMA cannot fetch a word in a slot.

@@ -42,6 +42,13 @@ const READ_TIME: u64 = 20;
 /// Where DMA reads the processor's memory.
 pub trait DmaSource {
     fn read(&self, addr: u32) -> u16;
+
+    /// Reads words from `addr` on into `bytes`, the high byte of each first.
+    fn read_run(&self, addr: u32, bytes: &mut [u8]) {
+        for (addr, word) in (addr..).step_by(2).zip(bytes.as_chunks_mut::<2>().0) {
+            *word = self.read(addr).to_be_bytes();
+        }
+    }
 }
 
 /// The VDP's memories.
@@ -520,7 +527,7 @@ impl Vdp {
         let (timing, blank, start) = (self.timing(), self.blank(), self.line_start);
         let end = timing.slot_after(until - start);
         // The slot from which on DMA can fetch the next word: it fetches one in a slot.
-        let mut fetches = self.slot;
+        let mut fetches = if self.dma == Dma::Bus { self.move_words(end, source) } else { self.slot };
         while self.waiting != 0 && self.words_next() && !self.done(wait) {
             let index = usize::from(self.first);
             let Entry { data, address, half, ready, .. } = self.fifo[index];
@@ -569,6 +576,68 @@ impl Vdp {
             }
         }
         false
+    }
+
+    /// Goes on at once with DMA from the processor's memory to VRAM, whose FIFO is full, for the words
+    /// that VRAM has taken by the slot `end` but one, if nothing reads where they go and they lie side
+    /// by side. DMA is not over then. Gives the slot from which on it can fetch the next word.
+    fn move_words(&mut self, end: u16, source: &impl DmaSource) -> u16 {
+        let (timing, blank, first) = (self.timing(), self.blank(), self.slot);
+        let half = u32::from(self.fifo[usize::from(self.first)].half);
+        let taken = (timing.free_slots(blank, first, end.max(first)) + half) / 2;
+        let count = taken.min(self.dma_left()).saturating_sub(1);
+        let source_word = u32::from(u16::from_le_bytes([self.regs[21], self.regs[22]]));
+        let to = self.address.wrapping_sub(8) & 0xFFFF;
+        // The FIFO's words have to be ready by the first of the two slots of each.
+        let from = self.line_start + timing.slot_time(first);
+        let in_line = (0..4).all(|i| {
+            let entry = self.fifo[(u32::from(self.first) + i) as usize & 3];
+            let ready = entry.ready + 16 * u64::from(half) <= from + 32 * u64::from(i);
+            ready && entry.code & 0xF == 1 && entry.address == self.address.wrapping_sub(8 - 2 * i) & 0x1_FFFF
+        });
+        let bytes = to..to + 2 * count;
+        if count < 4
+            || !in_line
+            || self.regs[15] != 2
+            || to & 1 != 0
+            || self.code & 0xF != 1
+            || bytes.end > 0x1_0000
+            || source_word + count > 0x1_0000
+            || self.sprites_read(bytes.clone())
+            || self.line_reads(bytes.clone())
+        {
+            return first;
+        }
+        for (i, to) in self.vram[bytes.start as usize..][..8].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *to = self.fifo[(usize::from(self.first) + i) & 3].data.to_be_bytes();
+        }
+        let source_addr = u32::from(self.regs[23] & 0x7F) << 17 | source_word << 1;
+        source.read_run(source_addr, &mut self.vram[bytes.start as usize + 8..bytes.end as usize]);
+        // The last words fetched stay in the FIFO. A fetch that is put off, as DMA cannot fetch in some
+        // slots, may put off the next one, but not the one after that. Whether the first of these was is
+        // left out: it is ready long before its turn.
+        let (mut fetches, mut last) = (first, first);
+        for word in count - 3..=count {
+            last = timing.free_slot(blank, first, 2 * word - half).expect("a slot of the line");
+            let fetch = timing.next_fetch(last.max(fetches));
+            fetches = fetch + 1;
+            self.fifo[(u32::from(self.first) + word - 1) as usize & 3] = Entry {
+                data: source.read(source_addr + 2 * (word - 1)),
+                address: (self.address + 2 * (word - 1)) & 0x1_FFFF,
+                code: self.code,
+                half: false,
+                ready: self.line_start + timing.slot_time(fetch) + FIFO_DELAY,
+            };
+        }
+        self.first = ((u32::from(self.first) + count) & 3) as u8;
+        self.address = (self.address + 2 * count) & 0x1_FFFF;
+        self.count_dma(count as u16);
+        if counters::ENABLED {
+            self.renderer.counters.dma_words += u64::from(count);
+        }
+        self.slot = last + 1;
+        self.now = self.now.max(self.line_start + timing.slot_time(last));
+        fetches
     }
 
     /// The byte that a fill of VRAM writes: the upper one of the word that left the FIFO last.
@@ -1359,7 +1428,7 @@ mod tests {
 
     impl DmaSource for Words {
         fn read(&self, address: u32) -> u16 {
-            (address >> 1).wrapping_mul(0x6255) as u16
+            ((address >> 1).wrapping_mul(0x6255) ^ address >> 17) as u16
         }
     }
 
@@ -1455,16 +1524,26 @@ mod tests {
                 vdp.write_control(now, (code << 2 & 0xF0 | address >> 14) as u16, &Words);
             };
             command(&mut vdp, now, [1, 1, 3, 5][random(4) as usize], random(0x1_0000));
+            let gap = [1, 60][random(2) as usize];
             for _ in 0..random(7) {
-                now = vdp.write_data(now, random(0x1_0000) as u16, &Words) + u64::from(random(60));
+                now = vdp.write_data(now, random(0x1_0000) as u16, &Words) + u64::from(random(gap));
+                if random(6) == 0 {
+                    // The next word goes on where this one was, in another memory.
+                    let address = vdp.address;
+                    command(&mut vdp, now, [1, 3][random(2) as usize], address);
+                }
             }
-            for (register, v) in [(19, 1 + random(20) as u8), (20, 0), (23, 0)] {
+            // Registers written change it.
+            let address = [vdp.address, vdp.address, random(0x1_0000)][random(3) as usize];
+            let step = [2, 2, 2, 4][random(4) as usize];
+            let (length, from) = (1 + random(40) as u8, [0, 0xE0 + random(0x20) as u8][random(2) as usize]);
+            for (register, v) in [(15, step), (19, length), (20, 0), (21, from), (22, 0xFF), (23, 0)] {
                 vdp.write_control(now, 0x8000 | register << 8 | u16::from(v), &Words);
             }
-            command(&mut vdp, now, [0x21, 0x21, 0x23, 0x25][random(4) as usize], random(0x1_0000));
+            command(&mut vdp, now, [0x21, 0x21, 0x23, 0x25][random(4) as usize], address);
             assert!(vdp.holds_processor());
             let mut by_slots = vdp.clone();
-            let most = [30, 3000][random(2) as usize];
+            let most = [30, 300, 3000][random(3) as usize];
             while vdp.holds_processor() || vdp.waiting != 0 {
                 let until = vdp.now + u64::from(random(most));
                 let wait = if vdp.holds_processor() { Wait::Dma } else { Wait::Nothing };
@@ -1497,6 +1576,55 @@ mod tests {
         assert!(left > 0);
     }
 
+    /// An address in VRAM near the sprites' table, anywhere, or close before what the line shows of a
+    /// plane or of the window, or before its horizontal scroll.
+    fn near_what_is_read(vdp: &Vdp, mut random: impl FnMut(u32) -> u32) -> u32 {
+        let ((window, across), shift) = (vdp.window_map(), vdp.map_size().1);
+        let (map, scroll, shift) =
+            [(vdp.map_base(0), vdp.vsram[0], shift), (vdp.map_base(1), vdp.vsram[1], shift), (window, 0, across)]
+                [random(3) as usize];
+        let row = map + ((u32::from(vdp.line + scroll) >> 3 & 31) << shift << 1);
+        let near = [0x3F00, row, vdp.scroll_entry()].map(|to| to.saturating_sub(random(0x100)));
+        [near[0], near[1], near[2], random(0x1_0000)][random(4) as usize]
+    }
+
+    #[test]
+    fn dma_shows_in_the_picture_from_its_slots_on() {
+        let mut random = numbers();
+        for round in 0..400 {
+            let mut vdp = varied(&mut random);
+            run_to(&mut vdp, random(224) as u16);
+            for _ in 0..10 {
+                let now = vdp.now + u64::from(random(3 * LINE as u32));
+                vdp.run(now, &Words);
+                let (address, length) = (near_what_is_read(&vdp, &mut random), 1 + random(200));
+                for (register, v) in [(15, 2), (19, length as u8), (20, 0), (21, random(0x100) as u8), (23, 0)] {
+                    vdp.set_register(register, v);
+                }
+                let mut by_slots = vdp.clone();
+                for (vdp, moves) in [(&mut vdp, true), (&mut by_slots, false)] {
+                    vdp.write_control(now, 0x4000 | address as u16 & 0x3FFF, &Words);
+                    vdp.write_control(now, 0x80 | (address >> 14) as u16, &Words);
+                    if moves {
+                        vdp.run_dma(u64::MAX, &Words);
+                    } else {
+                        advance_by_slots(vdp, u64::MAX, Wait::Dma);
+                    }
+                }
+                [&mut vdp, &mut by_slots].iter_mut().for_each(|vdp| vdp.run(vdp.now + LINE, &Words));
+                let status = [&mut vdp, &mut by_slots].map(|vdp| vdp.read_status(vdp.now, &Words));
+                assert_eq!(status[0], status[1], "round {round}");
+                assert!(vdp.sprite_cache == by_slots.sprite_cache && vdp.vram == by_slots.vram, "round {round}");
+                let drawn = [&vdp, &by_slots].map(|vdp| {
+                    let mut vdp = vdp.clone();
+                    run_to(&mut vdp, 242);
+                    vdp.renderer.picture().0.to_vec()
+                });
+                assert!(drawn[0] == drawn[1], "round {round}");
+            }
+        }
+    }
+
     #[test]
     fn a_fill_writes_a_byte_in_each_free_slot() {
         let mut random = numbers();
@@ -1506,15 +1634,7 @@ mod tests {
             let now = vdp.now + u64::from(random(LINE as u32));
             let length = [0, 1, random(100), random(0x1_0000), random(0x2000)][random(5) as usize];
             let step = [0, 1, 1, 1, 1, 2, 0x80, random(0x100)][random(8) as usize];
-            // Near the sprites' table, anywhere, or close before what the line shows of a plane or of
-            // the window, or before its horizontal scroll.
-            let ((window, across), shift) = (vdp.window_map(), vdp.map_size().1);
-            let (map, scroll, shift) =
-                [(vdp.map_base(0), vdp.vsram[0], shift), (vdp.map_base(1), vdp.vsram[1], shift), (window, 0, across)]
-                    [random(3) as usize];
-            let row = map + ((u32::from(vdp.line + scroll) >> 3 & 31) << shift << 1);
-            let near = [0x3F00, row, vdp.scroll_entry()].map(|to| to.saturating_sub(random(0x100)));
-            let address = [near[0], near[1], near[2], random(0x1_0000)][random(4) as usize];
+            let address = near_what_is_read(&vdp, &mut random);
             for (register, v) in [(15, step), (19, length & 0xFF), (20, length >> 8), (23, 0x80)] {
                 vdp.set_register(register, v as u8);
             }

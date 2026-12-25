@@ -112,6 +112,21 @@ impl DmaSource for Source<'_> {
             _ => self.board.read16(addr).unwrap_or(0xFFFF),
         }
     }
+
+    fn read_run(&self, addr: u32, bytes: &mut [u8]) {
+        let (mut addr, mut rest) = (addr, bytes);
+        while !rest.is_empty() {
+            // The rest of a page, or a word where there is none to read.
+            let page = self.arena.read_page_from(addr);
+            let (now, later) = rest.split_at_mut(page.map_or(2, <[u8]>::len).min(rest.len()));
+            match page {
+                Some(page) => now.copy_from_slice(&page[..now.len()]),
+                None => now.copy_from_slice(&self.read(addr).to_be_bytes()),
+            }
+            addr += now.len() as u32;
+            rest = later;
+        }
+    }
 }
 
 /// Lends the VDP and what it reads by DMA.
@@ -761,6 +776,29 @@ impl m68k::Bus for Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_reads_a_run_as_its_words() {
+        // A ROM that ends within a page, with an SRAM behind it that has every other byte.
+        let mut rom: Vec<u8> = (0..0x1_1800_u32).map(|i| ((i * 7) >> 3) as u8).collect();
+        rom[0x1B0..0x1BC].copy_from_slice(b"RA\xF8\x20\x00\x20\x00\x01\x00\x20\x3F\xFF");
+        let cart = Cartridge::parse(&rom).unwrap();
+        assert!(cart.header.sram.is_some());
+        let mut bus = Bus::new(&cart, cart::Region::Americas, [Pad::ThreeButtons; 2]).unwrap();
+        bus.board.sram_bytes.iter_mut().enumerate().for_each(|(i, v)| *v = i as u8);
+        for (i, v) in bus.arena.region_mut(Region::Ram).iter_mut().enumerate() {
+            *v = ((i * 5) >> 2) as u8;
+        }
+        // A page that is watched goes the slow way.
+        bus.arena.set_slow(0x3000 >> PAGE_SHIFT, true).unwrap();
+        let source = Source { arena: &bus.arena, board: &bus.board };
+        for first in [0, 0x2F80, 0x3F80, 0x1_1700, 0x1_FF80, 0x1F_FF80, 0x20_3F80, 0xA0_0000, 0xDF_FF80, 0xFF_FF00] {
+            let mut run = [0; 0x100];
+            source.read_run(first, &mut run);
+            let words: Vec<u8> = (first..).step_by(2).take(0x80).flat_map(|a| source.read(a).to_be_bytes()).collect();
+            assert_eq!(run[..], words, "{first:06X}");
+        }
+    }
 
     #[test]
     fn a_rom_appears_again_after_its_end() {
