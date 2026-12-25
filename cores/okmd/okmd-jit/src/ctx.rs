@@ -12,7 +12,7 @@ pub enum ExitReason {
     /// something but memory, or an odd address, or goes to code not found among the targets.
     /// Nothing of it was done.
     Interpret = 1,
-    /// The block at `pc` might not end before the next event.
+    /// The next event is due, or might be before the last instruction of the block at `pc`.
     Budget = 2,
     /// The code of the block at `pc` in RAM is no longer what it was compiled from.
     Modified = 3,

@@ -131,7 +131,7 @@ fn block_listing(console: &MegaDrive, pc: u32, reason: ExitReason) -> Vec<String
     lines.push(match reason {
         ExitReason::Next => format!("(went on at {at})"),
         ExitReason::Interpret => format!("(left the instruction at {at} to the interpreter)"),
-        ExitReason::Budget => format!("(left the instruction at {at} to the interpreter, before the next event)"),
+        ExitReason::Budget => format!("(stopped at {at}, as the next event is due or too near)"),
         ExitReason::Modified => format!("(its code had changed: compiled anew at {at})"),
         ExitReason::Skipped => format!("(went on at {at} after the iterations)"),
     });

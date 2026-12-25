@@ -9,14 +9,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
-use okmd_core::arena::{Arena, PAGES};
+use okmd_core::arena::{Arena, PAGES, RAM_START};
 use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
 use crate::ctx::{ExitReason, JitCtx, Targets};
 use crate::frontend::{MAX_POLL_INSNS, PollLoop, code_word, decode_block, page, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
-use emit::{Emitted, Env, Inner, emit_block, emit_entry, emit_globals};
+use emit::{Emitted, Env, Inner, Start, Stops, emit_block, emit_entry, emit_globals};
 use seen::Seen;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8);
@@ -84,6 +84,28 @@ struct Compiled {
     inner: Box<[Inner]>,
     /// Of an entry: the address of the block that it is inside.
     inside: Option<u32>,
+    /// Where it goes if an event is too near for it: the cache offset of the jump's rel32.
+    near: usize,
+    /// Of a block: how often that came to the dispatcher, of it and its entries,
+    waits: u32,
+    /// and where it goes instead since ([`X64Jit::stopping`]).
+    stopping: Option<Stopping>,
+}
+
+/// A block's code that can stop before each instruction, for the next event.
+#[derive(Debug)]
+struct Stopping {
+    code: usize,
+    starts: Box<[Start]>,
+}
+
+impl Stopping {
+    /// The address of the code from the instruction at `pc` on, and the cycles that it takes to be
+    /// spent already.
+    fn start(&self, pc: u32) -> Option<(usize, u32)> {
+        let at = self.starts.iter().find(|s| s.pc == pc)?;
+        Some((self.code + at.start as usize, at.spent))
+    }
 }
 
 /// What the dispatcher does at an address.
@@ -102,6 +124,14 @@ enum Kind {
 struct Entry {
     kind: Kind,
     pages: Vec<(usize, u32)>,
+}
+
+/// The compiled block at `pc`, if one starts there.
+fn compiled(blocks: &mut PcMap<Entry>, pc: u32) -> Option<&mut Compiled> {
+    match &mut blocks.get_mut(&pc)?.kind {
+        Kind::Compiled(b) if b.inside.is_none() => Some(b),
+        _ => None,
+    }
 }
 
 /// The pages still show what they did when their tags were taken.
@@ -129,6 +159,10 @@ struct Recent {
 const POLL: usize = 1;
 
 const NOTHING: Recent = Recent { pc: 1, short: 0, rest: 0, entry: 0 };
+
+/// The times that an event is too near for a block until it is compiled to stop for one. Each has
+/// the interpreter run some four instructions, and compiling the block takes as long as that many.
+const WAITS: u32 = 32;
 
 /// Compiled code that runs for fewer cycles before it leaves takes longer, with what it takes to
 /// enter it, than the interpreter would: a loop does that waits for the VDP, or writes to it.
@@ -338,7 +372,14 @@ impl X64Jit {
             Kind::Poll(_) => Dispatch::Poll,
             Kind::Interpret => Dispatch::Interpret,
         };
+        let around = match &entry.kind {
+            Kind::Compiled(b) => b.inside,
+            _ => None,
+        };
         self.blocks.insert(pc, entry);
+        if let Some(around) = around {
+            self.go_on_stopping(pc, around);
+        }
         if let Dispatch::Run(_) = found {
             // The exits that wait for this block go to it now.
             for rel32 in self.unlinked.remove(&pc).unwrap_or_default() {
@@ -444,7 +485,7 @@ impl X64Jit {
         if block.insns.is_empty() {
             return Entry { kind: Kind::Interpret, pages };
         }
-        emit_block(&mut self.emitted, &block, self.code.next_rx(), &self.env);
+        emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env);
         self.stats.blocks_compiled += 1;
         for i in &self.emitted.inner {
             self.within.insert(i.pc, pc);
@@ -454,9 +495,25 @@ impl X64Jit {
 
     /// Puts what was emitted into the code cache, for code decoded from `pages`.
     fn install(&mut self, pages: Vec<(usize, u32)>, inside: Option<u32>) -> Entry {
-        let Some(offset) = self.code.append(&self.emitted.code) else {
+        let Some(offset) = self.place() else {
             return Entry { kind: Kind::Interpret, pages };
         };
+        let compiled = Compiled {
+            entry: self.code.rx_base() + offset,
+            len: self.emitted.code.len(),
+            incoming: Vec::new(),
+            inner: self.emitted.inner.as_slice().into(),
+            inside,
+            near: offset + self.emitted.near,
+            waits: 0,
+            stopping: None,
+        };
+        Entry { kind: Kind::Compiled(compiled), pages }
+    }
+
+    /// Puts what was emitted into the code cache, and gives its offset there.
+    fn place(&mut self) -> Option<usize> {
+        let offset = self.code.append(&self.emitted.code)?;
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
         }
@@ -470,11 +527,55 @@ impl X64Jit {
                 }
             }
         }
-        let len = self.emitted.code.len();
-        self.stats.code_bytes += len as u64;
-        let entry = self.code.rx_base() + offset;
-        let inner = self.emitted.inner.as_slice().into();
-        Entry { kind: Kind::Compiled(Compiled { entry, len, incoming: Vec::new(), inner, inside }), pages }
+        self.stats.code_bytes += self.emitted.code.len() as u64;
+        Some(offset)
+    }
+
+    /// The next event is too near for the code at `pc`. Gives code of the block around it that goes on
+    /// from there and stops for the event, with the cycles that it takes to be spent already: the
+    /// block is compiled so now if that was so often, and it and its entries go there themselves from
+    /// then on. None for a block in RAM.
+    fn stopping(&mut self, arena: &Arena, pc: u32) -> Option<(usize, u32)> {
+        if pc & 0xFF_FFFF >= RAM_START {
+            return None;
+        }
+        let around = self.block_around(pc).unwrap_or(pc);
+        let b = compiled(&mut self.blocks, around)?;
+        if b.stopping.is_none() {
+            b.waits += 1;
+            if b.waits < WAITS && self.seen.is_some() || self.code.remaining() < LARGEST {
+                return None;
+            }
+            let block = decode_block(arena, around);
+            emit_block(&mut self.emitted, &block, Stops::Between, self.code.next_rx(), &self.env);
+            let code = self.code.rx_base() + self.place()?;
+            self.stats.stopping_blocks += 1;
+            let starts = self.emitted.starts.as_slice().into();
+            compiled(&mut self.blocks, around)?.stopping = Some(Stopping { code, starts });
+            for i in 0..self.emitted.starts.len() {
+                self.go_on_stopping(self.emitted.starts[i].pc, around);
+            }
+        }
+        compiled(&mut self.blocks, around)?.stopping.as_ref()?.start(pc)
+    }
+
+    /// Has the block at `around`, or its entry at `pc`, go on in the block's code that stops for an
+    /// event, if there is any, where one is too near.
+    fn go_on_stopping(&mut self, pc: u32, around: u32) {
+        let Some(Entry { kind: Kind::Compiled(b), .. }) = self.blocks.get(&around) else { return };
+        let Some((to, _)) = b.stopping.as_ref().and_then(|s| s.start(pc)) else { return };
+        match self.blocks.get(&pc) {
+            Some(Entry { kind: Kind::Compiled(b), .. }) if pc == around || b.inside == Some(around) => {
+                self.jump(b.near, to);
+            }
+            _ => {}
+        }
+    }
+
+    /// Makes the jump whose rel32 is at cache offset `rel32` go to the host address `to`.
+    fn jump(&mut self, rel32: usize, to: usize) {
+        let from = self.code.rx_base() + rel32 + 4;
+        self.code.patch(rel32, &((to as i64 - from as i64) as i32).to_le_bytes());
     }
 
     /// Makes the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block at
@@ -482,9 +583,8 @@ impl X64Jit {
     fn link(&mut self, rel32: usize, target: u32) {
         let Some(Entry { kind: Kind::Compiled(b), .. }) = self.blocks.get_mut(&target) else { return };
         b.incoming.push(rel32);
-        let from = self.code.rx_base() + rel32 + 4;
-        let rel = (b.entry as i64 - from as i64) as i32;
-        self.code.patch(rel32, &rel.to_le_bytes());
+        let to = b.entry;
+        self.jump(rel32, to);
         self.stats.links += 1;
     }
 
@@ -538,18 +638,27 @@ impl X64Jit {
                             self.targets.put(pc, entry);
                         }
                         let clock = console.bus.clock;
-                        let reason = self.run(console, entry);
-                        if reason != ExitReason::Budget {
+                        let mut reason = self.run(console, entry, 0);
+                        // An event soon after its start says nothing of the code.
+                        if reason != ExitReason::Budget && console.bus.deadline >= clock + u64::from(SHORT) {
                             self.ran(pc, (console.bus.clock - clock) as u32);
                         }
                         after(console, Some((pc, reason)))?;
+                        while reason == ExitReason::Budget && console.bus.clock < console.bus.deadline {
+                            let pc = console.cpu.regs.pc;
+                            let Some((entry, spent)) = self.stopping(&console.bus.arena, pc) else {
+                                self.up_to_event(console, u32::MAX, &mut after)?;
+                                break;
+                            };
+                            reason = self.run(console, entry, spent);
+                            after(console, Some((pc, reason)))?;
+                        }
                         jumped = reason == ExitReason::Interpret;
                         match reason {
-                            ExitReason::Next | ExitReason::Skipped => {}
+                            ExitReason::Next | ExitReason::Skipped | ExitReason::Budget => {}
                             ExitReason::Interpret => interpret = true,
                             // The code of the block entered, or of one that it went on in.
                             ExitReason::Modified => self.modified(console.cpu.regs.pc),
-                            ExitReason::Budget => self.up_to_event(console, u32::MAX, &mut after)?,
                         }
                         continue;
                     }
@@ -736,15 +845,17 @@ impl X64Jit {
         Ok(())
     }
 
-    /// Runs compiled code from `entry` on, and gives why it ended.
-    fn run(&mut self, console: &mut MegaDrive, entry: usize) -> ExitReason {
+    /// Runs compiled code from `entry` on, which takes `spent` cycles to be spent already, and gives why
+    /// it ended.
+    fn run(&mut self, console: &mut MegaDrive, entry: usize, spent: u32) -> ExitReason {
         let (regs, bus) = (&mut console.cpu.regs, &mut console.bus);
         let ctx = &mut *self.ctx;
         ctx.d = regs.d;
         ctx.a = regs.a;
         ctx.x = u32::from(regs.ccr & alu::X != 0);
         ctx.flags = host_flags(regs.ccr);
-        let left = i32::try_from(bus.deadline.saturating_sub(bus.clock)).unwrap_or(i32::MAX);
+        let left = bus.deadline.saturating_sub(bus.clock) + u64::from(spent);
+        let left = i32::try_from(left).unwrap_or(i32::MAX);
         ctx.left = left;
         ctx.fastmem = bus.arena.base() as u64;
         ctx.attrs = bus.arena.attrs_ptr() as u64;
@@ -758,7 +869,7 @@ impl X64Jit {
         regs.d = ctx.d;
         regs.a = ctx.a;
         regs.ccr = guest_flags(ctx.flags) | if ctx.x != 0 { alu::X } else { 0 };
-        bus.clock += u64::from(left.wrapping_sub(ctx.left) as u32);
+        bus.clock += u64::from(left.wrapping_sub(ctx.left) as u32) - u64::from(spent);
         regs.pc = ctx.pc;
         // The words that the processor has fetched.
         if let (Some(ir), Some(irc)) = (code_word(&bus.arena, ctx.pc), code_word(&bus.arena, ctx.pc.wrapping_add(2))) {

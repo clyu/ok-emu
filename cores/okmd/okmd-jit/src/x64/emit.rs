@@ -18,6 +18,10 @@
 //! arithmetic use instructions that leave them alone. What nothing sees is not kept at all
 //! ([`Insn::flags_seen`](crate::frontend::Insn::flags_seen)).
 //!
+//! A block looks once, as it is entered, whether its last instruction starts before the next event,
+//! and does not begin otherwise. One that so often did not is compiled a second time, with a look
+//! before each instruction ([`Stops::Between`]), and goes on in that code then.
+//!
 //! An access is a plain load or store at `r15` plus the register's 32 bits (a *site*). One that
 //! finds no memory there faults, and so does one of a word or long at an odd address, as the
 //! address goes through a rotation to the right that makes it more than 4 GiB then. The fault
@@ -103,6 +107,11 @@ pub struct Emitted {
     pub links: Vec<Link>,
     /// The instructions after the first at which the block can be entered too.
     pub inner: Vec<Inner>,
+    /// The instructions of a block compiled with [`Stops::Between`].
+    pub starts: Vec<Start>,
+    /// Of others and of entries, where an event is too near for them: the offset of the rel32 of a
+    /// jump that may be made to go to their [`Start`].
+    pub near: usize,
     ops: Assembler,
     /// Those of [`Gen`], empty between two blocks.
     cold: Vec<Cold>,
@@ -124,6 +133,26 @@ pub struct Inner {
     even: u8,
     /// The flags that EFLAGS has.
     pending: Pending,
+}
+
+/// An instruction of a block that can stop before each, which starts with nothing but what the
+/// registers hold.
+#[derive(Debug, Clone, Copy)]
+pub struct Start {
+    pub pc: u32,
+    /// The offset of its code.
+    pub start: u32,
+    /// The cycles from the block's entry to it: its code takes those left as counted from there.
+    pub spent: u32,
+}
+
+/// Where a block stops for the next event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stops {
+    /// Nowhere: it does not begin unless its last instruction does before the event.
+    Before,
+    /// Before the first instruction that the event comes before.
+    Between,
 }
 
 /// Flags of the guest in EFLAGS that `r12d` does not have yet.
@@ -237,6 +266,12 @@ enum Cold {
         spent: u32,
         save: Pending,
     },
+    /// Stops for the next event before the instruction at `pc`, whose flags are saved.
+    Stop {
+        label: DynamicLabel,
+        pc: u32,
+        spent: u32,
+    },
     Thunk(Thunk),
 }
 
@@ -274,11 +309,13 @@ struct Gen<'a> {
     leaves: Vec<(Pending, DynamicLabel)>,
 }
 
-/// Compiles `block` for the host address `base`.
-pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
+/// Compiles `block` for the host address `base`. One that stops between its instructions is in ROM.
+pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, env: &Env) {
+    debug_assert!(stops == Stops::Before || !block.in_ram);
     out.sites.clear();
     out.links.clear();
     out.inner.clear();
+    out.starts.clear();
     let mut ops = std::mem::take(&mut out.ops);
     let modified = ops.new_dynamic_label();
     let budget = ops.new_dynamic_label();
@@ -297,17 +334,22 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
         moved: [0; 8],
         leaves,
     };
-    g.enter(budget, modified);
+    if stops == Stops::Before {
+        g.enter(budget, modified);
+    }
     let mut lead = block.lead;
     for (i, insn) in block.insns.iter().enumerate() {
+        g.insn = *insn;
+        if stops == Stops::Between {
+            g.start();
+        }
         // Not in RAM, where the block's start compares all of its code, nor where V is taken to
         // be 0: it is after the instruction before, but need not be after a jump from elsewhere.
-        if i > 0 && !block.in_ram && g.pending != Pending::NoV {
+        if i > 0 && stops == Stops::Before && !block.in_ram && g.pending != Pending::NoV {
             let start = g.ops.offset().0 as u32;
             g.out.inner.push(Inner { pc: insn.pc, start, spent: g.spent, lead, even: g.even, pending: g.pending });
         }
         lead = lead.saturating_sub(insn.cycles + insn.more);
-        g.insn = *insn;
         g.moved = [0; 8];
         g.leaves.clear();
         g.instruction();
@@ -322,8 +364,12 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
         }
     }
     g.cold();
-    asm!(g.ops ; =>budget ; mov ecx, block.pc as i32);
-    g.jump_to(env.exits[ExitReason::Budget as usize]);
+    asm!(g.ops ; =>budget);
+    if stops == Stops::Before {
+        g.out.near = open_jump(&mut g.ops, base);
+        asm!(g.ops ; mov ecx, block.pc as i32);
+        g.jump_to(env.exits[ExitReason::Budget as usize]);
+    }
     if block.in_ram {
         asm!(g.ops ; =>modified ; mov ecx, block.pc as i32);
         g.jump_to(env.exits[ExitReason::Modified as usize]);
@@ -366,12 +412,25 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
         Pending::NoV => unreachable!("there is no entry where V is taken to be 0"),
     }
     jump_to(&mut ops, base, block + at.start as usize);
-    for (label, reason) in [(budget, ExitReason::Budget), (leave, ExitReason::Interpret)] {
-        asm!(ops ; =>label ; mov ecx, at.pc as i32);
+    asm!(ops ; =>budget ; add r13d, at.spent as i32);
+    out.near = open_jump(&mut ops, base);
+    asm!(ops ; sub r13d, at.spent as i32);
+    for (label, reason) in [(None, ExitReason::Budget), (Some(leave), ExitReason::Interpret)] {
+        if let Some(label) = label {
+            asm!(ops ; =>label);
+        }
+        asm!(ops ; mov ecx, at.pc as i32);
         jump_to(&mut ops, base, env.exits[reason as usize]);
     }
     ops.finish(&mut out.code);
     out.ops = ops;
+}
+
+/// A jump that goes on behind it until its rel32 is another, whose offset this gives.
+fn open_jump(ops: &mut Assembler, base: usize) -> usize {
+    align_jump(ops, base, 5);
+    ops.extend([0xE9, 0, 0, 0, 0]);
+    ops.offset().0 - 4
 }
 
 /// A jump to the host address `target`, in code for the address `base`.
@@ -743,10 +802,8 @@ impl Gen<'_> {
     fn exit(&mut self, target: u32, spent: u32) {
         self.save();
         self.spend(spent);
-        align_jump(&mut self.ops, self.base, 5);
-        // To the next instruction until it is linked.
-        self.ops.extend([0xE9, 0, 0, 0, 0]);
-        self.out.links.push(Link { rel32: self.ops.offset().0 - 4, target });
+        let rel32 = open_jump(&mut self.ops, self.base);
+        self.out.links.push(Link { rel32, target });
         asm!(self.ops ; mov ecx, target as i32);
         self.jump_to(self.env.exits[ExitReason::Next as usize]);
     }
@@ -765,6 +822,12 @@ impl Gen<'_> {
                     asm!(self.ops ; =>label);
                     self.pending = save;
                     self.exit(target, spent);
+                }
+                Cold::Stop { label, pc, spent } => {
+                    asm!(self.ops ; =>label);
+                    self.spend(spent);
+                    asm!(self.ops ; mov ecx, pc as i32);
+                    self.jump_to(self.env.exits[ExitReason::Budget as usize]);
                 }
                 Cold::Thunk(t) => self.thunk(&t),
             }
@@ -1881,6 +1944,19 @@ impl Gen<'_> {
     }
 
     // ---- the block's start
+
+    /// The start of an instruction in a block that stops before each: all that it, and what comes
+    /// after a stop, may look at is where the entries expect it, and the event is still ahead.
+    fn start(&mut self) {
+        self.save();
+        self.even = 0;
+        (self.insn.flags_seen, self.insn.x_seen) = (true, true);
+        let (pc, spent) = (self.insn.pc, self.spent);
+        self.out.starts.push(Start { pc, start: self.ops.offset().0 as u32, spent });
+        let label = self.ops.new_dynamic_label();
+        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp r13d, spent as i32), |ops| asm!(ops ; jle =>label));
+        self.cold.push(Cold::Stop { label, pc, spent });
+    }
 
     /// Whether the block may run up to its last instruction before the next event, and its code
     /// in RAM is what it was.

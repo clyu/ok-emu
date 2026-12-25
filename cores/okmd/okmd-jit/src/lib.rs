@@ -48,6 +48,8 @@ pub struct JitStats {
     pub blocks_compiled: u64,
     /// Entries compiled for instructions inside blocks, which run the rest of the block's code.
     pub inner_entries: u64,
+    /// Blocks compiled once more, to stop for an event before any of their instructions.
+    pub stopping_blocks: u64,
     pub code_bytes: u64,
     /// Entries into compiled code.
     pub dispatches: u64,
@@ -70,6 +72,7 @@ impl std::ops::Sub for JitStats {
         Self {
             blocks_compiled: self.blocks_compiled - o.blocks_compiled,
             inner_entries: self.inner_entries - o.inner_entries,
+            stopping_blocks: self.stopping_blocks - o.stopping_blocks,
             code_bytes: self.code_bytes - o.code_bytes,
             dispatches: self.dispatches - o.dispatches,
             interpreted: self.interpreted - o.interpreted,

@@ -427,6 +427,55 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
     }
 }
 
+/// `console` with a Z80 that reads ROM all the time, and is brought up every 64 cycles for that:
+/// ld a,($8000); jr to it.
+fn with_events_all_the_time(mut console: MegaDrive) -> MegaDrive {
+    console.bus.sub.ram_mut()[..5].copy_from_slice(&[0x3A, 0x00, 0x80, 0x18, 0xFB]);
+    console.bus.sub.reset = false;
+    console
+}
+
+#[test]
+fn a_jump_into_a_block_before_an_event_brings_its_own_addresses() {
+    if !Jit::supported() {
+        return;
+    }
+    // The block reads at a0 first, which shows it to be even, and again after an instruction that a
+    // jump goes to with an odd a0 at times: an address error, whose routine starts again.
+    // start: lea ($1000|$8000).w,a0; first: move.w (a0),d0; mulu.w d7,d2; again: move.w (a0),d1;
+    // mulu.w d7,d2; mulu.w d7,d2; addq.w #1,d7; btst #4,d7; beq.s to first; addq.l #1,a0; bra.s to again
+    let words = [0x41F8, 0x9000, 0x3010, 0xC4C7, 0x3210, 0xC4C7, 0xC4C7, 0x5247, 0x0807, 4, 0x67EE, 0x5288, 0x60EE];
+    let console = || {
+        let mut console = with_events_all_the_time(program(&words));
+        let rom = console.bus.arena.region_mut(Memory::Rom);
+        // lea ($F000).w,a7; addq.w #1,d7; addq.l #1,d6; jmp to the start
+        put(rom, 0xC, &[0, RESTART as u16]);
+        put(rom, RESTART, &[0x4FF8, 0xF000, 0x5247, 0x5286, 0x4EF8, CODE as u16]);
+        console
+    };
+    let (d7, stats) = runs_alike_unskipped(console, 6);
+    assert!(d7 > 1000 && stats.stopping_blocks > 0, "{d7}, {stats:?}");
+}
+
+#[test]
+fn blocks_run_compiled_up_to_events_that_come_all_the_time() {
+    if !Jit::supported() {
+        return;
+    }
+    // Longer than from one event to the next, and nothing in it is the interpreter's. Flags that only
+    // the last of a few instructions leaves to the branch, times that depend on data, and X:
+    // lea ($1000|$8000).w,a0; then a loop: moveq #7,d0; and.w d7,d0; lsr.w d0,d1; mulu.w d7,d2;
+    // move.w d0,(a0); add.w (a0),d3; roxl.w #1,d3; addx.l d3,d4; addq.w #1,d7; cmp.w d7,d4; bcs.s to a
+    // swap d4 before the branch back; bra.s to the moveq
+    let words = [
+        0x41F8, 0x9000, 0x7007, 0xC047, 0xE069, 0xC4C7, 0x3080, 0xD650, 0xE353, 0xD983, 0x5247, 0xB847, 0x6502, 0x4844,
+        0x60E6,
+    ];
+    let (_, stats) = runs_alike_unskipped(|| with_events_all_the_time(program(&words)), 6);
+    assert!(stats.stopping_blocks > 0 && stats.dispatches > 6 * 1000, "{stats:?}");
+    assert!(stats.interpreted < 1000, "some 10,000 a frame ran compiled: {stats:?}");
+}
+
 #[test]
 fn a_jump_into_a_block_brings_its_own_flags() {
     if !Jit::supported() {
