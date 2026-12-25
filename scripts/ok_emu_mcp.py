@@ -28,6 +28,20 @@ how many ran and the exit status:
     ok_emu_mcp.py batch game.sfc 'load_state path=a.state' 'set_input buttons=a frames=5' \\
         'step_frame count=60' 'screenshot to=f.png' 'save_state path=b.state'
 
+That explores a game in a fraction of a second per try, where `ok-emu run --headless --press ...`
+starts at power-on each time. A movie gives the first state, and any number of its frames in one
+pass, the same pictures as `ok-emu run --play a.okmv --frames N --screenshot` makes:
+
+    ok-emu run game.sfc --headless --frames 6000 --press start@400 --record a.okmv
+    ok_emu_mcp.py batch game.sfc --play a.okmv 'run_until frame=3000 max_frames=36000' \\
+        'screenshot to=f3000.png' 'run_until frame=6000 max_frames=36000' 'save_state path=a.state'
+
+A state keeps the frame number, so what is tried from it can be added to the presses: at frame
+F, `set_input buttons=a frames=5` is `--press a@F-(F+4)`, `reset` is `--press reset@F` and `reset
+hard=true` is `--press power@F`, after which the tools count frames from 0 again. `set_input`'s
+`frames` count down at every `step_frame`, also at one that a breakpoint stops within the frame:
+with breakpoints, hold without `frames` and release at a frame number.
+
 Values are read by the type of their parameter (see `parse_args`): addresses and register
 values are hex (`address=6000` is $6000; the shell expands a `$` outside single quotes, so
 `address=$6000` arrives as `address=000`, which is $0000), lists take names joined by `+` or
@@ -41,6 +55,8 @@ From Python:
     with Client(port=6503) as c:
         print(c.text("get_status"))
         print(c.save_images(c.call("screenshot", scale=2), "title"))
+
+`StdioClient(rom, play=movie)` is the same with an ok-emu of its own, as `batch` runs it.
 
 `Client.call` writes the images of a result to files under target/ok-emu-mcp/ and returns
 their paths in place of the base64 data; `save_images`, a method and a function of the

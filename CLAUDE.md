@@ -76,19 +76,10 @@ and output are in their `--help` and docstrings.
   in hashes on every ROM and movie and in speed. What it turns up means changing the code,
   after which a full check made before it has to run again. Doing so by hand has pitfalls,
   which its docstring explains.
-- After a change to a mapper, the PPU or rendering, check that the affected games look right
-  with `game-check` agents. Meanwhile, carry on with the checks above, `check-regression.py`
-  with `--no-bench`, as their emulators would disturb its timing; measure speed once they end.
-  Their movies go to `check-regression.py --movie`, which shows that a later build still draws
-  what they looked at. Say in the summary what the games did not reach: a movie recorded with
-  F6 gets the agents there.
-- A later doubt, or any follow-up to a `game-check`, `screen-debug` or `profile-hotspot` agent,
-  goes to a new agent, given the movie and the lines or figures of the old report that bear on
-  it, unless the agent that has run is small and fresh: its finished notice shows under about
-  80k `subagent_tokens` (its context size) and it finished less than 5 minutes ago. Then
-  `SendMessage` reaches it with what it has learned still known (for `profile-hotspot`, its
-  copy of the source too). Every call of an agent reads its whole conversation again, and an
-  idle agent's cache is gone after 5 minutes.
+- After a change to a mapper, the PPU or rendering, also look at the affected games: the checks
+  above only show that builds and fast paths agree. Record what you play and give the movies to
+  `check-regression.py --movie`, which shows that a later build still draws what you looked at.
+  Say in the summary what the games did not reach: a movie recorded with F6 gets there.
 - Code comments, logs and messages are written in English.
 
 ## MCP server
