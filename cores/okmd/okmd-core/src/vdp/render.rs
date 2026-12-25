@@ -8,7 +8,6 @@
 //! Kabuto's notes on the hardware (<https://plutiedev.com/mirror/kabuto-hardware-notes>)
 
 use std::ops::Range;
-use std::sync::LazyLock;
 
 use super::Vdp;
 use super::timing::LINE;
@@ -21,7 +20,9 @@ pub const STRIDE: usize = 320;
 /// The colour of a pixel is one of CRAM's 9 bits, with one of these above.
 pub const SHADOW: u16 = 0x200;
 pub const HIGHLIGHT: u16 = 0x400;
-/// What `MIXED` gives in bits 6-7.
+/// What [`mix_shaded`] gives in bits 6-7: one of `SHADES`.
+const SHADOWED: u8 = 0x40;
+const HIGHLIGHTED: u8 = 0x80;
 const SHADES: [u16; 4] = [0, SHADOW, HIGHLIGHT, 0];
 /// Values that a pixel can have.
 pub const COLOURS: usize = 0x600;
@@ -38,58 +39,6 @@ const MARGIN: usize = 16;
 
 /// Cells that a line shows of a plane at most, with those left of the picture.
 const CELLS: usize = 2 * (MARGIN + STRIDE) / 16;
-
-/// Which of planes A (in the low bits) and B is seen: a dot, whose priority is that of what is
-/// seen, and in bit 7 whether either has priority, seen or not.
-static PLANES: LazyLock<Box<[u8; 0x4000]>> = LazyLock::new(|| {
-    let mut table = Box::new([0; 0x4000]);
-    for (i, seen) in table.iter_mut().enumerate() {
-        let (a, b) = (i as u8 & 0x7F, (i >> 7) as u8);
-        let solid = |dot: u8| dot & 0xF != 0;
-        let dot = if solid(a) && (a & PRIORITY != 0 || !(solid(b) && b & PRIORITY != 0)) {
-            a
-        } else if solid(b) {
-            b
-        } else {
-            0
-        };
-        *seen = dot | if (a | b) & PRIORITY != 0 { 0x80 } else { 0 };
-    }
-    table
-});
-
-/// The colour's index of a dot, 0 for the background, and in bits 6-7 whether it is normal,
-/// shadowed or highlighted: from what the planes show and the sprites' dot in the low bits. The
-/// second half is for the mode with shadow and highlight.
-static MIXED: LazyLock<Box<[u8; 0x1_0000]>> = LazyLock::new(|| {
-    const SHADOWED: u8 = 0x40;
-    const HIGHLIGHTED: u8 = 0x80;
-    let mut table = Box::new([0; 0x1_0000]);
-    for (i, mixed) in table.iter_mut().enumerate() {
-        let (sprite, planes) = (i as u8 & 0x7F, (i >> 7) as u8);
-        let over = sprite & 0xF != 0 && (sprite & PRIORITY != 0 || planes & PRIORITY == 0 || planes & 0xF == 0);
-        let (sprite_colour, plane_colour) = (sprite & 0x3F, planes & 0x3F);
-        *mixed = if i & 0x8000 == 0 {
-            if over { sprite_colour } else { plane_colour }
-        } else {
-            let shade = if planes & 0x80 != 0 { 0 } else { SHADOWED };
-            match (over, sprite_colour) {
-                (true, 62) => plane_colour | if shade == 0 { HIGHLIGHTED } else { 0 },
-                (true, 63) => plane_colour | SHADOWED,
-                (true, _) if sprite & PRIORITY != 0 || sprite & 0xF == 14 => sprite_colour,
-                (true, _) => sprite_colour | shade,
-                (false, _) => plane_colour | shade,
-            }
-        };
-    }
-    table
-});
-
-/// Has the tables ready, which the first line with the display on would otherwise wait for.
-pub(super) fn prepare() {
-    LazyLock::force(&PLANES);
-    LazyLock::force(&MIXED);
-}
 
 /// A sprite as fetched for a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,8 +104,8 @@ pub struct Renderer {
     /// [`Vdp::line_reads`] told not to be read. It is not until [`Vdp::draw_to`], as whatever has the
     /// line read something else changes the picture, too, and has it drawn up to there first.
     pub(super) unread: Option<u32>,
-    /// The colours by what `MIXED` gives.
-    palette: Box<[u16; 0x100]>,
+    /// The colours by a dot's lower 6 bits, that of the background for each transparent one.
+    palette: Box<[u16; 0x40]>,
     palette_stale: bool,
     /// The colour just written to CRAM, which the next dot shows whatever its own is.
     flash: Option<u16>,
@@ -193,7 +142,7 @@ impl Default for Renderer {
             cells: [0; 2],
             masks: false,
             unread: None,
-            palette: Box::new([0; 0x100]),
+            palette: Box::new([0; 0x40]),
             palette_stale: true,
             flash: None,
             hidden: 0,
@@ -255,19 +204,104 @@ fn solid(dots: u64) -> u64 {
     bits * 0xFF
 }
 
-/// Replaces the dots `a` of plane A by what [`MIXED`] gives for them, those of plane B and the
-/// sprites' without shadow and highlight. It compares the dots, where the tables take a load each:
+/// 0 for a dot that lets through, 1, or 2 with priority: of equals the layer in front is seen.
+fn level(dot: u8) -> u8 {
+    if dot & 0xF == 0 { 0 } else { 1 + (dot >> 6 & 1) }
+}
+
+/// Replaces the dots `a` of plane A by the colours' indices of what is seen of them, those of plane B
+/// and the sprites', 0 for the background. It compares the dots, where tables would take a load each:
 /// the compiler has 32 of them compared at once, but only in a function of its own, which knows
-/// that the slices are apart. Inlined, it took longer than the tables.
+/// that the slices are apart. Inlined, it took longer than tables.
 #[inline(never)]
 fn mix_plain(a: &mut [u8], b: &[u8], sprites: &[u8]) {
-    // 0 for a dot that lets through, 1, or 2 with priority: of equals the layer in front is seen.
-    let level = |dot: u8| if dot & 0xF == 0 { 0 } else { 1 + (dot >> 6 & 1) };
     for ((a, &b), &s) in a.iter_mut().zip(b).zip(sprites) {
         let (level_a, level_b, level_s) = (level(*a), level(b), level(s));
         let (plane, level) = if level_a >= level_b { (*a, level_a) } else { (b, level_b) };
         let (dot, level) = if level_s >= level { (s, level_s) } else { (plane, level) };
         *a = if level == 0 { 0 } else { dot & 0x3F };
+    }
+}
+
+/// [`mix_plain`] for the mode with shadow and highlight, which bits 6-7 tell. The planes are shadowed
+/// where neither has priority, seen or not, and so are the sprites without it, but for their colours
+/// 14. Colours 62 and 63 of the sprites are none, and highlight or shadow the planes.
+#[inline(never)]
+fn mix_shaded(a: &mut [u8], b: &[u8], sprites: &[u8]) {
+    for ((a, &b), &s) in a.iter_mut().zip(b).zip(sprites) {
+        let (level_a, level_b, level_s) = (level(*a), level(b), level(s));
+        let shade = if (*a | b) & PRIORITY != 0 { 0 } else { SHADOWED };
+        let (plane, level) = if level_a >= level_b { (*a, level_a) } else { (b, level_b) };
+        let plane = if level == 0 { 0 } else { plane & 0x3F };
+        let own = if (s & PRIORITY != 0) | (s & 0xF == 14) { 0 } else { shade };
+        let over = match s & 0x3F {
+            62 => plane | if shade == 0 { HIGHLIGHTED } else { 0 },
+            63 => plane | SHADOWED,
+            colour => colour | own,
+        };
+        *a = if (level_s != 0) & (level_s >= level) { over } else { plane | shade };
+    }
+}
+
+/// The colours of dots that [`mix_shaded`] gave.
+fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (out, dots) = {
+        let ((out, last), (dots, last_dots)) = (out.as_chunks_mut(), dots.as_chunks());
+        // SAFETY: the build enables AVX2 (see the cfg above), so the CPUs it runs on have it.
+        unsafe { avx2::colours(out, dots, palette) };
+        (last, last_dots)
+    };
+    for (out, &dot) in out.iter_mut().zip(dots) {
+        *out = palette[usize::from(dot & 0x3F)] | SHADES[usize::from(dot >> 6)];
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod avx2 {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+        _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8,
+        _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    };
+
+    use super::SHADES;
+
+    /// [`super::colours`] of 32 dots at a time. A byte shuffle looks up 32 dots at once in a table of 16
+    /// bytes: each half of the colours takes one for each palette, of which two bits of a dot choose.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn colours(out: &mut [[u16; 32]], dots: &[[u8; 32]], palette: &[u16; 0x40]) {
+        let table = |bytes: &[u8; 16]| {
+            // SAFETY: the pointer is valid for reading 16 bytes, and the load needs no alignment.
+            _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) })
+        };
+        let tables = |shift: u32| {
+            let bytes: [u8; 0x40] = palette.map(|colour| (colour >> shift) as u8);
+            let palettes = bytes.as_chunks::<16>().0;
+            [0, 1, 2, 3].map(|i| table(&palettes[i]))
+        };
+        let (low, high) = (tables(0), tables(8));
+        let shades = table(&std::array::from_fn(|i| (SHADES[i & 3] >> 8) as u8));
+        for (out, dots) in out.iter_mut().zip(dots) {
+            // SAFETY: the pointer is valid for reading 32 bytes, and the load needs no alignment.
+            let dots = unsafe { _mm256_loadu_si256(dots.as_ptr().cast::<__m256i>()) };
+            let colour = _mm256_and_si256(dots, _mm256_set1_epi8(0x3F));
+            // The bits to choose by, in the highest of each byte.
+            let (odd, upper) = (_mm256_slli_epi16::<3>(dots), _mm256_slli_epi16::<2>(dots));
+            let look_up = |palettes: [__m256i; 4]| {
+                let [a, b, c, d] = palettes.map(|palette| _mm256_shuffle_epi8(palette, colour));
+                _mm256_blendv_epi8(_mm256_blendv_epi8(a, b, odd), _mm256_blendv_epi8(c, d, odd), upper)
+            };
+            let shade = _mm256_and_si256(_mm256_srli_epi16::<6>(dots), _mm256_set1_epi8(3));
+            let (low, high) = (look_up(low), _mm256_or_si256(look_up(high), _mm256_shuffle_epi8(shades, shade)));
+            let (first, last) = (_mm256_unpacklo_epi8(low, high), _mm256_unpackhi_epi8(low, high));
+            let to = out.as_mut_ptr().cast::<__m256i>();
+            // SAFETY: `to` is valid for writing 64 bytes, and the stores need no alignment.
+            unsafe {
+                _mm256_storeu_si256(to, _mm256_permute2x128_si256::<0x20>(first, last));
+                _mm256_storeu_si256(to.add(1), _mm256_permute2x128_si256::<0x31>(first, last));
+            }
+        }
     }
 }
 
@@ -856,16 +890,12 @@ impl Vdp {
         self.cram[index] = colour;
         // Colour 0 of any palette is only seen as the background.
         let background = index == usize::from(self.regs[7] & 0x3F);
-        for (i, shade) in SHADES.iter().enumerate() {
-            let palette = &mut self.renderer.palette[i << 6..][..64];
-            if index & 15 != 0 {
-                palette[index] = shade | colour;
-            }
-            if background {
-                for transparent in palette.iter_mut().step_by(16) {
-                    *transparent = shade | colour;
-                }
-            }
+        let palette = &mut self.renderer.palette;
+        if index & 15 != 0 {
+            palette[index] = colour;
+        }
+        if background {
+            palette.iter_mut().step_by(16).for_each(|transparent| *transparent = colour);
         }
     }
 
@@ -873,9 +903,7 @@ impl Vdp {
         self.renderer.palette_stale = false;
         let background = self.cram[usize::from(self.regs[7] & 0x3F)];
         for (i, colour) in self.renderer.palette.iter_mut().enumerate() {
-            let index = i & 0x3F;
-            let shade = SHADES[i >> 6];
-            *colour = shade | if index & 15 == 0 { background } else { self.cram[index] };
+            *colour = if i & 15 == 0 { background } else { self.cram[i] };
         }
     }
 
@@ -890,40 +918,34 @@ impl Vdp {
         let width = self.timing().width;
         let display = self.display();
         let left_blank = self.regs[0] & 0x20 != 0;
-        let shaded = usize::from(self.regs[12] & 8) << 12;
+        let shaded = self.regs[12] & 8 != 0;
         let test = usize::from(self.test >> 6 & 7);
         let r = &mut self.renderer;
         let mut line = [0; STRIDE];
         if display {
-            let sprites = r.hidden & 4 == 0;
-            let (planes, mixed) = (&**PLANES, &**MIXED);
             let [a, b] = [0, 1].map(|plane| &r.planes[plane][MARGIN + from..MARGIN + to]);
-            let source = a.iter().zip(b).zip(&r.sprites[8 + from..8 + to]);
-            let source = source.map(|((&a, &b), &s)| (a & 0x7F, b & 0x7F, if sprites { s & 0x7F } else { 0 }));
-            let mix = |a: u8, b: u8, s: u8| {
-                let seen = planes[usize::from(b) << 7 | usize::from(a)];
-                usize::from(mixed[shaded | usize::from(seen) << 7 | usize::from(s)])
-            };
-            if test == 0 && shaded == 0 {
-                let mut dots = [0; STRIDE];
-                let dots = &mut dots[..to - from];
-                dots.copy_from_slice(a);
-                mix_plain(dots, b, if sprites { &r.sprites[8 + from..8 + to] } else { &[0; STRIDE][..to - from] });
-                line[from..to].iter_mut().zip(dots).for_each(|(dot, c)| *dot = r.palette[usize::from(*c)]);
-            } else if test == 0 {
-                let dots = line[from..to].iter_mut().zip(source);
-                dots.for_each(|(dot, (a, b, s))| *dot = r.palette[mix(a, b, s)]);
+            let sprites = if r.hidden & 4 == 0 { &r.sprites[8 + from..8 + to] } else { &[0; STRIDE][..to - from] };
+            let mut dots = [0; STRIDE];
+            let dots = &mut dots[..to - from];
+            dots.copy_from_slice(a);
+            if shaded {
+                mix_shaded(dots, b, sprites);
             } else {
-                line[from..to].iter_mut().zip(source).for_each(|(dot, (a, b, s))| {
-                    let everywhere = [0, s, a, b][test >> 1] & 0x3F;
-                    let mixed = if test & 1 != 0 { 0 } else { mix(a, b, s) };
+                mix_plain(dots, b, sprites);
+            }
+            if test == 0 {
+                colours(&mut line[from..to], dots, &r.palette);
+            } else {
+                for (i, dot) in line[from..to].iter_mut().enumerate() {
+                    let everywhere = [0, sprites[i], a[i], b[i]][test >> 1] & 0x3F;
+                    let mixed = if test & 1 != 0 { 0 } else { dots[i] };
                     // The colours that are seen at once are combined; the background is not one.
                     let normal = if mixed & 0xF == 0 { 0x3F } else { mixed & 0x3F };
                     *dot = match test >> 1 {
                         0 => r.palette[0],
-                        _ => SHADES[mixed >> 6] | self.cram[normal & usize::from(everywhere)],
+                        _ => SHADES[usize::from(mixed >> 6)] | self.cram[usize::from(normal & everywhere)],
                     };
-                });
+                }
             }
             if left_blank && from < 8 {
                 line[from..to.min(8)].fill(r.palette[0]);
@@ -1005,7 +1027,53 @@ impl Vdp {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
+
+    /// Which of planes A (in the low bits) and B is seen: a dot, whose priority is that of what is
+    /// seen, and in bit 7 whether either has priority, seen or not.
+    static PLANES: LazyLock<Box<[u8; 0x4000]>> = LazyLock::new(|| {
+        let mut table = Box::new([0; 0x4000]);
+        for (i, seen) in table.iter_mut().enumerate() {
+            let (a, b) = (i as u8 & 0x7F, (i >> 7) as u8);
+            let solid = |dot: u8| dot & 0xF != 0;
+            let dot = if solid(a) && (a & PRIORITY != 0 || !(solid(b) && b & PRIORITY != 0)) {
+                a
+            } else if solid(b) {
+                b
+            } else {
+                0
+            };
+            *seen = dot | if (a | b) & PRIORITY != 0 { 0x80 } else { 0 };
+        }
+        table
+    });
+
+    /// The colour's index of a dot, 0 for the background, and in bits 6-7 whether it is normal,
+    /// shadowed or highlighted: from what the planes show and the sprites' dot in the low bits. The
+    /// second half is for the mode with shadow and highlight.
+    static MIXED: LazyLock<Box<[u8; 0x1_0000]>> = LazyLock::new(|| {
+        let mut table = Box::new([0; 0x1_0000]);
+        for (i, mixed) in table.iter_mut().enumerate() {
+            let (sprite, planes) = (i as u8 & 0x7F, (i >> 7) as u8);
+            let over = sprite & 0xF != 0 && (sprite & PRIORITY != 0 || planes & PRIORITY == 0 || planes & 0xF == 0);
+            let (sprite_colour, plane_colour) = (sprite & 0x3F, planes & 0x3F);
+            *mixed = if i & 0x8000 == 0 {
+                if over { sprite_colour } else { plane_colour }
+            } else {
+                let shade = if planes & 0x80 != 0 { 0 } else { SHADOWED };
+                match (over, sprite_colour) {
+                    (true, 62) => plane_colour | if shade == 0 { HIGHLIGHTED } else { 0 },
+                    (true, 63) => plane_colour | SHADOWED,
+                    (true, _) if sprite & PRIORITY != 0 || sprite & 0xF == 14 => sprite_colour,
+                    (true, _) => sprite_colour | shade,
+                    (false, _) => plane_colour | shade,
+                }
+            };
+        }
+        table
+    });
 
     #[test]
     fn dots_spread_from_the_left() {
@@ -1102,9 +1170,26 @@ mod tests {
         for (i, &planes) in PLANES.iter().enumerate() {
             let (a, b) = (i as u8 & 0x7F, (i >> 7) as u8);
             let sprites: [u8; 0x80] = std::array::from_fn(|s| s as u8);
-            let mut dots = [a; 0x80];
-            mix_plain(&mut dots, &[b; 0x80], &sprites);
-            assert_eq!(dots[..], MIXED[usize::from(planes) << 7..][..0x80], "{a:02X} {b:02X}");
+            for (shaded, mix) in [mix_plain, mix_shaded].into_iter().enumerate() {
+                let mut dots = [a; 0x80];
+                mix(&mut dots, &[b; 0x80], &sprites);
+                let table = &MIXED[shaded << 15 | usize::from(planes) << 7..][..0x80];
+                assert_eq!(dots[..], *table, "{a:02X} {b:02X}, shadow and highlight: {shaded}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours_looked_up_at_once_are_those_of_the_palette() {
+        let palette = std::array::from_fn(|i| (i * 0x137 % 0x200) as u16);
+        let dots: [u8; STRIDE] = std::array::from_fn(|i| (i * 0x4D) as u8);
+        for (from, to) in [(0, STRIDE), (0, 256), (3, 100), (40, 47), (9, 9)] {
+            let mut out = [0; STRIDE];
+            colours(&mut out[from..to], &dots[from..to], &palette);
+            for (i, &colour) in out.iter().enumerate() {
+                let shown = palette[usize::from(dots[i] & 0x3F)] | [0, SHADOW, HIGHLIGHT, 0][usize::from(dots[i] >> 6)];
+                assert_eq!(colour, if (from..to).contains(&i) { shown } else { 0 }, "{from} to {to}: {i}");
+            }
         }
     }
 

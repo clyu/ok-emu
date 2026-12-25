@@ -170,11 +170,10 @@ pub struct Vdp {
     pub renderer: Renderer,
 }
 
-/// Has the tables ready that lines are timed and drawn with.
+/// Has the tables ready that lines are timed with.
 pub fn prepare() {
     LazyLock::force(&H40);
     LazyLock::force(&H32);
-    render::prepare();
 }
 
 impl Vdp {
@@ -1331,16 +1330,19 @@ mod tests {
         for colour in 0..8 {
             vdp.set_colour(colour, 0x10 + colour as u16, 0);
         }
-        let mut seen = |test: u16| {
+        let seen = |vdp: &mut Vdp, test: u16| {
             vdp.write_test(vdp.now, test, &Nothing);
-            run_to(&mut vdp, 224);
-            run_to(&mut vdp, 224);
-            edges(&vdp, 100).0
+            run_to(vdp, 224);
+            run_to(vdp, 224);
+            edges(vdp, 100).0
         };
-        assert_eq!(seen(0), 0x13);
-        assert_eq!(seen(0x40), 0x10, "nothing but the background");
-        assert_eq!([seen(0x140), seen(0x1C0)], [0x13, 0x15], "one plane");
-        assert_eq!(seen(0x180), 0x11, "plane B, and what is seen in any case");
+        assert_eq!(seen(&mut vdp, 0), 0x13);
+        assert_eq!(seen(&mut vdp, 0x40), 0x10, "nothing but the background");
+        assert_eq!([0x140, 0x1C0].map(|test| seen(&mut vdp, test)), [0x13, 0x15], "one plane");
+        assert_eq!(seen(&mut vdp, 0x180), 0x11, "plane B, and what is seen in any case");
+        // The shadow of planes without priority.
+        vdp.set_register(12, vdp.regs[12] | 8);
+        assert_eq!([0, 0x180].map(|test| seen(&mut vdp, test)), [render::SHADOW | 0x13, render::SHADOW | 0x11]);
     }
 
     /// Numbers below the one asked for, the same ones every time.
