@@ -577,6 +577,33 @@ impl Vdp {
         false
     }
 
+    /// Has VRAM take the words of the FIFO whose slots are over by `until`, which is in this line,
+    /// while there is no DMA and no read. The chip has then run up to the last of them, no further.
+    ///
+    /// [`Vdp::advance`], which has more to look at, took half as long again for them, and a third of a
+    /// frame in which the processor clears VRAM.
+    fn take_words(&mut self, until: u64) {
+        let (timing, blank, start) = (self.timing(), self.blank(), self.line_start);
+        while self.waiting != 0 && self.words_next() {
+            let entry = &mut self.fifo[usize::from(self.first)];
+            let mut slot = timing.next_free(blank, self.slot);
+            if start + timing.slot_time(slot) < entry.ready {
+                slot = timing.next_free(blank, timing.slot_from((entry.ready - start).min(LINE)));
+            }
+            let second = timing.next_free(blank, (slot + 1).min(timing.slots));
+            let times = [slot, second].map(|slot| start + timing.slot_time(slot));
+            if entry.half || times[1] > until {
+                return;
+            }
+            entry.half = true;
+            let (address, data) = (entry.address, entry.data);
+            self.write_vram_word(address, data, times);
+            self.first = (self.first + 1) & 3;
+            self.waiting -= 1;
+            (self.slot, self.now) = (second + 1, times[1]);
+        }
+    }
+
     /// Goes on at once with DMA from the processor's memory to VRAM, whose FIFO is full, for the words
     /// that VRAM has taken by the slot `end` but one, if nothing reads where they go and they lie side
     /// by side. DMA is not over then. Gives the slot from which on it can fetch the next word.
@@ -862,8 +889,14 @@ impl Vdp {
     /// few words at a time, and up to every event that another part of the console sees.
     pub fn write_data(&mut self, now: u64, data: u16, source: &impl DmaSource) -> u64 {
         let mut now = now.max(self.due());
-        let quiet = self.waiting < 4 && self.dma == Dma::None && self.reading.is_none();
-        if !quiet || self.line == self.height() || now >= self.line_start + LINE {
+        let quiet = self.dma == Dma::None
+            && self.reading.is_none()
+            && self.line != self.height()
+            && now < self.line_start + LINE;
+        if quiet && self.waiting == 4 {
+            self.take_words(now);
+        }
+        if !quiet || self.waiting == 4 {
             self.advance(now, Wait::Nothing, source);
             if self.waiting == 4 {
                 self.advance(u64::MAX, Wait::Room, source);
