@@ -36,6 +36,9 @@ const PRIORITY: u8 = 0x40;
 /// Dots of a plane's line that lie left of the picture.
 const MARGIN: usize = 16;
 
+/// Cells that a line shows of a plane at most, with those left of the picture.
+const CELLS: usize = 2 * (MARGIN + STRIDE) / 16;
+
 /// Which of planes A (in the low bits) and B is seen: a dot, whose priority is that of what is
 /// seen, and in bit 7 whether either has priority, seen or not.
 static PLANES: LazyLock<Box<[u8; 0x4000]>> = LazyLock::new(|| {
@@ -229,6 +232,22 @@ fn spread(row: u32) -> u64 {
     v.swap_bytes()
 }
 
+/// Eight dots of a tile as a map's `entry` or a sprite's shows them, from its row of pixels in VRAM.
+fn dots(entry: u16, row: [u8; 4]) -> u64 {
+    let dots = spread(u32::from_be_bytes(row));
+    let dots = if entry & 0x800 != 0 { dots.swap_bytes() } else { dots };
+    dots | (u64::from(attributes(entry)) * 0x0101_0101_0101_0101)
+}
+
+/// [`dots`] of some cells. The compiler has four of them made at once, but only in a function of its
+/// own, which knows that the slices are apart.
+#[inline(never)]
+fn dots_of_cells(to: &mut [[u8; 8]], entries: &[u16], rows: &[[u8; 4]]) {
+    for ((to, &entry), &row) in to.iter_mut().zip(entries).zip(rows) {
+        *to = dots(entry, row).to_le_bytes();
+    }
+}
+
 /// 0xFF in each byte of `dots` whose colour is not 0.
 fn solid(dots: u64) -> u64 {
     let low = 0x0F0F_0F0F_0F0F_0F0F;
@@ -275,9 +294,16 @@ impl Cells {
     }
 }
 
+/// Where a row of a tile is.
+fn tile_row(entry: u16, row: u32, doubled: u32) -> u32 {
+    let last = 7 + 8 * doubled;
+    let row = if entry & 0x1000 != 0 { last - row } else { row };
+    u32::from(entry & 0x7FF) << (5 + doubled) | row << 2
+}
+
 /// How the sprites' table and the planes' maps give a tile its palette and priority.
 fn attributes(entry: u16) -> u8 {
-    ((entry >> 13 & 3) as u8 * 0x10) | if entry & 0x8000 != 0 { PRIORITY } else { 0 }
+    (entry >> 9) as u8 & (PRIORITY | 0x30)
 }
 
 impl Vdp {
@@ -291,16 +317,16 @@ impl Vdp {
         u16::from_be_bytes([self.vram[at], self.vram[at + 1]])
     }
 
+    /// Four bytes from the long word at an address on: two cells of a map, or a row of a tile.
+    fn long(&self, address: u32) -> [u8; 4] {
+        let at = (address & 0xFFFC) as usize;
+        self.vram[at..at + 4].try_into().expect("four bytes")
+    }
+
     /// Eight dots of a tile: its row `row`, mirrored as `entry` says. `doubled` is
     /// [`Vdp::doubled`].
     fn tile(&self, entry: u16, row: u32, doubled: u32) -> u64 {
-        let last = 7 + 8 * doubled;
-        let row = if entry & 0x1000 != 0 { last - row } else { row };
-        let at = (u32::from(entry & 0x7FF) << (5 + doubled) | row << 2) as usize & 0xFFFC;
-        let bytes: [u8; 4] = self.vram[at..at + 4].try_into().expect("four bytes");
-        let dots = spread(u32::from_be_bytes(bytes));
-        let dots = if entry & 0x800 != 0 { dots.swap_bytes() } else { dots };
-        dots | (u64::from(attributes(entry)) * 0x0101_0101_0101_0101)
+        dots(entry, self.long(tile_row(entry, row, doubled)))
     }
 
     /// The line has just started.
@@ -735,42 +761,59 @@ impl Vdp {
             }
             return;
         }
-        let cells = self.cells();
-        let (line, doubled) = (cells.line, cells.doubled);
+        let window = self.window();
         for plane in 0..2 {
-            let base = self.map_base(plane);
-            let scroll = u32::from(self.renderer.scroll[plane]);
-            let fine = (scroll & 15) as usize;
-            let by_column = self.regs[11] & 4 != 0;
-            let (mut map, mut row) = cells.row(base, self.vertical_scroll(plane, 0));
-            let hidden = self.renderer.hidden >> plane & 1 != 0;
-            let window = if plane == 0 { self.window() } else { 0..0 };
-            let mut windowed = columns.start > 0 && window.contains(&(columns.start - 1));
-            for column in columns.clone() {
-                let after_window = windowed;
-                windowed = window.contains(&column);
-                if windowed {
-                    self.fetch_window(column, line);
-                    continue;
-                }
-                if by_column {
-                    (map, row) = cells.row(base, self.vertical_scroll(plane, column));
-                }
-                let at = map + cells.column(scroll, column);
-                let mut dots = [0; 16];
-                if !hidden {
-                    dots[..8].copy_from_slice(&self.tile(self.word(at), row, doubled).to_le_bytes());
-                    dots[8..].copy_from_slice(&self.tile(self.word(at + 2), row, doubled).to_le_bytes());
-                }
-                let from = 16 * column as usize;
-                let to = &mut self.renderer.planes[plane][from..from + 32];
-                if fine != 0 && after_window {
-                    // Right of a window on the left the plane lacks the column before, and shows
-                    // this one's tiles in its place.
-                    to[..fine].copy_from_slice(&dots[16 - fine..]);
-                }
-                to[fine..fine + 16].copy_from_slice(&dots);
+            let window = if plane == 0 && !window.is_empty() { window.clone() } else { 0..0 };
+            let within = |from: u32, to: u32| from.max(columns.start)..to.min(columns.end);
+            self.fetch_plane(plane, within(0, window.start));
+            self.fetch_window(within(window.start, window.end));
+            let after = within(window.end, columns.end);
+            self.fetch_plane(plane, after.clone());
+            let fine = usize::from(self.renderer.scroll[plane] & 15);
+            if !after.is_empty() && after.start > 0 && after.start == window.end {
+                // Right of a window on the left the plane lacks the column before, and shows
+                // this one's tiles in its place.
+                let from = 16 * after.start as usize;
+                self.renderer.planes[plane].copy_within(from + 16..from + 16 + fine, from);
             }
+        }
+    }
+
+    /// Fetches the plane in some columns of which none shows the window.
+    fn fetch_plane(&mut self, plane: usize, columns: Range<u32>) {
+        if columns.is_empty() {
+            return;
+        }
+        let (cells, base) = (self.cells(), self.map_base(plane));
+        let scroll = u32::from(self.renderer.scroll[plane]);
+        let by_column = self.regs[11] & 4 != 0;
+        let (mut map, mut row) = cells.row(base, self.vertical_scroll(plane, 0));
+        let (mut entries, mut rows) = ([0; CELLS], [row; CELLS]);
+        for (i, column) in columns.clone().enumerate().take(CELLS / 2) {
+            if by_column {
+                (map, row) = cells.row(base, self.vertical_scroll(plane, column));
+                rows[2 * i..][..2].fill(row);
+            }
+            let [a, b, c, d] = self.long(map + cells.column(scroll, column));
+            entries[2 * i..][..2].copy_from_slice(&[u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])]);
+        }
+        let to = 16 * columns.start as usize + (scroll & 15) as usize;
+        self.fetch_cells(plane, to, &entries[..2 * columns.len()], &rows, self.renderer.hidden >> plane & 1 != 0);
+    }
+
+    /// Fetches the tiles of cells into a plane's line, from dot `to` on, by what the map has for
+    /// them, and the rows of the tiles.
+    fn fetch_cells(&mut self, plane: usize, to: usize, entries: &[u16], rows: &[u32; CELLS], hidden: bool) {
+        let doubled = self.doubled();
+        let mut pixels = [[0; 4]; CELLS];
+        for ((pixels, &entry), &row) in pixels.iter_mut().zip(entries).zip(rows) {
+            *pixels = self.long(tile_row(entry, row, doubled));
+        }
+        let to = &mut self.renderer.planes[plane][to..to + 8 * entries.len()];
+        if hidden {
+            to.fill(0);
+        } else {
+            dots_of_cells(to.as_chunks_mut().0, entries, &pixels);
         }
     }
 
@@ -792,16 +835,20 @@ impl Vdp {
         base + 2 * ((line >> (3 + self.doubled()) << shift) | (2 * (column - 1)))
     }
 
-    /// Fetches two cells of the window, which does not scroll.
-    fn fetch_window(&mut self, column: u32, line: u32) {
-        let doubled = self.doubled();
-        let (at, row) = (self.window_cells(column, line), line & (7 + 8 * doubled));
-        let hidden = self.renderer.hidden & 8 != 0;
-        for i in 0..2 {
-            let dots = if hidden { 0 } else { self.tile(self.word(at + 2 * i), row, doubled) };
-            let to = 16 * column as usize + 8 * i as usize;
-            self.renderer.planes[0][to..to + 8].copy_from_slice(&dots.to_le_bytes());
+    /// Fetches the window, which does not scroll, in columns that show it.
+    fn fetch_window(&mut self, columns: Range<u32>) {
+        if columns.is_empty() {
+            return;
         }
+        let line = self.picture_line();
+        let mut entries = [0; CELLS];
+        for (entries, column) in entries.as_chunks_mut().0.iter_mut().zip(columns.clone()) {
+            let [a, b, c, d] = self.long(self.window_cells(column, line));
+            *entries = [u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])];
+        }
+        let rows = [line & (7 + 8 * self.doubled()); CELLS];
+        let hidden = self.renderer.hidden & 8 != 0;
+        self.fetch_cells(0, 16 * columns.start as usize, &entries[..2 * columns.len()], &rows, hidden);
     }
 
     pub(super) fn set_colour(&mut self, index: usize, colour: u16, time: u64) {
@@ -967,6 +1014,87 @@ mod tests {
             solid(u64::from_le_bytes([0x10, 0x4F, 0, 1, 0x60, 8, 0x3E, 0])).to_le_bytes(),
             [0, 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0]
         );
+    }
+
+    #[test]
+    fn dots_have_what_the_map_says_of_their_cell() {
+        let row = [0x12, 0x34, 0x56, 0x70];
+        let shown = |entry| dots(entry, row).to_le_bytes();
+        assert_eq!(shown(0x07FF), [1, 2, 3, 4, 5, 6, 7, 0]);
+        assert_eq!(shown(0x0800), [0, 7, 6, 5, 4, 3, 2, 1], "mirrored");
+        assert_eq!(shown(0x2000), [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x10], "palette 1");
+        assert_eq!(shown(0xC000), [0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x60], "palette 2, with priority");
+        assert_eq!([0, 0x1000].map(|entry| tile_row(entry | 3, 2, 0)), [0x68, 0x74], "upside down");
+        assert_eq!([0, 0x1000].map(|entry| tile_row(entry | 3, 2, 1)), [0xC8, 0xF4], "of 16 lines");
+    }
+
+    /// Fetches columns one by one.
+    fn fetch_one_by_one(vdp: &mut Vdp, columns: Range<u32>) {
+        let cells = vdp.cells();
+        for plane in 0..2 {
+            let scroll = u32::from(vdp.renderer.scroll[plane]);
+            let fine = (scroll & 15) as usize;
+            let window = if plane == 0 { vdp.window() } else { 0..0 };
+            for column in columns.clone() {
+                let from = 16 * column as usize;
+                let shows_window = window.contains(&column);
+                let (at, row) = if shows_window {
+                    (vdp.window_cells(column, cells.line), cells.line & (7 + 8 * cells.doubled))
+                } else {
+                    let (map, row) = cells.row(vdp.map_base(plane), vdp.vertical_scroll(plane, column));
+                    (map + cells.column(scroll, column), row)
+                };
+                let hidden = vdp.renderer.hidden >> (if shows_window { 3 } else { plane }) & 1 != 0;
+                let cells = [at, at + 2].map(|at| if hidden { 0 } else { vdp.tile(vdp.word(at), row, cells.doubled) });
+                let dots = cells.map(u64::to_le_bytes).as_flattened().to_vec();
+                let to = &mut vdp.renderer.planes[plane][from..];
+                if shows_window {
+                    to[..16].copy_from_slice(&dots);
+                    continue;
+                }
+                if column > 0 && window.contains(&(column - 1)) {
+                    to[..fine].copy_from_slice(&dots[16 - fine..]);
+                }
+                to[fine..fine + 16].copy_from_slice(&dots);
+            }
+        }
+    }
+
+    #[test]
+    fn columns_fetched_at_once_are_as_one_by_one() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        let mut vdp = Vdp::new(false);
+        vdp.vram.fill_with(|| random(0x100) as u8);
+        vdp.set_register(1, 0x44);
+        let mut windows = 0;
+        for round in 0..20_000 {
+            let register = [2, 3, 4, 11, 12, 13, 16, 17, 18][random(9) as usize];
+            let v = match register {
+                11 => random(8),
+                12 => [0x81, 0x00, 0x87, 0x06][random(4) as usize],
+                _ => random(0x100),
+            };
+            vdp.set_register(register, v as u8);
+            let entry = random(40) as usize;
+            vdp.vsram[entry] = random(0x800) as u16;
+            vdp.renderer.hidden = if random(4) == 0 { random(16) as u8 } else { 0 };
+            (vdp.line, vdp.odd) = (random(224) as u16, random(2) != 0);
+            vdp.fetch_scroll();
+            let end = vdp.timing().width / 16 + 1;
+            let from = [0, random(end)][random(2) as usize];
+            let columns = from..[end, from + 1 + random(end - from)][random(2) as usize];
+            let window = vdp.window();
+            windows += u32::from(window.start < window.end && window.end < end && columns.contains(&window.end));
+            let mut one_by_one = vdp.clone();
+            fetch_one_by_one(&mut one_by_one, columns.clone());
+            vdp.fetch_columns(columns.clone());
+            assert!(vdp.renderer.planes == one_by_one.renderer.planes, "round {round}: {columns:?}, window {window:?}");
+        }
+        assert!(windows > 1000, "{windows} with a window on the left");
     }
 
     #[test]
