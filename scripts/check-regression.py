@@ -89,7 +89,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from console_roms import CORES, MOVIE_MAGICS, ROM_SUFFIXES, roms_in
+from console_roms import CORES, MOVIE_MAGICS, ROM_SUFFIXES, is_rom, roms_in
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_COMPARE = ROOT / "scripts" / "bench-compare.py"
@@ -373,7 +373,8 @@ class KnownHashes:
             files = [*roms, *movies]
             self.files = dict(zip(map(str, files), pool.map(file_digest, files)))
         # Firmware that a game's chip runs lies next to the ROM.
-        firmware = sorted(p for d in {r.parent for r in roms} for p in d.glob("*.bin"))
+        beside = [p for d in {r.parent for r in roms} for p in d.glob("*.bin")]
+        firmware = sorted(p for p in beside if not is_rom(p))
         self.firmware = [f"{p.name} {file_digest(p)}" for p in firmware]
         try:
             known = {} if fresh else json.loads(HASHES.read_text())
