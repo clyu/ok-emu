@@ -404,6 +404,38 @@ impl Bus {
         }
     }
 
+    /// Goes past iterations of a loop that waits for bits of the VDP's status to change, `tested`,
+    /// and that has just read them and started again: those that read them alike, and are over
+    /// before the next event. Each takes `cycles` besides the stolen ones, `read` of them up to the
+    /// end of the read. Gives their number.
+    pub fn skip_status_reads(&mut self, tested: u16, cycles: u32, read: u32) -> u32 {
+        // It sees each read.
+        if self.watch.is_some() {
+            return 0;
+        }
+        let holds = self.vdp.status_holds(tested);
+        let (mut times, mut last) = (0, 0);
+        loop {
+            let (clock, steal) = (self.clock, self.steal);
+            self.clock += u64::from(read);
+            self.take_stolen_before();
+            let now = self.now();
+            self.clock += u64::from(cycles - read);
+            if now >= holds || self.clock >= self.deadline {
+                (self.clock, self.steal) = (clock, steal);
+                break;
+            }
+            (times, last) = (times + 1, now);
+        }
+        if times != 0 {
+            // The last read does what all of them did: it brings the VDP up to its time, and clears
+            // the flags of the sprites.
+            let (vdp, source) = vdp!(self);
+            vdp.read_status(last, source);
+        }
+        times
+    }
+
     /// The version register's value.
     pub fn version(&self) -> u8 {
         let overseas = self.region != cart::Region::Japan;
@@ -626,6 +658,11 @@ impl Bus {
         };
         word.to_be_bytes()[usize::from(addr & 1)]
     }
+}
+
+/// Whether a read at `addr` gives the VDP's status.
+pub fn is_vdp_status(addr: u32) -> bool {
+    matches!(addr >> 16 & 0xFF, 0xC0..=0xDF) && addr & 0x7_00FC == 4
 }
 
 /// The page of a ROM of `size` pages at `page` of its space: a chip appears again up to the next

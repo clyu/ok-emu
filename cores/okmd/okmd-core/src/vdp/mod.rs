@@ -488,8 +488,7 @@ impl Vdp {
         let (timing, blank, byte) = (self.timing(), self.blank(), self.fill_byte());
         let (sprites, step) = (self.cached_sprites(), u32::from(self.regs[15]));
         let end = timing.slot_after(until - self.line_start);
-        // 0 stands for 64 KiB.
-        let length = u32::from(u16::from_le_bytes([self.regs[19], self.regs[20]]).wrapping_sub(1)) + 1;
+        let length = self.dma_left();
         let (mut slot, mut address, mut count) = (self.slot, self.address, 0);
         while slot < end && count < length {
             if timing.free(blank, slot) {
@@ -515,6 +514,11 @@ impl Vdp {
 
     fn step_address(&mut self) {
         self.address = (self.address + u32::from(self.regs[15])) & 0x1_FFFF;
+    }
+
+    /// The units of DMA that are left: 0 in the registers stands for 64 KiB.
+    fn dma_left(&self) -> u32 {
+        u32::from(u16::from_le_bytes([self.regs[19], self.regs[20]]).wrapping_sub(1)) + 1
     }
 
     /// Counts units of DMA, one or more and no more than are left, in the registers of its length
@@ -776,6 +780,46 @@ impl Vdp {
         .into_iter()
         .enumerate()
         .fold(0, |status, (bit, on)| status | u16::from(on) << bit)
+    }
+
+    /// The master clock before which the bits `tested` of the status read as they do now, no later
+    /// than the end of the line, if the processors do nothing but read the status.
+    pub fn status_holds(&self, tested: u16) -> u64 {
+        const BUSY: u16 = 1 << 1;
+        const HORIZONTAL_BLANK: u16 = 1 << 2;
+        const SPRITES: u16 = 3 << 5;
+        const INTERRUPT: u16 = 1 << 7;
+        const FIFO: u16 = 3 << 8;
+        let timing = self.timing();
+        let mut until = self.line_start + LINE;
+        let mut change = |bits: u16, time: u64| {
+            if tested & bits != 0 {
+                until = until.min(time);
+            }
+        };
+        // A read clears those of the sprites.
+        change(SPRITES, self.now);
+        for dot in [timing.blank.0, timing.blank.1] {
+            let time = self.line_start + timing.dot_time(dot);
+            change(HORIZONTAL_BLANK, if time > self.now { time } else { u64::MAX });
+        }
+        if self.line == self.height() && !self.vint_done {
+            change(INTERRUPT, self.interrupt_time());
+        }
+        if self.waiting != 0 || self.dma == Dma::Bus {
+            change(FIFO, self.now);
+        }
+        match self.dma {
+            Dma::None | Dma::FillWait => {}
+            Dma::Bus => change(BUSY, self.now),
+            // Each unit that is left takes a free slot at least.
+            Dma::FillStart | Dma::Fill | Dma::Copy(_) => {
+                if let Some(slot) = timing.free_slot(self.blank(), self.slot, self.dma_left()) {
+                    change(BUSY, self.line_start + timing.slot_time(slot));
+                }
+            }
+        }
+        until
     }
 
     /// Reads the V counter and, below it, the H counter.
@@ -1146,6 +1190,43 @@ mod tests {
                 if vdp.dma == Dma::None {
                     break;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_status_holds_as_long_as_the_chip_says() {
+        for round in 0..400_u64 {
+            let length = [1, 7, 30, 300][round as usize % 4];
+            // The display on or off, 40 cells or 32, and lines around the ends of the picture.
+            let (mode, cells) = ([0x74, 0x34][round as usize / 4 % 2], 0x80 | (round as u8 / 8 % 2));
+            let mut vdp = chip(&[(1, mode), (12, cells), (15, 1), (23, 0x80)]);
+            [vdp.regs[19], vdp.regs[20]] = u16::to_le_bytes(length);
+            run_to(&mut vdp, [100, 223, 224, 261][round as usize / 16 % 4]);
+            let mut now = vdp.now + round * 7919 % LINE;
+            vdp.write_control(now, 0x4000, &Nothing);
+            vdp.write_control(now, 0x0080, &Nothing);
+            vdp.write_data(now, 0x1200, &Nothing);
+            for _ in 0..8 {
+                let before = vdp.status();
+                for bit in 0..10 {
+                    let holds = vdp.status_holds(1 << bit);
+                    assert!(holds <= vdp.line_start + LINE);
+                    let mut later = vdp.clone();
+                    let mut at = |time: u64| {
+                        later.run(time, &Nothing);
+                        later.status() >> bit & 1
+                    };
+                    for time in (vdp.now..holds).step_by(41).chain(holds.checked_sub(1)).filter(|&t| t >= vdp.now) {
+                        assert_eq!(at(time), before >> bit & 1, "round {round}, bit {bit}, {}", vdp.line);
+                    }
+                    // It is not shorter than it has to be for what games wait for.
+                    if [1, 2, 7].contains(&bit) && vdp.waiting == 0 && holds < vdp.line_start + LINE {
+                        assert_ne!(at(holds), before >> bit & 1, "round {round}, bit {bit}, {}", vdp.line);
+                    }
+                }
+                now += 1000;
+                vdp.run(now, &Nothing);
             }
         }
     }

@@ -474,8 +474,15 @@ fn waiting(wait: &[u16], sub: &[u8]) -> MegaDrive {
 const WAIT: [u16; 3] = [0x4A38, 0x9000, 0x67FA];
 
 /// Runs `console` with the interpreter and with the JIT in all ways, for `frames`, and gives d7 and
-/// what the JIT did as games run it.
+/// what the JIT did as games run it, which skips iterations of polling loops.
 fn runs_alike(console: impl Fn() -> MegaDrive, frames: usize) -> (u32, okmd_jit::JitStats) {
+    let (waited, stats) = runs_alike_unskipped(console, frames);
+    assert!(stats.skipped > 0, "{stats:?}");
+    (waited, stats)
+}
+
+/// The same for loops of which it need not skip any.
+fn runs_alike_unskipped(console: impl Fn() -> MegaDrive, frames: usize) -> (u32, okmd_jit::JitStats) {
     let (mut reference, mut tested) = (console(), console());
     let mut jit = Jit::new(UNLINKED).unwrap();
     for frame in 0..frames {
@@ -483,7 +490,6 @@ fn runs_alike(console: impl Fn() -> MegaDrive, frames: usize) -> (u32, okmd_jit:
             panic!("frame {frame}: {e}");
         }
     }
-    assert!(jit.stats().skipped > 0, "{:?}", jit.stats());
     let mut stats = None;
     for config in [LINKED, JitConfig::default()] {
         let (mut a, mut b) = (console(), console());
@@ -516,6 +522,129 @@ fn polling_loops_are_skipped_up_to_the_interrupt() {
             assert!(stats.dispatches + stats.interpreted < stats.skipped / 20, "{stats:?}");
         }
     }
+}
+
+/// A console whose program waits for the VDP again and again with `wait`, which reads its status:
+/// `before` runs each time before it. The display is on, with 8 sprites that lie on each other; the
+/// vertical interrupt's routine only reads the status, too, which clears its flags.
+///
+/// The program: lea ($C00004).l,a5; lea ($C00000).l,a6; the registers' values; the sprites;
+/// move.w #$2000,sr; then forever `before`; `wait`; addq.w #1,d7; the sum of what is in d0.
+fn waiting_for_vdp(before: &[u16], wait: &[u16], sub: &[u8]) -> MegaDrive {
+    let mut words = vec![0x4BF9, 0x00C0, 0x0004, 0x4DF9, 0x00C0, 0x0000];
+    // Display, interrupt and DMA on, sprites at $1000, 40 cells, steps of 1; the sprites' table is
+    // written in steps of 2.
+    for register in [0x8004, 0x8174, 0x8508, 0x8C81, 0x8F02] {
+        words.extend([0x3ABC, register]);
+    }
+    words.extend([0x2ABC, 0x5000, 0x0000]);
+    for sprite in 0..8 {
+        for word in [128 + 100, 0x0500 | ((sprite + 1) % 8), 0x0001, 128 + 50] {
+            words.extend([0x3CBC, word]);
+        }
+    }
+    words.extend([0x3ABC, 0x8F01, 0x46FC, 0x2000]);
+    let again = words.len();
+    words.extend(before);
+    words.extend(wait);
+    words.extend([0x5247, 0xDC40]);
+    let back = 2 * (again as i16 - words.len() as i16 - 1);
+    words.extend([0x6000, back as u16]);
+    let mut console = program(&words);
+    let rom = console.bus.arena.region_mut(Memory::Rom);
+    put(rom, 0x78, &[0, RESTART as u16]);
+    // move.w (a5),d5; rte
+    put(rom, RESTART, &[0x3A15, 0x4E73]);
+    // The sprites' tiles are solid.
+    console.bus.vdp.vram[32..160].fill(0x11);
+    console.bus.sub.ram[..sub.len()].copy_from_slice(sub);
+    console.bus.sub.reset = sub.is_empty();
+    console
+}
+
+/// A fill of VRAM: `length` bytes at $8000.
+fn fill(length: u16) -> Vec<u16> {
+    let [high, low] = length.to_be_bytes().map(u16::from);
+    // move.l #...,(a5) twice; move.w #$9780,(a5); move.l #$40000082,(a5); move.w #$1200,(a6)
+    let registers = [0x2ABC, 0x9300 | low, 0x9400 | high, 0x3ABC, 0x9780];
+    [&registers[..], &[0x2ABC, 0x4000, 0x0082, 0x3CBC, 0x1200]].concat()
+}
+
+/// Loops that wait for the status, with how many instructions of them are skipped in a frame at
+/// least.
+type Waits<'a> = &'a [(&'a str, &'a [u16], u64)];
+
+const WAITS_FOR_DMA: Waits<'_> = &[
+    ("move.w (a5),d0; btst #1,d0; bne.s", &[0x3015, 0x0800, 0x0001, 0x66F8], 8000),
+    ("move.w ($C00004).l,d0; andi.w #2,d0; bne.s", &[0x3039, 0x00C0, 0x0004, 0x0240, 0x0002, 0x66F4], 6000),
+    ("btst #1,(1,a5); bne.s", &[0x082D, 0x0001, 0x0001, 0x66F8], 5000),
+    // move.w (a5),d0; btst #3,d0; beq.s over; nop; over: andi.w #2,d0; bne.s to the first
+    ("a branch inside", &[0x3015, 0x0800, 0x0003, 0x6702, 0x4E71, 0x0240, 0x0002, 0x66F0], 1000),
+];
+
+const WAITS_FOR_THE_PICTURE: Waits<'_> = &[
+    // The vertical blanking comes, or goes.
+    ("move.w (a5),d0; andi.w #8,d0; beq.s", &[0x3015, 0x0240, 0x0008, 0x67F8], 8000),
+    ("move.b (1,a5),d0; btst #3,d0; bne.s", &[0x102D, 0x0001, 0x0800, 0x0003, 0x66F6], 1000),
+    // move.w (a5),d0; btst #2,d0; beq.s; move.w (a5),d0; btst #2,d0; bne.s
+    ("for the horizontal one", &[0x3015, 0x0800, 0x0002, 0x67F8, 0x3015, 0x0800, 0x0002, 0x66F8], 3000),
+];
+
+#[test]
+fn loops_that_poll_the_status_of_the_vdp_are_skipped() {
+    if !Jit::supported() {
+        return;
+    }
+    // Fills that end anywhere in a line, on lines with the picture and without, of which the short
+    // ones leave little to skip.
+    let programs =
+        [(fill(3001), WAITS_FOR_DMA, true), (fill(37), WAITS_FOR_DMA, false), (vec![], WAITS_FOR_THE_PICTURE, true)];
+    // The Z80 off, and reading ROM: ld a,($8000); jr to it.
+    for sub in [&[][..], &[0x3A, 0x00, 0x80, 0x18, 0xFB]] {
+        for (before, waits, long) in &programs {
+            for &(what, wait, least) in *waits {
+                let (waited, stats) = runs_alike_unskipped(|| waiting_for_vdp(before, wait, sub), 6);
+                assert!(waited > 3, "{what}: {waited} waits");
+                // The Z80 at the bus leaves less than two iterations between events at times.
+                if *long && sub.is_empty() {
+                    assert!(stats.skipped > 6 * least, "{what}: {stats:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_watch_on_the_status_sees_each_read_of_a_polling_loop() {
+    if !Jit::supported() {
+        return;
+    }
+    let console = || {
+        let mut watch = okmd_core::watch::BusWatch::default();
+        watch.add(0xC0_0004, 0xC0_0005, true, false);
+        let mut console = waiting_for_vdp(&fill(3001), WAITS_FOR_DMA[0].1, &[]);
+        console.bus.set_watch(Some(watch)).unwrap();
+        console
+    };
+    let (mut a, mut b) = (console(), console());
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for _ in 0..2 {
+        a.run_frame();
+        jit.run_frame(&mut b);
+    }
+    let hits = a.bus.take_watch_hits();
+    assert!(hits.len() > 2 * 3000, "{} reads", hits.len());
+    assert_eq!(hits, b.bus.take_watch_hits());
+}
+
+#[test]
+fn a_loop_that_polls_the_flags_of_the_sprites_sees_them() {
+    if !Jit::supported() {
+        return;
+    }
+    // move.w (a5),d0; btst #5,d0; beq.s to it
+    let (waited, _) = runs_alike_unskipped(|| waiting_for_vdp(&[], &[0x3015, 0x0800, 0x0005, 0x67F8], &[]), 4);
+    assert!(waited > 3 * 16, "{waited}: one on each line of the sprites");
 }
 
 #[test]

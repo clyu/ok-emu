@@ -14,7 +14,7 @@ use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
 use crate::ctx::{ExitReason, JitCtx, Targets};
-use crate::frontend::{MAX_POLL_INSNS, PollLoop, branches_back, code_word, decode_block, page, poll_loop};
+use crate::frontend::{MAX_POLL_INSNS, PollLoop, code_word, decode_block, page, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Inner, emit_block, emit_entry, emit_globals};
 use seen::Seen;
@@ -80,7 +80,7 @@ struct Compiled {
 #[derive(Debug)]
 enum Kind {
     Compiled(Compiled),
-    /// A polling loop, which [`X64Jit::poll`] runs.
+    /// A polling loop, which [`X64Jit::poll`] or [`X64Jit::poll_device`] runs.
     Poll(PollLoop),
     /// The interpreter runs the instruction there.
     Interpret,
@@ -126,8 +126,8 @@ const NOTHING: Recent = Recent { pc: 1, short: 0, rest: 0, entry: 0 };
 const SHORT: u32 = 48;
 const SHORT_RUNS: u16 = 32;
 const REST: u16 = 64;
-/// How far from where it began, either way, the interpreter then goes on, up to the next event: a
-/// loop that waits is within, and what follows it may be worth entering.
+/// How far from where it began, either way, the interpreter then goes on, up to the next event or
+/// polling loop: a loop that waits is within, and what follows it may be worth entering.
 const NEAR: u32 = 64;
 
 fn recent_slot(pc: u32) -> usize {
@@ -418,9 +418,7 @@ impl X64Jit {
         };
         // Looked for before an entry: a loop may start inside a block, whose branch back to it then
         // leads here.
-        if branches_back(arena, pc)
-            && let Some(l) = poll_loop(&decode_block(arena, pc))
-        {
+        if let Some(l) = poll_loop(arena, pc) {
             let pages = pages(l.end.wrapping_sub(pc) + 4);
             return Entry { kind: Kind::Poll(l), pages };
         }
@@ -547,7 +545,12 @@ impl X64Jit {
                     }
                     Dispatch::Poll => {
                         if let Some(Entry { kind: Kind::Poll(l), .. }) = self.blocks.get(&pc) {
-                            Self::poll(console, l, &mut self.stats, &mut after)?;
+                            let (arena, a) = (&console.bus.arena, &console.cpu.regs.a);
+                            if l.reads.iter().all(|r| r.value(arena, a).is_some()) {
+                                Self::poll(console, l, &mut self.stats, &mut after)?;
+                            } else {
+                                Self::poll_device(console, l, &mut self.stats, &mut after)?;
+                            }
                         }
                         jumped = false;
                         continue;
@@ -582,10 +585,10 @@ impl X64Jit {
         Ok(())
     }
 
-    /// Runs an iteration of the polling loop `l`, which starts at the next instruction, in the
-    /// interpreter. If it left the registers as they were, goes past those that do the same, event by
-    /// event, to the one that brings an interrupt, a change of what the loop reads or the end of the
-    /// frame, and runs what comes then.
+    /// Runs an iteration of the polling loop `l`, which starts at the next instruction and reads
+    /// memory, in the interpreter. If it left the registers as they were, goes past those that do the
+    /// same, event by event, to the one that brings an interrupt, a change of what the loop reads or
+    /// the end of the frame, and runs what comes then.
     fn poll<E>(
         console: &mut MegaDrive,
         l: &PollLoop,
@@ -615,7 +618,7 @@ impl X64Jit {
         }
         let steps = &steps[..count];
         let (regs, bus) = (&mut console.cpu.regs, &mut console.bus);
-        if *regs != steps[0].0 || l.reads.iter().any(|r| r.value(&bus.arena, &regs.a).is_none()) {
+        if *regs != steps[0].0 {
             return Ok(());
         }
         let mut polled = [None; MAX_POLL_INSNS];
@@ -650,7 +653,54 @@ impl X64Jit {
         after(console, Some((head, ExitReason::Skipped)))
     }
 
-    /// Runs the interpreter up to the next event, or until it is more than `near` bytes away.
+    /// Runs the polling loop `l`, which starts at the next instruction and reads something else than
+    /// memory, in the interpreter, until something else runs or the frame is done. If it waits for
+    /// the VDP's status, goes past the iterations that find it as the last one did.
+    fn poll_device<E>(
+        console: &mut MegaDrive,
+        l: &PollLoop,
+        stats: &mut JitStats,
+        after: &mut impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (head, frame) = (console.cpu.regs.pc, console.bus.vdp.frames);
+        let device = l.device.as_ref();
+        let status = device.and_then(|d| Some((d, l.reads[0].status_bits(d.tested, &console.cpu.regs.a)?)));
+        // The instructions of the iteration so far, the next event after its read, and whether
+        // iterations were skipped before it.
+        let (mut count, mut event, mut skipped) = (0, 0, false);
+        loop {
+            console.step();
+            stats.interpreted += 1;
+            after(console, skipped.then_some((head, ExitReason::Skipped)))?;
+            skipped = false;
+            count += 1;
+            if count == 1 {
+                event = console.bus.deadline;
+            }
+            let pc = console.cpu.regs.pc;
+            if pc.wrapping_sub(head) >= l.end.wrapping_sub(head) || console.bus.vdp.frames != frame {
+                return Ok(());
+            }
+            if pc != head {
+                continue;
+            }
+            // The iterations skipped take the way of this one, through all of the loop. What they read
+            // is seen no more once the next one has read. An event since this one did may have
+            // changed the status, unseen by it.
+            if let Some((device, tested)) = status
+                && count == device.insns
+                && console.bus.clock < event
+            {
+                let times = console.bus.skip_status_reads(tested, device.cycles, device.read);
+                stats.skipped += u64::from(times) * count as u64;
+                skipped = times != 0;
+            }
+            count = 0;
+        }
+    }
+
+    /// Runs the interpreter up to the next event or polling loop, or until it is more than `near`
+    /// bytes away.
     fn up_to_event<E>(
         &mut self,
         console: &mut MegaDrive,
@@ -663,9 +713,15 @@ impl X64Jit {
             && console.cpu.regs.pc.wrapping_sub(first) <= near.saturating_mul(2)
             && console.prepare()
         {
+            let from = console.cpu.regs.pc;
             console.cpu.step(&mut console.bus);
             self.stats.interpreted += 1;
             after(console, None)?;
+            // A loop goes back to its start: looking at each instruction took 1% of a game's time.
+            let to = console.cpu.regs.pc;
+            if to <= from && matches!(self.recent[recent_slot(to)], Recent { pc, entry: POLL, .. } if pc == to) {
+                break;
+            }
         }
         Ok(())
     }

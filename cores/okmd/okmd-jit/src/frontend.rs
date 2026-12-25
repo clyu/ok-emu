@@ -7,6 +7,7 @@
 //! is run by the interpreter, before any of it was done.
 
 use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
+use okmd_core::bus::is_vdp_status;
 use okmd_core::m68k::alu::holds;
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary, decode};
 use okmd_core::m68k::{self, Bus, Cpu};
@@ -205,6 +206,8 @@ struct Probe<'a> {
     pc: u32,
     words: &'a [u16],
     cycles: u32,
+    /// The cycles up to the end of the last read that is not one of its words.
+    read: u32,
 }
 
 impl Bus for Probe<'_> {
@@ -214,11 +217,13 @@ impl Bus for Probe<'_> {
 
     fn read16(&mut self, _: u32) -> u16 {
         self.cycles += 4;
+        self.read = self.cycles;
         0
     }
 
     fn read8(&mut self, _: u32) -> u8 {
         self.cycles += 4;
+        self.read = self.cycles;
         0
     }
 
@@ -247,17 +252,29 @@ impl Bus for Probe<'_> {
     }
 }
 
-/// The cycles of an instruction in the interpreter with the condition codes `ccr`, all registers
-/// 0 but for `count` in the data registers.
-fn cycles(pc: u32, words: &[u16], ccr: u8, count: u32) -> u32 {
+/// Runs an instruction in the interpreter with the condition codes `ccr`, all registers 0 but for
+/// `count` in the data registers.
+fn probe(pc: u32, words: &[u16], ccr: u8, count: u32) -> Probe<'_> {
     // An even address that branches do not wrap from.
     let pc = pc & 0xFF_FFFE | 0x100_0000;
     let mut cpu = Cpu { regs: m68k::Regs { d: [count; 8], pc, ccr, system: 0x27, ..m68k::Regs::default() } };
     cpu.regs.ir = words[0];
     cpu.regs.irc = words.get(1).copied().unwrap_or(0);
-    let mut bus = Probe { pc, words, cycles: 0 };
+    let mut bus = Probe { pc, words, cycles: 0, read: 0 };
     cpu.step(&mut bus);
-    bus.cycles
+    bus
+}
+
+/// The words of an instruction to [`probe`] it with: with even addresses, and a factor that takes
+/// no more than any.
+fn probed(op: Op, words: &[u16; WORDS]) -> [u16; WORDS] {
+    let mut probed = *words;
+    match op {
+        Op::Mul { src: Ea::Imm, .. } => probed[1] = 0,
+        Op::MovemStore { .. } | Op::MovemLoad { .. } => probed[2] &= !1,
+        _ => probed[1..].iter_mut().for_each(|w| *w &= !1),
+    }
+    probed
 }
 
 /// The condition codes that a condition holds with, or does not.
@@ -364,7 +381,13 @@ fn reaches(arena: &Arena, insn: &Insn) -> bool {
     true
 }
 
+/// The instruction at `pc`, if the JIT compiles it and can do so there.
 fn decode_insn(arena: &Arena, pc: u32) -> Option<Insn> {
+    read_insn(arena, pc).filter(|insn| reaches(arena, insn))
+}
+
+/// The same whatever it reaches.
+fn read_insn(arena: &Arena, pc: u32) -> Option<Insn> {
     let read = |a: u32| code_word(arena, a);
     let opcode = read(pc)?;
     let op = decode(opcode);
@@ -383,31 +406,25 @@ fn decode_insn(arena: &Arena, pc: u32) -> Option<Insn> {
             words[i as usize] = word;
         }
     }
-    // For the cycles, with even addresses, and a factor that takes no more than any.
-    let mut probed = words;
-    match op {
-        Op::Mul { src: Ea::Imm, .. } => probed[1] = 0,
-        Op::MovemStore { .. } | Op::MovemLoad { .. } => probed[2] &= !1,
-        _ => probed[1..].iter_mut().for_each(|w| *w &= !1),
-    }
-    let used = &probed[..count as usize];
-    let (mut not, mut taken) = (cycles(pc, used, 0, 0), 0);
+    let probed = probed(op, &words);
+    let cycles = |ccr: u8, count_in_d: u32| probe(pc, &probed[..count as usize], ccr, count_in_d).cycles;
+    let (mut not, mut taken) = (cycles(0, 0), 0);
     let mut more = 0;
     match op {
         Op::Bcc { cond } => {
-            taken = cycles(pc, used, ccr_for(cond, true)?, 0);
+            taken = cycles(ccr_for(cond, true)?, 0);
             if let Some(ccr) = ccr_for(cond, false) {
-                not = cycles(pc, used, ccr, 0);
+                not = cycles(ccr, 0);
             }
         }
         Op::Dbcc { cond, .. } => {
             // With the condition not met: the count is over, or not.
             if let Some(ccr) = ccr_for(cond, false) {
-                (not, taken) = (cycles(pc, used, ccr, 0), cycles(pc, used, ccr, 1));
+                (not, taken) = (cycles(ccr, 0), cycles(ccr, 1));
             }
         }
         Op::Scc { cond, ea: Ea::D(_) } => {
-            not = ccr_for(cond, false).map_or(6, |ccr| cycles(pc, used, ccr, 0));
+            not = ccr_for(cond, false).map_or(6, |ccr| cycles(ccr, 0));
             more = if cond == Cond::T { 0 } else { 2 };
         }
         Op::Mul { .. } => more = 32,
@@ -415,8 +432,7 @@ fn decode_insn(arena: &Arena, pc: u32) -> Option<Insn> {
         Op::Bit { op, dn: Some(_), ea: Ea::D(_) } if op != BitOp::Tst => more = 2,
         _ => {}
     }
-    let insn = Insn { pc, op, words, count, cycles: not, taken, more, flags_seen: true, x_seen: true };
-    reaches(arena, &insn).then_some(insn)
+    Some(Insn { pc, op, words, count, cycles: not, taken, more, flags_seen: true, x_seen: true })
 }
 
 /// The block at `pc`.
@@ -445,12 +461,16 @@ pub fn decode_block(arena: &Arena, pc: u32) -> Block {
 /// Instructions in a polling loop, at most.
 pub const MAX_POLL_INSNS: usize = 8;
 
-/// A loop that waits for something in memory to change, or for an interrupt ([`poll_loop`]).
+/// A loop that waits for something in memory or of a device to change, or for an interrupt
+/// ([`poll_loop`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PollLoop {
     /// The address after its last instruction.
     pub end: u32,
     pub reads: Vec<PolledRead>,
+    /// What it does with what a device gives, if its first instruction is the only one to read, a
+    /// byte or a word.
+    pub device: Option<PolledDevice>,
 }
 
 /// A read of a polling loop: `bytes` of them at `offset`, from an address register if `base` names
@@ -462,18 +482,48 @@ pub struct PolledRead {
     bytes: u32,
 }
 
+/// Iterations of a polling loop whose first instruction reads a device. All that they leave in the
+/// registers is made of constants and of what that read gave last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolledDevice {
+    /// The bits of it that decide where the loop's branches go.
+    pub tested: u16,
+    /// The instructions of an iteration that goes through all of them,
+    pub insns: usize,
+    /// its cycles,
+    pub cycles: u32,
+    /// and those up to the end of the read.
+    pub read: u32,
+}
+
 impl PolledRead {
+    /// Where it reads with the address registers `a`.
+    fn address(&self, a: &[u32; 8]) -> u32 {
+        self.base.map_or(0, |r| a[usize::from(r)]).wrapping_add(self.offset)
+    }
+
     /// What it reads with the address registers `a`, if it is all in memory that can be read with
     /// a plain load.
     pub fn value(&self, arena: &Arena, a: &[u32; 8]) -> Option<u32> {
-        let addr = self.base.map_or(0, |r| a[usize::from(r)]).wrapping_add(self.offset);
+        let addr = self.address(a);
         (0..self.bytes).try_fold(0, |v, i| Some(v << 8 | u32::from(arena.read(addr.wrapping_add(i) & 0xFF_FFFF)?)))
+    }
+
+    /// Which bits of the VDP's status are the bits `tested` of what it reads, if it reads that.
+    pub fn status_bits(&self, tested: u16, a: &[u32; 8]) -> Option<u16> {
+        let addr = self.address(a);
+        match (self.bytes, addr & 1) {
+            _ if !is_vdp_status(addr) => None,
+            (1, 0) => Some(tested << 8),
+            (1, _) | (2, 0) => Some(tested),
+            _ => None,
+        }
     }
 }
 
 /// Whether a word within a polling loop's length from `pc` on may be a branch back to it: without
 /// one there is no loop to decode.
-pub fn branches_back(arena: &Arena, pc: u32) -> bool {
+fn branches_back(arena: &Arena, pc: u32) -> bool {
     (0..(MAX_POLL_INSNS * WORDS) as u32).any(|i| {
         let at = pc.wrapping_add(2 * i);
         code_word(arena, at).is_some_and(|word| {
@@ -487,24 +537,29 @@ pub fn branches_back(arena: &Arena, pc: u32) -> bool {
     })
 }
 
-/// The polling loop in ROM that `block` starts with, if it does: instructions that only read
-/// memory at the same addresses each time, test and compare it or load it into data registers,
-/// and a branch back to the first. Games wait so for the vertical interrupt's routine to change a
-/// byte of RAM, for most of a frame.
+/// The polling loop in ROM at `pc`, if there is one: instructions that only read at the same
+/// addresses each time, test and compare it or load it into data registers, and a branch back to
+/// the first. Games wait so for the vertical interrupt's routine to change a byte of RAM, for most
+/// of a frame, or for the VDP to be done with DMA.
 ///
-/// What such an iteration leaves in the registers is made of what it read and of constants: soon
-/// it leaves them as they were, and those after it do the same in the same time, until an
-/// interrupt comes or the Z80 writes to what they read, both of which only
-/// [`okmd_core::bus::Bus::events`] brings. The dispatcher skips them up to there.
-pub fn poll_loop(block: &Block) -> Option<PollLoop> {
-    if block.in_ram {
+/// What such an iteration leaves in the registers is made of what it read and of constants. If
+/// that is memory, it soon leaves them as they were, and those after it do the same in the same
+/// time, until an interrupt comes or the Z80 writes to what they read, both of which only
+/// [`okmd_core::bus::Bus::events`] brings: the dispatcher skips them up to there. If it is the
+/// VDP's status, it skips those that find it alike in the bits that matter ([`PolledDevice`]).
+pub fn poll_loop(arena: &Arena, pc: u32) -> Option<PollLoop> {
+    if pc & 0xFF_FFFF >= RAM_START || !branches_back(arena, pc) {
         return None;
     }
-    let back = |i: &Insn| matches!(i.op, Op::Bcc { .. }) && i.target() == block.pc;
-    let last = block.insns.iter().take(MAX_POLL_INSNS).position(back)?;
+    let mut insns: Vec<Insn> = Vec::new();
     let mut reads = Vec::new();
-    for insn in &block.insns[..last] {
+    loop {
+        // What it reads need not be memory.
+        let insn = read_insn(arena, insns.last().map_or(pc, Insn::next_pc))?;
+        insns.push(insn);
         match insn.op {
+            Op::Bcc { .. } if insn.target() == pc => break,
+            _ if insns.len() == MAX_POLL_INSNS || leaves(insn.op) => return None,
             Op::Bcc { .. } | Op::Moveq { .. } | Op::Nop => continue,
             Op::AluImm { op: Alu::And | Alu::Or, dst: Ea::D(_), .. } => continue,
             Op::Move { src, dst: Ea::D(_), .. } if src.memory() || src == Ea::Imm => {}
@@ -528,7 +583,72 @@ pub fn poll_loop(block: &Block) -> Option<PollLoop> {
         };
         reads.push(PolledRead { base, offset, bytes: sz.bytes() });
     }
-    Some(PollLoop { end: block.insns[last].next_pc(), reads })
+    let last = insns[insns.len() - 1];
+    Some(PollLoop { end: last.next_pc(), device: if reads.len() == 1 { polled_device(&insns) } else { None }, reads })
+}
+
+/// How the polling loop `insns`, which reads once, treats what it reads, if its first instruction
+/// does and it is no long word.
+fn polled_device(insns: &[Insn]) -> Option<PolledDevice> {
+    let (first, rest) = insns.split_first()?;
+    accesses(first.op)[0].filter(|(ea, ..)| ea.memory())?;
+    let all = u16::try_from(size(first.op).mask()).ok()?;
+    // The register that it is loaded into, and the bits that are still there.
+    let (loaded, mut held) = match first.op {
+        Op::Move { dst: Ea::D(r), .. } => (Some(r), all),
+        _ => (None, 0),
+    };
+    // Those that Z and the other flags are made of. The number of a bit in a register is not looked
+    // at. A test of a bit leaves the other flags as the last iteration did.
+    let mut zero = match first.op {
+        Op::Bit { dn: None, .. } => 1 << (first.words[1] & 7),
+        _ => all,
+    };
+    let mut others = all;
+    let mut tested = 0;
+    for insn in rest {
+        let in_loaded = |ea: Ea| loaded.is_some_and(|r| ea == Ea::D(r));
+        let immediate = |sz: Size| match sz {
+            Size::L => insn.words[2],
+            _ => insn.words[1],
+        };
+        match insn.op {
+            Op::Nop => continue,
+            Op::Bcc { cond: Cond::T } => continue,
+            Op::Bcc { cond } => {
+                tested |= if matches!(cond, Cond::Eq | Cond::Ne) { zero } else { zero | others };
+                continue;
+            }
+            Op::Bit { dn, ea, .. } => {
+                zero = match dn {
+                    _ if !in_loaded(ea) => 0,
+                    None => held & 1_u32.wrapping_shl(insn.words[1].into()) as u16,
+                    Some(_) => held,
+                };
+                continue;
+            }
+            Op::Moveq { dn } if loaded == Some(dn) => held = 0,
+            Op::Move { sz, dst, .. } if in_loaded(dst) => held &= !(sz.mask() as u16),
+            Op::AluImm { op: Alu::And, sz, dst } if in_loaded(dst) => held &= immediate(sz) | !(sz.mask() as u16),
+            Op::AluImm { op: Alu::Or, sz, dst } if in_loaded(dst) => held &= !(immediate(sz) & sz.mask() as u16),
+            _ => {}
+        }
+        // The flags are those of a number of `sz`, or of a comparison, which may be with the register.
+        (zero, others) = match insn.op {
+            Op::Unary { sz, ea: dst, .. } | Op::AluImm { sz, dst, .. } if in_loaded(dst) => {
+                (held & sz.mask() as u16, held & sz.mask() as u16)
+            }
+            Op::AluReg { .. } | Op::AluAddr { .. } => (held, held),
+            _ => (0, 0),
+        };
+    }
+    let back = insns.last()?;
+    Some(PolledDevice {
+        tested,
+        insns: insns.len(),
+        cycles: insns.iter().map(|i| i.cycles).sum::<u32>() - back.cycles + back.taken,
+        read: probe(first.pc, &probed(first.op, &first.words)[..first.count as usize], 0, 0).read,
+    })
 }
 
 /// Finds out which flags something sees.
@@ -583,23 +703,19 @@ mod tests {
 
     #[test]
     fn polling_loops_only_read_and_branch_back() {
-        let polls = |words: &[u16]| {
-            let l = poll_loop(&block(words));
-            assert!(l.is_none() || branches_back(&arena(words), 0), "{words:X?}");
-            l
-        };
+        let polls = |words: &[u16]| poll_loop(&arena(words), 0).map(|l| (l.end, l.reads));
         let at = |base, offset, bytes| PolledRead { base, offset, bytes };
         // tst.b ($F62A).w; bne.s to it; nop; illegal
         let l = polls(&[0x4A38, 0xF62A, 0x66FA, 0x4E71, 0x4AFC]).unwrap();
-        assert_eq!(l, PollLoop { end: 6, reads: vec![at(None, 0xFFFF_F62A, 1)] });
+        assert_eq!(l, (6, vec![at(None, 0xFFFF_F62A, 1)]));
         // move.w (4,a5),d0; andi.w #3,d0; beq.s out; cmp.l (a0),d1; bne.s to the first
         let l = polls(&[0x302D, 4, 0x0240, 3, 0x6704, 0xB290, 0x66F2, 0x4AFC]).unwrap();
-        assert_eq!(l, PollLoop { end: 14, reads: vec![at(Some(5), 4, 2), at(Some(0), 0, 4)] });
+        assert_eq!(l, (14, vec![at(Some(5), 4, 2), at(Some(0), 0, 4)]));
         // btst #3,($FF1000).l; beq.s to it
         let l = polls(&[0x0839, 3, 0x00FF, 0x1000, 0x67F6]).unwrap();
-        assert_eq!(l.reads, [at(None, 0xFF_1000, 1)]);
+        assert_eq!(l.1, [at(None, 0xFF_1000, 1)]);
         // bra.s to itself
-        assert_eq!(polls(&[0x60FE]).unwrap().reads, []);
+        assert_eq!(polls(&[0x60FE]).unwrap().1, []);
         for (what, words) in [
             ("counts: addq.w #1,d0; tst.b ($F62A).w; bne.s", &[0x5240, 0x4A38, 0xF62A, 0x66F8][..]),
             ("writes: clr.b ($F62A).w; bra.s", &[0x4238, 0xF62A, 0x60FA]),
@@ -607,6 +723,44 @@ mod tests {
             ("goes elsewhere: tst.b ($F62A).w; bne.s to its second word", &[0x4A38, 0xF62A, 0x66FC]),
         ] {
             assert_eq!(polls(words), None, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_bits_that_a_loop_waits_for_are_known() {
+        let device = |words: &[u16]| poll_loop(&arena(words), 0).and_then(|l| l.device);
+        // move.w (a5),d1; btst #1,d1; bne.s to it: 28 cycles, 4 of them up to the end of the read.
+        let wait = device(&[0x3215, 0x0801, 1, 0x66F8]).unwrap();
+        assert_eq!(wait, PolledDevice { tested: 1 << 1, insns: 3, cycles: 28, read: 4 });
+        // move.w ($C00004).l,d1; andi.w #$108,d1; beq.s to it
+        let wait = device(&[0x3239, 0x00C0, 4, 0x0241, 0x0108, 0x67F4]).unwrap();
+        assert_eq!(wait, PolledDevice { tested: 0x108, insns: 3, cycles: 34, read: 12 });
+        // The status is read at $C00004-$C00007, and nothing of it elsewhere.
+        let bits = |words: &[u16], a5: u32| {
+            let l = poll_loop(&arena(words), 0).unwrap();
+            l.reads[0].status_bits(l.device.unwrap().tested, &[0, 0, 0, 0, 0, a5, 0, 0])
+        };
+        // btst #3,(a5); bne.s to it
+        let byte = &[0x0815, 3, 0x66FA];
+        assert_eq!(
+            [0xC0_0003, 0xC0_0004, 0xC0_0005, 0xC0_0008].map(|a| bits(byte, a)),
+            [None, Some(8 << 8), Some(8), None]
+        );
+        for (what, words, tested) in [
+            ("tst.b (a5); bmi.s: all, as of any number", &[0x4A15, 0x6BFC][..], Some(0xFF)),
+            ("move.b (a5),d0; tst.w d0; bne.s", &[0x1015, 0x4A40, 0x66FA], Some(0xFF)),
+            ("btst #3,(a5); bmi.s: N is of before", &[0x0815, 3, 0x6BFA], Some(0xFF)),
+            ("move.w (a5),d0; cmp.w d0,d1; bne.s", &[0x3015, 0xB240, 0x66FA], Some(0xFFFF)),
+            ("move.w (a5),d0; ori.w #$FFFE,d0; addq", &[0x3015, 0x0040, 0xFFFE, 0x5240, 0x66F6], None),
+            ("move.w (a5),d0; ori.w #$FFFE,d0; bne.s", &[0x3015, 0x0040, 0xFFFE, 0x66F8], Some(1)),
+            ("move.w (a5),d0; moveq #1,d0; bne.s", &[0x3015, 0x7001, 0x66FA], Some(0)),
+            ("move.w (a5),d0; btst d1,d0; beq.s", &[0x3015, 0x0300, 0x67FA], Some(0xFFFF)),
+            ("move.w (a5),d0; btst #17,d0; beq.s", &[0x3015, 0x0800, 17, 0x67F8], Some(0)),
+            ("move.l (a5),d0; beq.s: two reads", &[0x2015, 0x67FC], None),
+            ("nop; tst.b (a5); beq.s", &[0x4E71, 0x4A15, 0x67FA], None),
+            ("tst.b (a5); beq.s out; tst.b (a4); beq.s", &[0x4A15, 0x6704, 0x4A14, 0x67F8], None),
+        ] {
+            assert_eq!(device(words).map(|d| d.tested), tested, "{what}");
         }
     }
 

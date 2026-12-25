@@ -56,6 +56,8 @@ pub struct Timing {
     sprite_tiles: [u8; 211],
     /// For each slot, whether it is free while the picture is drawn, and while it is not.
     free: [[bool; 210]; 2],
+    /// How many free ones lie before each slot, likewise.
+    frees: [[u8; 211]; 2],
     /// Whether DMA cannot fetch a word from the processor's memory in it.
     stalls: [bool; 210],
     /// Master clocks from the start of the line to each slot.
@@ -85,6 +87,7 @@ impl Timing {
             sprite_slot: (scroll_slot + 18) as u16,
             sprite_tiles: [0; 211],
             free: [[false; 210]; 2],
+            frees: [[0; 211]; 2],
             stalls: [false; 210],
             times: [LINE as u16; 211],
             counter: if h40 { 0x14A } else { 0x10A },
@@ -108,6 +111,9 @@ impl Timing {
         for slot in 0..slots {
             timing.sprite_tiles[slot + 1] += timing.sprite_tiles[slot];
             timing.times[slot] = timing.dot_time(2 * slot as u32) as u16;
+            for (free, frees) in timing.free.iter().zip(&mut timing.frees) {
+                frees[slot + 1] = frees[slot] + u8::from(free[slot]);
+            }
         }
         timing
     }
@@ -151,6 +157,14 @@ impl Timing {
     /// Whether a slot is free for the processor's accesses.
     pub fn free(&self, blank: bool, slot: u16) -> bool {
         self.free[usize::from(blank)][usize::from(slot)]
+    }
+
+    /// Which slot of the line is the `n`th free one, counted from 1, among those from `from` on.
+    pub fn free_slot(&self, blank: bool, from: u16, n: u32) -> Option<u16> {
+        let frees = &self.frees[usize::from(blank)][usize::from(from)..=usize::from(self.slots)];
+        let last = u32::from(frees[0]) + n;
+        let slot = frees.partition_point(|&f| u32::from(f) < last);
+        (slot < frees.len()).then(|| from + slot as u16 - 1)
     }
 
     /// Whether DMA cannot fetch a word in a slot.
@@ -198,6 +212,12 @@ mod tests {
             assert_eq!((0..slots).filter(|&s| timing.free(false, s)).count(), active);
             assert_eq!((0..slots).filter(|&s| timing.free(true, s)).count(), blank);
             assert_eq!((0..slots).filter(|&s| !timing.stalls_dma(s)).count(), fetches);
+            for (blank, from) in [false, true].into_iter().flat_map(|blank| (0..=slots).map(move |s| (blank, s))) {
+                let mut free = (from..slots).filter(|&s| timing.free(blank, s));
+                for n in 1..=210 {
+                    assert_eq!(timing.free_slot(blank, from, n), free.next());
+                }
+            }
             assert_eq!(timing.dot_time(timing.dots), LINE);
             for dot in 0..timing.dots {
                 assert_eq!(timing.dot_at(timing.dot_time(dot)), dot);
