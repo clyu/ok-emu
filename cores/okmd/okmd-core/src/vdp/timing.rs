@@ -69,8 +69,9 @@ pub struct Timing {
     jump: (u32, u16),
     /// The dots at which the horizontal blanking flag goes on and off.
     pub blank: (u32, u32),
-    /// The dot at which the vertical interrupt comes in its line.
-    pub interrupt: u32,
+    /// The dot at which the vertical interrupt comes in its line, and the master clocks to it.
+    interrupt: u32,
+    pub interrupt_time: u64,
 }
 
 impl Timing {
@@ -97,7 +98,9 @@ impl Timing {
             jump: if h40 { (35, 0x1C9) } else { (30, 0x1D2) },
             blank: if h40 { (28, 102) } else { (28, 86) },
             interrupt: if h40 { 91 } else { 77 },
+            interrupt_time: 0,
         };
+        timing.interrupt_time = timing.dot_time(timing.interrupt);
         for (i, &access) in accesses.iter().enumerate() {
             let slot = (i + scroll_slot) % slots;
             timing.free[0][slot] = access == b'~';
@@ -189,6 +192,12 @@ impl Timing {
     /// Whether DMA cannot fetch a word in a slot.
     pub fn stalls_dma(&self, slot: u16) -> bool {
         self.stalls[usize::from(slot)]
+    }
+
+    /// The first slot from `slot` on in which DMA can fetch a word, or the end of the line if
+    /// there is none.
+    pub fn next_fetch(&self, slot: u16) -> u16 {
+        (slot..self.slots).find(|&slot| !self.stalls_dma(slot)).unwrap_or(self.slots)
     }
 
     /// The H counter, 9 bits, at a dot.

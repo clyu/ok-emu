@@ -263,8 +263,7 @@ impl Vdp {
     }
 
     fn interrupt_time(&self) -> u64 {
-        let timing = self.timing();
-        self.line_start + timing.dot_time(timing.interrupt)
+        self.line_start + self.timing().interrupt_time
     }
 
     /// When the current frame's picture ended, if it has: the Z80's interrupt starts with the
@@ -329,6 +328,13 @@ impl Vdp {
                 }
             }
             let (timing, blank) = (self.timing(), self.blank());
+            let full = || self.waiting == 4 && self.line_start + timing.slot_time(self.slot) >= self.dma_ready;
+            if self.waiting != 0 && self.words_next() && (self.dma != Dma::Bus || full()) {
+                if self.write_words(until, wait, source) && self.now >= until {
+                    return;
+                }
+                continue;
+            }
             // Nothing happens before the next free slot, unless DMA has room for a word in the FIFO.
             let fetches = self.dma == Dma::Bus && self.waiting < 4;
             let slot = if fetches { self.slot } else { timing.next_free(blank, self.slot) };
@@ -353,13 +359,16 @@ impl Vdp {
     }
 
     /// Lets time go by up to `until`, with the ends of lines and the vertical interrupt.
+    #[inline]
     fn pass(&mut self, until: u64) {
+        let timing = self.timing();
         loop {
-            if !self.vint_done && until >= self.interrupt_time() {
+            let interrupt = self.line_start + timing.interrupt_time;
+            if !self.vint_done && until >= interrupt {
                 self.vint_done = true;
                 if self.line == self.height() {
                     self.vint = true;
-                    self.vint_time = self.interrupt_time();
+                    self.vint_time = interrupt;
                 }
             }
             if until < self.line_start + LINE {
@@ -367,12 +376,12 @@ impl Vdp {
             }
             self.next_line();
         }
-        let timing = self.timing();
         let slot = timing.slot_from(until - self.line_start);
         self.slot = self.slot.max(slot);
         self.now = until;
     }
 
+    #[inline(never)]
     fn next_line(&mut self) {
         self.finish_line();
         self.line_start += LINE;
@@ -475,6 +484,73 @@ impl Vdp {
             self.read = Some((self.fetch_read(), time + READ_TIME));
             self.step_address();
         }
+    }
+
+    /// Whether the word that has waited longest goes to VRAM, a byte in each of two slots.
+    fn words_next(&self) -> bool {
+        self.fifo[usize::from(self.first)].code & 0xF == 1 && !self.wide()
+    }
+
+    /// Goes on with the words for VRAM that the FIFO has next, to the end of the line, up to `until`
+    /// or to where what the processor waits for is there. DMA from the processor's memory starts
+    /// here with a full FIFO, as it has but for its first slots, and has it full again after each
+    /// word. Gives whether it has let the time go by up to the first two of these.
+    ///
+    /// Each slot on its own took a third of the time of the frames in which games move the most to
+    /// VRAM, and three fifths of one in which the processor clears it.
+    fn write_words(&mut self, until: u64, wait: Wait, source: &impl DmaSource) -> bool {
+        let (timing, blank, start) = (self.timing(), self.blank(), self.line_start);
+        let end = timing.slot_after(until - start);
+        // The slot from which on DMA can fetch the next word: it fetches one in a slot.
+        let mut fetches = self.slot;
+        while self.waiting != 0 && self.words_next() && !self.done(wait) {
+            let index = usize::from(self.first);
+            let Entry { data, address, half, ready, .. } = self.fifo[index];
+            let [high, low] = data.to_be_bytes();
+            let mut slot = timing.next_free(blank, self.slot);
+            if !half {
+                if start + timing.slot_time(slot) < ready {
+                    slot = timing.next_free(blank, timing.slot_from((ready - start).min(LINE)));
+                }
+                if slot < end {
+                    let second = timing.next_free(blank, slot + 1);
+                    let times = [slot, second].map(|slot| start + timing.slot_time(slot));
+                    if second < end {
+                        self.write_vram_word(address, data, times);
+                    } else {
+                        self.write_vram(address ^ 1, low, times[0]);
+                    }
+                    self.fifo[index].half = true;
+                    slot = second;
+                }
+            } else if slot < end {
+                self.write_vram(address, high, start + timing.slot_time(slot));
+            }
+            if slot >= end {
+                self.slot = self.slot.max(end);
+                self.pass(until.min(start + LINE));
+                return true;
+            }
+            self.first = (self.first + 1) & 3;
+            self.waiting -= 1;
+            self.slot = slot + 1;
+            self.now = self.now.max(start + timing.slot_time(slot));
+            if self.waiting == 0 && self.dma == Dma::FillStart {
+                self.dma = Dma::Fill;
+                break;
+            }
+            if self.dma == Dma::Bus {
+                let fetch = timing.next_fetch(slot.max(fetches));
+                // The next word does not end before a fetch in a later slot if it is for VRAM, too, but
+                // may be done in part, while DMA ends with its last fetch.
+                if fetch >= end || fetch != slot && (self.dma_left() == 1 || !self.words_next()) {
+                    break;
+                }
+                self.fetch(start + timing.slot_time(fetch), source);
+                fetches = fetch + 1;
+            }
+        }
+        false
     }
 
     /// The byte that a fill of VRAM writes: the upper one of the word that left the FIFO last.
@@ -589,6 +665,27 @@ impl Vdp {
             }
             self.vram[at] = v;
         }
+    }
+
+    /// Writes a word of the FIFO: its low byte, which goes first, and then the high one, each at the
+    /// time given for it.
+    fn write_vram_word(&mut self, address: u32, data: u16, times: [u64; 2]) {
+        let [high, low] = data.to_be_bytes();
+        let part = (address & 0xFFFF) >> 5;
+        let bytes = part << 5..(part + 1) << 5;
+        if !self.sprites_read(bytes.clone()) {
+            let (at, other) = ((address & 0xFFFF) as usize, (address & 0xFFFF ^ 1) as usize);
+            if (self.vram[at], self.vram[other]) == (high, low) {
+                return;
+            }
+            if self.renderer.unread == Some(part) || !self.line_reads(bytes) {
+                self.renderer.unread = Some(part);
+                (self.vram[at], self.vram[other]) = (high, low);
+                return;
+            }
+        }
+        self.write_vram(address ^ 1, low, times[0]);
+        self.write_vram(address, high, times[1]);
     }
 
     /// Whether the chip reads VRAM at `addresses` as the sprites' table.
@@ -1276,11 +1373,12 @@ mod tests {
                     5 | 6 => {
                         // Writes, reads, and DMA of all kinds.
                         let code = [1, 3, 5, 0, 4, 8, 0x21, 0x21, 0x23, 0x25, 0x30][random(11) as usize];
-                        let (source, length) = ([0, 0x80, 0xC0][random(3) as usize], random(200));
+                        let (source, length) = ([0, 0x80, 0xC0][random(3) as usize], random(600));
                         let address = random(0x1_0000);
                         let words = [
-                            0x9300 | length as u16,
-                            0x9400,
+                            0x8F00 | [2, 2, 2, 0x80, random(0x100)][random(5) as usize] as u16,
+                            0x9300 | length as u16 & 0xFF,
+                            0x9400 | length as u16 >> 8,
                             0x9700 | source,
                             (code << 14 | address & 0x3FFF) as u16,
                             (code << 2 & 0xF0 | address >> 14) as u16,
@@ -1302,6 +1400,62 @@ mod tests {
             assert!(vdp.renderer.picture() == by_slots.renderer.picture(), "round {round}");
         }
         assert!(held > 1000, "{held} times held by DMA");
+    }
+
+    #[test]
+    fn dma_takes_the_slots_that_words_before_it_leave() {
+        let mut random = numbers();
+        for round in 0..6000 {
+            // The display on or off, or VRAM of 128 KiB, and 40 cells or 32.
+            let mut vdp = chip(&[(1, [0x54, 0x14, 0x14, 0xD4][random(4) as usize]), (12, 0x80 | random(2) as u8)]);
+            vdp.renderer.off = true;
+            run_to(&mut vdp, [3, 230][random(2) as usize]);
+            let mut now = vdp.now + u64::from(random(LINE as u32));
+            let command = |vdp: &mut Vdp, now: u64, code: u32, address: u32| {
+                vdp.write_control(now, (code << 14 | address & 0x3FFF) as u16, &Words);
+                vdp.write_control(now, (code << 2 & 0xF0 | address >> 14) as u16, &Words);
+            };
+            command(&mut vdp, now, [1, 1, 3, 5][random(4) as usize], random(0x1_0000));
+            for _ in 0..random(7) {
+                now = vdp.write_data(now, random(0x1_0000) as u16, &Words) + u64::from(random(60));
+            }
+            for (register, v) in [(19, 1 + random(20) as u8), (20, 0), (23, 0)] {
+                vdp.write_control(now, 0x8000 | register << 8 | u16::from(v), &Words);
+            }
+            command(&mut vdp, now, [0x21, 0x21, 0x23, 0x25][random(4) as usize], random(0x1_0000));
+            assert!(vdp.holds_processor());
+            let mut by_slots = vdp.clone();
+            let most = [30, 3000][random(2) as usize];
+            while vdp.holds_processor() || vdp.waiting != 0 {
+                let until = vdp.now + u64::from(random(most));
+                let wait = if vdp.holds_processor() { Wait::Dma } else { Wait::Nothing };
+                vdp.advance(until, wait, &Words);
+                advance_by_slots(&mut by_slots, until, wait);
+                let state = |vdp: &Vdp| (vdp.now, vdp.slot, vdp.dma, vdp.regs, vdp.fifo, vdp.waiting);
+                assert_eq!(state(&vdp), state(&by_slots), "round {round}");
+            }
+            assert!(vdp.vram == by_slots.vram && vdp.cram == by_slots.cram && vdp.vsram == by_slots.vsram);
+        }
+    }
+
+    #[test]
+    fn the_vertical_interrupt_comes_as_the_last_word_leaves_the_fifo() {
+        // The first slot that starts after it.
+        let slot = H40.slot_after(H40.interrupt_time);
+        let mut left = 0;
+        for before in 0..200 {
+            let mut vdp = chip(&[(1, 0x04)]);
+            run_to(&mut vdp, 224);
+            let [write, interrupt, end] = [H40.interrupt_time - before, H40.interrupt_time, H40.slot_time(slot)]
+                .map(|time| vdp.line_start + time);
+            vdp.write_control(write, 0x4000, &Nothing);
+            vdp.write_control(write, 0, &Nothing);
+            vdp.write_data(write, 0x1234, &Nothing);
+            vdp.run(end, &Nothing);
+            left += u32::from(vdp.waiting == 0 && vdp.slot == slot + 1);
+            assert_eq!((vdp.vint, vdp.vint_time), (true, interrupt), "{before} clocks before");
+        }
+        assert!(left > 0);
     }
 
     #[test]
