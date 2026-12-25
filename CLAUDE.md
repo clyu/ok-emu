@@ -55,8 +55,8 @@ and output are in their `--help` and docstrings.
 - While changing code, use dev: `cargo build` (`target/debug/ok-emu`) and `cargo test -p
   <crate>`. It builds incrementally, has overflow checks and debug assertions, and shares
   `target/debug` with the full check's tests; another profile compiles what a change reaches
-  once more. It runs games at about 55% of release's speed (SNES games still some ten times
-  as fast as the console). `--profile quick` (`target/quick/ok-emu`) has release's
+  once more. It runs games at about 70% of release's speed (some SNES games at half, still
+  over ten times as fast as the console). `--profile quick` (`target/quick/ok-emu`) has release's
   configuration and runs them about 10% slower than release: for long runs, such as
   `lockstep` over a long movie. Both hash as release does; the speed of neither tells
   release's.

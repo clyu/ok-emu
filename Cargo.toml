@@ -115,8 +115,7 @@ codegen-units = 16
 lto = false
 incremental = true
 
+# Tests spend their time in the consoles, which take a quarter fewer cycles than at level 1; a
+# change to okfc-core builds about as fast (21 s with its tests instead of 18).
 [profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
 opt-level = 2
