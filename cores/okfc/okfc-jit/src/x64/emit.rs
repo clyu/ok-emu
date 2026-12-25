@@ -708,8 +708,10 @@ impl Emitter<'_> {
     // ------------------------------------------------------------------ exits
 
     fn add_cycles(&mut self, cycles: u32) {
-        if cycles > 0 {
-            asm!(self.ops ; add r13, cycles as i32);
+        match i8::try_from(cycles) {
+            Ok(0) => {}
+            Ok(cycles) => asm!(self.ops ; add r13, BYTE cycles),
+            Err(_) => asm!(self.ops ; add r13, cycles as i32),
         }
     }
 
