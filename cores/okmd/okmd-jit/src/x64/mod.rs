@@ -858,6 +858,7 @@ impl X64Jit {
         let ctx = &mut *self.ctx;
         ctx.d = regs.d;
         ctx.a = regs.a;
+        ctx.system = u32::from(regs.system) << 8;
         ctx.x = u32::from(regs.ccr & alu::X != 0);
         ctx.flags = host_flags(regs.ccr);
         let left = bus.deadline.saturating_sub(bus.clock) + u64::from(spent);

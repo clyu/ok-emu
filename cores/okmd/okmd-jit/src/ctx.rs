@@ -38,6 +38,8 @@ pub struct JitCtx {
     pub reason: u32,
     /// An address, for the code of an access that faulted.
     pub scratch: u32,
+    /// The status register's upper byte, in its place: only the interpreter changes it.
+    pub system: u32,
     /// The host address of guest address 0 in the fastmem arena.
     pub fastmem: u64,
     /// That of the attributes of its pages.
@@ -119,6 +121,7 @@ pub mod off {
     pub const PC: i32 = offset_of!(JitCtx, pc) as i32;
     pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
     pub const SCRATCH: i32 = offset_of!(JitCtx, scratch) as i32;
+    pub const SYSTEM: i32 = offset_of!(JitCtx, system) as i32;
     pub const FASTMEM: i32 = offset_of!(JitCtx, fastmem) as i32;
     pub const ATTRS: i32 = offset_of!(JitCtx, attrs) as i32;
     pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;

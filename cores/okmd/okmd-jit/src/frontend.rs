@@ -124,9 +124,11 @@ pub fn compiles(op: Op) -> bool {
         | Op::Swap { .. }
         | Op::Ext { .. }
         | Op::Exg { .. }
+        | Op::MoveToCcr { .. }
         | Op::Rts
         | Op::Nop => true,
         Op::Unary { op, ea, .. } => op != Unary::Negx || !ea.memory(),
+        Op::MoveFromSr { ea } => !ea.memory(),
         Op::Extended { mem, .. } => !mem,
         Op::Cmpm { x, y, .. } => x != y,
         Op::Link { an } | Op::Unlk { an } => an != 7,
@@ -192,6 +194,7 @@ fn flags(op: Op) -> Flags {
             ..all(matches!(count, Count::D(_)))
         },
         Op::ShiftMem { op, .. } => Flags { writes_x: op != Shift::Ro, ..all(true) },
+        Op::MoveToCcr { ea } => Flags { writes_x: true, ..all(ea.memory()) },
         // Only Z changes.
         Op::Bit { ea, .. } => Flags { reads: true, may_leave: ea.memory(), ..f },
         Op::Scc { ea, .. } => Flags { reads: true, may_leave: ea.memory(), ..f },
@@ -292,6 +295,7 @@ fn accesses(op: Op) -> [Option<(Ea, bool, bool)>; 2] {
         }
         Op::AluImm { op: Alu::Cmp, dst: ea, .. }
         | Op::Unary { op: Unary::Tst, ea, .. }
+        | Op::MoveToCcr { ea }
         | Op::Bit { op: BitOp::Tst, ea, .. } => [Some((ea, true, false)), None],
         Op::AluEa { dst: ea, .. }
         | Op::AluImm { dst: ea, .. }

@@ -109,6 +109,10 @@ impl Rng {
         let (mut opcode, mut op);
         loop {
             opcode = self.next() as u16;
+            if self.below(50) == 0 {
+                // MOVE from the status register, and to its lower half.
+                opcode = opcode & 0x43F | 0x40C0;
+            }
             op = decode(opcode);
             // MOVE and branches take a third of the opcodes, and MOVEQ.
             let common = matches!(op, Op::Move { .. } | Op::Moveq { .. });

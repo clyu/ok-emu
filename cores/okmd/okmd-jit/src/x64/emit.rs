@@ -77,6 +77,9 @@ const F_V: i32 = 1;
 const F_C: i32 = 0x100;
 const F_Z: i32 = 0x4000;
 const F_N: i32 = 0x8000;
+/// How much further up than in the guest's condition codes Z and N are, and C.
+const ZN_UP: i8 = 12;
+const C_UP: i8 = 8;
 
 /// The addresses that compiled blocks jump to or call ([`emit_globals`]).
 #[derive(Debug, Clone, Copy, Default)]
@@ -1363,6 +1366,48 @@ impl Gen<'_> {
                 let (a, b) = (even(x), even(y));
                 self.set(x, EDX, b);
                 self.set(y, EAX, a);
+            }
+            Op::MoveFromSr { ea } => {
+                self.save();
+                // V is bit 1 there, X bit 4.
+                asm!(self.ops
+                    ; mov edx, r12d
+                    ; shr edx, ZN_UP
+                    ; and edx, 0xC
+                    ; movzx eax, r12b
+                    ; lea edx, [rdx + 2 * rax]
+                    ; bt r12d, C_UP
+                    ; adc edx, [r14 + off::SYSTEM]
+                    ; mov eax, [r14 + off::X]
+                    ; shl eax, 4
+                    ; or edx, eax
+                );
+                self.mov(Size::W, self.place_of(ea), EDX);
+            }
+            Op::MoveToCcr { ea } => {
+                let v = self.operand(ea, Size::W, &mut word);
+                self.commit();
+                self.kill();
+                match v {
+                    Val::Reg(from) => self.get(EDX, Rm::Reg(from)),
+                    Val::Imm(v) => self.mov_imm(Rm::Reg(EDX), v),
+                }
+                if insn.x_seen {
+                    asm!(self.ops ; bt edx, 4 ; setc BYTE [r14 + off::X]);
+                }
+                if insn.flags_seen {
+                    asm!(self.ops
+                        ; mov r12d, edx
+                        ; and r12d, 0xC
+                        ; shl r12d, ZN_UP
+                        ; mov eax, edx
+                        ; and eax, 1
+                        ; shl eax, C_UP
+                        ; or r12d, eax
+                        ; bt edx, 1
+                        ; adc r12d, 0
+                    );
+                }
             }
             Op::Nop => {}
             op => unreachable!("{op:?} is left to the interpreter"),
