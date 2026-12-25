@@ -597,6 +597,36 @@ fn what_runs_once_a_frame_is_compiled_over_several() {
     }
 }
 
+#[test]
+fn accesses_that_begin_at_a_device_do_not_fault() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let reads = [
+        0x4BF9, 0x00C0, 0x0004, // lea     ($C00004).l,a5
+        0x7E00,                 // moveq   #0,d7
+        0x3015,                 // move.w  (a5),d0: the loop, a block of its own
+        0x45F9, 0x00FF, 0x0000, // lea     ($FF0000).l,a2
+        0x95FC, 0x003E, 0xFFFC, // suba.l  #$3EFFFC,a2
+        0x3812,                 // move.w  (a2),d4
+        0x284D,                 // movea.l a5,a4
+        0x322C, 0x0004,         // move.w  $4(a4),d1
+        0x47ED, 0x0006,         // lea     $6(a5),a3
+        0x3423,                 // move.w  -(a3),d2
+        0x584B,                 // addq.w  #4,a3
+        0x361B,                 // move.w  (a3)+,d3
+        0x5247,                 // addq.w  #1,d7
+        0x0C47, 0x0400,         // cmpi.w  #$400,d7
+        0x66D8,                 // bne.s   to the loop
+        // The same code goes on with RAM there.
+        0x4BF8, 0x9000,         // lea     ($9000).w,a5
+        0x60D2,                 // bra.s   to the loop
+    ];
+    let (_, stats) = runs_alike_unskipped(|| program(&reads), 3);
+    assert!(stats.dispatches > 500 && stats.fastmem_faults == 0, "{stats:?}");
+}
+
 /// A console whose program waits for the VDP again and again with `wait`, which reads its status:
 /// `before` runs each time before it. The display is on, with 8 sprites that lie on each other; the
 /// vertical interrupt's routine only reads the status, too, which clears its flags.

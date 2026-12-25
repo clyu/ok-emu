@@ -312,7 +312,7 @@ impl X64Jit {
 
     /// What to do at `pc`, as [`X64Jit::recent`] has it, or else [`X64Jit::find`].
     #[inline]
-    fn dispatch(&mut self, arena: &Arena, pc: u32) -> Dispatch {
+    fn dispatch(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Dispatch {
         let slot = &mut self.recent[recent_slot(pc)];
         if slot.pc == pc {
             if slot.rest != 0 {
@@ -325,7 +325,7 @@ impl X64Jit {
                 entry => Dispatch::Run(entry),
             };
         }
-        let found = self.find(arena, pc);
+        let found = self.find(arena, pc, a);
         let entry = match found {
             Dispatch::Run(entry) => entry,
             Dispatch::Poll => POLL,
@@ -351,9 +351,9 @@ impl X64Jit {
         }
     }
 
-    /// What to do at `pc`: its block is compiled now if there is none, unless its code is new
-    /// ([`Seen`]).
-    fn find(&mut self, arena: &Arena, pc: u32) -> Dispatch {
+    /// What to do at `pc`, with `a` in the address registers: its block is compiled now if there is
+    /// none, unless its code is new ([`Seen`]).
+    fn find(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Dispatch {
         match self.blocks.get(&pc) {
             Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
             Some(Entry { kind: Kind::Poll(_), .. }) => return Dispatch::Poll,
@@ -362,7 +362,7 @@ impl X64Jit {
             None if self.seen.as_mut().is_some_and(|s| s.is_new(pc)) => return Dispatch::New,
             None => {}
         }
-        let entry = self.compile(arena, pc);
+        let entry = self.compile(arena, pc, a);
         for &(p, tag) in &entry.pages {
             let t = &mut self.code_tags[p];
             *t = if *t == NO_CODE || *t == u64::from(tag) { tag.into() } else { MIXED };
@@ -459,7 +459,7 @@ impl X64Jit {
 
     /// The block at `pc` compiled, or an entry inside one that is, or the polling loop there, or else
     /// the interpreter's.
-    fn compile(&mut self, arena: &Arena, pc: u32) -> Entry {
+    fn compile(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Entry {
         if self.code.remaining() < LARGEST {
             self.flush();
         }
@@ -485,7 +485,7 @@ impl X64Jit {
         if block.insns.is_empty() {
             return Entry { kind: Kind::Interpret, pages };
         }
-        emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env);
+        emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env, arena, Some(a));
         self.stats.blocks_compiled += 1;
         if let Some(seen) = &mut self.seen {
             seen.compiled();
@@ -538,7 +538,7 @@ impl X64Jit {
     /// from there and stops for the event, with the cycles that it takes to be spent already: the
     /// block is compiled so now if that was so often, and it and its entries go there themselves from
     /// then on. None for a block in RAM.
-    fn stopping(&mut self, arena: &Arena, pc: u32) -> Option<(usize, u32)> {
+    fn stopping(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Option<(usize, u32)> {
         if pc & 0xFF_FFFF >= RAM_START {
             return None;
         }
@@ -550,7 +550,8 @@ impl X64Jit {
                 return None;
             }
             let block = decode_block(arena, around);
-            emit_block(&mut self.emitted, &block, Stops::Between, self.code.next_rx(), &self.env);
+            let a = (pc == around).then_some(a);
+            emit_block(&mut self.emitted, &block, Stops::Between, self.code.next_rx(), &self.env, arena, a);
             let code = self.code.rx_base() + self.place()?;
             self.stats.stopping_blocks += 1;
             let starts = self.emitted.starts.as_slice().into();
@@ -638,7 +639,7 @@ impl X64Jit {
             }
             let pc = console.cpu.regs.pc;
             if !interpret && Self::may_enter(console) {
-                match self.dispatch(&console.bus.arena, pc) {
+                match self.dispatch(&console.bus.arena, pc, &console.cpu.regs.a) {
                     Dispatch::Run(entry) => {
                         if jumped && self.linking {
                             self.targets.put(pc, entry);
@@ -652,7 +653,8 @@ impl X64Jit {
                         after(console, Some((pc, reason)))?;
                         while reason == ExitReason::Budget && console.bus.clock < console.bus.deadline {
                             let pc = console.cpu.regs.pc;
-                            let Some((entry, spent)) = self.stopping(&console.bus.arena, pc) else {
+                            let a = &console.cpu.regs.a;
+                            let Some((entry, spent)) = self.stopping(&console.bus.arena, pc, a) else {
                                 self.up_to_event(console, u32::MAX, &mut after)?;
                                 break;
                             };

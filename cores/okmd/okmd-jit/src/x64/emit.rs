@@ -28,12 +28,16 @@
 //! handler sends the site to its thunk from then on, which looks at the address: it makes the
 //! access if only the unused upper byte of the address was in the way, or leaves the instruction
 //! to the interpreter. Nothing of an instruction is done before the last access that may leave.
+//!
+//! A fault takes some 4 µs, and a new scene had up to 18 of them in a frame. So a site that goes by
+//! the address registers' values as its block was compiled ([`Gen::held`]) to where there is no
+//! memory goes to its thunk from the start.
 
 #![allow(clippy::useless_conversion, reason = "dynasm converts the numbers of registers")]
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 use ok_jit_x64::{Assembler, align_fused, align_jump};
-use okmd_core::arena::{ATTR_READ, ATTR_WRITE, PAGE_SHIFT, RAM_START};
+use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary};
 
 use crate::ctx::{ExitReason, TARGET_BITS, TARGET_SHIFT, off};
@@ -209,6 +213,8 @@ struct Addr {
     disp: i32,
     /// The address register that an access of a word shows to be even.
     proves: Option<u8>,
+    /// The address that it is taken to be ([`Gen::held`]).
+    taken: Option<u32>,
 }
 
 impl Addr {
@@ -280,8 +286,10 @@ enum Cold {
 
 #[derive(Debug)]
 struct Thunk {
-    /// The index in [`Emitted::sites`].
+    /// The offset of the site,
     site: usize,
+    /// and whether that goes to the thunk already.
+    gone: bool,
     back: DynamicLabel,
     leave: DynamicLabel,
     /// EFLAGS holds something that goes on being needed.
@@ -297,12 +305,16 @@ struct Gen<'a> {
     ops: Assembler,
     base: usize,
     env: &'a Env,
+    arena: &'a Arena,
     block: &'a Block,
     out: &'a mut Emitted,
     cold: Vec<Cold>,
     pending: Pending,
     /// The address registers known to be even.
     even: u8,
+    /// What the address registers hold if the block runs with what they held as it was compiled.
+    /// How an access is compiled may rest on it, but not what it does.
+    held: [Option<u32>; 8],
     /// Cycles from the block's entry to the start of the instruction.
     spent: u32,
     insn: Insn,
@@ -313,7 +325,16 @@ struct Gen<'a> {
 }
 
 /// Compiles `block` for the host address `base`. One that stops between its instructions is in ROM.
-pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, env: &Env) {
+/// The address registers hold `a`, if that is known.
+pub fn emit_block(
+    out: &mut Emitted,
+    block: &Block,
+    stops: Stops,
+    base: usize,
+    env: &Env,
+    arena: &Arena,
+    a: Option<&[u32; 8]>,
+) {
     debug_assert!(stops == Stops::Before || !block.in_ram);
     out.sites.clear();
     out.links.clear();
@@ -327,11 +348,13 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
         ops,
         base,
         env,
+        arena,
         block,
         out,
         cold,
         pending: Pending::None,
         even: 0,
+        held: a.map_or([None; 8], |a| a.map(Some)),
         spent: 0,
         insn: block.insns[0],
         moved: [0; 8],
@@ -853,6 +876,12 @@ impl Gen<'_> {
         self.even = self.even & !(1 << r) | u8::from(even) << r;
     }
 
+    /// The address register `r` has changed, to `v` if that is known ([`Gen::held`]).
+    fn set_held(&mut self, r: u8, even: bool, v: Option<u32>) {
+        self.set_even(r, even);
+        self.held[usize::from(r)] = v;
+    }
+
     /// The address of an operand of `sz`, whose words start at `word` of the instruction; takes
     /// them. May change `ecx` and `eax`, and leaves the flags alone.
     fn address(&mut self, ea: Ea, sz: Size, word: &mut usize) -> Addr {
@@ -860,7 +889,7 @@ impl Gen<'_> {
         let ext = self.insn.words[*word..].first().copied().unwrap_or(0);
         if let Some(addr) = constant(ea, at, &self.insn.words[*word..]) {
             *word += ea.words(sz) as usize;
-            return Addr { index: None, disp: (addr & 0xFF_FFFF) as i32, proves: None };
+            return Addr { index: None, disp: (addr & 0xFF_FFFF) as i32, proves: None, taken: None };
         }
         *word += ea.words(sz) as usize;
         match ea {
@@ -877,23 +906,24 @@ impl Gen<'_> {
             Ea::Disp(r) => self.based(r, i32::from(ext as i16), sz),
             _ => {
                 self.indexed(ECX, ea, at, ext);
-                self.halved(sz, None)
+                self.halved(sz, None, None)
             }
         }
     }
 
     /// The address in `ecx`, halved for a word or a long.
-    fn halved(&mut self, sz: Size, proves: Option<u8>) -> Addr {
+    fn halved(&mut self, sz: Size, proves: Option<u8>, taken: Option<u32>) -> Addr {
         if sz == Size::B {
-            return Addr { index: Some((ECX, 0)), disp: 0, proves: None };
+            return Addr { index: Some((ECX, 0)), disp: 0, proves: None, taken };
         }
         self.rorx(ECX, Rm::Reg(ECX), 1);
-        Addr { index: Some((ECX, 1)), disp: 0, proves }
+        Addr { index: Some((ECX, 1)), disp: 0, proves, taken }
     }
 
     /// The address `disp` from where the address register `r` is now.
     fn based(&mut self, r: u8, disp: i32, sz: Size) -> Addr {
         let disp = disp + self.moved[usize::from(r)];
+        let taken = self.held[usize::from(r)].map(|v| v.wrapping_add_signed(disp));
         let from = loc(an(r));
         if sz == Size::B || disp & 1 == 0 && self.is_even(r) {
             let host = match from {
@@ -903,13 +933,13 @@ impl Gen<'_> {
                     ECX
                 }
             };
-            return Addr { index: Some((host, 0)), disp, proves: None };
+            return Addr { index: Some((host, 0)), disp, proves: None, taken };
         }
         let proves = (disp & 1 == 0).then_some(r);
         // From an odd address a negative displacement would go back below 4 GiB.
         if disp & 1 == 0 && disp >= 0 {
             self.rorx(ECX, from, 1);
-            return Addr { index: Some((ECX, 1)), disp, proves };
+            return Addr { index: Some((ECX, 1)), disp, proves, taken };
         }
         let base = match from {
             Rm::Reg(host) => host,
@@ -919,7 +949,7 @@ impl Gen<'_> {
             }
         };
         self.lea(ECX, base, None, disp);
-        self.halved(sz, proves)
+        self.halved(sz, proves, taken)
     }
 
     /// `reg` (not `eax`) = the address of an operand with an index, whose word is `ext` at `at`.
@@ -981,12 +1011,13 @@ impl Gen<'_> {
         let save = if fresh { Pending::None } else { self.pending };
         let leave = self.leave(save);
         let back = self.ops.new_dynamic_label();
-        let site = self.out.sites.len();
-        self.out.sites.push((self.ops.offset().0, 0));
+        let site = self.ops.offset().0;
+        let attr = if store.is_some() { ATTR_WRITE } else { ATTR_READ };
+        let gone = addr.taken.is_some_and(|a| self.arena.attr(a & 0xFF_FFFF) & attr == 0);
         self.reach(SITE, sz, addr.rm(), load, store);
         asm!(self.ops ; =>back);
         let flags = fresh || save != Pending::None;
-        self.cold.push(Cold::Thunk(Thunk { site, back, leave, flags, sz, addr, load, store }));
+        self.cold.push(Cold::Thunk(Thunk { site, gone, back, leave, flags, sz, addr, load, store }));
         if let Some(r) = addr.proves
             && sz != Size::B
         {
@@ -1018,7 +1049,13 @@ impl Gen<'_> {
     /// The code that a site goes to once it faulted.
     fn thunk(&mut self, t: &Thunk) {
         let thunk = self.ops.offset().0;
-        self.out.sites[t.site].1 = thunk;
+        if t.gone {
+            // As the fault handler would have it.
+            self.ops.set_u8(t.site, 0xE9);
+            self.ops.set_u32(t.site + 1, (thunk - (t.site + 5)) as u32);
+        } else {
+            self.out.sites.push((t.site, thunk));
+        }
         if t.flags {
             asm!(self.ops ; pushfq);
         }
@@ -1097,9 +1134,8 @@ impl Gen<'_> {
                 self.mov(Size::L, at, EAX);
             }
         }
-        if by & 1 != 0 {
-            self.set_even(r, false);
-        }
+        let held = self.held[usize::from(r)].map(|v| v.wrapping_add_signed(by));
+        self.set_held(r, self.is_even(r) && by & 1 == 0, held);
     }
 
     /// An operand to compute with: a register of the host that holds it in its low bits, `edx`
@@ -1165,7 +1201,7 @@ impl Gen<'_> {
     fn set(&mut self, r: u8, from: u8, even: bool) {
         self.mov(Size::L, loc(r), from);
         if r >= 8 {
-            self.set_even(r - 8, even);
+            self.set_held(r - 8, even, None);
         }
     }
 
@@ -1180,7 +1216,7 @@ impl Gen<'_> {
                 if let Ea::Imm = src {
                     let v = sz.extend(self.immediate(sz, &mut word));
                     self.mov_imm(loc(an(r)), v);
-                    self.set_even(r, v & 1 == 0);
+                    self.set_held(r, v & 1 == 0, Some(v));
                     return;
                 }
                 let v = self.operand(src, sz, &mut word);
@@ -1188,7 +1224,9 @@ impl Gen<'_> {
                 let Val::Reg(from) = v else { unreachable!("it is no immediate") };
                 let even = matches!(src, Ea::A(s) if self.is_even(s));
                 if sz == Size::L {
+                    let held = if let Ea::A(s) = src { self.held[usize::from(s)] } else { None };
                     self.set(an(r), from, even);
+                    self.set_held(r, even, held);
                 } else {
                     self.extend(EDX, Rm::Reg(from), sz, true);
                     self.set(an(r), EDX, even);
@@ -1291,10 +1329,19 @@ impl Gen<'_> {
                 self.jump_dynamic(false);
             }
             Op::Lea { ea, an: r } => {
-                let even = match ea {
-                    Ea::Ind(s) => self.is_even(s),
-                    Ea::Disp(s) => self.is_even(s) && insn.words[1] & 1 == 0,
-                    _ => constant(ea, insn.pc.wrapping_add(2), &insn.words[1..]).is_some_and(|a| a & 1 == 0),
+                let off = |s: u8, by: i16| {
+                    (
+                        self.is_even(s) && by & 1 == 0,
+                        self.held[usize::from(s)].map(|v| v.wrapping_add_signed(by.into())),
+                    )
+                };
+                let (even, held) = match ea {
+                    Ea::Ind(s) => off(s, 0),
+                    Ea::Disp(s) => off(s, insn.words[1] as i16),
+                    _ => {
+                        let to = constant(ea, insn.pc.wrapping_add(2), &insn.words[1..]);
+                        (to.is_some_and(|a| a & 1 == 0), to)
+                    }
                 };
                 match loc(an(r)) {
                     // Not where the register is the base as well as what the index goes to.
@@ -1304,7 +1351,7 @@ impl Gen<'_> {
                         self.mov(Size::L, to, EDX);
                     }
                 }
-                self.set_even(r, even);
+                self.set_held(r, even, held);
             }
             Op::Pea { ea } => {
                 self.effective(EDX, ea);
@@ -1317,7 +1364,7 @@ impl Gen<'_> {
                 self.commit();
                 let sp = HOST[15].expect("A7 has a register");
                 self.mov(Size::L, loc(an(r)), sp);
-                self.set_even(r, true);
+                self.set_held(r, true, self.held[7]);
                 self.move_an(7, i32::from(insn.words[1] as i16));
             }
             Op::Unlk { an: r } => {
@@ -1326,7 +1373,7 @@ impl Gen<'_> {
                 let sp = HOST[15].expect("A7 has a register");
                 self.get(sp, loc(an(r)));
                 self.lea(sp, sp, None, 4);
-                self.set_even(7, true);
+                self.set_held(7, true, self.held[usize::from(r)].map(|v| v.wrapping_add(4)));
                 self.set(an(r), EDX, false);
             }
             Op::MovemStore { sz, ea } => self.movem(sz, ea, true),
@@ -1519,7 +1566,7 @@ impl Gen<'_> {
                 // It leaves the flags alone.
                 self.save();
                 self.alu(op, Size::L, to, Val::Reg(from));
-                self.set_even(r, false);
+                self.set_held(r, false, None);
             }
         }
     }
@@ -1951,7 +1998,7 @@ impl Gen<'_> {
                 |ops| asm!(ops ; jz =>leave),
             );
             if store {
-                self.guard(length as u32, Addr { index: Some((ECX, 0)), disp: 0, proves: None });
+                self.guard(length as u32, Addr { index: Some((ECX, 0)), disp: 0, proves: None, taken: None });
             }
         }
         let mut disp = 0;
@@ -1978,7 +2025,7 @@ impl Gen<'_> {
                 }
             }
             if r >= 8 {
-                self.set_even(r - 8, false);
+                self.set_held(r - 8, false, None);
             }
         }
         match ea {
