@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// Master clocks per step of the counters: 16 of the chip's clocks, which is the Z80's.
 pub const STEP: u32 = 16 * 15;
 
+/// Steps that are run at once at most, where no channel is heard.
+const LONGEST: u32 = 0x1_0000;
+
 /// The level of a channel by its attenuation: 2 dB less for each step, and nothing at 15.
 const LEVELS: [i32; 16] = [4096, 3254, 2584, 2053, 1631, 1295, 1029, 817, 649, 516, 410, 325, 258, 205, 163, 0];
 
@@ -134,6 +137,27 @@ impl Psg {
         }
     }
 
+    /// Runs for `count` times `clocks` master clocks, a step or more each, and puts what [`Psg::sample`]
+    /// gives after each into `out`. As long as no channel that is heard turns, all of them are alike.
+    pub fn samples(&mut self, mut count: u32, clocks: u32, out: &mut Vec<i32>) {
+        while count != 0 {
+            let still = self.still_steps().saturating_mul(STEP).saturating_add(STEP - 1 - self.clocks);
+            // One at a time where the first of them ends in what another call began, or a channel turns.
+            let alike = if self.steps != 0 { 1 } else { (still / clocks).clamp(1, count) };
+            self.run(alike * clocks);
+            let sample = self.sample();
+            out.extend(std::iter::repeat_n(sample, alike as usize));
+            count -= alike;
+        }
+    }
+
+    /// The steps before a channel that is heard turns next.
+    fn still_steps(&self) -> u32 {
+        let heard = |channel: usize| self.muted >> channel & 1 == 0 && self.attenuations[channel] != 15;
+        let turns = (0..4).filter(|&channel| heard(channel)).map(|channel| u32::from(self.counters[channel].max(1)));
+        turns.min().map_or(LONGEST, |turn| turn - 1)
+    }
+
     /// What came out on average since the last call.
     pub fn sample(&mut self) -> i32 {
         if self.steps != 0 {
@@ -234,6 +258,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn samples_made_together_are_those_made_one_by_one() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        let mut heard = 0;
+        for round in 0..200 {
+            let mut psg = Psg::default();
+            let mut one_by_one = psg.clone();
+            for step in 0..200 {
+                let v = match random(4) {
+                    // An attenuation, often of a channel that is then not heard.
+                    0 => 0x90 | random(4) << 5 | if random(2) == 0 { 15 } else { random(16) },
+                    1 => random(4),
+                    _ => random(0x100),
+                };
+                let muted = if random(8) == 0 { random(16) as u8 } else { 0 };
+                let (clocks, count) = ([1008, STEP][random(2) as usize], random(200));
+                // What a write in the middle of a sample leaves of it.
+                let part = if random(2) == 0 { random(1008) } else { 0 };
+                for psg in [&mut psg, &mut one_by_one] {
+                    psg.run(part);
+                    psg.write(v as u8);
+                    psg.muted = muted;
+                }
+                let mut samples = Vec::new();
+                psg.samples(count, clocks, &mut samples);
+                let expected: Vec<i32> = (0..count)
+                    .map(|_| {
+                        one_by_one.run(clocks);
+                        one_by_one.sample()
+                    })
+                    .collect();
+                heard += expected.iter().filter(|&&s| s != 0).count();
+                assert_eq!(samples, expected, "round {round}, step {step}");
+                assert_eq!(psg, one_by_one, "round {round}, step {step}");
+            }
+        }
+        assert!(heard > 1_000_000, "{heard}");
     }
 
     #[test]

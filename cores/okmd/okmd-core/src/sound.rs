@@ -94,9 +94,14 @@ impl Sound {
 
     /// Makes the PSG's samples up to the time that the YM2612 has got to.
     fn make_psg(&mut self) {
-        for left in (0..self.fm.due() - self.psg_samples.len()).rev() {
-            self.run_psg(self.time - left as u64 * SAMPLE);
+        let due = (self.fm.due() - self.psg_samples.len()) as u32;
+        if due != 0 {
+            // It may have begun the first of them.
+            let others = due - 1;
+            self.run_psg(self.time - u64::from(others) * SAMPLE);
             self.psg_samples.push(self.psg.sample());
+            self.psg.samples(others, SAMPLE as u32, &mut self.psg_samples);
+            self.psg_time = self.time;
         }
     }
 
@@ -161,6 +166,24 @@ impl Sound {
 mod tests {
     use super::*;
 
+    /// Makes the samples up to a master clock as they come.
+    fn run_one_by_one(sound: &mut Sound, until: u64) {
+        while sound.time + SAMPLE <= until {
+            sound.time += SAMPLE;
+            sound.made += 1;
+            sound.run_psg(sound.time);
+            let psg = sound.psg.sample();
+            sound.fm.run(1);
+            let out = sound.fm.take().next().unwrap();
+            let sample = [0, 1].map(|side| {
+                let v = (out[side] + psg) as f32 / 40_000.0;
+                sound.level[side] += (v - sound.level[side]) * 0.000_7;
+                (v - sound.level[side]).clamp(-1.0, 1.0)
+            });
+            sound.samples.push(sample);
+        }
+    }
+
     #[test]
     fn samples_made_late_are_those_made_at_once() {
         let mut state = 1_u32;
@@ -176,8 +199,7 @@ mod tests {
                 let most = [10, 3000, 40_000][random(3) as usize];
                 now += u64::from(random(most));
                 let (what, v) = (random(6), random(0x100) as u8);
-                at_once.run(now);
-                at_once.settle();
+                run_one_by_one(&mut at_once, now);
                 let read = [&mut late, &mut at_once].map(|sound| {
                     match what {
                         0 => sound.write_psg(now, v),
