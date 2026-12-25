@@ -7,7 +7,7 @@ Usage:
 The steps, all but `test` by default (`--steps fmt,clippy,clippy-release,test-dev`):
   fmt             cargo fmt --all --check
   clippy          cargo clippy --workspace --all-targets -- -D warnings
-  clippy-release  cargo clippy --profile quick --workspace --all-targets -- -D warnings
+  clippy-release  cargo clippy --release --workspace --all-targets -- -D warnings
   test            cargo test --release --no-fail-fast -p PACKAGE... -- --show-output
   test-dev        cargo test --no-fail-fast -p PACKAGE... -- --show-output
 A test step has cargo build the tests and runs several of the test binaries at once.
@@ -63,9 +63,9 @@ Why it runs this way:
     codegen unit, which every test binary repeats when it links), took 9.5 minutes after a
     change to okfc-core, and running them 2.3 minutes: `--steps test` still does. What
     release does compile differently, the code under `cfg(not(debug_assertions))` (okfc-core's
-    counters), clippy-release checks, with the quick profile, which has release's
-    configuration and needs no code generated. ok-emu as played is checked by
-    scripts/check-regression.py, which compares its release build on every ROM and movie.
+    counters), clippy-release checks, which needs no code generated. ok-emu as played is
+    checked by scripts/check-regression.py, which compares its release build on every ROM and
+    movie.
   * The cores' packages do not depend on each other, and a change to oksfc's alone reached
     the tests of okfc's packages only to run them: 115 s of the 137 s that the tests took in
     release, 174 s of 204 in dev. Cargo links and runs the tests of the packages it is given,
@@ -105,8 +105,7 @@ COMMANDS = {
     "fmt": ["cargo", "fmt", "--all", "--check"],
     "clippy": ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
     "clippy-release": [
-        "cargo", "clippy", "--profile", "quick", "--workspace", "--all-targets", "--", "-D",
-        "warnings",
+        "cargo", "clippy", "--release", "--workspace", "--all-targets", "--", "-D", "warnings",
     ],
     "test": ["cargo", "test", "--release", "--no-fail-fast"],
     "test-dev": ["cargo", "test", "--no-fail-fast"],

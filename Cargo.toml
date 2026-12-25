@@ -108,15 +108,6 @@ codegen-units = 1
 lto = "thin"
 panic = "unwind"
 
-# For checking that games run right while changing code: release compiles each crate as one
-# unit and optimizes across crates when linking, so it takes about two minutes after a change
-# to okfc-core, which this rebuilds in seconds. Its games run about 10% slower.
-[profile.quick]
-inherits = "release"
-codegen-units = 16
-lto = false
-incremental = true
-
 # Tests spend their time in the consoles, which take a quarter fewer cycles than at level 1; a
 # change to okfc-core builds about as fast (21 s with its tests instead of 18).
 [profile.dev]

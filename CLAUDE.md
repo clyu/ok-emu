@@ -53,14 +53,12 @@ and output are in their `--help` and docstrings.
 - Full check: `scripts/full-check.py` (fmt, clippy, and the tests in dev of the packages that
   the working tree's changes reach). It takes minutes and keeps every step's whole output in
   `target/full-check/`.
-- While changing code, use dev: `cargo build` (`target/debug/ok-emu`) and `cargo test -p
-  <crate>`. It builds incrementally, has overflow checks and debug assertions, and shares
-  `target/debug` with the full check's tests; another profile compiles what a change reaches
-  once more. It runs games at about 70% of release's speed (some SNES games at half, still
-  over ten times as fast as the console). `--profile quick` (`target/quick/ok-emu`) has release's
-  configuration and runs them about 10% slower than release: for long runs, such as
-  `lockstep` over a long movie. Both hash as release does; the speed of neither tells
-  release's.
+- While changing code, use dev, for long runs of `lockstep` too: `cargo build`
+  (`target/debug/ok-emu`) and `cargo test -p <crate>`. It builds incrementally, has overflow
+  checks and debug assertions, and shares `target/debug` with the full check's tests; another
+  profile compiles what a change reaches once more. It runs games at about 70% of release's
+  speed (some SNES games at half, still over ten times as fast as the console). It hashes as
+  release does, but its speed does not tell release's.
 - Exactness of the fast paths: `ok-emu lockstep <rom>` runs the JIT, the interpreter and (okfc)
   a PPU stepped dot by dot side by side and stops at the first frame in which they differ. The
   tests of the JIT and the batched PPU only cover small programs. From power-on it feeds
