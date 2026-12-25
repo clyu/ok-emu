@@ -32,8 +32,8 @@ pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// - for the scripts that run the cores' ROMs and movies (`check-regression.py`,
 ///   `slowest-frames.py`, `bench-compare.py`), the ROM extensions and the machine's
 ///   `MOVIE_MAGIC` in `scripts/console_roms.py`, without which they leave both out; they
-///   run `info` (which prints a `SHA-1 :` line), `run --headless --hash` (also with
-///   `--engine interp`) and `bench`;
+///   run `info` (which prints a `SHA-1 :` line), `run --headless --hash` and `bench` (both
+///   with `--engine interp` as well, and `bench` with `--engine jit`);
 /// - a function and an entry in `CORES` in `scripts/fetch-test-roms.sh` for its test ROMs, which
 ///   go to `cores/<name>/tests/roms/external/`;
 /// - its `<name>_mcp_stdio.rs` and `<name>_gui_smoke.rs` in `crates/ok-emu/tests/`;

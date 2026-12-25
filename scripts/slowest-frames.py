@@ -3,19 +3,20 @@
 
 Usage:
     slowest-frames.py [--top N] [--sources {both,power-on,movies}] [--frames N] [--repeat N]
-                      [--rom-path DIR] [--movie-path DIR] [--ok-emu PATH] [--suffix EXT ...]
-                      [--json]
+                      [--engine {jit,interp}] [--rom-path DIR] [--movie-path DIR]
+                      [--ok-emu PATH] [--suffix EXT ...] [--json]
 
 Each ROM in --rom-path (rom/ by default) with an extension that --suffix gives (.sfc and .smc
 by default) runs under `ok-emu bench`: from power-on, for --frames frames (bench's default,
 3000), and once more for each movie in --movie-path (movie/ by default) whose header ties it
-to that ROM by SHA-1, to the movie's end, with --play. Movies of a core that has none of the
+to that ROM by SHA-1, to the movie's end, with --play. All of them run with the JIT, or with
+the interpreter if --engine interp asks for it. Movies of a core that has none of the
 extensions are left out, and those that name none of the ROMs are skipped. The runs go one
 after another, as their times are the result: a program that keeps a hardware thread busy
 shows in them, so keep the machine otherwise quiet (a game in the user's window counts as such
 a program).
 
-The report has two tables of the --top slowest of all the runs:
+The report names the engine and has two tables of the --top slowest of all the runs:
   * frames, by wall time: each frame's time, its number (the frame `ok-emu run --frames n`
     stops at), its game and its source (power-on, or the movie's file name), with the median
     of its run's frames, which shows what a typical frame cost there;
@@ -28,6 +29,7 @@ fps is then that of its fastest repeat.
 The report comes after the last run. The runs that failed and the movies that were skipped go
 to stderr, each with the reason. With --json, stdout holds one JSON object instead of the
 tables, and the last line goes to stderr:
+  engine          jit or interp, which all the runs had
   runs            every finished run, in the order they ran: game, source, frames, seconds, fps,
                   median_ms and slowest_frame (its frame and ms)
   slowest_frames  the first table: ms, frame, median_ms, game and source of each
@@ -162,6 +164,7 @@ def bench(ok_emu: Path, rom: Path, movie: Path | None, args: argparse.Namespace,
     did not finish, as the last line of its output."""
     log.unlink(missing_ok=True)
     cmd = [str(ok_emu), "bench", str(rom), "--repeat", str(args.repeat), "--frame-log", str(log)]
+    cmd += ["--engine", args.engine]
     if movie is not None:
         cmd += ["--play", str(movie)]
     elif args.frames is not None:
@@ -177,9 +180,9 @@ def bench(ok_emu: Path, rom: Path, movie: Path | None, args: argparse.Namespace,
     return Run(rom.name, source_name(movie), frames, int(found[1]), float(found[2]), float(found[3]))
 
 
-def tables(frames: list[SlowFrame], slow: list[Run], runs: list[Run]) -> list[str]:
+def tables(frames: list[SlowFrame], slow: list[Run], runs: list[Run], engine: str) -> list[str]:
     total = sum(len(run.frames) for run in runs)
-    out = [f"slowest frames, of {total} frames in {len(runs)} runs:"]
+    out = [f"slowest frames, of {total} frames in {len(runs)} runs with --engine {engine}:"]
     width = max(len(run.game) for run in runs)
     out.append(f"{'rank':>4} {'ms':>9} {'frame':>6} {'median ms':>10}  {'game':<{width}}  source")
     for rank, f in enumerate(frames, 1):
@@ -207,6 +210,9 @@ def main() -> int:
     parser.add_argument("--frames", type=positive, help="frames of each run from power-on (default: bench's 3000)")
     parser.add_argument(
         "--repeat", type=positive, default=1, help="runs of each game, keeping each frame's fastest time (default 1)"
+    )
+    parser.add_argument(
+        "--engine", choices=("jit", "interp"), default="jit", help="what runs the CPU: bench's --engine (default jit)"
     )
     parser.add_argument("--rom-path", type=Path, default=ROOT / "rom", help="directory of the ROMs (default rom/)")
     parser.add_argument(
@@ -318,6 +324,7 @@ def main() -> int:
     slowest_runs = sorted(runs, key=lambda run: run.fps)[: args.top]
     if args.json and status != 2:
         report = {
+            "engine": args.engine,
             "runs": [run.as_dict() for run in runs],
             "slowest_frames": [f.as_dict() for f in slowest_frames],
             "slowest_runs": [run.as_dict() for run in slowest_runs],
@@ -331,7 +338,7 @@ def main() -> int:
         }
         print(json.dumps(report, indent=2))
     elif runs:
-        print("\n".join(tables(slowest_frames, slowest_runs, runs)))
+        print("\n".join(tables(slowest_frames, slowest_runs, runs, args.engine)))
 
     counts = f"{len(failed)} failed, {len(skipped)} movies skipped"
     if left_out:
@@ -344,7 +351,7 @@ def main() -> int:
     return finish(
         f"top frame {top.ms:.3f} ms ({top.run.game}, {top.run.source}, frame {top.frame}); "
         f"slowest run {slow.fps:.1f} fps ({slow.game}, {slow.source}); "
-        f"{len(runs)} runs finished, {counts}",
+        f"{len(runs)} runs finished with --engine {args.engine}, {counts}",
         status,
     )
 
