@@ -3,7 +3,7 @@
 
 Usage:
     check-regression.py --rom-path DIR [--base REV] [--apply PATCH ...] [--movie PATH ...]
-                        [--frames N] [--no-bench] [--repeat N] [--threshold PERCENT]
+                        [--frames N] [--no-bench] [--repeat N] [--threshold PERCENT] [--fresh]
 
 It builds the base, REV (HEAD by default) with the given patches applied, and the working
 tree as it is, then compares the two builds on the ROMs in DIR:
@@ -39,7 +39,7 @@ Why it runs this way:
     the same sources, both builds then have the same .rodata and every function at the same
     address.
   * The hashes do not depend on a quiet machine and run in parallel; the speed is measured
-    after them, alone, as bench-compare needs.
+    after them, as bench-compare needs the cores that it does not use quiet.
   * Only the new build runs the interpreter: its JIT is compared with the base's already,
     so one run more per ROM and movie shows whether all three agree. A run with the
     interpreter takes about three times as long as one with the JIT: the hashes of 44 games
@@ -47,7 +47,16 @@ Why it runs this way:
     frame, and the PPU stepped dot by dot) but takes some 25 times as long as the JIT, and
     from power-on it feeds pseudo-random input, so it checks other runs than these.
   * The two binaries are copied to target/check-regression/ok-emu-old and ok-emu-new, where
-    no later build replaces them.
+    no later build replaces them. Each has a key next to it, made of all that its build read:
+    the sources, the toolchain, cargo's configuration and the environment's. A tree with the
+    key of one of them is not built again, which takes almost three minutes: the base mostly
+    is the tree that the last check had as the new build, since committed or saved as a patch
+    of the series.
+  * The emulation is deterministic, so the hashes of a binary's runs stay true: hashes.json
+    keeps those of the two binaries, by the contents of the binary, of the ROM with the
+    firmware next to it, and of the movie. Only the base's are read from it. The new build
+    always runs, with the JIT and with the interpreter, so that each result of the base still
+    has two runs of today to agree with.
 
 Headless runs and `ok-emu bench` neither read nor write save files.
 
@@ -84,6 +93,8 @@ ROOT = Path(__file__).resolve().parent.parent
 BENCH_COMPARE = ROOT / "scripts" / "bench-compare.py"
 WORK = ROOT / "target" / "check-regression"
 BASE_TARGET = WORK / "base-target"
+OLD, NEW = WORK / "ok-emu-old", WORK / "ok-emu-new"
+HASHES = WORK / "hashes.json"
 # The last line of bench-compare's report.
 MARKED = re.compile(r"^(\d+) of (\d+) ROMs take more cycles", re.MULTILINE)
 BUSY = re.compile(r"; (\d+) ROMs? measured while other programs")
@@ -105,6 +116,8 @@ WORKSPACE_FILES = (
     ".rustfmt.toml", "clippy.toml", ".clippy.toml",
 )
 WORKSPACE_DIRS = (".cargo/", "crates/")
+# With the workspace files, all that a build reads of the repository.
+BUILD_DIRS = (".cargo/", "crates/", "cores/")
 # A path in a patch, after its `--- a/` or `+++ b/`.
 PATCH_PATH = re.compile(r"^(?:---|\+\+\+) [ab]/(.+)$", re.MULTILINE)
 SHA1 = re.compile(r"^SHA-1\s*:\s*(\w+)$", re.MULTILINE)
@@ -217,12 +230,64 @@ def build(src: Path, target: Path, what: str, env: dict[str, str] | None = None)
     return target / "release" / "ok-emu"
 
 
-def keep(binary: Path, name: str) -> Path:
-    """Copy a binary aside, where the next build cannot replace it."""
+def build_key(src: Path) -> str:
+    """A digest of all that a build in `src` reads: the files git does not ignore among the
+    workspace's, the toolchain, cargo's configuration outside `src` and the environment's."""
+    digest = hashlib.sha256()
+    digest.update(run(["rustc", "-vV"], src).stdout.encode())
+    for name in sorted(os.environ):
+        if name.startswith(("CARGO_", "RUST")) and name != "CARGO_TARGET_DIR":
+            digest.update(f"{name}={os.environ[name]}\0".encode())
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for config in (home / "config.toml", home / "config"):
+        digest.update(config.read_bytes() if config.is_file() else b"none\0")
+    listing = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", cwd=src)
+    for name in sorted(set(filter(None, listing.split("\0")))):
+        path = src / name
+        if (name in WORKSPACE_FILES or name.startswith(BUILD_DIRS)) and path.is_file():
+            digest.update(f"{name}\0{hashlib.sha256(path.read_bytes()).hexdigest()}\0".encode())
+    return digest.hexdigest()
+
+
+def key_of(kept: Path) -> str | None:
+    """The key of a binary that `keep` copied aside, if both are there."""
+    file = kept.with_name(kept.name + ".key")
+    return file.read_text() if file.exists() and kept.exists() else None
+
+
+def keep(binary: Path, kept: Path, key: str | None) -> None:
+    """Copy a binary aside, where the next build cannot replace it, with its key (None: it
+    has none that holds)."""
     WORK.mkdir(parents=True, exist_ok=True)
-    kept = WORK / name
+    file = kept.with_name(kept.name + ".key")
+    file.unlink(missing_ok=True)
     shutil.copy2(binary, kept)
-    return kept
+    if key:
+        file.write_text(key)
+
+
+def build_both(rev: str, patches: list[Path], fresh: bool) -> str:
+    """Leave the base's binary in OLD and the working tree's in NEW, building what neither
+    holds from an earlier run (with `fresh`, both); returns what the base is."""
+    src, base = prepare_base(rev, patches)
+    base_key = build_key(src)
+    holds = [kept for kept in (OLD, NEW) if not fresh and key_of(kept) == base_key]
+    if holds:
+        stage(f"the base, {base}, is the {'base' if holds[0] == OLD else 'new build'} of the last check")
+        if holds[0] != OLD:
+            keep(NEW, OLD, base_key)
+    # The change first: it is the one more likely not to build.
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
+    key = build_key(ROOT)
+    if not fresh and key_of(NEW) == key:
+        stage("the working tree is the new build of the last check")
+    else:
+        binary = build(ROOT, target, "the working tree")
+        # Sources edited meanwhile may or may not be in the binary.
+        keep(binary, NEW, key if build_key(ROOT) == key else None)
+    if not holds:
+        keep(build(src, BASE_TARGET, f"the base, {base}", remap_to_root(src)), OLD, base_key)
+    return base
 
 
 # --- emulation ---
@@ -302,11 +367,52 @@ def engine_difference(r: Run) -> str:
     return " and ".join(k for k, j, i in zip(("video", "audio"), r.new, r.interp) if j != i)
 
 
+def file_digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+class KnownHashes:
+    """The hashes of the runs of the last check's two binaries, from HASHES, for the base's
+    runs, and those of this check's for the next."""
+
+    def __init__(self, old: Path, new: Path, roms: list[Path], movies: list[Path], fresh: bool):
+        self.binaries = {b: file_digest(b) for b in (old, new)}
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            files = [*roms, *movies]
+            self.files = dict(zip(map(str, files), pool.map(file_digest, files)))
+        # Firmware that a game's chip runs lies next to the ROM.
+        firmware = sorted(p for d in {r.parent for r in roms} for p in d.glob("*.bin"))
+        self.firmware = [f"{p.name} {file_digest(p)}" for p in firmware]
+        try:
+            known = {} if fresh else json.loads(HASHES.read_text())
+        except (OSError, ValueError):
+            known = {}
+        self.known = {b: known.get(b, {}) for b in self.binaries.values()}
+
+    def run_key(self, args: list[str]) -> str:
+        # A ROM's or movie's contents in the place of its path.
+        named = [self.files.get(a, a) for a in args]
+        return hashlib.sha256("\n".join(named + self.firmware).encode()).hexdigest()
+
+    def of(self, ok_emu: Path, args: list[str]) -> tuple[str, str] | None:
+        found = self.known[self.binaries[ok_emu]].get(self.run_key(args))
+        return tuple(found) if found else None
+
+    def add(self, ok_emu: Path, args: list[str], found: tuple[str, str] | str) -> None:
+        if not isinstance(found, str):  # a failure may have had a passing cause
+            self.known[self.binaries[ok_emu]][self.run_key(args)] = found
+
+    def save(self) -> None:
+        HASHES.write_text(json.dumps(self.known))
+
+
 def compare_emulation(
-    old: Path, new: Path, roms: list[Path], movies: list[Path], frames: int
+    old: Path, new: Path, roms: list[Path], movies: list[Path], frames: int, fresh: bool
 ) -> Emulation:
     result = Emulation()
     hash_args = ["--headless", "--hash"]
+    movies = [m.resolve() for m in movies]
     runs = [Run(r.name, ["run", str(r), *hash_args, "--frames", str(frames)]) for r in roms]
     if movies:
         with ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -316,16 +422,26 @@ def compare_emulation(
             if rom is None:
                 result.skipped.append(f"{movie.name} (its ROM is not in the directory)")
                 continue
-            args = ["run", str(rom), *hash_args, "--play", str(movie.resolve())]
+            args = ["run", str(rom), *hash_args, "--play", str(movie)]
             runs.append(Run(f"{movie.name} on {rom.name}", args))
-    stage(f"hashing {len(runs)} runs with each build and with the new build's interpreter")
+    known = KnownHashes(old, new, roms, movies, fresh)
+    for r in runs:
+        r.old = known.of(old, r.args) or ""
+    todo = [r for r in runs if not r.old]
+    stage(f"hashing {len(runs)} runs with the new build, its JIT and its interpreter, and"
+          f" {len(todo)} with the base" + (", whose others are known" if len(todo) < len(runs) else ""))
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         # The longest runs first, so that the pool does not end with them alone.
         interps = pool.map(lambda r: hashes(new, [*r.args, "--engine", "interp"]), runs)
-        olds = pool.map(lambda r: hashes(old, r.args), runs)
+        ran = pool.map(lambda r: hashes(old, r.args), todo)
         news = pool.map(lambda r: hashes(new, r.args), runs)
-        for r, o, n, i in zip(runs, olds, news, interps):
-            r.old, r.new, r.interp = o, n, i
+        for r, o in zip(todo, ran):
+            r.old = o
+        for r, n, i in zip(runs, news, interps):
+            r.new, r.interp = n, i
+            known.add(old, r.args, r.old)
+            known.add(new, r.args, r.new)
+    known.save()
     for r in runs:
         engines = engine_difference(r)
         if engines:
@@ -451,6 +567,10 @@ def main() -> int:
         default=3.0,
         help="bench-compare marks ROMs slower by more than this many percent (default 3)",
     )
+    parser.add_argument(
+        "--fresh", action="store_true",
+        help="build both and run the base even if an earlier check's binaries and hashes serve",
+    )
     args = parser.parse_args()
 
     if not args.rom_path.is_dir():
@@ -485,15 +605,10 @@ def main() -> int:
         if not kept:
             raise Failure(f"no ROM of {', '.join(cores)} in {args.rom_path}")
         roms, movies = kept, kept_movies
-        # The change first: it is the one more likely not to build.
-        target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
-        new = keep(build(ROOT, target, "the working tree"), "ok-emu-new")
-        src, base = prepare_base(args.base, patches)
-        base_env = remap_to_root(src)
-        old = keep(build(src, BASE_TARGET, f"the base, {base}", base_env), "ok-emu-old")
-        emulation = compare_emulation(old, new, roms, movies, args.frames)
-        print(f"base: {base}: {old.relative_to(ROOT)}")
-        print(f"new:  the working tree: {new.relative_to(ROOT)}")
+        base = build_both(args.base, patches, args.fresh)
+        emulation = compare_emulation(OLD, NEW, roms, movies, args.frames, args.fresh)
+        print(f"base: {base}: {OLD.relative_to(ROOT)}")
+        print(f"new:  the working tree: {NEW.relative_to(ROOT)}")
         print(scope)
         print()
         print_emulation(emulation, len(roms), len(movies), args.frames)
@@ -501,7 +616,7 @@ def main() -> int:
         if not args.no_bench:
             print(flush=True)
             speed_regressed, busy = compare_speed(
-                old, new, args.rom_path, suffixes, args.repeat, args.threshold
+                OLD, NEW, args.rom_path, suffixes, args.repeat, args.threshold
             )
     except Failure as e:
         print(f"check-regression: {e}", file=sys.stderr)
