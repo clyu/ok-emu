@@ -86,6 +86,11 @@ impl Assembler {
         code
     }
 
+    /// Set the byte at `at`, assembled before.
+    pub fn set_u8(&mut self, at: usize, value: u8) {
+        self.code[at] = value;
+    }
+
     /// Set the four bytes at `at`, assembled before.
     pub fn set_u32(&mut self, at: usize, value: u32) {
         self.code[at..at + 4].copy_from_slice(&value.to_le_bytes());

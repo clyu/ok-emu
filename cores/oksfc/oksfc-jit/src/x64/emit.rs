@@ -409,7 +409,7 @@ impl Em<'_> {
 
     fn leave(&mut self, pc: u32) {
         asm!(self.ops
-            ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+            ; mov DWORD [BYTE r14 + off::EXIT_PC], pc as i32
             ; mov eax, ExitReason::Next as i32
         );
         self.jump_exit();
@@ -481,7 +481,7 @@ impl Em<'_> {
                 // The bytes of the page, which may be elsewhere in the host than they were.
                 let p = addr as u32 >> SA1_PAGE_BITS;
                 if page != Some(p) {
-                    let entry = (p << SA1_PAGE_SHIFT) as i32 + off::PAGE_READ;
+                    let entry = (p << SA1_PAGE_SHIFT) as i32 + i32::from(off::PAGE_READ);
                     asm!(self.ops ; mov rdx, QWORD [r15 + entry]);
                     self.fused(|ops| asm!(ops ; test rdx, rdx), |ops| asm!(ops ; jz =>modified));
                     page = Some(p);
@@ -530,7 +530,7 @@ impl Em<'_> {
     fn direct_penalty(&mut self) {
         self.directs += 1;
         let idle = self.idle_cycles();
-        self.fused(|ops| asm!(ops ; test DWORD [r14 + off::D], 0xFF), |ops| asm!(ops ; jz >no));
+        self.fused(|ops| asm!(ops ; test DWORD [BYTE r14 + off::D], 0xFF), |ops| asm!(ops ; jz >no));
         asm!(self.ops ; add r13, idle as i32 ; no:);
         self.most += idle;
     }
@@ -641,7 +641,7 @@ impl Em<'_> {
             ; mov r10d, ecx
             ; shr r10d, SA1_PAGE_BITS as i8
             ; shl r10d, SA1_PAGE_SHIFT as i8
-            ; mov rdx, QWORD [r15 + r10 + field]
+            ; mov rdx, QWORD [BYTE r15 + r10 + field]
         );
         self.fused(|ops| asm!(ops ; test rdx, rdx), |ops| asm!(ops ; jz =>exit));
         match access {
@@ -651,7 +651,7 @@ impl Em<'_> {
             Access::Write16 => asm!(self.ops ; mov WORD [rdx + rcx], ax),
         }
         for _ in 0..access.width() {
-            asm!(self.ops ; add r13, QWORD [r15 + r10 + off::PAGE_CYCLES]);
+            asm!(self.ops ; add r13, QWORD [BYTE r15 + r10 + off::PAGE_CYCLES]);
         }
         self.most += SA1_MEMORY * access.width();
     }
@@ -686,9 +686,9 @@ impl Em<'_> {
         self.access(if w == 1 { Access::Read8 } else { Access::Read16 });
         // The last byte read: the high one.
         if w == 1 {
-            asm!(self.ops ; mov BYTE [r14 + off::MDR], al);
+            asm!(self.ops ; mov BYTE [BYTE r14 + off::MDR], al);
         } else {
-            asm!(self.ops ; mov edx, eax ; shr edx, 8 ; mov BYTE [r14 + off::MDR], dl);
+            asm!(self.ops ; mov edx, eax ; shr edx, 8 ; mov BYTE [BYTE r14 + off::MDR], dl);
         }
         self.mdr = None;
     }
@@ -711,9 +711,9 @@ impl Em<'_> {
         self.page_check(w);
         self.access(if w == 1 { Access::Write8 } else { Access::Write16 });
         if w == 1 || high_first {
-            asm!(self.ops ; mov BYTE [r14 + off::MDR], al);
+            asm!(self.ops ; mov BYTE [BYTE r14 + off::MDR], al);
         } else {
-            asm!(self.ops ; mov edx, eax ; shr edx, 8 ; mov BYTE [r14 + off::MDR], dl);
+            asm!(self.ops ; mov edx, eax ; shr edx, 8 ; mov BYTE [BYTE r14 + off::MDR], dl);
         }
         self.mdr = None;
     }
@@ -754,7 +754,7 @@ impl Em<'_> {
         match mode {
             Mode::Abs | Mode::AbsX | Mode::AbsY => {
                 asm!(self.ops
-                    ; mov ecx, DWORD [r14 + off::DB]
+                    ; mov ecx, DWORD [BYTE r14 + off::DB]
                     ; shl ecx, 16
                     ; or ecx, op16
                 );
@@ -773,7 +773,7 @@ impl Em<'_> {
             Mode::Dp | Mode::DpX | Mode::DpY => {
                 self.direct_penalty();
                 asm!(self.ops
-                    ; mov ecx, DWORD [r14 + off::D]
+                    ; mov ecx, DWORD [BYTE r14 + off::D]
                     ; add ecx, op8
                 );
                 if mode != Mode::Dp {
@@ -789,7 +789,7 @@ impl Em<'_> {
             Mode::DpInd | Mode::DpXInd | Mode::DpIndY => {
                 self.direct_penalty();
                 asm!(self.ops
-                    ; mov ecx, DWORD [r14 + off::D]
+                    ; mov ecx, DWORD [BYTE r14 + off::D]
                     ; add ecx, op8
                 );
                 if mode == Mode::DpXInd {
@@ -805,7 +805,7 @@ impl Em<'_> {
             Mode::DpIndLong | Mode::DpIndLongY => {
                 self.direct_penalty();
                 asm!(self.ops
-                    ; mov ecx, DWORD [r14 + off::D]
+                    ; mov ecx, DWORD [BYTE r14 + off::D]
                     ; add ecx, op8
                     ; and ecx, 0xFFFF
                 );
@@ -867,7 +867,7 @@ impl Em<'_> {
         asm!(self.ops
             ; shl eax, 8
             ; or r11d, eax
-            ; mov ecx, DWORD [r14 + off::DB]
+            ; mov ecx, DWORD [BYTE r14 + off::DB]
             ; shl ecx, 16
             ; or ecx, r11d
         );
@@ -928,16 +928,16 @@ impl Em<'_> {
         let jae = |ops: &mut Asm| asm!(ops ; jae =>budget);
         let most_at = if self.sa1() {
             // The SA-1's run ends with the first instruction to reach the deadline.
-            self.fused(|ops| asm!(ops ; cmp r13, QWORD [r14 + off::DEADLINE]), jae);
+            self.fused(|ops| asm!(ops ; cmp r13, QWORD [BYTE r14 + off::DEADLINE]), jae);
             None
         } else {
             // Leave the instruction to the interpreter if it might not end before the next event:
             // if the clock after the most master cycles it may take is not below it, unless it may
             // run through the events ([`emit_pass`]). That most is known once the instruction's
-            // code is emitted, which then patches it in: the lea is `lea rax, [r13 + disp32]`.
-            self.ops.extend([0x49, 0x8D, 0x85, 0, 0, 0, 0]);
-            let most_at = self.ops.offset().0 - 4;
-            self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + off::DEADLINE]), jae);
+            // code is emitted, which then patches it in: the lea is `lea rax, [r13 + disp8]`.
+            self.ops.extend([0x49, 0x8D, 0x45, 0]);
+            let most_at = self.ops.offset().0 - 1;
+            self.fused(|ops| asm!(ops ; cmp rax, QWORD [BYTE r14 + off::DEADLINE]), jae);
             Some(most_at)
         };
         asm!(self.ops ; =>back);
@@ -947,7 +947,7 @@ impl Em<'_> {
         let unknown = self.alu_running() && unknown_cycles(insn, self.x8);
         // The SA-1's jumps may stop before themselves ([`Self::jump_back`]).
         if may_leave(insn.kind) || self.sa1() && is_jump(insn.kind) || unknown {
-            asm!(self.ops ; mov QWORD [r14 + off::INSN_CLOCK], r13);
+            asm!(self.ops ; mov QWORD [BYTE r14 + off::INSN_CLOCK], r13);
         }
         if unknown {
             let exit = self.insn_exit();
@@ -1037,21 +1037,21 @@ impl Em<'_> {
             }
             Kind::Cld => {
                 self.idle();
-                asm!(self.ops ; and DWORD [r14 + off::P], !8);
+                asm!(self.ops ; and DWORD [BYTE r14 + off::P], !8);
             }
             Kind::Sed => {
                 self.idle();
-                asm!(self.ops ; or DWORD [r14 + off::P], 8);
+                asm!(self.ops ; or DWORD [BYTE r14 + off::P], 8);
             }
             Kind::Sei => {
                 self.idle();
-                asm!(self.ops ; or DWORD [r14 + off::P], 4);
+                asm!(self.ops ; or DWORD [BYTE r14 + off::P], 4);
             }
             Kind::Cli => {
                 // An IRQ that waits comes after the next instruction: the dispatcher looks for one.
                 self.idle();
                 self.end_insn();
-                asm!(self.ops ; and DWORD [r14 + off::P], !4);
+                asm!(self.ops ; and DWORD [BYTE r14 + off::P], !4);
                 self.exit_unlinked(insn.next_pc());
             }
             Kind::Rep | Kind::Sep => self.rep_sep(insn),
@@ -1102,7 +1102,9 @@ impl Em<'_> {
         }
         debug_assert_eq!(self.statics, 0, "the static cycles are all added to the clock");
         if let Some(at) = most_at {
-            self.ops.set_u32(at, self.most);
+            // At most 10 cycles, of 12 master cycles at most.
+            assert!(self.most <= i8::MAX as u32, "{insn:?}: {} master cycles", self.most);
+            self.ops.set_u8(at, self.most as u8);
         } else {
             debug_assert!(u64::from(self.most) <= sa1::INSN_CYCLES, "{insn:?}: {} master cycles", self.most);
         }
@@ -1122,7 +1124,7 @@ impl Em<'_> {
     /// The last byte on the bus, if it is known here and not there yet.
     fn bus_holds(&mut self, byte: Option<u8>) {
         if let Some(b) = byte {
-            asm!(self.ops ; mov BYTE [r14 + off::MDR], b as i8);
+            asm!(self.ops ; mov BYTE [BYTE r14 + off::MDR], b as i8);
         }
     }
 
@@ -1140,7 +1142,7 @@ impl Em<'_> {
             // Decimal arithmetic is the interpreter's: it is told before the operand is read,
             // which may have had the multiplier and divider run ([`Self::alu_access`]).
             let exit = self.insn_exit();
-            self.fused(|ops| asm!(ops ; test DWORD [r14 + off::P], 8), |ops| asm!(ops ; jnz =>exit));
+            self.fused(|ops| asm!(ops ; test DWORD [BYTE r14 + off::P], 8), |ops| asm!(ops ; jnz =>exit));
         }
         self.load(insn, operand, w);
         match alu {
@@ -1346,15 +1348,15 @@ impl Em<'_> {
             Transfer::Txs => asm!(self.ops ; mov esi, ebx),
             Transfer::Tcs => asm!(self.ops ; mov esi, r12d),
             Transfer::Tsc => asm!(self.ops ; mov r12d, esi ; movzx edi, r12w),
-            Transfer::Tcd => asm!(self.ops ; mov DWORD [r14 + off::D], r12d ; movzx edi, r12w),
-            Transfer::Tdc => asm!(self.ops ; mov r12d, DWORD [r14 + off::D] ; movzx edi, r12w),
+            Transfer::Tcd => asm!(self.ops ; mov DWORD [BYTE r14 + off::D], r12d ; movzx edi, r12w),
+            Transfer::Tdc => asm!(self.ops ; mov r12d, DWORD [BYTE r14 + off::D] ; movzx edi, r12w),
         }
     }
 
     /// The status register into ecx (clobbers edx).
     fn materialize_p(&mut self) {
         asm!(self.ops
-            ; mov ecx, DWORD [r14 + off::P]
+            ; mov ecx, DWORD [BYTE r14 + off::P]
             ; and ecx, 0x3C
             ; or ecx, r8d
             ; mov edx, r9d
@@ -1371,7 +1373,7 @@ impl Em<'_> {
     /// lose.
     fn set_p(&mut self) {
         asm!(self.ops
-            ; mov DWORD [r14 + off::P], ecx
+            ; mov DWORD [BYTE r14 + off::P], ecx
             ; mov r8d, ecx
             ; and r8d, 1
             ; mov r9d, ecx
@@ -1430,8 +1432,8 @@ impl Em<'_> {
             StackReg::A => asm!(self.ops ; mov eax, r12d),
             StackReg::X => asm!(self.ops ; mov eax, ebx),
             StackReg::Y => asm!(self.ops ; mov eax, ebp),
-            StackReg::D => asm!(self.ops ; mov eax, DWORD [r14 + off::D]),
-            StackReg::Db => asm!(self.ops ; mov eax, DWORD [r14 + off::DB]),
+            StackReg::D => asm!(self.ops ; mov eax, DWORD [BYTE r14 + off::D]),
+            StackReg::Db => asm!(self.ops ; mov eax, DWORD [BYTE r14 + off::DB]),
             StackReg::Pb => asm!(self.ops ; mov eax, (insn.pc >> 16) as i32),
             StackReg::P => {
                 self.materialize_p();
@@ -1467,11 +1469,11 @@ impl Em<'_> {
                 self.nz_eax(w);
             }
             StackReg::Db => {
-                asm!(self.ops ; mov DWORD [r14 + off::DB], eax);
+                asm!(self.ops ; mov DWORD [BYTE r14 + off::DB], eax);
                 self.nz_eax(1);
             }
             StackReg::D => {
-                asm!(self.ops ; mov DWORD [r14 + off::D], eax);
+                asm!(self.ops ; mov DWORD [BYTE r14 + off::D], eax);
                 self.nz_eax(2);
             }
             StackReg::P | StackReg::Pb => unreachable!("PLP is apart; there is no PLK"),
@@ -1490,7 +1492,7 @@ impl Em<'_> {
         self.end_insn();
         let dispatcher = self.ops.new_dynamic_label();
         // In r11d, the flags that it clears.
-        asm!(self.ops ; mov ecx, eax ; mov r11d, ecx ; not r11d ; and r11d, DWORD [r14 + off::P]);
+        asm!(self.ops ; mov ecx, eax ; mov r11d, ecx ; not r11d ; and r11d, DWORD [BYTE r14 + off::P]);
         self.set_p();
         self.fused(|ops| asm!(ops ; test ecx, 0x10), |ops| asm!(ops ; jz >wide));
         asm!(self.ops ; and ebx, 0xFF ; and ebp, 0xFF ; wide:);
@@ -1522,7 +1524,7 @@ impl Em<'_> {
             Kind::Pei => {
                 self.direct_penalty();
                 asm!(self.ops
-                    ; mov ecx, DWORD [r14 + off::D]
+                    ; mov ecx, DWORD [BYTE r14 + off::D]
                     ; add ecx, insn.operand() as i32
                     ; and ecx, 0xFFFF
                 );
@@ -1591,8 +1593,8 @@ impl Em<'_> {
         }
         let exit = self.insn_exit();
         let je = |ops: &mut Asm| asm!(ops ; je =>exit);
-        self.fused(|ops| asm!(ops ; cmp DWORD [r14 + off::HEAD], target as i32), je);
-        asm!(self.ops ; mov rdx, QWORD [r14 + off::RETRIES]);
+        self.fused(|ops| asm!(ops ; cmp DWORD [BYTE r14 + off::HEAD], target as i32), je);
+        asm!(self.ops ; mov rdx, QWORD [BYTE r14 + off::RETRIES]);
         self.fused(|ops| asm!(ops ; cmp WORD [rdx + 2 * poll_slot(target) as i32], 0), je);
         true
     }
@@ -1601,7 +1603,7 @@ impl Em<'_> {
     /// instruction to the interpreter any more (clobbers rdx).
     fn count_back(&mut self, target: u32) {
         asm!(self.ops
-            ; mov rdx, QWORD [r14 + off::RETRIES]
+            ; mov rdx, QWORD [BYTE r14 + off::RETRIES]
             ; dec WORD [rdx + 2 * poll_slot(target) as i32]
         );
     }
@@ -1711,7 +1713,7 @@ impl Em<'_> {
         let exit = self.insn_exit();
         let je = |ops: &mut Asm| asm!(ops ; je =>exit);
         self.fused(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja >forward));
-        self.fused(|ops| asm!(ops ; cmp r11d, DWORD [r14 + off::HEAD]), je);
+        self.fused(|ops| asm!(ops ; cmp r11d, DWORD [BYTE r14 + off::HEAD]), je);
         // The head's slot ([`poll_slot`]).
         const _: () = assert!(sa1::POLL_SLOTS == 0x100);
         asm!(self.ops
@@ -1720,7 +1722,7 @@ impl Em<'_> {
             ; xor edx, r11d
             ; movzx edx, dl
             ; add edx, edx
-            ; add rdx, QWORD [r14 + off::RETRIES]
+            ; add rdx, QWORD [BYTE r14 + off::RETRIES]
         );
         self.fused(|ops| asm!(ops ; cmp WORD [rdx], 0), je);
         asm!(self.ops
@@ -1728,7 +1730,7 @@ impl Em<'_> {
             ; forward:
             ; lea edx, [r11 - i32::from(insn.kind == Kind::Rts)]
             ; shr edx, if long { 16 } else { 8 }
-            ; mov BYTE [r14 + off::MDR], dl
+            ; mov BYTE [BYTE r14 + off::MDR], dl
         );
         self.mdr = None;
     }
@@ -1753,18 +1755,18 @@ impl Em<'_> {
             ; imul edx, r11d, TARGET_HASH as i32
             ; shr edx, 32 - TARGET_BITS as i8
             ; shl edx, TARGET_SHIFT as i8
-            ; add rdx, QWORD [r14 + off::TARGETS]
+            ; add rdx, QWORD [BYTE r14 + off::TARGETS]
         );
         let jne = |ops: &mut Asm| asm!(ops ; jne =>not_found);
-        self.fused(|ops| asm!(ops ; cmp DWORD [rdx + off::TARGET_KEY], r11d), jne);
-        self.align_jump(6);
-        asm!(self.ops ; jmp QWORD [rdx + off::TARGET_ENTRY] ; =>not_found);
+        self.fused(|ops| asm!(ops ; cmp DWORD [BYTE rdx + off::TARGET_KEY], r11d), jne);
+        self.align_jump(3);
+        asm!(self.ops ; jmp QWORD [BYTE rdx + off::TARGET_ENTRY] ; =>not_found);
         self.align_jump(5);
         self.jump_to(self.env.not_found);
         if running {
             asm!(self.ops
                 ; =>busy
-                ; mov DWORD [r14 + off::EXIT_PC], r11d
+                ; mov DWORD [BYTE r14 + off::EXIT_PC], r11d
                 ; mov eax, ExitReason::Next as i32
             );
             self.jump_exit();
@@ -1793,7 +1795,7 @@ impl Em<'_> {
         self.idle();
         self.idle();
         self.end_insn();
-        asm!(self.ops ; =>moved ; mov DWORD [r14 + off::DB], dst >> 16);
+        asm!(self.ops ; =>moved ; mov DWORD [BYTE r14 + off::DB], dst >> 16);
         if insn.d.opcode() == 0x54 {
             asm!(self.ops ; inc ebx ; inc ebp);
         } else {
@@ -1883,8 +1885,8 @@ impl Em<'_> {
                         self.call_alu(at);
                     }
                     asm!(self.ops
-                        ; mov r13, QWORD [r14 + off::INSN_CLOCK]
-                        ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                        ; mov r13, QWORD [BYTE r14 + off::INSN_CLOCK]
+                        ; mov DWORD [BYTE r14 + off::EXIT_PC], pc as i32
                         ; mov eax, ExitReason::Interpret as i32
                     );
                     self.jump_exit();
@@ -1910,7 +1912,7 @@ impl Em<'_> {
                         asm!(self.ops ; jmp =>back);
                     } else {
                         asm!(self.ops
-                            ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                            ; mov DWORD [BYTE r14 + off::EXIT_PC], pc as i32
                             ; mov eax, ExitReason::Budget as i32
                         );
                         self.jump_exit();
@@ -1919,7 +1921,7 @@ impl Em<'_> {
                 Cold::Modified { label, pc } => {
                     asm!(self.ops
                         ; =>label
-                        ; mov DWORD [r14 + off::EXIT_PC], pc as i32
+                        ; mov DWORD [BYTE r14 + off::EXIT_PC], pc as i32
                         ; mov eax, ExitReason::Modified as i32
                     );
                     self.jump_exit();
@@ -2064,13 +2066,13 @@ pub fn emit_globals(base: usize) -> Globals {
         ; sub rsp, 8
         ; mov r14, rdi
         ; mov rax, rsi
-        ; mov r15, QWORD [r14 + off::FASTMEM]
-        ; mov r13, QWORD [r14 + off::CLOCK]
-        ; mov r12d, DWORD [r14 + off::A]
-        ; mov ebx, DWORD [r14 + off::X]
-        ; mov ebp, DWORD [r14 + off::Y]
-        ; mov esi, DWORD [r14 + off::S]
-        ; mov ecx, DWORD [r14 + off::P]
+        ; mov r15, QWORD [BYTE r14 + off::FASTMEM]
+        ; mov r13, QWORD [BYTE r14 + off::CLOCK]
+        ; mov r12d, DWORD [BYTE r14 + off::A]
+        ; mov ebx, DWORD [BYTE r14 + off::X]
+        ; mov ebp, DWORD [BYTE r14 + off::Y]
+        ; mov esi, DWORD [BYTE r14 + off::S]
+        ; mov ecx, DWORD [BYTE r14 + off::P]
         ; mov r8d, ecx
         ; and r8d, 1
         ; mov r9d, ecx
@@ -2090,13 +2092,13 @@ pub fn emit_globals(base: usize) -> Globals {
     ops.align(16, 0xCC);
     let exit = ops.offset().0;
     asm!(ops
-        ; mov DWORD [r14 + off::REASON], eax
-        ; mov DWORD [r14 + off::A], r12d
-        ; mov DWORD [r14 + off::X], ebx
-        ; mov DWORD [r14 + off::Y], ebp
-        ; mov DWORD [r14 + off::S], esi
-        ; mov QWORD [r14 + off::CLOCK], r13
-        ; mov ecx, DWORD [r14 + off::P]
+        ; mov DWORD [BYTE r14 + off::REASON], eax
+        ; mov DWORD [BYTE r14 + off::A], r12d
+        ; mov DWORD [BYTE r14 + off::X], ebx
+        ; mov DWORD [BYTE r14 + off::Y], ebp
+        ; mov DWORD [BYTE r14 + off::S], esi
+        ; mov QWORD [BYTE r14 + off::CLOCK], r13
+        ; mov ecx, DWORD [BYTE r14 + off::P]
         ; and ecx, 0x3C
         ; or ecx, r8d
         ; mov edx, r9d
@@ -2109,7 +2111,7 @@ pub fn emit_globals(base: usize) -> Globals {
     asm!(ops
         ; or ecx, 0x80
         ; positive:
-        ; mov DWORD [r14 + off::P], ecx
+        ; mov DWORD [BYTE r14 + off::P], ecx
         ; add rsp, 8
         ; pop r15
         ; pop r14
@@ -2123,9 +2125,9 @@ pub fn emit_globals(base: usize) -> Globals {
     ops.align(16, 0xCC);
     let not_found = ops.offset().0;
     asm!(ops
-        ; mov DWORD [r14 + off::WANTED], r11d
+        ; mov DWORD [BYTE r14 + off::WANTED], r11d
         ; and r11d, 0xFF_FFFF
-        ; mov DWORD [r14 + off::EXIT_PC], r11d
+        ; mov DWORD [BYTE r14 + off::EXIT_PC], r11d
         ; mov eax, ExitReason::Next as i32
     );
     align_jump(&mut ops, base, 5);
@@ -2151,7 +2153,7 @@ pub fn emit_globals(base: usize) -> Globals {
 pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
     let mut ops = Asm::new();
     if clock {
-        asm!(ops ; mov QWORD [r14 + off::CLOCK], r13);
+        asm!(ops ; mov QWORD [BYTE r14 + off::CLOCK], r13);
     }
     asm!(ops
         ; push rsi
@@ -2179,7 +2181,7 @@ pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
         ; pop rsi
     );
     if clock {
-        asm!(ops ; mov r13, QWORD [r14 + off::CLOCK]);
+        asm!(ops ; mov r13, QWORD [BYTE r14 + off::CLOCK]);
     }
     align_jump(&mut ops, base, 1);
     asm!(ops ; ret);
@@ -2203,9 +2205,9 @@ pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
 pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
     let mut ops = Asm::new();
     let jae = |ops: &mut Asm| asm!(ops ; jae >helper);
-    align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [r14 + off::DEADLINE]), jae);
+    align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [BYTE r14 + off::DEADLINE]), jae);
     asm!(ops ; lea rdx, [rax + REFRESH_CYCLES as i32]);
-    align_fused(&mut ops, base, |ops| asm!(ops ; cmp rdx, QWORD [r14 + off::CLEAR]), jae);
+    align_fused(&mut ops, base, |ops| asm!(ops ; cmp rdx, QWORD [BYTE r14 + off::CLEAR]), jae);
     align_jump(&mut ops, base, 1);
     asm!(ops
         ; ret
@@ -2229,7 +2231,7 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
         ; pop r8
         ; pop rdi
         ; pop rsi
-        ; mov r13, QWORD [r14 + off::CLOCK]
+        ; mov r13, QWORD [BYTE r14 + off::CLOCK]
     );
     align_fused(&mut ops, base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jz >stop));
     align_jump(&mut ops, base, 1);
@@ -2239,7 +2241,7 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
         // The instruction's return address.
         ; add rsp, 8
         ; and ecx, 0xFF_FFFF
-        ; mov DWORD [r14 + off::EXIT_PC], ecx
+        ; mov DWORD [BYTE r14 + off::EXIT_PC], ecx
         ; mov eax, ExitReason::Budget as i32
     );
     let at = ops.offset().0;
@@ -2256,6 +2258,20 @@ mod tests {
     use ok_jit_x64::split_jumps;
 
     const EXIT: usize = 0x3F00_0000;
+
+    /// For the S-CPU, on the OBC1's board with its routine `obc1`.
+    fn cpu(obc1: Option<usize>) -> Env {
+        let processor = Processor::Cpu {
+            attrs: 0x1000,
+            speeds: 0x2000,
+            pass: 0x3F00_1000,
+            alu: 0x3F00_2000,
+            obc1,
+            io: 0x3F00_4000,
+            moves: 0x3F00_5000,
+        };
+        Env { processor, exit: EXIT, not_found: 0x3F00_7000 }
+    }
 
     /// Blocks with every kind of jump, call and fastmem site that the emitter makes, for the
     /// S-CPU and the SA-1, compiled at every alignment, and the global routines at every
@@ -2307,19 +2323,6 @@ mod tests {
             (0x7E_2000, true, true, true, &[0x1A, 0xA5, 0x10, 0x80, 0xFB]),
             (0x7E_2010, false, true, true, &[0x1A, 0x44, 0x7F, 0x00]), // INC A, MVP
         ];
-        let cpu = |obc1| Env {
-            processor: Processor::Cpu {
-                attrs: 0x1000,
-                speeds: 0x2000,
-                pass: 0x3F00_1000,
-                alu: 0x3F00_2000,
-                obc1,
-                io: 0x3F00_4000,
-                moves: 0x3F00_5000,
-            },
-            exit: EXIT,
-            not_found: 0x3F00_7000,
-        };
         // On the OBC1's board too.
         let (cpu, obc1) = (cpu(None), cpu(Some(0x3F00_3000)));
         let sa1 = Processor::Sa1 { arithmetic: 0x3F00_6000, dma: 0x3F00_8000 };
@@ -2365,19 +2368,30 @@ mod tests {
         }
     }
 
+    /// The most master cycles that any instruction may take, from the slowest memory too, are a
+    /// displacement of a byte in its budget check.
+    #[test]
+    fn every_instruction_s_cycles_fit_its_budget_check() {
+        let env = cpu(None);
+        let mut emitted = Emitted::default();
+        let mut compiled = 0;
+        for i in 0..1024 {
+            let (op, m8, x8) = (i as u8, i & 0x100 != 0, i & 0x200 != 0);
+            let key = BlockKey { pc: 0x00_4000, m8, x8, memsel: true };
+            let code = [op, 0x50, 0x50, 0x50];
+            let byte = |a: u32| code.get(a.wrapping_sub(key.pc) as usize).map(|&value| CodeByte { value, ram: false });
+            let block = decode_block(key, byte);
+            // Compiling an instruction checks that its cycles fit.
+            emit_block(&mut emitted, &block, 0x4000_0000, &env, |_| false);
+            compiled += usize::from(!block.insns.is_empty());
+        }
+        assert!(compiled > 800, "{compiled} instructions");
+    }
+
     /// Whatever a block leaves in the buffers, the next is compiled in them as in new ones.
     #[test]
     fn kept_buffers_change_no_block() {
-        let processor = Processor::Cpu {
-            attrs: 0x1000,
-            speeds: 0x2000,
-            pass: 0x3F00_1000,
-            alu: 0x3F00_2000,
-            obc1: None,
-            io: 0x3F00_4000,
-            moves: 0x3F00_5000,
-        };
-        let env = Env { processor, exit: EXIT, not_found: 0x3F00_7000 };
+        let env = cpu(None);
         let block = |code: &[u8]| {
             let key = BlockKey { pc: 0x80_8000, m8: true, x8: true, memsel: false };
             let byte = |a: u32| code.get(a.wrapping_sub(key.pc) as usize).map(|&value| CodeByte { value, ram: false });

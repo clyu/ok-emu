@@ -193,31 +193,37 @@ impl Targets {
     }
 }
 
-/// Field offsets for the code generator.
+/// Field offsets for the code generator, each a displacement of a byte.
 pub mod off {
     use super::*;
-    pub const A: i32 = offset_of!(JitCtx, a) as i32;
-    pub const X: i32 = offset_of!(JitCtx, x) as i32;
-    pub const Y: i32 = offset_of!(JitCtx, y) as i32;
-    pub const S: i32 = offset_of!(JitCtx, s) as i32;
-    pub const D: i32 = offset_of!(JitCtx, d) as i32;
-    pub const DB: i32 = offset_of!(JitCtx, db) as i32;
-    pub const P: i32 = offset_of!(JitCtx, p) as i32;
-    pub const MDR: i32 = offset_of!(JitCtx, mdr) as i32;
-    pub const CLOCK: i32 = offset_of!(JitCtx, clock) as i32;
-    pub const FASTMEM: i32 = offset_of!(JitCtx, fastmem) as i32;
-    pub const INSN_CLOCK: i32 = offset_of!(JitCtx, insn_clock) as i32;
-    pub const DEADLINE: i32 = offset_of!(JitCtx, deadline) as i32;
-    pub const EXIT_PC: i32 = offset_of!(JitCtx, exit_pc) as i32;
-    pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
-    pub const HEAD: i32 = offset_of!(JitCtx, head) as i32;
-    pub const RETRIES: i32 = offset_of!(JitCtx, retries) as i32;
-    pub const CLEAR: i32 = offset_of!(JitCtx, clear) as i32;
-    pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;
-    pub const WANTED: i32 = offset_of!(JitCtx, wanted) as i32;
-    pub const TARGET_KEY: i32 = offset_of!(Target, key) as i32;
-    pub const TARGET_ENTRY: i32 = offset_of!(Target, entry) as i32;
-    pub const PAGE_READ: i32 = offset_of!(Sa1Page, read) as i32;
-    pub const PAGE_WRITE: i32 = offset_of!(Sa1Page, write) as i32;
-    pub const PAGE_CYCLES: i32 = offset_of!(Sa1Page, cycles) as i32;
+
+    const fn near(offset: usize) -> i8 {
+        assert!(offset <= i8::MAX as usize, "a field that compiled code uses, out of a byte's reach");
+        offset as i8
+    }
+
+    pub const A: i8 = near(offset_of!(JitCtx, a));
+    pub const X: i8 = near(offset_of!(JitCtx, x));
+    pub const Y: i8 = near(offset_of!(JitCtx, y));
+    pub const S: i8 = near(offset_of!(JitCtx, s));
+    pub const D: i8 = near(offset_of!(JitCtx, d));
+    pub const DB: i8 = near(offset_of!(JitCtx, db));
+    pub const P: i8 = near(offset_of!(JitCtx, p));
+    pub const MDR: i8 = near(offset_of!(JitCtx, mdr));
+    pub const CLOCK: i8 = near(offset_of!(JitCtx, clock));
+    pub const FASTMEM: i8 = near(offset_of!(JitCtx, fastmem));
+    pub const INSN_CLOCK: i8 = near(offset_of!(JitCtx, insn_clock));
+    pub const DEADLINE: i8 = near(offset_of!(JitCtx, deadline));
+    pub const EXIT_PC: i8 = near(offset_of!(JitCtx, exit_pc));
+    pub const REASON: i8 = near(offset_of!(JitCtx, reason));
+    pub const HEAD: i8 = near(offset_of!(JitCtx, head));
+    pub const RETRIES: i8 = near(offset_of!(JitCtx, retries));
+    pub const CLEAR: i8 = near(offset_of!(JitCtx, clear));
+    pub const TARGETS: i8 = near(offset_of!(JitCtx, targets));
+    pub const WANTED: i8 = near(offset_of!(JitCtx, wanted));
+    pub const TARGET_KEY: i8 = near(offset_of!(Target, key));
+    pub const TARGET_ENTRY: i8 = near(offset_of!(Target, entry));
+    pub const PAGE_READ: i8 = near(offset_of!(Sa1Page, read));
+    pub const PAGE_WRITE: i8 = near(offset_of!(Sa1Page, write));
+    pub const PAGE_CYCLES: i8 = near(offset_of!(Sa1Page, cycles));
 }
