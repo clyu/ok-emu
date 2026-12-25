@@ -607,17 +607,28 @@ impl Arena {
         unsafe { self.backing_ptr(region, offset).write(value) }
     }
 
+    /// The first byte of a region in the backing view; the others follow `1 << self.shift` bytes
+    /// apart.
+    fn region_start(&self, region: Region) -> *mut u8 {
+        // SAFETY: a region starts inside the backing mapping, or at its end if it is empty.
+        unsafe { self.backing.as_ptr().add(self.regions[region as usize].0 << self.shift) }
+    }
+
     /// Copy compact bytes into a region starting at offset 0.
     pub fn region_load(&mut self, region: Region, data: &[u8]) {
         assert!(data.len() <= self.region_len(region), "data larger than {region:?}");
+        let (start, shift) = (self.region_start(region), self.shift);
         for (i, &b) in data.iter().enumerate() {
-            self.region_write(region, i, b);
+            // SAFETY: i is less than the region's length; the backing view is RW.
+            unsafe { start.add(i << shift).write(b) };
         }
     }
 
     /// Copy a whole region out as compact bytes.
     pub fn region_dump(&self, region: Region) -> Vec<u8> {
-        (0..self.region_len(region)).map(|i| self.region_read(region, i)).collect()
+        let (start, shift) = (self.region_start(region), self.shift);
+        // SAFETY: i is less than the region's length; the backing view is RW.
+        (0..self.region_len(region)).map(|i| unsafe { start.add(i << shift).read() }).collect()
     }
 
     /// Fill a whole region with one value.
