@@ -149,7 +149,7 @@ struct Addr {
     /// add to it.
     index: Option<(u8, u8)>,
     disp: i32,
-    /// The guest's register that an access of a word shows to be even.
+    /// The address register that an access of a word shows to be even.
     proves: Option<u8>,
 }
 
@@ -235,8 +235,8 @@ struct Gen<'a> {
     out: &'a mut Emitted,
     cold: Vec<Cold>,
     pending: Pending,
-    /// The guest's registers known to be even.
-    even: u16,
+    /// The address registers known to be even.
+    even: u8,
     /// Cycles from the block's entry to the start of the instruction.
     spent: u32,
     insn: Insn,
@@ -699,7 +699,7 @@ impl Gen<'_> {
     }
 
     fn set_even(&mut self, r: u8, even: bool) {
-        self.even = self.even & !(1 << r) | u16::from(even) << r;
+        self.even = self.even & !(1 << r) | u8::from(even) << r;
     }
 
     /// The address of an operand of `sz`, whose words start at `word` of the instruction; takes
@@ -744,7 +744,7 @@ impl Gen<'_> {
     fn based(&mut self, r: u8, disp: i32, sz: Size) -> Addr {
         let disp = disp + self.moved[usize::from(r)];
         let from = loc(an(r));
-        if sz == Size::B || disp & 1 == 0 && self.is_even(an(r)) {
+        if sz == Size::B || disp & 1 == 0 && self.is_even(r) {
             let host = match from {
                 Rm::Reg(host) => host,
                 Rm::Mem { .. } => {
@@ -754,7 +754,7 @@ impl Gen<'_> {
             };
             return Addr { index: Some((host, 0)), disp, proves: None };
         }
-        let proves = (disp & 1 == 0).then_some(an(r));
+        let proves = (disp & 1 == 0).then_some(r);
         // From an odd address a negative displacement would go back below 4 GiB.
         if disp & 1 == 0 && disp >= 0 {
             self.rorx(ECX, from, 1);
@@ -947,7 +947,7 @@ impl Gen<'_> {
             }
         }
         if by & 1 != 0 {
-            self.set_even(an(r), false);
+            self.set_even(r, false);
         }
     }
 
@@ -1009,10 +1009,13 @@ impl Gen<'_> {
         self.commit();
     }
 
-    /// Writes a guest register, all of it. `even` tells whether the value is known to be.
+    /// Writes a guest register, all of it. `even` tells whether the value is known to be, which
+    /// matters for an address register.
     fn set(&mut self, r: u8, from: u8, even: bool) {
         self.mov(Size::L, loc(r), from);
-        self.set_even(r, even);
+        if r >= 8 {
+            self.set_even(r - 8, even);
+        }
     }
 
     // ---- instructions
@@ -1026,13 +1029,13 @@ impl Gen<'_> {
                 if let Ea::Imm = src {
                     let v = sz.extend(self.immediate(sz, &mut word));
                     self.mov_imm(loc(an(r)), v);
-                    self.set_even(an(r), v & 1 == 0);
+                    self.set_even(r, v & 1 == 0);
                     return;
                 }
                 let v = self.operand(src, sz, &mut word);
                 self.commit();
                 let Val::Reg(from) = v else { unreachable!("it is no immediate") };
-                let even = matches!(src, Ea::A(s) if self.is_even(an(s)));
+                let even = matches!(src, Ea::A(s) if self.is_even(s));
                 if sz == Size::L {
                     self.set(an(r), from, even);
                 } else {
@@ -1043,7 +1046,6 @@ impl Gen<'_> {
             Op::Moveq { dn } => {
                 let v = Size::B.extend(u32::from(insn.words[0]));
                 self.mov_imm(loc(dn), v);
-                self.set_even(dn, v & 1 == 0);
                 self.nz(Size::L, loc(dn));
             }
             Op::AluReg { op, sz, src, dn } => {
@@ -1052,9 +1054,6 @@ impl Gen<'_> {
                 self.kill();
                 self.alu(op, sz, loc(dn), v);
                 self.after_alu(op);
-                if op != Alu::Cmp {
-                    self.set_even(dn, false);
-                }
             }
             Op::AluEa { op, sz, dn, dst } => {
                 let place = self.change(dst, sz, &mut word);
@@ -1070,7 +1069,6 @@ impl Gen<'_> {
                 }
                 self.changed(place, sz);
                 self.after_alu(op);
-                self.odd(dst);
             }
             Op::AluImm { op, sz, dst } => {
                 let v = Val::Imm(self.immediate(sz, &mut word));
@@ -1083,7 +1081,6 @@ impl Gen<'_> {
                     let place = self.change(dst, sz, &mut word);
                     self.alu(op, sz, place.rm(), v);
                     self.changed(place, sz);
-                    self.odd(dst);
                 }
                 self.after_alu(op);
             }
@@ -1094,7 +1091,6 @@ impl Gen<'_> {
                 let place = self.change(dst, sz, &mut word);
                 self.alu(op, sz, place.rm(), Val::Imm(n.into()));
                 self.changed(place, sz);
-                self.odd(dst);
                 self.after_alu(op);
             }
             Op::AluAddr { op, sz, src, an: r } => self.alu_address(op, sz, src, r, &mut word),
@@ -1104,7 +1100,6 @@ impl Gen<'_> {
                 self.carry_from_x();
                 self.sized(sz, if op == Alu::Add { 0x10 } else { 0x18 }, s, loc(x));
                 self.after_extended();
-                self.set_even(x, false);
             }
             Op::Cmpm { sz, x, y } => {
                 let from = self.address(Ea::Inc(y), sz, &mut word);
@@ -1146,8 +1141,8 @@ impl Gen<'_> {
             }
             Op::Lea { ea, an: r } => {
                 let even = match ea {
-                    Ea::Ind(s) => self.is_even(an(s)),
-                    Ea::Disp(s) => self.is_even(an(s)) && insn.words[1] & 1 == 0,
+                    Ea::Ind(s) => self.is_even(s),
+                    Ea::Disp(s) => self.is_even(s) && insn.words[1] & 1 == 0,
                     _ => constant(ea, insn.pc.wrapping_add(2), &insn.words[1..]).is_some_and(|a| a & 1 == 0),
                 };
                 match loc(an(r)) {
@@ -1158,7 +1153,7 @@ impl Gen<'_> {
                         self.mov(Size::L, to, EDX);
                     }
                 }
-                self.set_even(an(r), even);
+                self.set_even(r, even);
             }
             Op::Pea { ea } => {
                 self.effective(EDX, ea);
@@ -1171,7 +1166,7 @@ impl Gen<'_> {
                 self.commit();
                 let sp = HOST[15].expect("A7 has a register");
                 self.mov(Size::L, loc(an(r)), sp);
-                self.set_even(an(r), true);
+                self.set_even(r, true);
                 self.move_an(7, i32::from(insn.words[1] as i16));
             }
             Op::Unlk { an: r } => {
@@ -1180,7 +1175,7 @@ impl Gen<'_> {
                 let sp = HOST[15].expect("A7 has a register");
                 self.get(sp, loc(an(r)));
                 self.lea(sp, sp, None, 4);
-                self.set_even(an(7), true);
+                self.set_even(7, true);
                 self.set(an(r), EDX, false);
             }
             Op::MovemStore { sz, ea } => self.movem(sz, ea, true),
@@ -1205,7 +1200,6 @@ impl Gen<'_> {
                         self.mov(Size::L, from, EDX);
                     }
                 }
-                self.set_even(dn, false);
                 self.nz(Size::L, from);
             }
             Op::Ext { sz, dn } => {
@@ -1217,19 +1211,13 @@ impl Gen<'_> {
             Op::Exg { x, y } => {
                 self.get(EAX, loc(x));
                 self.get(EDX, loc(y));
-                let (a, b) = (self.is_even(x), self.is_even(y));
+                let even = |r: u8| r >= 8 && self.is_even(r - 8);
+                let (a, b) = (even(x), even(y));
                 self.set(x, EDX, b);
                 self.set(y, EAX, a);
             }
             Op::Nop => {}
             op => unreachable!("{op:?} is left to the interpreter"),
-        }
-    }
-
-    /// The data register of an operand is not known to be even any more.
-    fn odd(&mut self, ea: Ea) {
-        if let Ea::D(r) = ea {
-            self.set_even(r, false);
         }
     }
 
@@ -1297,7 +1285,6 @@ impl Gen<'_> {
                 }
             }
             self.commit();
-            self.set_even(r, false);
             return self.nz(sz, to);
         }
         let from = match self.operand(src, sz, &mut word) {
@@ -1339,7 +1326,7 @@ impl Gen<'_> {
                 // It leaves the flags alone.
                 self.save();
                 self.alu(op, Size::L, to, Val::Reg(from));
-                self.set_even(an(r), false);
+                self.set_even(r, false);
             }
         }
     }
@@ -1356,12 +1343,10 @@ impl Gen<'_> {
                     Ea::D(r) if sz == Size::L => {
                         self.kill();
                         self.mov_imm(loc(r), 0);
-                        self.set_even(r, true);
                     }
                     Ea::D(r) => {
                         self.kill();
                         self.alu(Alu::And, sz, loc(r), Val::Imm(0));
-                        self.set_even(r, true);
                     }
                     _ => {
                         let addr = self.address(ea, sz, word);
@@ -1382,7 +1367,6 @@ impl Gen<'_> {
                 // NOT leaves the flags alone.
                 self.alu(Alu::Eor, sz, place.rm(), Val::Imm(sz.mask()));
                 self.changed(place, sz);
-                self.odd(ea);
                 self.flags(Pending::All);
             }
             Unary::Neg => {
@@ -1400,7 +1384,6 @@ impl Gen<'_> {
                 self.rm(width(sz), &[0x1A | u8::from(sz != Size::B)], EDX, loc(r));
                 self.mov(sz, loc(r), EDX);
                 self.after_extended();
-                self.set_even(r, false);
             }
         }
     }
@@ -1436,7 +1419,6 @@ impl Gen<'_> {
             return self.commit();
         }
         self.mov(Size::B, self.place_of(ea), EDX);
-        self.odd(ea);
         if !matches!(cond, Cond::T | Cond::F) {
             // Two cycles more if it holds.
             self.lea(13, 13, Some((EDX, 1)), 0);
@@ -1562,7 +1544,7 @@ impl Gen<'_> {
         asm!(self.ops ; add eax, eax ; sub r13d, eax);
         self.extend(EAX, loc(dn), Size::W, signed);
         asm!(self.ops ; imul eax, edx);
-        self.set(dn, EAX, false);
+        self.mov(Size::L, loc(dn), EAX);
         self.nz(Size::L, Rm::Reg(EAX));
     }
 
@@ -1571,7 +1553,6 @@ impl Gen<'_> {
         let to = loc(dn);
         let digit = shift_digit(op, left);
         self.kill();
-        self.set_even(dn, false);
         match op {
             Shift::Ro => {
                 self.shift_imm(sz, digit, to, n);
@@ -1624,7 +1605,6 @@ impl Gen<'_> {
         self.get(ECX, loc(count));
         asm!(self.ops ; and ecx, 63);
         align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp ecx, 31), |ops| asm!(ops ; ja =>leave));
-        self.set_even(dn, false);
         let (zero, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
         align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test ecx, ecx), |ops| asm!(ops ; jz =>zero));
         asm!(self.ops ; lea eax, [rcx + rcx] ; sub r13d, eax);
@@ -1725,11 +1705,10 @@ impl Gen<'_> {
                 }
             }
         }
-        if op != BitOp::Tst {
-            self.odd(ea);
-            if let Some(place) = place {
-                self.changed(place, sz);
-            }
+        if op != BitOp::Tst
+            && let Some(place) = place
+        {
+            self.changed(place, sz);
         }
         self.flags(Pending::BitC);
     }
@@ -1805,7 +1784,9 @@ impl Gen<'_> {
                     self.mov(Size::L, to, EDX);
                 }
             }
-            self.set_even(r, false);
+            if r >= 8 {
+                self.set_even(r - 8, false);
+            }
         }
         match ea {
             Ea::Dec(r) => self.move_an(r, -length),
