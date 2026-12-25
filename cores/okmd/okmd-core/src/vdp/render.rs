@@ -209,6 +209,22 @@ fn solid(dots: u64) -> u64 {
     bits * 0xFF
 }
 
+/// Replaces the dots `a` of plane A by what [`MIXED`] gives for them, those of plane B and the
+/// sprites' without shadow and highlight. It compares the dots, where the tables take a load each:
+/// the compiler has 32 of them compared at once, but only in a function of its own, which knows
+/// that the slices are apart. Inlined, it took longer than the tables.
+#[inline(never)]
+fn mix_plain(a: &mut [u8], b: &[u8], sprites: &[u8]) {
+    // 0 for a dot that lets through, 1, or 2 with priority: of equals the layer in front is seen.
+    let level = |dot: u8| if dot & 0xF == 0 { 0 } else { 1 + (dot >> 6 & 1) };
+    for ((a, &b), &s) in a.iter_mut().zip(b).zip(sprites) {
+        let (level_a, level_b, level_s) = (level(*a), level(b), level(s));
+        let (plane, level) = if level_a >= level_b { (*a, level_a) } else { (b, level_b) };
+        let (dot, level) = if level_s >= level { (s, level_s) } else { (plane, level) };
+        *a = if level == 0 { 0 } else { dot & 0x3F };
+    }
+}
+
 /// How the sprites' table and the planes' maps give a tile its palette and priority.
 fn attributes(entry: u16) -> u8 {
     ((entry >> 13 & 3) as u8 * 0x10) | if entry & 0x8000 != 0 { PRIORITY } else { 0 }
@@ -617,11 +633,17 @@ impl Vdp {
                 let seen = planes[usize::from(b) << 7 | usize::from(a)];
                 usize::from(mixed[shaded | usize::from(seen) << 7 | usize::from(s)])
             };
-            let dots = line[from..to].iter_mut().zip(source);
-            if test == 0 {
+            if test == 0 && shaded == 0 {
+                let mut dots = [0; STRIDE];
+                let dots = &mut dots[..to - from];
+                dots.copy_from_slice(a);
+                mix_plain(dots, b, if sprites { &r.sprites[8 + from..8 + to] } else { &[0; STRIDE][..to - from] });
+                line[from..to].iter_mut().zip(dots).for_each(|(dot, c)| *dot = r.palette[usize::from(*c)]);
+            } else if test == 0 {
+                let dots = line[from..to].iter_mut().zip(source);
                 dots.for_each(|(dot, (a, b, s))| *dot = r.palette[mix(a, b, s)]);
             } else {
-                dots.for_each(|(dot, (a, b, s))| {
+                line[from..to].iter_mut().zip(source).for_each(|(dot, (a, b, s))| {
                     let everywhere = [0, s, a, b][test >> 1] & 0x3F;
                     let mixed = if test & 1 != 0 { 0 } else { mix(a, b, s) };
                     // The colours that are seen at once are combined; the background is not one.
@@ -721,6 +743,17 @@ mod tests {
             solid(u64::from_le_bytes([0x10, 0x4F, 0, 1, 0x60, 8, 0x3E, 0])).to_le_bytes(),
             [0, 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0]
         );
+    }
+
+    #[test]
+    fn dots_compared_are_as_in_the_tables() {
+        for (i, &planes) in PLANES.iter().enumerate() {
+            let (a, b) = (i as u8 & 0x7F, (i >> 7) as u8);
+            let sprites: [u8; 0x80] = std::array::from_fn(|s| s as u8);
+            let mut dots = [a; 0x80];
+            mix_plain(&mut dots, &[b; 0x80], &sprites);
+            assert_eq!(dots[..], MIXED[usize::from(planes) << 7..][..0x80], "{a:02X} {b:02X}");
+        }
     }
 
     #[test]
