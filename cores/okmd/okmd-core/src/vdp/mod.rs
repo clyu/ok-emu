@@ -576,6 +576,7 @@ impl Vdp {
             if self.sprite_cache[at] != v {
                 self.sprites_to(time);
                 self.sprite_cache[at] = v;
+                self.renderer.sprites_changed();
             }
         }
     }
@@ -730,6 +731,9 @@ impl Vdp {
             self.renderer.sprite_slot = self.slot;
         }
         self.regs[register] = v;
+        if register == 12 {
+            self.renderer.sprites_changed();
+        }
         self.check_border();
         self.renderer.registers_changed();
     }
@@ -807,6 +811,7 @@ impl Vdp {
     pub fn resume(&mut self, renderer: Renderer) {
         self.renderer = renderer;
         self.renderer.registers_changed();
+        self.renderer.sprites_changed();
     }
 
     /// The interrupts that wait, and what the chip does: for the debugger.

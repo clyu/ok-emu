@@ -97,6 +97,17 @@ struct Sprite {
     x: u16,
 }
 
+/// The sprites in the order of their links, as far as the chip checks them for a line: which one,
+/// its position and its height, 0 after the last. It holds until the copy of their table changes,
+/// or register 12.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Order {
+    stale: bool,
+    sprites: [u8; 80],
+    ys: [u16; 80],
+    heights: [u16; 80],
+}
+
 /// What drawing keeps from one line or part of a line to the next. None of it is in a saved
 /// state, as all of it is made anew in a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +140,7 @@ pub struct Renderer {
     /// Sprites on the next line, in their order.
     visible: [u8; 20],
     visible_count: u8,
+    order: Box<Order>,
     /// Those that are fetched.
     fetched: [Sprite; 20],
     fetched_count: u8,
@@ -168,6 +180,7 @@ impl Default for Renderer {
             checking: 0,
             visible: [0; 20],
             visible_count: 0,
+            order: Box::new(Order { stale: true, sprites: [0; 80], ys: [0; 80], heights: [0; 80] }),
             fetched: [Sprite::default(); 20],
             fetched_count: 0,
             cells: [0; 2],
@@ -191,6 +204,12 @@ impl Renderer {
 
     pub(super) fn registers_changed(&mut self) {
         self.palette_stale = true;
+    }
+
+    /// The copy of the sprites' table changed, or register 12, or the renderer goes on with another
+    /// chip.
+    pub(super) fn sprites_changed(&mut self) {
+        self.order.stale = true;
     }
 }
 
@@ -323,6 +342,9 @@ impl Vdp {
         let doubled = self.doubled();
         let next = if self.line == self.lines() - 1 { 0 } else { self.line + 1 };
         let at = (u32::from(self.v_counter(next)) + 128) << doubled | u32::from(self.odd) & doubled;
+        if count == 4 * u16::from(most) && self.renderer.checking == 0 {
+            return self.check_all_sprites(at as u16, most);
+        }
         for _ in 0..count {
             let sprite = self.renderer.checking;
             if sprite >= 4 * most {
@@ -342,6 +364,55 @@ impl Vdp {
                 }
             }
             self.renderer.checking = link;
+        }
+    }
+
+    /// All checks for a line in which nothing changes meanwhile, as for most lines: `at` is where
+    /// it lies among the sprites' positions. Going from link to link took most of the time of the
+    /// sprites.
+    fn check_all_sprites(&mut self, at: u16, most: u8) {
+        let mask = 0x1FF << self.doubled() | self.doubled() as u16;
+        if self.renderer.order.stale {
+            self.order_sprites(mask, most);
+        }
+        let r = &mut self.renderer;
+        let mut hits = [0; 80];
+        for ((hit, y), height) in hits.iter_mut().zip(&r.order.ys).zip(&r.order.heights) {
+            *hit = u8::from(at.wrapping_sub(*y) & mask < *height);
+        }
+        // No sprite is checked again in this line.
+        r.checking = 0xFF;
+        for (i, hits) in hits.as_chunks::<8>().0.iter().enumerate() {
+            let mut hits = u64::from_le_bytes(*hits);
+            while hits != 0 {
+                if r.visible_count == most {
+                    self.overflow = true;
+                    return;
+                }
+                let sprite = r.order.sprites[8 * i + hits.trailing_zeros() as usize / 8];
+                r.visible[usize::from(r.visible_count)] = sprite;
+                r.visible_count += 1;
+                hits &= hits - 1;
+            }
+        }
+    }
+
+    /// Makes [`Order`] anew.
+    fn order_sprites(&mut self, mask: u16, most: u8) {
+        let doubled = self.doubled();
+        let order = &mut self.renderer.order;
+        order.stale = false;
+        order.heights.fill(0);
+        let mut sprite = 0;
+        for i in 0..4 * usize::from(most) {
+            if sprite >= 4 * most {
+                break;
+            }
+            let [y, low, size, link] = self.sprite_cache.as_chunks::<4>().0[usize::from(sprite)];
+            order.sprites[i] = sprite;
+            order.ys[i] = u16::from_be_bytes([y, low]) & mask;
+            order.heights[i] = (u16::from(size & 3) + 1) << (3 + doubled);
+            sprite = if link & 0x7F == 0 { 0xFF } else { link & 0x7F };
         }
     }
 
@@ -765,6 +836,61 @@ mod tests {
             mix_plain(&mut dots, &[b; 0x80], &sprites);
             assert_eq!(dots[..], MIXED[usize::from(planes) << 7..][..0x80], "{a:02X} {b:02X}");
         }
+    }
+
+    #[test]
+    fn sprites_checked_at_once_are_those_found_link_by_link() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        let mut vdp = Vdp::new(false);
+        vdp.set_register(1, 0x44);
+        // The sprites found in so many goes.
+        let checked = |vdp: &mut Vdp, times: u16| {
+            let most = if vdp.h40() { 20 } else { 16 };
+            vdp.start_line();
+            vdp.overflow = false;
+            for _ in 0..times {
+                vdp.check_sprites(4 * u16::from(most) / times, most);
+            }
+            let r = &vdp.renderer;
+            (r.visible[..usize::from(r.visible_count)].to_vec(), vdp.overflow)
+        };
+        let (mut most_seen, mut overflows) = (0, 0);
+        for round in 0..20_000 {
+            match random(20) {
+                0 => vdp.set_register(12, [0x81, 0x00, 0x87, 0x06][random(4) as usize]),
+                1..10 => {
+                    // Close to each other in one table, and links that mostly go on.
+                    let (sprite, table) = (random(80), vdp.sprite_table());
+                    let y = 128 + random(if round % 4000 < 2000 { 60 } else { 512 });
+                    let link = if random(30) == 0 { random(128) } else { sprite + 1 };
+                    for (at, v) in [y >> 8, y, random(16), link].into_iter().enumerate() {
+                        vdp.write_vram(table + 8 * sprite + at as u32, v as u8, 0);
+                    }
+                }
+                _ => {}
+            }
+            vdp.line = random(224) as u16;
+            let mut by_links = vdp.clone();
+            let found = checked(&mut vdp, 1);
+            assert_eq!(found, checked(&mut by_links, 2), "round {round}");
+            (most_seen, overflows) = (most_seen.max(found.0.len()), overflows + u32::from(found.1));
+        }
+        assert!(most_seen == 20 && overflows > 100, "{most_seen} sprites on a line, {overflows} with more");
+        // A state is loaded whose chip has no sprites in the picture.
+        let mut loaded = Vdp::new(false);
+        loaded.resume(vdp.renderer.clone());
+        let [before, after] = [&mut vdp, &mut loaded].map(|vdp| {
+            let on = |line: u16| {
+                vdp.line = line;
+                checked(vdp, 1).0.len()
+            };
+            (0..224).map(on).sum::<usize>()
+        });
+        assert!(before > 0 && after == 0, "{before} on all lines, then {after}");
     }
 
     #[test]
