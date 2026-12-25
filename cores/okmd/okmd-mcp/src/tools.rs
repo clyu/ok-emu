@@ -1080,11 +1080,13 @@ impl OkmdServer {
                 Dispatched::Interpreter => "left to the interpreter",
                 Dispatched::Stale => "stale (its memory is mapped otherwise since): compiled anew when it runs",
             };
+            let inside = info.inside.map(|b| format!(" as an entry inside the block {}", hex24(b & 0xFF_FFFF)));
             let mut out = format!(
-                "block {}: {} instruction{}, {state}{}\n",
+                "block {}: {} instruction{}, {state}{}{}\n",
                 hex24(pc),
                 info.guest.len() - 1,
                 if info.guest.len() == 2 { "" } else { "s" },
+                inside.unwrap_or_default(),
                 if info.self_check { ", in RAM: compares its code on entry" } else { "" }
             );
             out.push_str(&info.guest.join("\n"));

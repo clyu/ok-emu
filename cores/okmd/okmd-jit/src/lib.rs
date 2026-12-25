@@ -46,6 +46,8 @@ impl Default for JitConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JitStats {
     pub blocks_compiled: u64,
+    /// Entries compiled for instructions inside blocks, which run the rest of the block's code.
+    pub inner_entries: u64,
     pub code_bytes: u64,
     /// Entries into compiled code.
     pub dispatches: u64,
@@ -65,6 +67,7 @@ impl std::ops::Sub for JitStats {
     fn sub(self, o: Self) -> Self {
         Self {
             blocks_compiled: self.blocks_compiled - o.blocks_compiled,
+            inner_entries: self.inner_entries - o.inner_entries,
             code_bytes: self.code_bytes - o.code_bytes,
             dispatches: self.dispatches - o.dispatches,
             interpreted: self.interpreted - o.interpreted,
@@ -97,6 +100,9 @@ pub struct BlockInfo {
     /// The block is in RAM: its code compares its bytes on entry.
     pub self_check: bool,
     pub dispatched: Dispatched,
+    /// It is the rest of the block at this address: the code compiled for it is an entry that
+    /// jumps into that block's.
+    pub inside: Option<u32>,
     /// The code compiled for it.
     pub host: Option<HostCode>,
 }
@@ -162,7 +168,12 @@ impl Jit {
     pub fn block_info(&self, console: &MegaDrive, pc: u32) -> Option<BlockInfo> {
         use frontend::{BlockEnd, decode_block};
         let arena = &console.bus.arena;
-        let block = decode_block(arena, pc);
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let inside = self.inner.block_around(pc);
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let inside = None;
+        let mut block = decode_block(arena, inside.unwrap_or(pc));
+        block.insns.retain(|i| i.pc >= pc);
         if block.insns.is_empty() {
             return None;
         }
@@ -181,7 +192,7 @@ impl Jit {
         };
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
         let (dispatched, host) = (Dispatched::Nothing, None);
-        Some(BlockInfo { guest, self_check: block.in_ram, dispatched, host })
+        Some(BlockInfo { guest, self_check: block.in_ram, dispatched, inside, host })
     }
 
     pub fn stats(&self) -> JitStats {

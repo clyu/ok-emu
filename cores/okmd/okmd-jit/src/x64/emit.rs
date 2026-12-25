@@ -98,6 +98,25 @@ pub struct Emitted {
     /// The offsets of the sites and of their thunks.
     pub sites: Vec<(usize, usize)>,
     pub links: Vec<Link>,
+    /// The instructions after the first at which the block can be entered too.
+    pub inner: Vec<Inner>,
+}
+
+/// An instruction inside a block, where [`emit_entry`] can compile an entry: what the code from
+/// there on takes from the instructions before.
+#[derive(Debug, Clone, Copy)]
+pub struct Inner {
+    pub pc: u32,
+    /// The offset of its code in the block's.
+    start: u32,
+    /// The cycles from the block's entry to it,
+    spent: u32,
+    /// and those from it, at most, to the start of the block's last instruction.
+    lead: u32,
+    /// The address registers known to be even.
+    even: u8,
+    /// The flags that EFLAGS has.
+    pending: Pending,
 }
 
 /// Flags of the guest in EFLAGS that `r12d` does not have yet.
@@ -250,6 +269,7 @@ struct Gen<'a> {
 pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
     out.sites.clear();
     out.links.clear();
+    out.inner.clear();
     let mut ops = Assembler::new();
     let modified = ops.new_dynamic_label();
     let budget = ops.new_dynamic_label();
@@ -268,7 +288,15 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
         leaves: Vec::new(),
     };
     g.enter(budget, modified);
-    for insn in &block.insns {
+    let mut lead = block.lead;
+    for (i, insn) in block.insns.iter().enumerate() {
+        // Not in RAM, where the block's start compares all of its code, nor where V is taken to
+        // be 0: it is after the instruction before, but need not be after a jump from elsewhere.
+        if i > 0 && !block.in_ram && g.pending != Pending::NoV {
+            let start = g.ops.offset().0 as u32;
+            g.out.inner.push(Inner { pc: insn.pc, start, spent: g.spent, lead, even: g.even, pending: g.pending });
+        }
+        lead = lead.saturating_sub(insn.cycles + insn.more);
         g.insn = *insn;
         g.moved = [0; 8];
         g.leaves.clear();
@@ -294,6 +322,51 @@ pub fn emit_block(out: &mut Emitted, block: &Block, base: usize, env: &Env) {
     }
     let Gen { mut ops, out, .. } = g;
     ops.finish(&mut out.code);
+}
+
+/// Compiles an entry at the instruction `at` inside the block whose code is at the host address
+/// `block`: a few instructions that have ready what the code takes from those before, and a jump
+/// to it.
+pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env: &Env) {
+    out.sites.clear();
+    out.links.clear();
+    out.inner.clear();
+    let mut ops = Assembler::new();
+    let (budget, leave) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13d, at.lead as i32), |ops| asm!(ops ; jle =>budget));
+    if at.even != 0 {
+        asm!(ops ; xor eax, eax);
+        for r in (0..8).filter(|r| at.even >> r & 1 != 0) {
+            match loc(an(r)) {
+                Rm::Reg(host) => asm!(ops ; or eax, Rd(host)),
+                Rm::Mem { disp, .. } => asm!(ops ; or eax, [r14 + disp]),
+            }
+        }
+        align_fused(&mut ops, base, |ops| asm!(ops ; test al, 1), |ops| asm!(ops ; jnz =>leave));
+    }
+    // The exits take the cycles from the block's entry on.
+    asm!(ops ; add r13d, at.spent as i32);
+    match at.pending {
+        Pending::None => {}
+        // The addition overflows if V is 1.
+        Pending::All => asm!(ops ; mov eax, r12d ; add al, 0x7F ; sahf),
+        Pending::BitC => asm!(ops ; bt r12d, F_Z.trailing_zeros() as i8 ; cmc),
+        Pending::NoV => unreachable!("there is no entry where V is taken to be 0"),
+    }
+    jump_to(&mut ops, base, block + at.start as usize);
+    for (label, reason) in [(budget, ExitReason::Budget), (leave, ExitReason::Interpret)] {
+        asm!(ops ; =>label ; mov ecx, at.pc as i32);
+        jump_to(&mut ops, base, env.exits[reason as usize]);
+    }
+    ops.finish(&mut out.code);
+}
+
+/// A jump to the host address `target`, in code for the address `base`.
+fn jump_to(ops: &mut Assembler, base: usize, target: usize) {
+    align_jump(ops, base, 5);
+    let next = base + ops.offset().0 + 5;
+    ops.push(0xE9);
+    ops.extend((target.wrapping_sub(next) as i32).to_le_bytes());
 }
 
 impl Gen<'_> {
@@ -464,10 +537,7 @@ impl Gen<'_> {
     }
 
     fn jump_to(&mut self, target: usize) {
-        align_jump(&mut self.ops, self.base, 5);
-        let next = self.base + self.ops.offset().0 + 5;
-        self.ops.push(0xE9);
-        self.ops.extend((target.wrapping_sub(next) as i32).to_le_bytes());
+        jump_to(&mut self.ops, self.base, target);
     }
 
     fn jcc(&mut self, cc: u8, to: DynamicLabel) {

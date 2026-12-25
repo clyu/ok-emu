@@ -159,9 +159,10 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
     if let Some(jit) = &jit.jit {
         let s = jit.stats();
         println!(
-            "jit stats : blocks_compiled: {}, code_bytes: {}, dispatches: {}, interpreted: {}, links: {}, \
-             fastmem_faults: {}, self_modified: {}, flushes: {}",
+            "jit stats : blocks_compiled: {}, inner_entries: {}, code_bytes: {}, dispatches: {}, interpreted: {}, \
+             links: {}, fastmem_faults: {}, self_modified: {}, flushes: {}",
             s.blocks_compiled,
+            s.inner_entries,
             s.code_bytes,
             s.dispatches,
             s.interpreted,

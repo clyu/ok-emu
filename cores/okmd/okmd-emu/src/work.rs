@@ -68,6 +68,7 @@ impl ok_api::Work for Work {
         }
         fields.extend([
             ("blocks_compiled", j.blocks_compiled),
+            ("inner_entries", j.inner_entries),
             ("code_bytes", j.code_bytes),
             ("dispatches", j.dispatches),
             ("interpreted", j.interpreted),
@@ -113,9 +114,9 @@ impl ok_api::Work for Work {
         if self.jit_on {
             let _ = writeln!(
                 out,
-                "in all    : {} blocks compiled ({} bytes), {} dropped as the program changed their code in RAM, {} \
-                 fastmem faults, {} flushes of compiled code",
-                j.blocks_compiled, j.code_bytes, j.self_modified, j.fastmem_faults, j.flushes
+                "in all    : {} blocks compiled, and {} entries inside them ({} bytes), {} dropped as the program \
+                 changed their code in RAM, {} fastmem faults, {} flushes of compiled code",
+                j.blocks_compiled, j.inner_entries, j.code_bytes, j.self_modified, j.fastmem_faults, j.flushes
             );
         }
         out

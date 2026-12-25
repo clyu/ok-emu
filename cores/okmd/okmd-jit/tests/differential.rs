@@ -390,3 +390,60 @@ fn a_listing_shows_both_codes() {
     let host = info.host.unwrap();
     assert!(host.listing.iter().any(|l| l.contains("movbe")), "{host:?}");
 }
+
+#[test]
+fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
+    if !Jit::supported() {
+        return;
+    }
+    // lea ($C00004).l,a0; then a loop, whose read is the interpreter's:
+    // addq.w #1,d0; tst.w (a0); addq.w #1,d1; addq.w #1,d2; bra.s to the first addq
+    let words = [0x41F9, 0x00C0, 0x0004, 0x5240, 0x4A50, 0x5241, 0x5242, 0x60F6];
+    let (first, after_read) = (CODE as u32 + 6, CODE as u32 + 10);
+    let mut reference = program(&words);
+    for config in [LINKED, JitConfig::default()] {
+        let (mut a, mut b) = (program(&words), program(&words));
+        let mut jit = Jit::new(config).unwrap();
+        for frame in 0..3 {
+            a.run_frame();
+            jit.run_frame(&mut b);
+            assert!(same_state(&a, &b), "{config:?}, frame {frame}");
+        }
+        let stats = jit.stats();
+        assert!(stats.interpreted > 1000 && stats.inner_entries > 0, "{stats:?}");
+        let info = |pc: u32| jit.block_info(&b, pc).unwrap();
+        let (rest, block) = (info(after_read), info(info(after_read).inside.expect("an entry")));
+        assert_eq!(block.inside, None);
+        assert!(rest.guest.len() < block.guest.len() && block.guest.ends_with(&rest.guest), "{rest:?}\n{block:?}");
+        assert!(rest.host.unwrap().bytes.len() < block.host.unwrap().bytes.len() / 2);
+        assert_ne!(info(first).dispatched, okmd_jit::Dispatched::Nothing);
+    }
+    // Block by block.
+    let (mut tested, mut jit) = (program(&words), Jit::new(UNLINKED).unwrap());
+    for frame in 0..2 {
+        if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut tested, &mut jit) {
+            panic!("frame {frame}: {e}");
+        }
+    }
+}
+
+#[test]
+fn a_jump_into_a_block_brings_its_own_flags() {
+    if !Jit::supported() {
+        return;
+    }
+    // A shift leaves V 0, and a jump goes to the instruction after it, which looks at V, with V 1:
+    // lsr.w #1,d0; svs d1; add.b d1,d2; bchg #0,d4; beq.s to the shift;
+    // move.w #$7FFF,d3; addq.w #1,d3; bra.s to the svs
+    let words = [0xE248, 0x59C1, 0xD401, 0x0844, 0, 0x67F4, 0x363C, 0x7FFF, 0x5243, 0x60EE];
+    for config in [LINKED, UNLINKED, JitConfig::default()] {
+        let (mut a, mut b) = (program(&words), program(&words));
+        let mut jit = Jit::new(config).unwrap();
+        for frame in 0..2 {
+            a.run_frame();
+            jit.run_frame(&mut b);
+            assert!(same_state(&a, &b), "{config:?}, frame {frame}");
+        }
+        assert!(jit.stats().blocks_compiled > 1, "{:?}", jit.stats());
+    }
+}

@@ -16,7 +16,7 @@ use okmd_core::system::MegaDrive;
 use crate::ctx::{ExitReason, JitCtx, Targets};
 use crate::frontend::{code_word, decode_block, page};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
-use emit::{Emitted, Env, emit_block, emit_globals};
+use emit::{Emitted, Env, Inner, emit_block, emit_entry, emit_globals};
 use seen::Seen;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8);
@@ -63,13 +63,17 @@ impl Hasher for PcHasher {
     }
 }
 
-/// A compiled block: its entry, and the exits linked to it (the cache offsets of their jumps'
-/// rel32).
+/// A compiled block, or an entry inside one.
 #[derive(Debug)]
 struct Compiled {
     entry: usize,
     len: usize,
+    /// The exits linked to it (the cache offsets of their jumps' rel32).
     incoming: Vec<usize>,
+    /// The instructions of the block that can have an entry each.
+    inner: Box<[Inner]>,
+    /// Of an entry: the address of the block that it is inside.
+    inside: Option<u32>,
 }
 
 /// What the dispatcher does at an address.
@@ -156,6 +160,9 @@ pub struct X64Jit {
     recent: Box<[Recent; RECENT]>,
     /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
     unlinked: PcMap<Vec<usize>>,
+    /// The block that each instruction after the first of one was compiled in last
+    /// ([`X64Jit::inside`]).
+    within: PcMap<u32>,
     /// Where jumps to addresses worked out find their blocks: empty without
     /// [`JitConfig::linking`].
     targets: Targets,
@@ -197,6 +204,7 @@ impl X64Jit {
             seen: (!config.eager).then(Seen::default),
             recent: Box::new([NOTHING; RECENT]),
             unlinked: PcMap::default(),
+            within: PcMap::default(),
             targets: Targets::default(),
             recompiles: PcMap::default(),
             ctx: Box::default(),
@@ -225,6 +233,7 @@ impl X64Jit {
         }
         self.recent.fill(NOTHING);
         self.unlinked.clear();
+        self.within.clear();
         self.targets.clear();
         self.recompiles.clear();
         self.code.truncate(self.globals_end);
@@ -292,6 +301,7 @@ impl X64Jit {
         match self.blocks.get(&pc) {
             Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
             Some(Entry { kind: Kind::Interpret, .. }) => return Dispatch::Interpret,
+            None if self.inside(pc).is_some() => {}
             None if self.seen.as_mut().is_some_and(|s| s.is_new(pc)) => return Dispatch::New,
             None => {}
         }
@@ -312,6 +322,29 @@ impl X64Jit {
             }
         }
         found
+    }
+
+    /// The compiled block that has the instruction at `pc` after its first, with its address, and
+    /// where the instruction is in it.
+    ///
+    /// Code is entered in the middle of blocks all the time: where a run stopped before an event,
+    /// and after an instruction left to the interpreter. In Overdrive 2 blocks of their own for
+    /// such addresses were seven eighths of all blocks, and of the code.
+    fn inside(&self, pc: u32) -> Option<(u32, &Entry, &Compiled, Inner)> {
+        let &block = self.within.get(&pc)?;
+        let entry = self.blocks.get(&block)?;
+        let Kind::Compiled(b) = &entry.kind else { return None };
+        // Another block may have been compiled there since.
+        let &at = b.inner.iter().find(|i| i.pc == pc)?;
+        Some((block, entry, b, at))
+    }
+
+    /// The address of the block that the code compiled for `pc` is an entry inside of.
+    pub fn block_around(&self, pc: u32) -> Option<u32> {
+        match &self.blocks.get(&pc)?.kind {
+            Kind::Compiled(b) => b.inside,
+            Kind::Interpret => None,
+        }
     }
 
     /// What the dispatcher has at `pc`, and the code compiled for it: its address and bytes.
@@ -358,8 +391,17 @@ impl X64Jit {
         }
     }
 
-    /// The block at `pc` compiled, or else the interpreter's.
+    /// The block at `pc` compiled, or an entry inside one that is, or else the interpreter's.
     fn compile(&mut self, arena: &Arena, pc: u32) -> Entry {
+        if self.code.remaining() < LARGEST {
+            self.flush();
+        }
+        if let Some((block, Entry { pages, .. }, b, at)) = self.inside(pc) {
+            let (pages, to) = (pages.clone(), b.entry);
+            emit_entry(&mut self.emitted, &at, to, self.code.next_rx(), &self.env);
+            self.stats.inner_entries += 1;
+            return self.install(pages, Some(block));
+        }
         let block = decode_block(arena, pc);
         // An instruction that is the interpreter's is so for the words that it has at most.
         let bytes = if block.insns.is_empty() { 10 } else { block.end_pc().wrapping_sub(pc) + 4 };
@@ -368,10 +410,16 @@ impl X64Jit {
         if block.insns.is_empty() {
             return Entry { kind: Kind::Interpret, pages };
         }
-        if self.code.remaining() < LARGEST {
-            self.flush();
-        }
         emit_block(&mut self.emitted, &block, self.code.next_rx(), &self.env);
+        self.stats.blocks_compiled += 1;
+        for i in &self.emitted.inner {
+            self.within.insert(i.pc, pc);
+        }
+        self.install(pages, None)
+    }
+
+    /// Puts what was emitted into the code cache, for code decoded from `pages`.
+    fn install(&mut self, pages: Vec<(usize, u32)>, inside: Option<u32>) -> Entry {
         let Some(offset) = self.code.append(&self.emitted.code) else {
             return Entry { kind: Kind::Interpret, pages };
         };
@@ -389,10 +437,10 @@ impl X64Jit {
             }
         }
         let len = self.emitted.code.len();
-        self.stats.blocks_compiled += 1;
         self.stats.code_bytes += len as u64;
         let entry = self.code.rx_base() + offset;
-        Entry { kind: Kind::Compiled(Compiled { entry, len, incoming: Vec::new() }), pages }
+        let inner = self.emitted.inner.as_slice().into();
+        Entry { kind: Kind::Compiled(Compiled { entry, len, incoming: Vec::new(), inner, inside }), pages }
     }
 
     /// Makes the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block at
