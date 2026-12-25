@@ -555,7 +555,7 @@ impl Gsu {
                     Ran::New => {
                         let mut count = 0;
                         let goes_on = loop {
-                            self.step(&mut Mem { rom, ram });
+                            self.interpret(0, false, &mut Mem { rom, ram });
                             count += 1;
                             if self.jumped {
                                 break false;
@@ -570,9 +570,29 @@ impl Gsu {
                     }
                 }
             }
-            self.step(&mut Mem { rom, ram });
+            // Only the S-CPU takes ROM and RAM back from the chip: given both, it runs on.
+            let to = if engine.is_none() && self.given_both() { target } else { 0 };
+            self.interpret(to, reach != Reach::Target, &mut Mem { rom, ram });
         }
         None
+    }
+
+    /// Run the instruction in the pipeline, which [`Gsu::granted`] lets run, and those after
+    /// it while the clock is before master cycle `target`, up to a STOP that ran, or that is
+    /// next with `before_stop`. With `target` after the clock, the chip has ROM and RAM both
+    /// given to it.
+    #[inline(never)]
+    fn interpret(&mut self, target: u64, before_stop: bool, mem: &mut Mem) {
+        loop {
+            let op = self.pipe;
+            self.pay();
+            self.read_rom_buffer(mem);
+            self.read_code(self.r[15], mem);
+            self.finish(op, mem);
+            if self.clock >= target || op == 0x00 || before_stop && self.pipe == 0x00 {
+                return;
+            }
+        }
     }
 
     /// The chip runs, but waits for the S-CPU to give it ROM or RAM for the instruction in
@@ -673,11 +693,16 @@ impl Gsu {
         Some(Mem { rom, ram }.read(self.pbr, addr))
     }
 
+    /// Whether ROM and RAM are both given to the GSU.
+    fn given_both(&self) -> bool {
+        let both = scmr::RON | scmr::RAN;
+        self.scmr & both == both
+    }
+
     /// Whether the instruction in the pipeline can run: it needs no ROM or RAM that the S-CPU
     /// keeps. With both given to the GSU, as they mostly are while it runs, any can.
     fn granted(&self) -> bool {
-        let both = scmr::RON | scmr::RAN;
-        if self.scmr & both == both {
+        if self.given_both() {
             return true;
         }
         let (rom, ram) = self.needs();
@@ -1013,6 +1038,7 @@ impl Gsu {
     }
 
     /// The next byte of code, as an operand of the instruction.
+    #[inline(always)]
     fn operand(&mut self, mem: &Mem) -> u8 {
         self.r[15] = self.r[15].wrapping_add(1);
         let v = self.pipe;
@@ -1264,15 +1290,6 @@ impl Gsu {
 
     // ------------------------------------------------------------------ instructions
 
-    /// Run the instruction in the pipeline.
-    fn step(&mut self, mem: &mut Mem) {
-        let op = self.pipe;
-        self.pay();
-        self.read_rom_buffer(mem);
-        self.read_code(self.r[15], mem);
-        self.finish(op, mem);
-    }
-
     /// Have the ROM buffer read [ROMBR:R14], as an instruction starts after R14 changed, once
     /// ROM is the GSU's.
     fn read_rom_buffer(&mut self, mem: &Mem) {
@@ -1285,6 +1302,7 @@ impl Gsu {
 
     /// Run instruction `op`, its next byte read: the prefixes before it end with it unless it
     /// is one or a branch, and R15 steps on unless it jumped.
+    #[inline(always)]
     fn finish(&mut self, op: u8, mem: &mut Mem) {
         self.jumped = false;
         if self.execute(op, mem) {
@@ -1301,6 +1319,7 @@ impl Gsu {
     /// The opcodes are listed one by one for the compiler to jump to an instruction by a table:
     /// given ranges, it tests one after the other, a dozen before it gets to the last ones.
     #[expect(clippy::manual_range_patterns, reason = "ranges are tested one after the other")]
+    #[inline(always)]
     fn execute(&mut self, op: u8, mem: &mut Mem) -> bool {
         // ALT3 is ALT1 where it has no meaning of its own.
         let alt = (self.sfr >> 8) as u8 & 3;
