@@ -512,6 +512,11 @@ impl Bus {
             _ => (addr, v, 2),
         };
         self.note(at, value, bytes, true);
+        if is_vdp(addr) {
+            // Where most of these go, and no memory is.
+            self.take_stolen_before();
+            return self.write_vdp(addr, v);
+        }
         let written = |i: u32| lanes >> (8 - 8 * i) & 0xFF != 0;
         let memory = self.arena.resolve(addr).is_some();
         if !memory {
@@ -554,7 +559,6 @@ impl Bus {
                 0x30 if written(1) => self.write_board(addr & 0xFE, v as u8),
                 _ => {}
             },
-            0xC0..=0xDF if addr & 0x7_00E0 == 0 => self.write_vdp(addr, v),
             _ => {}
         }
     }
@@ -677,6 +681,11 @@ impl Bus {
         };
         word.to_be_bytes()[usize::from(addr & 1)]
     }
+}
+
+/// Whether the VDP's registers are at `addr`.
+fn is_vdp(addr: u32) -> bool {
+    matches!(addr >> 16 & 0xFF, 0xC0..=0xDF) && addr & 0x7_00E0 == 0
 }
 
 /// Whether a read at `addr` gives the VDP's status.
