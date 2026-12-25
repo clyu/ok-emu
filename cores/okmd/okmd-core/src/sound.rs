@@ -75,13 +75,25 @@ impl Sound {
         if self.samples.len() + sums.len() > KEPT {
             self.samples.clear();
         }
+        // A sound that has moved no level, and what came of it: so it does again. In silence the level
+        // ends at some 1e-42, where the CPU takes over 100 cycles for each product.
+        let mut still = None;
         self.samples.extend(sums.zip(self.psg_samples.drain(..)).map(|(out, psg)| {
-            std::array::from_fn(|side| {
+            let sound = out.map(|out| out + psg);
+            if let Some((before, sample)) = still
+                && before == sound
+            {
+                return sample;
+            }
+            let level = self.level.map(f32::to_bits);
+            let sample = std::array::from_fn(|side| {
                 // Six channels of the YM2612 at their loudest are some 49,000.
-                let v = (out[side] + psg) as f32 / 40_000.0;
+                let v = sound[side] as f32 / 40_000.0;
                 self.level[side] += (v - self.level[side]) * 0.000_7;
                 (v - self.level[side]).clamp(-1.0, 1.0)
-            })
+            });
+            still = (level == self.level.map(f32::to_bits)).then_some((sound, sample));
+            sample
         }));
     }
 
@@ -225,6 +237,41 @@ mod tests {
                 if random(300) == 0 {
                     assert_eq!(late.take(false), at_once.take(false), "round {round}, step {step}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn silence_that_moves_no_level_ends_with_the_next_sound() {
+        // Only the DAC sounds, loud and then not for four seconds, after which it does again.
+        let mut sound = Sound::default();
+        let mut level = 0.0_f32;
+        let mut now = 0;
+        let write = |sound: &mut Sound, now, register, v| {
+            sound.write_fm(now, 0, register);
+            sound.write_fm(now, 1, v);
+        };
+        write(&mut sound, 0, 0x2B, 0x80);
+        for (value, samples) in [(0xFF, 50_000), (0x80, 4 * KEPT as u64), (0x81, 20), (0x80, 3000)] {
+            write(&mut sound, now, 0x2A, value);
+            for _ in 0..samples / 10 {
+                now += 10 * SAMPLE;
+                sound.run(now);
+                if (now / SAMPLE).is_multiple_of(1000) {
+                    sound.settle();
+                }
+            }
+            let last = sound.take(false);
+            let v = ((i32::from(value) - 0x80) << 6) as f32 / 40_000.0;
+            let expected: Vec<f32> = (0..samples)
+                .flat_map(|_| {
+                    level += (v - level) * 0.000_7;
+                    [v - level; 2]
+                })
+                .collect();
+            assert!(expected.ends_with(&last) && last.len() >= 40, "{value:02X}");
+            if samples > 50_000 {
+                assert!(level.is_subnormal() && expected.ends_with(&[-level; 100]), "{level:e}");
             }
         }
     }
