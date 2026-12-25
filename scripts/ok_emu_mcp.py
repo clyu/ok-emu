@@ -271,6 +271,10 @@ class StdioClient(Client):
         self._dir = tempfile.TemporaryDirectory(prefix="stdio-", dir=RUN_DIR)
         link = Path(self._dir.name) / rom.name
         link.symlink_to(rom)
+        # The firmware of the SNES's DSP chips, which the core looks for next to the ROM.
+        for firmware in rom.parent.glob("dsp*.bin"):
+            if firmware != rom:
+                (link.parent / firmware.name).symlink_to(firmware)
         cmd = [str(ok_emu)] + (["--core", core] if core else [])
         cmd += ["run", "--headless", "--mcp", "stdio"]
         cmd += ["--play", play] if play else []
