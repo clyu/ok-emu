@@ -22,9 +22,10 @@ pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// console's own. [`crate::CoreOf`] makes the [`ok_api::Core`] of it that the executable
 /// lists.
 ///
-/// Adding a core takes, under `cores/<name>/`:
-/// - its emulator and an [`ok_api::Machine`] for it;
-/// - a type that implements this trait, with the window's part in a [`CoreUi`];
+/// Adding a core takes:
+/// - under `cores/<name>/`, its emulator, an [`ok_api::Machine`] for it, and a type that
+///   implements this trait, with the window's part in a [`CoreUi`]; the crates also go into the
+///   workspace's `Cargo.toml`;
 /// - an entry for `CoreOf` of that type in `CORES` in `crates/ok-emu/src/main.rs`, and the
 ///   crate among the dependencies of `crates/ok-emu` (and its `counters` feature, if the core
 ///   has counters to keep);
@@ -32,7 +33,20 @@ pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///   `slowest-frames.py`, `bench-compare.py`), the ROM extensions and the machine's
 ///   `MOVIE_MAGIC` in `scripts/console_roms.py`, without which they leave both out; they
 ///   run `info` (which prints a `SHA-1 :` line), `run --headless --hash` (also with
-///   `--engine interp`) and `bench`.
+///   `--engine interp`) and `bench`;
+/// - a function and an entry in `CORES` in `scripts/fetch-test-roms.sh` for its test ROMs, which
+///   go to `cores/<name>/tests/roms/external/`;
+/// - its `<name>_mcp_stdio.rs` and `<name>_gui_smoke.rs` in `crates/ok-emu/tests/`;
+/// - a headless server in `.mcp.json`, its ROMs' extensions in `.gitignore`, and the console in
+///   `CLAUDE.md` and in what `.claude/skills/check-screen/` says of each console's pictures.
+///
+/// The order that worked for the third core: the processors, against vectors of single
+/// instructions with their bus cycles; the other chips; the whole console, against test ROMs;
+/// the JIT, against the interpreter; the machine, the MCP tools and the executable. With all
+/// the tests passing, `lockstep` still found a fault, which showed at frame 648 of a game and at
+/// 6220 and 7453 of two demos, past the 3600 frames that it runs by default; and the pictures of
+/// those demos up to their end showed modes of the VDP that were missing. Both changed the core
+/// again, and the commits that had been cut from the work by then were made anew.
 pub trait Console: Sized + Send + Sync + 'static {
     type Machine: Machine;
     /// The options of `run` and `bench` that say how to build the machine.
