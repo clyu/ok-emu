@@ -146,7 +146,7 @@ impl Jit {
 
     /// Execute one dispatcher slice: a chain of compiled blocks, one interpreted instruction,
     /// or an iteration of a $2002 polling loop and the identical iterations after it. After a
-    /// read of $2002 that changed nothing, slices go on until something else is interpreted:
+    /// read of $2002 that changed nothing, slices go on until something else reaches the bus:
     /// compiled code may repeat the read until then (see [`frontend::MemClass::Status`]).
     pub fn step(&mut self, nes: &mut Nes) {
         self.begin();

@@ -51,8 +51,9 @@ pub struct Env {
     pub fast_table: usize,
     /// Global exit routine.
     pub exit: usize,
-    /// The routine of [`emit_call`] for `io_access` in [`crate::x64`].
+    /// The routines of [`emit_call`] for `io_access` and `status_access` in [`crate::x64`].
     pub io: usize,
+    pub status: usize,
     pub chaining: bool,
 }
 
@@ -172,15 +173,18 @@ pub const IO_PAGE: u32 = 0xFF00;
 
 /// Emit at host address `base` a routine that compiled code calls for an access that `helper`
 /// makes, with the address in ecx, the value to write in eax and what to do in edx:
-/// `helper(ctx, addr, value, how) -> eax`, the value read or written. The cycle counter goes
-/// there and back through the context, from which the fastmem base comes back too, as the access
-/// may switch banks. The routine keeps the guest's registers, but not the scratch ones. Block
-/// code runs with rsp 16-byte aligned, which the call here, the four pushes and the 8 bytes
-/// after them keep for the helper.
-pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
+/// `helper(ctx, addr, value, how) -> eax`, the value read or written. With `ends`, the access
+/// ends its block: the cycle counter goes there and back through the context, from which the
+/// fastmem base comes back too, as the access may switch banks. Without, the block has put the
+/// access's cycle there, and keeps its own. The routine keeps the guest's registers, but not the
+/// scratch ones. Block code runs with rsp 16-byte aligned, which the call here, the four pushes
+/// and the 8 bytes after them keep for the helper.
+pub fn emit_call(base: usize, helper: usize, ends: bool) -> Vec<u8> {
     let mut ops = Asm::new();
+    if ends {
+        asm!(ops ; mov QWORD [BYTE r14 + off::CYCLES], r13);
+    }
     asm!(ops
-        ; mov QWORD [BYTE r14 + off::CYCLES], r13
         ; push rsi
         ; push rdi
         ; push r8
@@ -200,9 +204,13 @@ pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
         ; pop r8
         ; pop rdi
         ; pop rsi
-        ; mov r13, QWORD [BYTE r14 + off::CYCLES]
-        ; mov r15, QWORD [BYTE r14 + off::FASTMEM]
     );
+    if ends {
+        asm!(ops
+            ; mov r13, QWORD [BYTE r14 + off::CYCLES]
+            ; mov r15, QWORD [BYTE r14 + off::FASTMEM]
+        );
+    }
     align_jump(&mut ops, base, 1);
     asm!(ops ; ret);
     ops.finalize()
@@ -261,8 +269,29 @@ enum BusVal {
 
 #[derive(Debug)]
 enum Cold {
-    Thunk { label: DynamicLabel, end: DynamicLabel, site: usize, store: bool, pc: u16, insns: u32, cycles: u32 },
-    Exit { label: DynamicLabel, reason: ExitReason, pc: u16, insns: u32, cycles: u32 },
+    Thunk {
+        label: DynamicLabel,
+        end: DynamicLabel,
+        site: usize,
+        store: bool,
+        pc: u16,
+        insns: u32,
+        cycles: u32,
+    },
+    Exit {
+        label: DynamicLabel,
+        reason: ExitReason,
+        pc: u16,
+        insns: u32,
+        cycles: u32,
+    },
+    /// A read of $2002 that the bus does, whose cycle is in rax.
+    Status {
+        label: DynamicLabel,
+        end: DynamicLabel,
+        addr: u16,
+        pc: u16,
+    },
 }
 
 struct Emitter<'a> {
@@ -459,17 +488,19 @@ impl Emitter<'_> {
         self.cold.push(Cold::Thunk { label, end, site: start, store, pc: insn.pc(), insns, cycles });
     }
 
-    /// Load the value of a read of $2002 into eax: the one the dispatcher put in the context,
-    /// if the read comes before the flags may change. Otherwise exit to have the interpreter
-    /// read it.
-    fn status_read(&mut self, insn: &Insn, insns: u32, cycles: u32) {
-        let late = self.new_cold_exit(ExitReason::Status, insn.pc(), insns, cycles);
+    /// Load the value of a read of $2002 into eax: the one that `status_access` in
+    /// [`crate::x64`] put in the context, if the read comes before the flags may change.
+    /// Otherwise call it to have the bus read it.
+    fn status_read(&mut self, insn: &Insn, cycles: u32) {
+        let (late, end) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        self.cold.push(Cold::Status { label: late, end, addr: insn.d.op16(), pc: insn.pc() });
         self.cycles_after(cycles + STATUS_READ_CYCLE as u32);
         self.align_jump(10);
         asm!(self.ops
             ; cmp rax, QWORD [BYTE r14 + off::STATUS_UNTIL]
             ; jae =>late
             ; mov eax, DWORD [BYTE r14 + off::STATUS_VALUE]
+            ; =>end
         );
     }
 
@@ -488,10 +519,15 @@ impl Emitter<'_> {
             how |= IO_INDEXED;
         }
         asm!(self.ops ; mov edx, how as i32);
-        // `call rel32`, encoded here as in [`Emitter::jump_to_exit`].
+        self.call(self.env.io);
+    }
+
+    /// `call rel32` of a routine of [`emit_call`], encoded here as the jump in
+    /// [`Emitter::jump_to_exit`] is.
+    fn call(&mut self, routine: usize) {
         self.align_jump(5);
         let next = self.base + self.ops.offset().0 + 5;
-        let rel = i32::try_from(self.env.io as i64 - next as i64).expect("routine within 2 GiB of the block");
+        let rel = i32::try_from(routine as i64 - next as i64).expect("routine within 2 GiB of the block");
         self.ops.push(0xE8);
         self.ops.extend(rel.to_le_bytes());
     }
@@ -529,7 +565,7 @@ impl Emitter<'_> {
                 if d.info.mode == AddrMode::Imm {
                     asm!(self.ops ; mov eax, i32::from(d.op8()));
                 } else if insn.mem == MemClass::Status {
-                    self.status_read(insn, index, cycles);
+                    self.status_read(insn, cycles);
                 } else if insn.mem == MemClass::Io {
                     self.address(insn, false);
                     self.io_access(insn, cycles);
@@ -961,6 +997,17 @@ impl Emitter<'_> {
                     asm!(self.ops ; =>label);
                     self.exit(reason, pc, insns, cycles);
                 }
+                Cold::Status { label, end, addr, pc } => {
+                    asm!(self.ops
+                        ; =>label
+                        ; mov QWORD [BYTE r14 + off::CYCLES], rax
+                        ; mov ecx, i32::from(addr)
+                        ; mov edx, i32::from(pc)
+                    );
+                    self.call(self.env.status);
+                    self.align_jump(5);
+                    asm!(self.ops ; jmp =>end);
+                }
                 Cold::Thunk { label, end, site, store, pc, insns, cycles } => {
                     self.sites.push((site, self.ops.offset().0));
                     let attr = if store { ATTR_WRITE } else { ATTR_READ } as i8;
@@ -1036,8 +1083,8 @@ mod tests {
                 assert!(a.poke(pc + i as u16, b));
             }
         }
-        let (exit, io) = (0x3F00_0000, 0x3F00_1000);
-        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io, chaining: true };
+        let (exit, io, status) = (0x3F00_0000, 0x3F00_1000, 0x3F00_2000);
+        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io, status, chaining: true };
         // One for all blocks, as the dispatcher does.
         let mut out = Emitted::default();
         for &(pc, _) in programs {
@@ -1050,9 +1097,10 @@ mod tests {
                 for insn in Decoder::with_ip(64, code, base as u64, DecoderOptions::NONE) {
                     if insn.op0_kind() == iced_x86::OpKind::NearBranch64 {
                         let target = insn.near_branch_target();
-                        let routine = if insn.mnemonic() == iced_x86::Mnemonic::Call { io } else { exit };
+                        let called = [io as u64, status as u64].contains(&target);
+                        let call = insn.mnemonic() == iced_x86::Mnemonic::Call;
                         assert!(
-                            (base as u64..end).contains(&target) || target == routine as u64,
+                            if call { called } else { (base as u64..end).contains(&target) || target == exit as u64 },
                             "${pc:04X} at +{misalign}: {insn} leaves the block but not for its routine"
                         );
                     }

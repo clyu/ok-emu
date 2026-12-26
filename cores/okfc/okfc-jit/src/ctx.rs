@@ -16,9 +16,6 @@ pub enum ExitReason {
     Lookup = 3,
     /// A self-checking block found its code modified.
     SelfModified = 4,
-    /// The read of $2002 at `exit_pc` must be executed by the interpreter: no read is known to
-    /// change nothing, or this one may see other flags (see [`JitCtx::status_until`]).
-    Status = 5,
 }
 
 impl ExitReason {
@@ -28,8 +25,7 @@ impl ExitReason {
             1 => ExitReason::Interpret,
             2 => ExitReason::Link,
             3 => ExitReason::Lookup,
-            4 => ExitReason::SelfModified,
-            _ => ExitReason::Status,
+            _ => ExitReason::SelfModified,
         }
     }
 }
@@ -62,15 +58,15 @@ pub struct JitCtx {
     /// What reads of $2002 before [`JitCtx::status_until`] return.
     pub status_value: u32,
     /// Reads of $2002 in a CPU cycle before this one return [`JitCtx::status_value`] and
-    /// change nothing (0: no read is known to); later ones are left to the interpreter.
+    /// change nothing (0: no read is known to); later ones are done by the bus.
     pub status_until: u64,
     /// The console (`*mut Nes`) while compiled code runs, for the accesses that it calls for.
     pub nes: u64,
     /// The last such access left something to see to before the next instruction: an interrupt,
     /// or the frame's end. The deadline is then 0, which ends compiled code at the next block.
     pub stop: u32,
-    /// The read of $2002 that was left to the interpreter last, if nothing but compiled code
-    /// that reaches memory alone has run since, or [`NO_PC`].
+    /// The instruction whose read of $2002 the bus did last, if nothing else has reached the
+    /// console since, or [`NO_PC`].
     pub status_pc: u32,
 }
 

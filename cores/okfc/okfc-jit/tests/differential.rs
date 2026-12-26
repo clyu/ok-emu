@@ -4714,7 +4714,8 @@ fn accesses_of_compiled_code_end_a_known_status() {
     ];
     prg[..code.len()].copy_from_slice(&code);
     prg[0x7FFA..].copy_from_slice(&[0x51, 0x80, 0x00, 0x80, 0x51, 0x80]);
-    lockstep_by_steps(&cart_from_prg(&prg), 4, "a known status and accesses");
+    let s = lockstep_by_steps(&cart_from_prg(&prg), 4, "a known status and accesses");
+    assert!(s.dispatches < 200, "compiled code goes on after the reads: {s:?}");
 }
 
 /// Reads whose value shows what the bus carried before: open bus after the operand's high byte or

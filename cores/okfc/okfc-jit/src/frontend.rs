@@ -7,8 +7,7 @@
 //! console's bus ([`MemClass::Io`]):
 //!
 //! * reads and writes in $2000–$5FFF (PPU/APU/IO/expansion), and writes to PRG-ROM (mapper
-//!   registers), of the absolute and the absolute indexed modes, except absolute-mode reads of
-//!   $2002 (see below),
+//!   registers), of the absolute and the absolute indexed modes (for those of $2002, see below),
 //! * those of an indexed mode whose dummy read could land in $2000–$5FFF.
 //!
 //! The rest is handed to the cycle-exact interpreter:
@@ -30,16 +29,15 @@
 //! samples them there as the interpreter does, and compiled code stops for what it then sees,
 //! which keeps the interrupt timing exact.
 //!
-//! Loops that wait for a $2002 flag, or for a board's CPU-cycle counter, start with an
-//! instruction the interpreter must run, but once they settle, their iterations change nothing
-//! but the time: the dispatcher skips those up to the next possible change of the value read
-//! instead (see [`poll_loop`]).
+//! Loops that only wait for a $2002 flag, or for a board's CPU-cycle counter, are not compiled:
+//! once they settle, their iterations change nothing but the time, and the dispatcher skips
+//! those up to the next possible change of the value read (see [`poll_loop`]).
 //!
 //! Loops that do more while they wait, such as counting down a timeout in RAM, cannot be
 //! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
 //! after it see the same value and change nothing either, until the flags may change. Compiled
-//! code then takes that value from the context ([`MemClass::Status`]) instead of leaving every
-//! read to the interpreter.
+//! code then takes that value from the context ([`MemClass::Status`]) instead of calling the bus
+//! for every read.
 
 use okfc_core::arena::{Arena, GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::disasm::Decoded;
@@ -68,8 +66,9 @@ pub enum MemClass {
     /// May hit a protected page: emitted as a backpatchable fastmem site.
     Fastmem,
     /// An absolute-mode read of a $2002 mirror. Compiled code takes its value from the
-    /// context, where the dispatcher puts it after a read that changed nothing, if it comes
-    /// before the flags may change; otherwise it leaves the read to the interpreter.
+    /// context, which has it after a read that changed nothing, if it comes before the flags
+    /// may change; otherwise it has the bus do the read. The block goes on after it: the read
+    /// leaves the next event where it is, and may lower the NMI line but raise none.
     Status,
     /// An access of an absolute or absolute indexed mode that may reach something but memory:
     /// compiled code has the bus do it. It ends the block, as it may move the next event, raise
