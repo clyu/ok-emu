@@ -8,7 +8,7 @@ use okmd_core::arena::Region as Memory;
 use okmd_core::cart::{Cartridge, Region};
 use okmd_core::io::Pad;
 use okmd_core::m68k::Bus as _;
-use okmd_core::m68k::decode::{Ea, Op, Size, decode};
+use okmd_core::m68k::decode::{Alu, Ea, Op, Size, decode};
 use okmd_core::system::MegaDrive;
 use okmd_jit::frontend::compiles;
 use okmd_jit::{Jit, JitConfig, lockstep};
@@ -80,6 +80,13 @@ impl Rng {
         self.next() as u16 & !1 | u16::from(odd)
     }
 
+    /// The words of an address in the program's code, or in that in RAM.
+    fn code_address(&mut self) -> [u16; 2] {
+        let ram = self.below(3) == 0;
+        let addr = if ram { 0xFFFF_0000 } else { CODE as u32 } + u32::from(self.even()) / 2;
+        [(addr >> 16) as u16, addr as u16]
+    }
+
     /// The words of an operand.
     fn operand(&mut self, ea: Ea, sz: Size, out: &mut Vec<u16>) {
         match ea {
@@ -112,8 +119,12 @@ impl Rng {
         loop {
             opcode = self.next() as u16;
             if self.below(50) == 0 {
-                // MOVE from the status register, and to its lower half.
-                opcode = opcode & 0x43F | 0x40C0;
+                // MOVE from the status register, to its lower half and to all of it, and ORI, ANDI and
+                // EORI to either.
+                opcode = match self.below(4) {
+                    0 => self.pick(&[0x003C, 0x007C, 0x023C, 0x027C, 0x0A3C, 0x0A7C]),
+                    _ => opcode & 0x3F | self.pick(&[0x40C0, 0x44C0, 0x46C0]),
+                };
             }
             op = decode(opcode);
             // MOVE and branches take a third of the opcodes, and MOVEQ.
@@ -171,13 +182,18 @@ impl Rng {
             }
             Op::Jmp { ea } | Op::Jsr { ea } => match ea {
                 Ea::AbsW => out.push(CODE as u16 + self.even() % 0x5000),
-                Ea::AbsL => {
-                    let ram = self.below(3) == 0;
-                    let addr = if ram { 0xFFFF_0000 } else { CODE as u32 } + u32::from(self.even()) / 2;
-                    out.extend([(addr >> 16) as u16, addr as u16]);
-                }
+                Ea::AbsL => out.extend(self.code_address()),
                 _ => self.operand(ea, Size::W, out),
             },
+            Op::MoveToSr { ea: Ea::Imm } | Op::ImmSr { .. } => {
+                // Mostly one that leaves the mode as it is.
+                let word = self.next() as u16;
+                out.push(match op {
+                    _ if self.below(8) == 0 => word,
+                    Op::ImmSr { op: Alu::Eor | Alu::Or, .. } => word & 0x5FFF,
+                    _ => word & 0x5FFF | 0x2000,
+                });
+            }
             _ => {
                 // What is left has an operand of a word at most.
                 let words = op.words(opcode) as usize;
@@ -186,6 +202,12 @@ impl Rng {
                     out.push(v);
                 }
             }
+        }
+        if self.below(50) == 0 {
+            // pea ().l; move.w sr,-(a7); eori.w #,(a7); rte
+            let to = self.code_address();
+            let changes = if self.below(8) == 0 { 0xFFFF } else { 0x5FFF };
+            out.extend([0x4879, to[0], to[1], 0x40E7, 0x0A57, self.next() as u16 & changes, 0x4E73]);
         }
         // Programs do not end by address errors alone.
         if self.below(20) == 0 {
@@ -526,6 +548,70 @@ fn interrupts_come_between_the_same_instructions_of_compiled_code() {
         assert!(d7 > 1000 && stats.events > 6 * 224, "{mask}: {d7}, {stats:?}");
         // The loop is left for the interrupts, and to end a frame.
         assert!((least..2 * least + 200).contains(&stats.dispatches), "{mask}: {stats:?}");
+    }
+}
+
+/// A console whose program changes the status register in 48 ways that `rng` chooses, again and
+/// again, with interrupts waiting, and writes down what it finds and what each exception does.
+fn with_changes_of_the_status(rng: &mut Rng) -> MegaDrive {
+    let mut words = Vec::new();
+    // An interrupt after every line of the picture, and one after the picture.
+    for register in [0x8014, 0x8164, 0x8A00] {
+        words.extend([0x33FC, register, 0x00C0, 0x0004]);
+    }
+    let again = words.len();
+    // lea ($FF0000).l,a1
+    words.extend([0x43F9, 0x00FF, 0x0000]);
+    for _ in 0..48 {
+        // A status of supervisor mode mostly.
+        let mut status = || {
+            let other = rng.pick(&[0, 0, 0, 0, 0x2000, 0x8000]);
+            (0x2000 | rng.next() as u16 & 0x071F) ^ other
+        };
+        let (new, before) = (status(), status() & 0x071F | 0x2000);
+        // move.w #$2700,sr; a line passes, or less: moveq #,d6; dbra d6,*; move.w #`new`,d0;
+        // move.w #`before`,sr, which brings the interrupts above its mask
+        words.extend([0x46FC, 0x2700, 0x7C00 | rng.pick(&[2, 60]), 0x51CE, 0xFFFE, 0x303C, new, 0x46FC, before]);
+        // Of ANDI and EORI all bits may matter.
+        let any = rng.next() as u16 & 0xA71F;
+        match rng.below(6) {
+            0 => words.extend([0x46FC, new]),                           // move.w #,sr
+            1 => words.push(0x46C0),                                    // move.w d0,sr
+            2 => words.extend([0x027C, any | rng.pick(&[0, 0x2000])]),  // andi.w #,sr
+            3 => words.extend([0x007C, new & rng.pick(&[0x271F, !0])]), // ori.w #,sr
+            4 => words.extend([0x0A7C, any & rng.pick(&[0x071F, !0])]), // eori.w #,sr
+            _ => {
+                // pea to after it; move.w d0,-(a7); rte
+                let next = (CODE + 2 * words.len() + 10) as u16;
+                words.extend([0x4879, 0, next, 0x3F00, 0x4E73]);
+            }
+        }
+        // Flags that nothing sees but an interrupt: add.w d1,d1; move.w sr,(a1)+; addq.w #1,d7
+        words.extend([0xD241, 0x40D9, 0x5247]);
+    }
+    let back = 2 * (again as i16 - words.len() as i16 - 1);
+    words.extend([0x6000, back as u16]);
+    let mut console = program(&words);
+    let rom = console.bus.arena.region_mut(Memory::Rom);
+    // move.w (a7),(a1)+; move.l $2(a7),(a1)+; then for the instruction to run again in supervisor
+    // mode move.w #$2700,(a7), or for no more trace andi.w #$7FFF,(a7); rte
+    for (vector, change) in [(8, &[0x3EBC, 0x2700][..]), (9, &[0x0257, 0x7FFF]), (28, &[]), (30, &[])] {
+        let at = INTERRUPT + 16 * (vector - 8);
+        put(rom, 4 * vector, &[0, at as u16]);
+        put(rom, at, &[&[0x32D7, 0x22EF, 0x0002], change, &[0x4E73]].concat());
+    }
+    console
+}
+
+#[test]
+fn the_status_register_changes_as_with_the_interpreter() {
+    if !Jit::supported() {
+        return;
+    }
+    for seed in 1..=16 {
+        let console = || with_changes_of_the_status(&mut Rng(seed));
+        let (d7, _) = runs_alike_unskipped(console, 4);
+        assert!(d7 > 4 * 48, "seed {seed}: {d7}");
     }
 }
 

@@ -18,8 +18,9 @@ pub enum ExitReason {
     Budget = 2,
     /// The code of the block at `pc` in RAM is no longer what it was compiled from.
     Modified = 3,
-    /// The events that were due have run, and what comes before the instruction at `pc` is not
-    /// compiled code's: an interrupt, or the end of the frame's picture.
+    /// What comes before the instruction at `pc` is not compiled code's: an interrupt, which an event
+    /// brought or which the status register no longer holds back, or the end of the frame's picture,
+    /// which an event was.
     Event = 4,
     /// Not of compiled code: the dispatcher skipped iterations of the polling loop at the address
     /// that was entered ([`crate::frontend::poll_loop`]).
@@ -41,10 +42,12 @@ pub struct JitCtx {
     /// Where to go on.
     pub pc: u32,
     pub reason: u32,
-    /// An address, for the code of an access that faulted.
+    /// The status register that RTE has read, until the code knows that it is not the interpreter's.
     pub scratch: u32,
-    /// The status register's upper byte, in its place: only the interpreter changes it.
+    /// The status register's upper byte, in its place. Compiled code only changes the mask in it.
     pub system: u32,
+    /// The level of the interrupt that is requested, in the place of the mask, which holds it back.
+    pub irq: u32,
     /// The host address of guest address 0 in the fastmem arena.
     pub fastmem: u64,
     /// That of the attributes of its pages.
@@ -75,6 +78,9 @@ pub const HOW_BYTES: u32 = 16;
 pub const HOW_WRITE: u32 = 1 << 24;
 /// and the code is in RAM.
 pub const HOW_IN_RAM: u32 = 1 << 25;
+
+/// The mask of interrupts in the status register.
+pub const MASK: u32 = 0x700;
 
 /// The bit set in what the access of a device gives if the interpreter is to do it.
 pub const DECLINED: u32 = 32;
@@ -153,6 +159,7 @@ pub mod off {
     pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
     pub const SCRATCH: i32 = offset_of!(JitCtx, scratch) as i32;
     pub const SYSTEM: i32 = offset_of!(JitCtx, system) as i32;
+    pub const IRQ: i32 = offset_of!(JitCtx, irq) as i32;
     pub const FASTMEM: i32 = offset_of!(JitCtx, fastmem) as i32;
     pub const ATTRS: i32 = offset_of!(JitCtx, attrs) as i32;
     pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;

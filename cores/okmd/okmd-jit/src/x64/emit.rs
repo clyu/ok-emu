@@ -48,7 +48,7 @@ use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
 use okmd_core::bus::is_device;
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary};
 
-use crate::ctx::{DECLINED, ExitReason, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, TARGET_BITS, TARGET_SHIFT, off};
+use crate::ctx::{DECLINED, ExitReason, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, MASK, TARGET_BITS, TARGET_SHIFT, off};
 use crate::frontend::{Block, BlockEnd, DeviceAccess, Insn, constant};
 
 macro_rules! asm {
@@ -89,6 +89,12 @@ const F_V: i32 = 1;
 const F_C: i32 = 0x100;
 const F_Z: i32 = 0x4000;
 const F_N: i32 = 0x8000;
+/// Bits of the status register: trace and supervisor. Compiled code runs without the first.
+const TRACE: u32 = 0x8000;
+const SUPERVISOR: u32 = 0x2000;
+/// What the mask is at least where it holds back all that the VDP requests.
+const ALL_MASKED: u32 = 0x600;
+
 /// How much further up than in the guest's condition codes Z and N are, and C.
 const ZN_UP: i8 = 12;
 const C_UP: i8 = 8;
@@ -296,6 +302,13 @@ enum Cold {
         label: DynamicLabel,
         again: DynamicLabel,
         pc: u32,
+        spent: u32,
+    },
+    /// Leaves for the interrupt that comes before the instruction at `pc`, or if that is none at the
+    /// one that the context has. The flags are saved.
+    Interrupt {
+        label: DynamicLabel,
+        pc: Option<u32>,
         spent: u32,
     },
     Thunk(Thunk),
@@ -902,6 +915,15 @@ impl Gen<'_> {
                 Cold::Stop { label, again, pc, spent } => {
                     asm!(self.ops ; =>label);
                     self.stop_at(pc, spent, again);
+                }
+                Cold::Interrupt { label, pc, spent } => {
+                    asm!(self.ops ; =>label);
+                    self.spend(spent);
+                    match pc {
+                        Some(pc) => asm!(self.ops ; mov ecx, pc as i32),
+                        None => asm!(self.ops ; mov ecx, DWORD [r14 + off::PC]),
+                    }
+                    self.jump_to(self.env.exits[ExitReason::Event as usize]);
                 }
                 Cold::Thunk(t) => self.thunk(&t),
                 Cold::Elsewhere(e) => self.elsewhere(&e),
@@ -1527,49 +1549,169 @@ impl Gen<'_> {
                 self.set(y, EAX, a);
             }
             Op::MoveFromSr { ea } => {
-                self.save();
-                // V is bit 1 there, X bit 4.
-                asm!(self.ops
-                    ; mov edx, r12d
-                    ; shr edx, ZN_UP
-                    ; and edx, 0xC
-                    ; movzx eax, r12b
-                    ; lea edx, [rdx + 2 * rax]
-                    ; bt r12d, C_UP
-                    ; adc edx, [r14 + off::SYSTEM]
-                    ; mov eax, [r14 + off::X]
-                    ; shl eax, 4
-                    ; or edx, eax
-                );
-                self.mov(Size::W, self.place_of(ea), EDX);
+                // Memory is read before it is written.
+                let place = self.change(ea, Size::W, &mut word);
+                self.status();
+                match place {
+                    Place::D(rm) => self.mov(Size::W, rm, EDX),
+                    Place::Mem(_) => self.changed(place, Size::W),
+                }
             }
             Op::MoveToCcr { ea } => {
-                let v = self.operand(ea, Size::W, &mut word);
+                self.operand_to_edx(ea, &mut word);
                 self.commit();
                 self.kill();
-                match v {
-                    Val::Reg(from) => self.get(EDX, Rm::Reg(from)),
-                    Val::Imm(v) => self.mov_imm(Rm::Reg(EDX), v),
+                self.set_ccr();
+            }
+            Op::MoveToSr { ea } => {
+                let v = self.operand_to_edx(ea, &mut word);
+                self.save();
+                self.same_mode(v.is_some_and(|v| v & (TRACE | SUPERVISOR) == SUPERVISOR));
+                self.commit();
+                self.set_status(v.is_none_or(|v| v & MASK < ALL_MASKED), Some(insn.next_pc()));
+            }
+            Op::ImmSr { op, sz } => {
+                self.save();
+                self.status();
+                let n = u32::from(insn.words[1]);
+                if sz == Size::B {
+                    self.alu(op, Size::B, Rm::Reg(EDX), Val::Imm(n));
+                    self.set_ccr();
+                } else {
+                    self.alu(op, Size::L, Rm::Reg(EDX), Val::Imm(n));
+                    // Trace is off, and stays so where it is not switched on.
+                    let (same_mode, lower) = match op {
+                        Alu::And => (n & SUPERVISOR != 0, n & MASK != MASK),
+                        Alu::Or => (n & TRACE == 0, false),
+                        _ => (n & (TRACE | SUPERVISOR) == 0, n & MASK != 0),
+                    };
+                    self.same_mode(same_mode);
+                    self.set_status(lower, Some(insn.next_pc()));
                 }
-                if self.insn.x_seen {
-                    asm!(self.ops ; bt edx, 4 ; setc BYTE [r14 + off::X]);
-                }
-                if self.insn.flags_seen {
-                    asm!(self.ops
-                        ; mov r12d, edx
-                        ; and r12d, 0xC
-                        ; shl r12d, ZN_UP
-                        ; mov eax, edx
-                        ; and eax, 1
-                        ; shl eax, C_UP
-                        ; or r12d, eax
-                        ; bt edx, 1
-                        ; adc r12d, 0
-                    );
-                }
+            }
+            Op::Rte => {
+                let status = self.based(7, 0, Size::W);
+                self.load(Size::W, EDX, status);
+                self.save();
+                self.same_mode(false);
+                asm!(self.ops ; mov DWORD [r14 + off::SCRATCH], edx);
+                let pc = self.based(7, 2, Size::L);
+                self.load(Size::L, EDX, pc);
+                self.find_target();
+                asm!(self.ops
+                    ; mov rcx, QWORD [rax + off::TARGET_ENTRY]
+                    ; mov DWORD [r14 + off::PC], edx
+                    ; mov edx, DWORD [r14 + off::SCRATCH]
+                );
+                self.moved[7] = 6;
+                self.commit();
+                self.set_status(true, None);
+                self.spend(self.spent + insn.cycles);
+                align_jump(&mut self.ops, self.base, 2);
+                asm!(self.ops ; jmp rcx);
             }
             Op::Nop => {}
             op => unreachable!("{op:?} is left to the interpreter"),
+        }
+    }
+
+    // ---- the status register
+
+    /// `edx` = the status register. The flags are saved. Changes `eax`.
+    fn status(&mut self) {
+        // V is bit 1 there, X bit 4.
+        asm!(self.ops
+            ; mov edx, r12d
+            ; shr edx, ZN_UP
+            ; and edx, 0xC
+            ; movzx eax, r12b
+            ; lea edx, [rdx + 2 * rax]
+            ; bt r12d, C_UP
+            ; adc edx, [r14 + off::SYSTEM]
+            ; mov eax, [r14 + off::X]
+            ; shl eax, 4
+            ; or edx, eax
+        );
+    }
+
+    /// `edx` = an operand of a word, whose value this gives if it is in the instruction.
+    fn operand_to_edx(&mut self, ea: Ea, word: &mut usize) -> Option<u32> {
+        match self.operand(ea, Size::W, word) {
+            Val::Reg(from) => {
+                self.get(EDX, Rm::Reg(from));
+                None
+            }
+            Val::Imm(v) => {
+                self.mov_imm(Rm::Reg(EDX), v);
+                Some(v)
+            }
+        }
+    }
+
+    /// Takes N, Z, V, C and X from the status register's lower byte in `edx`. Changes `eax`.
+    fn set_ccr(&mut self) {
+        if self.insn.x_seen {
+            asm!(self.ops ; bt edx, 4 ; setc BYTE [r14 + off::X]);
+        }
+        if self.insn.flags_seen {
+            asm!(self.ops
+                ; mov r12d, edx
+                ; and r12d, 0xC
+                ; shl r12d, ZN_UP
+                ; mov eax, edx
+                ; and eax, 1
+                ; shl eax, C_UP
+                ; or r12d, eax
+                ; bt edx, 1
+                ; adc r12d, 0
+            );
+        }
+    }
+
+    /// Leaves an instruction that is to put `edx` into the status register to the interpreter if the
+    /// program may not do that, which is an exception, or if the processor's mode changes by it:
+    /// `same` if that does not. The flags are saved. Changes `eax`.
+    fn same_mode(&mut self, same: bool) {
+        let leave = self.leave(Pending::None);
+        align_fused(
+            &mut self.ops,
+            self.base,
+            |ops| asm!(ops ; test DWORD [r14 + off::SYSTEM], SUPERVISOR as i32),
+            |ops| asm!(ops ; jz =>leave),
+        );
+        if !same {
+            asm!(self.ops ; mov eax, edx ; and eax, (TRACE | SUPERVISOR) as i32);
+            align_fused(
+                &mut self.ops,
+                self.base,
+                |ops| asm!(ops ; cmp eax, SUPERVISOR as i32),
+                |ops| asm!(ops ; jne =>leave),
+            );
+        }
+    }
+
+    /// Puts `edx` into the status register, which leaves the processor's mode as it is. If the mask
+    /// may be `lower` then, leaves for an interrupt that it held back, before the instruction at `pc`
+    /// or, with none, at the context's. Changes `eax`.
+    fn set_status(&mut self, lower: bool, pc: Option<u32>) {
+        // The interrupt puts them on the stack.
+        (self.insn.flags_seen, self.insn.x_seen) = (true, true);
+        self.set_ccr();
+        asm!(self.ops
+            ; mov eax, edx
+            ; and eax, (SUPERVISOR | MASK) as i32
+            ; mov DWORD [r14 + off::SYSTEM], eax
+        );
+        if lower {
+            let label = self.ops.new_dynamic_label();
+            asm!(self.ops ; and eax, MASK as i32);
+            align_fused(
+                &mut self.ops,
+                self.base,
+                |ops| asm!(ops ; cmp eax, DWORD [r14 + off::IRQ]),
+                |ops| asm!(ops ; jb =>label),
+            );
+            self.cold.push(Cold::Interrupt { label, pc, spent: self.spent + self.insn.cycles });
         }
     }
 
@@ -1839,15 +1981,10 @@ impl Gen<'_> {
         self.exit(target, self.spent + self.insn.taken.max(self.insn.cycles));
     }
 
-    /// Goes to the address in `edx`, if there is a block, after a push of where to come back for
-    /// `link`.
-    fn jump_dynamic(&mut self, link: bool) {
-        self.save();
-        if link {
-            self.guard_target(None);
-        }
+    /// `rax` = the slot of [`crate::ctx::Targets`] with the block at the address in `edx`; without
+    /// one, leaves the instruction to the interpreter. The flags are saved. Changes `ecx`.
+    fn find_target(&mut self) {
         let leave = self.leave(Pending::None);
-        // The slot of [`crate::ctx::Targets`].
         asm!(self.ops
             ; mov eax, edx
             ; shr eax, 1
@@ -1863,6 +2000,16 @@ impl Gen<'_> {
             |ops| asm!(ops ; cmp DWORD [rax + off::TARGET_PC], edx),
             |ops| asm!(ops ; jne =>leave),
         );
+    }
+
+    /// Goes to the address in `edx`, if there is a block, after a push of where to come back for
+    /// `link`.
+    fn jump_dynamic(&mut self, link: bool) {
+        self.save();
+        if link {
+            self.guard_target(None);
+        }
+        self.find_target();
         if link {
             asm!(self.ops ; mov rdx, QWORD [rax + off::TARGET_ENTRY]);
             // An address on the stack takes `ecx` and `eax` at most.

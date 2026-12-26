@@ -111,9 +111,9 @@ pub fn enterable(arena: &Arena, pc: u32) -> bool {
     pc & 1 == 0 && code_word(arena, pc).is_some() && code_word(arena, pc.wrapping_add(2)).is_some()
 }
 
-/// An instruction that the JIT compiles. The interpreter runs those that are rare, those that
-/// change the status register's upper byte or cause exceptions, and those whose timing depends on
-/// data in ways not worth compiling.
+/// An instruction that the JIT compiles. The interpreter runs those that are rare, those that cause
+/// exceptions, and those whose timing depends on data in ways not worth compiling. It also has those
+/// that change the mode of the processor as they run, by the status register's upper byte.
 pub fn compiles(op: Op) -> bool {
     match op {
         Op::Move { .. }
@@ -139,10 +139,13 @@ pub fn compiles(op: Op) -> bool {
         | Op::Ext { .. }
         | Op::Exg { .. }
         | Op::MoveToCcr { .. }
+        | Op::MoveToSr { .. }
+        | Op::MoveFromSr { .. }
+        | Op::ImmSr { .. }
+        | Op::Rte
         | Op::Rts
         | Op::Nop => true,
         Op::Unary { op, ea, .. } => op != Unary::Negx || !ea.memory(),
-        Op::MoveFromSr { ea } => !ea.memory(),
         Op::Extended { mem, .. } => !mem,
         Op::Cmpm { x, y, .. } => x != y,
         Op::Link { an } | Op::Unlk { an } => an != 7,
@@ -161,7 +164,7 @@ pub fn compiles(op: Op) -> bool {
 fn leaves(op: Op) -> bool {
     match op {
         Op::Bcc { cond } => cond == Cond::T,
-        Op::Bsr | Op::Jmp { .. } | Op::Jsr { .. } | Op::Rts | Op::Dbcc { .. } => true,
+        Op::Bsr | Op::Jmp { .. } | Op::Jsr { .. } | Op::Rts | Op::Rte | Op::Dbcc { .. } => true,
         _ => false,
     }
 }
@@ -212,7 +215,7 @@ fn flags(op: Op) -> Flags {
         // Only Z changes.
         Op::Bit { ea, .. } => Flags { reads: true, may_leave: ea.memory(), ..f },
         Op::Scc { ea, .. } => Flags { reads: true, may_leave: ea.memory(), ..f },
-        // What is left reaches memory, or goes elsewhere.
+        // What is left reaches memory, goes elsewhere, or is about the status register.
         _ => Flags { reads: true, reads_x: true, may_leave: true, ..f },
     }
 }
@@ -322,6 +325,7 @@ fn accesses(op: Op) -> [Option<(Ea, bool, bool)>; 2] {
         Op::AluImm { op: Alu::Cmp, dst: ea, .. }
         | Op::Unary { op: Unary::Tst, ea, .. }
         | Op::MoveToCcr { ea }
+        | Op::MoveToSr { ea }
         | Op::Bit { op: BitOp::Tst, ea, .. } => [Some((ea, true, false)), None],
         Op::AluEa { dst: ea, .. }
         | Op::AluImm { dst: ea, .. }
@@ -329,13 +333,15 @@ fn accesses(op: Op) -> [Option<(Ea, bool, bool)>; 2] {
         | Op::Unary { ea, .. }
         | Op::Bit { ea, .. }
         | Op::Scc { ea, .. }
+        | Op::MoveFromSr { ea }
         | Op::ShiftMem { ea, .. } => [Some((ea, true, true)), None],
         _ => [None, None],
     }
 }
 
 /// Whether the last access of an instruction may be a device's ([`DeviceAccess`]), and if so, whether
-/// it is a write.
+/// it is a write. MOVE to the status register is not among them, as what it reads may show that it is
+/// the interpreter's.
 fn reaches_device(op: Op) -> Option<bool> {
     match op {
         // -(An) has the low word of a long go first.
@@ -856,6 +862,8 @@ mod tests {
             ("move.w ($C00001).l,d0: odd", &[0x3039, 0x00C0, 1, 0x4AFC], 0),
             ("move.w ($800000).l,d0: nothing is there", &[0x3039, 0x0080, 0, 0x4AFC], 0),
             ("clr.w ($C00000).l", &[0x4279, 0x00C0, 0, 0x4AFC], 0),
+            ("move.w ($C00004).l,sr", &[0x46F9, 0x00C0, 4, 0x4AFC], 0),
+            ("move.w sr,($C00000).l: read, too", &[0x40F9, 0x00C0, 0, 0x4AFC], 0),
         ] {
             assert_eq!(block(words).end, BlockEnd::Interpret(end), "{what}");
         }

@@ -14,7 +14,7 @@ use okmd_core::bus::Bus;
 use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
-use crate::ctx::{DECLINED, ExitReason, HOW_BEFORE, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, JitCtx, Targets};
+use crate::ctx::{DECLINED, ExitReason, HOW_BEFORE, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, JitCtx, MASK, Targets};
 use crate::frontend::{MAX_POLL_INSNS, PollLoop, code_word, decode_block, page, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Inner, Start, Stops, emit_block, emit_entry, emit_globals};
@@ -873,6 +873,7 @@ impl X64Jit {
         ctx.d = regs.d;
         ctx.a = regs.a;
         ctx.system = u32::from(regs.system) << 8;
+        ctx.irq = u32::from(bus.irq) << 8;
         ctx.x = u32::from(regs.ccr & alu::X != 0);
         ctx.flags = host_flags(regs.ccr);
         let left = bus.deadline.saturating_sub(bus.clock) + u64::from(spent);
@@ -894,6 +895,7 @@ impl X64Jit {
         regs.d = ctx.d;
         regs.a = ctx.a;
         regs.ccr = guest_flags(ctx.flags) | if ctx.x != 0 { alu::X } else { 0 };
+        regs.system = (ctx.system >> 8) as u8;
         bus.clock = ctx.end.wrapping_add_signed(-i64::from(ctx.left));
         regs.pc = ctx.pc;
         // The words that the processor has fetched.
@@ -1003,7 +1005,8 @@ unsafe extern "sysv64" fn run_events(ctx: *mut JitCtx) -> u32 {
     let left = (bus.deadline - bus.clock).min(i32::MAX as u64);
     ctx.left = left as i32;
     ctx.end = bus.clock + left;
-    let interrupted = u32::from(bus.irq) > ctx.system >> 8 & 7;
+    ctx.irq = u32::from(bus.irq) << 8;
+    let interrupted = ctx.irq > ctx.system & MASK;
     let reason = if interrupted || bus.vdp.frames != ctx.frame { ExitReason::Event } else { ExitReason::Next };
     reason as u32
 }
