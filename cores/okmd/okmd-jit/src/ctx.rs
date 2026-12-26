@@ -23,7 +23,8 @@ pub enum ExitReason {
     /// which an event was.
     Event = 4,
     /// Not of compiled code: the dispatcher skipped iterations of the polling loop at the address
-    /// that was entered ([`crate::frontend::poll_loop`]).
+    /// that was entered ([`crate::frontend::poll_loop`]), or ran the loop there that fills VRAM
+    /// ([`crate::frontend::fill_loop`]).
     Skipped = 5,
 }
 

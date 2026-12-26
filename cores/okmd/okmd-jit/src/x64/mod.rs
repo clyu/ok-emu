@@ -15,7 +15,7 @@ use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
 use crate::ctx::{DECLINED, ExitReason, HOW_BEFORE, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, JitCtx, MASK, Targets};
-use crate::frontend::{MAX_POLL_INSNS, PollLoop, code_word, decode_block, page, poll_loop};
+use crate::frontend::{FillLoop, MAX_POLL_INSNS, PollLoop, code_word, decode_block, fill_loop, page, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Inner, Start, Stops, emit_block, emit_entry, emit_globals};
 use seen::Seen;
@@ -115,6 +115,8 @@ enum Kind {
     Compiled(Compiled),
     /// A polling loop, which [`X64Jit::poll`] or [`X64Jit::poll_device`] runs.
     Poll(PollLoop),
+    /// A loop that writes one value to the VDP, which [`X64Jit::fill`] runs.
+    Fill(FillLoop),
     /// The interpreter runs the instruction there.
     Interpret,
 }
@@ -152,12 +154,12 @@ struct Recent {
     short: u16,
     /// and how many times more the interpreter runs the code from here for that.
     rest: u16,
-    /// The entry of the compiled code, 0 for the interpreter, or [`POLL`].
+    /// The entry of the compiled code, 0 for the interpreter, or [`LOOP`].
     entry: usize,
 }
 
-/// [`Recent::entry`] of a polling loop: no code starts there.
-const POLL: usize = 1;
+/// [`Recent::entry`] of a loop that the dispatcher runs: no code starts there.
+const LOOP: usize = 1;
 
 const NOTHING: Recent = Recent { pc: 1, short: 0, rest: 0, entry: 0 };
 
@@ -173,7 +175,7 @@ const SHORT: u32 = 48;
 const SHORT_RUNS: u16 = 32;
 const REST: u16 = 64;
 /// How far from where it began, either way, the interpreter then goes on, up to the next event or
-/// polling loop: a loop that waits is within, and what follows it may be worth entering.
+/// loop of the dispatcher's: a loop that waits is within, and what follows it may be worth entering.
 const NEAR: u32 = 64;
 
 fn recent_slot(pc: u32) -> usize {
@@ -185,8 +187,8 @@ fn recent_slot(pc: u32) -> usize {
 enum Dispatch {
     /// Compiled code, at this entry.
     Run(usize),
-    /// A polling loop.
-    Poll,
+    /// A loop that the dispatcher runs: [`Kind::Poll`] or [`Kind::Fill`].
+    Loop,
     /// The interpreter runs the instruction there.
     Interpret,
     /// New code, which the interpreter runs up to a jump.
@@ -324,14 +326,14 @@ impl X64Jit {
             }
             return match slot.entry {
                 0 => Dispatch::Interpret,
-                POLL => Dispatch::Poll,
+                LOOP => Dispatch::Loop,
                 entry => Dispatch::Run(entry),
             };
         }
         let found = self.find(arena, pc, a);
         let entry = match found {
             Dispatch::Run(entry) => entry,
-            Dispatch::Poll => POLL,
+            Dispatch::Loop => LOOP,
             Dispatch::Interpret => 0,
             Dispatch::New | Dispatch::Rest => return found,
         };
@@ -359,7 +361,7 @@ impl X64Jit {
     fn find(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Dispatch {
         match self.blocks.get(&pc) {
             Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
-            Some(Entry { kind: Kind::Poll(_), .. }) => return Dispatch::Poll,
+            Some(Entry { kind: Kind::Poll(_) | Kind::Fill(_), .. }) => return Dispatch::Loop,
             Some(Entry { kind: Kind::Interpret, .. }) => return Dispatch::Interpret,
             None if self.inside(pc).is_some() => {}
             None if self.seen.as_mut().is_some_and(|s| s.is_new(pc)) => return Dispatch::New,
@@ -372,7 +374,7 @@ impl X64Jit {
         }
         let found = match &entry.kind {
             Kind::Compiled(b) => Dispatch::Run(b.entry),
-            Kind::Poll(_) => Dispatch::Poll,
+            Kind::Poll(_) | Kind::Fill(_) => Dispatch::Loop,
             Kind::Interpret => Dispatch::Interpret,
         };
         let around = match &entry.kind {
@@ -411,7 +413,7 @@ impl X64Jit {
     pub fn block_around(&self, pc: u32) -> Option<u32> {
         match &self.blocks.get(&pc)?.kind {
             Kind::Compiled(b) => b.inside,
-            Kind::Poll(_) | Kind::Interpret => None,
+            Kind::Poll(_) | Kind::Fill(_) | Kind::Interpret => None,
         }
     }
 
@@ -421,6 +423,7 @@ impl X64Jit {
             None => (Dispatched::Nothing, None),
             Some(e) if !fresh(arena, &e.pages) => (Dispatched::Stale, None),
             Some(Entry { kind: Kind::Poll(_), .. }) => (Dispatched::PollLoop, None),
+            Some(Entry { kind: Kind::Fill(_), .. }) => (Dispatched::FillLoop, None),
             Some(Entry { kind: Kind::Interpret, .. }) => (Dispatched::Interpreter, None),
             Some(Entry { kind: Kind::Compiled(b), .. }) => {
                 // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the
@@ -460,8 +463,8 @@ impl X64Jit {
         }
     }
 
-    /// The block at `pc` compiled, or an entry inside one that is, or the polling loop there, or else
-    /// the interpreter's.
+    /// The block at `pc` compiled, or an entry inside one that is, or the loop there that the
+    /// dispatcher runs, or else the interpreter's.
     fn compile(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Entry {
         if self.code.remaining() < LARGEST {
             self.flush();
@@ -475,6 +478,10 @@ impl X64Jit {
         if let Some(l) = poll_loop(arena, pc) {
             let pages = pages(l.end.wrapping_sub(pc) + 4);
             return Entry { kind: Kind::Poll(l), pages };
+        }
+        if let Some(l) = fill_loop(arena, pc, a) {
+            let pages = pages(l.end.wrapping_sub(pc) + 4);
+            return Entry { kind: Kind::Fill(l), pages };
         }
         if let Some((block, Entry { pages, .. }, b, at)) = self.inside(pc) {
             let (pages, to) = (pages.clone(), b.entry);
@@ -682,14 +689,19 @@ impl X64Jit {
                         }
                         continue;
                     }
-                    Dispatch::Poll => {
-                        if let Some(Entry { kind: Kind::Poll(l), .. }) = self.blocks.get(&pc) {
-                            let (arena, a) = (&console.bus.arena, &console.cpu.regs.a);
-                            if l.reads.iter().all(|r| r.value(arena, a).is_some()) {
-                                Self::poll(console, l, &mut self.stats, &mut after)?;
-                            } else {
-                                Self::poll_device(console, l, &mut self.stats, &mut after)?;
+                    Dispatch::Loop => {
+                        match self.blocks.get(&pc).map(|e| &e.kind) {
+                            Some(Kind::Poll(l)) => {
+                                let (arena, a) = (&console.bus.arena, &console.cpu.regs.a);
+                                if l.reads.iter().all(|r| r.value(arena, a).is_some()) {
+                                    Self::poll(console, l, &mut self.stats, &mut after)?;
+                                } else {
+                                    Self::poll_device(console, l, &mut self.stats, &mut after)?;
+                                }
                             }
+                            Some(Kind::Fill(l)) if Self::fill(console, l, &mut self.stats, &mut after)? => {}
+                            // It writes elsewhere this time, or something is to see each write.
+                            _ => self.up_to_event(console, NEAR, &mut after)?,
                         }
                         jumped = false;
                         continue;
@@ -838,8 +850,44 @@ impl X64Jit {
         }
     }
 
-    /// Runs the interpreter up to the next event or polling loop, or until it is more than `near`
-    /// bytes away.
+    /// Runs the loop `l`, which starts at the next instruction and writes one value to the VDP, to its
+    /// end, to an interrupt or to the end of the frame. Gives whether it could.
+    fn fill<E>(
+        console: &mut MegaDrive,
+        l: &FillLoop,
+        stats: &mut JitStats,
+        after: &mut impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let (regs, bus) = (&mut console.cpu.regs, &mut console.bus);
+        let Some(mut run) = l.start(regs, bus) else { return Ok(false) };
+        let (head, frame) = (regs.pc, bus.vdp.frames);
+        let stopped = loop {
+            bus.run_data_loop(&mut run);
+            if run.left == 0 || bus.vdp.frames != frame {
+                break false;
+            }
+            bus.events();
+            if bus.irq > regs.mask() || bus.vdp.frames != frame {
+                break true;
+            }
+        };
+        l.stop(&run, regs);
+        // The words that the processor has fetched: the loop and those after it are in ROM.
+        let [ir, irc] = [0, 2].map(|i| code_word(&bus.arena, regs.pc.wrapping_add(i)));
+        (regs.ir, regs.irc) = (ir.unwrap_or(regs.ir), irc.unwrap_or(regs.irc));
+        bus.open = regs.irc;
+        stats.skipped += run.done;
+        if stopped {
+            // The interrupt, or what comes after the events that ended the frame's picture.
+            console.step();
+            stats.interpreted += 1;
+        }
+        after(console, Some((head, ExitReason::Skipped)))?;
+        Ok(true)
+    }
+
+    /// Runs the interpreter up to the next event or loop of the dispatcher's, or until it is more than
+    /// `near` bytes away.
     fn up_to_event<E>(
         &mut self,
         console: &mut MegaDrive,
@@ -858,7 +906,7 @@ impl X64Jit {
             after(console, None)?;
             // A loop goes back to its start: looking at each instruction took 1% of a game's time.
             let to = console.cpu.regs.pc;
-            if to <= from && matches!(self.recent[recent_slot(to)], Recent { pc, entry: POLL, .. } if pc == to) {
+            if to <= from && matches!(self.recent[recent_slot(to)], Recent { pc, entry: LOOP, .. } if pc == to) {
                 break;
             }
         }

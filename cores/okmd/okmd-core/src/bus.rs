@@ -136,6 +136,29 @@ macro_rules! vdp {
     };
 }
 
+/// A loop of the 68000 that does nothing but write one value to the VDP's data port and count, and where
+/// it is ([`Bus::run_data_loop`]).
+#[derive(Debug, Clone, Copy)]
+pub struct DataLoop {
+    /// What each of its writes writes, a word or a long,
+    pub value: u32,
+    pub bytes: u32,
+    /// and the cycles of the instruction before that and after it.
+    pub before: u32,
+    pub after: u32,
+    /// The writes of an iteration.
+    pub writes: u32,
+    /// The cycles of the branch after them when it goes back, and when it ends the loop.
+    pub back: u32,
+    pub over: u32,
+    /// The next instruction: a write, after as many of the iteration, or the branch after them all.
+    pub at: u32,
+    /// The iterations that do not have their branch behind them.
+    pub left: u32,
+    /// The instructions done.
+    pub done: u64,
+}
+
 #[derive(Debug)]
 pub struct Bus {
     /// Cycles of the 68000 since power-on.
@@ -412,8 +435,7 @@ impl Bus {
     /// Compiled code writes most of what it has for a device there: on the way that all accesses take, a
     /// frame in which a game clears VRAM took some 4% longer.
     pub fn write_data_port(&mut self, addr: u32, value: u32, bytes: u32) -> bool {
-        // The port is there twice, for the two words of a long.
-        if !is_vdp(addr) || addr & 0x1E > 4 - bytes || self.watch.is_some() {
+        if !is_data_port(addr, bytes) || self.watch.is_some() {
             return false;
         }
         for word in (0..bytes / 2).rev() {
@@ -425,6 +447,53 @@ impl Bus {
             self.wait(until);
         }
         true
+    }
+
+    /// Whether a debugger's watch sees the accesses.
+    pub fn watched(&self) -> bool {
+        self.watch.is_some()
+    }
+
+    /// Runs the loop `l`, whose next instruction can run, up to the next event or to its end. No watch may
+    /// be set. A write that has the VDP end the line, and the frame, comes after that event is due.
+    ///
+    /// Games clear VRAM so: of 70 frames in which the processor of five games wrote 2000 words and more
+    /// to the VDP, 69 spent most of them on such loops. With each word on its own, a frame of Toy Story
+    /// that writes 18000 took six times as long as others.
+    pub fn run_data_loop(&mut self, l: &mut DataLoop) {
+        let words = l.bytes / 2;
+        let halves = if words == 2 { [(l.value >> 16) as u16, l.value as u16] } else { [l.value as u16; 2] };
+        // As many as there is time for if nothing steals any.
+        let writes = self.deadline.saturating_sub(self.clock).div_ceil(u64::from(l.before + 4 * words + l.after));
+        let most = writes.min(u64::from(l.left) * u64::from(l.writes)) as u32 * words;
+        let mut repeat = self.vdp.start_repeat(halves, most);
+        while self.clock < self.deadline && l.left != 0 {
+            l.done += 1;
+            if l.at == l.writes {
+                (l.at, l.left) = (0, l.left - 1);
+                self.clock += u64::from(if l.left == 0 { l.over } else { l.back });
+                continue;
+            }
+            self.clock += u64::from(l.before);
+            for &word in &halves[..words as usize] {
+                self.clock += 4;
+                self.take_stolen_before();
+                let now = self.now();
+                let until = repeat.as_mut().and_then(|r| r.write(now)).unwrap_or_else(|| {
+                    if let Some(repeat) = repeat.take() {
+                        self.vdp.end_repeat(&repeat);
+                    }
+                    let (vdp, source) = vdp!(self);
+                    vdp.write_data(now, word, source)
+                });
+                self.wait(until);
+            }
+            self.clock += u64::from(l.after);
+            l.at += 1;
+        }
+        if let Some(repeat) = repeat {
+            self.vdp.end_repeat(&repeat);
+        }
     }
 
     fn read_vdp(&mut self, addr: u32) -> u16 {
@@ -708,6 +777,12 @@ impl Bus {
 /// Whether the VDP's registers are at `addr`.
 fn is_vdp(addr: u32) -> bool {
     matches!(addr >> 16 & 0xFF, 0xC0..=0xDF) && addr & 0x7_00E0 == 0
+}
+
+/// Whether a write of a word or a long, of `bytes`, at `addr` goes to the VDP's data port, which is
+/// there twice, for the two words of a long.
+pub fn is_data_port(addr: u32, bytes: u32) -> bool {
+    is_vdp(addr) && addr & 0x1F <= 4 - bytes && addr & 1 == 0
 }
 
 /// Whether the VDP, the Z80's side, the controllers or the cartridge's registers may answer at

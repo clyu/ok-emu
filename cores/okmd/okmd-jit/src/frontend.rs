@@ -8,10 +8,10 @@
 //! run by the interpreter, before any of it was done.
 
 use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
-use okmd_core::bus::{is_device, is_vdp_status};
-use okmd_core::m68k::alu::holds;
+use okmd_core::bus::{Bus as Console, DataLoop, is_data_port, is_device, is_vdp_status};
+use okmd_core::m68k::alu::{N, X, Z, holds};
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary, decode};
-use okmd_core::m68k::{self, Bus, Cpu};
+use okmd_core::m68k::{self, Bus, Cpu, Regs};
 
 /// Instructions in a block at most.
 const MOST: usize = 32;
@@ -22,7 +22,7 @@ const LONGEST: u32 = 200;
 const WORDS: usize = 5;
 
 /// A decoded instruction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Insn {
     pub pc: u32,
     pub op: Op,
@@ -715,6 +715,122 @@ fn polled_device(insns: &[Insn]) -> Option<PolledDevice> {
     })
 }
 
+/// Writes in an iteration of a [`FillLoop`], at most.
+const MAX_FILL_WRITES: u32 = 32;
+
+/// What is in a register, by its number, or in the instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Register(u8),
+    Constant(u32),
+}
+
+impl Held {
+    /// The number, with `regs` the registers of its kind.
+    fn value(self, regs: &[u32; 8]) -> u32 {
+        match self {
+            Held::Register(r) => regs[usize::from(r)],
+            Held::Constant(v) => v,
+        }
+    }
+}
+
+/// A loop that writes one value to the VDP's data port over and over ([`fill_loop`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillLoop {
+    /// The address after its last instruction.
+    pub end: u32,
+    /// The data register whose lower half counts.
+    count: u8,
+    /// What it writes, from another one, and where to, from an address register.
+    value: Held,
+    port: Held,
+    /// The write, `writes` of which make an iteration with the branch.
+    write: Insn,
+    writes: u32,
+    branch: Insn,
+}
+
+impl FillLoop {
+    /// The loop from its first instruction on with the registers `regs`, if it writes to the data port
+    /// then and nothing is to see each write.
+    pub fn start(&self, regs: &Regs, bus: &Console) -> Option<DataLoop> {
+        let bytes = size(self.write.op).bytes();
+        let before = self.write.device?.before;
+        (is_data_port(self.port.value(&regs.a), bytes) && !bus.watched()).then(|| DataLoop {
+            value: self.value.value(&regs.d),
+            bytes,
+            before,
+            after: self.write.cycles - before - 2 * bytes,
+            writes: self.writes,
+            back: self.branch.taken,
+            over: self.branch.cycles,
+            at: 0,
+            left: (regs.d[usize::from(self.count)] & 0xFFFF) + 1,
+            done: 0,
+        })
+    }
+
+    /// Puts into `regs`, those at the start of the loop, what they are where `l` is. It has written.
+    pub fn stop(&self, l: &DataLoop, regs: &mut Regs) {
+        let count = &mut regs.d[usize::from(self.count)];
+        *count = *count & 0xFFFF_0000 | l.left.wrapping_sub(1) & 0xFFFF;
+        let sign = l.value >> (8 * l.bytes - 1) & 1 != 0;
+        let zero = l.value << (32 - 8 * l.bytes) == 0;
+        regs.ccr = regs.ccr & X | if sign { N } else { 0 } | if zero { Z } else { 0 };
+        let to = if l.left == 0 { self.end.wrapping_sub(self.write.pc) } else { 2 * self.write.count * l.at };
+        regs.pc = regs.pc.wrapping_add(to);
+    }
+}
+
+/// The loop in ROM at `pc` that does nothing but write a register, or a constant, to the VDP's data
+/// port, once or several times, and count down with DBRA, if there is one. `a` are the address
+/// registers, one of which may have the port's address.
+///
+/// The dispatcher has the bus run such loops up to each event ([`Console::run_data_loop`]).
+pub fn fill_loop(arena: &Arena, pc: u32, a: &[u32; 8]) -> Option<FillLoop> {
+    if pc & 0xFF_FFFF >= RAM_START {
+        return None;
+    }
+    let write = read_insn(arena, pc)?;
+    let Op::Move { sz: sz @ (Size::W | Size::L), src: src @ (Ea::D(_) | Ea::Imm), dst } = write.op else {
+        return None;
+    };
+    let value = match (src, sz) {
+        (Ea::D(r), _) => Held::Register(r),
+        (_, Size::L) => Held::Constant(u32::from(write.words[1]) << 16 | u32::from(write.words[2])),
+        _ => Held::Constant(write.words[1].into()),
+    };
+    let port = match dst {
+        Ea::Ind(r) => Held::Register(r),
+        _ => Held::Constant(constant(dst, pc, &write.words[1 + src.words(sz) as usize..])?),
+    };
+    if !is_data_port(port.value(a), sz.bytes()) {
+        return None;
+    }
+    let (mut writes, mut at) = (0, pc);
+    let branch = loop {
+        let insn = read_insn(arena, at)?;
+        if insn.words != write.words {
+            break insn;
+        }
+        (writes, at) = (writes + 1, insn.next_pc());
+        if writes > MAX_FILL_WRITES {
+            return None;
+        }
+    };
+    let Op::Dbcc { cond: Cond::F, dn: count } = branch.op else { return None };
+    (branch.target() == pc && value != Held::Register(count)).then_some(FillLoop {
+        end: branch.next_pc(),
+        count,
+        value,
+        port,
+        write,
+        writes,
+        branch,
+    })
+}
+
 /// Finds out which flags something sees.
 fn see_flags(block: &mut Block) {
     // What comes after the block may see all.
@@ -734,7 +850,10 @@ pub fn page(addr: u32) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use okmd_core::arena::{self, Region};
+    use okmd_core::arena;
+    use okmd_core::arena::Region as Memory;
+    use okmd_core::cart::{Cartridge, Region};
+    use okmd_core::io::Pad;
 
     use super::*;
 
@@ -742,9 +861,9 @@ mod tests {
     fn arena(words: &[u16]) -> Arena {
         let mut arena = arena::new(0x1000).unwrap();
         for (i, w) in words.iter().enumerate() {
-            arena.region_mut(Region::Rom)[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+            arena.region_mut(Memory::Rom)[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
         }
-        arena.map(0, Some((Region::Rom, 0)), false).unwrap();
+        arena.map(0, Some((Memory::Rom, 0)), false).unwrap();
         arena
     }
 
@@ -788,6 +907,52 @@ mod tests {
         ] {
             assert_eq!(polls(words), None, "{what}");
         }
+    }
+
+    #[test]
+    fn loops_that_fill_vram_write_one_value_to_the_data_port() {
+        // a0 has the port's address, a1 its second one, a2 that of the control port, a3 that of RAM.
+        let a = [0xC0_0000, 0xFFC0_0002, 0xC0_0004, 0xFF_0000, 0, 0, 0, 0];
+        let regs = Regs { d: [0x1234_5678, 0x9ABC_FFFF, 0, 0, 0, 0, 0, 0], a, ..Regs::default() };
+        let start = |words: &[u16]| {
+            let arena = arena(words);
+            let l = fill_loop(&arena, 0, &a)?;
+            let cart = Cartridge::parse(&[0; 0x200]).unwrap();
+            let bus = Console::new(&cart, Region::Japan, [Pad::None; 2]).unwrap();
+            let l = l.start(&regs, &bus).unwrap();
+            Some((l.value, [l.bytes, l.writes, l.before, l.after, l.back, l.over], l.left))
+        };
+        for (what, words, value, numbers) in [
+            ("move.l d0,(a0) twice", &[0x2080, 0x2080, 0x51C9, 0xFFFA][..], 0x1234_5678, [4, 2, 0, 4, 10, 14]),
+            ("move.w d0,(a1)", &[0x3280, 0x51C9, 0xFFFC], 0x1234_5678, [2, 1, 0, 4, 10, 14]),
+            ("move.w #1,(a0)", &[0x30BC, 1, 0x51C9, 0xFFFA], 1, [2, 1, 4, 4, 10, 14]),
+            ("move.l #$10002,(a0)", &[0x20BC, 1, 2, 0x51C9, 0xFFF8], 0x1_0002, [4, 1, 8, 4, 10, 14]),
+            ("move.w d0,($C00000).l", &[0x33C0, 0xC0, 0, 0x51C9, 0xFFF8], 0x1234_5678, [2, 1, 8, 4, 10, 14]),
+            ("move.w #3,($C00002).l", &[0x33FC, 3, 0xC0, 2, 0x51C9, 0xFFF6], 3, [2, 1, 12, 4, 10, 14]),
+        ] {
+            assert_eq!(start(words), Some((value, numbers, 0x1_0000)), "{what}");
+        }
+        for (what, words) in [
+            ("the control port: move.w d0,(a2)", &[0x3480, 0x51C9, 0xFFFC][..]),
+            ("RAM: move.w d0,(a3)", &[0x3680, 0x51C9, 0xFFFC]),
+            ("the control port behind the data port: move.l d0,(a1)", &[0x2280, 0x51C9, 0xFFFC]),
+            ("a byte: move.b d0,(a0)", &[0x1080, 0x51C9, 0xFFFC]),
+            ("the count: move.w d1,(a0)", &[0x3081, 0x51C9, 0xFFFC]),
+            ("another value each time: move.w (a3)+,(a0)", &[0x309B, 0x51C9, 0xFFFC]),
+            ("two values: move.w d0,(a0); move.w d2,(a0)", &[0x3080, 0x3082, 0x51C9, 0xFFFA]),
+            ("a condition: dbeq", &[0x3080, 0x57C9, 0xFFFC]),
+            ("back to the second write", &[0x3080, 0x3080, 0x51C9, 0xFFFC]),
+            ("no branch", &[0x3080, 0x4E71, 0x51C9, 0xFFFA]),
+        ] {
+            assert_eq!(start(words), None, "{what}");
+        }
+        // Code in RAM may change.
+        let mut arena = arena(&[]);
+        for (i, w) in [0x3080_u16, 0x51C9, 0xFFFC].iter().enumerate() {
+            arena.region_mut(Memory::Ram)[2 * i..2 * i + 2].copy_from_slice(&w.to_be_bytes());
+        }
+        assert!(read_insn(&arena, 0xFF_0000).is_some());
+        assert_eq!(fill_loop(&arena, 0xFF_0000, &a), None);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use okmd_core::cart::{Cartridge, Region};
 use okmd_core::io::Pad;
 use okmd_core::m68k::Bus as _;
 use okmd_core::m68k::decode::{Alu, Ea, Op, Size, decode};
+use okmd_core::patch::RomPatch;
 use okmd_core::system::MegaDrive;
 use okmd_jit::frontend::compiles;
 use okmd_jit::{Jit, JitConfig, lockstep};
@@ -872,6 +873,133 @@ fn a_watch_on_the_status_sees_each_read_of_a_polling_loop() {
     }
     let hits = a.bus.take_watch_hits();
     assert!(hits.len() > 2 * 3000, "{} reads", hits.len());
+    assert_eq!(hits, b.bus.take_watch_hits());
+}
+
+/// A console that fills VRAM, or another of the VDP's memories, in a loop again and again: anything
+/// that a game may do so, with interrupts, and a Z80 that does nothing, or keeps the bus busy, or
+/// writes to the VDP meanwhile.
+fn filling(rng: &mut Rng) -> MegaDrive {
+    let long = rng.below(2) == 0;
+    let value = [0, rng.next() as u32][rng.below(2) as usize];
+    let (constant, absolute) = (rng.below(3) == 0, rng.below(3) == 0);
+    // move of d1 or of the value, to (a6) or to ($C00000).l
+    let mut write = vec![if long { 0x2C81 } else { 0x3C81 }];
+    if absolute {
+        write[0] = write[0] & 0xF03F | 0x03C0;
+    }
+    if constant {
+        write[0] = write[0] & 0xFFC0 | 0x3C;
+        write.extend((long).then_some((value >> 16) as u16));
+        write.push(value as u16);
+    }
+    if absolute {
+        write.extend([0x00C0, 0]);
+    }
+    let mut lines = write.repeat(1 + rng.below(9) as usize);
+    // dbra d2 to the first
+    lines.extend([0x51CA, (-2 * (lines.len() as i16 + 1)) as u16]);
+    let count = [rng.below(8), rng.below(200), rng.below(1200)][rng.below(3) as usize] as u16;
+    let code = rng.pick(&[1, 1, 1, 1, 1, 3, 5]);
+    let address = rng.next() as u16 & if rng.below(8) == 0 { !0 } else { !1 };
+    let mut before = Vec::new();
+    // The display, the width, the step and the horizontal interrupt, each time.
+    let registers = [
+        rng.pick(&[0x8174, 0x8134, 0x8134]),
+        rng.pick(&[0x8C81, 0x8C00]),
+        rng.pick(&[0x8F02, 0x8F02, 0x8F02, 0x8F02, 0x8F01, 0x8F80]),
+        rng.pick(&[0x8004, 0x8004, 0x8014]),
+        0x8A00 | rng.below(40) as u16,
+    ];
+    for register in registers {
+        before.extend([0x3ABC, register]);
+    }
+    // move.l #...,(a5); move.l #...,d1; move.l #...,d2, of which the lower half counts; move #...,ccr
+    before.extend([0x2ABC, code << 14 | address & 0x3FFF, code << 2 & 0xF0 | address >> 14]);
+    before.extend([0x223C, (value >> 16) as u16, value as u16, 0x243C, rng.next() as u16, count]);
+    before.extend([0x44FC, rng.next() as u16 & 0x1F]);
+    // Reading ROM all the time; and: ld hl,$6000; xor a; 7 times ld (hl),a; inc a; ld (hl),a twice, for
+    // the window to show $C00000; then ld ($8000),a; djnz to itself; jr to the ld.
+    let writes = [&[0x21, 0x00, 0x60, 0xAF][..], &[0x77; 7], &[0x3C, 0x77, 0x77]].concat();
+    let writes = [&writes[..], &[0x32, 0x00, 0x80, 0x10, 0xFE, 0x18, 0xF9]].concat();
+    let sub = rng.pick(&[&[][..], &[], &[0x3A, 0x00, 0x80, 0x18, 0xFB], &writes]);
+    let mut console = waiting_for_vdp(&before, &lines, sub);
+    put(console.bus.arena.region_mut(Memory::Rom), 0x70, &[0, RESTART as u16]);
+    console
+}
+
+#[test]
+fn loops_that_fill_vram_run_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut most = 0;
+    for seed in 1..=120 {
+        let (_, stats) = runs_alike_unskipped(|| filling(&mut Rng(seed * 0x9E37_79B9)), 3);
+        most += u32::from(stats.skipped > 10 * (stats.interpreted + stats.dispatches));
+    }
+    assert!(most > 60, "{most}");
+}
+
+#[test]
+fn a_loop_that_filled_vram_may_write_elsewhere() {
+    if !Jit::supported() {
+        return;
+    }
+    // lea ($FF2000).l,a0; btst #0,d7; bne.s over; lea ($C00000).l,a0; over: move.w #300,d2
+    let before = [0x41F9, 0x00FF, 0x2000, 0x0807, 0, 0x6606, 0x41F9, 0x00C0, 0, 0x343C, 300];
+    // move.w d7,(a0); dbra d2 to it
+    let (rounds, stats) = runs_alike(|| waiting_for_vdp(&before, &[0x3087, 0x51CA, 0xFFFC], &[]), 3);
+    assert!(rounds > 20 && stats.interpreted > 10 * 300, "{rounds} rounds, {stats:?}");
+}
+
+#[test]
+fn a_loop_that_fills_vram_changes_with_its_rom() {
+    if !Jit::supported() {
+        return;
+    }
+    // move.l d1,(a6) twice; dbra d2 to the first
+    let lines = [0x2C81, 0x2C81, 0x51CA, 0xFFFA];
+    let console = || waiting_for_vdp(&[0x343C, 300], &lines, &[]);
+    let (mut a, mut b) = (console(), console());
+    let code = lines.map(u16::to_be_bytes).concat();
+    let at = a.bus.arena.region(Memory::Rom).windows(code.len()).position(|w| w == code).unwrap();
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    // The second write becomes move.l d7,(a6), and what it was again.
+    let patch = RomPatch { addr: at as u32 + 2, value: 0x2C87, mask: 0xFFFF, compare: None };
+    for patches in [&[][..], &[patch], &[]] {
+        [&mut a, &mut b].iter_mut().for_each(|console| console.bus.set_rom_patches(patches).unwrap());
+        for _ in 0..2 {
+            a.run_frame();
+            jit.run_frame(&mut b);
+        }
+        assert!(same_state(&a, &b), "{patches:?}");
+    }
+    assert!(jit.stats().skipped > 1000, "{:?}", jit.stats());
+}
+
+#[test]
+fn a_watch_on_the_data_port_sees_each_write_of_a_loop_that_fills_vram() {
+    if !Jit::supported() {
+        return;
+    }
+    let console = || {
+        let mut watch = okmd_core::watch::BusWatch::default();
+        watch.add(0xC0_0000, 0xC0_0003, true, true);
+        // move.w #300,d2; then move.l d1,(a6); dbra d2 to it
+        let mut console = waiting_for_vdp(&[0x343C, 300], &[0x2C81, 0x51CA, 0xFFFC], &[]);
+        console.bus.set_watch(Some(watch)).unwrap();
+        console
+    };
+    let (mut a, mut b) = (console(), console());
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for _ in 0..2 {
+        a.run_frame();
+        jit.run_frame(&mut b);
+    }
+    assert!(same_state(&a, &b));
+    let hits = a.bus.take_watch_hits();
+    assert!(hits.len() > 2 * 3000, "{} writes", hits.len());
     assert_eq!(hits, b.bus.take_watch_hits());
 }
 

@@ -35,7 +35,7 @@ pub fn run_frame_compared(reference: &mut MegaDrive, console: &mut MegaDrive, ji
             if let Some(found) = differences(reference, console) {
                 let what = match run {
                     Some((pc, ExitReason::Skipped)) => {
-                        format!("after skipped iterations of the polling loop at {:06X}", pc & 0xFF_FFFF)
+                        format!("after iterations run at once of the loop at {:06X}", pc & 0xFF_FFFF)
                     }
                     Some((pc, reason)) => format!(
                         "after the compiled block at {:06X}:\n  {}",

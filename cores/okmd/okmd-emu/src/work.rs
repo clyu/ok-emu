@@ -92,7 +92,7 @@ impl ok_api::Work for Work {
             let _ = writeln!(
                 out,
                 "  JIT     : {} entries into compiled code, {} accesses of devices from it and {} stops for events in \
-                 it, {} instructions interpreted, {} skipped in polling loops",
+                 it, {} instructions interpreted, {} skipped in polling loops or done at once in loops that fill VRAM",
                 n(j.dispatches),
                 n(j.devices),
                 n(j.events),

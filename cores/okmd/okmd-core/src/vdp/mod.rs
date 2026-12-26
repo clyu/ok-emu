@@ -99,6 +99,63 @@ enum Wait {
     Dma,
 }
 
+/// Words that the processor writes to the data port over and over, which go side by side to a part of
+/// VRAM that nothing reads for the rest of the line: what [`Vdp::write_data`] does for each, without
+/// a look at the rest of the chip. From [`Vdp::start_repeat`] to [`Vdp::end_repeat`] nothing else may
+/// reach the chip.
+#[derive(Debug)]
+pub struct Repeat {
+    timing: &'static Timing,
+    blank: bool,
+    line_start: u64,
+    /// What is written, in turn.
+    words: [u16; 2],
+    /// The words so far, with the `before` that the FIFO had, and how many there may be.
+    count: u32,
+    before: u32,
+    most: u32,
+    /// Of each of the last four, the second of its slots, or the end of the line if that is over
+    /// before, and when it was written.
+    ends: [u16; 4],
+    times: [u64; 4],
+    /// The end of the word before those.
+    gone: u16,
+    /// The first slot that the next one can have, and the time of the last.
+    slot: u16,
+    last: u64,
+}
+
+impl Repeat {
+    /// The second of the slots of a word that is ready at `ready`, after those of the word before it.
+    #[inline]
+    fn end(&self, ready: u64) -> u16 {
+        let ready = self.timing.slot_from(ready.saturating_sub(self.line_start).min(LINE));
+        let first = self.timing.next_free(self.blank, self.slot.max(ready));
+        self.timing.next_free(self.blank, (first + 1).min(self.timing.slots))
+    }
+
+    /// Writes the next word at the master clock `now`; gives when the processor goes on. `None`, with
+    /// nothing done, if that is not in this line, or if there are as many words as there may be.
+    #[inline]
+    pub fn write(&mut self, now: u64) -> Option<u64> {
+        let at = (self.count & 3) as usize;
+        let mut now = now.max(self.last);
+        if self.count >= 4 {
+            // Once the word before the last three has left the FIFO there is room.
+            now = now.max(self.line_start + self.timing.slot_time(self.ends[at]));
+        }
+        if self.count == self.most || now >= self.line_start + LINE {
+            return None;
+        }
+        self.gone = self.ends[at];
+        self.ends[at] = self.end(now + FIFO_DELAY);
+        self.slot = (self.ends[at] + 1).min(self.timing.slots);
+        (self.times[at], self.last) = (now, now);
+        self.count += 1;
+        Some(now)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Vdp {
     pub regs: [u8; 24],
@@ -920,6 +977,103 @@ impl Vdp {
         now
     }
 
+    /// Begins with words that the processor writes to the data port, `words` in turn and `most` of them
+    /// at most. `None` if [`Vdp::write_data`] is to have each.
+    pub fn start_repeat(&self, words: [u16; 2], most: u32) -> Option<Repeat> {
+        let before = u32::from(self.waiting);
+        let entry = |i: u32| &self.fifo[(u32::from(self.first) + i) as usize & 3];
+        let bytes = self.repeat_bytes(before, before + most);
+        let in_line = |i: u32| {
+            let address = self.address.wrapping_sub(2 * (before - i)) & 0x1_FFFF;
+            entry(i).code & 0xF == 1 && entry(i).address == address
+        };
+        if most == 0
+            || self.dma != Dma::None
+            || self.reading.is_some()
+            || self.line == self.height()
+            || self.code & 0xF != 1
+            || self.wide()
+            || self.regs[15] != 2
+            || bytes.start & 1 != 0
+            || bytes.end > 0x1_0000
+            || !(0..before).all(in_line)
+            || self.sprites_read(bytes.clone())
+            || self.line_reads(bytes)
+        {
+            return None;
+        }
+        let mut repeat = Repeat {
+            timing: self.timing(),
+            blank: self.blank(),
+            line_start: self.line_start,
+            words,
+            count: before,
+            before,
+            most: before + most,
+            ends: [0; 4],
+            times: [0; 4],
+            gone: 0,
+            slot: self.slot,
+            last: self.due(),
+        };
+        for i in 0..before {
+            let end = if entry(i).half {
+                repeat.timing.next_free(repeat.blank, repeat.slot)
+            } else {
+                repeat.end(entry(i).ready)
+            };
+            repeat.ends[i as usize] = end;
+            repeat.slot = (end + 1).min(repeat.timing.slots);
+        }
+        Some(repeat)
+    }
+
+    /// Where `count` words go, of which the FIFO has the first `before`.
+    fn repeat_bytes(&self, before: u32, count: u32) -> std::ops::Range<u32> {
+        let from = self.address.wrapping_sub(2 * before) & 0xFFFF;
+        from..from + 2 * count
+    }
+
+    /// Ends with words that the processor wrote, as [`Vdp::write_data`] leaves the chip after them: the
+    /// last four are in the FIFO, and the chip has run up to the last slot of those before them.
+    pub fn end_repeat(&mut self, repeat: &Repeat) {
+        let &Repeat { words, count, before, gone, .. } = repeat;
+        if count == before {
+            return;
+        }
+        self.second = false;
+        self.cancel_read();
+        let taken = count.saturating_sub(4);
+        let bytes = self.repeat_bytes(before, taken);
+        let (waited, written) = self.vram[bytes.start as usize..bytes.end as usize]
+            .as_chunks_mut::<2>()
+            .0
+            .split_at_mut(before.min(taken) as usize);
+        for (i, to) in waited.iter_mut().enumerate() {
+            *to = self.fifo[(usize::from(self.first) + i) & 3].data.to_be_bytes();
+        }
+        let bytes = words.map(u16::to_be_bytes);
+        for (i, to) in written.iter_mut().enumerate() {
+            *to = bytes[i & 1];
+        }
+        for i in before.max(taken)..count {
+            self.fifo[(u32::from(self.first) + i) as usize & 3] = Entry {
+                data: words[((i - before) & 1) as usize],
+                address: (self.address + 2 * (i - before)) & 0x1_FFFF,
+                code: self.code,
+                half: false,
+                ready: repeat.times[(i & 3) as usize] + FIFO_DELAY,
+            };
+        }
+        if taken != 0 {
+            self.slot = gone + 1;
+            self.now = self.now.max(self.line_start + repeat.timing.slot_time(gone));
+        }
+        self.first = ((u32::from(self.first) + taken) & 3) as u8;
+        self.waiting = (count - taken) as u8;
+        self.address = (self.address + 2 * (count - before)) & 0x1_FFFF;
+    }
+
     /// Reads a word from the data port.
     pub fn read_data(&mut self, now: u64, source: &impl DmaSource) -> (u16, u64) {
         self.advance(now, Wait::Nothing, source);
@@ -1551,6 +1705,95 @@ mod tests {
             assert!(vdp.renderer.picture() == by_slots.renderer.picture(), "round {round}");
         }
         assert!(held > 1000 && behind > 1000, "{held} times held by DMA, {behind} times behind");
+    }
+
+    #[test]
+    fn words_written_over_and_over_leave_what_each_would() {
+        let mut random = numbers();
+        let (mut repeated, mut declined, mut waited, mut ended) = (0, 0, 0, 0);
+        for round in 0..400 {
+            let mut vdp = varied(&mut random);
+            run_to(&mut vdp, random(262) as u16);
+            for step in 0..30 {
+                let mut now = vdp.now + u64::from(random(LINE as u32));
+                if random(3) != 0 {
+                    // Mostly to VRAM in steps of 2, but also a fill by DMA that waits for a word, and a read.
+                    let code = [1, 1, 1, 1, 1, 1, 3, 5, 0x21, 0, 0][random(11) as usize];
+                    let address = near_what_is_read(&vdp, &mut random) & if random(8) == 0 { !0 } else { !1 };
+                    let by = [2, 2, 2, 2, 2, 2, 1, 4][random(8) as usize];
+                    let command = [code << 14 | address & 0x3FFF, code << 2 & 0xF0 | address >> 14];
+                    for v in [0x8F00 | by, 0x9303, 0x9400, 0x9780, command[0], command[1]] {
+                        vdp.write_control(now, v as u16, &Words);
+                    }
+                    if random(4) == 0 {
+                        // The first half of a command to write, while a word is still to be read, or once it is.
+                        now += u64::from(random(200));
+                        vdp.write_control(now, 0x4000 | address as u16 & 0x3FFE, &Words);
+                        now += u64::from(random(100));
+                    }
+                }
+                for _ in 0..random(6) {
+                    now = vdp.write_data(now, random(0x1_0000) as u16, &Words) + u64::from(random(60));
+                }
+                if random(3) == 0 {
+                    // Up to anywhere, also between the two slots of a word.
+                    vdp.run(now, &Words);
+                }
+                if random(4) == 0 {
+                    // The other processor's writes may have come later.
+                    now = now.saturating_sub(random(100).into());
+                }
+                let mut by_words = vdp.clone();
+                let words = [[0x2121; 2], [random(0x1_0000) as u16, random(0x1_0000) as u16]][random(2) as usize];
+                let (most, gap) = (random(120), [1, 40, 60, 200][random(4) as usize]);
+                let repeat = vdp.start_repeat(words, most);
+                declined += u32::from(repeat.is_none());
+                if let Some(mut repeat) = repeat {
+                    let mut count = 0;
+                    // At times the loop ends before its next write.
+                    let none = random(8) == 0;
+                    while !none && let Some(on) = repeat.write(now) {
+                        let word = words[count as usize & 1];
+                        assert_eq!(on, by_words.write_data(now, word, &Words), "round {round}, step {step}");
+                        waited += u32::from(on != now);
+                        now = on + u64::from(random(gap));
+                        count += 1;
+                    }
+                    assert!(count <= most);
+                    ended += u32::from(!none && count < most);
+                    repeated += count;
+                    vdp.end_repeat(&repeat);
+                }
+                let used = vdp.slot.checked_sub(1).map_or(0, |slot| vdp.timing().slot_time(slot));
+                assert!(vdp.now >= vdp.line_start + used, "round {round}, step {step}");
+                let both = [&mut vdp, &mut by_words];
+                // What the rest of the console sees at any time.
+                let seen = both.map(|vdp| (vdp.due(), vdp.line, vdp.frames, vdp.vint, vdp.hint, vdp.dma, vdp.second));
+                assert_eq!(seen[0], seen[1], "round {round}, step {step}");
+                if random(2) == 0 {
+                    let on = [&mut vdp, &mut by_words].map(|vdp| vdp.write_data(now, 0x1234, &Words));
+                    assert_eq!(on[0], on[1], "round {round}, step {step}");
+                    now = on[0] + u64::from(random(100));
+                }
+                let state = [&mut vdp, &mut by_words].map(|vdp| {
+                    vdp.run(now, &Words);
+                    let ports = (vdp.address, vdp.code, vdp.regs, vdp.fifo, vdp.first, vdp.waiting, vdp.read);
+                    (vdp.now, vdp.line, vdp.slot, vdp.dma, vdp.vint, vdp.hint, vdp.reading, ports)
+                });
+                assert_eq!(state[0], state[1], "round {round}, step {step}");
+                assert!(vdp.vram == by_words.vram && vdp.sprite_cache == by_words.sprite_cache, "round {round}");
+                if random(4) == 0 {
+                    let drawn = [&vdp, &by_words].map(|vdp| {
+                        let mut vdp = vdp.clone();
+                        run_to(&mut vdp, 242);
+                        vdp.renderer.picture().0.to_vec()
+                    });
+                    assert!(drawn[0] == drawn[1], "round {round}, step {step}");
+                }
+            }
+        }
+        let counts = [repeated, declined, waited, ended];
+        assert!(counts.iter().all(|&n| n > 1000), "words, times declined, waits, ends of lines: {counts:?}");
     }
 
     #[test]

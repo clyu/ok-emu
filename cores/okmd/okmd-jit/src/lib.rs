@@ -55,7 +55,8 @@ pub struct JitStats {
     pub dispatches: u64,
     /// Instructions that the interpreter ran, interrupts it took and waits.
     pub interpreted: u64,
-    /// Instructions of polling loops skipped ([`frontend::poll_loop`]).
+    /// Instructions of polling loops skipped ([`frontend::poll_loop`]), and those of loops that fill
+    /// VRAM, run without compiled code or the interpreter ([`frontend::fill_loop`]).
     pub skipped: u64,
     /// Accesses of devices from compiled code ([`frontend::DeviceAccess`]).
     pub devices: u64,
@@ -99,6 +100,8 @@ pub enum Dispatched {
     Compiled,
     /// A polling loop, whose iterations it skips ([`frontend::poll_loop`]).
     PollLoop,
+    /// A loop that writes one value to the VDP, which it runs at once ([`frontend::fill_loop`]).
+    FillLoop,
     /// The interpreter runs it: its first instruction is the interpreter's, or its code changed too
     /// often.
     Interpreter,
