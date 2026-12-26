@@ -22,6 +22,9 @@
 //! and does not begin otherwise. One that so often did not is compiled a second time, with a look
 //! before each instruction ([`Stops::Between`]), and goes on in that code then.
 //!
+//! Where an event is due, code in ROM has the bus run it ([`Env::events`]) and goes on. Code in RAM
+//! leaves: the Z80 runs up to there with it, and may change words that the 68000 has fetched already.
+//!
 //! An access is a plain load or store at `r15` plus the register's 32 bits (a *site*). One that
 //! finds no memory there faults, and so does one of a word or long at an odd address, as the
 //! address goes through a rotation to the right that makes it more than 4 GiB then. The fault
@@ -94,7 +97,7 @@ const C_UP: i8 = 8;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Env {
     /// Where each [`ExitReason`] leaves, with where to go on in `ecx`.
-    pub exits: [usize; 4],
+    pub exits: [usize; 5],
     /// Whether the page of an address in `ecx` can be read, or written, by a byte, a word and a
     /// long: carry if not, or if the address is odd; else the address without its upper byte in
     /// `ecx`. They change `eax`.
@@ -102,6 +105,10 @@ pub struct Env {
     /// Has the bus do an access at the address in `ecx`, of the value in `edx` if it is a write, as
     /// the context says: carry if the interpreter is to do it, or else what was read in `eax`.
     pub device: usize,
+    /// Has the bus run the events before the instruction whose address is in `ecx`, if they are due by
+    /// `r13d`, which has the cycles left as of there. Comes back if the code can go on, with those up
+    /// to the next event. The flags are saved.
+    pub events: usize,
 }
 
 /// An exit that may be linked: the offset of its jump's rel32, and where it leads.
@@ -283,9 +290,11 @@ enum Cold {
         spent: u32,
         save: Pending,
     },
-    /// Stops for the next event before the instruction at `pc`, whose flags are saved.
+    /// Stops for the next event before the instruction at `pc`, whose flags are saved, or goes on at
+    /// `again` if it has run.
     Stop {
         label: DynamicLabel,
+        again: DynamicLabel,
         pc: u32,
         spent: u32,
     },
@@ -358,8 +367,7 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
     out.inner.clear();
     out.starts.clear();
     let mut ops = std::mem::take(&mut out.ops);
-    let modified = ops.new_dynamic_label();
-    let budget = ops.new_dynamic_label();
+    let [modified, budget, again] = [(); 3].map(|()| ops.new_dynamic_label());
     let (cold, leaves) = (std::mem::take(&mut out.cold), std::mem::take(&mut out.leaves));
     let mut g = Gen {
         ops,
@@ -378,6 +386,7 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
         leaves,
         called: false,
     };
+    asm!(g.ops ; =>again);
     if stops == Stops::Before {
         g.enter(budget, modified);
     }
@@ -416,8 +425,7 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
     asm!(g.ops ; =>budget);
     if stops == Stops::Before {
         g.out.near = open_jump(&mut g.ops, base);
-        asm!(g.ops ; mov ecx, block.pc as i32);
-        g.jump_to(env.exits[ExitReason::Budget as usize]);
+        g.stop_at(block.pc, 0, again);
     }
     if block.in_ram {
         asm!(g.ops ; =>modified ; mov ecx, block.pc as i32);
@@ -439,7 +447,8 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
     out.links.clear();
     out.inner.clear();
     let mut ops = std::mem::take(&mut out.ops);
-    let (budget, leave) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    let [budget, leave, again] = [(); 3].map(|()| ops.new_dynamic_label());
+    asm!(ops ; =>again);
     align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13d, at.lead as i32), |ops| asm!(ops ; jle =>budget));
     if at.even != 0 {
         asm!(ops ; xor eax, eax);
@@ -463,14 +472,10 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
     jump_to(&mut ops, base, block + at.start as usize);
     asm!(ops ; =>budget ; add r13d, at.spent as i32);
     out.near = open_jump(&mut ops, base);
-    asm!(ops ; sub r13d, at.spent as i32);
-    for (label, reason) in [(None, ExitReason::Budget), (Some(leave), ExitReason::Interpret)] {
-        if let Some(label) = label {
-            asm!(ops ; =>label);
-        }
-        asm!(ops ; mov ecx, at.pc as i32);
-        jump_to(&mut ops, base, env.exits[reason as usize]);
-    }
+    asm!(ops ; sub r13d, at.spent as i32 ; mov ecx, at.pc as i32);
+    call_to(&mut ops, base, env.events);
+    asm!(ops ; jmp =>again ; =>leave ; mov ecx, at.pc as i32);
+    jump_to(&mut ops, base, env.exits[ExitReason::Interpret as usize]);
     ops.finish(&mut out.code);
     out.ops = ops;
 }
@@ -487,6 +492,13 @@ fn jump_to(ops: &mut Assembler, base: usize, target: usize) {
     align_jump(ops, base, 5);
     let next = base + ops.offset().0 + 5;
     ops.push(0xE9);
+    ops.extend((target.wrapping_sub(next) as i32).to_le_bytes());
+}
+
+/// The same with a call.
+fn call_to(ops: &mut Assembler, base: usize, target: usize) {
+    let next = base + ops.offset().0 + 5;
+    ops.push(0xE8);
     ops.extend((target.wrapping_sub(next) as i32).to_le_bytes());
 }
 
@@ -847,6 +859,21 @@ impl Gen<'_> {
         self.jump_to(self.env.exits[ExitReason::Interpret as usize]);
     }
 
+    /// Stops for the next event before the instruction at `pc`, `spent` cycles after the entry of the
+    /// block. If it is due and has run, goes on at `again`.
+    fn stop_at(&mut self, pc: u32, spent: u32, again: DynamicLabel) {
+        self.spend(spent);
+        asm!(self.ops ; mov ecx, pc as i32);
+        if self.block.in_ram {
+            return self.jump_to(self.env.exits[ExitReason::Budget as usize]);
+        }
+        self.call_to(self.env.events);
+        if spent != 0 {
+            asm!(self.ops ; add r13d, spent as i32);
+        }
+        asm!(self.ops ; jmp =>again);
+    }
+
     /// Goes to the block at `target`, `spent` cycles after the entry of this one.
     fn exit(&mut self, target: u32, spent: u32) {
         self.save();
@@ -872,11 +899,9 @@ impl Gen<'_> {
                     self.pending = save;
                     self.exit(target, spent);
                 }
-                Cold::Stop { label, pc, spent } => {
+                Cold::Stop { label, again, pc, spent } => {
                     asm!(self.ops ; =>label);
-                    self.spend(spent);
-                    asm!(self.ops ; mov ecx, pc as i32);
-                    self.jump_to(self.env.exits[ExitReason::Budget as usize]);
+                    self.stop_at(pc, spent, again);
                 }
                 Cold::Thunk(t) => self.thunk(&t),
                 Cold::Elsewhere(e) => self.elsewhere(&e),
@@ -1120,9 +1145,7 @@ impl Gen<'_> {
     }
 
     fn call_to(&mut self, target: usize) {
-        let next = self.base + self.ops.offset().0 + 5;
-        self.ops.push(0xE8);
-        self.ops.extend((target.wrapping_sub(next) as i32).to_le_bytes());
+        call_to(&mut self.ops, self.base, target);
     }
 
     /// The load or store of an access.
@@ -2140,10 +2163,11 @@ impl Gen<'_> {
     /// Stops before the instruction at `pc`, the next one, whose flags are saved, if the next event comes
     /// before the instruction that is `lead` cycles later.
     fn stop(&mut self, pc: u32, lead: u32) {
-        let (label, spent) = (self.ops.new_dynamic_label(), self.spent);
+        let (label, again, spent) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label(), self.spent);
         let least = (spent + lead) as i32;
+        asm!(self.ops ; =>again);
         align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp r13d, least), |ops| asm!(ops ; jle =>label));
-        self.cold.push(Cold::Stop { label, pc, spent });
+        self.cold.push(Cold::Stop { label, again, pc, spent });
     }
 
     /// Whether the block may run up to its last instruction before the next event, and its code
@@ -2223,8 +2247,10 @@ pub struct Globals {
 
 /// Emits at host address `base` the entry routine, which loads the guest's registers and jumps to
 /// a block, and those of [`Env`]. `device` is the function that [`Env::device`] calls, an `extern
-/// "sysv64" fn(*mut JitCtx, addr: u32, value: u32) -> u64` that gives a [`DECLINED`] or what was read.
-pub fn emit_globals(base: usize, device: usize) -> Globals {
+/// "sysv64" fn(*mut JitCtx, addr: u32, value: u32) -> u64` that gives a [`DECLINED`] or what was read,
+/// and `events` that of [`Env::events`], an `extern "sysv64" fn(*mut JitCtx) -> u32` that gives why
+/// the code is to leave, or [`ExitReason::Next`].
+pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
     let mut ops = Assembler::new();
     let mapped = || (0..16u8).filter_map(|r| HOST[usize::from(r)].map(|host| (off::D + 4 * i32::from(r), host)));
     let enter = ops.offset().0;
@@ -2249,7 +2275,8 @@ pub fn emit_globals(base: usize, device: usize) -> Globals {
     asm!(ops ; jmp rax);
     let mut env = Env::default();
     let out = ops.new_dynamic_label();
-    for reason in [ExitReason::Next, ExitReason::Interpret, ExitReason::Budget, ExitReason::Modified] {
+    use ExitReason::{Budget, Event, Interpret, Modified, Next};
+    for reason in [Next, Interpret, Budget, Modified, Event] {
         ops.align(16, 0xCC);
         env.exits[reason as usize] = base + ops.offset().0;
         asm!(ops ; mov DWORD [r14 + off::REASON], reason as i32 ; jmp =>out);
@@ -2302,27 +2329,48 @@ pub fn emit_globals(base: usize, device: usize) -> Globals {
             asm!(ops ; ret ; =>fail ; stc ; ret);
         }
     }
+    // Calls a function with the context, `ecx` and `edx`. Keeps `kept`, whose push has the stack
+    // aligned, and the guest's registers, some of which the function may change.
+    let call = |ops: &mut Assembler, function: usize, kept: u8| {
+        let guest = || mapped().filter(|(_, host)| matches!(host, 6..=11));
+        for (at, host) in guest() {
+            asm!(ops ; mov DWORD [r14 + at], Rd(host));
+        }
+        asm!(ops
+            ; push Rq(kept)
+            ; mov DWORD [r14 + off::LEFT], r13d
+            ; mov rdi, r14
+            ; mov esi, ecx
+            ; mov rax, QWORD function as i64
+            ; call rax
+            ; pop Rq(kept)
+            ; mov r13d, DWORD [r14 + off::LEFT]
+        );
+        for (at, host) in guest() {
+            asm!(ops ; mov Rd(host), DWORD [r14 + at]);
+        }
+    };
     ops.align(16, 0xCC);
     env.device = base + ops.offset().0;
-    // The guest's registers that the function may change, and the value written, which the code
-    // may still take the flags of. It has the stack aligned.
-    let kept = || mapped().filter(|(_, host)| matches!(host, 6..=11));
-    for (at, host) in kept() {
-        asm!(ops ; mov DWORD [r14 + at], Rd(host));
-    }
-    asm!(ops
-        ; push rdx
-        ; mov DWORD [r14 + off::LEFT], r13d
-        ; mov rdi, r14
-        ; mov esi, ecx
-        ; mov rax, QWORD device as i64
-        ; call rax
-        ; pop rdx
-        ; mov r13d, DWORD [r14 + off::LEFT]
-    );
-    for (at, host) in kept() {
-        asm!(ops ; mov Rd(host), DWORD [r14 + at]);
-    }
+    // The code may still take the flags of the value written.
+    call(&mut ops, device, EDX);
     asm!(ops ; bt rax, DECLINED as i8 ; ret);
+    ops.align(16, 0xCC);
+    env.events = base + ops.offset().0;
+    let (near, leave) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    asm!(ops ; test r13d, r13d ; jg =>near);
+    call(&mut ops, events, ECX);
+    // To leave, past the address to come back to.
+    asm!(ops
+        ; test eax, eax
+        ; jnz =>leave
+        ; ret
+        ; =>near
+        ; mov eax, Budget as i32
+        ; =>leave
+        ; add rsp, 8
+        ; mov DWORD [r14 + off::REASON], eax
+        ; jmp =>out
+    );
     Globals { code: ops.finalize(), enter, env }
 }

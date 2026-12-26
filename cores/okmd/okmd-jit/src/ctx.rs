@@ -13,13 +13,17 @@ pub enum ExitReason {
     /// ([`crate::frontend::DeviceAccess`]), or an odd address, or goes to code not found among the
     /// targets. Nothing of it was done.
     Interpret = 1,
-    /// The next event is due, or might be before the last instruction of the block that `pc` is in.
+    /// The next event might be before the last instruction of the block that `pc` is in. Or it is due,
+    /// where the code does not have the bus run it: in RAM, and once the frame's picture is done.
     Budget = 2,
     /// The code of the block at `pc` in RAM is no longer what it was compiled from.
     Modified = 3,
+    /// The events that were due have run, and what comes before the instruction at `pc` is not
+    /// compiled code's: an interrupt, or the end of the frame's picture.
+    Event = 4,
     /// Not of compiled code: the dispatcher skipped iterations of the polling loop at the address
     /// that was entered ([`crate::frontend::poll_loop`]).
-    Skipped = 4,
+    Skipped = 5,
 }
 
 /// The state that generated code works on (`r14` points here).
@@ -47,7 +51,7 @@ pub struct JitCtx {
     pub attrs: u64,
     /// The blocks that jumps through a register or from the stack go to ([`Targets`]).
     pub targets: u64,
-    /// The bus, for an access of a device.
+    /// The bus, for an access of a device and for events.
     pub bus: u64,
     /// The clock at which no cycles are left: how the code tells what time it is.
     pub end: u64,
@@ -57,6 +61,10 @@ pub struct JitCtx {
     pub fetched: u32,
     /// The accesses of devices that compiled code had the bus do.
     pub devices: u64,
+    /// The frame that runs, as the VDP counts them.
+    pub frame: u64,
+    /// The times that compiled code had the bus run the events that were due.
+    pub events: u64,
 }
 
 /// [`JitCtx::how`]: the cycles from the block's entry to the access,

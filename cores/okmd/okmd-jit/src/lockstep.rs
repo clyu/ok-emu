@@ -132,6 +132,7 @@ fn block_listing(console: &MegaDrive, pc: u32, reason: ExitReason) -> Vec<String
         ExitReason::Interpret => format!("(left the instruction at {at} to the interpreter)"),
         ExitReason::Budget => format!("(stopped at {at}, as the next event is due or too near)"),
         ExitReason::Modified => format!("(its code had changed: compiled anew at {at})"),
+        ExitReason::Event => format!("(stopped at {at} for an interrupt or the end of the frame)"),
         ExitReason::Skipped => format!("(went on at {at} after the iterations)"),
     });
     lines

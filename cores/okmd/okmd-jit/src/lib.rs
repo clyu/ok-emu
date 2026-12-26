@@ -1,5 +1,5 @@
-//! 68000 → x86-64 JIT compiler for OK-MD: runs the 68000's code in ROM and RAM in compiled blocks
-//! between the console's events, and leaves the rest to the core's interpreter, so that both
+//! 68000 → x86-64 JIT compiler for OK-MD: runs the 68000's code in ROM and RAM in compiled blocks,
+//! which stop for the console's events, and leaves the rest to the core's interpreter, so that both
 //! engines produce the same results. [`frontend`] says what is compiled, once it has run a few
 //! times ([`JitConfig::eager`]).
 //!
@@ -59,6 +59,8 @@ pub struct JitStats {
     pub skipped: u64,
     /// Accesses of devices from compiled code ([`frontend::DeviceAccess`]).
     pub devices: u64,
+    /// The times that compiled code had the events run that were due, without leaving for them.
+    pub events: u64,
     pub fastmem_faults: u64,
     /// Exits made to jump to the blocks they lead to.
     pub links: u64,
@@ -80,6 +82,7 @@ impl std::ops::Sub for JitStats {
             interpreted: self.interpreted - o.interpreted,
             skipped: self.skipped - o.skipped,
             devices: self.devices - o.devices,
+            events: self.events - o.events,
             fastmem_faults: self.fastmem_faults - o.fastmem_faults,
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,

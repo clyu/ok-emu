@@ -236,7 +236,7 @@ pub struct X64Jit {
 impl X64Jit {
     pub fn new(config: JitConfig) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("okmd-jit-code", CACHE_SIZE)?;
-        let globals = emit_globals(code.next_rx(), device_access as usize);
+        let globals = emit_globals(code.next_rx(), device_access as usize, run_events as usize);
         let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base();
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
@@ -275,7 +275,8 @@ impl X64Jit {
     }
 
     pub fn stats(&self) -> JitStats {
-        JitStats { fastmem_faults: self.faults.faults(), devices: self.ctx.devices, ..self.stats }
+        let JitCtx { devices, events, .. } = *self.ctx;
+        JitStats { fastmem_faults: self.faults.faults(), devices, events, ..self.stats }
     }
 
     /// Drops all compiled code.
@@ -649,7 +650,8 @@ impl X64Jit {
                         let clock = console.bus.clock;
                         let mut reason = self.run(console, entry, 0);
                         // An event soon after its start says nothing of the code.
-                        if reason != ExitReason::Budget && console.bus.deadline >= clock + u64::from(SHORT) {
+                        let stopped = matches!(reason, ExitReason::Budget | ExitReason::Event);
+                        if !stopped && console.bus.deadline >= clock + u64::from(SHORT) {
                             self.ran(pc, (console.bus.clock - clock) as u32);
                         }
                         after(console, Some((pc, reason)))?;
@@ -667,6 +669,14 @@ impl X64Jit {
                         match reason {
                             ExitReason::Next | ExitReason::Skipped | ExitReason::Budget => {}
                             ExitReason::Interpret => interpret = true,
+                            // What comes after the events that ended the frame's picture is still the
+                            // frame's, as in [`MegaDrive::run_frame`].
+                            ExitReason::Event if console.bus.vdp.frames != frame => {
+                                console.step();
+                                self.stats.interpreted += 1;
+                                after(console, None)?;
+                            }
+                            ExitReason::Event => {}
                             // The code of the block entered, or of one that it went on in.
                             ExitReason::Modified => self.modified(console.cpu.regs.pc),
                         }
@@ -873,11 +883,13 @@ impl X64Jit {
         ctx.attrs = bus.arena.attrs_ptr() as u64;
         ctx.targets = self.targets.as_ptr() as u64;
         ctx.bus = &raw mut *bus as u64;
+        ctx.frame = bus.vdp.frames;
         self.stats.dispatches += 1;
         // SAFETY: `entry` is that of a block in the code cache, compiled for this arena's mapping
         // ([`X64Jit::drop_stale`]). It reaches what the context points to, which outlives the
         // call, and guest memory through plain accesses that the fault handler catches where
-        // there is none. [`device_access`] reaches the bus, which nothing here does meanwhile.
+        // there is none. [`device_access`] and [`run_events`] reach the bus, which nothing here does
+        // meanwhile.
         unsafe { (self.enter)(ctx, entry as *const u8) };
         regs.d = ctx.d;
         regs.a = ctx.a;
@@ -899,7 +911,8 @@ impl X64Jit {
             0 => ExitReason::Next,
             1 => ExitReason::Interpret,
             2 => ExitReason::Budget,
-            _ => ExitReason::Modified,
+            3 => ExitReason::Modified,
+            _ => ExitReason::Event,
         }
     }
 }
@@ -963,6 +976,36 @@ unsafe extern "sysv64" fn device_access(ctx: *mut JitCtx, addr: u32, value: u32)
     ctx.left = left as i32;
     ctx.end = bus.clock.wrapping_add_signed(left - after);
     read.into()
+}
+
+/// Called by compiled code in ROM between two instructions where the next event is due: runs the
+/// events, and gives [`ExitReason::Next`] for the code to go on with the clock and the next event as
+/// they are then, or else the reason to leave for.
+///
+/// One comes at the end of each line at least. The dispatcher ran them at first, which was what nine
+/// tenths of the entries into compiled code came from, and some 5% of the time of ordinary frames.
+///
+/// # Safety
+///
+/// As for [`device_access`].
+unsafe extern "sysv64" fn run_events(ctx: *mut JitCtx) -> u32 {
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
+    let bus = unsafe { &mut *(ctx.bus as *mut Bus) };
+    bus.clock = ctx.end.wrapping_add_signed(-i64::from(ctx.left));
+    // The last instruction's access of a device ran the VDP up to there: the frame is over.
+    if bus.vdp.frames != ctx.frame {
+        return ExitReason::Budget as u32;
+    }
+    bus.events();
+    ctx.events += 1;
+    let left = (bus.deadline - bus.clock).min(i32::MAX as u64);
+    ctx.left = left as i32;
+    ctx.end = bus.clock + left;
+    let interrupted = u32::from(bus.irq) > ctx.system >> 8 & 7;
+    let reason = if interrupted || bus.vdp.frames != ctx.frame { ExitReason::Event } else { ExitReason::Next };
+    reason as u32
 }
 
 /// N, Z, V and C as LAHF and SETO AL leave them.

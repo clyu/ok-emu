@@ -7,6 +7,7 @@
 use okmd_core::arena::Region as Memory;
 use okmd_core::cart::{Cartridge, Region};
 use okmd_core::io::Pad;
+use okmd_core::m68k::Bus as _;
 use okmd_core::m68k::decode::{Ea, Op, Size, decode};
 use okmd_core::system::MegaDrive;
 use okmd_jit::frontend::compiles;
@@ -18,9 +19,10 @@ use okmd_jit::{Jit, JitConfig, lockstep};
 const LINKED: JitConfig = JitConfig { linking: true, eager: true };
 const UNLINKED: JitConfig = JitConfig { linking: false, eager: true };
 
-/// Where the routine of all exceptions is, which starts the next program, and the table of the
-/// registers and the address that each starts with.
+/// Where the routine of all exceptions is, which starts the next program, that of the VDP's
+/// interrupts, and the table of the registers and the address that each program starts with.
 const RESTART: usize = 0x200;
+const INTERRUPT: usize = 0x300;
 const TABLE: usize = 0x1000;
 const PROGRAMS: usize = 64;
 const CODE: usize = 0x2000;
@@ -215,6 +217,11 @@ fn rom(rng: &mut Rng) -> Vec<u8> {
         put(&mut rom, 4 * vector, &[0, RESTART as u16]);
     }
     put(&mut rom, 0, &[0xFFFF, 0xF000]);
+    for level in [4, 6] {
+        put(&mut rom, 4 * (24 + level), &[0, INTERRUPT as u16]);
+    }
+    // addq.w #1,($F802).w; rte
+    put(&mut rom, INTERRUPT, &[0x5278, 0xF802, 0x4E73]);
     #[rustfmt::skip]
     let restart = [
         0x46FC, 0x2700,                 // move   #$2700,sr
@@ -227,8 +234,10 @@ fn rom(rng: &mut Rng) -> Vec<u8> {
         0xD0C0,                         // adda.w d0,a0
         0x2F28, 0x003C,                 // move.l $3C(a0),-(a7)
         0x4CD8, 0x7FFF,                 // movem.l (a0)+,d0-a6
+        0x46FC, 0x2300,                 // move   #$2300,sr
         0x4E75,                         // rts
     ];
+    assert!(RESTART + 2 * restart.len() <= INTERRUPT);
     put(&mut rom, RESTART, &restart);
     for program in 0..PROGRAMS {
         for r in 0..16 {
@@ -257,6 +266,12 @@ fn console(seed: u64) -> MegaDrive {
         // The Z80 has the 68000 wait at the bus, reading ROM all the time: ld a,($8000); jr to it.
         console.bus.sub.ram_mut()[..5].copy_from_slice(&[0x3A, 0x00, 0x80, 0x18, 0xFB]);
         console.bus.sub.reset = false;
+    }
+    if !seed.is_multiple_of(3) {
+        // An interrupt after every line of the picture, and one after the picture.
+        for register in [0x8014, 0x8164, 0x8A00] {
+            console.bus.write16(0xC0_0004, register);
+        }
     }
     console
 }
@@ -476,8 +491,42 @@ fn blocks_run_compiled_up_to_events_that_come_all_the_time() {
         0x60E6,
     ];
     let (_, stats) = runs_alike_unskipped(|| with_events_all_the_time(program(&words)), 6);
-    assert!(stats.stopping_blocks > 0 && stats.dispatches > 6 * 1000, "{stats:?}");
+    assert!(stats.stopping_blocks > 0 && stats.events > 6 * 1000, "{stats:?}");
+    assert!(stats.dispatches < 100, "the code goes on after them: {stats:?}");
     assert!(stats.interpreted < 1000, "some 10,000 a frame ran compiled: {stats:?}");
+}
+
+#[test]
+fn interrupts_come_between_the_same_instructions_of_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    // An interrupt after every line of the picture, one after the picture, and those of levels above
+    // `mask`. Then a loop: addq.w #1,d7; mulu.w d7,d2; add.l d2,d6; bcs.s to the next; bra.s to the addq
+    let words = |mask: u16| {
+        let mut words = Vec::new();
+        for register in [0x8014, 0x8164, 0x8A00] {
+            words.extend([0x33FC, register, 0x00C0, 0x0004]);
+        }
+        words.extend([0x46FC, 0x2000 | mask << 8, 0x5247, 0xC4C7, 0xDC82, 0x6500, 0x0002, 0x60F4]);
+        words
+    };
+    let console = |mask| {
+        let mut console = program(&words(mask));
+        let rom = console.bus.arena.region_mut(Memory::Rom);
+        for level in [4, 6] {
+            put(rom, 4 * (24 + level), &[0, INTERRUPT as u16]);
+        }
+        // Where the loop was goes into the sum that decides on its branch: add.l $2(a7),d6; rte
+        put(rom, INTERRUPT, &[0xDCAF, 0x0002, 0x4E73]);
+        console
+    };
+    for (mask, least) in [(0, 6 * 224), (4, 6), (6, 0)] {
+        let (d7, stats) = runs_alike_unskipped(|| console(mask), 6);
+        assert!(d7 > 1000 && stats.events > 6 * 224, "{mask}: {d7}, {stats:?}");
+        // The loop is left for the interrupts, and to end a frame.
+        assert!((least..2 * least + 200).contains(&stats.dispatches), "{mask}: {stats:?}");
+    }
 }
 
 #[test]
@@ -624,7 +673,7 @@ fn accesses_that_begin_at_a_device_do_not_fault() {
         0x60D2,                 // bra.s   to the loop
     ];
     let (_, stats) = runs_alike_unskipped(|| program(&reads), 3);
-    assert!(stats.dispatches > 500 && stats.fastmem_faults == 0, "{stats:?}");
+    assert!(stats.devices > 500 && stats.fastmem_faults == 0, "{stats:?}");
 }
 
 /// A console whose program waits for the VDP again and again with `wait`, which reads its status:
@@ -951,31 +1000,45 @@ fn a_write_to_the_cartridge_s_registers_maps_other_memory_for_the_next_instructi
 }
 
 #[test]
-fn code_in_ram_that_the_z80_changes_while_a_device_is_reached_runs_as_fetched() {
+fn code_in_ram_that_the_z80_changes_runs_as_fetched() {
     if !Jit::supported() {
         return;
     }
-    // At $FF8FF6: again: move.w (a4),d3, which brings the Z80 up to it; addq.w #1,d2; addq.w #1,d2;
-    // nop; move.w (a4),d3; and at $FF9000, whose byte the Z80 writes, moveq #1,d0 or moveq #1,d1;
-    // add.l d0,d7; add.l d1,d6; moveq #0,d0; moveq #0,d1; bra.s to again.
-    let words = [0x3614, 0x5242, 0x5242, 0x4E71, 0x3614, 0x7001, 0xDE80, 0xDC81, 0x7000, 0x7200, 0x60EA];
-    let mut sub = vec![0x21, 0x00, 0x60, 0x3E, 0x01];
-    // The window shows $FF8000 after 9 writes of 1 to $6000. Then: ld a,$70; ld ($9000),a;
-    // djnz to itself; ld a,$72; ld ($9000),a; djnz to itself; jr to the ld a,$70.
-    sub.extend([0x77; 9]);
-    sub.extend([0x06, 7, 0x3E, 0x70, 0x32, 0x00, 0x90, 0x10, 0xFE]);
-    sub.extend([0x06, 5, 0x3E, 0x72, 0x32, 0x00, 0x90, 0x10, 0xFE, 0x18, 0xEC]);
-    let console = || {
-        // lea ($A11100).l,a4; jmp ($FF8FF6).l
-        let mut console = program(&[0x49F9, 0x00A1, 0x1100, 0x4EF9, 0x00FF, 0x8FF6]);
+    // At $FF8FF6: `first`; addq.w #1,d2; addq.w #1,d2; nop; `first` once more; and at $FF9000, whose
+    // byte the Z80 writes, moveq #1,d0 or moveq #1,d1; add.l d0,d7; add.l d1,d6; moveq #0,d0;
+    // moveq #0,d1; bra.s to `start`.
+    let words = |start: u16, first| {
+        let back = 0x6000 | start.wrapping_sub(0x900C) & 0xFF;
+        [first, 0x5242, 0x5242, 0x4E71, first, 0x7001, 0xDE80, 0xDC81, 0x7000, 0x7200, back]
+    };
+    let sub = |delay: u8| {
+        let mut sub = vec![0x21, 0x00, 0x60, 0x3E, 0x01];
+        // The window shows $FF8000 after 9 writes of 1 to $6000. Then, over and over: ld b,`delay`;
+        // ld a,$70; ld ($9000),a; djnz to itself; ld b,5; ld a,$72; ld ($9000),a; djnz to itself.
+        sub.extend([0x77; 9]);
+        sub.extend([0x06, delay, 0x3E, 0x70, 0x32, 0x00, 0x90, 0x10, 0xFE]);
+        sub.extend([0x06, 5, 0x3E, 0x72, 0x32, 0x00, 0x90, 0x10, 0xFE, 0x18, 0xEC]);
+        sub
+    };
+    let console = |start, first, delay| {
+        // lea ($A11100).l,a4; jmp to `start`
+        let mut console = program(&[0x49F9, 0x00A1, 0x1100, 0x4EF9, 0x00FF, start]);
         let ram = console.bus.arena.region_mut(Memory::Ram);
-        put(ram, 0x8FF6, &words);
+        put(ram, 0x8FF6, &words(start, first));
+        let sub = sub(delay);
         console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(&sub);
         console.bus.sub.reset = false;
         console
     };
-    let (sum, _) = runs_alike_unskipped(console, 6);
-    assert!(sum > 100, "{sum}");
+    // move.w (a4),d3 brings the Z80 up to it, and addq.w #1,d3 leaves that to the next event, which
+    // may come before the first instruction of a block: the one that changes.
+    for (start, first) in [(0x8FF6, 0x3614), (0x8FF6, 0x5243), (0x9000, 0x5243)] {
+        // Code that changes is soon left to the interpreter: each delay is another chance.
+        for delay in 1..16 {
+            let (sum, _) = runs_alike_unskipped(|| console(start, first, delay), 1);
+            assert!(sum > 100, "{start:04X}, {first:04X}, {delay}: {sum}");
+        }
+    }
 }
 
 #[test]
