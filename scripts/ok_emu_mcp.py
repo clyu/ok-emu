@@ -59,6 +59,20 @@ and enlarged `--scale` times first: those of two builds, of several ROMs, or wit
 Pictures that do not fit in one sheet of 2000x2000, above which Claude Code shrinks what it
 reads, go on in the next: `play-0.png`, `play-1.png`...
 
+To examine a moment of the user's game, have them record it in their window with F6, which
+starts and stops. The movie goes to $XDG_DATA_HOME/ok-emu/<core>/movies/<sha1>.okmv, by default
+in ~/.local/share: ask for a copy if a sandbox hides that. Emulation is deterministic, so
+`start ROM --play MOVIE`, or `batch` with it, brings the same moment back; when the movie runs out,
+the input is yours.
+
+To find a variable of a game, narrow its address down with `memsearch_start` and
+`memsearch_filter` while the value changes in the game, then confirm it from the game's own code,
+with a write breakpoint, or for an NES game with `ok-emu disasm ROM --writes 079F`, which lists the
+instructions in PRG-ROM that write it.
+
+Paths given to a tool (`save_state`, `load_state`, `load_rom`) are read by ok-emu, from the
+directory it was started in: for the user's window that is usually the repository's root.
+
 Values are read by the type of their parameter (see `parse_args`): addresses and register
 values are hex (`address=6000` is $6000; the shell expands a `$` outside single quotes, so
 `address=$6000` arrives as `address=000`, which is $0000), lists take names joined by `+` or
