@@ -7,7 +7,7 @@ use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::{CpuBus, FLAG_I};
 
 use crate::ctx::{ExitReason, JitCtx, NO_PC};
-use crate::frontend::{BlockKey, PollLoop, STATUS_READ_CYCLE, build_block, poll_loop};
+use crate::frontend::{BlockKey, Buffers, PollLoop, STATUS_READ_CYCLE, build_block_in, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, IO_INDEXED, IO_PAGE, IO_WRITE, LinkSite, emit_block, emit_call, emit_globals};
 use ok_jit_x64::CodeMemory;
@@ -69,7 +69,8 @@ struct Block {
     /// Size of the block's code (including its cold thunks).
     len: usize,
     max_cycles: u32,
-    /// Link slots currently pointing at this block.
+    /// Link slots currently pointing at this block, if it lies in writable memory: only there does
+    /// the code of a block change ([`X64Jit::invalidate_at`]).
     incoming: Vec<u32>,
 }
 
@@ -112,6 +113,8 @@ pub struct X64Jit {
     ctx: Box<JitCtx>,
     /// What the last compilation emitted, in buffers that every compilation reuses.
     emitted: Emitted,
+    /// Those that the last compilation decoded its block into, for the same reason.
+    buffers: Buffers,
     stats: JitStats,
 }
 
@@ -239,6 +242,7 @@ impl X64Jit {
             binding: None,
             ctx: Box::new(JitCtx { status_pc: NO_PC, ..JitCtx::default() }),
             emitted: Emitted::default(),
+            buffers: Buffers::default(),
             stats: JitStats::default(),
         })
     }
@@ -553,7 +557,7 @@ impl X64Jit {
 
     /// Compile the block at `pc`; `None` if its first instruction is not compiled.
     fn compile(&mut self, nes: &Nes, pc: u16) -> Option<Block> {
-        let ir = build_block(&nes.bus.arena, pc)?;
+        let ir = build_block_in(&nes.bus.arena, pc, &mut self.buffers)?;
         let env = self.env();
         emit_block(&mut self.emitted, &ir, self.code.next_rx(), &env, self.links.len() as u32);
         let start = match self.code.append(&self.emitted.code) {
@@ -574,7 +578,9 @@ impl X64Jit {
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
-        Some(Block { entry: start, len: emitted.code.len(), max_cycles: ir.max_cycles, incoming: Vec::new() })
+        let block = Block { entry: start, len: emitted.code.len(), max_cycles: ir.max_cycles, incoming: Vec::new() };
+        self.buffers = ir.into();
+        Some(block)
     }
 
     /// Patch static exit `id` to jump straight to its target block.
@@ -588,12 +594,16 @@ impl X64Jit {
         if self.stats.flushes != flushes {
             return; // The cache was flushed while compiling; the slot no longer exists.
         }
-        let Code::Block(target) = &mut self.places[target].code else { return };
+        let target = &mut self.places[target];
+        let writable = target.key.region != Region::PrgRom;
+        let Code::Block(target) = &mut target.code else { return };
         let tag = nes.bus.arena.tag(usize::from(slot.target >> GUEST_PAGE_SHIFT));
         let rel = (target.entry as i64 - (slot.jmp as i64 + 5)) as i32;
         self.code.patch(slot.tag_imm, &tag.to_le_bytes());
         self.code.patch(slot.jmp + 1, &rel.to_le_bytes());
-        target.incoming.push(id);
+        if writable {
+            target.incoming.push(id);
+        }
         self.stats.links += 1;
     }
 

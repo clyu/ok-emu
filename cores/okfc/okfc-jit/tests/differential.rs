@@ -4568,6 +4568,39 @@ fn jumps_in_writable_memory_take_new_targets() {
     }
 }
 
+/// A call in compiled code goes to the block of a routine in RAM, until the program rewrites it:
+/// from INC $10 to INC $11 and back every 200 calls. The call must not go to the block of the old
+/// code any more then, which would find its code changed at every one.
+#[test]
+fn calls_of_a_routine_that_changes() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x8000];
+    #[rustfmt::skip]
+    let code = [
+        0x78, 0xD8,                                     // 8000 SEI CLD
+        0xA9, 0xE6, 0x8D, 0x00, 0x02,                   // 8002 LDA #$E6 STA $0200: INC $10
+        0xA9, 0x10, 0x8D, 0x01, 0x02,                   // 8007 LDA #$10 STA $0201
+        0xA9, 0x60, 0x8D, 0x02, 0x02,                   // 800C LDA #$60 STA $0202: RTS
+        0xA2, 0xC8,                                     // 8011 LDX #200
+        0x20, 0x00, 0x02, 0xCA, 0xD0, 0xFA,             // 8013 JSR $0200 DEX BNE $8013
+        0xAD, 0x01, 0x02, 0x49, 0x01, 0x8D, 0x01, 0x02, // 8019 LDA $0201 EOR #1 STA $0201
+        0xE6, 0x12, 0x4C, 0x11, 0x80,                   // 8021 INC $12 JMP $8011
+    ];
+    prg[..code.len()].copy_from_slice(&code);
+    prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+    let cart = cart_from_prg(&prg);
+    let s = lockstep(&cart, 10, |_| 0, "calls of a routine that changes");
+    let mut nes = Nes::new(&cart).unwrap();
+    for _ in 0..10 {
+        nes.run_frame();
+    }
+    let rewrites = u64::from(nes.bus.peek(0x0012));
+    assert!(rewrites > 40, "{rewrites} rewrites");
+    assert!(s.self_modified.abs_diff(rewrites) <= 1, "{rewrites} rewrites: {s:?}");
+}
+
 /// JSR reads the high byte of its target after pushing the return address, so in the stack
 /// page the push can replace it. Here JSR $9083 at $0180 with S = $82 pushes $01 over its
 /// own $90 and goes to $0183, the INX after it, instead.

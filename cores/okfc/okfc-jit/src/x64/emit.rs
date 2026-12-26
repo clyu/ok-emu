@@ -295,13 +295,13 @@ enum Cold {
 }
 
 struct Emitter<'a> {
-    ops: Asm,
+    ops: &'a mut Asm,
     /// Host address of the block.
     base: usize,
     env: &'a Env,
-    cold: Vec<Cold>,
-    sites: Vec<(usize, usize)>,
-    links: Vec<LinkSite>,
+    cold: &'a mut Vec<Cold>,
+    sites: &'a mut Vec<(usize, usize)>,
+    links: &'a mut Vec<LinkSite>,
     first_link_id: u32,
     /// Static cycles of the instructions emitted so far, which the cycle counter does not have
     /// yet.
@@ -315,20 +315,10 @@ struct Emitter<'a> {
 /// `first_link_id` is the dispatcher's id for the block's first static exit; later exits get
 /// consecutive ids.
 pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first_link_id: u32) {
-    out.sites.clear();
-    out.links.clear();
-    let mut e = Emitter {
-        // Taken for the time being; an empty assembler allocates nothing.
-        ops: std::mem::replace(&mut out.ops, Asm::new()),
-        base,
-        env,
-        cold: std::mem::take(&mut out.cold),
-        sites: std::mem::take(&mut out.sites),
-        links: std::mem::take(&mut out.links),
-        first_link_id,
-        cycles: 0,
-        bus: BusVal::Static(0),
-    };
+    let Emitted { code, sites, links, ops, cold } = out;
+    sites.clear();
+    links.clear();
+    let mut e = Emitter { ops, base, env, cold, sites, links, first_link_id, cycles: 0, bus: BusVal::Static(0) };
     e.prologue(ir);
     for (i, insn) in ir.insns.iter().enumerate() {
         e.insn(insn, i as u32);
@@ -337,9 +327,7 @@ pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first
     }
     e.epilogue(ir);
     e.emit_cold();
-    e.ops.finish(&mut out.code);
-    let Emitter { ops, cold, sites, links, .. } = e;
-    (out.ops, out.cold, out.sites, out.links) = (ops, cold, sites, links);
+    e.ops.finish(code);
 }
 
 impl Emitter<'_> {
@@ -396,7 +384,7 @@ impl Emitter<'_> {
 
     /// See [`align_jump`].
     fn align_jump(&mut self, len: usize) {
-        align_jump(&mut self.ops, self.base, len);
+        align_jump(self.ops, self.base, len);
     }
 
     // ------------------------------------------------------------------ memory access
@@ -748,7 +736,7 @@ impl Emitter<'_> {
                 self.bus = BusVal::Eax;
             }
             PHP => {
-                emit_materialize_p(&mut self.ops, self.base, true);
+                emit_materialize_p(self.ops, self.base, true);
                 self.push_reg8_cl();
                 asm!(self.ops ; mov eax, ecx);
                 self.bus = BusVal::Eax;
@@ -995,7 +983,7 @@ impl Emitter<'_> {
     fn emit_cold(&mut self) {
         let attrs = self.env.attrs as i64;
         // Taken out while the loop emits, and put back to keep its buffer.
-        let mut cold = std::mem::take(&mut self.cold);
+        let mut cold = std::mem::take(self.cold);
         for c in cold.drain(..) {
             match c {
                 Cold::Exit { label, reason, pc, insns, cycles } => {
@@ -1048,7 +1036,7 @@ impl Emitter<'_> {
                 }
             }
         }
-        self.cold = cold;
+        *self.cold = cold;
     }
 }
 

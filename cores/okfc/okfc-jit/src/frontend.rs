@@ -132,7 +132,7 @@ pub struct BlockIr {
     /// The code lives in writable memory and must be revalidated on entry.
     pub self_check: bool,
     /// Guest code bytes, for self-modifying-code checks: all but the operand of a jump that reads
-    /// it as it runs ([`MemClass::Operand`]).
+    /// it as it runs ([`MemClass::Operand`]). Empty without `self_check`.
     pub bytes: Vec<u8>,
 }
 
@@ -227,13 +227,33 @@ fn worst_cycles(d: &Decoded) -> u32 {
 /// Decode the block starting at `pc`. Returns `None` if the first instruction cannot be
 /// compiled (the caller must interpret it).
 pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
+    build_block_in(arena, pc, &mut Buffers::default())
+}
+
+/// The buffers of a block that is done with, for the next one.
+#[derive(Debug, Default)]
+pub struct Buffers {
+    insns: Vec<Insn>,
+    bytes: Vec<u8>,
+}
+
+impl From<BlockIr> for Buffers {
+    fn from(ir: BlockIr) -> Self {
+        Self { insns: ir.insns, bytes: ir.bytes }
+    }
+}
+
+/// [`build_block`] in `buffers`, which it takes if it returns a block.
+pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<BlockIr> {
     let (region, offset) = arena.resolve(pc)?;
     // An instruction that goes on in the next page is not compiled, whatever its operand.
     let code = arena.peek_page(pc)?;
     let page = pc >> GUEST_PAGE_SHIFT;
     let self_check = region != Region::PrgRom;
 
-    let mut insns: Vec<Insn> = Vec::with_capacity(MAX_BLOCK_INSNS);
+    let insns = &mut buffers.insns;
+    insns.clear();
+    insns.reserve(MAX_BLOCK_INSNS);
     let mut max_cycles = 0u32;
     let mut cur = pc;
     let mut end = loop {
@@ -303,10 +323,14 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
             max_cycles = insns.iter().map(|insn| worst_cycles(&insn.d)).sum();
         }
     }
-    // Of a jump that reads its operand as it runs, only the opcode has to stay.
-    let fixed = |insn: &Insn| if insn.mem == MemClass::Operand { 1 } else { u16::from(insn.d.size()) };
-    let len = insns.iter().map(fixed).sum();
-    let bytes = (0..len).map(|i| code.read(pc.wrapping_add(i))).collect();
+    let Buffers { insns, mut bytes } = std::mem::take(buffers);
+    bytes.clear();
+    if self_check {
+        // Of a jump that reads its operand as it runs, only the opcode has to stay.
+        let fixed = |insn: &Insn| if insn.mem == MemClass::Operand { 1 } else { u16::from(insn.d.size()) };
+        let len = insns.iter().map(fixed).sum();
+        bytes.extend((0..len).map(|i| code.read(pc.wrapping_add(i))));
+    }
     Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
 }
 
