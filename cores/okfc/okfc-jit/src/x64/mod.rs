@@ -118,6 +118,9 @@ pub struct X64Jit {
     /// The link slot of the jump that ends the last block compiled, if it always goes to the same
     /// address: [`X64Jit::compile_ahead`] goes on there.
     ahead: Option<u32>,
+    /// The cycle of the event that the last block to be refused might have met: until then, no new
+    /// code is compiled ([`X64Jit::interpret_refused`]).
+    refused: u64,
     stats: JitStats,
 }
 
@@ -247,6 +250,7 @@ impl X64Jit {
             emitted: Emitted::default(),
             buffers: Buffers::default(),
             ahead: None,
+            refused: 0,
             stats: JitStats::default(),
         })
     }
@@ -263,8 +267,7 @@ impl X64Jit {
     /// Host address and machine code of the block compiled for `pc` under the current
     /// memory mapping, if any.
     pub fn host_code(&self, nes: &Nes, pc: u16) -> Option<(u64, Vec<u8>)> {
-        let (region, offset) = nes.bus.arena.resolve(pc)?;
-        let key = BlockKey { pc, region, offset: offset as u32 };
+        let key = Self::key_at(nes, pc)?;
         let Code::Block(block) = &self.places_of(pc).map(|i| &self.places[i]).find(|p| p.key == key)?.code else {
             return None;
         };
@@ -318,6 +321,18 @@ impl X64Jit {
         self.ctx.status_pc = NO_PC;
     }
 
+    /// Interpret an instruction of a block, or of a loop, that may not end before the next event.
+    ///
+    /// The interpreter then goes on to the event, for the most part through the rest of that block.
+    /// To the dispatcher, each instruction there is new code, which it would compile a block from,
+    /// only to find that this may not end in time either: 38 of 207 blocks, and 58% of the code, in
+    /// a frame of Crisis Force that took 18% longer for it. So it leaves new code alone until the
+    /// event has come.
+    fn interpret_refused(&mut self, nes: &mut Nes) {
+        self.refused = nes.bus.next_event_cycle();
+        self.interpret(nes);
+    }
+
     /// Forget the value of reads of $2002 that compiled code may take from the context (see
     /// [`status_access`]): the console may have changed since the last slice.
     /// Every run of slices starts with this, and nothing else may touch the console until the
@@ -354,7 +369,11 @@ impl X64Jit {
         if nes.bus.arena.attr(pc) & okfc_core::arena::ATTR_READ == 0 {
             return self.interpret(nes);
         }
-        let mut place = self.place_at(nes, pc);
+        let mut place = if self.refused == nes.bus.next_event_cycle() {
+            self.known_place_at(nes, pc)
+        } else {
+            self.place_at(nes, pc)
+        };
         if self.ahead.is_some() {
             self.compile_ahead(nes);
             // The place is another if the cache was flushed meanwhile.
@@ -367,7 +386,7 @@ impl X64Jit {
         };
         let deadline = nes.bus.next_event_cycle();
         if nes.cycles().saturating_add(u64::from(block.max_cycles)) >= deadline {
-            return self.interpret(nes);
+            return self.interpret_refused(nes);
         }
         let entry = self.code.rx_base() + block.entry;
 
@@ -425,7 +444,8 @@ impl X64Jit {
         match reason {
             // The deadline was 0, not near, and the frame may be over.
             ExitReason::Budget if stopped => {}
-            ExitReason::Budget | ExitReason::Interpret => self.interpret(nes),
+            ExitReason::Budget => self.interpret_refused(nes),
+            ExitReason::Interpret => self.interpret(nes),
             ExitReason::Link => {
                 if self.config.chaining {
                     let id = self.ctx.exit_id;
@@ -440,7 +460,7 @@ impl X64Jit {
                     self.stats.compiled_cycles -= u64::from(self.ctx.skipped);
                     self.stats.skipped_cycles += u64::from(self.ctx.skipped);
                 });
-                self.interpret(nes);
+                self.interpret_refused(nes);
             }
             ExitReason::SelfModified => {
                 self.stats.self_modified += 1;
@@ -473,7 +493,7 @@ impl X64Jit {
     fn poll(&mut self, nes: &mut Nes, l: PollLoop) {
         let start = nes.cycles();
         if start + u64::from(l.max_cycles) >= nes.bus.next_event_cycle() || nes.bus.watch.is_some() {
-            return self.interpret(nes);
+            return self.interpret_refused(nes);
         }
         let (cpu, mark) = (nes.cpu, nes.bus.poll_mark());
         for _ in 0..l.insns {
@@ -508,40 +528,55 @@ impl X64Jit {
     /// the code is new. `None` if the interpreter runs it and it lies in writable memory: that can
     /// change, so nothing is remembered.
     fn place_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
+        let known = self.known_place_at(nes, pc);
+        if known.is_some() {
+            return known;
+        }
+        let key = Self::key_at(nes, pc)?;
+        // Polling loops are skipped rather than compiled (see `poll`).
+        let rom = key.region == Region::PrgRom;
+        let polls = if rom { Self::poll_loop(nes, pc) } else { None };
+        let compiled = if polls.is_some() { None } else { self.compile(nes, pc) };
+        let code = match compiled {
+            Some(block) => Code::Block(block),
+            None if rom => Code::Interpret(polls),
+            None => return None,
+        };
+        // Read after the compilation, which may have discarded all code.
+        let next = self.fast_table[usize::from(pc)].index;
+        self.places.push(Place { key, next, code });
+        Some(self.enter_place(nes, pc, self.places.len() - 1))
+    }
+
+    /// [`X64Jit::place_at`] for code that is not new; `None` if it is.
+    fn known_place_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
         // A block lies inside one guest page, so (pc, tag of its page) identifies the same
         // code as the full key: the fast table answers most lookups by itself.
-        let tag = nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT));
         let fast = self.fast_table[usize::from(pc)];
-        if fast.tag == tag {
+        if fast.tag == nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT)) {
             return Some(fast.index as usize);
         }
+        let index = self.known_place(Self::key_at(nes, pc)?)?;
+        Some(self.enter_place(nes, pc, index))
+    }
+
+    /// What code at `pc` is known by under the current memory mapping.
+    fn key_at(nes: &Nes, pc: u16) -> Option<BlockKey> {
         let (region, offset) = nes.bus.arena.resolve(pc)?;
-        let key = BlockKey { pc, region, offset: offset as u32 };
-        let index = match self.known_place(key) {
-            Some(index) => index,
-            None => {
-                // Polling loops are skipped rather than compiled (see `poll`).
-                let polls = if region == Region::PrgRom { Self::poll_loop(nes, pc) } else { None };
-                let compiled = if polls.is_some() { None } else { self.compile(nes, pc) };
-                let code = match compiled {
-                    Some(block) => Code::Block(block),
-                    None if region == Region::PrgRom => Code::Interpret(polls),
-                    None => return None,
-                };
-                // Read again: the compilation may have discarded all code.
-                let next = self.fast_table[usize::from(pc)].index;
-                self.places.push(Place { key, next, code });
-                self.places.len() - 1
-            }
-        };
-        // Remember the answer for this mapping. Another bank at the same address takes the
-        // entry over while it is mapped; switching back finds the place in the PC's list.
+        Some(BlockKey { pc, region, offset: offset as u32 })
+    }
+
+    /// Have the entry of `pc` give the place `index`, the first of its list, for the current memory
+    /// mapping. Another bank at the same address takes the entry over while it is mapped; switching
+    /// back finds the place in the PC's list.
+    fn enter_place(&mut self, nes: &Nes, pc: u16, index: usize) -> usize {
         let host = match &self.places[index].code {
             Code::Block(block) => (self.code.rx_base() + block.entry) as u64,
             Code::Interpret(_) => 0,
         };
+        let tag = nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT));
         self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
-        Some(index)
+        index
     }
 
     /// The indices of the places of `pc`, in the order of its list.
@@ -651,8 +686,7 @@ impl X64Jit {
 
     /// Drop the block compiled for `pc` under the current mapping (its code changed).
     fn invalidate_at(&mut self, nes: &Nes, pc: u16) {
-        let Some((region, offset)) = nes.bus.arena.resolve(pc) else { return };
-        let Some(index) = self.known_place(BlockKey { pc, region, offset: offset as u32 }) else { return };
+        let Some(index) = Self::key_at(nes, pc).and_then(|key| self.known_place(key)) else { return };
         // Out of the list, of which it is the first now.
         self.fast_table[usize::from(pc)] = FastEntry { index: self.places[index].next, ..FastEntry::EMPTY };
         let Code::Block(block) = &mut self.places[index].code else { return };

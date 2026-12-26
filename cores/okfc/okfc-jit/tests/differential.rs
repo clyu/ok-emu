@@ -4650,6 +4650,52 @@ fn blocks_compiled_ahead() {
     assert_eq!((s.dispatches, s.blocks_compiled, s.self_modified), (1, BLOCKS as u64 + 2, 0), "{s:?}");
 }
 
+/// The interpreter runs the instructions of a block that an event may come in, one by one up to the
+/// event. They get no blocks of their own, which would reach as far and be refused in turn: only
+/// the first instruction after the event does.
+#[test]
+fn blocks_that_an_event_may_come_in() {
+    if !Jit::supported() {
+        return;
+    }
+    let long = [0xF6, 0x10].repeat(40); // INC $10,X: the loops with it are none that wait
+    // Each program, and where its own blocks are.
+    let programs: [(&str, Vec<u8>, &[u16]); 4] = [
+        // Three NOPs, in which the first event comes, and then the round.
+        ("compiled code goes round", [&[0xEA; 3], &long[..], &[0x4C, 0x03, 0x80]].concat(), &[0x8000, 0x8003]),
+        // SEI, which is interpreted, comes before the block.
+        ("the dispatcher enters it", [&[0x78], &long[..], &[0x4C, 0x00, 0x80]].concat(), &[0x8001]),
+        // LDA $10; ORA $11; ORA $12; ORA $13; ORA $14; BEQ $8000
+        ("a loop that waits", vec![0xA5, 0x10, 0x05, 0x11, 0x05, 0x12, 0x05, 0x13, 0x05, 0x14, 0xF0, 0xF4], &[0x8000]),
+        // LDA $2002; AND #$40; AND $11; ORA $12; ORA $13; BEQ $8000: not compiled
+        ("a loop that polls", vec![0xAD, 0x02, 0x20, 0x29, 0x40, 0x25, 0x11, 0x05, 0x12, 0x05, 0x13, 0xF0, 0xF3], &[]),
+    ];
+    for (what, code, own) in programs {
+        let mut prg = vec![0xEA; 0x8000];
+        prg[..code.len()].copy_from_slice(&code);
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        let cart = cart_from_prg(&prg);
+        lockstep(&cart, 10, |_| 0, what);
+
+        let mut nes = Nes::new(&cart).unwrap();
+        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        // Where blocks may be so far.
+        let mut starts = std::collections::BTreeSet::from_iter(own.iter().copied());
+        let mut event = nes.bus.next_event_cycle();
+        for _ in 0..8 {
+            while nes.bus.next_event_cycle() == event {
+                jit.step(&mut nes);
+            }
+            let compiled = |pc: &u16| jit.block_info(&nes, *pc).is_some_and(|b| b.host.is_some());
+            let blocks: Vec<_> = (0x8000..0x8000 + code.len() as u16).filter(compiled).collect();
+            assert!(blocks.iter().all(|pc| starts.contains(pc)), "{what}: {blocks:X?}, not only at {starts:X?}");
+            event = nes.bus.next_event_cycle();
+            starts.insert(nes.cpu.pc);
+        }
+        assert!(starts.len() > 3, "{what}: the events came at {starts:X?}");
+    }
+}
+
 /// JSR reads the high byte of its target after pushing the return address, so in the stack
 /// page the push can replace it. Here JSR $9083 at $0180 with S = $82 pushes $01 over its
 /// own $90 and goes to $0183, the INX after it, instead.
