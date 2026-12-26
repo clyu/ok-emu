@@ -2592,7 +2592,7 @@ fn nes_event_irq_interrupts_compiled_code() {
     }
     // Compiled code ran in every frame (the cache is flushed after each load).
     let s = jit.stats();
-    assert!(s.blocks_compiled >= 48 && s.compiled_insns > 0 && s.dispatches > 480, "{s:?}");
+    assert!(s.blocks_compiled >= 48 && s.compiled_insns > 0 && s.dispatches > 240, "{s:?}");
     // The IRQs came in at every instruction boundary of the loop, and only there; the second
     // bank's data was read after the switch.
     let mut entries = std::collections::BTreeSet::new();
@@ -4599,6 +4599,55 @@ fn calls_of_a_routine_that_changes() {
     let rewrites = u64::from(nes.bus.peek(0x0012));
     assert!(rewrites > 40, "{rewrites} rewrites");
     assert!(s.self_modified.abs_diff(rewrites) <= 1, "{rewrites} rewrites: {s:?}");
+}
+
+/// Blocks that always follow each other are compiled together, up to one in RAM, which the
+/// program writes on the way there. They go round, also in a cache that does not hold them all,
+/// and then without the one in RAM as well, where nothing else ends the compilation.
+#[test]
+fn blocks_compiled_ahead() {
+    if !Jit::supported() {
+        return;
+    }
+    // $8000+128n: 40 times INC $10+n, then JMP to the next; the last one writes INC $0F JMP $8000
+    // to $0200 and jumps there.
+    const BLOCKS: usize = 100;
+    let mut prg = vec![0xEA; 0x8000];
+    for (n, block) in prg.chunks_mut(0x80).take(BLOCKS).enumerate() {
+        for insn in block.chunks_mut(2).take(40) {
+            insn.copy_from_slice(&[0xE6, 0x10 + n as u8]);
+        }
+        let [lo, hi] = (0x8000 + 0x80 * (n as u16 + 1)).to_le_bytes();
+        block[80..83].copy_from_slice(&[0x4C, lo, hi]);
+    }
+    let mut code = Vec::new();
+    for (i, b) in (0..).zip([0xE6, 0x0F, 0x4C, 0x00, 0x80]) {
+        code.extend([0xA9, b, 0x8D, i, 0x02]); // LDA #b STA $0200+i
+    }
+    code.extend([0x4C, 0x00, 0x02]); // JMP $0200
+    prg[0x80 * BLOCKS..][..code.len()].copy_from_slice(&code);
+    prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+    let cart = cart_from_prg(&prg);
+    let s = lockstep(&cart, 10, |_| 0, "a round of blocks");
+    assert_eq!((s.flushes, s.self_modified), (0, 0), "{s:?}");
+    let config = JitConfig { cache_size: 64 * 1024, ..JitConfig::default() };
+    let mut rom_only = prg.clone();
+    rom_only[0x80 * BLOCKS..][..3].copy_from_slice(&[0x4C, 0x00, 0x80]); // JMP $8000
+    for (cart, what) in [(&cart, "through RAM"), (&cart_from_prg(&rom_only), "in ROM")] {
+        let s = lockstep_with(config, cart, 10, |_| 0, &format!("a round of blocks {what} in a 64 KiB cache"));
+        assert!(s.flushes > 2, "{what}: {s:?}");
+    }
+
+    // Compiled code runs the whole round at once, and the block in RAM is compiled at its end: not
+    // before, when other code lay there.
+    let mut nes = Nes::new(&cart).unwrap();
+    for (i, b) in (0x0200..).zip([0xE6, 0x0E, 0x4C, 0x00, 0x80]) {
+        assert!(nes.bus.arena.poke(i, b));
+    }
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    jit.step(&mut nes);
+    let s = jit.stats();
+    assert_eq!((s.dispatches, s.blocks_compiled, s.self_modified), (1, BLOCKS as u64 + 2, 0), "{s:?}");
 }
 
 /// JSR reads the high byte of its target after pushing the return address, so in the stack

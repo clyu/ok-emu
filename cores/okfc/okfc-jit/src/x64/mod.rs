@@ -7,7 +7,7 @@ use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::{CpuBus, FLAG_I};
 
 use crate::ctx::{ExitReason, JitCtx, NO_PC};
-use crate::frontend::{BlockKey, Buffers, PollLoop, STATUS_READ_CYCLE, build_block_in, poll_loop};
+use crate::frontend::{BlockEnd, BlockKey, Buffers, PollLoop, STATUS_READ_CYCLE, build_block_in, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, IO_INDEXED, IO_PAGE, IO_WRITE, LinkSite, emit_block, emit_call, emit_globals};
 use ok_jit_x64::CodeMemory;
@@ -115,6 +115,9 @@ pub struct X64Jit {
     emitted: Emitted,
     /// Those that the last compilation decoded its block into, for the same reason.
     buffers: Buffers,
+    /// The link slot of the jump that ends the last block compiled, if it always goes to the same
+    /// address: [`X64Jit::compile_ahead`] goes on there.
+    ahead: Option<u32>,
     stats: JitStats,
 }
 
@@ -243,6 +246,7 @@ impl X64Jit {
             ctx: Box::new(JitCtx { status_pc: NO_PC, ..JitCtx::default() }),
             emitted: Emitted::default(),
             buffers: Buffers::default(),
+            ahead: None,
             stats: JitStats::default(),
         })
     }
@@ -275,6 +279,7 @@ impl X64Jit {
     pub fn flush(&mut self) {
         self.places.clear();
         self.links.clear();
+        self.ahead = None;
         self.fast_table.fill(FastEntry::EMPTY);
         self.faults.truncate(self.globals_end as u32);
         self.code.truncate(self.globals_end);
@@ -349,7 +354,13 @@ impl X64Jit {
         if nes.bus.arena.attr(pc) & okfc_core::arena::ATTR_READ == 0 {
             return self.interpret(nes);
         }
-        let block = match self.place_at(nes, pc).map(|index| &self.places[index].code) {
+        let mut place = self.place_at(nes, pc);
+        if self.ahead.is_some() {
+            self.compile_ahead(nes);
+            // The place is another if the cache was flushed meanwhile.
+            place = self.place_at(nes, pc);
+        }
+        let block = match place.map(|index| &self.places[index].code) {
             Some(Code::Block(block)) => block,
             Some(&Code::Interpret(Some(l))) => return self.poll(nes, l),
             _ => return self.interpret(nes),
@@ -419,6 +430,7 @@ impl X64Jit {
                 if self.config.chaining {
                     let id = self.ctx.exit_id;
                     self.link(nes, id);
+                    self.compile_ahead(nes);
                 }
             }
             ExitReason::Lookup => {}
@@ -570,6 +582,9 @@ impl X64Jit {
             }
         };
         let emitted = &self.emitted;
+        // Without chaining there is no link.
+        let follows = matches!(ir.end, BlockEnd::Static(_)) && !emitted.links.is_empty();
+        self.ahead = follows.then_some(self.links.len() as u32);
         for &(site, thunk) in &emitted.sites {
             self.faults.push(Site { site: (start + site) as u32, thunk: (start + thunk) as u32 });
         }
@@ -581,6 +596,25 @@ impl X64Jit {
         let block = Block { entry: start, len: emitted.code.len(), max_cycles: ir.max_cycles, incoming: Vec::new() };
         self.buffers = ir.into();
         Some(block)
+    }
+
+    /// After a block was compiled, link it to the one that always follows it, compiling that if it
+    /// is new, and then the one after it and so on, as far as they lie in PRG-ROM. They run next
+    /// anyway, but for an interrupt, and compiled code would leave for the dispatcher at the end
+    /// of each: 28% of the times that it did in a frame of Major League that compiles 524
+    /// blocks, which took 5% longer. Code in writable memory may still change until it runs.
+    fn compile_ahead(&mut self, nes: &Nes) {
+        let flushes = self.stats.flushes;
+        while let Some(id) = self.ahead.take() {
+            let target = self.links[id as usize].target;
+            if !matches!(nes.bus.arena.resolve(target), Some((Region::PrgRom, _))) {
+                return;
+            }
+            self.link(nes, id);
+            if self.stats.flushes != flushes {
+                return; // The blocks may go round, in more code than the cache holds.
+            }
+        }
     }
 
     /// Patch static exit `id` to jump straight to its target block.
