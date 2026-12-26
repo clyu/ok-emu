@@ -21,17 +21,16 @@ pub const NOT_FOUND: &str = "no block leaves the registers, the clock or the RAM
 pub fn run_frame_compared(reference: &mut MegaDrive, console: &mut MegaDrive, jit: &mut Jit) -> Result<(), String> {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        let frame = reference.bus.vdp.frames;
         let mut before = reference.cpu.regs.clone();
         jit.inner.drive(console, |console, run| {
-            // A block left before its first instruction: nothing ran but the events that were due,
-            // which the reference has with its next instruction.
-            let ran = |reason| matches!(reason, ExitReason::Next | ExitReason::Skipped);
-            if matches!(run, Some((pc, reason)) if !ran(reason) && pc == console.cpu.regs.pc) {
-                return Ok(());
-            }
-            while reference.bus.clock < console.bus.clock && reference.bus.vdp.frames == frame {
-                reference.step();
+            // The events before the console's next instruction have run if none is due.
+            let due = |md: &MegaDrive| md.bus.clock >= md.bus.deadline;
+            while reference.bus.clock < console.bus.clock || due(reference) && !due(console) {
+                if due(reference) {
+                    reference.bus.events();
+                } else {
+                    reference.step();
+                }
             }
             if let Some(found) = differences(reference, console) {
                 let what = match run {
