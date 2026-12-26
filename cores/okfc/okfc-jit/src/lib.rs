@@ -56,7 +56,8 @@ okfc_core::counters! {
         pub compiled_insns,
         /// Instructions of loops skipped because they would change nothing but the time, counters and
         /// a sum: those that poll $2002 (see [`frontend::poll_loop`]) or wait for an interrupt
-        /// (see [`frontend::BlockIr::waits`]).
+        /// (see [`frontend::BlockIr::waits`]); and of the iterations of loops that fill VRAM that were
+        /// done at once (see [`frontend::Fill`]).
         pub skipped_insns,
         /// CPU cycles that passed in generated code and in skipped loops, if the build
         /// keeps counters ([`okfc_core::counters::ENABLED`]); the other cycles the JIT ran

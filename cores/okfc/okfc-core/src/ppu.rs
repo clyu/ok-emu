@@ -2675,6 +2675,30 @@ impl Ppu {
         }
     }
 
+    /// Repeat a write of `value` to $2007 up to `n` times, as long as the PPU need not be caught up
+    /// to the writes ([`Ppu::write_can_go_first`], on whose caller's terms the last of them has to
+    /// be), and return how often. All of them go to one 4 KiB page of the PPU's addresses and leave
+    /// `v` there, and none that starts below the palette reaches it, so that what goes for the first
+    /// goes for the others.
+    pub fn repeat_data_write(&mut self, value: u8, n: u64, mapper: &mut Mapper) -> u64 {
+        if !self.write_can_go_first(7, value, mapper) {
+            return 0;
+        }
+        let step = if self.ctrl & CTRL_INC32 != 0 { 32 } else { 1 };
+        let first = self.v & 0x3FFF;
+        let last = if (0x3000..0x3F00).contains(&first) { 0x3EFF } else { first | 0x0FFF };
+        let n = n.min(u64::from((last - first) / step)) as u16;
+        for i in 0..n {
+            self.write_vram(mapper, first + i * step, value);
+        }
+        self.v += n * step;
+        if n > 0 {
+            // The first write may have been the last of the frame before.
+            self.drive_latch(0xFF, value);
+        }
+        n.into()
+    }
+
     /// Store one byte at OAMADDR and advance it (also used by OAM DMA).
     pub fn write_oam(&mut self, value: u8) {
         let v = if self.oam_addr & 3 == 2 { value & 0xE3 } else { value };

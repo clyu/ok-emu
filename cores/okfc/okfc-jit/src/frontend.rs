@@ -37,6 +37,10 @@
 //! a number meanwhile, are compiled, and pass the time of all the iterations before the next event
 //! at once (see [`BlockIr::waits`]).
 //!
+//! Loops that write one value to $2007 over and over, counting in X or Y, are compiled, and the
+//! bus access of their write does the writes of the iterations after it as well, up to the next
+//! event (see [`Fill`]).
+//!
 //! Loops that do more while they poll $2002, such as counting down a timeout in RAM, are not
 //! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
 //! after it see the same value and change nothing either, until the flags may change. Compiled
@@ -50,7 +54,7 @@
 //! times a frame, which made 9703 of the 12656 blocks compiled in 3000 frames, and took 4% of its
 //! time.
 
-use okfc_core::arena::{Arena, GUEST_PAGE_SHIFT, Region};
+use okfc_core::arena::{Arena, GUEST_PAGE_SHIFT, PagePeek, Region};
 use okfc_core::cpu::disasm::Decoded;
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
@@ -140,6 +144,22 @@ pub struct Sum {
     pub chained: bool,
 }
 
+/// A loop that writes one value to $2007 and does nothing else but count down or up to 0, such as
+/// `STA $2007` `DEY` `BNE`: compiled code has the bus do as many of its iterations at once as fit
+/// before the next event.
+///
+/// Games clear VRAM with it while rendering is off: over 1500 frames from power-on, 29% of the writes
+/// to $2007 of 79 games were those of such loops, and of the 736 frames with more than 1000 writes,
+/// 562 spent most of theirs on them. In High Speed, whose frames had up to 3300, writing one by one
+/// took three quarters of the time of such a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fill {
+    /// `INX`, `DEX`, `INY` or `DEY`, on a register other than the one written.
+    pub count: Mnemonic,
+    /// The branch back crosses a page: an iteration takes 10 cycles instead of 9.
+    pub crosses: bool,
+}
+
 /// How a block ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockEnd {
@@ -176,6 +196,8 @@ pub struct BlockIr {
     /// and 7 passed 22 to 80% of it in loops that add up a number, which took them 2.5% more, and up to
     /// 4.5%.
     pub waits: bool,
+    /// The write that ends the block is that of a loop that fills VRAM, wherever the block starts.
+    pub fill: Option<Fill>,
     /// The code lives in writable memory and must be revalidated on entry.
     pub self_check: bool,
     /// Guest code bytes, for self-modifying-code checks: all but the operand of a jump that reads
@@ -372,6 +394,7 @@ pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<B
     }
     let Buffers { insns, mut bytes } = std::mem::take(buffers);
     let waits = waits(&insns, pc, end);
+    let fill = if self_check { None } else { insns.last().and_then(|store| fill(store, code)) };
     bytes.clear();
     if self_check {
         // Of a jump that reads its operand as it runs, only the opcode has to stay.
@@ -380,7 +403,29 @@ pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<B
         bytes.extend((0..len).map(|i| code.read(pc.wrapping_add(i))));
     }
     let key = BlockKey { pc, region, offset: offset as u32 };
-    Some(BlockIr { key, insns, end, max_cycles, waits, self_check, bytes })
+    Some(BlockIr { key, insns, end, max_cycles, waits, fill, self_check, bytes })
+}
+
+/// The loop that `store`, in the page of `code`, begins, if it fills VRAM ([`Fill`]).
+fn fill(store: &Insn, code: PagePeek<'_>) -> Option<Fill> {
+    use Mnemonic::*;
+    let (pc, next) = (store.pc(), store.next_pc());
+    if store.mode() != AddrMode::Abs || store.d.op16() & 0xE007 != 0x2007 {
+        return None;
+    }
+    // The block goes for this page alone, and the branch dummy-reads the byte after it.
+    if next.checked_add(3)? >> GUEST_PAGE_SHIFT != pc >> GUEST_PAGE_SHIFT {
+        return None;
+    }
+    let [count, back] = [next, next + 1].map(|at| Decoded::decode(at, |a| code.read(a)));
+    let constant = match count.info.mnemonic {
+        INX | DEX => matches!(store.mnemonic(), STA | STY),
+        INY | DEY => matches!(store.mnemonic(), STA | STX),
+        _ => false,
+    };
+    let crosses = (next + 3) & 0xFF00 != pc & 0xFF00;
+    (constant && back.info.mnemonic == BNE && back.branch_target() == pc)
+        .then_some(Fill { count: count.info.mnemonic, crosses })
 }
 
 /// Is a block at `pc` a loop that waits for an interrupt ([`BlockIr::waits`])?
@@ -749,6 +794,59 @@ mod tests {
         assert_eq!(poll_loop(&a, 0x8100), Some(want));
         // Code in RAM may change under the loop.
         assert_eq!(poll_loop(&arena_with(0x0200, cases[0].0), 0x0200), None);
+    }
+
+    #[test]
+    fn recognises_loops_that_fill_vram() {
+        use Mnemonic::*;
+        let cases: &[(&[u8], Option<Mnemonic>)] = &[
+            (&[0x8D, 0x07, 0x20, 0x88, 0xD0, 0xFA], Some(DEY)), // STA $2007; DEY; BNE
+            (&[0x8D, 0x07, 0x20, 0xCA, 0xD0, 0xFA], Some(DEX)),
+            (&[0x8D, 0xFF, 0x3F, 0xC8, 0xD0, 0xFA], Some(INY)), // STA $3FFF, a mirror
+            (&[0x8D, 0x07, 0x20, 0xE8, 0xD0, 0xFA], Some(INX)),
+            (&[0x8E, 0x07, 0x20, 0x88, 0xD0, 0xFA], Some(DEY)), // STX $2007
+            (&[0x8E, 0x07, 0x20, 0xC8, 0xD0, 0xFA], Some(INY)),
+            (&[0x8C, 0x07, 0x20, 0xCA, 0xD0, 0xFA], Some(DEX)), // STY $2007
+            (&[0x8C, 0x07, 0x20, 0xE8, 0xD0, 0xFA], Some(INX)),
+            (&[0x8E, 0x07, 0x20, 0xCA, 0xD0, 0xFA], None), // STX $2007; DEX: not one value
+            (&[0x8E, 0x07, 0x20, 0xE8, 0xD0, 0xFA], None),
+            (&[0x8C, 0x07, 0x20, 0x88, 0xD0, 0xFA], None),
+            (&[0x8C, 0x07, 0x20, 0xC8, 0xD0, 0xFA], None),
+            (&[0x8F, 0x07, 0x20, 0x88, 0xD0, 0xFA], None), // SAX $2007: A & X
+            (&[0x8D, 0x06, 0x20, 0x88, 0xD0, 0xFA], None), // STA $2006
+            (&[0x8D, 0x07, 0x40, 0x88, 0xD0, 0xFA], None), // STA $4007
+            (&[0x8D, 0x07, 0x80, 0x88, 0xD0, 0xFA], None), // STA $8007
+            (&[0x9D, 0x07, 0x20, 0x88, 0xD0, 0xFA], None), // STA $2007,X
+            (&[0xAD, 0x07, 0x20, 0x88, 0xD0, 0xFA], None), // LDA $2007
+            (&[0x8D, 0x07, 0x20, 0x88, 0x10, 0xFA], None), // BPL
+            (&[0x8D, 0x07, 0x20, 0x88, 0xF0, 0xFA], None), // BEQ
+            (&[0x8D, 0x07, 0x20, 0x88, 0xD0, 0xF9], None), // BNE to before the write
+            (&[0x8D, 0x07, 0x20, 0x88, 0xD0, 0xFD], None), // BNE to the DEY
+            (&[0x8D, 0x07, 0x20, 0x0A, 0xD0, 0xFA], None), // ASL A
+            (&[0x8D, 0x07, 0x20, 0xD0, 0xFB, 0x88], None), // BNE without a count
+            (&[0x8D, 0x07, 0x20, 0x88, 0xEA, 0xD0, 0xF9], None), // NOP
+        ];
+        let fill = |at: u16, code: &[u8]| build_block(&arena_with(at, code), at).unwrap().fill;
+        for (code, count) in cases {
+            assert_eq!(fill(0x8100, code), count.map(|count| Fill { count, crosses: false }), "{code:02X?}");
+        }
+        // Behind the instructions that set it up: LDA #0; TAY; STA $2007; DEY; BNE.
+        let long = [0xA9, 0x00, 0xA8, 0x8D, 0x07, 0x20, 0x88, 0xD0, 0xFA];
+        assert_eq!(fill(0x8100, &long), Some(Fill { count: DEY, crosses: false }));
+        // The branch goes from the page of the address after it to the loop's: it takes a cycle more
+        // if those differ, wherever its own bytes are.
+        let code = cases[0].0;
+        for (at, crosses) in [(0x81F9, false), (0x81FA, true), (0x81FC, true), (0x81FF, true), (0x8200, false)] {
+            assert_eq!(fill(at, code), Some(Fill { count: DEY, crosses }), "at ${at:04X}");
+        }
+        // The loop and the byte after it, which the branch reads, have to lie in the block's page.
+        assert_eq!(fill(0x8FF9, code), Some(Fill { count: DEY, crosses: false }));
+        for at in 0x8FFA..=0x8FFC {
+            assert_eq!(fill(at, code), None, "at ${at:04X}");
+        }
+        assert_eq!(fill(0xFFFA, code), None);
+        // In RAM, the code may change.
+        assert_eq!(fill(0x0200, code), None);
     }
 
     #[test]

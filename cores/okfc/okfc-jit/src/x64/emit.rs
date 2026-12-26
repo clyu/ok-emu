@@ -32,7 +32,7 @@ use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT, GUEST_PAGES};
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
 use crate::ctx::{ExitReason, off};
-use crate::frontend::{BlockEnd, BlockIr, Insn, MemClass, STATUS_READ_CYCLE, Sum, sum};
+use crate::frontend::{BlockEnd, BlockIr, Fill, Insn, MemClass, STATUS_READ_CYCLE, Sum, sum};
 
 macro_rules! asm {
     ($ops:expr ; $($t:tt)*) => {
@@ -51,9 +51,11 @@ pub struct Env {
     pub fast_table: usize,
     /// Global exit routine.
     pub exit: usize,
-    /// The routines of [`emit_call`] for `io_access` and `status_access` in [`crate::x64`].
+    /// The routines of [`emit_call`] for `io_access`, `status_access` and `fill_access` in
+    /// [`crate::x64`].
     pub io: usize,
     pub status: usize,
+    pub fill: usize,
     pub chaining: bool,
 }
 
@@ -163,13 +165,18 @@ pub fn emit_globals(base: usize) -> Globals {
     Globals { code: ops.finalize(), enter, exit }
 }
 
-/// What `io_access` in [`crate::x64`] is to do: write the value.
+/// What `io_access` and `fill_access` in [`crate::x64`] are to do: write the value.
 pub const IO_WRITE: u32 = 1;
 /// The mode is an indexed one, which makes a dummy read first if it writes or crosses a page.
 pub const IO_INDEXED: u32 = 2;
 /// The bits that hold the high byte of the instruction's operand: the last value on the bus, and
 /// the page of the dummy read.
 pub const IO_PAGE: u32 = 0xFF00;
+/// For `fill_access`: the loop counts up, its branch crosses a page ([`Fill::crosses`]), and the
+/// place of the register that it counts in, as it is at the write.
+pub const FILL_UP: u32 = 4;
+pub const FILL_CROSSES: u32 = 8;
+pub const FILL_COUNT: u32 = 16;
 
 /// Emit at host address `base` a routine that compiled code calls for an access that `helper`
 /// makes, with the address in ecx, the value to write in eax and what to do in edx:
@@ -321,7 +328,7 @@ pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first
     let mut e = Emitter { ops, base, env, cold, sites, links, first_link_id, cycles: 0, bus: BusVal::Static(0) };
     e.prologue(ir);
     for (i, insn) in ir.insns.iter().enumerate() {
-        e.insn(insn, i as u32);
+        e.insn(insn, i as u32, ir.fill);
         // The call for an access has put its instruction's cycles into the counter.
         e.cycles = if insn.mem == MemClass::Io { 0 } else { e.cycles + u32::from(insn.d.info.cycles) };
     }
@@ -494,8 +501,9 @@ impl Emitter<'_> {
 
     /// Have the bus do the access of `insn` ([`MemClass::Io`]), with its address in ecx and the
     /// value to write in eax, where the value read comes back. The cycle counter is then where
-    /// the instruction ends.
-    fn io_access(&mut self, insn: &Insn, cycles: u32) {
+    /// the instruction ends. If that is the write of a loop that fills VRAM, it is that of the last
+    /// iteration that the bus did, up to which the loop's counts are made here.
+    fn io_access(&mut self, insn: &Insn, cycles: u32, fill: Option<Fill>) {
         let d = &insn.d;
         // The access, or the dummy read before it, follows the three fetches of the instruction.
         self.add_cycles(cycles + u32::from(d.size()));
@@ -506,8 +514,34 @@ impl Emitter<'_> {
         if d.info.mode != AddrMode::Abs {
             how |= IO_INDEXED;
         }
-        asm!(self.ops ; mov edx, how as i32);
-        self.call(self.env.io);
+        let Some(fill) = fill else {
+            asm!(self.ops ; mov edx, how as i32);
+            return self.call(self.env.io);
+        };
+        let up = matches!(fill.count, Mnemonic::INX | Mnemonic::INY);
+        let x = matches!(fill.count, Mnemonic::INX | Mnemonic::DEX);
+        how |= if up { FILL_UP } else { 0 } | if fill.crosses { FILL_CROSSES } else { 0 };
+        if x {
+            asm!(self.ops ; mov edx, ebx);
+        } else {
+            asm!(self.ops ; mov edx, ebp);
+        }
+        asm!(self.ops ; shl edx, FILL_COUNT as i8 ; or edx, how as i32);
+        self.call(self.env.fill);
+        match (x, up) {
+            (true, true) => asm!(self.ops ; add bl, al),
+            (true, false) => asm!(self.ops ; sub bl, al),
+            (false, true) => asm!(self.ops ; add bpl, al),
+            (false, false) => asm!(self.ops ; sub bpl, al),
+        }
+        // An interrupt may come before the loop counts again, and push N and Z as its last count left
+        // them, if it has counted.
+        asm!(self.ops ; test eax, eax);
+        if x {
+            asm!(self.ops ; cmovnz edi, ebx);
+        } else {
+            asm!(self.ops ; cmovnz edi, ebp);
+        }
     }
 
     /// `call rel32` of a routine of [`emit_call`], encoded here as the jump in
@@ -544,7 +578,7 @@ impl Emitter<'_> {
 
     // ------------------------------------------------------------------ instructions
 
-    fn insn(&mut self, insn: &Insn, index: u32) {
+    fn insn(&mut self, insn: &Insn, index: u32, fill: Option<Fill>) {
         let d = &insn.d;
         let m = d.info.mnemonic;
         let cycles = self.cycles;
@@ -556,7 +590,7 @@ impl Emitter<'_> {
                     self.status_read(insn, cycles);
                 } else if insn.mem == MemClass::Io {
                     self.address(insn, false);
-                    self.io_access(insn, cycles);
+                    self.io_access(insn, cycles, None);
                 } else {
                     let (loc, pen) = self.address(insn, d.info.page_penalty);
                     self.load(loc, insn, index, cycles);
@@ -581,7 +615,7 @@ impl Emitter<'_> {
                     _ => unreachable!("{m:?} is not compiled"),
                 }
                 if insn.mem == MemClass::Io {
-                    self.io_access(insn, cycles);
+                    self.io_access(insn, cycles, fill);
                     self.bus = BusVal::Context;
                 } else {
                     self.store(loc, insn, index, cycles);
@@ -1148,8 +1182,16 @@ mod tests {
     fn leaving_is_encoded_as_the_assembler_does() {
         fn check<const N: usize>(base: usize, reason: ExitReason, fields: [(i8, u32); N]) {
             let exit = 0x4000_0000;
-            let env =
-                Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io: exit, status: exit, chaining: true };
+            let env = Env {
+                attrs: 0x1000,
+                tags: 0x2000,
+                fast_table: 0x3000,
+                exit,
+                io: exit,
+                status: exit,
+                fill: exit,
+                chaining: true,
+            };
             let mut out = Emitted::default();
             let Emitted { sites, links, ops, cold, .. } = &mut out;
             asm!(ops ; nop);
@@ -1199,14 +1241,16 @@ mod tests {
             (0x8060, &[0xE8, 0xAD, 0x02, 0x20, 0x10, 0xFA]),             // INX LDA $2002 BPL
             (0x8070, &[0xE8, 0x8D, 0x07, 0x20]),                         // INX STA $2007
             (0x8080, &[0xBD, 0x16, 0x40]),                               // LDA $4016,X
+            (0x8090, &[0x8D, 0x07, 0x20, 0xE8, 0xD0, 0xFA]),             // STA $2007 INX BNE
+            (0x80A0, &[0x8E, 0x07, 0x20, 0x88, 0xD0, 0xFA]),             // STX $2007 DEY BNE
         ];
         for &(pc, code) in programs {
             for (i, &b) in code.iter().enumerate() {
                 assert!(a.poke(pc + i as u16, b));
             }
         }
-        let (exit, io, status) = (0x3F00_0000, 0x3F00_1000, 0x3F00_2000);
-        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io, status, chaining: true };
+        let (exit, io, status, fill) = (0x3F00_0000, 0x3F00_1000, 0x3F00_2000, 0x3F00_3000);
+        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io, status, fill, chaining: true };
         // One for all blocks, as the dispatcher does.
         let mut out = Emitted::default();
         for &(pc, _) in programs {
@@ -1219,7 +1263,7 @@ mod tests {
                 for insn in Decoder::with_ip(64, code, base as u64, DecoderOptions::NONE) {
                     if insn.op0_kind() == iced_x86::OpKind::NearBranch64 {
                         let target = insn.near_branch_target();
-                        let called = [io as u64, status as u64].contains(&target);
+                        let called = [io, status, fill].contains(&(target as usize));
                         let call = insn.mnemonic() == iced_x86::Mnemonic::Call;
                         assert!(
                             if call { called } else { (base as u64..end).contains(&target) || target == exit as u64 },

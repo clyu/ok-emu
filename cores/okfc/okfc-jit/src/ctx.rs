@@ -77,6 +77,10 @@ pub struct JitCtx {
     pub status_pc: u32,
     /// Cycles of the iterations skipped by a [`ExitReason::Waited`] exit.
     pub skipped: u32,
+    /// Iterations of loops that fill VRAM ([`Fill`](crate::frontend::Fill)) that were done at once
+    /// since the dispatcher last looked, and the cycles they took, if the build keeps counters.
+    pub filled: u32,
+    pub filled_cycles: u32,
 }
 
 /// No guest address ([`JitCtx::status_pc`]).

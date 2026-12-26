@@ -5412,6 +5412,103 @@ fn loops_that_wait_are_skipped_exactly() {
     assert!(skipped > 10_000_000, "{skipped} skipped, {interpreted} interpreted");
 }
 
+/// Random loops that write to $2007 and count, two thirds of which write one value, so that compiled
+/// code has the bus do many of their iterations at once: every pair of a register to write and one to
+/// count in, up or down, some with a branch across a page; from any address of the PPU's, some just
+/// before $1000 or the palette; by 1 or 32; with rendering off, and now and then on. The code after a
+/// loop adds the registers and flags that it left to sums in RAM. NMIs come in between, and the DMC's
+/// DMAs or the IRQs of a board that A12 clocks, which the loops' own writes raise.
+#[test]
+fn loops_that_fill_vram_are_exact() {
+    if !Jit::supported() {
+        return;
+    }
+    // The registers that acknowledge a board's IRQ and enable it, at every rise of A12, if it has one.
+    type Board = (&'static str, fn(&[u8]) -> Cartridge, [u16; 2]);
+    const BOARDS: [Board; 3] = [
+        ("UxROM", |prg| uxrom_cart(prg, 0), [0; 2]),
+        ("MMC3", mmc3_cart, [0xE000, 0xE001]),
+        ("TC0690", |prg| tc0190_cart(prg, 48), [0xC003, 0xC002]),
+    ];
+    const LOOPS: usize = 280;
+    let programs: Vec<(Board, u32)> = BOARDS.into_iter().flat_map(|b| (1..=6).map(move |seed| (b, seed))).collect();
+    let stats = ok_test::each(&programs, |&((board, cart, [acknowledge, enable]), seed)| {
+        let mut random = seed.wrapping_mul(0x9E37_79B9);
+        let mut next = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            (random >> 8) as usize % n
+        };
+        let store = |at: u16| [[0x8D].as_slice(), &at.to_le_bytes()].concat(); // STA at
+        let load_and_store = |v: u8, at: u16| [vec![0xA9, v], store(at)].concat();
+        let irqs = enable != 0;
+        // The IRQ's handler: PHA, acknowledge, enable again, INC $13 PLA RTI. The NMI's: INC $14 RTI.
+        let mut code = vec![0x48];
+        if irqs {
+            code.extend([store(acknowledge), store(enable)].concat());
+        }
+        code.extend([0xE6, 0x13, 0x68, 0x40]);
+        let nmi = 0xC000 + code.len() as u16;
+        code.extend([0xE6, 0x14, 0x40]);
+        let reset = 0xC000 + code.len() as u16;
+        code.extend([0x78, 0xA2, 0xFF, 0x9A]); // SEI LDX #$FF TXS
+        code.extend(load_and_store(0x40, 0x4017)); // no frame IRQs
+        code.extend([0x2C, 0x02, 0x20, 0x10, 0xFB].repeat(2)); // BIT $2002 BPL, twice
+        if irqs {
+            // The counter reloads with 0, whose complement the TC0690 takes.
+            code.extend(load_and_store(if acknowledge == 0xC003 { 0xFF } else { 0 }, 0xC000));
+            code.extend([store(0xC001), store(enable), vec![0x58]].concat()); // CLI
+        } else {
+            // The DMC at its fastest, looping.
+            code.extend([load_and_store(0x4F, 0x4010), load_and_store(0x10, 0x4015)].concat());
+        }
+        let start = 0xC000 + code.len() as u16;
+        for _ in 0..LOOPS {
+            code.extend(load_and_store([0x00, 0x04, 0x80, 0x84][next(4)], 0x2000));
+            code.extend(load_and_store(if next(8) == 0 { 0x1E } else { 0 }, 0x2001));
+            code.extend([0x2C, 0x02, 0x20]); // BIT $2002
+            code.extend(load_and_store([0x0F, 0x1F, 0x2F, 0x3E, 0x3F, next(0x40) as u8][next(6)], 0x2006));
+            code.extend(load_and_store(next(256) as u8, 0x2006));
+            let mut count = || [next(256), next(256), next(5)][next(3)] as u8;
+            code.extend([0xA2, count(), 0xA0, count()]); // LDX # LDY #
+            code.extend([0xA9, next(256) as u8]); // LDA #
+            let port = [0x2007, 0x2007, 0x3FFF, 0x2F0F][next(4)];
+            let write = [0x8D, 0x8E, 0x8C][next(3)]; // STA, STX or STY
+            code.extend([[write].as_slice(), &u16::to_le_bytes(port)].concat());
+            code.extend([[0xE8, 0xCA, 0xC8, 0x88][next(4)], 0xD0, 0xFA]); // INX, DEX, INY or DEY, BNE
+            code.extend([0x08, 0x68, 0x65, 0x10, 0x85, 0x10]); // PHP PLA ADC $10 STA $10
+            code.extend([0x8A, 0x65, 0x11, 0x85, 0x11]); // TXA ADC $11 STA $11
+            code.extend([0x98, 0x65, 0x12, 0x85, 0x12]); // TYA ADC $12 STA $12
+        }
+        code.extend([[0x4C].as_slice(), &start.to_le_bytes()].concat()); // JMP
+        let mut prg = vec![0xEA; 0x8000];
+        prg[0x4000..][..code.len()].copy_from_slice(&code);
+        prg[0x7FFA..].copy_from_slice(&[nmi, reset, 0xC000].map(u16::to_le_bytes).concat());
+        let (cart, what) = (cart(&prg), format!("{board}, loops that fill VRAM, seed {seed}"));
+        lockstep_by_steps(&cart, 6, &what);
+        let s = lockstep(&cart, 24, |_| 0, &what);
+        let mut nes = Nes::new(&cart).unwrap();
+        let mut counts = [0u32; 2];
+        for _ in 0..24 {
+            let before = [0x13, 0x14].map(|at| nes.bus.peek(at));
+            nes.run_frame();
+            for (i, at) in [0x13, 0x14].into_iter().enumerate() {
+                counts[i] += u32::from(nes.bus.peek(at).wrapping_sub(before[i]));
+            }
+        }
+        let [irqs_taken, nmis] = counts;
+        assert!((irqs_taken > 50) == irqs && nmis > 10, "{what}: {irqs_taken} IRQs, {nmis} NMIs");
+        s
+    });
+    for (stats, (board, ..)) in stats.chunks(6).zip(BOARDS) {
+        let sum = |f: fn(&okfc_jit::JitStats) -> u64| stats.iter().map(f).sum::<u64>();
+        let (skipped, run) = (sum(|s| s.skipped_insns), sum(|s| s.compiled_insns + s.interpreted));
+        eprintln!("{board}: {skipped} instructions skipped, {run} not");
+        assert!(skipped > run, "{board}: {skipped} instructions skipped, {run} not");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
 

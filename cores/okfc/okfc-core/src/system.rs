@@ -322,6 +322,19 @@ impl SysBus {
         }
     }
 
+    /// After a write of `value` to $2007 in the last cycle, repeat it every `period` cycles, up to `n`
+    /// times, as long as nothing but the PPU's memory and address notices, and return how often: the
+    /// time is then the end of the last write's cycle, and the cycles between the writes, in which the
+    /// CPU may not have done anything that the console notices, have passed.
+    pub fn repeat_data_write(&mut self, value: u8, n: u64, period: u64) -> u64 {
+        // As `write_can_go_first` has it for a write in the cycle before the one that starts now.
+        let n = n.min((self.next_event_cycle - self.clock.cpu_cycles).saturating_sub(2) / period);
+        let n = self.ppu.repeat_data_write(value, n, &mut self.mapper);
+        crate::count!(self.counters.ppu_writes += n);
+        self.clock.cpu_cycles += n * period;
+        n
+    }
+
     /// Schedule the next PPU event: vblank start/end, or the dot at which the mapper's
     /// PPU-clocked IRQ will fire if that comes first.
     fn schedule_ppu(&mut self) {
@@ -1238,8 +1251,8 @@ mod tests {
     }
 
     /// Writes to the PPU's registers and OAM DMA wherever in a frame, most of which go before the
-    /// PPU has caught up to them, leave the picture, the board and the interrupt lines as a PPU
-    /// does that is stepped dot by dot to each of them.
+    /// PPU has caught up to them, and those to $2007 that are repeated at once, leave the picture,
+    /// the board and the interrupt lines as a PPU does that is stepped dot by dot to each of them.
     #[test]
     fn writes_before_the_ppu_has_caught_up_change_nothing() {
         const NTSC: u8 = 0;
@@ -1264,7 +1277,7 @@ mod tests {
                 (0..0x800).for_each(|addr| assert!(bus.arena.poke(addr, rng.next() as u8)));
                 (0x2000..0x3F20).for_each(|addr| bus.ppu.poke_vram(&mut bus.mapper, addr, rng.next() as u8));
             }
-            let (mut first, mut frames) = (0, 0);
+            let (mut first, mut repeated, mut frames) = (0, 0, 0);
             // Writes to make next, the last one first.
             let mut script: Vec<(u16, u8)> = Vec::new();
             for step in 0..40_000 {
@@ -1291,6 +1304,19 @@ mod tests {
                 first += u32::from((0x2002..0x4000).contains(&addr) && a.write_can_go_first(addr, value));
                 CpuBus::write(a, addr, value);
                 CpuBus::write(b, addr, value);
+                if addr == 0x2007 && rng.next().is_multiple_of(4) {
+                    let (n, period) = (rng.pick(&[1, 5, 40, 255]), rng.pick(&[1, 3, 9, 10]));
+                    let lines = |bus: &SysBus| (bus.nmi_line(), bus.irq_line(), bus.frame_done);
+                    let before = lines(b);
+                    let made = a.repeat_data_write(value, n, period);
+                    assert!(made <= n, "{name}, step {step}: {made} of {n} writes");
+                    for _ in 0..made {
+                        (1..period).for_each(|_| b.end_cycle());
+                        CpuBus::write(b, addr, value);
+                        assert_eq!(lines(b), before, "{name}, step {step}: a line moves during the writes");
+                    }
+                    repeated += made;
+                }
                 // Mostly a few cycles, and now and then up to an event or some time before it.
                 let cycles = match rng.next() % 32 {
                     0 => (a.next_event_cycle - a.clock.cpu_cycles).saturating_sub(rng.next() % 8),
@@ -1320,6 +1346,7 @@ mod tests {
                 }
             }
             assert!(first > 15_000 && frames > 50, "{name}: {first} writes went first in {frames} frames");
+            assert!(repeated > 20_000, "{name}: {repeated} writes repeated");
         }
     }
 }

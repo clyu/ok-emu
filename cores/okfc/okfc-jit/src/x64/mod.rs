@@ -9,7 +9,10 @@ use okfc_core::cpu::{CpuBus, FLAG_I};
 use crate::ctx::{ExitReason, JitCtx, NO_PC};
 use crate::frontend::{BlockEnd, BlockKey, Buffers, PollLoop, STATUS_READ_CYCLE, build_block_in, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
-use emit::{Emitted, Env, IO_INDEXED, IO_PAGE, IO_WRITE, LinkSite, emit_block, emit_call, emit_globals};
+use emit::{
+    Emitted, Env, FILL_COUNT, FILL_CROSSES, FILL_UP, IO_INDEXED, IO_PAGE, IO_WRITE, LinkSite, emit_block, emit_call,
+    emit_globals,
+};
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 
@@ -102,9 +105,10 @@ pub struct X64Jit {
     faults: Box<FaultTable>,
     enter: EnterFn,
     exit: usize,
-    /// The routines of [`emit_call`] for [`io_access`] and [`status_access`].
+    /// The routines of [`emit_call`] for [`io_access`], [`status_access`] and [`fill_access`].
     io: usize,
     status: usize,
+    fill: usize,
     globals_end: usize,
     places: Vec<Place>,
     links: Vec<LinkSlot>,
@@ -168,6 +172,36 @@ unsafe extern "sysv64" fn io_access(ctx: *mut JitCtx, addr: u32, value: u32, how
     value
 }
 
+/// [`io_access`] for the write of a loop that fills VRAM ([`Fill`](crate::frontend::Fill)), which
+/// does those of the iterations after it too, as long as nothing else happens meanwhile, and
+/// returns how many it did. Compiled code goes on after the last of these writes, as if it had come
+/// there itself. They leave everything that [`io_access`] saw to as it is.
+///
+/// # Safety
+///
+/// As [`io_access`].
+unsafe extern "sysv64" fn fill_access(ctx: *mut JitCtx, addr: u32, value: u32, how: u32) -> u32 {
+    // SAFETY: the caller's.
+    unsafe { io_access(ctx, addr, value, how) };
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: as in `io_access`.
+    let nes = unsafe { &mut *(ctx.nes as *mut Nes) };
+    let count = (how >> FILL_COUNT) as u8;
+    // The iterations after this one, which ends the loop if it brings the register to 0.
+    let left = if how & FILL_UP != 0 { count.wrapping_neg() } else { count }.wrapping_sub(1);
+    if ctx.stop != 0 {
+        return 0;
+    }
+    debug_assert!(nes.bus.watch.is_none(), "the interpreter runs code whose accesses are watched");
+    let period = 9 + u64::from(how & FILL_CROSSES != 0);
+    let n = nes.bus.repeat_data_write(value as u8, left.into(), period) as u32;
+    ctx.cycles = nes.bus.clock.cpu_cycles;
+    ctx.filled += n;
+    okfc_core::count!(ctx.filled_cycles += n * period as u32);
+    n
+}
+
 /// Called by the routine of [`emit_call`] at the read of $2002, at its mirror `addr`, by the
 /// instruction at `pc`, in the CPU cycle that the context has: the value read, when no read is
 /// known to change nothing, or this one may see other flags ([`JitCtx::status_until`]).
@@ -228,6 +262,8 @@ impl X64Jit {
         let io = rx + code.append(&io).ok_or(JitError::Unsupported)?;
         let status = emit_call(code.next_rx(), status_access as usize, false);
         let status = rx + code.append(&status).ok_or(JitError::Unsupported)?;
+        let fill = emit_call(code.next_rx(), fill_access as usize, true);
+        let fill = rx + code.append(&fill).ok_or(JitError::Unsupported)?;
         let faults = Box::new(FaultTable::new(rx, code.rw_base()));
         let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
@@ -238,6 +274,7 @@ impl X64Jit {
             exit: rx + base + globals.exit,
             io,
             status,
+            fill,
             code,
             faults,
             _registration: registration,
@@ -309,6 +346,7 @@ impl X64Jit {
             exit: self.exit,
             io: self.io,
             status: self.status,
+            fill: self.fill,
             chaining: self.config.chaining,
         }
     }
@@ -434,6 +472,12 @@ impl X64Jit {
         nes.bus.clock.cpu_cycles = ctx.cycles;
         nes.bus.open_bus = ctx.open_bus as u8;
         self.stats.dispatches += 1;
+        self.stats.skipped_insns += 3 * u64::from(std::mem::take(&mut ctx.filled));
+        okfc_core::count!({
+            let filled = u64::from(std::mem::take(&mut ctx.filled_cycles));
+            self.stats.compiled_cycles -= filled;
+            self.stats.skipped_cycles += filled;
+        });
         self.stats.compiled_insns += u64::from(ctx.exit_insns);
         let stopped = ctx.stop != 0;
         if stopped && nes.cpu.interrupt_pending() {
