@@ -53,3 +53,28 @@ fn power_cycles_and_state_loads_set_no_count_back() {
         }
     }
 }
+
+/// UxROM of 128 KiB whose program maps its seven switchable banks in turn. The windows of the
+/// address space are prepared when the ROM is loaded, so the first time that a bank is mapped
+/// takes one call, for the bank, and not those for the RAM and the fixed bank too.
+#[test]
+fn the_first_bank_switches_map_only_the_bank() {
+    let mut img = b"NES\x1A\x08\x00\x20\x00".to_vec();
+    img.resize(16, 0);
+    let mut prg = vec![0xEAu8; 0x20000];
+    // $C000: LDX #0 ; loop: TXA ; STA $C100,X ; INX ; CPX #7 ; BNE loop ; end: JMP end
+    let code = [0xA2, 0x00, 0x8A, 0x9D, 0x00, 0xC1, 0xE8, 0xE0, 0x07, 0xD0, 0xF7, 0x4C, 0x0B, 0xC0];
+    prg[0x1C000..0x1C000 + code.len()].copy_from_slice(&code);
+    // The bytes that the writes meet, equal to the banks: the board's ROM drives the bus too.
+    prg[0x1C100..0x1C107].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6]);
+    prg[0x1FFFC..0x1FFFE].copy_from_slice(&[0x00, 0xC0]);
+    img.extend_from_slice(&prg);
+    let cart = Cartridge::from_bytes(&img).unwrap();
+    for engine in [EngineKind::Interp, EngineKind::Jit] {
+        let mut emu = Emulator::new(&cart, engine).unwrap();
+        let work = frame_after(&mut emu, |_| {});
+        assert_eq!(emu.nes.cpu.x, 7, "{engine:?}: the program is done");
+        let remaps = work.fields().into_iter().find(|f| f.0 == "remaps").map(|f| f.1);
+        assert_eq!(remaps, Some(6), "{engine:?}: a call for each bank but the one mapped at power-on");
+    }
+}

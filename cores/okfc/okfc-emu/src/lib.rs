@@ -110,8 +110,10 @@ pub struct Emulator {
 
 impl Emulator {
     pub fn new(cart: &Cartridge, engine: EngineKind) -> Result<Self, EmuError> {
+        let mut nes = Nes::new(cart)?;
+        nes.bus.arena.prepare()?;
         Ok(Self {
-            nes: Nes::new(cart)?,
+            nes,
             engine: Engine::new(engine)?,
             debugger: Debugger::default(),
             search: None,
