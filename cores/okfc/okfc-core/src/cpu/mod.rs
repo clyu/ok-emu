@@ -177,7 +177,7 @@ impl Cpu {
 
     /// One bus read cycle followed by interrupt sampling.
     #[inline(always)]
-    pub(crate) fn read<B: CpuBus>(&mut self, bus: &mut B, addr: u16) -> u8 {
+    pub fn read<B: CpuBus>(&mut self, bus: &mut B, addr: u16) -> u8 {
         let v = bus.read(addr);
         self.end_cycle(bus);
         v
@@ -193,7 +193,7 @@ impl Cpu {
 
     /// One bus write cycle followed by interrupt sampling.
     #[inline(always)]
-    pub(crate) fn write<B: CpuBus>(&mut self, bus: &mut B, addr: u16, value: u8) {
+    pub fn write<B: CpuBus>(&mut self, bus: &mut B, addr: u16, value: u8) {
         bus.write(addr, value);
         self.end_cycle(bus);
     }

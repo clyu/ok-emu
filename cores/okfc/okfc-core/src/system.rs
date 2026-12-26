@@ -150,9 +150,8 @@ impl Default for NesConfig {
 ///
 /// Time is owned by the bus: every [`CpuBus::read`]/[`CpuBus::write`] performs the access and
 /// then ends the CPU cycle ([`SysBus::end_cycle`]), which advances the clock and services due
-/// events before the CPU samples its interrupt lines. The access itself is split out
-/// ([`SysBus::read_access`], [`SysBus::write_access`]) so the JIT can call the slow paths
-/// after advancing the clock in bulk.
+/// events before the CPU samples its interrupt lines. Compiled code passes its cycles in bulk
+/// and puts the bus where it is ([`SysBus::resume_at`]) for the accesses that it leaves to it.
 ///
 /// Within a CPU cycle, reads meet the PPU `read_offset` master ticks after its start and writes
 /// `write_offset` ticks after it (NTSC 5 and 8 of 12, PAL 7 and 10 of 16, Dendy 6 and 9 of 15);
@@ -253,6 +252,15 @@ impl SysBus {
     pub fn refresh_deadline(&mut self) {
         let t = self.sched.next_time();
         self.next_event_cycle = if t == NEVER { u64::MAX } else { self.clock.cycle_at_or_after(t) };
+    }
+
+    /// Go to the start of CPU cycle `cycle`, after a cycle that read `value`: where compiled
+    /// code, which passes cycles without the bus, is when it has the bus do an access.
+    #[inline]
+    pub fn resume_at(&mut self, cycle: u64, value: u8) {
+        self.clock.cpu_cycles = cycle;
+        self.open_bus = value;
+        self.cpu_wrote = false;
     }
 
     /// CPU cycle at which the next event is due.

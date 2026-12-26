@@ -1,9 +1,9 @@
 //! 6502 → host-native JIT compiler (x86-64 today; aarch64 reserved).
 //!
 //! The JIT is an alternative execution engine for [`okfc_core::Nes`]: it runs the CPU with
-//! compiled basic blocks and falls back to the core's cycle-exact interpreter for I/O,
-//! interrupts and anything near a scheduled event, so both engines produce identical
-//! results. See [`frontend`] for what gets compiled and why the timing stays exact.
+//! compiled basic blocks, which have the core's bus do most I/O, and falls back to the core's
+//! cycle-exact interpreter for interrupts and anything near a scheduled event, so both engines
+//! produce identical results. See [`frontend`] for what gets compiled and why the timing stays exact.
 //!
 //! On targets without a backend, [`Jit::new`] returns [`JitError::Unsupported`] and callers
 //! use the interpreter.
@@ -59,7 +59,8 @@ okfc_core::counters! {
         pub skipped_insns,
         /// CPU cycles that passed in generated code and in skipped polling loops, if the build
         /// keeps counters ([`okfc_core::counters::ENABLED`]); the other cycles the JIT ran
-        /// passed in the interpreter.
+        /// passed in the interpreter. Those of an OAM DMA that generated code starts are among
+        /// its own.
         pub compiled_cycles,
         pub skipped_cycles,
         pub links,
@@ -189,7 +190,7 @@ impl Jit {
 
     /// Describe the block starting at `pc`: the guest instructions the frontend would
     /// compile and, when it is compiled, the generated host code. `None` if the code at `pc`
-    /// is not compilable (e.g. it is I/O or starts with an interpreted instruction).
+    /// is not compilable (e.g. it lies in I/O or starts with an interpreted instruction).
     pub fn block_info(&self, nes: &Nes, pc: u16) -> Option<BlockInfo> {
         let ir = frontend::build_block(&nes.bus.arena, pc)?;
         let guest = ir

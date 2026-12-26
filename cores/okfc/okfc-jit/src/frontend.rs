@@ -2,13 +2,18 @@
 //!
 //! # What the JIT compiles
 //!
-//! Compiled code only ever touches memory that has no side effects: RAM, PRG-RAM and
-//! PRG-ROM. Everything else is handed to the cycle-exact interpreter:
+//! Compiled code itself only touches memory that has no side effects: RAM, PRG-RAM and
+//! PRG-ROM. For the accesses that may reach something else by their static address, it calls the
+//! console's bus ([`MemClass::Io`]):
 //!
-//! * instructions whose static operand address is in $2000–$5FFF (PPU/APU/IO/expansion),
-//!   or that write to PRG-ROM (mapper registers), except absolute-mode reads of $2002 (see
-//!   below),
-//! * indexed instructions whose dummy read could land in $2000–$5FFF,
+//! * reads and writes in $2000–$5FFF (PPU/APU/IO/expansion), and writes to PRG-ROM (mapper
+//!   registers), of the absolute and the absolute indexed modes, except absolute-mode reads of
+//!   $2002 (see below),
+//! * those of an indexed mode whose dummy read could land in $2000–$5FFF.
+//!
+//! The rest is handed to the cycle-exact interpreter:
+//!
+//! * read-modify-write instructions on such addresses,
 //! * instructions that change the I flag or take interrupts (CLI, SEI, PLP, RTI, BRK),
 //!   JAM, and the unstable unofficial opcodes,
 //! * JSR whose target's high byte lies in the stack page (or a RAM mirror of it), where the
@@ -17,9 +22,13 @@
 //! Dynamic addresses (indexed / indirect) are compiled as host-mapped fastmem accesses. If one
 //! of them turns out to hit a protected page (MMIO, ROM write, read-protected cheat page), the
 //! hardware fault is caught, the access site is backpatched to a thunk, and the instruction is
-//! re-executed by the interpreter. Because compiled code never performs I/O and no scheduled
-//! event can fall inside a block (see [`BlockIr::max_cycles`]), interrupt lines are constant
-//! while compiled code runs, which keeps the interrupt timing exact.
+//! re-executed by the interpreter.
+//!
+//! No scheduled event can fall inside a block (see [`BlockIr::max_cycles`]), and an access
+//! through the bus, which may move the next event or raise an interrupt line, ends its block:
+//! interrupt lines are constant while compiled code runs, but for such an access. The CPU
+//! samples them there as the interpreter does, and compiled code stops for what it then sees,
+//! which keeps the interrupt timing exact.
 //!
 //! Loops that wait for a $2002 flag, or for a board's CPU-cycle counter, start with an
 //! instruction the interpreter must run, but once they settle, their iterations change nothing
@@ -62,6 +71,10 @@ pub enum MemClass {
     /// context, where the dispatcher puts it after a read that changed nothing, if it comes
     /// before the flags may change; otherwise it leaves the read to the interpreter.
     Status,
+    /// An access of an absolute or absolute indexed mode that may reach something but memory:
+    /// compiled code has the bus do it. It ends the block, as it may move the next event, raise
+    /// an interrupt or switch banks.
+    Io,
 }
 
 /// One decoded instruction.
@@ -132,6 +145,8 @@ fn range_is_io(first: u16, last: u16) -> bool {
 }
 
 /// Classify the data access of an instruction, or `None` if the JIT must not compile it.
+/// Read-modify-write instructions on registers are left to the interpreter: 79 games ran 0.2 of
+/// them a frame, over 3000 frames from power-on.
 fn classify(d: &Decoded) -> Option<MemClass> {
     use Mnemonic::*;
     let m = d.info.mnemonic;
@@ -139,6 +154,7 @@ fn classify(d: &Decoded) -> Option<MemClass> {
         return None;
     }
     let write = matches!(d.info.access, Access::Write | Access::Rmw);
+    let io = (d.info.access != Access::Rmw).then_some(MemClass::Io);
     match d.info.mode {
         AddrMode::Imp | AddrMode::Acc | AddrMode::Imm | AddrMode::Rel => Some(MemClass::None),
         AddrMode::Zp | AddrMode::Zpx | AddrMode::Zpy => Some(MemClass::Ram),
@@ -159,7 +175,7 @@ fn classify(d: &Decoded) -> Option<MemClass> {
             } else if is_status(a) && d.info.access == Access::Read {
                 Some(MemClass::Status)
             } else if is_io(a) || (write && a >= 0x8000) {
-                None
+                io
             } else {
                 Some(MemClass::Fastmem)
             }
@@ -168,13 +184,13 @@ fn classify(d: &Decoded) -> Option<MemClass> {
             let base = d.op16();
             // The dummy read (on page crossing, always for writes) hits base's page.
             if is_io(base & 0xFF00) || is_io((base & 0xFF00) | 0x00FF) {
-                return None;
+                return io;
             }
             let last = base.wrapping_add(0xFF);
             if base <= last && range_is_ram(base, last) {
                 Some(MemClass::Ram)
             } else if range_is_io(base, last) || (write && base >= 0x8000 && base <= last) {
-                None
+                io
             } else {
                 Some(MemClass::Fastmem)
             }
@@ -242,7 +258,11 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
             Some(BlockEnd::Static(insn.d.op16()))
         } else if m == Mnemonic::RTS || m == Mnemonic::JMP {
             Some(BlockEnd::Indirect)
-        } else if next >> GUEST_PAGE_SHIFT != page || next < cur || insns.len() + 1 >= MAX_BLOCK_INSNS {
+        } else if mem == MemClass::Io
+            || next >> GUEST_PAGE_SHIFT != page
+            || next < cur
+            || insns.len() + 1 >= MAX_BLOCK_INSNS
+        {
             Some(BlockEnd::Static(next))
         } else {
             None
@@ -401,14 +421,17 @@ mod tests {
     }
 
     #[test]
-    fn splits_at_io_access() {
-        // LDA #1; STA $2000; NOP
-        let a = arena_with(0x8000, &[0xA9, 0x01, 0x8D, 0x00, 0x20, 0xEA]);
+    fn ends_after_io_access() {
+        // LDA #1; STA $2000; INC $2000; NOP
+        let a = arena_with(0x8000, &[0xA9, 0x01, 0x8D, 0x00, 0x20, 0xEE, 0x00, 0x20, 0xEA]);
         let b = build_block(&a, 0x8000).unwrap();
-        assert_eq!(b.insns.len(), 1);
-        assert_eq!(b.end, BlockEnd::Interpret(0x8002));
-        assert!(build_block(&a, 0x8002).is_none());
+        assert_eq!(b.insns.len(), 2);
+        assert_eq!(b.insns[1].mem, MemClass::Io);
+        assert_eq!(b.end, BlockEnd::Static(0x8005));
+        assert_eq!(b.max_cycles, 2 + 4);
         assert!(!b.self_check);
+        // A read-modify-write is the interpreter's.
+        assert!(build_block(&a, 0x8005).is_none());
     }
 
     #[test]
@@ -427,14 +450,21 @@ mod tests {
             (&[0xAD, 0x00, 0x03], Some(MemClass::Ram)),     // LDA $0300
             (&[0xAD, 0x02, 0x20], Some(MemClass::Status)),  // LDA $2002
             (&[0x2C, 0x0A, 0x3F], Some(MemClass::Status)),  // BIT $3F0A (a mirror)
-            (&[0xAD, 0x07, 0x20], None),                    // LDA $2007
+            (&[0xAD, 0x07, 0x20], Some(MemClass::Io)),      // LDA $2007
+            (&[0x8D, 0x02, 0x20], Some(MemClass::Io)),      // STA $2002
             (&[0xEE, 0x02, 0x20], None),                    // INC $2002 writes
             (&[0xAD, 0x00, 0x80], Some(MemClass::Fastmem)), // LDA $8000
-            (&[0x8D, 0x00, 0x80], None),                    // STA $8000 (mapper)
+            (&[0x8D, 0x00, 0x80], Some(MemClass::Io)),      // STA $8000 (mapper)
+            (&[0xEE, 0x00, 0x80], None),                    // INC $8000
+            (&[0x9D, 0x00, 0x80], Some(MemClass::Io)),      // STA $8000,X
+            (&[0xDE, 0x00, 0x80], None),                    // DEC $8000,X
+            (&[0xBD, 0x00, 0x80], Some(MemClass::Fastmem)), // LDA $8000,X
             (&[0x8D, 0x00, 0x60], Some(MemClass::Fastmem)), // STA $6000
             (&[0xBD, 0x00, 0x03], Some(MemClass::Ram)),     // LDA $0300,X
             (&[0xBD, 0xF0, 0x1F], Some(MemClass::Fastmem)), // LDA $1FF0,X may reach $20xx
-            (&[0xBD, 0x00, 0x20], None),                    // LDA $2000,X
+            (&[0xBD, 0x00, 0x20], Some(MemClass::Io)),      // LDA $2000,X
+            (&[0xB9, 0xFF, 0x5F], Some(MemClass::Io)),      // LDA $5FFF,Y may read $5Fxx first
+            (&[0xFE, 0x00, 0x20], None),                    // INC $2000,X
             (&[0xB1, 0x10], Some(MemClass::Fastmem)),       // LDA ($10),Y
             (&[0x78], None),                                // SEI
             (&[0x6C, 0x00, 0x03], Some(MemClass::Ram)),     // JMP ($0300)

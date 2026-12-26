@@ -3,7 +3,8 @@
 //! Hardware that is emulated lazily (PPU, APU, mapper IRQ counters) registers the master-clock
 //! time of its next externally visible event here: NMI, IRQs, DMA, end of frame. The CPU side
 //! checks a single cached deadline per cycle; the JIT uses the same deadline as its cycle
-//! budget, so no event can ever fall inside a compiled block.
+//! budget, so the only events that a compiled block meets are those that the access at its end
+//! brings about, such as those that come during the OAM DMA that it starts.
 
 use serde::{Deserialize, Serialize};
 

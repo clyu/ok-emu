@@ -46,7 +46,8 @@
 //! independently, and the third is half a guest page, so the CPU reaches it through
 //! [`X1017::cpu_read`] and [`X1017::cpu_write`]. SD Keiji Blader enables it only for short
 //! stretches (its saves, a page of flags, a copy of its sprites): over 15300 frames of play,
-//! the interpreter ran 91 instructions a frame on average.
+//! the interpreter ran 91 instructions a frame on average, those that access registers, which
+//! compiled code does now, included.
 //!
 //! # IRQ
 //!

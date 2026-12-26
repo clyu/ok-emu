@@ -19,8 +19,9 @@
 //! zero-extended so 8-bit operations on their low bytes never disturb the upper bits.
 //! Guest byte `a` lives at `[r15 + a*2]` (stride 2, see the arena documentation).
 //!
-//! Generated code never calls back into Rust. Anything with side effects is left to the
-//! interpreter, so the only ways out of a block are its exits and the global exit routine.
+//! Generated code calls back into Rust for the accesses that may reach something but memory
+//! ([`emit_call`]). Anything else with side effects is left to the interpreter, so the only
+//! other ways out of a block are its exits and the global exit routine.
 //!
 //! No jump (with the compare or test fused with it) crosses or ends at a 32-byte boundary,
 //! except jumps to the exit routine (see [`align_jump`]).
@@ -50,6 +51,8 @@ pub struct Env {
     pub fast_table: usize,
     /// Global exit routine.
     pub exit: usize,
+    /// The routine of [`emit_call`] for `io_access` in [`crate::x64`].
+    pub io: usize,
     pub chaining: bool,
 }
 
@@ -159,6 +162,52 @@ pub fn emit_globals(base: usize) -> Globals {
     Globals { code: ops.finalize(), enter, exit }
 }
 
+/// What `io_access` in [`crate::x64`] is to do: write the value.
+pub const IO_WRITE: u32 = 1;
+/// The mode is an indexed one, which makes a dummy read first if it writes or crosses a page.
+pub const IO_INDEXED: u32 = 2;
+/// The bits that hold the high byte of the instruction's operand: the last value on the bus, and
+/// the page of the dummy read.
+pub const IO_PAGE: u32 = 0xFF00;
+
+/// Emit at host address `base` a routine that compiled code calls for an access that `helper`
+/// makes, with the address in ecx, the value to write in eax and what to do in edx:
+/// `helper(ctx, addr, value, how) -> eax`, the value read or written. The cycle counter goes
+/// there and back through the context, from which the fastmem base comes back too, as the access
+/// may switch banks. The routine keeps the guest's registers, but not the scratch ones. Block
+/// code runs with rsp 16-byte aligned, which the call here, the four pushes and the 8 bytes
+/// after them keep for the helper.
+pub fn emit_call(base: usize, helper: usize) -> Vec<u8> {
+    let mut ops = Asm::new();
+    asm!(ops
+        ; mov QWORD [BYTE r14 + off::CYCLES], r13
+        ; push rsi
+        ; push rdi
+        ; push r8
+        ; push r9
+        ; sub rsp, 8
+        ; mov esi, ecx
+        ; mov ecx, edx
+        ; mov edx, eax
+        ; mov rdi, r14
+        ; mov rax, QWORD helper as i64
+    );
+    align_jump(&mut ops, base, 2);
+    asm!(ops
+        ; call rax
+        ; add rsp, 8
+        ; pop r9
+        ; pop r8
+        ; pop rdi
+        ; pop rsi
+        ; mov r13, QWORD [BYTE r14 + off::CYCLES]
+        ; mov r15, QWORD [BYTE r14 + off::FASTMEM]
+    );
+    align_jump(&mut ops, base, 1);
+    asm!(ops ; ret);
+    ops.finalize()
+}
+
 /// Rebuild the 6502 status byte into ecx (clobbers edx). I and D come from `ctx.p`. `base` is
 /// the host address of `ops`.
 fn emit_materialize_p(ops: &mut Asm, base: usize, brk: bool) {
@@ -206,6 +255,8 @@ enum BusVal {
     Eax,
     /// The byte at this guest address (a dummy read of code; always readable).
     Mem(u16),
+    /// In the context already.
+    Context,
 }
 
 #[derive(Debug)]
@@ -223,7 +274,8 @@ struct Emitter<'a> {
     sites: Vec<(usize, usize)>,
     links: Vec<LinkSite>,
     first_link_id: u32,
-    /// Static cycles of the instructions emitted so far.
+    /// Static cycles of the instructions emitted so far, which the cycle counter does not have
+    /// yet.
     cycles: u32,
     /// Last bus value after the most recent instruction.
     bus: BusVal,
@@ -251,7 +303,8 @@ pub fn emit_block(out: &mut Emitted, ir: &BlockIr, base: usize, env: &Env, first
     e.prologue(ir);
     for (i, insn) in ir.insns.iter().enumerate() {
         e.insn(insn, i as u32);
-        e.cycles += u32::from(insn.d.info.cycles);
+        // The call for an access has put its instruction's cycles into the counter.
+        e.cycles = if insn.mem == MemClass::Io { 0 } else { e.cycles + u32::from(insn.d.info.cycles) };
     }
     e.epilogue(ir);
     e.emit_cold();
@@ -420,6 +473,29 @@ impl Emitter<'_> {
         );
     }
 
+    /// Have the bus do the access of `insn` ([`MemClass::Io`]), with its address in ecx and the
+    /// value to write in eax, where the value read comes back. The cycle counter is then where
+    /// the instruction ends.
+    fn io_access(&mut self, insn: &Insn, cycles: u32) {
+        let d = &insn.d;
+        // The access, or the dummy read before it, follows the three fetches of the instruction.
+        self.add_cycles(cycles + u32::from(d.size()));
+        let mut how = u32::from(d.op16()) & IO_PAGE;
+        if d.info.access == Access::Write {
+            how |= IO_WRITE;
+        }
+        if d.info.mode != AddrMode::Abs {
+            how |= IO_INDEXED;
+        }
+        asm!(self.ops ; mov edx, how as i32);
+        // `call rel32`, encoded here as in [`Emitter::jump_to_exit`].
+        self.align_jump(5);
+        let next = self.base + self.ops.offset().0 + 5;
+        let rel = i32::try_from(self.env.io as i64 - next as i64).expect("routine within 2 GiB of the block");
+        self.ops.push(0xE8);
+        self.ops.extend(rel.to_le_bytes());
+    }
+
     /// Load the operand into eax.
     fn load(&mut self, loc: Loc, insn: &Insn, insns: u32, cycles: u32) {
         match (loc, insn.mem) {
@@ -454,6 +530,9 @@ impl Emitter<'_> {
                     asm!(self.ops ; mov eax, i32::from(d.op8()));
                 } else if insn.mem == MemClass::Status {
                     self.status_read(insn, index, cycles);
+                } else if insn.mem == MemClass::Io {
+                    self.address(insn, false);
+                    self.io_access(insn, cycles);
                 } else {
                     let (loc, pen) = self.address(insn, d.info.page_penalty);
                     self.load(loc, insn, index, cycles);
@@ -462,7 +541,11 @@ impl Emitter<'_> {
                     }
                 }
                 self.read_op(m);
-                self.bus = if d.info.mode == AddrMode::Imm { BusVal::Static(d.op8()) } else { BusVal::Eax };
+                self.bus = match insn.mem {
+                    MemClass::Io => BusVal::Context,
+                    _ if d.info.mode == AddrMode::Imm => BusVal::Static(d.op8()),
+                    _ => BusVal::Eax,
+                };
             }
             Access::Write => {
                 let (loc, _) = self.address(insn, false);
@@ -473,8 +556,13 @@ impl Emitter<'_> {
                     Mnemonic::SAX => asm!(self.ops ; mov eax, r12d ; and eax, ebx),
                     _ => unreachable!("{m:?} is not compiled"),
                 }
-                self.store(loc, insn, index, cycles);
-                self.bus = BusVal::Eax;
+                if insn.mem == MemClass::Io {
+                    self.io_access(insn, cycles);
+                    self.bus = BusVal::Context;
+                } else {
+                    self.store(loc, insn, index, cycles);
+                    self.bus = BusVal::Eax;
+                }
             }
             Access::Rmw if d.info.mode == AddrMode::Acc => {
                 self.rmw_acc(m);
@@ -734,6 +822,7 @@ impl Emitter<'_> {
                 ; movzx eax, BYTE [r15 + i32::from(a) * 2]
                 ; mov DWORD [BYTE r14 + off::OPEN_BUS], eax
             ),
+            BusVal::Context => {}
         }
     }
 
@@ -920,7 +1009,7 @@ mod tests {
     use okfc_core::arena::{Access as PageAccess, Arena, ArenaLayout, Region};
 
     /// Blocks with every kind of jump the emitter makes, compiled at every alignment: no jump
-    /// but those to the exit routine may cross or end at a 32-byte boundary.
+    /// or call but the jumps to the exit routine may cross or end at a 32-byte boundary.
     #[test]
     fn jumps_stay_inside_32_byte_chunks() {
         let mut a = Arena::new(ArenaLayout { ram: 0x800, prg_ram: 0x2000, prg_rom: 0x8000, board_view: 0 }).unwrap();
@@ -939,14 +1028,16 @@ mod tests {
             (0x8040, &[0x6C, 0x00, 0x03]),                               // JMP ($0300)
             (0x8050, &[0x91, 0x10, 0x4C, 0x50, 0x80]),                   // STA ($10),Y JMP
             (0x8060, &[0xE8, 0xAD, 0x02, 0x20, 0x10, 0xFA]),             // INX LDA $2002 BPL
+            (0x8070, &[0xE8, 0x8D, 0x07, 0x20]),                         // INX STA $2007
+            (0x8080, &[0xBD, 0x16, 0x40]),                               // LDA $4016,X
         ];
         for &(pc, code) in programs {
             for (i, &b) in code.iter().enumerate() {
                 assert!(a.poke(pc + i as u16, b));
             }
         }
-        let exit = 0x3F00_0000;
-        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, chaining: true };
+        let (exit, io) = (0x3F00_0000, 0x3F00_1000);
+        let env = Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io, chaining: true };
         // One for all blocks, as the dispatcher does.
         let mut out = Emitted::default();
         for &(pc, _) in programs {
@@ -959,9 +1050,10 @@ mod tests {
                 for insn in Decoder::with_ip(64, code, base as u64, DecoderOptions::NONE) {
                     if insn.op0_kind() == iced_x86::OpKind::NearBranch64 {
                         let target = insn.near_branch_target();
+                        let routine = if insn.mnemonic() == iced_x86::Mnemonic::Call { io } else { exit };
                         assert!(
-                            (base as u64..end).contains(&target) || target == exit as u64,
-                            "${pc:04X} at +{misalign}: {insn} leaves the block but not for the exit routine"
+                            (base as u64..end).contains(&target) || target == routine as u64,
+                            "${pc:04X} at +{misalign}: {insn} leaves the block but not for its routine"
                         );
                     }
                 }

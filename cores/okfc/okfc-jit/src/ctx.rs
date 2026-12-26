@@ -64,7 +64,18 @@ pub struct JitCtx {
     /// Reads of $2002 in a CPU cycle before this one return [`JitCtx::status_value`] and
     /// change nothing (0: no read is known to); later ones are left to the interpreter.
     pub status_until: u64,
+    /// The console (`*mut Nes`) while compiled code runs, for the accesses that it calls for.
+    pub nes: u64,
+    /// The last such access left something to see to before the next instruction: an interrupt,
+    /// or the frame's end. The deadline is then 0, which ends compiled code at the next block.
+    pub stop: u32,
+    /// The read of $2002 that was left to the interpreter last, if nothing but compiled code
+    /// that reaches memory alone has run since, or [`NO_PC`].
+    pub status_pc: u32,
 }
+
+/// No guest address ([`JitCtx::status_pc`]).
+pub const NO_PC: u32 = u32::MAX;
 
 /// Field offsets for the code generator, each a displacement of a byte.
 pub mod off {

@@ -8,10 +8,10 @@ use okfc_core::Nes;
 use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::{CpuBus, FLAG_I};
 
-use crate::ctx::{ExitReason, JitCtx};
+use crate::ctx::{ExitReason, JitCtx, NO_PC};
 use crate::frontend::{BlockKey, PollLoop, STATUS_READ_CYCLE, build_block, poll_loop};
 use crate::{JitConfig, JitError, JitStats};
-use emit::{Emitted, Env, LinkSite, emit_block, emit_globals};
+use emit::{Emitted, Env, IO_INDEXED, IO_PAGE, IO_WRITE, LinkSite, emit_block, emit_call, emit_globals};
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 
@@ -76,6 +76,8 @@ pub struct X64Jit {
     faults: Box<FaultTable>,
     enter: EnterFn,
     exit: usize,
+    /// The routine of [`emit_call`] for [`io_access`].
+    io: usize,
     globals_end: usize,
     /// `Some(index)` for compiled blocks, `None` for addresses that must be interpreted.
     blocks: HashMap<BlockKey, Option<usize>>,
@@ -86,10 +88,51 @@ pub struct X64Jit {
     ctx: Box<JitCtx>,
     /// What the last compilation emitted, in buffers that every compilation reuses.
     emitted: Emitted,
-    /// The read of $2002 that compiled code left to the interpreter last, if nothing has been
-    /// interpreted since (see [`X64Jit::interpret_status`]).
-    status_pc: Option<u16>,
     stats: JitStats,
+}
+
+/// Called by the routine of [`emit_call`] at the access that ends an instruction of an absolute
+/// or absolute indexed mode and may reach something but memory: the read or write at `addr` that
+/// `how` gives ([`IO_WRITE`], [`IO_INDEXED`], [`IO_PAGE`]), of the value `value`; it returns the
+/// value read or written. The context has the CPU cycle after the instruction's fetches. The bus
+/// goes there and does the access, after the dummy read if the instruction makes one, and all is
+/// then as the interpreter would leave it at the instruction's end. What needs seeing to before
+/// the next one has the next block's check of the deadline end compiled code
+/// ([`JitCtx::stop`]).
+///
+/// Games make some 100 of these accesses a frame, and up to 650. The interpreter did them all at
+/// first, which took games 6% more cycles, and up to 49%.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Jit::step`], whose console
+/// it holds.
+unsafe extern "sysv64" fn io_access(ctx: *mut JitCtx, addr: u32, value: u32, how: u32) -> u32 {
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: `X64Jit::step` put the console there, and leaves it to compiled code while it runs.
+    let Nes { cpu, bus } = unsafe { &mut *(ctx.nes as *mut Nes) };
+    let (addr, page, write) = (addr as u16, (how & IO_PAGE) as u16, how & IO_WRITE != 0);
+    // The last fetch was the operand's high byte. The CPU's I flag, which the lines are sampled
+    // with, is right: compiled code leaves it alone.
+    bus.resume_at(ctx.cycles, (page >> 8) as u8);
+    if how & IO_INDEXED != 0 && (write || addr & 0xFF00 != page) {
+        cpu.read(bus, page | addr & 0x00FF);
+    }
+    let value = if write {
+        cpu.write(bus, addr, value as u8);
+        value
+    } else {
+        cpu.read(bus, addr).into()
+    };
+    ctx.cycles = bus.clock.cpu_cycles;
+    ctx.fastmem = bus.arena.base() as u64;
+    ctx.open_bus = bus.open_bus.into();
+    (ctx.status_until, ctx.status_pc) = (0, NO_PC);
+    let stop = bus.frame_done || cpu.nmi_detected || cpu.irq_asserted;
+    debug_assert!(stop || !cpu.interrupt_pending(), "the access took back an interrupt that the dummy read raised");
+    (ctx.stop, ctx.deadline) = if stop { (1, 0) } else { (0, bus.next_event_cycle()) };
+    value
 }
 
 impl X64Jit {
@@ -105,6 +148,8 @@ impl X64Jit {
         // SAFETY: `enter` points at the entry trampoline just written, which follows the
         // System V calling convention declared by `EnterFn`.
         let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
+        let io = emit_call(code.next_rx(), io_access as usize);
+        let io = rx + code.append(&io).ok_or(JitError::Unsupported)?;
         let faults = Box::new(FaultTable::new(rx, code.rw_base()));
         let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
@@ -113,6 +158,7 @@ impl X64Jit {
             config,
             globals_end: code.cursor(),
             exit: rx + base + globals.exit,
+            io,
             code,
             faults,
             _registration: registration,
@@ -122,9 +168,8 @@ impl X64Jit {
             links: Vec::new(),
             fast_table: vec![FastEntry::EMPTY; 0x10000].into_boxed_slice(),
             binding: None,
-            ctx: Box::default(),
+            ctx: Box::new(JitCtx { status_pc: NO_PC, ..JitCtx::default() }),
             emitted: Emitted::default(),
-            status_pc: None,
             stats: JitStats::default(),
         })
     }
@@ -176,6 +221,7 @@ impl X64Jit {
             tags: b.tags,
             fast_table: self.fast_table.as_ptr() as usize,
             exit: self.exit,
+            io: self.io,
             chaining: self.config.chaining,
         }
     }
@@ -185,7 +231,7 @@ impl X64Jit {
         self.stats.interpreted += 1;
         // Anything but a read of $2002 that changes nothing may change what reads see.
         self.ctx.status_until = 0;
-        self.status_pc = None;
+        self.ctx.status_pc = NO_PC;
     }
 
     /// Forget the value of reads of $2002 that compiled code may take from the context (see
@@ -255,23 +301,29 @@ impl X64Jit {
         ctx.fastmem = nes.bus.arena.base() as u64;
         ctx.exit_insns = 0;
         ctx.open_bus = u32::from(nes.bus.open_bus);
-        let nmi_line = nes.bus.nmi_line();
+        ctx.stop = 0;
+        okfc_core::count!(let start = nes.cycles());
+        ctx.nes = std::ptr::from_mut(nes) as u64;
         // SAFETY: `entry` is the start of a block compiled against the current arena binding;
         // generated code only accesses the arena window, the context, and the JIT's own tables,
-        // all of which outlive this call.
+        // all of which outlive this call, and the console through `io_access`, which nothing
+        // else uses meanwhile.
         let reason = unsafe { (self.enter)(ctx, entry as *const u8) };
         let reason = ExitReason::from_u32(reason);
-        // Only interpreted cycles update `Cpu::nmi_level`. It misses no edge because compiled
-        // code leaves the line alone and ends before the next event, which is what moves it.
+        // Only the interpreter and `io_access` update `Cpu::nmi_level`. It misses no edge because
+        // the rest of compiled code leaves the line alone and ends before the next event, which is
+        // what moves it otherwise.
         debug_assert!(
-            nes.bus.nmi_line() == nmi_line && ctx.cycles < deadline,
-            "compiled code may have passed a change of the NMI line: line {nmi_line} -> {}, \
-             cycle {} with the next event at {deadline}",
+            nes.bus.nmi_line() == nes.cpu.nmi_level && ctx.cycles < nes.bus.next_event_cycle(),
+            "compiled code may have passed a change of the NMI line: level {} -> {}, \
+             cycle {} with the next event at {}",
+            nes.cpu.nmi_level,
             nes.bus.nmi_line(),
             ctx.cycles,
+            nes.bus.next_event_cycle(),
         );
 
-        okfc_core::count!(self.stats.compiled_cycles += ctx.cycles - nes.cycles());
+        okfc_core::count!(self.stats.compiled_cycles += ctx.cycles - start);
         let cpu = &mut nes.cpu;
         cpu.a = ctx.a as u8;
         cpu.x = ctx.x as u8;
@@ -283,8 +335,15 @@ impl X64Jit {
         nes.bus.open_bus = ctx.open_bus as u8;
         self.stats.dispatches += 1;
         self.stats.compiled_insns += u64::from(ctx.exit_insns);
+        let stopped = ctx.stop != 0;
+        if stopped && nes.cpu.interrupt_pending() {
+            // The last cycle but one of the last instruction raised it.
+            nes.cpu.interrupt(&mut nes.bus);
+        }
 
         match reason {
+            // The deadline was 0, not near, and the frame may be over.
+            ExitReason::Budget if stopped => {}
             ExitReason::Budget | ExitReason::Interpret => self.interpret(nes),
             ExitReason::Status => self.interpret_status(nes),
             ExitReason::Link => {
@@ -306,19 +365,20 @@ impl X64Jit {
     /// changed nothing, the reads after it see the same value and change nothing either until
     /// the flags may change, provided that nothing else touches the PPU in between (see
     /// [`okfc_core::system::SysBus::status_steady_until`]). Compiled code then takes the value
-    /// from the context instead of exiting for each of them, until something is interpreted.
+    /// from the context instead of exiting for each of them, until something is interpreted or
+    /// accessed through the bus ([`io_access`]).
     ///
     /// Loops that wait for a flag while counting down a timeout run in compiled code this way,
     /// where they would otherwise exit to the interpreter in every iteration. Most reads of
     /// $2002, though, come before writes to $2005 or $2006, which make the next read find
-    /// nothing again: only a read that comes round again with nothing interpreted since, as in
-    /// such loops, is checked.
+    /// nothing again: only a read that comes round again with nothing else interpreted or
+    /// accessed since, as in such loops, is checked.
     #[inline(never)]
     fn interpret_status(&mut self, nes: &mut Nes) {
         let (pc, before) = (nes.cpu.pc, nes.bus.ppu.status_read_state());
-        if self.status_pc != Some(pc) {
+        if self.ctx.status_pc != u32::from(pc) {
             self.interpret(nes);
-            self.status_pc = Some(pc);
+            self.ctx.status_pc = pc.into();
             return;
         }
         self.interpret(nes);
