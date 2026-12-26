@@ -99,8 +99,8 @@ counters! {
         pub board_writes,
         /// Scheduled PPU events serviced: vblank start and end, and the board's IRQs.
         pub ppu_events,
-        /// Computations of the next PPU event: after every PPU event, PPU register write, and
-        /// access that changed the board's IRQ forecast.
+        /// Computations of the next PPU event: after every PPU event, write to $2000 or $2001,
+        /// and access that changed the board's IRQ forecast.
         pub ppu_schedules,
         /// IRQ forecasts of boards that count A12 rises, computed by replaying the fetches
         /// ahead.

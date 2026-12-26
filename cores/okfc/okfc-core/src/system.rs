@@ -344,7 +344,7 @@ impl SysBus {
     /// the rise first, and the dot of the IRQ once the PPU has got there.
     ///
     /// Forecasting an A12-clocked counter replays up to a frame of fetches, while schedule
-    /// requests are frequent (every PPU register write, which some games make on every line),
+    /// requests are frequent (writes to $2000 and $2001, which some games make on every line),
     /// so the result is cached. It is an absolute time, and as the PPU runs, the board's
     /// counter and A12 state go through the very changes the replay counted: so it stays
     /// valid until the PPU reaches it, as long as the board keeps forecasting, the relevant
@@ -686,11 +686,18 @@ impl SysBus {
                     // The MMC5 listens to $2000 and $2001 (not their mirrors) on the CPU bus.
                     self.mapper.ppu_register_write(addr, value);
                 }
-                // $2006 and $2007 move the PPU address bus; other registers change what the
-                // forecast depends on in the PPU.
-                self.board_irq_changed(before);
-                self.schedule_ppu();
-                self.refresh_deadline();
+                // The PPU event stays where it is, also if this write comes after it, in the same
+                // cycle, unless the write changes what it follows from. In the PPU, $2000 and $2001
+                // do. $2004 does not, though the pattern table of 8x16 sprites is in OAM: OAM only
+                // takes writes with rendering off or in vblank, when an event comes before the next
+                // sprite is fetched. $2006 and $2007 move the PPU address bus, whose A12 the board
+                // may count. Most writes are to $2007: Crisis Force makes over 2000 in some frames,
+                // which took 7 to 14% longer when each of them had the event scheduled again.
+                let board = self.board_irq_changed(before);
+                if board || matches!(addr & 7, 0 | 1) {
+                    self.schedule_ppu();
+                    self.refresh_deadline();
+                }
             }
             0x4014 => self.oam_dma_page = Some(value),
             0x4016 => self.pads.write(value),
