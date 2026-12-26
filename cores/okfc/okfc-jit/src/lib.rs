@@ -126,6 +126,14 @@ impl Jit {
         }
     }
 
+    /// Have 2 MiB of memory for code ready, which the first frames would otherwise wait for: a
+    /// page fault each time that compiled code reaches a new page, and another when it first runs
+    /// there.
+    pub fn prepare(&self) {
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        self.inner.prepare();
+    }
+
     /// Run until the current frame completes.
     pub fn run_frame(&mut self, nes: &mut Nes) {
         nes.bus.frame_done = false;

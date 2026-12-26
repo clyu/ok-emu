@@ -17,6 +17,10 @@ use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
+/// How much of the code cache [`X64Jit::prepare`] has ready: more than all but one of 79
+/// games had compiled 3000 frames after power-on, and all but two after 10800.
+const READY: usize = 2 << 20;
+
 /// Entry of the PC → block table. Generated code reads `host` and `tag` to follow indirect
 /// jumps without leaving; the dispatcher reads it to find blocks without hashing a key.
 #[derive(Debug, Clone, Copy)]
@@ -219,6 +223,11 @@ impl X64Jit {
             emitted: Emitted::default(),
             stats: JitStats::default(),
         })
+    }
+
+    /// [`crate::Jit::prepare`].
+    pub fn prepare(&self) {
+        self.code.populate(READY);
     }
 
     pub fn stats(&self) -> JitStats {
