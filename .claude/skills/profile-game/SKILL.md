@@ -40,6 +40,8 @@ at. This is about finding the cause.
   40K samples over `bench --repeat 25` missed 0.2% more instructions, and put 100 samples too many
   on a function that had not changed. Count such differences: instructions with `perf stat`,
   calls with counters or gdb.
+- A movie that starts from a state starts without compiled code: its first frame, in three of them,
+  took 8%, 19% and 30% longer than the same frame in a run from power-on.
 - Compiled guest code appears as addresses in `memfd:<core>-jit-code (deleted)`, without symbols;
   the JIT's `interpret` is the interpreter running code that the JIT left to it.
 
@@ -58,6 +60,12 @@ absolute time that stays valid meanwhile; dropping that part of the key took a t
 cycles away. The documentation of the code concerned states what each cache and fast path rests
 on, and code doing something alike shows what the core already relies on.
 
+- Where the time is spread evenly, divide a frame's instructions by the work done in it: 750 for
+  each word that Toy Story writes to VRAM showed that the VDP did far more than move the word.
+- What the interpreter still runs with the JIT, counted at a slow frame by opcode and by why it was
+  not compiled, shows what to compile: two opcodes took a quarter off a frame of Sonic 3.
+- `perf annotate` gives addresses in everything that was inlined into a symbol; `addr2line -i -a -e
+  <build> <address>...` gives the source lines of each, the innermost first.
 - Cycles that change while instructions do not are a matter of where the code lies. `perf record -e
   br_misp_retired.all_branches:upp -c 500` and `perf report --sort symoff` show the mispredicted
   branches; `perf record -b` and `perf script -F brstacksym` one branch's rate (`/M/` mispredicted,
@@ -70,8 +78,37 @@ on, and code doing something alike shows what the core already relies on.
   `continue`, `end`, then `info breakpoints`. The JIT's fastmem accesses fault on purpose, so
   first `handle SIGSEGV nostop noprint pass`, and the same for SIGBUS.
 
+## Trying an idea
+
+Count first whether the case that it is for occurs in the slow frame. Then try it in a small
+program: a release build of ok-emu takes two minutes after any change, one of the console alone
+11 s.
+
+- It is a package outside the workspace with path dependencies on `<core>-core` and `<core>-jit`,
+  an empty `[workspace]`, ok-emu's `[profile.release]` and a copy of its `Cargo.lock`, built from
+  the repository's root: `cargo build --release --offline --manifest-path <package>/Cargo.toml
+  --target-dir <one of its own>`.
+- For a frame, it runs the console from power-on with `Jit::run_frame`, takes the audio after each
+  frame as ok-emu does, and reads counters of `perf_event_open` (user mode only) before and after
+  the frames in question. The least of three runs repeats a frame's instructions to 0.1% and its
+  cycles to 1%. To sample one frame alone, run it under `perf record -D -1 --control
+  fifo:<ctl>,<ack>` with two pipes of `mkfifo`, write `enable\n` to the first before the frame and
+  `disable\n` after it, and read 5 bytes from the second each time.
+- For a function, it runs the old and the new one on the same random input, and compares their
+  results and times. The old one is a second dependency on the same package, `old = { package =
+  "<core>-core", path = ... }`, in a copy of HEAD whose `Cargo.toml` gives the workspace another
+  `version`, without which cargo refuses the two.
+- Values to choose, such as a threshold, it reads from environment variables: one build tries all.
+- It is inlined differently from ok-emu, so compare it with a base built as it is, and measure what
+  you keep in release builds of ok-emu. Two changes, measured in eight figures each, came out the
+  same in both kinds of builds to within 2% in twelve of them and 5% in all.
+
 ## The change
 
 It emulates exactly as before: `ok-emu run --headless --hash` alike with both builds and with
-`--engine interp`. Find what it rests on and which code changes that, and take each safeguard out
-once to see that a test fails without it: `scripts/mutate.py` does that in a copy of the tree.
+`--engine interp`. That is not enough: the hashes of all games and test programs were alike with a
+change that let the VDP fetch twice in one slot. Keep the code that you replace in a test, as the
+reference on random input, which shares no code with what it checks.
+
+Find what the change rests on and which code changes that, and take each safeguard out once to see
+that a test fails without it: `scripts/mutate.py` does that in a copy of the tree.
