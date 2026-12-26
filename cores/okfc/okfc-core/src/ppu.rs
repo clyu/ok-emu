@@ -1076,7 +1076,7 @@ impl Ppu {
                     crate::count!(self.counters.idle_dots += u64::from(n));
                     continue;
                 }
-                let fit = (t - self.master) / self.ppu_divider;
+                let fit = self.dots(t - self.master);
                 if let Some(end) = self.span_end(fit) {
                     let n = self.run_span(mapper, end);
                     self.master += n * self.ppu_divider;
@@ -1106,7 +1106,7 @@ impl Ppu {
         if self.dot <= 1 && (line == self.prerender_line || line == self.vblank_line) {
             return None;
         }
-        let fit = (t - self.master) / self.ppu_divider;
+        let fit = self.dots(t - self.master);
         Some(u64::from(DOTS - self.dot).min(fit) as u16)
     }
 
@@ -1162,7 +1162,18 @@ impl Ppu {
     /// While a dot is processed, it is that dot's number.
     #[inline]
     pub fn dot_clock(&self) -> u64 {
-        self.master / self.ppu_divider
+        self.dots(self.master)
+    }
+
+    /// Whole dots in `ticks` of the master clock. By a constant, the division is a multiplication:
+    /// the CPU's own, which every catch-up made, took 1% of the cycles of 79 games.
+    #[inline(always)]
+    fn dots(&self, ticks: u64) -> u64 {
+        match self.ppu_divider {
+            4 => ticks / 4,
+            5 => ticks / 5,
+            divider => ticks / divider,
+        }
     }
 
     // ------------------------------------------------------------------ status forecast
@@ -1530,7 +1541,7 @@ impl Ppu {
             BusFetch::Background => self.ctrl & CTRL_BG_TABLE != 0,
             BusFetch::Sprite(slot) => self.sprite_pattern_addr(usize::from(slot)) & 0x1000 != 0,
         };
-        mapper.ppu_a12(high, self.master / self.ppu_divider);
+        mapper.ppu_a12(high, self.dot_clock());
     }
 
     /// The A12 changes of a whole rendered scanline starting now (batched path); `sprites`
@@ -1538,14 +1549,14 @@ impl Ppu {
     /// fifth of the time of games like Super Mario Bros. 3, so the board gets the whole line.
     fn drive_a12_line(&self, mapper: &mut Mapper, sprites: u8) {
         let bg = self.ctrl & CTRL_BG_TABLE != 0;
-        mapper.ppu_a12_line(A12Line::new(bg, sprites), self.master / self.ppu_divider);
+        mapper.ppu_a12_line(A12Line::new(bg, sprites), self.dot_clock());
     }
 
     /// Outside the rendering period the address bus holds `v`: report its A12 after a CPU
     /// access moved it.
     fn bus_follows_v(&self, mapper: &mut Mapper) {
         if mapper.watches_a12() && !self.in_render_period() {
-            mapper.ppu_a12(self.v & 0x1000 != 0, self.master / self.ppu_divider);
+            mapper.ppu_a12(self.v & 0x1000 != 0, self.dot_clock());
         }
     }
 
@@ -1983,7 +1994,7 @@ impl Ppu {
         let Some(first) = (start..end).find(|&dot| !matches!(BUS_FETCH[usize::from(dot)], BusFetch::Idle)) else {
             return;
         };
-        let line_start = self.master / self.ppu_divider - u64::from(start);
+        let line_start = self.dot_clock() - u64::from(start);
         let bg = self.ctrl & CTRL_BG_TABLE != 0;
         let sprites = (0..8).fold(0, |m, slot| m | u8::from(self.sprite_pattern_addr(slot) & 0x1000 != 0) << slot);
         let levels = a12_levels(bg, sprites);
@@ -2683,6 +2694,17 @@ mod tests {
     use super::*;
     use crate::cart::Cartridge;
     use crate::clock::ConsoleRegion;
+
+    #[test]
+    fn dots_of_every_region() {
+        for region in [ConsoleRegion::Ntsc, ConsoleRegion::Pal, ConsoleRegion::Dendy] {
+            let timing = region.params();
+            let ppu = Ppu::new(&timing);
+            for ticks in (0..100).chain((1 << 32) - 50..(1 << 32) + 50).chain(1 << 45..(1 << 45) + 50) {
+                assert_eq!(ppu.dots(ticks), ticks / timing.ppu_divider, "{region:?}: {ticks}");
+            }
+        }
+    }
 
     /// Sprite evaluation as it was before the per-line lists: scan all 64 sprites. Returns the
     /// selected sprites, sprite 0 and the overflow flag.

@@ -109,10 +109,16 @@ impl Clock {
         self.cpu_cycles * self.cpu_divider
     }
 
-    /// First CPU cycle at or after master time `t`.
+    /// First CPU cycle at or after master time `t`. By a constant, the division is a
+    /// multiplication.
     #[inline]
     pub const fn cycle_at_or_after(&self, t: u64) -> u64 {
-        t.div_ceil(self.cpu_divider)
+        match self.cpu_divider {
+            12 => t.div_ceil(12),
+            15 => t.div_ceil(15),
+            16 => t.div_ceil(16),
+            divider => t.div_ceil(divider),
+        }
     }
 }
 
@@ -133,5 +139,20 @@ mod tests {
         let p = ConsoleRegion::Pal.params();
         assert!((p.cpu_hz() - 1_662_607.03).abs() < 0.01);
         assert!((p.frame_rate() - 50.007).abs() < 0.001);
+    }
+
+    #[test]
+    fn cycles_start_where_the_clock_has_them() {
+        for region in [ConsoleRegion::Ntsc, ConsoleRegion::Pal, ConsoleRegion::Dendy] {
+            let mut clock = Clock::new(region.params().cpu_divider);
+            for cycle in [0, 1, 29_780, 1 << 28, 1 << 40] {
+                clock.cpu_cycles = cycle;
+                let start = clock.master();
+                assert_eq!(clock.cycle_at_or_after(start), cycle, "{region:?}");
+                for t in start + 1..=start + clock.cpu_divider {
+                    assert_eq!(clock.cycle_at_or_after(t), cycle + 1, "{region:?}: {t}");
+                }
+            }
+        }
     }
 }

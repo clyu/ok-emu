@@ -281,7 +281,7 @@ impl SysBus {
     pub fn status_steady_until(&self) -> Option<u64> {
         let until = self.ppu.kept_status_forecast()?;
         // A read in cycle q happens at master time q * divider + read_offset - PPU_OFFSET.
-        Some((until + PPU_OFFSET).saturating_sub(self.read_offset).div_ceil(self.clock.cpu_divider))
+        Some(self.clock.cycle_at_or_after((until + PPU_OFFSET).saturating_sub(self.read_offset)))
     }
 
     /// Can [`SysBus::read_steady_until`] tell how long reads of `addr` see the same value:
