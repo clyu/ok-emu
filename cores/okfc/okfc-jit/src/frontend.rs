@@ -477,11 +477,17 @@ fn uses_counters(insns: &[Insn]) -> bool {
 /// A loop that does nothing but poll $2002 or a board register (see [`poll_loop`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PollLoop {
-    /// Instructions in one iteration, the read first.
+    /// Instructions in one iteration, a read first. An iteration may also go back to the start, or
+    /// leave the loop, at a branch before the last.
     pub insns: u8,
+    /// Length of those instructions in bytes.
+    pub len: u8,
+    /// Which of them are the reads: bit n is that of instruction n, counted from 0.
+    pub reads: u8,
     /// Worst-case cycles of one iteration.
     pub max_cycles: u8,
-    /// The address it reads: a $2002 mirror, or a board register in $4020-$5FFF.
+    /// The address it reads first: a $2002 mirror, or a board register in $4020-$5FFF, which it
+    /// then reads only once.
     pub addr: u16,
 }
 
@@ -489,7 +495,7 @@ pub struct PollLoop {
 const MAX_POLL_INSNS: u8 = 6;
 
 /// CPU cycle of an absolute-mode read instruction (counted from 0) in which it reads its
-/// operand: the last. A [`PollLoop`] starts with one, and so do [`MemClass::Status`] reads.
+/// operand: the last. The reads of a [`PollLoop`] are such, and those of [`MemClass::Status`].
 pub const STATUS_READ_CYCLE: u64 = 3;
 
 /// Recognise a loop at `pc` in PRG-ROM that does nothing but poll $2002 or a board register:
@@ -499,6 +505,14 @@ pub const STATUS_READ_CYCLE: u64 = 3;
 /// hit this way, often for thousands of cycles, and some for a board's CPU-cycle counter to
 /// pass a value (Kaijuu Monogatari waits for the Namco 163's to reach $46F0 for its split,
 /// over a third of each frame).
+///
+/// A loop that polls $2002 may read it again, and have other branches before the last, back to
+/// `pc` or out of the loop. Sansuu 1 Nen waits for vblank with `LDA $2002` `BMI` `LDA $2002` `BPL`,
+/// both back to the first read, which goes round 2290 times in each of the frames that it waits
+/// through: they took five times as long as others when the dispatcher ran every iteration. Contra
+/// waits for a sprite 0 hit with two reads, the first of which leaves the loop if it sees one.
+/// Such a loop must not count, as those do that give up after a time: they never settle, and
+/// run faster compiled.
 ///
 /// Once an iteration leaves the registers as they were and its read changes nothing, the
 /// following iterations do exactly the same until the value read may change, so the
@@ -517,28 +531,54 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
     let mut cur = pc;
     let mut max_cycles = 0;
     let mut addr = 0;
+    let mut status_reads = 0;
+    let (mut branches, mut counts) = (false, false);
+    // The nearest target of the branches forward.
+    let mut out = u16::MAX;
+    // The loop up to the last branch back to `pc` so far.
+    let mut found = None;
     for n in 0..MAX_POLL_INSNS {
         let d = Decoded::decode(cur, |a| code.read(a));
         let next = cur.wrapping_add(u16::from(d.size()));
         // Branches dummy-read the byte after them, which must be in the page too.
         if next >> GUEST_PAGE_SHIFT != page || next <= cur {
-            return None;
+            break;
         }
         max_cycles += worst_cycles(&d);
         let m = d.info.mnemonic;
         let reads = d.info.access == Access::Read;
+        let status = classify(&d) == Some(MemClass::Status);
+        status_reads |= u8::from(status) << n;
+        counts |= matches!(m, INX | INY | DEX | DEY | ADC | SBC);
         let ok = match d.info.mode {
             AddrMode::Abs if n == 0 => {
                 addr = d.op16();
-                classify(&d) == Some(MemClass::Status) || reads && (0x4020..0x6000).contains(&addr)
+                status || reads && (0x4020..0x6000).contains(&addr)
             }
             _ if n == 0 => false,
             AddrMode::Rel => {
-                return (d.branch_target() == pc).then(|| PollLoop {
-                    insns: n + 1,
-                    max_cycles: (max_cycles + 2) as u8,
-                    addr,
-                });
+                let target = d.branch_target();
+                let several = std::mem::replace(&mut branches, true);
+                if several && (counts || !is_status(addr)) {
+                    break;
+                }
+                if target == pc {
+                    // The branches forward leave the loop: none skips a part of it.
+                    if out < next {
+                        break;
+                    }
+                    found = Some(PollLoop {
+                        insns: n + 1,
+                        len: (next - pc) as u8,
+                        reads: status_reads | 1,
+                        max_cycles: (max_cycles + 2) as u8,
+                        addr,
+                    });
+                } else if target > cur {
+                    out = out.min(target);
+                }
+                // Not back into the loop, where it would go round without the first read.
+                target <= pc || target > cur
             }
             AddrMode::Imp => matches!(
                 m,
@@ -547,15 +587,15 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
             AddrMode::Acc => true,
             AddrMode::Imm => reads && classify(&d).is_some(),
             AddrMode::Zp => reads,
-            AddrMode::Abs => reads && d.op16() < 0x2000,
+            AddrMode::Abs => reads && (d.op16() < 0x2000 || status && is_status(addr)),
             _ => false,
         };
         if !ok {
-            return None;
+            break;
         }
         cur = next;
     }
-    None
+    found
 }
 
 /// The address of the same byte in the first of the RAM's mirrors, for any other the address itself.
@@ -671,11 +711,42 @@ mod tests {
             (&[0xAD, 0x00, 0x58, 0x29, 0x7F, 0xC9, 0x46, 0x90, 0xF7], Some(4)),
             (&[0xAD, 0x16, 0x40, 0x29, 0x01, 0xF0, 0xF9], None), // $4016 is no board's
             (&[0x8D, 0x00, 0x58, 0x10, 0xFB], None),             // STA $5800 writes
+            // BIT $2002; BVS to the start; BIT $3FFA; BVC to the start
+            (&[0x2C, 0x02, 0x20, 0x70, 0xFB, 0x2C, 0xFA, 0x3F, 0x50, 0xF6], Some(4)),
+            // LDA $2002; BMI out, after the loop or before it; LDA $10; BEQ
+            (&[0xAD, 0x02, 0x20, 0x30, 0x04, 0xA5, 0x10, 0xF0, 0xF7], Some(4)),
+            (&[0xAD, 0x02, 0x20, 0x30, 0xF0, 0xA5, 0x10, 0xF0, 0xF7], Some(4)),
+            // LDA $2002; BMI past the second read, within the loop; LDA $2002; BPL
+            (&[0xAD, 0x02, 0x20, 0x30, 0x03, 0xAD, 0x02, 0x20, 0x10, 0xF6], None),
+            // LDA $2002; BMI to the start; LDA $2002; BPL to the second read: a loop of its own
+            (&[0xAD, 0x02, 0x20, 0x30, 0xFB, 0xAD, 0x02, 0x20, 0x10, 0xFB], Some(2)),
+            // LDA $2002; BPL to the start; BIT $2002; BVC to the second read; BMI to the start
+            (&[0xAD, 0x02, 0x20, 0x10, 0xFB, 0x2C, 0x02, 0x20, 0x50, 0xFB, 0x30, 0xF4], Some(2)),
+            // LDA $2002; BMI to the start; LDA $4016; BPL to the start
+            (&[0xAD, 0x02, 0x20, 0x30, 0xFB, 0xAD, 0x16, 0x40, 0x10, 0xF6], Some(2)),
+            // Timeouts: LDA $2002; BMI out or to the start; DEX; BNE
+            (&[0xAD, 0x02, 0x20, 0x30, 0x03, 0xCA, 0xD0, 0xF8], None),
+            (&[0xAD, 0x02, 0x20, 0x30, 0xFB, 0xCA, 0xD0, 0xF8], Some(2)),
+            // BIT $2002; BMI out; SEC; SBC #1; BNE
+            (&[0x2C, 0x02, 0x20, 0x30, 0x05, 0x38, 0xE9, 0x01, 0xD0, 0xF6], None),
+            // LDA $5800; LDA $2002; BPL
+            (&[0xAD, 0x00, 0x58, 0xAD, 0x02, 0x20, 0x10, 0xF8], None),
+            // LDA $5800; BMI out; LDA $5800 or $10; BPL: two reads may see two values of a counter
+            (&[0xAD, 0x00, 0x58, 0x30, 0x05, 0xAD, 0x00, 0x58, 0x10, 0xF6], None),
+            (&[0xAD, 0x00, 0x58, 0x30, 0x04, 0xA5, 0x10, 0x10, 0xF7], None),
         ];
         for (code, want) in cases {
             let a = arena_with(0x8100, code);
             assert_eq!(poll_loop(&a, 0x8100).map(|l| l.insns), *want, "{code:02X?}");
         }
+        // LDA $2002; BMI to the start; LDA $2002; BPL to the start (Sansuu 1 Nen)
+        let a = arena_with(0x8100, &[0xAD, 0x02, 0x20, 0x30, 0xFB, 0xAD, 0x02, 0x20, 0x10, 0xF6]);
+        let want = PollLoop { insns: 4, len: 10, reads: 0b101, max_cycles: 14, addr: 0x2002 };
+        assert_eq!(poll_loop(&a, 0x8100), Some(want));
+        // LDA $2002; ASL A; BMI out; LDA $2002; ASL A; BPL to the start (Contra)
+        let a = arena_with(0x8100, &[0xAD, 0x02, 0x20, 0x0A, 0x30, 0x06, 0xAD, 0x02, 0x20, 0x0A, 0x10, 0xF4]);
+        let want = PollLoop { insns: 6, len: 12, reads: 0b1001, max_cycles: 18, addr: 0x2002 };
+        assert_eq!(poll_loop(&a, 0x8100), Some(want));
         // Code in RAM may change under the loop.
         assert_eq!(poll_loop(&arena_with(0x0200, cases[0].0), 0x0200), None);
     }

@@ -473,8 +473,9 @@ impl X64Jit {
     /// Run an iteration of the polling loop `l` at the PC through the interpreter. If it
     /// changed nothing but the time (registers, the PPU state a read can change and the open
     /// bus are as before), skip the iterations that do the same: those whose read comes
-    /// before the value read may change, and that end before the next event. A skipped read
-    /// of the board's counter only clocks it, which is done once for all of them.
+    /// before the value read may change, and that end before the next event. If it reads more than
+    /// once, its last read is what has to come before. A skipped read of the board's counter only
+    /// clocks it, which is done once for all of them.
     ///
     /// The iteration after the skipped ones sees the new value and so changes the registers;
     /// the one after it may then skip again. The first runs in the same call: calls would
@@ -496,32 +497,44 @@ impl X64Jit {
             return self.interpret_refused(nes);
         }
         let (cpu, mark) = (nes.cpu, nes.bus.poll_mark());
-        for _ in 0..l.insns {
-            self.interpret(nes);
-        }
+        let (insns, read) = self.iterate(nes, l);
         if nes.cpu != cpu || nes.bus.poll_mark() != mark {
             return;
         }
-        let read = start + STATUS_READ_CYCLE;
         let Some(steady) = nes.bus.read_steady_until(l.addr, read) else { return };
         let now = nes.cycles();
         let period = now - start;
-        // Iteration i (from 0) reads in cycle now + i * period + STATUS_READ_CYCLE, and the
-        // event comes at the end of cycle `deadline - 1`.
-        let before_flags = steady.saturating_sub(now + STATUS_READ_CYCLE).div_ceil(period);
+        // Iteration i (from 0) reads last in cycle read + (i + 1) * period, and the event comes at
+        // the end of cycle `deadline - 1`.
+        let before_flags = steady.saturating_sub(read + period).div_ceil(period);
         let before_event = (nes.bus.next_event_cycle() - 1 - now) / period;
         let skip = before_flags.min(before_event);
         if skip > 0 {
             nes.bus.skipped_reads(l.addr, read + skip * period);
         }
         nes.bus.clock.cpu_cycles += skip * period;
-        self.stats.skipped_insns += skip * u64::from(l.insns);
+        self.stats.skipped_insns += skip * insns;
         okfc_core::count!(self.stats.skipped_cycles += skip * period);
         if nes.cycles() + u64::from(l.max_cycles) < nes.bus.next_event_cycle() {
-            for _ in 0..l.insns {
-                self.interpret(nes);
+            self.iterate(nes, l);
+        }
+    }
+
+    /// Interpret an iteration of the polling loop `l` at the PC, until it is back at the start or has
+    /// left the loop. Returns how many instructions that took, and the cycle of the last read.
+    fn iterate(&mut self, nes: &mut Nes, l: PollLoop) -> (u64, u64) {
+        let (start, mut read) = (nes.cpu.pc, 0);
+        for n in 0..l.insns {
+            if l.reads >> n & 1 != 0 {
+                read = nes.cycles() + STATUS_READ_CYCLE;
+            }
+            self.interpret(nes);
+            let at = nes.cpu.pc.wrapping_sub(start);
+            if at == 0 || at >= u16::from(l.len) {
+                return (u64::from(n) + 1, read);
             }
         }
+        (u64::from(l.insns), read)
     }
 
     /// The place of the code at `pc` under the current memory mapping, whose block is compiled if

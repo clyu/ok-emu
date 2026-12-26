@@ -5001,6 +5001,93 @@ fn polling_loops_are_skipped_exactly() {
     }
 }
 
+/// Loops that poll $2002 more than once in an iteration and may leave it at each read, which the JIT
+/// skips up to the last read that sees what the one before it saw: the way that each wait ends tells
+/// which read saw the change first, and the delay before it moves the reads against the change. The
+/// second program waits in a loop that goes back to its start halfway, without the instructions after
+/// that. The third polls in one whose way out leads back to its start within as many instructions as
+/// the loop has, counting on the way: nothing of that may be skipped.
+#[test]
+fn polling_loops_of_several_reads_are_skipped_exactly() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let waits: &[u8] = &[
+        0x2C, 0x02, 0x20, 0x70, 0xFB,     // 8035 BIT $2002 BVS 8035
+        0x2C, 0x02, 0x20, 0x70, 0xF6,     // 803A BIT $2002 BVS 8035 ; until sprite 0 clears
+        0xA6, 0x10, 0xCA, 0xD0, 0xFD,     // 803F LDX $10 DEX BNE 8041
+        0xAD, 0x02, 0x20, 0x0A,           // 8044 LDA $2002 ASL A
+        0x30, 0x0B,                       // 8048 BMI 8055      ; the first read sees the hit
+        0xAD, 0xFA, 0x3F, 0x0A,           // 804A LDA $3FFA ASL A
+        0x10, 0xF4,                       // 804E BPL 8044
+        0xE6, 0x12, 0x4C, 0x57, 0x80,     // 8050 INC $12 JMP 8057 ; the second does
+        0xE6, 0x13,                       // 8055 INC $13
+        0xE6, 0x10,                       // 8057 INC $10
+        0xAD, 0x02, 0x20, 0x30, 0xFB,     // 8059 LDA $2002 BMI 8059
+        0xAD, 0x02, 0x20, 0x10, 0xF6,     // 805E LDA $2002 BPL 8059 ; until the second sees vblank
+        0x4C, 0x35, 0x80,                 // 8063 JMP 8035
+    ];
+    #[rustfmt::skip]
+    let goes_back: &[u8] = &[
+        0x2C, 0x02, 0x20, 0x70, 0xFB,     // 8035 BIT $2002 BVS 8035 ; until sprite 0 clears
+        0xA6, 0x10, 0xCA, 0xD0, 0xFD,     // 803A LDX $10 DEX BNE 803C
+        0xA9, 0x01, 0x85, 0x15,           // 803F LDA #1 STA $15
+        0x2C, 0x02, 0x20, 0x50, 0xFB,     // 8043 BIT $2002 BVC 8043 ; until it hits
+        0xA5, 0x15, 0xF0, 0xF7,           // 8048 LDA $15 BEQ 8043
+        0xE6, 0x12, 0xE6, 0x10,           // 804C INC $12 INC $10
+        0xAD, 0x02, 0x20, 0x10, 0xFB,     // 8050 LDA $2002 BPL 8050
+        0x4C, 0x35, 0x80,                 // 8055 JMP 8035
+    ];
+    #[rustfmt::skip]
+    let comes_back: &[u8] = &[
+        0x2C, 0x02, 0x20, 0x70, 0x07,     // 8035 BIT $2002 BVS 8041
+        0x2C, 0x02, 0x20, 0xEA, 0xEA,     // 803A BIT $2002 NOP NOP
+        0x50, 0xF4,                       // 803F BVC 8035
+        0xE6, 0x14, 0xA9, 0x00,           // 8041 INC $14 LDA #0
+        0x4C, 0x35, 0x80,                 // 8045 JMP 8035
+    ];
+    // With the frames to run, the least instructions to be skipped in them, and what has to count.
+    let programs: [(&[u8], u64, u64, &[u16]); 3] =
+        [(waits, 60, 200_000, &[0x12, 0x13]), (goes_back, 40, 100_000, &[0x12]), (comes_back, 8, 8_000, &[])];
+    let runs: Vec<_> = programs.iter().flat_map(|program| [(0x00, program), (0x80, program)]).collect();
+    ok_test::each(&runs, |&(ctrl, &(program, frames, skipped, counters))| {
+        let mut prg = vec![0xEA; 0x8000];
+        #[rustfmt::skip]
+        let start = [
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,     // 8000 SEI CLD LDX #$FF TXS
+            0x2C, 0x02, 0x20,                 // 8005 BIT $2002
+            0x2C, 0x02, 0x20, 0x10, 0xFB,     // 8008 BIT $2002 BPL 8008
+            0x2C, 0x02, 0x20, 0x10, 0xFB,     // 800D BIT $2002 BPL 800D
+            0xA9, 0x00, 0x8D, 0x03, 0x20,     // 8012 LDA #0 STA $2003
+            0xA9, 0x40, 0x8D, 0x04, 0x20,     // 8017 sprite 0: Y $40
+            0xA9, 0x01, 0x8D, 0x04, 0x20,     // 801C tile 1
+            0xA9, 0x00, 0x8D, 0x04, 0x20,     // 8021 attributes 0
+            0xA9, 0x80, 0x8D, 0x04, 0x20,     // 8026 X $80
+            0xA9, 0x1E, 0x8D, 0x01, 0x20,     // 802B LDA #$1E STA $2001
+            0xA9, ctrl, 0x8D, 0x00, 0x20,     // 8030 LDA #ctrl STA $2000
+        ];
+        prg[..start.len()].copy_from_slice(&start);
+        prg[start.len()..][..program.len()].copy_from_slice(program);
+        prg[0x70..0x73].copy_from_slice(&[0xE6, 0x11, 0x40]); // 8070 NMI: INC $11 RTI
+        prg[0x7FFA..].copy_from_slice(&[0x70, 0x80, 0x00, 0x80, 0x70, 0x80]);
+        let cart = cart_from_prg(&prg);
+        let what = format!("polling loops of several reads, $2000 = {ctrl:02X}, {program:02X?}");
+        let s = lockstep(&cart, frames, |_| 0, &what);
+        assert!(s.skipped_insns > skipped, "{what}: {s:?}");
+        let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
+        let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+        for frame in 0..frames {
+            if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
+                panic!("{what}, step by step: frame {frame}: {e}");
+            }
+        }
+        for &counter in counters {
+            assert!(nes.bus.peek(counter) > 5, "{what}: ${counter:02X} counted {}", nes.bus.peek(counter));
+        }
+    });
+}
+
 /// A loop that waits for sprite 0 while it counts down a 16-bit timeout in RAM, which the JIT
 /// cannot skip: once a read of $2002 has changed nothing, compiled code repeats it until the
 /// flag may change. Through a mirror, with NMIs off and on, and with timeouts that run out
