@@ -901,6 +901,29 @@ impl Emitter<'_> {
         self.leave(ExitReason::Link, fields);
     }
 
+    /// Exit of a loop that waits for an interrupt ([`BlockIr::waits`]) at the end of an iteration,
+    /// back at its start `pc`: pass the time of all the further ones that end before the next
+    /// event, and leave the one that the event comes in to the interpreter.
+    fn exit_waiting(&mut self, pc: u16, insns: u32, cycles: u32) {
+        self.add_cycles(cycles);
+        // The event comes at the end of cycle `deadline - 1`, and this iteration ended no later, as
+        // the block was entered with that much time. If the time left takes more than 32 bits, the
+        // low ones are less.
+        asm!(self.ops
+            ; mov eax, DWORD [BYTE r14 + off::DEADLINE]
+            ; sub eax, r13d
+            ; dec eax
+            ; mov ecx, cycles as i32
+            ; xor edx, edx
+            ; div ecx
+            ; mov DWORD [BYTE r14 + off::EXIT_ID], eax
+            ; imul eax, ecx
+            ; mov DWORD [BYTE r14 + off::SKIPPED], eax
+            ; add r13, rax
+        );
+        self.leave(ExitReason::Waited, [(off::EXIT_PC, pc.into()), (off::EXIT_INSNS, insns)]);
+    }
+
     /// Indirect exit; the target PC is in ecx.
     fn exit_indirect(&mut self, insns: u32, cycles: u32) {
         self.add_cycles(cycles);
@@ -941,7 +964,11 @@ impl Emitter<'_> {
         match ir.end {
             BlockEnd::Static(target) => {
                 self.store_bus(self.bus);
-                self.exit_static(target, n, cycles);
+                if ir.waits {
+                    self.exit_waiting(target, n, cycles);
+                } else {
+                    self.exit_static(target, n, cycles);
+                }
             }
             BlockEnd::Interpret(pc) => {
                 self.store_bus(self.bus);
@@ -978,7 +1005,12 @@ impl Emitter<'_> {
                 self.exit_static(not_taken, n, cycles);
                 asm!(self.ops ; =>taken_label);
                 self.store_bus(taken_bus);
-                self.exit_static(taken, n, cycles + u32::from(taken_cycles));
+                let cycles = cycles + u32::from(taken_cycles);
+                if ir.waits {
+                    self.exit_waiting(taken, n, cycles);
+                } else {
+                    self.exit_static(taken, n, cycles);
+                }
             }
         }
     }

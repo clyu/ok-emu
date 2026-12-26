@@ -16,6 +16,12 @@ pub enum ExitReason {
     Lookup = 3,
     /// A self-checking block found its code modified.
     SelfModified = 4,
+    /// The loop at `exit_pc`, which waits for an interrupt ([`BlockIr::waits`]), has no time for
+    /// another iteration before the next scheduled event, after `exit_id` of them were skipped,
+    /// which take `skipped` cycles.
+    ///
+    /// [`BlockIr::waits`]: crate::frontend::BlockIr::waits
+    Waited = 5,
 }
 
 impl ExitReason {
@@ -25,7 +31,8 @@ impl ExitReason {
             1 => ExitReason::Interpret,
             2 => ExitReason::Link,
             3 => ExitReason::Lookup,
-            _ => ExitReason::SelfModified,
+            4 => ExitReason::SelfModified,
+            _ => ExitReason::Waited,
         }
     }
 }
@@ -50,7 +57,7 @@ pub struct JitCtx {
     pub exit_pc: u32,
     /// Instructions completed by the exiting block.
     pub exit_insns: u32,
-    /// Link slot of a [`ExitReason::Link`] exit.
+    /// Link slot of a [`ExitReason::Link`] exit, or iterations skipped by a [`ExitReason::Waited`] one.
     pub exit_id: u32,
     pub reason: u32,
     /// Value of the last CPU bus cycle (the open-bus value seen by the next fetch).
@@ -68,6 +75,8 @@ pub struct JitCtx {
     /// The instruction whose read of $2002 the bus did last, if nothing else has reached the
     /// console since, or [`NO_PC`].
     pub status_pc: u32,
+    /// Cycles of the iterations skipped by a [`ExitReason::Waited`] exit.
+    pub skipped: u32,
 }
 
 /// No guest address ([`JitCtx::status_pc`]).
@@ -97,4 +106,5 @@ pub mod off {
     pub const OPEN_BUS: i8 = near(offset_of!(JitCtx, open_bus));
     pub const STATUS_UNTIL: i8 = near(offset_of!(JitCtx, status_until));
     pub const STATUS_VALUE: i8 = near(offset_of!(JitCtx, status_value));
+    pub const SKIPPED: i8 = near(offset_of!(JitCtx, skipped));
 }

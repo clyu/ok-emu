@@ -19,7 +19,7 @@ at. This is about finding the cause.
 - cargo builds a crate again only when a source is newer than its last build. `rsync -a`, `cp -a`
   and `mv` put a file back with its old time, and the build of what it replaced stays. `cp`, `git
   checkout` and writing the contents give it the present time.
-- What `ok-emu bench` reports per frame (compiled and interpreted cycles, skipped polling loops, how
+- What `ok-emu bench` reports per frame (compiled and interpreted cycles, skipped waiting loops, how
   the video chip caught up, fastmem remaps) is documented in each core's `counters.rs` and in the
   `JitStats` of its JIT. Most of it is only kept by dev builds and by those with `--features
   counters`, which emulate the same but run some 0.5% more instructions: count with such a build,

@@ -106,7 +106,7 @@ impl ok_api::Work for Work {
         } else if jit {
             let _ = writeln!(
                 out,
-                "  CPU     : {} cycles: {} in compiled code, {} in the interpreter, {} in skipped polling loops",
+                "  CPU     : {} cycles: {} in compiled code, {} in the interpreter, {} in skipped waiting loops",
                 n(self.cycles),
                 percent(j.compiled_cycles, self.cycles),
                 percent(self.cycles - j.compiled_cycles - j.skipped_cycles, self.cycles),

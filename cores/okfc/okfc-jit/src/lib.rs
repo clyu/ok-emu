@@ -54,10 +54,11 @@ okfc_core::counters! {
         pub interpreted,
         /// Instructions completed by generated code (exact only without chaining).
         pub compiled_insns,
-        /// Instructions of $2002 polling loops skipped because they would change nothing but
-        /// the time (see [`frontend::poll_loop`]).
+        /// Instructions of loops skipped because they would change nothing but the time: those that
+        /// poll $2002 (see [`frontend::poll_loop`]) or wait for an interrupt (see
+        /// [`frontend::BlockIr::waits`]).
         pub skipped_insns,
-        /// CPU cycles that passed in generated code and in skipped polling loops, if the build
+        /// CPU cycles that passed in generated code and in skipped loops, if the build
         /// keeps counters ([`okfc_core::counters::ENABLED`]); the other cycles the JIT ran
         /// passed in the interpreter. Those of an OAM DMA that generated code starts are among
         /// its own.
@@ -144,7 +145,7 @@ impl Jit {
     }
 
     /// Run until at least `cycles` CPU cycles have elapsed in total. Slices may end well past
-    /// it: a skipped polling loop runs up to the next event.
+    /// it: a skipped loop runs up to the next event.
     pub fn run_until_cycle(&mut self, nes: &mut Nes, cycles: u64) {
         self.begin();
         while nes.cycles() < cycles {

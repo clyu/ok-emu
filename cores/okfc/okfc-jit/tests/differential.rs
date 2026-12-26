@@ -5014,6 +5014,148 @@ fn polling_loops_that_count_run_compiled() {
     }
 }
 
+/// Random loops that wait for an interrupt, whose iterations compiled code skips, and some that do
+/// more: up to five instructions and a branch or JMP back, in ROM or in RAM, with every other
+/// branch across a page. NMIs, and in some programs the APU's frame IRQs and the DMC's DMAs, come
+/// in between. The NMI handler changes what the loops read, and has every other NMI return to the
+/// next loop.
+#[test]
+fn loops_that_wait_are_skipped_exactly() {
+    if !Jit::supported() {
+        return;
+    }
+    const LOOPS: u16 = 12;
+    let seeds: Vec<u32> = (1..=96).collect();
+    let stats = ok_test::each(&seeds, |&seed| {
+        let mut random = seed.wrapping_mul(0x9E37_79B9);
+        let mut next = |n: usize| {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            (random >> 8) as usize % n
+        };
+        let mut prg: Vec<u8> = (0..0x8000).map(|_| next(256) as u8).collect();
+        let starts: Vec<u16> = (0..LOOPS).map(|i| 0x8100 + 0x200 * i + [0, 0xF7][next(2)] + next(6) as u16).collect();
+        for (i, &start) in starts.iter().enumerate() {
+            let in_ram = next(4) == 0;
+            let mut body = Vec::new();
+            for _ in 0..next(6) {
+                let (zp, imm) = (0x10 + next(8) as u8, next(256) as u8);
+                let insns: &[&[u8]] = &[
+                    &[0xA5, zp],           // LDA
+                    &[0xA6, zp],           // LDX
+                    &[0xA4, zp],           // LDY
+                    &[0xC5, zp],           // CMP
+                    &[0xE4, zp],           // CPX
+                    &[0xC4, zp],           // CPY
+                    &[0x24, zp],           // BIT
+                    &[0x25, zp],           // AND
+                    &[0x05, zp],           // ORA
+                    &[0x45, zp],           // EOR
+                    &[0xA9, imm],          // LDA #
+                    &[0x29, imm],          // AND #
+                    &[0xC9, imm],          // CMP #
+                    &[0xB5, zp],           // LDA zp,X
+                    &[0xB6, zp],           // LDX zp,Y
+                    &[0xA1, zp],           // LDA (zp,X)
+                    &[0xAD, zp, 0x08],     // LDA of a mirror
+                    &[0xAD, zp & 7, 0x60], // LDA of PRG-RAM
+                    // Those below never settle, write memory, take longer at some addresses, or read registers.
+                    &[0xE8],             // INX
+                    &[0x65, zp],         // ADC
+                    &[0x0A],             // ASL A
+                    &[0x38],             // SEC
+                    &[0xE6, zp],         // INC
+                    &[0x85, zp],         // STA
+                    &[0xBD, 0xF0, 0x02], // LDA $02F0,X
+                    &[0xB1, zp],         // LDA (zp),Y
+                    &[0xAD, 0x02, 0x20], // LDA $2002
+                    &[0xAD, 0x15, 0x40], // LDA $4015
+                ];
+                // Three in four loops only have those that read memory.
+                let insn = insns[next(if i % 4 == 0 { insns.len() } else { 18 })];
+                body.extend(insn);
+            }
+            let address = if in_ram { 0x0600 } else { start };
+            if next(4) == 0 {
+                body.push(0x4C); // JMP
+                body.extend(address.to_le_bytes());
+            } else {
+                body.push(0x10 + 0x20 * next(8) as u8); // one of the branches
+                body.push((body.len() as u8 + 1).wrapping_neg());
+            }
+            body.push(0x4C);
+            body.extend(starts[(i + 1) % starts.len()].to_le_bytes());
+            if in_ram {
+                let copy = (0x00..).zip(&body).flat_map(|(at, &b)| [0xA9, b, 0x8D, at, 0x06]); // LDA # STA $0600+at
+                body = copy.chain([0x4C, 0x00, 0x06]).collect();
+            }
+            prg[usize::from(start) - 0x8000..][..body.len()].copy_from_slice(&body);
+            prg[0x7800 + i] = start as u8;
+            prg[0x7840 + i] = (start >> 8) as u8;
+        }
+        let [lo, hi] = starts[0].to_le_bytes();
+        #[rustfmt::skip]
+        let reset = [
+            0x78, 0xD8, 0xA2, 0xFF, 0x9A,     // SEI CLD LDX #$FF TXS
+            0xA9, [0x40, 0x00][next(2)],      // frame IRQs off or on
+            0x8D, 0x17, 0x40,                 // STA $4017
+            0xA9, 0x4F, 0x8D, 0x10, 0x40,     // the DMC at its fastest, looping
+            0xA9, [0x00, 0x10][next(2)],      // off or on
+            0x8D, 0x15, 0x40,                 // STA $4015
+            0xA9, [0x00, 0x1E][next(2)],      // rendering off or on
+            0x8D, 0x01, 0x20,                 // STA $2001
+            0xA9, 0x80, 0x8D, 0x00, 0x20,     // NMIs on
+            [0xEA, 0x58][next(2)],            // NOP or CLI
+            0x4C, lo, hi,                     // JMP to the first loop
+        ];
+        #[rustfmt::skip]
+        let nmi = [
+            0x48, 0x8A, 0x48, 0x98, 0x48,     // PHA TXA PHA TYA PHA
+            0xE6, 0x20, 0xA5, 0x20, 0xA8,     // INC $20 LDA $20 TAY
+            0x29, 0x07, 0xAA,                 // AND #7 TAX
+            0xB9, 0x00, 0xF9, 0x95, 0x10,     // LDA $F900,Y STA $10,X
+            0x9D, 0x00, 0x60,                 // STA $6000,X
+            0x98, 0x4A, 0xB0, 0x18,           // TYA LSR A BCS done
+            0xA4, 0x21, 0xC8,                 // LDY $21 INY
+            0xC0, LOOPS as u8, 0x90, 0x02,    // CPY #LOOPS BCC +2
+            0xA0, 0x00, 0x84, 0x21,           // LDY #0 STY $21
+            0xBA, 0xB9, 0x00, 0xF8,           // TSX LDA $F800,Y
+            0x9D, 0x05, 0x01,                 // STA $0105,X
+            0xB9, 0x40, 0xF8,                 // LDA $F840,Y
+            0x9D, 0x06, 0x01,                 // STA $0106,X
+            0x68, 0xA8, 0x68, 0xAA, 0x68,     // done: PLA TAY PLA TAX PLA
+            0x40,                             // RTI
+        ];
+        let irq = [0x48, 0xAD, 0x15, 0x40, 0xE6, 0x13, 0x68, 0x40]; // PHA LDA $4015 INC $13 PLA RTI
+        for (at, code) in [(0x7000, &reset[..]), (0x7100, &nmi), (0x7200, &irq)] {
+            prg[at..][..code.len()].copy_from_slice(code);
+        }
+        prg[0x7FFA..].copy_from_slice(&[0x00, 0xF1, 0x00, 0xF0, 0x00, 0xF2]);
+        let cart = cart_from_prg(&prg);
+        let what = format!("loops that wait, seed {seed}");
+        let s = lockstep(&cart, 30, |_| 0, &what);
+        if seed % 8 == 0 {
+            lockstep_by_steps(&cart, 6, &what);
+        }
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..30 {
+            nes.run_frame();
+        }
+        assert!(nes.bus.peek(0x20) > 25 && nes.bus.peek(0x21) > 0, "{what}: the NMI handler has to go on");
+        if okfc_core::counters::ENABLED {
+            // An instruction takes at least 2 cycles.
+            let interpreted = nes.cycles() - s.compiled_cycles - s.skipped_cycles;
+            assert!(s.skipped_cycles >= 2 * s.skipped_insns && interpreted >= 2 * s.interpreted, "{what}: {s:?}");
+        }
+        s
+    });
+    let sum = |f: fn(&okfc_jit::JitStats) -> u64| stats.iter().map(f).sum::<u64>();
+    let (skipped, interpreted) = (sum(|s| s.skipped_insns), sum(|s| s.interpreted));
+    eprintln!("skipped {skipped}, interpreted {interpreted}, compiled {}", sum(|s| s.compiled_insns));
+    assert!(skipped > 10_000_000, "{skipped} skipped, {interpreted} interpreted");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, .. ProptestConfig::default() })]
 

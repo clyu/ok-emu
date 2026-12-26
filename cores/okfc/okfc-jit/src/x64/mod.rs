@@ -434,6 +434,14 @@ impl X64Jit {
                 }
             }
             ExitReason::Lookup => {}
+            ExitReason::Waited => {
+                self.stats.skipped_insns += u64::from(self.ctx.exit_id) * u64::from(self.ctx.exit_insns);
+                okfc_core::count!({
+                    self.stats.compiled_cycles -= u64::from(self.ctx.skipped);
+                    self.stats.skipped_cycles += u64::from(self.ctx.skipped);
+                });
+                self.interpret(nes);
+            }
             ExitReason::SelfModified => {
                 self.stats.self_modified += 1;
                 let pc = self.ctx.exit_pc as u16;

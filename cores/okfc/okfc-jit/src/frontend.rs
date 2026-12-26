@@ -33,6 +33,9 @@
 //! once they settle, their iterations change nothing but the time, and the dispatcher skips
 //! those up to the next possible change of the value read (see [`poll_loop`]).
 //!
+//! Loops that wait for an interrupt, reading nothing but memory, are compiled, and pass the time of
+//! all the iterations before the next event at once (see [`BlockIr::waits`]).
+//!
 //! Loops that do more while they wait, such as counting down a timeout in RAM, cannot be
 //! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
 //! after it see the same value and change nothing either, until the flags may change. Compiled
@@ -129,6 +132,16 @@ pub struct BlockIr {
     /// Worst-case cycle count (page-cross penalties and taken branches included). A block is
     /// only entered when this many cycles fit before the next scheduled event.
     pub max_cycles: u32,
+    /// The block is a loop that waits for an interrupt: having gone back to its start once, it
+    /// does so every time, and changes nothing but the time, until an interrupt handler changes
+    /// what it reads or does not return to it. Compiled code passes the time of all the iterations
+    /// that end before the next event at once.
+    ///
+    /// Games end their frame's work with a JMP to itself or, more often, with a loop such as `LDA
+    /// $1D` `BEQ`, until the NMI handler has set a flag. Over 3000 frames from power-on, 47 of 79
+    /// games passed 3 to 93% of their time in such loops. Running every iteration took those games
+    /// 5% more cycles, and up to 10%.
+    pub waits: bool,
     /// The code lives in writable memory and must be revalidated on entry.
     pub self_check: bool,
     /// Guest code bytes, for self-modifying-code checks: all but the operand of a jump that reads
@@ -324,6 +337,7 @@ pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<B
         }
     }
     let Buffers { insns, mut bytes } = std::mem::take(buffers);
+    let waits = waits(&insns, pc, end);
     bytes.clear();
     if self_check {
         // Of a jump that reads its operand as it runs, only the opcode has to stay.
@@ -331,7 +345,52 @@ pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<B
         let len = insns.iter().map(fixed).sum();
         bytes.extend((0..len).map(|i| code.read(pc.wrapping_add(i))));
     }
-    Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
+    let key = BlockKey { pc, region, offset: offset as u32 };
+    Some(BlockIr { key, insns, end, max_cycles, waits, self_check, bytes })
+}
+
+/// Is a block at `pc` a loop that waits for an interrupt ([`BlockIr::waits`])?
+///
+/// It has to read nothing but memory, and to write nothing but registers and flags. If it uses no
+/// register that it writes before it has written it, each iteration does what the one before it
+/// did: the flags are only for the branch at its end. All take [`BlockIr::max_cycles`], as
+/// instructions that take longer at some addresses are left out.
+fn waits(insns: &[Insn], pc: u16, end: BlockEnd) -> bool {
+    use Mnemonic::*;
+    if !matches!(end, BlockEnd::Static(target) | BlockEnd::Branch { taken: target, .. } if target == pc) {
+        return false;
+    }
+    const A: u8 = 1;
+    const X: u8 = 2;
+    const Y: u8 = 4;
+    // The registers that the loop writes, and those that it uses before it has written them.
+    let (mut written, mut kept) = (0, 0);
+    for insn in insns {
+        // Other accesses of registers of the console end their block.
+        if insn.mem == MemClass::Status || insn.d.info.page_penalty {
+            return false;
+        }
+        let (uses, writes) = match insn.mnemonic() {
+            LDA => (0, A),
+            LDX => (0, X),
+            LDY => (0, Y),
+            AND | ORA | EOR => (A, A),
+            BIT | CMP => (A, 0),
+            CPX => (X, 0),
+            CPY => (Y, 0),
+            JMP => (0, 0),
+            m if m.is_branch() => (0, 0),
+            _ => return false,
+        };
+        let index = match insn.mode() {
+            AddrMode::Zpx | AddrMode::Izx => X,
+            AddrMode::Zpy => Y,
+            _ => 0,
+        };
+        kept |= (uses | index) & !written;
+        written |= writes;
+    }
+    kept & written == 0
 }
 
 /// A loop that does nothing but poll $2002 or a board register (see [`poll_loop`]).
@@ -538,6 +597,51 @@ mod tests {
         }
         // Code in RAM may change under the loop.
         assert_eq!(poll_loop(&arena_with(0x0200, cases[0].0), 0x0200), None);
+    }
+
+    #[test]
+    fn recognises_loops_that_wait() {
+        let cases: &[(&[u8], bool)] = &[
+            (&[0x4C, 0x00, 0x81], true),                               // JMP to itself
+            (&[0xA5, 0x1D, 0xF0, 0xFC], true),                         // LDA $1D; BEQ
+            (&[0xC5, 0x16, 0xF0, 0xFC], true),                         // CMP $16; BEQ, A stays
+            (&[0x24, 0x0E, 0x50, 0xFC], true),                         // BIT $0E; BVC, A stays
+            (&[0xA5, 0x3C, 0x29, 0x80, 0xF0, 0xFA], true),             // LDA $3C; AND #$80; BEQ
+            (&[0xA5, 0x3C, 0x4C, 0x00, 0x81], true),                   // LDA $3C; JMP
+            (&[0xA6, 0xB3, 0xB5, 0xB5, 0xD0, 0xFA], true),             // LDX $B3; LDA $B5,X; BNE
+            (&[0xB5, 0xB5, 0xD0, 0xFC], true),                         // LDA $B5,X; BNE, X stays
+            (&[0xAD, 0x05, 0x61, 0xC9, 0x01, 0x90, 0xF9], true),       // LDA $6105; CMP #1; BCC
+            (&[0xF0, 0xFE], true),                                     // BEQ to itself
+            (&[0xEA, 0x4C, 0x01, 0x81], false),                        // JMP past the start
+            (&[0xA5, 0x1D, 0xF0, 0xFB], false),                        // BEQ to before the start
+            (&[0x29, 0x80, 0xF0, 0xFC], false),                        // AND #$80; BEQ writes A
+            (&[0xB4, 0x10, 0xB6, 0x20, 0xD0, 0xFA], false),            // LDY $10,X; LDX $20,Y; BNE
+            (&[0xA1, 0x10, 0xA6, 0x11, 0xD0, 0xFA], false),            // LDA ($10,X); LDX $11; BNE
+            (&[0xB6, 0x10, 0xA4, 0x11, 0xD0, 0xFA], false),            // LDX $10,Y; LDY $11; BNE
+            (&[0xC5, 0x16, 0xA5, 0x17, 0xF0, 0xFA], false),            // CMP $16; LDA $17; BEQ
+            (&[0x24, 0x16, 0xA5, 0x17, 0x50, 0xFA], false),            // BIT $16; LDA $17; BVC
+            (&[0xE4, 0x16, 0xA6, 0x17, 0xF0, 0xFA], false),            // CPX $16; LDX $17; BEQ
+            (&[0xC4, 0x16, 0xA4, 0x17, 0xF0, 0xFA], false),            // CPY $16; LDY $17; BEQ
+            (&[0xC5, 0x16, 0x65, 0x17, 0xF0, 0xFA], false),            // CMP $16; ADC $17; BEQ
+            (&[0xA5, 0x16, 0xE4, 0x17, 0xC4, 0x18, 0xF0, 0xF8], true), // LDA $16; CPX $17; CPY $18; BEQ
+            (&[0xCA, 0xD0, 0xFD], false),                              // DEX; BNE
+            (&[0xE6, 0x08, 0x4C, 0x00, 0x81], false),                  // INC $08; JMP
+            (&[0x20, 0x00, 0x81], false),                              // JSR to itself
+            (&[0xBD, 0x80, 0x02, 0xD0, 0xFB], false),                  // LDA $0280,X; BNE: 7 or 8 cycles
+            (&[0xB1, 0x10, 0xD0, 0xFC], false),                        // LDA ($10),Y; BNE: 8 or 9 cycles
+            (&[0xA5, 0x10, 0x2C, 0x02, 0x20, 0x10, 0xF9], false),      // LDA $10; BIT $2002; BPL
+            (&[0xAD, 0x16, 0x40, 0xD0, 0xFB], false),                  // LDA $4016; BNE
+        ];
+        for (code, want) in cases {
+            let block = build_block(&arena_with(0x8100, code), 0x8100).unwrap();
+            assert_eq!(block.waits, *want, "{code:02X?}");
+        }
+        // Across a page, the branch takes 4 cycles: with those 3 of LDA, 7.
+        let block = build_block(&arena_with(0x80FD, &[0xA5, 0x1D, 0xF0, 0xFC]), 0x80FD).unwrap();
+        assert_eq!((block.waits, block.max_cycles), (true, 7));
+        // In RAM too, but for JMP, whose target is read as it runs.
+        assert!(build_block(&arena_with(0x0200, &[0xA5, 0x1D, 0xF0, 0xFC]), 0x0200).unwrap().waits);
+        assert!(!build_block(&arena_with(0x0200, &[0x4C, 0x00, 0x02]), 0x0200).unwrap().waits);
     }
 
     #[test]
