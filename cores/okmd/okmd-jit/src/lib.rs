@@ -57,6 +57,8 @@ pub struct JitStats {
     pub interpreted: u64,
     /// Instructions of polling loops skipped ([`frontend::poll_loop`]).
     pub skipped: u64,
+    /// Accesses of devices from compiled code ([`frontend::DeviceAccess`]).
+    pub devices: u64,
     pub fastmem_faults: u64,
     /// Exits made to jump to the blocks they lead to.
     pub links: u64,
@@ -77,6 +79,7 @@ impl std::ops::Sub for JitStats {
             dispatches: self.dispatches - o.dispatches,
             interpreted: self.interpreted - o.interpreted,
             skipped: self.skipped - o.skipped,
+            devices: self.devices - o.devices,
             fastmem_faults: self.fastmem_faults - o.fastmem_faults,
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,

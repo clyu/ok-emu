@@ -160,12 +160,13 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
         let s = jit.stats();
         println!(
             "jit stats : blocks_compiled: {}, inner_entries: {}, stopping_blocks: {}, code_bytes: {}, dispatches: {}, \
-             interpreted: {}, skipped: {}, links: {}, fastmem_faults: {}, self_modified: {}, flushes: {}",
+             devices: {}, interpreted: {}, skipped: {}, links: {}, fastmem_faults: {}, self_modified: {}, flushes: {}",
             s.blocks_compiled,
             s.inner_entries,
             s.stopping_blocks,
             s.code_bytes,
             s.dispatches,
+            s.devices,
             s.interpreted,
             s.skipped,
             s.links,

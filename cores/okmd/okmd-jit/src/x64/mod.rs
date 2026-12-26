@@ -10,10 +10,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use okmd_core::arena::{Arena, PAGES, RAM_START};
+use okmd_core::bus::Bus;
 use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
-use crate::ctx::{ExitReason, JitCtx, Targets};
+use crate::ctx::{DECLINED, ExitReason, HOW_BEFORE, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, JitCtx, Targets};
 use crate::frontend::{MAX_POLL_INSNS, PollLoop, code_word, decode_block, page, poll_loop};
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Inner, Start, Stops, emit_block, emit_entry, emit_globals};
@@ -165,7 +166,8 @@ const NOTHING: Recent = Recent { pc: 1, short: 0, rest: 0, entry: 0 };
 const WAITS: u32 = 32;
 
 /// Compiled code that runs for fewer cycles before it leaves takes longer, with what it takes to
-/// enter it, than the interpreter would: a loop does that waits for the VDP, or writes to it.
+/// enter it, than the interpreter would: a short loop does that has an instruction of the
+/// interpreter's, such as one that changes bits of a device's register.
 /// After [`SHORT_RUNS`] such runs in a row the interpreter has [`REST`].
 const SHORT: u32 = 48;
 const SHORT_RUNS: u16 = 32;
@@ -234,7 +236,7 @@ pub struct X64Jit {
 impl X64Jit {
     pub fn new(config: JitConfig) -> Result<Self, JitError> {
         let mut code = CodeMemory::new("okmd-jit-code", CACHE_SIZE)?;
-        let globals = emit_globals(code.next_rx());
+        let globals = emit_globals(code.next_rx(), device_access as usize);
         let base = code.append(&globals.code).ok_or(JitError::Unsupported)?;
         let rx = code.rx_base();
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
@@ -273,7 +275,7 @@ impl X64Jit {
     }
 
     pub fn stats(&self) -> JitStats {
-        JitStats { fastmem_faults: self.faults.faults(), ..self.stats }
+        JitStats { fastmem_faults: self.faults.faults(), devices: self.ctx.devices, ..self.stats }
     }
 
     /// Drops all compiled code.
@@ -485,7 +487,7 @@ impl X64Jit {
         if block.insns.is_empty() {
             return Entry { kind: Kind::Interpret, pages };
         }
-        emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env, arena, Some(a));
+        emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env, arena, a);
         self.stats.blocks_compiled += 1;
         if let Some(seen) = &mut self.seen {
             seen.compiled();
@@ -550,7 +552,7 @@ impl X64Jit {
                 return None;
             }
             let block = decode_block(arena, around);
-            let a = (pc == around).then_some(a);
+            // At its start the address registers mostly held what they hold here, or something near.
             emit_block(&mut self.emitted, &block, Stops::Between, self.code.next_rx(), &self.env, arena, a);
             let code = self.code.rx_base() + self.place()?;
             self.stats.stopping_blocks += 1;
@@ -866,19 +868,21 @@ impl X64Jit {
         let left = bus.deadline.saturating_sub(bus.clock) + u64::from(spent);
         let left = i32::try_from(left).unwrap_or(i32::MAX);
         ctx.left = left;
+        ctx.end = bus.clock.wrapping_add_signed(i64::from(left)) - u64::from(spent);
         ctx.fastmem = bus.arena.base() as u64;
         ctx.attrs = bus.arena.attrs_ptr() as u64;
         ctx.targets = self.targets.as_ptr() as u64;
+        ctx.bus = &raw mut *bus as u64;
         self.stats.dispatches += 1;
         // SAFETY: `entry` is that of a block in the code cache, compiled for this arena's mapping
         // ([`X64Jit::drop_stale`]). It reaches what the context points to, which outlives the
         // call, and guest memory through plain accesses that the fault handler catches where
-        // there is none.
+        // there is none. [`device_access`] reaches the bus, which nothing here does meanwhile.
         unsafe { (self.enter)(ctx, entry as *const u8) };
         regs.d = ctx.d;
         regs.a = ctx.a;
         regs.ccr = guest_flags(ctx.flags) | if ctx.x != 0 { alu::X } else { 0 };
-        bus.clock += u64::from(left.wrapping_sub(ctx.left) as u32) - u64::from(spent);
+        bus.clock = ctx.end.wrapping_add_signed(-i64::from(ctx.left));
         regs.pc = ctx.pc;
         // The words that the processor has fetched.
         if let (Some(ir), Some(irc)) = (code_word(&bus.arena, ctx.pc), code_word(&bus.arena, ctx.pc.wrapping_add(2))) {
@@ -898,6 +902,67 @@ impl X64Jit {
             _ => ExitReason::Modified,
         }
     }
+}
+
+/// Called by compiled code for the last access of an instruction, at `addr`, which goes to a device or
+/// at least not to plain memory: a read, or a write of `value`, as [`JitCtx::how`] says. The bus does
+/// it as for the interpreter, at the same cycle, and the code goes on with the clock and the next
+/// event as they are then. Gives what was read, or [`DECLINED`] for the interpreter to run the
+/// instruction:
+///
+/// - with a word or long at an odd address, for the exception;
+/// - with a write to the cartridge's registers, which may map other code;
+/// - from code in RAM while the Z80 runs, which may change that code before the access: the 68000 has
+///   fetched some of it already.
+///
+/// The interpreter ran all of these instructions at first, each between two runs of compiled code or
+/// in a loop of a few: a frame in which a game clears VRAM took three tenths longer.
+///
+/// # Safety
+///
+/// `ctx` is the context of the compiled code that calls it, from [`X64Jit::run`], whose bus it holds.
+unsafe extern "sysv64" fn device_access(ctx: *mut JitCtx, addr: u32, value: u32) -> u64 {
+    // SAFETY: the caller's.
+    let ctx = unsafe { &mut *ctx };
+    // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
+    let bus = unsafe { &mut *(ctx.bus as *mut Bus) };
+    let (bytes, write) = (ctx.how >> HOW_BYTES & 7, ctx.how & HOW_WRITE != 0);
+    let board = |addr: u32| addr >> 8 & 0xFFFF == 0xA130;
+    if bytes != 1 && addr & 1 != 0
+        || write && (board(addr) || board(addr.wrapping_add(bytes - 1)))
+        || ctx.how & HOW_IN_RAM != 0 && !bus.sub.requested && !bus.sub.reset
+    {
+        return 1 << DECLINED;
+    }
+    let before = i64::from(ctx.how & HOW_BEFORE);
+    bus.clock = ctx.end.wrapping_add_signed(before - i64::from(ctx.left));
+    let read = if write {
+        match bytes {
+            1 => bus.write8(addr, value as u8),
+            _ if bus.write_data_port(addr, value, bytes) => {}
+            2 => bus.write16(addr, value as u16),
+            _ => {
+                bus.write16(addr, (value >> 16) as u16);
+                bus.write16(addr.wrapping_add(2), value as u16);
+            }
+        }
+        0
+    } else {
+        bus.open = code_word(&bus.arena, ctx.fetched).unwrap_or(bus.open);
+        match bytes {
+            1 => bus.read8(addr).into(),
+            2 => bus.read16(addr).into(),
+            _ => u32::from(bus.read16(addr)) << 16 | u32::from(bus.read16(addr.wrapping_add(2))),
+        }
+    };
+    ctx.devices += 1;
+    // The code takes the cycles of the access from those left itself.
+    let after = before + 4 * i64::from(bytes.div_ceil(2));
+    // None are left if the event is due already.
+    let left = (bus.deadline as i64 - bus.clock as i64).clamp(0, i64::from(i32::MAX / 2)) + after;
+    ctx.left = left as i32;
+    ctx.end = bus.clock.wrapping_add_signed(left - after);
+    read.into()
 }
 
 /// N, Z, V and C as LAHF and SETO AL leave them.

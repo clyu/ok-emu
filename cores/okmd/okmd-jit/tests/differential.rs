@@ -400,10 +400,10 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
     if !Jit::supported() {
         return;
     }
-    // lea ($C00004).l,a0; then a loop, whose read is the interpreter's:
-    // addq.w #1,d0; tst.w (a0); addq.w #1,d1; addq.w #1,d2; bra.s to the first addq
-    let words = [0x41F9, 0x00C0, 0x0004, 0x5240, 0x4A50, 0x5241, 0x5242, 0x60F6];
-    let (first, after_read) = (CODE as u32 + 6, CODE as u32 + 10);
+    // lea ($C00008).l,a0; then a loop, in which a device's word is changed, which is the interpreter's:
+    // addq.w #1,d0; not.w (a0); addq.w #1,d1; addq.w #1,d2; bra.s to the first addq
+    let words = [0x41F9, 0x00C0, 0x0008, 0x5240, 0x4650, 0x5241, 0x5242, 0x60F6];
+    let (first, after_change) = (CODE as u32 + 6, CODE as u32 + 10);
     let mut reference = program(&words);
     for config in [LINKED, JitConfig::default()] {
         let (mut a, mut b) = (program(&words), program(&words));
@@ -416,7 +416,7 @@ fn a_run_that_stops_inside_a_block_in_rom_goes_on_in_its_code() {
         let stats = jit.stats();
         assert!(stats.interpreted > 1000 && stats.inner_entries > 0, "{stats:?}");
         let info = |pc: u32| jit.block_info(&b, pc).unwrap();
-        let (rest, block) = (info(after_read), info(info(after_read).inside.expect("an entry")));
+        let (rest, block) = (info(after_change), info(info(after_change).inside.expect("an entry")));
         assert_eq!(block.inside, None);
         assert!(rest.guest.len() < block.guest.len() && block.guest.ends_with(&rest.guest), "{rest:?}\n{block:?}");
         assert!(rest.host.unwrap().bytes.len() < block.host.unwrap().bytes.len() / 2);
@@ -764,4 +764,241 @@ fn a_polling_loop_sees_what_the_z80_writes() {
     let (waited, stats) = runs_alike(|| waiting(&WAIT, &sub), 4);
     assert!(waited > 30, "{waited} waits in 4 frames");
     assert!(stats.skipped > 4 * 2000, "{stats:?}");
+}
+
+/// Puts the registers' addresses that [`REACH`] works with, and a register's value, before `words`:
+/// lea ($C00000).l,a6; lea ($C00004).l,a5; lea ($A11100).l,a4; lea ($A00000).l,a3;
+/// lea ($A10003).l,a2; move.w #$8174,(a5): the display and DMA on.
+fn with_devices(words: &[u16]) -> Vec<u16> {
+    #[rustfmt::skip]
+    let addresses = [
+        0x4DF9, 0x00C0, 0x0000, 0x4BF9, 0x00C0, 0x0004, 0x49F9, 0x00A1, 0x1100, 0x47F9, 0x00A0, 0x0000,
+        0x45F9, 0x00A1, 0x0003, 0x3ABC, 0x8174,
+    ];
+    [&addresses[..], words].concat()
+}
+
+/// A loop that reaches every device in all ways that compiled code does.
+#[rustfmt::skip]
+const REACH: [u16; 68] = [
+    0x3ABC, 0x8F02,                 // move.w  #$8F02,(a5): steps of 2
+    0x2ABC, 0x4000, 0x0000,         // move.l  #$40000000,(a5): writes at 0
+    0x7C0F,                         // moveq   #15,d6
+    0x3C87,                         // fill: move.w d7,(a6), an entry of its own
+    0x2C81,                         // move.l  d1,(a6)
+    0x3CC0,                         // move.w  d0,(a6)+
+    0x3D02,                         // move.w  d2,-(a6)
+    0x1C83,                         // move.b  d3,(a6)
+    0x51CE, 0xFFF4,                 // dbra    d6,fill
+    0x2ABC, 0x0000, 0x0000,         // move.l  #0,(a5): reads at 0
+    0x2016,                         // move.l  (a6),d0
+    0xD256,                         // add.w   (a6),d1
+    0xB656,                         // cmp.w   (a6),d3
+    0x54C4,                         // scc     d4
+    0xC5D6,                         // muls.w  (a6),d2
+    0x44D6,                         // move.w  (a6),ccr
+    0xD784,                         // addx.l  d4,d3
+    0x3056,                         // movea.w (a6),a0
+    0xD0D6,                         // adda.w  (a6),a0
+    0x3216,                         // move.w  (a6),d1
+    0x0C55, 0x3400,                 // cmpi.w  #$3400,(a5)
+    0x5AC4,                         // spl     d4
+    0x3039, 0x00C0, 0x0008,         // move.w  ($C00008).l,d0: the counters
+    0xD441,                         // add.w   d1,d2
+    0x33FC, 0x0100, 0x00A1, 0x1100, // move.w  #$100,($A11100).l
+    0x33FC, 0x0100, 0x00A1, 0x1200, // move.w  #$100,($A11200).l
+    0x0814, 0x0000,                 // btst    #0,(a4)
+    0x56C5,                         // sne     d5
+    0x1687,                         // move.b  d7,(a3)
+    0x1743, 0x0001,                 // move.b  d3,1(a3)
+    0x142B, 0x0004,                 // move.b  4(a3),d2
+    0x38BC, 0x0000,                 // move.w  #0,(a4)
+    0x4A12,                         // tst.b   (a2)
+    0x6602,                         // bne.s   over the next
+    0x5281,                         // addq.l  #1,d1
+    0x2ABC, 0x9320, 0x9400,         // move.l  #$93209400,(a5): DMA of 32 words
+    0x2ABC, 0x9500, 0x9610,         // move.l  #$95009610,(a5): from $2000
+    0x3ABC, 0x9700,                 // move.w  #$9700,(a5)
+    0x2ABC, 0x4000, 0x0080,         // move.l  #$40000080,(a5): to 0
+    0x5247,                         // addq.w  #1,d7
+    0x6000, 0xFF7A,                 // bra.w   to the start
+];
+
+#[test]
+fn devices_are_reached_from_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    // The Z80 off, counting in its RAM, which is ld hl,4; inc (hl); jr to that, and reading ROM:
+    // ld a,($8000); jr to it.
+    for sub in [&[][..], &[0x21, 0x04, 0x00, 0x34, 0x18, 0xFD], &[0x3A, 0x00, 0x80, 0x18, 0xFB]] {
+        let console = || {
+            let mut console = program(&with_devices(&REACH));
+            console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(sub);
+            console.bus.sub.reset = sub.is_empty();
+            console
+        };
+        let (count, stats) = runs_alike_unskipped(console, 6);
+        assert!(count > 100, "{count} iterations");
+        // An iteration has 106 of them, and the interpreter little but what comes shortly before an event.
+        assert!(stats.devices > u64::from(count) * 95, "{count} iterations, {stats:?}");
+        assert!(stats.interpreted < stats.devices / 10 && stats.fastmem_faults == 0, "{stats:?}");
+    }
+}
+
+#[test]
+fn an_address_that_was_a_device_s_may_be_anything() {
+    if !Jit::supported() {
+        return;
+    }
+    // A table of addresses at $1000, 0 at its end: the data port, RAM, the Z80's bus, ROM, RAM with an
+    // upper byte, the data port again, whose next word is the control port, the counters, nothing, the
+    // controllers, the Z80's RAM, an odd one in the VDP and in RAM, and the RAM's last word. Each is
+    // where the code was compiled for first, for another table.
+    const ADDRESSES: [u32; 13] = [
+        0xC0_0000,
+        0xFF_1000,
+        0xA1_1100,
+        0x00_1800,
+        0x12FF_2000,
+        0xC0_0002,
+        0xC0_0008,
+        0x80_0000,
+        0xA1_0002,
+        0xA0_0010,
+        0xC0_0001,
+        0xFF_1001,
+        0xFFFF_FFFE,
+    ];
+    #[rustfmt::skip]
+    let words = [
+        0x41F8, 0x1000,         // lea     ($1000).w,a0
+        0x2258,                 // again: movea.l (a0)+,a1
+        0x2009,                 // move.l  a1,d0
+        0x67F6,                 // beq.s   to the lea
+        0x6104,                 // bsr.s   reach
+        0x5247,                 // addq.w  #1,d7
+        0x60F4,                 // bra.s   to again
+        0x3287,                 // reach: move.w d7,(a1)
+        0x3411,                 // move.w  (a1),d2
+        0xD682,                 // add.l   d2,d3
+        0x1287,                 // move.b  d7,(a1)
+        0x1411,                 // move.b  (a1),d2
+        0xD682,                 // add.l   d2,d3
+        0x2283,                 // move.l  d3,(a1)
+        0x2411,                 // move.l  (a1),d2
+        0xD682,                 // add.l   d2,d3
+        0x4E75,                 // rts
+    ];
+    let mut devices = 0;
+    for first in 0..ADDRESSES.len() {
+        let console = || {
+            let mut console = program(&words);
+            let rom = console.bus.arena.region_mut(Memory::Rom);
+            for i in 0..ADDRESSES.len() {
+                let addr = ADDRESSES[(first + i) % ADDRESSES.len()];
+                put(rom, 0x1000 + 4 * i, &[(addr >> 16) as u16, addr as u16]);
+            }
+            // An address error goes on with the next address: lea ($EFFC).w,a7; addq.l #1,d6;
+            // jmp to the addq.w.
+            put(rom, 0xC, &[0, RESTART as u16]);
+            put(rom, RESTART, &[0x4FF8, 0xF000, 0x5286, 0x4EF8, CODE as u16 + 12]);
+            console
+        };
+        let (count, stats) = runs_alike_unskipped(console, 3);
+        assert!(count > 1000, "from {:06X}: {count}", ADDRESSES[first]);
+        devices += stats.devices;
+    }
+    assert!(devices > 10_000, "{devices}");
+}
+
+#[test]
+fn a_write_to_the_cartridge_s_registers_maps_other_memory_for_the_next_instruction() {
+    if !Jit::supported() {
+        return;
+    }
+    // Forever: move.b d7,($A130F3).l, which chooses the bank at $80000; move.w ($80000).l,d0;
+    // add.l d0,d1; jsr ($80200).l; addq.w #1,d7; andi.w #3,d7; addq.l #1,d6; bra.s to the first.
+    #[rustfmt::skip]
+    let words = [
+        0x13C7, 0x00A1, 0x30F3, 0x3039, 0x0008, 0x0000, 0xD280, 0x4EB9, 0x0008, 0x0200, 0x5247, 0x0247, 3, 0x5286,
+        0x60E2,
+    ];
+    let console = || {
+        let mut rom = vec![0; 0x20_0000];
+        put(&mut rom, 0, &[0xFFFF, 0xF000, 0, CODE as u16]);
+        rom[0x100..0x110].copy_from_slice(b"SEGA SSF        ");
+        put(&mut rom, CODE, &words);
+        for bank in 0..4 {
+            // A routine that adds a number of its own, and a number: addq.l #n,d5; rts.
+            put(&mut rom, 0x8_0000 * bank + 0x200, &[0x5085 | (bank as u16) << 9, 0x4E75]);
+            if bank != 0 {
+                put(&mut rom, 0x8_0000 * bank, &[bank as u16 * 0x111]);
+            }
+        }
+        let cart = Cartridge::parse(&rom).unwrap();
+        assert!(cart.banked);
+        MegaDrive::new(&cart, Some(Region::Americas), [Pad::ThreeButtons; 2]).unwrap()
+    };
+    let (mut a, mut b) = (console(), console());
+    let mut jit = Jit::new(LINKED).unwrap();
+    for frame in 0..3 {
+        a.run_frame();
+        jit.run_frame(&mut b);
+        assert!(same_state(&a, &b), "frame {frame}: {:X?}\n{:X?}", a.cpu.regs, b.cpu.regs);
+    }
+    assert!(a.cpu.regs.d[6] > 2000 && a.cpu.regs.d[5] > 2000, "{:X?}", a.cpu.regs);
+}
+
+#[test]
+fn code_in_ram_that_the_z80_changes_while_a_device_is_reached_runs_as_fetched() {
+    if !Jit::supported() {
+        return;
+    }
+    // At $FF8FF6: again: move.w (a4),d3, which brings the Z80 up to it; addq.w #1,d2; addq.w #1,d2;
+    // nop; move.w (a4),d3; and at $FF9000, whose byte the Z80 writes, moveq #1,d0 or moveq #1,d1;
+    // add.l d0,d7; add.l d1,d6; moveq #0,d0; moveq #0,d1; bra.s to again.
+    let words = [0x3614, 0x5242, 0x5242, 0x4E71, 0x3614, 0x7001, 0xDE80, 0xDC81, 0x7000, 0x7200, 0x60EA];
+    let mut sub = vec![0x21, 0x00, 0x60, 0x3E, 0x01];
+    // The window shows $FF8000 after 9 writes of 1 to $6000. Then: ld a,$70; ld ($9000),a;
+    // djnz to itself; ld a,$72; ld ($9000),a; djnz to itself; jr to the ld a,$70.
+    sub.extend([0x77; 9]);
+    sub.extend([0x06, 7, 0x3E, 0x70, 0x32, 0x00, 0x90, 0x10, 0xFE]);
+    sub.extend([0x06, 5, 0x3E, 0x72, 0x32, 0x00, 0x90, 0x10, 0xFE, 0x18, 0xEC]);
+    let console = || {
+        // lea ($A11100).l,a4; jmp ($FF8FF6).l
+        let mut console = program(&[0x49F9, 0x00A1, 0x1100, 0x4EF9, 0x00FF, 0x8FF6]);
+        let ram = console.bus.arena.region_mut(Memory::Ram);
+        put(ram, 0x8FF6, &words);
+        console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(&sub);
+        console.bus.sub.reset = false;
+        console
+    };
+    let (sum, _) = runs_alike_unskipped(console, 6);
+    assert!(sum > 100, "{sum}");
+}
+
+#[test]
+fn a_watch_on_a_device_sees_each_access_of_compiled_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let console = || {
+        let mut watch = okmd_core::watch::BusWatch::default();
+        watch.add(0xC0_0000, 0xC0_0001, true, true);
+        watch.add(0xA0_0001, 0xA0_0001, false, true);
+        let mut console = program(&with_devices(&REACH));
+        console.bus.set_watch(Some(watch)).unwrap();
+        console
+    };
+    let (mut a, mut b) = (console(), console());
+    let mut jit = Jit::new(LINKED).unwrap();
+    for _ in 0..2 {
+        a.run_frame();
+        jit.run_frame(&mut b);
+    }
+    assert!(same_state(&a, &b) && jit.stats().devices > 1000, "{:?}", jit.stats());
+    let hits = a.bus.take_watch_hits();
+    assert!(hits.len() > 1000 && hits.iter().any(|h| h.addr == 0xA0_0001), "{} accesses", hits.len());
+    assert_eq!(hits, b.bus.take_watch_hits());
 }

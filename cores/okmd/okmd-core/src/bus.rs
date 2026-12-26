@@ -405,6 +405,28 @@ impl Bus {
         }
     }
 
+    /// Writes a word or a long, of `bytes`, to the VDP's data port at `addr`, as [`m68k::Bus::write16`]
+    /// does with one or two. Does nothing if `addr` is another, or a debugger's watch is to see it, and
+    /// gives whether it wrote.
+    ///
+    /// Compiled code writes most of what it has for a device there: on the way that all accesses take, a
+    /// frame in which a game clears VRAM took some 4% longer.
+    pub fn write_data_port(&mut self, addr: u32, value: u32, bytes: u32) -> bool {
+        // The port is there twice, for the two words of a long.
+        if !is_vdp(addr) || addr & 0x1E > 4 - bytes || self.watch.is_some() {
+            return false;
+        }
+        for word in (0..bytes / 2).rev() {
+            self.clock += 4;
+            self.take_stolen_before();
+            let now = self.now();
+            let (vdp, source) = vdp!(self);
+            let until = vdp.write_data(now, (value >> (16 * word)) as u16, source);
+            self.wait(until);
+        }
+        true
+    }
+
     fn read_vdp(&mut self, addr: u32) -> u16 {
         let now = self.now();
         let (vdp, source) = vdp!(self);
@@ -686,6 +708,12 @@ impl Bus {
 /// Whether the VDP's registers are at `addr`.
 fn is_vdp(addr: u32) -> bool {
     matches!(addr >> 16 & 0xFF, 0xC0..=0xDF) && addr & 0x7_00E0 == 0
+}
+
+/// Whether the VDP, the Z80's side, the controllers or the cartridge's registers may answer at
+/// `addr`.
+pub fn is_device(addr: u32) -> bool {
+    matches!(addr >> 16 & 0xFF, 0xA0 | 0xA1 | 0xC0..=0xDF)
 }
 
 /// Whether a read at `addr` gives the VDP's status.

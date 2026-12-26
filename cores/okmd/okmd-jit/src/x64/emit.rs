@@ -32,16 +32,21 @@
 //! A fault takes some 4 µs, and a new scene had up to 18 of them in a frame. So a site that goes by
 //! the address registers' values as its block was compiled ([`Gen::held`]) to where there is no
 //! memory goes to its thunk from the start.
+//!
+//! An access that by these values, or by an address in the instruction, goes to a device is a call
+//! instead ([`Gen::device`]), if it may be one ([`DeviceAccess`](crate::frontend::DeviceAccess)). It
+//! may bring the next event, or bring it nearer: the block looks for it again after the instruction.
 
 #![allow(clippy::useless_conversion, reason = "dynasm converts the numbers of registers")]
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 use ok_jit_x64::{Assembler, align_fused, align_jump};
 use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
+use okmd_core::bus::is_device;
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary};
 
-use crate::ctx::{ExitReason, TARGET_BITS, TARGET_SHIFT, off};
-use crate::frontend::{Block, BlockEnd, Insn, constant};
+use crate::ctx::{DECLINED, ExitReason, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, TARGET_BITS, TARGET_SHIFT, off};
+use crate::frontend::{Block, BlockEnd, DeviceAccess, Insn, constant};
 
 macro_rules! asm {
     ($ops:expr ; $($t:tt)*) => {
@@ -94,6 +99,9 @@ pub struct Env {
     /// long: carry if not, or if the address is odd; else the address without its upper byte in
     /// `ecx`. They change `eax`.
     pub checks: [[usize; 3]; 2],
+    /// Has the bus do an access at the address in `ecx`, of the value in `edx` if it is a write, as
+    /// the context says: carry if the interpreter is to do it, or else what was read in `eax`.
+    pub device: usize,
 }
 
 /// An exit that may be linked: the offset of its jump's rel32, and where it leads.
@@ -282,6 +290,21 @@ enum Cold {
         spent: u32,
     },
     Thunk(Thunk),
+    Elsewhere(Elsewhere),
+}
+
+/// An access that was taken to be a device's, of some kind, and goes by `ecx` to something else: it
+/// is done if that is memory.
+#[derive(Debug)]
+struct Elsewhere {
+    label: DynamicLabel,
+    /// Where the bus is called for what is no memory either,
+    call: DynamicLabel,
+    /// and where the code goes on after the access.
+    back: DynamicLabel,
+    sz: Size,
+    load: Option<u8>,
+    store: Option<Val>,
 }
 
 #[derive(Debug)]
@@ -322,19 +345,13 @@ struct Gen<'a> {
     moved: [i32; 8],
     /// Where the instruction leaves, with these flags to save.
     leaves: Vec<(Pending, DynamicLabel)>,
+    /// It has the bus do an access ([`Gen::device`]).
+    called: bool,
 }
 
 /// Compiles `block` for the host address `base`. One that stops between its instructions is in ROM.
-/// The address registers hold `a`, if that is known.
-pub fn emit_block(
-    out: &mut Emitted,
-    block: &Block,
-    stops: Stops,
-    base: usize,
-    env: &Env,
-    arena: &Arena,
-    a: Option<&[u32; 8]>,
-) {
+/// The address registers are taken to hold `a` ([`Gen::held`]).
+pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, env: &Env, arena: &Arena, a: &[u32; 8]) {
     debug_assert!(stops == Stops::Before || !block.in_ram);
     out.sites.clear();
     out.links.clear();
@@ -354,11 +371,12 @@ pub fn emit_block(
         cold,
         pending: Pending::None,
         even: 0,
-        held: a.map_or([None; 8], |a| a.map(Some)),
+        held: a.map(Some),
         spent: 0,
         insn: block.insns[0],
         moved: [0; 8],
         leaves,
+        called: false,
     };
     if stops == Stops::Before {
         g.enter(budget, modified);
@@ -378,8 +396,13 @@ pub fn emit_block(
         lead = lead.saturating_sub(insn.cycles + insn.more);
         g.moved = [0; 8];
         g.leaves.clear();
+        g.called = false;
         g.instruction();
         g.spent += insn.cycles;
+        if g.called && stops == Stops::Before && i + 1 < block.insns.len() {
+            g.save();
+            g.stop(insn.next_pc(), lead);
+        }
     }
     match block.end {
         BlockEnd::Control => {}
@@ -856,6 +879,7 @@ impl Gen<'_> {
                     self.jump_to(self.env.exits[ExitReason::Budget as usize]);
                 }
                 Cold::Thunk(t) => self.thunk(&t),
+                Cold::Elsewhere(e) => self.elsewhere(&e),
             }
         }
         self.cold = all;
@@ -1008,6 +1032,13 @@ impl Gen<'_> {
     /// An access of the instruction with what the fault handler needs. With `fresh`, EFLAGS has
     /// the instruction's own flags, which are none yet if it leaves.
     fn access(&mut self, sz: Size, addr: Addr, load: Option<u8>, store: Option<Val>, fresh: bool) {
+        let to = if addr.index.is_none() { Some(addr.disp as u32) } else { addr.taken };
+        if let Some(d) = self.insn.device
+            && d.write == store.is_some()
+            && let Some(to) = to.filter(|&to| is_device(to))
+        {
+            return self.device(d, sz, addr, to, load, store);
+        }
         let save = if fresh { Pending::None } else { self.pending };
         let leave = self.leave(save);
         let back = self.ops.new_dynamic_label();
@@ -1023,6 +1054,75 @@ impl Gen<'_> {
         {
             self.set_even(r, true);
         }
+    }
+
+    /// The access `d` of the instruction, which goes to a device if its address is what it is taken to
+    /// be, `to`: the bus does it. The pending flags are saved.
+    fn device(&mut self, d: DeviceAccess, sz: Size, addr: Addr, to: u32, load: Option<u8>, store: Option<Val>) {
+        self.save();
+        self.called = true;
+        // The block may stop after the instruction, where anything may look at them.
+        (self.insn.flags_seen, self.insn.x_seen) = (true, true);
+        let leave = self.leave(Pending::None);
+        let (call, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
+        self.address_to_ecx(addr);
+        if let Some(Val::Reg(from)) = store {
+            self.get(EDX, Rm::Reg(from));
+        }
+        if addr.index.is_some() {
+            // The VDP's addresses, or those of the Z80's side and the rest.
+            let (mask, kind) =
+                if to & 0xE0_0000 == 0xC0_0000 { (0xE0_0000, 0xC0_0000) } else { (0xFE_0000, 0xA0_0000) };
+            let label = self.ops.new_dynamic_label();
+            asm!(self.ops ; mov eax, ecx ; and eax, mask);
+            align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp eax, kind), |ops| asm!(ops ; jne =>label));
+            self.cold.push(Cold::Elsewhere(Elsewhere { label, call, back, sz, load, store }));
+        }
+        let how = (self.spent + d.before)
+            | (sz.bytes() << HOW_BYTES)
+            | if d.write { HOW_WRITE } else { 0 }
+            | if self.block.in_ram { HOW_IN_RAM } else { 0 };
+        asm!(self.ops ; =>call ; mov DWORD [r14 + off::HOW], how as i32);
+        if !d.write {
+            asm!(self.ops ; mov DWORD [r14 + off::FETCHED], d.fetched as i32);
+        }
+        self.call_to(self.env.device);
+        self.jcc(0x2, leave);
+        if let Some(reg) = load {
+            self.mov(sz, Rm::Reg(reg), EAX);
+        }
+        asm!(self.ops ; =>back);
+        if let Some(r) = addr.proves {
+            self.set_even(r, true);
+        }
+    }
+
+    /// The code of an access whose address is not of the kind that it was taken to be.
+    fn elsewhere(&mut self, e: &Elsewhere) {
+        asm!(self.ops ; =>e.label);
+        self.call_to(self.env.checks[usize::from(e.store.is_some())][e.sz as usize]);
+        self.jcc(0x2, e.call);
+        let at = Rm::Mem { base: BASE, index: Some((ECX, 0)), disp: 0 };
+        self.reach(0, e.sz, at, e.load, e.store);
+        asm!(self.ops ; jmp =>e.back);
+    }
+
+    /// `ecx` = the address of an access, which may have its upper byte.
+    fn address_to_ecx(&mut self, addr: Addr) {
+        match addr.index {
+            None => asm!(self.ops ; mov ecx, addr.disp),
+            Some((r, 0)) => self.lea(ECX, r, None, addr.disp),
+            Some(_) => {
+                asm!(self.ops ; rol ecx, 1);
+                self.lea(ECX, ECX, None, addr.disp);
+            }
+        }
+    }
+
+    fn call_to(&mut self, target: usize) {
+        let next = self.base + self.ops.offset().0 + 5;
+        self.ops.push(0xE8);
+        self.ops.extend((target.wrapping_sub(next) as i32).to_le_bytes());
     }
 
     /// The load or store of an access.
@@ -1060,19 +1160,8 @@ impl Gen<'_> {
             asm!(self.ops ; pushfq);
         }
         asm!(self.ops ; push rax ; push rcx);
-        match t.addr.index {
-            None => asm!(self.ops ; mov ecx, t.addr.disp),
-            Some((r, 0)) => self.lea(ECX, r, None, t.addr.disp),
-            Some(_) => {
-                asm!(self.ops ; rol ecx, 1);
-                self.lea(ECX, ECX, None, t.addr.disp);
-            }
-        }
-        let size = t.sz as usize;
-        let check = self.env.checks[usize::from(t.store.is_some())][size];
-        let next = self.base + self.ops.offset().0 + 5;
-        self.ops.push(0xE8);
-        self.ops.extend((check.wrapping_sub(next) as i32).to_le_bytes());
+        self.address_to_ecx(t.addr);
+        self.call_to(self.env.checks[usize::from(t.store.is_some())][t.sz as usize]);
         let gone = self.ops.new_dynamic_label();
         asm!(self.ops ; jc =>gone);
         let at = Rm::Mem { base: BASE, index: Some((ECX, 0)), disp: 0 };
@@ -1439,10 +1528,10 @@ impl Gen<'_> {
                     Val::Reg(from) => self.get(EDX, Rm::Reg(from)),
                     Val::Imm(v) => self.mov_imm(Rm::Reg(EDX), v),
                 }
-                if insn.x_seen {
+                if self.insn.x_seen {
                     asm!(self.ops ; bt edx, 4 ; setc BYTE [r14 + off::X]);
                 }
-                if insn.flags_seen {
+                if self.insn.flags_seen {
                     asm!(self.ops
                         ; mov r12d, edx
                         ; and r12d, 0xC
@@ -2045,8 +2134,15 @@ impl Gen<'_> {
         (self.insn.flags_seen, self.insn.x_seen) = (true, true);
         let (pc, spent) = (self.insn.pc, self.spent);
         self.out.starts.push(Start { pc, start: self.ops.offset().0 as u32, spent });
-        let label = self.ops.new_dynamic_label();
-        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp r13d, spent as i32), |ops| asm!(ops ; jle =>label));
+        self.stop(pc, 0);
+    }
+
+    /// Stops before the instruction at `pc`, the next one, whose flags are saved, if the next event comes
+    /// before the instruction that is `lead` cycles later.
+    fn stop(&mut self, pc: u32, lead: u32) {
+        let (label, spent) = (self.ops.new_dynamic_label(), self.spent);
+        let least = (spent + lead) as i32;
+        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp r13d, least), |ops| asm!(ops ; jle =>label));
         self.cold.push(Cold::Stop { label, pc, spent });
     }
 
@@ -2126,8 +2222,9 @@ pub struct Globals {
 }
 
 /// Emits at host address `base` the entry routine, which loads the guest's registers and jumps to
-/// a block, and those of [`Env`].
-pub fn emit_globals(base: usize) -> Globals {
+/// a block, and those of [`Env`]. `device` is the function that [`Env::device`] calls, an `extern
+/// "sysv64" fn(*mut JitCtx, addr: u32, value: u32) -> u64` that gives a [`DECLINED`] or what was read.
+pub fn emit_globals(base: usize, device: usize) -> Globals {
     let mut ops = Assembler::new();
     let mapped = || (0..16u8).filter_map(|r| HOST[usize::from(r)].map(|host| (off::D + 4 * i32::from(r), host)));
     let enter = ops.offset().0;
@@ -2205,5 +2302,27 @@ pub fn emit_globals(base: usize) -> Globals {
             asm!(ops ; ret ; =>fail ; stc ; ret);
         }
     }
+    ops.align(16, 0xCC);
+    env.device = base + ops.offset().0;
+    // The guest's registers that the function may change, and the value written, which the code
+    // may still take the flags of. It has the stack aligned.
+    let kept = || mapped().filter(|(_, host)| matches!(host, 6..=11));
+    for (at, host) in kept() {
+        asm!(ops ; mov DWORD [r14 + at], Rd(host));
+    }
+    asm!(ops
+        ; push rdx
+        ; mov DWORD [r14 + off::LEFT], r13d
+        ; mov rdi, r14
+        ; mov esi, ecx
+        ; mov rax, QWORD device as i64
+        ; call rax
+        ; pop rdx
+        ; mov r13d, DWORD [r14 + off::LEFT]
+    );
+    for (at, host) in kept() {
+        asm!(ops ; mov Rd(host), DWORD [r14 + at]);
+    }
+    asm!(ops ; bt rax, DECLINED as i8 ; ret);
     Globals { code: ops.finalize(), enter, env }
 }

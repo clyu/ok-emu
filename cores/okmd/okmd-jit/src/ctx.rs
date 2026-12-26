@@ -9,10 +9,11 @@ pub enum ExitReason {
     /// The block ended: go on at `pc`.
     Next = 0,
     /// The instruction at `pc` is the interpreter's: it is one that is not compiled, or it reached
-    /// something but memory, or an odd address, or goes to code not found among the targets.
-    /// Nothing of it was done.
+    /// something but memory where its code does not have the bus do that
+    /// ([`crate::frontend::DeviceAccess`]), or an odd address, or goes to code not found among the
+    /// targets. Nothing of it was done.
     Interpret = 1,
-    /// The next event is due, or might be before the last instruction of the block at `pc`.
+    /// The next event is due, or might be before the last instruction of the block that `pc` is in.
     Budget = 2,
     /// The code of the block at `pc` in RAM is no longer what it was compiled from.
     Modified = 3,
@@ -46,7 +47,29 @@ pub struct JitCtx {
     pub attrs: u64,
     /// The blocks that jumps through a register or from the stack go to ([`Targets`]).
     pub targets: u64,
+    /// The bus, for an access of a device.
+    pub bus: u64,
+    /// The clock at which no cycles are left: how the code tells what time it is.
+    pub end: u64,
+    /// How the device is reached, as [`HOW_WRITE`] and the others say,
+    pub how: u32,
+    /// and for a read the address of the word that the processor has fetched last before.
+    pub fetched: u32,
+    /// The accesses of devices that compiled code had the bus do.
+    pub devices: u64,
 }
+
+/// [`JitCtx::how`]: the cycles from the block's entry to the access,
+pub const HOW_BEFORE: u32 = 0xFFFF;
+/// the bytes of the operand from this bit on,
+pub const HOW_BYTES: u32 = 16;
+/// and whether it is written,
+pub const HOW_WRITE: u32 = 1 << 24;
+/// and the code is in RAM.
+pub const HOW_IN_RAM: u32 = 1 << 25;
+
+/// The bit set in what the access of a device gives if the interpreter is to do it.
+pub const DECLINED: u32 = 32;
 
 /// Log2 of the slots of [`Targets`].
 pub const TARGET_BITS: u32 = 12;
@@ -125,6 +148,8 @@ pub mod off {
     pub const FASTMEM: i32 = offset_of!(JitCtx, fastmem) as i32;
     pub const ATTRS: i32 = offset_of!(JitCtx, attrs) as i32;
     pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;
+    pub const HOW: i32 = offset_of!(JitCtx, how) as i32;
+    pub const FETCHED: i32 = offset_of!(JitCtx, fetched) as i32;
     pub const TARGET_PC: i32 = offset_of!(Target, pc) as i32;
     pub const TARGET_ENTRY: i32 = offset_of!(Target, entry) as i32;
 }

@@ -3,11 +3,12 @@
 //!
 //! A block starts anywhere and goes on past branches that are not taken, up to an instruction
 //! that always goes elsewhere, one that is left to the interpreter ([`compiles`]) or a limit.
-//! Compiled code reaches ROM and RAM only. An instruction that finds something else at an address
-//! is run by the interpreter, before any of it was done.
+//! Compiled code reaches ROM and RAM itself, and has the bus reach a device for the instructions
+//! that do nothing before that ([`DeviceAccess`]). Any other that finds no memory at an address is
+//! run by the interpreter, before any of it was done.
 
 use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
-use okmd_core::bus::is_vdp_status;
+use okmd_core::bus::{is_device, is_vdp_status};
 use okmd_core::m68k::alu::holds;
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary, decode};
 use okmd_core::m68k::{self, Bus, Cpu};
@@ -38,6 +39,19 @@ pub struct Insn {
     /// Something after it may see the flags N, Z, V and C that it leaves, and X.
     pub flags_seen: bool,
     pub x_seen: bool,
+    /// Its last access, if that may reach a device from compiled code.
+    pub device: Option<DeviceAccess>,
+}
+
+/// The last access of an instruction that has done nothing before it but read memory, and writes no
+/// more after it: a device's side effects then come once, whatever the instruction finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceAccess {
+    pub write: bool,
+    /// The cycles from the start of the instruction to it.
+    pub before: u32,
+    /// The address of the word that the processor has fetched last before it.
+    pub fetched: u32,
 }
 
 impl Insn {
@@ -209,8 +223,20 @@ struct Probe<'a> {
     pc: u32,
     words: &'a [u16],
     cycles: u32,
-    /// The cycles up to the end of the last read that is not one of its words.
+    /// The cycles up to the end of the last read that is not one of its words, and of the last write.
     read: u32,
+    write: u32,
+    /// How far from its first word the word is that was fetched last before either.
+    fetched: u32,
+    fetch: u32,
+}
+
+impl Probe<'_> {
+    fn access(&mut self) -> u32 {
+        self.cycles += 4;
+        self.fetched = self.fetch;
+        self.cycles
+    }
 }
 
 impl Bus for Probe<'_> {
@@ -219,28 +245,27 @@ impl Bus for Probe<'_> {
     }
 
     fn read16(&mut self, _: u32) -> u16 {
-        self.cycles += 4;
-        self.read = self.cycles;
+        self.read = self.access();
         0
     }
 
     fn read8(&mut self, _: u32) -> u8 {
-        self.cycles += 4;
-        self.read = self.cycles;
+        self.read = self.access();
         0
     }
 
     fn write16(&mut self, _: u32, _: u16) {
-        self.cycles += 4;
+        self.write = self.access();
     }
 
     fn write8(&mut self, _: u32, _: u8) {
-        self.cycles += 4;
+        self.write = self.access();
     }
 
     fn fetch(&mut self, addr: u32) -> u16 {
         self.cycles += 4;
-        self.words.get((addr.wrapping_sub(self.pc) / 2) as usize).copied().unwrap_or(0)
+        self.fetch = addr.wrapping_sub(self.pc);
+        self.words.get((self.fetch / 2) as usize).copied().unwrap_or(0)
     }
 
     fn read_modify_write(&mut self, _: u32) -> u8 {
@@ -263,7 +288,8 @@ fn probe(pc: u32, words: &[u16], ccr: u8, count: u32) -> Probe<'_> {
     let mut cpu = Cpu { regs: m68k::Regs { d: [count; 8], pc, ccr, system: 0x27, ..m68k::Regs::default() } };
     cpu.regs.ir = words[0];
     cpu.regs.irc = words.get(1).copied().unwrap_or(0);
-    let mut bus = Probe { pc, words, cycles: 0, read: 0 };
+    // It has fetched its second word, whether that is one of its own or not.
+    let mut bus = Probe { pc, words, cycles: 0, read: 0, write: 0, fetched: 2, fetch: 2 };
     cpu.step(&mut bus);
     bus
 }
@@ -308,6 +334,26 @@ fn accesses(op: Op) -> [Option<(Ea, bool, bool)>; 2] {
     }
 }
 
+/// Whether the last access of an instruction may be a device's ([`DeviceAccess`]), and if so, whether
+/// it is a write.
+fn reaches_device(op: Op) -> Option<bool> {
+    match op {
+        // -(An) has the low word of a long go first.
+        Op::Move { sz: Size::L, dst: Ea::Dec(_), .. } => None,
+        Op::Move { dst, .. } if dst.memory() => Some(true),
+        Op::Move { src: ea, .. }
+        | Op::Movea { src: ea, .. }
+        | Op::AluReg { src: ea, .. }
+        | Op::AluAddr { src: ea, .. }
+        | Op::Mul { src: ea, .. }
+        | Op::AluImm { op: Alu::Cmp, dst: ea, .. }
+        | Op::Unary { op: Unary::Tst, ea, .. }
+        | Op::MoveToCcr { ea }
+        | Op::Bit { op: BitOp::Tst, ea, .. } => ea.memory().then_some(false),
+        _ => None,
+    }
+}
+
 /// The size of an instruction's operands in memory.
 fn size(op: Op) -> Size {
     match op {
@@ -345,7 +391,8 @@ fn operand_word(op: Op) -> usize {
 }
 
 /// Whether what the instruction reaches at addresses that it has in itself is there for compiled
-/// code: memory for its operands, and code where it goes.
+/// code: memory for its operands, or a device for the one that may be a device's, and code where it
+/// goes.
 fn reaches(arena: &Arena, insn: &Insn) -> bool {
     match insn.op {
         Op::Bcc { .. } | Op::Dbcc { .. } | Op::Bsr => return enterable(arena, insn.target()),
@@ -363,10 +410,9 @@ fn reaches(arena: &Arena, insn: &Insn) -> bool {
             let odd = addr & 1 != 0 && sz != Size::B;
             let last = addr.wrapping_add(sz.bytes() - 1) & 0xFF_FFFF;
             let wanted = if reads { ATTR_READ } else { 0 } | if writes { ATTR_WRITE } else { 0 };
-            if odd
-                || last < addr & 0xFF_FFFF
-                || [addr, last].iter().any(|a| arena.attr(a & 0xFF_FFFF) & wanted != wanted)
-            {
+            let memory = |a: u32| arena.attr(a & 0xFF_FFFF) & wanted == wanted;
+            let device = |a: u32| insn.device.is_some_and(|d| d.write == writes) && is_device(a);
+            if odd || last < addr & 0xFF_FFFF || ![addr, last].iter().all(|&a| memory(a) || device(a)) {
                 return false;
             }
         }
@@ -411,8 +457,10 @@ fn read_insn(arena: &Arena, pc: u32) -> Option<Insn> {
         }
     }
     let probed = probed(op, &words);
-    let cycles = |ccr: u8, count_in_d: u32| probe(pc, &probed[..count as usize], ccr, count_in_d).cycles;
-    let (mut not, mut taken) = (cycles(0, 0), 0);
+    let probed = &probed[..count as usize];
+    let cycles = |ccr: u8, count_in_d: u32| probe(pc, probed, ccr, count_in_d).cycles;
+    let any = probe(pc, probed, 0, 0);
+    let (mut not, mut taken) = (any.cycles, 0);
     let mut more = 0;
     match op {
         Op::Bcc { cond } => {
@@ -436,7 +484,13 @@ fn read_insn(arena: &Arena, pc: u32) -> Option<Insn> {
         Op::Bit { op, dn: Some(_), ea: Ea::D(_) } if op != BitOp::Tst => more = 2,
         _ => {}
     }
-    Some(Insn { pc, op, words, count, cycles: not, taken, more, flags_seen: true, x_seen: true })
+    let device = reaches_device(op).map(|write| {
+        let end = if write { any.write } else { any.read };
+        // The two accesses of a long follow each other.
+        let before = end - 4 * size(op).bytes().div_ceil(2);
+        DeviceAccess { write, before, fetched: pc.wrapping_add(any.fetched) }
+    });
+    Some(Insn { pc, op, words, count, cycles: not, taken, more, flags_seen: true, x_seen: true, device })
 }
 
 /// The block at `pc`.
@@ -765,6 +819,45 @@ mod tests {
             ("tst.b (a5); beq.s out; tst.b (a4); beq.s", &[0x4A15, 0x6704, 0x4A14, 0x67F8], None),
         ] {
             assert_eq!(device(words).map(|d| d.tested), tested, "{what}");
+        }
+    }
+
+    #[test]
+    fn the_access_that_may_be_a_device_s_is_known() {
+        let first = |words: &[u16]| read_insn(&arena(words), 0).unwrap().device;
+        let read = |before, fetched| Some(DeviceAccess { write: false, before, fetched });
+        let write = |before| Some(DeviceAccess { write: true, before, fetched: 2 });
+        for (what, words, device) in [
+            ("move.w (a5),d0", &[0x3015][..], read(0, 2)),
+            ("move.l 4(a5),d0: two accesses, the word after it fetched", &[0x202D, 4], read(4, 4)),
+            ("move.w ($C00004).l,d0", &[0x3039, 0x00C0, 4], read(8, 6)),
+            ("btst #1,1(a5)", &[0x082D, 1, 1], read(8, 6)),
+            ("cmpi.w #2,(a5)", &[0x0C55, 2], read(4, 4)),
+            ("mulu.w (a5),d0", &[0xC0D5], read(0, 2)),
+            ("move.w d0,(a5)", &[0x3A80], write(0)),
+            ("move.l d0,(a5)+", &[0x2AC0], write(0)),
+            ("move.w d0,-(a5), after the next word", &[0x3B00], Some(DeviceAccess { fetched: 4, ..write(4).unwrap() })),
+            ("move.l d0,-(a5): its low word first", &[0x2B00], None),
+            ("move.w (a0),(a5): the write", &[0x3A90], write(4)),
+            ("clr.w (a5): read, too", &[0x4255], None),
+            ("addq.w #1,(a5)", &[0x5255], None),
+            ("move.w d1,d0", &[0x3001], None),
+        ] {
+            assert_eq!(first(words), device, "{what}");
+        }
+    }
+
+    #[test]
+    fn blocks_go_on_past_accesses_of_devices() {
+        for (what, words, end) in [
+            ("move.w d0,($C00000).l; illegal", &[0x33C0, 0x00C0, 0, 0x4AFC][..], 6),
+            ("move.l ($C00004).l,d0; illegal", &[0x2039, 0x00C0, 4, 0x4AFC], 6),
+            ("move.w ($C00004).l,(a0): not its last access", &[0x30B9, 0x00C0, 4, 0x4AFC], 0),
+            ("move.w ($C00001).l,d0: odd", &[0x3039, 0x00C0, 1, 0x4AFC], 0),
+            ("move.w ($800000).l,d0: nothing is there", &[0x3039, 0x0080, 0, 0x4AFC], 0),
+            ("clr.w ($C00000).l", &[0x4279, 0x00C0, 0, 0x4AFC], 0),
+        ] {
+            assert_eq!(block(words).end, BlockEnd::Interpret(end), "{what}");
         }
     }
 
