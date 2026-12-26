@@ -832,14 +832,27 @@ impl Emitter<'_> {
         }
     }
 
-    /// `jmp rel32` to the exit routine, encoded here: the assembler does not know the block's
-    /// address (see [`Emitted::ops`]).
-    fn jump_to_exit(&mut self, reason: ExitReason) {
-        asm!(self.ops ; mov eax, reason as i32);
-        let next = self.base + self.ops.offset().0 + 5;
+    /// Leave for the dispatcher: `mov dword [r14 + offset], value` for each of `fields`, `mov eax,
+    /// reason` and `jmp rel32` to the exit routine. They are encoded here because the assembler
+    /// does not know the block's address (see [`Emitted::ops`]), and in one piece because every
+    /// block has some four of them, few of which ever run: one instruction at a time, they took 6%
+    /// of the instructions of a frame that compiles 524 blocks.
+    fn leave<const N: usize>(&mut self, reason: ExitReason, fields: [(i8, u32); N]) {
+        const { assert!(N <= 3) };
+        const MOV: usize = 8;
+        let (mut code, len) = ([0; 3 * MOV + 10], N * MOV + 10);
+        for (mov, (offset, value)) in code.chunks_exact_mut(MOV).zip(fields) {
+            mov[..4].copy_from_slice(&[0x41, 0xC7, 0x46, offset as u8]);
+            mov[4..].copy_from_slice(&value.to_le_bytes());
+        }
+        let next = self.base + self.ops.offset().0 + len;
         let rel = i32::try_from(self.env.exit as i64 - next as i64).expect("exit routine within 2 GiB of the block");
-        self.ops.push(0xE9);
-        self.ops.extend(rel.to_le_bytes());
+        let end = &mut code[N * MOV..len];
+        end[0] = 0xB8;
+        end[1..5].copy_from_slice(&(reason as u32).to_le_bytes());
+        end[5] = 0xE9;
+        end[6..].copy_from_slice(&rel.to_le_bytes());
+        self.ops.extend(&code[..len]);
     }
 
     /// Store the last bus value into the context.
@@ -857,11 +870,7 @@ impl Emitter<'_> {
 
     fn exit(&mut self, reason: ExitReason, pc: u16, insns: u32, cycles: u32) {
         self.add_cycles(cycles);
-        asm!(self.ops
-            ; mov DWORD [BYTE r14 + off::EXIT_PC], i32::from(pc)
-            ; mov DWORD [BYTE r14 + off::EXIT_INSNS], insns as i32
-        );
-        self.jump_to_exit(reason);
+        self.leave(reason, [(off::EXIT_PC, pc.into()), (off::EXIT_INSNS, insns)]);
     }
 
     /// Static exit with a patchable link, guarded by the target page's mapping tag.
@@ -876,23 +885,20 @@ impl Emitter<'_> {
             self.ops.extend((self.env.tags as u64).to_le_bytes());
             // The compare and both jumps in one chunk.
             self.align_jump(19);
-            // cmp dword [r11 + page*4], imm32 (expected tag, patched when linking)
             let cmp = self.ops.offset().0;
-            self.ops.extend([0x41, 0x81, 0x7B, page * 4]);
-            self.ops.extend(u32::MAX.to_le_bytes());
-            // jne +5 (skip the link jump)
-            self.ops.extend([0x0F, 0x85, 0x05, 0x00, 0x00, 0x00]);
-            // jmp rel32 → target block (initially +0: fall into the unlinked exit)
-            let jmp = self.ops.offset().0;
-            self.ops.extend([0xE9, 0x00, 0x00, 0x00, 0x00]);
-            self.links.push(LinkSite { tag_imm: cmp + 4, jmp, target });
+            self.links.push(LinkSite { tag_imm: cmp + 4, jmp: cmp + 14, target });
+            #[rustfmt::skip]
+            self.ops.extend(&[
+                // cmp dword [r11 + page*4], imm32 (expected tag, patched when linking)
+                0x41, 0x81, 0x7B, page * 4, 0xFF, 0xFF, 0xFF, 0xFF,
+                // jne +5 (skip the link jump)
+                0x0F, 0x85, 0x05, 0x00, 0x00, 0x00,
+                // jmp rel32 → target block (initially +0: fall into the unlinked exit)
+                0xE9, 0x00, 0x00, 0x00, 0x00,
+            ]);
         }
-        asm!(self.ops
-            ; mov DWORD [BYTE r14 + off::EXIT_PC], i32::from(target)
-            ; mov DWORD [BYTE r14 + off::EXIT_INSNS], insns as i32
-            ; mov DWORD [BYTE r14 + off::EXIT_ID], id as i32
-        );
-        self.jump_to_exit(ExitReason::Link);
+        let fields = [(off::EXIT_PC, target.into()), (off::EXIT_INSNS, insns), (off::EXIT_ID, id)];
+        self.leave(ExitReason::Link, fields);
     }
 
     /// Indirect exit; the target PC is in ecx.
@@ -925,11 +931,8 @@ impl Emitter<'_> {
                 ; miss:
             );
         }
-        asm!(self.ops
-            ; mov DWORD [BYTE r14 + off::EXIT_PC], ecx
-            ; mov DWORD [BYTE r14 + off::EXIT_INSNS], insns as i32
-        );
-        self.jump_to_exit(ExitReason::Lookup);
+        asm!(self.ops ; mov DWORD [BYTE r14 + off::EXIT_PC], ecx);
+        self.leave(ExitReason::Lookup, [(off::EXIT_INSNS, insns)]);
     }
 
     fn epilogue(&mut self, ir: &BlockIr) {
@@ -1047,6 +1050,40 @@ mod tests {
     use iced_x86::{Decoder, DecoderOptions};
     use ok_jit_x64::split_jumps;
     use okfc_core::arena::{Access as PageAccess, Arena, ArenaLayout, Region};
+
+    /// [`Emitter::leave`] encodes what the assembler would, and jumps to the exit routine from
+    /// either side of it.
+    #[test]
+    fn leaving_is_encoded_as_the_assembler_does() {
+        fn check<const N: usize>(base: usize, reason: ExitReason, fields: [(i8, u32); N]) {
+            let exit = 0x4000_0000;
+            let env =
+                Env { attrs: 0x1000, tags: 0x2000, fast_table: 0x3000, exit, io: exit, status: exit, chaining: true };
+            let mut out = Emitted::default();
+            let Emitted { sites, links, ops, cold, .. } = &mut out;
+            asm!(ops ; nop);
+            let mut e =
+                Emitter { ops, base, env: &env, cold, sites, links, first_link_id: 0, cycles: 0, bus: BusVal::Eax };
+            e.leave(reason, fields);
+            let mut expected = Asm::new();
+            asm!(expected ; nop);
+            for (offset, value) in fields {
+                asm!(expected ; mov DWORD [BYTE r14 + offset], value as i32);
+            }
+            asm!(expected ; mov eax, reason as i32);
+            let mut expected = expected.finalize();
+            expected.push(0xE9);
+            let rel = exit as i64 - (base + expected.len() + 4) as i64;
+            expected.extend((rel as i32).to_le_bytes());
+            assert_eq!(out.ops.finalize(), expected, "{reason:?} at {base:#x}: {fields:X?}");
+        }
+        for base in [0x3FF0_0000, 0x4010_0000] {
+            check(base, ExitReason::Lookup, [(off::EXIT_INSNS, 48)]);
+            check(base, ExitReason::Interpret, [(off::EXIT_PC, 0xFFFF), (off::EXIT_INSNS, 0)]);
+            let fields = [(off::EXIT_PC, 0x8001), (off::EXIT_INSNS, 1), (off::EXIT_ID, 0x8765_4321)];
+            check(base, ExitReason::Link, fields);
+        }
+    }
 
     /// Blocks with every kind of jump the emitter makes, compiled at every alignment: no jump
     /// or call but the jumps to the exit routine may cross or end at a 32-byte boundary.
