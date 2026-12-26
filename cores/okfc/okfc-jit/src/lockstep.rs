@@ -33,6 +33,10 @@ pub fn run_frame_compared(reference: &mut Nes, nes: &mut Nes, jit: &mut Jit) -> 
             trace.push(reference.trace_line());
         }
         done = now;
+        // What the PPU and time drive on a board runs lazily, and the trace has brought only one of the
+        // PPUs up to now.
+        reference.bus.catch_up();
+        nes.bus.catch_up();
         let ram_diff = (0..0x800u16).find(|&a| reference.bus.peek(a) != nes.bus.peek(a));
         let (board_ref, board_jit) = (reference.bus.mapper.snapshot(), nes.bus.mapper.snapshot());
         if reference.cpu != nes.cpu

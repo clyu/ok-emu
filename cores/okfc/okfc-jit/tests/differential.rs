@@ -4728,6 +4728,32 @@ fn lockstep_by_steps(cart: &Cartridge, frames: u64, what: &str) -> okfc_jit::Jit
     lockstep(cart, frames, |_| 0, what)
 }
 
+/// The comparison after every step finds no difference on boards that the PPU drives as it renders:
+/// the MMC3's and the TC0690's A12 and the MMC5's scanlines. The PPU runs lazily, and only the
+/// interpreter's is brought up to each instruction for its trace.
+#[test]
+fn steps_compare_boards_that_the_ppu_drives() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let code = [
+        0x78,                             // E000 SEI
+        0x2C, 0x02, 0x20, 0x10, 0xFB,     // E001 BIT $2002 BPL E001
+        0x2C, 0x02, 0x20, 0x10, 0xFB,     // E006 BIT $2002 BPL E006
+        0xA9, 0x08, 0x8D, 0x00, 0x20,     // E00B LDA #$08 STA $2000 ; sprites at $1000
+        0xA9, 0x1E, 0x8D, 0x01, 0x20,     // E010 LDA #$1E STA $2001 ; rendering on
+        0xE6, 0x10, 0x4C, 0x15, 0xE0,     // E015 INC $10 JMP E015
+    ];
+    let mut prg = vec![0xEA; 0x20000];
+    prg[0x1E000..][..code.len()].copy_from_slice(&code);
+    prg[0x1FFFC..0x1FFFE].copy_from_slice(&[0x00, 0xE0]);
+    let boards = [("MMC3", mmc3_cart(&prg)), ("TC0690", tc0190_cart(&prg, 48)), ("MMC5", mmc5_cart(&prg))];
+    for (board, cart) in boards {
+        lockstep_by_steps(&cart, 6, board);
+    }
+}
+
 /// Accesses of compiled code that raise an interrupt themselves: the MMC3's IRQ, clocked by the
 /// rise of A12 as $2007 moves the PPU's address from $0FFF to $1000, and NMIs, as $2000 enables
 /// them while the vblank flag is set. An access in an instruction's last cycle lets the next
