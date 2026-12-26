@@ -586,7 +586,7 @@ impl Vdp {
     fn take_words(&mut self, until: u64, left: u8) {
         let (timing, blank, start) = (self.timing(), self.blank(), self.line_start);
         while self.waiting > left && self.words_next() {
-            let entry = &mut self.fifo[usize::from(self.first)];
+            let entry = &self.fifo[usize::from(self.first)];
             let mut slot = timing.next_free(blank, self.slot);
             if start + timing.slot_time(slot) < entry.ready {
                 slot = timing.next_free(blank, timing.slot_from((entry.ready - start).min(LINE)));
@@ -596,9 +596,11 @@ impl Vdp {
             if entry.half || times[1] > until {
                 return;
             }
-            entry.half = true;
             let (address, data) = (entry.address, entry.data);
             self.write_vram_word(address, data, times);
+            // Not before: the compiler loads the word together with this byte, which waits for a store of
+            // it that has just been made.
+            self.fifo[usize::from(self.first)].half = true;
             self.first = (self.first + 1) & 3;
             self.waiting -= 1;
             (self.slot, self.now) = (second + 1, times[1]);
