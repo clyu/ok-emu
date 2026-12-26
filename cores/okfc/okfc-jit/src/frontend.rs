@@ -33,10 +33,11 @@
 //! once they settle, their iterations change nothing but the time, and the dispatcher skips
 //! those up to the next possible change of the value read (see [`poll_loop`]).
 //!
-//! Loops that wait for an interrupt, reading nothing but memory, are compiled, and pass the time of
-//! all the iterations before the next event at once (see [`BlockIr::waits`]).
+//! Loops that wait for an interrupt, reading nothing but memory and at most counting meanwhile, are
+//! compiled, and pass the time of all the iterations before the next event at once (see
+//! [`BlockIr::waits`]).
 //!
-//! Loops that do more while they wait, such as counting down a timeout in RAM, cannot be
+//! Loops that do more while they poll $2002, such as counting down a timeout in RAM, are not
 //! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
 //! after it see the same value and change nothing either, until the flags may change. Compiled
 //! code then takes that value from the context ([`MemClass::Status`]) instead of calling the bus
@@ -108,6 +109,24 @@ impl Insn {
     pub fn next_pc(&self) -> u16 {
         self.d.pc.wrapping_add(u16::from(self.d.size()))
     }
+    /// The address that a zero-page or absolute operand names (see [`unmirrored`]).
+    fn address(&self) -> Option<u16> {
+        match self.mode() {
+            AddrMode::Zp => Some(u16::from(self.d.op8())),
+            AddrMode::Abs => Some(unmirrored(self.d.op16())),
+            _ => None,
+        }
+    }
+    /// The address of the byte in internal RAM that an `INC` or `DEC` without an index counts in,
+    /// and what it adds to it.
+    pub fn counter(&self) -> Option<(u16, i8)> {
+        let step = match self.mnemonic() {
+            Mnemonic::INC => 1,
+            Mnemonic::DEC => -1,
+            _ => return None,
+        };
+        self.address().filter(|_| self.mem == MemClass::Ram).map(|at| (at, step))
+    }
 }
 
 /// How a block ends.
@@ -133,14 +152,16 @@ pub struct BlockIr {
     /// only entered when this many cycles fit before the next scheduled event.
     pub max_cycles: u32,
     /// The block is a loop that waits for an interrupt: having gone back to its start once, it
-    /// does so every time, and changes nothing but the time, until an interrupt handler changes
-    /// what it reads or does not return to it. Compiled code passes the time of all the iterations
-    /// that end before the next event at once.
+    /// does so every time, and changes nothing but the time and the bytes that it counts in
+    /// ([`Insn::counter`]), until an interrupt handler changes what it reads or does not return to
+    /// it. Compiled code passes the time of all the iterations that end before the next event at
+    /// once, and has the counters pass them too.
     ///
     /// Games end their frame's work with a JMP to itself or, more often, with a loop such as `LDA
     /// $1D` `BEQ`, until the NMI handler has set a flag. Over 3000 frames from power-on, 47 of 79
     /// games passed 3 to 93% of their time in such loops. Running every iteration took those games
-    /// 5% more cycles, and up to 10%.
+    /// 5% more cycles, and up to 10%. Another 9 games passed 63 to 94% of it in loops that count
+    /// meanwhile, such as `INC $08` `JMP`, whose every iteration took them 6% more, and up to 10%.
     pub waits: bool,
     /// The code lives in writable memory and must be revalidated on entry.
     pub self_check: bool,
@@ -351,10 +372,11 @@ pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<B
 
 /// Is a block at `pc` a loop that waits for an interrupt ([`BlockIr::waits`])?
 ///
-/// It has to read nothing but memory, and to write nothing but registers and flags. If it uses no
-/// register that it writes before it has written it, each iteration does what the one before it
-/// did: the flags are only for the branch at its end. All take [`BlockIr::max_cycles`], as
-/// instructions that take longer at some addresses are left out.
+/// It has to read nothing but memory, and to write nothing but registers, flags and counters. If it
+/// uses no register that it writes before it has written it, and does nothing with its counters but
+/// count, each iteration does what the one before it did: the flags are only for the branch at its
+/// end. All take [`BlockIr::max_cycles`], as instructions that take longer at some addresses are
+/// left out.
 fn waits(insns: &[Insn], pc: u16, end: BlockEnd) -> bool {
     use Mnemonic::*;
     if !matches!(end, BlockEnd::Static(target) | BlockEnd::Branch { taken: target, .. } if target == pc) {
@@ -379,7 +401,7 @@ fn waits(insns: &[Insn], pc: u16, end: BlockEnd) -> bool {
             CPX => (X, 0),
             CPY => (Y, 0),
             JMP => (0, 0),
-            m if m.is_branch() => (0, 0),
+            m if m.is_branch() || insn.counter().is_some() => (0, 0),
             _ => return false,
         };
         let index = match insn.mode() {
@@ -390,7 +412,22 @@ fn waits(insns: &[Insn], pc: u16, end: BlockEnd) -> bool {
         kept |= (uses | index) & !written;
         written |= writes;
     }
-    kept & written == 0
+    kept & written == 0 && !uses_counters(insns)
+}
+
+/// Does a loop use what it counts ([`Insn::counter`]), which every iteration changes? It does if it
+/// may read a counter, or if its branch takes N or Z from one.
+fn uses_counters(insns: &[Insn]) -> bool {
+    use Mnemonic::*;
+    let may_read = |insn: &Insn, counter| {
+        insn.d.info.access == Access::Read
+            && insn.mode() != AddrMode::Imm
+            && insn.address().is_none_or(|address| address == counter)
+    };
+    let mut counters = insns.iter().filter_map(Insn::counter);
+    counters.any(|(counter, _)| insns.iter().any(|insn| may_read(insn, counter)))
+        || matches!(insns, [.., last, branch]
+            if last.counter().is_some() && matches!(branch.mnemonic(), BPL | BMI | BNE | BEQ))
 }
 
 /// A loop that does nothing but poll $2002 or a board register (see [`poll_loop`]).
@@ -477,11 +514,14 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
     None
 }
 
+/// The address of the same byte in the first of the RAM's mirrors, for any other the address itself.
+fn unmirrored(address: u16) -> u16 {
+    if address < 0x2000 { address & 0x07FF } else { address }
+}
+
 /// May this instruction write into the code range `[start, end)` (one guest page)?
 fn stores_into(insn: &Insn, start: u16, end: u16) -> bool {
-    // RAM mirrors: compare within the 2 KiB RAM.
-    let norm = |a: u16| if a < 0x2000 { a & 0x07FF } else { a };
-    let (first, last) = (norm(start), norm(end.wrapping_sub(1)));
+    let (first, last) = (unmirrored(start), unmirrored(end.wrapping_sub(1)));
     if matches!(insn.mnemonic(), Mnemonic::PHA | Mnemonic::PHP) {
         // Pushes write somewhere in the stack page.
         return start < 0x2000 && first <= 0x01FF && last >= 0x0100;
@@ -489,14 +529,11 @@ fn stores_into(insn: &Insn, start: u16, end: u16) -> bool {
     if !matches!(insn.d.info.access, Access::Write | Access::Rmw) {
         return false;
     }
-    let target = match insn.mode() {
-        AddrMode::Zp => u16::from(insn.d.op8()),
-        AddrMode::Abs => insn.d.op16(),
+    match insn.address() {
+        Some(target) => (first..=last).contains(&target),
         // Indexed/indirect stores may alias too; be conservative.
-        AddrMode::Acc => return false,
-        _ => return true,
-    };
-    (first..=last).contains(&norm(target))
+        None => insn.mode() != AddrMode::Acc,
+    }
 }
 
 #[cfg(test)]
@@ -625,7 +662,6 @@ mod tests {
             (&[0xC5, 0x16, 0x65, 0x17, 0xF0, 0xFA], false),            // CMP $16; ADC $17; BEQ
             (&[0xA5, 0x16, 0xE4, 0x17, 0xC4, 0x18, 0xF0, 0xF8], true), // LDA $16; CPX $17; CPY $18; BEQ
             (&[0xCA, 0xD0, 0xFD], false),                              // DEX; BNE
-            (&[0xE6, 0x08, 0x4C, 0x00, 0x81], false),                  // INC $08; JMP
             (&[0x20, 0x00, 0x81], false),                              // JSR to itself
             (&[0xBD, 0x80, 0x02, 0xD0, 0xFB], false),                  // LDA $0280,X; BNE: 7 or 8 cycles
             (&[0xB1, 0x10, 0xD0, 0xFC], false),                        // LDA ($10),Y; BNE: 8 or 9 cycles
@@ -642,6 +678,35 @@ mod tests {
         // In RAM too, but for JMP, whose target is read as it runs.
         assert!(build_block(&arena_with(0x0200, &[0xA5, 0x1D, 0xF0, 0xFC]), 0x0200).unwrap().waits);
         assert!(!build_block(&arena_with(0x0200, &[0x4C, 0x00, 0x02]), 0x0200).unwrap().waits);
+    }
+
+    #[test]
+    fn recognises_loops_that_count_while_they_wait() {
+        let cases: &[(&[u8], bool)] = &[
+            (&[0xE6, 0x08, 0x4C, 0x00, 0x81], true),                          // INC $08; JMP
+            (&[0xE6, 0x08, 0xCE, 0x08, 0x08, 0x4C, 0x00, 0x81], true),        // INC $08; DEC $0808; JMP
+            (&[0xE6, 0x3C, 0xC5, 0x3A, 0xF0, 0xFA], true),                    // INC $3C; CMP $3A; BEQ
+            (&[0xE6, 0xFB, 0x2C, 0x45, 0x03, 0x50, 0xF9], true),              // INC $FB; BIT $0345; BVC
+            (&[0xC5, 0x3A, 0xE6, 0x3C, 0x90, 0xFA], true),                    // CMP $3A; INC $3C; BCC
+            (&[0xE6, 0x08, 0xAD, 0x08, 0x60, 0xF0, 0xF9], true),              // INC $08; LDA $6008; BEQ
+            (&[0xA9, 0x08, 0xE6, 0x08, 0x4C, 0x00, 0x81], true),              // LDA #$08; INC $08; JMP
+            (&[0xE6, 0x1C, 0xD0, 0xFC], false),                               // INC $1C; BNE
+            (&[0xE6, 0x1C, 0xF0, 0xFC], false),                               // INC $1C; BEQ
+            (&[0xC6, 0x1C, 0x10, 0xFC], false),                               // DEC $1C; BPL
+            (&[0xC6, 0x1C, 0x30, 0xFC], false),                               // DEC $1C; BMI
+            (&[0xE6, 0x08, 0xA5, 0x08, 0xF0, 0xFA], false),                   // INC $08; LDA $08; BEQ
+            (&[0xA5, 0x08, 0xEE, 0x08, 0x08, 0x4C, 0x00, 0x81], false),       // LDA $08; INC $0808; JMP
+            (&[0xE6, 0x07, 0xE6, 0x08, 0xAD, 0x08, 0x10, 0xF0, 0xF7], false), // INC $07; INC $08; LDA $1008; BEQ
+            (&[0xE6, 0x08, 0xB5, 0x10, 0xF0, 0xFA], false),                   // INC $08; LDA $10,X; BEQ
+            (&[0xE6, 0x08, 0xA1, 0x10, 0xF0, 0xFA], false),                   // INC $08; LDA ($10,X); BEQ
+            (&[0xF6, 0x08, 0x4C, 0x00, 0x81], false),                         // INC $08,X; JMP
+            (&[0xEE, 0x08, 0x60, 0x4C, 0x00, 0x81], false),                   // INC $6008; JMP
+            (&[0x06, 0x08, 0x4C, 0x00, 0x81], false),                         // ASL $08; JMP
+        ];
+        for (code, want) in cases {
+            let block = build_block(&arena_with(0x8100, code), 0x8100).unwrap();
+            assert_eq!(block.waits, *want, "{code:02X?}");
+        }
     }
 
     #[test]

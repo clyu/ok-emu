@@ -902,9 +902,9 @@ impl Emitter<'_> {
     }
 
     /// Exit of a loop that waits for an interrupt ([`BlockIr::waits`]) at the end of an iteration,
-    /// back at its start `pc`: pass the time of all the further ones that end before the next
-    /// event, and leave the one that the event comes in to the interpreter.
-    fn exit_waiting(&mut self, pc: u16, insns: u32, cycles: u32) {
+    /// back at its start: pass the time of all the further ones that end before the next event,
+    /// count what they count, and leave the one that the event comes in to the interpreter.
+    fn exit_waiting(&mut self, ir: &BlockIr, cycles: u32) {
         self.add_cycles(cycles);
         // The event comes at the end of cycle `deadline - 1`, and this iteration ended no later, as
         // the block was entered with that much time. If the time left takes more than 32 bits, the
@@ -917,11 +917,24 @@ impl Emitter<'_> {
             ; xor edx, edx
             ; div ecx
             ; mov DWORD [BYTE r14 + off::EXIT_ID], eax
+        );
+        // N and Z may be those of a counter, and stay: the interpreter goes on with the loop's first
+        // instruction, and each but the jump sets them.
+        for (counter, step) in ir.insns.iter().filter_map(Insn::counter) {
+            let at = i32::from(counter) * 2;
+            if step > 0 {
+                asm!(self.ops ; add BYTE [r15 + at], al);
+            } else {
+                asm!(self.ops ; sub BYTE [r15 + at], al);
+            }
+        }
+        asm!(self.ops
             ; imul eax, ecx
             ; mov DWORD [BYTE r14 + off::SKIPPED], eax
             ; add r13, rax
         );
-        self.leave(ExitReason::Waited, [(off::EXIT_PC, pc.into()), (off::EXIT_INSNS, insns)]);
+        let fields = [(off::EXIT_PC, ir.key.pc.into()), (off::EXIT_INSNS, ir.insns.len() as u32)];
+        self.leave(ExitReason::Waited, fields);
     }
 
     /// Indirect exit; the target PC is in ecx.
@@ -965,7 +978,7 @@ impl Emitter<'_> {
             BlockEnd::Static(target) => {
                 self.store_bus(self.bus);
                 if ir.waits {
-                    self.exit_waiting(target, n, cycles);
+                    self.exit_waiting(ir, cycles);
                 } else {
                     self.exit_static(target, n, cycles);
                 }
@@ -1007,7 +1020,7 @@ impl Emitter<'_> {
                 self.store_bus(taken_bus);
                 let cycles = cycles + u32::from(taken_cycles);
                 if ir.waits {
-                    self.exit_waiting(taken, n, cycles);
+                    self.exit_waiting(ir, cycles);
                 } else {
                     self.exit_static(taken, n, cycles);
                 }

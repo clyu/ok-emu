@@ -54,9 +54,9 @@ okfc_core::counters! {
         pub interpreted,
         /// Instructions completed by generated code (exact only without chaining).
         pub compiled_insns,
-        /// Instructions of loops skipped because they would change nothing but the time: those that
-        /// poll $2002 (see [`frontend::poll_loop`]) or wait for an interrupt (see
-        /// [`frontend::BlockIr::waits`]).
+        /// Instructions of loops skipped because they would change nothing but the time and counters
+        /// in RAM: those that poll $2002 (see [`frontend::poll_loop`]) or wait for an interrupt
+        /// (see [`frontend::BlockIr::waits`]).
         pub skipped_insns,
         /// CPU cycles that passed in generated code and in skipped loops, if the build
         /// keeps counters ([`okfc_core::counters::ENABLED`]); the other cycles the JIT ran

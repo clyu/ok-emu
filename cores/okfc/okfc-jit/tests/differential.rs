@@ -5014,11 +5014,11 @@ fn polling_loops_that_count_run_compiled() {
     }
 }
 
-/// Random loops that wait for an interrupt, whose iterations compiled code skips, and some that do
-/// more: up to five instructions and a branch or JMP back, in ROM or in RAM, with every other
-/// branch across a page. NMIs, and in some programs the APU's frame IRQs and the DMC's DMAs, come
-/// in between. The NMI handler changes what the loops read, and has every other NMI return to the
-/// next loop.
+/// Random loops that wait for an interrupt, some counting meanwhile, whose iterations compiled code
+/// skips, and some that do more: up to five instructions and a branch or JMP back, in ROM or in
+/// RAM, with every other branch across a page. NMIs, and in some programs the APU's frame IRQs and
+/// the DMC's DMAs, come in between. The NMI handler changes what the loops read and count, and has
+/// every other NMI return to the next loop.
 #[test]
 fn loops_that_wait_are_skipped_exactly() {
     if !Jit::supported() {
@@ -5060,20 +5060,23 @@ fn loops_that_wait_are_skipped_exactly() {
                     &[0xA1, zp],           // LDA (zp,X)
                     &[0xAD, zp, 0x08],     // LDA of a mirror
                     &[0xAD, zp & 7, 0x60], // LDA of PRG-RAM
+                    &[0xE6, zp],           // INC
+                    &[0xC6, zp],           // DEC
+                    &[0xEE, zp, 0x08],     // INC of a mirror
                     // Those below never settle, write memory, take longer at some addresses, or read registers.
-                    &[0xE8],             // INX
-                    &[0x65, zp],         // ADC
-                    &[0x0A],             // ASL A
-                    &[0x38],             // SEC
-                    &[0xE6, zp],         // INC
-                    &[0x85, zp],         // STA
-                    &[0xBD, 0xF0, 0x02], // LDA $02F0,X
-                    &[0xB1, zp],         // LDA (zp),Y
-                    &[0xAD, 0x02, 0x20], // LDA $2002
-                    &[0xAD, 0x15, 0x40], // LDA $4015
+                    &[0xE8],               // INX
+                    &[0x65, zp],           // ADC
+                    &[0x0A],               // ASL A
+                    &[0x38],               // SEC
+                    &[0xEE, zp & 7, 0x60], // INC of PRG-RAM
+                    &[0x85, zp],           // STA
+                    &[0xBD, 0xF0, 0x02],   // LDA $02F0,X
+                    &[0xB1, zp],           // LDA (zp),Y
+                    &[0xAD, 0x02, 0x20],   // LDA $2002
+                    &[0xAD, 0x15, 0x40],   // LDA $4015
                 ];
-                // Three in four loops only have those that read memory.
-                let insn = insns[next(if i % 4 == 0 { insns.len() } else { 18 })];
+                // Three in four loops only have those that read memory or count.
+                let insn = insns[next(if i % 4 == 0 { insns.len() } else { 21 })];
                 body.extend(insn);
             }
             let address = if in_ram { 0x0600 } else { start };
