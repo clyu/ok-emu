@@ -49,11 +49,19 @@ pub const MAX_BLOCK_INSNS: usize = 48;
 /// Physical location of code: backing region and offset, plus the guest PC it was compiled
 /// for (mirrored code at different PCs gets different blocks because branch targets and
 /// pushed return addresses depend on the PC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockKey {
     pub pc: u16,
     pub region: Region,
     pub offset: u32,
+}
+
+impl std::hash::Hash for BlockKey {
+    /// As one word, which the code cache's hasher mixes in one step: written field by field,
+    /// it would take three.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(u64::from(self.pc) | (self.region as u64) << 16 | u64::from(self.offset) << 32);
+    }
 }
 
 /// How an instruction reaches its data operand.

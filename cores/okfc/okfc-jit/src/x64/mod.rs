@@ -3,6 +3,7 @@
 mod emit;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use okfc_core::Nes;
 use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
@@ -20,6 +21,35 @@ type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 /// How much of the code cache [`X64Jit::prepare`] has ready: more than all but one of 79
 /// games had compiled 3000 frames after power-on, and all but two after 10800.
 const READY: usize = 2 << 20;
+
+/// A map keyed by [`BlockKey`].
+type KeyMap<V> = HashMap<BlockKey, V, BuildHasherDefault<KeyHasher>>;
+
+/// The hasher of [`KeyMap`]. The dispatcher looks a block up when it compiles it, and when another
+/// bank had its place in the fast table: the standard maps' SipHash, which withstands keys chosen
+/// to collide, took 6% of a frame that compiles 239 blocks. Keys come from the game's code, and
+/// need only be spread. The product with an odd constant has each bit of the key in the bits above
+/// it, and its two halves together have it in all: the map takes a key's bucket from the lowest
+/// bits, and the banks of a game differ in the highest ones of the key.
+#[derive(Debug, Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b.into());
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        let product = u128::from(self.0 ^ v) * 0x9E37_79B9_7F4A_7C15;
+        self.0 = product as u64 ^ (product >> 64) as u64;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 /// Entry of the PC → block table. Generated code reads `host` and `tag` to follow indirect
 /// jumps without leaving; the dispatcher reads it to find blocks without hashing a key.
@@ -85,7 +115,7 @@ pub struct X64Jit {
     status: usize,
     globals_end: usize,
     /// `Some(index)` for compiled blocks, `None` for addresses that must be interpreted.
-    blocks: HashMap<BlockKey, Option<usize>>,
+    blocks: KeyMap<Option<usize>>,
     meta: Vec<BlockMeta>,
     links: Vec<LinkSlot>,
     fast_table: Box<[FastEntry]>,
@@ -214,7 +244,7 @@ impl X64Jit {
             faults,
             _registration: registration,
             enter,
-            blocks: HashMap::new(),
+            blocks: KeyMap::default(),
             meta: Vec::new(),
             links: Vec::new(),
             fast_table: vec![FastEntry::EMPTY; 0x10000].into_boxed_slice(),
@@ -585,6 +615,52 @@ impl X64Jit {
         let fast = &mut self.fast_table[usize::from(self.meta[index].key.pc)];
         if fast.host == entry as u64 {
             *fast = FastEntry::EMPTY;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::hash::BuildHasher;
+
+    use super::*;
+
+    /// The keys of a game's blocks spread over a map as random numbers do: over its buckets, which
+    /// the low bits of the hash choose, and over the 7 bits at its top by which the map tells the
+    /// keys of a bucket apart.
+    #[test]
+    fn keys_of_blocks_spread_over_a_map() {
+        let key = |pc: usize, region, offset: usize| BlockKey { pc: pc as u16, region, offset: offset as u32 };
+        let sets: [(&str, Vec<BlockKey>); 5] = [
+            ("a bank", (0..0x2000).step_by(3).map(|i| key(0x8000 + i, Region::PrgRom, 0x2000 + i)).collect()),
+            ("a place in each bank", (0..512).map(|b| key(0x8000, Region::PrgRom, b * 0x2000)).collect()),
+            ("two places in each bank", {
+                (0..512).map(|i| key(0x8000 + i % 2 * 0x100, Region::PrgRom, i / 2 * 0x2000 + i % 2 * 0x100)).collect()
+            }),
+            ("a bank at each address", {
+                (0..512).map(|i| key(0x8000 + i / 128 * 0x2000 + i % 128 * 8, Region::PrgRom, i % 128 * 8)).collect()
+            }),
+            ("RAM", (0..0x800).map(|i| key(i, Region::Ram, i)).collect()),
+        ];
+        let hasher = BuildHasherDefault::<KeyHasher>::default();
+        for (what, keys) in sets {
+            let distinct = |parts: u64, part: &dyn Fn(u64) -> u64| {
+                let found = keys.iter().map(|k| part(hasher.hash_one(k))).collect::<HashSet<_>>().len();
+                // Of n random numbers below m, m * (1 - e^(-n/m)) differ.
+                let expected = parts as f64 * -(-(keys.len() as f64) / parts as f64).exp_m1();
+                (found, expected)
+            };
+            let buckets = (keys.len() as u64 * 8 / 7).next_power_of_two();
+            for (part, (found, expected)) in
+                [("buckets", distinct(buckets, &|h| h % buckets)), ("top bits", distinct(128, &|h| h >> 57))]
+            {
+                assert!(
+                    found as f64 > 0.8 * expected,
+                    "{what}: {found} {part} of {} keys, not {expected:.0}",
+                    keys.len()
+                );
+            }
         }
     }
 }
