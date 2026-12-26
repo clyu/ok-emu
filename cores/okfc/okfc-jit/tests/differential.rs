@@ -5014,11 +5014,92 @@ fn polling_loops_that_count_run_compiled() {
     }
 }
 
-/// Random loops that wait for an interrupt, some counting meanwhile, whose iterations compiled code
-/// skips, and some that do more: up to five instructions and a branch or JMP back, in ROM or in
-/// RAM, with every other branch across a page. NMIs, and in some programs the APU's frame IRQs and
-/// the DMC's DMAs, come in between. The NMI handler changes what the loops read and count, and has
-/// every other NMI return to the next loop.
+/// Loops that add up a number while they wait for an interrupt, with any number of iterations before
+/// the next event, and most often one at which the way that compiled code skips them changes: it
+/// leaves the CPU and RAM as the interpreter does after running each of them.
+#[test]
+fn sums_of_loops_that_wait_are_exact() {
+    if !Jit::supported() {
+        return;
+    }
+    // The sum is at $10, what is added to it at $11, and another counter at $12. The instructions
+    // and cycles of an iteration are with the JMP back.
+    let loops: &[(&[u8], u64, u64)] = &[
+        (&[0xA5, 0x11, 0x65, 0x10, 0x85, 0x10], 4, 12), // LDA $11 ADC $10 STA $10
+        (&[0xE6, 0x12, 0xA5, 0x10, 0x65, 0x11, 0x85, 0x10], 5, 17), // INC $12 LDA $10 ADC $11 STA $10
+        (&[0xA5, 0x11, 0x18, 0x65, 0x10, 0x85, 0x10], 5, 14), // LDA $11 CLC ADC $10 STA $10
+        (&[0x18, 0xA5, 0x10, 0x65, 0x11, 0x85, 0x10], 5, 14), // CLC LDA $10 ADC $11 STA $10
+        (&[0xE6, 0x10, 0x18, 0xA5, 0x10, 0x65, 0x11, 0x85, 0x10], 6, 19), // INC $10 CLC LDA $10 ADC $11 STA $10
+        (&[0x18, 0xCE, 0x10, 0x08, 0xA5, 0x11, 0x65, 0x10, 0x85, 0x10], 6, 20), // CLC DEC $0810 LDA $11 ADC $10 STA $10
+    ];
+    let mut prg = vec![0xEA; 0x8000];
+    // SEI, LDA #$40 STA $4017: no frame IRQs. JMP $8006.
+    prg[..9].copy_from_slice(&[0x78, 0xA9, 0x40, 0x8D, 0x17, 0x40, 0x4C, 0x06, 0x80]);
+    for (at, (code, ..)) in (0x100..).step_by(0x100).zip(loops) {
+        prg[at..][..code.len()].copy_from_slice(code);
+        prg[at + code.len()..][..3].copy_from_slice(&[0x4C, 0x00, 0x80 + (at >> 8) as u8]);
+    }
+    prg[0x7FFC..][..2].copy_from_slice(&[0x00, 0x80]);
+    let cart = cart_from_prg(&prg);
+    let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    for _ in 0..2 {
+        reference.run_frame();
+        nes.run_frame();
+    }
+    let mut random = 1u32;
+    let mut next = |n: usize| {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (random >> 16) as usize % n
+    };
+    for case in 0..6000 {
+        let i = next(loops.len());
+        let (code, insns, period) = loops[i];
+        // The iterations to skip, once one has run, and the cycles left over after them.
+        let skipped = match next(4) {
+            0 => next(4),
+            1 => 254 + next(4),
+            2 => 509 + next(4),
+            _ => next(700),
+        } as u64;
+        let time = 1 + (skipped + 1) * period + next(period as usize) as u64;
+        // The sum 0 or $FF and the term $80 or $7F make V another in the first addition than 255 later.
+        let mut byte = || [0x00, 0x7F, 0x80, 0xFF, next(256) as u8][next(5)];
+        let (ram, a) = ([byte(), byte(), byte()], byte());
+        let flags = [0x00, 0x01, 0x40, 0x41][next(4)]; // C and V
+        for console in [&mut reference, &mut nes] {
+            while console.bus.next_event_cycle() < console.cycles() + time {
+                console.cpu.pc = 0x8006;
+                console.bus.resume_at(console.bus.next_event_cycle() - 1, 0);
+                console.step();
+            }
+            (console.cpu.pc, console.cpu.a, console.cpu.p) =
+                (0x8100 + 0x100 * i as u16, a, console.cpu.p & !0x41 | flags);
+            for (at, value) in (0x10..).zip(ram) {
+                console.bus.arena.poke(at, value);
+            }
+            console.bus.resume_at(console.bus.next_event_cycle() - time, 0);
+        }
+        let before = jit.stats().skipped_insns;
+        jit.step(&mut nes);
+        let what = format!("case {case}: {code:02X?}, RAM {ram:02X?}, C and V {flags:02X}, {skipped} skipped");
+        assert_eq!(jit.stats().skipped_insns - before, skipped * insns, "{what}");
+        while reference.cycles() < nes.cycles() {
+            reference.step();
+        }
+        let state = |console: &Nes| {
+            let ram: Vec<u8> = (0x10..0x13).map(|at| console.bus.peek(at)).collect();
+            (console.cycles(), console.cpu, console.bus.open_bus, ram)
+        };
+        assert_eq!(state(&nes), state(&reference), "{what}");
+    }
+}
+
+/// Random loops that wait for an interrupt, some counting or adding up a number meanwhile, whose
+/// iterations compiled code skips, and some that do more: up to five instructions and a branch or
+/// JMP back, in ROM or in RAM, with every other branch across a page. NMIs, and in some programs the
+/// APU's frame IRQs and the DMC's DMAs, come in between. The NMI handler changes what the loops read
+/// and count, and has every other NMI return to the next loop.
 #[test]
 fn loops_that_wait_are_skipped_exactly() {
     if !Jit::supported() {
@@ -5039,7 +5120,20 @@ fn loops_that_wait_are_skipped_exactly() {
         for (i, &start) in starts.iter().enumerate() {
             let in_ram = next(4) == 0;
             let mut body = Vec::new();
-            for _ in 0..next(6) {
+            let adds_up = next(6) == 0;
+            if adds_up {
+                let [sum, term, other] = [0; 3].map(|_| 0x10 + next(8) as u8);
+                if next(2) == 0 {
+                    body.extend([[0xE6, 0xC6][next(2)], [sum, other][next(2)]]); // INC or DEC
+                }
+                if next(2) == 0 {
+                    body.push(0x18); // CLC
+                }
+                body.extend([[0xA5, sum, 0x65, term], [0xA5, term, 0x65, sum]][next(2)]); // LDA ADC
+                body.extend([0x85, sum]); // STA
+            }
+            let others = if adds_up { 0 } else { next(6) };
+            for _ in 0..others {
                 let (zp, imm) = (0x10 + next(8) as u8, next(256) as u8);
                 let insns: &[&[u8]] = &[
                     &[0xA5, zp],           // LDA
@@ -5080,7 +5174,7 @@ fn loops_that_wait_are_skipped_exactly() {
                 body.extend(insn);
             }
             let address = if in_ram { 0x0600 } else { start };
-            if next(4) == 0 {
+            if adds_up || next(4) == 0 {
                 body.push(0x4C); // JMP
                 body.extend(address.to_le_bytes());
             } else {

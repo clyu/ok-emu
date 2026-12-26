@@ -32,7 +32,7 @@ use okfc_core::arena::{ATTR_READ, ATTR_WRITE, GUEST_PAGE_SHIFT, GUEST_PAGES};
 use okfc_core::cpu::opcodes::{Access, AddrMode, Mnemonic};
 
 use crate::ctx::{ExitReason, off};
-use crate::frontend::{BlockEnd, BlockIr, Insn, MemClass, STATUS_READ_CYCLE};
+use crate::frontend::{BlockEnd, BlockIr, Insn, MemClass, STATUS_READ_CYCLE, Sum, sum};
 
 macro_rules! asm {
     ($ops:expr ; $($t:tt)*) => {
@@ -903,7 +903,8 @@ impl Emitter<'_> {
 
     /// Exit of a loop that waits for an interrupt ([`BlockIr::waits`]) at the end of an iteration,
     /// back at its start: pass the time of all the further ones that end before the next event,
-    /// count what they count, and leave the one that the event comes in to the interpreter.
+    /// count what they count, add up what they add up, and leave the one that the event comes in to
+    /// the interpreter.
     fn exit_waiting(&mut self, ir: &BlockIr, cycles: u32) {
         self.add_cycles(cycles);
         // The event comes at the end of cycle `deadline - 1`, and this iteration ended no later, as
@@ -917,9 +918,12 @@ impl Emitter<'_> {
             ; xor edx, edx
             ; div ecx
             ; mov DWORD [BYTE r14 + off::EXIT_ID], eax
+            ; imul ecx, eax
+            ; mov DWORD [BYTE r14 + off::SKIPPED], ecx
+            ; add r13, rcx
         );
         // N and Z may be those of a counter, and stay: the interpreter goes on with the loop's first
-        // instruction, and each but the jump sets them.
+        // instruction, and each but the jump sets them, or a CLC in loops with a sum, which has them.
         for (counter, step) in ir.insns.iter().filter_map(Insn::counter) {
             let at = i32::from(counter) * 2;
             if step > 0 {
@@ -928,13 +932,55 @@ impl Emitter<'_> {
                 asm!(self.ops ; sub BYTE [r15 + at], al);
             }
         }
-        asm!(self.ops
-            ; imul eax, ecx
-            ; mov DWORD [BYTE r14 + off::SKIPPED], eax
-            ; add r13, rax
-        );
+        if let Some(sum) = sum(&ir.insns) {
+            self.skip_sum(sum);
+        }
         let fields = [(off::EXIT_PC, ir.key.pc.into()), (off::EXIT_INSNS, ir.insns.len() as u32)];
         self.leave(ExitReason::Waited, fields);
+    }
+
+    /// Add up what a loop does ([`Sum`]) in eax further iterations, after one that ran, and leave A
+    /// and the flags as the last of them does. The counters have passed them already.
+    fn skip_sum(&mut self, Sum { at, term, chained }: Sum) {
+        let (at, term) = (i32::from(at) * 2, i32::from(term) * 2);
+        if chained {
+            // Taking each addition's carry into the next one is arithmetic modulo 255: from the second
+            // further iteration on, A, C and V are what they were 255 iterations before. So do no
+            // more than two and the remainder of the others; edx counts one less. The remainder
+            // has the sign of eax: -2 for no iteration, and -1 for one.
+            let again = self.ops.new_dynamic_label();
+            asm!(self.ops ; sub eax, 2 ; cdq ; mov ecx, 255 ; idiv ecx);
+            self.align_jump(8);
+            asm!(self.ops
+                ; inc edx
+                ; jl >none
+                ; movzx eax, BYTE [r15 + term]
+                ; bt r8d, 0
+                ; =>again
+                ; adc r12b, al
+                ; seto r9b
+            );
+            self.align_jump(8);
+            asm!(self.ops
+                ; dec edx
+                ; jge =>again
+                ; setc r8b
+                ; none:
+            );
+        } else {
+            // The last addition is of the term to what the sum is without it.
+            asm!(self.ops
+                ; movzx ecx, BYTE [r15 + term]
+                ; imul eax, ecx
+                ; add al, BYTE [r15 + at]
+                ; movzx r12d, al
+                ; sub al, cl
+                ; add al, cl
+                ; setc r8b
+                ; seto r9b
+            );
+        }
+        asm!(self.ops ; mov BYTE [r15 + at], r12b ; mov edi, r12d);
     }
 
     /// Indirect exit; the target PC is in ecx.

@@ -33,9 +33,9 @@
 //! once they settle, their iterations change nothing but the time, and the dispatcher skips
 //! those up to the next possible change of the value read (see [`poll_loop`]).
 //!
-//! Loops that wait for an interrupt, reading nothing but memory and at most counting meanwhile, are
-//! compiled, and pass the time of all the iterations before the next event at once (see
-//! [`BlockIr::waits`]).
+//! Loops that wait for an interrupt, reading nothing but memory and at most counting or adding up
+//! a number meanwhile, are compiled, and pass the time of all the iterations before the next event
+//! at once (see [`BlockIr::waits`]).
 //!
 //! Loops that do more while they poll $2002, such as counting down a timeout in RAM, are not
 //! skipped, but their reads of $2002 settle too: once a read has changed nothing, the reads
@@ -129,6 +129,17 @@ impl Insn {
     }
 }
 
+/// What a loop adds up in internal RAM while it waits (see [`sum`]), leaving the result in A too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sum {
+    /// The address of the sum.
+    pub at: u16,
+    /// The address of what every iteration adds to it, another one.
+    pub term: u16,
+    /// Every iteration adds the carry of the one before it as well.
+    pub chained: bool,
+}
+
 /// How a block ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockEnd {
@@ -152,16 +163,18 @@ pub struct BlockIr {
     /// only entered when this many cycles fit before the next scheduled event.
     pub max_cycles: u32,
     /// The block is a loop that waits for an interrupt: having gone back to its start once, it
-    /// does so every time, and changes nothing but the time and the bytes that it counts in
-    /// ([`Insn::counter`]), until an interrupt handler changes what it reads or does not return to
-    /// it. Compiled code passes the time of all the iterations that end before the next event at
-    /// once, and has the counters pass them too.
+    /// does so every time, and changes nothing but the time, the bytes that it counts in
+    /// ([`Insn::counter`]) and what it adds up ([`sum`]), until an interrupt handler changes what it
+    /// reads or does not return to it. Compiled code passes the time of all the iterations that end
+    /// before the next event at once, and has the counters and the sum pass them too.
     ///
     /// Games end their frame's work with a JMP to itself or, more often, with a loop such as `LDA
     /// $1D` `BEQ`, until the NMI handler has set a flag. Over 3000 frames from power-on, 47 of 79
     /// games passed 3 to 93% of their time in such loops. Running every iteration took those games
     /// 5% more cycles, and up to 10%. Another 9 games passed 63 to 94% of it in loops that count
-    /// meanwhile, such as `INC $08` `JMP`, whose every iteration took them 6% more, and up to 10%.
+    /// meanwhile, such as `INC $08` `JMP`, whose every iteration took them 6% more, and up to 10%,
+    /// and 7 passed 22 to 80% of it in loops that add up a number, which took them 2.5% more, and up to
+    /// 4.5%.
     pub waits: bool,
     /// The code lives in writable memory and must be revalidated on entry.
     pub self_check: bool,
@@ -375,12 +388,15 @@ pub fn build_block_in(arena: &Arena, pc: u16, buffers: &mut Buffers) -> Option<B
 /// It has to read nothing but memory, and to write nothing but registers, flags and counters. If it
 /// uses no register that it writes before it has written it, and does nothing with its counters but
 /// count, each iteration does what the one before it did: the flags are only for the branch at its
-/// end. All take [`BlockIr::max_cycles`], as instructions that take longer at some addresses are
-/// left out.
+/// end. The other loops that wait add up a number ([`sum`]). Every iteration takes
+/// [`BlockIr::max_cycles`], as instructions that take longer at some addresses are left out.
 fn waits(insns: &[Insn], pc: u16, end: BlockEnd) -> bool {
     use Mnemonic::*;
     if !matches!(end, BlockEnd::Static(target) | BlockEnd::Branch { taken: target, .. } if target == pc) {
         return false;
+    }
+    if sum(insns).is_some() {
+        return true;
     }
     const A: u8 = 1;
     const X: u8 = 2;
@@ -413,6 +429,34 @@ fn waits(insns: &[Insn], pc: u16, end: BlockEnd) -> bool {
         written |= writes;
     }
     kept & written == 0 && !uses_counters(insns)
+}
+
+/// What a loop of these instructions adds up, if it does nothing else but count ([`Insn::counter`]),
+/// which it may also do in the sum if the additions do not take each other's carry.
+///
+/// Games of Konami wait this way: Contra with `LDA $1A` `ADC $34` `STA $34` `JMP`, and Akumajou
+/// Densetsu with `INC $20` `CLC` `LDA $20` `ADC $1B` `STA $20` `JMP`.
+pub fn sum(insns: &[Insn]) -> Option<Sum> {
+    use Mnemonic::*;
+    let (before, [add, store, jump]) = insns.split_last_chunk()?;
+    if (add.mnemonic(), store.mnemonic(), jump.mnemonic()) != (ADC, STA, JMP) {
+        return None;
+    }
+    let (mut load, mut chained) = (None, true);
+    for insn in before {
+        match insn.mnemonic() {
+            CLC => chained = false,
+            LDA if load.is_none() => load = Some(insn),
+            INC | DEC if load.is_none() && insn.counter().is_some() => {}
+            _ => return None,
+        }
+    }
+    let in_ram = |insn: &Insn| insn.address().filter(|_| insn.mem == MemClass::Ram);
+    let (loaded, added, at) = (in_ram(load?)?, in_ram(add)?, in_ram(store)?);
+    let term = if at == loaded { added } else { loaded };
+    let counts = |address| before.iter().filter_map(Insn::counter).any(|(counter, _)| counter == address);
+    let sums = (at == loaded) != (at == added) && !counts(term) && !(chained && counts(at));
+    sums.then_some(Sum { at, term, chained })
 }
 
 /// Does a loop use what it counts ([`Insn::counter`]), which every iteration changes? It does if it
@@ -707,6 +751,63 @@ mod tests {
             let block = build_block(&arena_with(0x8100, code), 0x8100).unwrap();
             assert_eq!(block.waits, *want, "{code:02X?}");
         }
+    }
+
+    #[test]
+    fn recognises_loops_that_add_up_while_they_wait() {
+        let sums = |at, term, chained| Some(Sum { at, term, chained });
+        // None for loops that do not wait.
+        let cases: &[(&[u8], Option<Sum>)] = &[
+            // LDA $1A; ADC $34; STA $34 (Contra)
+            (&[0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], sums(0x34, 0x1A, true)),
+            // LDA $34; ADC $1A; STA $34
+            (&[0xA5, 0x34, 0x65, 0x1A, 0x85, 0x34], sums(0x34, 0x1A, true)),
+            // LDA $1A; CLC; ADC $2D; STA $2D (Salamander)
+            (&[0xA5, 0x1A, 0x18, 0x65, 0x2D, 0x85, 0x2D], sums(0x2D, 0x1A, false)),
+            // INC $20; CLC; LDA $20; ADC $1B; STA $20 (Akumajou Densetsu)
+            (&[0xE6, 0x20, 0x18, 0xA5, 0x20, 0x65, 0x1B, 0x85, 0x20], sums(0x20, 0x1B, false)),
+            // DEC $08; LDA $1A; ADC $34; STA $34
+            (&[0xC6, 0x08, 0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], sums(0x34, 0x1A, true)),
+            // LDA $081A; ADC $34; STA $1034: mirrors
+            (&[0xAD, 0x1A, 0x08, 0x65, 0x34, 0x8D, 0x34, 0x10], sums(0x34, 0x1A, true)),
+            // The sum of what it counts: INC $1A; CLC; LDA $1A; ADC $34; STA $34, and with a mirror
+            (&[0xE6, 0x1A, 0x18, 0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], None),
+            (&[0xEE, 0x1A, 0x08, 0x18, 0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], None),
+            // The count wraps without a carry: INC $34; LDA $34; ADC $1A; STA $34
+            (&[0xE6, 0x34, 0xA5, 0x34, 0x65, 0x1A, 0x85, 0x34], None),
+            // Doubled: LDA $34; ADC $34; STA $34
+            (&[0xA5, 0x34, 0x65, 0x34, 0x85, 0x34], None),
+            // Not added up: LDA $1A; ADC $34; STA $35
+            (&[0xA5, 0x1A, 0x65, 0x34, 0x85, 0x35], None),
+            // Counted between: LDA $34; INC $34; CLC; ADC $1A; STA $34, and after: ...; STA $34; INC $08
+            (&[0xA5, 0x34, 0xE6, 0x34, 0x18, 0x65, 0x1A, 0x85, 0x34], None),
+            (&[0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34, 0xE6, 0x08], None),
+            // INC $08,X; LDA $1A; ADC $34; STA $34, and with INC $6008
+            (&[0xF6, 0x08, 0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], None),
+            (&[0xEE, 0x08, 0x60, 0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], None),
+            // SEC; LDA $1A; ADC $34; STA $34
+            (&[0x38, 0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34], None),
+            // No LDA, or two: ADC $34; STA $34 and LDA $1A; LDA $1B; ADC $34; STA $34
+            (&[0x65, 0x34, 0x85, 0x34], None),
+            (&[0xA5, 0x1A, 0xA5, 0x1B, 0x65, 0x34, 0x85, 0x34], None),
+            // LDA $1A; SBC $34; STA $34 and LDA $1A; ADC $34; STX $34
+            (&[0xA5, 0x1A, 0xE5, 0x34, 0x85, 0x34], None),
+            (&[0xA5, 0x1A, 0x65, 0x34, 0x86, 0x34], None),
+            // LDA #$34; ADC $34; STA $34 and LDA $1A,X; ADC $34; STA $34
+            (&[0xA9, 0x34, 0x65, 0x34, 0x85, 0x34], None),
+            (&[0xB5, 0x1A, 0x65, 0x34, 0x85, 0x34], None),
+            // Out of internal RAM: LDA $601A; ADC $34; STA $34 and LDA $1A; ADC $6034; STA $6034
+            (&[0xAD, 0x1A, 0x60, 0x65, 0x34, 0x85, 0x34], None),
+            (&[0xA5, 0x1A, 0x6D, 0x34, 0x60, 0x8D, 0x34, 0x60], None),
+        ];
+        let block = |code: &[u8]| build_block(&arena_with(0x8100, code), 0x8100).unwrap();
+        for (code, want) in cases {
+            let b = block(&[code, &[0x4C, 0x00, 0x81][..]].concat());
+            assert_eq!((sum(&b.insns), b.waits), (*want, want.is_some()), "{code:02X?}");
+        }
+        // Not back to the start: LDA $1A; ADC $34; STA $34; JMP $8102. With a branch: ...; BNE $8100.
+        assert!(!block(&[0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34, 0x4C, 0x02, 0x81]).waits);
+        assert!(!block(&[0xA5, 0x1A, 0x65, 0x34, 0x85, 0x34, 0xD0, 0xF8]).waits);
     }
 
     #[test]
