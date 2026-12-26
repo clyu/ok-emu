@@ -2508,8 +2508,13 @@ impl Ppu {
             self.increment_coarse_x();
             self.increment_y();
         } else {
-            self.v = (self.v + if self.ctrl & CTRL_INC32 != 0 { 32 } else { 1 }) & 0x7FFF;
+            self.v = self.v_incremented();
         }
+    }
+
+    /// `v` after an access to $2007 outside the rendering period.
+    fn v_incremented(&self) -> u16 {
+        (self.v + if self.ctrl & CTRL_INC32 != 0 { 32 } else { 1 }) & 0x7FFF
     }
 
     /// CPU read of $2000–$2007 (the PPU must already be caught up).
@@ -2588,7 +2593,38 @@ impl Ppu {
         }
     }
 
-    /// CPU write of $2000–$2007 (the PPU must already be caught up).
+    /// Can the CPU write `value` to `reg` before the PPU is caught up to the write, as the dots up
+    /// to it do the same after it, and it does the same before them? The caller sees to it that the
+    /// write comes before the line of the PPU's next event ([`Ppu::next_event_time`]).
+    ///
+    /// In vblank, and with rendering off, the PPU neither fetches nor uses the registers, but for
+    /// $2000 and $2001, and the addresses that an access moves. With rendering off, the visible
+    /// lines show the backdrop, or the palette entry that `v` points to. And a board that
+    /// watches A12 learns the dot of a change.
+    ///
+    /// Of the writes to $2007 of 79 games, 99.5% can. Catching the PPU up to each took a third of
+    /// the time of the frames in which High Speed clears VRAM, with rendering off, and with the
+    /// writes of OAM DMA it took the 79 games 3% of theirs.
+    ///
+    /// Never on the dot-by-dot path, which serves as the reference for this too.
+    #[inline]
+    pub fn write_can_go_first(&self, reg: u16, value: u8, mapper: &Mapper) -> bool {
+        // Where the write leaves `v`, if it may move it.
+        let moved = match reg & 7 {
+            0 | 1 => return false,
+            6 if self.w => Some(self.t & 0x7F00 | u16::from(value)),
+            7 => Some(self.v_incremented()),
+            _ => None,
+        };
+        let shown = |v: u16| v & 0x3F00 == 0x3F00;
+        let unseen = (self.vblank_line..self.prerender_line).contains(&self.scanline)
+            || !self.rendering_enabled() && moved.is_none_or(|v| !shown(self.v) && !shown(v));
+        let a12_stays = |v: u16| mapper.a12_stays(v & 0x1000 != 0);
+        self.fast_path && unseen && moved.is_none_or(|v| a12_stays(self.v) && a12_stays(v))
+    }
+
+    /// CPU write of $2000–$2007 (the PPU must already be caught up, unless
+    /// [`Ppu::write_can_go_first`]).
     pub fn write_register(&mut self, reg: u16, value: u8, mapper: &mut Mapper) {
         self.drive_latch(0xFF, value);
         self.forget_status_forecast();

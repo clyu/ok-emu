@@ -546,8 +546,10 @@ impl SysBus {
             let v = self.read_access(base | i);
             self.open_bus = v;
             self.end_cycle();
-            let t = self.access_time(true);
-            self.ppu.run_until(t, &mut self.mapper);
+            if !self.write_can_go_first(4, v) {
+                let t = self.access_time(true);
+                self.ppu.run_until(t, &mut self.mapper);
+            }
             self.ppu.write_register(4, v, &mut self.mapper);
             self.end_cycle();
         }
@@ -672,10 +674,24 @@ impl SysBus {
         self.patches.iter().find(|p| p.addr == addr && p.compare.is_none_or(|c| c == v)).map_or(v, |p| p.value)
     }
 
+    /// Can a write of `value` to the PPU register at `addr` in this cycle go before the PPU is
+    /// caught up to it ([`Ppu::write_can_go_first`])?
+    ///
+    /// The PPU's events come at the end of dot 1 of a line. With a whole cycle between this one and
+    /// the one at whose end the event is serviced, the write comes before that line.
+    #[inline]
+    fn write_can_go_first(&self, addr: u16, value: u8) -> bool {
+        self.clock.cpu_cycles + 2 < self.next_event_cycle && self.ppu.write_can_go_first(addr, value, &self.mapper)
+    }
+
     /// Slow-path write: MMIO, mapper registers, write-protected pages.
     #[cold]
     pub fn write_slow(&mut self, addr: u16, value: u8) {
         match addr {
+            0x2000..=0x3FFF if self.write_can_go_first(addr, value) => {
+                crate::count!(self.counters.ppu_writes += 1);
+                self.ppu.write_register(addr, value, &mut self.mapper);
+            }
             0x2000..=0x3FFF => {
                 crate::count!(self.counters.ppu_writes += 1);
                 let t = self.access_time(true);
@@ -1146,12 +1162,15 @@ mod tests {
         }
     }
 
-    /// A console with a board of 32 KiB of PRG-ROM and 8 KiB of CHR-ROM, from a NES 2.0 image.
-    fn console(mapper: u8, submapper: u8) -> Nes {
+    /// A console with a board of 32 KiB of PRG-ROM and 8 KiB of CHR-ROM, whose tiles differ, from
+    /// a NES 2.0 image.
+    /// `region` is the header's.
+    fn console(mapper: u8, submapper: u8, region: u8) -> Nes {
         let mut image = b"NES\x1A\x02\x01".to_vec();
-        image.extend([mapper << 4, mapper & 0xF0 | 0x08, submapper << 4]);
+        image.extend([mapper << 4, mapper & 0xF0 | 0x08, submapper << 4, 0, 0, 0, region]);
         image.resize(16, 0);
-        image.resize(16 + 0x8000 + 0x2000, 0xEA);
+        image.resize(16 + 0x8000, 0xEA);
+        image.extend((0..0x2000u32).map(|i| (i.wrapping_mul(0x9E37_79B1) >> 24) as u8));
         Nes::new(&Cartridge::from_bytes(&image).unwrap()).unwrap()
     }
 
@@ -1173,7 +1192,7 @@ mod tests {
         ];
         for (name, mapper, submapper, irq) in boards {
             let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-            let (mut nes, mut lockstep) = (console(mapper, submapper), console(mapper, submapper));
+            let (mut nes, mut lockstep) = (console(mapper, submapper, 0), console(mapper, submapper, 0));
             lockstep.bus.set_ppu_lockstep(true);
             for nes in [&mut nes, &mut lockstep] {
                 // The APU's frame IRQ, off here, would hide the board's.
@@ -1215,6 +1234,92 @@ mod tests {
                 (a.frame_done, b.frame_done) = (false, false);
             }
             assert_eq!(irqs > 100, !irq.is_empty(), "{name}: {irqs} IRQs");
+        }
+    }
+
+    /// Writes to the PPU's registers and OAM DMA wherever in a frame, most of which go before the
+    /// PPU has caught up to them, leave the picture, the board and the interrupt lines as a PPU
+    /// does that is stepped dot by dot to each of them.
+    #[test]
+    fn writes_before_the_ppu_has_caught_up_change_nothing() {
+        const NTSC: u8 = 0;
+        const PAL: u8 = 1;
+        const DENDY: u8 = 3;
+        // The mapper and submapper of each board, and its IRQ's registers that arm it.
+        let consoles: [(&str, u8, u8, u8, &[u16]); 7] = [
+            ("NROM", 0, 0, NTSC, &[]),
+            ("NROM, PAL", 0, 0, PAL, &[]),
+            ("NROM, Dendy", 0, 0, DENDY, &[]),
+            ("MMC3", 4, 0, NTSC, &[0xC000, 0xC001, 0xE000, 0xE001]),
+            ("MC-ACC, PAL", 4, 3, PAL, &[0xC000, 0xC001, 0xE000, 0xE001]),
+            ("TC0690", 48, 0, NTSC, &[0xC000, 0xC001, 0xC002, 0xC003]),
+            ("MMC5", 5, 0, NTSC, &[0x5203, 0x5204]),
+        ];
+        for (name, mapper, submapper, region, irq) in consoles {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            let (mut nes, mut dots) = (console(mapper, submapper, region), console(mapper, submapper, region));
+            dots.bus.ppu.fast_path = false;
+            for bus in [&mut nes.bus, &mut dots.bus] {
+                let mut rng = Rng(1);
+                (0..0x800).for_each(|addr| assert!(bus.arena.poke(addr, rng.next() as u8)));
+                (0x2000..0x3F20).for_each(|addr| bus.ppu.poke_vram(&mut bus.mapper, addr, rng.next() as u8));
+            }
+            let (mut first, mut frames) = (0, 0);
+            // Writes to make next, the last one first.
+            let mut script: Vec<(u16, u8)> = Vec::new();
+            for step in 0..40_000 {
+                let (a, b) = (&mut nes.bus, &mut dots.bus);
+                let rendering = a.ppu.mask & 0x18 != 0;
+                if script.is_empty() && rendering && !a.ppu.w && rng.next().is_multiple_of(8) {
+                    // The board last saw A12 as a fetch left it, not as `v` has it, which $2007 then
+                    // moves on to where A12 is as the board saw it.
+                    script.extend([(0x2007, 0), (0x2001, 0), (0x2006, 0xFF), (0x2006, rng.pick(&[0x0F, 0x1F]))]);
+                }
+                let (addr, value) = match rng.next() % 100 {
+                    _ if !script.is_empty() => script.pop().unwrap(),
+                    // Rendering goes on for a while and off for longer.
+                    0..2 => (0x2001, rng.pick(&[0x00, 0x00, 0x01, 0xE0])),
+                    2 if !rendering => (0x2001, rng.pick(&[0x08, 0x18, 0x1E])),
+                    3..6 => (0x2000, rng.pick(&[0x00, 0x04, 0x08, 0x10, 0x20, 0x94])),
+                    6..12 if !irq.is_empty() => (rng.pick(irq), rng.next() as u8 % 4),
+                    12 => (0x4014, rng.next() as u8 % 8),
+                    // Addresses where the palette and the pattern tables begin and end.
+                    13..40 if a.ppu.w => (0x2006, rng.pick(&[0x00, 0xE0, 0xFE, 0xFF])),
+                    13..40 => (0x2006, rng.pick(&[0x00, 0x0F, 0x1F, 0x2F, 0x3E, 0x3F])),
+                    _ => (0x2000 + rng.pick(&[2, 3, 4, 5, 7, 7, 7, 7]), rng.next() as u8),
+                };
+                first += u32::from((0x2002..0x4000).contains(&addr) && a.write_can_go_first(addr, value));
+                CpuBus::write(a, addr, value);
+                CpuBus::write(b, addr, value);
+                // Mostly a few cycles, and now and then up to an event or some time before it.
+                let cycles = match rng.next() % 32 {
+                    0 => (a.next_event_cycle - a.clock.cpu_cycles).saturating_sub(rng.next() % 8),
+                    1 => {
+                        // For a DMA that runs into it.
+                        script.push((0x4014, rng.next() as u8 % 8));
+                        (a.next_event_cycle - a.clock.cpu_cycles).saturating_sub(rng.next() % 600)
+                    }
+                    _ => rng.pick(&[0, 1, 2, 5, 13, 40, 113]),
+                };
+                for cycle in 0..=cycles {
+                    let at = |bus: &SysBus| (bus.nmi_line(), bus.irq_line(), bus.frame_done);
+                    assert_eq!(at(a), at(b), "{name}, step {step}: {cycle} cycles after ${addr:04X} = ${value:02X}");
+                    if cycle < cycles {
+                        a.end_cycle();
+                        b.end_cycle();
+                    }
+                }
+                let frame = std::mem::take(&mut a.frame_done);
+                b.frame_done = false;
+                frames += u32::from(frame);
+                if frame || addr == 0x4014 {
+                    a.sync_ppu();
+                    b.sync_ppu();
+                    assert!(nes.frame_buffer() == dots.frame_buffer(), "{name}, step {step}: the pictures differ");
+                    assert!(nes.save_state() == dots.save_state(), "{name}, step {step}: the states differ");
+                }
+            }
+            assert!(first > 15_000 && frames > 50, "{name}: {first} writes went first in {frames} frames");
         }
     }
 }

@@ -332,6 +332,12 @@ impl Tc0190 {
         self.irq.pending
     }
 
+    /// The level of A12 that the PPU last reported.
+    #[inline]
+    pub fn a12_high(&self) -> bool {
+        self.irq.a12_high
+    }
+
     /// PPU address line A12 is now `high` (PPU dot `dot` since power-on).
     #[inline]
     pub fn ppu_a12(&mut self, high: bool, dot: u64) {

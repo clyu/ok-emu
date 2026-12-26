@@ -951,6 +951,17 @@ impl Mapper {
         }
     }
 
+    /// Would the board take no notice of A12 being `high`, as it does not watch it, or as that is
+    /// what it saw last?
+    #[inline]
+    pub fn a12_stays(&self, high: bool) -> bool {
+        match self {
+            Mapper::Mmc3(m) => m.state().a12_high == high,
+            Mapper::Tc0190(m) if m.is_tc0690() => m.a12_high() == high,
+            _ => !self.watches_a12(),
+        }
+    }
+
     /// A fully rendered scanline that starts at PPU dot `start` drives A12 as `line` says:
     /// the same as reporting each of its changes to [`Mapper::ppu_a12`].
     #[inline]
