@@ -16,6 +16,9 @@ at. This is about finding the cause.
   tail` exits with `tail`'s status, so that `cp` after it, by `&&` too, gives the old build the new
   name. `set -o pipefail; cargo build --release 2>&1 | tail -1 && cp target/release/ok-emu
   target/profile-game/<name>` copies only what was built.
+- cargo builds a crate again only when a source is newer than its last build. `rsync -a`, `cp -a`
+  and `mv` put a file back with its old time, and the build of what it replaced stays. `cp`, `git
+  checkout` and writing the contents give it the present time.
 - What `ok-emu bench` reports per frame (compiled and interpreted cycles, skipped polling loops, how
   the video chip caught up, fastmem remaps) is documented in each core's `counters.rs` and in the
   `JitStats` of its JIT. Most of it is only kept by dev builds and by those with `--features
@@ -70,5 +73,5 @@ on, and code doing something alike shows what the core already relies on.
 ## The change
 
 It emulates exactly as before: `ok-emu run --headless --hash` alike with both builds and with
-`--engine interp`. Find what it rests on and which code changes that, and take a safeguard out once
-to see that a test fails without it.
+`--engine interp`. Find what it rests on and which code changes that, and take each safeguard out
+once to see that a test fails without it: `scripts/mutate.py` does that in a copy of the tree.
