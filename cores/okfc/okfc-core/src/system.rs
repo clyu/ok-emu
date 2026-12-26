@@ -1118,3 +1118,96 @@ impl Nes {
         nestest_line(&self.cpu, peek, ppu, bus.clock.cpu_cycles)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// xorshift64* generator, so that the cases are the same in every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 16
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.next() as usize % from.len()]
+        }
+    }
+
+    /// A console with a board of 32 KiB of PRG-ROM and 8 KiB of CHR-ROM, from a NES 2.0 image.
+    fn console(mapper: u8, submapper: u8) -> Nes {
+        let mut image = b"NES\x1A\x02\x01".to_vec();
+        image.extend([mapper << 4, mapper & 0xF0 | 0x08, submapper << 4]);
+        image.resize(16, 0);
+        image.resize(16 + 0x8000 + 0x2000, 0xEA);
+        Nes::new(&Cartridge::from_bytes(&image).unwrap()).unwrap()
+    }
+
+    /// Whatever the CPU writes to the registers of the PPU, and to those of the IRQ of boards that
+    /// count A12 rises or falls, or lines, and wherever in a line: the interrupt lines change, and
+    /// frames end, in the cycles in which they do with the PPU caught up at every dot.
+    #[test]
+    fn ppu_events_come_in_time_after_any_writes() {
+        /// The registers of a board's IRQ, with what to write there, or 0 for anything small.
+        type Irq = &'static [(u16, u8)];
+        const MMC3: Irq = &[(0xC000, 0), (0xC001, 0), (0xE000, 0), (0xE001, 0)];
+        // The mapper and submapper of each board.
+        let boards: [(&str, u8, u8, Irq); 5] = [
+            ("NROM", 0, 0, &[]),
+            ("MMC3", 4, 0, MMC3),
+            ("MC-ACC", 4, 3, MMC3),
+            ("TC0690", 48, 0, &[(0xC000, 0xF8), (0xC001, 0), (0xC002, 0), (0xC002, 0), (0xC003, 0)]),
+            ("MMC5", 5, 0, &[(0x5203, 0), (0x5204, 0x80), (0x5204, 0x80), (0x5204, 0)]),
+        ];
+        for (name, mapper, submapper, irq) in boards {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            let (mut nes, mut lockstep) = (console(mapper, submapper), console(mapper, submapper));
+            lockstep.bus.set_ppu_lockstep(true);
+            for nes in [&mut nes, &mut lockstep] {
+                // The APU's frame IRQ, off here, would hide the board's.
+                CpuBus::write(&mut nes.bus, 0x4017, 0x40);
+            }
+            let (mut irqs, mut line) = (0, false);
+            for step in 0..20_000 {
+                let (a, b) = (&mut nes.bus, &mut lockstep.bus);
+                // The game may acknowledge an IRQ, the MMC5's by a read.
+                let acknowledge = line && rng.pick(&[true, false]);
+                if acknowledge {
+                    assert_eq!(CpuBus::read(a, 0x5204), CpuBus::read(b, 0x5204), "{name}, step {step}: $5204");
+                }
+                let (addr, value) = match if acknowledge { 6 } else { rng.next() % 100 } {
+                    // Rendering is mostly on, and changes at any dot, as do the pattern tables.
+                    0..3 => (0x2001, rng.pick(&[0x00, 0x08, 0x10, 0x18, 0x1E, 0x1E, 0x1E])),
+                    3..6 => (0x2000, rng.pick(&[0x00, 0x08, 0x10, 0x20, 0x28, 0x88, 0xA0])),
+                    6..18 if !irq.is_empty() => {
+                        let (addr, value) = rng.pick(irq);
+                        (addr, if value == 0 { rng.next() as u8 % 8 } else { value })
+                    }
+                    _ => (0x2000 + rng.pick(&[2, 3, 4, 5, 6, 6, 7, 7, 7, 10, 13, 14, 15]), rng.next() as u8),
+                };
+                CpuBus::write(a, addr, value);
+                CpuBus::write(b, addr, value);
+                // Mostly a few cycles, and now and then enough for events long after a write.
+                let cycles = match rng.next() % 32 {
+                    0 => 2000,
+                    _ => rng.pick(&[1, 2, 4, 13, 14, 41, 113, 114]),
+                };
+                for cycle in 0..cycles {
+                    let at = |bus: &SysBus| (bus.nmi_line(), bus.irq_line(), bus.frame_done);
+                    assert_eq!(at(a), at(b), "{name}, step {step}: {cycle} cycles after ${addr:04X} = ${value:02X}");
+                    irqs += u32::from(a.irq_line() && !line);
+                    line = a.irq_line();
+                    a.end_cycle();
+                    b.end_cycle();
+                }
+                (a.frame_done, b.frame_done) = (false, false);
+            }
+            assert_eq!(irqs > 100, !irq.is_empty(), "{name}: {irqs} IRQs");
+        }
+    }
+}

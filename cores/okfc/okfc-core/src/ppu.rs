@@ -1391,6 +1391,10 @@ impl Ppu {
     /// count fewer rises than are left; those only need their total effect
     /// ([`A12Line::effect`]). With 8x16 sprites, the sprites of each line come from
     /// `sprite_lines`, which this brings up to date ([`Ppu::update_sprite_a12`]).
+    ///
+    /// The next fetch may move A12 although its source is that of the fetch before it: the write
+    /// after which the console asks may have switched pattern tables between the two, or turned
+    /// rendering on (see [`Ppu::drive_a12_span`]).
     pub fn a12_irq_time(&mut self, f: &A12Forecast, horizon: u64) -> Option<u64> {
         if !self.rendering_enabled() {
             // Without rendering only CPU accesses move A12, and they ask again.
@@ -1408,6 +1412,7 @@ impl Ppu {
         let skipped = u64::from(self.dot == DOTS - 1 && self.line_dots() == u64::from(DOTS) - 1);
         let mut line_start = self.master / div - u64::from(self.dot) + skipped;
         loop {
+            let short = line == self.prerender_line && self.skip_odd_dot && odd;
             if line < HEIGHT as u16 || line == self.prerender_line {
                 let sprites = if first <= 320 { self.sprite_fetch_a12(line) } else { 0 };
                 let mut line_done = false;
@@ -1425,8 +1430,14 @@ impl Ppu {
                         line_done = true;
                     }
                 }
-                let replay = if line_done { &[][..] } else { &BUS_CHANGES[..] };
-                for &(dot, fetch) in replay.iter().skip_while(|&&(d, _)| d < first) {
+                // The next fetch, and the changes of the source after it. A short line has no dot 339.
+                let end = if short { DOTS - 2 } else { DOTS };
+                let mut dots = if line_done { end..end } else { first..end };
+                let next = dots.find(|&dot| !matches!(BUS_FETCH[usize::from(dot)], BusFetch::Idle));
+                let changes =
+                    next.map_or(&[][..], |dot| &BUS_CHANGES[usize::from(CHANGES_BEFORE[usize::from(dot) + 1])..]);
+                let next = next.map(|dot| (dot, BUS_FETCH[usize::from(dot)]));
+                for (dot, fetch) in next.into_iter().chain(changes.iter().copied()) {
                     let Some(level) = fetch.a12(bg, sprites) else { continue };
                     if level == high {
                         continue;
@@ -1450,7 +1461,6 @@ impl Ppu {
                     }
                 }
             }
-            let short = line == self.prerender_line && self.skip_odd_dot && odd;
             line_start += if short { u64::from(DOTS) - 1 } else { u64::from(DOTS) };
             if line_start * div >= horizon {
                 return None;
@@ -2879,7 +2889,7 @@ mod tests {
     }
 
     /// The A12 forecast as it was before whole lines were skipped: every fetch of every line
-    /// through the filter.
+    /// through the filter, those that repeat the source of the one before them too.
     fn a12_irq_time_per_fetch(ppu: &Ppu, f: &A12Forecast, horizon: u64) -> Option<u64> {
         if !ppu.rendering_enabled() {
             return None;
@@ -2891,10 +2901,11 @@ mod tests {
         let skipped = u64::from(ppu.dot == DOTS - 1 && ppu.line_dots() == u64::from(DOTS) - 1);
         let mut line_start = ppu.master / div - u64::from(ppu.dot) + skipped;
         loop {
+            let short = line == ppu.prerender_line && ppu.skip_odd_dot && odd;
             if line < HEIGHT as u16 || line == ppu.prerender_line {
                 let sprites = if first <= 320 { sprite_fetch_a12_from_oam(ppu, line) } else { 0 };
-                for &(dot, fetch) in BUS_CHANGES.iter().skip_while(|&&(d, _)| d < first) {
-                    let Some(level) = fetch.a12(bg, sprites) else { continue };
+                for dot in (first..DOTS).filter(|&dot| !(short && dot == DOTS - 2)) {
+                    let Some(level) = BUS_FETCH[usize::from(dot)].a12(bg, sprites) else { continue };
                     if level == high {
                         continue;
                     }
@@ -2915,7 +2926,6 @@ mod tests {
                     }
                 }
             }
-            let short = line == ppu.prerender_line && ppu.skip_odd_dot && odd;
             line_start += if short { u64::from(DOTS) - 1 } else { u64::from(DOTS) };
             if line_start * div >= horizon {
                 return None;
@@ -2966,6 +2976,11 @@ mod tests {
             ppu.scanline = (rand() % u32::from(ppu.scanlines)) as u16;
             ppu.dot = (rand() % u32::from(DOTS)) as u16;
             ppu.odd_frame = rand() & 1 != 0;
+            if case % 8 == 0 {
+                // The end of the pre-render line, whose dot 339 is skipped in some frames.
+                ppu.scanline = ppu.prerender_line;
+                ppu.dot = [336, 337, 338, 340][(rand() % 4) as usize];
+            }
             ppu.master = ppu.ppu_divider * (1_000_000 + u64::from(rand() % 1_000_000));
             let now = ppu.master / ppu.ppu_divider;
             let f = A12Forecast {
@@ -2973,7 +2988,7 @@ mod tests {
                 fall: now - u64::from(rand() % 400),
                 min_low: [10, 3, 16][(rand() % 3) as usize],
                 falls: case % 5 == 4,
-                clocks: 1 + rand() % 300,
+                clocks: 1 + rand() % if case % 8 == 0 { 3 } else { 300 },
             };
             let horizon = ppu.master + ppu.ppu_divider * u64::from(rand() % 200_000);
             let want = a12_irq_time_per_fetch(&ppu, &f, horizon);
