@@ -63,14 +63,6 @@ pub struct BlockKey {
     pub offset: u32,
 }
 
-impl std::hash::Hash for BlockKey {
-    /// As one word, which the code cache's hasher mixes in one step: written field by field,
-    /// it would take three.
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(u64::from(self.pc) | (self.region as u64) << 16 | u64::from(self.offset) << 32);
-    }
-}
-
 /// How an instruction reaches its data operand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemClass {

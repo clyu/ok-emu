@@ -2,9 +2,6 @@
 
 mod emit;
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-
 use okfc_core::Nes;
 use okfc_core::arena::{GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::{CpuBus, FLAG_I};
@@ -22,37 +19,11 @@ type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 /// games had compiled 3000 frames after power-on, and all but two after 10800.
 const READY: usize = 2 << 20;
 
-/// A map keyed by [`BlockKey`].
-type KeyMap<V> = HashMap<BlockKey, V, BuildHasherDefault<KeyHasher>>;
-
-/// The hasher of [`KeyMap`]. The dispatcher looks a block up when it compiles it, and when another
-/// bank had its place in the fast table: the standard maps' SipHash, which withstands keys chosen
-/// to collide, took 6% of a frame that compiles 239 blocks. Keys come from the game's code, and
-/// need only be spread. The product with an odd constant has each bit of the key in the bits above
-/// it, and its two halves together have it in all: the map takes a key's bucket from the lowest
-/// bits, and the banks of a game differ in the highest ones of the key.
-#[derive(Debug, Default)]
-struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(b.into());
-        }
-    }
-
-    fn write_u64(&mut self, v: u64) {
-        let product = u128::from(self.0 ^ v) * 0x9E37_79B9_7F4A_7C15;
-        self.0 = product as u64 ^ (product >> 64) as u64;
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
+/// No index in [`X64Jit::places`].
+const NONE: u32 = u32::MAX;
 
 /// Entry of the PC → block table. Generated code reads `host` and `tag` to follow indirect
-/// jumps without leaving; the dispatcher reads it to find blocks without hashing a key.
+/// jumps without leaving; the dispatcher finds blocks through it.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 struct FastEntry {
@@ -60,19 +31,39 @@ struct FastEntry {
     host: u64,
     /// Mapping tag of the PC's page when the entry was made (`u32::MAX` matches no page).
     tag: u32,
-    /// Index of the block in `meta` when `host` is not 0. Otherwise the polling loop at the
-    /// PC, if any ([`PollLoop::insns`] in bits 0-7, `max_cycles` in bits 8-15, `addr` in bits
-    /// 16-31).
+    /// The first of the PC's places in [`X64Jit::places`], or [`NONE`]: the one that the entry
+    /// was made for, unless the tag matches no page.
     index: u32,
 }
 
 impl FastEntry {
-    const EMPTY: Self = Self { host: 0, tag: u32::MAX, index: 0 };
+    const EMPTY: Self = Self { host: 0, tag: u32::MAX, index: NONE };
+}
+
+/// Code that the dispatcher came to: a block, or code in PRG-ROM that is not to be compiled.
+///
+/// The places of a PC, one for each bank whose code ran there, are a list, which starts at the
+/// PC's [`FastEntry`] with the last one looked up. The dispatcher goes through it when it comes
+/// to code that is new to it, or when another bank had the entry. A hash table in its place took
+/// 7% of a frame of Major League that compiles 524 blocks, in which it also had to grow.
+#[derive(Debug)]
+struct Place {
+    key: BlockKey,
+    /// The next place of the same PC, or [`NONE`].
+    next: u32,
+    code: Code,
 }
 
 #[derive(Debug)]
-struct BlockMeta {
-    key: BlockKey,
+enum Code {
+    Block(Block),
+    /// The interpreter runs it: [`X64Jit::poll`] if it is a polling loop, whose reads the console
+    /// can forecast.
+    Interpret(Option<PollLoop>),
+}
+
+#[derive(Debug)]
+struct Block {
     /// Offset of the block's entry in the code cache.
     entry: usize,
     /// Size of the block's code (including its cold thunks).
@@ -114,9 +105,7 @@ pub struct X64Jit {
     io: usize,
     status: usize,
     globals_end: usize,
-    /// `Some(index)` for compiled blocks, `None` for addresses that must be interpreted.
-    blocks: KeyMap<Option<usize>>,
-    meta: Vec<BlockMeta>,
+    places: Vec<Place>,
     links: Vec<LinkSlot>,
     fast_table: Box<[FastEntry]>,
     binding: Option<Binding>,
@@ -244,8 +233,7 @@ impl X64Jit {
             faults,
             _registration: registration,
             enter,
-            blocks: KeyMap::default(),
-            meta: Vec::new(),
+            places: Vec::new(),
             links: Vec::new(),
             fast_table: vec![FastEntry::EMPTY; 0x10000].into_boxed_slice(),
             binding: None,
@@ -269,19 +257,19 @@ impl X64Jit {
     pub fn host_code(&self, nes: &Nes, pc: u16) -> Option<(u64, Vec<u8>)> {
         let (region, offset) = nes.bus.arena.resolve(pc)?;
         let key = BlockKey { pc, region, offset: offset as u32 };
-        let index = (*self.blocks.get(&key)?)?;
-        let m = &self.meta[index];
-        let addr = self.code.rx_base() + m.entry;
+        let Code::Block(block) = &self.places_of(pc).map(|i| &self.places[i]).find(|p| p.key == key)?.code else {
+            return None;
+        };
+        let addr = self.code.rx_base() + block.entry;
         // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the mapped,
         // readable RX view of the code cache.
-        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, m.len) }.to_vec();
+        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, block.len) }.to_vec();
         Some((addr as u64, bytes))
     }
 
     /// Discard all compiled code.
     pub fn flush(&mut self) {
-        self.blocks.clear();
-        self.meta.clear();
+        self.places.clear();
         self.links.clear();
         self.fast_table.fill(FastEntry::EMPTY);
         self.faults.truncate(self.globals_end as u32);
@@ -357,25 +345,16 @@ impl X64Jit {
         if nes.bus.arena.attr(pc) & okfc_core::arena::ATTR_READ == 0 {
             return self.interpret(nes);
         }
-        let Some(index) = self.block_at(nes, pc) else {
-            // `block_at` has just filled the entry if the PC is in PRG-ROM.
-            let fast = self.fast_table[usize::from(pc)];
-            if fast.host == 0 && fast.index != 0 && fast.tag == nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT)) {
-                let l = PollLoop {
-                    insns: fast.index as u8,
-                    max_cycles: (fast.index >> 8) as u8,
-                    addr: (fast.index >> 16) as u16,
-                };
-                return self.poll(nes, l);
-            }
-            return self.interpret(nes);
+        let block = match self.place_at(nes, pc).map(|index| &self.places[index].code) {
+            Some(Code::Block(block)) => block,
+            Some(&Code::Interpret(Some(l))) => return self.poll(nes, l),
+            _ => return self.interpret(nes),
         };
         let deadline = nes.bus.next_event_cycle();
-        let meta = &self.meta[index];
-        if nes.cycles().saturating_add(u64::from(meta.max_cycles)) >= deadline {
+        if nes.cycles().saturating_add(u64::from(block.max_cycles)) >= deadline {
             return self.interpret(nes);
         }
-        let entry = self.code.rx_base() + meta.entry;
+        let entry = self.code.rx_base() + block.entry;
 
         let ctx = &mut *self.ctx;
         ctx.a = u32::from(cpu.a);
@@ -501,45 +480,69 @@ impl X64Jit {
         }
     }
 
-    /// Find or compile the block for `pc` under the current memory mapping.
-    fn block_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
+    /// The place of the code at `pc` under the current memory mapping, whose block is compiled if
+    /// the code is new. `None` if the interpreter runs it and it lies in writable memory: that can
+    /// change, so nothing is remembered.
+    fn place_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
         // A block lies inside one guest page, so (pc, tag of its page) identifies the same
-        // code as the full key: the fast table answers most lookups without hashing.
+        // code as the full key: the fast table answers most lookups by itself.
         let tag = nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT));
         let fast = self.fast_table[usize::from(pc)];
         if fast.tag == tag {
-            return (fast.host != 0).then_some(fast.index as usize);
+            return Some(fast.index as usize);
         }
         let (region, offset) = nes.bus.arena.resolve(pc)?;
         let key = BlockKey { pc, region, offset: offset as u32 };
-        let found = match self.blocks.get(&key) {
-            Some(&cached) => cached,
+        let index = match self.known_place(key) {
+            Some(index) => index,
             None => {
                 // Polling loops are skipped rather than compiled (see `poll`).
-                let polls = region == Region::PrgRom && Self::poll_loop(nes, pc).is_some();
-                let compiled = if polls { None } else { self.compile(nes, pc) };
-                // Writable memory can change; don't remember "uncompilable" for it.
-                if compiled.is_some() || region == Region::PrgRom {
-                    self.blocks.insert(key, compiled);
-                }
-                compiled
+                let polls = if region == Region::PrgRom { Self::poll_loop(nes, pc) } else { None };
+                let compiled = if polls.is_some() { None } else { self.compile(nes, pc) };
+                let code = match compiled {
+                    Some(block) => Code::Block(block),
+                    None if region == Region::PrgRom => Code::Interpret(polls),
+                    None => return None,
+                };
+                // Read again: the compilation may have discarded all code.
+                let next = self.fast_table[usize::from(pc)].index;
+                self.places.push(Place { key, next, code });
+                self.places.len() - 1
             }
         };
         // Remember the answer for this mapping. Another bank at the same address takes the
-        // entry over while it is mapped; switching back refills it from the map above.
-        match found {
-            Some(index) => {
-                let host = (self.code.rx_base() + self.meta[index].entry) as u64;
-                self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
+        // entry over while it is mapped; switching back finds the place in the PC's list.
+        let host = match &self.places[index].code {
+            Code::Block(block) => (self.code.rx_base() + block.entry) as u64,
+            Code::Interpret(_) => 0,
+        };
+        self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
+        Some(index)
+    }
+
+    /// The indices of the places of `pc`, in the order of its list.
+    fn places_of(&self, pc: u16) -> impl Iterator<Item = usize> {
+        let place = |index: u32| (index != NONE).then_some(index as usize);
+        std::iter::successors(place(self.fast_table[usize::from(pc)].index), move |&i| place(self.places[i].next))
+    }
+
+    /// The place with this key, if there is one. It becomes the first of its PC's list, which the
+    /// caller has the PC's entry start with.
+    fn known_place(&mut self, key: BlockKey) -> Option<usize> {
+        let first = self.fast_table[usize::from(key.pc)].index;
+        let (mut before, mut index) = (NONE, first);
+        while index != NONE {
+            let place = &mut self.places[index as usize];
+            if place.key == key {
+                if before != NONE {
+                    let next = std::mem::replace(&mut place.next, first);
+                    self.places[before as usize].next = next;
+                }
+                return Some(index as usize);
             }
-            None if region == Region::PrgRom => {
-                let index = Self::poll_loop(nes, pc)
-                    .map_or(0, |l| u32::from(l.insns) | u32::from(l.max_cycles) << 8 | u32::from(l.addr) << 16);
-                self.fast_table[usize::from(pc)] = FastEntry { host: 0, tag, index };
-            }
-            None => {}
+            (before, index) = (index, place.next);
         }
-        found
+        None
     }
 
     /// The polling loop at `pc` that [`X64Jit::poll`] can skip: one whose reads the console
@@ -548,7 +551,8 @@ impl X64Jit {
         poll_loop(&nes.bus.arena, pc).filter(|l| nes.bus.forecasts_reads(l.addr))
     }
 
-    fn compile(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
+    /// Compile the block at `pc`; `None` if its first instruction is not compiled.
+    fn compile(&mut self, nes: &Nes, pc: u16) -> Option<Block> {
         let ir = build_block(&nes.bus.arena, pc)?;
         let env = self.env();
         emit_block(&mut self.emitted, &ir, self.code.next_rx(), &env, self.links.len() as u32);
@@ -568,17 +572,9 @@ impl X64Jit {
         for &LinkSite { tag_imm, jmp, target } in &emitted.links {
             self.links.push(LinkSlot { tag_imm: start + tag_imm, jmp: start + jmp, target });
         }
-        let index = self.meta.len();
-        self.meta.push(BlockMeta {
-            key: ir.key,
-            entry: start,
-            len: emitted.code.len(),
-            max_cycles: ir.max_cycles,
-            incoming: Vec::new(),
-        });
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += emitted.code.len() as u64;
-        Some(index)
+        Some(Block { entry: start, len: emitted.code.len(), max_cycles: ir.max_cycles, incoming: Vec::new() })
     }
 
     /// Patch static exit `id` to jump straight to its target block.
@@ -588,79 +584,99 @@ impl X64Jit {
         if nes.bus.arena.attr(slot.target) & okfc_core::arena::ATTR_READ == 0 {
             return;
         }
-        let Some(target) = self.block_at(nes, slot.target) else { return };
+        let Some(target) = self.place_at(nes, slot.target) else { return };
         if self.stats.flushes != flushes {
             return; // The cache was flushed while compiling; the slot no longer exists.
         }
+        let Code::Block(target) = &mut self.places[target].code else { return };
         let tag = nes.bus.arena.tag(usize::from(slot.target >> GUEST_PAGE_SHIFT));
-        let dest = self.meta[target].entry;
-        let rel = (dest as i64 - (slot.jmp as i64 + 5)) as i32;
+        let rel = (target.entry as i64 - (slot.jmp as i64 + 5)) as i32;
         self.code.patch(slot.tag_imm, &tag.to_le_bytes());
         self.code.patch(slot.jmp + 1, &rel.to_le_bytes());
-        self.meta[target].incoming.push(id);
+        target.incoming.push(id);
         self.stats.links += 1;
     }
 
     /// Drop the block compiled for `pc` under the current mapping (its code changed).
     fn invalidate_at(&mut self, nes: &Nes, pc: u16) {
         let Some((region, offset)) = nes.bus.arena.resolve(pc) else { return };
-        let key = BlockKey { pc, region, offset: offset as u32 };
-        let Some(Some(index)) = self.blocks.remove(&key) else { return };
-        for id in std::mem::take(&mut self.meta[index].incoming) {
+        let Some(index) = self.known_place(BlockKey { pc, region, offset: offset as u32 }) else { return };
+        // Out of the list, of which it is the first now.
+        self.fast_table[usize::from(pc)] = FastEntry { index: self.places[index].next, ..FastEntry::EMPTY };
+        let Code::Block(block) = &mut self.places[index].code else { return };
+        for id in std::mem::take(&mut block.incoming) {
             let slot = self.links[id as usize];
             self.code.patch(slot.tag_imm, &u32::MAX.to_le_bytes());
             self.code.patch(slot.jmp + 1, &0i32.to_le_bytes());
-        }
-        let entry = self.code.rx_base() + self.meta[index].entry;
-        let fast = &mut self.fast_table[usize::from(self.meta[index].key.pc)];
-        if fast.host == entry as u64 {
-            *fast = FastEntry::EMPTY;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::hash::BuildHasher;
+    use std::collections::HashMap;
+
+    use okfc_core::arena::Access;
+    use okfc_core::cart::Cartridge;
 
     use super::*;
 
-    /// The keys of a game's blocks spread over a map as random numbers do: over its buckets, which
-    /// the low bits of the hash choose, and over the 7 bits at its top by which the map tells the
-    /// keys of a bucket apart.
+    /// The dispatcher finds what it knows about the code at a PC as a hash table with the code's
+    /// key would, whatever banks were there in between, after the code of some was dropped, and
+    /// after all was.
     #[test]
-    fn keys_of_blocks_spread_over_a_map() {
-        let key = |pc: usize, region, offset: usize| BlockKey { pc: pc as u16, region, offset: offset as u32 };
-        let sets: [(&str, Vec<BlockKey>); 5] = [
-            ("a bank", (0..0x2000).step_by(3).map(|i| key(0x8000 + i, Region::PrgRom, 0x2000 + i)).collect()),
-            ("a place in each bank", (0..512).map(|b| key(0x8000, Region::PrgRom, b * 0x2000)).collect()),
-            ("two places in each bank", {
-                (0..512).map(|i| key(0x8000 + i % 2 * 0x100, Region::PrgRom, i / 2 * 0x2000 + i % 2 * 0x100)).collect()
-            }),
-            ("a bank at each address", {
-                (0..512).map(|i| key(0x8000 + i / 128 * 0x2000 + i % 128 * 8, Region::PrgRom, i % 128 * 8)).collect()
-            }),
-            ("RAM", (0..0x800).map(|i| key(i, Region::Ram, i)).collect()),
-        ];
-        let hasher = BuildHasherDefault::<KeyHasher>::default();
-        for (what, keys) in sets {
-            let distinct = |parts: u64, part: &dyn Fn(u64) -> u64| {
-                let found = keys.iter().map(|k| part(hasher.hash_one(k))).collect::<HashSet<_>>().len();
-                // Of n random numbers below m, m * (1 - e^(-n/m)) differ.
-                let expected = parts as f64 * -(-(keys.len() as f64) / parts as f64).exp_m1();
-                (found, expected)
-            };
-            let buckets = (keys.len() as u64 * 8 / 7).next_power_of_two();
-            for (part, (found, expected)) in
-                [("buckets", distinct(buckets, &|h| h % buckets)), ("top bits", distinct(128, &|h| h >> 57))]
-            {
-                assert!(
-                    found as f64 > 0.8 * expected,
-                    "{what}: {found} {part} of {} keys, not {expected:.0}",
-                    keys.len()
-                );
-            }
+    fn places_are_found_as_in_a_hash_table() {
+        const BANKS: usize = 9;
+        const PCS: [u16; 4] = [0x8000, 0x8001, 0x8100, 0x8101];
+        let mut image = b"NES\x1A\x10\x00\x20\x00".to_vec(); // UxROM, 256 KiB of PRG-ROM
+        image.resize(16 + 0x40000, 0xEA);
+        for bank in 0..BANKS {
+            // NOP RTS, where a block starts at either, and SEI, which is not compiled.
+            image[16 + bank * 0x4000..][..2].copy_from_slice(&[0xEA, 0x60]);
+            image[16 + bank * 0x4000 + 0x100..][..2].copy_from_slice(&[0xEA, 0x78]);
         }
+        let mut nes = Nes::new(&Cartridge::from_bytes(&image).unwrap()).unwrap();
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        jit.bind(&nes);
+        let mut known: HashMap<(u16, usize), usize> = HashMap::new();
+        let mut random = 1u32;
+        let mut next = |n: usize| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) as usize % n
+        };
+        let (mut found, mut dropped) = (0, 0);
+        for step in 0..20_000 {
+            let (bank, pc) = (next(BANKS), PCS[next(PCS.len())]);
+            nes.bus.arena.map(16, 8, Region::PrgRom, bank * 0x4000, Access::Read).unwrap();
+            match next(400) {
+                0 => {
+                    jit.flush();
+                    known.clear();
+                }
+                1..20 => {
+                    jit.invalidate_at(&nes, pc);
+                    dropped += u32::from(known.remove(&(pc, bank)).is_some());
+                }
+                _ => {
+                    let index = jit.place_at(&nes, pc).unwrap();
+                    let new = jit.places.len() - 1;
+                    found += u32::from(known.contains_key(&(pc, bank)));
+                    assert_eq!(index, *known.entry((pc, bank)).or_insert(new), "step {step}: ${pc:04X} of bank {bank}");
+                    let host = match &jit.places[index].code {
+                        Code::Block(block) => (jit.code.rx_base() + block.entry) as u64,
+                        Code::Interpret(_) => 0,
+                    };
+                    let fast = jit.fast_table[usize::from(pc)];
+                    assert_eq!((fast.host, fast.tag), (host, nes.bus.arena.tag(16)), "step {step}: entry of ${pc:04X}");
+                    assert_eq!(host == 0, pc == 0x8101, "step {step}: only SEI is not compiled");
+                }
+            }
+            let mut listed: Vec<_> = jit.places_of(pc).collect();
+            let mut expected: Vec<_> = known.iter().filter(|(k, _)| k.0 == pc).map(|(_, &i)| i).collect();
+            listed.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(listed, expected, "step {step}: list of ${pc:04X}");
+        }
+        assert!(found > 10_000 && dropped > 500, "{found} found, {dropped} dropped");
     }
 }
