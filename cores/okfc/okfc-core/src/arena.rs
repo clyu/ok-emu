@@ -38,6 +38,7 @@
 //! relies on the hardware fault.
 
 use std::io;
+use std::marker::PhantomData;
 
 use ok_vmem::{Mapping, Prot, Reservation, SharedMemory, page_size};
 
@@ -113,6 +114,26 @@ pub struct PageMapping {
     /// for pages with no backing memory (MMIO / open bus).
     pub target: Option<(Region, u32)>,
     pub access: Access,
+}
+
+/// Reads the bytes of one guest page ([`Arena::peek_page`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PagePeek<'a> {
+    /// The page's first byte in the backing view; the others follow `1 << shift` bytes apart.
+    first: *const u8,
+    shift: u32,
+    arena: PhantomData<&'a Arena>,
+}
+
+impl PagePeek<'_> {
+    /// The byte at the address of the page with the low bits of `addr`: the one at `addr`, if that
+    /// lies in the page.
+    #[inline]
+    pub fn read(&self, addr: u16) -> u8 {
+        // SAFETY: `peek_page` checked that the whole page lies in the backing view, which the
+        // borrow of the arena keeps mapped.
+        unsafe { self.first.add((usize::from(addr) & (GUEST_PAGE_SIZE - 1)) << self.shift).read() }
+    }
 }
 
 impl PageMapping {
@@ -592,6 +613,15 @@ impl Arena {
         self.resolve(addr).map(|(r, off)| self.region_read(r, off))
     }
 
+    /// What [`Arena::peek`] gives for the addresses of the guest page that `addr` lies in, which is
+    /// resolved once for all of them; `None` if nothing backs the page.
+    pub fn peek_page(&self, addr: u16) -> Option<PagePeek<'_>> {
+        let (region, first) = self.resolve(addr & !(GUEST_PAGE_SIZE as u16 - 1))?;
+        // The last byte is checked to lie in the region, and so the others.
+        self.backing_ptr(region, first + GUEST_PAGE_SIZE - 1);
+        Some(PagePeek { first: self.backing_ptr(region, first), shift: self.shift, arena: PhantomData })
+    }
+
     /// Write to any backed guest address, regardless of page protection (debugger poke).
     /// False for unbacked addresses, and for [`Region::BoardView`], which shows memory that
     /// the board holds and that a write there would not reach.
@@ -832,6 +862,31 @@ mod tests {
             a.set_access(31, 1, access).unwrap();
             check(&a, 31);
         }
+    }
+
+    #[test]
+    fn a_page_is_peeked_as_its_addresses_are() {
+        let mut a = arena(0x8000);
+        a.map(12, 4, Region::PrgRam, 0, Access::None).unwrap();
+        // The last page of the region, and one that the CPU cannot read.
+        a.map(16, 1, Region::PrgRom, 0x7800, Access::Read).unwrap();
+        for i in 0..0x800 {
+            a.poke(0x6000 + i, (i * 7) as u8);
+        }
+        for page in 0..GUEST_PAGES as u16 {
+            let first = page << GUEST_PAGE_SHIFT;
+            for at in [first, first | 0x123, first | 0x7FF] {
+                let Some(bytes) = a.peek_page(at) else {
+                    assert_eq!(a.peek(at), None, "${at:04X}");
+                    continue;
+                };
+                for i in 0..GUEST_PAGE_SIZE as u16 {
+                    assert_eq!(Some(bytes.read(first + i)), a.peek(first + i), "${:04X}", first + i);
+                }
+                assert_eq!(bytes.read(first.wrapping_add(0x800)), bytes.read(first), "the page repeats");
+            }
+        }
+        assert!(a.peek_page(0x2000).is_none() && a.peek_page(0x8000).is_some());
     }
 
     #[test]

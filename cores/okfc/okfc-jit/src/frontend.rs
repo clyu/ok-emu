@@ -228,15 +228,16 @@ fn worst_cycles(d: &Decoded) -> u32 {
 /// compiled (the caller must interpret it).
 pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     let (region, offset) = arena.resolve(pc)?;
+    // An instruction that goes on in the next page is not compiled, whatever its operand.
+    let code = arena.peek_page(pc)?;
     let page = pc >> GUEST_PAGE_SHIFT;
     let self_check = region != Region::PrgRom;
-    let peek = |a: u16| arena.peek(a).unwrap_or(0xFF);
 
     let mut insns: Vec<Insn> = Vec::with_capacity(MAX_BLOCK_INSNS);
     let mut max_cycles = 0u32;
     let mut cur = pc;
     let mut end = loop {
-        let d = Decoded::decode(cur, peek);
+        let d = Decoded::decode(cur, |a| code.read(a));
         let last_byte = cur.wrapping_add(u16::from(d.size()) - 1);
         // Instructions must lie entirely inside the block's guest page (one mapping).
         if last_byte >> GUEST_PAGE_SHIFT != page || last_byte < cur {
@@ -305,7 +306,7 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
     // Of a jump that reads its operand as it runs, only the opcode has to stay.
     let fixed = |insn: &Insn| if insn.mem == MemClass::Operand { 1 } else { u16::from(insn.d.size()) };
     let len = insns.iter().map(fixed).sum();
-    let bytes = (0..len).map(|i| peek(pc.wrapping_add(i))).collect();
+    let bytes = (0..len).map(|i| code.read(pc.wrapping_add(i))).collect();
     Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
 }
 
@@ -346,13 +347,14 @@ pub fn poll_loop(arena: &Arena, pc: u16) -> Option<PollLoop> {
     if arena.resolve(pc)?.0 != Region::PrgRom {
         return None;
     }
+    // A loop that goes on in the next page is none, whatever its operands.
+    let code = arena.peek_page(pc)?;
     let page = pc >> GUEST_PAGE_SHIFT;
-    let peek = |a: u16| arena.peek(a).unwrap_or(0xFF);
     let mut cur = pc;
     let mut max_cycles = 0;
     let mut addr = 0;
     for n in 0..MAX_POLL_INSNS {
-        let d = Decoded::decode(cur, peek);
+        let d = Decoded::decode(cur, |a| code.read(a));
         let next = cur.wrapping_add(u16::from(d.size()));
         // Branches dummy-read the byte after them, which must be in the page too.
         if next >> GUEST_PAGE_SHIFT != page || next <= cur {

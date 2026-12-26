@@ -19,11 +19,9 @@ impl Decoded {
     pub fn decode(pc: u16, peek: impl Fn(u16) -> u8) -> Self {
         let op = peek(pc);
         let info = OPCODES[usize::from(op)];
-        let mut bytes = [op, 0, 0];
-        for (i, b) in bytes.iter_mut().enumerate().take(usize::from(info.size())).skip(1) {
-            *b = peek(pc.wrapping_add(i as u16));
-        }
-        Self { pc, info, bytes }
+        let size = info.size();
+        let byte = |i: u16| if i < u16::from(size) { peek(pc.wrapping_add(i)) } else { 0 };
+        Self { pc, info, bytes: [op, byte(1), byte(2)] }
     }
 
     /// Instruction length in bytes.
