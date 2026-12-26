@@ -42,8 +42,10 @@ at. This is about finding the cause.
   calls with counters or gdb.
 - A movie that starts from a state starts without compiled code: its first frame, in three of them,
   took 8%, 19% and 30% longer than the same frame in a run from power-on.
-- Compiled guest code appears as addresses in `memfd:<core>-jit-code (deleted)`, without symbols;
-  the JIT's `interpret` is the interpreter running code that the JIT left to it.
+- Compiled guest code appears as addresses in `memfd:<core>-jit-code (deleted)`, without symbols,
+  and that of the SA-1, the GSU and the Cx4 in one of its own each (`memfd:oksfc-sa1-jit-code`).
+  What the JIT leaves to the interpreter runs in `okfc_core::cpu`, `oksfc_core::cpu` (the SA-1's
+  too) and `okmd_core::m68k`.
 
 ## Finding the cause
 
