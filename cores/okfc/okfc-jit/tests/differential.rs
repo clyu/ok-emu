@@ -4514,6 +4514,60 @@ fn stores_into_later_code_of_the_same_block() {
     lockstep(&push, 3, |_| 0, "push into later code");
 }
 
+/// A JMP in RAM or PRG-RAM whose target the program replaces before each jump, as Teenage Mutant
+/// Ninja Turtles does: compiled code reads the target as it jumps, and is not compiled again. One
+/// target is code in RAM, and one is $5000, where nothing answers the CPU: it reads what the JMP
+/// left on the bus, the target's high byte, as BVC $5052, and goes on that way to $6004.
+#[test]
+fn jumps_in_writable_memory_take_new_targets() {
+    if !Jit::supported() {
+        return;
+    }
+    const LOOP: u16 = 0x8080;
+    let [loop_lo, loop_hi] = LOOP.to_le_bytes();
+    // INC $0300+n JMP loop: what each target runs.
+    let counts = |n: u8| [0xEE, n, 0x03, 0x4C, loop_lo, loop_hi];
+    for at in [0x0050u16, 0x0850, 0x6100] {
+        let [lo, hi] = at.to_le_bytes();
+        let mut code = vec![0x78, 0xD8, 0xA9, 0x4C, 0x8D, lo, hi]; // SEI CLD LDA #$4C STA at
+        for (addr, routine) in [(0x0200u16, counts(2)), (0x6004, counts(3))] {
+            for (i, b) in (addr..).zip(routine) {
+                let [lo, hi] = i.to_le_bytes();
+                code.extend([0xA9, b, 0x8D, lo, hi]); // LDA #b STA addr+i
+            }
+        }
+        code.extend([0xA2, 0x00, 0x4C, loop_lo, loop_hi]); // LDX #0 JMP loop
+        let mut prg = vec![0xEA; 0x8000];
+        assert!(code.len() <= usize::from(LOOP - 0x8000));
+        prg[..code.len()].copy_from_slice(&code);
+        #[rustfmt::skip]
+        prg[0x80..0x99].copy_from_slice(&[
+            0xB8,                               // loop: CLV
+            0xBD, 0x00, 0x90, 0x8D, lo + 1, hi, // LDA $9000,X STA at+1
+            0xBD, 0x04, 0x90, 0x8D, lo + 2, hi, // LDA $9004,X STA at+2
+            0xE8, 0xE0, 0x04, 0xD0, 0x02,       // INX CPX #4 BNE +2
+            0xA2, 0x00,                         // LDX #0
+            0x4C, lo, hi, 0x00, 0x00,           // JMP at
+        ]);
+        prg[0x100..0x106].copy_from_slice(&counts(0));
+        prg[0x110..0x116].copy_from_slice(&counts(1));
+        prg[0x1000..0x1008].copy_from_slice(&[0x00, 0x10, 0x00, 0x00, 0x81, 0x81, 0x02, 0x50]);
+        prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        let cart = cart_from_prg(&prg);
+        let what = format!("JMP at ${at:04X}");
+        let s = lockstep_by_steps(&cart, 2, &what);
+        assert_eq!(s.self_modified, 0, "{what}: {s:?}");
+        assert!((5..30).contains(&s.blocks_compiled), "{what}: {s:?}");
+
+        let mut nes = Nes::new(&cart).unwrap();
+        for _ in 0..2 {
+            nes.run_frame();
+        }
+        let ran: Vec<u8> = (0..4).map(|n| nes.bus.peek(0x0300 + n)).collect();
+        assert!(ran.iter().all(|&n| n >= 50 && n - ran[3] <= 1), "{what}: each target ran in its turn: {ran:?}");
+    }
+}
+
 /// JSR reads the high byte of its target after pushing the return address, so in the stack
 /// page the push can replace it. Here JSR $9083 at $0180 with S = $82 pushes $01 over its
 /// own $90 and goes to $0183, the INX after it, instead.

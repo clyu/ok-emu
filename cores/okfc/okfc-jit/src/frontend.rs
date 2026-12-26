@@ -38,6 +38,13 @@
 //! after it see the same value and change nothing either, until the flags may change. Compiled
 //! code then takes that value from the context ([`MemClass::Status`]) instead of calling the bus
 //! for every read.
+//!
+//! Code in writable memory is compared on every entry with the bytes it was compiled from, and
+//! compiled again if they differ. The exception is the target of a JMP there, which compiled code
+//! reads as it runs ([`MemClass::Operand`]): games store new targets into a JMP in RAM as they
+//! would into a vector. Teenage Mutant Ninja Turtles does so with the one at $0050 three to four
+//! times a frame, which made 9703 of the 12656 blocks compiled in 3000 frames, and took 4% of its
+//! time.
 
 use okfc_core::arena::{Arena, GUEST_PAGE_SHIFT, Region};
 use okfc_core::cpu::disasm::Decoded;
@@ -82,6 +89,8 @@ pub enum MemClass {
     /// compiled code has the bus do it. It ends the block, as it may move the next event, raise
     /// an interrupt or switch banks.
     Io,
+    /// The operand of a `JMP abs` in writable memory, which compiled code reads as the jump runs.
+    Operand,
 }
 
 /// One decoded instruction.
@@ -113,7 +122,7 @@ pub enum BlockEnd {
     Static(u16),
     /// Conditional branch (the last instruction).
     Branch { taken: u16, not_taken: u16, taken_cycles: u8 },
-    /// Target computed at run time (`RTS`, `JMP (ind)`).
+    /// Target computed at run time (`RTS`, `JMP (ind)`, `JMP abs` in writable memory).
     Indirect,
     /// The next instruction (at this PC) must be executed by the interpreter.
     Interpret(u16),
@@ -130,7 +139,8 @@ pub struct BlockIr {
     pub max_cycles: u32,
     /// The code lives in writable memory and must be revalidated on entry.
     pub self_check: bool,
-    /// Guest code bytes, for self-modifying-code checks.
+    /// Guest code bytes, for self-modifying-code checks: all but the operand of a jump that reads
+    /// it as it runs ([`MemClass::Operand`]).
     pub bytes: Vec<u8>,
 }
 
@@ -240,9 +250,12 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
         if last_byte >> GUEST_PAGE_SHIFT != page || last_byte < cur {
             break BlockEnd::Interpret(cur);
         }
-        let Some(mem) = classify(&d) else {
+        let Some(mut mem) = classify(&d) else {
             break BlockEnd::Interpret(cur);
         };
+        if self_check && d.info.mnemonic == Mnemonic::JMP && d.info.mode == AddrMode::Abs {
+            mem = MemClass::Operand;
+        }
         let insn = Insn { d, mem };
         let next = insn.next_pc();
         // Implied/accumulator instructions and branches dummy-read the byte after them; if
@@ -261,10 +274,10 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
             let taken_cycles = 1 + u8::from(crossed);
             max_cycles += u32::from(taken_cycles);
             Some(BlockEnd::Branch { taken, not_taken: next, taken_cycles })
-        } else if m == Mnemonic::JMP && mode == AddrMode::Abs || m == Mnemonic::JSR {
-            Some(BlockEnd::Static(insn.d.op16()))
-        } else if m == Mnemonic::RTS || m == Mnemonic::JMP {
+        } else if m == Mnemonic::RTS || m == Mnemonic::JMP && (mode == AddrMode::Ind || mem == MemClass::Operand) {
             Some(BlockEnd::Indirect)
+        } else if m == Mnemonic::JMP || m == Mnemonic::JSR {
+            Some(BlockEnd::Static(insn.d.op16()))
         } else if mem == MemClass::Io
             || next >> GUEST_PAGE_SHIFT != page
             || next < cur
@@ -297,10 +310,10 @@ pub fn build_block(arena: &Arena, pc: u16) -> Option<BlockIr> {
             max_cycles = insns.iter().map(|insn| worst_cycles(&insn.d)).sum();
         }
     }
-    let first = pc;
-    let last = insns.last().map(|i| i.next_pc()).unwrap_or(pc);
-    let len = last.wrapping_sub(first) as usize;
-    let bytes = (0..len).map(|i| peek(first.wrapping_add(i as u16))).collect();
+    // Of a jump that reads its operand as it runs, only the opcode has to stay.
+    let fixed = |insn: &Insn| if insn.mem == MemClass::Operand { 1 } else { u16::from(insn.d.size()) };
+    let len = insns.iter().map(fixed).sum();
+    let bytes = (0..len).map(|i| peek(pc.wrapping_add(i))).collect();
     Some(BlockIr { key: BlockKey { pc, region, offset: offset as u32 }, insns, end, max_cycles, self_check, bytes })
 }
 
@@ -531,6 +544,30 @@ mod tests {
         // Stores elsewhere in RAM do not split the block.
         let a = arena_with(0x0200, &[0x8D, 0x00, 0x03, 0xEA, 0xE8, 0xEA, 0x4C, 0x00, 0x02]);
         assert_eq!(build_block(&a, 0x0200).unwrap().insns.len(), 5);
+    }
+
+    #[test]
+    fn jumps_in_writable_memory_read_their_target_as_they_run() {
+        // INX; JMP $0300
+        let code = [0xE8, 0x4C, 0x00, 0x03];
+        for at in [0x0200, 0x0A00, 0x6000] {
+            let b = build_block(&arena_with(at, &code), at).unwrap();
+            assert_eq!((b.insns[1].mem, b.end), (MemClass::Operand, BlockEnd::Indirect), "${at:04X}");
+            assert_eq!(b.bytes, [0xE8, 0x4C], "${at:04X}: the block holds for any target");
+            assert_eq!(b.max_cycles, 2 + 3);
+        }
+        let b = build_block(&arena_with(0x8000, &code), 0x8000).unwrap();
+        assert_eq!((b.insns[1].mem, b.end), (MemClass::None, BlockEnd::Static(0x0300)), "ROM keeps its target");
+        // JSR and JMP (ind) keep their operands: LDA $10; JSR $0300 and JMP ($0300).
+        for (code, end) in
+            [(&[0xA5, 0x10, 0x20, 0x00, 0x03][..], BlockEnd::Static(0x0300)), (&[0x6C, 0x00, 0x03], BlockEnd::Indirect)]
+        {
+            let b = build_block(&arena_with(0x0200, code), 0x0200).unwrap();
+            assert_eq!((b.end, &b.bytes[..]), (end, code));
+        }
+        // STA $0204; JMP $0300: the store into the operand ends the block, all of whose bytes count.
+        let b = build_block(&arena_with(0x0200, &[0x8D, 0x04, 0x02, 0x4C, 0x00, 0x03]), 0x0200).unwrap();
+        assert_eq!((b.end, &b.bytes[..]), (BlockEnd::Static(0x0203), &[0x8D, 0x04, 0x02][..]));
     }
 
     #[test]

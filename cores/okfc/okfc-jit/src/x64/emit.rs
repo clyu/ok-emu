@@ -801,10 +801,15 @@ impl Emitter<'_> {
                 );
                 self.bus = BusVal::Eax;
             }
-            JMP if d.info.mode == AddrMode::Ind => {
-                let p = d.op16();
-                let p2 = (p & 0xFF00) | (p.wrapping_add(1) & 0x00FF);
-                if insn.mem == MemClass::Ram {
+            JMP if d.info.mode == AddrMode::Ind || insn.mem == MemClass::Operand => {
+                // Where the target's low and high bytes are.
+                let (p, p2) = if insn.mem == MemClass::Operand {
+                    (d.pc.wrapping_add(1), d.pc.wrapping_add(2))
+                } else {
+                    let p = d.op16();
+                    (p, (p & 0xFF00) | (p.wrapping_add(1) & 0x00FF))
+                };
+                if insn.mem != MemClass::Fastmem {
                     asm!(self.ops
                         ; movzx ecx, BYTE [r15 + i32::from(p) * 2]
                         ; movzx eax, BYTE [r15 + i32::from(p2) * 2]
@@ -1068,6 +1073,7 @@ mod tests {
         let programs: &[(u16, &[u8])] = &[
             (0x0200, &[0xA9, 0x01, 0x85, 0x10, 0xA6, 0x11, 0xF0, 0xF6]), // RAM: LDA STA LDX BEQ
             (0x0280, &[0xA9, 0x01, 0x85, 0x10, 0xE8, 0xD0, 0xF9]),       // RAM: LDA STA INX BNE
+            (0x02C0, &[0xE8, 0x4C, 0x00, 0x02]),                         // RAM: INX JMP
             (0x8000, &[0xB1, 0x10, 0x30, 0xFC]),                         // LDA ($10),Y BMI
             (0x8010, &[0x08, 0x18, 0x90, 0xFC]),                         // PHP CLC BCC
             (0x8020, &[0x24, 0x10, 0x70, 0xFC]),                         // BIT $10 BVS
