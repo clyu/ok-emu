@@ -1,8 +1,8 @@
 //! The YM2612: six channels of four operators each.
 //!
-//! The game only sees the timers, in the status. They run up to now, while the channels wait
-//! until a write changes what they play, or somebody wants the samples, and then each makes all
-//! that it owes. The DAC's values, which come every few samples, change no channel.
+//! The game only sees the timers, in the status. They run up to now, while each channel waits
+//! until a write changes what it plays, or somebody wants the samples, and then makes all that it
+//! owes. The DAC's values, which come every few samples, change no channel.
 //!
 //! An operator is a phase generator, which counts through a sine at a speed made of the
 //! channel's frequency, its own detune and multiple and the LFO, and an envelope generator,
@@ -413,7 +413,7 @@ impl Clocks {
                 self.lfo_samples += samples as u8;
             } else {
                 let more = samples - left;
-                self.lfo_step = self.lfo_step.wrapping_add(1 + (more / period) as u8) & 0x7F;
+                self.lfo_step = self.lfo_step.wrapping_add((1 + more / period) as u8) & 0x7F;
                 self.lfo_samples = (more % period) as u8;
             }
         }
@@ -432,6 +432,17 @@ fn count(counter: &mut u16, from: u16, end: u16, samples: u32) -> bool {
     }
     *counter = from + ((samples - left) % u32::from(end - from)) as u16;
     true
+}
+
+/// What a write changes, of what the samples are made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Nothing,
+    /// The DAC's value.
+    Dac,
+    /// One channel. The DAC, when it is on, takes the place of the sixth.
+    Channel(usize),
+    All,
 }
 
 /// The chip.
@@ -459,7 +470,7 @@ pub struct Fm {
     dac: u8,
     dac_on: bool,
     lfo: u8,
-    /// Of the channels.
+    /// Of the channels, as of the sample `clocked`.
     clocks: Clocks,
     /// Channels that are not heard, for the debugger: a bit for each, and bit 6 for the DAC.
     #[serde(skip)]
@@ -467,9 +478,12 @@ pub struct Fm {
     /// The samples since the last [`Fm::take`], left and right: as many as the timers have run for,
     #[serde(skip)]
     due: usize,
-    /// those that the channels have added theirs to,
+    /// those that each channel has added its own to,
     #[serde(skip)]
-    made: usize,
+    made: [usize; 6],
+    /// no more of them than any has,
+    #[serde(skip)]
+    clocked: usize,
     /// and as far as the DAC is known, which comes first, their sums.
     #[serde(skip)]
     sums: Vec<[i32; 2]>,
@@ -495,7 +509,8 @@ impl Default for Fm {
             clocks: Clocks::default(),
             muted: 0,
             due: 0,
-            made: 0,
+            made: [0; 6],
+            clocked: 0,
             sums: Vec::new(),
         };
         for channel in &mut fm.channels {
@@ -513,7 +528,8 @@ impl Fm {
     pub fn reset(&mut self) {
         self.catch_up();
         let sums = std::mem::take(&mut self.sums);
-        *self = Fm { muted: self.muted, due: self.due, made: self.made, sums, ..Fm::default() };
+        let Fm { muted, due, made, clocked, .. } = *self;
+        *self = Fm { muted, due, made, clocked, sums, ..Fm::default() };
     }
 
     /// Writes to one of the four ports: registers' numbers to the even ones, data to the odd.
@@ -526,12 +542,11 @@ impl Fm {
     }
 
     fn set(&mut self, address: u16, v: u8) {
-        match address {
-            // The timers have run up to now, and are all that these change.
-            0x24..=0x26 => {}
-            0x27 if (v ^ self.mode) & 0xC0 == 0 => {}
-            0x2A => self.hold_dac(),
-            _ => self.catch_up(),
+        match self.reach(address, v) {
+            Reach::Nothing => {}
+            Reach::Dac => self.hold_dac(),
+            Reach::Channel(index) => self.catch_up_channel(index),
+            Reach::All => self.catch_up(),
         }
         self.registers[usize::from(address)] = v;
         let register = address as u8;
@@ -602,6 +617,26 @@ impl Fm {
         }
     }
 
+    /// What writing `v` to a register changes. The timers have run up to now.
+    fn reach(&self, address: u16, v: u8) -> Reach {
+        let bank = if address & 0x100 != 0 { 3 } else { 0 };
+        let number = usize::from(address & 3);
+        match address & 0xFF {
+            0x22 if bank == 0 => Reach::All,
+            0x27 if bank == 0 && (v ^ self.mode) & 0xC0 != 0 => Reach::Channel(2),
+            0x28 if bank == 0 && v & 3 != 3 => Reach::Channel(usize::from(v & 7) - usize::from(v & 7) / 4),
+            0x2A if bank == 0 => Reach::Dac,
+            0x2B if bank == 0 => Reach::Channel(5),
+            0..0x30 => Reach::Nothing,
+            _ if number == 3 => Reach::Nothing,
+            0x30..=0xA3 | 0xB0..=0xB7 => Reach::Channel(bank + number),
+            // The frequencies of channel 3's operators.
+            0xA8..=0xAB if bank == 0 => Reach::Channel(2),
+            // The latches of the frequencies.
+            _ => Reach::Nothing,
+        }
+    }
+
     fn set_common(&mut self, register: u8, v: u8) {
         match register {
             0x22 => {
@@ -665,14 +700,14 @@ impl Fm {
             return;
         }
         // CSM: timer A keys channel 3 on for a sample.
-        self.catch_up();
+        self.catch_up_channel(2);
         for _ in 0..samples {
             let keyed = self.run_timers(1);
             if keyed {
                 self.key_by_timer(true);
             }
             self.due += 1;
-            self.catch_up();
+            self.catch_up_channel(2);
             if keyed {
                 self.key_by_timer(false);
             }
@@ -696,7 +731,7 @@ impl Fm {
     /// Gives the samples since the last call: left and right, each the sum of six channels of 14 bits.
     pub fn take(&mut self) -> std::vec::Drain<'_, [i32; 2]> {
         self.catch_up();
-        (self.due, self.made) = (0, 0);
+        (self.due, self.made, self.clocked) = (0, [0; 6], 0);
         self.sums.drain(..)
     }
 
@@ -715,15 +750,22 @@ impl Fm {
 
     /// Has the channels make their samples up to now.
     fn catch_up(&mut self) {
-        if self.made == self.due {
-            return;
-        }
-        self.hold_dac();
         for index in 0..6 {
-            self.play(index);
+            self.catch_up_channel(index);
         }
-        self.clocks.run((self.due - self.made) as u32, self.lfo);
-        self.made = self.due;
+        self.clocks.run((self.due - self.clocked) as u32, self.lfo);
+        self.clocked = self.due;
+    }
+
+    /// Has one of them do so. The others need not for a write that reaches only this one: with all of
+    /// them, a sound driver that sets a channel up for a note, register by register, cut the samples
+    /// of all six into batches of three.
+    fn catch_up_channel(&mut self, index: usize) {
+        if self.made[index] != self.due {
+            self.hold_dac();
+            self.play(index);
+            self.made[index] = self.due;
+        }
     }
 
     /// Has a channel make its samples up to now: all at once from one change of its envelopes, or of
@@ -736,9 +778,9 @@ impl Fm {
         let hears_lfo = self.lfo & 8 != 0
             && (channel.vibrato != 0 || channel.tremolo != 0 && channel.ops.iter().any(|op| op.tremolo));
         let mut clocks = self.clocks;
-        let mut from = self.made;
+        let mut from = self.made[index];
         // The next sample's.
-        clocks.run(1, self.lfo);
+        clocks.run((from - self.clocked) as u32 + 1, self.lfo);
         let mut paces = self.channels[index].ops.each_ref().map(Operator::pace);
         while from < self.due {
             let ops = &mut self.channels[index].ops;
