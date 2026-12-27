@@ -59,9 +59,15 @@ impl Transfer {
 
     /// Where in VRAM the next dot is.
     fn next(&mut self) -> usize {
-        let (x, y) = (self.x + self.done % self.width, self.y + self.done / self.width);
+        let (line, x) = self.place();
         self.done += 1;
-        y as usize % HEIGHT * WIDTH + x as usize % WIDTH
+        line + x
+    }
+
+    /// Where in VRAM the line of the next dot starts, and which of its dots that is.
+    fn place(&self) -> (usize, usize) {
+        let (x, y) = (self.x + self.done % self.width, self.y + self.done / self.width);
+        (y as usize % HEIGHT * WIDTH, x as usize % WIDTH)
     }
 
     fn ended(&self) -> bool {
@@ -370,19 +376,8 @@ impl Gpu {
     /// Writes a word to GP0 at `now`; whether it requested an interrupt.
     pub fn write_gp0(&mut self, v: u32, now: u64) -> bool {
         match &mut self.expect {
-            Expect::Image(t) => {
-                let (set, check) = (self.mask_set, self.mask_check);
-                for dot in [v as u16, (v >> 16) as u16] {
-                    if !t.ended() {
-                        let at = t.next();
-                        if self.vram[at] & check == 0 {
-                            self.vram[at] = dot | set;
-                        }
-                    }
-                }
-                if t.ended() {
-                    self.expect = Expect::Command;
-                }
+            Expect::Image(_) => {
+                self.write_image(&[v]);
                 return false;
             }
             Expect::Polyline => {
@@ -399,6 +394,60 @@ impl Gpu {
         }
         self.received = 0;
         self.run(command, now)
+    }
+
+    /// Writes words to GP0 that come together, as those of DMA do; whether one of them requested an
+    /// interrupt.
+    pub fn write_all(&mut self, mut words: &[u32], now: u64) -> bool {
+        let mut raised = false;
+        while let Some((&first, rest)) = words.split_first() {
+            let taken = self.write_image(words);
+            if taken > 0 {
+                words = &words[taken..];
+            } else {
+                raised |= self.write_gp0(first, now);
+                words = rest;
+            }
+        }
+        raised
+    }
+
+    /// Copies words into VRAM if a copy waits for them, up to its end: how many it took.
+    fn write_image(&mut self, words: &[u32]) -> usize {
+        let Expect::Image(t) = &mut self.expect else { return 0 };
+        let (set, check) = (self.mask_set, self.mask_check);
+        let words = &words[..words.len().min(t.words_left() as usize)];
+        let mut buffer = [0; 128];
+        for words in words.chunks(buffer.len() / 2) {
+            for (dots, word) in buffer.as_chunks_mut().0.iter_mut().zip(words) {
+                *dots = [*word as u16, (word >> 16) as u16];
+            }
+            // The last word may have a dot too many.
+            let left = (t.width * t.height - t.done) as usize;
+            let mut dots = &buffer[..left.min(2 * words.len())];
+            while !dots.is_empty() {
+                // Up to the end of the copy's line, or of VRAM's, at which it goes on at its start.
+                let (line, x) = t.place();
+                let length = dots.len().min((t.width - t.done % t.width) as usize).min(WIDTH - x);
+                let (part, rest) = dots.split_at(length);
+                let to = &mut self.vram[line + x..][..length];
+                if set | check == 0 {
+                    to.copy_from_slice(part);
+                } else {
+                    for (to, dot) in to.iter_mut().zip(part) {
+                        if *to & check == 0 {
+                            *to = dot | set;
+                        }
+                    }
+                }
+                t.done += length as u32;
+                dots = rest;
+            }
+        }
+        if t.ended() {
+            self.expect = Expect::Command;
+        }
+        words.len()
     }
 
     /// The words that a copy into VRAM still waits for.
@@ -808,6 +857,7 @@ fn signed_11(v: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
 
     fn gpu() -> Gpu {
         let mut gpu = Gpu::new(false);
@@ -853,6 +903,62 @@ mod tests {
         send(&mut gpu, &[0xC000_0000, 1023, 1 << 16 | 3]);
         assert_eq!((gpu.read_gp0(), gpu.read_gp0()), (0x8001_0011, 0x33));
         assert!(gpu.reading.is_none());
+    }
+
+    /// [`Gpu::write_all`] a word, and of images a dot, at a time.
+    fn write_one_by_one(gpu: &mut Gpu, words: &[u32]) -> bool {
+        let mut raised = false;
+        for &w in words {
+            let Expect::Image(t) = &mut gpu.expect else {
+                raised |= gpu.write_gp0(w, 0);
+                continue;
+            };
+            for dot in [w as u16, (w >> 16) as u16] {
+                if !t.ended() {
+                    let at = t.next();
+                    if gpu.vram[at] & gpu.mask_check == 0 {
+                        gpu.vram[at] = dot | gpu.mask_set;
+                    }
+                }
+            }
+            if t.ended() {
+                gpu.expect = Expect::Command;
+            }
+        }
+        raised
+    }
+
+    #[test]
+    fn words_that_come_together_do_as_they_do_alone() {
+        let mut rng = Rng(1);
+        let (mut together, mut alone) = (gpu(), gpu());
+        let mut requests = 0;
+        for n in 0..300 {
+            // Images of all shapes, many over VRAM's edges, some with a word that is half used, with
+            // other commands between them.
+            let mut words = vec![0xE600_0000 | rng.next() & rng.next() & 3];
+            for _ in 0..1 + rng.next() % 4 {
+                let most = [(4, 60), (64, 8), (0x400, 3)][rng.next() as usize % 3];
+                let (width, height) = (1 + rng.next() % most.0, 1 + rng.next() % most.1);
+                words.extend([0xA000_0000, rng.next(), height << 16 | width]);
+                words.extend((0..(width * height).div_ceil(2)).map(|_| rng.next()));
+                if rng.next().is_multiple_of(4) {
+                    words.push(0x1F00_0000);
+                }
+            }
+            let mut left = &words[..];
+            while !left.is_empty() {
+                let (part, rest) = left.split_at(left.len().min(1 + rng.next() as usize % 200));
+                let raised = together.write_all(part, 0);
+                assert_eq!(raised, write_one_by_one(&mut alone, part));
+                requests += u32::from(raised);
+                assert_eq!((&together.expect, together.received), (&alone.expect, alone.received));
+                [&mut together, &mut alone].into_iter().for_each(|gpu| gpu.write_gp1(0x0200_0000));
+                left = rest;
+            }
+            assert!(together.vram == alone.vram, "round {n}");
+        }
+        assert!(requests > 50, "{requests}");
     }
 
     #[test]

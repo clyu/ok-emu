@@ -320,10 +320,8 @@ impl Board {
                     continue;
                 }
                 (GPU, true) => {
-                    for &w in words.iter() {
-                        if self.gpu.write_gp0(w, now) {
-                            self.irq.raise(Line::Gpu);
-                        }
+                    if self.gpu.write_all(words, now) {
+                        self.irq.raise(Line::Gpu);
                     }
                 }
                 (GPU, false) => words.iter_mut().for_each(|w| *w = self.gpu.read_gp0()),
