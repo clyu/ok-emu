@@ -1585,6 +1585,33 @@ mod tests {
         vdp
     }
 
+    #[test]
+    fn lines_of_another_width_fill_that_of_the_picture() {
+        let mut random = numbers();
+        for round in 0..40 {
+            let mut vdp = varied(&mut random);
+            vdp.set_register(1, 0x54);
+            run_to(&mut vdp, 250);
+            let widths = if round % 2 == 0 { [0x81, 0x80] } else { [0x80, 0x81] };
+            // One that changes its width in the picture, and one that has the second from the start.
+            let mut both = [vdp.clone(), vdp];
+            for (vdp, width) in both.iter_mut().zip(widths) {
+                vdp.set_register(12, width);
+                run_to(vdp, 100);
+                vdp.set_register(12, widths[1]);
+                run_to(vdp, 242);
+            }
+            let [(changed, wide, _), (whole, other, _)] = both.each_ref().map(|vdp| vdp.renderer.picture());
+            assert_eq!([wide, other], if round % 2 == 0 { [320, 256] } else { [256, 320] });
+            // The sprites of the first lines were fetched with the other timing.
+            for row in 8 + 110..8 + 224 {
+                let [changed, whole] = [changed, whole].map(|pixels| &pixels[row * render::STRIDE..]);
+                let same = (0..wide).all(|x| changed[x as usize] == whole[(x * other / wide) as usize]);
+                assert!(same, "round {round}, row {row}");
+            }
+        }
+    }
+
     /// What [`Vdp::advance`] does, with each slot on its own and the line drawn up to each byte of a
     /// fill.
     fn advance_by_slots(vdp: &mut Vdp, until: u64, wait: Wait) {

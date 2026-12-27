@@ -1018,7 +1018,10 @@ impl Vdp {
         let shaded = self.regs[12] & 8 != 0;
         let test = usize::from(self.test >> 6 & 7);
         let r = &mut self.renderer;
-        let mut line = [0; STRIDE];
+        let out = &mut r.drawing[row * STRIDE..][..STRIDE];
+        // Where the width changed in the picture, whose first line's it keeps, the line is made apart.
+        let mut apart = if r.width == width { None } else { Some([0; STRIDE]) };
+        let line = apart.as_mut().map_or(&mut *out, |line| &mut line[..]);
         if display {
             let [a, b] = [0, 1].map(|plane| &r.planes[plane][MARGIN + from..MARGIN + to]);
             let sprites = if r.hidden & 4 == 0 { &r.sprites[8 + from..8 + to] } else { &[0; STRIDE][..to - from] };
@@ -1053,12 +1056,7 @@ impl Vdp {
         if let Some(colour) = r.flash.take() {
             line[from] = colour;
         }
-        let out = &mut r.drawing[row * STRIDE..][..STRIDE];
-        if r.width == width {
-            out[from..to].copy_from_slice(&line[from..to]);
-            return;
-        }
-        // The width changed in the picture, whose first line's it keeps.
+        let Some(line) = apart else { return };
         for (x, out) in out[..r.width as usize].iter_mut().enumerate() {
             let source = x * width as usize / r.width as usize;
             if (from..to).contains(&source) {
