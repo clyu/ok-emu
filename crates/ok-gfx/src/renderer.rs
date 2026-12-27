@@ -88,7 +88,8 @@ impl PresentMode {
 /// A picture can also have its columns and its lines each a whole number of times as many, up
 /// to `max_scale`, for a console that draws some frames finer than others: the view stays in
 /// the pixels of `width`×`height`, and a finer picture fills the same area of the output, as
-/// does one with another number of columns, one of `other_widths`.
+/// does one with another number of columns, one of `other_widths`, or of lines, one of
+/// `other_heights`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Source {
     pub width: u32,
@@ -97,24 +98,27 @@ pub struct Source {
     pub max_scale: [u32; 2],
     /// Other counts of columns that a picture can have, none above those of the largest above.
     pub other_widths: &'static [u32],
+    /// Other counts of lines, more or fewer.
+    pub other_heights: &'static [u32],
 }
 
 impl Source {
     /// Pictures of `width`×`height` pixels, all of them.
     pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height, max_scale: [1, 1], other_widths: &[] }
+        Self { width, height, max_scale: [1, 1], other_widths: &[], other_heights: &[] }
     }
 
     /// The size of the largest picture.
     fn max_size(self) -> (u32, u32) {
-        (self.width * self.max_scale[0], self.height * self.max_scale[1])
+        let lines = self.height * self.max_scale[1];
+        (self.width * self.max_scale[0], self.other_heights.iter().copied().fold(lines, u32::max))
     }
 
     /// Whether a picture of `width`×`height` pixels is one of the source's.
     fn allows(self, width: u32, height: u32) -> bool {
         let fits = |n: u32, of: u32, max: u32| n.is_multiple_of(of) && (1..=max).contains(&(n / of));
         (fits(width, self.width, self.max_scale[0]) || self.other_widths.contains(&width))
-            && fits(height, self.height, self.max_scale[1])
+            && (fits(height, self.height, self.max_scale[1]) || self.other_heights.contains(&height))
     }
 }
 

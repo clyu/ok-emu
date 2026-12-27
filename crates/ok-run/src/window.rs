@@ -87,6 +87,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                     height: video.height,
                     max_scale: video.max_scale,
                     other_widths: video.other_widths,
+                    other_heights: video.other_heights,
                 },
                 opts.renderer,
             )?;

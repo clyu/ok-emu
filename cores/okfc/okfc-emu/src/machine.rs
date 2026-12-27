@@ -97,6 +97,7 @@ impl Machine for Emulator {
             height: HEIGHT as u32,
             max_scale: [1, 1],
             other_widths: &[],
+            other_heights: &[],
             palette: palette::generate(&PaletteParams::default()),
         }
     }

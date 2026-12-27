@@ -195,6 +195,22 @@ fn frames_with_other_widths_fill_the_same_area() {
     }
 }
 
+/// And one with another number of lines, more than any of the usual ones.
+#[test]
+fn frames_with_other_heights_fill_the_same_area() {
+    let (pal, frame) = (palette(), frame());
+    let draw = |source, view| {
+        let mut r = renderer_with(640, 600, source, RendererConfig::new(view))?;
+        r.set_palette(&pal);
+        r.draw(&frame, 256, 240).unwrap();
+        Some(r.read_offscreen().unwrap())
+    };
+    let Some(expected) = draw(SOURCE, View { x: 8, y: 0, width: 240, height: 240, pixel_aspect: 0.8 }) else { return };
+    let source = Source { height: 80, max_scale: [1, 2], other_heights: &[96, 240], ..SOURCE };
+    let view = View { x: 8, y: 0, width: 240, height: 80, pixel_aspect: 0.8 / 3.0 };
+    assert!(draw(source, view) == Some(expected));
+}
+
 #[test]
 #[should_panic(expected = "none of")]
 fn frames_of_other_sizes_are_refused() {

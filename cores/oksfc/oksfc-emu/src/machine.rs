@@ -146,6 +146,7 @@ impl Machine for Emulator {
             height: HEIGHT as u32,
             max_scale: [2, 2],
             other_widths: &[],
+            other_heights: &[],
             palette: (0..0x8000).map(rgb).collect(),
         }
     }
