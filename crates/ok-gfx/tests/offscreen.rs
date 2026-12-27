@@ -1,7 +1,7 @@
 //! Offscreen rendering on whatever Vulkan device is available (llvmpipe in CI): the GPU
 //! palette decode + nearest scaling must reproduce the CPU conversion exactly.
 
-use ok_gfx::{Filter, Renderer, RendererConfig, Scale, Source, View};
+use ok_gfx::{Filter, Frame, Renderer, RendererConfig, Scale, Source, View};
 
 const SOURCE: Source = Source::new(256, 240);
 
@@ -11,6 +11,11 @@ fn palette() -> Vec<[u8; 3]> {
 
 fn frame() -> Vec<u16> {
     (0..256 * 240u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 23) as u16 & 0x1FF).collect()
+}
+
+/// A frame of the palette's colours.
+fn shallow(pixels: &[u16], width: u32, height: u32) -> Frame<'_> {
+    Frame { pixels, width, height, deep: false }
 }
 
 /// A renderer of the whole 256×240 source, with pixels 8:7 wide if `wide`.
@@ -39,7 +44,7 @@ fn identity_scale_is_pixel_exact() {
     let frame = frame();
     // Draw a few times to exercise both frames in flight.
     for _ in 0..3 {
-        r.draw(&frame, 256, 240).unwrap();
+        r.draw(shallow(&frame, 256, 240)).unwrap();
     }
     let rgba = r.read_offscreen().unwrap();
     for (i, &px) in frame.iter().enumerate() {
@@ -55,7 +60,7 @@ fn integer_scale_with_letterbox() {
     let pal = palette();
     r.set_palette(&pal);
     let frame = frame();
-    r.draw(&frame, 256, 240).unwrap();
+    r.draw(shallow(&frame, 256, 240)).unwrap();
     let rgba = r.read_offscreen().unwrap();
     // 2x scale: 512x480 centred in 600x500 → offset (44, 10).
     let at = |x: usize, y: usize| &rgba[(y * 600 + x) * 4..(y * 600 + x) * 4 + 4];
@@ -74,7 +79,7 @@ fn sharp_bilinear_with_wide_pixels_renders() {
     let Some(mut r) = renderer(1280, 960, Filter::SharpBilinear, Scale::Fit, true) else { return };
     r.set_palette(&palette());
     let frame = vec![0x30u16; 256 * 240];
-    r.draw(&frame, 256, 240).unwrap();
+    r.draw(shallow(&frame, 256, 240)).unwrap();
     let rgba = r.read_offscreen().unwrap();
     // A uniform frame stays uniform inside the picture area; the sides are letterboxed.
     let center = &rgba[(480 * 1280 + 640) * 4..(480 * 1280 + 640) * 4 + 4];
@@ -92,7 +97,7 @@ fn assert_cropped(view: View) {
     let pal = palette();
     r.set_palette(&pal);
     let frame = frame();
-    r.draw(&frame, 256, 240).unwrap();
+    r.draw(shallow(&frame, 256, 240)).unwrap();
     let rgba = r.read_offscreen().unwrap();
     for y in 0..h {
         for x in 0..w {
@@ -121,7 +126,7 @@ fn sources_of_any_size_use_all_of_the_palette() {
     r.set_palette(&pal);
     let frame: Vec<u16> = (0..320 * 224u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 16) as u16).collect();
     for _ in 0..3 {
-        r.draw(&frame, 320, 224).unwrap();
+        r.draw(shallow(&frame, 320, 224)).unwrap();
     }
     let rgba = r.read_offscreen().unwrap();
     for (i, &px) in frame.iter().enumerate() {
@@ -154,7 +159,7 @@ fn finer_frames_fill_the_same_area() {
         let config = RendererConfig { filter, scale: Scale::Fit, ..RendererConfig::new(view) };
         let Some(mut plain) = renderer_with(822, 672, SOURCE, config) else { return };
         plain.set_palette(&pal);
-        plain.draw(&frame, 256, 240).unwrap();
+        plain.draw(shallow(&frame, 256, 240)).unwrap();
         let expected = plain.read_offscreen().unwrap();
 
         let finer_source = Source { max_scale: [2, 2], ..SOURCE };
@@ -162,12 +167,12 @@ fn finer_frames_fill_the_same_area() {
         r.set_palette(&pal);
         // Another picture in the whole of the texture first: none of it may show after.
         let other: Vec<u16> = (0..512 * 480u32).map(|i| (i % 509) as u16).collect();
-        r.draw(&other, 512, 480).unwrap();
-        r.draw(&frame, 256, 240).unwrap();
+        r.draw(shallow(&other, 512, 480)).unwrap();
+        r.draw(shallow(&frame, 256, 240)).unwrap();
         assert!(r.read_offscreen().unwrap() == expected, "{filter:?}: a usual frame after a finer one");
         if filter == Filter::Nearest {
             for (kx, ky) in [(2, 1), (1, 2), (2, 2)] {
-                r.draw(&finer(&frame, kx, ky), 256 * kx as u32, 240 * ky as u32).unwrap();
+                r.draw(shallow(&finer(&frame, kx, ky), 256 * kx as u32, 240 * ky as u32)).unwrap();
                 assert!(r.read_offscreen().unwrap() == expected, "{filter:?}: {kx}x{ky} as fine");
             }
         }
@@ -186,7 +191,7 @@ fn frames_with_other_widths_fill_the_same_area() {
             let config = RendererConfig { filter, scale: Scale::Fit, ..RendererConfig::new(view) };
             let mut r = renderer_with(700, 672, source, config)?;
             r.set_palette(&pal);
-            r.draw(&frame, 256, 240).unwrap();
+            r.draw(shallow(&frame, 256, 240)).unwrap();
             Some(r.read_offscreen().unwrap())
         };
         let Some(expected) = draw(SOURCE, wider) else { return };
@@ -202,13 +207,36 @@ fn frames_with_other_heights_fill_the_same_area() {
     let draw = |source, view| {
         let mut r = renderer_with(640, 600, source, RendererConfig::new(view))?;
         r.set_palette(&pal);
-        r.draw(&frame, 256, 240).unwrap();
+        r.draw(shallow(&frame, 256, 240)).unwrap();
         Some(r.read_offscreen().unwrap())
     };
     let Some(expected) = draw(SOURCE, View { x: 8, y: 0, width: 240, height: 240, pixel_aspect: 0.8 }) else { return };
     let source = Source { height: 80, max_scale: [1, 2], other_heights: &[96, 240], ..SOURCE };
     let view = View { x: 8, y: 0, width: 240, height: 80, pixel_aspect: 0.8 / 3.0 };
     assert!(draw(source, view) == Some(expected));
+}
+
+/// Colours that a frame holds itself are those that a palette would give, for frames of any width.
+#[test]
+fn deep_frames_hold_their_colours() {
+    let (pal, frame) = (palette(), frame());
+    let source = Source { width: 128, max_scale: [2, 1], deep: true, ..SOURCE };
+    let config = RendererConfig { filter: Filter::Nearest, ..RendererConfig::new(View::full(128, 240)) };
+    let Some(mut r) = renderer_with(256, 480, source, config) else { return };
+    r.set_palette(&pal);
+    for (width, height) in [(128, 240), (256, 240)] {
+        let pixels = &frame[..(width * height) as usize];
+        let colours: Vec<u16> = pixels
+            .iter()
+            .map(|&px| pal[usize::from(px)])
+            .flat_map(|[r, g, b]| [u16::from_le_bytes([r, g]), u16::from(b) | 0xA500])
+            .collect();
+        r.draw(shallow(pixels, width, height)).unwrap();
+        let expected = r.read_offscreen().unwrap();
+        r.draw(Frame { pixels: &colours, width, height, deep: true }).unwrap();
+        assert!(r.read_offscreen().unwrap() == expected, "{width}");
+        assert!(expected.iter().any(|&b| b != 0 && b != 255));
+    }
 }
 
 #[test]
@@ -218,5 +246,5 @@ fn frames_of_other_sizes_are_refused() {
     let Some(mut r) = renderer_with(256, 240, Source { max_scale: [2, 1], ..SOURCE }, config) else {
         panic!("none of the devices (skipping)");
     };
-    r.draw(&vec![0; 256 * 480], 256, 480).unwrap();
+    r.draw(shallow(&vec![0; 256 * 480], 256, 480)).unwrap();
 }

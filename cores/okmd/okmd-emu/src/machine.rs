@@ -86,6 +86,7 @@ impl Machine for Emulator {
             other_widths: &[256],
             other_heights: &[],
             palette: (0..COLOURS as u16).map(rgb).collect(),
+            deep: false,
         }
     }
 
@@ -130,7 +131,7 @@ impl Machine for Emulator {
 
     fn picture(&self) -> Picture<'_> {
         let (pixels, width, height) = self.md.bus.vdp.renderer.picture();
-        Picture { pixels, width, height, stride: STRIDE as u32 }
+        Picture { pixels, width, height, stride: STRIDE as u32, deep: false }
     }
 
     fn take_audio(&mut self) -> Vec<f32> {

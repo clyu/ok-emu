@@ -117,7 +117,7 @@ pub trait CoreUi<M: Machine>: Default + 'static {
     /// Whether the core draws over the picture now.
     fn overlay(&self) -> bool;
 
-    /// Draw over `picture`, a copy of the machine's of `width`×`height` pixels.
+    /// Draw over `picture`, a copy of the machine's of `width`×`height` pixels, which is not deep.
     fn draw(&self, picture: &mut [u16], width: u32, height: u32);
 }
 

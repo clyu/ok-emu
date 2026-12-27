@@ -254,6 +254,8 @@ pub struct Video {
     pub other_heights: &'static [u32],
     /// The colour of every value that a pixel can have, from 0 on.
     pub palette: Vec<[u8; 3]>,
+    /// Whether some pictures have colours of 24 bits instead ([`Picture::deep`]).
+    pub deep: bool,
 }
 
 /// A picture of a machine: `width`×`height` pixels, line by line. Its size is that of
@@ -265,33 +267,42 @@ pub struct Video {
 /// covers the same part of the screen either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Picture<'a> {
-    /// From the first pixel of the first line to the last pixel of the last.
+    /// From the first pixel of the first line to the last pixel of the last, a word each, or two
+    /// if it is `deep`.
     pub pixels: &'a [u16],
     pub width: u32,
     pub height: u32,
-    /// Pixels from the start of a line to the start of the next, `width` or more: a core
+    /// Words from the start of a line to the start of the next, those of a line or more: a core
     /// whose lines are drawn into a buffer wider than some of its pictures gives the buffer as
     /// it is, rather than copy the lines next to each other as every frame ends.
     pub stride: u32,
+    /// The pixels are colours of 24 bits instead of values of [`Video::palette`]: red in the low
+    /// byte of the first word, green in its high byte, blue in the low byte of the second.
+    pub deep: bool,
 }
 
 impl<'a> Picture<'a> {
-    /// A picture whose lines follow each other.
+    /// A picture of [`Video::palette`]'s colours whose lines follow each other.
     pub fn packed(pixels: &'a [u16], width: u32, height: u32) -> Self {
-        Self { pixels, width, height, stride: width }
+        Self { pixels, width, height, stride: width, deep: false }
+    }
+
+    /// The words of a line.
+    pub fn line_words(self) -> u32 {
+        if self.deep { 2 * self.width } else { self.width }
     }
 
     /// Its lines, of `width` pixels each.
     pub fn lines(self) -> impl Iterator<Item = &'a [u16]> {
-        let (width, stride) = (self.width as usize, self.stride as usize);
-        (0..self.height as usize).map(move |y| &self.pixels[y * stride..][..width])
+        let (words, stride) = (self.line_words() as usize, self.stride as usize);
+        (0..self.height as usize).map(move |y| &self.pixels[y * stride..][..words])
     }
 }
 
 impl Video {
-    /// Whether `picture` has the usual size.
+    /// Whether `picture` has the usual size, and the palette's colours.
     pub fn is_usual(&self, picture: Picture<'_>) -> bool {
-        (picture.width, picture.height) == (self.width, self.height)
+        (picture.width, picture.height) == (self.width, self.height) && !picture.deep
     }
 
     /// The pixels of a picture of this size, `[columns, lines]` times as many, are allowed.
@@ -299,13 +310,21 @@ impl Video {
         let fits = |n: u32, of: u32, max: u32| of > 0 && n.is_multiple_of(of) && (1..=max).contains(&(n / of));
         (fits(picture.width, self.width, self.max_scale[0]) || self.other_widths.contains(&picture.width))
             && (fits(picture.height, self.height, self.max_scale[1]) || self.other_heights.contains(&picture.height))
-            && picture.stride >= picture.width
-            && picture.pixels.len() == ((picture.height - 1) * picture.stride + picture.width) as usize
+            && (self.deep || !picture.deep)
+            && picture.stride >= picture.line_words()
+            && picture.pixels.len() == ((picture.height - 1) * picture.stride + picture.line_words()) as usize
     }
 
     /// A picture as RGBA8, its lines next to each other.
     pub fn rgba(&self, picture: Picture<'_>) -> Vec<u8> {
         let mut out = Vec::with_capacity((picture.width * picture.height * 4) as usize);
+        if picture.deep {
+            for px in picture.lines().flat_map(|line| line.as_chunks::<2>().0) {
+                let ([r, g], [b, _]) = (px[0].to_le_bytes(), px[1].to_le_bytes());
+                out.extend_from_slice(&[r, g, b, 0xFF]);
+            }
+            return out;
+        }
         for &px in picture.lines().flatten() {
             let [r, g, b] = self.palette.get(usize::from(px)).copied().unwrap_or_default();
             out.extend_from_slice(&[r, g, b, 0xFF]);
@@ -371,17 +390,30 @@ mod tests {
         assert!(video.allows(picture(4, 5)) && !video.is_usual(picture(4, 5)), "the other height");
         assert!(!video.allows(picture(4, 4)), "lines cannot double");
         assert!(!video.allows(Picture { pixels: &px[..3], ..picture(4, 2) }), "too few pixels");
-        let wider = Picture { pixels: &px[..12], width: 4, height: 2, stride: 8 };
+        let wider = Picture { pixels: &px[..12], stride: 8, ..picture(4, 2) };
         assert!(video.allows(wider) && video.is_usual(wider), "lines 8 pixels apart");
         assert!(!video.allows(Picture { pixels: &px[..8], ..wider }), "too few pixels for the stride");
         assert!(!video.allows(Picture { stride: 2, ..picture(4, 2) }), "lines that overlap");
+        let deep = Picture { pixels: &px[..16], stride: 8, deep: true, ..picture(4, 2) };
+        assert!(!video.allows(deep));
+        let video = Video { deep: true, ..video };
+        assert!(video.allows(deep) && !video.is_usual(deep) && video.allows(picture(4, 2)));
+        assert!(!video.allows(Picture { pixels: &px[..8], stride: 4, ..deep }), "a word a pixel");
+    }
+
+    #[test]
+    fn deep_pictures_hold_their_colours() {
+        let px = [0x0201, 0x0003, 0x0504, 0x0006, 9, 9, 0x0807, 0x0009, 0xFFFF, 0x00FF];
+        let picture = Picture { pixels: &px, width: 2, height: 2, stride: 6, deep: true };
+        let bytes = [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 255, 255, 255, 255];
+        assert_eq!(Video::default().rgba(picture), bytes);
     }
 
     /// The pixels between the end of a line and the start of the next are not the picture's.
     #[test]
     fn a_picture_s_lines_are_stride_pixels_apart() {
         let px: Vec<u16> = (0..10).collect();
-        let picture = Picture { pixels: &px, width: 3, height: 2, stride: 7 };
+        let picture = Picture { pixels: &px, width: 3, height: 2, stride: 7, deep: false };
         assert_eq!(picture.lines().collect::<Vec<_>>(), [&[0, 1, 2], &[7, 8, 9]]);
         let video = Video {
             width: 3,

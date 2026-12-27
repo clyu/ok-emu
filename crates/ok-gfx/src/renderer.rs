@@ -4,7 +4,8 @@
 //! Per frame:
 //! 1. copy the `u16` frame from a persistently mapped staging buffer into an `R16_UINT`
 //!    image,
-//! 2. compute pass: look every pixel up in the palette, into an `RGBA8` storage image,
+//! 2. compute pass: look every pixel up in the palette, into an `RGBA8` storage image, unless
+//!    the frame holds colours itself,
 //! 3. graphics pass (dynamic rendering): full-screen triangle into the letterboxed viewport,
 //!    nearest or sharp-bilinear sampling,
 //! 4. present.
@@ -100,12 +101,33 @@ pub struct Source {
     pub other_widths: &'static [u32],
     /// Other counts of lines, more or fewer.
     pub other_heights: &'static [u32],
+    /// Frames can be deep ([`Frame::deep`]).
+    pub deep: bool,
+}
+
+/// A picture to draw.
+#[derive(Debug, Clone, Copy)]
+pub struct Frame<'a> {
+    /// Its lines, one after another: an index into the palette for each pixel.
+    pub pixels: &'a [u16],
+    pub width: u32,
+    pub height: u32,
+    /// The pixels are colours of 24 bits instead, of two words each: red in the low byte of the
+    /// first, green in its high byte, blue in the low byte of the second.
+    pub deep: bool,
+}
+
+impl Frame<'_> {
+    /// The words of a line.
+    fn line_words(self) -> u32 {
+        if self.deep { 2 * self.width } else { self.width }
+    }
 }
 
 impl Source {
     /// Pictures of `width`×`height` pixels, all of them.
     pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height, max_scale: [1, 1], other_widths: &[], other_heights: &[] }
+        Self { width, height, max_scale: [1, 1], other_widths: &[], other_heights: &[], deep: false }
     }
 
     /// The size of the largest picture.
@@ -114,11 +136,17 @@ impl Source {
         (self.width * self.max_scale[0], self.other_heights.iter().copied().fold(lines, u32::max))
     }
 
-    /// Whether a picture of `width`×`height` pixels is one of the source's.
-    fn allows(self, width: u32, height: u32) -> bool {
+    /// The words of the longest line of a picture.
+    fn max_line_words(self) -> u32 {
+        self.max_size().0 * if self.deep { 2 } else { 1 }
+    }
+
+    /// Whether a picture is one of the source's.
+    fn allows(self, Frame { width, height, deep, .. }: Frame<'_>) -> bool {
         let fits = |n: u32, of: u32, max: u32| n.is_multiple_of(of) && (1..=max).contains(&(n / of));
         (fits(width, self.width, self.max_scale[0]) || self.other_widths.contains(&width))
             && (fits(height, self.height, self.max_scale[1]) || self.other_heights.contains(&height))
+            && (self.deep || !deep)
     }
 }
 
@@ -199,8 +227,9 @@ pub struct Renderer {
     memory_props: vk::PhysicalDeviceMemoryProperties,
     device_name: String,
     source: Source,
-    /// The size of the frame being drawn.
+    /// The size of the frame being drawn, and whether it is deep.
     picture: (u32, u32),
+    deep: bool,
     config: RendererConfig,
 
     cmd_pool: vk::CommandPool,
@@ -351,6 +380,7 @@ impl Renderer {
             device_name,
             source,
             picture: (source.width, source.height),
+            deep: false,
             config,
             cmd_pool: vk::CommandPool::null(),
             frames: Vec::new(),
@@ -416,8 +446,7 @@ impl Renderer {
 
     /// Bytes of the largest frame.
     fn frame_bytes(&self) -> usize {
-        let (w, h) = self.source.max_size();
-        (w * h) as usize * 2
+        (self.source.max_line_words() * self.source.max_size().1) as usize * 2
     }
 
     /// Change scaling options.
@@ -543,7 +572,7 @@ impl Renderer {
         // Shared images and buffers, of the size of the largest frame.
         let (w, h) = self.source.max_size();
         self.index_image = self.create_image(
-            w,
+            self.source.max_line_words(),
             h,
             vk::Format::R16_UINT,
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
@@ -641,8 +670,11 @@ impl Renderer {
 
             // Compute pipeline.
             let decode_module = shader_module(&d, DECODE_SPV)?;
+            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(4)];
             self.decode_pipeline_layout = d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&self.decode_layout)),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(std::slice::from_ref(&self.decode_layout))
+                    .push_constant_ranges(&push),
                 None,
             )?;
             let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -848,12 +880,14 @@ impl Renderer {
 
     // ------------------------------------------------------------------ drawing
 
-    /// Render one frame of `width`×`height` pixels, line by line, and present it. Its size is
-    /// one of the source's.
-    pub fn draw(&mut self, frame: &[u16], width: u32, height: u32) -> Result<(), GfxError> {
-        assert!(self.source.allows(width, height), "a {width}x{height} frame is none of {:?}", self.source);
-        assert_eq!(frame.len(), (width * height) as usize);
+    /// Render one frame, which is one of the source's, and present it.
+    pub fn draw(&mut self, frame: Frame<'_>) -> Result<(), GfxError> {
+        let (Frame { width, height, deep, .. }, source) = (frame, self.source);
+        let kind = if deep { "deep " } else { "" };
+        assert!(source.allows(frame), "a {kind}{width}x{height} frame is none of {source:?}");
+        assert_eq!(frame.pixels.len(), (frame.line_words() * height) as usize);
         self.picture = (width, height);
+        self.deep = deep;
         if self.swapchain_dirty {
             self.recreate_swapchain()?;
             if self.swapchain_dirty {
@@ -899,7 +933,8 @@ impl Renderer {
         // SAFETY: the staging buffer is mapped, holds the largest frame (checked above), and is
         // idle (fence waited).
         unsafe {
-            std::ptr::copy_nonoverlapping(frame.as_ptr() as *const u8, self.frames[f].staging.mapped, frame.len() * 2)
+            let bytes = frame.pixels.as_ptr() as *const u8;
+            std::ptr::copy_nonoverlapping(bytes, self.frames[f].staging.mapped, frame.pixels.len() * 2)
         };
         let c = &self.config;
         let rect = picture_rect(extent.width, extent.height, c.scale, &c.view);
@@ -978,7 +1013,11 @@ impl Renderer {
                 .image_subresource(
                     vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
                 )
-                .image_extent(vk::Extent3D { width: self.picture.0, height: self.picture.1, depth: 1 });
+                .image_extent(vk::Extent3D {
+                    width: self.picture.0 * if self.deep { 2 } else { 1 },
+                    height: self.picture.1,
+                    depth: 1,
+                });
             d.cmd_copy_buffer_to_image(
                 cmd,
                 self.frames[f].staging.buffer,
@@ -1011,6 +1050,8 @@ impl Renderer {
                 &[self.decode_set],
                 &[],
             );
+            let deep = u32::from(self.deep).to_le_bytes();
+            d.cmd_push_constants(cmd, self.decode_pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, &deep);
             d.cmd_dispatch(cmd, self.picture.0.div_ceil(8), self.picture.1.div_ceil(8), 1);
             barrier(
                 d,

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use ok_api::{Host, Machine};
-use ok_gfx::{Renderer, RendererConfig, Source};
+use ok_gfx::{Frame, Renderer, RendererConfig, Source};
 use ok_mcp::Transport;
 use ok_ui::{App, Event, Flow, Key, KeyEvent, MouseEvent, Window, WindowOptions};
 
@@ -88,6 +88,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                     max_scale: video.max_scale,
                     other_widths: video.other_widths,
                     other_heights: video.other_heights,
+                    deep: video.deep,
                 },
                 opts.renderer,
             )?;
@@ -121,6 +122,7 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
             let pixels = (video.width * video.height) as usize;
             Ok(Box::new(WindowApp::<C> {
                 size: (video.width, video.height),
+                deep: false,
                 renderer,
                 present_mode,
                 shared,
@@ -152,9 +154,10 @@ struct WindowApp<C: Console> {
     /// The emulation thread, until it was stopped.
     emu: Option<std::thread::JoinHandle<()>>,
     ui: C::Ui,
-    /// The newest picture, and its size.
+    /// The newest picture, its size, and whether it is deep ([`ok_api::Picture::deep`]).
     frame: Vec<u16>,
     size: (u32, u32),
+    deep: bool,
     /// The picture with what the core draws over it.
     overlaid: Vec<u16>,
     seq: u64,
@@ -337,6 +340,7 @@ impl<C: Console> App for WindowApp<C> {
                 self.frame.clear();
                 self.frame.extend_from_slice(&slot.pixels);
                 self.size = (slot.width, slot.height);
+                self.deep = slot.deep;
                 self.seq = slot.seq;
                 self.redraw.set(true);
             }
@@ -344,7 +348,8 @@ impl<C: Console> App for WindowApp<C> {
         let drew = self.redraw.get();
         if drew {
             let (w, h) = self.size;
-            let picture = if self.ui.overlay() {
+            // What a core draws has the palette's colours.
+            let picture = if self.ui.overlay() && !self.deep {
                 self.overlaid.clear();
                 self.overlaid.extend_from_slice(&self.frame);
                 self.ui.draw(&mut self.overlaid, w, h);
@@ -352,7 +357,9 @@ impl<C: Console> App for WindowApp<C> {
             } else {
                 &self.frame
             };
-            self.renderer.draw(picture, w, h).context("rendering failed")?;
+            self.renderer
+                .draw(Frame { pixels: picture, width: w, height: h, deep: self.deep })
+                .context("rendering failed")?;
             self.redraw.set(false);
             if self.renderer.present_mode() != self.present_mode {
                 self.present_mode = self.renderer.present_mode();

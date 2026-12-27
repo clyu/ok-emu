@@ -99,6 +99,7 @@ impl Machine for Emulator {
             other_widths: &[],
             other_heights: &[],
             palette: palette::generate(&PaletteParams::default()),
+            deep: false,
         }
     }
 

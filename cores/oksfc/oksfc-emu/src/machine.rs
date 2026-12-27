@@ -148,6 +148,7 @@ impl Machine for Emulator {
             other_widths: &[],
             other_heights: &[],
             palette: (0..0x8000).map(rgb).collect(),
+            deep: false,
         }
     }
 
@@ -193,7 +194,7 @@ impl Machine for Emulator {
 
     fn picture(&self) -> Picture<'_> {
         let (pixels, width, height) = self.snes.bus.ppu.picture();
-        Picture { pixels, width: width as u32, height: height as u32, stride: LINE_STRIDE as u32 }
+        Picture { pixels, width: width as u32, height: height as u32, stride: LINE_STRIDE as u32, deep: false }
     }
 
     fn take_audio(&mut self) -> Vec<f32> {

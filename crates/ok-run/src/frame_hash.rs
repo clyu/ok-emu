@@ -22,12 +22,12 @@ impl FrameHashes {
     }
 
     /// Add a frame's picture and audio. The number of samples goes in too, so samples that
-    /// move to another frame change the hash; and the picture's size, if it is not the usual
-    /// one of `video`, so that the same pixels in lines of another length do too.
+    /// move to another frame change the hash; and the picture's size and kind, if they are not
+    /// the usual ones of `video`, so that the same pixels in lines of another length do too.
     pub fn add_frame(&mut self, video: &Video, picture: Picture<'_>, samples: &[f32]) {
         if !video.is_usual(picture) {
             // Four words, which keep the pixels' groups on the lanes they have.
-            self.video.add(&[u64::from(picture.width), u64::from(picture.height), 0, 0]);
+            self.video.add(&[u64::from(picture.width), u64::from(picture.height), u64::from(picture.deep), 0]);
         }
         // Four pixels to a word, the first in the low bits, from the start of each line: in
         // lines of a multiple of four pixels, the words of the pixels one after another.
@@ -158,6 +158,9 @@ mod tests {
             &px[..16].chunks(4).map(|c| c.iter().rev().fold(0, |w, &p| w << 16 | u64::from(p))).collect::<Vec<_>>(),
         );
         assert_eq!(hash(8, 2), words.finish());
+        let mut deep = FrameHashes::new();
+        deep.add_frame(&video, Picture { stride: 16, deep: true, ..Picture::packed(&px, 8, 2) }, &[]);
+        assert!(deep.finish().0 != hash(16, 2) && deep.finish().0 != hash(8, 4));
     }
 
     /// A picture whose lines lie further apart in its buffer hashes as its lines would next
@@ -172,7 +175,7 @@ mod tests {
             f.add_frame(&video, picture, &[]);
             f.finish().0
         };
-        let wider = Picture { pixels: &px, width: 16, height: 2, stride: 32 };
+        let wider = Picture { pixels: &px, width: 16, height: 2, stride: 32, deep: false };
         assert_eq!(hash(wider), hash(Picture::packed(&packed, 16, 2)));
         assert_ne!(hash(wider), hash(Picture::packed(&px[..32], 16, 2)));
     }

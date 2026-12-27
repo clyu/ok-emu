@@ -65,6 +65,7 @@ pub struct FrameSlot {
     pub pixels: Vec<u16>,
     pub width: u32,
     pub height: u32,
+    pub deep: bool,
 }
 
 /// State shared between the UI and the emulation thread. The emulation thread wakes the
@@ -110,6 +111,7 @@ impl<M: Machine> Shared<M> {
                 pixels: vec![0; (video.width * video.height) as usize],
                 width: video.width,
                 height: video.height,
+                deep: false,
             }),
             paused: AtomicBool::new(false),
             running: AtomicBool::new(true),
@@ -470,7 +472,7 @@ impl<M: Machine> EmuThread<M> {
             let mut slot = self.shared.frame.lock().unwrap();
             slot.pixels.clear();
             picture.lines().for_each(|line| slot.pixels.extend_from_slice(line));
-            (slot.width, slot.height) = (picture.width, picture.height);
+            (slot.width, slot.height, slot.deep) = (picture.width, picture.height, picture.deep);
             slot.seq += 1;
             drop(slot);
             self.shared.wake();
