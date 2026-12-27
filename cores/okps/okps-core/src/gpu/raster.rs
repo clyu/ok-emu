@@ -123,9 +123,15 @@ fn channels(v: &Vertex) -> [i32; 5] {
 
 impl Gpu {
     /// Whether lines of this parity are left out, as the field shown has them: 0 or 1, or 2 if
-    /// none is.
+    /// none is. The next field takes the place of the one shown as soon as the picture ends: the
+    /// BIOS draws what is behind its logo once in the odd field and once in the vertical blanking
+    /// after it, which covers all lines on a console.
     pub(super) fn skipped_field(&self) -> i32 {
-        if self.lines_doubled() && !self.draw_to_display { i32::from(self.shows_odd_lines) } else { 2 }
+        if !self.lines_doubled() || self.draw_to_display {
+            return 2;
+        }
+        let ended = self.video.line >= self.video.shown_lines.1;
+        i32::from(self.shows_odd_lines != ended)
     }
 
     /// The lines of a primitive from `top` to `bottom` (not included) that are in the drawing area.

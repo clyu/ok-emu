@@ -871,6 +871,31 @@ mod tests {
     }
 
     #[test]
+    fn drawing_leaves_out_the_field_that_is_shown_or_comes_next() {
+        let mut gpu = gpu();
+        gpu.write_gp1(0x0800_0027);
+        send(&mut gpu, &[0xE100_0000]);
+        for (odd, line, rows) in [
+            (true, 100, ["####", "....", "####", "...."]),
+            (true, 256, ["....", "####", "....", "####"]),
+            (false, 100, ["....", "####", "....", "####"]),
+            (false, 256, ["####", "....", "####", "...."]),
+        ] {
+            while (gpu.video.odd, gpu.video.line) != (odd, line) {
+                gpu.video.start_line();
+                gpu.show_line();
+            }
+            for command in [[0x02FF_FFFF, 0, 4 << 16 | 4], [0x60FF_FFFF, 0, 4 << 16 | 4]] {
+                gpu.vram.fill(0);
+                send(&mut gpu, &command);
+                assert_eq!(drawn(&gpu, 0..4, 0..4), rows, "${:X}, odd: {odd}, line {line}", command[0]);
+            }
+        }
+        send(&mut gpu, &[0xE100_0400, 0x60FF_FFFF, 0, 4 << 16 | 4]);
+        assert_eq!(drawn(&gpu, 0..4, 0..4), ["####"; 4], "drawing on the field shown is allowed");
+    }
+
+    #[test]
     fn a_reset_gives_the_documented_status() {
         let gpu = Gpu::new(false);
         assert_eq!(gpu.status(0), 0x1480_2000);
