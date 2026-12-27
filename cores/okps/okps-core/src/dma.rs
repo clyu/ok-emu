@@ -161,14 +161,21 @@ impl Dma {
         self.channels[n].control & control::START != 0 && self.priorities >> (4 * n + 3) & 1 != 0
     }
 
-    /// The channels that have something to do, the most urgent first.
-    fn order(&self) -> impl Iterator<Item = usize> + use<> {
-        let mut order: [(u32, usize); 7] = std::array::from_fn(|i| {
-            let n = 6 - i;
-            (if self.enabled(n) { self.priorities >> (4 * n) & 7 } else { u32::MAX }, n)
-        });
-        order.sort_by_key(|&(priority, _)| priority);
-        order.into_iter().take_while(|&(priority, _)| priority != u32::MAX).map(|(_, n)| n)
+    /// The channels that are on, by their bits.
+    fn on(&self) -> u32 {
+        (0..7).filter(|&n| self.enabled(n)).fold(0, |on, n| on | 1 << n)
+    }
+
+    /// The most urgent of `channels`, which are not none: of those of one priority, the last.
+    fn first(&self, channels: u32) -> usize {
+        // Mostly there is one.
+        let mut first = channels.ilog2() as usize;
+        for n in (0..first).rev().filter(|n| channels >> n & 1 != 0) {
+            if self.priorities >> (4 * n) & 7 < self.priorities >> (4 * first) & 7 {
+                first = n;
+            }
+        }
+        first
     }
 
     /// When a channel next has something to do.
@@ -204,7 +211,10 @@ impl Dma {
 impl Board {
     /// The channels' event, and what follows a write to their registers.
     pub(crate) fn run_dma(&mut self) {
-        for n in self.dma.order() {
+        let mut channels = self.dma.on();
+        while channels != 0 {
+            let n = self.dma.first(channels);
+            channels &= !(1 << n);
             if self.dma.channels[n].next <= self.clock {
                 self.run_channel(n);
             }
@@ -457,6 +467,24 @@ mod tests {
     use super::*;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
+
+    #[test]
+    fn urgent_channels_come_first() {
+        let mut rng = Rng(2);
+        for _ in 0..2000 {
+            let mut dma = Dma { priorities: rng.next(), ..Dma::default() };
+            dma.channels.iter_mut().for_each(|c| c.control = rng.next() & control::START);
+            let mut expected: Vec<usize> = (0..7).rev().filter(|&n| dma.enabled(n)).collect();
+            expected.sort_by_key(|n| dma.priorities >> (4 * n) & 7);
+            let mut on = dma.on();
+            let mut order = Vec::new();
+            while on != 0 {
+                order.push(dma.first(on));
+                on &= !(1 << order[order.len() - 1]);
+            }
+            assert_eq!(order, expected, "{:08X}", dma.priorities);
+        }
+    }
 
     /// [`Board::move_words`] for the MDEC, a word at a time.
     fn move_one_by_one(board: &mut Board, from_ram: bool, address: u32, count: u32, backward: bool) {
