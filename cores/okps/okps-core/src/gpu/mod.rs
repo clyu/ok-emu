@@ -759,19 +759,7 @@ impl Gpu {
         let first = if step == 2 { (line - top) << 1 | u32::from(self.shows_odd_lines) } else { line - top };
         let source = &self.vram[(self.origin.1 + first) as usize % HEIGHT * WIDTH..][..WIDTH];
         out.fill(0);
-        let x = self.origin.0 as usize;
-        if deep {
-            let byte = |i: usize| source[(x + i / 2) % WIDTH] >> (8 * (i & 1)) & 0xFF;
-            for (i, dot) in out[2 * from..2 * to].chunks_exact_mut(2).enumerate() {
-                let at = 3 * (skip + i);
-                dot[0] = byte(at) | byte(at + 1) << 8;
-                dot[1] = byte(at + 2);
-            }
-        } else {
-            for (i, dot) in out[from..to].iter_mut().enumerate() {
-                *dot = source[(x + skip + i) % WIDTH] & 0x7FFF;
-            }
-        }
+        show_dots(source, self.origin.0 as usize, skip, deep, &mut out[from * halfwords..to * halfwords]);
     }
 
     /// The line after the last that a picture shows.
@@ -825,6 +813,28 @@ impl Gpu {
     /// GP0's commands $E1 to $E6 as they were written last.
     pub fn draw_settings(&self) -> [u32; 6] {
         self.settings
+    }
+}
+
+/// Puts dots of a line of VRAM into `out`, one of two halfwords each if they are `deep`: those after the
+/// first `skip` from the halfword `x` on. After the line's end comes its start.
+fn show_dots(line: &[u16], x: usize, skip: usize, deep: bool, out: &mut [u16]) {
+    let mut shown = [0; 3 * WIDTH / 2];
+    let length = if deep { (3 * (skip + out.len() / 2)).div_ceil(2) } else { skip + out.len() };
+    let (mut left, mut x) = (&mut shown[..length], x);
+    while !left.is_empty() {
+        let (part, rest) = left.split_at_mut(left.len().min(WIDTH - x));
+        part.copy_from_slice(&line[x..][..part.len()]);
+        (left, x) = (rest, 0);
+    }
+    if deep {
+        let bytes = shown.map(u16::to_le_bytes);
+        let dots = bytes.as_flattened()[3 * skip..].as_chunks().0;
+        for (out, &[r, g, b]) in out.as_chunks_mut().0.iter_mut().zip(dots) {
+            *out = [u16::from_le_bytes([r, g]), b.into()];
+        }
+    } else {
+        out.iter_mut().zip(&shown[skip..]).for_each(|(out, dot)| *out = dot & 0x7FFF);
     }
 }
 
@@ -959,6 +969,30 @@ mod tests {
             assert!(together.vram == alone.vram, "round {n}");
         }
         assert!(requests > 50, "{requests}");
+    }
+
+    #[test]
+    fn lines_are_shown_as_dot_by_dot() {
+        let mut rng = Rng(2);
+        let line: Vec<u16> = (0..WIDTH).map(|_| rng.next() as u16).collect();
+        for _ in 0..2000 {
+            // At most the dots of the longest line, of which the left and the right may be cut off.
+            let skip = rng.next() as usize % 0x180;
+            let (x, dots) = (rng.next() as usize % WIDTH, rng.next() as usize % (MAX_COLUMNS + 1));
+            let byte = |at: usize| line[(x + at / 2) % WIDTH].to_le_bytes()[at % 2];
+            let deep: Vec<u16> = (skip..skip + dots)
+                .flat_map(|dot| [0, 1, 2].map(|i| byte(3 * dot + i)))
+                .collect::<Vec<u8>>()
+                .chunks(3)
+                .flat_map(|rgb| [u16::from(rgb[0]) | u16::from(rgb[1]) << 8, rgb[2].into()])
+                .collect();
+            let plain: Vec<u16> = (skip..skip + dots).map(|dot| line[(x + dot) % WIDTH] & 0x7FFF).collect();
+            for (is_deep, expected) in [(true, deep), (false, plain)] {
+                let mut out = vec![0xAAAA; expected.len()];
+                show_dots(&line, x, skip, is_deep, &mut out);
+                assert!(out == expected, "from {x}, {skip} left out, {dots} dots, deep: {is_deep}");
+            }
+        }
     }
 
     #[test]
