@@ -538,7 +538,8 @@ impl Vdp {
             let height = (u32::from(size & 3) + 1) << (3 + doubled);
             let mut link = if link & 0x7F == 0 { 0xFF } else { link & 0x7F };
             if at.wrapping_sub(y) & (0x1FF << doubled | doubled) < height {
-                if self.renderer.visible_count == most {
+                // More were found already if the line had 40 cells up to now.
+                if self.renderer.visible_count >= most {
                     self.overflow = true;
                     link = 0xFF;
                 } else {
@@ -1373,6 +1374,36 @@ mod tests {
             (0..224).map(on).sum::<usize>()
         });
         assert!(before > 0 && after == 0, "{before} on all lines, then {after}");
+    }
+
+    #[test]
+    fn a_line_that_gets_narrower_finds_no_more_sprites_than_it_shows() {
+        let mut vdp = Vdp::new(false);
+        vdp.set_register(1, 0x44);
+        vdp.set_register(12, 0x81);
+        // All on the lines from 0 to 7, linked in their order.
+        let table = vdp.sprite_table();
+        for sprite in 0..80 {
+            for (at, v) in [0, 128, 0, sprite as u8 + 1].into_iter().enumerate() {
+                vdp.write_vram(table + 8 * sprite + at as u32, v, 0);
+            }
+        }
+        vdp.line = 3;
+        vdp.start_line();
+        let mut found = Vec::new();
+        for time in (0..LINE).step_by(8) {
+            // 32 cells from this time on, up to the end of the line.
+            let mut vdp = vdp.clone();
+            vdp.now = vdp.line_start + time;
+            vdp.set_register(12, 0x00);
+            let before = vdp.renderer.visible_count;
+            vdp.sprites_to(vdp.line_start + LINE - 1);
+            assert_eq!((vdp.renderer.visible_count, vdp.overflow), (before.max(16), true), "at {time}");
+            found.push(before);
+        }
+        for before in [0, 16, 18, 20] {
+            assert!(found.contains(&before), "{before}: {found:?}");
+        }
     }
 
     #[test]
