@@ -37,8 +37,9 @@ const PRIORITY: u8 = 0x40;
 /// Dots of a plane's line that lie left of the picture.
 const MARGIN: usize = 16;
 
-/// Cells that a line shows of a plane at most, with those left of the picture.
-const CELLS: usize = 2 * (MARGIN + STRIDE) / 16;
+/// Cells that a line shows of a plane at most, with those left of the picture, and a few more to work on
+/// 16 at a time.
+const CELLS: usize = (2 * (MARGIN + STRIDE) / 16_usize).next_multiple_of(16);
 
 /// A sprite as fetched for a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -188,13 +189,28 @@ fn dots(entry: u16, row: [u8; 4]) -> u64 {
     dots | (u64::from(attributes(entry)) * 0x0101_0101_0101_0101)
 }
 
-/// [`dots`] of some cells. The compiler has four of them made at once, but only in a function of its
-/// own, which knows that the slices are apart.
-#[inline(never)]
-fn dots_of_cells(to: &mut [[u8; 8]], entries: &[u16], rows: &[[u8; 4]]) {
+/// [`dots`] of the first cells, as many as `to` has room for.
+fn dots_of_cells(to: &mut [[u8; 8]], entries: &[u16; CELLS], rows: &[[u8; 4]; CELLS]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    // SAFETY: the build enables AVX2 (see the cfg above), so the CPUs it runs on have it.
+    if unsafe { avx2::dots_of_cells(to, entries, rows) } {
+        return;
+    }
     for ((to, &entry), &row) in to.iter_mut().zip(entries).zip(rows) {
         *to = dots(entry, row).to_le_bytes();
     }
+}
+
+/// [`tile_row`] of all cells, of which `lines` has the line of the tile that each shows. The compiler
+/// has 16 of them worked out at once.
+fn tile_rows(entries: &[u16; CELLS], lines: &[u16; CELLS], doubled: u32) -> [u16; CELLS] {
+    let mut rows = [0; CELLS];
+    for ((row, &entry), &line) in rows.iter_mut().zip(entries).zip(lines) {
+        // The bits of the entry that do not number the tile are shifted out.
+        let last = if entry & 0x1000 != 0 { 7 + 8 * doubled as u16 } else { 0 };
+        *row = entry << (5 + doubled) | (line ^ last) << 2;
+    }
+    rows
 }
 
 /// 0xFF in each byte of `dots` whose colour is not 0.
@@ -261,11 +277,63 @@ fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
 mod avx2 {
     use std::arch::x86_64::{
         __m128i, __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
-        _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8,
-        _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+        _mm256_cvtepu16_epi32, _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
+        _mm256_setr_epi8, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srai_epi32,
+        _mm256_srli_epi16, _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
-    use super::SHADES;
+    use super::{CELLS, PRIORITY, SHADES};
+
+    /// [`super::dots_of_cells`] of eight cells at a time, or gives false if there are fewer.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn dots_of_cells(to: &mut [[u8; 8]], entries: &[u16; CELLS], rows: &[[u8; 4]; CELLS]) -> bool {
+        let Some(last) = to.len().min(CELLS).checked_sub(8) else { return false };
+        // The last eight may be some of those before them again.
+        for at in (0..last).step_by(8).chain([last]) {
+            let [left, right] = eight_cells(&entries[at..], &rows[at..]);
+            let to = to[at..][..8].as_mut_ptr().cast::<__m256i>();
+            // SAFETY: `to` is valid for writing 64 bytes, and the stores need no alignment.
+            unsafe {
+                _mm256_storeu_si256(to, left);
+                _mm256_storeu_si256(to.add(1), right);
+            }
+        }
+        true
+    }
+
+    /// [`super::dots`] of the first eight cells.
+    #[target_feature(enable = "avx2")]
+    fn eight_cells(entries: &[u16], rows: &[[u8; 4]]) -> [__m256i; 2] {
+        let (entries, rows) = (&entries[..8], &rows[..8]);
+        // SAFETY: the pointers are valid for reading 16 and 32 bytes, and the loads need no alignment.
+        let (entries, rows) = unsafe {
+            let entries = _mm_loadu_si128(entries.as_ptr().cast::<__m128i>());
+            (_mm256_cvtepu16_epi32(entries), _mm256_loadu_si256(rows.as_ptr().cast::<__m256i>()))
+        };
+        // In all four bytes of a cell: whether it is mirrored, and its palette and priority, which are in
+        // the entry's upper byte, a bit higher.
+        let mirrored = _mm256_srai_epi32::<31>(_mm256_slli_epi32::<20>(entries));
+        #[rustfmt::skip]
+        let upper = _mm256_setr_epi8(
+            1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9, 9, 13, 13, 13, 13,
+            1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9, 9, 13, 13, 13, 13,
+        );
+        let attributes = _mm256_srli_epi16::<1>(_mm256_shuffle_epi8(entries, upper));
+        let attributes = _mm256_and_si256(attributes, _mm256_set1_epi8((PRIORITY | 0x30) as i8));
+        // The bytes of two dots each, from the left, and which of the two comes first.
+        #[rustfmt::skip]
+        let backwards = _mm256_setr_epi8(
+            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+        );
+        let rows = _mm256_blendv_epi8(rows, _mm256_shuffle_epi8(rows, backwards), mirrored);
+        let colour = _mm256_set1_epi8(0xF);
+        let (high, low) = (_mm256_and_si256(_mm256_srli_epi16::<4>(rows), colour), _mm256_and_si256(rows, colour));
+        let left = _mm256_or_si256(_mm256_blendv_epi8(high, low, mirrored), attributes);
+        let right = _mm256_or_si256(_mm256_blendv_epi8(low, high, mirrored), attributes);
+        let (first, last) = (_mm256_unpacklo_epi8(left, right), _mm256_unpackhi_epi8(left, right));
+        [_mm256_permute2x128_si256::<0x20>(first, last), _mm256_permute2x128_si256::<0x31>(first, last)]
+    }
 
     /// [`super::colours`] of 32 dots at a time. A byte shuffle looks up 32 dots at once in a table of 16
     /// bytes: each half of the colours takes one for each palette, of which two bits of a dot choose.
@@ -355,6 +423,13 @@ impl Vdp {
     fn long(&self, address: u32) -> [u8; 4] {
         let at = (address & 0xFFFC) as usize;
         self.vram[at..at + 4].try_into().expect("four bytes")
+    }
+
+    /// The same for an address known to be that of a long word in VRAM, in a loop. If it is masked there,
+    /// the compiler puts addresses and long words into vectors and takes them out again one by one, which
+    /// takes longer than the loads.
+    fn long_at(&self, address: usize) -> [u8; 4] {
+        self.vram[address..address + 4].try_into().expect("four bytes")
     }
 
     /// Eight dots of a tile: its row `row`, mirrored as `entry` says. `doubled` is
@@ -820,35 +895,58 @@ impl Vdp {
         }
         let (cells, base) = (self.cells(), self.map_base(plane));
         let scroll = u32::from(self.renderer.scroll[plane]);
-        let by_column = self.regs[11] & 4 != 0;
-        let (mut map, mut row) = cells.row(base, self.vertical_scroll(plane, 0));
-        let (mut entries, mut rows) = ([0; CELLS], [row; CELLS]);
-        for (i, column) in columns.clone().enumerate().take(CELLS / 2) {
-            if by_column {
-                (map, row) = cells.row(base, self.vertical_scroll(plane, column));
-                rows[2 * i..][..2].fill(row);
+        let mut map = [[0; 4]; CELLS / 2];
+        let mut lines = [0; CELLS];
+        if self.regs[11] & 4 == 0 {
+            let (row, line) = cells.row(base, self.vertical_scroll(plane, 0));
+            lines.fill(line as u16);
+            // From the first cell on, and again from the start of the row where that ends.
+            let row = &self.vram[row as usize..][..2 * cells.size.0 as usize + 2];
+            let from = &row[cells.column(scroll, columns.start) as usize..];
+            let map = &mut map.as_flattened_mut()[..4 * columns.len()];
+            let (first, rest) = map.split_at_mut(from.len().min(map.len()));
+            first.copy_from_slice(&from[..first.len()]);
+            for again in rest.chunks_mut(row.len()) {
+                again.copy_from_slice(&row[..again.len()]);
             }
-            let [a, b, c, d] = self.long(map + cells.column(scroll, column));
-            entries[2 * i..][..2].copy_from_slice(&[u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])]);
+        } else {
+            for ((map, lines), column) in map.iter_mut().zip(lines.as_chunks_mut().0).zip(columns.clone()) {
+                let (row, line) = cells.row(base, self.vertical_scroll(plane, column));
+                *lines = [line as u16; 2];
+                *map = self.long(row + cells.column(scroll, column));
+            }
         }
         let to = 16 * columns.start as usize + (scroll & 15) as usize;
-        self.fetch_cells(plane, to, &entries[..2 * columns.len()], &rows, self.renderer.hidden >> plane & 1 != 0);
+        let hidden = self.renderer.hidden >> plane & 1 != 0;
+        self.fetch_cells(plane, to, 2 * columns.len(), &map, &lines, hidden);
     }
 
-    /// Fetches the tiles of cells into a plane's line, from dot `to` on, by what the map has for
-    /// them, and the rows of the tiles.
-    fn fetch_cells(&mut self, plane: usize, to: usize, entries: &[u16], rows: &[u32; CELLS], hidden: bool) {
-        let doubled = self.doubled();
-        let mut pixels = [[0; 4]; CELLS];
-        for ((pixels, &entry), &row) in pixels.iter_mut().zip(entries).zip(rows) {
-            *pixels = self.long(tile_row(entry, row, doubled));
-        }
-        let to = &mut self.renderer.planes[plane][to..to + 8 * entries.len()];
+    /// Fetches the tiles of `count` cells into a plane's line, from dot `to` on, by what the map has for
+    /// each two of them, and the lines of the tiles.
+    fn fetch_cells(
+        &mut self,
+        plane: usize,
+        to: usize,
+        count: usize,
+        map: &[[u8; 4]; CELLS / 2],
+        lines: &[u16; CELLS],
+        hidden: bool,
+    ) {
+        let to = to..to + 8 * count;
         if hidden {
-            to.fill(0);
-        } else {
-            dots_of_cells(to.as_chunks_mut().0, entries, &pixels);
+            self.renderer.planes[plane][to].fill(0);
+            return;
         }
+        let mut entries = [0; CELLS];
+        for (entry, bytes) in entries.iter_mut().zip(map.as_flattened().as_chunks().0) {
+            *entry = u16::from_be_bytes(*bytes);
+        }
+        let rows = tile_rows(&entries, lines, self.doubled());
+        let mut pixels = [[0; 4]; CELLS];
+        for (pixels, &row) in pixels[..count].iter_mut().zip(&rows) {
+            *pixels = self.long_at(row.into());
+        }
+        dots_of_cells(self.renderer.planes[plane][to].as_chunks_mut().0, &entries, &pixels);
     }
 
     /// The current line among those that the maps and tiles have for the picture: twice as many as
@@ -875,14 +973,13 @@ impl Vdp {
             return;
         }
         let line = self.picture_line();
-        let mut entries = [0; CELLS];
-        for (entries, column) in entries.as_chunks_mut().0.iter_mut().zip(columns.clone()) {
-            let [a, b, c, d] = self.long(self.window_cells(column, line));
-            *entries = [u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])];
+        let mut map = [[0; 4]; CELLS / 2];
+        for (map, column) in map.iter_mut().zip(columns.clone()) {
+            *map = self.long(self.window_cells(column, line));
         }
-        let rows = [line & (7 + 8 * self.doubled()); CELLS];
+        let lines = [(line & (7 + 8 * self.doubled())) as u16; CELLS];
         let hidden = self.renderer.hidden & 8 != 0;
-        self.fetch_cells(0, 16 * columns.start as usize, &entries[..2 * columns.len()], &rows, hidden);
+        self.fetch_cells(0, 16 * columns.start as usize, 2 * columns.len(), &map, &lines, hidden);
     }
 
     pub(super) fn set_colour(&mut self, index: usize, colour: u16, time: u64) {
