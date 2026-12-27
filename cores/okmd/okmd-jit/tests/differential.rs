@@ -1014,6 +1014,21 @@ fn a_loop_that_polls_the_flags_of_the_sprites_sees_them() {
 }
 
 #[test]
+fn a_difference_on_the_z80_s_side_is_found() {
+    if !Jit::supported() {
+        return;
+    }
+    // inc hl; jr to it, for which come dec hl and another byte behind the code.
+    let console = |code: &[u8]| waiting(&WAIT, code);
+    for (other, found) in [(&[0x2B, 0x18, 0xFD, 0][..], "the Z80: "), (&[0x23, 0x18, 0xFD, 7], "$A00003: $00 vs $07")] {
+        let (mut reference, mut tested) = (console(&[0x23, 0x18, 0xFD, 0]), console(other));
+        let mut jit = Jit::new(UNLINKED).unwrap();
+        let e = lockstep::run_frame_compared(&mut reference, &mut tested, &mut jit).unwrap_err();
+        assert!(e.contains(found), "{e}");
+    }
+}
+
+#[test]
 fn a_polling_loop_sees_what_the_z80_writes() {
     if !Jit::supported() {
         return;

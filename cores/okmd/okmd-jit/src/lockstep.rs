@@ -1,5 +1,5 @@
 //! The JIT against the interpreter, block by block: where `ok-emu lockstep` finds that a frame
-//! differs, this finds the block of compiled code after which the processor's registers, the
+//! differs, this finds the block of compiled code after which the processors' registers, the
 //! clock or the memory first differ.
 
 use okmd_core::arena::Region;
@@ -91,21 +91,32 @@ fn differences(a: &MegaDrive, b: &MegaDrive) -> Option<Vec<String>> {
     if a.bus.open != b.bus.open {
         out.push(format!("the bus's last word: ${:04X} vs ${:04X}", a.bus.open, b.bus.open));
     }
-    let (x, y) = (a.bus.arena.region(Region::Ram), b.bus.arena.region(Region::Ram));
-    if x != y {
-        let differ: Vec<usize> = (0..x.len()).filter(|&i| x[i] != y[i]).collect();
-        let first = differ[0];
-        out.push(format!(
-            "RAM: {} bytes, the first at $FF{first:04X}: ${:02X} vs ${:02X}",
-            differ.len(),
-            x[first],
-            y[first]
-        ));
+    out.extend(bytes_that_differ("RAM", 0xFF_0000, a.bus.arena.region(Region::Ram), b.bus.arena.region(Region::Ram)));
+    let (x, y) = (&a.bus.sub, &b.bus.sub);
+    if x.cpu != y.cpu {
+        out.push(format!("the Z80: {:X?}\n      vs {:X?}", x.cpu, y.cpu));
     }
+    if x.time() != y.time() {
+        out.push(format!("the Z80 has run up to the master clock {} vs {}", x.time(), y.time()));
+    }
+    out.extend(bytes_that_differ("the Z80's RAM", 0xA0_0000, x.ram(), y.ram()));
     if a.bus.board != b.bus.board {
         out.push("the cartridge's SRAM or registers".to_owned());
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// In how many bytes `x` and `y`, the memory called `name` that the 68000 has at `start`, differ, and
+/// the first; `None` if in none.
+fn bytes_that_differ(name: &str, start: usize, x: &[u8], y: &[u8]) -> Option<String> {
+    // Mostly none does, after each block.
+    if x == y {
+        return None;
+    }
+    let differ: Vec<usize> = (0..x.len()).filter(|&i| x[i] != y[i]).collect();
+    let first = differ[0];
+    let (count, at) = (differ.len(), start + first);
+    Some(format!("{name}: {count} bytes, the first at ${at:06X}: ${:02X} vs ${:02X}", x[first], y[first]))
 }
 
 /// The instructions of a block, a line each, up to the one at `stop` if it has it.

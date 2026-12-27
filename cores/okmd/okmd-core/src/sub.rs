@@ -87,6 +87,11 @@ impl Sub {
         &mut self.ram
     }
 
+    /// The master clock up to which the Z80 has run.
+    pub fn time(&self) -> u64 {
+        self.time
+    }
+
     /// Chooses at the 68000's cycle `clock` when to bring the Z80 up next, so that the 68000 loses the
     /// time of a few accesses at once and not of a whole line's.
     pub(crate) fn adapt(&mut self, clock: u64) {
