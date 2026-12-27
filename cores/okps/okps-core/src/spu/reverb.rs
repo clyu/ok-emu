@@ -48,12 +48,10 @@ impl Default for Reverb {
 /// last of which is number `last`.
 #[inline]
 fn filter(ring: &[[i16; 2]; HISTORY], last: usize, side: usize) -> i32 {
-    let sum: i32 = HALF_RATE
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| i32::from(c) * i32::from(ring[last.wrapping_sub(i) % HISTORY][side]))
-        .sum();
-    sum >> 15
+    // All odd weights but the middle one are 0.
+    let weighed = |i: usize| i32::from(HALF_RATE[i]) * i32::from(ring[last.wrapping_sub(i) % HISTORY][side]);
+    let sum: i32 = (0..HALF_RATE.len()).step_by(2).map(weighed).sum();
+    (sum + weighed(HALF_RATE.len() / 2)) >> 15
 }
 
 impl Reverb {
@@ -124,5 +122,24 @@ impl Reverb {
             out = clamp(times(out, gain) + old);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Rng;
+
+    #[test]
+    fn the_filter_has_all_weights_that_are_not_0() {
+        let mut rng = Rng(1);
+        for last in 0..1000 {
+            let ring = std::array::from_fn(|_| [rng.next() as i16, rng.next() as i16]);
+            for side in 0..2 {
+                let sample = |i: usize| i32::from(ring[(last + HISTORY - i) % HISTORY][side]);
+                let sum: i32 = HALF_RATE.iter().enumerate().map(|(i, &w)| i32::from(w) * sample(i)).sum();
+                assert_eq!(filter(&ring, last % HISTORY, side), sum >> 15);
+            }
+        }
     }
 }
