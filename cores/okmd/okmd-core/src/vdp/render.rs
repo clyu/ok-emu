@@ -259,6 +259,18 @@ fn mix_shaded(a: &mut [u8], b: &[u8], sprites: &[u8]) {
     }
 }
 
+/// Puts the dots `dots` of `line` where they lie in `out`, each dot of which stands for `N` / `D` of the
+/// line's.
+///
+/// As constants these take no division for each dot, which took a fifth of the time of a frame in which
+/// Mega Turrican changes the width.
+fn fit<const N: usize, const D: usize>(out: &mut [u16], line: &[u16; STRIDE], dots: Range<usize>) {
+    let [from, to] = [dots.start, dots.end].map(|dot| (dot * D).div_ceil(N));
+    for (out, x) in out[from..to].iter_mut().zip(from..) {
+        *out = line[x * N / D];
+    }
+}
+
 /// The colours of dots that [`mix_shaded`] gave.
 fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -1057,12 +1069,8 @@ impl Vdp {
             line[from] = colour;
         }
         let Some(line) = apart else { return };
-        for (x, out) in out[..r.width as usize].iter_mut().enumerate() {
-            let source = x * width as usize / r.width as usize;
-            if (from..to).contains(&source) {
-                *out = line[source];
-            }
-        }
+        // Lines have 256 dots or 320.
+        if width > r.width { fit::<5, 4>(out, &line, from..to) } else { fit::<4, 5>(out, &line, from..to) }
     }
 
     fn interlaced(&self) -> bool {
@@ -1177,6 +1185,30 @@ mod tests {
             solid(u64::from_le_bytes([0x10, 0x4F, 0, 1, 0x60, 8, 0x3E, 0])).to_le_bytes(),
             [0, 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0]
         );
+    }
+
+    #[test]
+    fn a_part_of_a_line_lies_in_one_of_another_width_as_each_dot_does() {
+        let line = std::array::from_fn(|x| x as u16 + 1);
+        for (width, other) in [(320, 256), (256, 320)] {
+            for (from, to) in (0..=width).flat_map(|from| (from..=width.min(from + 11)).map(move |to| (from, to))) {
+                // Each dot by itself, with its division.
+                let mut each = [0; STRIDE];
+                for (x, out) in each[..other].iter_mut().enumerate() {
+                    let source = x * width / other;
+                    if (from..to).contains(&source) {
+                        *out = line[source];
+                    }
+                }
+                let mut out = [0; STRIDE];
+                if width > other {
+                    fit::<5, 4>(&mut out, &line, from..to)
+                } else {
+                    fit::<4, 5>(&mut out, &line, from..to)
+                }
+                assert_eq!(out, each, "{width} dots in {other}, {from} to {to}");
+            }
+        }
     }
 
     #[test]
