@@ -27,6 +27,11 @@ members = [
     "cores/okmd/okmd-emu",
     "cores/okmd/okmd-mcp",
     "cores/okmd/okmd",
+    "cores/okps/okps-core",
+    "cores/okps/okps-jit",
+    "cores/okps/okps-emu",
+    "cores/okps/okps-mcp",
+    "cores/okps/okps",
 ]
 default-members = ["crates/ok-emu"]
 
@@ -63,6 +68,11 @@ okmd-jit = { path = "cores/okmd/okmd-jit" }
 okmd-emu = { path = "cores/okmd/okmd-emu" }
 okmd-mcp = { path = "cores/okmd/okmd-mcp" }
 okmd = { path = "cores/okmd/okmd" }
+okps-core = { path = "cores/okps/okps-core" }
+okps-jit = { path = "cores/okps/okps-jit" }
+okps-emu = { path = "cores/okps/okps-emu" }
+okps-mcp = { path = "cores/okps/okps-mcp" }
+okps = { path = "cores/okps/okps" }
 
 thiserror = "2"
 anyhow = "1"

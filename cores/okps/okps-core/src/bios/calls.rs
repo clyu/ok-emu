@@ -1,0 +1,967 @@
+//! The kernel's functions, but for those with files. Where the original is known to answer
+//! otherwise than its documentation, so do these.
+
+use super::kernel::{self, B, at};
+use super::{Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, tcb, var};
+use crate::cpu::exec::{Bus, Size};
+use crate::exe::Exe;
+
+const GP0: u32 = 0x1F80_1810;
+const GP1: u32 = 0x1F80_1814;
+const NONE: u32 = u32::MAX;
+
+/// The states of an event.
+const DISABLED: u32 = 0x1000;
+const ENABLED: u32 = 0x2000;
+const READY: u32 = 0x4000;
+
+/// What strtol and its likes take for a prefix of octal numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Octal {
+    Letter,
+    Zero,
+}
+
+impl Kernel<'_> {
+    /// Runs function `n` of the tables.
+    pub(super) fn function(&mut self, n: u32) -> Then {
+        // The functions of files are in two tables.
+        let n = match n {
+            0x000..=0x009 => n + (B | 0x32),
+            0x03B..=0x03E => n - 0x3B + (B | 0x3C),
+            _ => n,
+        };
+        let [a0, a1, a2, a3] = [self.cpu.r[4], self.cpu.r[5], self.cpu.r[6], self.cpu.r[7]];
+        match n {
+            // ---------------------------------------------- numbers and characters
+            0x0A => Return(match a0 as u8 {
+                c @ b'0'..=b'9' => u32::from(c - b'0'),
+                c if c.is_ascii_alphabetic() => u32::from(c.to_ascii_uppercase() - b'A') + 10,
+                _ => 9_999_999,
+            }),
+            0x0C | 0x0D => {
+                let (v, end) = self.parse_number(a0, a2, n == 0x0D, Octal::Letter);
+                if a0 != 0 && a1 != 0 {
+                    self.set_word(a1, end);
+                }
+                Return(v)
+            }
+            0x0E | 0x0F => Return((a0 as i32).wrapping_abs() as u32),
+            0x10 | 0x11 => Return(self.parse_number(a0, 10, true, Octal::Zero).0),
+            0x12 => {
+                let (v, end) = self.parse_number(a0, 10, true, Octal::Letter);
+                self.set_word(a1, v);
+                Return(end)
+            }
+            0x25 => Return((a0 as u8).to_ascii_uppercase().into()),
+            0x26 => Return((a0 as u8).to_ascii_lowercase().into()),
+            0x13 => {
+                self.save_context(a0);
+                Return(0)
+            }
+            0x14 => self.restore_context(a0, a1),
+            // ---------------------------------------------- strings
+            0x15..=0x24 | 0x29 | 0x2C..=0x2E => self.string_function(n, [a0, a1, a2]),
+            0x2F => {
+                let next = self.word(var::RANDOM).wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
+                self.set_word(var::RANDOM, next);
+                Return(next >> 16 & 0x7FFF)
+            }
+            0x30 => {
+                self.set_word(var::RANDOM, a0);
+                Go
+            }
+            // ---------------------------------------------- the heap
+            0x33 => Return(self.malloc(a0)),
+            0x34 => {
+                self.free(a0);
+                Go
+            }
+            0x37 => {
+                let size = a0.wrapping_mul(a1);
+                let block = self.malloc(size);
+                if block != 0 {
+                    (0..size).step_by(4).for_each(|i| self.set_word(block + i, 0));
+                }
+                Return(block)
+            }
+            0x38 => {
+                if a0 == 0 {
+                    return Return(self.malloc(a1));
+                }
+                let block = if a1 == 0 { 0 } else { self.malloc(a1) };
+                if a1 != 0 && block == 0 {
+                    return Return(0);
+                }
+                let old = self.word(a0.wrapping_sub(4)) & !3;
+                let bytes = self.bytes(a0, a1.min(old));
+                self.set_bytes(block, &bytes);
+                self.free(a0);
+                Return(block)
+            }
+            0x39 => {
+                let (first, end) = (a0.next_multiple_of(4), a0.wrapping_add(a1) & !3);
+                self.set_word(var::HEAP, first);
+                self.set_word(var::HEAP_END, end.wrapping_sub(4).max(first));
+                if end > first + 8 {
+                    self.set_word(first, (end - 4 - first - 4) | 1);
+                }
+                Go
+            }
+            // ---------------------------------------------- the console
+            0x13D => {
+                // What programs print by way of the tables was taken there.
+                Return(1)
+            }
+            0x13F => {
+                let text = if a0 == 0 { b"<NULL>".to_vec() } else { self.string(a0) };
+                self.board.print(&text);
+                Go
+            }
+            0x3F => {
+                let text = self.format(a0);
+                self.board.print(&text);
+                Return(text.len() as u32)
+            }
+            0x13C => Return(NONE),
+            0x13E => {
+                self.set_byte(a0, 0);
+                Return(a0)
+            }
+            0x149 => {
+                self.print("cdrom:\tCD-ROM\nbu:\tMEMORY CARD\ntty:\tCONSOLE\n");
+                Go
+            }
+            // ---------------------------------------------- programs
+            0x40 => {
+                self.explain_exception();
+                self.cpu.jump(kernel::image().label("over"));
+                Go
+            }
+            0x3A | 0x4F | 0x50 | 0x53 | 0x9A | 0x9B | 0xA1 => Again,
+            0x138 => {
+                self.print(&format!("BIOS: the program ended with {a0}\n"));
+                self.cpu.jump(kernel::image().label("over"));
+                Go
+            }
+            0x41 | 0x42 | 0x51 => self.load_file(n, [a0, a1, a2]),
+            0x44 => {
+                self.flush_cache();
+                Go
+            }
+            0x45 => {
+                self.install_vectors();
+                Go
+            }
+            0xA0 => {
+                self.cpu.jump(crate::cpu::RESET_VECTOR);
+                Go
+            }
+            // ---------------------------------------------- the GPU
+            0x46 => {
+                self.gpu(GP0, 0xA000_0000);
+                self.gpu(GP0, a1 << 16 | a0 & 0xFFFF);
+                self.gpu(GP0, a3 << 16 | a2 & 0xFFFF);
+                let source = self.arg(4);
+                let words = (a2 & 0xFFFF) * (a3 & 0xFFFF) / 2;
+                for i in 0..words {
+                    let w = self.word(source.wrapping_add(4 * i));
+                    self.gpu(GP0, w);
+                }
+                Return(source.wrapping_add(4 * words))
+            }
+            0x47 => {
+                if !self.gpu_is_ready() {
+                    return Again;
+                }
+                self.gpu(GP0, 0xA000_0000);
+                self.gpu(GP0, a1 << 16 | a0 & 0xFFFF);
+                self.gpu(GP0, a3 << 16 | a2 & 0xFFFF);
+                let blocks = (a2 & 0xFFFF) * (a3 & 0xFFFF) / 32;
+                let source = self.arg(4);
+                self.gpu_dma(source, blocks << 16 | 0x10, 0x0100_0201);
+                Return(GP0)
+            }
+            0x48 => {
+                self.gpu(GP1, a0);
+                Go
+            }
+            0x49 => {
+                if !self.gpu_is_ready() {
+                    return Again;
+                }
+                self.gpu(GP0, a0);
+                Return(0)
+            }
+            0x4A => {
+                if !self.gpu_is_ready() {
+                    return Again;
+                }
+                for i in 0..a1.min(0x1_0000) {
+                    let w = self.word(a0.wrapping_add(4 * i));
+                    self.gpu(GP0, w);
+                }
+                Return(0)
+            }
+            0x4B => {
+                if !self.gpu_is_ready() {
+                    return Again;
+                }
+                self.gpu_dma(a0, 0, 0x0100_0401);
+                Go
+            }
+            0x4C => {
+                self.register(0x1F80_10A8, 0x401);
+                for command in [0x0400_0000, 0x0200_0000, 0x0100_0000] {
+                    self.gpu(GP1, command);
+                }
+                Return(GP1)
+            }
+            0x4D => Return(self.board.peek_word(GP1)),
+            0x4E => {
+                if self.gpu_is_ready() {
+                    Return(0)
+                } else {
+                    Again
+                }
+            }
+            // ---------------------------------------------- what the kernel is made of
+            0x9C => {
+                let sr = self.cpu.cop0.sr;
+                self.make_control_blocks(a0.clamp(1, 64), a1.clamp(1, 32));
+                self.set_word(var::CONFIGURATION + 8, a2);
+                self.cpu.cop0.sr = sr;
+                Go
+            }
+            0x9D => {
+                for (to, n) in [(a0, 1), (a1, 0), (a2, 2)] {
+                    let v = self.word(var::CONFIGURATION + 4 * n);
+                    self.set_word(to, v);
+                }
+                Go
+            }
+            0x9F => {
+                self.set_word(at::RAM_MEGABYTES, a0);
+                self.register(0x1F80_1060, if a0 == 8 { 0xB88 } else { 0x888 });
+                Go
+            }
+            0xB4 => Return(match a0 {
+                0 => 0x1996_0101,
+                1 => 3,
+                2 => VERSION,
+                5 => self.word(at::RAM_MEGABYTES) << 10,
+                _ => 0,
+            }),
+            0x100 => Return(self.kernel_memory(a0)),
+            // ---------------------------------------------- counters
+            0x102 => {
+                if a0 > 2 {
+                    return Return(0);
+                }
+                let at = 0x1F80_1100 + 16 * a0;
+                self.register(at + 4, 0);
+                self.register(at + 8, a1);
+                let mode =
+                    0x48 | u32::from(a2 & 0x10 != 0) | u32::from(a2 & 1 == 0) << 8 | u32::from(a2 & 0x1000 != 0) << 4;
+                self.register(at + 4, mode);
+                Return(1)
+            }
+            0x103 if a0 <= 2 => Return(self.board.peek_word(0x1F80_1100 + 16 * a0) & 0xFFFF),
+            0x104 | 0x105 => {
+                let line = Self::counter_line(a0 & 3);
+                if n == 0x104 {
+                    self.board.irq.mask |= line;
+                    Return(u32::from(a0 <= 2))
+                } else {
+                    self.board.irq.mask &= !line;
+                    Return(1)
+                }
+            }
+            0x106 if a0 <= 2 => {
+                self.register(0x1F80_1100 + 16 * a0, 0);
+                Return(1)
+            }
+            0x20A => {
+                let flag = var::COUNTER_ACKS + 4 * (a0 & 3);
+                let was = self.word(flag);
+                self.set_word(flag, a1);
+                Return(was)
+            }
+            // ---------------------------------------------- events
+            0x108 => {
+                let Some(slot) = self.free_event() else { return Return(NONE) };
+                let event = self.word(at::EVCB) + slot * EVENT_SIZE;
+                for (i, v) in [a0, DISABLED, a1, a2, a3].into_iter().enumerate() {
+                    self.set_word(event + 4 * i as u32, v);
+                }
+                Return(0xF100_0000 | slot)
+            }
+            0x109 | 0x10C | 0x10D => {
+                if let Some(event) = self.event(a0) {
+                    let was = self.word(event + 4);
+                    match n {
+                        0x109 => self.set_word(event + 4, 0),
+                        0x10C if was != 0 => self.set_word(event + 4, ENABLED),
+                        0x10D if was != 0 => self.set_word(event + 4, DISABLED),
+                        _ => {}
+                    }
+                }
+                Return(1)
+            }
+            0x10A | 0x10B => {
+                let Some(event) = self.event(a0) else { return Return(0) };
+                match self.word(event + 4) {
+                    READY => {
+                        self.set_word(event + 4, ENABLED);
+                        Return(1)
+                    }
+                    ENABLED if n == 0x10A => Again,
+                    _ => Return(0),
+                }
+            }
+            0x120 => {
+                let (first, size) = (self.word(at::EVCB), self.word(at::EVCB + 4));
+                for event in (first..first + size).step_by(EVENT_SIZE as usize) {
+                    let found = [0, 4, 8, 12].map(|o| self.word(event + o));
+                    if found == [a0, READY, a1, ENABLED] {
+                        self.set_word(event + 4, ENABLED);
+                    }
+                }
+                Go
+            }
+            0x204 => Return(self.free_event().unwrap_or(NONE)),
+            // ---------------------------------------------- threads
+            0x10E => {
+                let Some(slot) = self.free_thread() else { return Return(NONE) };
+                let thread = self.word(at::TCB) + slot * THREAD_SIZE;
+                self.set_word(thread, 0x4000);
+                self.set_word(thread + 4, 0x1000);
+                self.set_word(thread + tcb::EPC, a0);
+                for (r, v) in [(28, a2), (29, a1), (30, a1)] {
+                    self.set_word(thread + tcb::REGISTERS + 4 * r, v);
+                }
+                Return(0xFF00_0000 | slot)
+            }
+            0x10F => {
+                if let Some(thread) = self.thread_of(a0) {
+                    self.set_word(thread, 0x1000);
+                }
+                Return(1)
+            }
+            0x110 => {
+                let Some(to) = self.thread_of(a0) else { return Return(0) };
+                self.change_thread(to)
+            }
+            0x205 => Return(self.free_thread().unwrap_or(NONE)),
+            // ---------------------------------------------- exceptions
+            0x117 => self.return_from_exception(),
+            0x118 => Return(self.reset_hook()),
+            0x119 => {
+                self.set_word(var::HOOK, a0);
+                Go
+            }
+            0x202 => {
+                self.enqueue(a0, a1);
+                Return(0)
+            }
+            0x203 => Return(self.dequeue(a0, a1)),
+            0x207 => {
+                self.install_exception_vector();
+                Go
+            }
+            0x20D => {
+                self.set_word(var::DEFAULT_ACKS + 4 * a0.min(10), a1);
+                Go
+            }
+            0x156 => Return(at::TABLES[2]),
+            0x157 => Return(at::TABLES[1]),
+            // ---------------------------------------------- controllers
+            0x112 => {
+                for (i, v) in [a0, a1, a2, a3].into_iter().enumerate() {
+                    self.set_word(var::PAD_BUFFERS + 4 * i as u32, v);
+                }
+                for (buffer, size) in [(a0, a1), (a2, a3)] {
+                    if buffer != 0 {
+                        (0..size.min(0x100)).for_each(|i| self.set_byte(buffer + i, 0));
+                    }
+                }
+                self.set_word(var::PADS_ENABLED, 1);
+                Return(1)
+            }
+            0x113 | 0x14B => self.start_pads(),
+            0x114 | 0x14C => {
+                self.dequeue(2, Self::pads_element());
+                self.set_word(var::PADS_STARTED, 0);
+                Return(1)
+            }
+            0x115 => {
+                if a0 & !1 != 0x2000_0000 {
+                    return Return(0);
+                }
+                for (i, v) in [var::HIDDEN_PADS, 0x22, var::HIDDEN_PADS + 0x22, 0x22].into_iter().enumerate() {
+                    self.set_word(var::PAD_BUFFERS + 4 * i as u32, v);
+                }
+                self.set_bytes(var::HIDDEN_PADS, &[0; 0x44]);
+                self.set_word(var::PAD_BUTTONS, a1);
+                self.set_word(var::PADS_ENABLED, 1);
+                _ = self.start_pads();
+                Return(2)
+            }
+            0x116 => {
+                let v = self.pad_buttons();
+                let to = self.word(var::PAD_BUTTONS);
+                self.set_word(to, v);
+                Return(v)
+            }
+            0x15B => {
+                self.set_word(var::PADS_ACK, a0);
+                Go
+            }
+            0x14A => {
+                self.set_word(var::PADS_ENABLED, a0);
+                // A place for what games add to the handling of a card's acknowledgements.
+                let early = kernel::image().label("early_card");
+                for (i, w) in
+                    [0x3C02_0000 | early >> 16, 0x2442_0000 | early & 0xFFFF, 0x0040_F809, 0].iter().enumerate()
+                {
+                    self.set_word(at::HANDLER + 0x70 + 4 * i as u32, *w);
+                }
+                self.flush_cache();
+                Go
+            }
+            // The characters are not there.
+            0x151 | 0x153 => Return(NONE),
+            _ => self.file_function(n, [a0, a1, a2]),
+        }
+    }
+
+    /// The registers that a function changes go by their addresses.
+    pub(super) fn register(&mut self, addr: u32, v: u32) {
+        _ = self.access(|b| b.write(addr, Size::Word, v));
+    }
+
+    // ------------------------------------------------------------------ strings
+
+    fn string_function(&mut self, n: u32, [a0, a1, a2]: [u32; 3]) -> Then {
+        let signed = |c: Option<&u8>| i32::from(c.copied().unwrap_or(0) as i8);
+        Return(match n {
+            0x15 | 0x16 | 0x19 | 0x1A => {
+                if a0 == 0 || a1 == 0 {
+                    return Return(0);
+                }
+                let mut text = self.string(a1);
+                match n {
+                    0x15 | 0x16 => {
+                        let end = a0.wrapping_add(self.string(a0).len() as u32);
+                        if n == 0x16 {
+                            text.truncate((a2 as i32).max(0) as usize);
+                        }
+                        text.push(0);
+                        self.set_bytes(end, &text);
+                    }
+                    0x19 => {
+                        text.push(0);
+                        self.set_bytes(a0, &text);
+                    }
+                    _ => {
+                        text.resize((a2 as i32).clamp(0, 0x20_0000) as usize, 0);
+                        self.set_bytes(a0, &text);
+                    }
+                }
+                a0
+            }
+            0x17 | 0x18 => {
+                if a0 == 0 || a1 == 0 {
+                    return Return(i32::from(a0 != 0).wrapping_sub(i32::from(a1 != 0)) as u32);
+                }
+                let (mut a, mut b) = (self.string(a0), self.string(a1));
+                if n == 0x18 {
+                    a.truncate((a2 as i32).max(0) as usize);
+                    b.truncate((a2 as i32).max(0) as usize);
+                }
+                let at = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i));
+                at.map_or(0, |i| signed(a.get(i)).wrapping_sub(signed(b.get(i))) as u32)
+            }
+            0x1B => self.string(a0).len() as u32,
+            0x1C..=0x1F => {
+                if a0 == 0 {
+                    return Return(0);
+                }
+                let mut text = self.string(a0);
+                text.push(0);
+                let is_it = |c: &u8| *c == a1 as u8;
+                let at = if n & 1 == 0 { text.iter().position(is_it) } else { text.iter().rposition(is_it) };
+                at.map_or(0, |i| a0 + i as u32)
+            }
+            0x20 => {
+                let (text, list) = (self.string(a0), self.string(a1));
+                match text.iter().position(|c| list.contains(c)) {
+                    Some(i) => a0 + i as u32,
+                    None if text.is_empty() => 0,
+                    None => a0,
+                }
+            }
+            0x21 | 0x22 => {
+                let (text, list) = (self.string(a0), self.string(a1));
+                text.iter().position(|c| list.contains(c) == (n == 0x22)).unwrap_or(text.len()) as u32
+            }
+            0x23 => self.next_token(a0, a1),
+            0x24 => {
+                let (text, part) = (self.string(a0), self.string(a1));
+                // After a part that matched only at first, it goes on behind that.
+                let (mut i, mut matched) = (0, 0);
+                while matched < part.len() && i < text.len() {
+                    matched = if text[i] == part[matched] { matched + 1 } else { 0 };
+                    i += 1;
+                }
+                if matched == part.len() { a0 + (i - matched) as u32 } else { 0 }
+            }
+            0x29 | 0x2D => {
+                if a0 == 0 || a1 == 0 {
+                    return Return(0);
+                }
+                let len = if a2 as i32 <= 0 { 0 } else { a2.min(0x20_0000) };
+                let at = (0..len).find(|&i| self.byte(a0.wrapping_add(i)) != self.byte(a1.wrapping_add(i)));
+                // It returns the difference of the bytes after those that differ.
+                at.map_or(0, |i| {
+                    let (a, b) = (self.byte(a0.wrapping_add(i + 1)), self.byte(a1.wrapping_add(i + 1)));
+                    (i32::from(a) - i32::from(b)) as u32
+                })
+            }
+            0x2C => {
+                if a0 == 0 || a2 as i32 <= 0 {
+                    return Return(a0);
+                }
+                let backward = a0 >= a1.wrapping_add(a2);
+                let len = a2.min(0x20_0000);
+                if backward {
+                    // One byte too many.
+                    for i in (0..=len).rev() {
+                        let v = self.byte(a1.wrapping_add(i));
+                        self.set_byte(a0.wrapping_add(i), v);
+                    }
+                } else {
+                    for i in 0..len {
+                        let v = self.byte(a1.wrapping_add(i));
+                        self.set_byte(a0.wrapping_add(i), v);
+                    }
+                }
+                a0
+            }
+            _ => {
+                if a0 == 0 || a2 as i32 <= 0 {
+                    return Return(0);
+                }
+                let at = (0..a2.min(0x20_0000)).find(|&i| self.byte(a0.wrapping_add(i)) == a1 as u8);
+                at.map_or(0, |i| a0.wrapping_add(i))
+            }
+        })
+    }
+
+    /// strtok, which works on a copy of the string.
+    fn next_token(&mut self, text: u32, list: u32) -> u32 {
+        if text != 0 {
+            let mut copy = self.string(text);
+            copy.truncate(255);
+            copy.push(0);
+            self.set_bytes(var::TOKENS, &copy);
+            self.set_word(var::TOKEN, var::TOKENS);
+        }
+        let list = self.string(list);
+        let start = self.word(var::TOKEN);
+        if start == 0 {
+            return 0;
+        }
+        let rest = self.string(start);
+        if rest.is_empty() {
+            self.set_word(var::TOKEN, 0);
+            return 0;
+        }
+        let next = match rest.iter().position(|c| list.contains(c)) {
+            Some(end) => {
+                self.set_byte(start + end as u32, 0);
+                let separator = rest[end];
+                end + rest[end..].iter().take_while(|&&c| c == separator).count()
+            }
+            None => rest.len(),
+        };
+        self.set_word(var::TOKEN, start + next as u32);
+        start
+    }
+
+    /// The number that the string at `addr` starts with, and the address after it.
+    fn parse_number(&mut self, addr: u32, base: u32, signed: bool, octal: Octal) -> (u32, u32) {
+        if addr == 0 {
+            return (0, 0);
+        }
+        let text = self.string(addr);
+        let mut i = text.iter().take_while(|&&c| matches!(c, 9..=13 | b' ')).count();
+        let negative = signed && text.get(i) == Some(&b'-');
+        i += usize::from(negative);
+        let mut base = if (2..=36).contains(&base) { base } else { 10 };
+        let at = |i: usize| text.get(i).map_or(0, u8::to_ascii_lowercase);
+        match (at(i), at(i + 1)) {
+            (b'0', b'x') => (base, i) = (16, i + 2),
+            (b'0', b'b') => (base, i) = (2, i + 2),
+            (b'o', _) if octal == Octal::Letter => (base, i) = (8, i + 1),
+            (b'0', _) if octal == Octal::Zero => (base, i) = (8, i + 1),
+            _ => {}
+        }
+        let mut v = 0u32;
+        while let Some(digit) = char::from(at(i)).to_digit(base) {
+            v = v.wrapping_mul(base).wrapping_add(digit);
+            i += 1;
+        }
+        (if negative { v.wrapping_neg() } else { v }, addr.wrapping_add(i as u32))
+    }
+
+    // ------------------------------------------------------------------ the heap
+
+    /// Each block of the heap has a word before it: its size, with bit 0 if it is free.
+    fn malloc(&mut self, size: u32) -> u32 {
+        let (first, end) = (self.word(var::HEAP), self.word(var::HEAP_END));
+        let size = size.max(1).checked_next_multiple_of(4).unwrap_or(NONE & !3);
+        let mut block = first;
+        while block != 0 && block.wrapping_add(4) < end {
+            let mut head = self.word(block);
+            if head & 1 != 0 {
+                // Free blocks after each other are one.
+                loop {
+                    let next = block.wrapping_add(4 + (head & !3));
+                    let after = if next < end { self.word(next) } else { 0 };
+                    if after & 1 == 0 {
+                        break;
+                    }
+                    head += 4 + (after & !3);
+                }
+                let there = head & !3;
+                if there >= size {
+                    let left = there - size;
+                    if left >= 8 {
+                        self.set_word(block, size);
+                        self.set_word(block + 4 + size, (left - 4) | 1);
+                    } else {
+                        self.set_word(block, there);
+                    }
+                    return block + 4;
+                }
+                self.set_word(block, head);
+            }
+            block = block.wrapping_add(4 + (head & !3));
+        }
+        0
+    }
+
+    fn free(&mut self, block: u32) {
+        let head = self.word(block.wrapping_sub(4));
+        self.set_word(block.wrapping_sub(4), head | 1);
+    }
+
+    // ------------------------------------------------------------------ printing
+
+    /// What printf prints for the text at `addr` and the arguments after it.
+    fn format(&mut self, addr: u32) -> Vec<u8> {
+        let text = self.string(addr);
+        let mut out = Vec::new();
+        let mut next = 1;
+        let mut i = 0;
+        while let Some(&c) = text.get(i) {
+            i += 1;
+            if c != b'%' {
+                out.push(c);
+                continue;
+            }
+            let mut argument = |k: &mut Self| {
+                next += 1;
+                k.arg(next - 1)
+            };
+            let (mut left, mut zeros, mut plus, mut space, mut alternate) = (false, false, false, false, false);
+            loop {
+                match text.get(i) {
+                    Some(b'-') => left = true,
+                    Some(b'0') => zeros = true,
+                    Some(b'+') => plus = true,
+                    Some(b' ') => space = true,
+                    Some(b'#') => alternate = true,
+                    _ => break,
+                }
+                i += 1;
+            }
+            let mut number = |k: &mut Self, i: &mut usize| {
+                if text.get(*i) == Some(&b'*') {
+                    *i += 1;
+                    return Some(argument(k) as i32);
+                }
+                let digits = text[*i..].iter().take_while(|c| c.is_ascii_digit()).count();
+                let v = text[*i..*i + digits]
+                    .iter()
+                    .fold(0i32, |v, c| v.wrapping_mul(10).wrapping_add(i32::from(c - b'0')));
+                *i += digits;
+                (digits > 0).then_some(v)
+            };
+            let mut width = number(self, &mut i).unwrap_or(0);
+            let precision = if text.get(i) == Some(&b'.') {
+                i += 1;
+                Some(number(self, &mut i).unwrap_or(0).max(0) as usize)
+            } else {
+                None
+            };
+            // The sign that puts the text on the left may come after the width too.
+            if text.get(i) == Some(&b'-') {
+                left = true;
+                i += 1;
+            }
+            if width < 0 {
+                (left, width) = (true, width.wrapping_neg());
+            }
+            let mut short = false;
+            while let Some(c @ (b'h' | b'l' | b'L')) = text.get(i) {
+                short = *c == b'h';
+                i += 1;
+            }
+            let Some(&kind) = text.get(i) else { break };
+            i += 1;
+            let mut sign = "";
+            let digits = match kind {
+                b'c' => vec![argument(self) as u8],
+                b's' => {
+                    let at = argument(self);
+                    let mut s = if at == 0 { b"<NULL>".to_vec() } else { self.string(at) };
+                    s.truncate(precision.unwrap_or(usize::MAX));
+                    s
+                }
+                b'd' | b'i' | b'D' => {
+                    let v = argument(self) as i32;
+                    let v = if short { i32::from(v as i16) } else { v };
+                    sign = match v {
+                        ..0 => "-",
+                        _ if plus => "+",
+                        _ if space => " ",
+                        _ => "",
+                    };
+                    v.unsigned_abs().to_string().into_bytes()
+                }
+                b'u' | b'U' | b'o' | b'O' | b'x' | b'X' | b'p' => {
+                    let v = argument(self);
+                    let v = if short { v as i16 as u32 } else { v };
+                    match kind {
+                        b'u' | b'U' => v.to_string(),
+                        b'o' | b'O' => format!("{}{v:o}", if alternate { "0" } else { "" }),
+                        b'X' => {
+                            sign = if alternate && v != 0 { "0X" } else { "" };
+                            format!("{v:X}")
+                        }
+                        _ => {
+                            sign = if alternate && v != 0 { "0x" } else { "" };
+                            format!("{v:x}")
+                        }
+                    }
+                    .into_bytes()
+                }
+                b'n' => {
+                    let to = argument(self);
+                    self.set_word(to, out.len() as u32);
+                    continue;
+                }
+                c => {
+                    out.push(c);
+                    continue;
+                }
+            };
+            let is_number = !matches!(kind, b'c' | b's');
+            let width = (width as usize).min(0x1000);
+            let mut least = if is_number { precision.unwrap_or(0).min(0x1000) } else { 0 };
+            if is_number && zeros && !left && precision.is_none() {
+                least = width.saturating_sub(sign.len());
+            }
+            let zeros = least.saturating_sub(digits.len());
+            let spaces = width.saturating_sub(sign.len() + zeros + digits.len());
+            let pad = |out: &mut Vec<u8>, n: usize, c: u8| out.resize(out.len() + n, c);
+            if !left {
+                pad(&mut out, spaces, b' ');
+            }
+            out.extend(sign.bytes());
+            pad(&mut out, zeros, b'0');
+            out.extend(digits);
+            if left {
+                pad(&mut out, spaces, b' ');
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------ programs
+
+    /// LoadTest(file, header), Load(file, header) and LoadExec(file, stack, offset).
+    fn load_file(&mut self, n: u32, [name, a1, a2]: [u32; 3]) -> Then {
+        let path = self.text(name);
+        let exe = self.disc_file(&path).and_then(|(disc, place)| {
+            let size = if n == 0x41 { crate::exe::HEADER as u32 } else { place.1 };
+            Some((disc.read_file((place.0, size.min(place.1)))?, size))
+        });
+        let Some((file, size)) = exe else {
+            if n == 0x51 {
+                self.print(&format!("BIOS: cannot start {path}\n"));
+                self.cpu.jump(kernel::image().label("over"));
+                return Go;
+            }
+            return Return(0);
+        };
+        if self.busy(files::SEEK + u64::from(size.div_ceil(2048)) * files::SECTOR) {
+            return Again;
+        }
+        if n == 0x41 || n == 0x42 {
+            for i in (0..0x3C).step_by(4) {
+                let w = u32::from_le_bytes(file[0x10 + i..][..4].try_into().expect("four bytes"));
+                self.set_word(a1.wrapping_add(i as u32), w);
+            }
+            if n == 0x41 {
+                return Return(1);
+            }
+        }
+        match Exe::parse(&file) {
+            Ok(exe) => {
+                self.load(&exe);
+                if n == 0x42 {
+                    return Return(1);
+                }
+                let stack = if a1 != 0 { a1.wrapping_add(a2) } else { exe.header.stack };
+                self.start(&exe.header, stack, [1, 0]);
+                Go
+            }
+            Err(why) => {
+                self.print(&format!("BIOS: cannot start {path}: {why}\n"));
+                Return(0)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the GPU
+
+    fn gpu(&mut self, register: u32, v: u32) {
+        self.register(register, v);
+        self.board.clock += 4;
+    }
+
+    /// Whether no transfer runs and the GPU takes a command, as gpu_sync waits for.
+    fn gpu_is_ready(&mut self) -> bool {
+        let status = self.board.peek_word(GP1);
+        if status >> 29 & 3 != 0 {
+            if self.board.peek_word(0x1F80_10A8) & 1 << 24 != 0 || status & 1 << 28 == 0 {
+                return false;
+            }
+            self.gpu(GP1, 0x0400_0000);
+        }
+        status & 1 << 28 != 0
+    }
+
+    fn gpu_dma(&mut self, from: u32, blocks: u32, control: u32) {
+        self.gpu(GP1, 0x0400_0002);
+        let priorities = self.board.peek_word(0x1F80_10F0);
+        self.register(0x1F80_10F0, priorities | 0x800);
+        self.register(0x1F80_10A0, from);
+        self.register(0x1F80_10A4, blocks);
+        self.register(0x1F80_10A8, control);
+    }
+
+    // ------------------------------------------------------------------ events and threads
+
+    fn free_event(&mut self) -> Option<u32> {
+        let (first, size) = (self.word(at::EVCB), self.word(at::EVCB + 4));
+        (0..size / EVENT_SIZE).find(|i| self.word(first + i * EVENT_SIZE + 4) == 0)
+    }
+
+    fn event(&mut self, handle: u32) -> Option<u32> {
+        let (first, size) = (self.word(at::EVCB), self.word(at::EVCB + 4));
+        let at = (handle & 0xFFFF) * EVENT_SIZE;
+        (at < size).then_some(first + at)
+    }
+
+    fn free_thread(&mut self) -> Option<u32> {
+        let (first, size) = (self.word(at::TCB), self.word(at::TCB + 4));
+        (0..size / THREAD_SIZE).find(|i| self.word(first + i * THREAD_SIZE) == 0x1000)
+    }
+
+    fn thread_of(&mut self, handle: u32) -> Option<u32> {
+        let (first, size) = (self.word(at::TCB), self.word(at::TCB + 4));
+        let at = (handle & 0xFFFF) * THREAD_SIZE;
+        (at < size).then_some(first + at)
+    }
+
+    /// ChangeTh, which the original does with an exception: this thread goes on after the call
+    /// when another changes back.
+    fn change_thread(&mut self, to: u32) -> Then {
+        let from = self.thread();
+        self.cpu.r[2] = 1;
+        for i in 1..32 {
+            self.set_word(from + tcb::REGISTERS + 4 * i, self.cpu.r[i as usize]);
+        }
+        let sr = self.cpu.cop0.sr;
+        for (at, v) in [
+            (tcb::EPC, self.cpu.pc),
+            (tcb::HI, self.cpu.hi),
+            (tcb::LO, self.cpu.lo),
+            (tcb::SR, sr & !0x3F | (sr << 2 & 0x3C)),
+        ] {
+            self.set_word(from + at, v);
+        }
+        let pcb = self.word(at::PCB);
+        self.set_word(pcb, to);
+        self.return_from_exception()
+    }
+
+    // ------------------------------------------------------------------ controllers
+
+    fn start_pads(&mut self) -> Then {
+        let element = Self::pads_element();
+        self.dequeue(2, element);
+        self.enqueue(2, element);
+        self.set_word(var::PADS_STARTED, 1);
+        self.board.irq.status &= !1;
+        self.board.irq.mask |= 1;
+        Return(1)
+    }
+
+    /// Fills the programs' buffers with what the controllers say.
+    pub(super) fn read_pads(&mut self) {
+        for port in 0..2 {
+            let buffer = self.word(var::PAD_BUFFERS + 8 * port);
+            let output = self.word(var::PAD_OUTPUT + 8 * port);
+            let motors = if output != 0 { self.bytes(output, 2) } else { vec![0; 2] };
+            let state = self.board.controllers.poll(port as usize, [motors[0], motors[1]]);
+            if buffer == 0 {
+                continue;
+            }
+            match state {
+                Some(state) => {
+                    self.set_byte(buffer, 0);
+                    self.set_bytes(buffer + 1, &state);
+                }
+                None => self.set_byte(buffer, 0xFF),
+            }
+        }
+        let to = self.word(var::PAD_BUTTONS);
+        if to != 0 {
+            let v = self.pad_buttons();
+            self.set_word(to, v);
+        }
+    }
+
+    /// The buttons of both digital controllers, as PAD_dr has them.
+    fn pad_buttons(&mut self) -> u32 {
+        let mut v = 0;
+        for port in 0..2 {
+            let at = var::HIDDEN_PADS + 0x22 * port;
+            let state = self.bytes(at, 4);
+            let buttons = if state[0] == 0 && state[1] == 0x41 { [state[3], state[2]] } else { [0xFF; 2] };
+            v |= u32::from(u16::from_le_bytes(buttons)) << (16 * port);
+        }
+        v
+    }
+
+    /// The control block of an open file.
+    pub(super) fn file(&mut self, handle: u32) -> Option<u32> {
+        let file = var::FILES + (handle & 0xFF) * FILE_SIZE;
+        (handle < 16 && self.word(file) != 0).then_some(file)
+    }
+}

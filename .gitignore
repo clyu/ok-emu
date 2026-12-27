@@ -9,6 +9,12 @@
 /*.smc
 /*.gen
 /*.smd
+/*.cue
+/*.m3u
+/*.iso
+/*.img
+/*.bin
+/*.exe
 # Personal Claude Code settings and notes.
 /.claude/settings.local.json
 /CLAUDE.local.md

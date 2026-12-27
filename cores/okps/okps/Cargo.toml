@@ -1,0 +1,26 @@
+[package]
+name = "okps"
+description = "OK-PS: the PlayStation core of ok-emu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ok-api.workspace = true
+ok-debug.workspace = true
+ok-run.workspace = true
+ok-ui.workspace = true
+ok-gfx.workspace = true
+ok-mcp.workspace = true
+okps-core.workspace = true
+okps-emu.workspace = true
+okps-jit.workspace = true
+okps-mcp.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

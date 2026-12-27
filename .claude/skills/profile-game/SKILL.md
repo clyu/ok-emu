@@ -45,7 +45,7 @@ at. This is about finding the cause.
 - Compiled guest code appears as addresses in `memfd:<core>-jit-code (deleted)`, without symbols,
   and that of the SA-1, the GSU, the Cx4 and the Mega Drive's Z80 in one of its own each
   (`memfd:oksfc-sa1-jit-code`). What the JIT leaves to the interpreter runs in `okfc_core::cpu`,
-  `oksfc_core::cpu` (the SA-1's too), `okmd_core::m68k` and `okmd_core::z80`.
+  `oksfc_core::cpu` (the SA-1's too), `okmd_core::m68k`, `okmd_core::z80` and `okps_core::cpu`.
 
 ## Finding the cause
 

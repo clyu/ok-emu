@@ -1,6 +1,6 @@
 ---
 name: check-screen
-description: What an emulation fault looks like on the NES, SNES and Mega Drive, what is normal there, and how to trace a doubtful screen or behaviour to the game or to the core. Use it when checking that games look right after a change, or when a screen looks wrong.
+description: What an emulation fault looks like on the NES, SNES, Mega Drive and PlayStation, what is normal there, and how to trace a doubtful screen or behaviour to the game or to the core. Use it when checking that games look right after a change, or when a screen looks wrong.
 ---
 
 ## Reaching the scenes
@@ -50,6 +50,9 @@ Normal, as screenshots are the raw picture:
 - Mega Drive: 8 lines above and 8 below the picture in one colour, with dots of other colours in
   them (a game changing the palette); a left column of 16 dots that does not follow the rest
   when columns scroll vertically apart.
+- PlayStation: textures that bend and swim and edges that jump by a dot, as polygons have neither
+  perspective nor fractions of a dot; seams of a dot between polygons; a dither pattern; black
+  borders of a picture smaller than the screen; blocks around what moves in a movie.
 
 ## The game's own, or a fault
 
@@ -81,6 +84,13 @@ the video chip made of it:
   to the RAM that DMA took them from. `get_vdp_state`, `get_sprites` (in the order the VDP goes
   through them), `render_plane`, `render_tiles` and `render_palette` show them, and `silence`
   leaves layers out of the picture.
+- PlayStation: the picture is a part of VRAM (`display` in `get_gpu_state`), where the game draws
+  and keeps its textures and palettes. `render_vram` shows any of it, with `bits` and `palette` as a
+  polygon takes its texture. If a texture is wrong in VRAM, look at what put it there: a write
+  breakpoint on $1F801810 stops at the processor's commands, not at those that DMA channel 2 sends,
+  for which break on writes to the RAM it took them from. If it is right, look at the commands that
+  drew with it. Points at wrong places come from the GTE (`get_gte_state`), whose flag register
+  tells of what went out of range.
 
 For a behaviour (a return to the title, a hang, a save that does not come out), find the path the
 code took: stop shortly before it, record with `get_trace enable=N`, which keeps the last N

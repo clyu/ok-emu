@@ -1,0 +1,23 @@
+[package]
+name = "okps-emu"
+description = "OK-PS as a machine that ok-emu runs: engine selection, debugger, cheats, movie frames, work counts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ok-api.workspace = true
+ok-debug.workspace = true
+ok-run.workspace = true
+okps-core.workspace = true
+okps-jit.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+schemars.workspace = true
+
+[lints]
+workspace = true

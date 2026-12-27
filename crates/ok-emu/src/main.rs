@@ -13,7 +13,7 @@ use ok_api::{Core, Host};
 use ok_ui::Backend;
 
 /// The cores, in the order the help lists them.
-static CORES: &[&dyn Core] = &[&okfc::CORE, &oksfc::CORE, &okmd::CORE];
+static CORES: &[&dyn Core] = &[&okfc::CORE, &oksfc::CORE, &okmd::CORE, &okps::CORE];
 
 /// `--help` of the executable: what it takes itself, and what the cores and the backend add.
 fn cli(cores: &[&dyn Core], ui: &dyn Backend) -> Command {

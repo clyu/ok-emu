@@ -18,6 +18,11 @@
       "type": "stdio",
       "command": "./target/debug/ok-emu",
       "args": ["--core", "okmd", "run", "--headless", "--mcp", "stdio"]
+    },
+    "ok-emu-ps-headless": {
+      "type": "stdio",
+      "command": "./target/debug/ok-emu",
+      "args": ["--core", "okps", "run", "--headless", "--mcp", "stdio"]
     }
   }
 }

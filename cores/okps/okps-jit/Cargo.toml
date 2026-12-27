@@ -1,0 +1,22 @@
+[package]
+name = "okps-jit"
+description = "R3000A to x86-64 JIT compiler for OK-PS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+okps-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+ok-jit-x64.workspace = true
+dynasmrt.workspace = true
+
+[dev-dependencies]
+ok-test.workspace = true
+
+[lints]
+workspace = true

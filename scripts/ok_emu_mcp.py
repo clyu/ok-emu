@@ -113,6 +113,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from console_roms import companions
+
 DEFAULT_PORT = 6502
 PROTOCOL_VERSION = "2025-06-18"
 INVALID_PARAMS = -32602  # JSON-RPC error code
@@ -319,10 +321,11 @@ class StdioClient(Client):
         self._dir = tempfile.TemporaryDirectory(prefix="stdio-", dir=RUN_DIR)
         link = Path(self._dir.name) / rom.name
         link.symlink_to(rom)
-        # The firmware of the SNES's DSP chips, which the core looks for next to the ROM.
-        for firmware in rom.parent.glob("dsp*.bin"):
-            if firmware != rom:
-                (link.parent / firmware.name).symlink_to(firmware)
+        for file in companions(rom):
+            if file.is_relative_to(rom.parent):
+                beside = link.parent / file.relative_to(rom.parent)
+                beside.parent.mkdir(parents=True, exist_ok=True)
+                beside.symlink_to(file)
         cmd = [str(ok_emu)] + (["--core", core] if core else [])
         cmd += ["run", "--headless", "--mcp", "stdio"]
         cmd += ["--play", play] if play else []

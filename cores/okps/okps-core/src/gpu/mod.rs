@@ -1,0 +1,878 @@
+//! The GPU: its commands, VRAM, and the picture that it sends to the screen.
+//!
+//! A command draws as soon as its last word has come. What it takes the hardware is kept as the
+//! time at which the GPU is ready again, which its status shows and DMA waits for.
+
+pub mod raster;
+pub mod timing;
+
+use serde::{Deserialize, Serialize};
+
+use self::raster::{Style, Vertex, to_15};
+use self::timing::Video;
+use crate::counters::GpuCounters;
+
+/// VRAM's size in halfwords, a dot each in the frame buffers.
+pub const WIDTH: usize = 1024;
+pub const HEIGHT: usize = 512;
+
+/// The most dots of a line of the picture,
+pub const MAX_COLUMNS: usize = 640;
+/// and its most lines: those of a PAL field, twice.
+pub const MAX_ROWS: usize = 576;
+/// Halfwords from a line of [`Gpu::picture`] to the next: a dot of 24 bits has two.
+pub const STRIDE: usize = 2 * MAX_COLUMNS;
+
+/// Lines that a picture shows without interlacing, for NTSC and for PAL,
+pub const ROWS: [u32; 2] = [240, 288];
+/// and the field's line that is the first of them.
+const FIRST_ROW: [u32; 2] = [16, 20];
+
+/// What the next word to GP0 is.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum Expect {
+    /// A command, or a parameter of the one in the buffer.
+    #[default]
+    Command,
+    /// The next point of a line of several, until the end code.
+    Polyline,
+    /// Two dots for VRAM.
+    Image(Transfer),
+}
+
+/// A copy between VRAM and the processor under way.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+struct Transfer {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    /// Dots copied.
+    done: u32,
+}
+
+impl Transfer {
+    fn new(at: u32, size: u32) -> Self {
+        let (width, height) = copy_size(size);
+        Self { x: at & 0x3FF, y: at >> 16 & 0x1FF, width, height, done: 0 }
+    }
+
+    /// Where in VRAM the next dot is.
+    fn next(&mut self) -> usize {
+        let (x, y) = (self.x + self.done % self.width, self.y + self.done / self.width);
+        self.done += 1;
+        y as usize % HEIGHT * WIDTH + x as usize % WIDTH
+    }
+
+    fn ended(&self) -> bool {
+        self.done >= self.width * self.height
+    }
+
+    fn words_left(&self) -> u32 {
+        (self.width * self.height - self.done).div_ceil(2)
+    }
+}
+
+/// The size of a copy, of which 0 is the most.
+fn copy_size(size: u32) -> (u32, u32) {
+    ((size & 0xFFFF).wrapping_sub(1) % 0x400 + 1, (size >> 16).wrapping_sub(1) % 0x200 + 1)
+}
+
+/// The texture page and window, and the colours of the last colour table used, which the GPU
+/// keeps: writes to VRAM do not change them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Texture {
+    /// The page's first halfword and line.
+    page: (usize, usize),
+    /// 0, 1 or 2 and 3: 4, 8 or 16 bits a texel.
+    depth: u8,
+    window_and: (u8, u8),
+    window_or: (u8, u8),
+    #[serde(with = "crate::arrays::items")]
+    clut: [u16; 256],
+    /// What was loaded: the table's place, and the number of its colours above. `u32::MAX` if
+    /// nothing.
+    clut_key: u32,
+}
+
+/// The GPU.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gpu {
+    #[serde(with = "crate::arrays::halfwords")]
+    pub vram: Box<[u16; WIDTH * HEIGHT]>,
+    pub video: Video,
+
+    /// The words of the command that is coming in, and how many it has.
+    buffer: [u32; 12],
+    received: u8,
+    expect: Expect,
+    /// The style and the last point of a line of several.
+    polyline: (u32, u32, u32),
+    /// The copy to the processor under way.
+    reading: Option<Transfer>,
+    /// What GP0 reads when nothing is copied.
+    latch: u32,
+    /// The cycle at which what it draws is done.
+    busy_until: u64,
+
+    /// GP0's $E1 to $E6 as they were written, for reading back.
+    settings: [u32; 6],
+    texture: Texture,
+    /// The drawing area: left, top, right and bottom, all included.
+    area: (i32, i32, i32, i32),
+    offset: (i32, i32),
+    blend_mode: u8,
+    dither: bool,
+    draw_to_display: bool,
+    /// Rectangles read their texture from right to left, from bottom to top.
+    flip: (bool, bool),
+    /// Bit 15, if it is set in every dot drawn, and if dots that have it are left as they are.
+    mask_set: u16,
+    mask_check: u16,
+
+    /// GP1's $09 lets $E1 and polygons turn textures off.
+    textures_can_be_off: bool,
+    /// GP1's $08 as it was written.
+    mode: u32,
+    display_off: bool,
+    pub dma_direction: u32,
+    pub irq: bool,
+    /// The first dot shown, in VRAM.
+    origin: (u32, u32),
+    /// GP1's $06 as it was written.
+    range: u32,
+    /// The field shown is that of the frame buffer's odd lines.
+    shows_odd_lines: bool,
+
+    /// The picture shown last, and the one that is being shown.
+    #[serde(skip, default = "blank_picture")]
+    front: Box<[u16]>,
+    #[serde(skip, default = "blank_picture")]
+    back: Box<[u16]>,
+    size: Size,
+    drawing: Size,
+    /// Pictures finished.
+    pub frames: u64,
+    #[serde(skip)]
+    pub counters: GpuCounters,
+}
+
+/// The bit of $E1 that turns textures off.
+const TEXTURES_OFF: u32 = 1 << 11;
+
+/// The size of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+    /// A dot has 24 bits, in two halfwords, red and green in the first.
+    pub deep: bool,
+}
+
+const SIZE: Size = Size { width: 320, height: ROWS[0], deep: false };
+
+fn blank_picture() -> Box<[u16]> {
+    vec![0; STRIDE * MAX_ROWS].into()
+}
+
+/// The mean cost of drawing, in parts of 256 of a cycle, as programs measured it on a console.
+mod cost {
+    pub const PART: u32 = 256;
+    /// A dot without a texture, and what mixing it with the one behind adds.
+    pub const DOT: u32 = 135;
+    pub const BLENDED: u32 = 69;
+    /// A dot of a rectangle with a texture.
+    pub const TEXEL: u32 = 270;
+    /// What a dot of a polygon with a texture of 4, 8 and 16 bits a texel costs.
+    pub const POLYGON_TEXEL: [u32; 4] = [320, 400, 713, 713];
+    /// A dot that is filled, or copied within VRAM.
+    pub const FILLED: u32 = 22;
+    pub const COPIED: u32 = 343;
+    /// Cycles for each line of a primitive,
+    pub const LINE: u32 = 2;
+    /// and to set one up.
+    pub const POLYGON: u32 = 60;
+    pub const TEXTURED: u32 = 60;
+    pub const SHADED: u32 = 60;
+    pub const OTHER: u32 = 16;
+}
+
+impl Gpu {
+    pub fn new(pal_console: bool) -> Self {
+        let mut gpu = Self {
+            vram: vec![0; WIDTH * HEIGHT].into_boxed_slice().try_into().expect("its size"),
+            video: Video::new(pal_console),
+            buffer: [0; 12],
+            received: 0,
+            expect: Expect::Command,
+            polyline: (0, 0, 0),
+            reading: None,
+            latch: 0,
+            busy_until: 0,
+            settings: [0; 6],
+            texture: Texture {
+                page: (0, 0),
+                depth: 0,
+                window_and: (0xFF, 0xFF),
+                window_or: (0, 0),
+                clut: [0; 256],
+                clut_key: u32::MAX,
+            },
+            area: (0, 0, 0, 0),
+            offset: (0, 0),
+            blend_mode: 0,
+            dither: false,
+            draw_to_display: false,
+            flip: (false, false),
+            mask_set: 0,
+            mask_check: 0,
+            textures_can_be_off: false,
+            mode: 0,
+            display_off: true,
+            dma_direction: 0,
+            irq: false,
+            origin: (0, 0),
+            range: 0,
+            shows_odd_lines: false,
+            front: blank_picture(),
+            back: blank_picture(),
+            size: SIZE,
+            drawing: SIZE,
+            frames: 0,
+            counters: GpuCounters::default(),
+        };
+        gpu.write_gp1(0);
+        gpu
+    }
+
+    // ------------------------------------------------------------------ registers
+
+    /// Whether the picture has the lines of two fields.
+    fn lines_doubled(&self) -> bool {
+        self.mode & 0x24 == 0x24
+    }
+
+    /// What GP1 reads at `now`.
+    pub fn status(&self, now: u64) -> u32 {
+        let e1 = self.settings[0];
+        let ready = now >= self.busy_until;
+        let idle = ready && self.received == 0 && self.expect == Expect::Command;
+        // While a copy into VRAM waits for words, the buffer has room for them.
+        let empties = match self.expect {
+            Expect::Image(_) => ready,
+            _ => idle,
+        };
+        let mut v = e1 & 0x7FF
+            | (self.settings[5] & 3) << 11
+            | u32::from(!self.video.interlaced || self.video.odd) << 13
+            | (e1 >> 11 & 1) << 15
+            | (self.mode >> 6 & 1) << 16
+            | (self.mode & 0x3F) << 17
+            | u32::from(self.display_off) << 23
+            | u32::from(self.irq) << 24
+            | u32::from(idle) << 26
+            | u32::from(self.reading.is_some()) << 27
+            | u32::from(empties) << 28
+            | self.dma_direction << 29;
+        v |= match self.dma_direction {
+            0 => 0,
+            1 => u32::from(ready),
+            2 => v >> 28 & 1,
+            _ => v >> 27 & 1,
+        } << 25;
+        let odd = if self.lines_doubled() { self.shows_odd_lines } else { self.video.line & 1 != 0 };
+        v | u32::from(odd && !self.video.vblank()) << 31
+    }
+
+    /// When the GPU has drawn everything that it was sent.
+    pub fn busy_until(&self) -> u64 {
+        self.busy_until
+    }
+
+    /// Reads GP0: dots copied from VRAM, or what GP1 was asked for.
+    pub fn read_gp0(&mut self) -> u32 {
+        if let Some(t) = &mut self.reading {
+            let low = self.vram[t.next()];
+            let high = if t.ended() { 0 } else { self.vram[t.next()] };
+            self.latch = u32::from(low) | u32::from(high) << 16;
+            if t.ended() {
+                self.reading = None;
+            }
+        }
+        self.latch
+    }
+
+    pub fn peek_gp0(&self) -> u32 {
+        self.latch
+    }
+
+    /// Writes a command to GP1.
+    pub fn write_gp1(&mut self, v: u32) {
+        match v >> 24 & 0x3F {
+            0x00 => {
+                self.reset_commands();
+                self.irq = false;
+                self.display_off = true;
+                self.dma_direction = 0;
+                self.origin = (0, 0);
+                self.set_range(0x200 | (0x200 + 256 * 10) << 12);
+                self.video.shown_lines = (0x10, 0x10 + 240);
+                self.set_mode(0);
+                self.textures_can_be_off = false;
+                for command in 0xE1..=0xE6 {
+                    self.set(command << 24);
+                }
+            }
+            0x01 => self.reset_commands(),
+            0x02 => self.irq = false,
+            0x03 => self.display_off = v & 1 != 0,
+            0x04 => self.dma_direction = v & 3,
+            0x05 => self.origin = (v & 0x3FF, v >> 10 & 0x1FF),
+            0x06 => self.set_range(v),
+            0x07 => self.video.shown_lines = (v & 0x3FF, v >> 10 & 0x3FF),
+            0x08 => self.set_mode(v),
+            0x09 => self.textures_can_be_off = v & 1 != 0,
+            0x10..=0x1F => match v & 0xF {
+                n @ 2..=5 => {
+                    self.latch = self.settings[n as usize - 1] & 0xF_FFFF
+                        | self.settings[4] & [0, 0x30_0000][usize::from(n == 5)]
+                }
+                7 => self.latch = 2,
+                8 => self.latch = 0,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn reset_commands(&mut self) {
+        self.received = 0;
+        self.expect = Expect::Command;
+        self.reading = None;
+        self.busy_until = 0;
+        self.texture.clut_key = u32::MAX;
+    }
+
+    fn set_range(&mut self, v: u32) {
+        self.range = v;
+        self.video.shown = (v & 0xFFF, v >> 12 & 0xFFF);
+    }
+
+    fn set_mode(&mut self, v: u32) {
+        self.mode = v & 0xFF;
+        self.video.pal = v & 8 != 0;
+        self.video.interlaced = v & 0x20 != 0;
+        self.video.dot = if v & 0x40 != 0 { 7 } else { [10, 8, 5, 4][v as usize & 3] };
+    }
+
+    // ------------------------------------------------------------------ commands
+
+    /// Writes a word to GP0 at `now`; whether it requested an interrupt.
+    pub fn write_gp0(&mut self, v: u32, now: u64) -> bool {
+        match &mut self.expect {
+            Expect::Image(t) => {
+                let (set, check) = (self.mask_set, self.mask_check);
+                for dot in [v as u16, (v >> 16) as u16] {
+                    if !t.ended() {
+                        let at = t.next();
+                        if self.vram[at] & check == 0 {
+                            self.vram[at] = dot | set;
+                        }
+                    }
+                }
+                if t.ended() {
+                    self.expect = Expect::Command;
+                }
+                return false;
+            }
+            Expect::Polyline => {
+                self.add_point(v, now);
+                return false;
+            }
+            Expect::Command => {}
+        }
+        self.buffer[usize::from(self.received)] = v;
+        self.received += 1;
+        let command = self.buffer[0] >> 24;
+        if self.received < words(command) {
+            return false;
+        }
+        self.received = 0;
+        self.run(command, now)
+    }
+
+    /// The words that a copy into VRAM still waits for.
+    pub fn image_words_left(&self) -> u32 {
+        match &self.expect {
+            Expect::Image(t) => t.words_left(),
+            _ => 0,
+        }
+    }
+
+    /// Has the GPU work for `cycles` more from `now` on.
+    fn work(&mut self, now: u64, cycles: u32) {
+        self.busy_until = self.busy_until.max(now) + u64::from(cycles);
+    }
+
+    fn run(&mut self, command: u32, now: u64) -> bool {
+        let b = self.buffer;
+        match command {
+            0x01 => self.texture.clut_key = u32::MAX,
+            0x02 => self.fill(now),
+            0x1F => {
+                let raised = !self.irq;
+                self.irq = true;
+                return raised;
+            }
+            0x20..=0x3F => self.polygon(command, now),
+            0x40..=0x5F => {
+                let shaded = command & 0x10 != 0;
+                let (second, point) = if shaded { (b[2], b[3]) } else { (b[0], b[2]) };
+                self.line(command, (b[0], b[1]), (second, point), now);
+                if command & 8 != 0 {
+                    self.polyline = (command, second, point);
+                    self.expect = Expect::Polyline;
+                }
+            }
+            0x60..=0x7F => self.rectangle(command, now),
+            0x80..=0x9F => self.copy(now),
+            0xA0..=0xBF => {
+                self.expect = Expect::Image(Transfer::new(b[1], b[2]));
+                self.work(now, cost::OTHER);
+            }
+            0xC0..=0xDF => {
+                self.reading = Some(Transfer::new(b[1], b[2]));
+                self.work(now, cost::OTHER);
+            }
+            0xE1..=0xE6 => self.set(b[0]),
+            _ => {}
+        }
+        false
+    }
+
+    /// The settings that GP0's commands $E1 to $E6 make.
+    fn set(&mut self, v: u32) {
+        let n = (v >> 24) as usize - 0xE1;
+        self.settings[n] = v & 0xFF_FFFF;
+        match n {
+            0 => {
+                self.set_page(v);
+                self.dither = v & 1 << 9 != 0;
+                self.draw_to_display = v & 1 << 10 != 0;
+                self.flip = (v & 1 << 12 != 0, v & 1 << 13 != 0);
+            }
+            1 => {
+                let window = |mask: u32, offset: u32| {
+                    let (mask, offset) = ((v >> mask & 0x1F) << 3, (v >> offset & 0x1F) << 3);
+                    (!mask as u8, (offset & mask) as u8)
+                };
+                let ((and_x, or_x), (and_y, or_y)) = (window(0, 10), window(5, 15));
+                self.texture.window_and = (and_x, and_y);
+                self.texture.window_or = (or_x, or_y);
+            }
+            2 => (self.area.0, self.area.1) = ((v & 0x3FF) as i32, (v >> 10 & 0x1FF) as i32),
+            3 => (self.area.2, self.area.3) = ((v & 0x3FF) as i32, (v >> 10 & 0x1FF) as i32),
+            4 => self.offset = (signed_11(v), signed_11(v >> 11)),
+            _ => {
+                self.mask_set = if v & 1 != 0 { 0x8000 } else { 0 };
+                self.mask_check = if v & 2 != 0 { 0x8000 } else { 0 };
+            }
+        }
+    }
+
+    /// The part of $E1 that polygons with a texture change too.
+    fn set_page(&mut self, v: u32) {
+        let v = if self.textures_can_be_off { v } else { v & !TEXTURES_OFF };
+        self.settings[0] = self.settings[0] & !0x9FF | v & 0x9FF;
+        self.texture.page = ((v & 0xF) as usize * 64, (v >> 4 & 1) as usize * 256);
+        self.texture.depth = (v >> 7 & 3) as u8;
+        self.blend_mode = (v >> 5 & 3) as u8;
+    }
+
+    /// Loads the colour table at `place`, unless the GPU has it.
+    fn load_clut(&mut self, place: u32) {
+        let colours = match self.texture.depth {
+            0 => 16,
+            1 => 256,
+            _ => return,
+        };
+        let place = place & 0x7FFF;
+        let (had, count) = (self.texture.clut_key & 0xFFFF, self.texture.clut_key >> 16);
+        if had == place && count >= colours {
+            return;
+        }
+        let line = (place >> 6) as usize * WIDTH;
+        for i in 0..colours as usize {
+            self.texture.clut[i] = self.vram[line + ((place & 0x3F) as usize * 16 + i) % WIDTH];
+        }
+        self.texture.clut_key = place | colours << 16;
+    }
+
+    fn vertex(&self, at: u32, rgb: u32, uv: u32) -> Vertex {
+        Vertex {
+            x: signed_11(at) + self.offset.0,
+            y: signed_11(at >> 16) + self.offset.1,
+            u: uv as u8,
+            v: (uv >> 8) as u8,
+            rgb: rgb & 0xFF_FFFF,
+        }
+    }
+
+    fn polygon(&mut self, command: u32, now: u64) {
+        let (shaded, quad, textured) = (command & 0x10 != 0, command & 8 != 0, command & 4 != 0);
+        let modulated = command & 1 == 0;
+        let step = 1 + usize::from(shaded) + usize::from(textured);
+        let b = self.buffer;
+        let mut v = [Vertex::default(); 4];
+        // Without shading, only the first vertex has a colour before it.
+        let first = usize::from(!shaded);
+        for (i, v) in v.iter_mut().enumerate().take(3 + usize::from(quad)) {
+            let at = first + i * step + usize::from(shaded);
+            let rgb = if shaded { b[at - 1] } else { b[0] };
+            *v = self.vertex(b[at], rgb, if textured { b[at + 1] } else { 0 });
+        }
+        if textured {
+            self.set_page(b[first + step + usize::from(shaded) + 1] >> 16);
+            self.load_clut(b[first + usize::from(shaded) + 1] >> 16);
+        }
+        let textured = textured && self.settings[0] & TEXTURES_OFF == 0;
+        let style = Style { textured, modulated, shaded, blended: command & 2 != 0, dithered: self.dither };
+        let (mut dots, mut lines) = self.draw_triangle(&[v[0], v[1], v[2]], style);
+        if quad {
+            let second = self.draw_triangle(&[v[1], v[2], v[3]], style);
+            dots += second.0;
+            lines += second.1;
+        }
+        let mut dot = if textured { cost::POLYGON_TEXEL[usize::from(self.texture.depth)] } else { cost::DOT };
+        if style.blended && !textured {
+            dot += cost::BLENDED;
+        }
+        let setup = cost::POLYGON + if textured { cost::TEXTURED } else { 0 } + if shaded { cost::SHADED } else { 0 };
+        self.work(now, setup * (1 + u32::from(quad)) + lines * cost::LINE + dots * dot / cost::PART);
+        self.counters.polygons += 1 + u64::from(quad);
+        self.counters.dots += u64::from(dots);
+    }
+
+    fn rectangle(&mut self, command: u32, now: u64) {
+        let textured = command & 4 != 0;
+        let b = self.buffer;
+        let v = self.vertex(b[1], b[0], if textured { b[2] } else { 0 });
+        let (width, height) = match command >> 3 & 3 {
+            0 => {
+                let size = b[2 + usize::from(textured)];
+                (size & 0x3FF, size >> 16 & 0x1FF)
+            }
+            1 => (1, 1),
+            2 => (8, 8),
+            _ => (16, 16),
+        };
+        if textured {
+            self.load_clut(b[2] >> 16);
+        }
+        let textured = textured && self.settings[0] & TEXTURES_OFF == 0;
+        let style =
+            Style { textured, modulated: command & 1 == 0, shaded: false, blended: command & 2 != 0, dithered: false };
+        // Like a vertex, the place wraps at 11 bits after the offset.
+        let v = Vertex { x: signed_11(v.x as u32), y: signed_11(v.y as u32), ..v };
+        let (dots, lines) = self.draw_rectangle(&v, width as i32, height as i32, style);
+        let dot = match (textured, style.blended) {
+            (true, _) => cost::TEXEL,
+            (_, false) => cost::DOT,
+            _ => cost::DOT + cost::BLENDED,
+        };
+        self.work(now, cost::OTHER + lines * cost::LINE + dots * dot / cost::PART);
+        self.counters.rectangles += 1;
+        self.counters.dots += u64::from(dots);
+    }
+
+    fn line(&mut self, command: u32, (rgb_a, a): (u32, u32), (rgb_b, b): (u32, u32), now: u64) {
+        let (a, b) = (self.vertex(a, rgb_a, 0), self.vertex(b, rgb_b, 0));
+        let style = Style {
+            textured: false,
+            modulated: false,
+            shaded: command & 0x10 != 0,
+            blended: command & 2 != 0,
+            dithered: self.dither,
+        };
+        let dots = self.draw_line(&a, &b, style);
+        self.work(now, cost::OTHER + dots);
+        self.counters.lines += 1;
+        self.counters.dots += u64::from(dots);
+    }
+
+    /// A word of a line of several points: the colour of the next, or the next, or the end.
+    fn add_point(&mut self, v: u32, now: u64) {
+        let (command, rgb, point) = self.polyline;
+        let shaded = command & 0x10 != 0;
+        if self.received == 0 {
+            if v & 0xF000_F000 == 0x5000_5000 {
+                self.expect = Expect::Command;
+                return;
+            }
+            if shaded {
+                self.buffer[0] = v;
+                self.received = 1;
+                return;
+            }
+        }
+        self.received = 0;
+        let next = if shaded { self.buffer[0] } else { rgb };
+        self.line(command, (rgb, point), (next, v), now);
+        self.polyline = (command, next, v);
+    }
+
+    fn fill(&mut self, now: u64) {
+        let [rgb, at, size, ..] = self.buffer;
+        let (x, y) = ((at & 0x3F0) as usize, (at >> 16 & 0x1FF) as usize);
+        let (width, height) = ((((size & 0x3FF) + 0xF) & !0xF) as usize, (size >> 16 & 0x1FF) as usize);
+        let (colour, skipped) = (to_15(rgb), self.skipped_field());
+        for row in 0..height {
+            let row = (y + row) % HEIGHT;
+            if row as i32 & 1 == skipped {
+                continue;
+            }
+            let line = &mut self.vram[row * WIDTH..][..WIDTH];
+            let end = x + width;
+            line[x..end.min(WIDTH)].fill(colour);
+            line[..end.saturating_sub(WIDTH)].fill(colour);
+        }
+        self.work(now, cost::OTHER + (width * height) as u32 * cost::FILLED / cost::PART);
+        self.counters.dots += (width * height) as u64;
+    }
+
+    /// Copies within VRAM. Each line is read in parts of 128 dots before they are written, which
+    /// shows where the two places overlap.
+    fn copy(&mut self, now: u64) {
+        let [_, from, to, size, ..] = self.buffer;
+        let ((sx, sy), (dx, dy)) = (split(from), split(to));
+        let (width, height) = copy_size(size);
+        let (width, height) = (width as usize, height as usize);
+        let (set, check) = (self.mask_set, self.mask_check);
+        let mut part = [0; 128];
+        for row in 0..height {
+            let (from, to) = ((sy + row) % HEIGHT * WIDTH, (dy + row) % HEIGHT * WIDTH);
+            for start in (0..width).step_by(part.len()) {
+                let part = &mut part[..(width - start).min(128)];
+                for (i, dot) in part.iter_mut().enumerate() {
+                    *dot = self.vram[from + (sx + start + i) % WIDTH];
+                }
+                for (i, &dot) in part.iter().enumerate() {
+                    let at = to + (dx + start + i) % WIDTH;
+                    if self.vram[at] & check == 0 {
+                        self.vram[at] = dot | set;
+                    }
+                }
+            }
+        }
+        self.work(now, cost::OTHER + (width * height) as u32 * cost::COPIED / cost::PART);
+    }
+
+    // ------------------------------------------------------------------ the picture
+
+    /// A line of a field starts: it is copied from VRAM into the picture, as it is then.
+    pub fn show_line(&mut self) {
+        let line = self.video.line;
+        let pal = usize::from(self.video.pal);
+        let doubled = self.lines_doubled();
+        if line == 0 {
+            self.shows_odd_lines = self.video.odd;
+            let width = if self.mode & 0x40 != 0 { 368 } else { [256, 320, 512, 640][self.mode as usize & 3] };
+            let height = ROWS[pal] * if doubled { 2 } else { 1 };
+            let size = Size { width, height, deep: self.mode & 0x10 != 0 };
+            if size != self.drawing {
+                self.drawing = size;
+                self.back.fill(0);
+            }
+        }
+        let row = line.wrapping_sub(FIRST_ROW[pal]);
+        if row >= self.drawing.height / if self.drawing.height > ROWS[1] { 2 } else { 1 } {
+            return;
+        }
+        // In an interlaced picture, a field has every second line, and the others stay.
+        let (row, step) =
+            if self.drawing.height > ROWS[1] { (2 * row + u32::from(self.shows_odd_lines), 2) } else { (row, 1) };
+        let Size { width, deep, .. } = self.drawing;
+        let halfwords = if deep { 2 } else { 1 };
+        let out = &mut self.back[row as usize * STRIDE..][..width as usize * halfwords];
+        let (top, bottom) = self.video.shown_lines;
+        if self.display_off || !(top..bottom).contains(&line) {
+            out.fill(0);
+            return;
+        }
+        let (left, right) = self.video.shown;
+        let dots = ((right.saturating_sub(left) / self.video.dot + 2) & !3) as i32;
+        // The place on the screen, moved so that a picture that fits is seen whole.
+        let width = width as i32;
+        let place = (left as i32 - 608) / self.video.dot as i32;
+        let place = if dots <= width { place.clamp(0, width - dots) } else { place.clamp(width - dots, 0) };
+        let (from, to) = (place.max(0) as usize, (place + dots).clamp(0, width) as usize);
+        let skip = (-place).max(0) as usize;
+        let first = if step == 2 { (line - top) << 1 | u32::from(self.shows_odd_lines) } else { line - top };
+        let source = &self.vram[(self.origin.1 + first) as usize % HEIGHT * WIDTH..][..WIDTH];
+        out.fill(0);
+        let x = self.origin.0 as usize;
+        if deep {
+            let byte = |i: usize| source[(x + i / 2) % WIDTH] >> (8 * (i & 1)) & 0xFF;
+            for (i, dot) in out[2 * from..2 * to].chunks_exact_mut(2).enumerate() {
+                let at = 3 * (skip + i);
+                dot[0] = byte(at) | byte(at + 1) << 8;
+                dot[1] = byte(at + 2);
+            }
+        } else {
+            for (i, dot) in out[from..to].iter_mut().enumerate() {
+                *dot = source[(x + skip + i) % WIDTH] & 0x7FFF;
+            }
+        }
+    }
+
+    /// The line after the last that a picture shows.
+    pub fn last_line(&self) -> u32 {
+        let pal = usize::from(self.video.pal);
+        FIRST_ROW[pal] + ROWS[pal]
+    }
+
+    /// The picture is done.
+    pub fn end_picture(&mut self) {
+        self.frames += 1;
+        self.size = self.drawing;
+        if self.size.height > ROWS[1] {
+            // The next field goes over the lines of this one.
+            self.front.copy_from_slice(&self.back);
+        } else {
+            std::mem::swap(&mut self.front, &mut self.back);
+        }
+    }
+
+    /// The picture shown last: its lines, [`STRIDE`] halfwords apart, and its size.
+    pub fn picture(&self) -> (&[u16], Size) {
+        (&self.front, self.size)
+    }
+
+    /// Puts the pictures of `other` here, which a state does not hold.
+    pub fn keep_pictures(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.front, &mut other.front);
+        std::mem::swap(&mut self.back, &mut other.back);
+        self.counters = other.counters;
+    }
+
+    /// The part of VRAM that is shown: its first dot, and its size.
+    pub fn display_area(&self) -> (u32, u32, u32, u32) {
+        let (left, right) = self.video.shown;
+        let (top, bottom) = self.video.shown_lines;
+        let lines = bottom.saturating_sub(top) * if self.lines_doubled() { 2 } else { 1 };
+        (self.origin.0, self.origin.1, (right.saturating_sub(left) / self.video.dot + 2) & !3, lines)
+    }
+
+    /// The drawing area, left, top, right and bottom, and the drawing offset.
+    pub fn drawing_area(&self) -> ((i32, i32, i32, i32), (i32, i32)) {
+        (self.area, self.offset)
+    }
+
+    /// GP1's command $08 as it was written last, and whether the display is on.
+    pub fn display_mode(&self) -> (u32, bool) {
+        (self.mode, !self.display_off)
+    }
+
+    /// GP0's commands $E1 to $E6 as they were written last.
+    pub fn draw_settings(&self) -> [u32; 6] {
+        self.settings
+    }
+}
+
+/// The words of a command.
+fn words(command: u32) -> u8 {
+    match command {
+        0x02 => 3,
+        0x20..=0x3F => {
+            let (shaded, quad, textured) = (command >> 4 & 1, command >> 3 & 1, command >> 2 & 1);
+            let vertices = 3 + quad;
+            (1 + vertices * (1 + textured) + shaded * (vertices - 1)) as u8
+        }
+        0x40..=0x5F => 3 + (command >> 4 & 1) as u8,
+        0x60..=0x7F => 2 + (command >> 2 & 1) as u8 + u8::from(command >> 3 & 3 == 0),
+        0x80..=0x9F => 4,
+        0xA0..=0xDF => 3,
+        _ => 1,
+    }
+}
+
+fn split(at: u32) -> (usize, usize) {
+    ((at & 0x3FF) as usize, (at >> 16 & 0x1FF) as usize)
+}
+
+/// The lower 11 bits, signed.
+fn signed_11(v: u32) -> i32 {
+    (v << 21) as i32 >> 21
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gpu() -> Gpu {
+        let mut gpu = Gpu::new(false);
+        send(&mut gpu, &[0xE300_0000, 0xE400_0000 | 511 << 10 | 1023, 0xE100_0400]);
+        gpu
+    }
+
+    fn send(gpu: &mut Gpu, words: &[u32]) {
+        for &w in words {
+            gpu.write_gp0(w, 0);
+        }
+    }
+
+    fn drawn(gpu: &Gpu, x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> Vec<String> {
+        y.map(|y| x.clone().map(|x| if gpu.vram[y * WIDTH + x] != 0 { '#' } else { '.' }).collect()).collect()
+    }
+
+    #[test]
+    fn triangles_leave_out_their_right_and_bottom() {
+        let mut gpu = gpu();
+        send(&mut gpu, &[0x20FF_FFFF, 0, 4, 4 << 16]);
+        assert_eq!(drawn(&gpu, 0..5, 0..5), ["####.", "###..", "##...", "#....", "....."]);
+        // The two halves of a quad share no dot and leave none out.
+        send(&mut gpu, &[0x0200_0000, 0, 16 << 16 | 16]);
+        send(&mut gpu, &[0x2A80_8080, 0, 8, 8 << 16, 8 << 16 | 8]);
+        assert!(gpu.vram[..8].iter().all(|&v| v == gpu.vram[0]) && gpu.vram[8] == 0);
+    }
+
+    #[test]
+    fn lines_have_both_ends() {
+        let mut gpu = gpu();
+        send(&mut gpu, &[0x40FF_FFFF, 1 << 16, 1 << 16 | 3]);
+        send(&mut gpu, &[0x48FF_FFFF, 0, 0, 0x5555_5555]);
+        assert_eq!(drawn(&gpu, 0..5, 0..3), ["#....", "####.", "....."]);
+    }
+
+    #[test]
+    fn images_wrap_and_respect_the_mask() {
+        let mut gpu = gpu();
+        gpu.vram[0] = 0x8001;
+        send(&mut gpu, &[0xE600_0002, 0xA000_0000, 1023, 1 << 16 | 3, 0x0022_0011, 0x0000_0033]);
+        assert_eq!((gpu.vram[1023], gpu.vram[0], gpu.vram[1]), (0x11, 0x8001, 0x33));
+        send(&mut gpu, &[0xC000_0000, 1023, 1 << 16 | 3]);
+        assert_eq!((gpu.read_gp0(), gpu.read_gp0()), (0x8001_0011, 0x33));
+        assert!(gpu.reading.is_none());
+    }
+
+    #[test]
+    fn colour_tables_stay_loaded() {
+        let mut gpu = gpu();
+        gpu.vram[WIDTH] = 0x1234;
+        let dot = |gpu: &mut Gpu, y: u32| {
+            send(gpu, &[0x6D80_8080, y << 16, 1 << 22]);
+            gpu.vram[y as usize * WIDTH]
+        };
+        assert_eq!(dot(&mut gpu, 10), 0x1234);
+        gpu.vram[WIDTH] = 0x4321;
+        assert_eq!(dot(&mut gpu, 11), 0x1234, "the table that the GPU has");
+        send(&mut gpu, &[0x0100_0000]);
+        assert_eq!(dot(&mut gpu, 12), 0x4321);
+    }
+
+    #[test]
+    fn a_reset_gives_the_documented_status() {
+        let gpu = Gpu::new(false);
+        assert_eq!(gpu.status(0), 0x1480_2000);
+    }
+}

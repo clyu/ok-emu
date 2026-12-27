@@ -268,7 +268,41 @@ echo "okmd: installed $(find "$DEST" -type f | wc -l) files into $DEST; for the 
   "put test_inst_speed.bin, from https://gendev.spritesmind.net/forum/viewtopic.php?t=3321, into $DEST/programs too"
 }
 
-CORES=(okfc oksfc okmd)
+# okps: tests of the console's processor and chips, and small programs.
+fetch_okps() {
+local DEST="$ROOT/cores/okps/tests/roms/external"
+rm -rf "$DEST"
+mkdir -p "$DEST"/{singlestep,ps1-tests,amidog,programs} "$TMP/okps"
+# SingleStepTests R3000 (MIT): 1,000 instructions of each kind, encoded in binary.
+local SST="https://raw.githubusercontent.com/SingleStepTests/r3000/HEAD/v1" name
+local config="$TMP/okps-r3000.curl"
+for name in ADD ADDI ADDIU ADDU AND ANDI BCondZ BEQ BGTZ BLEZ BNE BREAK DIV DIVU J JAL JALR JR LB LBU LH LHU LUI LW \
+  LWL LWR MFHI MFLO MTHI MTLO MULT MULTU NOR OR ORI SB SHL SLL SLLV SLT SLTI SLTIU SLTU SRA SRAV SRL SRLV SUB SUBU SW \
+  SWL SWR SYSCALL XOR XORI; do
+  printf 'url = "%s/%s.json.bin"\noutput = "%s/singlestep/%s.bin"\n' "$SST" "$name" "$DEST" "$name" >> "$config"
+done
+echo "Downloading SingleStepTests R3000"
+curl -sSf --parallel --parallel-max 16 -K "$config"
+# Programs that test the console, with what they said and drew on one (MIT).
+echo "Downloading ps1-tests, amidog's tests and small programs"
+curl -sSfL "https://github.com/JaCzekanski/ps1-tests/releases/download/build-158/tests.zip" -o "$TMP/okps/ps1-tests.zip"
+unzip -q "$TMP/okps/ps1-tests.zip" -d "$DEST/ps1-tests"
+# Tools for other computers.
+rm -rf "$DEST/ps1-tests/tools"
+# Tests of the processor and the GTE that show what fails (they state no license: fetched, never
+# committed).
+for name in cpu cpx gte; do
+  curl -sSfL "https://psx.amidog.se/lib/exe/fetch.php?media=psx:download:psxtest_$name.zip" -o "$TMP/okps/$name.zip"
+  unzip -q -j "$TMP/okps/$name.zip" '*.exe' -d "$DEST/amidog"
+done
+# Small programs that draw, play and compute, for the comparison of the JIT and the interpreter
+# (no license stated either).
+curl -sSfL "https://github.com/PeterLemon/PSX/archive/refs/heads/master.zip" -o "$TMP/okps/programs.zip"
+unzip -q -j -o "$TMP/okps/programs.zip" '*.exe' -d "$DEST/programs"
+echo "okps: installed $(find "$DEST" -type f | wc -l) files into $DEST"
+}
+
+CORES=(okfc oksfc okmd okps)
 for core in "${@:-${CORES[@]}}"; do
   case " ${CORES[*]} " in
     *" $core "*) "fetch_$core" ;;

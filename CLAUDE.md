@@ -10,6 +10,8 @@ console runs the machine of any core:
 - OK-SFC (`oksfc`): the SNES/Super Famicom. The documentation of `oksfc-core` lists its cartridges'
   enhancement chips.
 - OK-MD (`okmd`): the Mega Drive/Genesis, without EEPROM cartridges, Mega-CD or 32X.
+- OK-PS (`okps`): the PlayStation, with a BIOS of its own in place of a dump of the console's. The
+  documentation of `okps-core` lists what of the console it leaves out.
 
 Each has a cycle-exact interpreter, an x86-64 JIT with host-mapped fastmem that gives the same
 results, and MCP tools for debugging.

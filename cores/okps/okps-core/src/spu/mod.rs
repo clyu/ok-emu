@@ -1,0 +1,523 @@
+//! The SPU: 24 voices that play compressed samples from 512 KiB of its own RAM, noise, reverb,
+//! and the CD's audio, mixed 44100 times a second.
+//!
+//! It is left behind until something needs it: an access to its registers, a transfer, or its
+//! interrupt, for which it runs sample by sample while that is enabled.
+
+mod envelope;
+mod reverb;
+mod tables;
+mod voice;
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use self::envelope::Volume;
+use self::reverb::Reverb;
+use self::voice::Voice;
+pub(crate) use self::voice::decode_block;
+
+/// Cycles of the processor for a sample.
+pub const SAMPLE_CYCLES: u64 = 768;
+/// Samples a second.
+pub const SAMPLE_RATE: u32 = 44_100;
+/// Halfwords of its RAM.
+pub const RAM_SIZE: usize = 0x4_0000;
+pub const VOICES: usize = 24;
+
+/// Halfwords that wait to be written to RAM, at most.
+const FIFO: usize = 32;
+
+/// Its registers' offsets from $1F801C00, in halfwords.
+pub mod reg {
+    pub const MAIN_VOLUME: usize = 0xC0;
+    pub const REVERB_VOLUME: usize = 0xC2;
+    pub const KEY_ON: usize = 0xC4;
+    pub const KEY_OFF: usize = 0xC6;
+    pub const PITCH_MODULATION: usize = 0xC8;
+    pub const NOISE: usize = 0xCA;
+    pub const REVERB: usize = 0xCC;
+    pub const ENDED: usize = 0xCE;
+    pub const REVERB_START: usize = 0xD1;
+    pub const IRQ_ADDRESS: usize = 0xD2;
+    pub const TRANSFER_ADDRESS: usize = 0xD3;
+    pub const DATA: usize = 0xD4;
+    pub const CONTROL: usize = 0xD5;
+    pub const TRANSFER_KIND: usize = 0xD6;
+    pub const STATUS: usize = 0xD7;
+    pub const CD_VOLUME: usize = 0xD8;
+    pub const MAIN_LEVEL: usize = 0xDC;
+    pub const REVERB_REGISTERS: usize = 0xE0;
+    pub const VOICE_LEVELS: usize = 0x100;
+}
+
+/// Bits of the control register.
+mod control {
+    pub const ENABLE: u16 = 1 << 15;
+    pub const UNMUTE: u16 = 1 << 14;
+    pub const REVERB: u16 = 1 << 7;
+    pub const IRQ: u16 = 1 << 6;
+    pub const CD_REVERB: u16 = 1 << 2;
+    pub const CD: u16 = 1 << 0;
+}
+
+/// What the parts that read and write its RAM share: the RAM, and the address whose accesses
+/// request an interrupt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Memory {
+    #[serde(with = "crate::arrays::halfwords")]
+    ram: Box<[u16; RAM_SIZE]>,
+    /// In units of 4 halfwords; `u32::MAX` while no interrupt is enabled.
+    irq_address: u32,
+    /// The address was reached.
+    hit: bool,
+}
+
+impl Memory {
+    /// Something reads or writes at the halfword `at`.
+    #[inline(always)]
+    fn touch(&mut self, at: usize) {
+        if at as u32 >> 2 == self.irq_address {
+            self.hit = true;
+        }
+    }
+
+    #[inline(always)]
+    fn read(&mut self, at: usize) -> i32 {
+        self.touch(at);
+        i32::from(self.ram[at % RAM_SIZE] as i16)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, at: usize, v: i32) {
+        self.touch(at);
+        self.ram[at % RAM_SIZE] = v as u16;
+    }
+}
+
+/// The product of two values with 15 bits of fraction.
+#[inline(always)]
+fn times(a: i32, b: i32) -> i32 {
+    (a * b) >> 15
+}
+
+fn clamp(v: i32) -> i32 {
+    v.clamp(-0x8000, 0x7FFF)
+}
+
+/// The SPU.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Spu {
+    memory: Memory,
+    /// The registers as they were written.
+    #[serde(with = "crate::arrays::items")]
+    regs: [u16; 0x200],
+    #[serde(with = "crate::arrays::items")]
+    voices: [Voice; VOICES],
+    main: [Volume; 2],
+    reverb: Reverb,
+    /// Voices to start and to release with the next sample, by their bits.
+    key_on: u32,
+    key_off: u32,
+    /// Voices that reached the end of their sample.
+    ended: u32,
+    noise_level: u16,
+    noise_timer: i32,
+    /// The control register's bits that the status shows, a sample late.
+    applied: u16,
+    irq_flag: bool,
+
+    /// The halfword that a transfer reads or writes next.
+    transfer: usize,
+    fifo: VecDeque<u16>,
+    /// The cycle at which a transfer is done.
+    busy_until: u64,
+
+    /// The halfword of the capture buffers that is written next.
+    capture: usize,
+    /// The CD's samples that have not been played.
+    cd: VecDeque<[i16; 2]>,
+
+    /// The cycle at which the next sample is made.
+    next: u64,
+    /// The samples made and not taken, left and right in turn.
+    #[serde(skip)]
+    pub samples: Vec<i16>,
+    /// Voices that a debugger silences, by their bits, and the CD's audio in bit 24.
+    #[serde(skip)]
+    pub muted: u32,
+}
+
+impl Default for Spu {
+    fn default() -> Self {
+        Self {
+            memory: Memory {
+                ram: vec![0; RAM_SIZE].into_boxed_slice().try_into().expect("its size"),
+                irq_address: u32::MAX,
+                hit: false,
+            },
+            regs: [0; 0x200],
+            voices: std::array::from_fn(|_| Voice::default()),
+            main: Default::default(),
+            reverb: Reverb::default(),
+            key_on: 0,
+            key_off: 0,
+            ended: 0,
+            noise_level: 0,
+            noise_timer: 0,
+            applied: 0,
+            irq_flag: false,
+            transfer: 0,
+            fifo: VecDeque::new(),
+            busy_until: 0,
+            capture: 0,
+            cd: VecDeque::new(),
+            next: SAMPLE_CYCLES,
+            samples: Vec::new(),
+            muted: 0,
+        }
+    }
+}
+
+impl Spu {
+    fn flags(&self, at: usize) -> u32 {
+        u32::from(self.regs[at]) | u32::from(self.regs[at + 1]) << 16
+    }
+
+    fn control(&self) -> u16 {
+        self.regs[reg::CONTROL]
+    }
+
+    pub fn ram(&self) -> &[u16; RAM_SIZE] {
+        &self.memory.ram
+    }
+
+    pub fn ram_mut(&mut self) -> &mut [u16; RAM_SIZE] {
+        &mut self.memory.ram
+    }
+
+    /// When it may next request an interrupt, if it may.
+    pub fn next_irq(&self) -> Option<u64> {
+        (self.memory.irq_address != u32::MAX && !self.irq_flag).then_some(self.next)
+    }
+
+    /// The CD's audio that waits, in samples.
+    pub fn cd_waiting(&self) -> usize {
+        self.cd.len()
+    }
+
+    /// Queues audio of the CD. The SPU has to have run up to now.
+    pub fn play_cd(&mut self, samples: impl IntoIterator<Item = [i16; 2]>) {
+        self.cd.extend(samples);
+    }
+
+    /// Makes the samples up to `now`; whether an interrupt is requested.
+    #[must_use]
+    pub fn run(&mut self, now: u64) -> bool {
+        while self.next <= now {
+            self.next += SAMPLE_CYCLES;
+            self.sample();
+        }
+        self.take_hit()
+    }
+
+    fn take_hit(&mut self) -> bool {
+        let raised = std::mem::take(&mut self.memory.hit) && !self.irq_flag;
+        self.irq_flag |= raised;
+        raised
+    }
+
+    fn sample(&mut self) {
+        let control = self.control();
+        self.applied = control & 0x3F;
+        let (on, off) = (std::mem::take(&mut self.key_on), std::mem::take(&mut self.key_off));
+        let modulated = self.flags(reg::PITCH_MODULATION);
+        let noisy = self.flags(reg::NOISE);
+        let echoed = self.flags(reg::REVERB);
+        self.step_noise();
+
+        let (mut dry, mut wet) = ([0; 2], [0; 2]);
+        let mut before = 0;
+        for (n, voice) in self.voices.iter_mut().enumerate() {
+            let bit = 1 << n;
+            if on & bit != 0 {
+                voice.start(&self.regs[8 * n..]);
+                self.ended &= !bit;
+            } else if off & bit != 0 {
+                voice.release();
+            }
+            let modulator = (modulated & bit != 0 && n > 0).then_some(before);
+            let noise = (noisy & bit != 0).then_some(i32::from(self.noise_level as i16));
+            let (v, end) = voice.sample(&mut self.regs[8 * n..][..8], &mut self.memory, modulator, noise);
+            before = v;
+            if end {
+                self.ended |= bit;
+            }
+            let sides = voice.sides(&self.regs[8 * n..], v);
+            if self.muted & bit == 0 {
+                for i in 0..2 {
+                    dry[i] += sides[i];
+                    if echoed & bit != 0 {
+                        wet[i] += sides[i];
+                    }
+                }
+            }
+        }
+        if control & control::UNMUTE == 0 {
+            (dry, wet) = ([0; 2], [0; 2]);
+        }
+
+        let cd = self.cd.pop_front().unwrap_or([0; 2]).map(i32::from);
+        let captured = [cd[0], cd[1], self.voices[1].last(), self.voices[3].last()];
+        for (i, v) in captured.into_iter().enumerate() {
+            self.memory.write(i * 0x200 + self.capture, v);
+        }
+        self.capture = (self.capture + 1) % 0x200;
+        if control & control::CD != 0 && self.muted & 1 << VOICES == 0 {
+            for i in 0..2 {
+                let v = times(cd[i], i32::from(self.regs[reg::CD_VOLUME + i] as i16));
+                dry[i] += v;
+                if control & control::CD_REVERB != 0 {
+                    wet[i] += v;
+                }
+            }
+        }
+
+        let registers = self.regs[reg::REVERB_REGISTERS..][..32].try_into().expect("32 of them");
+        let echo = self.reverb.sample(registers, wet.map(clamp), control & control::REVERB != 0, &mut self.memory);
+        for i in 0..2 {
+            let echo = times(echo[i], i32::from(self.regs[reg::REVERB_VOLUME + i] as i16));
+            let level = self.main[i].step(self.regs[reg::MAIN_VOLUME + i]);
+            self.samples.push(clamp(times(clamp(dry[i] + echo), level)) as i16);
+        }
+    }
+
+    fn step_noise(&mut self) {
+        let control = self.control();
+        let (shift, step) = (control >> 10 & 0xF, 4 + i32::from(control >> 8 & 3));
+        self.noise_timer -= step;
+        if self.noise_timer < 0 {
+            let v = self.noise_level;
+            let parity = (v >> 15 ^ v >> 12 ^ v >> 11 ^ v >> 10 ^ 1) & 1;
+            self.noise_level = v << 1 | parity;
+            for _ in 0..2 {
+                if self.noise_timer < 0 {
+                    self.noise_timer += 0x2_0000 >> shift;
+                }
+            }
+        }
+    }
+
+    /// Reads the register at `offset` bytes from $1F801C00. The SPU has to have run up to `now`.
+    pub fn read(&self, offset: u32, now: u64) -> u16 {
+        let at = (offset as usize / 2) & 0x1FF;
+        match at {
+            0..0xC0 => match at % 8 {
+                6 => self.voices[at / 8].level() as u16,
+                _ => self.regs[at],
+            },
+            reg::ENDED => self.ended as u16,
+            0xCF => (self.ended >> 16) as u16,
+            reg::STATUS => {
+                let mode = self.applied >> 4 & 3;
+                self.applied
+                    | u16::from(self.irq_flag) << 6
+                    | (mode >> 1) << 7
+                    | u16::from(mode == 2) << 8
+                    | u16::from(mode == 3) << 9
+                    | u16::from(now < self.busy_until) << 10
+                    | u16::from(self.capture >= 0x100) << 11
+            }
+            reg::MAIN_LEVEL | 0xDD => self.main[at - reg::MAIN_LEVEL].level() as u16,
+            reg::VOICE_LEVELS..0x130 => {
+                let (n, side) = ((at - reg::VOICE_LEVELS) / 2, at % 2);
+                self.voices[n].volumes[side].level() as u16
+            }
+            0x140.. => 0xFFFF,
+            _ => self.regs[at],
+        }
+    }
+
+    /// Writes the register at `offset` bytes from $1F801C00 at `now`, up to which the SPU has to
+    /// have run; whether an interrupt is requested.
+    pub fn write(&mut self, offset: u32, v: u16, now: u64) -> bool {
+        let at = (offset as usize / 2) & 0x1FF;
+        self.regs[at] = v;
+        match at {
+            0..0xC0 if at % 8 == 6 => self.voices[at / 8].set_level(v as i16),
+            reg::KEY_ON => self.key_on = self.key_on & !0xFFFF | u32::from(v),
+            0xC5 => self.key_on = self.key_on & 0xFFFF | u32::from(v & 0xFF) << 16,
+            reg::KEY_OFF => self.key_off = self.key_off & !0xFFFF | u32::from(v),
+            0xC7 => self.key_off = self.key_off & 0xFFFF | u32::from(v & 0xFF) << 16,
+            reg::REVERB_START => self.reverb.start_at(v),
+            reg::IRQ_ADDRESS => self.set_irq_address(),
+            reg::TRANSFER_ADDRESS => self.transfer = usize::from(v) * 4,
+            reg::DATA => {
+                if self.fifo.len() < FIFO {
+                    self.fifo.push_back(v);
+                }
+                self.empty_fifo(now);
+            }
+            reg::CONTROL => {
+                if v & control::ENABLE == 0 {
+                    self.voices.iter_mut().for_each(Voice::silence);
+                }
+                if v & control::IRQ == 0 {
+                    self.irq_flag = false;
+                }
+                self.set_irq_address();
+                self.empty_fifo(now);
+            }
+            _ => {}
+        }
+        self.take_hit()
+    }
+
+    fn set_irq_address(&mut self) {
+        let enabled = self.control() & (control::ENABLE | control::IRQ) == control::ENABLE | control::IRQ;
+        self.memory.irq_address = if enabled { u32::from(self.regs[reg::IRQ_ADDRESS]) } else { u32::MAX };
+    }
+
+    /// Writes what waits to RAM, if that is the transfer mode.
+    fn empty_fifo(&mut self, now: u64) {
+        if self.control() >> 4 & 3 == 1 && !self.fifo.is_empty() {
+            self.busy_until = now + 32 * self.fifo.len() as u64;
+            let data: Vec<u16> = self.fifo.drain(..).collect();
+            self.transfer_in(&data);
+        }
+    }
+
+    /// Writes `data` where the transfer goes on, as the register for its kind says: of each group
+    /// of 8 halfwords, which one goes to which place.
+    fn transfer_in(&mut self, data: &[u16]) {
+        let kind = self.regs[reg::TRANSFER_KIND] >> 1 & 7;
+        for (i, &v) in data.iter().enumerate() {
+            let group = i & !7;
+            let v = match kind {
+                2 => v,
+                3 => data[i & !1],
+                4 => data[i & !3],
+                5 => data.get(group + 7).copied().unwrap_or(v),
+                _ => data[data.len() - 1],
+            };
+            self.memory.write(self.transfer, i32::from(v));
+            self.transfer = (self.transfer + 1) % RAM_SIZE;
+        }
+    }
+
+    /// Whether DMA is to send words, or to fetch them.
+    pub fn wants_dma(&self, to_spu: bool) -> bool {
+        self.control() >> 4 & 3 == if to_spu { 2 } else { 3 }
+    }
+
+    /// Takes a block of words from DMA; whether an interrupt is requested. The SPU has to have run
+    /// up to now.
+    pub fn dma_in(&mut self, words: &[u32]) -> bool {
+        let data: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
+        self.transfer_in(&data);
+        self.take_hit()
+    }
+
+    /// Fills `words` for DMA; whether an interrupt is requested. The SPU has to have run up to now.
+    pub fn dma_out(&mut self, words: &mut [u32]) -> bool {
+        for w in words {
+            *w = 0;
+            for shift in [0, 16] {
+                *w |= u32::from(self.memory.read(self.transfer) as u16) << shift;
+                self.transfer = (self.transfer + 1) % RAM_SIZE;
+            }
+        }
+        self.take_hit()
+    }
+
+    /// What a debugger shows of voice `n`.
+    pub fn voice(&self, n: usize) -> VoiceState {
+        let r = &self.regs[8 * n..][..8];
+        let v = &self.voices[n];
+        VoiceState {
+            volumes: [r[0], r[1]],
+            levels: [v.volumes[0].level(), v.volumes[1].level()],
+            pitch: r[2],
+            start: u32::from(r[3]) * 8,
+            repeat: u32::from(r[7]) * 8,
+            address: v.address() as u32 * 2,
+            adsr: u32::from(r[4]) | u32::from(r[5]) << 16,
+            level: v.level(),
+            phase: v.phase_name(),
+            ended: self.ended >> n & 1 != 0,
+        }
+    }
+}
+
+/// A voice's registers and where it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VoiceState {
+    pub volumes: [u16; 2],
+    pub levels: [i32; 2],
+    pub pitch: u16,
+    /// Addresses in bytes of SPU RAM.
+    pub start: u32,
+    pub repeat: u32,
+    pub address: u32,
+    pub adsr: u32,
+    pub level: i32,
+    pub phase: &'static str,
+    pub ended: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An SPU whose voice 0 plays a loud square wave.
+    fn playing() -> Spu {
+        let mut spu = Spu::default();
+        let mut write = |at: u32, v: u16| assert!(!spu.write(at, v, 0));
+        write(0x1AC, 4);
+        write(0x1A6, 0x200);
+        for v in [0x0300, 0x7777, 0x7777, 0x7777, 0x9999, 0x9999, 0x9999, 0x9999] {
+            write(0x1A8, v);
+        }
+        write(0x1AA, 0xC010);
+        for (at, v) in [(0x180, 0x3FFF), (0x182, 0x3FFF), (0, 0x3FFF), (2, 0x1FFF), (4, 0x1000), (6, 0x200)] {
+            write(at, v);
+        }
+        // Attack at once, sustain at the top.
+        write(8, 0x000F);
+        write(10, 0);
+        write(0x188, 1);
+        spu
+    }
+
+    #[test]
+    fn a_voice_plays_its_sample_again_and_again() {
+        let mut spu = playing();
+        assert_eq!(spu.ram()[0x800], 0x0300);
+        assert!(!spu.run(768 * 1000));
+        assert_eq!(spu.samples.len(), 2000);
+        let left: Vec<i16> = spu.samples.iter().step_by(2).copied().collect();
+        let (min, max) = (left.iter().min().unwrap(), left.iter().max().unwrap());
+        assert!(*max > 0x5000 && *min < -0x5000, "{min} {max}");
+        assert_eq!(spu.read(0x19C, 0) & 1, 1, "it got to the end");
+        let right = spu.samples[1..].iter().step_by(2).max().unwrap();
+        assert!((right * 2).abs_diff(*max) < 8);
+        // Released at once.
+        let _ = spu.write(0x18C, 1, 0);
+        assert!(!spu.run(768 * 1100));
+        assert_eq!(spu.read(0xC, 0), 0);
+    }
+
+    #[test]
+    fn reading_the_address_requests_an_interrupt() {
+        let mut spu = playing();
+        let _ = spu.write(0x1A4, 0x200, 0);
+        let _ = spu.write(0x1AA, 0xC050, 0);
+        assert_eq!(spu.next_irq(), Some(768));
+        assert!(spu.run(768 * 40) && spu.next_irq().is_none());
+        assert!(!spu.run(768 * 80));
+        assert_eq!(spu.read(0x1AE, 0) & 0x40, 0x40);
+        let _ = spu.write(0x1AA, 0xC010, 0);
+        assert_eq!(spu.read(0x1AE, 0) & 0x40, 0);
+    }
+}

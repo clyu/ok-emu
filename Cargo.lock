@@ -1066,6 +1066,7 @@ dependencies = [
  "ok-ui-sdl",
  "okfc",
  "okmd",
+ "okps",
  "oksfc",
  "serde_json",
  "tracing",
@@ -1303,6 +1304,82 @@ dependencies = [
  "ok-run",
  "okmd-core",
  "okmd-emu",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "okps"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ok-api",
+ "ok-debug",
+ "ok-gfx",
+ "ok-mcp",
+ "ok-run",
+ "ok-ui",
+ "okps-core",
+ "okps-emu",
+ "okps-jit",
+ "okps-mcp",
+ "tracing",
+]
+
+[[package]]
+name = "okps-core"
+version = "0.1.0"
+dependencies = [
+ "ok-test",
+ "ok-vmem",
+ "png",
+ "postcard",
+ "serde",
+ "sha1_smol",
+ "thiserror",
+]
+
+[[package]]
+name = "okps-emu"
+version = "0.1.0"
+dependencies = [
+ "ok-api",
+ "ok-debug",
+ "ok-run",
+ "okps-core",
+ "okps-jit",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "okps-jit"
+version = "0.1.0"
+dependencies = [
+ "dynasmrt",
+ "ok-jit-x64",
+ "ok-test",
+ "okps-core",
+ "thiserror",
+]
+
+[[package]]
+name = "okps-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ok-api",
+ "ok-debug",
+ "ok-mcp",
+ "ok-run",
+ "okps-core",
+ "okps-emu",
  "rmcp",
  "schemars",
  "serde",

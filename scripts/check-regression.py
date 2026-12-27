@@ -71,8 +71,8 @@ Cargo.lock, .cargo/ and the like) or under crates/ reaches every core, as do cha
 reach none (scripts, documents). A line before the summary names the cores compared and
 counts the ROMs and movies left out. It and the last line name the cores that the changes
 reach but that have no ROM in DIR, which are not checked: another run does that, with a
-directory of their ROMs (the Mega Drive's test programs are in
-cores/okmd/tests/roms/external/programs) and with the builds of this one. The cores do not
+directory of their ROMs (the test programs of the Mega Drive and the PlayStation are in
+cores/<core>/tests/roms/external/programs) and with the builds of this one. The cores do not
 depend on each other, so the hashes and the speed of another core's ROMs cannot change, and
 comparing them only takes time: after a change to oksfc's GSU, 79 of the 95 ROMs were the NES's.
 """
@@ -92,7 +92,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from console_roms import CORES, MOVIE_MAGICS, ROM_SUFFIXES, is_rom, roms_in
+from console_roms import CORES, MOVIE_MAGICS, ROM_SUFFIXES, companions, is_rom, roms_in
 
 ROOT = Path(__file__).resolve().parent.parent
 BENCH_COMPARE = ROOT / "scripts" / "bench-compare.py"
@@ -375,9 +375,9 @@ class KnownHashes:
         with ThreadPoolExecutor(os.cpu_count()) as pool:
             files = [*roms, *movies]
             self.files = dict(zip(map(str, files), pool.map(file_digest, files)))
-        # Firmware that a game's chip runs lies next to the ROM.
-        beside = [p for d in {r.parent for r in roms} for p in d.glob("*.bin")]
-        firmware = sorted(p for p in beside if not is_rom(p))
+        # Firmware that a game's chip runs lies next to the ROM, as do a disc's tracks.
+        beside = {p for d in {r.parent for r in roms} for p in d.glob("*.bin") if not is_rom(p)}
+        firmware = sorted(beside.union(*(companions(r) for r in roms)))
         self.firmware = [f"{p.name} {file_digest(p)}" for p in firmware]
         try:
             known = {} if fresh else json.loads(HASHES.read_text())
