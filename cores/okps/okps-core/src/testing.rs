@@ -1,4 +1,4 @@
-//! What the tests of the crates make discs with.
+//! What the tests share: discs for those of all crates, and random numbers.
 
 /// An image of a disc with these files, at most one directory deep, in sectors of 2048 bytes.
 pub fn iso(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -49,4 +49,18 @@ pub fn iso(files: &[(&str, &[u8])]) -> Vec<u8> {
     let root = record(&[0], 18, SECTOR, true);
     image[16 * SECTOR + 156..][..root.len()].copy_from_slice(&root);
     image
+}
+
+/// Random numbers: xorshift64*.
+#[cfg(test)]
+pub(crate) struct Rng(pub u64);
+
+#[cfg(test)]
+impl Rng {
+    pub fn next(&mut self) -> u32 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+    }
 }

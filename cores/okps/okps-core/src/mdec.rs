@@ -322,26 +322,47 @@ impl Mdec {
             }
             return;
         }
-        let (cr, rest) = self.blocks.split_at(64);
-        let (cb, y) = rest.split_at(64);
-        let part = self.block - 2;
-        let dots: [[u8; 3]; 64] = std::array::from_fn(|i| {
-            let (line, column) = (i / 8 + part / 2 * 8, i % 8 + part % 2 * 8);
-            let colour = line / 2 * 8 + column / 2;
-            let rgb = to_rgb(i32::from(y[part * 64 + i]), i32::from(cb[colour]), i32::from(cr[colour]));
-            rgb.map(|c| c ^ flip)
-        });
+        let dots = self.colours().map(|rgb| rgb ^ (u32::from(flip) * 0x01_0101));
         if self.depth() == 3 {
             let bit15 = if self.format & 1 != 0 { 0x8000 } else { 0 };
             let halves = dots.map(|rgb| {
-                let [r, g, b] = rgb.map(|c| upper::<5>(c, signed));
+                let [r, g, b] = [0, 8, 16].map(|shift| upper::<5>((rgb >> shift) as u8, signed));
                 r | g << 5 | b << 10 | bit15
             });
             self.output.extend(halves.chunks_exact(2).map(|h| h[0] | h[1] << 16));
         } else {
-            let bytes = dots.as_flattened();
-            self.output.extend(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            let mut words = [[0; 3]; 16];
+            for (words, &[a, b, c, d]) in words.iter_mut().zip(dots.as_chunks().0) {
+                *words = [a | b << 24, b >> 8 | c << 16, c >> 16 | d << 8];
+            }
+            self.output.extend(words.as_flattened());
         }
+    }
+
+    /// The dots of the block that came in last, one of brightness, with the two of colour: red in the
+    /// lowest byte, then green and blue, all signed.
+    fn colours(&self) -> [u32; 64] {
+        let (cr, rest) = self.blocks.split_at(64);
+        let (cb, y) = rest.split_at(64);
+        let part = self.block - 2;
+        let y = &y[part * 64..][..64];
+        let mut dots = [0; 64];
+        // A colour is that of two dots of two lines.
+        for (pair, (dots, y)) in dots.chunks_exact_mut(16).zip(y.chunks_exact(16)).enumerate() {
+            let at = (part / 2 * 4 + pair) * 8 + part % 2 * 4;
+            let twice = |c: &[i16]| [0, 0, 1, 1, 2, 2, 3, 3].map(|i| i32::from(c[at..][..4][i]));
+            let (cb, cr) = (twice(cb), twice(cr));
+            let red = cr.map(|cr| (359 * cr + 0x80) >> 8);
+            let green: [i32; 8] = std::array::from_fn(|i| (-88 * cb[i] - 183 * cr[i] + 0x80) >> 8);
+            let blue = cb.map(|cb| (454 * cb + 0x80) >> 8);
+            for (dots, y) in dots.chunks_exact_mut(8).zip(y.chunks_exact(8)) {
+                for (i, (dot, &y)) in dots.iter_mut().zip(y).enumerate() {
+                    let channel = |c: i32| (i32::from(y) + c).clamp(-128, 127) as u32 & 0xFF;
+                    *dot = channel(red[i]) | channel(green[i]) << 8 | channel(blue[i]) << 16;
+                }
+            }
+        }
+        dots
     }
 }
 
@@ -349,25 +370,23 @@ impl Mdec {
 /// The rounding is what comes closest to what a console decoded, which it is a unit off in some
 /// of the dots.
 fn transform(block: &[i16; 64], scale: &[i16; 64]) -> [i16; 64] {
-    let mut lines = [0i32; 64];
-    let mut out = [0i32; 64];
-    for v in 0..8 {
-        for u in 0..8 {
-            let c = i32::from(block[v * 8 + u]);
-            for x in 0..8 {
-                lines[v * 8 + x] += c * i32::from(scale[u * 8 + x] >> 3);
-            }
+    let scale: [[i32; 8]; 8] = std::array::from_fn(|u| std::array::from_fn(|x| i32::from(scale[u * 8 + x] >> 3)));
+    let mut out = [[1 << 15; 8]; 8];
+    for (coefficients, down) in block.as_chunks::<8>().0.iter().zip(&scale) {
+        // Many blocks have nothing in the lines of the higher frequencies.
+        if *coefficients == [0; 8] {
+            continue;
+        }
+        let mut line = [0; 8];
+        for (&c, along) in coefficients.iter().zip(&scale) {
+            line.iter_mut().zip(along).for_each(|(v, s)| *v += i32::from(c) * s);
+        }
+        let line = line.map(|v| v / (1 << 11));
+        for (out, s) in out.iter_mut().zip(down) {
+            out.iter_mut().zip(&line).for_each(|(out, v)| *out += v * s);
         }
     }
-    for v in 0..8 {
-        for y in 0..8 {
-            let s = i32::from(scale[v * 8 + y] >> 3);
-            for x in 0..8 {
-                out[y * 8 + x] += lines[v * 8 + x] / (1 << 11) * s;
-            }
-        }
-    }
-    out.map(|c| ((c + (1 << 15)) >> 16) as i16)
+    std::array::from_fn(|i| (out[i / 8][i % 8] >> 16) as i16)
 }
 
 /// The upper `BITS` bits of a channel, rounded.
@@ -377,17 +396,10 @@ fn upper<const BITS: u32>(c: u8, signed: bool) -> u32 {
     ((c + half) >> (8 - BITS)) as u32 & mask
 }
 
-/// The channels of a dot, signed, from its brightness and its colour differences.
-fn to_rgb(y: i32, cb: i32, cr: i32) -> [u8; 3] {
-    let r = (359 * cr + 0x80) >> 8;
-    let g = (-88 * cb - 183 * cr + 0x80) >> 8;
-    let b = (454 * cb + 0x80) >> 8;
-    [r, g, b].map(|c| (y + c).clamp(-128, 127) as u8)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
 
     /// The matrix that programs set: the cosines, with 14 bits of fraction.
     fn matrix() -> [i16; 64] {
@@ -424,6 +436,70 @@ mod tests {
         let words: Vec<u32> = (0..16).map(|_| m.read(10_000)).collect();
         assert!(words.iter().all(|&w| w == words[0]) && words[0] & 0xFF == 0x80 + 40, "{words:08X?}");
         assert_eq!(m.status(10_000) >> 31, 1);
+    }
+
+    /// The sums of the transform one by one.
+    fn transform_by_sums(block: &[i16; 64], scale: &[i16; 64]) -> [i16; 64] {
+        let factor = |frequency: usize, x: usize| i32::from(scale[frequency * 8 + x] >> 3);
+        std::array::from_fn(|i| {
+            let line = |v: usize| (0..8).map(|u| i32::from(block[v * 8 + u]) * factor(u, i % 8)).sum::<i32>();
+            let sum: i32 = (0..8).map(|v| line(v) / 0x800 * factor(v, i / 8)).sum();
+            ((sum + 0x8000) >> 16) as i16
+        })
+    }
+
+    #[test]
+    fn the_transform_is_its_sums() {
+        let mut rng = Rng(1);
+        for n in 0..2000 {
+            let scale = if n % 2 == 0 { matrix() } else { std::array::from_fn(|_| rng.next() as i16) };
+            // Few coefficients or many, up to the largest.
+            let share = rng.next() % 64;
+            let block = std::array::from_fn(|_| {
+                if rng.next() % 64 <= share { (rng.next() as i32 % 0x1000).clamp(-0x800, 0x7FF) as i16 } else { 0 }
+            });
+            assert_eq!(transform(&block, &scale), transform_by_sums(&block, &scale), "{block:?} {scale:?}");
+        }
+        let (block, scale) = ([-0x800; 64], [i16::MIN; 64]);
+        assert_eq!(transform(&block, &scale), transform_by_sums(&block, &scale), "the largest sums");
+    }
+
+    /// A dot of the macroblock in `blocks`, worked out alone: its channels, signed.
+    fn dot(blocks: &[i16; 6 * 64], x: usize, y: usize) -> [i32; 3] {
+        let colour = y / 2 * 8 + x / 2;
+        let [cr, cb] = [0, 64].map(|block| i32::from(blocks[block + colour]));
+        let brightness = i32::from(blocks[(2 + y / 8 * 2 + x / 8) * 64 + y % 8 * 8 + x % 8]);
+        [359 * cr, -88 * cb - 183 * cr, 454 * cb].map(|c| (brightness + ((c + 0x80) >> 8)).clamp(-128, 127))
+    }
+
+    #[test]
+    fn colours_are_those_of_each_dot() {
+        let mut rng = Rng(2);
+        for n in 0..400 {
+            let range = [0x80, 0x200][n % 2];
+            let blocks = std::array::from_fn(|_| (rng.next() as i32 % range) as i16);
+            for format in 8..16 {
+                let (signed, bit15) = (format & 2 != 0, format & 1);
+                for block in 2..6 {
+                    let mut m = Mdec { format, block, blocks, ..Mdec::default() };
+                    m.put_out();
+                    let dots = (0..64).map(|i| dot(&blocks, i % 8 + block % 2 * 8, i / 8 + (block - 2) / 2 * 8));
+                    // As they come out: signed, or with 128 as the middle.
+                    let dots = dots.map(|dot| dot.map(|c| if signed { c as u8 } else { (c + 0x80) as u8 }));
+                    let bytes: Vec<u8> = if format & 4 == 0 {
+                        dots.flatten().collect()
+                    } else {
+                        let half = |[r, g, b]: [u8; 3]| {
+                            let [r, g, b] = [r, g, b].map(|c| upper::<5>(c, signed));
+                            ((r | g << 5 | b << 10 | bit15 << 15) as u16).to_le_bytes()
+                        };
+                        dots.flat_map(half).collect()
+                    };
+                    let words = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                    assert!(words.eq(m.output.iter().copied()), "format {format}, block {block}");
+                }
+            }
+        }
     }
 
     #[test]
