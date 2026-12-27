@@ -7,7 +7,7 @@
 //! that do nothing before that ([`DeviceAccess`]). Any other that finds no memory at an address is
 //! run by the interpreter, before any of it was done.
 
-use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
+use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, PAGE_SIZE, RAM_START};
 use okmd_core::bus::{Bus as Console, DataLoop, is_data_port, is_device, is_vdp_status};
 use okmd_core::m68k::alu::{N, X, Z, holds};
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary, decode};
@@ -502,7 +502,7 @@ fn read_insn(arena: &Arena, pc: u32) -> Option<Insn> {
 /// The block at `pc`.
 pub fn decode_block(arena: &Arena, pc: u32) -> Block {
     let in_ram = pc & 0xFF_FFFF >= RAM_START;
-    let mut insns: Vec<Insn> = Vec::new();
+    let mut insns: Vec<Insn> = Vec::with_capacity(MOST);
     let (mut at, mut lead, mut spent) = (pc, 0, 0);
     let end = loop {
         if insns.len() == MOST || spent > LONGEST {
@@ -585,19 +585,30 @@ impl PolledRead {
     }
 }
 
+/// Words of a polling loop, at most.
+const MAX_POLL_WORDS: usize = MAX_POLL_INSNS * WORDS;
+
 /// Whether a word within a polling loop's length from `pc` on may be a branch back to it: without
 /// one there is no loop to decode.
 fn branches_back(arena: &Arena, pc: u32) -> bool {
-    (0..(MAX_POLL_INSNS * WORDS) as u32).any(|i| {
-        let at = pc.wrapping_add(2 * i);
-        code_word(arena, at).is_some_and(|word| {
-            let to = |offset: u32| at.wrapping_add(2).wrapping_add(offset) == pc;
-            word >> 12 == 6
-                && match word as u8 {
-                    0 => code_word(arena, at.wrapping_add(2)).is_some_and(|w| to(w as i16 as u32)),
-                    short => to(short as i8 as u32),
-                }
-        })
+    // The words and the one after them, 0 where there are none to read: that is no branch, nor the
+    // offset of one that goes back. They take one look at each page that they are in.
+    let mut bytes = [0; 2 * MAX_POLL_WORDS + 2];
+    let (mut at, mut rest) = (pc & 0xFF_FFFE, &mut bytes[..]);
+    while !rest.is_empty() {
+        let len = rest.len().min(PAGE_SIZE - at as usize % PAGE_SIZE);
+        let (now, later) = rest.split_at_mut(len);
+        if let Some(page) = arena.read_page_from(at) {
+            now.copy_from_slice(&page[..len]);
+        }
+        (at, rest) = (at.wrapping_add(len as u32) & 0xFF_FFFF, later);
+    }
+    let words: [u16; MAX_POLL_WORDS + 1] =
+        std::array::from_fn(|i| u16::from_be_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+    // Without a branch for each: the compiler has many compared at once.
+    words.iter().zip(&words[1..]).zip(1..).fold(false, |any, ((&word, &next), i)| {
+        let back = (-2 * i) as u16;
+        any | (word >> 12 == 6) & ((word as u8 == back as u8) | (word as u8 == 0) & (next == back))
     })
 }
 
@@ -792,10 +803,15 @@ pub fn fill_loop(arena: &Arena, pc: u32, a: &[u32; 8]) -> Option<FillLoop> {
     if pc & 0xFF_FFFF >= RAM_START {
         return None;
     }
-    let write = read_insn(arena, pc)?;
-    let Op::Move { sz: sz @ (Size::W | Size::L), src: src @ (Ea::D(_) | Ea::Imm), dst } = write.op else {
+    // Most code begins otherwise, which is seen before the instruction is decoded.
+    let op = decode(code_word(arena, pc)?);
+    let Op::Move { sz: sz @ (Size::W | Size::L), src: src @ (Ea::D(_) | Ea::Imm), dst } = op else {
         return None;
     };
+    if matches!(dst, Ea::Ind(r) if !is_data_port(a[usize::from(r)], sz.bytes())) {
+        return None;
+    }
+    let write = read_insn(arena, pc)?;
     let value = match (src, sz) {
         (Ea::D(r), _) => Held::Register(r),
         (_, Size::L) => Held::Constant(u32::from(write.words[1]) << 16 | u32::from(write.words[2])),
@@ -907,6 +923,63 @@ mod tests {
         ] {
             assert_eq!(polls(words), None, "{what}");
         }
+    }
+
+    /// [`branches_back`] with a look at the words one by one.
+    fn branches_back_word_by_word(arena: &Arena, pc: u32) -> bool {
+        (0..MAX_POLL_WORDS as u32).any(|i| {
+            let at = pc.wrapping_add(2 * i);
+            code_word(arena, at).is_some_and(|word| {
+                let to = |offset: u32| at.wrapping_add(2).wrapping_add(offset) == pc;
+                word >> 12 == 6
+                    && match word as u8 {
+                        0 => code_word(arena, at.wrapping_add(2)).is_some_and(|w| to(w as i16 as u32)),
+                        short => to(short as i8 as u32),
+                    }
+            })
+        })
+    }
+
+    #[test]
+    fn branches_back_are_found_as_word_by_word() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        // Two pages, and none after them.
+        let page = PAGE_SIZE as u32;
+        let mut arena = arena::new(2 * PAGE_SIZE).unwrap();
+        for p in 0..2 {
+            arena.map(p, Some((Memory::Rom, p * PAGE_SIZE)), false).unwrap();
+        }
+        let mut found = [0; 2];
+        for round in 0..20_000 {
+            let end = [page / 2, page, 2 * page][random(3) as usize];
+            let pc = end - 2 * random(MAX_POLL_WORDS as u32 + 2).max(1);
+            let mut put = |at: u32, word: u32| {
+                if at < 2 * page {
+                    arena.region_mut(Memory::Rom)[at as usize..][..2].copy_from_slice(&(word as u16).to_be_bytes());
+                }
+            };
+            for i in 0..=MAX_POLL_WORDS as u32 + 1 {
+                put(pc + 2 * i, [random(0x1_0000), 0x6000 | random(0x1000)][random(2) as usize]);
+            }
+            // One that goes back to the first word, or near it, from within or just behind.
+            let from = random(MAX_POLL_WORDS as u32 + 2);
+            let back = (2 * random(3)).wrapping_sub(2 * from + 4);
+            let kind = [0x6000, 0x6700, 0x5100][random(3) as usize];
+            if random(2) == 0 {
+                put(pc + 2 * from, kind | back & 0xFF);
+            } else {
+                put(pc + 2 * from, kind);
+                put(pc + 2 * from + 2, back);
+            }
+            let back = branches_back_word_by_word(&arena, pc);
+            assert_eq!(branches_back(&arena, pc), back, "round {round}, {pc:06X}");
+            found[usize::from(back)] += 1;
+        }
+        assert!(found.iter().all(|&n| n > 1000), "none and one found: {found:?}");
     }
 
     #[test]
