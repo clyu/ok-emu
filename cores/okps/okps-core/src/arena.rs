@@ -115,11 +115,16 @@ impl Arena {
         self.code[offset >> PAGE_SHIFT] >> (offset >> GRANULE_SHIFT & 63) & 1 != 0
     }
 
-    /// [`Arena::is_code`] of any of the bytes at `offsets`.
+    /// [`Arena::is_code`] of any of the bytes at `offsets`, which are some.
     #[inline]
     pub fn has_code(&self, offsets: Range<usize>) -> bool {
-        (offsets.start >> GRANULE_SHIFT..offsets.end.div_ceil(1 << GRANULE_SHIFT))
-            .any(|granule| self.is_code(granule << GRANULE_SHIFT))
+        let (first, last) = (offsets.start >> GRANULE_SHIFT, (offsets.end - 1) >> GRANULE_SHIFT);
+        let (from, to) = (u64::MAX << (first & 63), u64::MAX >> (63 - (last & 63)));
+        let (first, last) = (first / 64, last / 64);
+        if first == last {
+            return self.code[first] & from & to != 0;
+        }
+        self.code[first] & from != 0 || self.code[last] & to != 0 || self.code[first + 1..last].iter().any(|&v| v != 0)
     }
 
     /// Code is fetched from the 64 bytes at `offset` of RAM.
@@ -165,6 +170,32 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
+
+    #[test]
+    fn code_is_found_among_bytes() {
+        let mut rng = Rng(1);
+        let mut arena = Arena::new().unwrap();
+        let mut found = 0;
+        for _ in 0..4000 {
+            // Among some pages, the last ones too.
+            let mut offset = || (RAM_SIZE - 0x4000) + rng.next() as usize % 0x4000;
+            let (marked, forgotten, a, b) = (offset(), offset(), offset(), offset());
+            arena.mark_code(marked);
+            arena.forget_code(forgotten);
+            let near = a + 1 + b % 200;
+            for end in [a.max(b) + 1, near.min(RAM_SIZE)] {
+                let start = a.min(end - 1);
+                let expected = (start..end).any(|at| arena.is_code(at));
+                assert_eq!(arena.has_code(start..end), expected, "{start:X}..{end:X}");
+                found += u32::from(expected);
+            }
+            if marked % 64 == 0 {
+                arena.forget_all_code();
+            }
+        }
+        assert!((1000..7000).contains(&found), "{found}");
+    }
 
     #[test]
     fn views_show_ram() {

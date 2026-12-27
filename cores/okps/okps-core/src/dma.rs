@@ -312,10 +312,13 @@ impl Board {
             match (n, from_ram) {
                 (MDEC_IN, true) => self.mdec.write_all(words, now),
                 (MDEC_OUT, false) => {
-                    let mut words = &mut words[..];
-                    while !words.is_empty() {
-                        let (length, place) = self.mdec.read_run(words, now);
-                        let (run, rest) = std::mem::take(&mut words).split_at_mut(length);
+                    let mut places = self.mdec.places();
+                    let came = self.mdec.read_all(words, now);
+                    let mut done = 0;
+                    while done < words.len() {
+                        // The zeros after those that came all go to the place of the next one.
+                        let (length, place) = places.run(if done < came { came - done } else { 1 });
+                        let run = &words[done..][..length];
                         let to = address.wrapping_add_signed(4 * place);
                         if backward {
                             for (i, &w) in run.iter().enumerate() {
@@ -325,7 +328,10 @@ impl Board {
                             self.set_ram_words(to, run);
                         }
                         address = address.wrapping_add(step.wrapping_mul(length as u32));
-                        words = rest;
+                        if done < came {
+                            places = places.after(length);
+                        }
+                        done += length;
                     }
                     continue;
                 }
@@ -493,9 +499,9 @@ mod tests {
             if from_ram {
                 board.mdec.write(board.ram_word(address), board.clock);
             } else {
-                let mut word = [0];
-                let (_, place) = board.mdec.read_run(&mut word, board.clock);
-                board.set_ram_word(address.wrapping_add_signed(4 * place), word[0]);
+                let (_, place) = board.mdec.places().run(1);
+                let word = board.mdec.read(board.clock);
+                board.set_ram_word(address.wrapping_add_signed(4 * place), word);
             }
         }
     }

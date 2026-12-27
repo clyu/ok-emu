@@ -494,7 +494,8 @@ impl Board {
         }
     }
 
-    /// Changes the words from `address` of RAM on.
+    /// Changes the words from `address` of RAM on, which are some.
+    #[inline]
     pub fn set_ram_words(&mut self, address: u32, words: &[u32]) {
         let offset = address as usize & (RAM_SIZE - 4);
         let end = offset + 4 * words.len();

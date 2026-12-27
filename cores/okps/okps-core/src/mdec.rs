@@ -232,28 +232,33 @@ impl Mdec {
         v
     }
 
-    /// The same for DMA, which puts the four blocks of a macroblock together: reads the next words that
-    /// lie behind each other then, up to as many as `words` holds, and gives how many they are, and how
-    /// many words from the next address on the first one's place is.
-    pub fn read_run(&mut self, words: &mut [u32], now: u64) -> (usize, i32) {
-        let at = self.read;
-        let (length, place) = match self.depth() {
-            2 => run_of::<6>(at),
-            3 => run_of::<4>(at),
-            _ => (words.len(), at),
-        };
-        let place = place as i32 - at as i32;
-        self.run(now);
-        if self.output.is_empty() {
-            words[0] = 0;
-            return (1, place);
+    /// Reads the next words that come out at `now`, up to as many as `words` holds, and gives how many
+    /// they are. The rest gets 0, as each word does that is read while there is none.
+    pub fn read_all(&mut self, words: &mut [u32], now: u64) -> usize {
+        let mut done = 0;
+        loop {
+            // The next block may come out once there is room for it.
+            self.run(now);
+            let words = &mut words[done..];
+            let count = words.len().min(self.output.len());
+            if count == 0 {
+                words.fill(0);
+                return done;
+            }
+            let (first, second) = self.output.as_slices();
+            let (start, end) = words[..count].split_at_mut(first.len().min(count));
+            start.copy_from_slice(&first[..start.len()]);
+            end.copy_from_slice(&second[..end.len()]);
+            self.output.drain(..count);
+            self.read = (self.read + count) % (4 * self.block_words());
+            self.free = now;
+            done += count;
         }
-        let count = length.min(words.len()).min(self.output.len());
-        words.iter_mut().zip(self.output.drain(..count)).for_each(|(w, v)| *w = v);
-        self.read = (at + count) % (4 * self.block_words());
-        self.free = now;
-        self.run(now);
-        (count, place)
+    }
+
+    /// Where DMA puts the next words.
+    pub fn places(&self) -> Places {
+        Places { depth: self.depth(), at: self.read }
     }
 
     /// Words of a block that comes out.
@@ -406,8 +411,37 @@ impl Mdec {
     }
 }
 
+/// Where DMA puts the words of a macroblock, whose four blocks it puts together.
+#[derive(Debug, Clone, Copy)]
+pub struct Places {
+    depth: u32,
+    /// The number of the next word in its macroblock, or behind it, where the next one's are.
+    at: usize,
+}
+
+impl Places {
+    /// How many of the next `most` words lie behind each other, and how many words from the next address
+    /// on the first one's place is.
+    #[inline]
+    pub fn run(self, most: usize) -> (usize, i32) {
+        let (length, place) = match self.depth {
+            2 => run_of::<6>(self.at),
+            3 => run_of::<4>(self.at),
+            _ => return (most, 0),
+        };
+        (most.min(length), place as i32 - self.at as i32)
+    }
+
+    /// After `count` words, no more than a run.
+    #[inline]
+    pub fn after(self, count: usize) -> Self {
+        Self { at: self.at + count, ..self }
+    }
+}
+
 /// How many words from word `at` of a macroblock on lie behind each other when its four blocks are put
 /// together, and the place of the first one then. A line of a block has `HALF` words.
+#[inline]
 fn run_of<const HALF: usize>(at: usize) -> (usize, usize) {
     let (block, line, word) = (at / (8 * HALF), at / HALF % 8, at % HALF);
     (HALF - word, ((block / 2 * 8 + line) * 2 + block % 2) * HALF + word)
@@ -564,15 +598,20 @@ mod tests {
         (m.read(now), place)
     }
 
-    /// Reads as many words as `words` holds, one by one and by runs.
-    fn read_alike(alone: &mut Mdec, together: &mut Mdec, mut words: &mut [u32], now: u64) {
-        while !words.is_empty() {
-            let (length, place) = together.read_run(words, now);
-            let (run, rest) = words.split_at_mut(length);
-            for &mut w in run {
+    /// Reads as many words as `words` holds, one by one and at once.
+    fn read_alike(alone: &mut Mdec, together: &mut Mdec, words: &mut [u32], now: u64) {
+        let mut places = together.places();
+        let came = together.read_all(words, now);
+        let mut done = 0;
+        while done < words.len() {
+            let (length, place) = places.run(if done < came { came - done } else { 1 });
+            for &w in &words[done..][..length] {
                 assert_eq!((w, place), read_placed(alone, now));
             }
-            words = rest;
+            if done < came {
+                places = places.after(length);
+            }
+            done += length;
         }
     }
 
