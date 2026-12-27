@@ -629,6 +629,9 @@ impl Fm {
             0x2B if bank == 0 => Reach::Channel(5),
             0..0x30 => Reach::Nothing,
             _ if number == 3 => Reach::Nothing,
+            // Most of what a sound driver sets operators to for a note is what they have: 109 of the 121
+            // writes that cut the samples of one frame of a game.
+            0x30..=0x9F if self.registers[usize::from(address)] == v => Reach::Nothing,
             0x30..=0xA3 | 0xB0..=0xB7 => Reach::Channel(bank + number),
             // The frequencies of channel 3's operators.
             0xA8..=0xAB if bank == 0 => Reach::Channel(2),
@@ -1122,9 +1125,14 @@ mod tests {
                 if muted != fm.muted {
                     assert!(fm.take().eq(sums.drain(..)), "round {round}, step {step}");
                 }
+                // Often what the register has, which the other chip is not to know.
+                let register = (bank | register) as u16;
+                let has = fm.registers[usize::from(register)];
+                let v = if random(4) == 0 { has } else { v as u8 };
+                by_samples.registers[usize::from(register)] = !v;
                 for fm in [&mut fm, &mut by_samples] {
                     fm.muted = muted;
-                    write(fm, (bank | register) as u16, v as u8);
+                    write(fm, register, v);
                 }
                 if random(200) == 0 {
                     fm.reset();
