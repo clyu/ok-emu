@@ -197,6 +197,9 @@ pub struct Vdp {
     pub pal: bool,
     /// The master clock up to which the chip has run.
     now: u64,
+    /// That up to which [`Vdp::run_events`] left it to run. A state is saved once it has.
+    #[serde(skip)]
+    left: u64,
     /// The master clock at which the line started,
     line_start: u64,
     /// its number, from the first of the picture on,
@@ -255,6 +258,7 @@ impl Vdp {
             half_read: false,
             pal,
             now: 0,
+            left: 0,
             line_start: 0,
             line: 0,
             slot: 0,
@@ -356,7 +360,23 @@ impl Vdp {
         self.advance(until, Wait::Nothing, source);
     }
 
-    /// Runs up to the last access of a processor, which [`Vdp::write_data`] may have left undone.
+    /// Runs up to the master clock `until` if something happens by then that the processors may notice
+    /// ([`Vdp::next_event`]). If not, the next access or event takes the chip there first
+    /// ([`Vdp::due`]).
+    ///
+    /// While the Z80 plays samples the console has an event every 64 cycles or so, some 1900 in a frame,
+    /// and 263 of them are the chip's.
+    #[inline]
+    pub fn run_events(&mut self, until: u64, source: &impl DmaSource) {
+        if until < self.next_event() {
+            self.left = until;
+        } else {
+            self.run(until, source);
+        }
+    }
+
+    /// Runs up to the last access of a processor or the last event, where [`Vdp::write_data`] and
+    /// [`Vdp::run_events`] may have left that.
     pub fn settle(&mut self, source: &impl DmaSource) {
         if self.due() > self.now {
             self.advance(self.now, Wait::Nothing, source);
@@ -384,14 +404,16 @@ impl Vdp {
         }
     }
 
-    /// The master clock up to which the chip is to have run, which [`Vdp::write_data`] may leave to
-    /// the next [`Vdp::advance`]: the time of the last word in the FIFO, if it has not run up to there.
+    /// The master clock up to which the chip is to have run, which [`Vdp::write_data`] and
+    /// [`Vdp::run_events`] may leave to the next [`Vdp::advance`]: the time of the last word in the FIFO,
+    /// or of the last event, if it has not run up to there.
     fn due(&self) -> u64 {
+        let now = self.now.max(self.left);
         if self.waiting == 0 {
-            return self.now;
+            return now;
         }
         let last = self.fifo[usize::from((self.first + self.waiting - 1) & 3)];
-        self.now.max(last.ready - FIFO_DELAY)
+        now.max(last.ready - FIFO_DELAY)
     }
 
     /// Runs up to `until`, or to where what the processor waits for is there.
@@ -1656,6 +1678,78 @@ mod tests {
         }
     }
 
+    /// What a program writes to the control port to write, read or have DMA of any kind.
+    fn command(mut random: impl FnMut(u32) -> u32) -> [u16; 6] {
+        let code = [1, 3, 5, 0, 4, 8, 0x21, 0x21, 0x23, 0x25, 0x30][random(11) as usize];
+        let (source, length) = ([0, 0x80, 0xC0][random(3) as usize], random(600));
+        let address = random(0x1_0000);
+        [
+            0x8F00 | [2, 2, 2, 0x80, random(0x100)][random(5) as usize] as u16,
+            0x9300 | length as u16 & 0xFF,
+            0x9400 | length as u16 >> 8,
+            0x9700 | source,
+            (code << 14 | address & 0x3FFF) as u16,
+            (code << 2 & 0xF0 | address >> 14) as u16,
+        ]
+    }
+
+    #[test]
+    fn events_of_others_leave_the_chip_as_if_it_had_run() {
+        let mut random = numbers();
+        let (mut left, mut early) = (0, 0);
+        for round in 0..200 {
+            let mut vdp = varied(&mut random);
+            run_to(&mut vdp, random(262) as u16);
+            let mut on_time = vdp.clone();
+            let (mut now, most) = (vdp.now, [448, 3000][random(2) as usize]);
+            for step in 0..400 {
+                for _ in 0..random(6) {
+                    now += u64::from(random(most));
+                    vdp.run_events(now, &Words);
+                    on_time.run(now, &Words);
+                    left += u32::from(vdp.now != on_time.now);
+                    let seen = |v: &Vdp| (v.line, v.frames, v.vint, v.hint, v.vint_time, v.hint_time, v.next_event());
+                    assert_eq!(seen(&vdp), seen(&on_time), "round {round}, step {step}");
+                }
+                // The Z80's accesses come later than those of the 68000, and may be of before the event.
+                let at = if random(2) == 0 { now - u64::from(random(400)).min(now) } else { now };
+                early += u32::from(at < now);
+                let which = random(8);
+                let (v, words) = (random(0x1_0000) as u16, command(&mut random));
+                let done = [&mut vdp, &mut on_time].map(|vdp| match which {
+                    0 => (vdp.read_status(at, &Words), 0),
+                    1 => (vdp.read_counters(at, &Words), 0),
+                    2 => {
+                        vdp.settle(&Words);
+                        (vdp.status(), 0)
+                    }
+                    3 if vdp.code & 1 == 0 => vdp.read_data(at, &Words),
+                    4 => {
+                        words.iter().for_each(|&v| vdp.write_control(at, v, &Words));
+                        (0, if vdp.holds_processor() { vdp.run_dma(u64::MAX, &Words) } else { 0 })
+                    }
+                    _ => (0, vdp.write_data(at, v, &Words)),
+                });
+                assert_eq!(done[0], done[1], "round {round}, step {step}, access {which}");
+                now = now.max(done[0].1);
+                if random(8) == 0 {
+                    let state = [&mut vdp, &mut on_time].map(|vdp| {
+                        vdp.settle(&Words);
+                        if vdp.waiting != 0 {
+                            // A slot that starts just now is gone or not: no word is ready for it.
+                            vdp.slot = vdp.slot.max(vdp.timing().slot_after(vdp.now - vdp.line_start));
+                        }
+                        postcard::to_allocvec(vdp).unwrap()
+                    });
+                    assert!(state[0] == state[1], "round {round}, step {step}, after access {which}");
+                }
+            }
+            [&mut vdp, &mut on_time].iter_mut().for_each(|vdp| run_to(vdp, 242));
+            assert!(vdp.renderer.picture() == on_time.renderer.picture(), "round {round}");
+        }
+        assert!(left > 10_000 && early > 10_000, "{left} times left behind, {early} accesses of before");
+    }
+
     #[test]
     fn slots_that_nothing_uses_are_passed_over() {
         let mut random = numbers();
@@ -1691,19 +1785,7 @@ mod tests {
                         assert_eq!(read[0], read[1], "round {round}, step {step}");
                     }
                     5 | 6 => {
-                        // Writes, reads, and DMA of all kinds.
-                        let code = [1, 3, 5, 0, 4, 8, 0x21, 0x21, 0x23, 0x25, 0x30][random(11) as usize];
-                        let (source, length) = ([0, 0x80, 0xC0][random(3) as usize], random(600));
-                        let address = random(0x1_0000);
-                        let words = [
-                            0x8F00 | [2, 2, 2, 0x80, random(0x100)][random(5) as usize] as u16,
-                            0x9300 | length as u16 & 0xFF,
-                            0x9400 | length as u16 >> 8,
-                            0x9700 | source,
-                            (code << 14 | address & 0x3FFF) as u16,
-                            (code << 2 & 0xF0 | address >> 14) as u16,
-                        ];
-                        for v in words {
+                        for v in command(&mut random) {
                             [&mut vdp, &mut by_slots].iter_mut().for_each(|vdp| vdp.write_control(now, v, &Words));
                         }
                     }

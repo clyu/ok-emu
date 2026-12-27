@@ -335,7 +335,7 @@ impl Bus {
             self.take_stolen();
             let now = self.now();
             let (vdp, source) = vdp!(self);
-            vdp.run(now, source);
+            vdp.run_events(now, source);
             self.catch_up_sub(now);
             self.sub.adapt(self.clock);
             self.request();
@@ -352,6 +352,13 @@ impl Bus {
         let now = self.now();
         let (vdp, source) = vdp!(self);
         vdp.run(now, source);
+    }
+
+    /// The VDP as it is once it has done what it left for later ([`Vdp::settle`]).
+    pub(crate) fn settled_vdp(&self) -> Vdp {
+        let mut vdp = self.vdp.clone();
+        vdp.settle(&Source { arena: &self.arena, board: &self.board });
+        vdp
     }
 
     /// Takes the cycles that are stolen by now.

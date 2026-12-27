@@ -83,7 +83,7 @@ impl MegaDrive {
             held: bus.held,
             ram: bus.arena.region(Region::Ram).to_vec().into_boxed_slice().try_into().expect("its size"),
             board: bus.board.clone(),
-            vdp: bus.vdp.clone(),
+            vdp: bus.settled_vdp(),
             sound: bus.sound.settled(),
             sub: bus.sub.clone(),
             io: bus.io.clone(),
@@ -169,5 +169,20 @@ mod tests {
         });
         assert!(rest.iter().any(|&v| v != 0.0));
         assert_eq!(whole[2 * 100..], rest);
+    }
+
+    #[test]
+    fn a_state_has_the_vdp_run_up_to_the_last_event() {
+        let cart = Cartridge::parse(&[0; 0x400]).unwrap();
+        let console = || MegaDrive::new(&cart, None, [Pad::ThreeButtons; 2]).unwrap();
+        let mut md = console();
+        // An event that is not the VDP's, in the first line's horizontal blanking.
+        md.bus.clock = 60;
+        md.bus.events();
+        let mut loaded = console();
+        loaded.load_state(&md.save_state()).unwrap();
+        // The Z80 reads the status as it was at the last event.
+        let status = [&mut md, &mut loaded].map(|md| md.bus.read16_for_sub(0xC0_0004));
+        assert!(status[0] & 4 != 0 && status[0] == status[1], "{status:04X?}");
     }
 }
