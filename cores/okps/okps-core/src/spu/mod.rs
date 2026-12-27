@@ -129,8 +129,36 @@ fn times(a: i32, b: i32) -> i32 {
     (a * b) >> 15
 }
 
-fn clamp(v: i32) -> i32 {
+pub(crate) fn clamp(v: i32) -> i32 {
     v.clamp(-0x8000, 0x7FFF)
+}
+
+/// The sum of the samples `v`, a multiple of 16, each times its weight. It has to fit, and not all of
+/// two samples behind each other and their weights may be -$8000.
+#[inline(always)]
+pub(crate) fn weighed<const N: usize>(v: &[i16; N], weights: &[i16; N]) -> i32 {
+    const { assert!(N.is_multiple_of(16)) }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{
+            _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_add_epi32, _mm256_castsi256_si128,
+            _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_setzero_si256,
+        };
+        // SAFETY: the build enables AVX2 (see the cfg above); each load reads the 32 bytes of an array,
+        // with no alignment.
+        unsafe {
+            let mut sums = _mm256_setzero_si256();
+            for (v, weights) in v.as_chunks::<16>().0.iter().zip(weights.as_chunks::<16>().0) {
+                let (v, weights) = (_mm256_loadu_si256(v.as_ptr().cast()), _mm256_loadu_si256(weights.as_ptr().cast()));
+                sums = _mm256_add_epi32(sums, _mm256_madd_epi16(v, weights));
+            }
+            let sums = _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256::<1>(sums));
+            let sums = _mm_add_epi32(sums, _mm_shuffle_epi32::<0b01_00_11_10>(sums));
+            _mm_cvtsi128_si32(_mm_add_epi32(sums, _mm_shuffle_epi32::<0b10_11_00_01>(sums)))
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    v.iter().zip(weights).map(|(&v, &w)| i32::from(v) * i32::from(w)).sum()
 }
 
 /// The SPU.

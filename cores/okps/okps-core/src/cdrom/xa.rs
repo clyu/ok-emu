@@ -4,18 +4,17 @@
 use serde::{Deserialize, Serialize};
 
 use super::tables::RESAMPLE;
-use crate::spu::decode_block;
+use crate::spu::{clamp, decode_block, weighed};
 
 const RING: usize = 32;
 
-/// The weights of [`RESAMPLE`] by the samples that go in: those of one in the seven that come out, and a 0,
-/// which makes them as many as the processor adds to their sums at once.
-static WEIGHTS: [[i32; 8]; RESAMPLE[0].len()] = {
-    let mut weights = [[0; 8]; RESAMPLE[0].len()];
+/// The weights of [`RESAMPLE`] for the samples in the ring from the oldest on, the first of which have none.
+static WEIGHTS: [[i16; RING]; RESAMPLE.len()] = {
+    let mut weights = [[0; RING]; RESAMPLE.len()];
     let mut i = 0;
     while i < RESAMPLE.len() * RESAMPLE[0].len() {
         let (n, last) = (i / RESAMPLE[0].len(), i % RESAMPLE[0].len());
-        weights[last][n] = RESAMPLE[n][last] as i32;
+        weights[n][RING - 1 - last] = RESAMPLE[n][last];
         i += 1;
     }
     weights
@@ -86,15 +85,18 @@ impl Decoder {
             self.step += 1;
             if self.step == 6 {
                 self.step = 0;
-                let mut sums = [[0; 8]; 2];
-                for (i, weights) in WEIGHTS.iter().enumerate() {
-                    let last = self.ring[(self.at + RING - 1 - i) % RING];
-                    for (sums, v) in sums.iter_mut().zip(last) {
-                        sums.iter_mut().zip(weights).for_each(|(sum, w)| *sum += i32::from(v) * w);
-                    }
+                let (new, old) = self.ring.split_at(self.at);
+                let mut samples = [[0; 2]; RING];
+                samples[..old.len()].copy_from_slice(old);
+                samples[old.len()..].copy_from_slice(new);
+                let mut sides = [[0; RING]; 2];
+                for (i, [l, r]) in samples.into_iter().enumerate() {
+                    (sides[0][i], sides[1][i]) = (l, r);
                 }
-                let sample = |i: usize| sums.map(|sums| (sums[i] >> 15).clamp(-0x8000, 0x7FFF) as i16);
-                out.extend((0..RESAMPLE.len()).map(sample));
+                for weights in &WEIGHTS {
+                    let sample = |side: usize| clamp(weighed(&sides[side], weights) >> 15) as i16;
+                    out.push([sample(0), sample(1)]);
+                }
             }
         }
     }
