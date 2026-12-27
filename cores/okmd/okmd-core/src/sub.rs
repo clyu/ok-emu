@@ -8,7 +8,9 @@
 //! ([`Bus::sub_engine`]).
 //!
 //! Reference: "The bus system" in Kabuto's notes on the hardware
-//! (<https://plutiedev.com/mirror/kabuto-hardware-notes>), for the time that the window takes
+//! (<https://plutiedev.com/mirror/kabuto-hardware-notes>), for the time that the window takes, and that the
+//! 68000 is off the bus until the Z80's access ends; <http://gendev.spritesmind.net/forum/viewtopic.php?t=1842>
+//! for the VDP, which does not end a write before its FIFO has room.
 
 mod wait;
 
@@ -17,7 +19,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::bus::Bus;
-use crate::clock::Z80_DIVIDER;
+use crate::clock::{CPU_DIVIDER, Z80_DIVIDER};
 use crate::vdp::timing::LINE;
 use crate::z80;
 use wait::Wait;
@@ -119,6 +121,10 @@ pub struct Sub {
     pub reset: bool,
     /// The master clock up to which it has run.
     pub(crate) time: u64,
+    /// How far the VDP was ahead of the Z80, which is brought up after it, when that wrote the first word
+    /// to it since the last time.
+    #[serde(skip)]
+    pub(crate) ahead: Option<u64>,
     /// Accesses through the window that the 68000 has not waited for yet.
     window: u64,
     /// Those since [`Sub::adapt`] was called, and those before that since the last time.
@@ -140,6 +146,7 @@ impl Default for Sub {
             requested: false,
             reset: true,
             time: 0,
+            ahead: None,
             window: 0,
             recent: [0; 2],
             busy: 0,
@@ -213,6 +220,7 @@ impl Sub {
 impl Bus {
     /// Runs the Z80 up to the master clock `until`, by whole instructions.
     pub fn catch_up_sub(&mut self, until: u64) {
+        self.sub.ahead = None;
         if self.sub.time >= until {
             return;
         }
@@ -321,15 +329,19 @@ impl Bus {
         }
     }
 
-    pub(crate) fn write_sub(&mut self, addr: u16, v: u8, time: u64) {
+    /// Writes to it at the master clock `time`; gives when the processor that does goes on.
+    pub(crate) fn write_sub(&mut self, addr: u16, v: u8, time: u64) -> u64 {
         self.sub.wait.forget();
         match addr >> 12 {
             0..=3 => self.sub.store(addr, v),
             4 | 5 => self.sound.write_fm(time, addr as u8 & 3, v),
             6 if addr < 0x6100 => self.sub.bank = self.sub.bank >> 1 | u16::from(v & 1) << 8,
-            7 if addr & 0xFFE0 == 0x7F00 => self.write8_for_sub(0xC0_0000 | u32::from(addr & 0x1F), v, time),
+            7 if addr & 0xFFE0 == 0x7F00 => {
+                return self.write8_for_sub(0xC0_0000 | u32::from(addr & 0x1F), v, time);
+            }
             _ => {}
         }
+        time
     }
 
     fn window_addr(&self, addr: u16) -> u32 {
@@ -366,12 +378,17 @@ impl Bus {
 
     #[inline(never)]
     fn write_outside(&mut self, addr: u16, value: u8) {
-        if addr < 0x8000 {
-            self.write_sub(addr, value, self.sub.time);
+        let until = if addr < 0x8000 {
+            self.write_sub(addr, value, self.sub.time)
         } else {
             self.window();
             let to = self.window_addr(addr);
-            self.write8_for_sub(to, value, self.sub.time);
+            self.write8_for_sub(to, value, self.sub.time)
+        };
+        if until != self.sub.time {
+            // The Z80 keeps the 68000's bus while it waits.
+            self.lose((until - self.sub.time).div_ceil(CPU_DIVIDER));
+            self.sub.time = until;
         }
     }
 
@@ -426,6 +443,88 @@ impl z80::Bus for Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cart::{Cartridge, Region};
+    use crate::io::Pad;
+    use crate::m68k::Bus as _;
+
+    /// A console's bus whose Z80 writes to `addr`, where its window shows $C00000, `blocks` times 16 bytes,
+    /// and stops. The VDP puts what it gets into VRAM, with the display on or off.
+    fn writing(addr: u16, blocks: u8, display: bool) -> Bus {
+        crate::vdp::prepare();
+        crate::fm::prepare();
+        let cart = Cartridge::parse(&[0; 0x1_0000]).unwrap();
+        let mut bus = Bus::new(&cart, Region::Americas, [Pad::ThreeButtons; 2]).unwrap();
+        // ld hl,$6000; xor a; 7 times ld (hl),a; inc a; ld (hl),a twice
+        let mut code = [&[0x21, 0x00, 0x60, 0xAF][..], &[0x77; 7], &[0x3C, 0x77, 0x77]].concat();
+        // ld hl,`addr`; ld b,`blocks`; ld a,$40; 16 times ld (hl),a; djnz to the first; halt
+        let [low, high] = addr.to_le_bytes();
+        code.extend([0x21, low, high, 0x06, blocks, 0x3E, 0x40]);
+        code.extend([0x77; 16]);
+        code.extend([0x10, 0xEE, 0x76]);
+        bus.sub.ram_mut()[..code.len()].copy_from_slice(&code);
+        bus.sub.reset = false;
+        for word in [if display { 0x8144 } else { 0x8104 }, 0x8C81, 0x8F02, 0x4000, 0x0000] {
+            bus.write16(0xC0_0004, word);
+        }
+        bus
+    }
+
+    /// Runs `bus`, whose 68000 does nothing, until the Z80 stops, and gives the cycles that took.
+    fn cycles_of_writes(bus: &mut Bus) -> u64 {
+        let from = bus.clock;
+        while !bus.sub.cpu.halted {
+            bus.clock = bus.clock.max(bus.deadline);
+            bus.events();
+            let ahead = bus.vdp.due().saturating_sub(bus.now());
+            assert!(ahead < 2 * LINE, "the VDP is {ahead} master clocks ahead of the 68000 at cycle {}", bus.clock);
+        }
+        bus.clock - from
+    }
+
+    #[test]
+    fn the_z80_waits_while_the_fifo_is_full() {
+        // In the window, and where the Z80 has the VDP itself; what is at offset 8 takes no writes.
+        for addr in [0x8000, 0x7F00] {
+            let [on, off] = [true, false].map(|display| cycles_of_writes(&mut writing(addr, 100, display)));
+            let ignored = cycles_of_writes(&mut writing(addr + 8, 100, true));
+            // A line of 488.6 cycles has 18 slots while the display is on, of which each word takes two.
+            let least = 100 * 16 * LINE / CPU_DIVIDER / 9;
+            assert!((least - least / 100..least + least / 50).contains(&on), "{addr:X}: {on} cycles, not {least}");
+            assert_eq!(off, ignored, "{addr:X}: there is always room");
+        }
+    }
+
+    #[test]
+    fn the_68000_does_not_have_the_bus_while_the_z80_waits_with_it() {
+        let mut bus = writing(0x8000, 1, true);
+        // NOPs, and the window shows $C00000.
+        bus.sub.ram_mut().fill(0);
+        bus.sub.bank = 0x180;
+        let (from, steal, mut time) = (bus.clock, bus.steal, bus.now());
+        let mut waited = 0;
+        for _ in 0..20 {
+            let until = bus.write_from_sub(0x8000, 0x40, time);
+            waited += (until - time - WINDOW_DELAY).div_ceil(CPU_DIVIDER);
+            time = until;
+        }
+        assert!(waited > LINE / CPU_DIVIDER, "{waited}");
+        bus.catch_up_sub(time + 1);
+        assert_eq!(bus.clock - from, 20 * WINDOW_STALL + waited);
+        assert_eq!(bus.steal - steal, waited, "nothing steals cycles meanwhile");
+    }
+
+    #[test]
+    fn the_68000_waits_for_the_fifo_on_the_z80_s_bus_too() {
+        let mut bus = writing(0x8000, 1, true);
+        bus.write16(0xA1_1100, 0x100);
+        let from = bus.clock;
+        for _ in 0..100 {
+            bus.write8(0xA0_7F00, 0x40);
+            assert!(bus.vdp.due() <= bus.now(), "the VDP is ahead at cycle {}", bus.clock);
+        }
+        // Each word takes a ninth of a line.
+        assert!(bus.clock - from > 90 * LINE / CPU_DIVIDER / 9, "{}", bus.clock - from);
+    }
 
     #[test]
     fn the_z80_is_brought_up_more_often_while_it_uses_the_window() {

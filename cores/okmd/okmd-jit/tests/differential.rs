@@ -919,9 +919,8 @@ fn polling(rng: &mut Rng) -> MegaDrive {
             // ld a,...; ld ($7F04),a, or in the window
             3 => vec![0x3E, value, 0x32, 0x04, 0x7F],
             4 => vec![0x3E, value, 0x32, 0x04, 0x80],
-            // The same with ($7F00); then ld b,$20; djnz to itself: a full FIFO does not hold the Z80 up, which
-            // the chip would run ahead of for good.
-            5 => vec![0x3E, value, 0x32, 0x00, rng.pick(&[0x7F, 0x80]), 0x06, 0x20, 0x10, 0xFE],
+            // The same with ($7F00): the Z80 may write more than the chip takes.
+            5 => vec![0x3E, value, 0x32, 0x00, rng.pick(&[0x7F, 0x80])],
             // ld b,...; djnz to itself
             6 => vec![0x06, rng.next() as u8, 0x10, 0xFE],
             // ld a,($8000) three times
@@ -940,8 +939,7 @@ fn waits_for_the_status_run_alike() {
         return;
     }
     let (mut most, mut rounds) = (0, 0);
-    // In the last, one of 3000, the Z80 brings the chip ahead of the 68000 and then writes to it.
-    for seed in (1..=120).chain([2320]) {
+    for seed in 1..=120 {
         let (waited, stats) = runs_alike_unskipped(|| polling(&mut Rng(seed * 0x9E37_79B9)), 3);
         most += u32::from(stats.skipped > 10 * (stats.interpreted + stats.dispatches));
         rounds += u32::from(waited > 3);

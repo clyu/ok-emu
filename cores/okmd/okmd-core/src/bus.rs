@@ -428,11 +428,15 @@ impl Bus {
         let now = self.now();
         if until > now {
             self.held = (now, until);
-            let clock = until.div_ceil(CPU_DIVIDER);
-            // Nothing steals cycles from those that it waits.
-            self.steal += clock - self.clock;
-            self.clock = clock;
+            self.lose(until.div_ceil(CPU_DIVIDER) - self.clock);
         }
+    }
+
+    /// Has the 68000 lose cycles as another keeps the bus.
+    pub(crate) fn lose(&mut self, cycles: u64) {
+        // Nothing steals any from those that it waits.
+        self.steal += cycles;
+        self.clock += cycles;
     }
 
     fn write_vdp(&mut self, addr: u32, v: u16) {
@@ -681,7 +685,8 @@ impl Bus {
                 if self.sub.stopped() {
                     // Of a word the Z80's bus takes the high byte.
                     let (at, byte) = if written(0) { (addr, v >> 8) } else { (addr | 1, v) };
-                    self.write_sub(at as u16, byte as u8, self.now());
+                    let until = self.write_sub(at as u16, byte as u8, self.now());
+                    self.wait(until);
                 }
             }
             0xA1 => match addr >> 8 & 0xFF {
@@ -793,7 +798,9 @@ impl Bus {
         }
     }
 
-    pub(crate) fn write8_for_sub(&mut self, addr: u32, v: u8, time: u64) {
+    /// Writes a byte for the Z80 at the master clock `time`; gives when that goes on, which waits while the
+    /// VDP's FIFO is full.
+    pub(crate) fn write8_for_sub(&mut self, addr: u32, v: u8, time: u64) -> u64 {
         let word = u16::from(v) * 0x101;
         match addr >> 16 {
             0..=0x3F | 0xE0..=0xFF => {
@@ -805,7 +812,10 @@ impl Bus {
                 vdp.make_status_read(source);
                 match addr & 0x1E {
                     0 | 2 => {
-                        vdp.write_data(time, word, source);
+                        // The Z80 is brought up after the chip, which is ahead of it then: that is no time that it
+                        // waits.
+                        let ahead = *self.sub.ahead.get_or_insert(vdp.due().saturating_sub(time));
+                        return time.max(vdp.write_data(time, word, source) - ahead);
                     }
                     4 | 6 => {
                         vdp.write_control(time, word, source);
@@ -817,6 +827,7 @@ impl Bus {
             }
             _ => {}
         }
+        time
     }
 
     /// Reads the VDP's status or counters for the Z80.

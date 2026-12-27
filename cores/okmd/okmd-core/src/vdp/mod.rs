@@ -422,7 +422,7 @@ impl Vdp {
     /// The master clock up to which the chip is to have run, which [`Vdp::write_data`] and
     /// [`Vdp::run_events`] may leave to the next [`Vdp::advance`]: the time of the last word in the FIFO,
     /// or of the last event, if it has not run up to there.
-    fn due(&self) -> u64 {
+    pub(crate) fn due(&self) -> u64 {
         debug_assert!(!self.status_read_left(), "something reached the chip before a read that was left");
         let now = self.now.max(self.left);
         if self.waiting == 0 {
