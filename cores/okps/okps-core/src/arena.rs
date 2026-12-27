@@ -13,6 +13,7 @@
 //! blocks, which the bus sees to.
 
 use std::io;
+use std::ops::Range;
 
 use ok_vmem::{Mapping, Prot, Reservation, SharedMemory};
 
@@ -112,6 +113,13 @@ impl Arena {
     #[inline(always)]
     pub fn is_code(&self, offset: usize) -> bool {
         self.code[offset >> PAGE_SHIFT] >> (offset >> GRANULE_SHIFT & 63) & 1 != 0
+    }
+
+    /// [`Arena::is_code`] of any of the bytes at `offsets`.
+    #[inline]
+    pub fn has_code(&self, offsets: Range<usize>) -> bool {
+        (offsets.start >> GRANULE_SHIFT..offsets.end.div_ceil(1 << GRANULE_SHIFT))
+            .any(|granule| self.is_code(granule << GRANULE_SHIFT))
     }
 
     /// Code is fetched from the 64 bytes at `offset` of RAM.

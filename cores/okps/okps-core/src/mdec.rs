@@ -161,6 +161,26 @@ impl Mdec {
         }
     }
 
+    /// Writes words that come together, as those of DMA do.
+    pub fn write_all(&mut self, mut words: &[u32], now: u64) {
+        while let Some((&first, rest)) = words.split_first() {
+            // This does all that can be done at `now` without more words, or starts a command.
+            self.write(first, now);
+            // The work on the command's other words can thus wait until all of them are there.
+            let count = if self.job == Job::Decode { usize::from(self.remaining.wrapping_add(1)) } else { 0 };
+            let (together, rest) = rest.split_at(count.min(rest.len()));
+            if !together.is_empty() {
+                if self.input.is_empty() {
+                    self.free = now;
+                }
+                self.input.extend(together.iter().flat_map(|&v| [v as u16, (v >> 16) as u16]));
+                self.remaining = self.remaining.wrapping_sub(together.len() as u16);
+                self.run(now);
+            }
+            words = rest;
+        }
+    }
+
     /// Writes the control register.
     pub fn write_control(&mut self, v: u32) {
         if v & 1 << 31 != 0 {
@@ -212,19 +232,28 @@ impl Mdec {
         v
     }
 
-    /// The same for DMA, which puts the four blocks of a macroblock together: also how many words
-    /// from the next address on this one's place is.
-    pub fn read_placed(&mut self, now: u64) -> (u32, i32) {
+    /// The same for DMA, which puts the four blocks of a macroblock together: reads the next words that
+    /// lie behind each other then, up to as many as `words` holds, and gives how many they are, and how
+    /// many words from the next address on the first one's place is.
+    pub fn read_run(&mut self, words: &mut [u32], now: u64) -> (usize, i32) {
         let at = self.read;
-        // Words of a line of a block.
-        let half = match self.depth() {
-            2 => 6,
-            3 => 4,
-            _ => return (self.read(now), 0),
+        let (length, place) = match self.depth() {
+            2 => run_of::<6>(at),
+            3 => run_of::<4>(at),
+            _ => (words.len(), at),
         };
-        let (line, right) = (at / half % 8 + at / (16 * half) * 8, at / (8 * half) % 2);
-        let place = (line * 2 + right) * half + at % half;
-        (self.read(now), place as i32 - at as i32)
+        let place = place as i32 - at as i32;
+        self.run(now);
+        if self.output.is_empty() {
+            words[0] = 0;
+            return (1, place);
+        }
+        let count = length.min(words.len()).min(self.output.len());
+        words.iter_mut().zip(self.output.drain(..count)).for_each(|(w, v)| *w = v);
+        self.read = (at + count) % (4 * self.block_words());
+        self.free = now;
+        self.run(now);
+        (count, place)
     }
 
     /// Words of a block that comes out.
@@ -233,7 +262,15 @@ impl Mdec {
     }
 
     /// Works on what has come, as far as the time and the room for what comes out allow.
+    #[inline]
     fn run(&mut self, now: u64) {
+        if !self.complete || now >= self.ready {
+            self.work(now);
+        }
+    }
+
+    /// [`Mdec::run`], once a block that waits for its time is ready.
+    fn work(&mut self, now: u64) {
         loop {
             if self.complete {
                 let left = self.output.len();
@@ -247,21 +284,19 @@ impl Mdec {
             if self.job != Job::Decode {
                 return;
             }
-            let Some(v) = self.input.pop_front() else {
+            if !self.take_block() {
                 if self.remaining == u16::MAX {
                     self.job = Job::None;
                 }
                 return;
-            };
-            if self.take(v) {
-                self.ready = self.ready.max(self.free) + BLOCK_CYCLES;
-                let at = if self.coloured() { self.block } else { 0 };
-                let block = transform(&self.coefficients, &self.scale);
-                self.blocks[at * 64..][..64].copy_from_slice(&block);
-                self.complete = !self.coloured() || self.block >= 2;
-                if !self.complete {
-                    self.end_block();
-                }
+            }
+            self.ready = self.ready.max(self.free) + BLOCK_CYCLES;
+            let at = if self.coloured() { self.block } else { 0 };
+            let block = transform(&self.coefficients, &self.scale);
+            self.blocks[at * 64..][..64].copy_from_slice(&block);
+            self.complete = !self.coloured() || self.block >= 2;
+            if !self.complete {
+                self.end_block();
             }
         }
     }
@@ -271,38 +306,43 @@ impl Mdec {
         self.block = if self.coloured() { (self.block + 1) % 6 } else { 0 };
     }
 
-    /// Takes a halfword of a block; whether it was the last.
-    fn take(&mut self, v: u16) -> bool {
-        let level = i32::from((v << 6) as i16 >> 6);
-        let (k, v) = match self.next {
-            None => {
-                if v == END {
-                    return false;
-                }
-                self.coefficients = [0; 64];
-                self.factor = i32::from(v >> 10);
-                (0, if self.factor == 0 { 4 * level } else { 2 * level * self.quant(0) })
-            }
-            Some(k) => {
-                let k = u32::from(k) + u32::from(v >> 10);
-                if k > 63 {
-                    self.next = None;
-                    return true;
-                }
-                let k = k as usize;
-                (k, if self.factor == 0 { 4 * level } else { (level * self.quant(k) * self.factor) >> 2 })
-            }
-        };
-        let place = if self.factor == 0 { k } else { usize::from(PLACES[k]) };
-        self.coefficients[place] = v.clamp(-0x800, 0x7FF) as i16;
-        self.next = (k < 63).then_some(k as u8 + 1);
-        k == 63
-    }
-
-    /// The quantization table's entry for coefficient `k` of the block that comes in.
-    fn quant(&self, k: usize) -> i32 {
+    /// Takes halfwords up to the last of a block; whether that came.
+    fn take_block(&mut self) -> bool {
         let colour = self.coloured() && self.block < 2;
-        i32::from(self.quant[k + if colour { 64 } else { 0 }])
+        let quant: &[u8; 64] = &self.quant.as_chunks().0[usize::from(colour)];
+        let (first, second) = self.input.as_slices();
+        let mut taken = 0;
+        let mut last = false;
+        for &v in first.iter().chain(second) {
+            taken += 1;
+            let level = i32::from((v << 6) as i16 >> 6);
+            let (k, v) = match self.next {
+                None if v == END => continue,
+                None => {
+                    self.coefficients = [0; 64];
+                    self.factor = i32::from(v >> 10);
+                    (0, if self.factor == 0 { 4 * level } else { 2 * level * i32::from(quant[0]) })
+                }
+                Some(k) => {
+                    let k = usize::from(k) + usize::from(v >> 10);
+                    if k > 63 {
+                        self.next = None;
+                        last = true;
+                        break;
+                    }
+                    (k, if self.factor == 0 { 4 * level } else { (level * i32::from(quant[k]) * self.factor) >> 2 })
+                }
+            };
+            let place = if self.factor == 0 { k } else { usize::from(PLACES[k]) };
+            self.coefficients[place] = v.clamp(-0x800, 0x7FF) as i16;
+            self.next = (k < 63).then_some(k as u8 + 1);
+            if k == 63 {
+                last = true;
+                break;
+            }
+        }
+        self.input.drain(..taken);
+        last
     }
 
     /// Makes the words that come out of the block that came in last.
@@ -364,6 +404,13 @@ impl Mdec {
         }
         dots
     }
+}
+
+/// How many words from word `at` of a macroblock on lie behind each other when its four blocks are put
+/// together, and the place of the first one then. A line of a block has `HALF` words.
+fn run_of<const HALF: usize>(at: usize) -> (usize, usize) {
+    let (block, line, word) = (at / (8 * HALF), at / HALF % 8, at % HALF);
+    (HALF - word, ((block / 2 * 8 + line) * 2 + block % 2) * HALF + word)
 }
 
 /// The inverse cosine transform with the matrix `scale`: along the lines, then down the columns.
@@ -498,6 +545,163 @@ mod tests {
                     let words = bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
                     assert!(words.eq(m.output.iter().copied()), "format {format}, block {block}");
                 }
+            }
+        }
+    }
+
+    /// Reads a word as DMA places it: also its place, in words from the next address on.
+    fn read_placed(m: &mut Mdec, now: u64) -> (u32, i32) {
+        let at = m.read as i32;
+        let place = match m.depth() {
+            // Lines of two blocks, each with 8 dots of 24 or 16 bits.
+            depth @ 2.. => {
+                let half = if depth == 2 { 6 } else { 4 };
+                let (block, line, word) = (at / (8 * half), at / half % 8, at % half);
+                (block / 2 * 8 + line) * 2 * half + block % 2 * half + word - at
+            }
+            _ => 0,
+        };
+        (m.read(now), place)
+    }
+
+    /// Reads as many words as `words` holds, one by one and by runs.
+    fn read_alike(alone: &mut Mdec, together: &mut Mdec, mut words: &mut [u32], now: u64) {
+        while !words.is_empty() {
+            let (length, place) = together.read_run(words, now);
+            let (run, rest) = words.split_at_mut(length);
+            for &mut w in run {
+                assert_eq!((w, place), read_placed(alone, now));
+            }
+            words = rest;
+        }
+    }
+
+    #[test]
+    fn smaller_macroblocks_may_follow_before_the_last_words_are_read() {
+        let (mut alone, mut together) = (ready(), ready());
+        let mut now = 0;
+        for (read, format, left) in [(150, 2 << 27, 0), (40, 3 << 27, 42)] {
+            assert_eq!((alone.job, alone.output.len()), (Job::None, left));
+            for m in [&mut alone, &mut together] {
+                // Six blocks of one level each.
+                m.write(1 << 29 | format | 6, now);
+                (1..7).for_each(|level| m.write(u32::from(END) << 16 | 1 << 10 | (level * 40), now));
+            }
+            for _ in 0..read / 10 {
+                now += 10_000;
+                read_alike(&mut alone, &mut together, &mut [0; 10], now);
+            }
+            assert_eq!(alone, together);
+        }
+    }
+
+    #[test]
+    fn a_block_comes_out_when_its_time_has_passed() {
+        let mut m = ready();
+        m.write(1 << 29 | 1 << 27 | 1, 100);
+        m.write(u32::from(END) << 16 | 1 << 10 | 80, 100);
+        assert_eq!(m.next_output(), Some(100 + BLOCK_CYCLES));
+        assert_eq!(m.status(100 + BLOCK_CYCLES - 1) >> 31, 1);
+        assert_eq!(m.status(100 + BLOCK_CYCLES) >> 31, 0);
+    }
+
+    /// The coefficients of the blocks that `halfwords` hold whole.
+    fn blocks_in(halfwords: &[u16], quant: &[u8]) -> Vec<[i16; 64]> {
+        let mut blocks = Vec::new();
+        let mut halfwords = halfwords.iter().copied();
+        while let Some(head) = halfwords.by_ref().find(|&v| v != END) {
+            let factor = i32::from(head >> 10);
+            let mut block = [0; 64];
+            let mut put = |k: usize, v: u16| {
+                let level = i32::from(v & 0x3FF) - i32::from(v & 0x200) * 2;
+                let level = match (factor, k) {
+                    (0, _) => 4 * level,
+                    (_, 0) => 2 * level * i32::from(quant[0]),
+                    _ => (level * i32::from(quant[k]) * factor).div_euclid(4),
+                };
+                block[if factor == 0 { k } else { PLACES[k].into() }] = level.clamp(-0x800, 0x7FF) as i16;
+            };
+            put(0, head);
+            let mut k = 0;
+            while k < 63 {
+                let Some(v) = halfwords.next() else { return blocks };
+                k += usize::from(v >> 10) + 1;
+                if k <= 63 {
+                    put(k, v);
+                }
+            }
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    #[test]
+    fn blocks_are_found_in_what_came() {
+        let mut rng = Rng(4);
+        for n in 0..300 {
+            let quant = std::array::from_fn(|_| rng.next() as u8);
+            // One of brightness, or of colour, whose table is another.
+            let (format, block, table) = [(4, 0, 0), (8, 1, 64), (12, 2, 0)][n % 3];
+            let mut m = Mdec { format, block, quant, ..Mdec::default() };
+            let halfwords: Vec<u16> = (0..400)
+                .map(|_| match rng.next() % 16 {
+                    0 => END,
+                    1 => rng.next() as u16,
+                    2 => rng.next() as u16 & 0x3FF,
+                    _ => rng.next() as u16 & 0x0FFF,
+                })
+                .collect();
+            let mut found = Vec::new();
+            let mut left = &halfwords[..];
+            while !left.is_empty() {
+                let (part, rest) = left.split_at(left.len().min(rng.next() as usize % 50));
+                m.input.extend(part);
+                while m.take_block() {
+                    found.push(m.coefficients);
+                }
+                assert!(m.input.is_empty());
+                left = rest;
+            }
+            assert!(found.len() > 3 && found == blocks_in(&halfwords, &quant[table..]));
+        }
+    }
+
+    #[test]
+    fn words_that_come_together_do_as_they_do_alone() {
+        let mut rng = Rng(3);
+        for _ in 0..200 {
+            let (mut alone, mut together) = (ready(), ready());
+            let mut now = 0;
+            for _ in 0..400 {
+                now += [0, 0, 1, 40, 300, 512, 4000][rng.next() as usize % 7];
+                match rng.next() % 16 {
+                    0 => {
+                        // Among them commands that come while there still is output of another depth.
+                        let command = 1 << 29 | (rng.next() & 0xF) << 25 | (rng.next() % 100);
+                        [&mut alone, &mut together].into_iter().for_each(|m| m.write(command, now));
+                    }
+                    1 => {
+                        let v = (rng.next() % 4) << 29 | u32::from(rng.next().is_multiple_of(8)) << 31;
+                        [&mut alone, &mut together].into_iter().for_each(|m| m.write_control(v));
+                    }
+                    2..9 => {
+                        let words: Vec<u32> = (0..=rng.next() % 40)
+                            .map(|_| match rng.next() % 4 {
+                                0 => rng.next(),
+                                1 => u32::from(END) << 16 | rng.next() & 0xFFF,
+                                _ => rng.next() & 0x07FF_07FF,
+                            })
+                            .collect();
+                        words.iter().for_each(|&w| alone.write(w, now));
+                        together.write_all(&words, now);
+                    }
+                    _ => {
+                        let mut words = [0; 40];
+                        let count = 1 + rng.next() as usize % 40;
+                        read_alike(&mut alone, &mut together, &mut words[..count], now);
+                    }
+                }
+                assert_eq!(alone, together);
             }
         }
     }

@@ -289,19 +289,33 @@ impl Board {
             let words = &mut buffer[..left.min(64)];
             left -= words.len();
             if from_ram {
-                for w in words.iter_mut() {
-                    *w = self.ram_word(address);
-                    address = address.wrapping_add(step);
+                if backward {
+                    for (i, w) in words.iter_mut().enumerate() {
+                        *w = self.ram_word(address.wrapping_sub(4 * i as u32));
+                    }
+                } else {
+                    self.ram_words(address, words);
                 }
+                address = address.wrapping_add(step.wrapping_mul(words.len() as u32));
             }
             let now = self.clock;
             match (n, from_ram) {
-                (MDEC_IN, true) => words.iter().for_each(|&w| self.mdec.write(w, now)),
+                (MDEC_IN, true) => self.mdec.write_all(words, now),
                 (MDEC_OUT, false) => {
-                    for _ in 0..words.len() {
-                        let (w, place) = self.mdec.read_placed(now);
-                        self.set_ram_word(address.wrapping_add_signed(4 * place), w);
-                        address = address.wrapping_add(step);
+                    let mut words = &mut words[..];
+                    while !words.is_empty() {
+                        let (length, place) = self.mdec.read_run(words, now);
+                        let (run, rest) = std::mem::take(&mut words).split_at_mut(length);
+                        let to = address.wrapping_add_signed(4 * place);
+                        if backward {
+                            for (i, &w) in run.iter().enumerate() {
+                                self.set_ram_word(to.wrapping_sub(4 * i as u32), w);
+                            }
+                        } else {
+                            self.set_ram_words(to, run);
+                        }
+                        address = address.wrapping_add(step.wrapping_mul(length as u32));
+                        words = rest;
                     }
                     continue;
                 }
@@ -437,5 +451,74 @@ impl Board {
         }
         self.clock += self.transfer_time(OTC, false, words);
         self.dma.finish(OTC, &mut self.irq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{PlayStation, Setup};
+    use crate::testing::Rng;
+
+    /// [`Board::move_words`] for the MDEC, a word at a time.
+    fn move_one_by_one(board: &mut Board, from_ram: bool, address: u32, count: u32, backward: bool) {
+        for i in 0..count {
+            let address = if backward { address.wrapping_sub(4 * i) } else { address.wrapping_add(4 * i) };
+            if from_ram {
+                board.mdec.write(board.ram_word(address), board.clock);
+            } else {
+                let mut word = [0];
+                let (_, place) = board.mdec.read_run(&mut word, board.clock);
+                board.set_ram_word(address.wrapping_add_signed(4 * place), word[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn the_mdec_s_words_move_as_one_by_one() {
+        const END: u32 = RAM_SIZE as u32;
+        let mut rng = Rng(1);
+        let mut boards = [(); 2].map(|()| PlayStation::new(Setup::default()).unwrap().bus);
+        for at in (0..END).step_by(4) {
+            // Coefficients, mostly close to each other.
+            let word = rng.next() & if rng.next().is_multiple_of(2) { 0x07FF_07FF } else { u32::MAX };
+            boards.iter_mut().for_each(|b| b.set_ram_word(at, word));
+        }
+        let mut changed = 0;
+        for n in 0..6000 {
+            // Tables, then blocks of dots of 24 or 15 bits.
+            if n % 500 == 0 {
+                let depth = 2 + n / 500 % 2;
+                for b in &mut boards {
+                    b.mdec.write_control(1 << 31);
+                    for command in [2 << 29 | 1, 3 << 29] {
+                        b.mdec.write(command, b.clock);
+                        (0..32).for_each(|i| b.mdec.write(b.ram_word(0x5000 + 4 * i), b.clock));
+                    }
+                    b.mdec.write(1 << 29 | depth << 27 | 0xFFFF, b.clock);
+                }
+            }
+            let (count, backward) = (1 + rng.next() % 150, rng.next().is_multiple_of(4));
+            // Around code, and around RAM's end, which its repetition follows.
+            let middle = [0x1_0000, END, 3 * END][rng.next() as usize % 3];
+            let address = middle - 0x400 + rng.next() % 0x800;
+            let code = 0x1_0000 - 0x400 + rng.next() as usize % 0x800;
+            let from_ram = n % 3 == 0;
+            for b in &mut boards {
+                b.clock += 700;
+                b.mark_compiled(code & !0xF);
+            }
+            let [together, alone] = &mut boards;
+            together.move_words(if from_ram { MDEC_IN } else { MDEC_OUT }, from_ram, address, count, backward);
+            move_one_by_one(alone, from_ram, address, count, backward);
+            assert_eq!(together.mdec, alone.mdec);
+            assert_eq!(together.code_writes, alone.code_writes);
+            changed += alone.code_writes.len();
+            boards.iter_mut().for_each(|b| b.code_writes.clear());
+            if n % 100 == 99 {
+                assert!(boards[0].arena.ram() == boards[1].arena.ram());
+            }
+        }
+        assert!(changed > 100, "{changed} lines of code were changed");
     }
 }

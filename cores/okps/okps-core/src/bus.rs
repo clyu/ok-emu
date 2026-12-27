@@ -482,6 +482,32 @@ impl Board {
         self.arena.ram_mut()[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
     }
 
+    /// Reads the words from `address` of RAM on.
+    pub fn ram_words(&self, address: u32, words: &mut [u32]) {
+        let offset = address as usize & (RAM_SIZE - 4);
+        if let Some(bytes) = self.arena.ram().get(offset..offset + 4 * words.len()) {
+            words.iter_mut().zip(bytes.as_chunks().0).for_each(|(w, &b)| *w = u32::from_le_bytes(b));
+        } else {
+            for (i, w) in words.iter_mut().enumerate() {
+                *w = self.ram_word(address.wrapping_add(4 * i as u32));
+            }
+        }
+    }
+
+    /// Changes the words from `address` of RAM on.
+    pub fn set_ram_words(&mut self, address: u32, words: &[u32]) {
+        let offset = address as usize & (RAM_SIZE - 4);
+        let end = offset + 4 * words.len();
+        if end <= RAM_SIZE && !self.arena.has_code(offset..end) {
+            let bytes = self.arena.ram_mut()[offset..end].as_chunks_mut().0;
+            bytes.iter_mut().zip(words).for_each(|(b, w)| *b = w.to_le_bytes());
+        } else {
+            for (i, &w) in words.iter().enumerate() {
+                self.set_ram_word(address.wrapping_add(4 * i as u32), w);
+            }
+        }
+    }
+
     /// Changes the byte at `address` of RAM.
     pub fn set_ram_byte(&mut self, address: u32, v: u8) {
         let offset = address as usize & (RAM_SIZE - 1);
