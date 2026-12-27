@@ -8,7 +8,7 @@ pub mod timing;
 
 use serde::{Deserialize, Serialize};
 
-use self::raster::{Style, Vertex, to_15};
+use self::raster::{Span, Style, Vertex, to_15};
 use self::timing::Video;
 use crate::counters::GpuCounters;
 
@@ -159,6 +159,9 @@ pub struct Gpu {
     drawing: Size,
     /// Pictures finished.
     pub frames: u64,
+    /// Room for those of a primitive.
+    #[serde(skip)]
+    spans: Vec<Span>,
     #[serde(skip)]
     pub counters: GpuCounters,
 }
@@ -245,6 +248,7 @@ impl Gpu {
             size: SIZE,
             drawing: SIZE,
             frames: 0,
+            spans: Vec::new(),
             counters: GpuCounters::default(),
         };
         gpu.write_gp1(0);
