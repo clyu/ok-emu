@@ -55,8 +55,8 @@ fn find_bios(path: &Path, region: Region) -> Option<(PathBuf, Box<[u8; ROM_SIZE]
         .find(|(_, rom)| Region::of_bios(&rom[..]) == region)
 }
 
-/// The parts of a console with what is in the file `path`: a program, a disc, or a playlist of
-/// discs.
+/// The parts of a console with what is in the file `path`: a program, a disc, a playlist of discs,
+/// or a BIOS, which then runs with nothing in the drive.
 pub fn setup(path: &Path, config: &Config) -> Result<Setup, EmuError> {
     let mut setup = Setup {
         skip_shell: config.fast_boot,
@@ -68,10 +68,13 @@ pub fn setup(path: &Path, config: &Config) -> Result<Setup, EmuError> {
     let mut file = std::fs::File::open(path).map_err(|e| invalid(path, &e))?;
     let is_program = std::io::Read::read_exact(&mut file, &mut start).is_ok() && start == *PROGRAM;
     let ends_in = |name: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(name));
+    let alone = bios(path);
     let region = if is_program {
         let file = std::fs::read(path).map_err(|e| invalid(path, &e))?;
         setup.program = Some(Arc::new(Exe::parse(&file).map_err(|e| invalid(path, &e))?));
         Region::of_program(&file)
+    } else if let Some(rom) = &alone {
+        Some(Region::of_bios(&rom[..]))
     } else {
         if ["exe", "psexe", "ps-exe", "psx"].iter().any(|name| ends_in(name)) {
             return Err(invalid(path, &"it is no PlayStation program (it does not start with \"PS-X EXE\")"));
@@ -84,6 +87,7 @@ pub fn setup(path: &Path, config: &Config) -> Result<Setup, EmuError> {
     };
     setup.region = config.region.or(region).unwrap_or_default();
     setup.bios = match &config.bios {
+        _ if alone.is_some() => alone,
         Bios::Replacement => None,
         Bios::File(file) => {
             let rom = bios(file).ok_or_else(|| invalid(file, &"it is no dump of a PlayStation's BIOS (512 KiB)"))?;

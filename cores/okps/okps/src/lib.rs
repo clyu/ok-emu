@@ -11,10 +11,12 @@ pub mod input;
 pub mod lockstep;
 pub mod ui;
 
+use std::path::PathBuf;
+
 use ok_gfx::View;
 use ok_mcp::{Handle, Transport};
 use ok_run::{Console, CoreOf, Session, Shutdown};
-use okps_emu::{Config, Emulator};
+use okps_emu::{Bios, Config, Emulator};
 
 /// OK-PS as a core.
 #[derive(Debug)]
@@ -34,8 +36,8 @@ impl Console for Okps {
     type Ui = ui::PsUi;
 
     const ROM_HELP: &'static str = "PlayStation disc image (.cue with its .bin files, or one file of sectors: .iso, \
-                                    .img), playlist of a game's discs (.m3u, a file name a line) or program (.exe, \
-                                    .psexe)";
+                                    .img), playlist of a game's discs (.m3u, a file name a line), program (.exe, \
+                                    .psexe) or dump of the console's BIOS, which runs without a disc";
     const CHEAT_HELP: &'static str = "Enable a cheat: lines of a GameShark or Action Replay code joined by `+` \
                                       (`800A1234 0063`, `D00A1234 0100+800A5678 03E7`) or raw (`800A1234:63` a byte, \
                                       `800A1234:0063` a halfword, `800A1234:00000063` a word, or `800A1234:03:63` with \
@@ -47,6 +49,13 @@ impl Console for Okps {
 
     fn config(options: &cli::Options) -> Config {
         options.config()
+    }
+
+    fn rom_of(options: &cli::Options) -> Option<PathBuf> {
+        match &options.console.bios {
+            Some(Bios::File(file)) => Some(file.clone()),
+            _ => None,
+        }
     }
 
     fn view(_options: &cli::ViewOptions) -> View {

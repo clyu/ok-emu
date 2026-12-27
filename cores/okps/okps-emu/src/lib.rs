@@ -73,7 +73,7 @@ impl From<Outcome<Stop>> for RunOutcome {
     }
 }
 
-/// Which BIOS a console has.
+/// Which BIOS a console has, unless what it runs is one itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Bios {
     /// A dump of one of the console's region next to the game or in the directory `bios` there,

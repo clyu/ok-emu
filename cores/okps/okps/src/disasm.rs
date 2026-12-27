@@ -55,6 +55,7 @@ pub fn run(rom: &Path, file: Option<&str>, start: Start, count: u32) -> anyhow::
             on_disc = program_on(disc, file).map_err(anyhow::Error::msg)?.1;
             &on_disc
         }
+        (None, None) => anyhow::bail!("there is no program: it is a BIOS"),
         _ => anyhow::bail!("--file is for a disc"),
     };
     for line in lines(program, start, count).map_err(anyhow::Error::msg)? {

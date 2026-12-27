@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoadRom {
-    /// Path of a disc image (.cue, or a file of sectors), a playlist of a game's discs (.m3u) or a
-    /// program (.exe).
+    /// Path of a disc image (.cue, or a file of sectors), a playlist of a game's discs (.m3u), a
+    /// program (.exe) or a dump of the console's BIOS.
     pub path: String,
     /// Engine for the new game (default: keep the current one).
     pub engine: Option<EngineKind>,

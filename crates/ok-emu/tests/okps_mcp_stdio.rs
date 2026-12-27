@@ -1,6 +1,7 @@
 //! End-to-end MCP test with the okps core: spawn `ok-emu run --headless --mcp stdio` on a
 //! small program of its own and talk JSON-RPC to it.
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -69,9 +70,13 @@ struct Client {
 
 impl Client {
     fn spawn(rom: &Path, data: &Path) -> Self {
+        Self::spawn_with(&[rom.as_os_str()], data)
+    }
+
+    fn spawn_with(args: &[&OsStr], data: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ok-emu"))
-            .args(["run", "--headless", "--mcp", "stdio"])
-            .arg(rom)
+            .args(["--core", "okps", "run", "--headless", "--mcp", "stdio"])
+            .args(args)
             .env("XDG_DATA_HOME", data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -276,5 +281,27 @@ fn stdio_session() {
 
     let cpu = c.json("set_cpu_registers", json!({ "registers": { "s7": "12345678" } }));
     assert_eq!(cpu["registers"]["s7"], "$12345678", "{cpu}");
+    c.finish();
+}
+
+/// `--bios` without a game runs the BIOS.
+#[test]
+fn a_bios_takes_the_place_of_a_game() {
+    let dir = TempDir::new("mcp-bios");
+    let mut rom = vec![0; 1 << 19];
+    rom[..4].copy_from_slice(&0x1000_FFFF_u32.to_le_bytes());
+    rom[0x108..][..4].copy_from_slice(b"Sony");
+    let path = dir.0.join("bios.bin");
+    std::fs::write(&path, rom).unwrap();
+    let mut c = Client::spawn_with(&[OsStr::new("--bios"), path.as_os_str()], &dir.0.join("data"));
+    c.request(
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "okps-test", "version": "1" } }),
+    );
+    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    c.json("step_frame", json!({ "count": 2 }));
+    let status = c.json("get_status", json!({}));
+    assert_eq!(status["rom"], path.to_str().unwrap(), "{status}");
+    assert_eq!((&status["bios"], &status["disc"]), (&json!("dump"), &Value::Null), "{status}");
     c.finish();
 }

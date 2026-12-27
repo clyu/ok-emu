@@ -137,7 +137,7 @@ impl Machine for Emulator {
     fn accepts(&self, event: &DriveEvent) -> Result<(), EmuError> {
         let discs = self.ps.discs().0.len();
         match *event {
-            _ if discs == 0 => Err(EmuError::Invalid("the program came without a disc".into())),
+            _ if discs == 0 => Err(EmuError::Invalid("there is no disc to put into it".into())),
             DriveEvent::Insert(n) if usize::from(n) >= discs => {
                 Err(EmuError::Invalid(format!("there is no disc {}: the game has {discs}", u32::from(n) + 1)))
             }

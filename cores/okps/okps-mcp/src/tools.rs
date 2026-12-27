@@ -385,7 +385,7 @@ impl OkpsServer {
     // ------------------------------------------------------------------ control
 
     #[tool(
-        description = "Load a PlayStation game and power on: a disc image (.cue with its .bin files, or one file of sectors: .iso, .img), a playlist of a game's discs (.m3u), or a program (.exe). Saved cheats and the memory cards (save_file in the result) are applied."
+        description = "Load a PlayStation game and power on: a disc image (.cue with its .bin files, or one file of sectors: .iso, .img), a playlist of a game's discs (.m3u), a program (.exe), or a dump of the console's BIOS, which runs without a disc. Saved cheats and the memory cards (save_file in the result) are applied."
     )]
     async fn load_rom(&self, Parameters(p): Parameters<LoadRom>) -> ToolResult {
         self.session(move |s| {

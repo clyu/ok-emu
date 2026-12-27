@@ -87,7 +87,8 @@ pub struct ConsoleOptions {
     pub region: Option<RegionArg>,
     /// A dump of the console's BIOS (512 KiB), or `none` for the replacement that is built in
     /// [default: a dump of the region's console next to the game or in the directory `bios` there,
-    /// else the replacement].
+    /// else the replacement]. `run` starts the dump without a disc if no ROM is given: the BIOS then
+    /// shows its menu for memory cards and audio CDs.
     #[arg(long, value_name = "FILE", value_parser = parse_bios)]
     pub bios: Option<Bios>,
     /// Leave out what a dumped BIOS shows before it starts the disc.
@@ -329,6 +330,7 @@ mod tests {
         assert!(parses(&["run", "game.cue", "--engine", "interp", "--region", "europe", "--fast-boot"]));
         assert!(parses(&["run", "game.cue", "--bios", "none", "--cards", "2"]));
         assert!(!parses(&["run", "game.cue", "--cards", "3"]));
+        assert!(parses(&["run", "--bios", "scph.bin"]));
         assert!(parses(&["run", "game.exe", "--headless", "--frames", "9", "--press", "cross+start@3"]));
         assert!(parses(&["bench", "game.cue", "--pad1", "digital", "--pad2", "none", "--repeat", "3"]));
         assert!(parses(&["info", "game.cue"]));

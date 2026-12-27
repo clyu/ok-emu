@@ -45,7 +45,8 @@ pub struct PlayStation {
     pub(crate) disc: Option<usize>,
     /// and of the one that is in it or was last.
     pub(crate) last_disc: usize,
-    /// The SHA-1 of the program or the first disc, which save states name.
+    /// The SHA-1 of the program or the first disc, or of the BIOS if it runs alone, which save states
+    /// name.
     pub sha1: [u8; 20],
     /// The SHA-1 of the BIOS.
     pub bios_sha1: [u8; 20],
@@ -57,7 +58,7 @@ impl PlayStation {
         let sha1 = match (&setup.program, setup.discs.first()) {
             (Some(program), _) => sha1_smol::Sha1::from(&program.code).digest().bytes(),
             (None, Some(disc)) => disc.sha1(),
-            (None, None) => [0; 20],
+            (None, None) => setup.bios.as_ref().map_or([0; 20], |rom| sha1_smol::Sha1::from(&rom[..]).digest().bytes()),
         };
         Self::build(setup, sha1)
     }

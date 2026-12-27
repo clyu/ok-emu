@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use common::{COUNTER, count, word};
 use ok_api::{Machine, Work as _};
 use okps_core::asm::{Asm, reg::*};
+use okps_core::bus::ROM_SIZE;
 use okps_core::cdrom::Region;
 use okps_core::exe::HEADER;
 use okps_core::memcard;
@@ -180,6 +181,36 @@ fn discs_go_in_and_out() {
     }
     let program = load(&dir.file("test.exe", &exe(count, "Japan")), &Config::default());
     assert!(program.accepts(&DriveEvent::Open).is_err(), "it has no disc");
+}
+
+#[test]
+fn a_bios_runs_without_a_disc() {
+    let dir = Dir::new();
+    let mut rom = vec![0; ROM_SIZE];
+    // It counts in RAM.
+    let mut a = Asm::new(0xBFC0_0000);
+    a.li(S1, COUNTER).label("again").addiu(T0, T0, 1).b("again").sw(T0, 0, S1);
+    for (at, word) in rom.chunks_exact_mut(4).zip(a.finish().0) {
+        at.copy_from_slice(&word.to_le_bytes());
+    }
+    rom[0x108..][..4].copy_from_slice(b"Sony");
+    let version = b"System ROM Version 4.1 12/16/97 E";
+    rom[0x7FF32..][..version.len()].copy_from_slice(version);
+    let path = dir.file("a.bin", &rom);
+    // Whatever BIOS games are to have.
+    for bios in [Bios::Search, Bios::Replacement, Bios::File(path.clone())] {
+        let mut emu = Emulator::load(&path, &Config { bios, ..Config::default() }).unwrap();
+        assert!(!emu.ps.bus.has_replacement());
+        assert_eq!((emu.ps.region(), emu.ps.discs().0.len()), (Region::Europe, 0));
+        run(&mut emu, 2);
+        assert!(word(&emu, COUNTER) > 1000);
+        assert_ne!(emu.rom_id(), "0".repeat(40));
+        assert_eq!(Machine::battery(&emu).len(), memcard::SIZE);
+        assert!(emu.accepts(&DriveEvent::Open).is_err(), "there is no disc to put in afterwards");
+        Machine::reset(&mut emu, true);
+        run(&mut emu, 2);
+        assert!(word(&emu, COUNTER) > 1000, "it started again");
+    }
 }
 
 #[test]

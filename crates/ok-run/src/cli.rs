@@ -202,7 +202,9 @@ fn serve_headless<C: Console>(
 
 fn run<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
     let args = RunArgs::from_arg_matches(matches)?;
-    let config = C::config(&C::Options::from_arg_matches(matches)?);
+    let options = C::Options::from_arg_matches(matches)?;
+    let config = C::config(&options);
+    let rom = args.rom.or_else(|| C::rom_of(&options));
     let movie = match (args.record, args.play) {
         (Some(path), _) => Some(MovieStart::Record(path)),
         (None, Some(path)) => Some(MovieStart::Play(path)),
@@ -211,7 +213,7 @@ fn run<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> 
     if args.headless
         && let Some(transport) = args.mcp
     {
-        return serve_headless::<C>(args.rom.as_deref(), config, host, &args.cheats, movie.as_ref(), transport);
+        return serve_headless::<C>(rom.as_deref(), config, host, &args.cheats, movie.as_ref(), transport);
     }
     if !args.headless {
         let mut view = C::view(&C::ViewOptions::from_arg_matches(matches)?);
@@ -237,7 +239,7 @@ fn run<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> 
         };
         return window::run::<C>(
             GuiOptions {
-                rom: args.rom,
+                rom,
                 config,
                 renderer,
                 fullscreen: args.fullscreen,
@@ -249,7 +251,7 @@ fn run<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> 
             host,
         );
     }
-    let rom = args.rom.context("a ROM is required")?;
+    let rom = rom.context("a ROM is required")?;
     // No data directory: headless runs neither use nor change saved cheats, states and
     // battery saves.
     let mut session = Session::<C::Machine>::new(config, None);

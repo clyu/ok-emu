@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::fmt::Debug;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -65,6 +66,12 @@ pub trait Console: Sized + Send + Sync + 'static {
     const PRESS_HELP: &'static str;
 
     fn config(options: &Self::Options) -> <Self::Machine as Machine>::Config;
+
+    /// What `run` loads if the command line names no ROM: a file of `options` that also runs
+    /// without a game, such as the console's BIOS.
+    fn rom_of(_options: &Self::Options) -> Option<PathBuf> {
+        None
+    }
 
     /// The part of the picture to show, with the pixels in the shape of the console's.
     fn view(options: &Self::ViewOptions) -> View;
