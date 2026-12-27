@@ -167,8 +167,11 @@ const LOOP: usize = 1;
 const NOTHING: Recent = Recent { pc: 1, short: 0, rest: 0, entry: 0 };
 
 /// The times that an event is too near for a block until it is compiled to stop for one. Each has
-/// the interpreter run some four instructions, and compiling the block takes as long as that many.
-const WAITS: u32 = 32;
+/// the interpreter run some four instructions, and compiling the block takes as long as 32 of them,
+/// but a block that has had a few mostly goes on to have many: while the Z80 plays samples, an event
+/// comes every 64 cycles. The slowest 20 frames of each of five games and a demo took 1.5% less time
+/// with 8 than with 32 on average, and about as long with 4.
+const WAITS: u32 = 8;
 
 /// Compiled code that runs for fewer cycles before it leaves takes longer, with what it takes to
 /// enter it, than the interpreter would: a short loop does that has an instruction of the
