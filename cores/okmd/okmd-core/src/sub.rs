@@ -4,10 +4,15 @@
 //! reaches for anything that both can, and at every line, or more often while it uses the window:
 //! so what that takes from the 68000 comes close to when it does.
 //!
+//! The interpreter runs it, or an [`Engine`] that leaves some of its instructions to that
+//! ([`Bus::sub_engine`]).
+//!
 //! Reference: "The bus system" in Kabuto's notes on the hardware
 //! (<https://plutiedev.com/mirror/kabuto-hardware-notes>), for the time that the window takes
 
 mod wait;
+
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +21,12 @@ use crate::clock::Z80_DIVIDER;
 use crate::vdp::timing::LINE;
 use crate::z80;
 use wait::Wait;
+
+/// Bytes of its RAM.
+pub const RAM_SIZE: usize = 0x2000;
+
+/// Bytes that a jump goes back at most in a loop that is looked at for one that only waits.
+pub const LONGEST_LOOP: u16 = 32;
 
 /// What an access through the window to the 68000's bus takes from either on average: master
 /// clocks of the Z80, and cycles of the 68000.
@@ -28,12 +39,78 @@ const STEP: u64 = 512;
 const BUSY_STEP: u64 = 64;
 const BUSY_TIME: u64 = 0x8000;
 
+/// What runs the Z80's code compiled, where it can, in place of the interpreter. It must leave the
+/// processor, the time and all that the Z80 reaches as the interpreter would.
+pub trait Engine: std::any::Any + std::fmt::Debug + Send {
+    /// Runs instructions of `cpu`, which is not halted and which no interrupt is requested from, on
+    /// `bus`: each that starts before the master clock `end`, which is ahead, up to the first that it
+    /// leaves to the interpreter. It reaches the bus through [`Bus::read_from_sub`],
+    /// [`Bus::write_from_sub`] and [`Ram`] alone.
+    fn run(&mut self, cpu: &mut z80::Cpu, bus: &mut Bus, end: u64) -> Stop;
+
+    /// The loop at `head`, for which [`Engine::run`] stopped with [`Stop::Loop`], was gone past iterations
+    /// of (`waits`), or was not found to do nothing but wait.
+    fn looked(&mut self, head: u16, waits: bool);
+}
+
+/// Why an [`Engine`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The next instruction starts at the end or after it.
+    End,
+    /// The next instruction is the interpreter's.
+    Interpret,
+    /// It came to the start of a loop of [`LONGEST_LOOP`] at most, which may only wait.
+    Loop,
+}
+
+/// The Z80's RAM, and of which of its bytes an [`Engine`] has compiled code: whatever changes one
+/// tells it ([`Sub::code_changed`]).
+#[derive(Debug, Clone)]
+#[repr(C)]
+pub struct Ram {
+    pub bytes: [u8; RAM_SIZE],
+    /// Not 0 for each byte that compiled code rests on.
+    pub code: [u8; RAM_SIZE],
+}
+
+impl Ram {
+    /// Nothing is known of what an engine compiled from it.
+    fn new(bytes: [u8; RAM_SIZE]) -> Box<Self> {
+        Box::new(Self { bytes, code: [0; RAM_SIZE] })
+    }
+}
+
+/// How save states hold the RAM.
+mod ram {
+    use serde::{Deserializer, Serializer};
+
+    use super::Ram;
+    use crate::arrays::bytes;
+
+    pub fn serialize<S: Serializer>(ram: &Ram, s: S) -> Result<S::Ok, S::Error> {
+        bytes::serialize(&ram.bytes, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<Ram>, D::Error> {
+        Ok(Ram::new(*bytes::deserialize(d)?))
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// The Z80's side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sub {
     pub cpu: z80::Cpu,
-    #[serde(with = "crate::arrays::bytes")]
-    ram: Box<[u8; 0x2000]>,
+    #[serde(with = "ram")]
+    ram: Box<Ram>,
+    /// A byte of RAM that compiled code rests on ([`Ram::code`]) has changed, or may have: any if the
+    /// RAM is another. The engine takes it back.
+    #[serde(skip, default = "yes")]
+    pub code_changed: bool,
     /// The upper 9 bits of the addresses that the window shows.
     pub bank: u16,
     /// The 68000 asks for the bus,
@@ -57,7 +134,8 @@ impl Default for Sub {
     fn default() -> Self {
         Self {
             cpu: z80::Cpu { sp: 0xFFFF, ..z80::Cpu::default() },
-            ram: Box::new([0; 0x2000]),
+            ram: Ram::new([0; RAM_SIZE]),
+            code_changed: true,
             bank: 0,
             requested: false,
             reset: true,
@@ -77,19 +155,42 @@ impl Sub {
         self.requested && !self.reset
     }
 
-    pub fn ram(&self) -> &[u8; 0x2000] {
-        &self.ram
+    pub fn ram(&self) -> &[u8; RAM_SIZE] {
+        &self.ram.bytes
     }
 
-    /// For a change from outside: the loop that the Z80 waits in may be no more.
-    pub fn ram_mut(&mut self) -> &mut [u8; 0x2000] {
+    /// For a change from outside: the loop that the Z80 waits in may be no more, nor the code that was
+    /// compiled.
+    pub fn ram_mut(&mut self) -> &mut [u8; RAM_SIZE] {
         self.wait.forget();
+        self.code_changed = true;
+        &mut self.ram.bytes
+    }
+
+    /// The RAM for an engine: to mark what it compiles, and for the code that it compiles to reach. What
+    /// writes to a byte that is marked sets [`Sub::code_changed`].
+    pub fn ram_of_engine(&mut self) -> &mut Ram {
         &mut self.ram
+    }
+
+    #[inline(always)]
+    fn store(&mut self, addr: u16, v: u8) {
+        self.wait.forget();
+        let at = usize::from(addr) % RAM_SIZE;
+        if self.ram.code[at] != 0 && self.ram.bytes[at] != v {
+            self.code_changed = true;
+        }
+        self.ram.bytes[at] = v;
     }
 
     /// The master clock up to which the Z80 has run.
     pub fn time(&self) -> u64 {
         self.time
+    }
+
+    /// For an engine, which has run it up to `time`.
+    pub fn ran_to(&mut self, time: u64) {
+        self.time = time;
     }
 
     /// Chooses at the 68000's cycle `clock` when to bring the Z80 up next, so that the 68000 loses the
@@ -121,6 +222,7 @@ impl Bus {
         }
         // Taken out, as its accesses need all of the bus.
         let mut cpu = std::mem::take(&mut self.sub.cpu);
+        let mut engine = self.sub_engine.take();
         let interrupt = self.vdp.z80_interrupt();
         let interrupt = interrupt..interrupt + LINE;
         self.go_on_waiting(&mut cpu, until, &interrupt);
@@ -141,27 +243,78 @@ impl Bus {
             }
             // As long as no interrupt comes, nothing else needs a look.
             let end = if self.sub.time < interrupt.start { until.min(interrupt.start) } else { until };
+            if !requested && let Some(engine) = engine.as_deref_mut() {
+                self.run_engine(engine, &mut cpu, end, until, &interrupt);
+                continue;
+            }
             loop {
-                let from = cpu.pc;
-                cpu.step(self);
-                if from.wrapping_sub(cpu.pc) < wait::LONGEST {
-                    self.wait_in_loop(&mut cpu, until, &interrupt);
-                }
+                self.step_sub(&mut cpu, until, &interrupt);
                 if requested || cpu.halted || self.sub.time >= end {
                     break;
                 }
             }
         }
+        self.sub_engine = engine;
         self.sub.cpu = cpu;
         let accesses = std::mem::take(&mut self.sub.window);
         self.sub.recent[0] += accesses;
         self.clock += accesses * WINDOW_STALL;
     }
 
+    /// Runs an instruction in the interpreter, and goes past the iterations of the loop that it jumps
+    /// back in, if that only waits.
+    #[inline(always)]
+    fn step_sub(&mut self, cpu: &mut z80::Cpu, until: u64, interrupt: &Range<u64>) {
+        let from = cpu.pc;
+        cpu.step(self);
+        if from.wrapping_sub(cpu.pc) < LONGEST_LOOP {
+            self.wait_in_loop(cpu, until, interrupt);
+        }
+    }
+
+    /// Runs the Z80, which no interrupt is requested from, up to `end` or a HALT with `engine`, and in the
+    /// interpreter what that leaves to it.
+    fn run_engine(
+        &mut self,
+        engine: &mut dyn Engine,
+        cpu: &mut z80::Cpu,
+        end: u64,
+        until: u64,
+        interrupt: &Range<u64>,
+    ) {
+        while self.sub.time < end && !cpu.halted {
+            // Compiled code does not tell what it writes.
+            self.sub.wait.forget_steps();
+            match engine.run(cpu, self, end) {
+                Stop::End => {}
+                Stop::Loop => {
+                    let (head, time) = (cpu.pc, self.sub.time);
+                    self.wait_in_loop(cpu, until, interrupt);
+                    engine.looked(head, self.sub.time != time);
+                }
+                Stop::Interpret => self.step_sub(cpu, until, interrupt),
+            }
+        }
+    }
+
+    /// What the Z80 reads at `addr`, for an [`Engine`]: as an access at the master clock `time`. Gives the
+    /// clock after it too, which is later if the Z80 had to wait.
+    pub fn read_from_sub(&mut self, addr: u16, time: u64) -> (u8, u64) {
+        self.sub.time = time;
+        (self.read_at(addr), self.sub.time)
+    }
+
+    /// The same for a write.
+    pub fn write_from_sub(&mut self, addr: u16, value: u8, time: u64) -> u64 {
+        self.sub.time = time;
+        self.write_at(addr, value);
+        self.sub.time
+    }
+
     /// Reads the Z80's space at the master clock `time`.
     pub(crate) fn read_sub(&mut self, addr: u16, time: u64) -> u8 {
         match addr >> 12 {
-            0..=3 => self.sub.ram[usize::from(addr & 0x1FFF)],
+            0..=3 => self.sub.ram.bytes[usize::from(addr) % RAM_SIZE],
             4 | 5 => self.sound.read_fm(time),
             7 if addr & 0xFFE0 == 0x7F00 => self.read_vdp_for_sub(addr, time),
             _ => 0xFF,
@@ -171,7 +324,7 @@ impl Bus {
     pub(crate) fn write_sub(&mut self, addr: u16, v: u8, time: u64) {
         self.sub.wait.forget();
         match addr >> 12 {
-            0..=3 => self.sub.ram[usize::from(addr & 0x1FFF)] = v,
+            0..=3 => self.sub.store(addr, v),
             4 | 5 => self.sound.write_fm(time, addr as u8 & 3, v),
             6 if addr < 0x6100 => self.sub.bank = self.sub.bank >> 1 | u16::from(v & 1) << 8,
             7 if addr & 0xFFE0 == 0x7F00 => self.write8_for_sub(0xC0_0000 | u32::from(addr & 0x1F), v, time),
@@ -186,7 +339,17 @@ impl Bus {
     /// What the Z80 reads.
     #[inline(always)]
     fn read_at(&mut self, addr: u16) -> u8 {
-        if addr < 0x4000 { self.sub.ram[usize::from(addr & 0x1FFF)] } else { self.read_outside(addr) }
+        if addr < 0x4000 { self.sub.ram.bytes[usize::from(addr) % RAM_SIZE] } else { self.read_outside(addr) }
+    }
+
+    /// What the Z80 writes.
+    #[inline(always)]
+    fn write_at(&mut self, addr: u16, value: u8) {
+        if addr < 0x4000 {
+            self.sub.store(addr, value);
+        } else {
+            self.write_outside(addr, value);
+        }
     }
 
     /// What it reads outside of its RAM.
@@ -242,12 +405,7 @@ impl z80::Bus for Bus {
     #[inline(always)]
     fn write(&mut self, addr: u16, value: u8) {
         self.sub.time += 3 * Z80_DIVIDER;
-        if addr < 0x4000 {
-            self.sub.wait.forget();
-            self.sub.ram[usize::from(addr & 0x1FFF)] = value;
-        } else {
-            self.write_outside(addr, value);
-        }
+        self.write_at(addr, value);
     }
 
     /// Nothing is connected to the ports.

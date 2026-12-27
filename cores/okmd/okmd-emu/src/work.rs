@@ -16,7 +16,7 @@ pub struct Work {
     vdp: VdpCounters,
     /// Zero with the interpreter.
     jit: JitStats,
-    /// The JIT ran the 68000.
+    /// The JIT ran the 68000 and the Z80.
     jit_on: bool,
 }
 
@@ -80,6 +80,12 @@ impl ok_api::Work for Work {
             ("fastmem_faults", j.fastmem_faults),
             ("self_modified", j.self_modified),
             ("flushes", j.flushes),
+            ("z80_blocks_compiled", j.z80.blocks_compiled),
+            ("z80_code_bytes", j.z80.code_bytes),
+            ("z80_entries", j.z80.entries),
+            ("z80_accesses", j.z80.accesses),
+            ("z80_changes", j.z80.changes),
+            ("z80_flushes", j.z80.flushes),
         ]);
         fields
     }
@@ -98,6 +104,12 @@ impl ok_api::Work for Work {
                 n(j.events),
                 n(j.interpreted),
                 n(j.skipped)
+            );
+            let _ = writeln!(
+                out,
+                "  Z80     : {} entries into compiled code, {} accesses from it that the bus does",
+                n(j.z80.entries),
+                n(j.z80.accesses)
             );
         }
         if counters::ENABLED {
@@ -132,6 +144,11 @@ impl ok_api::Work for Work {
                 j.self_modified,
                 j.fastmem_faults,
                 j.flushes
+            );
+            let _ = writeln!(
+                out,
+                "  Z80     : {} blocks compiled ({} bytes), {} bytes of their code found changed, {} flushes",
+                j.z80.blocks_compiled, j.z80.code_bytes, j.z80.changes, j.z80.flushes
             );
         }
         out

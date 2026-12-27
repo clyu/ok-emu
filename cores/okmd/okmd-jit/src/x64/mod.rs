@@ -3,7 +3,9 @@
 
 mod emit;
 mod seen;
+mod z80;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -19,6 +21,7 @@ use crate::frontend::{FillLoop, MAX_POLL_INSNS, PollLoop, code_word, decode_bloc
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Inner, Start, Stops, emit_block, emit_entry, emit_globals};
 use seen::Seen;
+use z80::X64Z80Jit;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8);
 
@@ -233,6 +236,8 @@ pub struct X64Jit {
     /// The tag of each page that the dispatcher's entries were decoded from, [`NO_CODE`] or
     /// [`MIXED`].
     code_tags: Box<[u64]>,
+    /// The Z80's compiled code. The bus has it while a frame runs.
+    z80: Option<Box<X64Z80Jit>>,
 }
 
 impl X64Jit {
@@ -268,21 +273,33 @@ impl X64Jit {
             linking: config.linking,
             map_generation: 0,
             code_tags: vec![NO_CODE; PAGES].into_boxed_slice(),
+            z80: Some(Box::new(X64Z80Jit::new()?)),
         })
     }
 
     /// [`crate::Jit::prepare`].
     pub fn prepare(&self) {
         self.code.populate(READY);
+        if let Some(z80) = &self.z80 {
+            z80.prepare();
+        }
     }
 
     pub fn stats(&self) -> JitStats {
         let JitCtx { devices, events, .. } = *self.ctx;
-        JitStats { fastmem_faults: self.faults.faults(), devices, events, ..self.stats }
+        let z80 = self.z80.as_ref().map(|z| z.stats()).unwrap_or_default();
+        JitStats { fastmem_faults: self.faults.faults(), devices, events, z80, ..self.stats }
     }
 
     /// Drops all compiled code.
     pub fn flush(&mut self) {
+        self.flush_68000();
+        if let Some(z80) = &mut self.z80 {
+            z80.flush();
+        }
+    }
+
+    fn flush_68000(&mut self) {
         self.blocks.clear();
         if let Some(seen) = &mut self.seen {
             seen.clear();
@@ -467,7 +484,7 @@ impl X64Jit {
     /// dispatcher runs, or else the interpreter's.
     fn compile(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Entry {
         if self.code.remaining() < LARGEST {
-            self.flush();
+            self.flush_68000();
         }
         let pages = |bytes: u32| -> Vec<(usize, u32)> {
             let (first, last) = (page(pc), page(pc.wrapping_add(bytes - 1)));
@@ -621,6 +638,21 @@ impl X64Jit {
     /// each run of compiled code (with where it was entered and why it ended), and stopping at its
     /// first error.
     pub fn drive<E>(
+        &mut self,
+        console: &mut MegaDrive,
+        after: impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(z80) = self.z80.take() {
+            console.bus.sub_engine = Some(z80);
+        }
+        let done = self.drive_68000(console, after);
+        if let Some(engine) = console.bus.sub_engine.take() {
+            self.z80 = (engine as Box<dyn Any>).downcast().ok();
+        }
+        done
+    }
+
+    fn drive_68000<E>(
         &mut self,
         console: &mut MegaDrive,
         mut after: impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,

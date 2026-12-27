@@ -23,7 +23,7 @@ pub enum Processor {
 pub struct LoadRom {
     /// Path of a Mega Drive ROM image (.md, .gen, .bin, or .smd of a copier).
     pub path: String,
-    /// 68000 engine for the new ROM (default: keep the current one).
+    /// Engine of the 68000 and the Z80 for the new ROM (default: keep the current one).
     pub engine: Option<EngineKind>,
 }
 

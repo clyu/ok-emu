@@ -1044,6 +1044,62 @@ fn a_polling_loop_sees_what_the_z80_writes() {
     assert!(stats.skipped > 4 * 2000, "{stats:?}");
 }
 
+/// What was compiled for one console is not run on another once it is dropped.
+#[test]
+fn a_jit_runs_two_consoles_in_turns() {
+    if !Jit::supported() {
+        return;
+    }
+    // inc hl or dec hl; jr to it, and addq.w or subq.w #1,d7 in the 68000's loop.
+    let console = |sub: u8, step: u16| {
+        let mut console = program(&[step, 0x60FC]);
+        console.bus.sub.ram_mut()[..3].copy_from_slice(&[sub, 0x18, 0xFD]);
+        console.bus.sub.reset = false;
+        console
+    };
+    let consoles = || [console(0x23, 0x5247), console(0x2B, 0x5347)];
+    let (mut a, mut b) = (consoles(), consoles());
+    let mut jit = Jit::new(LINKED).unwrap();
+    for turn in 0..4 {
+        for (a, b) in a.iter_mut().zip(&mut b) {
+            a.run_frame();
+            jit.flush();
+            jit.run_frame(b);
+            assert!(same_state(a, b), "turn {turn}");
+        }
+    }
+}
+
+/// The Z80 waits for the bus while the VDP has it for longer than ten frames.
+#[test]
+fn the_z80_waits_for_a_long_dma() {
+    if !Jit::supported() {
+        return;
+    }
+    #[rustfmt::skip]
+    let dma = [
+        0x4BF9, 0x00C0, 0x0004, // lea    ($C00004).l,a5
+        0x2ABC, 0x8F02, 0x8174, // move.l #$8F028174,(a5): steps of 2, the display and DMA on
+        0x2ABC, 0x9300, 0x9400, // move.l #$93009400,(a5): 65536 words
+        0x2ABC, 0x9500, 0x9600, // move.l #$95009600,(a5): from ROM
+        0x3ABC, 0x9700,         // move.w #$9700,(a5)
+        0x2ABC, 0x4000, 0x0080, // move.l #$40000080,(a5): to VRAM
+        0x5247,                 // addq.w #1,d7
+        0x60F6,                 // bra.s  to the last move
+    ];
+    let console = || {
+        let mut console = program(&dma);
+        // ld a,($8000); inc hl; jr to it
+        console.bus.sub.ram_mut()[..6].copy_from_slice(&[0x3A, 0x00, 0x80, 0x23, 0x18, 0xFA]);
+        console.bus.sub.reset = false;
+        console
+    };
+    // Each of them goes on to the end of a DMA.
+    let (done, stats) = runs_alike_unskipped(console, 12);
+    assert!(done > 10, "{done} in 12 frames");
+    assert!(stats.z80.accesses > 10, "{stats:?}");
+}
+
 /// Puts the registers' addresses that [`REACH`] works with, and a register's value, before `words`:
 /// lea ($C00000).l,a6; lea ($C00004).l,a5; lea ($A11100).l,a4; lea ($A00000).l,a3;
 /// lea ($A10003).l,a2; move.w #$8174,(a5): the display and DMA on.

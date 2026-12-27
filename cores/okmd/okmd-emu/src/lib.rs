@@ -1,6 +1,6 @@
 //! OK-MD as the machine that ok-emu's shared code runs ([`machine`]): [`Emulator`] owns a console
-//! and the engine that runs its 68000, powers it on again with its cartridge, and adds a debugger
-//! ([`debug`]), the reading, writing, searching and watching of its memories ([`memory`]) and
+//! and the engine that runs its processors, powers it on again with its cartridge, and adds a
+//! debugger ([`debug`]), the reading, writing, searching and watching of its memories ([`memory`]) and
 //! cheats ([`cheat`]). While breakpoints or a trace are on, frames run an instruction at a time in
 //! the interpreter; otherwise on the engine at full speed.
 

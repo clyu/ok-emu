@@ -23,7 +23,7 @@ use crate::io::{Io, Pad};
 use crate::m68k;
 use crate::patch::RomPatch;
 use crate::sound::Sound;
-use crate::sub::Sub;
+use crate::sub::{Engine, Sub};
 use crate::vdp::{DmaSource, Vdp};
 use crate::watch::{BusWatch, WatchHit};
 
@@ -180,6 +180,8 @@ pub struct Bus {
     pub vdp: Vdp,
     pub sound: Sound,
     pub sub: Sub,
+    /// What runs the Z80's code, or else the interpreter.
+    pub sub_engine: Option<Box<dyn Engine>>,
     pub io: Io,
     pub region: cart::Region,
     pub(crate) rom_patches: Vec<RomPatch>,
@@ -206,6 +208,7 @@ impl Bus {
             vdp: Vdp::new(region.pal()),
             sound: Sound::default(),
             sub: Sub::default(),
+            sub_engine: None,
             io: Io::new(pads),
             region,
             rom_patches: Vec::new(),

@@ -1,7 +1,8 @@
-//! 68000 → x86-64 JIT compiler for OK-MD: runs the 68000's code in ROM and RAM in compiled blocks,
-//! which stop for the console's events, and leaves the rest to the core's interpreter, so that both
-//! engines produce the same results. [`frontend`] says what is compiled, once it has run a few
-//! times ([`JitConfig::eager`]).
+//! 68000 and Z80 → x86-64 JIT compiler for OK-MD: runs the 68000's code in ROM and RAM in compiled
+//! blocks, which stop for the console's events, and leaves the rest to the core's interpreter, so that
+//! both engines produce the same results. [`frontend`] says what is compiled, once it has run a few
+//! times ([`JitConfig::eager`]). The Z80's code in its RAM has a compiler of its own, for all that it
+//! runs, which the core calls as it brings the Z80 up to the 68000 ([`okmd_core::sub::Engine`]).
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the
 //! interpreter.
@@ -68,6 +69,38 @@ pub struct JitStats {
     /// Blocks in RAM dropped as their code changed.
     pub self_modified: u64,
     pub flushes: u64,
+    /// The Z80's compiled code.
+    pub z80: Z80Stats,
+}
+
+/// Counts of the Z80's compiled code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Z80Stats {
+    pub blocks_compiled: u64,
+    pub code_bytes: u64,
+    /// Entries into compiled code.
+    pub entries: u64,
+    /// Accesses of something but RAM from it, or of bytes that code was compiled from.
+    pub accesses: u64,
+    /// Bytes found changed that code was compiled from.
+    pub changes: u64,
+    /// Times that all of the code was dropped, for another program in the RAM too.
+    pub flushes: u64,
+}
+
+impl std::ops::Sub for Z80Stats {
+    type Output = Self;
+
+    fn sub(self, o: Self) -> Self {
+        Self {
+            blocks_compiled: self.blocks_compiled - o.blocks_compiled,
+            code_bytes: self.code_bytes - o.code_bytes,
+            entries: self.entries - o.entries,
+            accesses: self.accesses - o.accesses,
+            changes: self.changes - o.changes,
+            flushes: self.flushes - o.flushes,
+        }
+    }
 }
 
 impl std::ops::Sub for JitStats {
@@ -88,6 +121,7 @@ impl std::ops::Sub for JitStats {
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,
             flushes: self.flushes - o.flushes,
+            z80: self.z80 - o.z80,
         }
     }
 }
@@ -158,7 +192,8 @@ impl Jit {
         }
     }
 
-    /// Has 2 MB of memory for code ready, which the first frames would otherwise wait for.
+    /// Has 2 MB of memory for code ready, and some for the Z80's, which the first frames would otherwise
+    /// wait for.
     pub fn prepare(&self) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.prepare();

@@ -175,6 +175,11 @@ pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
             s.self_modified,
             s.flushes
         );
+        let z = s.z80;
+        println!(
+            "z80 stats : blocks_compiled: {}, code_bytes: {}, entries: {}, accesses: {}, changes: {}, flushes: {}",
+            z.blocks_compiled, z.code_bytes, z.entries, z.accesses, z.changes, z.flushes
+        );
     }
     Ok(())
 }

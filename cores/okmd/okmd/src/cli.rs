@@ -12,7 +12,7 @@ use okmd_core::system::MegaDrive;
 
 use crate::{disasm, load_cart, lockstep};
 
-/// What runs the 68000.
+/// What runs the 68000 and the Z80.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum EngineArg {
     /// The cycle-exact interpreter.
@@ -75,7 +75,7 @@ impl From<PadArg> for Pad {
 /// How to build the machine (`run`, `bench`).
 #[derive(Debug, clap::Args)]
 pub struct Options {
-    /// 68000 execution engine.
+    /// Execution engine of the 68000 and the Z80.
     #[arg(long, value_enum, default_value_t = EngineArg::Jit)]
     pub engine: EngineArg,
     /// The console's region [default: one that the cartridge's header names].

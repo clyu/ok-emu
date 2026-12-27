@@ -18,8 +18,7 @@ use super::Sub;
 use crate::clock::Z80_DIVIDER;
 use crate::z80::{B, Cpu};
 
-/// Bytes that a jump goes back at most in a loop looked at, and the instructions of one.
-pub(super) const LONGEST: u16 = 32;
+/// The instructions of a loop looked at, at most.
 const MOST: usize = 16;
 
 /// DJNZ to itself, and the time of one that jumps.
@@ -57,6 +56,13 @@ impl Wait {
     #[inline]
     pub(super) fn forget(&mut self) {
         self.head = None;
+        self.count = 0;
+    }
+
+    /// The Z80 may have written something, but the loop that it last came to the start of may still wait:
+    /// an iteration that is noted tells.
+    #[inline]
+    pub(super) fn forget_steps(&mut self) {
         self.count = 0;
     }
 
@@ -129,7 +135,7 @@ impl super::Bus {
         if until <= sub.time {
             return;
         }
-        let Some(code) = sub.ram.get(usize::from(cpu.pc)..).and_then(|c| c.first_chunk()) else { return };
+        let Some(code) = sub.ram.bytes.get(usize::from(cpu.pc)..).and_then(|c| c.first_chunk()) else { return };
         if *code == COUNT_DOWN {
             // The last one goes on behind the loop.
             let times = (until - sub.time).div_ceil(COUNT_TIME).min(u64::from(cpu.r[B].wrapping_sub(1)));
@@ -163,7 +169,7 @@ impl super::Bus {
                 (self.sub.wait.count, self.sub.wait.at) = (i, 0);
                 return true;
             }
-            let extended = self.sub.ram.get(usize::from(cpu.pc)).is_none_or(|&op| op == EXTENDED);
+            let extended = self.sub.ram.bytes.get(usize::from(cpu.pc)).is_none_or(|&op| op == EXTENDED);
             if extended || cpu.iff1 != enabled || self.sub.time >= until {
                 break;
             }
@@ -202,9 +208,9 @@ mod tests {
         let rom: Vec<u8> = (0..0x1_0000_u32).map(|i| ((i * 7) >> 3) as u8).collect();
         let mut bus = Bus::new(&Cartridge::parse(&rom).unwrap(), Region::Americas, [Pad::ThreeButtons; 2]).unwrap();
         // im 1; ld sp,$1F00; jp $0080
-        bus.sub.ram[..8].copy_from_slice(&[0xED, 0x56, 0x31, 0x00, 0x1F, 0xC3, 0x80, 0x00]);
-        bus.sub.ram[0x38..0x38 + handler.len()].copy_from_slice(handler);
-        bus.sub.ram[0x80..0x80 + code.len()].copy_from_slice(code);
+        bus.sub.ram.bytes[..8].copy_from_slice(&[0xED, 0x56, 0x31, 0x00, 0x1F, 0xC3, 0x80, 0x00]);
+        bus.sub.ram.bytes[0x38..0x38 + handler.len()].copy_from_slice(handler);
+        bus.sub.ram.bytes[0x80..0x80 + code.len()].copy_from_slice(code);
         bus.sub.reset = false;
         bus
     }
@@ -290,7 +296,7 @@ mod tests {
                 let seen = |b: &Bus| (b.sub.cpu.clone(), b.sub.time, b.clock, b.sub.recent);
                 assert_eq!(seen(&fast), seen(&slow), "round {round}, cycle {clock}, {code:02X?}");
             }
-            assert_eq!(fast.sub.ram, slow.sub.ram);
+            assert_eq!(fast.sub.ram.bytes, slow.sub.ram.bytes);
         }
         assert!(known > 10_000, "{known}");
     }

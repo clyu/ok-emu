@@ -1045,7 +1045,7 @@ impl OkmdServer {
     // ------------------------------------------------------------------ counters
 
     #[tool(
-        description = "The counts of the work emulation took that `ok-emu bench` reports, added up since the ROM was loaded and named as the columns of bench's --frame-log (documented in okmd-core's counters.rs and okmd-jit's JitStats): the 68000's cycles, the VDP's lines, parts of lines, cells, sprites and DMA, and the JIT's. Subtract two calls for the work in between, such as a step_frame: load_state and power cycles set none of them back. Builds without counters (counters_kept false: release builds without --features counters) keep only the cycles and the JIT's counts."
+        description = "The counts of the work emulation took that `ok-emu bench` reports, added up since the ROM was loaded and named as the columns of bench's --frame-log (documented in okmd-core's counters.rs and okmd-jit's JitStats): the 68000's cycles, the VDP's lines, parts of lines, cells, sprites and DMA, and the JIT's, those of the Z80's compiled code as z80_*. Subtract two calls for the work in between, such as a step_frame: load_state and power cycles set none of them back. Builds without counters (counters_kept false: release builds without --features counters) keep only the cycles and the JIT's counts."
     )]
     async fn get_counters(&self) -> ToolResult {
         self.emu(|emu| {

@@ -1,4 +1,4 @@
-//! What runs the 68000.
+//! What runs the 68000 and the Z80.
 
 use okmd_core::system::MegaDrive;
 use okmd_jit::{Jit, JitConfig, JitStats};

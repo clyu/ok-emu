@@ -1,6 +1,6 @@
 [package]
 name = "okmd-jit"
-description = "68000 to x86-64 JIT compiler for OK-MD"
+description = "68000 and Z80 to x86-64 JIT compiler for OK-MD"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
