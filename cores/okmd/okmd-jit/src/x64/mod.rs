@@ -12,7 +12,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use okmd_core::arena::{Arena, PAGES, RAM_START};
-use okmd_core::bus::Bus;
+use okmd_core::bus::{Bus, StatusLoop};
 use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
@@ -841,7 +841,7 @@ impl X64Jit {
 
     /// Runs the polling loop `l`, which starts at the next instruction and reads something else than
     /// memory, in the interpreter, until something else runs or the frame is done. If it waits for
-    /// the VDP's status, goes past the iterations that find it as the last one did.
+    /// the VDP's status, goes past the iterations that find it as one did, event by event.
     fn poll_device<E>(
         console: &mut MegaDrive,
         l: &PollLoop,
@@ -870,16 +870,24 @@ impl X64Jit {
             if pc != head {
                 continue;
             }
-            // The iterations skipped take the way of this one, through all of the loop. What they read
-            // is seen no more once the next one has read. An event since this one did may have
-            // changed the status, unseen by it.
+            // The iterations skipped take the way of this one, through all of the loop. An event since its
+            // read may have changed the status, unseen by it.
             if let Some((device, tested)) = status
-                && count == device.insns
+                && count == device.cycles.len()
                 && console.bus.clock < event
             {
-                let times = console.bus.skip_status_reads(tested, device.cycles, device.read);
-                stats.skipped += u64::from(times) * count as u64;
-                skipped = times != 0;
+                let l = StatusLoop { tested, cycles: &device.cycles, read: device.read };
+                if let Some(skip) = console.bus.skip_status_loop(&l, console.cpu.regs.mask()) {
+                    device.go_on(&mut console.cpu, &console.bus.arena, skip.status, skip.at);
+                    console.bus.open = console.cpu.regs.irc;
+                    stats.skipped += skip.done;
+                    if console.bus.vdp.frames != frame && console.bus.clock >= console.bus.deadline {
+                        // A read ended the frame, not the events, after which an instruction is still its.
+                        return after(console, Some((head, ExitReason::Skipped)));
+                    }
+                    (count, event, skipped) = (skip.at, console.bus.deadline, true);
+                    continue;
+                }
             }
             count = 0;
         }

@@ -99,6 +99,17 @@ enum Wait {
     Dma,
 }
 
+/// Reads of the status that the chip was left to make later ([`Vdp::leave_status_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StatusRead {
+    #[default]
+    None,
+    /// The last came at this time, and is still to be made, as is the one before it, if any was left.
+    Left { at: u64, before: Option<u64> },
+    /// The last gave this.
+    Made(u16),
+}
+
 /// Words that the processor writes to the data port over and over, which go side by side to a part of
 /// VRAM that nothing reads for the rest of the line: what [`Vdp::write_data`] does for each, without
 /// a look at the rest of the chip. From [`Vdp::start_repeat`] to [`Vdp::end_repeat`] nothing else may
@@ -200,6 +211,8 @@ pub struct Vdp {
     /// That up to which [`Vdp::run_events`] left it to run. A state is saved once it has.
     #[serde(skip)]
     left: u64,
+    #[serde(skip)]
+    status_read: StatusRead,
     /// The master clock at which the line started,
     line_start: u64,
     /// its number, from the first of the picture on,
@@ -259,6 +272,7 @@ impl Vdp {
             pal,
             now: 0,
             left: 0,
+            status_read: StatusRead::None,
             line_start: 0,
             line: 0,
             slot: 0,
@@ -371,6 +385,7 @@ impl Vdp {
         if until < self.next_event() {
             self.left = until;
         } else {
+            self.make_status_read(source);
             self.run(until, source);
         }
     }
@@ -408,6 +423,7 @@ impl Vdp {
     /// [`Vdp::run_events`] may leave to the next [`Vdp::advance`]: the time of the last word in the FIFO,
     /// or of the last event, if it has not run up to there.
     fn due(&self) -> u64 {
+        debug_assert!(!self.status_read_left(), "something reached the chip before a read that was left");
         let now = self.now.max(self.left);
         if self.waiting == 0 {
             return now;
@@ -1202,6 +1218,55 @@ impl Vdp {
         status
     }
 
+    /// Leaves a read of the status at the master clock `now` for later, whose tested bits are known
+    /// ([`Vdp::status_holds`]). It is made ([`Vdp::make_status_read`]) before anything else reaches the
+    /// chip, or before its next event: until then the chip need not run up to it, and the last two that are
+    /// left do all that those before them would have done. The last one finds the flags of the sprites
+    /// that came since the one before it.
+    pub fn leave_status_read(&mut self, now: u64) {
+        let before = if let StatusRead::Left { at, .. } = self.status_read { Some(at) } else { None };
+        self.status_read = StatusRead::Left { at: now, before };
+    }
+
+    /// Whether a read is left: nothing reached the chip since then.
+    pub fn status_read_left(&self) -> bool {
+        matches!(self.status_read, StatusRead::Left { .. })
+    }
+
+    /// Makes the reads of the status that were left, if they were not made yet. Gives what the last one
+    /// gave, up to [`Vdp::end_status_reads`].
+    #[inline]
+    pub fn make_status_read(&mut self, source: &impl DmaSource) -> Option<u16> {
+        // Mostly none is, at the end of a line or as the Z80 reads the status, for which a call took up to 4%
+        // more instructions.
+        if let StatusRead::Left { at, before } = self.status_read {
+            self.make_left_reads(at, before, source);
+        }
+        match self.status_read {
+            StatusRead::Made(status) => Some(status),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn make_left_reads(&mut self, at: u64, before: Option<u64>, source: &impl DmaSource) {
+        self.status_read = StatusRead::None;
+        // The events since then come after it.
+        let left = std::mem::take(&mut self.left);
+        if let Some(before) = before {
+            self.read_status(before, source);
+        }
+        self.status_read = StatusRead::Made(self.read_status(at, source));
+        self.left = left;
+    }
+
+    /// [`Vdp::make_status_read`], after which no more are left.
+    pub fn end_status_reads(&mut self, source: &impl DmaSource) -> Option<u16> {
+        let status = self.make_status_read(source);
+        self.status_read = StatusRead::None;
+        status
+    }
+
     /// The status register as it reads at the time that the chip has run up to.
     pub fn status(&self) -> u16 {
         let dot = self.timing().dot_at(self.now - self.line_start);
@@ -1225,13 +1290,18 @@ impl Vdp {
     }
 
     /// The master clock before which the bits `tested` of the status read as they do now, no later
-    /// than the end of the line, if the processors do nothing but read the status.
+    /// than the end of the line, if the processors do nothing but read the status; 0 if the next read
+    /// may find others in any case. The chip may be ahead of the 68000, by what the Z80 did.
     pub fn status_holds(&self, tested: u16) -> u64 {
         const BUSY: u16 = 1 << 1;
         const HORIZONTAL_BLANK: u16 = 1 << 2;
         const SPRITES: u16 = 3 << 5;
         const INTERRUPT: u16 = 1 << 7;
         const FIFO: u16 = 3 << 8;
+        if self.due() > self.now {
+            // It has not run up to the last write yet.
+            return 0;
+        }
         let timing = self.timing();
         let mut until = self.line_start + LINE;
         let mut change = |bits: u16, time: u64| {
@@ -1240,7 +1310,7 @@ impl Vdp {
             }
         };
         // A read clears those of the sprites.
-        change(SPRITES, self.now);
+        change(SPRITES, 0);
         for dot in [timing.blank.0, timing.blank.1] {
             let time = self.line_start + timing.dot_time(dot);
             change(HORIZONTAL_BLANK, if time > self.now { time } else { u64::MAX });
@@ -1249,11 +1319,11 @@ impl Vdp {
             change(INTERRUPT, self.interrupt_time());
         }
         if self.waiting != 0 || self.dma == Dma::Bus {
-            change(FIFO, self.now);
+            change(FIFO, 0);
         }
         match self.dma {
             Dma::None | Dma::FillWait => {}
-            Dma::Bus => change(BUSY, self.now),
+            Dma::Bus => change(BUSY, 0),
             // Each unit that is left takes a free slot at least.
             Dma::FillStart | Dma::Fill | Dma::Copy(_) => {
                 if let Some(slot) = timing.free_slot(self.blank(), self.slot, self.dma_left()) {
@@ -2183,6 +2253,31 @@ mod tests {
                 vdp.run(now, &Nothing);
             }
         }
+    }
+
+    #[test]
+    fn the_status_holds_no_longer_than_to_a_write_that_the_chip_is_behind() {
+        let mut random = numbers();
+        let (mut behind, mut changed) = (0, 0);
+        for round in 0..400 {
+            let mut vdp = varied(&mut random);
+            run_to(&mut vdp, random(262) as u16);
+            // The Z80 looks at the chip and writes to it, both of which may be ahead of the 68000.
+            let now = vdp.now;
+            vdp.read_status(now + u64::from(random(1500)), &Words);
+            vdp.write_data(vdp.now + u64::from(random(1500)), random(0x1_0000) as u16, &Words);
+            behind += u32::from(vdp.due() > vdp.now);
+            let before = vdp.status();
+            for time in (now..vdp.line_start + LINE).step_by(67) {
+                let differ = vdp.clone().read_status(time, &Words) ^ before;
+                changed += u32::from(differ != 0 && time < vdp.now);
+                for bit in 0..10 {
+                    let holds = time < vdp.status_holds(1 << bit);
+                    assert!(!holds || differ >> bit & 1 == 0, "round {round}, bit {bit}, {time} after {now}");
+                }
+            }
+        }
+        assert!(behind > 50 && changed > 50, "{behind} behind a write, {changed} reads of before find it");
     }
 
     /// A line of a chip with sprites of 32 by 32 dots side by side, the first `count` of the

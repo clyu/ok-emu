@@ -844,13 +844,109 @@ fn loops_that_poll_the_status_of_the_vdp_are_skipped() {
             for &(what, wait, least) in *waits {
                 let (waited, stats) = runs_alike_unskipped(|| waiting_for_vdp(before, wait, sub), 6);
                 assert!(waited > 3, "{what}: {waited} waits");
-                // The Z80 at the bus leaves less than two iterations between events at times.
-                if *long && sub.is_empty() {
+                // The Z80 at the bus brings an event about every two iterations.
+                if *long {
                     assert!(stats.skipped > 6 * least, "{what}: {stats:?}");
                 }
             }
         }
     }
+}
+
+/// A console that waits for the VDP's status in a loop again and again: for any bit of it, with fills and
+/// copies of VRAM, and interrupts that stop the loop anywhere, whose routine leaves its flags in RAM. The
+/// Z80 does nothing, or keeps the bus busy, and reads the status, which clears flags of it, or writes to
+/// the VDP meanwhile.
+fn polling(rng: &mut Rng) -> MegaDrive {
+    let mut before = Vec::new();
+    // The display, the width, the horizontal interrupt and the step, each time.
+    let registers = [
+        rng.pick(&[0x8174, 0x8174, 0x8134]),
+        rng.pick(&[0x8C81, 0x8C00]),
+        rng.pick(&[0x8004, 0x8014]),
+        0x8A00 | rng.below(40) as u16,
+        0x8F01,
+    ];
+    for register in registers {
+        before.extend([0x3ABC, register]);
+    }
+    let length = [1 + rng.below(100), 1 + rng.below(3000), rng.below(0x1_0000)][rng.below(3) as usize] as u16;
+    match rng.below(4) {
+        0 => {}
+        1 => {
+            // A copy to $8000: move.l #...,(a5); move.w #$97C0,(a5); move.l #$000000C2,(a5)
+            let [high, low] = length.to_be_bytes().map(u16::from);
+            before.extend([0x2ABC, 0x9300 | low, 0x9400 | high, 0x3ABC, 0x97C0, 0x2ABC, 0, 0x00C2]);
+        }
+        _ => before.extend(fill(length)),
+    }
+    // move #...,ccr
+    before.extend([0x44FC, rng.next() as u16 & 0x1F]);
+    let bit = rng.pick(&[1, 1, 1, 2, 3, 3, 5, 6, 7, 8, 9]);
+    let low = bit & 7;
+    let mut wait = match rng.below(6) {
+        // move.w (a5),d0; btst #...,d0
+        0 => vec![0x3015, 0x0800, bit],
+        // move.w (a5),d0; andi.w #...,d0
+        1 => vec![0x3015, 0x0240, 1 << bit | rng.pick(&[0, 1 << 3])],
+        // btst #...,(1,a5), or of the upper byte: btst #...,(a5)
+        2 if bit < 8 => vec![0x082D, low, 1],
+        2 => vec![0x0815, low],
+        // tst.b (1,a5), with bpl or bmi
+        3 => vec![0x4A2D, 1],
+        // move.w (a5),d0; btst #...,d0; beq.s over; nop; over: andi.w #...,d0
+        4 => vec![0x3015, 0x0800, rng.below(10) as u16, 0x6702, 0x4E71, 0x0240, 1 << bit],
+        // cmpi.w #...,(a5): all bits
+        _ => vec![0x0C55, rng.next() as u16 & 0x3FF],
+    };
+    let branch = if wait[0] == 0x4A2D { [0x6A00, 0x6B00] } else { [0x6600, 0x6700] };
+    wait.push(rng.pick(&branch) | (-2 * (wait.len() as i16 + 1)) as u16 & 0xFF);
+
+    // The window shows $C00000, or ROM: ld hl,$6000; xor a; 7 times ld (hl),a; inc a; ld (hl),a twice.
+    let mut sub = Vec::new();
+    if rng.below(2) == 0 {
+        sub = [&[0x21, 0x00, 0x60, 0xAF][..], &[0x77; 7], &[0x3C, 0x77, 0x77]].concat();
+    }
+    // ld hl,$1000, then the loop.
+    sub.extend([0x21, 0x00, 0x10]);
+    let again = sub.len();
+    for _ in 0..1 + rng.below(8) {
+        let value = rng.pick(&[0x40, 0x80, 0x81, 0x8A, 0x8C, 0x8F, 0x93, 0x94, 0x97]);
+        sub.extend(match rng.below(10) {
+            // ld a,($7F05), or ($8005) in the window; add a,(hl); ld (hl),a
+            0 | 1 => vec![0x3A, 0x05, 0x7F, 0x86, 0x77],
+            2 => vec![0x3A, 0x05, 0x80, 0x86, 0x77],
+            // ld a,...; ld ($7F04),a, or in the window
+            3 => vec![0x3E, value, 0x32, 0x04, 0x7F],
+            4 => vec![0x3E, value, 0x32, 0x04, 0x80],
+            // The same with ($7F00); then ld b,$20; djnz to itself: a full FIFO does not hold the Z80 up, which
+            // the chip would run ahead of for good.
+            5 => vec![0x3E, value, 0x32, 0x00, rng.pick(&[0x7F, 0x80]), 0x06, 0x20, 0x10, 0xFE],
+            // ld b,...; djnz to itself
+            6 => vec![0x06, rng.next() as u8, 0x10, 0xFE],
+            // ld a,($8000) three times
+            _ => [0x3A, 0x00, 0x80].repeat(3),
+        });
+    }
+    sub.extend([0x18, (again as i64 - sub.len() as i64 - 2) as u8]);
+    let mut console = waiting_for_vdp(&before, &wait, if rng.below(5) == 0 { &[] } else { &sub });
+    put(console.bus.arena.region_mut(Memory::Rom), 0x70, &[0, RESTART as u16]);
+    console
+}
+
+#[test]
+fn waits_for_the_status_run_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let (mut most, mut rounds) = (0, 0);
+    // In the last, one of 3000, the Z80 brings the chip ahead of the 68000 and then writes to it.
+    for seed in (1..=120).chain([2320]) {
+        let (waited, stats) = runs_alike_unskipped(|| polling(&mut Rng(seed * 0x9E37_79B9)), 3);
+        most += u32::from(stats.skipped > 10 * (stats.interpreted + stats.dispatches));
+        rounds += u32::from(waited > 3);
+    }
+    assert!(most > 15 && rounds > 50, "{most} mostly skipped, {rounds} waited more than once a frame");
 }
 
 #[test]

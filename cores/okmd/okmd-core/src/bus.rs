@@ -159,6 +159,29 @@ pub struct DataLoop {
     pub done: u64,
 }
 
+/// A loop of the 68000 that reads the VDP's status with its first instruction, and does nothing else but
+/// wait for bits of it to change ([`Bus::skip_status_loop`]).
+#[derive(Debug, Clone, Copy)]
+pub struct StatusLoop<'a> {
+    /// The bits that decide where its branches go.
+    pub tested: u16,
+    /// The cycles of each instruction of an iteration, without the stolen ones,
+    pub cycles: &'a [u32],
+    /// and those of the first up to the end of the read.
+    pub read: u32,
+}
+
+/// How far [`Bus::skip_status_loop`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusSkip {
+    /// The instructions that it went past,
+    pub done: u64,
+    /// and how many of them are of the iteration that the loop is in: 0 at its start.
+    pub at: usize,
+    /// What the last read gave, without the bits that are not connected.
+    pub status: u16,
+}
+
 #[derive(Debug)]
 pub struct Bus {
     /// Cycles of the 68000 since power-on.
@@ -521,36 +544,58 @@ impl Bus {
         }
     }
 
-    /// Goes past iterations of a loop that waits for bits of the VDP's status to change, `tested`,
-    /// and that has just read them and started again: those that read them alike, and are over
-    /// before the next event. Each takes `cycles` besides the stolen ones, `read` of them up to the
-    /// end of the read. Gives their number.
-    pub fn skip_status_reads(&mut self, tested: u16, cycles: u32, read: u32) -> u32 {
-        // It sees each read.
-        if self.watch.is_some() {
-            return 0;
+    /// Goes on with the loop `l`, which has just read the VDP's status and started again, no event having
+    /// come since the read: past the reads that find the bits it waits for as that one did, up to one that
+    /// finds them changed or ends the frame, or to an event after which an interrupt above `mask` or the end
+    /// of the frame is to be seen to. `None` if it is not worth it, with nothing done.
+    ///
+    /// Events come every 64 cycles while the Z80 plays samples, some two iterations. With those between
+    /// two events skipped alone, and the VDP brought up to each read, the frames in which Mega Turrican
+    /// waits for a fill of VRAM took three times as long as others.
+    pub fn skip_status_loop(&mut self, l: &StatusLoop<'_>, mask: u8) -> Option<StatusSkip> {
+        let mut holds = self.vdp.status_holds(l.tested);
+        // A watch sees each read. The flags of the sprites, which a read clears, never hold.
+        if self.watch.is_some() || holds <= self.now() {
+            return None;
         }
-        let holds = self.vdp.status_holds(tested);
-        let (mut times, mut last) = (0, 0);
+        let (seen, frame) = (self.vdp.status() & l.tested, self.vdp.frames);
+        let (mut done, mut at) = (0, 0);
         loop {
-            let (clock, steal) = (self.clock, self.steal);
-            self.clock += u64::from(read);
-            self.take_stolen_before();
-            let now = self.now();
-            self.clock += u64::from(cycles - read);
-            if now >= holds || self.clock >= self.deadline {
-                (self.clock, self.steal) = (clock, steal);
+            if self.clock >= self.deadline {
+                self.events();
+                if self.irq > mask || self.vdp.frames != frame {
+                    break;
+                }
+                if !self.vdp.status_read_left() {
+                    // Something reached the chip, and may have changed it.
+                    let alike = self.vdp.status() & l.tested == seen;
+                    holds = if alike { self.vdp.status_holds(l.tested) } else { 0 };
+                }
+            }
+            let mut last = false;
+            if at == 0 {
+                self.clock += u64::from(l.read);
+                self.take_stolen_before();
+                let now = self.now();
+                self.clock += u64::from(l.cycles[0] - l.read);
+                let (vdp, source) = vdp!(self);
+                vdp.leave_status_read(now);
+                if now >= holds {
+                    let changed = vdp.make_status_read(source).is_some_and(|status| status & l.tested != seen);
+                    last = changed || vdp.frames != frame;
+                    holds = vdp.status_holds(l.tested);
+                }
+            } else {
+                self.clock += u64::from(l.cycles[at]);
+            }
+            done += 1;
+            at = if at + 1 == l.cycles.len() { 0 } else { at + 1 };
+            if last {
                 break;
             }
-            (times, last) = (times + 1, now);
         }
-        if times != 0 {
-            // The last read does what all of them did: it brings the VDP up to its time, and clears
-            // the flags of the sprites.
-            let (vdp, source) = vdp!(self);
-            vdp.read_status(last, source);
-        }
-        times
+        let (vdp, source) = vdp!(self);
+        Some(StatusSkip { done, at, status: vdp.end_status_reads(source)? })
     }
 
     /// The version register's value.
@@ -740,6 +785,7 @@ impl Bus {
                 v
             }
             0xC0..=0xDF if addr & 0x7_00E0 == 0 && addr & 0x1C != 0 => {
+                self.vdp.make_status_read(&source);
                 self.vdp.settle(&source);
                 self.vdp.status()
             }
@@ -756,6 +802,7 @@ impl Bus {
             }
             0xC0..=0xDF if addr & 0x7_00E0 == 0 => {
                 let (vdp, source) = vdp!(self);
+                vdp.make_status_read(source);
                 match addr & 0x1E {
                     0 | 2 => {
                         vdp.write_data(time, word, source);
@@ -775,6 +822,7 @@ impl Bus {
     /// Reads the VDP's status or counters for the Z80.
     pub(crate) fn read_vdp_for_sub(&mut self, addr: u16, time: u64) -> u8 {
         let (vdp, source) = vdp!(self);
+        vdp.make_status_read(source);
         let word = match addr & 0x1E {
             4 | 6 => vdp.read_status(time, source) | 0xFC00,
             8..=0xE => vdp.read_counters(time, source),

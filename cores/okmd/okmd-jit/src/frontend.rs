@@ -548,16 +548,66 @@ pub struct PolledRead {
 
 /// Iterations of a polling loop whose first instruction reads a device. All that they leave in the
 /// registers is made of constants and of what that read gave last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolledDevice {
     /// The bits of it that decide where the loop's branches go.
     pub tested: u16,
-    /// The instructions of an iteration that goes through all of them,
-    pub insns: usize,
-    /// its cycles,
-    pub cycles: u32,
+    /// The cycles of each instruction of an iteration that goes through all of them,
+    pub cycles: Vec<u32>,
     /// and those up to the end of the read.
     pub read: u32,
+}
+
+/// The bus of a polling loop that is in memory and reads the VDP's status, whose bits that are connected
+/// are `status`, for [`Cpu::step`] to do again what the loop does with them.
+struct StatusBus<'a> {
+    arena: &'a Arena,
+    status: u16,
+    /// The word fetched last, which has the others.
+    open: u16,
+}
+
+impl Bus for StatusBus<'_> {
+    fn idle(&mut self, _: u32) {}
+
+    fn read16(&mut self, _: u32) -> u16 {
+        self.status | self.open & 0xFC00
+    }
+
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.read16(addr).to_be_bytes()[(addr & 1) as usize]
+    }
+
+    fn write16(&mut self, _: u32, _: u16) {}
+
+    fn write8(&mut self, _: u32, _: u8) {}
+
+    fn fetch(&mut self, addr: u32) -> u16 {
+        self.open = code_word(self.arena, addr).unwrap_or(self.open);
+        self.open
+    }
+
+    fn read_modify_write(&mut self, addr: u32) -> u8 {
+        self.read8(addr)
+    }
+
+    fn reset_devices(&mut self) {}
+
+    fn acknowledge(&mut self, _: u8) -> u8 {
+        0
+    }
+}
+
+impl PolledDevice {
+    /// Has `cpu`, which is at the start of the loop, be where it is `at` instructions into an iteration,
+    /// or at the start of the next one for 0, if the last read of the VDP's status gave `status`. What
+    /// earlier ones gave is seen no more then.
+    pub fn go_on(&self, cpu: &mut Cpu, arena: &Arena, status: u16, at: usize) {
+        let mut bus = StatusBus { arena, status, open: cpu.regs.irc };
+        for _ in 0..if at == 0 { self.cycles.len() } else { at } {
+            cpu.step(&mut bus);
+        }
+    }
 }
 
 impl PolledRead {
@@ -717,11 +767,10 @@ fn polled_device(insns: &[Insn]) -> Option<PolledDevice> {
             _ => (0, 0),
         };
     }
-    let back = insns.last()?;
+    let (back, before) = insns.split_last()?;
     Some(PolledDevice {
         tested,
-        insns: insns.len(),
-        cycles: insns.iter().map(|i| i.cycles).sum::<u32>() - back.cycles + back.taken,
+        cycles: before.iter().map(|i| i.cycles).chain([back.taken]).collect(),
         read: probe(first.pc, &probed(first.op, &first.words)[..first.count as usize], 0, 0).read,
     })
 }
@@ -1033,10 +1082,10 @@ mod tests {
         let device = |words: &[u16]| poll_loop(&arena(words), 0).and_then(|l| l.device);
         // move.w (a5),d1; btst #1,d1; bne.s to it: 28 cycles, 4 of them up to the end of the read.
         let wait = device(&[0x3215, 0x0801, 1, 0x66F8]).unwrap();
-        assert_eq!(wait, PolledDevice { tested: 1 << 1, insns: 3, cycles: 28, read: 4 });
+        assert_eq!(wait, PolledDevice { tested: 1 << 1, cycles: vec![8, 10, 10], read: 4 });
         // move.w ($C00004).l,d1; andi.w #$108,d1; beq.s to it
         let wait = device(&[0x3239, 0x00C0, 4, 0x0241, 0x0108, 0x67F4]).unwrap();
-        assert_eq!(wait, PolledDevice { tested: 0x108, insns: 3, cycles: 34, read: 12 });
+        assert_eq!(wait, PolledDevice { tested: 0x108, cycles: vec![16, 8, 10], read: 12 });
         // The status is read at $C00004-$C00007, and nothing of it elsewhere.
         let bits = |words: &[u16], a5: u32| {
             let l = poll_loop(&arena(words), 0).unwrap();
