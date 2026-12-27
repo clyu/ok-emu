@@ -161,7 +161,6 @@ pub struct EmuThread<M: Machine> {
 /// Loop state of the emulation thread.
 #[derive(Debug)]
 struct Pacing {
-    frame_time: Duration,
     next: Instant,
     fast_forward: bool,
     /// The window holds emulation (see [`Command::Hold`]).
@@ -177,13 +176,7 @@ impl<M: Machine> std::fmt::Debug for EmuThread<M> {
 
 impl<M: Machine> EmuThread<M> {
     pub fn run(mut self) {
-        let mut pacing = Pacing {
-            frame_time: Duration::ZERO,
-            next: Instant::now(),
-            fast_forward: false,
-            held: false,
-            generation: u64::MAX,
-        };
+        let mut pacing = Pacing { next: Instant::now(), fast_forward: false, held: false, generation: u64::MAX };
         self.sync(&mut pacing);
         let mut count = 0u64;
         let mut saved_at = Instant::now();
@@ -273,7 +266,8 @@ impl<M: Machine> EmuThread<M> {
                 pacing.next = Instant::now();
                 continue;
             }
-            pacing.next += pacing.frame_time;
+            let rate = self.session.machine.as_ref().map(M::frame_rate);
+            pacing.next += rate.map_or(Duration::ZERO, |rate| Duration::from_secs_f64(1.0 / rate));
             let now = Instant::now();
             if now > pacing.next + Duration::from_millis(100) {
                 pacing.next = now; // We fell behind (e.g. a stall); don't try to catch up.
@@ -447,16 +441,12 @@ impl<M: Machine> EmuThread<M> {
         *self.shared.movie.lock().unwrap() = self.session.movie_status();
     }
 
-    /// Mirror session state into `Shared` and the pacing parameters.
+    /// Mirror session state into `Shared`, and what `pacing` follows of it.
     fn sync(&mut self, pacing: &mut Pacing) {
         self.shared.paused.store(self.session.paused, Ordering::Relaxed);
         if pacing.generation != self.session.generation {
             pacing.generation = self.session.generation;
             let machine = self.session.machine.as_ref();
-            // Without a machine no frame runs, so its time does not matter.
-            if let Some(machine) = machine {
-                pacing.frame_time = Duration::from_secs_f64(1.0 / machine.frame_rate());
-            }
             let engine = machine.map_or("none", M::engine);
             let rom = self.session.rom_name();
             *self.shared.title.lock().unwrap() =

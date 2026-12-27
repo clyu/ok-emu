@@ -101,7 +101,8 @@ pub trait Machine: Sized + Send + 'static {
     /// What runs the CPU (e.g. "jit"), for the window title and reports.
     fn engine(&self) -> &'static str;
 
-    /// Frames a second.
+    /// Frames a second, as the console runs now: a program may be able to change it (PAL to NTSC,
+    /// say).
     fn frame_rate(&self) -> f64;
 
     /// Frames finished since the machine was built. It only grows, through power cycles and
