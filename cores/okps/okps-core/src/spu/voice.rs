@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::envelope::{Level, Rate, Volume};
 use super::tables::GAUSS;
-use super::{Memory, RAM_SIZE, clamp, times};
+use super::{Memory, RAM_SIZE, Written, clamp, times};
 
 /// The part of its envelope that a voice is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -21,6 +21,17 @@ enum Phase {
 const BLOCK: usize = 28;
 /// Samples of the block before that the interpolation needs.
 const KEPT: usize = 3;
+
+/// [`GAUSS`] by the place's fraction, for the four samples in their order.
+static WEIGHTS: [[i16; 4]; 0x100] = {
+    let mut weights = [[0; 4]; 0x100];
+    let mut i = 0;
+    while i < 0x100 {
+        weights[i] = [GAUSS[0xFF - i], GAUSS[0x1FF - i], GAUSS[0x100 + i], GAUSS[i]];
+        i += 1;
+    }
+    weights
+};
 
 /// A voice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,7 +51,7 @@ pub struct Voice {
     /// The place in the block, with 12 bits of fraction.
     place: u32,
     /// The last sample, with the envelope.
-    last: i32,
+    pub last: i32,
 }
 
 impl Default for Voice {
@@ -109,8 +120,10 @@ impl Voice {
         self.envelope.level = i32::from(v);
     }
 
-    pub fn last(&self) -> i32 {
-        self.last
+    /// Its samples are 0 until it starts.
+    #[inline]
+    pub fn is_off(&self) -> bool {
+        self.phase == Phase::Off && self.envelope.level == 0
     }
 
     /// The halfword of RAM that it plays.
@@ -151,65 +164,146 @@ impl Voice {
         self.fresh = false;
     }
 
-    /// The next sample, with the envelope but not the volumes, and whether the sample's end was
-    /// reached. `modulator` is the voice before, if it changes the pitch.
-    #[inline]
-    pub fn sample(
+    /// Makes `samples` samples, with the envelope but not the volumes, a part at a time in which the
+    /// block and the envelope's level stay the same; whether the sample's end was reached. `modulator`
+    /// is the voice before, if it changes the pitch.
+    ///
+    /// It stops where it is to read RAM that `written` has, with the number of the sample.
+    #[expect(clippy::too_many_arguments)]
+    pub fn play<const N: usize>(
         &mut self,
-        r: &mut [u16],
+        r: &mut [u16; 8],
         memory: &mut Memory,
-        modulator: Option<i32>,
-        noise: Option<i32>,
-    ) -> (i32, bool) {
-        if self.fresh {
-            self.read_block(r, memory);
-        }
-        // Voices that are off go on reading, which can request interrupts, but nothing is heard.
-        if self.envelope.level == 0 && self.phase == Phase::Off {
-            self.last = 0;
-        } else {
-            let v = noise.unwrap_or_else(|| {
-                let (at, i) = ((self.place >> 12) as usize, (self.place >> 4 & 0xFF) as usize);
-                let s = &self.decoded[at..][..4];
-                let weigh = |gauss: usize, s: i16| times(i32::from(GAUSS[gauss]), i32::from(s));
-                weigh(0xFF - i, s[0]) + weigh(0x1FF - i, s[1]) + weigh(0x100 + i, s[2]) + weigh(i, s[3])
-            });
-            self.last = times(v, self.envelope.level);
-            self.step_envelope(r);
-        }
-
-        let mut step = u32::from(r[2]);
-        if let Some(v) = modulator {
-            step = ((i32::from(r[2] as i16) * (v + 0x8000)) >> 15) as u32 & 0xFFFF;
-        }
-        self.place += step.min(0x4000);
-        let mut end = false;
-        if self.place >= (BLOCK as u32) << 12 {
-            self.place -= (BLOCK as u32) << 12;
-            self.block = (self.block + 8) % RAM_SIZE;
-            self.fresh = true;
-            if self.flags & 1 != 0 {
-                end = true;
-                self.block = (usize::from(r[7]) * 4) & !7;
-                if self.flags & 2 == 0 {
-                    self.phase = Phase::Off;
-                    self.envelope.level = 0;
+        written: &Written,
+        modulator: Option<&[i32; N]>,
+        noise: Option<&[i32; N]>,
+        out: &mut [i32; N],
+        samples: usize,
+    ) -> Result<bool, usize> {
+        const END: u32 = (BLOCK as u32) << 12;
+        let samples = if N == 1 { 1 } else { samples.min(N) };
+        let mut ended = false;
+        let mut done = 0;
+        while done < samples {
+            if self.fresh {
+                if done > 0 && written.has(self.block) {
+                    return Err(done);
+                }
+                self.read_block(r, memory);
+            }
+            let step = match modulator {
+                Some(v) => ((i32::from(r[2] as i16) * (v[done] + 0x8000)) >> 15) as u32 & 0xFFFF,
+                None => u32::from(r[2]),
+            };
+            let step = step.min(0x4000);
+            let mut count = if N == 1 || modulator.is_some() { 1 } else { (samples - done) as u32 };
+            if N > 1 && self.place + step * (count - 1) >= END {
+                count = (END - self.place).div_ceil(step);
+            }
+            // Voices that are off go on reading, which can request interrupts, but nothing is heard.
+            if self.is_off() {
+                out[done..][..count as usize].fill(0);
+            } else {
+                let rate = self.rate(r);
+                if N > 1
+                    && count > 1
+                    && let Some(rate) = rate
+                {
+                    count = if self.next_phase(r).is_some() { 1 } else { self.envelope.within(rate, count) };
+                }
+                let out = &mut out[done..][..count as usize];
+                match noise {
+                    Some(noise) => out.copy_from_slice(&noise[done..][..count as usize]),
+                    None => self.interpolate(step, out),
+                }
+                out.iter_mut().for_each(|v| *v = times(*v, self.envelope.level));
+                if let Some(rate) = rate {
+                    self.envelope.go_on(rate, count);
+                    if let Some(next) = self.next_phase(r) {
+                        self.phase = next;
+                        self.envelope.restart();
+                    }
+                }
+            }
+            self.place += step * count;
+            done += count as usize;
+            if self.place >= END {
+                self.place -= END;
+                self.block = (self.block + 8) % RAM_SIZE;
+                self.fresh = true;
+                if self.flags & 1 != 0 {
+                    ended = true;
+                    self.block = (usize::from(r[7]) * 4) & !7;
+                    if self.flags & 2 == 0 {
+                        self.phase = Phase::Off;
+                        self.envelope.level = 0;
+                    }
                 }
             }
         }
-        (self.last, end)
+        Ok(ended)
     }
 
-    /// The sample `v` with the voice's volumes, left and right.
+    /// Samples of the block from the place on, `step` apart, between those that it has.
     #[inline(always)]
-    pub fn sides(&mut self, r: &[u16], v: i32) -> [i32; 2] {
-        [times(v, self.volumes[0].step(r[0])), times(v, self.volumes[1].step(r[1]))]
+    fn interpolate(&self, step: u32, out: &mut [i32]) {
+        let mut place = self.place;
+        for v in out {
+            let (at, weights) = ((place >> 12) as usize, &WEIGHTS[(place >> 4 & 0xFF) as usize]);
+            let samples: &[i16; 4] = self.decoded[at..].first_chunk().expect("the block's last");
+            let weighed: [i32; 4] = std::array::from_fn(|i| times(weights[i].into(), samples[i].into()));
+            *v = weighed.iter().sum();
+            place += step;
+        }
     }
 
+    /// Has the volumes go on for `samples` samples without any.
     #[inline(always)]
-    fn step_envelope(&mut self, r: &[u16]) {
+    pub fn pass(&mut self, r: &[u16], samples: usize) {
+        for (volume, &register) in self.volumes.iter_mut().zip(r) {
+            for _ in 0..if Volume::sweeps(register) { samples } else { 1 } {
+                volume.step(register);
+            }
+        }
+    }
+
+    /// Adds the samples `v`, with the voice's volumes, to `dry` and to `wet`, left and right, where
+    /// they are heard.
+    #[inline(always)]
+    pub fn add_to<const N: usize>(
+        &mut self,
+        r: &[u16],
+        v: &[i32],
+        dry: &mut [[i32; N]; 2],
+        wet: &mut [[i32; N]; 2],
+        heard: (bool, bool),
+    ) {
+        let mask = |heard: bool| -i32::from(heard);
+        let (is_dry, is_wet) = (mask(heard.0), mask(heard.1));
+        for side in 0..2 {
+            let (volume, register) = (&mut self.volumes[side], r[side]);
+            let sums = dry[side].iter_mut().zip(&mut wet[side]).zip(v);
+            if Volume::sweeps(register) {
+                for ((dry, wet), &v) in sums {
+                    let v = times(v, volume.step(register));
+                    *dry += v & is_dry;
+                    *wet += v & is_wet;
+                }
+            } else {
+                let volume = volume.step(register);
+                for ((dry, wet), &v) in sums {
+                    let v = times(v, volume);
+                    *dry += v & is_dry;
+                    *wet += v & is_wet;
+                }
+            }
+        }
+    }
+
+    /// How the envelope changes in its part, if it does.
+    fn rate(&self, r: &[u16]) -> Option<Rate> {
         let (attack, sustain) = (r[4], r[5]);
-        let rate = match self.phase {
+        Some(match self.phase {
             Phase::Attack => Rate {
                 bits: attack >> 8 & 0x7F,
                 mask: 0x7F,
@@ -234,16 +328,17 @@ impl Voice {
                 down: true,
                 negative: false,
             },
-            Phase::Off => return,
-        };
-        self.envelope.step(rate);
-        let next = match self.phase {
-            Phase::Attack if self.envelope.level >= 0x7FFF => Phase::Decay,
-            Phase::Decay if self.envelope.level <= (i32::from(attack & 0xF) + 1) * 0x800 => Phase::Sustain,
-            Phase::Release if self.envelope.level == 0 => Phase::Off,
-            _ => return,
-        };
-        self.phase = next;
-        self.envelope.restart();
+            Phase::Off => return None,
+        })
+    }
+
+    /// The envelope's part after this one, if the level has got there.
+    fn next_phase(&self, r: &[u16]) -> Option<Phase> {
+        match self.phase {
+            Phase::Attack if self.envelope.level >= 0x7FFF => Some(Phase::Decay),
+            Phase::Decay if self.envelope.level <= (i32::from(r[4] & 0xF) + 1) * 0x800 => Some(Phase::Sustain),
+            Phase::Release if self.envelope.level == 0 => Some(Phase::Off),
+            _ => None,
+        }
     }
 }

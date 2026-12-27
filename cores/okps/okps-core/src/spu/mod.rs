@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use self::envelope::Volume;
-use self::reverb::Reverb;
+use self::reverb::{Echoes, Places, Reverb};
 use self::voice::Voice;
 pub(crate) use self::voice::decode_block;
 
@@ -25,6 +25,13 @@ pub const SAMPLE_RATE: u32 = 44_100;
 /// Halfwords of its RAM.
 pub const RAM_SIZE: usize = 0x4_0000;
 pub const VOICES: usize = 24;
+
+/// The most samples made at a time: those of each voice one after the other.
+const AT_ONCE: usize = 64;
+const FEW: usize = 5;
+
+/// Halfwords of each of the four capture buffers, at the start of RAM.
+const CAPTURED: usize = 0x200;
 
 /// Halfwords that wait to be written to RAM, at most.
 const FIFO: usize = 32;
@@ -93,6 +100,26 @@ impl Memory {
     fn write(&mut self, at: usize, v: i32) {
         self.touch(at);
         self.ram[at % RAM_SIZE] = v as u16;
+    }
+}
+
+/// The RAM that the capture buffers and the reverb write while some samples are made. A voice that
+/// reads it for one of them has to find there what was written for those before.
+#[derive(Debug)]
+struct Written {
+    /// The first halfword of each capture buffer, and how many follow it.
+    captured: (usize, usize),
+    echoes: Option<Echoes>,
+}
+
+impl Written {
+    /// Whether some of the 8 halfwords from `block` on may be written.
+    #[inline(never)]
+    fn has(&self, block: usize) -> bool {
+        let (at, count) = self.captured;
+        let from = |a: usize, b: usize| b.wrapping_sub(a) % CAPTURED;
+        block < 4 * CAPTURED && (from(at, block) < count || from(block, at) < 8)
+            || self.echoes.as_ref().is_some_and(|e| e.has(block))
     }
 }
 
@@ -215,9 +242,15 @@ impl Spu {
     /// Makes the samples up to `now`; whether an interrupt is requested.
     #[must_use]
     pub fn run(&mut self, now: u64) -> bool {
+        let mut most = AT_ONCE;
         while self.next <= now {
-            self.next += SAMPLE_CYCLES;
-            self.sample();
+            let left = (now - self.next) / SAMPLE_CYCLES + 1;
+            let count = (most as u64).min(left) as usize;
+            // Few are sooner made one by one. With its interrupt enabled, the SPU always makes one.
+            let made = if count < FEW { self.make::<1>(1) } else { self.make::<AT_ONCE>(count) };
+            self.next += made as u64 * SAMPLE_CYCLES;
+            // Where voices read what is written, they mostly go on to.
+            most = if count >= FEW && made < count { made } else { (2 * most).min(AT_ONCE) };
         }
         self.take_hit()
     }
@@ -228,68 +261,140 @@ impl Spu {
         raised
     }
 
-    fn sample(&mut self) {
-        let control = self.control();
-        self.applied = control & 0x3F;
+    /// Makes `count` samples, `N` at most, or fewer if a voice reads what is written for one of them;
+    /// how many.
+    fn make<const N: usize>(&mut self, mut count: usize) -> usize {
+        let (mut dry, mut wet, mut captured) = ([[0; N]; 2], [[0; N]; 2], [[0; N]; 2]);
+        if N == 1 {
+            self.play_voices(1, &mut dry, &mut wet, &mut captured).expect("nothing is written before the first");
+        } else {
+            // Where a voice stops, all start again, for the samples up to there. The ends that they got
+            // to and the interrupt's address stay noted: the samples after these are made in the same run.
+            let before = (self.voices.clone(), self.regs);
+            let (on, off) = (self.key_on, self.key_off);
+            let noise = (self.noise_level, self.noise_timer);
+            while let Err(fewer) = self.play_voices(count, &mut dry, &mut wet, &mut captured) {
+                (self.voices, self.regs) = before.clone();
+                (self.key_on, self.key_off) = (on, off);
+                (self.noise_level, self.noise_timer) = noise;
+                count = fewer;
+            }
+        }
+        self.finish(count, dry, wet, captured);
+        count
+    }
+
+    /// The sums of the voices' samples, left and right, and of those that go to the reverb; and the
+    /// samples of voices 1 and 3. If one reads what is written meanwhile, the number of the sample.
+    #[inline(always)]
+    fn play_voices<const N: usize>(
+        &mut self,
+        count: usize,
+        dry: &mut [[i32; N]; 2],
+        wet: &mut [[i32; N]; 2],
+        captured: &mut [[i32; N]; 2],
+    ) -> Result<(), usize> {
+        (*dry, *wet) = ([[0; N]; 2], [[0; N]; 2]);
         let (on, off) = (std::mem::take(&mut self.key_on), std::mem::take(&mut self.key_off));
         let modulated = self.flags(reg::PITCH_MODULATION);
         let noisy = self.flags(reg::NOISE);
         let echoed = self.flags(reg::REVERB);
-        self.step_noise();
+        let mut noise = [0; N];
+        for v in &mut noise[..count] {
+            self.step_noise();
+            *v = i32::from(self.noise_level as i16);
+        }
+        let writes = self.control() & control::REVERB != 0;
+        let echoes = (writes && N > 1).then(|| self.reverb.echoes(self.reverb_registers(), count));
+        let written = Written { captured: (self.capture, count), echoes };
 
-        let (mut dry, mut wet) = ([0; 2], [0; 2]);
-        let mut before = 0;
+        let (mut before, mut samples) = ([0; N], [0; N]);
         for (n, voice) in self.voices.iter_mut().enumerate() {
             let bit = 1 << n;
+            let r: &mut [u16; 8] = self.regs[8 * n..].first_chunk_mut().expect("its registers");
             if on & bit != 0 {
-                voice.start(&self.regs[8 * n..]);
+                voice.start(r);
                 self.ended &= !bit;
             } else if off & bit != 0 {
                 voice.release();
             }
-            let modulator = (modulated & bit != 0 && n > 0).then_some(before);
-            let noise = (noisy & bit != 0).then_some(i32::from(self.noise_level as i16));
-            let (v, end) = voice.sample(&mut self.regs[8 * n..][..8], &mut self.memory, modulator, noise);
-            before = v;
-            if end {
+            let is_off = voice.is_off();
+            std::mem::swap(&mut before, &mut samples);
+            let modulator = (modulated & bit != 0 && n > 0).then_some(&before);
+            let noise = (noisy & bit != 0).then_some(&noise);
+            if voice.play(r, &mut self.memory, &written, modulator, noise, &mut samples, count)? {
                 self.ended |= bit;
             }
-            let sides = voice.sides(&self.regs[8 * n..], v);
-            if self.muted & bit == 0 {
-                for i in 0..2 {
-                    dry[i] += sides[i];
-                    if echoed & bit != 0 {
-                        wet[i] += sides[i];
+            voice.last = samples[count - 1];
+            if n == 1 || n == 3 {
+                captured[n / 2] = samples;
+            }
+            if is_off {
+                voice.pass(r, count);
+                continue;
+            }
+            let heard = self.muted & bit == 0;
+            voice.add_to(r, &samples[..count], dry, wet, (heard, heard && echoed & bit != 0));
+        }
+        Ok(())
+    }
+
+    fn reverb_registers(&self) -> &[u16; 32] {
+        self.regs[reg::REVERB_REGISTERS..].first_chunk().expect("32 of them")
+    }
+
+    /// What comes after the voices: the CD, the capture buffers, the reverb and the main volume.
+    #[inline(always)]
+    fn finish<const N: usize>(
+        &mut self,
+        count: usize,
+        mut dry: [[i32; N]; 2],
+        mut wet: [[i32; N]; 2],
+        captured: [[i32; N]; 2],
+    ) {
+        let control = self.control();
+        self.applied = control & 0x3F;
+        if control & control::UNMUTE == 0 {
+            (dry, wet) = ([[0; N]; 2], [[0; N]; 2]);
+        }
+        let mut cd = [[0; N]; 2];
+        let waiting = self.cd.len().min(count);
+        for (i, sample) in self.cd.drain(..waiting).enumerate() {
+            (cd[0][i], cd[1][i]) = (sample[0].into(), sample[1].into());
+        }
+        if control & control::CD != 0 && self.muted & 1 << VOICES == 0 {
+            for side in 0..2 {
+                let volume = i32::from(self.regs[reg::CD_VOLUME + side] as i16);
+                for i in 0..count {
+                    let v = times(cd[side][i], volume);
+                    dry[side][i] += v;
+                    if control & control::CD_REVERB != 0 {
+                        wet[side][i] += v;
                     }
                 }
             }
         }
-        if control & control::UNMUTE == 0 {
-            (dry, wet) = ([0; 2], [0; 2]);
-        }
 
-        let cd = self.cd.pop_front().unwrap_or([0; 2]).map(i32::from);
-        let captured = [cd[0], cd[1], self.voices[1].last(), self.voices[3].last()];
-        for (i, v) in captured.into_iter().enumerate() {
-            self.memory.write(i * 0x200 + self.capture, v);
+        let registers = *self.reverb_registers();
+        let mut places = [Places::default(); 2];
+        let side = self.reverb.side();
+        for side in [side, side ^ 1].into_iter().take(count) {
+            places[side] = self.reverb.places(&registers, side);
         }
-        self.capture = (self.capture + 1) % 0x200;
-        if control & control::CD != 0 && self.muted & 1 << VOICES == 0 {
-            for i in 0..2 {
-                let v = times(cd[i], i32::from(self.regs[reg::CD_VOLUME + i] as i16));
-                dry[i] += v;
-                if control & control::CD_REVERB != 0 {
-                    wet[i] += v;
-                }
+        self.samples.reserve(2 * count);
+        for i in 0..count {
+            for (n, v) in [cd[0][i], cd[1][i], captured[0][i], captured[1][i]].into_iter().enumerate() {
+                self.memory.write(n * CAPTURED + self.capture, v);
             }
-        }
-
-        let registers = self.regs[reg::REVERB_REGISTERS..][..32].try_into().expect("32 of them");
-        let echo = self.reverb.sample(registers, wet.map(clamp), control & control::REVERB != 0, &mut self.memory);
-        for i in 0..2 {
-            let echo = times(echo[i], i32::from(self.regs[reg::REVERB_VOLUME + i] as i16));
-            let level = self.main[i].step(self.regs[reg::MAIN_VOLUME + i]);
-            self.samples.push(clamp(times(clamp(dry[i] + echo), level)) as i16);
+            self.capture = (self.capture + 1) % CAPTURED;
+            let writes = control & control::REVERB != 0;
+            let wet = [wet[0][i], wet[1][i]].map(clamp);
+            let echo = self.reverb.sample(&registers, &places, wet, writes, &mut self.memory);
+            for side in 0..2 {
+                let echo = times(echo[side], i32::from(self.regs[reg::REVERB_VOLUME + side] as i16));
+                let level = self.main[side].step(self.regs[reg::MAIN_VOLUME + side]);
+                self.samples.push(clamp(times(clamp(dry[side][i] + echo), level)) as i16);
+            }
         }
     }
 
@@ -469,6 +574,7 @@ pub struct VoiceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
 
     /// An SPU whose voice 0 plays a loud square wave.
     fn playing() -> Spu {
@@ -486,6 +592,7 @@ mod tests {
         // Attack at once, sustain at the top.
         write(8, 0x000F);
         write(10, 0);
+        write(14, 0x200);
         write(0x188, 1);
         spu
     }
@@ -506,6 +613,29 @@ mod tests {
         let _ = spu.write(0x18C, 1, 0);
         assert!(!spu.run(768 * 1100));
         assert_eq!(spu.read(0xC, 0), 0);
+        // It goes on reading, and is heard with a level that is written.
+        spu.samples.clear();
+        assert!(!spu.run(768 * 1200) && !spu.write(0xC, 0x4000, 0));
+        assert!(spu.samples.iter().all(|&v| v == 0));
+        assert!(!spu.run(768 * 1300));
+        assert!(spu.samples.iter().any(|&v| v > 0x2000));
+    }
+
+    #[test]
+    fn volumes_go_on_without_a_sample() {
+        // One that stays the same, and one that sweeps up, of a voice that never started.
+        let (still, sweeping) = (0x1234, 0x8020);
+        let mut spu = Spu::default();
+        assert!(!spu.write(0x50, still, 0) && !spu.write(0x52, sweeping, 0));
+        let mut volume = Volume::default();
+        let mut now = 0;
+        for samples in [1, 3, 64, 700] {
+            now += samples * SAMPLE_CYCLES;
+            assert!(!spu.run(now));
+            let level = (0..samples).map(|_| volume.step(sweeping)).last();
+            assert_eq!([0x214, 0x216].map(|at| spu.read(at, now)), [2 * still, level.unwrap() as u16]);
+        }
+        assert!(volume.level() > 0x400);
     }
 
     #[test]
@@ -519,5 +649,79 @@ mod tests {
         assert_eq!(spu.read(0x1AE, 0) & 0x40, 0x40);
         let _ = spu.write(0x1AA, 0xC010, 0);
         assert_eq!(spu.read(0x1AE, 0) & 0x40, 0);
+    }
+
+    /// Writes some registers at random, so that voices play much of the time, some of them parts of
+    /// RAM that are written meanwhile.
+    fn write_some(mut spus: [&mut Spu; 2], rng: &mut Rng, start: u32) {
+        let mut to = |most: u32| rng.next() % most;
+        for _ in 0..to(12) {
+            let voice = 16 * to(24);
+            let few = (to(0x1_0000) & to(0x1_0000)) as u16;
+            let any = to(0x1_0000) as u16;
+            let near = [to(0x100), start + to(0x100), to(0x1_0000)][to(3) as usize] as u16;
+            let (at, v) = match to(20) {
+                0 | 1 => (0x188 + 2 * to(2), few),
+                2 => (0x18C, few & any),
+                3 => (0x190, few & any),
+                4 => (0x194, few & any),
+                5 => (0x198, any),
+                // Mostly on, with the reverb.
+                6 => (0x1AA, if to(8) == 0 { 0 } else { 0xC001 | any & 0x3F04 | u16::from(to(4) != 0) << 7 }),
+                7 => (0x180 + 2 * to(4), any),
+                8 => (0x1B0 + 2 * to(2), any),
+                9 | 10 => (voice + 2 * to(2), if to(4) == 0 { any } else { any & 0x7FFF }),
+                11 | 12 => (voice + 4, if to(2) == 0 { any } else { any & 0x1FFF }),
+                13 | 14 => (voice + 6, near),
+                15 | 16 => (voice + 8 + 2 * to(2), any),
+                17 if to(4) == 0 => (voice + 12, any),
+                18 => (voice + 14, near),
+                _ => continue,
+            };
+            for spu in &mut spus {
+                assert!(!spu.write(at, v, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn samples_made_together_are_those_made_alone() {
+        for seed in 1..=if cfg!(debug_assertions) { 12 } else { 50 } {
+            let mut rng = Rng(seed);
+            let mut together = Spu::default();
+            for (at, v) in together.memory.ram.iter_mut().enumerate() {
+                let flags = |n: u32| [0, 0, 0, 2, 3, 4, 1, 7][n as usize % 8] << 8;
+                let header = |n: u32| (((n % 5) << 4) | (n >> 4 & 0xF) | flags(n >> 8)) as u16;
+                *v = if at % 8 == 0 { header(rng.next()) } else { rng.next() as u16 };
+            }
+            for at in 0x1C0..0x200 {
+                together.regs[at / 2] = (rng.next() & if seed % 2 == 0 { 0x7FF } else { 0xFFFF }) as u16;
+            }
+            let start = if seed % 3 == 0 { rng.next() % 0x1_0000 } else { 0xE000 };
+            assert!(!together.write(0x1A2, start as u16, 0));
+            let mut alone = together.clone();
+            let mut now = 0;
+            for _ in 0..150 {
+                write_some([&mut together, &mut alone], &mut rng, start);
+                if rng.next().is_multiple_of(4) {
+                    let cd: Vec<[i16; 2]> =
+                        (0..rng.next() % 300).map(|_| [rng.next() as i16, rng.next() as i16]).collect();
+                    together.play_cd(cd.iter().copied());
+                    alone.play_cd(cd);
+                }
+                let samples = u64::from(rng.next() % [8, 60, 400][rng.next() as usize % 3]);
+                assert!(!together.run(now + samples * SAMPLE_CYCLES));
+                for _ in 0..samples {
+                    now += SAMPLE_CYCLES;
+                    assert!(!alone.run(now));
+                }
+                assert!(together.samples == alone.samples, "seed {seed}");
+                assert!(together.memory == alone.memory && together.regs == alone.regs, "seed {seed}");
+                assert_eq!((&together.voices, &together.reverb), (&alone.voices, &alone.reverb));
+                assert_eq!((together.ended, together.noise_level), (alone.ended, alone.noise_level));
+                together.samples.clear();
+                alone.samples.clear();
+            }
+        }
     }
 }

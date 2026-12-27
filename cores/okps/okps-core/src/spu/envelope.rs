@@ -28,36 +28,54 @@ impl Level {
         self.counter = 0;
     }
 
+    /// Whether it rises more slowly, near the top.
+    fn slows(&self, rate: Rate) -> bool {
+        rate.exponential && !rate.down && self.level > 0x6000
+    }
+
+    /// What the counter goes on by with a sample: the level changes once it has got to $8000.
+    #[inline]
+    fn increment(&self, rate: Rate) -> u32 {
+        let shift = u32::from(rate.bits >> 2 & 0x1F);
+        let slower = if self.slows(rate) { shift.saturating_sub(9).min(2) } else { 0 };
+        let increment = 0x8000 >> shift.saturating_sub(11) >> slower;
+        if rate.bits & rate.mask != rate.mask { increment.max(1) } else { increment }
+    }
+
+    /// How many of the next `samples`, above 0, come before the level changes, or are the one after
+    /// which it does.
+    #[inline]
+    pub fn within(&self, rate: Rate, samples: u32) -> u32 {
+        let increment = self.increment(rate);
+        let unchanged = self.counter + increment * (samples - 1) < 0x8000;
+        if unchanged { samples } else { (0x8000 - self.counter).div_ceil(increment) }
+    }
+
     /// Goes on by a sample.
     #[inline]
     pub fn step(&mut self, rate: Rate) {
+        self.go_on(rate, 1);
+    }
+
+    /// Goes on by `samples`, above 0, before the last of which the level does not change.
+    #[inline]
+    pub fn go_on(&mut self, rate: Rate, samples: u32) {
+        self.counter += self.increment(rate) * samples;
+        if self.counter & 0x8000 == 0 {
+            return;
+        }
+        self.counter = 0;
         let (shift, step) = (u32::from(rate.bits >> 2 & 0x1F), i32::from(rate.bits & 3));
         let mut change = 7 - step;
         if rate.down != rate.negative {
             change = !change;
         }
         change <<= 11u32.saturating_sub(shift);
-        let mut increment = 0x8000 >> shift.saturating_sub(11);
-        if rate.exponential && !rate.down && self.level > 0x6000 {
-            match shift {
-                ..10 => change >>= 2,
-                10 => {
-                    change >>= 1;
-                    increment >>= 1;
-                }
-                _ => increment >>= 2,
-            }
+        if self.slows(rate) {
+            change >>= 11u32.saturating_sub(shift).min(2);
         } else if rate.exponential && rate.down {
             change = (change * self.level) >> 15;
         }
-        if rate.bits & rate.mask != rate.mask {
-            increment = increment.max(1);
-        }
-        self.counter += increment;
-        if self.counter & 0x8000 == 0 {
-            return;
-        }
-        self.counter = 0;
         let level = self.level + change;
         self.level = match (rate.down, rate.negative) {
             (false, _) => level.clamp(-0x8000, 0x7FFF),
@@ -72,10 +90,16 @@ impl Level {
 pub struct Volume(Level);
 
 impl Volume {
+    /// Whether a register has it sweep, rather than the same volume for every sample.
+    #[inline(always)]
+    pub fn sweeps(register: u16) -> bool {
+        register & 0x8000 != 0
+    }
+
     /// The volume for the next sample, with `register` as the register is.
     #[inline(always)]
     pub fn step(&mut self, register: u16) -> i32 {
-        if register & 0x8000 == 0 {
+        if !Self::sweeps(register) {
             self.0.level = i32::from((register << 1) as i16);
         } else {
             self.0.step(Rate {
@@ -119,5 +143,22 @@ mod tests {
             l.step(down);
         }
         assert_eq!(l.level, 0);
+    }
+
+    #[test]
+    fn exponential_rises_are_4_times_slower_near_the_top() {
+        // The level's steps get smaller, or come later, or both.
+        for shift in [8, 10, 12] {
+            let samples = |exponential: bool| {
+                let rate = Rate { bits: shift << 2, mask: 0x7F, exponential, down: false, negative: false };
+                let mut l = Level { level: 0x6001, counter: 0 };
+                (1..100_000i32).find(|_| {
+                    l.step(rate);
+                    l.level >= 0x7F00
+                })
+            };
+            let (linear, exponential) = (samples(false).unwrap(), samples(true).unwrap());
+            assert!((4 * linear).abs_diff(exponential) < 8, "shift {shift}: {linear}, {exponential}");
+        }
     }
 }
