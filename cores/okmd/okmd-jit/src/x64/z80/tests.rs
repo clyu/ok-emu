@@ -595,6 +595,54 @@ fn code_that_changes_from_outside_is_compiled_anew() {
     }
 }
 
+/// Bytes that change drop the blocks that rest on them and no others, whose bytes alone stay marked: the
+/// same ones as a look at every byte of every block finds.
+#[test]
+fn changes_drop_what_rests_on_them_alone() {
+    let mut rng = Rng(11);
+    let mut engine = X64Z80Jit::new().unwrap();
+    let next = engine.env.next() as u64;
+    let mut ram = Ram { bytes: [0; RAM_SIZE], code: [0; RAM_SIZE] };
+    let (mut dropped, mut shared) = (0, 0);
+    for round in 0..300 {
+        if round % 10 == 0 {
+            engine.flush();
+            ram.code.fill(0);
+            ram.bytes.copy_from_slice(&program(&mut rng, 0, RAM_SIZE));
+            engine.unstable.0.fill_with(|| rng.below(16) == 0);
+        }
+        // From anywhere, so that blocks overlap.
+        for _ in 0..60 {
+            let pc = rng.below(RAM_SIZE as u32) as u16;
+            if engine.ctx.entries[usize::from(pc)] == next {
+                engine.find(&mut ram, pc);
+            }
+        }
+        for _ in 0..rng.below(ANOTHER as u32 + 1) {
+            ram.bytes[rng.below(RAM_SIZE as u32) as usize] = rng.byte();
+        }
+        let changed = |r: &Rests| ram.bytes[usize::from(r.addr)] != engine.from.0[usize::from(r.addr)];
+        let (gone, kept): (Vec<_>, Vec<_>) = engine.blocks.iter().partition(|b| b.rests.iter().any(changed));
+        let mut marks = [0; RAM_SIZE];
+        for r in kept.iter().flat_map(|b| &b.rests) {
+            marks[usize::from(r.addr)] |= if r.operand { OPERAND } else { OPCODE };
+        }
+        dropped += gone.len();
+        shared += gone.iter().flat_map(|b| &b.rests).filter(|r| marks[usize::from(r.addr)] != 0).count();
+        let kept: Vec<_> = kept.iter().map(|b| b.code.clone()).collect();
+
+        engine.look_again(&mut ram);
+        assert!(engine.blocks.iter().map(|b| &b.code).eq(&kept), "round {round}: other blocks");
+        assert!(engine.marks.0[..] == marks && ram.code == marks, "round {round}: other marks");
+        let mut entries = engine.ctx.entries.iter().filter(|&&e| e != next);
+        assert!(
+            entries.all(|e| kept.iter().any(|code| code.contains(e))),
+            "round {round}: an entry of a dropped block"
+        );
+    }
+    assert!(dropped > 500 && shared > 500, "{dropped} blocks dropped, {shared} of their bytes in others");
+}
+
 /// What takes the place of an instruction that is the interpreter's is compiled.
 #[test]
 fn an_instruction_in_the_place_of_one_left_is_compiled() {

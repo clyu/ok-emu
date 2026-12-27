@@ -11,6 +11,8 @@ mod emit;
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
+
 use ok_jit_x64::CodeMemory;
 use okmd_core::bus::Bus;
 use okmd_core::clock::Z80_DIVIDER;
@@ -42,11 +44,25 @@ const OPERAND: u8 = 2;
 #[derive(Debug)]
 struct Block {
     /// Its code, by the host addresses, none for an instruction that is the interpreter's,
-    code: std::ops::Range<u64>,
+    code: Range<u64>,
     /// the instructions that it can be entered at,
     starts: Box<[u16]>,
-    /// and the bytes that it was compiled from.
+    /// the bytes that it was compiled from, in the order of their addresses,
     rests: Box<[Rests]>,
+    /// and the addresses from the first of those to the last.
+    span: Range<u16>,
+}
+
+impl Block {
+    fn new(code: Range<u64>, starts: Box<[u16]>, rests: Box<[Rests]>) -> Self {
+        debug_assert!(rests.is_sorted_by(|a, b| a.addr < b.addr), "{rests:?}");
+        let span = if let [first, .., last] | [first @ last] = &*rests { first.addr..last.addr + 1 } else { 0..0 };
+        Self { code, starts, rests, span }
+    }
+
+    fn rests_on(&self, addr: u16) -> bool {
+        self.span.contains(&addr) && self.rests.binary_search_by_key(&addr, |r| r.addr).is_ok()
+    }
 }
 
 /// What is known by the addresses in the RAM.
@@ -140,13 +156,11 @@ impl X64Z80Jit {
     #[cold]
     #[inline(never)]
     fn look_again(&mut self, ram: &mut Ram) {
-        let changed = |a: &usize| self.marks.0[*a] != 0 && ram.bytes[*a] != self.from.0[*a];
-        let count = (0..RAM_SIZE).filter(changed).count();
-        if count > ANOTHER {
+        let changed = self.changed(&ram.bytes);
+        if changed.len() > ANOTHER {
             self.flush();
-        } else if count != 0 {
-            let changed: Vec<usize> = (0..RAM_SIZE).filter(changed).collect();
-            for &a in &changed {
+        } else if !changed.is_empty() {
+            for a in changed.iter().map(|&a| usize::from(a)) {
                 if self.marks.0[a] & OPCODE == 0 {
                     self.read.0[a] = true;
                 } else {
@@ -154,18 +168,36 @@ impl X64Z80Jit {
                     self.unstable.0[a] = self.changes.0[a] >= MOST_CHANGES;
                 }
             }
-            self.stats.changes += count as u64;
-            self.drop_blocks(|a| changed.contains(&usize::from(a)));
+            self.stats.changes += changed.len() as u64;
+            self.drop_blocks(&changed);
         }
         ram.code.copy_from_slice(&self.marks.0[..]);
     }
 
-    /// Drops the blocks that rest on a byte for which `changed` holds.
-    fn drop_blocks(&mut self, changed: impl Fn(u16) -> bool) {
+    /// The addresses of the bytes that compiled code rests on and that have changed. A driver that
+    /// starts something new may change one after the other, each of which is looked for here.
+    fn changed(&self, bytes: &[u8; RAM_SIZE]) -> Vec<u16> {
+        // Compared all at once, as most of these parts have none.
+        const PART: usize = 64;
+        let (marks, from) = (self.marks.0.as_chunks::<PART>().0, self.from.0.as_chunks::<PART>().0);
+        let mut changed = Vec::new();
+        for (i, now) in bytes.as_chunks::<PART>().0.iter().enumerate() {
+            let (marks, from) = (&marks[i], &from[i]);
+            let differs = |a: usize| (marks[a] != 0) & (now[a] != from[a]);
+            if (0..PART).fold(false, |any, a| any | differs(a)) {
+                changed.extend((0..PART).filter(|&a| differs(a)).map(|a| (i * PART + a) as u16));
+            }
+        }
+        changed
+    }
+
+    /// Drops the blocks that rest on a byte at one of the addresses `changed`.
+    fn drop_blocks(&mut self, changed: &[u16]) {
         let next = self.env.next() as u64;
-        let mut blocks = std::mem::take(&mut self.blocks);
-        blocks.retain(|b| {
-            let keep = !b.rests.iter().any(|r| changed(r.addr));
+        // Bytes from the one address to before the other have lost their marks.
+        let (mut from, mut to) = (u16::MAX, 0);
+        self.blocks.retain(|b| {
+            let keep = !changed.iter().any(|&a| b.rests_on(a));
             if !keep {
                 for &pc in &b.starts {
                     let entry = &mut self.ctx.entries[usize::from(pc)];
@@ -174,12 +206,16 @@ impl X64Z80Jit {
                     }
                     self.left.0[usize::from(pc)] = false;
                 }
+                for r in &b.rests {
+                    self.marks.0[usize::from(r.addr)] = 0;
+                }
+                (from, to) = (from.min(b.span.start), to.max(b.span.end));
             }
             keep
         });
-        self.blocks = blocks;
-        self.marks.0.fill(0);
-        for r in self.blocks.iter().flat_map(|b| &b.rests) {
+        // Those that other blocks rest on too get them back.
+        let near = |b: &&Block| b.span.start < to && from < b.span.end;
+        for r in self.blocks.iter().filter(near).flat_map(|b| &b.rests) {
             self.marks.0[usize::from(r.addr)] |= if r.operand { OPERAND } else { OPCODE };
         }
     }
@@ -207,7 +243,7 @@ impl X64Z80Jit {
         let entry = (self.code.rx_base() + at.unwrap_or(0)) as u64;
         let len = if at.is_some() { self.emitted.code.len() as u64 } else { 0 };
         let starts = if compiled { self.emitted.starts.iter().map(|s| s.0).collect() } else { Box::from([pc]) };
-        self.blocks.push(Block { code: entry..entry + len, starts, rests: self.emitted.rests.as_slice().into() });
+        self.blocks.push(Block::new(entry..entry + len, starts, self.emitted.rests.as_slice().into()));
         if at.is_none() {
             self.left.0[usize::from(pc)] = true;
             return None;
