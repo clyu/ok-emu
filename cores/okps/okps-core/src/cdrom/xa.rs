@@ -8,6 +8,19 @@ use crate::spu::decode_block;
 
 const RING: usize = 32;
 
+/// The weights of [`RESAMPLE`] by the samples that go in: those of one in the seven that come out, and a 0,
+/// which makes them as many as the processor adds to their sums at once.
+static WEIGHTS: [[i32; 8]; RESAMPLE[0].len()] = {
+    let mut weights = [[0; 8]; RESAMPLE[0].len()];
+    let mut i = 0;
+    while i < RESAMPLE.len() * RESAMPLE[0].len() {
+        let (n, last) = (i / RESAMPLE[0].len(), i % RESAMPLE[0].len());
+        weights[last][n] = RESAMPLE[n][last] as i32;
+        i += 1;
+    }
+    weights
+};
+
 /// The decoder: what it keeps from sector to sector.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Decoder {
@@ -73,13 +86,15 @@ impl Decoder {
             self.step += 1;
             if self.step == 6 {
                 self.step = 0;
-                for weights in &RESAMPLE {
-                    out.push([0, 1].map(|side| {
-                        let last = |i: usize| i32::from(self.ring[(self.at + RING - 1 - i) % RING][side]);
-                        let sum: i32 = weights.iter().enumerate().map(|(i, &w)| last(i) * i32::from(w)).sum();
-                        (sum >> 15).clamp(-0x8000, 0x7FFF) as i16
-                    }));
+                let mut sums = [[0; 8]; 2];
+                for (i, weights) in WEIGHTS.iter().enumerate() {
+                    let last = self.ring[(self.at + RING - 1 - i) % RING];
+                    for (sums, v) in sums.iter_mut().zip(last) {
+                        sums.iter_mut().zip(weights).for_each(|(sum, w)| *sum += i32::from(v) * w);
+                    }
                 }
+                let sample = |i: usize| sums.map(|sums| (sums[i] >> 15).clamp(-0x8000, 0x7FFF) as i16);
+                out.extend((0..RESAMPLE.len()).map(sample));
             }
         }
     }
@@ -88,6 +103,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
 
     #[test]
     fn a_sector_gives_its_length_in_samples() {
@@ -102,5 +118,35 @@ mod tests {
         Decoder::default().sector(&raw, &mut out);
         assert_eq!(out.len(), 18 * 4 * 28 * 7 / 6);
         assert!(out[100..].iter().all(|s| s[0].abs_diff(0x2B80) < 0x100 && s[1] == 0), "{:X?}", &out[100..110]);
+    }
+
+    #[test]
+    fn samples_are_weighed_with_those_before() {
+        let mut rng = Rng(1);
+        let mut decoder = Decoder::default();
+        let (mut came, mut out) = (vec![[0i16; 2]; 28], Vec::new());
+        for n in 0..6000 {
+            // The largest sums are of samples as large as they get with the signs of the weights.
+            let weights = &RESAMPLE[n / 60 % 7];
+            let largest = if weights[(6000 - n) % 60 % 29] < 0 { i16::MIN } else { i16::MAX };
+            let v =
+                if n % 120 < 60 { [largest, -largest.saturating_add(1)] } else { [rng.next(); 2].map(|v| v as i16) };
+            decoder.put(v, false, &mut out);
+            came.push(v);
+            if n % 6 == 5 {
+                let last = &came[came.len() - 29..];
+                let expected: Vec<[i16; 2]> = RESAMPLE
+                    .iter()
+                    .map(|weights| {
+                        [0, 1].map(|side| {
+                            let products =
+                                last.iter().rev().zip(weights).map(|(v, &w)| i64::from(v[side]) * i64::from(w));
+                            (products.sum::<i64>() >> 15).clamp(-0x8000, 0x7FFF) as i16
+                        })
+                    })
+                    .collect();
+                assert_eq!(std::mem::take(&mut out), expected, "after sample {n}");
+            }
+        }
     }
 }
