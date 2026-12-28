@@ -385,6 +385,32 @@ mod tests {
     }
 
     #[test]
+    fn what_is_no_program_does_not_load() {
+        let mut program = vec![0; crate::exe::HEADER];
+        program[..8].copy_from_slice(b"PS-X EXE");
+        program[0x10..0x14].copy_from_slice(&0x8008_0000u32.to_le_bytes());
+        let mut console = console(|a| {
+            for (i, (n, file)) in [(0x41, "text"), (0x42, "text"), (0x41, "program")].into_iter().enumerate() {
+                a.la(A0, file).li(A1, 0x8002_0000 + 0x100 * i as u32);
+                call(a, 0xA0, n, &[]);
+                a.mov(S0 + i as u32, V0);
+            }
+            a.label("end").b("end").nop();
+            string(a, "text", "cdrom:\\SYSTEM.CNF;1");
+            string(a, "program", "cdrom:\\MAIN.EXE;1");
+        });
+        let files = [("SYSTEM.CNF", &b"BOOT = cdrom:\\MAIN.EXE;1"[..]), ("MAIN.EXE", &program)];
+        console.bus.cdrom.set_disc(Some(Arc::new(Disc::from_bytes(crate::testing::iso(&files)).unwrap())));
+        console.bus.arena.ram_mut()[0x2_0000..0x2_0300].fill(0xEE);
+        output(&mut console, 15);
+        assert_eq!(console.cpu.r[S0 as usize..][..3], [0, 0, 1]);
+        let ram = console.bus.arena.ram();
+        assert!(ram[0x2_0000..0x2_0200].iter().all(|&b| b == 0xEE), "only a program's header is copied");
+        assert_eq!(ram[0x2_0200..][..8], [0, 0, 8, 0x80, 0, 0, 0, 0]);
+        assert_eq!(ram[0x2_023B..][..2], [0, 0xEE]);
+    }
+
+    #[test]
     fn events_follow_interrupts() {
         let mut console = console(|a| {
             a.li(S0, 0);

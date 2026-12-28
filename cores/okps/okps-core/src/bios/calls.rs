@@ -4,7 +4,7 @@
 use super::kernel::{self, B, at};
 use super::{Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, tcb, up_to, var};
 use crate::cpu::exec::{Bus, Size};
-use crate::exe::Exe;
+use crate::exe::{Exe, Header};
 
 const GP0: u32 = 0x1F80_1810;
 const GP1: u32 = 0x1F80_1814;
@@ -859,7 +859,7 @@ impl Kernel<'_> {
             }
             return Return(0);
         };
-        if n == 0x41 || n == 0x42 {
+        if n != 0x51 && Header::parse(&file).is_ok() {
             for i in (0..0x3C).step_by(4) {
                 let w = u32::from_le_bytes(file[0x10 + i..][..4].try_into().expect("four bytes"));
                 self.set_word(a1.wrapping_add(i as u32), w);
@@ -1018,7 +1018,6 @@ impl Kernel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exe::Header;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
 
