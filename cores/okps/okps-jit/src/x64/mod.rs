@@ -217,6 +217,10 @@ impl Blocks {
     }
 }
 
+/// The first instruction, by its number, that is no jump and does not only compute in the processor's
+/// registers: those from here on may change the system coprocessor's registers or reach a device.
+const FIRST_OTHER: u32 = 0x10 << 26;
+
 /// The times that an event is too near for a block until it is compiled to stop for one.
 const WAITS: u32 = 8;
 
@@ -623,26 +627,47 @@ impl X64Jit {
         Ok(())
     }
 
-    /// Runs the interpreter from the next instruction, before which nothing comes, up to a jump, a
-    /// block or the next event.
+    /// Runs the interpreter from the next instruction, where compiled code may run ([`X64Jit::key`]) and
+    /// before which nothing comes, up to a jump, a block or the next event. It looks at what only some
+    /// instructions change after those alone. The code of a new scene runs here, a hundred thousand
+    /// instructions in a frame: a function of its own keeps more of what it needs in registers.
+    #[inline(never)]
     fn up_to_jump<E>(
         &mut self,
         console: &mut PlayStation,
         after: &mut impl FnMut(&PlayStation, Option<(Key, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        for _ in 0..MAX_INSNS {
+        let seen = self.seen.as_ref().expect("code is new only where it is counted");
+        let hooks = PlayStation::may_be_hooked(console.cpu.pc, MAX_INSNS as u32);
+        let mut ran = 0;
+        let end = loop {
             let (next, delay) = (console.cpu.next_pc, console.cpu.delay);
-            console.execute_here();
-            self.stats.interpreted += 1;
-            after(console, None)?;
-            let on = console.cpu.pc == next && delay == NO_DELAY && console.cpu.hold == 0;
-            let starts = self.seen.as_ref().is_some_and(|s| s.starts(console.cpu.pc));
-            if !on || starts || console.bus.clock >= console.bus.sched.deadline() {
-                break;
+            let quiet = if hooks && PlayStation::is_hooked(console.cpu.pc) {
+                console.execute();
+                false
+            } else {
+                console.execute_cached() < FIRST_OTHER
+            };
+            ran += 1;
+            if let Err(e) = after(console, None) {
+                break Err(e);
             }
-            console.prepare();
-        }
-        Ok(())
+            let on = console.cpu.pc == next && delay == NO_DELAY && (quiet || Self::goes_on(console));
+            let due = console.bus.clock >= console.bus.sched.deadline();
+            if !on || due || seen.starts(next) || ran == MAX_INSNS as u64 {
+                break Ok(());
+            }
+        };
+        self.stats.interpreted += ran;
+        end
+    }
+
+    /// Whether the next instruction, if no event is due, is run as the last one was, which may have been any:
+    /// no interrupt comes before it, and compiled code may run there.
+    #[inline(always)]
+    fn goes_on(console: &PlayStation) -> bool {
+        let (cpu, bus) = (&console.cpu, &console.bus);
+        cpu.hold == 0 && !cpu.interrupted(bus.irq()) && bus.cache_is_usual() && !cpu.has_breakpoints()
     }
 
     /// Enters compiled code.

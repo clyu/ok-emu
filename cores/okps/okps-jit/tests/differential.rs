@@ -6,7 +6,7 @@
 use std::ops::RangeInclusive;
 
 use okps_core::asm::{Asm, reg::*};
-use okps_core::cpu::sr;
+use okps_core::cpu::{dcic, sr};
 use okps_core::system::{PlayStation, Setup};
 use okps_jit::{Jit, JitConfig, lockstep};
 
@@ -262,7 +262,7 @@ fn compare(console: impl Fn() -> PlayStation, config: JitConfig, frames: u32) ->
     for frame in 0..frames {
         interpreted.run_frame();
         jit.run_frame(&mut compiled);
-        if interpreted.save_state() != compiled.save_state() {
+        if interpreted.save_state() != compiled.save_state() || interpreted.bus.tty != compiled.bus.tty {
             return Err(format!("the consoles differ by frame {frame}: {}", explain(console)));
         }
     }
@@ -386,6 +386,69 @@ fn random_programs_run_alike() {
         dispatches > 1000 * seeds.len() as u64,
         "{dispatches} runs of compiled code, {interpreted} instructions interpreted"
     );
+}
+
+/// A program without loops, whose code runs once, between a timer's interrupts: it writes the status
+/// register, after which an interrupt waits for an instruction, switches the cache off and on, sets
+/// breakpoints on what comes soon and prints by way of the kernel.
+fn running_once(seed: u64) -> PlayStation {
+    let mut rng = Rng(seed + 1);
+    let mut console = PlayStation::new(Setup::default()).unwrap();
+    let mut put = |at: u32, code: Vec<u32>| {
+        code.iter().enumerate().for_each(|(i, &w)| console.bus.set_ram_word(at + 4 * i as u32, w));
+    };
+    // The handlers add up where they were called from. That of breakpoints goes on without any, after the
+    // instruction.
+    let handler = |a: &mut Asm| _ = a.lw(K1, COUNTER as i32, ZERO).nop().addu(K1, K1, K0).sw(K1, COUNTER as i32, ZERO);
+    let mut a = Asm::new(0x8000_0040);
+    a.mtc0(ZERO, 7).mfc0(K0, 14).nop();
+    handler(&mut a);
+    a.addiu(K0, K0, 4).jr(K0).rfe();
+    put(0x40, a.finish().0);
+    let mut a = Asm::new(0x8000_0080);
+    a.b("handler").nop().pad_to(0x8000_00A0).jr(RA).nop().pad_to(0x8000_0100).label("handler");
+    a.lui(K0, 0x1F80).sw(ZERO, 0x1070, K0).mfc0(K0, 14).nop();
+    handler(&mut a);
+    a.jr(K0).rfe();
+    put(0x80, a.finish().0);
+    let mut a = Asm::new(0x8000_0000 + CODE);
+    a.mfc0(S0, 12).li(S1, 0xFFFE_0000).li(S2, 0x1_E988).li(S3, 0x1_E188);
+    a.li(S4, dcic::ENABLE | dcic::CODE | dcic::KERNEL | dcic::TRAP).li(S5, u32::MAX).mtc0(S5, 11);
+    a.li(T1, 0x3C).li(T2, 0xA0);
+    for n in 0..4000 {
+        match rng.below(64) {
+            0 => _ = a.sw(S3, 0x130, S1),
+            1..=3 => _ = a.sw(S2, 0x130, S1),
+            4 => {
+                let at = a.here() + 4 * (5 + rng.below(20));
+                a.li(T0, at).mtc0(T0, 3).mtc0(S4, 7);
+            }
+            5 => _ = a.li(A0, 0x21 + n % 64).jalr(RA, T2).nop(),
+            6..=12 => _ = a.mtc0(S0, 12),
+            _ => _ = a.addiu(T3, T3, n as i32),
+        }
+    }
+    a.label("end").b("end").nop();
+    put(CODE, a.finish().0);
+    use okps_core::cpu::exec::{Bus, Size};
+    // Timer 0 starts again and requests an interrupt each time that it comes to its target.
+    for (addr, v) in [(0x1F80_1108, 150 + rng.below(100)), (0x1F80_1104, 0x58), (0x1F80_1074, 1 << 4)] {
+        console.bus.write(addr, Size::Word, v).unwrap();
+    }
+    console.cpu.cop0.sr = 1 << 10 | sr::IEC;
+    console.cpu.jump(0x8000_0000 + CODE);
+    console
+}
+
+#[test]
+fn code_that_runs_once_runs_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    ok_test::each(&(0..16).collect::<Vec<u64>>(), |&seed| {
+        let ran = compare(|| running_once(seed), LAZY, 1).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(ran.interpreted > 4000, "seed {seed}: {ran:?}");
+    });
 }
 
 /// [`console`] with a program that does little else than read and write the GPU's registers: in each

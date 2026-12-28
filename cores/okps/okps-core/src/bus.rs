@@ -439,6 +439,25 @@ impl Board {
         }
     }
 
+    /// The instruction at the physical address `phys`, if the cache has it.
+    #[inline(always)]
+    fn cached(&self, phys: u32) -> Option<u32> {
+        let (line, word) = (phys as usize >> 4 & 0xFF, phys as usize >> 2 & 3);
+        let tag = self.cache.tags[line];
+        ((tag ^ phys) & 0xFFFF_F000 == 0 && tag >> word & 1 != 0).then(|| self.cache.words[line][word])
+    }
+
+    /// [`Bus::fetch`] where compiled code may run: in RAM, with the cache as usual
+    /// ([`Board::cache_is_usual`]).
+    #[inline(always)]
+    pub fn fetch_cached(&mut self, addr: u32) -> u32 {
+        let phys = addr & 0x1FFF_FFFF;
+        match self.cached(phys) {
+            Some(op) => op,
+            None => self.fill_line(phys).expect("RAM answers"),
+        }
+    }
+
     /// Reads the line of the cache that has the instruction at the physical address `phys`, from
     /// there to its end, and gives that instruction.
     #[cold]
@@ -967,12 +986,10 @@ impl Bus for Board {
     fn fetch(&mut self, addr: u32) -> Result<u32, Unanswered> {
         let phys = addr & 0x1FFF_FFFF;
         if is_cached_segment(addr) && self.cache_control & cache_control::ENABLE != 0 {
-            let (line, word) = (phys as usize >> 4 & 0xFF, phys as usize >> 2 & 3);
-            let there = phys & 0xFFFF_F000 | 1 << word;
-            if self.cache.tags[line] & (0xFFFF_F000 | 1 << word) == there {
-                return Ok(self.cache.words[line][word]);
-            }
-            return self.fill_line(phys);
+            return match self.cached(phys) {
+                Some(op) => Ok(op),
+                None => self.fill_line(phys),
+            };
         }
         if (0x2000_0000..0x8000_0000).contains(&addr) || addr >= 0xC000_0000 {
             return Err(Unanswered);

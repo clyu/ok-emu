@@ -54,9 +54,9 @@ fn word(pc: u32) -> usize {
 pub struct Seen {
     /// How often the interpreter has run code from each word of RAM on, up to [`MANY_RUNS`]. They lie as
     /// the code does: spread, those of a small program took a page of the host each.
-    counts: Box<[u8]>,
+    counts: Box<[u8; WORDS]>,
     /// Where compiled blocks lie: [`START`] and [`WITHIN`] of each word.
-    blocks: Box<[u8]>,
+    blocks: Box<[u8; WORDS]>,
     /// The words within blocks that have been counted in this period,
     within: Vec<u32>,
     /// and its frames so far.
@@ -67,7 +67,7 @@ pub struct Seen {
 
 impl Default for Seen {
     fn default() -> Self {
-        let words = || vec![0; WORDS].into_boxed_slice();
+        let words = || vec![0; WORDS].into_boxed_slice().try_into().expect("it has that length");
         Self { counts: words(), blocks: words(), within: Vec::new(), frames: 0, compiled: 0 }
     }
 }
