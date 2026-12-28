@@ -192,13 +192,13 @@ impl Mdec {
     /// The status register at `now`.
     pub fn status(&mut self, now: u64) -> u32 {
         self.run(now);
-        let block = if self.coloured() { [4, 5, 0, 1, 2, 3][self.block] } else { 4 };
+        let block = if self.coloured() { (self.block as u32 + 4) % 6 } else { 4 };
         let full = self.input.len() >= 2 * INPUT_WORDS;
         u32::from(self.output.is_empty()) << 31
             | u32::from(full) << 30
             | u32::from(self.job != Job::None) << 29
-            | u32::from(self.wants_input(now)) << 28
-            | u32::from(self.has_output(now, 25) || self.requests.1 && self.complete && !self.output.is_empty()) << 27
+            | u32::from(self.has_space()) << 28
+            | u32::from(self.has_words(25) || self.requests.1 && self.complete && !self.output.is_empty()) << 27
             | self.format << 23
             | block << 16
             | u32::from(self.remaining)
@@ -207,12 +207,22 @@ impl Mdec {
     /// Whether DMA is to send 32 words.
     pub fn wants_input(&mut self, now: u64) -> bool {
         self.run(now);
+        self.has_space()
+    }
+
+    /// [`Mdec::wants_input`], as of the last [`Mdec::run`].
+    fn has_space(&self) -> bool {
         self.requests.0 && self.job != Job::None && self.input.len() < INPUT_WORDS
     }
 
     /// Whether DMA is to fetch `words` words.
     pub fn has_output(&mut self, now: u64, words: usize) -> bool {
         self.run(now);
+        self.has_words(words)
+    }
+
+    /// [`Mdec::has_output`], as of the last [`Mdec::run`].
+    fn has_words(&self, words: usize) -> bool {
         let last = self.job == Job::None && !self.complete && !self.output.is_empty();
         self.requests.1 && (last || self.output.len() >= words.min(INPUT_WORDS))
     }
@@ -654,6 +664,39 @@ mod tests {
         assert_eq!(m.next_output(), Some(100 + BLOCK_CYCLES));
         assert_eq!(m.status(100 + BLOCK_CYCLES - 1) >> 31, 1);
         assert_eq!(m.status(100 + BLOCK_CYCLES) >> 31, 0);
+    }
+
+    #[test]
+    fn the_status_says_what_dma_is_told() {
+        let mut rng = Rng(5);
+        let (mut m, mut now) = (ready(), 0);
+        let mut seen = [0; 32];
+        for _ in 0..40_000 {
+            match rng.next() % 200 {
+                0 => m.write_control(rng.next() & 7 << 29),
+                1 => now += u64::from(rng.next() % 4) * BLOCK_CYCLES,
+                2..60 if m.job == Job::None => {
+                    let (depth, words) = (rng.next() % 4, rng.next() % 60);
+                    m.write(1 << 29 | depth << 27 | words, now);
+                }
+                // Blocks of a coefficient each, no more than the command has and there is room for.
+                2..60 if m.remaining != u16::MAX && m.input.len() < 2 * INPUT_WORDS => {
+                    m.write(u32::from(END) << 16 | rng.next() & 0x7FF, now);
+                }
+                60..150 => _ = m.read(now),
+                _ => now += u64::from(rng.next() % 100),
+            }
+            let (mut told, mut shown) = (m.clone(), m.clone());
+            let status = shown.status(now);
+            let (wants, has) = (told.wants_input(now), told.has_output(now, 25));
+            let has = has || told.requests.1 && told.complete && !told.output.is_empty();
+            let block = if told.coloured() { [4, 5, 0, 1, 2, 3][told.block] } else { 4 };
+            assert_eq!(status >> 27 & 3, u32::from(wants) << 1 | u32::from(has), "{told:?}");
+            assert_eq!(status >> 16 & 7, block, "{told:?}");
+            assert_eq!(shown, told);
+            (0..32).for_each(|bit| seen[bit] += status >> bit & 1);
+        }
+        assert!((16..19).chain([27, 28, 29, 31]).all(|bit| (100..39_900).contains(&seen[bit])), "{seen:?}");
     }
 
     /// The coefficients of the blocks that `halfwords` hold whole.
