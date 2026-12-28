@@ -352,7 +352,7 @@ impl X64Jit {
             self.flush();
         }
         let n = self.blocks.number(key);
-        let block = decode_block(&console.bus, key.pc());
+        let block = self.decode(&console.bus, key);
         let kind = if block.insns.is_empty() { None } else { self.compile(console, &block, key, false) };
         let bytes = (key.pc() & (RAM_SIZE as u32 - 1), 4 * block.insns.len().max(1) as u32);
         for line in bytes.0 / 16..(bytes.0 + bytes.1).div_ceil(16) {
@@ -378,6 +378,18 @@ impl X64Jit {
             self.link(rel32, entry);
         }
         Dispatch::Run(entry)
+    }
+
+    /// The block at `key`: as it was compiled, if it is, or else as it would be. It ends where another
+    /// starts: past there, code that is entered at several places would be compiled for each of them.
+    pub fn decode(&self, bus: &Board, key: Key) -> Block {
+        let compiled = self.blocks.get(key).filter(|e| e.compiled().is_some());
+        let end = compiled.map(|e| key.pc().wrapping_add(e.bytes.1));
+        decode_block(bus, key.pc(), |pc| match end {
+            // Changes of what lies past `Entry::bytes` would not drop it.
+            Some(end) => pc == end,
+            None => self.seen.as_ref().is_some_and(|s| s.starts(pc)),
+        })
     }
 
     /// Compiles a block and puts it into the code cache.
@@ -437,7 +449,7 @@ impl X64Jit {
             return None;
         }
         let near = b.near;
-        let block = decode_block(&console.bus, key.pc());
+        let block = self.decode(&console.bus, key);
         let entry = self.compile(console, &block, key, true)?.entry;
         self.stats.stopping_blocks += 1;
         if self.linking {
@@ -793,6 +805,7 @@ mod tests {
     use okps_core::system::Setup;
 
     use super::*;
+    use crate::frontend::End;
 
     /// A console about to run `code`, which starts at 0x8001_0000.
     fn console(code: &[u32]) -> PlayStation {
@@ -840,5 +853,36 @@ mod tests {
         jit.run_frame(&mut console);
         // The block of the round was compiled before anything went on there, which it did ten times.
         assert_eq!(jit.lookup(Key::new(head, 0)).0, Dispatched::Compiled);
+    }
+
+    #[test]
+    fn a_block_ends_where_another_starts_as_long_as_it_is_compiled() {
+        let mut a = Asm::new(0x8001_0000);
+        a.li(S0, 8).li(S1, 8).b("head").nop().pad_to(0x8001_0040);
+        let first = a.here();
+        a.label("first");
+        (0..20).for_each(|_| _ = a.addiu(T0, T0, 1));
+        let head = a.here();
+        a.label("head");
+        (0..8).for_each(|_| _ = a.addiu(T1, T1, 1));
+        a.addiu(S0, S0, -1).bgtz(S0, "head").nop();
+        a.addiu(S1, S1, -1).bgtz(S1, "first").nop().label("end").b("end").nop();
+        let mut console = console(&a.finish().0);
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        jit.run_frame(&mut console);
+        let block = |jit: &X64Jit, console: &PlayStation, pc| {
+            let block = jit.decode(&console.bus, Key::new(pc, 0));
+            (jit.lookup(Key::new(pc, 0)).0, block.insns.len(), block.end)
+        };
+        assert_eq!(block(&jit, &console, head), (Dispatched::Compiled, 11, End::Jump));
+        assert_eq!(block(&jit, &console, first), (Dispatched::Compiled, 20, End::Next(head)));
+        // The code from the second block on changes. The first is what it was, also where it is compiled once
+        // more to stop for events: what is dropped as code changes goes by its length.
+        console.bus.write(head, Size::Word, 0).unwrap();
+        jit.drop_modified(&mut console.bus);
+        assert_eq!(block(&jit, &console, head).0, Dispatched::Nothing);
+        assert_eq!(block(&jit, &console, first), (Dispatched::Compiled, 20, End::Next(head)));
+        // One compiled now would go on.
+        assert_eq!(block(&jit, &console, first + 4), (Dispatched::Nothing, 30, End::Jump));
     }
 }

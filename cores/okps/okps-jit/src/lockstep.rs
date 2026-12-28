@@ -129,9 +129,10 @@ pub(crate) fn listing(block: &Block) -> Vec<String> {
     block.insns.iter().map(|i| format!("{:08X}  {:08X}  {}", i.pc, i.word, disassemble(i.pc, i.word))).collect()
 }
 
-/// The instructions of the block at `pc` and why it ended. All are listed: a branch may have left it.
+/// The instructions of the block at `pc` and why it ended. All are listed: a branch may have left it, and
+/// it may have ended sooner, where another block starts.
 fn block_listing(console: &PlayStation, pc: u32, reason: ExitReason) -> Vec<String> {
-    let block = decode_block(&console.bus, pc);
+    let block = decode_block(&console.bus, pc, |_| false);
     let mut lines = listing(&block);
     let at = format!("{:08X}", console.cpu.pc);
     lines.push(match reason {

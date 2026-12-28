@@ -2,8 +2,8 @@
 //! a time.
 //!
 //! A block starts wherever a jump leads or the interpreter hands over, and goes on past branches
-//! forward, which leave it if they are taken, up to a jump, a branch backward, or an instruction that
-//! is the interpreter's: those that change the system coprocessor's registers or raise exceptions,
+//! forward, which leave it if they are taken, up to a jump, a branch backward, the start of another
+//! block, or an instruction that is the interpreter's: those that change the system coprocessor's registers or raise exceptions,
 //! those of the replacement BIOS, and a jump whose delay slot has one of these or another jump.
 //! Code that is not cached, or runs from ROM, waits for memory at each instruction for longer than
 //! the interpreter takes to run it.
@@ -343,8 +343,9 @@ pub fn is_compiled_at(pc: u32) -> bool {
     is_cached_segment(pc) && pc & 0x1FFF_FFFF < RAM_SIZE as u32 && pc & 3 == 0
 }
 
-/// The block at `pc`. Its first instruction may be the interpreter's: then it has none.
-pub fn decode_block(bus: &Board, pc: u32) -> Block {
+/// The block at `pc`, which ends before an address further on for which `ends` is true, if it comes to one
+/// (not in a delay slot). Its first instruction may be the interpreter's: then it has none.
+pub fn decode_block(bus: &Board, pc: u32, ends: impl Fn(u32) -> bool) -> Block {
     let decode = |pc: u32| {
         let at = is_compiled_at(pc) && !PlayStation::is_hooked(pc);
         let word = if at { bus.ram_word(pc) } else { 0 };
@@ -357,6 +358,10 @@ pub fn decode_block(bus: &Board, pc: u32) -> Block {
             block.end = End::Interpret(pc);
             return block;
         };
+        if !block.insns.is_empty() && ends(pc) {
+            block.end = End::Next(pc);
+            return block;
+        }
         let after = pc.wrapping_add(4);
         if !insn.op.jumps() {
             if block.insns.len() == MAX_INSNS {
@@ -401,7 +406,7 @@ mod tests {
         for (i, w) in a.finish().0.into_iter().enumerate() {
             console.bus.set_ram_word(0x1_0000 + 4 * i as u32, w);
         }
-        decode_block(&console.bus, 0x8001_0000)
+        decode_block(&console.bus, 0x8001_0000, |_| false)
     }
 
     #[test]

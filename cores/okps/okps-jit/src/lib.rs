@@ -192,8 +192,11 @@ impl Jit {
 
     /// The block at `pc`: `None` if its first instruction is the interpreter's.
     pub fn block_info(&self, console: &PlayStation, pc: u32) -> Option<BlockInfo> {
-        use frontend::{End, decode_block};
-        let block = decode_block(&console.bus, pc);
+        use frontend::End;
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let block = self.inner.decode(&console.bus, x64::Key::new(pc, 0));
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let block = frontend::decode_block(&console.bus, pc, |_| false);
         if block.insns.is_empty() {
             return None;
         }
