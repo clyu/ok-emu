@@ -74,13 +74,9 @@ impl Hasher for KeyHasher {
     }
 }
 
-/// Blocks that the maps have room for from the start, so that they need not move all they hold in
-/// the middle of a game's first minutes.
+/// Blocks that there is room for from the start, so that they need not move in the middle of a game's
+/// first minutes.
 const ROOM: usize = 7 << 11;
-
-fn roomy<V>() -> KeyMap<V> {
-    KeyMap::with_capacity_and_hasher(ROOM, BuildHasherDefault::default())
-}
 
 /// The bits of `pc ^ pc >> 12` that choose a slot of [`Targets`].
 const TARGET_MASK: u32 = 0x3FFC;
@@ -135,8 +131,6 @@ impl Targets {
 struct Compiled {
     entry: usize,
     len: usize,
-    /// The exits linked to it (the cache offsets of their jumps' rel32).
-    incoming: Vec<usize>,
     /// Where it goes if an event is too near for it: the cache offset of the jump's rel32.
     near: usize,
     /// How often that came to the dispatcher,
@@ -148,23 +142,74 @@ struct Compiled {
 /// What the dispatcher does at an address.
 #[derive(Debug)]
 enum Kind {
+    /// It has not looked at the code yet, or that changed since.
+    Unknown,
     Compiled(Compiled),
     /// The interpreter runs the instruction there.
     Interpret,
 }
 
-/// With the bytes of RAM that it was made from.
+/// The block at a key, or the place where one will be that others lead to.
 #[derive(Debug)]
 struct Entry {
+    key: Key,
     kind: Kind,
-    /// Offset and length.
+    /// The bytes of RAM that `kind` was made from: offset and length.
     bytes: (u32, u32),
+    /// The exits that lead to it (the cache offsets of their jumps' rel32): they are linked to it while
+    /// it is compiled.
+    exits: Vec<usize>,
 }
 
 impl Entry {
     /// Whether a change of the 16 bytes at `offset` of RAM changes it.
     fn has(&self, offset: u32) -> bool {
         self.bytes.0 < offset + 16 && offset < self.bytes.0 + self.bytes.1
+    }
+
+    fn compiled(&self) -> Option<&Compiled> {
+        match &self.kind {
+            Kind::Compiled(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+/// The blocks by their numbers, which they get in the order in which they turn up: what the code of a
+/// frame needs of them lies together. Their keys' map has nothing but the numbers.
+#[derive(Debug)]
+struct Blocks {
+    numbers: KeyMap<u32>,
+    entries: Vec<Entry>,
+}
+
+impl Default for Blocks {
+    fn default() -> Self {
+        Self {
+            numbers: KeyMap::with_capacity_and_hasher(ROOM, BuildHasherDefault::default()),
+            entries: Vec::with_capacity(ROOM),
+        }
+    }
+}
+
+impl Blocks {
+    fn get(&self, key: Key) -> Option<&Entry> {
+        self.numbers.get(&key).map(|&n| &self.entries[n as usize])
+    }
+
+    /// The number of `key`, which it gets now if it has none.
+    fn number(&mut self, key: Key) -> usize {
+        let entries = &mut self.entries;
+        let n = *self.numbers.entry(key).or_insert_with(|| {
+            entries.push(Entry { key, kind: Kind::Unknown, bytes: (0, 0), exits: Vec::new() });
+            entries.len() as u32 - 1
+        });
+        n as usize
+    }
+
+    fn clear(&mut self) {
+        self.numbers.clear();
+        self.entries.clear();
     }
 }
 
@@ -181,14 +226,12 @@ pub struct X64Jit {
     enter: EnterFn,
     env: Env,
     globals_end: usize,
-    blocks: KeyMap<Entry>,
-    /// The blocks that have bytes of each page of RAM.
-    pages: Box<[Vec<Key>]>,
+    blocks: Blocks,
+    /// The numbers of the blocks that have bytes of each page of RAM.
+    pages: Box<[Vec<u32>]>,
     /// The code that is new, which the interpreter runs; `None` to compile it at once
     /// ([`JitConfig::eager`]).
     seen: Option<Seen>,
-    /// Exits (the cache offsets of their jumps' rel32) waiting for the blocks they lead to.
-    unlinked: KeyMap<Vec<usize>>,
     targets: Targets,
     emitted: Emitted,
     stats: JitStats,
@@ -235,10 +278,9 @@ impl X64Jit {
             faults,
             enter,
             env: globals.env,
-            blocks: roomy(),
+            blocks: Blocks::default(),
             pages: vec![Vec::new(); PAGES].into_boxed_slice(),
             seen: (!config.eager).then(Seen::default),
-            unlinked: roomy(),
             targets: Targets::default(),
             emitted: Emitted::default(),
             stats: JitStats::default(),
@@ -262,7 +304,6 @@ impl X64Jit {
         if let Some(seen) = &mut self.seen {
             seen.clear();
         }
-        self.unlinked.clear();
         self.targets.0.fill(EMPTY);
         self.code.truncate(self.globals_end);
         self.faults.truncate(self.globals_end as u32);
@@ -271,15 +312,16 @@ impl X64Jit {
 
     /// What to do at `key`: its block is compiled now if there is none, unless its code is new.
     fn find(&mut self, console: &mut PlayStation, key: Key) -> Dispatch {
-        match self.blocks.get(&key) {
-            Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
-            Some(Entry { kind: Kind::Interpret, .. }) => return Dispatch::Interpret,
-            None if self.seen.as_mut().is_some_and(|s| s.is_new(key.pc())) => return Dispatch::New,
-            None => {}
+        match self.blocks.get(key).map(|e| &e.kind) {
+            Some(Kind::Compiled(b)) => return Dispatch::Run(b.entry),
+            Some(Kind::Interpret) => return Dispatch::Interpret,
+            _ if self.seen.as_mut().is_some_and(|s| s.is_new(key.pc())) => return Dispatch::New,
+            _ => {}
         }
         if self.code.remaining() < LARGEST {
             self.flush();
         }
+        let n = self.blocks.number(key);
         let block = decode_block(&console.bus, key.pc());
         let kind = if block.insns.is_empty() { None } else { self.compile(console, &block, key, false) };
         let bytes = (key.pc() & (RAM_SIZE as u32 - 1), 4 * block.insns.len().max(1) as u32);
@@ -287,10 +329,11 @@ impl X64Jit {
             console.bus.mark_compiled(line as usize * 16);
         }
         for page in bytes.0 >> PAGE_SHIFT..=(bytes.0 + bytes.1 - 1) >> PAGE_SHIFT {
-            self.pages[page as usize].push(key);
+            self.pages[page as usize].push(n as u32);
         }
+        self.blocks.entries[n].bytes = bytes;
         let Some(b) = kind else {
-            self.blocks.insert(key, Entry { kind: Kind::Interpret, bytes });
+            self.blocks.entries[n].kind = Kind::Interpret;
             return Dispatch::Interpret;
         };
         self.stats.blocks_compiled += 1;
@@ -298,10 +341,11 @@ impl X64Jit {
             seen.compiled();
         }
         let entry = b.entry;
-        self.blocks.insert(key, Entry { kind: Kind::Compiled(b), bytes });
+        self.blocks.entries[n].kind = Kind::Compiled(b);
         // The exits that wait for this block go to it now.
-        for rel32 in self.unlinked.remove(&key).unwrap_or_default() {
-            self.link(rel32, key);
+        for i in 0..self.blocks.entries[n].exits.len() {
+            let rel32 = self.blocks.entries[n].exits[i];
+            self.link(rel32, entry);
         }
         Dispatch::Run(entry)
     }
@@ -317,9 +361,11 @@ impl X64Jit {
             for i in 0..self.emitted.links.len() {
                 let link = self.emitted.links[i];
                 let rel32 = offset + link.rel32;
-                match self.blocks.get(&link.target) {
-                    Some(Entry { kind: Kind::Compiled(_), .. }) => self.link(rel32, link.target),
-                    _ => self.unlinked.entry(link.target).or_default().push(rel32),
+                let n = self.blocks.number(link.target);
+                let target = &mut self.blocks.entries[n];
+                target.exits.push(rel32);
+                if let Some(entry) = target.compiled().map(|b| b.entry) {
+                    self.link(rel32, entry);
                 }
             }
         }
@@ -327,7 +373,6 @@ impl X64Jit {
         Some(Compiled {
             entry: self.code.rx_base() + offset,
             len: self.emitted.code.len(),
-            incoming: Vec::new(),
             near: offset + self.emitted.near,
             waits: 0,
             stopping: None,
@@ -340,13 +385,10 @@ impl X64Jit {
         self.code.patch(rel32, &((to as i64 - from as i64) as i32).to_le_bytes());
     }
 
-    /// Makes the exit whose jump's rel32 is at cache offset `rel32` jump to the compiled block at
-    /// `target`.
-    fn link(&mut self, rel32: usize, target: Key) {
-        let Some(Entry { kind: Kind::Compiled(b), .. }) = self.blocks.get_mut(&target) else { return };
-        b.incoming.push(rel32);
-        let to = b.entry;
-        self.jump(rel32, to);
+    /// Makes the exit whose jump's rel32 is at cache offset `rel32` jump to the code of the block that
+    /// it leads to.
+    fn link(&mut self, rel32: usize, entry: usize) {
+        self.jump(rel32, entry);
         self.stats.links += 1;
     }
 
@@ -355,7 +397,8 @@ impl X64Jit {
     fn stopping(&mut self, console: &PlayStation, key: Key) -> Option<usize> {
         let eager = self.seen.is_none();
         let full = self.code.remaining() < LARGEST;
-        let Kind::Compiled(b) = &mut self.blocks.get_mut(&key)?.kind else { return None };
+        let n = *self.blocks.numbers.get(&key)? as usize;
+        let Kind::Compiled(b) = &mut self.blocks.entries[n].kind else { return None };
         if b.stopping.is_some() {
             return b.stopping;
         }
@@ -370,26 +413,28 @@ impl X64Jit {
         if self.linking {
             self.jump(near, entry);
         }
-        if let Some(Entry { kind: Kind::Compiled(b), .. }) = self.blocks.get_mut(&key) {
+        if let Kind::Compiled(b) = &mut self.blocks.entries[n].kind {
             b.stopping = Some(entry);
         }
         Some(entry)
     }
 
-    /// Drops the block at `key`: the exits linked to it go to the dispatcher again, and wait for the
-    /// block compiled next there.
-    fn invalidate(&mut self, key: Key) {
-        self.targets.take(key);
-        let Some(entry) = self.blocks.remove(&key) else { return };
-        if let Kind::Compiled(b) = entry.kind {
-            for &rel32 in &b.incoming {
-                // The jump's own next instruction: the exit to the dispatcher.
-                self.code.patch(rel32, &0i32.to_le_bytes());
-            }
-            if !b.incoming.is_empty() {
-                self.unlinked.entry(key).or_default().extend(b.incoming);
+    /// Drops block `n`: the exits linked to it go to the dispatcher again, and wait for the block
+    /// compiled next there.
+    fn invalidate(&mut self, n: u32) {
+        let entry = &mut self.blocks.entries[n as usize];
+        self.targets.take(entry.key);
+        match std::mem::replace(&mut entry.kind, Kind::Unknown) {
+            Kind::Unknown => return,
+            Kind::Interpret => {}
+            Kind::Compiled(_) => {
+                for &rel32 in &entry.exits {
+                    // The jump's own next instruction: the exit to the dispatcher.
+                    self.code.patch(rel32, &0i32.to_le_bytes());
+                }
             }
         }
+        self.stats.self_modified += 1;
     }
 
     /// Drops the blocks whose code was written to.
@@ -399,20 +444,22 @@ impl X64Jit {
             let offset = line * 16;
             // A block has bytes of two pages at most.
             let page = &self.pages[(offset >> PAGE_SHIFT) as usize];
-            let gone = |key: &Key| self.blocks.get(key).is_none_or(|e| e.has(offset));
-            let (gone, kept): (Vec<Key>, Vec<Key>) = page.iter().partition(|key| gone(key));
+            let gone = |n: u32| {
+                let entry = &self.blocks.entries[n as usize];
+                matches!(entry.kind, Kind::Unknown) || entry.has(offset)
+            };
+            let (gone, kept): (Vec<u32>, Vec<u32>) = page.iter().partition(|n| gone(**n));
             self.pages[(offset >> PAGE_SHIFT) as usize] = kept;
-            for key in gone {
-                self.stats.self_modified += u64::from(self.blocks.contains_key(&key));
-                self.invalidate(key);
+            for n in gone {
+                self.invalidate(n);
             }
         }
     }
 
     /// The code compiled for `key`, and what the dispatcher does there.
     pub fn lookup(&self, key: Key) -> (Dispatched, Option<(u64, Vec<u8>)>) {
-        match self.blocks.get(&key).map(|e| &e.kind) {
-            None => (Dispatched::Nothing, None),
+        match self.blocks.get(key).map(|e| &e.kind) {
+            None | Some(Kind::Unknown) => (Dispatched::Nothing, None),
             Some(Kind::Interpret) => (Dispatched::Interpreter, None),
             Some(Kind::Compiled(b)) => {
                 // SAFETY: `[entry, entry + len)` was written by `append` and lies inside the
