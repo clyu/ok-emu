@@ -691,6 +691,9 @@ unsafe extern "sysv64" fn read(console: *mut PlayStation, addr: u32, _: u32, inf
     // SAFETY: compiled code has it to itself, and waits here.
     let console = unsafe { &mut *console };
     access(console, info, |bus| {
+        if size(info) == Size::Word && bus.is_gpu(addr) {
+            return Ok(bus.read_gpu(addr));
+        }
         let v = bus.read(addr, size(info))?;
         Ok(match (size(info), info & INFO_SIGNED != 0) {
             (Size::Byte, true) => v as i8 as u32,
@@ -706,7 +709,13 @@ unsafe extern "sysv64" fn read(console: *mut PlayStation, addr: u32, _: u32, inf
 unsafe extern "sysv64" fn write(console: *mut PlayStation, addr: u32, value: u32, info: u32) -> u64 {
     // SAFETY: as in `read`.
     let console = unsafe { &mut *console };
-    access(console, info, |bus| bus.write(addr, size(info), value).map(|()| 0))
+    access(console, info, |bus| {
+        if bus.is_gpu(addr) {
+            bus.write_gpu(addr, value);
+            return Ok(0);
+        }
+        bus.write(addr, size(info), value).map(|()| 0)
+    })
 }
 
 /// # Safety

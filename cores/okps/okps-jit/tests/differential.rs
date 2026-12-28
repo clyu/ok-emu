@@ -388,6 +388,73 @@ fn random_programs_run_alike() {
     );
 }
 
+/// [`console`] with a program that does little else than read and write the GPU's registers: in each
+/// segment, also those that have none, and in every size. Some of the commands request interrupts.
+fn drawing(seed: u64) -> PlayStation {
+    let mut console = console(seed);
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut code = Vec::new();
+    while code.len() < INSNS as usize - 2 {
+        let gp1 = 4 * rng.below(2);
+        // Commands of small sizes, and GP1's that end them, let the next interrupt come, and set modes.
+        let command = match gp1 {
+            0 => rng.pick(&[0x02, 0x1F, 0x1F, 0x28, 0x60, 0x68, 0x80, 0xA0, 0xC0, 0xE1, 0xE3, 0xE4, 0xE5, 0xE6]),
+            _ => rng.pick(&[0, 1, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 0x10]),
+        };
+        let v = command << 24 | rng.next() & if gp1 == 0 { 0x1F_001F } else { 0xFF_FFFF };
+        code.extend([0xF << 26 | 8 << 16 | v >> 16, 0xD << 26 | 8 << 21 | 8 << 16 | v & 0xFFFF]);
+        for _ in 0..1 + rng.below(3) {
+            let (op, align) = rng.pick(&[
+                (0x23, 3),
+                (0x23, 3),
+                (0x2B, 3),
+                (0x2B, 3),
+                (0x2B, 3),
+                (0x20, 0),
+                (0x21, 1),
+                (0x22, 0),
+                (0x24, 0),
+                (0x25, 1),
+                (0x26, 0),
+                (0x28, 0),
+                (0x29, 1),
+                (0x2A, 0),
+                (0x2E, 0),
+            ]);
+            // Mostly in the segments that have the registers.
+            let base = rng.pick(&[16, 16, 16, 17, 17, 17, 18, 18, 18, 19, 20]);
+            let at = gp1 + if rng.one_in(2) { 0 } else { rng.below(4) & !align };
+            let r = if op < 0x28 { rng.pick(&[2, 3]) } else { 8 };
+            code.push(op << 26 | base << 21 | r << 16 | at);
+        }
+        // What was read goes into sums.
+        code.extend([0, 0x21 | 9 << 21 | 2 << 16 | 9 << 11, 0x21 | 10 << 21 | 3 << 16 | 10 << 11]);
+    }
+    code.truncate(INSNS as usize - 2);
+    code.extend([2 << 26 | CODE >> 2, 0]);
+    let bus = &mut console.bus;
+    code.iter().enumerate().for_each(|(i, &w)| bus.set_ram_word(CODE + 4 * i as u32, w));
+    // The GPU's interrupts are let through too.
+    bus.irq.mask |= 2;
+    for (r, segment) in (16..).zip([0, 0x8000_0000, 0xA000_0000, 0x4000_0000, 0xC000_0000]) {
+        console.cpu.r[r] = segment + 0x1F80_1810;
+    }
+    console
+}
+
+#[test]
+fn programs_that_draw_run_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let seeds: Vec<u64> = (0..12).collect();
+    ok_test::each(&seeds, |&seed| {
+        let config = [LAZY, LINKED, UNLINKED][seed as usize % 3];
+        let ran = compare(|| drawing(seed), config, 3).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
+        assert!(ran.dispatches > 1000, "seed {seed}, {config:?}: {ran:?}");
+    });
+}
+
 /// Registers that loops which wait compute with; the stack's is one of the bases.
 const COMPUTED: [u32; 8] = [2, 3, 4, 5, 6, 8, 9, 10];
 

@@ -723,6 +723,47 @@ impl Board {
         phys & !3 == 0x1F80_1110
     }
 
+    /// Whether `addr` is that of one of the GPU's two registers, GP0 or GP1. Programs that draw without DMA
+    /// reach these more often than all others, which [`Board::read_gpu`] and [`Board::write_gpu`] do without
+    /// a search for them.
+    #[inline(always)]
+    pub fn is_gpu(&self, addr: u32) -> bool {
+        // The segments from 0, $80000000 and $A0000000 on have the registers.
+        addr & 0x1FFF_FFFB == 0x1F80_1810 && matches!(addr >> 29, 0 | 4 | 5) && !self.isolated
+    }
+
+    /// [`Bus::read`] of a word there, for a program that no debugger watches.
+    #[inline(always)]
+    pub fn read_gpu(&mut self, addr: u32) -> u32 {
+        self.drain();
+        self.clock += IO_WAIT;
+        if addr & 4 == 0 { self.gpu.read_gp0() } else { self.gpu.status(self.clock) }
+    }
+
+    /// [`Bus::write`] there, which is that of a word whatever its size.
+    #[inline(always)]
+    pub fn write_gpu(&mut self, addr: u32, word: u32) {
+        self.drain();
+        let now = self.clock;
+        self.clock += IO_WRITE_WAIT;
+        if addr & 4 == 0 { self.write_gp0(word, now) } else { self.write_gp1(word) }
+    }
+
+    #[inline(always)]
+    fn write_gp0(&mut self, word: u32, now: u64) {
+        if self.gpu.write_gp0(word, now) {
+            self.irq.raise(Line::Gpu);
+        }
+    }
+
+    #[inline(always)]
+    fn write_gp1(&mut self, word: u32) {
+        match word >> 24 & 0x3F {
+            0 | 6 | 7 | 8 => self.change_mode(|gpu| gpu.write_gp1(word)),
+            _ => self.gpu.write_gp1(word),
+        }
+    }
+
     fn write_register(&mut self, phys: u32, size: Size, value: u32) -> Result<(), Unanswered> {
         let now = self.clock;
         let shift = 8 * (phys & 3);
@@ -777,15 +818,8 @@ impl Board {
                     self.cdrom.write(phys & 3, v, now, &mut self.irq, &mut self.sched);
                 }
             }
-            0x1F80_1810 => {
-                if self.gpu.write_gp0(word, now) {
-                    self.irq.raise(Line::Gpu);
-                }
-            }
-            0x1F80_1814 => match word >> 24 & 0x3F {
-                0 | 6 | 7 | 8 => self.change_mode(|gpu| gpu.write_gp1(word)),
-                _ => self.gpu.write_gp1(word),
-            },
+            0x1F80_1810 => self.write_gp0(word, now),
+            0x1F80_1814 => self.write_gp1(word),
             0x1F80_1820 => self.mdec.write(word, now),
             0x1F80_1824 => self.mdec.write_control(word),
             0x1F80_1C00..0x1F80_2000 => {
@@ -1200,6 +1234,58 @@ mod tests {
             assert_eq!(status >> 26 & 1, u32::from(clock + IO_WAIT >= done), "{clock} of {done}");
             assert_eq!(Some(status), board.peek_register(0x1F80_1814));
         }
+    }
+
+    #[test]
+    fn the_gpu_s_registers_are_found_alike() {
+        const SEGMENTS: [u32; 8] = [0, 0, 0x8000_0000, 0xA000_0000, 0x2000_0000, 0x4000_0000, 0x6000_0000, 0xC000_0000];
+        // GP0, GP1, and others around them.
+        const REGISTERS: [u32; 8] = [0x1810, 0x1810, 0x1810, 0x1814, 0x1814, 0x1818, 0x181C, 0x1824];
+        let mut rng = Rng(4);
+        let mut consoles = [(); 2].map(|()| PlayStation::new(Setup::default()).unwrap());
+        let (mut found, mut raised) = (0, 0);
+        for n in 0..60_000 {
+            let addr = SEGMENTS[rng.next() as usize % 8] + 0x1F80_0000 + REGISTERS[rng.next() as usize % 8];
+            // Commands of small sizes, and GP1's that end them, let the next interrupt come, and set modes.
+            let gp0 = [0x02, 0x1F, 0x1F, 0x28, 0x60, 0x68, 0x80, 0xA0, 0xC0, 0xE1, 0xE3, 0xE4, 0xE5, 0xE6];
+            let gp1 = [0, 1, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9, 0x10];
+            let word = match addr & 0x1C {
+                0x10 => gp0[rng.next() as usize % gp0.len()] << 24 | rng.next() & 0x1F_001F,
+                _ => gp1[rng.next() as usize % gp1.len()] << 24 | rng.next() & 0xFF_FFFF,
+            };
+            let write = rng.next().is_multiple_of(2);
+            let size = if write { [Size::Byte, Size::Half, Size::Word][rng.next() as usize % 3] } else { Size::Word };
+            let (isolated, later, stored) = (rng.next().is_multiple_of(16), rng.next() % 300, rng.next() % 8);
+            let [searched, direct] = consoles.each_mut().map(|console| {
+                let b = &mut console.bus;
+                b.isolated = isolated;
+                b.clock += u64::from(later);
+                if b.clock >= b.sched.deadline() {
+                    b.events();
+                }
+                b.stored = b.clock + u64::from(stored);
+                b
+            });
+            let is_gpu = direct.is_gpu(addr);
+            found += u32::from(is_gpu);
+            let expected = if write { searched.write(addr, size, word).map(|()| 0) } else { searched.read(addr, size) };
+            let given = match (is_gpu, write) {
+                (true, true) => {
+                    direct.write_gpu(addr, word);
+                    Ok(0)
+                }
+                (true, false) => Ok(direct.read_gpu(addr)),
+                (false, true) => direct.write(addr, size, word).map(|()| 0),
+                (false, false) => direct.read(addr, size),
+            };
+            let what = |b: &Board| (b.clock, b.gpu.busy_until(), b.irq.status, b.sched.deadline());
+            assert_eq!(given.ok(), expected.ok(), "round {n}: {addr:08X}, {size:?}, {word:08X}, write: {write}");
+            assert_eq!(what(direct), what(searched), "round {n}: {addr:08X}, {size:?}, {word:08X}, write: {write}");
+            raised += u32::from(searched.irq.status & 2 != 0);
+            consoles.iter_mut().for_each(|c| c.bus.irq.status = 0);
+        }
+        assert!(consoles[0].save_state() == consoles[1].save_state());
+        assert!(found > 15_000 && raised > 200, "{found} {raised}");
     }
 
     #[test]
