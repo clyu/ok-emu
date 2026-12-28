@@ -3,6 +3,7 @@
 
 mod emit;
 mod seen;
+mod wait;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -20,6 +21,7 @@ use crate::frontend::{Block, MAX_INSNS, decode_block, is_compiled_at};
 use crate::{Dispatched, ExitReason, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Functions, Pointers, emit_block, emit_globals};
 use seen::Seen;
+use wait::Waits;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut PlayStation, *const u8, *const Pointers, *mut u8) -> u32;
 
@@ -234,6 +236,7 @@ pub struct X64Jit {
     /// The code that is new, which the interpreter runs; `None` to compile it at once
     /// ([`JitConfig::eager`]).
     seen: Option<Seen>,
+    waits: Waits,
     targets: Targets,
     emitted: Emitted,
     stats: JitStats,
@@ -283,6 +286,7 @@ impl X64Jit {
             blocks: Blocks::default(),
             pages: vec![Vec::new(); PAGES].into_boxed_slice(),
             seen: (!config.eager).then(Seen::default),
+            waits: Waits::new(config.eager),
             targets: Targets::default(),
             emitted: Emitted::default(),
             stats: JitStats::default(),
@@ -521,6 +525,7 @@ impl X64Jit {
         while console.bus.gpu.frames == frame {
             // One more instruction comes before an interrupt.
             let held = console.cpu.hold != 0;
+            let due = console.bus.clock >= console.bus.sched.deadline();
             console.prepare();
             if !console.bus.code_writes.is_empty() {
                 self.drop_modified(&mut console.bus);
@@ -531,6 +536,10 @@ impl X64Jit {
                 && console.bus.gpu.frames == frame
                 && let Some(key) = Self::key(console)
             {
+                if due && self.waits.may_wait(console) {
+                    self.waits.run(console, frame, &mut self.stats, &mut after)?;
+                    continue;
+                }
                 found = match self.targets.get(key) {
                     Some(entry) if entry == self.env.interpret => Dispatch::Interpret,
                     Some(entry) => Dispatch::Run(entry),

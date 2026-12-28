@@ -416,6 +416,15 @@ impl Board {
         }
     }
 
+    /// Whether the instruction at `addr` is where the processor gets it without having the cache filled.
+    #[inline]
+    pub fn has_code(&self, addr: u32) -> bool {
+        let phys = addr & 0x1FFF_FFFF;
+        let word = 1 << (phys >> 2 & 3);
+        let tag = self.cache.tags[phys as usize >> 4 & 0xFF];
+        !is_cached_segment(addr) || tag & (0xFFFF_F000 | word) == phys & 0xFFFF_F000 | word
+    }
+
     /// Forgets which code was compiled, and has RAM as it is after a state was loaded: what the
     /// cache has of it is watched.
     pub fn forget_compiled(&mut self) {

@@ -190,6 +190,17 @@ impl PlayStation {
         self.cpu.step_here(&mut self.bus);
     }
 
+    /// Whether anything else happens at the next instruction, which is hooked.
+    pub fn hooks(&self) -> bool {
+        self.cpu.pc == SHELL || self.prints_character()
+    }
+
+    /// Whether the call of the kernel at the next instruction is of a function that prints a character.
+    fn prints_character(&self) -> bool {
+        let is_a = self.cpu.pc & 0x10 == 0;
+        self.cpu.register(9) == if is_a { 0x3C } else { 0x3D }
+    }
+
     #[cold]
     fn hook(&mut self) {
         if self.cpu.pc == SHELL {
@@ -200,8 +211,7 @@ impl PlayStation {
         }
         // A call of the kernel: what prints a character shows what the program says, which is
         // sent nowhere otherwise.
-        let is_a = self.cpu.pc & 0x10 == 0;
-        if self.cpu.register(9) == if is_a { 0x3C } else { 0x3D } {
+        if self.prints_character() {
             let c = self.cpu.register(4) as u8;
             self.bus.print(&[c]);
         }

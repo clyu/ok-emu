@@ -66,6 +66,11 @@ impl Scheduler {
     /// The offset of the deadline in the structure, for compiled code.
     pub const DEADLINE_OFFSET: usize = std::mem::offset_of!(Scheduler, deadline);
 
+    /// The next time of `event`.
+    pub fn time(&self, event: Event) -> u64 {
+        self.times[event as usize]
+    }
+
     /// Have `event` happen at `time` instead of when it would have.
     #[inline]
     pub fn set(&mut self, event: Event, time: u64) {

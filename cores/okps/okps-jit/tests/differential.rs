@@ -3,6 +3,8 @@
 //! reach the scratchpad, registers and nothing too, at addresses that are no multiples of the size
 //! as well, read registers that a load has not reached yet, and change their own code.
 
+use std::ops::RangeInclusive;
+
 use okps_core::asm::{Asm, reg::*};
 use okps_core::cpu::sr;
 use okps_core::system::{PlayStation, Setup};
@@ -253,23 +255,23 @@ fn console(seed: u64) -> PlayStation {
     console
 }
 
-/// Runs the program of `seed` for `frames` frames on both engines.
-fn compare(seed: u64, config: JitConfig, frames: u32) -> Result<okps_jit::JitStats, String> {
-    let (mut interpreted, mut compiled) = (console(seed), console(seed));
+/// Runs the program of `console` for `frames` frames on both engines.
+fn compare(console: impl Fn() -> PlayStation, config: JitConfig, frames: u32) -> Result<okps_jit::JitStats, String> {
+    let (mut interpreted, mut compiled) = (console(), console());
     let mut jit = Jit::new(config).unwrap();
     for frame in 0..frames {
         interpreted.run_frame();
         jit.run_frame(&mut compiled);
         if interpreted.save_state() != compiled.save_state() {
-            return Err(format!("seed {seed}, {config:?}: the consoles differ by frame {frame}: {}", explain(seed)));
+            return Err(format!("the consoles differ by frame {frame}: {}", explain(console)));
         }
     }
     Ok(jit.stats())
 }
 
 /// The first block after which the consoles differ.
-fn explain(seed: u64) -> String {
-    let (mut interpreted, mut compiled) = (console(seed), console(seed));
+fn explain(console: impl Fn() -> PlayStation) -> String {
+    let (mut interpreted, mut compiled) = (console(), console());
     let mut jit = Jit::new(UNLINKED).unwrap();
     for _ in 0..8 {
         if let Err(e) = lockstep::run_frame_compared(&mut interpreted, &mut compiled, &mut jit, false) {
@@ -373,7 +375,8 @@ fn random_programs_run_alike() {
     let configs = [LAZY, LINKED, LINKED, UNLINKED];
     let stats = std::sync::Mutex::new((0, 0));
     ok_test::each(&seeds, |&seed| {
-        let ran = compare(seed, configs[seed as usize % configs.len()], 3).unwrap_or_else(|e| panic!("{e}"));
+        let config = configs[seed as usize % configs.len()];
+        let ran = compare(|| console(seed), config, 3).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
         let mut stats = stats.lock().unwrap();
         *stats = (stats.0 + ran.dispatches, stats.1 + ran.interpreted);
     });
@@ -383,4 +386,336 @@ fn random_programs_run_alike() {
         dispatches > 1000 * seeds.len() as u64,
         "{dispatches} runs of compiled code, {interpreted} instructions interpreted"
     );
+}
+
+/// Registers that loops which wait compute with; the stack's is one of the bases.
+const COMPUTED: [u32; 8] = [2, 3, 4, 5, 6, 8, 9, 10];
+
+/// An instruction of a loop that waits: mostly one of a value that changes by as much in each iteration
+/// as in the last, or not at all.
+fn waiting(rng: &mut Rng) -> u32 {
+    let [s, t, d] = [0; 3].map(|_| rng.pick(&COMPUTED));
+    let three = |op: u32| op | s << 21 | t << 16 | d << 11;
+    let small = rng.below(9).wrapping_sub(4);
+    let disp = 4 * rng.below(6);
+    match rng.below(40) {
+        0..8 => 9 << 26 | t << 21 | t << 16 | small & 0xFFFF,
+        8 => 8 << 26 | t << 21 | t << 16 | small & 0xFFFF,
+        9..12 => 9 << 26 | s << 21 | t << 16 | rng.value() & 0xFFFF,
+        12..15 => three(rng.pick(&[0x20, 0x21, 0x22, 0x23])),
+        // A move.
+        15 => 0x25 | s << 21 | d << 11,
+        16..18 => three(rng.pick(&[0x2A, 0x2B])),
+        18..20 => rng.pick(&[0xA, 0xB]) << 26 | s << 21 | t << 16 | rng.value() & 0xFFFF,
+        20 => t << 16 | d << 11 | rng.below(4) << 6,
+        21 => rng.pick(&[2, 3]) | t << 16 | d << 11 | rng.below(32) << 6,
+        22 => three(rng.pick(&[0x24, 0x25, 0x26, 0x27, 4, 6, 7])),
+        23 => 0xF << 26 | t << 16 | rng.value() & 0xFFFF,
+        24..29 => 0x23 << 26 | rng.pick(&[16, 17, 18, 19, 20]) << 21 | t << 16 | disp,
+        29..32 => 0x2B << 26 | rng.pick(&[16, 17, 18, 19, 20]) << 21 | t << 16 | disp,
+        32 => {
+            let (op, align) = rng.pick(&[(0x20, 0), (0x21, 1), (0x24, 0), (0x25, 1), (0x28, 0), (0x29, 1), (0x22, 0)]);
+            op << 26 | rng.pick(&[16, 19]) << 21 | t << 16 | (disp + (rng.below(4) & !align))
+        }
+        // The interrupts, DMA channel 6, timers 0 to 2, the GPU and the MDEC.
+        33..36 => {
+            let at = rng.pick(&[0x1070u32, 0x10E8, 0x1100, 0x1110, 0x1110, 0x1114, 0x1120, 0x1814, 0x1814, 0x1824]);
+            0x23 << 26 | 22 << 21 | t << 16 | at.wrapping_sub(0x1100) & 0xFFFF
+        }
+        _ => 0,
+    }
+}
+
+/// Programs of loops that wait, each up to the interrupt that goes on with another one, or until a value
+/// ends it; three of four interrupts return.
+fn waits(seed: u64) -> PlayStation {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut console = PlayStation::new(Setup::default()).unwrap();
+    let (mut code, mut starts) = (Vec::new(), Vec::new());
+    let at = |code: &Vec<u32>| CODE + 4 * code.len() as u32;
+    while code.len() < INSNS as usize {
+        starts.push(0x8000_0000 + at(&code));
+        for r in COMPUTED {
+            let v = rng.value();
+            code.extend([0xF << 26 | r << 16 | v >> 16, 0xD << 26 | r << 21 | r << 16 | v & 0xFFFF]);
+        }
+        for _ in 0..rng.below(4) {
+            let base = rng.pick(&[16, 19]);
+            code.push(0x2B << 26 | base << 21 | rng.pick(&COMPUTED) << 16 | (4 * rng.below(6)));
+        }
+        if rng.one_in(3) {
+            // The GPU fills a part of its memory.
+            for v in [0x0200_0000, 0, 0x0080_0080 + (rng.below(8) << 20)] {
+                code.extend([0xF << 26 | 1 << 16 | v >> 16, 0xD << 26 | 1 << 21 | 1 << 16 | v & 0xFFFF]);
+                code.push(0x2B << 26 | 22 << 21 | 1 << 16 | 0x710);
+            }
+        }
+        if rng.one_in(3) {
+            // DMA channel 4 moves blocks from the SPU, whose memory is all 0, every few hundred cycles. One
+            // of them has the words that the loop reads.
+            let (words, before, after) = (16 << rng.below(3), rng.below(4), rng.below(4));
+            let blocks = (before + 1 + after) << 16 | words;
+            let to = DATA - 4 * words * before;
+            for (at, v) in [(0x10C8u32, 0), (0x10C0, to), (0x10C4, blocks), (0x10C8, 0x0100_0200)] {
+                code.extend([0xF << 26 | 1 << 16 | v >> 16, 0xD << 26 | 1 << 21 | 1 << 16 | v & 0xFFFF]);
+                code.push(0x2B << 26 | 22 << 21 | 1 << 16 | at.wrapping_sub(0x1100) & 0xFFFF);
+            }
+        }
+        // A function, which some of the loop is, and the way past it.
+        let calls = rng.one_in(3);
+        let function = at(&code) + 8;
+        if calls {
+            let insns = rng.below(6);
+            code.extend([4 << 26 | (insns + 3), 0]);
+            code.extend((0..insns).map(|_| waiting(&mut rng)));
+            code.extend([31 << 21 | 8, waiting(&mut rng)]);
+        }
+        let start = code.len() as u32;
+        let most = if rng.one_in(4) { 40 } else { 9 };
+        let insns = rng.below(most);
+        let end = start + insns + 4;
+        while (code.len() as u32) < start + insns {
+            let left = end - code.len() as u32 - 1;
+            let [s, t] = [0; 2].map(|_| rng.pick(&COMPUTED));
+            match rng.below(12) {
+                // Out of the loop, or past a few of its instructions.
+                0 if left > 3 => {
+                    let past = if rng.one_in(2) { left } else { 1 + rng.below(left - 3) };
+                    code.push(rng.pick(&[4, 5, 6, 7]) << 26 | s << 21 | t << 16 | past);
+                }
+                1 if calls => code.push(3 << 26 | function >> 2),
+                _ => {}
+            }
+            code.push(waiting(&mut rng));
+        }
+        let back = (start.wrapping_sub(code.len() as u32 + 1)) & 0xFFFF;
+        let [s, t] = [0; 2].map(|_| rng.pick(&COMPUTED));
+        code.push(match rng.below(6) {
+            0 | 1 => 4 << 26 | back,
+            2 | 3 => 5 << 26 | s << 21 | rng.pick(&[0, 0, t]) << 16 | back,
+            4 => rng.pick(&[6, 7]) << 26 | s << 21 | back,
+            _ => 1 << 26 | s << 21 | rng.pick(&[0, 1]) << 16 | back,
+        });
+        code.push(waiting(&mut rng));
+        code.resize(code.len().max(end as usize), 0);
+    }
+    let mut a = Asm::new(0x8000_0080);
+    a.mfc0(K0, 13).nop().andi(K0, K0, 0x7C).bne(K0, ZERO, "other").lui(K1, 0x1F80);
+    a.sw(ZERO, 0x1070, K1).lw(K0, COUNTER as i32, ZERO).nop().addiu(K0, K0, 4).andi(K0, K0, 0x3FC);
+    a.sw(K0, COUNTER as i32, ZERO).andi(K1, K0, 0xC).bne(K1, ZERO, "return").nop();
+    a.lw(K0, TABLE as i32, K0).nop().jr(K0).rfe();
+    a.label("return").mfc0(K0, 14).nop().jr(K0).rfe();
+    a.label("other").mfc0(K0, 14).nop().addiu(K0, K0, 4).jr(K0).rfe();
+    let bus = &mut console.bus;
+    code.iter().enumerate().for_each(|(i, &w)| bus.set_ram_word(CODE + 4 * i as u32, w));
+    a.finish().0.iter().enumerate().for_each(|(i, &w)| bus.set_ram_word(0x80 + 4 * i as u32, w));
+    for i in 0..ENTRIES {
+        bus.set_ram_word(TABLE + 4 * i, rng.pick(&starts));
+    }
+    for at in (0..0x40).step_by(4) {
+        bus.set_ram_word(DATA + at, rng.value());
+    }
+    // Timer 1 counts lines. Timer 2 requests an interrupt after a few of them. The SPU gives what it has.
+    use okps_core::cpu::exec::{Bus, Size};
+    let every = 0x1000 + rng.below(0x8000);
+    for (at, v) in [(0x1F80_1114, 0x100), (0x1F80_1128, every), (0x1F80_1124, 0x58), (0x1F80_1074, 0x40)] {
+        bus.write(at, Size::Word, v).unwrap();
+    }
+    bus.write(0x1F80_10F0, Size::Word, 0x076D_4321).unwrap();
+    bus.write(0x1F80_1DAA, Size::Half, 0x8030).unwrap();
+    for (r, v) in BASES {
+        console.cpu.r[r as usize] = v;
+    }
+    console.cpu.cop0.sr = sr::CU0 | 1 << 10 | sr::IEC;
+    console.cpu.jump(starts[0]);
+    console
+}
+
+#[test]
+fn loops_that_wait_are_skipped_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let given = std::env::var("SEEDS").unwrap_or_else(|_| "0..96".into());
+    let (first, last) = given.split_once("..").map_or((96, given.as_str()), |(a, b)| (a.parse().unwrap(), b));
+    let seeds: Vec<u64> = (first..last.parse().unwrap()).collect();
+    let stats = std::sync::Mutex::new((0, 0));
+    ok_test::each(&seeds, |&seed| {
+        let config = [LAZY, LINKED, LINKED, UNLINKED][seed as usize % 4];
+        let ran = compare(|| waits(seed), config, 4).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
+        let mut stats = stats.lock().unwrap();
+        *stats = (stats.0 + ran.skipped, stats.1 + ran.interpreted);
+    });
+    let (skipped, interpreted) = *stats.lock().unwrap();
+    println!("{skipped} instructions skipped, {interpreted} interpreted");
+    assert!(skipped > 100_000 * seeds.len() as u64, "{skipped} instructions skipped, {interpreted} interpreted");
+}
+
+/// A program that `build` makes, with a handler of interrupts that counts frames in the word at
+/// [`COUNTER`]: it goes on after its label "start", with the devices' registers in S0, until all waits in it
+/// are over, and then does so again.
+fn waiting_program(build: impl Fn(&mut Asm)) -> PlayStation {
+    let mut console = PlayStation::new(Setup::default()).unwrap();
+    let mut a = Asm::new(0x8000_0080);
+    a.lui(K0, 0x1F80).sw(ZERO, 0x1070, K0).lw(K0, COUNTER as i32, ZERO).nop().addiu(K0, K0, 1);
+    a.sw(K0, COUNTER as i32, ZERO).mfc0(K0, 14).nop().jr(K0).rfe();
+    let handler = a.finish().0;
+    let mut a = Asm::new(0x8000_0000 + CODE);
+    a.li(S0, 0x1F80_1000).li(T0, 0x100).sw(T0, 0x114, S0).li(S1, 0).label("start");
+    build(&mut a);
+    a.addiu(S1, S1, 1).j("start").nop();
+    // The functions that some of them call: one gives the word at A0; the kernel's, by a table that it is
+    // the first of, whether the second word there is 1.
+    a.label("read").lw(V0, 0, A0).jr(RA).nop();
+    a.label("kernel").la(T0, "table").sll(T1, T1, 2).addu(T0, T0, T1).lw(T0, 0, T0).nop().jr(T0).nop();
+    a.label("test").sll(T7, A0, 3).lui(T6, 0xA000).addu(V0, T6, T7).lw(T8, 0x300, V0).li(AT, 0x4000);
+    a.bne(T8, AT, "not yet").mov(V1, V0).sw(ZERO, 0x300, V1).jr(RA).li(V0, 1);
+    a.label("not yet").mov(V0, ZERO).jr(RA).nop();
+    let test = a.here() - 11 * 4;
+    a.label("table").word(test).word(test);
+    let bus = &mut console.bus;
+    a.finish().0.iter().enumerate().for_each(|(i, &w)| bus.set_ram_word(CODE + 4 * i as u32, w));
+    handler.iter().enumerate().for_each(|(i, &w)| bus.set_ram_word(0x80 + 4 * i as u32, w));
+    use okps_core::cpu::exec::{Bus, Size};
+    bus.write(0x1F80_1074, Size::Word, 1).unwrap();
+    console.cpu.cop0.sr = 1 << 10 | sr::IEC;
+    console.cpu.r[SP as usize] = 0x801F_FF00;
+    console.cpu.jump(0x8000_0000 + CODE);
+    console
+}
+
+/// Waits for the next frame, counting down from `most` in a register.
+fn wait_for_a_frame(a: &mut Asm, most: u32) {
+    a.lw(A0, COUNTER as i32, ZERO).li(A1, most).addiu(A0, A0, 1).b("look").li(V1, u32::MAX);
+    a.label("again").addiu(A1, A1, -1).beq(A1, V1, "over").nop();
+    a.label("look").lw(V0, COUNTER as i32, ZERO).nop().slt(AT, V0, A0).bne(AT, ZERO, "again").nop().label("over");
+}
+
+/// Has DMA channel 2 move 0x40 blocks of 0x10 words from the GPU's memory to RAM at [`DATA`], once the GPU
+/// has filled that part with something.
+fn copy_from_the_gpu(a: &mut Asm) {
+    for v in [0x02FF_FFFF, 0, 0x0040_0040, 0xC000_0000, 0, 0x0020_0040] {
+        a.li(T0, v).sw(T0, 0x810, S0);
+    }
+    a.li(T0, 0x0400_0003).sw(T0, 0x814, S0).li(T0, 0x0765_4B21).sw(T0, 0xF0, S0);
+    a.li(T0, DATA).sw(T0, 0xA0, S0).li(T0, 0x0040_0010).sw(T0, 0xA4, S0).li(T0, 0x0100_0200).sw(T0, 0xA8, S0);
+}
+
+/// Has DMA channel 4 move `blocks` blocks of 0x10 words from the SPU's memory, which is all 0, to RAM at
+/// `to`: one each 256 cycles.
+fn copy_from_the_spu(a: &mut Asm, blocks: u32, to: u32) {
+    a.li(T0, 0x8030_0000).sw(T0, 0xDA8, S0).li(T0, 0x076D_4321).sw(T0, 0xF0, S0);
+    a.li(T0, to).sw(T0, 0xC0, S0).li(T0, blocks << 16 | 0x10).sw(T0, 0xC4, S0);
+    a.li(T0, 0x0100_0200).sw(T0, 0xC8, S0);
+}
+
+#[test]
+fn programs_that_wait_are_skipped_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    type Build = fn(&mut Asm);
+    // What each waits for, and the part of its instructions that is skipped, in percent.
+    let programs: [(&str, RangeInclusive<u64>, Build); 18] = [
+        ("nothing", 99..=100, |a| _ = a.label("end").b("end").nop()),
+        ("a frame, with a count in a register", 95..=100, |a| wait_for_a_frame(a, 0x10_0000)),
+        ("a frame, up to a count that ends sooner", 90..=100, |a| wait_for_a_frame(a, 5000)),
+        ("a frame, with a count on the stack", 95..=100, |a| {
+            a.lw(A1, COUNTER as i32, ZERO).li(T8, 0x8_0000).sw(T8, 0x1C, SP).addiu(A1, A1, 1);
+            a.label("again").lw(V0, 0x1C, SP).lw(T8, 0x1C, SP).nop().addiu(T9, T8, -1).bne(V0, ZERO, "look");
+            a.sw(T9, 0x1C, SP).b("over").nop();
+            a.label("look").lw(T0, COUNTER as i32, ZERO).nop().slt(AT, T0, A1).bne(AT, ZERO, "again").nop();
+            a.label("over");
+        }),
+        ("a frame, with a count in the scratchpad that ends sooner", 85..=100, |a| {
+            a.lw(A1, COUNTER as i32, ZERO).li(T8, 3000).lui(S2, 0x1F80).sw(T8, 0x20, S2);
+            a.label("again").lw(T8, 0x20, S2).nop().addiu(T8, T8, -1).bltz(T8, "over").sw(T8, 0x20, S2);
+            a.lw(T0, COUNTER as i32, ZERO).nop().beq(T0, A1, "again").nop().label("over");
+        }),
+        ("one of two events of the kernel", 95..=100, |a| {
+            a.label("again").la(T2, "kernel").jalr(RA, T2).li(T1, 0).li(AT, 1).beq(V0, AT, "over").li(A0, 1);
+            a.la(T2, "kernel").jalr(RA, T2).li(T1, 1).li(AT, 1).bne(V0, AT, "again").mov(A0, ZERO).label("over");
+        }),
+        ("a DMA transfer, by its last word", 80..=100, |a| {
+            a.li(S2, 0x8000_0000 + DATA + 0xFFC).sw(ZERO, 0, S2);
+            copy_from_the_gpu(a);
+            a.label("again").lw(V0, 0, S2).nop().beq(V0, ZERO, "again").nop();
+        }),
+        ("nothing, but prints", 0..=0, |a| {
+            // The kernel's function does nothing.
+            a.li(T0, 0x03E0_0008).sw(T0, 0xA0, ZERO).sw(ZERO, 0xA4, ZERO);
+            a.li(A0, 0x2E).label("again").li(T2, 0xA0).jalr(RA, T2).li(T1, 0x3C).b("again").nop();
+        }),
+        // What each iteration does differs, or does so after a while.
+        ("a word that is not 0", 0..=100, |a| {
+            a.li(T0, 1).li(S2, 0x8000_0000 + DATA).li(T1, 0x8000_0000 + DATA + 0x3000).sw(T0, 0, T1);
+            a.label("again").lw(V0, 0, S2).addiu(S2, S2, 4).beq(V0, ZERO, "again").nop();
+        }),
+        ("the last of some jumps", 0..=100, |a| {
+            a.la(T2, "jumps").label("again").addiu(T2, T2, 8).jr(T2).nop().label("jumps");
+            (0..400).for_each(|_| _ = a.b("again").nop());
+        }),
+        ("a count of which a part is loaded", 0..=100, |a| {
+            a.li(T7, 1500).sw(ZERO, 0x20, SP).label("again").lw(T8, 0x20, SP).nop().addiu(T8, T8, 1);
+            a.sw(T8, 0x20, SP).nop().nop().lhu(V1, 0x22, SP).bne(T8, T7, "again").nop();
+        }),
+        ("a count of which a part is kept", 0..=100, |a| {
+            a.li(T7, 0x1_0001).li(T8, 0).li(T6, 0x600_0600).label("again").addu(T8, T8, T7).nop().nop();
+            a.sw(T8, 0x20, SP).sh(ZERO, 0x20, SP).bne(T8, T6, "again").nop();
+        }),
+        ("a count, loaded where another load overtakes it", 0..=100, |a| {
+            a.li(T7, 1500).sw(ZERO, 0x20, SP).sw(ZERO, 0x24, SP).label("again").lw(T8, 0x20, SP).nop();
+            a.addiu(T8, T8, 1).sw(T8, 0x20, SP).lw(V0, 0x20, SP).lw(V0, 0x24, SP).or(V1, V0, ZERO);
+            a.bne(T8, T7, "again").nop();
+        }),
+        // Four times the count comes to 160 more than a value that grows as fast before it stays.
+        ("a count, by a register that stays where it comes to", 0..=100, |a| {
+            a.andi(T3, S1, 0x1F).addiu(T3, T3, 4).li(T4, 0).li(T5, 0);
+            a.label("again").mov(V1, T5).addiu(T4, T4, 1).slt(AT, T4, T3).beq(AT, ZERO, "stay").nop();
+            a.b("go on").addiu(T5, T5, 4).label("stay").sll(T5, T3, 2).label("go on").sll(T7, T4, 2);
+            a.addiu(T6, V1, 160).bne(T6, T7, "again").nop();
+        }),
+        ("a count, by a word that stays what it comes to", 0..=100, |a| {
+            a.andi(T3, S1, 0x1F).addiu(T3, T3, 4).li(T4, 0).sw(ZERO, 0x20, SP);
+            a.label("again").lw(V1, 0x20, SP).addiu(T4, T4, 1).slt(AT, T4, T3).beq(AT, ZERO, "stay").nop();
+            a.b("go on").addiu(T5, V1, 4).label("stay").sll(T5, T3, 2).label("go on").sll(T7, T4, 2);
+            a.addiu(T6, V1, 160).bne(T6, T7, "again").sw(T5, 0x20, SP);
+        }),
+        ("a count, by what the last iteration left of it", 0..=100, |a| {
+            a.li(T0, 5).sw(T0, 0x20, SP).li(T8, -20i32 as u32).label("again").lw(V1, 0x20, SP).addiu(T8, T8, 1);
+            a.sw(T8, 0x20, SP).slti(AT, V1, 10).bne(AT, ZERO, "again").nop();
+        }),
+        ("short counts, which end within an iteration, and DMA", 0..=100, |a| {
+            copy_from_the_spu(a, 0x40, DATA);
+            a.li(S2, 100).label("next").andi(A1, S2, 0x1F).label("again").addiu(A1, A1, -1).bltz(A1, "over").nop();
+            a.lw(V0, COUNTER as i32, ZERO).nop().b("again").addiu(V1, V0, 1);
+            a.label("over").addiu(S2, S2, -1).bne(S2, ZERO, "next").nop();
+        }),
+        ("DMA to change code that is not cached", 0..=100, |a| {
+            // The function gives 0, until its two instructions are 0, before two others.
+            const FUNCTION: u32 = 0xA000_0000 + DATA + 0x800;
+            a.li(T2, FUNCTION);
+            for (at, v) in [(0, 0x03E0_0008), (4, 0x2402_0000), (8, 0x03E0_0008), (12, 0x2402_0001)] {
+                a.li(T0, v).sw(T0, at, T2);
+            }
+            copy_from_the_spu(a, 5, DATA + 0x808 - 5 * 0x40);
+            a.label("again").jalr(RA, T2).nop().beq(V0, ZERO, "again").nop();
+        }),
+    ];
+    ok_test::each(&programs, |(what, skipped, build)| {
+        for config in [LAZY, LINKED, UNLINKED] {
+            let console = || waiting_program(*build);
+            let stats = compare(console, config, 6).unwrap_or_else(|e| panic!("{what}, {config:?}: {e}"));
+            let mut reference = console();
+            let mut insns = 0;
+            while reference.bus.gpu.frames < 6 {
+                reference.step();
+                insns += 1;
+            }
+            let part = 100 * stats.skipped / insns;
+            // What this saves may not be worth it to a JIT that is not eager.
+            let least = if config.eager || *skipped.start() >= 85 { *skipped.start() } else { 0 };
+            assert!((least..=*skipped.end()).contains(&part), "{what}, {config:?}: {part}% skipped, {stats:?}");
+        }
+    });
 }

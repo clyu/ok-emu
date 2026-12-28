@@ -1,7 +1,8 @@
 //! R3000A → x86-64 JIT compiler for OK-PS: runs the processor's code in RAM in compiled blocks, which
 //! stop for the console's events, and leaves the rest to the core's interpreter, so that both engines
 //! produce the same results, to the cycle. [`frontend`] says what is compiled, once it has run a few
-//! times ([`JitConfig::eager`]).
+//! times ([`JitConfig::eager`]). Loops in which the program only waits for something to change are
+//! skipped, up to the next event, where that is worth it.
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the interpreter.
 
@@ -30,7 +31,7 @@ pub struct JitConfig {
     /// dispatcher, which [`lockstep`] needs to compare each with the interpreter.
     pub linking: bool,
     /// Compile code the first time it runs, so that the most of it runs compiled, not once it has
-    /// run a few times.
+    /// run a few times, and look for a loop that waits at every event, not where it is likely to be one.
     pub eager: bool,
 }
 
@@ -51,6 +52,8 @@ pub struct JitStats {
     pub dispatches: u64,
     /// Instructions that the interpreter ran.
     pub interpreted: u64,
+    /// Instructions of loops in which the program waits, which nothing ran.
+    pub skipped: u64,
     pub fastmem_faults: u64,
     /// Exits made to jump to the blocks they lead to.
     pub links: u64,
@@ -69,6 +72,7 @@ impl std::ops::Sub for JitStats {
             code_bytes: self.code_bytes - o.code_bytes,
             dispatches: self.dispatches - o.dispatches,
             interpreted: self.interpreted - o.interpreted,
+            skipped: self.skipped - o.skipped,
             fastmem_faults: self.fastmem_faults - o.fastmem_faults,
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,
@@ -96,13 +100,16 @@ pub enum ExitReason {
     /// done, unless the cache was filled for it: it is the interpreter's this time, as it raises an
     /// exception, or the instruction cache has something else there than RAM.
     Undone = 5,
+    /// Not of compiled code: the dispatcher skipped iterations of a loop in which the program waits, from
+    /// one start of it to another.
+    Skipped = 6,
 }
 
 impl ExitReason {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 7;
     /// All of them, by their numbers.
     pub const ALL: [Self; Self::COUNT] =
-        [Self::Next, Self::Interpret, Self::Budget, Self::Event, Self::Jumped, Self::Undone];
+        [Self::Next, Self::Interpret, Self::Budget, Self::Event, Self::Jumped, Self::Undone, Self::Skipped];
 }
 
 /// What the dispatcher has for a block.
