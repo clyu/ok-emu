@@ -71,8 +71,8 @@ on, and code doing something alike shows what the core already relies on.
   each word that Toy Story writes to VRAM showed that the VDP did far more than move the word.
 - What the interpreter still runs with the JIT, counted at a slow frame by opcode and by why it was
   not compiled, shows what to compile: two opcodes took a quarter off a frame of Sonic 3.
-- `perf annotate` gives addresses in everything that was inlined into a symbol; `addr2line -i -a -e
-  <build> <address>...` gives the source lines of each, the innermost first.
+- `scripts/profile-lines.py <data>` splits the functions of the build into those inlined into them
+  and into source lines, in percent or in instructions for each unit of that work.
 - Cycles that change while instructions do not are a matter of where the code lies. `perf record -e
   br_misp_retired.all_branches:upp -c 500` and `perf report --sort symoff` show the mispredicted
   branches; `perf record -b` and `perf script -F brstacksym` one branch's rate (`/M/` mispredicted,
