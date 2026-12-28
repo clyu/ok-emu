@@ -210,19 +210,35 @@ impl Gpu {
     /// Draws a rectangle of `width` by `height` dots at `v`; how many dots and lines are in the
     /// drawing area.
     pub(super) fn draw_rectangle(&mut self, v: &Vertex, width: i32, height: i32, style: Style) -> (u32, u32) {
-        // Texels come in pairs: a flipped one starts with the odd one, on the right.
-        let v = &if self.flip.0 { Vertex { u: v.u | 1, ..*v } } else { *v };
-        let mut gradients = Gradients::flat(v);
-        gradients.dx[3] = if self.flip.0 { -1 } else { 1 } << FRACTION;
-        gradients.dy[4] = if self.flip.1 { -1 } else { 1 } << FRACTION;
         let (from, to) = (v.x.max(self.area.0), (v.x + width).min(self.area.2 + 1));
         if from >= to {
             return (0, 0);
         }
         let skipped = self.skipped_field();
+        let lines = self.lines_within(v.y, v.y + height).filter(|y| y & 1 != skipped);
+        if !style.textured && !style.blended && self.mask_check == 0 {
+            // Programs draw text with a rectangle for each dot, for which all that follows is a long way.
+            let (colour, width) = (to_15(v.rgb) | self.mask_set, (to - from) as usize);
+            let mut drawn = 0;
+            for y in lines {
+                let at = y as usize % HEIGHT * WIDTH + from as usize;
+                if width == 1 {
+                    self.vram[at] = colour;
+                } else {
+                    self.vram[at..][..width].fill(colour);
+                }
+                drawn += 1;
+            }
+            return (drawn * width as u32, drawn);
+        }
+        // Texels come in pairs: a flipped one starts with the odd one, on the right.
+        let v = &if self.flip.0 { Vertex { u: v.u | 1, ..*v } } else { *v };
+        let mut gradients = Gradients::flat(v);
+        gradients.dx[3] = if self.flip.0 { -1 } else { 1 } << FRACTION;
+        gradients.dy[4] = if self.flip.1 { -1 } else { 1 } << FRACTION;
         let mut spans = std::mem::take(&mut self.spans);
         spans.clear();
-        spans.extend(self.lines_within(v.y, v.y + height).filter(|y| y & 1 != skipped).map(|y| Span { y, from, to }));
+        spans.extend(lines.map(|y| Span { y, from, to }));
         self.draw_spans(spans, &gradients, style)
     }
 
@@ -694,6 +710,76 @@ mod tests {
                 gpu.vram[at] = front | bit | gpu.mask_set;
             }
         }
+    }
+
+    #[test]
+    fn rectangles_are_drawn_as_dot_by_dot() {
+        let mut rng = Rng(5);
+        let mut gpu = Gpu::new(false);
+        let (mut plain, mut left_out) = (0, 0);
+        for n in 0..3000 {
+            if n % 500 == 0 {
+                gpu.vram.fill_with(|| rng.next() as u16);
+            }
+            let mut to = |most: u32| rng.next() % most;
+            gpu.texture.page = (64 * to(16) as usize, 256 * to(2) as usize);
+            gpu.texture.depth = to(3) as u8;
+            gpu.texture.clut.fill_with(|| to(0x1_0000) as u16);
+            gpu.blend_mode = to(4) as u8;
+            (gpu.mask_set, gpu.mask_check) = (0x8000 * to(2) as u16, 0x8000 * to(2) as u16);
+            gpu.flip = (to(4) == 0, to(4) == 0);
+            // Half of the pictures have the lines of two fields, and of those half leave out one's.
+            (gpu.mode, gpu.draw_to_display) = (0x24 * to(2), to(2) == 0);
+            gpu.shows_odd_lines = to(2) == 0;
+            gpu.area = (to(200) as i32, to(100) as i32, 1023 - to(200) as i32, 511 - to(100) as i32);
+            let (width, height) = match to(4) {
+                0 => (1, 1),
+                1 => (8, 8),
+                2 => (to(1024) as i32, to(40) as i32),
+                _ => (to(40) as i32, to(40) as i32),
+            };
+            // Many are partly out of the drawing area, or of VRAM.
+            let v = Vertex {
+                x: to(1200) as i32 - 100,
+                y: to(700) as i32 - 100,
+                u: to(256) as u8,
+                v: to(256) as u8,
+                rgb: to(0x100_0000),
+            };
+            let style = Style {
+                textured: to(3) == 0,
+                modulated: to(2) == 0,
+                shaded: false,
+                blended: to(3) == 0,
+                dithered: false,
+            };
+
+            let sign = |flipped: bool| if flipped { -1 } else { 1 } << FRACTION;
+            let u = if gpu.flip.0 { v.u | 1 } else { v.u };
+            let g = Gradients {
+                at: [v.rgb & 0xFF, v.rgb >> 8 & 0xFF, v.rgb >> 16, u.into(), v.v.into()]
+                    .map(|c| (c as i32) << FRACTION),
+                dx: [0, 0, 0, sign(gpu.flip.0), 0],
+                dy: [0, 0, 0, 0, sign(gpu.flip.1)],
+                origin: (v.x, v.y),
+            };
+            let skipped = gpu.skipped_field();
+            let inside =
+                |x: i32, y: i32| (gpu.area.0..=gpu.area.2).contains(&x) && (gpu.area.1..=gpu.area.3).contains(&y);
+            let dots: Vec<Span> = (v.y..v.y + height)
+                .flat_map(|y| (v.x..v.x + width).map(move |x| Span { y, from: x, to: x + 1 }))
+                .filter(|s| inside(s.from, s.y) && s.y & 1 != skipped)
+                .collect();
+            let mut lines: Vec<i32> = dots.iter().map(|s| s.y).collect();
+            lines.dedup();
+            let mut expected = gpu.clone();
+            one_by_one(&mut expected, &dots, &g, style);
+            assert_eq!(gpu.draw_rectangle(&v, width, height, style), (dots.len() as u32, lines.len() as u32));
+            assert!(gpu.vram == expected.vram, "round {n}: {style:?}, {v:?}, {width} by {height}");
+            plain += u32::from(!dots.is_empty() && !style.textured && !style.blended && gpu.mask_check == 0);
+            left_out += u32::from(!dots.is_empty() && skipped != 2);
+        }
+        assert!(plain > 200 && left_out > 200, "{plain}, {left_out}");
     }
 
     #[test]
