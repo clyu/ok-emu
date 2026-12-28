@@ -250,7 +250,7 @@ enum Dispatch {
     Run(usize),
     /// The interpreter runs the instruction there,
     Interpret,
-    /// or, as the code is new, all up to a jump.
+    /// or, as the code is new, all up to a jump or a block.
     New,
 }
 
@@ -333,11 +333,20 @@ impl X64Jit {
 
     /// [`X64Jit::find`] without [`Targets`].
     fn block_at(&mut self, console: &mut PlayStation, key: Key) -> Dispatch {
-        match self.blocks.get(key).map(|e| &e.kind) {
+        let known = self.blocks.get(key);
+        match known.map(|e| &e.kind) {
             Some(Kind::Compiled(b)) => return Dispatch::Run(b.entry),
             Some(Kind::Interpret) => return Dispatch::Interpret,
-            _ if self.seen.as_mut().is_some_and(|s| s.is_new(key.pc())) => return Dispatch::New,
             _ => {}
+        }
+        // Without linking, nothing says which blocks lead to others.
+        let led_to = !self.linking || known.is_some_and(|e| !e.exits.is_empty());
+        let mut within = false;
+        if let Some(seen) = &mut self.seen {
+            within = !led_to && seen.is_within(key.pc());
+            if seen.is_new(key.pc(), within) {
+                return Dispatch::New;
+            }
         }
         if self.code.remaining() < LARGEST {
             self.flush();
@@ -359,7 +368,7 @@ impl X64Jit {
         };
         self.stats.blocks_compiled += 1;
         if let Some(seen) = &mut self.seen {
-            seen.compiled();
+            seen.compiled(key.pc(), block.insns.len(), within);
         }
         let entry = b.entry;
         self.blocks.entries[n].kind = Kind::Compiled(b);
@@ -449,6 +458,9 @@ impl X64Jit {
             Kind::Unknown => return,
             Kind::Interpret => {}
             Kind::Compiled(_) => {
+                if let Some(seen) = &mut self.seen {
+                    seen.dropped(entry.key.pc(), entry.bytes.1 as usize / 4);
+                }
                 for &rel32 in &entry.exits {
                     // The jump's own next instruction: the exit to the dispatcher.
                     self.code.patch(rel32, &0i32.to_le_bytes());
@@ -599,8 +611,8 @@ impl X64Jit {
         Ok(())
     }
 
-    /// Runs the interpreter from the next instruction, before which nothing comes, up to a jump or the
-    /// next event.
+    /// Runs the interpreter from the next instruction, before which nothing comes, up to a jump, a
+    /// block or the next event.
     fn up_to_jump<E>(
         &mut self,
         console: &mut PlayStation,
@@ -612,7 +624,8 @@ impl X64Jit {
             self.stats.interpreted += 1;
             after(console, None)?;
             let on = console.cpu.pc == next && delay == NO_DELAY && console.cpu.hold == 0;
-            if !on || console.bus.clock >= console.bus.sched.deadline() {
+            let starts = self.seen.as_ref().is_some_and(|s| s.starts(console.cpu.pc));
+            if !on || starts || console.bus.clock >= console.bus.sched.deadline() {
                 break;
             }
             console.prepare();
@@ -781,6 +794,16 @@ mod tests {
 
     use super::*;
 
+    /// A console about to run `code`, which starts at 0x8001_0000.
+    fn console(code: &[u32]) -> PlayStation {
+        let mut console = PlayStation::new(Setup::default()).unwrap();
+        for (i, &w) in code.iter().enumerate() {
+            console.bus.set_ram_word(0x1_0000 + 4 * i as u32, w);
+        }
+        console.cpu.jump(0x8001_0000);
+        console
+    }
+
     #[test]
     fn a_jump_finds_that_the_interpreter_is_to_go_on() {
         let mut a = Asm::new(0x8001_0000);
@@ -788,11 +811,7 @@ mod tests {
         a.label("function").mtc0(T1, 3).jr(RA).nop();
         let code = a.finish().0;
         for linking in [true, false] {
-            let mut console = PlayStation::new(Setup::default()).unwrap();
-            for (i, &w) in code.iter().enumerate() {
-                console.bus.set_ram_word(0x1_0000 + 4 * i as u32, w);
-            }
-            console.cpu.jump(0x8001_0000);
+            let mut console = console(&code);
             let mut jit = X64Jit::new(JitConfig { linking, ..JitConfig::default() }).unwrap();
             let mut runs = [0; ExitReason::COUNT];
             let Ok(()) = jit.drive(&mut console, |_, run| {
@@ -806,5 +825,20 @@ mod tests {
             let (often, seldom) = if linking { (interpret, jumped) } else { (jumped, interpret) };
             assert!(often > 10_000 && seldom < 10, "linking: {linking}, {runs:?}");
         }
+    }
+
+    #[test]
+    fn a_loop_within_a_block_is_compiled_as_soon_as_one_leads_to_it() {
+        let mut a = Asm::new(0x8001_0000);
+        // It goes round once in the first ten rounds, and twice in the last ten.
+        a.li(S0, 20).label("round").sltiu(T0, S0, 11).addiu(T0, T0, 1);
+        let head = a.here();
+        a.label("again").addiu(T0, T0, -1).bne(T0, ZERO, "again").nop();
+        a.addiu(S0, S0, -1).bne(S0, ZERO, "round").nop().label("end").b("end").nop();
+        let mut console = console(&a.finish().0);
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        jit.run_frame(&mut console);
+        // The block of the round was compiled before anything went on there, which it did ten times.
+        assert_eq!(jit.lookup(Key::new(head, 0)).0, Dispatched::Compiled);
     }
 }

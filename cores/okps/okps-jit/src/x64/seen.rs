@@ -1,5 +1,14 @@
 //! Which code is new, for the interpreter to run: it is compiled once it has run [`RUNS`] times, or
 //! [`MANY_RUNS`] in a frame that has had [`BLOCKS`] compiled.
+//!
+//! An event may stop a block before any of its instructions, and the program goes on from there. A
+//! block compiled from each such place has the rest of the first one once more, and goes on past its
+//! end, within the next. In a game with long stretches of code without jumps, these were four of five
+//! blocks: they had each instruction compiled eight times, and filled the code cache every 270 frames,
+//! after which all of a frame's code was new. So the interpreter runs the code from within a block on,
+//! up to where the next one starts, unless it does so [`WITHIN_RUNS`] times in [`PERIOD`] frames: after
+//! a store to a device's register that brings an event nearer, a program goes on at the same place each
+//! time.
 
 use okps_core::arena::RAM_SIZE;
 
@@ -21,50 +30,118 @@ const MANY_RUNS: u8 = 64;
 /// of its first frame.
 const LOOP_RUNS: u8 = 16;
 
+/// The runs of code within a block, in [`PERIOD`] frames, before it is compiled: some less than one a
+/// frame. The fewer they are, the more such blocks there are, and the sooner the code cache is full: 24
+/// left no room in the game above, and took 2% fewer instructions of the host than these.
+const WITHIN_RUNS: u8 = 48;
+/// After so many frames they are counted anew.
+const PERIOD: u32 = 64;
+
+/// What [`Seen::blocks`] has of a word: a block starts there,
+const START: u8 = 1;
+/// or has it further on.
+const WITHIN: u8 = 2;
+
+/// The words of RAM.
+const WORDS: usize = RAM_SIZE / 4;
+
+/// The number of the word at `pc`.
+fn word(pc: u32) -> usize {
+    pc as usize / 4 % WORDS
+}
+
 #[derive(Debug)]
 pub struct Seen {
     /// How often the interpreter has run code from each word of RAM on, up to [`MANY_RUNS`]. They lie as
     /// the code does: spread, those of a small program took a page of the host each.
     counts: Box<[u8]>,
+    /// Where compiled blocks lie: [`START`] and [`WITHIN`] of each word.
+    blocks: Box<[u8]>,
+    /// The words within blocks that have been counted in this period,
+    within: Vec<u32>,
+    /// and its frames so far.
+    frames: u32,
     /// The blocks compiled in this frame.
-    blocks: u32,
+    compiled: u32,
 }
 
 impl Default for Seen {
     fn default() -> Self {
-        Self { counts: vec![0; RAM_SIZE / 4].into_boxed_slice(), blocks: 0 }
+        let words = || vec![0; WORDS].into_boxed_slice();
+        Self { counts: words(), blocks: words(), within: Vec::new(), frames: 0, compiled: 0 }
     }
 }
 
 impl Seen {
+    /// Whether a compiled block has the instruction at `pc`, but does not start there.
+    pub fn is_within(&self, pc: u32) -> bool {
+        self.blocks[word(pc)] & WITHIN != 0
+    }
+
     /// Whether the interpreter is to run the code from `pc` on now, which is in RAM, and that counts.
-    pub fn is_new(&mut self, pc: u32) -> bool {
-        let count = &mut self.counts[pc as usize / 4 % (RAM_SIZE / 4)];
-        let new = *count < if self.blocks < BLOCKS { RUNS } else { MANY_RUNS };
+    /// `within`: it goes on there within a block, to which nothing else leads.
+    pub fn is_new(&mut self, pc: u32, within: bool) -> bool {
+        let n = word(pc);
+        let count = &mut self.counts[n];
+        let runs = match within {
+            true => WITHIN_RUNS,
+            false if self.compiled < BLOCKS => RUNS,
+            false => MANY_RUNS,
+        };
+        let new = *count < runs;
+        if within && *count == 0 {
+            self.within.push(n as u32);
+        }
         *count += u8::from(new);
         new
     }
 
+    /// Whether a block starts at `pc`, which the interpreter leaves the code from there on to.
+    #[inline]
+    pub fn starts(&self, pc: u32) -> bool {
+        self.blocks[word(pc)] & START != 0
+    }
+
     /// The run of the code from `pc` on that [`Seen::is_new`] counted led back there.
     pub fn looped(&mut self, pc: u32) {
-        let count = &mut self.counts[pc as usize / 4 % (RAM_SIZE / 4)];
+        let count = &mut self.counts[word(pc)];
         if *count >= RUNS {
             *count = (*count + LOOP_RUNS - 1).min(MANY_RUNS);
         }
     }
 
-    /// A block was compiled.
-    pub fn compiled(&mut self) {
-        self.blocks += 1;
+    /// A block of `len` instructions from `pc` on was compiled. `within`: as for [`Seen::is_new`], which
+    /// leaves the code to the block that has it.
+    pub fn compiled(&mut self, pc: u32, len: usize, within: bool) {
+        self.compiled += 1;
+        if !within {
+            let n = word(pc);
+            self.blocks[n] |= START;
+            self.blocks[n + 1..n + len].iter_mut().for_each(|b| *b |= WITHIN);
+        }
+    }
+
+    /// The block of `len` instructions from `pc` on was dropped, as the program changed its code.
+    pub fn dropped(&mut self, pc: u32, len: usize) {
+        self.blocks[word(pc)..][..len].fill(0);
     }
 
     /// A frame begins.
     pub fn frame(&mut self) {
-        self.blocks = 0;
+        self.compiled = 0;
+        self.frames += 1;
+        if self.frames == PERIOD {
+            self.frames = 0;
+            for n in self.within.drain(..) {
+                self.counts[n as usize] = 0;
+            }
+        }
     }
 
     pub fn clear(&mut self) {
         self.counts.fill(0);
+        self.blocks.fill(0);
+        self.within.clear();
     }
 }
 
@@ -75,13 +152,13 @@ mod tests {
     #[test]
     fn code_waits_for_a_later_frame_once_many_blocks_are_compiled() {
         let mut seen = Seen::default();
-        let runs = |seen: &mut Seen, pc: u32| (0..1000).take_while(|_| seen.is_new(pc)).count();
+        let runs = |seen: &mut Seen, pc: u32| (0..1000).take_while(|_| seen.is_new(pc, false)).count();
         assert_eq!(runs(&mut seen, 0x1000), RUNS.into());
-        (0..BLOCKS).for_each(|_| seen.compiled());
+        (0..BLOCKS).for_each(|_| seen.compiled(0, 1, false));
         assert_eq!(runs(&mut seen, 0x2000), MANY_RUNS.into());
-        assert!((0..RUNS + 1).all(|_| seen.is_new(0x3000)));
+        assert!((0..RUNS + 1).all(|_| seen.is_new(0x3000, false)));
         seen.frame();
-        assert!(!seen.is_new(0x3000));
+        assert!(!seen.is_new(0x3000, false));
         assert_eq!(runs(&mut seen, 0x4000), RUNS.into());
     }
 
@@ -90,17 +167,43 @@ mod tests {
         let mut seen = Seen::default();
         let mut runs = |pc: u32, compiled: bool| {
             seen.frame();
-            (0..BLOCKS * u32::from(compiled)).for_each(|_| seen.compiled());
+            (0..BLOCKS * u32::from(compiled)).for_each(|_| seen.compiled(0, 1, false));
             let mut runs = 0;
-            while seen.is_new(pc) {
+            while seen.is_new(pc, false) {
                 seen.looped(pc);
                 runs += 1;
             }
-            assert!(seen.is_new(pc + 4));
+            assert!(seen.is_new(pc + 4, false));
             runs
         };
         assert_eq!(runs(0x1000, false), RUNS);
         // The last of the first four counts for 16, and three more fill up the 64.
         assert_eq!(runs(0x2000, true), 7);
+    }
+
+    #[test]
+    fn code_within_a_block_waits_until_it_runs_often() {
+        let mut seen = Seen::default();
+        seen.compiled(0x1000, 10, false);
+        let flags = |seen: &Seen, pc| (seen.starts(pc), seen.is_within(pc));
+        assert_eq!(
+            [0xFFC, 0x1000, 0x1024, 0x1028].map(|pc| flags(&seen, pc)),
+            [(false, false), (true, false), (false, true), (false, false)]
+        );
+        // One in every other frame is not enough, however long that goes on,
+        for frame in 0..10 * PERIOD {
+            seen.frame();
+            assert!(frame % 2 != 0 || seen.is_new(0x1010, true));
+        }
+        // but one in each is, and so are many in one frame.
+        let runs = |seen: &mut Seen, pc| (0..PERIOD).take_while(|_| (seen.frame(), seen.is_new(pc, true)).1).count();
+        assert_eq!(runs(&mut seen, 0x1010), WITHIN_RUNS.into());
+        assert_eq!((0..1000).take_while(|_| seen.is_new(0x1014, true)).count(), WITHIN_RUNS.into());
+        // A block within it is none that others leave code to.
+        seen.compiled(0x1010, 8, true);
+        assert_eq!([0x1010, 0x1028].map(|pc| flags(&seen, pc)), [(false, true), (false, false)]);
+        // Nothing is left of one that was dropped.
+        seen.dropped(0x1000, 10);
+        assert_eq!([0x1000, 0x1024].map(|pc| flags(&seen, pc)), [(false, false); 2]);
     }
 }

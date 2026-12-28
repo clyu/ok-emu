@@ -651,6 +651,22 @@ fn waiting_program(build: impl Fn(&mut Asm)) -> PlayStation {
     console
 }
 
+/// Events stop code without jumps at another instruction each time. It is compiled once, and not from each
+/// of these on.
+#[test]
+fn code_that_events_stop_anywhere_is_compiled_once() {
+    if !Jit::supported() {
+        return;
+    }
+    const LONG: u64 = 960;
+    let console = || waiting_program(|a| (0..LONG).for_each(|n| _ = a.addiu(T1, T1, n as i32)));
+    let ran = compare(console, LAZY, 80).unwrap_or_else(|e| panic!("{e}"));
+    // The program's blocks of 48 instructions, and as many for the rest: its loop and the handler.
+    assert!(ran.blocks_compiled <= 2 * LONG / 48, "{ran:?}");
+    // The interpreter goes on up to the next of them, 24 instructions on, some 270 times a frame.
+    assert!(ran.interpreted < 80 * 270 * 48, "{ran:?}");
+}
+
 /// Waits for the next frame, counting down from `most` in a register.
 fn wait_for_a_frame(a: &mut Asm, most: u32) {
     a.lw(A0, COUNTER as i32, ZERO).li(A1, most).addiu(A0, A0, 1).b("look").li(V1, u32::MAX);
