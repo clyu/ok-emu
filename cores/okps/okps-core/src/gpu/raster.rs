@@ -94,10 +94,46 @@ pub fn blend(back: u16, front: u16, mode: u8) -> u16 {
     out as u16 & 0x7FFF
 }
 
-/// The least integer not below `a / b`, for `b` above 0.
-#[inline(always)]
-fn ceil_div(a: i64, b: i64) -> i64 {
-    -(-a).div_euclid(b)
+/// Where an edge of a triangle is, line by line: at the least `x` not left of it. That takes a division
+/// for the edge, and one more if it starts above the drawing area, but none for each line.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    x: i32,
+    /// How far `x` is right of the edge, in parts of a dot of which there are `height`,
+    past: i32,
+    height: i32,
+    /// and how far the edge goes to the right from a line to the next: whole dots, and such parts.
+    step: i32,
+    part: i32,
+}
+
+impl Edge {
+    /// The edge from `p` to `q`, which is further down, at line `y`. They are less than 1024 dots and 512
+    /// lines apart.
+    #[inline(always)]
+    fn new(p: &Vertex, q: &Vertex, y: i32) -> Self {
+        let (width, height) = (q.x - p.x, q.y - p.y);
+        let (step, part) = (width.div_euclid(height), width.rem_euclid(height));
+        let (mut x, mut past) = (p.x, 0);
+        if y != p.y {
+            let left = (p.y - y) * width;
+            (x, past) = (x - left.div_euclid(height), left.rem_euclid(height));
+        }
+        Self { x, past, height, step, part }
+    }
+
+    /// The place on this line; the edge is at the next one then.
+    #[inline(always)]
+    fn next(&mut self) -> i32 {
+        let x = self.x;
+        self.x += self.step;
+        self.past -= self.part;
+        if self.past < 0 {
+            self.x += 1;
+            self.past += self.height;
+        }
+        x
+    }
 }
 
 /// Values that change evenly over a primitive: red, green, blue, and the texture's coordinates.
@@ -186,22 +222,26 @@ impl Gpu {
         let [a, b, c] = s;
         // The side on which the middle vertex lies of the edge from top to bottom.
         let long_left = i64::from(b.x - a.x) * i64::from(c.y - a.y) > i64::from(c.x - a.x) * i64::from(b.y - a.y);
-        let edge = |p: &Vertex, q: &Vertex, y: i32| {
-            i64::from(p.x) + ceil_div(i64::from(y - p.y) * i64::from(q.x - p.x), i64::from(q.y - p.y))
-        };
         let skipped = self.skipped_field();
         let mut spans = std::mem::take(&mut self.spans);
         spans.clear();
-        for y in self.lines_within(a.y, c.y) {
-            if y & 1 == skipped {
-                continue;
-            }
-            let long = edge(&a, &c, y) as i32;
-            let short = if y < b.y { edge(&a, &b, y) } else { edge(&b, &c, y) } as i32;
-            let (from, to) = if long_left { (long, short) } else { (short, long) };
-            let (from, to) = (from.max(self.area.0), to.min(self.area.2 + 1));
-            if from < to {
-                spans.push(Span { y, from, to });
+        let lines = self.lines_within(a.y, c.y);
+        if !lines.is_empty() {
+            let mut long = Edge::new(&a, &c, lines.start);
+            for (p, q) in [(&a, &b), (&b, &c)] {
+                let lines = lines.start.max(p.y)..lines.end.min(q.y);
+                if lines.is_empty() {
+                    continue;
+                }
+                let mut short = Edge::new(p, q, lines.start);
+                for y in lines {
+                    let (long, short) = (long.next(), short.next());
+                    let (from, to) = if long_left { (long, short) } else { (short, long) };
+                    let (from, to) = (from.max(self.area.0), to.min(self.area.2 + 1));
+                    if from < to && y & 1 != skipped {
+                        spans.push(Span { y, from, to });
+                    }
+                }
             }
         }
         self.draw_spans(spans, &gradients, style)
@@ -780,6 +820,58 @@ mod tests {
             left_out += u32::from(!dots.is_empty() && skipped != 2);
         }
         assert!(plain > 200 && left_out > 200, "{plain}, {left_out}");
+    }
+
+    /// The spans of a triangle, with a division for each place of an edge on a line.
+    fn divided(gpu: &Gpu, v: &[Vertex; 3]) -> Vec<Span> {
+        let edges = [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])].map(|(p, q)| if p.y < q.y { (p, q) } else { (q, p) });
+        let skipped = gpu.skipped_field();
+        let lines = (gpu.area.1..=gpu.area.3).filter(|y| y & 1 != skipped);
+        let spans = lines.filter_map(|y| {
+            let crossed = edges.iter().filter(|(p, q)| (p.y..q.y).contains(&y));
+            let places = crossed.map(|(p, q)| {
+                let (n, d) = (i64::from(y - p.y) * i64::from(q.x - p.x), i64::from(q.y - p.y));
+                p.x + (n + d - 1).div_euclid(d) as i32
+            });
+            let places: Vec<i32> = places.collect();
+            let (from, to) = (*places.iter().min()?, *places.iter().max()?);
+            Some(Span { y, from: from.max(gpu.area.0), to: to.min(gpu.area.2 + 1) })
+        });
+        spans.filter(|s| s.from < s.to).collect()
+    }
+
+    #[test]
+    fn triangles_have_the_spans_that_divisions_give() {
+        let mut rng = Rng(7);
+        let mut gpu = Gpu::new(false);
+        let (mut cut, mut left_out, mut too_large) = (0, 0, 0);
+        for n in 0..20_000 {
+            let mut to = |most: i32| (rng.next() % most as u32) as i32;
+            // Of half of the pictures with two fields' lines, one's are left out.
+            (gpu.mode, gpu.draw_to_display, gpu.shows_odd_lines) = (0x24 * to(2) as u32, to(2) == 0, to(2) == 0);
+            gpu.area = (to(200), to(200), 1023 - to(200), 511 - to(200));
+            let (width, height) = [(8, 8), (80, 80), (1100, 20), (20, 520), (1030, 514)][to(5) as usize];
+            let (x, y) = (to(1200) - 100, to(700) - 100);
+            let mut v = [(); 3].map(|()| Vertex { x: x + to(width), y: y + to(height), ..Vertex::default() });
+            if to(4) == 0 {
+                v[to(3) as usize].y = v[0].y;
+            }
+            let spread = |of: fn(&Vertex) -> i32| v.iter().map(of).max().unwrap() - v.iter().map(of).min().unwrap();
+            let expected = if spread(|p| p.x) >= 1024 || spread(|p| p.y) >= 512 {
+                too_large += 1;
+                Vec::new()
+            } else {
+                divided(&gpu, &v)
+            };
+            let style = Style { textured: false, modulated: false, shaded: false, blended: false, dithered: false };
+            gpu.spans.clear();
+            let dots = expected.iter().map(|s| (s.to - s.from) as u32).sum();
+            assert_eq!(gpu.draw_triangle(&v, style), (dots, expected.len() as u32), "round {n}: {v:?}");
+            assert_eq!(gpu.spans, expected, "round {n}: {v:?}");
+            cut += u32::from(expected.first().is_some_and(|s| v.iter().all(|p| p.y != s.y)));
+            left_out += u32::from(!expected.is_empty() && gpu.skipped_field() != 2);
+        }
+        assert!(cut > 1000 && left_out > 1000 && too_large > 10, "{cut}, {left_out}, {too_large}");
     }
 
     #[test]
