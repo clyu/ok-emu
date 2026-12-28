@@ -3,6 +3,7 @@
 //! reach the scratchpad, registers and nothing too, at addresses that are no multiples of the size
 //! as well, read registers that a load has not reached yet, and change their own code.
 
+use okps_core::asm::{Asm, reg::*};
 use okps_core::cpu::sr;
 use okps_core::system::{PlayStation, Setup};
 use okps_jit::{Jit, JitConfig, lockstep};
@@ -276,6 +277,48 @@ fn explain(seed: u64) -> String {
         }
     }
     lockstep::NOT_FOUND.to_owned()
+}
+
+/// A program that calls a function 40 times, has it add something else and calls it again, 20 times over.
+/// `linked`: by JAL, from which compiled code goes on in the function itself; else by JALR, for which it
+/// looks the function up.
+fn changing(linked: bool) -> PlayStation {
+    let mut a = Asm::new(0x8001_0000);
+    a.li(S0, 0).li(S1, 20).la(T0, "function").label("round").li(S2, 40).label("call");
+    if linked { a.jal("function") } else { a.jalr(RA, T0) }.nop();
+    a.addiu(S2, S2, -1).bne(S2, ZERO, "call").nop();
+    // The function adds the number of the round from now on.
+    a.li(T1, 0x2610_0000).or(T1, T1, S1).sw(T1, 0, T0);
+    // The cache has the function as it was until something else takes its place there.
+    a.jal("elsewhere").nop();
+    a.addiu(S1, S1, -1).bne(S1, ZERO, "round").nop().label("end").b("end").nop();
+    a.pad_to(0x8001_1100).label("function").addiu(S0, S0, 1).jr(RA).nop();
+    a.pad_to(0x8001_2100).label("elsewhere").jr(RA).nop();
+    let mut console = PlayStation::new(Setup::default()).unwrap();
+    for (i, w) in a.finish().0.into_iter().enumerate() {
+        console.bus.set_ram_word(CODE + 4 * i as u32, w);
+    }
+    console.cpu.jump(0x8000_0000 + CODE);
+    console
+}
+
+#[test]
+fn code_that_changed_runs_as_it_is_now() {
+    if !Jit::supported() {
+        return;
+    }
+    for config in [LAZY, LINKED, UNLINKED] {
+        for linked in [true, false] {
+            let (mut interpreted, mut compiled) = (changing(linked), changing(linked));
+            let mut jit = Jit::new(config).unwrap();
+            interpreted.run_frame();
+            jit.run_frame(&mut compiled);
+            let sum = 40 * (1 + (2..=20).sum::<u32>());
+            assert_eq!([&interpreted, &compiled].map(|c| c.cpu.r[S0 as usize]), [sum; 2], "{config:?}, JAL: {linked}");
+            assert!(interpreted.save_state() == compiled.save_state(), "{config:?}, JAL: {linked}");
+            assert!(jit.stats().self_modified >= 19, "{:?}", jit.stats());
+        }
+    }
 }
 
 #[test]
