@@ -1,6 +1,8 @@
 //! Which code is new, for the interpreter to run: it is compiled once it has run [`RUNS`] times, or
 //! [`MANY_RUNS`] in a frame that has had [`BLOCKS`] compiled.
 
+use okps_core::arena::RAM_SIZE;
+
 /// The times that the interpreter runs code before it is compiled, which takes longer than a few
 /// runs. Much of the code that a game runs to start a scene runs once.
 const RUNS: u8 = 4;
@@ -13,14 +15,10 @@ const BLOCKS: u32 = 16;
 /// Runs in the interpreter that take longer than compiling the code does.
 const MANY_RUNS: u8 = 64;
 
-/// Log2 of the counts in [`Seen`], and of those in a cache line of the host.
-const BITS: u32 = 18;
-const LINE_BITS: u32 = 6;
-
 #[derive(Debug)]
 pub struct Seen {
-    /// How often the interpreter has run code from each address on, up to [`MANY_RUNS`]: some share a
-    /// count, whose code is then compiled sooner.
+    /// How often the interpreter has run code from each word of RAM on, up to [`MANY_RUNS`]. They lie as
+    /// the code does: spread, those of a small program took a page of the host each.
     counts: Box<[u8]>,
     /// The blocks compiled in this frame.
     blocks: u32,
@@ -28,16 +26,14 @@ pub struct Seen {
 
 impl Default for Seen {
     fn default() -> Self {
-        Self { counts: vec![0; 1 << BITS].into_boxed_slice(), blocks: 0 }
+        Self { counts: vec![0; RAM_SIZE / 4].into_boxed_slice(), blocks: 0 }
     }
 }
 
 impl Seen {
-    /// Whether the interpreter is to run the code from `pc` on now, which counts.
+    /// Whether the interpreter is to run the code from `pc` on now, which is in RAM, and that counts.
     pub fn is_new(&mut self, pc: u32) -> bool {
-        let key = pc >> 2;
-        let line = (key >> LINE_BITS).wrapping_mul(0x9E37_79B1) >> (32 - (BITS - LINE_BITS));
-        let count = &mut self.counts[(line << LINE_BITS | key & ((1 << LINE_BITS) - 1)) as usize];
+        let count = &mut self.counts[pc as usize / 4 % (RAM_SIZE / 4)];
         let new = *count < if self.blocks < BLOCKS { RUNS } else { MANY_RUNS };
         *count += u8::from(new);
         new
