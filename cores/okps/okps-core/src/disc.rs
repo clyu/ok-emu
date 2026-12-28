@@ -7,10 +7,14 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use thiserror::Error;
 
 use crate::chd::{self, Chd};
+use crate::reader::{Reader, Source};
+
+pub use crate::reader::When;
 
 /// Bytes of a sector as it lies on the disc.
 pub const RAW_SECTOR: usize = 2352;
@@ -18,12 +22,6 @@ pub const RAW_SECTOR: usize = 2352;
 pub const SECTORS_PER_SECOND: u32 = 75;
 /// Sectors before the first of the image: two seconds.
 pub const LEAD_IN: u32 = 150;
-/// How far ahead of the sector that it reads a drive tells which are next, at least ([`Disc::expect`]):
-/// what it reads in 0.4 s at double speed.
-pub const AHEAD: u32 = 64;
-/// The most sectors of a file that are made ready before it is read ([`Disc::prepare_file`]): those of a
-/// program that fills the console's 2 MB of RAM, with its header.
-pub const FILE_SECTORS: u32 = 1025;
 /// What a sector of data starts with.
 pub(crate) const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 
@@ -41,59 +39,21 @@ pub enum DiscError {
     Size(PathBuf),
 }
 
-/// Where the bytes of a disc are.
+/// The bytes of a disc in memory.
 #[derive(Debug)]
-enum Source {
-    File(File),
-    Memory(Vec<u8>),
-    Chd(Chd),
-}
+struct Memory(Vec<u8>);
 
-impl Source {
-    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        match self {
-            Self::File(f) => f.read_exact_at(out, offset),
-            Self::Memory(m) => {
-                let from = usize::try_from(offset).ok().filter(|&at| at + out.len() <= m.len());
-                let from = from.ok_or(io::ErrorKind::UnexpectedEof)?;
-                out.copy_from_slice(&m[from..][..out.len()]);
-                Ok(())
-            }
-            Self::Chd(chd) => chd.read(offset, out),
-        }
+impl Source for Memory {
+    fn block_size(&self) -> usize {
+        1 << 16
     }
 
-    fn len(&self) -> io::Result<u64> {
-        match self {
-            Self::File(f) => Ok(f.metadata()?.len()),
-            Self::Memory(m) => Ok(m.len() as u64),
-            Self::Chd(chd) => Ok(chd.len()),
-        }
-    }
-}
-
-/// The most bytes that Linux reads ahead for a call: it leaves out the rest without a word. A device may
-/// allow for more, but these are its default.
-const READ_AHEAD: u64 = 128 << 10;
-
-/// `bytes` in parts of [`READ_AHEAD`] at most.
-fn calls(bytes: Range<u64>) -> impl Iterator<Item = Range<u64>> {
-    let end = bytes.end;
-    bytes.step_by(READ_AHEAD as usize).map(move |at| at..end.min(at + READ_AHEAD))
-}
-
-/// Has the host read these bytes of a file into its memory, without waiting for them.
-fn read_ahead(file: &File, bytes: Range<u64>) {
-    for part in calls(bytes) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let (at, len) = (part.start as i64, (part.end - part.start) as i64);
-            // SAFETY: the call takes numbers only, of a file that is open. If it fails, a read waits longer.
-            unsafe { libc::posix_fadvise(file.as_raw_fd(), at, len, libc::POSIX_FADV_WILLNEED) };
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (file, part);
+    fn load(&self, n: u64) -> io::Result<Vec<u8>> {
+        let mut block = vec![0; self.block_size()];
+        let from = self.0.len().min(n as usize * block.len());
+        let len = block.len().min(self.0.len() - from);
+        block[..len].copy_from_slice(&self.0[from..from + len]);
+        Ok(block)
     }
 }
 
@@ -136,6 +96,8 @@ struct Extent {
     offset: u64,
     /// Bytes from the start of a sector to that of the next.
     stride: u32,
+    /// Whether the samples of audio are big-endian.
+    swapped: bool,
     kind: Kind,
 }
 
@@ -164,18 +126,11 @@ pub struct Disc {
     /// The first sector after the last track.
     pub end: u32,
     extents: Vec<Extent>,
-    sources: Vec<Source>,
+    reader: Reader,
     /// Sectors whose subchannel is damaged on purpose, in their order.
     pub damaged: Vec<u32>,
-    /// What [`Disc::expect`] was told.
-    #[cfg(test)]
-    pub(crate) expected: std::sync::Mutex<Vec<Range<u32>>>,
-    /// What [`Disc::prepare`] was told last.
-    #[cfg(test)]
-    pub(crate) prepared: std::sync::Mutex<Option<u32>>,
-    /// What [`Disc::prepare_file`] was told.
-    #[cfg(test)]
-    pub(crate) files: std::sync::Mutex<Vec<(u32, u32)>>,
+    /// What [`Disc::expect`] was told, by [`When`].
+    expected: Mutex<[Range<u32>; 2]>,
 }
 
 /// A byte as two decimal digits.
@@ -236,8 +191,9 @@ impl Disc {
             let chd = Chd::open(File::open(path).map_err(source)?);
             Self::from_chd(chd.map_err(|why| DiscError::Chd { path: path.into(), why })?)
         } else {
-            let file = Source::File(File::open(path).map_err(source)?);
-            Self::one_track(file).map_err(source)?.ok_or_else(|| DiscError::Size(path.into()))?
+            let file = File::open(path).map_err(source)?;
+            let len = file.metadata().map_err(source)?.len();
+            Self::one_track(Box::new(file), len).map_err(source)?.ok_or_else(|| DiscError::Size(path.into()))?
         };
         if let Ok(sbi) = std::fs::read(path.with_extension("sbi")) {
             disc.read_damage(&sbi);
@@ -247,21 +203,20 @@ impl Disc {
 
     /// A disc of one track of data, from the bytes of its sectors.
     pub fn from_bytes(image: Vec<u8>) -> Option<Self> {
-        Self::one_track(Source::Memory(image)).ok().flatten()
+        let len = image.len() as u64;
+        Self::one_track(Box::new(Memory(image)), len).ok().flatten()
     }
 
-    fn one_track(source: Source) -> io::Result<Option<Self>> {
-        let len = source.len()?;
-        let mut start = [0; 16];
+    fn one_track(source: Box<dyn Source>, len: u64) -> io::Result<Option<Self>> {
         if len < 2048 {
             return Ok(None);
         }
-        source.read(0, &mut start)?;
+        let start = source.load(0)?;
         let kind = if start[..12] == SYNC {
             Kind::Data { mode: start[15] & 3, bytes: RAW_SECTOR as u32 }
-        } else if len % 2048 == 0 {
+        } else if len.is_multiple_of(2048) {
             Kind::Data { mode: 2, bytes: 2048 }
-        } else if len % 2336 == 0 {
+        } else if len.is_multiple_of(2336) {
             Kind::Data { mode: 2, bytes: 2336 }
         } else {
             return Ok(None);
@@ -270,8 +225,16 @@ impl Disc {
         Ok(Some(Self {
             tracks: vec![Track { number: 1, kind, pause: 0, start: LEAD_IN }],
             end: LEAD_IN + count,
-            extents: vec![Extent { first: LEAD_IN, count, source: 0, offset: 0, stride: kind.bytes(), kind }],
-            sources: vec![source],
+            extents: vec![Extent {
+                first: LEAD_IN,
+                count,
+                source: 0,
+                offset: 0,
+                stride: kind.bytes(),
+                swapped: false,
+                kind,
+            }],
+            reader: Reader::new(vec![source]),
             ..Self::default()
         }))
     }
@@ -283,17 +246,18 @@ impl Disc {
             let start = pause + t.pregap;
             let first = if t.has_pregap { pause } else { start };
             disc.tracks.push(Track { number: t.number, kind, pause, start });
-            let stride = chd::UNIT as u32;
-            disc.extents.push(Extent { first, count: t.sectors, source: 0, offset: t.offset, stride, kind });
+            let (stride, swapped) = (chd::UNIT as u32, true);
+            disc.extents.push(Extent { first, count: t.sectors, source: 0, offset: t.offset, stride, swapped, kind });
             disc.end = first + t.sectors + t.postgap;
         }
         disc.tracks[0].pause = 0;
-        disc.sources.push(Source::Chd(chd));
+        disc.reader = Reader::new(vec![Box::new(chd)]);
         disc
     }
 
     fn from_cue(sheet: &str, path: &Path) -> Result<Self, DiscError> {
         let mut disc = Self { end: LEAD_IN, ..Self::default() };
+        let mut sources: Vec<Box<dyn Source>> = Vec::new();
         // The bytes of the file that hold sectors, and its first sector on the disc.
         let mut file = (0, 0);
         let mut first = LEAD_IN;
@@ -309,14 +273,14 @@ impl Disc {
                     first = disc.end;
                     let name = path.with_file_name(word(1).replace('\\', "/"));
                     let error = |source| DiscError::Read { path: name.clone(), source };
-                    let source = Source::File(File::open(&name).map_err(error)?);
-                    let len = source.len().map_err(error)?;
+                    let source = File::open(&name).map_err(error)?;
+                    let len = source.metadata().map_err(error)?.len();
                     file = match word(2).to_ascii_uppercase().as_str() {
                         "BINARY" => (0, len),
                         "WAVE" => wave_data(&source, len).ok_or_else(|| bad("the file is no 44100 Hz stereo WAVE"))?,
                         other => return Err(bad(&format!("files of type {other} are not supported"))),
                     };
-                    disc.sources.push(source);
+                    sources.push(Box::new(source));
                     mark = (file.0, 0);
                 }
                 "TRACK" => {
@@ -330,7 +294,7 @@ impl Disc {
                         "MODE2/2352" => Kind::Data { mode: 2, bytes: 2352 },
                         other => return Err(bad(&format!("tracks of type {other} are not supported"))),
                     };
-                    if disc.sources.is_empty() {
+                    if sources.is_empty() {
                         return Err(bad("the track is in no file"));
                     }
                     disc.tracks.push(Track { number, kind, pause: u32::MAX, start: u32::MAX });
@@ -354,23 +318,23 @@ impl Disc {
                         track.start = first + at;
                     }
                     let starts = disc.extents.last().is_none_or(|e| {
-                        e.source + 1 != disc.sources.len() || e.kind != kind || e.first + (at - mark.1) != first + at
+                        e.source + 1 != sources.len() || e.kind != kind || e.first + (at - mark.1) != first + at
                     });
                     if starts {
                         // The sectors before have the size of those of the track before.
-                        let before = disc.extents.last().filter(|e| e.source + 1 == disc.sources.len());
+                        let before = disc.extents.last().filter(|e| e.source + 1 == sources.len());
                         let offset = mark.0 + before.map_or(0, |e| u64::from(at - mark.1) * u64::from(e.kind.bytes()));
                         disc.close_extent(offset, mark);
                         mark = (offset, at);
-                        let source = disc.sources.len() - 1;
-                        let stride = kind.bytes();
-                        disc.extents.push(Extent { first: first + at, count: 0, source, offset, stride, kind });
+                        let (first, source, stride) = (first + at, sources.len() - 1, kind.bytes());
+                        disc.extents.push(Extent { first, count: 0, source, offset, stride, swapped: false, kind });
                     }
                 }
                 _ => {}
             }
         }
         disc.close_extent(file.1, mark);
+        disc.reader = Reader::new(sources);
         disc.tracks.retain(|t| t.start != u32::MAX);
         if disc.tracks.is_empty() {
             return Err(DiscError::Empty);
@@ -443,16 +407,13 @@ impl Disc {
         let kind = extent.map_or(track.kind, |e| e.kind);
         let mut read = |at: usize, len: usize| {
             if let Some(e) = extent {
-                // A sector that cannot be read is one of zeros, as in a pause.
-                if self.sources[e.source].read(e.at(sector), &mut out[at..at + len]).is_err() {
-                    out[at..at + len].fill(0);
-                }
+                self.reader.read(e.source, e.at(sector), &mut out[at..at + len]);
             }
         };
         match kind {
             Kind::Audio => {
                 read(0, RAW_SECTOR);
-                if extent.is_some_and(|e| matches!(self.sources[e.source], Source::Chd(_))) {
+                if extent.is_some_and(|e| e.swapped) {
                     out.chunks_exact_mut(2).for_each(|sample| sample.swap(0, 1));
                 }
                 return Some(false);
@@ -472,58 +433,27 @@ impl Disc {
         Some(true)
     }
 
-    /// These sectors are read soon: the host reads their part of the image meanwhile. A read waits for a
-    /// disk otherwise, and one that sleeps, as an SSD does a few tenths of a second after it was last used,
-    /// took 8 ms to wake up, half of a frame's time.
-    pub fn expect(&self, sectors: Range<u32>) {
-        #[cfg(test)]
-        self.expected.lock().unwrap().push(sectors.clone());
-        for (file, bytes) in self.parts(sectors) {
-            read_ahead(file, bytes);
-        }
-    }
-
-    /// The sector `sector` is read next, and those after it: what takes long to make of the image is made
-    /// meanwhile.
-    pub fn prepare(&self, sector: u32) {
-        #[cfg(test)]
-        self.prepared.lock().unwrap().replace(sector);
-        if let Some(e) = self.extent(sector)
-            && let Source::Chd(chd) = &self.sources[e.source]
-        {
-            chd.prepare(e.at(sector));
-        }
-    }
-
-    /// The file at `place` is read a while later, at once: all that takes long is done meanwhile, as far as
-    /// [`FILE_SECTORS`].
-    pub fn prepare_file(&self, (first, size): (u32, u32)) {
-        #[cfg(test)]
-        self.files.lock().unwrap().push((first, size));
-        let sectors = first..first.saturating_add(size.div_ceil(2048).min(FILE_SECTORS));
-        self.expect(sectors.clone());
-        if let Some(e) = self.extent(first)
-            && let Source::Chd(chd) = &self.sources[e.source]
-        {
-            chd.prepare_file(e.at(first)..e.at(sectors.end.min(e.first + e.count)));
-        }
-    }
-
-    /// The parts of files that have what is in the image of `sectors`.
-    pub(crate) fn parts(&self, sectors: Range<u32>) -> Vec<(&File, Range<u64>)> {
-        let mut parts = Vec::new();
-        for e in &self.extents {
+    /// These sectors are read as soon as `when` says, in place of those that were expected then before: a
+    /// thread loads what the image has of them meanwhile. All of it stays in memory until others are
+    /// expected, so who tells it bounds them.
+    pub fn expect(&self, when: When, sectors: Range<u32>) {
+        let parts = self.extents.iter().filter_map(|e| {
             let (from, to) = (sectors.start.max(e.first), sectors.end.min(e.first + e.count));
-            if from >= to {
-                continue;
-            }
-            match &self.sources[e.source] {
-                Source::File(file) => parts.push((file, e.at(from)..e.at(to))),
-                Source::Memory(_) => {}
-                Source::Chd(chd) => parts.extend(chd.parts(e.at(from)..e.at(to)).into_iter().map(|p| (chd.file(), p))),
-            }
-        }
-        parts
+            (from < to).then(|| (e.source, e.at(from)..e.at(to)))
+        });
+        self.reader.expect(when, parts);
+        self.expected.lock().expect("nothing panics")[when as usize] = sectors;
+    }
+
+    /// The sectors that [`Disc::expect`] was told of last, for the tests of who tells it.
+    pub fn expected(&self, when: When) -> Range<u32> {
+        self.expected.lock().expect("nothing panics")[when as usize].clone()
+    }
+
+    /// Waits until what is expected is loaded.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        self.reader.settle();
     }
 
     /// Reads the 2048 bytes of data of `sector`.
@@ -634,9 +564,9 @@ fn extent_of(entry: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The bytes of a WAVE file that hold its samples, from and to.
-fn wave_data(source: &Source, len: u64) -> Option<(u64, u64)> {
+fn wave_data(file: &File, len: u64) -> Option<(u64, u64)> {
     let mut head = [0; 12];
-    source.read(0, &mut head).ok()?;
+    file.read_exact_at(&mut head, 0).ok()?;
     if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
         return None;
     }
@@ -644,13 +574,13 @@ fn wave_data(source: &Source, len: u64) -> Option<(u64, u64)> {
     let mut fits = false;
     loop {
         let mut chunk = [0; 8];
-        source.read(at, &mut chunk).ok()?;
+        file.read_exact_at(&mut chunk, at).ok()?;
         let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().expect("four bytes")));
         at += 8;
         match &chunk[..4] {
             b"fmt " => {
                 let mut format = [0; 16];
-                source.read(at, &mut format).ok()?;
+                file.read_exact_at(&mut format, at).ok()?;
                 fits = format[..8] == [1, 0, 2, 0, 0x44, 0xAC, 0, 0] && format[14] == 16;
             }
             b"data" => return fits.then_some((at, (at + size).min(len))),
@@ -686,9 +616,6 @@ mod tests {
         let places: Vec<_> = disc.tracks.iter().map(|t| (t.number, t.pause, t.start)).collect();
         assert_eq!(places, [(1, 0, 150), (2, 160, 162), (3, 170, 173)]);
         assert_eq!(disc.end, 178);
-        let sizes = |sectors| disc.parts(sectors).iter().map(|p| p.1.end - p.1.start).sum::<u64>();
-        assert_eq!([155..172, 170..173, 172..400].map(sizes), [15, 0, 5].map(|n| n * RAW_SECTOR as u64));
-        assert_eq!(disc.parts(161..163).iter().map(|p| p.1.start).min(), Some(11 * RAW_SECTOR as u64));
         let mut raw = [0; RAW_SECTOR];
         assert_eq!(disc.read(161, &mut raw), Some(false));
         assert_eq!(raw[100], 11);
@@ -706,39 +633,12 @@ mod tests {
 
     #[test]
     fn files_are_found_in_their_directories() {
-        let disc = Disc::from_bytes(crate::testing::iso(&[("SYSTEM.CNF", b"BOOT = x"), ("DIR/A.DAT", &[7; 3000])]))
-            .expect("a disc");
+        let data: Vec<u8> = (0..100_000).map(|i| (i / 1000) as u8).collect();
+        let image = crate::testing::iso(&[("SYSTEM.CNF", b"BOOT = x"), ("DIR/A.DAT", &data)]);
+        let disc = Disc::from_bytes(image).expect("a disc");
         let read = |name: &str| disc.find_file(name).and_then(|place| disc.read_file(place));
         assert_eq!(read("\\system.cnf;1").as_deref(), Some(&b"BOOT = x"[..]));
-        assert_eq!(read("dir\\a.dat").map(|d| (d.len(), d[2999])), Some((3000, 7)));
+        assert!(read("dir\\a.dat") == Some(data));
         assert!(read("A.DAT").is_none() && read("DIR").is_none());
-    }
-
-    #[test]
-    fn a_file_is_made_ready_as_far_as_a_program_can_be_long() {
-        let path = std::env::temp_dir().join(format!("okps-disc-file-{}.chd", std::process::id()));
-        std::fs::write(&path, include_bytes!("../tests/chd/cdlz.chd")).unwrap();
-        // Its first track has 37 sectors, 8 in each hunk.
-        for (first, size, hunks, last) in [
-            (LEAD_IN + 9, 2048 * 7, 1..2, LEAD_IN + 16),
-            (LEAD_IN + 9, 2048 * 7 + 1, 1..3, LEAD_IN + 17),
-            (LEAD_IN + 20, u32::MAX, 2..5, LEAD_IN + 20 + FILE_SECTORS),
-            (LEAD_IN + 5000, 2048, 0..0, LEAD_IN + 5001),
-        ] {
-            let disc = Disc::open(&path).unwrap();
-            disc.prepare_file((first, size));
-            assert_eq!(disc.expected.lock().unwrap()[..], [Range { start: first, end: last }]);
-            let Source::Chd(chd) = &disc.sources[0] else { panic!("no CHD") };
-            assert_eq!(chd.when_loaded(), hunks.collect::<Vec<_>>(), "{size} bytes at {first}");
-        }
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn long_parts_are_read_ahead_in_several_calls() {
-        let of = |bytes| calls(bytes).map(|part| (part.start, part.end)).collect::<Vec<_>>();
-        assert_eq!(of(5..5), []);
-        assert_eq!(of(5..5 + READ_AHEAD), [(5, 5 + READ_AHEAD)]);
-        assert_eq!(of(5..300_000), [(5, 131_077), (131_077, 262_149), (262_149, 300_000)]);
     }
 }

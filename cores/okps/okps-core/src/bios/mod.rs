@@ -23,7 +23,7 @@ use crate::bus::{Board, ROM_SIZE};
 use crate::cdrom::Region;
 use crate::cpu::exec::{Bus, Size};
 use crate::cpu::{Cpu, Exception};
-use crate::disc::Disc;
+use crate::disc::{Disc, When};
 use crate::exe::{Exe, Header};
 use crate::sched::Line;
 
@@ -255,12 +255,13 @@ impl Kernel<'_> {
 
     /// Whether the drive is still busy with a part of a file, given by its first sector and its size: it
     /// takes `seek` cycles to get there, and the time of its sectors. The part is read at once when that is
-    /// over, and a program from a CHD took the host longer than a frame then: it is made ready meanwhile.
-    fn is_reading(&mut self, disc: &Disc, part: (u32, u32), seek: u64) -> bool {
+    /// over, and a program from a CHD took the host longer than a frame then: it is loaded meanwhile.
+    fn is_reading(&mut self, disc: &Disc, (first, size): (u32, u32), seek: u64) -> bool {
+        let sectors = size.div_ceil(2048);
         if self.busy_until() == 0 {
-            disc.prepare_file(part);
+            disc.expect(When::Later, first..first.saturating_add(sectors.min(files::AHEAD)));
         }
-        self.busy(seek + u64::from(part.1.div_ceil(2048)) * files::SECTOR)
+        self.busy(seek + u64::from(sectors) * files::SECTOR)
     }
 
     fn busy_until(&mut self) -> u64 {

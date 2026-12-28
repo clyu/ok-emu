@@ -20,6 +20,7 @@
 
 mod arrays;
 mod chd;
+mod reader;
 
 pub mod arena;
 pub mod asm;

@@ -10,6 +10,9 @@ use crate::memcard::{FRAME, MemoryCard};
 /// Cycles that a drive at double speed takes for a sector, and that finding a file costs.
 pub const SECTOR: u64 = 33_868_800 / 150;
 pub const SEEK: u64 = 33_868_800 / 30;
+/// The most sectors that a function reads at once and that are loaded ahead: those of a program that fills
+/// RAM, with its header.
+pub const AHEAD: u32 = crate::arena::RAM_SIZE as u32 / 2048 + 1;
 /// Cycles for a frame of a memory card.
 const CARD_FRAME: u64 = 33_868_800 / 200;
 

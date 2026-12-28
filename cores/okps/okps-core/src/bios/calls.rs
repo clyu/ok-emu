@@ -1019,10 +1019,11 @@ impl Kernel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
 
     use super::*;
-    use crate::disc::Disc;
+    use crate::disc::{Disc, LEAD_IN, When};
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
 
@@ -1043,9 +1044,9 @@ mod tests {
         }
     }
 
-    /// What a function reads once the drive's time is over is made ready when that starts.
+    /// What a function reads once the drive's time is over is expected when that starts.
     #[test]
-    fn what_is_read_of_a_disc_is_made_ready_first() {
+    fn what_is_read_of_a_disc_is_loaded_ahead() {
         const NAME: u32 = 0x8001_0000;
         const TO: u32 = 0x8002_0000;
         const PROGRAM: u32 = 0x8010_0000;
@@ -1063,14 +1064,18 @@ mod tests {
         // The first instruction has passed.
         console.bus.clock = 100;
         // Runs a function to its end: the cycles that it takes, its result, and what it read.
-        let mut run = |n: u32, name: &str, arguments: [u32; 3], ready: &[(u32, u32)]| {
+        let mut run = |n: u32, name: &str, arguments: [u32; 3], expected: Range<u32>| {
             let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
             kernel.set_bytes(NAME, format!("{name}\0").as_bytes());
             let start = kernel.board.clock;
+            let mut expected = expected;
             loop {
                 kernel.cpu.r[4..7].copy_from_slice(&arguments);
                 let then = kernel.function(n);
-                assert_eq!(*disc.files.lock().unwrap(), ready, "function {n:X}");
+                assert_eq!(disc.expected(When::Later), expected, "function {n:X}");
+                // It is told once.
+                expected = 0..0;
+                disc.expect(When::Later, 0..0);
                 match then {
                     Again => kernel.board.clock += 100,
                     Return(v) => break (kernel.board.clock - start, v, kernel.bytes(TO, 5000)),
@@ -1083,22 +1088,23 @@ mod tests {
             assert!((least..least + 100).contains(clocks), "{clocks} cycles, not {least}");
             *v
         };
-        let header = (program.0, 2048);
-        assert_eq!(lasts(&run(0x41, "cdrom:\\A.EXE;1", [NAME, TO, 0], &[header]), 1, files::SEEK), 1);
-        disc.files.lock().unwrap().clear();
-        assert_eq!(lasts(&run(0x42, "cdrom:\\A.EXE;1", [NAME, TO, 0], &[program]), 6, files::SEEK), 1);
-        disc.files.lock().unwrap().clear();
-        assert_eq!(lasts(&run(0x51, "cdrom:\\A.EXE;1", [NAME, 0, 0], &[program]), 6, files::SEEK), PROGRAM);
-        disc.files.lock().unwrap().clear();
-        let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], &[]), 0, files::SEEK);
-        run(0x01, "", [handle, 2048, 0], &[]);
-        let read = run(0x02, "", [handle, TO, 10_000], &[(file.0 + 1, 5000 - 2048)]);
+        let of = |(first, size): (u32, u32)| first..first + size.div_ceil(2048);
+        assert_eq!(lasts(&run(0x41, "cdrom:\\A.EXE;1", [NAME, TO, 0], program.0..program.0 + 1), 1, files::SEEK), 1);
+        assert_eq!(lasts(&run(0x42, "cdrom:\\A.EXE;1", [NAME, TO, 0], of(program)), 6, files::SEEK), 1);
+        assert_eq!(lasts(&run(0x51, "cdrom:\\A.EXE;1", [NAME, 0, 0], of(program)), 6, files::SEEK), PROGRAM);
+        let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], 0..0), 0, files::SEEK);
+        run(0x01, "", [handle, 2048, 0], 0..0);
+        let read = run(0x02, "", [handle, TO, 10_000], file.0 + 1..file.0 + 3);
         assert_eq!(lasts(&read, 2, files::SEEK / 4), 5000 - 2048);
         assert!(read.2[..5000 - 2048] == data[2048..]);
-        disc.files.lock().unwrap().clear();
-        let read = run(0xA5, "", [2, file.0 - crate::disc::LEAD_IN, TO], &[(file.0, 4096)]);
+        let read = run(0xA5, "", [2, file.0 - LEAD_IN, TO], file.0..file.0 + 2);
         assert_eq!(lasts(&read, 2, files::SEEK), 2);
         assert!(read.2[..4096] == data[..4096]);
+        // More than RAM has room for is not.
+        let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+        kernel.cpu.r[4..7].copy_from_slice(&[0x1000, 0, TO]);
+        assert!(matches!(kernel.function(0xA5), Again));
+        assert_eq!(disc.expected(When::Later), LEAD_IN..LEAD_IN + 1 + 1024);
     }
 
     #[test]
