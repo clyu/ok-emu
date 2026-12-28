@@ -193,6 +193,13 @@ pub struct Size {
     pub deep: bool,
 }
 
+impl Size {
+    /// The halfwords of a line.
+    fn halfwords(self) -> usize {
+        self.width as usize * if self.deep { 2 } else { 1 }
+    }
+}
+
 const SIZE: Size = Size { width: 320, height: ROWS[0], deep: false };
 
 fn blank_picture() -> Box<[u16]> {
@@ -815,7 +822,7 @@ impl Gpu {
             if self.drawing.height > ROWS[1] { (2 * row + u32::from(self.shows_odd_lines), 2) } else { (row, 1) };
         let Size { width, deep, .. } = self.drawing;
         let halfwords = if deep { 2 } else { 1 };
-        let out = &mut self.back[row as usize * STRIDE..][..width as usize * halfwords];
+        let out = &mut self.back[row as usize * STRIDE..][..self.drawing.halfwords()];
         let (top, bottom) = self.video.shown_lines;
         if self.display_off || !(top..bottom).contains(&line) {
             out.fill(0);
@@ -846,14 +853,20 @@ impl Gpu {
         self.frames += 1;
         self.size = self.drawing;
         if self.size.height > ROWS[1] {
-            // The next field goes over the lines of this one.
-            self.front.copy_from_slice(&self.back);
+            // The next field goes over the lines of this one. The room for the largest picture is four times
+            // what most programs show, and more than the host's caches near the processor hold.
+            let length = self.size.halfwords();
+            let lines = self.front.chunks_exact_mut(STRIDE).zip(self.back.chunks_exact(STRIDE));
+            for (front, back) in lines.take(self.size.height as usize) {
+                front[..length].copy_from_slice(&back[..length]);
+            }
         } else {
             std::mem::swap(&mut self.front, &mut self.back);
         }
     }
 
-    /// The picture shown last: its lines, [`STRIDE`] halfwords apart, and its size.
+    /// The picture shown last: its lines, [`STRIDE`] halfwords apart, and its size. Beyond that may be
+    /// parts of others.
     pub fn picture(&self) -> (&[u16], Size) {
         (&self.front, self.size)
     }
@@ -1137,6 +1150,38 @@ mod tests {
         }
         send(&mut gpu, &[0xE100_0400, 0x60FF_FFFF, 0, 4 << 16 | 4]);
         assert_eq!(drawn(&gpu, 0..4, 0..4), ["####"; 4], "drawing on the field shown is allowed");
+    }
+
+    #[test]
+    fn a_picture_is_what_its_fields_have_shown() {
+        let mut rng = Rng(7);
+        let mut gpu = gpu();
+        gpu.vram.iter_mut().for_each(|dot| *dot = rng.next() as u16);
+        gpu.write_gp1(0x0300_0000);
+        let mut doubled = 0;
+        for _ in 0..100 {
+            // Another mode now and then; an interlaced one stays long enough for both fields.
+            if rng.next().is_multiple_of(4) {
+                gpu.write_gp1(0x0800_0000 | rng.next() & 0x7F);
+            }
+            gpu.write_gp1(0x0500_0000 | rng.next() & 0x7_FFFF);
+            gpu.video.start_line();
+            gpu.show_line();
+            while gpu.video.line != gpu.last_line() {
+                gpu.video.start_line();
+                gpu.show_line();
+            }
+            let (shown, size) = (gpu.back.clone(), gpu.drawing);
+            gpu.end_picture();
+            assert_eq!(gpu.picture().1, size);
+            let lines = gpu.picture().0.chunks(STRIDE).zip(shown.chunks(STRIDE)).take(size.height as usize);
+            assert!(lines.into_iter().all(|(line, shown)| line[..size.halfwords()] == shown[..size.halfwords()]));
+            if size.height > ROWS[1] {
+                assert!(gpu.back == shown, "the next field goes over it");
+                doubled += 1;
+            }
+        }
+        assert!((10..90).contains(&doubled), "{doubled}");
     }
 
     #[test]
