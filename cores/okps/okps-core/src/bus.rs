@@ -623,6 +623,8 @@ impl Board {
                 }
                 _ => self.controllers.read_data(),
             },
+            // Programs wait for the end of a channel's work with these: they are what `peek_register` gives.
+            r @ 0x1F80_1080..0x1F80_1100 => self.dma.read(r & 0x7F),
             0x1F80_1100..0x1F80_1130 => {
                 let (n, register) = ((phys >> 4 & 3) as usize, phys >> 2 & 3);
                 self.timers.read(n, register, around(now, &self.gpu, &mut self.irq, &mut self.sched))
@@ -1135,6 +1137,22 @@ mod tests {
         board.print(b"the \rlast");
         board.print(b"more\r");
         assert!(board.tty.len() == (1 << 20) + 7 && board.tty.ends_with(b".the last"));
+    }
+
+    #[test]
+    fn the_dma_s_registers_read_as_they_are() {
+        let mut rng = Rng(2);
+        let mut board = PlayStation::new(Setup::default()).unwrap().bus;
+        for _ in 0..4000 {
+            // No channel starts.
+            let v = rng.next() & !(1 << 24);
+            board.write(0x1F80_1080 + (rng.next() & 0x7C), Size::Word, v).unwrap();
+            let size = [Size::Byte, Size::Half, Size::Word][rng.next() as usize % 3];
+            let at = 0x1F80_1080 + (rng.next() & 0x7F & !(size as u32 - 1));
+            let (clock, word) = (board.clock, board.peek_register(at).unwrap());
+            let read = board.read(at, size).unwrap();
+            assert_eq!((read, board.clock), (word >> (8 * (at & 3)) & mask_of(size), clock + IO_WAIT), "{at:X}");
+        }
     }
 
     #[test]
