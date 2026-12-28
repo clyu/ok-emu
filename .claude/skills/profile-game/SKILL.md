@@ -34,12 +34,17 @@ at. This is about finding the cause.
   --stdio`. Release builds keep line tables but no frame pointers: `-g` gives callers like
   `0xf8000000f8`, and DWARF unwinding loses them too. `-S <symbol> --call-graph
   graph,0.5,callee` lists who calls a hot function, `perf annotate -i <data> --stdio -s <symbol>`
-  shows its instructions, and `perf diff` compares the profiles of two builds.
+  shows its instructions, and `perf diff` compares the profiles of two builds. With call graphs,
+  `perf report` and `perf script` take 0.1 s with `--no-inline` and 10 s without, looking up what
+  was inlined at each address of the chains.
 - The kernel caps the sampling rate, so a run of 3000 frames (some 0.3 s on the NES) holds about
   1500 samples: enough to see where the time goes, not a difference of a percent between builds.
   40K samples over `bench --repeat 25` missed 0.2% more instructions, and put 100 samples too many
   on a function that had not changed. Count such differences: instructions with `perf stat`,
   calls with counters or gdb.
+- What a fixed period samples above that cap is lost: `-c 20011` kept a tenth of a run's cycles,
+  `-c 1000003` and `-F 5000` all of them. The event count of `perf report`, next to that of `perf
+  stat`, tells.
 - A movie that starts from a state starts without compiled code: its first frame, in three of them,
   took 8%, 19% and 30% longer than the same frame in a run from power-on.
 - Compiled guest code appears as addresses in `memfd:<core>-jit-code (deleted)`, without symbols,
