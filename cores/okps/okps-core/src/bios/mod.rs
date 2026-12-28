@@ -286,9 +286,7 @@ impl Configuration {
 impl Kernel<'_> {
     /// What the original does from its first instruction to that of the program.
     fn reset(&mut self) -> Then {
-        for addr in (0..0x1_0000).step_by(4) {
-            self.set_word(addr, 0);
-        }
+        self.set_bytes(0, &vec![0; 0x1_0000]);
         let disc = self.board.cdrom.disc().cloned();
         let file = |path: &str| {
             let disc = disc.as_ref()?;
@@ -373,9 +371,8 @@ impl Kernel<'_> {
 
     fn clear(&mut self, header: &Header) {
         let (from, len) = header.clear;
-        for i in (0..len.min(0x20_0000)).step_by(4) {
-            self.set_word(from.wrapping_add(i), 0);
-        }
+        // Whole words.
+        self.set_bytes(from & !3, &vec![0; len.min(0x20_0000).next_multiple_of(4) as usize]);
     }
 
     fn flush_cache(&mut self) {

@@ -994,8 +994,26 @@ impl Kernel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exe::Header;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
+
+    #[test]
+    fn what_a_program_has_cleared_is_words() {
+        const AT: u32 = 0x8001_0000;
+        for (from, len) in [(0, 0), (0, 1), (0, 4), (4, 9), (3, 5), (2, 0x1000), (0x1001, 0x1002)] {
+            let mut console = PlayStation::new(Setup::default()).unwrap();
+            console.bus.arena.ram_mut().fill(0xFF);
+            let mut expected = console.bus.arena.ram().to_vec();
+            for i in (0..len).step_by(4) {
+                expected[(AT as usize & 0x1F_FFFF) + ((from + i) & !3)..][..4].fill(0);
+            }
+            let header = Header { clear: (AT + from as u32, len as u32), ..Header::default() };
+            Kernel { cpu: &mut console.cpu, board: &mut console.bus }.clear(&header);
+            assert!(console.bus.arena.ram()[..] == expected, "{len:X} bytes at {from:X}");
+            assert_eq!((console.bus.clock, console.bus.stored), (0, 0));
+        }
+    }
 
     #[test]
     fn printf_prints_as_its_conversions_do_alone() {
