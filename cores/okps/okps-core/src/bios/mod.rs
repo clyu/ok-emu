@@ -144,6 +144,22 @@ enum Then {
 }
 use Then::{Again, Go, Return};
 
+/// How many of `bytes` come before the first `end`: all if there is none.
+#[inline]
+pub(crate) fn up_to(bytes: &[u8], end: u8) -> usize {
+    const ONES: u64 = u64::MAX / 0xFF;
+    let (words, rest) = bytes.as_chunks();
+    for (n, &word) in words.iter().enumerate() {
+        let v = u64::from_le_bytes(word) ^ (ONES * u64::from(end));
+        // The lowest bit that is set is that of the first byte that is 0.
+        let zeros = v.wrapping_sub(ONES) & !v & ONES << 7;
+        if zeros != 0 {
+            return 8 * n + zeros.trailing_zeros() as usize / 8;
+        }
+    }
+    8 * words.len() + rest.iter().position(|&b| b == end).unwrap_or(rest.len())
+}
+
 struct Kernel<'a> {
     cpu: &'a mut Cpu,
     board: &'a mut Board,
@@ -194,9 +210,9 @@ impl Kernel<'_> {
     fn append_string(&mut self, addr: u32, text: &mut Vec<u8>) {
         if addr != 0 {
             self.board.load_bytes(addr, 0x4000, |part| {
-                let end = part.iter().position(|&b| b == 0);
-                text.extend_from_slice(&part[..end.unwrap_or(part.len())]);
-                end.is_some()
+                let len = up_to(part, 0);
+                text.extend_from_slice(&part[..len]);
+                len < part.len()
             });
         }
     }

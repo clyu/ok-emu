@@ -198,6 +198,8 @@ pub struct Board {
     watch: Option<Box<BusWatch>>,
     /// What the program printed and nobody took yet.
     pub tty: Vec<u8>,
+    /// The memory in which [`crate::bios`] has the format that it prints by, kept from one to the next.
+    pub(crate) format: Vec<u8>,
 }
 
 /// What a console is built from.
@@ -241,6 +243,7 @@ impl Board {
             code_writes: Vec::new(),
             watch: None,
             tty: Vec::new(),
+            format: Vec::new(),
         };
         board.sched.set(Event::Line, board.gpu.video.next_line());
         Ok(board)
@@ -257,10 +260,30 @@ impl Board {
 
     /// Takes what the program prints.
     pub fn print(&mut self, text: &[u8]) {
+        let from = self.tty.len();
+        self.tty.extend_from_slice(text);
+        self.printed(from);
+    }
+
+    /// The program printed what [`Board::tty`] has from `from` on, which stays there but for the carriage
+    /// returns, unless too much waits before it.
+    pub(crate) fn printed(&mut self, from: usize) {
         const KEPT: usize = 1 << 20;
-        if self.tty.len() < KEPT {
-            text.split(|&c| c == b'\r').for_each(|part| self.tty.extend_from_slice(part));
+        if from >= KEPT {
+            self.tty.truncate(from);
+            return;
         }
+        let mut end = from + bios::up_to(&self.tty[from..], b'\r');
+        let mut at = end;
+        while at < self.tty.len() {
+            // What follows the carriage return there moves up.
+            let next = at + 1;
+            let len = bios::up_to(&self.tty[next..], b'\r');
+            self.tty.copy_within(next..next + len, end);
+            end += len;
+            at = next + len;
+        }
+        self.tty.truncate(end);
     }
 
     /// Takes what a debugger set from the board that this one follows.
@@ -1095,6 +1118,24 @@ mod tests {
     use super::*;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
+
+    #[test]
+    fn what_is_printed_has_no_carriage_returns_and_waits_up_to_a_megabyte() {
+        let (mut rng, mut expected) = (Rng(1), Vec::new());
+        let mut board = PlayStation::new(Setup::default()).unwrap().bus;
+        while expected.len() < 10_000 {
+            // Half of them have none.
+            let from = &b"\rtext\n"[rng.next() as usize % 2..];
+            let text: Vec<u8> = (0..rng.next() % 30).map(|_| from[rng.next() as usize % from.len()]).collect();
+            board.print(&text);
+            expected.extend(text.into_iter().filter(|&c| c != b'\r'));
+            assert!(board.tty == expected, "{:?}", String::from_utf8_lossy(&board.tty));
+        }
+        board.tty.resize((1 << 20) - 1, b'.');
+        board.print(b"the \rlast");
+        board.print(b"more\r");
+        assert!(board.tty.len() == (1 << 20) + 7 && board.tty.ends_with(b".the last"));
+    }
 
     #[test]
     fn the_gpu_s_status_is_that_after_the_access() {

@@ -2,7 +2,7 @@
 //! otherwise than its documentation, so do these.
 
 use super::kernel::{self, B, at};
-use super::{Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, tcb, var};
+use super::{Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, tcb, up_to, var};
 use crate::cpu::exec::{Bus, Size};
 use crate::exe::Exe;
 
@@ -24,15 +24,15 @@ enum Octal {
 
 /// Appends the digits of `v`, those above 9 as the letters from `ten` on.
 #[inline]
-fn append_number(text: &mut Vec<u8>, mut v: u32, base: u32, ten: u8) {
+fn append_number<const BASE: u32>(text: &mut Vec<u8>, mut v: u32, ten: u8) {
     // Octal numbers have the most.
     let mut digits = [0; 11];
     let mut first = digits.len();
     loop {
         first -= 1;
-        let digit = (v % base) as u8;
+        let digit = (v % BASE) as u8;
         digits[first] = if digit < 10 { b'0' + digit } else { ten + digit - 10 };
-        v /= base;
+        v /= BASE;
         if v == 0 {
             break;
         }
@@ -132,15 +132,13 @@ impl Kernel<'_> {
                 Return(1)
             }
             0x13F => {
-                let text = if a0 == 0 { b"<NULL>".to_vec() } else { self.string(a0) };
-                self.board.print(&text);
+                self.print_by(|k, out| match a0 {
+                    0 => out.extend_from_slice(b"<NULL>"),
+                    _ => k.append_string(a0, out),
+                });
                 Go
             }
-            0x3F => {
-                let text = self.format(a0);
-                self.board.print(&text);
-                Return(text.len() as u32)
-            }
+            0x3F => Return(self.print_by(|k, out| k.format(a0, out))),
             0x13C => Return(NONE),
             0x13E => {
                 self.set_byte(a0, 0);
@@ -677,16 +675,34 @@ impl Kernel<'_> {
 
     // ------------------------------------------------------------------ printing
 
-    /// What printf prints for the text at `addr` and the arguments after it.
-    fn format(&mut self, addr: u32) -> Vec<u8> {
-        let text = self.string(addr);
-        let mut out = Vec::with_capacity(2 * text.len());
-        // What stands between the sign and the spaces of a conversion.
-        let mut digits = Vec::new();
+    /// Prints what `write` appends to the text that it is given, which has what the program printed
+    /// before; how many bytes that is.
+    fn print_by(&mut self, write: impl FnOnce(&mut Self, &mut Vec<u8>)) -> u32 {
+        let mut out = std::mem::take(&mut self.board.tty);
+        let from = out.len();
+        write(self, &mut out);
+        let count = out.len() - from;
+        self.board.tty = out;
+        self.board.printed(from);
+        count as u32
+    }
+
+    /// Appends what printf prints for the text at `addr` and the arguments after it to `out`.
+    fn format(&mut self, addr: u32, out: &mut Vec<u8>) {
+        let mut text = std::mem::take(&mut self.board.format);
+        text.clear();
+        self.append_string(addr, &mut text);
+        self.format_text(&text, out);
+        self.board.format = text;
+    }
+
+    /// [`Kernel::format`] for `text`.
+    fn format_text(&mut self, text: &[u8], out: &mut Vec<u8>) {
+        let from = out.len();
         let mut next = 1;
         let mut i = 0;
         loop {
-            let plain = text[i..].iter().take_while(|&&c| c != b'%').count();
+            let plain = up_to(&text[i..], b'%');
             out.extend_from_slice(&text[i..i + plain]);
             i += plain + 1;
             if i > text.len() {
@@ -743,15 +759,16 @@ impl Kernel<'_> {
             let Some(&kind) = text.get(i) else { break };
             i += 1;
             let mut sign = "";
-            digits.clear();
+            // What the sign and the spaces go around.
+            let body = out.len();
             match kind {
-                b'c' => digits.push(argument(self) as u8),
+                b'c' => out.push(argument(self) as u8),
                 b's' => {
                     match argument(self) {
-                        0 => digits.extend_from_slice(b"<NULL>"),
-                        at => self.append_string(at, &mut digits),
+                        0 => out.extend_from_slice(b"<NULL>"),
+                        at => self.append_string(at, out),
                     }
-                    digits.truncate(precision.unwrap_or(usize::MAX));
+                    out.truncate(body.saturating_add(precision.unwrap_or(usize::MAX)));
                 }
                 b'd' | b'i' | b'D' => {
                     let v = argument(self) as i32;
@@ -762,30 +779,30 @@ impl Kernel<'_> {
                         _ if space => " ",
                         _ => "",
                     };
-                    append_number(&mut digits, v.unsigned_abs(), 10, b'a');
+                    append_number::<10>(out, v.unsigned_abs(), b'a');
                 }
                 b'u' | b'U' | b'o' | b'O' | b'x' | b'X' | b'p' => {
                     let v = argument(self);
                     let v = if short { v as i16 as u32 } else { v };
                     match kind {
-                        b'u' | b'U' => append_number(&mut digits, v, 10, b'a'),
+                        b'u' | b'U' => append_number::<10>(out, v, b'a'),
                         b'o' | b'O' => {
-                            digits.extend(alternate.then_some(b'0'));
-                            append_number(&mut digits, v, 8, b'a');
+                            out.extend(alternate.then_some(b'0'));
+                            append_number::<8>(out, v, b'a');
                         }
                         b'X' => {
                             sign = if alternate && v != 0 { "0X" } else { "" };
-                            append_number(&mut digits, v, 16, b'A');
+                            append_number::<16>(out, v, b'A');
                         }
                         _ => {
                             sign = if alternate && v != 0 { "0x" } else { "" };
-                            append_number(&mut digits, v, 16, b'a');
+                            append_number::<16>(out, v, b'a');
                         }
                     }
                 }
                 b'n' => {
                     let to = argument(self);
-                    self.set_word(to, out.len() as u32);
+                    self.set_word(to, (out.len() - from) as u32);
                     continue;
                 }
                 c => {
@@ -799,20 +816,25 @@ impl Kernel<'_> {
             if is_number && zeros && !left && precision.is_none() {
                 least = width.saturating_sub(sign.len());
             }
-            let zeros = least.saturating_sub(digits.len());
-            let spaces = width.saturating_sub(sign.len() + zeros + digits.len());
-            let pad = |out: &mut Vec<u8>, n: usize, c: u8| out.resize(out.len() + n, c);
-            if !left {
-                pad(&mut out, spaces, b' ');
-            }
-            out.extend_from_slice(sign.as_bytes());
-            pad(&mut out, zeros, b'0');
-            out.extend_from_slice(&digits);
+            let len = out.len() - body;
+            let zeros = least.saturating_sub(len);
+            let spaces = width.saturating_sub(sign.len() + zeros + len);
             if left {
-                pad(&mut out, spaces, b' ');
+                out.resize(out.len() + spaces, b' ');
+            }
+            let front = if left { 0 } else { spaces };
+            let before = front + sign.len() + zeros;
+            if before > 0 {
+                let end = out.len();
+                out.resize(end + before, b' ');
+                out.copy_within(body..end, body + before);
+                let (spaces, rest) = out[body..][..before].split_at_mut(front);
+                let (signs, zeros) = rest.split_at_mut(sign.len());
+                spaces.fill(b' ');
+                signs.copy_from_slice(sign.as_bytes());
+                zeros.fill(b'0');
             }
         }
-        out
     }
 
     // ------------------------------------------------------------------ programs
@@ -1016,19 +1038,37 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_is_found_where_it_comes_first() {
+        let mut rng = Rng(1);
+        for i in 0..20_000 {
+            let end = [0, b'%', b'\r', 0xFF][i % 4];
+            // Those that differ from it by one or in the upper bit are the easiest to take for it.
+            let others = [end ^ 1, end.wrapping_add(1), end.wrapping_sub(1), end ^ 0x80, end ^ 0x81];
+            let bytes: Vec<u8> = (0..rng.next() % 40)
+                .map(|_| if rng.next().is_multiple_of(20) { end } else { others[rng.next() as usize % 5] })
+                .collect();
+            let first = bytes.iter().position(|&b| b == end).unwrap_or(bytes.len());
+            assert_eq!(up_to(&bytes, end), first, "{end:02X} in {bytes:02X?}");
+        }
+    }
+
+    #[test]
     fn printf_prints_as_its_conversions_do_alone() {
         const FORMAT: u32 = 0x8001_0000;
         const STACK: u32 = 0x8002_0000;
         const TEXT: u32 = 0x8003_0000;
+        const COUNT: u32 = 0x8004_0000;
         let mut rng = Rng(1);
         let mut console = PlayStation::new(Setup::default()).unwrap();
         // The first instruction has passed.
         console.bus.clock = 100;
-        for _ in 0..4000 {
+        for i in 0..4000 {
             let (mut format, mut expected) = (String::new(), String::new());
-            let mut arguments = Vec::new();
+            // What was printed before stays as it is.
+            let before = &"printed"[..i % 8];
+            let (mut arguments, mut counted) = (Vec::new(), None);
             for _ in 0..rng.next() % 6 {
-                let plain = &"plain text\n"[..rng.next() as usize % 12];
+                let plain = &"plain\r text\r\n"[..rng.next() as usize % 14];
                 format += plain;
                 expected += plain;
                 let v = rng.next() >> (rng.next() % 32);
@@ -1038,7 +1078,7 @@ mod tests {
                 let short = flag("h");
                 let mut number = |most: u32| (!rng.next().is_multiple_of(3)).then(|| (rng.next() % most) as usize);
                 let (width, precision) = (number(20), number(14));
-                let kind = char::from(b"diuoxXpcs%"[rng.next() as usize % 10]);
+                let kind = char::from(b"diuoxXpcs%n"[rng.next() as usize % 11]);
                 format += &format!("%{left}{zeros}{plus}{space}{alternate}");
                 // Some widths are arguments.
                 match width {
@@ -1055,6 +1095,11 @@ mod tests {
                 format.push(kind);
                 if kind == '%' {
                     expected.push('%');
+                    continue;
+                }
+                if kind == 'n' {
+                    counted = Some(expected.len() as u32);
+                    arguments.push(COUNT);
                     continue;
                 }
                 let signed = if short.is_empty() { v as i32 } else { i32::from(v as i16) };
@@ -1101,8 +1146,16 @@ mod tests {
                     _ => kernel.set_word(STACK + 4 * n as u32, v),
                 }
             }
-            let printed = kernel.format(FORMAT);
-            assert_eq!(String::from_utf8(printed).unwrap(), expected, "{format:?}");
+            kernel.board.tty = before.into();
+            let count = kernel.print_by(|k, out| k.format(FORMAT, out));
+            let printed = std::mem::take(&mut kernel.board.tty);
+            // Carriage returns count, but are not kept.
+            assert_eq!(count as usize, expected.len(), "{format:?}");
+            let expected = expected.replace('\r', "");
+            assert_eq!(String::from_utf8(printed).unwrap(), format!("{before}{expected}"), "{format:?}");
+            if let Some(n) = counted {
+                assert_eq!(kernel.word(COUNT), n, "{format:?}");
+            }
         }
     }
 }
