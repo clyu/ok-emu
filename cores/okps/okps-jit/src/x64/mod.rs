@@ -590,10 +590,16 @@ fn size(info: u32) -> Size {
 /// Does an access, and says whether the block can go on.
 fn access(console: &mut PlayStation, info: u32, access: impl FnOnce(&mut Board) -> Result<u32, Unanswered>) -> u64 {
     let bus = &mut console.bus;
-    let before = (bus.clock, bus.stored);
+    // Only the clock is put back: an access that nothing answers is no store to RAM. Compiled code has
+    // just stored the clock, which a load of it together with `stored`, 16 bytes, would wait for.
+    let before = bus.clock;
+    #[cfg(debug_assertions)]
+    let stored = bus.stored;
     // The instruction's own cycle has passed: the clock is as the interpreter has it.
     let Ok(v) = access(bus) else {
-        (bus.clock, bus.stored) = before;
+        #[cfg(debug_assertions)]
+        assert_eq!(bus.stored, stored);
+        bus.clock = before;
         return u64::from(DECLINED) << 32;
     };
     let near = bus.clock + u64::from(info >> INFO_NEED) >= bus.sched.deadline();
