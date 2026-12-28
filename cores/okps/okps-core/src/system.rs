@@ -180,6 +180,16 @@ impl PlayStation {
         self.cpu.step(&mut self.bus);
     }
 
+    /// [`PlayStation::execute`] with all of the interpreter in the caller: for a loop that runs one
+    /// instruction after the other, a call for each takes a tenth of its time.
+    #[inline(always)]
+    pub fn execute_here(&mut self) {
+        if Self::is_hooked(self.cpu.pc) {
+            self.hook();
+        }
+        self.cpu.step_here(&mut self.bus);
+    }
+
     #[cold]
     fn hook(&mut self) {
         if self.cpu.pc == SHELL {

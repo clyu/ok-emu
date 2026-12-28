@@ -578,7 +578,7 @@ impl X64Jit {
     ) -> Result<(), E> {
         for _ in 0..MAX_INSNS {
             let (next, delay) = (console.cpu.next_pc, console.cpu.delay);
-            console.execute();
+            console.execute_here();
             self.stats.interpreted += 1;
             after(console, None)?;
             let on = console.cpu.pc == next && delay == NO_DELAY && console.cpu.hold == 0;

@@ -126,6 +126,12 @@ pub fn merge_store(old: u32, value: u32, addr: u32, right: bool) -> u32 {
 impl Cpu {
     /// Run the next instruction. Interrupts are [`Cpu::take_interrupt`]'s.
     pub fn step<B: Bus>(&mut self, bus: &mut B) {
+        self.step_here(bus);
+    }
+
+    /// [`Cpu::step`], but a part of the caller.
+    #[inline(always)]
+    pub fn step_here<B: Bus>(&mut self, bus: &mut B) {
         let (at, delay) = (self.pc, self.delay);
         let hit = self.has_breakpoints() && self.hits_breakpoint(at, dcic::CODE, dcic::HIT_CODE);
         // An instruction that is not even fetched takes its cycle too.
