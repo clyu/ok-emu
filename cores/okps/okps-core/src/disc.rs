@@ -136,6 +136,13 @@ struct Extent {
     kind: Kind,
 }
 
+impl Extent {
+    /// Where `sector` starts in the source.
+    fn at(&self, sector: u32) -> u64 {
+        self.offset + u64::from(sector - self.first) * u64::from(self.stride)
+    }
+}
+
 /// Where a sector is on the disc, as its subchannel says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
@@ -160,6 +167,9 @@ pub struct Disc {
     /// What [`Disc::expect`] was told.
     #[cfg(test)]
     pub(crate) expected: std::sync::Mutex<Vec<Range<u32>>>,
+    /// What [`Disc::prepare`] was told last.
+    #[cfg(test)]
+    pub(crate) prepared: std::sync::Mutex<Option<u32>>,
 }
 
 /// A byte as two decimal digits.
@@ -413,18 +423,22 @@ impl Disc {
         }
     }
 
+    /// What has `sector` in the image, if that has it.
+    fn extent(&self, sector: u32) -> Option<&Extent> {
+        self.extents.iter().find(|e| (e.first..e.first + e.count).contains(&sector))
+    }
+
     /// Reads the sector `sector` as it lies on the disc; whether it is one of data, or `None` if the
     /// disc has none there. What the image leaves out is made up.
     pub fn read(&self, sector: u32, out: &mut [u8; RAW_SECTOR]) -> Option<bool> {
         let track = self.track_at(sector)?;
         out.fill(0);
-        let extent = self.extents.iter().find(|e| (e.first..e.first + e.count).contains(&sector));
+        let extent = self.extent(sector);
         let kind = extent.map_or(track.kind, |e| e.kind);
         let mut read = |at: usize, len: usize| {
             if let Some(e) = extent {
-                let offset = e.offset + u64::from(sector - e.first) * u64::from(e.stride);
                 // A sector that cannot be read is one of zeros, as in a pause.
-                if self.sources[e.source].read(offset, &mut out[at..at + len]).is_err() {
+                if self.sources[e.source].read(e.at(sector), &mut out[at..at + len]).is_err() {
                     out[at..at + len].fill(0);
                 }
             }
@@ -463,6 +477,18 @@ impl Disc {
         }
     }
 
+    /// The sector `sector` is read next, and those after it: what takes long to make of the image is made
+    /// meanwhile.
+    pub fn prepare(&self, sector: u32) {
+        #[cfg(test)]
+        self.prepared.lock().unwrap().replace(sector);
+        if let Some(e) = self.extent(sector)
+            && let Source::Chd(chd) = &self.sources[e.source]
+        {
+            chd.prepare(e.at(sector));
+        }
+    }
+
     /// The parts of files that have what is in the image of `sectors`.
     pub(crate) fn parts(&self, sectors: Range<u32>) -> Vec<(&File, Range<u64>)> {
         let mut parts = Vec::new();
@@ -471,11 +497,10 @@ impl Disc {
             if from >= to {
                 continue;
             }
-            let at = |sector: u32| e.offset + u64::from(sector - e.first) * u64::from(e.stride);
             match &self.sources[e.source] {
-                Source::File(file) => parts.push((file, at(from)..at(to))),
+                Source::File(file) => parts.push((file, e.at(from)..e.at(to))),
                 Source::Memory(_) => {}
-                Source::Chd(chd) => parts.extend(chd.parts(at(from)..at(to)).into_iter().map(|p| (&chd.file, p))),
+                Source::Chd(chd) => parts.extend(chd.parts(e.at(from)..e.at(to)).into_iter().map(|p| (chd.file(), p))),
             }
         }
         parts

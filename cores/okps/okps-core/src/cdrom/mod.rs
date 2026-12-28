@@ -537,6 +537,7 @@ impl Cdrom {
         self.sector = to;
         if let Some(disc) = &self.disc {
             disc.expect(to..to + 2 * AHEAD);
+            disc.prepare(to);
         }
         self.any_read = false;
         self.activity = Activity::Seeking(after);
@@ -589,6 +590,7 @@ impl Cdrom {
         if self.sector.is_multiple_of(AHEAD) {
             disc.expect(self.sector + AHEAD..self.sector + 2 * AHEAD);
         }
+        disc.prepare(self.sector + 1);
         let position = disc.position(self.sector);
         if self.activity == Activity::Playing {
             let ended = kind.is_none();
@@ -1022,6 +1024,7 @@ mod tests {
             let expected = |h: &Host| h.cd.disc().unwrap().expected.lock().unwrap().clone();
             for sector in first..first + 500 {
                 assert!(expected(&h).iter().any(|e| e.contains(&sector)), "{sector} from {first} on is read first");
+                assert_eq!(*h.cd.disc().unwrap().prepared.lock().unwrap(), Some(sector));
                 assert_eq!(h.wait().0, 1);
                 let expected = expected(&h);
                 let told = |n| expected.iter().filter(|e| e.contains(&n)).count();

@@ -36,7 +36,8 @@ use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::sync::Mutex;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use flate2::read::DeflateDecoder;
 
@@ -49,9 +50,11 @@ const SUBCHANNEL: usize = 96;
 const HEADER: usize = 124;
 /// The sectors that a disc's times can count: 100 minutes.
 const MOST_SECTORS: u32 = 100 * 60 * SECTORS_PER_SECOND;
-/// Hunks that stay decompressed. A drive reads one after the other; two consoles that run side by
-/// side share the disc.
-const KEPT: usize = 4;
+/// Hunks that stay decompressed. A drive reads one after the other, of which the next [`NEXT`] wait here
+/// for it; two consoles that run side by side share the disc.
+const KEPT: usize = 8;
+/// Hunks that [`Chd::prepare`] has decompressed: the one that is read next, and the one after it.
+const NEXT: usize = 2;
 /// LZMA's parameters, as in the first byte of an `.lzma` file: lc 3, lp 0, pb 2.
 const LZMA_PROPERTIES: u8 = (2 * 5) * 9 + 3;
 
@@ -90,12 +93,42 @@ pub struct ChdTrack {
 /// A CHD file of a CD.
 #[derive(Debug)]
 pub struct Chd {
-    pub file: File,
     pub tracks: Vec<ChdTrack>,
+    hunks: Arc<Hunks>,
+}
+
+/// The hunks of a file, which readers share with the thread that loads those that are read next.
+#[derive(Debug)]
+struct Hunks {
+    file: File,
     map: Vec<Hunk>,
-    hunk_size: usize,
-    /// The last hunks read, the latest one first.
-    kept: Mutex<Vec<(usize, Vec<u8>)>>,
+    size: usize,
+    loaded: Mutex<Loaded>,
+    /// Told of a change of [`Loaded::wanted`], for which the thread waits, and of [`Loaded::loading`], for
+    /// which readers do.
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Loaded {
+    /// The last hunks read or loaded ahead, the latest one first.
+    kept: Vec<(usize, Vec<u8>)>,
+    /// What the thread is to load, the first one first,
+    wanted: Vec<usize>,
+    /// and what it is loading.
+    loading: Option<usize>,
+    /// Whether there is one.
+    thread: Thread,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Thread {
+    /// Not yet: some discs are only looked at.
+    #[default]
+    None,
+    Runs,
+    /// The file is closed, or no thread can be had.
+    Ended,
 }
 
 fn number(bytes: &[u8]) -> u64 {
@@ -171,47 +204,78 @@ impl Chd {
             let packed = read(long(40) + 16, packed as usize)?;
             read_map(&head, &packed, hunks, hunk_size, &codecs).ok_or("its map is damaged")?
         };
-        Ok(Self { file, tracks, map, hunk_size, kept: Mutex::default() })
+        let (loaded, changed) = (Mutex::default(), Condvar::new());
+        Ok(Self { tracks, hunks: Arc::new(Hunks { file, map, size: hunk_size, loaded, changed }) })
+    }
+
+    pub fn file(&self) -> &File {
+        &self.hunks.file
     }
 
     /// The size of the data.
     pub fn len(&self) -> u64 {
-        self.map.len() as u64 * self.hunk_size as u64
+        self.hunks.map.len() as u64 * self.hunks.size as u64
     }
 
     /// Reads data at `offset`. That of a damaged hunk is zeros, which the log tells.
     pub fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
-        let mut kept = self.kept.lock().expect("no reader panicked");
+        let hunks = &*self.hunks;
+        let mut loaded = hunks.lock();
         let mut offset = usize::try_from(offset).map_err(io::Error::other)?;
         let mut out = out;
         while !out.is_empty() {
-            let (n, at) = (offset / self.hunk_size, offset % self.hunk_size);
-            match kept.iter().position(|k| k.0 == n) {
-                Some(i) => kept[..=i].rotate_right(1),
+            let (n, at) = (offset / hunks.size, offset % hunks.size);
+            while loaded.loading == Some(n) {
+                loaded = hunks.wait(loaded);
+            }
+            match loaded.kept.iter().position(|k| k.0 == n) {
+                Some(i) => loaded.kept[..=i].rotate_right(1),
                 None => {
-                    let hunk = *self.map.get(n).ok_or(io::ErrorKind::UnexpectedEof)?;
-                    let data = self.load(hunk).unwrap_or_else(|e| {
+                    let hunk = *hunks.map.get(n).ok_or(io::ErrorKind::UnexpectedEof)?;
+                    let data = hunks.load(hunk).unwrap_or_else(|e| {
                         tracing::warn!("hunk {n} of the disc's CHD cannot be read, its sectors are zeros: {e}");
-                        vec![0; self.hunk_size]
+                        vec![0; hunks.size]
                     });
-                    kept.truncate(KEPT - 1);
-                    kept.insert(0, (n, data));
+                    loaded.keep(n, data);
                 }
             }
-            let part = out.len().min(self.hunk_size - at);
+            let part = out.len().min(hunks.size - at);
             let (now, rest) = out.split_at_mut(part);
-            now.copy_from_slice(&kept[0].1[at..at + part]);
+            now.copy_from_slice(&loaded.kept[0].1[at..at + part]);
             (out, offset) = (rest, offset + part);
         }
         Ok(())
     }
 
+    /// The data from `offset` on are read next: a thread loads their hunks meanwhile. A hunk takes about a
+    /// millisecond to decompress, which made each third frame of a game that plays sound from the disc a
+    /// fourth longer than the others.
+    pub fn prepare(&self, offset: u64) {
+        let hunks = &self.hunks;
+        let Ok(first) = usize::try_from(offset / hunks.size as u64) else { return };
+        let mut loaded = hunks.lock();
+        let next = first..hunks.map.len().min(first + NEXT);
+        let wanted = next.filter(|n| loaded.loading != Some(*n) && loaded.kept.iter().all(|k| k.0 != *n));
+        let wanted: Vec<usize> = wanted.collect();
+        if wanted == loaded.wanted {
+            return;
+        }
+        loaded.wanted = wanted;
+        if loaded.thread == Thread::None {
+            let shared = hunks.clone();
+            let thread = std::thread::Builder::new().name("chd".into()).spawn(move || shared.load_wanted());
+            // Without it, reads load what they need.
+            loaded.thread = if thread.is_ok() { Thread::Runs } else { Thread::Ended };
+        }
+        hunks.changed.notify_all();
+    }
+
     /// The parts of the file that have the data `range`.
     pub fn parts(&self, range: Range<u64>) -> Vec<Range<u64>> {
-        let size = self.hunk_size as u64;
+        let size = self.hunks.size as u64;
         let hunks = range.start / size..range.end.div_ceil(size);
         let mut parts: Vec<Range<u64>> = Vec::new();
-        for hunk in hunks.filter_map(|n| self.map.get(usize::try_from(n).ok()?)) {
+        for hunk in hunks.filter_map(|n| self.hunks.map.get(usize::try_from(n).ok()?)) {
             let (at, size) = match *hunk {
                 Hunk::Zeros => continue,
                 Hunk::Plain { offset, .. } => (offset, size),
@@ -224,9 +288,62 @@ impl Chd {
         }
         parts
     }
+}
+
+impl Drop for Chd {
+    fn drop(&mut self) {
+        // A reader that panicked may be why the file is closed: another panic would end the program.
+        self.hunks.loaded.lock().unwrap_or_else(PoisonError::into_inner).thread = Thread::Ended;
+        self.hunks.changed.notify_all();
+    }
+}
+
+impl Loaded {
+    /// Hunk `n` was loaded, and is the latest one.
+    fn keep(&mut self, n: usize, data: Vec<u8>) {
+        self.kept.truncate(KEPT - 1);
+        self.kept.insert(0, (n, data));
+    }
+}
+
+impl Hunks {
+    fn lock(&self) -> MutexGuard<'_, Loaded> {
+        self.loaded.lock().expect("no reader panicked")
+    }
+
+    fn wait<'a>(&self, loaded: MutexGuard<'a, Loaded>) -> MutexGuard<'a, Loaded> {
+        self.changed.wait(loaded).expect("no reader panicked")
+    }
+
+    /// What the thread does until the file is closed.
+    fn load_wanted(&self) {
+        let mut loaded = self.lock();
+        while loaded.thread != Thread::Ended {
+            if loaded.wanted.is_empty() {
+                loaded = self.wait(loaded);
+                continue;
+            }
+            let n = loaded.wanted.remove(0);
+            // A read may have loaded it.
+            if loaded.kept.iter().any(|k| k.0 == n) {
+                continue;
+            }
+            loaded.loading = Some(n);
+            drop(loaded);
+            // One that cannot be loaded is left to the read of it, if one comes, and so is a panic, after which
+            // readers would wait for it.
+            let data = catch_unwind(AssertUnwindSafe(|| self.load(self.map[n])));
+            loaded = self.lock();
+            loaded.loading = None;
+            if let Ok(Ok(data)) = data {
+                loaded.keep(n, data);
+            }
+            self.changed.notify_all();
+        }
+    }
 
     fn load(&self, hunk: Hunk) -> io::Result<Vec<u8>> {
-        let mut data = vec![0; self.hunk_size];
+        let mut data = vec![0; self.size];
         let crc = match hunk {
             Hunk::Zeros => None,
             Hunk::Plain { offset, crc } => {
@@ -702,14 +819,102 @@ mod tests {
         for (name, file) in FILES {
             let path = dir.file("disc.chd", file);
             let chd = Chd::open(File::open(&path).unwrap()).unwrap();
-            for &hunk in &chd.map {
-                assert!(chd.load(hunk).is_ok(), "{name}: {hunk:?}");
+            for &hunk in &chd.hunks.map {
+                assert!(chd.hunks.load(hunk).is_ok(), "{name}: {hunk:?}");
             }
-            let Hunk::Packed { offset, .. } = chd.map[0] else { panic!("{name}: {:?}", chd.map[0]) };
+            let first = chd.hunks.map[0];
+            let Hunk::Packed { offset, .. } = first else { panic!("{name}: {first:?}") };
             assert_eq!(file[offset as usize], 0b1110_1111, "{name}: chdman found the error correction right");
             let disc = open(&path).unwrap();
             assert!(contents(&disc) == expected, "{name}");
             assert_eq!(disc.sha1(), original.sha1(), "{name}");
+        }
+    }
+
+    /// Waits until `is_so` for what was loaded of a file.
+    fn wait_until(chd: &Chd, is_so: impl Fn(&Loaded) -> bool) {
+        let mut loaded = chd.hunks.lock();
+        while !is_so(&loaded) {
+            let (now, waited) = chd.hunks.changed.wait_timeout(loaded, std::time::Duration::from_secs(60)).unwrap();
+            assert!(!waited.timed_out(), "{:?} wanted, {:?} being loaded", now.wanted, now.loading);
+            loaded = now;
+        }
+    }
+
+    #[test]
+    fn hunks_that_are_read_next_are_loaded_meanwhile() {
+        let dir = Dir::new("next");
+        for (name, file) in FILES {
+            let chd = Chd::open(File::open(dir.file("disc.chd", file)).unwrap()).unwrap();
+            let (hunks, size) = (chd.hunks.map.len(), chd.hunks.size);
+            assert_eq!(chd.hunks.lock().thread, Thread::None);
+            for n in 0..hunks {
+                chd.prepare((n * size + size / 2) as u64);
+                let next = n..hunks.min(n + NEXT);
+                wait_until(&chd, |loaded| next.clone().all(|n| loaded.kept.iter().any(|k| k.0 == n)));
+                for (n, data) in &chd.hunks.lock().kept {
+                    assert!(*data == chd.hunks.load(chd.hunks.map[*n]).unwrap(), "{name}, hunk {n}");
+                }
+            }
+            // The thread ends with the file.
+            let shared = chd.hunks.clone();
+            drop(chd);
+            let start = std::time::Instant::now();
+            while Arc::strong_count(&shared) > 1 {
+                assert!(start.elapsed().as_secs() < 60, "{name}: the thread goes on");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_whose_reader_panicked_is_closed_without_another_panic() {
+        let dir = Dir::new("panicked");
+        let chd = Chd::open(File::open(dir.file("disc.chd", FILES[0].1)).unwrap()).unwrap();
+        chd.prepare(0);
+        let shared = chd.hunks.clone();
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _loaded = chd.hunks.lock();
+            panic!("a reader's");
+        }));
+        assert!(panicked.is_err() && shared.loaded.is_poisoned());
+        drop(chd);
+        assert_eq!(shared.loaded.lock().unwrap_or_else(PoisonError::into_inner).thread, Thread::Ended);
+    }
+
+    /// Whatever is loaded meanwhile, and whoever else reads, a read gives what the file has.
+    #[test]
+    fn reads_are_alike_beside_the_thread() {
+        let dir = Dir::new("beside");
+        for (name, file) in FILES {
+            let mut damaged = file.to_vec();
+            let middle = file.len() / 2;
+            damaged[middle] ^= 1;
+            for (n, file) in [file, &damaged].into_iter().enumerate() {
+                let path = dir.file(&format!("{n}.chd"), file);
+                let Ok(disc) = open(&path) else { continue };
+                let whole = contents(&disc).1;
+                let disc = open(&path).unwrap();
+                std::thread::scope(|scope| {
+                    for seed in 1..4 {
+                        let (disc, whole) = (&disc, &whole);
+                        scope.spawn(move || {
+                            let mut random = crate::testing::Rng(seed);
+                            for _ in 0..60 {
+                                let from = random.next() as usize % whole.len();
+                                for (sector, expected) in whole.iter().enumerate().skip(from).take(12) {
+                                    let mut raw = [0; RAW_SECTOR];
+                                    let kind = disc.read(sector as u32, &mut raw);
+                                    assert!((kind, raw) == *expected, "{name}, sector {sector}");
+                                    if !random.next().is_multiple_of(4) {
+                                        disc.prepare(sector as u32 + 1);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
         }
     }
 
