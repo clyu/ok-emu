@@ -1,5 +1,5 @@
-//! Which code is new, for the interpreter to run: it is compiled once it has run [`RUNS`] times, or
-//! [`MANY_RUNS`] in a frame that has had [`BLOCKS`] compiled.
+//! Which code is new, for the interpreter to run: it is compiled once it has run [`RUNS`] times, or, in a
+//! frame that has had [`BLOCKS`] compiled, [`MANY_RUNS`] for each time that it has had so many.
 //!
 //! An event may stop a block before any of its instructions, and the program goes on from there. A
 //! block compiled from each such place has the rest of the first one once more, and goes on past its
@@ -21,8 +21,12 @@ const RUNS: u8 = 4;
 /// same frame, where compiling it, 180 blocks in one game, took half a millisecond.
 const BLOCKS: u32 = 16;
 
-/// Runs in the interpreter that take longer than compiling the code does.
+/// Runs in the interpreter that take longer than compiling the code does. What a scene runs a few times a
+/// frame, and has waited since it began, comes to them all in the same frame, 16 frames later in one game,
+/// where compiling these 90 blocks took half a millisecond: so each [`BLOCKS`] compiled in a frame take so
+/// many runs more, up to [`MOST_RUNS`].
 const MANY_RUNS: u8 = 64;
+const MOST_RUNS: u8 = u8::MAX;
 
 /// The runs that one counts for that led back to where it began, once the code has run [`RUNS`] times:
 /// a loop that goes on so long mostly does for long. One program copies each letter that it writes with
@@ -52,7 +56,7 @@ fn word(pc: u32) -> usize {
 
 #[derive(Debug)]
 pub struct Seen {
-    /// How often the interpreter has run code from each word of RAM on, up to [`MANY_RUNS`]. They lie as
+    /// How often the interpreter has run code from each word of RAM on, up to [`MOST_RUNS`]. They lie as
     /// the code does: spread, those of a small program took a page of the host each.
     counts: Box<[u8; WORDS]>,
     /// Where compiled blocks lie: [`START`] and [`WITHIN`] of each word.
@@ -86,7 +90,7 @@ impl Seen {
         let runs = match within {
             true => WITHIN_RUNS,
             false if self.compiled < BLOCKS => RUNS,
-            false => MANY_RUNS,
+            false => u8::try_from(u32::from(MANY_RUNS) * (self.compiled / BLOCKS)).unwrap_or(MOST_RUNS),
         };
         let new = *count < runs;
         if within && *count == 0 {
@@ -106,7 +110,7 @@ impl Seen {
     pub fn looped(&mut self, pc: u32) {
         let count = &mut self.counts[word(pc)];
         if *count >= RUNS {
-            *count = (*count + LOOP_RUNS - 1).min(MANY_RUNS);
+            *count = count.saturating_add(LOOP_RUNS - 1);
         }
     }
 
@@ -160,6 +164,31 @@ mod tests {
         seen.frame();
         assert!(!seen.is_new(0x3000, false));
         assert_eq!(runs(&mut seen, 0x4000), RUNS.into());
+    }
+
+    /// A scene that began runs 400 blocks, four times a frame each.
+    #[test]
+    fn code_that_has_waited_as_long_is_not_all_compiled_in_one_frame() {
+        let mut seen = Seen::default();
+        let mut left: Vec<u32> = (0..400).map(|n| 0x1_0000 + 0x40 * n).collect();
+        let mut frames = Vec::new();
+        while !left.is_empty() {
+            seen.frame();
+            let before = left.len();
+            for _ in 0..4 {
+                left.retain(|&pc| {
+                    let new = seen.is_new(pc, false);
+                    if !new {
+                        seen.compiled(pc, 1, false);
+                    }
+                    new
+                });
+            }
+            frames.push(before - left.len());
+            assert!(frames.len() < 100, "{frames:?}");
+        }
+        assert!(frames.iter().all(|&n| n <= 3 * BLOCKS as usize), "{frames:?}");
+        assert!(frames.len() <= 25, "nor does it take longer than so many a frame: {frames:?}");
     }
 
     #[test]
