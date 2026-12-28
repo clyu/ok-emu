@@ -841,12 +841,17 @@ impl Kernel<'_> {
 
     /// LoadTest(file, header), Load(file, header) and LoadExec(file, stack, offset).
     fn load_file(&mut self, n: u32, [name, a1, a2]: [u32; 3]) -> Then {
+        // The search for the file, which tells how long it takes, is not for each time either.
+        if self.is_busy() {
+            return Again;
+        }
         let path = self.text(name);
-        let exe = self.disc_file(&path).and_then(|(disc, place)| {
-            let size = if n == 0x41 { crate::exe::HEADER as u32 } else { place.1 };
-            Some((disc.read_file((place.0, size.min(place.1)))?, size))
-        });
-        let Some((file, size)) = exe else {
+        let found = self.disc_file(&path);
+        let size = found.as_ref().map_or(0, |(_, place)| if n == 0x41 { crate::exe::HEADER as u32 } else { place.1 });
+        if found.is_some() && self.busy(files::SEEK + u64::from(size.div_ceil(2048)) * files::SECTOR) {
+            return Again;
+        }
+        let Some(file) = found.and_then(|(disc, place)| disc.read_file((place.0, size.min(place.1)))) else {
             if n == 0x51 {
                 self.print(&format!("BIOS: cannot start {path}\n"));
                 self.cpu.jump(kernel::image().label("over"));
@@ -854,9 +859,6 @@ impl Kernel<'_> {
             }
             return Return(0);
         };
-        if self.busy(files::SEEK + u64::from(size.div_ceil(2048)) * files::SECTOR) {
-            return Again;
-        }
         if n == 0x41 || n == 0x42 {
             for i in (0..0x3C).step_by(4) {
                 let w = u32::from_le_bytes(file[0x10 + i..][..4].try_into().expect("four bytes"));

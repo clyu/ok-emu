@@ -356,6 +356,35 @@ mod tests {
     }
 
     #[test]
+    fn a_program_on_the_disc_takes_the_time_of_the_drive() {
+        // Reading so large a file each time that the kernel asks whether it is done takes over a
+        // minute.
+        const SIZE: usize = 0x10_0000;
+        let mut a = Asm::new(0x8008_0000);
+        a.mov(S0, SP).label("end").b("end").nop();
+        let mut file = vec![0; crate::exe::HEADER];
+        file[..8].copy_from_slice(b"PS-X EXE");
+        for (at, v) in [(0x10, 0x8008_0000), (0x18, 0x8008_0000), (0x1C, SIZE as u32)] {
+            file[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        file.extend(a.finish().0.into_iter().flat_map(u32::to_le_bytes));
+        file.resize(crate::exe::HEADER + SIZE, 0x5A);
+        let mut console = console(|a| {
+            a.la(A0, "file").li(A1, 0x801F_FF00).li(A2, 0);
+            call(a, 0xA0, 0x51, &[]);
+            string(a, "file", "cdrom:\\MAIN.EXE;1");
+        });
+        let disc = Disc::from_bytes(crate::testing::iso(&[("MAIN.EXE", &file)])).unwrap();
+        console.bus.cdrom.set_disc(Some(Arc::new(disc)));
+        // 513 sectors at 150 a second.
+        output(&mut console, 190);
+        assert_eq!(console.bus.ram_word(0x8_0000), 0, "the drive still reads");
+        output(&mut console, 30);
+        assert_eq!(console.cpu.r[S0 as usize], 0x801F_FF00);
+        assert_eq!(console.bus.ram_word(0x8_0000 + SIZE as u32 - 4), 0x5A5A_5A5A);
+    }
+
+    #[test]
     fn events_follow_interrupts() {
         let mut console = console(|a| {
             a.li(S0, 0);

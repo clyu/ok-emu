@@ -234,17 +234,27 @@ impl Kernel<'_> {
     }
 
     /// Whether what takes `cycles` is still under way, from the first time that this is asked.
+    /// What a function does before it asks, it does again each time, every few cycles.
     fn busy(&mut self, cycles: u64) -> bool {
-        let until = u64::from(self.word(var::BUSY)) | u64::from(self.word(var::BUSY + 4)) << 32;
         let now = self.board.clock;
-        let next = match until {
+        let next = match self.busy_until() {
             0 => now + cycles.max(1),
-            _ if now < until => until,
+            until if now < until => until,
             _ => 0,
         };
         self.set_word(var::BUSY, next as u32);
         self.set_word(var::BUSY + 4, (next >> 32) as u32);
         next != 0
+    }
+
+    /// Whether what [`Kernel::busy`] was asked about before is still under way, for a function that
+    /// has to work out how long it takes.
+    fn is_busy(&mut self) -> bool {
+        self.board.clock < self.busy_until()
+    }
+
+    fn busy_until(&mut self) -> u64 {
+        u64::from(self.word(var::BUSY)) | u64::from(self.word(var::BUSY + 4)) << 32
     }
 }
 
