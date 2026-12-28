@@ -7,10 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# Keep the counters of src/counters.rs in release builds too (dev builds always keep them).
-counters = []
-
 [dependencies]
 ok-vmem.workspace = true
 thiserror.workspace = true
