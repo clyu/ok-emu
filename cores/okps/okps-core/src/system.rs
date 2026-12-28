@@ -202,14 +202,14 @@ impl PlayStation {
     fn enter_shell(&mut self) {
         if let Some(program) = self.setup.program.clone() {
             let (cpu, bus) = (&mut self.cpu, &mut self.bus);
-            let clock = bus.clock;
+            let before = (bus.clock, bus.stored);
             for (i, &b) in program.code.iter().enumerate() {
                 _ = bus.write(program.header.address.wrapping_add(i as u32), Size::Byte, b.into());
             }
             for i in 0..program.header.clear.1.min(0x20_0000) {
                 _ = bus.write(program.header.clear.0.wrapping_add(i), Size::Byte, 0);
             }
-            bus.clock = clock;
+            (bus.clock, bus.stored) = before;
             bus.cache.tags.fill(0);
             cpu.set_register(4, 1);
             cpu.set_register(5, 0);
@@ -311,6 +311,34 @@ mod tests {
             string(a, "name", "okps");
         });
         assert_eq!(output(&mut console, 1), "  -42|okps  |0000beef|\u{7}%\t<NULL>!\n".replace("<NULL>", "000"));
+    }
+
+    #[test]
+    fn a_dumped_bios_starts_a_program_of_any_size_at_once() {
+        let clock_after_start = |size: usize| {
+            let code = |a: Asm| a.finish().0.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+            // The BIOS goes to its shell without doing anything else.
+            let mut a = Asm::new(0xBFC0_0000);
+            a.li(T0, SHELL).jr(T0).nop();
+            let mut rom = code(a);
+            rom.resize(ROM_SIZE, 0);
+            // The program reads from RAM, which waits for the stores before.
+            let mut a = Asm::new(0x8001_0000);
+            a.lui(T0, 0x8000).lw(T1, 0x7000, T0).label("end").b("end").nop();
+            let mut program = code(a);
+            program.resize(size, 0);
+            let header = Header { pc: 0x8001_0000, address: 0x8001_0000, size: size as u32, ..Header::default() };
+            let setup = Setup {
+                bios: Some(rom.into_boxed_slice().try_into().unwrap()),
+                program: Some(Arc::new(Exe { header, code: program })),
+                ..Setup::default()
+            };
+            let mut console = PlayStation::new(setup).unwrap();
+            (0..20).for_each(|_| console.step());
+            assert!((0x8001_0008..0x8001_0010).contains(&console.cpu.pc), "{:08X}", console.cpu.pc);
+            console.bus.clock
+        };
+        assert_eq!(clock_after_start(0x800), clock_after_start(0x10_0000));
     }
 
     #[test]
