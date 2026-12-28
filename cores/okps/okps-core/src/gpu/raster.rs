@@ -150,17 +150,18 @@ impl Gradients {
         Self { at: channels(v).map(|c| c << FRACTION), dx: [0; 5], dy: [0; 5], origin: (v.x, v.y) }
     }
 
-    /// Those that give each vertex its values.
-    fn over(v: &[Vertex; 3], area: i64) -> Self {
+    /// Those that give each vertex its values. `area` is twice the triangle's.
+    ///
+    /// All fits in 32 bits, whose division takes a fraction of the time of 64: the vertices are less than
+    /// 1024 dots and 512 lines apart, and 2 * 255 * 1023 << 12 is less than 1 << 31.
+    fn over(v: &[Vertex; 3], area: i32) -> Self {
         let [a, b, c] = v.each_ref().map(channels);
         let ((x1, y1), (x2, y2)) = ((v[1].x - v[0].x, v[1].y - v[0].y), (v[2].x - v[0].x, v[2].y - v[0].y));
         let mut out = Self::flat(&v[0]);
         for i in 0..5 {
-            let (d1, d2) = (i64::from(b[i] - a[i]), i64::from(c[i] - a[i]));
-            let dx = d1 * i64::from(y2) - d2 * i64::from(y1);
-            let dy = d2 * i64::from(x1) - d1 * i64::from(x2);
-            out.dx[i] = ((dx << FRACTION) / area) as i32;
-            out.dy[i] = ((dy << FRACTION) / area) as i32;
+            let (d1, d2) = (b[i] - a[i], c[i] - a[i]);
+            out.dx[i] = ((d1 * y2 - d2 * y1) << FRACTION) / area;
+            out.dy[i] = ((d2 * x1 - d1 * x2) << FRACTION) / area;
             out.at[i] += 1 << (FRACTION - 1);
         }
         out
@@ -211,8 +212,7 @@ impl Gpu {
         if spread(v[0].x, v[1].x, v[2].x) >= 1024 || spread(v[0].y, v[1].y, v[2].y) >= 512 {
             return (0, 0);
         }
-        let area = i64::from(v[1].x - v[0].x) * i64::from(v[2].y - v[0].y)
-            - i64::from(v[2].x - v[0].x) * i64::from(v[1].y - v[0].y);
+        let area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
         if area == 0 {
             return (0, 0);
         }
@@ -928,6 +928,38 @@ mod tests {
             left_out += u32::from(!expected.is_empty() && gpu.skipped_field() != 2);
         }
         assert!(cut > 1000 && left_out > 1000 && too_large > 10, "{cut}, {left_out}, {too_large}");
+    }
+
+    #[test]
+    fn gradients_are_those_of_whole_divisions() {
+        let mut rng = Rng(11);
+        let mut extremes = 0;
+        for n in 0..200_000 {
+            let mut to = |most: i32| (rng.next() % most as u32) as i32;
+            // The largest that are drawn, or small ones, whose areas divide with and without a rest.
+            let (width, height) = if n % 2 == 0 { (1023, 511) } else { (1 + to(16), 1 + to(16)) };
+            let ends = n % 4 == 0;
+            let v = [(); 3].map(|()| {
+                let mut up_to = |most: i32| if ends { most * to(2) } else { to(most + 1) };
+                let (x, y) = (up_to(width) - 100, up_to(height) - 100);
+                let (u, v) = (up_to(0xFF) as u8, up_to(0xFF) as u8);
+                Vertex { x, y, u, v, rgb: [(); 3].iter().fold(0, |rgb, ()| rgb << 8 | up_to(0xFF) as u32) }
+            });
+            let [(x1, y1), (x2, y2)] = [1, 2].map(|i| (i64::from(v[i].x - v[0].x), i64::from(v[i].y - v[0].y)));
+            let area = x1 * y2 - x2 * y1;
+            if area == 0 {
+                continue;
+            }
+            let g = Gradients::over(&v, area as i32);
+            let [a, b, c] = v.each_ref().map(channels);
+            for i in 0..5 {
+                let (d1, d2) = (i64::from(b[i] - a[i]), i64::from(c[i] - a[i]));
+                let (dx, dy) = ((d1 * y2 - d2 * y1) * 4096, (d2 * x1 - d1 * x2) * 4096);
+                assert_eq!((i64::from(g.dx[i]), i64::from(g.dy[i])), (dx / area, dy / area), "round {n}: {v:?}");
+                extremes += u32::from(dx.abs().max(dy.abs()) > 1 << 29);
+            }
+        }
+        assert!(extremes > 1000, "{extremes}");
     }
 
     #[test]
