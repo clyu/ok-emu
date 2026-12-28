@@ -5,6 +5,7 @@
 //! instruction cache, and the others the physical address.
 
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -514,6 +515,64 @@ impl Board {
         let offset = address as usize & (RAM_SIZE - 1);
         self.ram_changes(offset);
         self.arena.ram_mut()[offset] = v;
+    }
+
+    // ------------------------------------------------------------------ memory for the kernel
+
+    /// Does accesses that cost no time.
+    #[inline]
+    pub(crate) fn at_once<T>(&mut self, access: impl FnOnce(&mut Self) -> T) -> T {
+        let before = (self.clock, self.stored);
+        let v = access(self);
+        (self.clock, self.stored) = before;
+        v
+    }
+
+    /// Where in RAM the bytes from `addr` on lie behind each other, up to `len` of them, if all that a
+    /// program's accesses there do is to read or write them.
+    #[inline]
+    fn plain_ram(&self, addr: u32, len: usize) -> Option<Range<usize>> {
+        let phys = addr & 0x1FFF_FFFF;
+        let plain = phys < 0x80_0000 && matches!(addr >> 29, 0 | 4 | 5) && !self.isolated && self.watch.is_none();
+        let offset = phys as usize & (RAM_SIZE - 1);
+        plain.then(|| offset..RAM_SIZE.min(offset + len))
+    }
+
+    /// Loads the `len` bytes from `addr` on as a program does one by one, but in no time, and gives them
+    /// to `take` in some parts, until that says that it has enough. What does not answer reads as 0.
+    #[inline]
+    pub(crate) fn load_bytes(&mut self, mut addr: u32, mut len: usize, mut take: impl FnMut(&[u8]) -> bool) {
+        while len > 0 {
+            let (count, enough) = match self.plain_ram(addr, len) {
+                Some(place) => (place.len(), take(&self.arena.ram()[place])),
+                None => (1, take(&[self.at_once(|b| b.read(addr, Size::Byte)).unwrap_or(0) as u8])),
+            };
+            if enough {
+                return;
+            }
+            addr = addr.wrapping_add(count as u32);
+            len -= count;
+        }
+    }
+
+    /// Stores `bytes` from `addr` on as a program does one by one, but in no time.
+    pub(crate) fn store_bytes(&mut self, mut addr: u32, mut bytes: &[u8]) {
+        while let Some(&first) = bytes.first() {
+            let count = if let Some(place) = self.plain_ram(addr, bytes.len()) {
+                if self.arena.has_code(place.clone()) {
+                    // What is made of code is noted by 16 bytes.
+                    (place.start & !15..place.end).step_by(16).for_each(|line| self.ram_changes(line));
+                }
+                let count = place.len();
+                self.arena.ram_mut()[place].copy_from_slice(&bytes[..count]);
+                count
+            } else {
+                _ = self.at_once(|b| b.write(addr, Size::Byte, first.into()));
+                1
+            };
+            addr = addr.wrapping_add(count as u32);
+            bytes = &bytes[count..];
+        }
     }
 
     // ------------------------------------------------------------------ registers
@@ -1026,5 +1085,96 @@ impl Board {
             }
             _ => Err(Unanswered),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{PlayStation, Setup};
+    use crate::testing::Rng;
+
+    /// What accesses to memory change, but for the contents of RAM.
+    type State<'a> = ((u64, u64), &'a InstructionCache, &'a [u64], &'a [u32], &'a [u8], Vec<bool>);
+
+    fn state(b: &Board) -> State<'_> {
+        let code = (0..RAM_SIZE).step_by(64).map(|at| b.arena.is_code(at)).collect();
+        ((b.clock, b.stored), &b.cache, &b.compiled[..], &b.code_writes, b.arena.scratchpad(), code)
+    }
+
+    #[test]
+    fn the_kernel_s_bytes_move_as_one_by_one() {
+        // Around the ends of RAM and of its repetitions, code, the scratchpad, and what does not answer.
+        const PLACES: [u32; 8] =
+            [0x1000, 0x1F_FF80, 0x7F_FF80, 0x1F7F_FF80, 0x1F80_0000, 0x1F80_0380, 0x1FC0_0000, 0x1FFF_FF80];
+        let mut rng = Rng(1);
+        let mut boards = [(); 2].map(|()| PlayStation::new(Setup::default()).unwrap().bus);
+        for at in (0..RAM_SIZE as u32).step_by(4) {
+            let word = rng.next();
+            boards.iter_mut().for_each(|b| b.set_ram_word(at, word));
+        }
+        let (mut noted, mut watched) = (0, 0);
+        for n in 0..6000 {
+            if n % 100 == 0 {
+                let (isolated, watch) = (rng.next().is_multiple_of(4), rng.next().is_multiple_of(4));
+                for b in &mut boards {
+                    b.isolated = isolated;
+                    let mut ranges = BusWatch::default();
+                    ranges.add(0x1040, 0x10C0, true, true);
+                    b.set_watch(watch.then_some(ranges));
+                }
+            }
+            // Code that is compiled, that only the cache has, or both.
+            let (code, compiled, fetched) = (0x1000 + rng.next() % 0x180, rng.next(), rng.next());
+            let now = u64::from(rng.next() % 40);
+            for b in &mut boards {
+                if compiled % 2 == 0 {
+                    b.mark_compiled(code as usize);
+                }
+                if fetched % 2 == 0 {
+                    _ = b.fill_line(code);
+                }
+                b.clock += now;
+            }
+            let segment = [0, 0x8000_0000, 0xA000_0000, 0x4000_0000, 0xC000_0000][rng.next() as usize % 5];
+            let addr = segment + PLACES[rng.next() as usize % PLACES.len()] + rng.next() % 0x180;
+            let len = [1, 3, 40, 300][rng.next() as usize % 4].min(1 + rng.next() as usize % 300);
+            let [one_by_one, together] = &mut boards;
+            if rng.next().is_multiple_of(2) {
+                let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                for (at, &v) in (addr..=u32::MAX).chain(0..).zip(&bytes) {
+                    _ = one_by_one.at_once(|b| b.write(at, Size::Byte, v.into()));
+                }
+                together.store_bytes(addr, &bytes);
+            } else {
+                // Up to the first byte that is under a limit.
+                let limit = rng.next() as u8 % 4;
+                let expected: Vec<u8> = (addr..=u32::MAX)
+                    .chain(0..)
+                    .take(len)
+                    .map(|at| one_by_one.at_once(|b| b.read(at, Size::Byte)).unwrap_or(0) as u8)
+                    .take_while(|&v| v >= limit)
+                    .collect();
+                let mut loaded = Vec::new();
+                together.load_bytes(addr, len, |part| {
+                    let end = part.iter().position(|&v| v < limit);
+                    loaded.extend_from_slice(&part[..end.unwrap_or(part.len())]);
+                    end.is_some()
+                });
+                assert_eq!(loaded, expected, "{len} bytes at {addr:08X}");
+            }
+            assert!(state(one_by_one) == state(together), "{len} bytes at {addr:08X}");
+            let near = |b: &Board| [&b.arena.ram()[..0x2000], &b.arena.ram()[RAM_SIZE - 0x400..]].concat();
+            assert!(near(one_by_one) == near(together), "{len} bytes at {addr:08X}");
+            noted += one_by_one.code_writes.len();
+            let hits = boards.each_mut().map(|b| {
+                b.code_writes.clear();
+                b.take_watch_hits()
+            });
+            assert_eq!(hits[0], hits[1]);
+            watched += hits[0].len();
+        }
+        assert!(boards[0].arena.ram() == boards[1].arena.ram());
+        assert!(noted > 400 && watched > 1000, "{noted} {watched}");
     }
 }

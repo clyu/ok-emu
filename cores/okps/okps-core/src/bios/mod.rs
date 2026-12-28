@@ -152,46 +152,48 @@ struct Kernel<'a> {
 // ---------------------------------------------------------------------- memory
 
 impl Kernel<'_> {
-    /// Accesses of functions cost no time of their own.
-    fn access<T>(&mut self, f: impl FnOnce(&mut Board) -> T) -> T {
-        let (clock, stored) = (self.board.clock, self.board.stored);
-        let v = f(self.board);
-        (self.board.clock, self.board.stored) = (clock, stored);
-        v
-    }
+    // Accesses of functions cost no time of their own.
 
     fn byte(&mut self, addr: u32) -> u8 {
-        self.access(|b| b.read(addr, Size::Byte)).unwrap_or(0) as u8
+        self.board.at_once(|b| b.read(addr, Size::Byte)).unwrap_or(0) as u8
     }
 
     fn word(&mut self, addr: u32) -> u32 {
-        self.access(|b| b.read(addr & !3, Size::Word)).unwrap_or(0)
+        self.board.at_once(|b| b.read(addr & !3, Size::Word)).unwrap_or(0)
     }
 
     fn set_byte(&mut self, addr: u32, v: u8) {
-        _ = self.access(|b| b.write(addr, Size::Byte, v.into()));
+        _ = self.board.at_once(|b| b.write(addr, Size::Byte, v.into()));
     }
 
     fn set_word(&mut self, addr: u32, v: u32) {
-        _ = self.access(|b| b.write(addr & !3, Size::Word, v));
+        _ = self.board.at_once(|b| b.write(addr & !3, Size::Word, v));
     }
 
     fn bytes(&mut self, addr: u32, len: u32) -> Vec<u8> {
-        (0..len).map(|i| self.byte(addr.wrapping_add(i))).collect()
+        let mut bytes = Vec::with_capacity(len as usize);
+        self.board.load_bytes(addr, len as usize, |part| {
+            bytes.extend_from_slice(part);
+            false
+        });
+        bytes
     }
 
     fn set_bytes(&mut self, addr: u32, bytes: &[u8]) {
-        for (i, &b) in bytes.iter().enumerate() {
-            self.set_byte(addr.wrapping_add(i as u32), b);
-        }
+        self.board.store_bytes(addr, bytes);
     }
 
     /// The string at `addr`, without its end.
     fn string(&mut self, addr: u32) -> Vec<u8> {
-        if addr == 0 {
-            return Vec::new();
+        let mut text = Vec::new();
+        if addr != 0 {
+            self.board.load_bytes(addr, 0x4000, |part| {
+                let end = part.iter().position(|&b| b == 0);
+                text.extend_from_slice(&part[..end.unwrap_or(part.len())]);
+                end.is_some()
+            });
         }
-        (0..0x4000).map(|i| self.byte(addr.wrapping_add(i))).take_while(|&b| b != 0).collect()
+        text
     }
 
     fn text(&mut self, addr: u32) -> String {
@@ -341,7 +343,7 @@ impl Kernel<'_> {
             0x0800_0001 | u32::from(pal) << 3,
             0x0300_0000,
         ] {
-            _ = self.access(|b| b.write(0x1F80_1814, Size::Word, command));
+            _ = self.board.at_once(|b| b.write(0x1F80_1814, Size::Word, command));
         }
     }
 

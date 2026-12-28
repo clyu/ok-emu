@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use crate::bus::{Board, Parts, ROM_SIZE};
 use crate::cdrom::{Cdrom, Region};
-use crate::cpu::exec::{Bus, Size};
 use crate::cpu::{Cpu, REGISTER_NAMES, disassemble, sr};
 use crate::disc::Disc;
 use crate::exe::Exe;
@@ -202,14 +201,9 @@ impl PlayStation {
     fn enter_shell(&mut self) {
         if let Some(program) = self.setup.program.clone() {
             let (cpu, bus) = (&mut self.cpu, &mut self.bus);
-            let before = (bus.clock, bus.stored);
-            for (i, &b) in program.code.iter().enumerate() {
-                _ = bus.write(program.header.address.wrapping_add(i as u32), Size::Byte, b.into());
-            }
-            for i in 0..program.header.clear.1.min(0x20_0000) {
-                _ = bus.write(program.header.clear.0.wrapping_add(i), Size::Byte, 0);
-            }
-            (bus.clock, bus.stored) = before;
+            bus.store_bytes(program.header.address, &program.code);
+            let (clear, len) = program.header.clear;
+            bus.store_bytes(clear, &vec![0; len.min(0x20_0000) as usize]);
             bus.cache.tags.fill(0);
             cpu.set_register(4, 1);
             cpu.set_register(5, 0);

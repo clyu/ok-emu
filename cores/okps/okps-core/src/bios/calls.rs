@@ -437,7 +437,7 @@ impl Kernel<'_> {
 
     /// The registers that a function changes go by their addresses.
     pub(super) fn register(&mut self, addr: u32, v: u32) {
-        _ = self.access(|b| b.write(addr, Size::Word, v));
+        _ = self.board.at_once(|b| b.write(addr, Size::Word, v));
     }
 
     // ------------------------------------------------------------------ strings
