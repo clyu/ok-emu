@@ -1,6 +1,6 @@
-//! Loops in which a program waits for something to change in memory: for an interrupt's handler to count a
-//! frame, or for the last word of a DMA transfer. Each iteration does what the last one did until an event
-//! changes that, and many count down how long they wait at most, in a register or in memory.
+//! Loops in which a program waits: for an interrupt's handler to count a frame, for the end of a DMA
+//! transfer, for the GPU or the MDEC to be done. Each iteration does what the last one did until an event
+//! changes something, and many count down how long they wait at most, in a register or in memory.
 //!
 //! Where an event comes, the program may be in such a loop ([`Waits::may_wait`]). The interpreter then
 //! runs an iteration, from the next instruction to where that comes next, and beside each value that it
@@ -10,7 +10,8 @@
 //! - what the iteration takes from the one before has changed by the slope that it was given;
 //! - each branch goes the same way ([`less`] and [`equal`] say for how long), and what else depends on
 //!   a value does so linearly, modulo 2^32;
-//! - the loop reads nothing but memory, which only its own stores and DMA change;
+//! - the loop reads the same: from memory, which only its own stores and DMA change, and from devices up
+//!   to when they may give something else ([`Board::steady_until`]);
 //! - it takes the same time: the cache is left as it was found, and RAM is as far behind with stores where
 //!   the iteration ends as where it began;
 //! - no event comes.
@@ -18,11 +19,12 @@
 //! So many iterations are skipped at once, up to the last one that ends before the next event. That one
 //! happens within an iteration, and the loop goes on alike after it, up to the next one, unless
 //!
-//! - DMA changed a word that it reads;
+//! - a word or a register that it reads has changed;
 //! - DMA held the processor up while the loop's stores were on their way;
 //! - there is an interrupt, or a frame ends.
 //!
-//! The interpreter then brings the processor from the start of the iteration to where the event came.
+//! The interpreter then brings the processor from the start of the iteration to where the event came. This
+//! is no way to read a timer ([`Board::keeps_time`]): the loop is looked at again after each event.
 //!
 //! What the interpreter runs here takes the host far longer than compiled code, so this keeps account of
 //! what each loop took and what it saved ([`Place`]).
@@ -44,10 +46,11 @@ const LONGEST: usize = 128;
 /// slopes, unless what it began with was still from before the loop or an event, and the next uses them.
 const TRIES: u32 = 4;
 
-/// About how many cycles of the host an instruction takes that the interpreter runs here, and one of
-/// compiled code in such loops.
+/// About how many cycles of the host an instruction takes that the interpreter runs here, one of compiled
+/// code in such loops, and a read of a device in that.
 const STEP: i64 = 150;
 const COMPILED: i64 = 1;
+const DEVICE: i64 = 100;
 
 /// How many of them running a loop here may take beyond what skipping saves, in all, and how many saved
 /// ones are remembered of it at most.
@@ -111,6 +114,18 @@ struct Word {
     stored: bool,
 }
 
+/// A read of a device's register in an iteration.
+#[derive(Debug, Clone, Copy)]
+struct Read {
+    /// Which of its instructions did it, from 0 on.
+    insn: usize,
+    phys: u32,
+    /// The word there,
+    word: u32,
+    /// and what the instruction loaded.
+    value: u32,
+}
+
 /// An iteration as it runs.
 #[derive(Debug)]
 struct Iteration {
@@ -132,8 +147,13 @@ struct Iteration {
     /// The addresses of its instructions, and the time from its start to the end of each.
     pcs: Vec<u32>,
     ends: Vec<u32>,
-    /// The iterations after it in which all branches go as they did in it.
+    /// The iterations after it in which all branches go as they did in it,
     same: u64,
+    /// and the time after it for which devices give what it read from them.
+    slack: u64,
+    reads: Vec<Read>,
+    /// One of them cannot be read as of before an event any more once that came.
+    keeps: bool,
     /// The cache had all of its code,
     cached: bool,
     /// or these of its lines were filled, with the tags that they had before.
@@ -156,6 +176,9 @@ impl Default for Iteration {
             pcs: Vec::with_capacity(LONGEST),
             ends: Vec::with_capacity(LONGEST),
             same: 0,
+            slack: 0,
+            reads: Vec::new(),
+            keeps: false,
             cached: false,
             filled: Vec::new(),
         }
@@ -252,7 +275,8 @@ impl Iteration {
         self.pcs.clear();
         self.ends.clear();
         self.filled.clear();
-        (self.same, self.cached) = (u64::MAX, true);
+        self.reads.clear();
+        (self.same, self.slack, self.keeps, self.cached) = (u64::MAX, u64::MAX, false, true);
     }
 
     /// Whether the next instruction is the one that it started with, called from the same place.
@@ -351,8 +375,9 @@ impl Iteration {
         let op = Op::decode(pc, console.bus.peek_code(pc))?;
         // The register that it changes, with the slope of what that gets,
         let mut to = (0, 0);
-        // or of what it loads.
+        // or of what it loads, and the address if that is a device's.
         let mut loaded = (0, 0);
+        let mut device = None;
         match op {
             Op::Alu { op, d, s, t, overflows } => {
                 let (a, b) = (self.register(console, s), self.operand(console, t));
@@ -370,12 +395,18 @@ impl Iteration {
             }
             Op::Load { part, t, base, disp, .. } => {
                 let addr = self.address(console, part, base, disp)?;
-                let w = self.word(&console.bus, memory(addr)?);
-                w.taken |= !w.stored;
-                if part != Part::Word && w.slope != 0 {
-                    return None;
-                }
-                loaded = (t, w.slope);
+                let slope = if let Some(at) = memory(addr) {
+                    let w = self.word(&console.bus, at);
+                    w.taken |= !w.stored;
+                    if part != Part::Word && w.slope != 0 {
+                        return None;
+                    }
+                    w.slope
+                } else {
+                    device = Some(addr);
+                    0
+                };
+                loaded = (t, slope);
             }
             Op::Store { part, t, base, disp } => {
                 let addr = self.address(console, part, base, disp)?;
@@ -418,6 +449,13 @@ impl Iteration {
         let bus = &console.bus;
         self.pcs.push(pc);
         self.ends.push((bus.clock - self.clock) as u32);
+        if let Some(addr) = device {
+            let phys = addr & 0x1FFF_FFFF;
+            self.slack = self.slack.min(bus.steady_until(phys)?.checked_sub(bus.clock + 1)?);
+            self.keeps |= Board::keeps_time(phys);
+            let (word, value) = (bus.peek_register(phys)?, console.cpu.load_value);
+            self.reads.push(Read { insn: self.pcs.len() - 1, phys, word, value });
+        }
         // One that changes code does not wait.
         bus.code_writes.is_empty().then_some(())
     }
@@ -455,9 +493,26 @@ impl Iteration {
         self.cached && self.memory.iter().all(|w| !w.stored || w.at >= RAM_SIZE as u32)
     }
 
-    /// Events came: whether DMA changed something in RAM that it reads.
-    fn finds_changes(&self, bus: &Board) -> bool {
-        self.memory.iter().any(|w| !w.stored && word(bus, w.at) != w.was)
+    /// Events came after the first `begun` instructions of the next one, which begins now: whether one of its
+    /// reads after them, or one of the iteration after it, finds something else than before. If not, `slack`
+    /// is from now on.
+    fn finds_changes(&mut self, bus: &mut Board, begun: usize) -> bool {
+        // DMA changes RAM.
+        if self.memory.iter().any(|w| !w.stored && word(bus, w.at) != w.was) {
+            return true;
+        }
+        let (clock, cycles) = (bus.clock, self.cycles());
+        self.slack = u64::MAX;
+        let changed = self.reads.iter().any(|read| {
+            let end = clock + u64::from(self.ends[read.insn]);
+            bus.clock = if read.insn < begun { end + cycles } else { end };
+            let steady = bus.steady_until(read.phys).and_then(|time| time.checked_sub(bus.clock + 1));
+            // From the iteration before this one on.
+            self.slack = self.slack.min(steady.unwrap_or(0).saturating_add(bus.clock + cycles - end));
+            steady.is_none() || bus.peek_register(read.phys) != Some(read.word)
+        });
+        bus.clock = clock;
+        changed
     }
 
     /// Runs the first `count` instructions of the next one, which came before the last events. These held
@@ -473,8 +528,11 @@ impl Iteration {
         };
         swap(&mut console.bus);
         console.bus.clock -= held;
-        for _ in 0..count {
+        for insn in 0..count {
             console.execute();
+            if let Some(read) = self.reads.iter().find(|read| read.insn == insn) {
+                console.cpu.load_value = read.value;
+            }
         }
         console.bus.clock += held;
         swap(&mut console.bus);
@@ -482,7 +540,7 @@ impl Iteration {
 
     /// The cycles of the host that skipping one like it saves, about.
     fn worth(&self) -> i64 {
-        COMPILED * self.ends.len() as i64
+        COMPILED * self.ends.len() as i64 + DEVICE * self.reads.len() as i64
     }
 
     /// The time that it took.
@@ -504,6 +562,7 @@ impl Iteration {
         bus.clock += cycles;
         bus.stored += cycles;
         self.same -= count;
+        self.slack -= cycles;
     }
 }
 
@@ -645,8 +704,8 @@ impl Waits {
             while let Some(left) = console.bus.sched.deadline().checked_sub(console.bus.clock + 1) {
                 // Those that end before the event.
                 let mut count = left / cycles;
-                let goes_on = count < it.same;
-                count = count.min(it.same);
+                let goes_on = !it.keeps && count < it.same && (count + 1).saturating_mul(cycles) <= it.slack;
+                count = count.min(it.same).min(it.slack / cycles);
                 if count > 0 {
                     it.skip(console, count);
                     begun = 0;
@@ -673,7 +732,8 @@ impl Waits {
                 // It goes on as if it had begun later.
                 held = bus.clock - at;
                 bus.clock = clock + held;
-                if bus.gpu.frames != frame || console.cpu.interrupted(bus.irq.pending()) || it.finds_changes(bus) {
+                if bus.gpu.frames != frame || console.cpu.interrupted(bus.irq.pending()) || it.finds_changes(bus, begun)
+                {
                     break;
                 }
             }

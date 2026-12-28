@@ -324,6 +324,14 @@ impl Timers {
         }
     }
 
+    /// From when on a read of timer 1 may give another count than the last one, if it counts the lines'
+    /// horizontal blankings. A read does nothing else then than the start of the next line, which has the
+    /// timer count up to it.
+    pub fn steady_until(&self, video: &Video) -> Option<u64> {
+        let t = &self.timers[1];
+        (t.source(1) == Source::Blankings).then(|| video.hblank_time(t.passed + 1))
+    }
+
     /// What a read would give, without its effects and as of the last time the timer was run.
     pub fn peek(&self, n: usize, register: u32) -> u32 {
         let t = &self.timers[n];

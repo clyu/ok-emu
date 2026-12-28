@@ -616,7 +616,7 @@ fn programs_that_wait_are_skipped_alike() {
     }
     type Build = fn(&mut Asm);
     // What each waits for, and the part of its instructions that is skipped, in percent.
-    let programs: [(&str, RangeInclusive<u64>, Build); 18] = [
+    let programs: [(&str, RangeInclusive<u64>, Build); 23] = [
         ("nothing", 99..=100, |a| _ = a.label("end").b("end").nop()),
         ("a frame, with a count in a register", 95..=100, |a| wait_for_a_frame(a, 0x10_0000)),
         ("a frame, up to a count that ends sooner", 90..=100, |a| wait_for_a_frame(a, 5000)),
@@ -636,10 +636,38 @@ fn programs_that_wait_are_skipped_alike() {
             a.label("again").la(T2, "kernel").jalr(RA, T2).li(T1, 0).li(AT, 1).beq(V0, AT, "over").li(A0, 1);
             a.la(T2, "kernel").jalr(RA, T2).li(T1, 1).li(AT, 1).bne(V0, AT, "again").mov(A0, ZERO).label("over");
         }),
+        ("the GPU, by a function", 35..=100, |a| {
+            a.li(T0, 0x0200_0000).sw(T0, 0x810, S0).sw(ZERO, 0x810, S0).li(T0, 0x01FF_03F0).sw(T0, 0x810, S0);
+            a.li(A0, 0x1F80_1814).label("again").jal("read").nop().srl(V0, V0, 26).andi(V0, V0, 1);
+            a.beq(V0, ZERO, "again").nop();
+        }),
+        ("a DMA transfer, by the channel", 70..=100, |a| {
+            copy_from_the_gpu(a);
+            a.lui(T1, 0x100).label("again").lw(V0, 0xA8, S0).nop().and(V0, V0, T1).bne(V0, ZERO, "again").nop();
+        }),
         ("a DMA transfer, by its last word", 80..=100, |a| {
             a.li(S2, 0x8000_0000 + DATA + 0xFFC).sw(ZERO, 0, S2);
             copy_from_the_gpu(a);
             a.label("again").lw(V0, 0, S2).nop().beq(V0, ZERO, "again").nop();
+        }),
+        ("lines, by timer 1", 70..=100, |a| {
+            a.lw(V0, 0x110, S0).nop().addiu(V0, V0, 20).andi(A0, V0, 0xFFFF);
+            a.label("again").lw(V0, 0x110, S0).lw(V1, 0x110, S0).nop().bne(V0, V1, "again").nop();
+            a.bne(V0, A0, "again").nop();
+        }),
+        ("an interrupt that is not let through", 95..=100, |a| {
+            // Timer 1 counts 200 lines.
+            a.li(T0, 200).sw(T0, 0x118, S0).li(T0, 0x110).sw(ZERO, 0x70, S0).sw(T0, 0x114, S0);
+            a.label("again").lw(V0, 0x70, S0).nop().andi(V0, V0, 0x20).beq(V0, ZERO, "again").nop();
+        }),
+        ("the MDEC", 20..=100, |a| {
+            // 24 blocks that have nothing but an end each, to come out as 4 bits a dot.
+            a.li(T0, 0x8000_0000).sw(T0, 0x824, S0).li(T0, 0x3000_0018).sw(T0, 0x820, S0).li(T0, 0xFE00_0400);
+            for _ in 0..24 {
+                a.sw(T0, 0x820, S0);
+            }
+            a.li(T1, 48).label("again").lw(V0, 0x824, S0).nop().bltz(V0, "again").addiu(T1, T1, -1);
+            a.lw(V0, 0x820, S0).nop().bgtz(T1, "again").nop();
         }),
         ("nothing, but prints", 0..=0, |a| {
             // The kernel's function does nothing.

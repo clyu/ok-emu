@@ -691,6 +691,7 @@ impl Board {
             0x1F80_1810 => self.gpu.peek_gp0(),
             0x1F80_1814 => self.gpu.status(now),
             0x1F80_1820 => 0,
+            0x1F80_1824 if now < self.mdec.steady_until() => self.mdec.peek_status(),
             0x1F80_1824 => self.mdec.clone().status(now),
             r @ 0x1F80_1C00..0x1F80_2000 => {
                 let half = |at: u32| self.spu.read(at & 0x3FE, now);
@@ -700,6 +701,26 @@ impl Board {
             0x1F80_1024..0x1F80_2000 => 0,
             _ => return None,
         })
+    }
+
+    /// From which time on a read of the register at the physical address `phys` may give something else than
+    /// one now, by the clock after it, unless an event or a store comes before. Until then it changes nothing
+    /// that shows after the next event. `None` for registers that each read may change, and for those that
+    /// programs are not known to wait for.
+    pub fn steady_until(&self, phys: u32) -> Option<u64> {
+        match phys & !3 {
+            0x1F80_1070 | 0x1F80_1074 | 0x1F80_1080..0x1F80_1100 => Some(NEVER),
+            0x1F80_1110 => self.timers.steady_until(&self.gpu.video),
+            0x1F80_1814 => Some(self.gpu.busy_until()).filter(|&t| t > self.clock).or(Some(NEVER)),
+            0x1F80_1824 => Some(self.mdec.steady_until()),
+            _ => None,
+        }
+    }
+
+    /// Whether that register's device keeps the time that it has come to, a timer, so that it cannot be read
+    /// as of a time before the last event.
+    pub fn keeps_time(phys: u32) -> bool {
+        phys & !3 == 0x1F80_1110
     }
 
     fn write_register(&mut self, phys: u32, size: Size, value: u32) -> Result<(), Unanswered> {
@@ -1179,6 +1200,66 @@ mod tests {
             assert_eq!(status >> 26 & 1, u32::from(clock + IO_WAIT >= done), "{clock} of {done}");
             assert_eq!(Some(status), board.peek_register(0x1F80_1814));
         }
+    }
+
+    #[test]
+    fn registers_give_the_same_while_they_are_steady() {
+        let mut rng = Rng(3);
+        let mut board = PlayStation::new(Setup::default()).unwrap().bus;
+        // How often each kind of register was read again, and how many of those had changed at the end.
+        let mut reads = [(0, 0); 5];
+        for n in 0..40_000 {
+            let r = rng.next();
+            match n % 8 {
+                0 => {
+                    // Timer 1's mode or its target.
+                    board.write(0x1F80_1114 + (r & 4), Size::Word, r >> 16 & 0x1FFF).unwrap();
+                }
+                1 => {
+                    // A fill, which takes the GPU some time.
+                    for word in [0x0200_0000, 0, (r & 0x3F) << 16 | 0x100] {
+                        board.write(0x1F80_1810, Size::Word, word).unwrap();
+                    }
+                }
+                2 => {
+                    // Blocks that have nothing but an end each.
+                    board.write(0x1F80_1824, Size::Word, 1 << 31).unwrap();
+                    board.write(0x1F80_1820, Size::Word, 1 << 29 | 24).unwrap();
+                    (0..24).for_each(|_| board.write(0x1F80_1820, Size::Word, 0xFE00_0400).unwrap());
+                }
+                3 => {
+                    // Room for another one.
+                    (0..r % 20).for_each(|_| _ = board.read(0x1F80_1820, Size::Word).unwrap());
+                }
+                _ => {}
+            }
+            let kind = rng.next() as usize % reads.len();
+            let at = match kind {
+                0 => 0x1F80_1070 + (r & 4),
+                1 => 0x1F80_1080 + (r & 0x7C),
+                2 => 0x1F80_1110,
+                3 => 0x1F80_1814,
+                _ => 0x1F80_1824,
+            };
+            let first = board.read(at, Size::Word).unwrap();
+            if let Some(until) = board.steady_until(at) {
+                // The clock after a read counts.
+                let room = until.min(board.sched.deadline()).saturating_sub(board.clock + IO_WAIT + 1);
+                if room > 0 {
+                    board.clock += u64::from(rng.next()) % room;
+                    assert_eq!(board.read(at, Size::Word).unwrap(), first, "{at:X}, {until}");
+                    reads[kind].0 += 1;
+                }
+                if (board.clock..board.sched.deadline()).contains(&until) {
+                    board.clock = until;
+                    reads[kind].1 += u32::from(board.read(at, Size::Word).unwrap() != first);
+                }
+            }
+            board.events();
+            board.clock += u64::from(rng.next() % 3000);
+            board.events();
+        }
+        assert!(reads.iter().all(|r| r.0 > 100) && reads[2..].iter().all(|r| r.1 > 100), "{reads:?}");
     }
 
     /// What accesses to memory change, but for the contents of RAM.

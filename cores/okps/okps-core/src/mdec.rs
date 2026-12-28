@@ -10,6 +10,8 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sched::NEVER;
+
 /// Words that the buffer for what it is sent holds.
 const INPUT_WORDS: usize = 32;
 /// Words that wait to be read at most when another block comes behind them.
@@ -192,6 +194,11 @@ impl Mdec {
     /// The status register at `now`.
     pub fn status(&mut self, now: u64) -> u32 {
         self.run(now);
+        self.peek_status()
+    }
+
+    /// [`Mdec::status`], as of the last [`Mdec::run`].
+    pub fn peek_status(&self) -> u32 {
         let block = if self.coloured() { (self.block as u32 + 4) % 6 } else { 4 };
         let full = self.input.len() >= 2 * INPUT_WORDS;
         u32::from(self.output.is_empty()) << 31
@@ -230,6 +237,12 @@ impl Mdec {
     /// When the next block is worked out, if one that has come is not yet.
     pub fn next_output(&self) -> Option<u64> {
         self.complete.then_some(self.ready)
+    }
+
+    /// From when on the status register may have something else than [`Mdec::peek_status`], unless words come
+    /// or go.
+    pub fn steady_until(&self) -> u64 {
+        if self.complete && self.has_room() { self.ready } else { NEVER }
     }
 
     /// Reads the next word that came out.
