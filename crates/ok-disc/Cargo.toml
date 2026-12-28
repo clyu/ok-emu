@@ -1,0 +1,20 @@
+[package]
+name = "ok-disc"
+description = "Disc images of CDs for ok-emu's cores: cue sheets, CHD files, and the files on the discs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+sha1_smol.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
+claxon.workspace = true
+
+[lints]
+workspace = true

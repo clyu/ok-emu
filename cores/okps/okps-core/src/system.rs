@@ -3,10 +3,11 @@
 use std::io;
 use std::sync::Arc;
 
+use ok_disc::Disc;
+
 use crate::bus::{Board, Parts, ROM_SIZE};
 use crate::cdrom::{Cdrom, Region};
 use crate::cpu::{Cpu, REGISTER_NAMES, disassemble, sr};
-use crate::disc::Disc;
 use crate::exe::Exe;
 use crate::memcard::{self, MemoryCard};
 use crate::pad::{Pad, PadKind};
@@ -277,8 +278,11 @@ impl PlayStation {
 
 #[cfg(test)]
 mod tests {
+    use ok_disc::testing::iso;
+
     use super::*;
     use crate::asm::{Asm, reg::*};
+    use crate::cdrom::DATA_MODE;
     use crate::exe::Header;
 
     #[test]
@@ -392,7 +396,7 @@ mod tests {
             call(a, 0xA0, 0x51, &[]);
             string(a, "file", "cdrom:\\MAIN.EXE;1");
         });
-        let disc = Disc::from_bytes(crate::testing::iso(&[("MAIN.EXE", &file)])).unwrap();
+        let disc = Disc::from_bytes(iso(&[("MAIN.EXE", &file)]), DATA_MODE).unwrap();
         console.bus.cdrom.set_disc(Some(Arc::new(disc)));
         // 513 sectors at 150 a second.
         output(&mut console, 190);
@@ -418,7 +422,7 @@ mod tests {
             string(a, "program", "cdrom:\\MAIN.EXE;1");
         });
         let files = [("SYSTEM.CNF", &b"BOOT = cdrom:\\MAIN.EXE;1"[..]), ("MAIN.EXE", &program)];
-        console.bus.cdrom.set_disc(Some(Arc::new(Disc::from_bytes(crate::testing::iso(&files)).unwrap())));
+        console.bus.cdrom.set_disc(Some(Arc::new(Disc::from_bytes(iso(&files), DATA_MODE).unwrap())));
         console.bus.arena.ram_mut()[0x2_0000..0x2_0300].fill(0xEE);
         output(&mut console, 15);
         assert_eq!(console.cpu.r[S0 as usize..][..3], [0, 0, 1]);

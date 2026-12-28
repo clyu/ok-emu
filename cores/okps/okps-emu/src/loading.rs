@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ok_disc::Disc;
 use okps_core::bus::ROM_SIZE;
-use okps_core::cdrom::Region;
-use okps_core::disc::Disc;
+use okps_core::cdrom::{DATA_MODE, Region};
 use okps_core::exe::Exe;
 use okps_core::memcard::MemoryCard;
 use okps_core::system::Setup;
@@ -81,7 +81,7 @@ pub fn setup(path: &Path, config: &Config) -> Result<Setup, EmuError> {
         }
         let files = if ends_in("m3u") { playlist(path)? } else { vec![path.to_owned()] };
         for file in files {
-            setup.discs.push(Arc::new(Disc::open(&file).map_err(|e| EmuError::Invalid(e.to_string()))?));
+            setup.discs.push(Arc::new(Disc::open(&file, DATA_MODE).map_err(|e| EmuError::Invalid(e.to_string()))?));
         }
         setup.discs.first().and_then(|disc| Region::of(disc))
     };

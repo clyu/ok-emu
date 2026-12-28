@@ -38,8 +38,8 @@ use std::os::unix::fs::FileExt;
 
 use flate2::read::DeflateDecoder;
 
-use crate::disc::{Kind, RAW_SECTOR, SECTORS_PER_SECOND, SYNC};
 use crate::reader::Source;
+use crate::{Kind, RAW_SECTOR, SECTORS_PER_SECOND, SYNC};
 
 /// Bytes of a sector with those of its subchannel.
 pub const UNIT: usize = RAW_SECTOR + SUBCHANNEL;
@@ -102,8 +102,9 @@ fn damaged(why: &str) -> io::Error {
 }
 
 impl Chd {
-    /// Reads all but the hunks of a file. The error says what is wrong with it.
-    pub fn open(file: File) -> Result<Self, String> {
+    /// Reads all but the hunks of a file, with the `mode` of [`Disc::open`](crate::Disc::open). The error says
+    /// what is wrong with it.
+    pub fn open(file: File, mode: u8) -> Result<Self, String> {
         let read = |offset: u64, size: usize| {
             let mut bytes = vec![0; size];
             file.read_exact_at(&mut bytes, offset).map(|()| bytes).map_err(|e| match e.kind() {
@@ -136,7 +137,7 @@ impl Chd {
         if hunk_size > 1 << 20 {
             return Err(format!("its hunks of {hunk_size} bytes are too large"));
         }
-        let tracks = read_tracks(&read, long(48), size)?;
+        let tracks = read_tracks(&read, long(48), size, mode)?;
         let count = size.div_ceil(hunk_size as u64) as usize;
         let names = || header[16..32].chunks_exact(4).take_while(|name| *name != [0; 4]);
         let codecs = names().map(|name| match name {
@@ -201,6 +202,7 @@ fn read_tracks(
     read: &impl Fn(u64, usize) -> Result<Vec<u8>, String>,
     mut at: u64,
     size: u64,
+    mode: u8,
 ) -> Result<Vec<ChdTrack>, String> {
     let mut tracks = Vec::new();
     let mut unit = 0;
@@ -215,7 +217,7 @@ fn read_tracks(
             let text = read(at + 16, number(&head[5..8]) as usize)?;
             let text = String::from_utf8_lossy(&text);
             let bad = || format!("its track `{}` is not supported", text.trim_end_matches('\0'));
-            let track = parse_track(&text, unit).ok_or_else(bad)?;
+            let track = parse_track(&text, unit, mode).ok_or_else(bad)?;
             unit = (unit + track.sectors).next_multiple_of(4);
             length += track.pregap + track.sectors + track.postgap;
             if length > MOST_SECTORS || u64::from(unit) * UNIT as u64 > size {
@@ -229,7 +231,7 @@ fn read_tracks(
 }
 
 /// The track that `text` tells of, if its kind is known; its sectors start with the one at `unit`.
-fn parse_track(text: &str, unit: u32) -> Option<ChdTrack> {
+fn parse_track(text: &str, unit: u32, mode: u8) -> Option<ChdTrack> {
     let value = |name: &str| {
         let mut fields = text.trim_end_matches('\0').split_ascii_whitespace().filter_map(|f| f.split_once(':'));
         fields.find(|f| f.0 == name).map(|f| f.1)
@@ -237,8 +239,9 @@ fn parse_track(text: &str, unit: u32) -> Option<ChdTrack> {
     let sectors = |name: &str| value(name).map_or(Some(0), |v| v.parse().ok().filter(|&n| n <= MOST_SECTORS));
     let kind = match value("TYPE")? {
         "AUDIO" => Kind::Audio,
-        // What an .iso file becomes, which does not tell its mode: a PlayStation's disc has mode 2.
-        "MODE1" | "MODE2_FORM1" => Kind::Data { mode: 2, bytes: 2048 },
+        // What an .iso file becomes, which does not tell its mode.
+        "MODE1" => Kind::Data { mode, bytes: 2048 },
+        "MODE2_FORM1" => Kind::Data { mode: 2, bytes: 2048 },
         "MODE1_RAW" => Kind::Data { mode: 1, bytes: 2352 },
         "MODE2" | "MODE2_FORM_MIX" => Kind::Data { mode: 2, bytes: 2336 },
         "MODE2_RAW" => Kind::Data { mode: 2, bytes: 2352 },
@@ -518,8 +521,7 @@ fn parity(data: impl Iterator<Item = u8>) -> [u8; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disc::{Disc, LEAD_IN, When, to_msf};
-    use crate::testing::Rng;
+    use crate::{Disc, LEAD_IN, When, to_msf};
     use std::path::{Path, PathBuf};
 
     /// What `chdman createcd -c <name>` made of the disc that [`write_disc`] writes; `cdfl` with
@@ -532,11 +534,23 @@ mod tests {
         ("large", include_bytes!("../tests/chd/large.chd")),
     ];
 
+    /// Random numbers: xorshift64*.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
+        }
+    }
+
     struct Dir(PathBuf);
 
     impl Dir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("okps-chd-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("ok-disc-chd-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -616,7 +630,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> Result<Disc, String> {
-        Disc::open(path).map_err(|e| e.to_string())
+        Disc::open(path, 2).map_err(|e| e.to_string())
     }
 
     /// A file without compression, with this version, size of a unit, parent and tracks.
@@ -653,7 +667,7 @@ mod tests {
         assert_eq!(expected.0, [(1, 0, 150), (2, 187, 193), (3, 229, 238)]);
         for (name, file) in FILES {
             let path = dir.file("disc.chd", file);
-            let chd = Chd::open(File::open(&path).unwrap()).unwrap();
+            let chd = Chd::open(File::open(&path).unwrap(), 2).unwrap();
             for (n, hunk) in chd.hunks.iter().enumerate() {
                 assert!(chd.load(n as u64).is_ok(), "{name}: {hunk:?}");
             }
@@ -754,6 +768,11 @@ mod tests {
         let at = |n: usize, byte: usize| (sectors[n].0, sectors[n].1[byte]);
         assert_eq!([at(150, 24), at(150, 15), at(150, 2072)], [1, 2, 0].map(|v| (Some(true), v)));
         assert_eq!(at(152, 24), (Some(true), 0), "a hunk of zeros");
+        for (kind, mode) in [("MODE1", 1), ("MODE2_FORM1", 2), ("MODE2_RAW", 2)] {
+            let file = plain(5, UNIT as u32, 0, &[&format!("TRACK:1 TYPE:{kind} FRAMES:4")], &[None; 2]);
+            let disc = Disc::open(&dir.file("b.chd", &file), 1).unwrap();
+            assert!(matches!(disc.tracks[0].kind, Kind::Data { mode: m, .. } if m == mode), "{kind}");
+        }
         assert_eq!([at(153, 16), at(154, 2351)], [(Some(true), 3); 2]);
         assert_eq!([at(157, 100), at(161, 100), at(163, 100)], [(Some(true), 0), (Some(false), 0), (Some(false), 6)]);
     }

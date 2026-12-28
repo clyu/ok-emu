@@ -1,6 +1,12 @@
-//! Discs: images of them, as files that hold their sectors, and the files that are on them.
+//! CDs: images of them, as files that hold their sectors, and the files that are on them.
 //!
-//! Sectors are counted from minute 0 of the disc on, 150 before the first one of an image.
+//! [`Disc::open`] reads cue sheets, CHD files and files of one track. A drive says with [`Disc::expect`]
+//! which sectors it reads next, and has them without waiting for the host's disk or a CHD's compression:
+//! a thread loads them meanwhile, from any of the images. How long that takes changes nothing of what is
+//! read.
+//!
+//! Sectors are counted from minute 0 of the disc on, 150 before the first one of an image. Of the
+//! subchannels, only the position is there, worked out from the tracks.
 
 use std::fs::File;
 use std::io;
@@ -11,10 +17,13 @@ use std::sync::Mutex;
 
 use thiserror::Error;
 
-use crate::chd::{self, Chd};
-use crate::reader::{Reader, Source};
+mod chd;
+mod reader;
+pub mod testing;
 
-pub use crate::reader::When;
+use chd::Chd;
+pub use reader::When;
+use reader::{Reader, Source};
 
 /// Bytes of a sector as it lies on the disc.
 pub const RAW_SECTOR: usize = 2352;
@@ -23,7 +32,7 @@ pub const SECTORS_PER_SECOND: u32 = 75;
 /// Sectors before the first of the image: two seconds.
 pub const LEAD_IN: u32 = 150;
 /// What a sector of data starts with.
-pub(crate) const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
+const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 
 #[derive(Debug, Error)]
 pub enum DiscError {
@@ -178,9 +187,10 @@ fn words(line: &str) -> Vec<String> {
 }
 
 impl Disc {
-    /// Opens a disc image: a cue sheet, a CHD, or a file of sectors that is one track of data.
-    /// Damaged subchannels come from an `.sbi` file next to it.
-    pub fn open(path: &Path) -> Result<Self, DiscError> {
+    /// Opens a disc image: a cue sheet, a CHD, or a file of sectors that is one track of data. `mode` is
+    /// that of the console's sectors of data, for an image that does not tell it. Damaged subchannels come
+    /// from an `.sbi` file next to it.
+    pub fn open(path: &Path, mode: u8) -> Result<Self, DiscError> {
         let read = |path: &Path| std::fs::read(path).map_err(|source| DiscError::Read { path: path.into(), source });
         let is = |name: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(name));
         let source = |source| DiscError::Read { path: path.into(), source };
@@ -188,12 +198,12 @@ impl Disc {
             let sheet = String::from_utf8_lossy(&read(path)?).into_owned();
             Self::from_cue(&sheet, path)?
         } else if is("chd") {
-            let chd = Chd::open(File::open(path).map_err(source)?);
+            let chd = Chd::open(File::open(path).map_err(source)?, mode);
             Self::from_chd(chd.map_err(|why| DiscError::Chd { path: path.into(), why })?)
         } else {
             let file = File::open(path).map_err(source)?;
             let len = file.metadata().map_err(source)?.len();
-            Self::one_track(Box::new(file), len).map_err(source)?.ok_or_else(|| DiscError::Size(path.into()))?
+            Self::one_track(Box::new(file), len, mode).map_err(source)?.ok_or_else(|| DiscError::Size(path.into()))?
         };
         if let Ok(sbi) = std::fs::read(path.with_extension("sbi")) {
             disc.read_damage(&sbi);
@@ -201,13 +211,13 @@ impl Disc {
         Ok(disc)
     }
 
-    /// A disc of one track of data, from the bytes of its sectors.
-    pub fn from_bytes(image: Vec<u8>) -> Option<Self> {
+    /// A disc of one track of data, from the bytes of its sectors, with the `mode` of [`Disc::open`].
+    pub fn from_bytes(image: Vec<u8>, mode: u8) -> Option<Self> {
         let len = image.len() as u64;
-        Self::one_track(Box::new(Memory(image)), len).ok().flatten()
+        Self::one_track(Box::new(Memory(image)), len, mode).ok().flatten()
     }
 
-    fn one_track(source: Box<dyn Source>, len: u64) -> io::Result<Option<Self>> {
+    fn one_track(source: Box<dyn Source>, len: u64, mode: u8) -> io::Result<Option<Self>> {
         if len < 2048 {
             return Ok(None);
         }
@@ -215,7 +225,7 @@ impl Disc {
         let kind = if start[..12] == SYNC {
             Kind::Data { mode: start[15] & 3, bytes: RAW_SECTOR as u32 }
         } else if len.is_multiple_of(2048) {
-            Kind::Data { mode: 2, bytes: 2048 }
+            Kind::Data { mode, bytes: 2048 }
         } else if len.is_multiple_of(2336) {
             Kind::Data { mode: 2, bytes: 2336 }
         } else {
@@ -452,7 +462,7 @@ impl Disc {
 
     /// Waits until what is expected is loaded.
     #[cfg(test)]
-    pub(crate) fn settle(&self) {
+    fn settle(&self) {
         self.reader.settle();
     }
 
@@ -538,14 +548,6 @@ impl Disc {
         out.truncate(size as usize);
         Some(out)
     }
-
-    /// The line of the license in the disc's fourth sector that names the region.
-    pub fn license(&self) -> Option<String> {
-        let data = self.read_data(LEAD_IN + 4)?;
-        let text: String = data[32..72].iter().take_while(|&&c| c >= b' ').map(|&c| char::from(c)).collect();
-        let text: Vec<&str> = text.split_whitespace().collect();
-        (data[..32].trim_ascii().starts_with(b"Licensed")).then(|| text.join(" "))
-    }
 }
 
 /// A file of a disc.
@@ -596,7 +598,7 @@ mod tests {
 
     #[test]
     fn cue_sheets_place_their_tracks() {
-        let dir = std::env::temp_dir().join(format!("okps-disc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ok-disc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // 10 sectors of data, then a track of audio with a pause of 2 in the file; another file with
         // a track whose pause is in none.
@@ -611,7 +613,7 @@ mod tests {
                      00:00:03\n    INDEX 01 00:00:00\n";
         std::fs::write(dir.join("d.cue"), sheet).unwrap();
         std::fs::write(dir.join("d.sbi"), b"SBI\0\x00\x02\x01\x010123456789").unwrap();
-        let disc = Disc::open(&dir.join("d.cue")).unwrap();
+        let disc = Disc::open(&dir.join("d.cue"), 2).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let places: Vec<_> = disc.tracks.iter().map(|t| (t.number, t.pause, t.start)).collect();
         assert_eq!(places, [(1, 0, 150), (2, 160, 162), (3, 170, 173)]);
@@ -635,10 +637,12 @@ mod tests {
     fn files_are_found_in_their_directories() {
         let data: Vec<u8> = (0..100_000).map(|i| (i / 1000) as u8).collect();
         let image = crate::testing::iso(&[("SYSTEM.CNF", b"BOOT = x"), ("DIR/A.DAT", &data)]);
-        let disc = Disc::from_bytes(image).expect("a disc");
+        let disc = Disc::from_bytes(image, 1).expect("a disc");
         let read = |name: &str| disc.find_file(name).and_then(|place| disc.read_file(place));
         assert_eq!(read("\\system.cnf;1").as_deref(), Some(&b"BOOT = x"[..]));
         assert!(read("dir\\a.dat") == Some(data));
         assert!(read("A.DAT").is_none() && read("DIR").is_none());
+        let mut raw = [0; RAW_SECTOR];
+        assert_eq!((disc.read(LEAD_IN + 16, &mut raw), raw[15], &raw[16..22]), (Some(true), 1, &b"\x01CD001"[..]));
     }
 }

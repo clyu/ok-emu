@@ -5,9 +5,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{FromArgMatches, Subcommand};
+use ok_disc::{Disc, Kind, msf_text};
 use okps_core::bios::Configuration;
-use okps_core::cdrom::Region;
-use okps_core::disc::{Disc, Kind, msf_text};
+use okps_core::cdrom::{Region, license};
 use okps_core::exe::{Exe, Header};
 use okps_core::pad::PadKind;
 use okps_core::system::PlayStation;
@@ -254,7 +254,7 @@ fn print_program(h: &Header) {
 }
 
 fn print_disc(disc: &Disc) {
-    println!("License   : {}", disc.license().as_deref().unwrap_or("none"));
+    println!("License   : {}", license(disc).as_deref().unwrap_or("none"));
     let audio = disc.tracks.iter().filter(|t| t.kind == Kind::Audio).count();
     println!("Length    : {}, {} track(s), {audio} of them audio", msf_text(disc.end), disc.tracks.len());
     for t in &disc.tracks {

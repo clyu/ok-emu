@@ -10,9 +10,9 @@ mod xa;
 
 use std::sync::Arc;
 
+use ok_disc::{Disc, Kind, LEAD_IN, RAW_SECTOR, SECTORS_PER_SECOND, When, from_bcd, to_bcd, to_msf};
 use serde::{Deserialize, Serialize};
 
-use crate::disc::{Disc, Kind, RAW_SECTOR, SECTORS_PER_SECOND, When, from_bcd, to_bcd, to_msf};
 use crate::gpu::timing::CPU_CLOCK;
 use crate::sched::{Event, Irq, Line, NEVER, Scheduler};
 use crate::spu::Spu;
@@ -64,6 +64,17 @@ const WRONG_COUNT: u8 = 0x20;
 const BAD_COMMAND: u8 = 0x40;
 const NOT_READY: u8 = 0x80;
 
+/// The mode of the sectors of data on the console's discs, which an image without their headers leaves out.
+pub const DATA_MODE: u8 = 2;
+
+/// The line of the license in the disc's fourth sector that names the region.
+pub fn license(disc: &Disc) -> Option<String> {
+    let data = disc.read_data(LEAD_IN + 4)?;
+    let text: String = data[32..72].iter().take_while(|&&c| c >= b' ').map(|&c| char::from(c)).collect();
+    let text: Vec<&str> = text.split_whitespace().collect();
+    (data[..32].trim_ascii().starts_with(b"Licensed")).then(|| text.join(" "))
+}
+
 /// The region that a console and its discs are of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Region {
@@ -76,7 +87,7 @@ pub enum Region {
 impl Region {
     /// The region that a disc's license names.
     pub fn of(disc: &Disc) -> Option<Self> {
-        let license = disc.license()?;
+        let license = license(disc)?;
         Self::named(&license).or(license.contains("Inc.").then_some(Self::Japan))
     }
 
@@ -251,7 +262,7 @@ impl Cdrom {
             muted: false,
             target: None,
             activity: Activity::Idle,
-            sector: crate::disc::LEAD_IN,
+            sector: LEAD_IN,
             next: NEVER,
             any_read: false,
             header: None,
@@ -292,7 +303,7 @@ impl Cdrom {
         self.motor = disc.is_some();
         self.disc = disc;
         self.shell_open = false;
-        self.sector = crate::disc::LEAD_IN;
+        self.sector = LEAD_IN;
         self.header = None;
     }
 
@@ -671,7 +682,7 @@ impl Cdrom {
     }
 
     /// Reports the place that plays, every tenth sector.
-    fn report(&mut self, raw: &[u8; RAW_SECTOR], p: &crate::disc::Position, now: u64) {
+    fn report(&mut self, raw: &[u8; RAW_SECTOR], p: &ok_disc::Position, now: u64) {
         let [amm, ass, asect] = to_msf(p.sector);
         if asect & 0xF != 0 {
             return;
@@ -741,11 +752,8 @@ impl Cdrom {
                     return self.fail(NOT_READY);
                 }
                 let step = 4 * SECTORS_PER_SECOND;
-                self.sector = if command == 4 {
-                    self.sector + step
-                } else {
-                    self.sector.saturating_sub(step).max(crate::disc::LEAD_IN)
-                };
+                self.sector =
+                    if command == 4 { self.sector + step } else { self.sector.saturating_sub(step).max(LEAD_IN) };
             }
             0x06 | 0x1B => {
                 let to = self.target.unwrap_or(self.sector);
@@ -934,13 +942,13 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
-            Self::with(crate::testing::iso(&[("A", &[1; 5000])]))
+            Self::with(ok_disc::testing::iso(&[("A", &[1; 5000])]))
         }
 
         fn with(mut image: Vec<u8>) -> Self {
             image[4 * 2048..][..72]
                 .copy_from_slice(b"          Licensed  by          Sony Computer Entertainment Euro pe     ");
-            let disc = Disc::from_bytes(image).unwrap();
+            let disc = Disc::from_bytes(image, DATA_MODE).unwrap();
             assert_eq!(Region::of(&disc), Some(Region::Europe));
             let cd = Cdrom::new(Region::Europe, Some(Arc::new(disc)));
             let mut h = Self { cd, irq: Irq::default(), sched: Scheduler::default(), spu: Spu::default(), now: 1000 };
@@ -1014,7 +1022,7 @@ mod tests {
     /// The disc is told which sectors are next before the first of them is read, from the seek on.
     #[test]
     fn the_disc_is_told_which_sectors_are_next() {
-        let mut h = Host::with(crate::testing::iso(&[("A", &[1; 700 * 2048])]));
+        let mut h = Host::with(ok_disc::testing::iso(&[("A", &[1; 700 * 2048])]));
         assert_eq!(h.command(0x02, &[0, 2, 0x52]), (3, vec![2]));
         assert_eq!(h.command(0x06, &[]), (3, vec![2]));
         let first = 2 * SECTORS_PER_SECOND + 52;

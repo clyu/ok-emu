@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ok-api",
     "crates/ok-debug",
+    "crates/ok-disc",
     "crates/ok-ui",
     "crates/ok-ui-sdl",
     "crates/ok-gfx",
@@ -45,6 +46,7 @@ publish = false
 [workspace.dependencies]
 ok-api = { path = "crates/ok-api" }
 ok-debug = { path = "crates/ok-debug" }
+ok-disc = { path = "crates/ok-disc" }
 ok-ui = { path = "crates/ok-ui" }
 ok-ui-sdl = { path = "crates/ok-ui-sdl" }
 ok-gfx = { path = "crates/ok-gfx" }

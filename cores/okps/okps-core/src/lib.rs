@@ -8,8 +8,8 @@
 //!   controller, DualShock) and [`memcard`];
 //! - [`gpu`]: commands, rasterizer with its times, and the picture, a line at a time;
 //! - [`spu`]: 24 voices, noise, reverb, the capture buffers, CD audio;
-//! - [`cdrom`]: the drive with its commands, data, XA and CD audio, on the images that [`disc`]
-//!   reads, CHD files among them; [`mdec`];
+//! - [`cdrom`]: the drive with its commands, data, XA and CD audio, on the images that [`ok_disc`]
+//!   reads; [`mdec`];
 //! - [`bios`]: a replacement for the BIOS, for a console without a dump of one;
 //! - [`exe`]: programs that start without a disc;
 //! - [`system`]: all of it together; [`savestate`].
@@ -19,8 +19,8 @@
 //! port has nothing on it; the multitap, the light gun and the mouse are not there.
 
 mod arrays;
-mod chd;
-mod reader;
+#[cfg(test)]
+mod testing;
 
 pub mod arena;
 pub mod asm;
@@ -29,7 +29,6 @@ pub mod bus;
 pub mod cdrom;
 pub mod counters;
 pub mod cpu;
-pub mod disc;
 pub mod dma;
 pub mod exe;
 pub mod gpu;
@@ -42,6 +41,5 @@ pub mod sched;
 pub mod sio;
 pub mod spu;
 pub mod system;
-pub mod testing;
 pub mod timers;
 pub mod watch;

@@ -3,10 +3,10 @@
 use std::fmt::Write as _;
 
 use ok_api::{Machine, Work as _};
+use ok_disc::{Kind, msf_text};
 use ok_mcp::tools::{self, OrMsg, ToolResult, hexdump, scale_arg};
 use ok_run::media::picture_to_png;
 use okps_core::cpu::{self, REGISTER_NAMES, sr};
-use okps_core::disc::{Kind, msf_text};
 use okps_core::pad::{PadInput, button};
 use okps_core::spu;
 use okps_emu::machine::{DriveEvent, parse_pad};
@@ -394,7 +394,7 @@ impl OkpsServer {
             }
             let emu = s.load_rom(std::path::Path::new(&p.path)).msg()?;
             let tracks: Vec<Value> = emu.ps.discs().0.first().map_or_else(Vec::new, |disc| {
-                let kind = |t: &okps_core::disc::Track| if t.kind == Kind::Audio { "audio" } else { "data" };
+                let kind = |t: &ok_disc::Track| if t.kind == Kind::Audio { "audio" } else { "data" };
                 disc.tracks
                     .iter()
                     .map(|t| json!({ "number": t.number, "kind": kind(t), "start": msf_text(t.start) }))
@@ -632,7 +632,7 @@ impl OkpsServer {
                 let found = found.ok_or_else(|| format!("the disc has no directory '{part}'"))?;
                 at = (found.sector, found.size);
             }
-            let file = |f: okps_core::disc::DiscFile| {
+            let file = |f: ok_disc::DiscFile| {
                 json!({ "name": f.name, "bytes": f.size, "place": msf_text(f.sector), "directory": f.is_directory })
             };
             Ok(disc.directory(at).into_iter().map(file).collect())

@@ -21,7 +21,8 @@ file name or `--core <name>` before the command, and the UI backend), `ok-api` (
 the shared code runs, and `Core`, what the binary lists), `ok-run` (session, input movies,
 emulation thread, window, headless runner, benchmark: the `run` and `bench` commands of every
 core), `ok-ui` (what a UI backend is), `ok-ui-sdl` (SDL3), `ok-gfx` (Vulkan), `ok-mcp` (MCP
-transports), `ok-vmem` (host memory mapped at several places, for fastmem and JIT code),
+transports), `ok-disc` (CDs: images of them, cue sheets and CHD files, which a thread reads ahead,
+and the files on them), `ok-vmem` (host memory mapped at several places, for fastmem and JIT code),
 `ok-jit-x64` (JIT code memory, the fastmem fault handler that backpatches accesses),
 `ok-debug` (breakpoints and their conditions, trace, value search, watches), `ok-test` (what
 tests share: `each` spreads independent ROMs or seeds over threads). What

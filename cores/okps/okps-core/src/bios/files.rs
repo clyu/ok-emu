@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use ok_disc::{Disc, LEAD_IN};
+
 use super::kernel::at;
 use super::{Again, DEVICE_SIZE, FILE_SIZE, Go, Kernel, Return, Then, var};
-use crate::disc::{Disc, LEAD_IN};
 use crate::memcard::{FRAME, MemoryCard};
 
 /// Cycles that a drive at double speed takes for a sector, and that finding a file costs.
@@ -304,7 +305,7 @@ impl Kernel<'_> {
                 Return(1)
             }
             0x78 => {
-                let [minute, second, frame] = [0, 1, 2].map(|i| crate::disc::from_bcd(self.byte(a0 + i)).unwrap_or(0));
+                let [minute, second, frame] = [0, 1, 2].map(|i| ok_disc::from_bcd(self.byte(a0 + i)).unwrap_or(0));
                 self.set_word(var::CD_SECTOR, (60 * minute + second) * 75 + frame);
                 self.post(CD, 0x20);
                 Return(1)

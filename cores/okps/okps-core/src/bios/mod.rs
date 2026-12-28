@@ -16,6 +16,7 @@ pub mod kernel;
 use std::sync::Arc;
 
 use kernel::{TRAP as TRAP_OP, at, inner};
+use ok_disc::{Disc, When};
 
 pub use kernel::TRAP;
 
@@ -23,7 +24,6 @@ use crate::bus::{Board, ROM_SIZE};
 use crate::cdrom::Region;
 use crate::cpu::exec::{Bus, Size};
 use crate::cpu::{Cpu, Exception};
-use crate::disc::{Disc, When};
 use crate::exe::{Exe, Header};
 use crate::sched::Line;
 

@@ -1022,8 +1022,11 @@ mod tests {
     use std::ops::Range;
     use std::sync::Arc;
 
+    use ok_disc::testing::iso;
+    use ok_disc::{Disc, LEAD_IN, When};
+
     use super::*;
-    use crate::disc::{Disc, LEAD_IN, When};
+    use crate::cdrom::DATA_MODE;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
 
@@ -1057,7 +1060,7 @@ mod tests {
             exe[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
         let data: Vec<u8> = (0..5000).map(|i| (i / 7) as u8).collect();
-        let disc = Disc::from_bytes(crate::testing::iso(&[("A.EXE", &exe), ("B.DAT", &data)])).unwrap();
+        let disc = Disc::from_bytes(iso(&[("A.EXE", &exe), ("B.DAT", &data)]), DATA_MODE).unwrap();
         let (program, file) = (disc.find_file("A.EXE").unwrap(), disc.find_file("B.DAT").unwrap());
         let disc = Arc::new(disc);
         let mut console = PlayStation::new(Setup { discs: vec![disc.clone()], ..Setup::default() }).unwrap();
