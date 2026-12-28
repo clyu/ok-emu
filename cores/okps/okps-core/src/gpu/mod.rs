@@ -424,8 +424,18 @@ impl Gpu {
     /// Writes a word to GP0 at `now`; whether it requested an interrupt.
     pub fn write_gp0(&mut self, v: u32, now: u64) -> bool {
         match &mut self.expect {
-            Expect::Image(_) => {
-                self.write_image(&[v]);
+            Expect::Image(t) => {
+                for dot in [v as u16, (v >> 16) as u16] {
+                    let to = &mut self.vram[t.next()];
+                    if *to & self.mask_check == 0 {
+                        *to = dot | self.mask_set;
+                    }
+                    // The last word may have a dot too many.
+                    if t.ended() {
+                        self.expect = Expect::Command;
+                        break;
+                    }
+                }
                 return false;
             }
             Expect::Polyline => {
@@ -1012,7 +1022,7 @@ mod tests {
     #[test]
     fn words_that_come_together_do_as_they_do_alone() {
         let mut rng = Rng(1);
-        let (mut together, mut alone) = (gpu(), gpu());
+        let (mut together, mut by_words, mut alone) = (gpu(), gpu(), gpu());
         let mut requests = 0;
         for n in 0..300 {
             // Images of all shapes, many over VRAM's edges, some with a word that is half used, with
@@ -1032,12 +1042,16 @@ mod tests {
                 let (part, rest) = left.split_at(left.len().min(1 + rng.next() as usize % 200));
                 let raised = together.write_all(part, 0);
                 assert_eq!(raised, write_one_by_one(&mut alone, part));
+                assert_eq!(raised, part.iter().fold(false, |raised, &w| raised | by_words.write_gp0(w, 0)));
                 requests += u32::from(raised);
-                assert_eq!((&together.expect, together.received), (&alone.expect, alone.received));
-                [&mut together, &mut alone].into_iter().for_each(|gpu| gpu.write_gp1(0x0200_0000));
+                for gpu in [&mut together, &mut by_words] {
+                    assert_eq!((&gpu.expect, gpu.received), (&alone.expect, alone.received));
+                    gpu.write_gp1(0x0200_0000);
+                }
+                alone.write_gp1(0x0200_0000);
                 left = rest;
             }
-            assert!(together.vram == alone.vram, "round {n}");
+            assert!(together.vram == alone.vram && by_words.vram == alone.vram, "round {n}");
         }
         assert!(requests > 50, "{requests}");
     }
