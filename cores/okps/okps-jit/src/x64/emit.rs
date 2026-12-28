@@ -148,6 +148,9 @@ pub struct Env {
     pub exits: [usize; ExitReason::COUNT],
     /// The same for the reason that the frame has.
     pub out: usize,
+    /// What [`super::Targets`] have for an instruction of the interpreter's, in place of a block: leaves
+    /// for it to run, with its address in `eax`.
+    pub interpret: usize,
     /// Reads the address in `ecx`, as `eax` says ([`INFO_NEED`] and those before it): what was read
     /// in `eax`, and if there is more to do, not 0 and flags for that in `edx`.
     pub read: usize,
@@ -2260,6 +2263,13 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         env.exits[reason as usize] = base + ops.offset().0;
         asm!(ops ; mov DWORD [rsp + frame::REASON], reason as i32 ; jmp =>out);
     }
+    ops.align(16, 0xCC);
+    env.interpret = base + ops.offset().0;
+    asm!(ops
+        ; mov [r14 + off::PC], eax
+        ; mov DWORD [rsp + frame::REASON], ExitReason::Interpret as i32
+        ; jmp =>out
+    );
     ops.align(16, 0xCC);
     env.out = base + ops.offset().0;
     asm!(ops

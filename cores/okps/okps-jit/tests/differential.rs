@@ -321,6 +321,46 @@ fn code_that_changed_runs_as_it_is_now() {
     }
 }
 
+/// A program that calls a function 40 times, has it begin with another instruction and calls it again,
+/// 20 times over. The first is one that the interpreter runs, and one that is compiled, in turn. It reads
+/// a register for which the delay slot of the call has a load on its way.
+fn beginning_with_the_interpreter() -> PlayStation {
+    let mut a = Asm::new(0x8001_0000);
+    a.li(S0, 0).li(S1, 20).la(T0, "function").la(S3, "others");
+    a.label("round").li(S2, 40).label("call");
+    a.addu(T1, S1, S2).jalr(RA, T0).lw(T1, 0, S3);
+    a.mfc0(T2, 3).nop().addu(S0, S0, T2).addu(S0, S0, T1);
+    a.addiu(S2, S2, -1).bne(S2, ZERO, "call").nop();
+    // The two take each other's places.
+    a.lw(T2, 0, T0).lw(T3, 0, S3).nop().sw(T3, 0, T0).sw(T2, 0, S3);
+    a.jal("elsewhere").nop();
+    a.addiu(S1, S1, -1).bne(S1, ZERO, "round").nop().label("end").b("end").nop();
+    a.label("others").addu(S0, S0, T1);
+    a.pad_to(0x8001_1100).label("function").mtc0(T1, 3).jr(RA).nop();
+    a.pad_to(0x8001_2100).label("elsewhere").jr(RA).nop();
+    let mut console = PlayStation::new(Setup::default()).unwrap();
+    for (i, w) in a.finish().0.into_iter().enumerate() {
+        console.bus.set_ram_word(CODE + 4 * i as u32, w);
+    }
+    console.cpu.jump(0x8000_0000 + CODE);
+    console
+}
+
+#[test]
+fn a_function_may_begin_with_the_interpreter_s_instruction() {
+    if !Jit::supported() {
+        return;
+    }
+    for config in [LAZY, LINKED, UNLINKED] {
+        let (mut interpreted, mut compiled) = (beginning_with_the_interpreter(), beginning_with_the_interpreter());
+        let mut jit = Jit::new(config).unwrap();
+        interpreted.run_frame();
+        jit.run_frame(&mut compiled);
+        assert_eq!(interpreted.cpu.r[S1 as usize], 0, "it is done");
+        assert!(interpreted.save_state() == compiled.save_state(), "{config:?}");
+    }
+}
+
 #[test]
 fn random_programs_run_alike() {
     if !Jit::supported() {

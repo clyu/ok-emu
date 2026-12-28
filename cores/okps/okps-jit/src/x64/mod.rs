@@ -82,7 +82,9 @@ const ROOM: usize = 7 << 11;
 const TARGET_MASK: u32 = 0x3FFC;
 
 /// Blocks by their keys, one for each slot: where a jump through a register finds the code that it
-/// leads to, and the dispatcher too.
+/// leads to, and the dispatcher too. Where the instruction is the interpreter's, [`Env::interpret`]
+/// stands for the block: programs call the functions of [`okps_core::bios`], of which each is such an
+/// instruction, up to 8000 times in a frame.
 #[derive(Debug)]
 struct Targets(Box<[Target]>);
 
@@ -310,8 +312,23 @@ impl X64Jit {
         self.stats.flushes += 1;
     }
 
-    /// What to do at `key`: its block is compiled now if there is none, unless its code is new.
+    /// What to do at `key`, which [`Targets`] have from then on: its block is compiled now if there is
+    /// none, unless its code is new.
     fn find(&mut self, console: &mut PlayStation, key: Key) -> Dispatch {
+        let found = self.block_at(console, key);
+        let entry = match found {
+            Dispatch::Run(entry) => entry,
+            Dispatch::Interpret => self.env.interpret,
+            Dispatch::New => return found,
+        };
+        if self.linking {
+            self.targets.put(key, entry);
+        }
+        found
+    }
+
+    /// [`X64Jit::find`] without [`Targets`].
+    fn block_at(&mut self, console: &mut PlayStation, key: Key) -> Dispatch {
         match self.blocks.get(key).map(|e| &e.kind) {
             Some(Kind::Compiled(b)) => return Dispatch::Run(b.entry),
             Some(Kind::Interpret) => return Dispatch::Interpret,
@@ -515,13 +532,11 @@ impl X64Jit {
                 && let Some(key) = Self::key(console)
             {
                 found = match self.targets.get(key) {
+                    Some(entry) if entry == self.env.interpret => Dispatch::Interpret,
                     Some(entry) => Dispatch::Run(entry),
                     None => self.find(console, key),
                 };
                 if let Dispatch::Run(entry) = found {
-                    if self.linking {
-                        self.targets.put(key, entry);
-                    }
                     let mut reason = self.run(console, entry);
                     after(console, Some((key, reason)))?;
                     if reason == ExitReason::Budget {
@@ -738,5 +753,40 @@ unsafe extern "sysv64" fn gte_write(gte: *mut Gte, n: u32, value: u32) {
     match n {
         0..32 => gte.write_data(n as usize, value),
         _ => gte.write_control(n as usize - 32, value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use okps_core::asm::{Asm, reg::*};
+    use okps_core::system::Setup;
+
+    use super::*;
+
+    #[test]
+    fn a_jump_finds_that_the_interpreter_is_to_go_on() {
+        let mut a = Asm::new(0x8001_0000);
+        a.la(T0, "function").label("call").jalr(RA, T0).nop().b("call").nop();
+        a.label("function").mtc0(T1, 3).jr(RA).nop();
+        let code = a.finish().0;
+        for linking in [true, false] {
+            let mut console = PlayStation::new(Setup::default()).unwrap();
+            for (i, &w) in code.iter().enumerate() {
+                console.bus.set_ram_word(0x1_0000 + 4 * i as u32, w);
+            }
+            console.cpu.jump(0x8001_0000);
+            let mut jit = X64Jit::new(JitConfig { linking, ..JitConfig::default() }).unwrap();
+            let mut runs = [0; ExitReason::COUNT];
+            let Ok(()) = jit.drive(&mut console, |_, run| {
+                if let Some((_, reason)) = run {
+                    runs[reason as usize] += 1;
+                }
+                Ok::<(), std::convert::Infallible>(())
+            });
+            let [interpret, jumped] = [ExitReason::Interpret, ExitReason::Jumped].map(|reason| runs[reason as usize]);
+            // Blocks that are not linked all come back to the dispatcher, which looks for the next.
+            let (often, seldom) = if linking { (interpret, jumped) } else { (jumped, interpret) };
+            assert!(often > 10_000 && seldom < 10, "linking: {linking}, {runs:?}");
+        }
     }
 }
