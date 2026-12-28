@@ -186,6 +186,12 @@ impl Kernel<'_> {
     /// The string at `addr`, without its end.
     fn string(&mut self, addr: u32) -> Vec<u8> {
         let mut text = Vec::new();
+        self.append_string(addr, &mut text);
+        text
+    }
+
+    /// Appends [`Kernel::string`] to `text`.
+    fn append_string(&mut self, addr: u32, text: &mut Vec<u8>) {
         if addr != 0 {
             self.board.load_bytes(addr, 0x4000, |part| {
                 let end = part.iter().position(|&b| b == 0);
@@ -193,7 +199,6 @@ impl Kernel<'_> {
                 end.is_some()
             });
         }
-        text
     }
 
     fn text(&mut self, addr: u32) -> String {

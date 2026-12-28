@@ -22,6 +22,24 @@ enum Octal {
     Zero,
 }
 
+/// Appends the digits of `v`, those above 9 as the letters from `ten` on.
+#[inline]
+fn append_number(text: &mut Vec<u8>, mut v: u32, base: u32, ten: u8) {
+    // Octal numbers have the most.
+    let mut digits = [0; 11];
+    let mut first = digits.len();
+    loop {
+        first -= 1;
+        let digit = (v % base) as u8;
+        digits[first] = if digit < 10 { b'0' + digit } else { ten + digit - 10 };
+        v /= base;
+        if v == 0 {
+            break;
+        }
+    }
+    text.extend_from_slice(&digits[first..]);
+}
+
 impl Kernel<'_> {
     /// Runs function `n` of the tables.
     pub(super) fn function(&mut self, n: u32) -> Then {
@@ -662,14 +680,17 @@ impl Kernel<'_> {
     /// What printf prints for the text at `addr` and the arguments after it.
     fn format(&mut self, addr: u32) -> Vec<u8> {
         let text = self.string(addr);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(2 * text.len());
+        // What stands between the sign and the spaces of a conversion.
+        let mut digits = Vec::new();
         let mut next = 1;
         let mut i = 0;
-        while let Some(&c) = text.get(i) {
-            i += 1;
-            if c != b'%' {
-                out.push(c);
-                continue;
+        loop {
+            let plain = text[i..].iter().take_while(|&&c| c != b'%').count();
+            out.extend_from_slice(&text[i..i + plain]);
+            i += plain + 1;
+            if i > text.len() {
+                break;
             }
             let mut argument = |k: &mut Self| {
                 next += 1;
@@ -722,13 +743,15 @@ impl Kernel<'_> {
             let Some(&kind) = text.get(i) else { break };
             i += 1;
             let mut sign = "";
-            let digits = match kind {
-                b'c' => vec![argument(self) as u8],
+            digits.clear();
+            match kind {
+                b'c' => digits.push(argument(self) as u8),
                 b's' => {
-                    let at = argument(self);
-                    let mut s = if at == 0 { b"<NULL>".to_vec() } else { self.string(at) };
-                    s.truncate(precision.unwrap_or(usize::MAX));
-                    s
+                    match argument(self) {
+                        0 => digits.extend_from_slice(b"<NULL>"),
+                        at => self.append_string(at, &mut digits),
+                    }
+                    digits.truncate(precision.unwrap_or(usize::MAX));
                 }
                 b'd' | b'i' | b'D' => {
                     let v = argument(self) as i32;
@@ -739,24 +762,26 @@ impl Kernel<'_> {
                         _ if space => " ",
                         _ => "",
                     };
-                    v.unsigned_abs().to_string().into_bytes()
+                    append_number(&mut digits, v.unsigned_abs(), 10, b'a');
                 }
                 b'u' | b'U' | b'o' | b'O' | b'x' | b'X' | b'p' => {
                     let v = argument(self);
                     let v = if short { v as i16 as u32 } else { v };
                     match kind {
-                        b'u' | b'U' => v.to_string(),
-                        b'o' | b'O' => format!("{}{v:o}", if alternate { "0" } else { "" }),
+                        b'u' | b'U' => append_number(&mut digits, v, 10, b'a'),
+                        b'o' | b'O' => {
+                            digits.extend(alternate.then_some(b'0'));
+                            append_number(&mut digits, v, 8, b'a');
+                        }
                         b'X' => {
                             sign = if alternate && v != 0 { "0X" } else { "" };
-                            format!("{v:X}")
+                            append_number(&mut digits, v, 16, b'A');
                         }
                         _ => {
                             sign = if alternate && v != 0 { "0x" } else { "" };
-                            format!("{v:x}")
+                            append_number(&mut digits, v, 16, b'a');
                         }
                     }
-                    .into_bytes()
                 }
                 b'n' => {
                     let to = argument(self);
@@ -767,7 +792,7 @@ impl Kernel<'_> {
                     out.push(c);
                     continue;
                 }
-            };
+            }
             let is_number = !matches!(kind, b'c' | b's');
             let width = (width as usize).min(0x1000);
             let mut least = if is_number { precision.unwrap_or(0).min(0x1000) } else { 0 };
@@ -780,9 +805,9 @@ impl Kernel<'_> {
             if !left {
                 pad(&mut out, spaces, b' ');
             }
-            out.extend(sign.bytes());
+            out.extend_from_slice(sign.as_bytes());
             pad(&mut out, zeros, b'0');
-            out.extend(digits);
+            out.extend_from_slice(&digits);
             if left {
                 pad(&mut out, spaces, b' ');
             }
@@ -963,5 +988,103 @@ impl Kernel<'_> {
     pub(super) fn file(&mut self, handle: u32) -> Option<u32> {
         let file = var::FILES + (handle & 0xFF) * FILE_SIZE;
         (handle < 16 && self.word(file) != 0).then_some(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system::{PlayStation, Setup};
+    use crate::testing::Rng;
+
+    #[test]
+    fn printf_prints_as_its_conversions_do_alone() {
+        const FORMAT: u32 = 0x8001_0000;
+        const STACK: u32 = 0x8002_0000;
+        const TEXT: u32 = 0x8003_0000;
+        let mut rng = Rng(1);
+        let mut console = PlayStation::new(Setup::default()).unwrap();
+        // The first instruction has passed.
+        console.bus.clock = 100;
+        for _ in 0..4000 {
+            let (mut format, mut expected) = (String::new(), String::new());
+            let mut arguments = Vec::new();
+            for _ in 0..rng.next() % 6 {
+                let plain = &"plain text\n"[..rng.next() as usize % 12];
+                format += plain;
+                expected += plain;
+                let v = rng.next() >> (rng.next() % 32);
+                let v = if rng.next().is_multiple_of(4) { v.wrapping_neg() } else { v };
+                let mut flag = |c: &'static str| if rng.next().is_multiple_of(4) { c } else { "" };
+                let (left, zeros, plus, space, alternate) = (flag("-"), flag("0"), flag("+"), flag(" "), flag("#"));
+                let short = flag("h");
+                let mut number = |most: u32| (!rng.next().is_multiple_of(3)).then(|| (rng.next() % most) as usize);
+                let (width, precision) = (number(20), number(14));
+                let kind = char::from(b"diuoxXpcs%"[rng.next() as usize % 10]);
+                format += &format!("%{left}{zeros}{plus}{space}{alternate}");
+                // Some widths are arguments.
+                match width {
+                    Some(w) if rng.next().is_multiple_of(4) => {
+                        format.push('*');
+                        arguments.push(w as u32);
+                    }
+                    // A zero would be a flag.
+                    Some(w @ 1..) => format += &w.to_string(),
+                    _ => {}
+                }
+                format += &precision.map_or_else(String::new, |p| format!(".{p}"));
+                format += short;
+                format.push(kind);
+                if kind == '%' {
+                    expected.push('%');
+                    continue;
+                }
+                let signed = if short.is_empty() { v as i32 } else { i32::from(v as i16) };
+                let v32 = signed as u32;
+                let prefixed = |prefix| if !alternate.is_empty() && v32 != 0 { prefix } else { "" };
+                let (sign, digits) = match kind {
+                    'd' | 'i' if signed < 0 => ("-", v32.wrapping_neg().to_string()),
+                    'd' | 'i' if !plus.is_empty() => ("+", v32.to_string()),
+                    'd' | 'i' => (space, v32.to_string()),
+                    'u' => ("", v32.to_string()),
+                    'o' if !alternate.is_empty() => ("", format!("0{v32:o}")),
+                    'o' => ("", format!("{v32:o}")),
+                    'X' => (prefixed("0X"), format!("{v32:X}")),
+                    'x' | 'p' => (prefixed("0x"), format!("{v32:x}")),
+                    'c' => ("", char::from(b'a' + v as u8 % 26).to_string()),
+                    _ if v % 8 == 0 => ("", "<NULL>".to_owned()),
+                    _ => ("", "a string"[v as usize % 8..].to_owned()),
+                };
+                arguments.push(match kind {
+                    'c' => v & !0xFF | u32::from(digits.as_bytes()[0]),
+                    's' if v % 8 == 0 => 0,
+                    's' => TEXT + v % 8,
+                    _ => v,
+                });
+                let (width, is_number) = (width.unwrap_or(0), !matches!(kind, 'c' | 's'));
+                let body = match precision {
+                    Some(p) if is_number => format!("{sign}{digits:0>p$}"),
+                    Some(p) if kind == 's' => digits.chars().take(p).collect(),
+                    None if is_number && !zeros.is_empty() && left.is_empty() => {
+                        format!("{sign}{digits:0>0$}", width.saturating_sub(sign.len()))
+                    }
+                    _ => format!("{sign}{digits}"),
+                };
+                expected += &if left.is_empty() { format!("{body:>width$}") } else { format!("{body:<width$}") };
+            }
+            let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+            kernel.set_bytes(FORMAT, format!("{format}\0").as_bytes());
+            kernel.set_bytes(TEXT, b"a string\0");
+            kernel.cpu.r[4] = FORMAT;
+            kernel.cpu.r[29] = STACK;
+            for (n, v) in (1..).zip(arguments) {
+                match n {
+                    1..4 => kernel.cpu.r[4 + n] = v,
+                    _ => kernel.set_word(STACK + 4 * n as u32, v),
+                }
+            }
+            let printed = kernel.format(FORMAT);
+            assert_eq!(String::from_utf8(printed).unwrap(), expected, "{format:?}");
+        }
     }
 }

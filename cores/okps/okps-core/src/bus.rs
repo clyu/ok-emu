@@ -259,7 +259,7 @@ impl Board {
     pub fn print(&mut self, text: &[u8]) {
         const KEPT: usize = 1 << 20;
         if self.tty.len() < KEPT {
-            self.tty.extend(text.iter().filter(|&&c| c != b'\r'));
+            text.split(|&c| c == b'\r').for_each(|part| self.tty.extend_from_slice(part));
         }
     }
 
