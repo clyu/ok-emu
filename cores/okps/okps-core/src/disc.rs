@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::chd::{self, Chd};
+
 /// Bytes of a sector as it lies on the disc.
 pub const RAW_SECTOR: usize = 2352;
 /// Sectors a second.
@@ -16,7 +18,7 @@ pub const SECTORS_PER_SECOND: u32 = 75;
 /// Sectors before the first of the image: two seconds.
 pub const LEAD_IN: u32 = 150;
 /// What a sector of data starts with.
-const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
+pub(crate) const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 
 #[derive(Debug, Error)]
 pub enum DiscError {
@@ -24,6 +26,8 @@ pub enum DiscError {
     Read { path: PathBuf, source: io::Error },
     #[error("{path}, line {line}: {why}")]
     Cue { path: PathBuf, line: usize, why: String },
+    #[error("cannot use {path}: {why}")]
+    Chd { path: PathBuf, why: String },
     #[error("the disc has no tracks")]
     Empty,
     #[error("{0} is no disc image: its size is not one of whole sectors")]
@@ -35,6 +39,7 @@ pub enum DiscError {
 enum Source {
     File(File),
     Memory(Vec<u8>),
+    Chd(Chd),
 }
 
 impl Source {
@@ -47,6 +52,7 @@ impl Source {
                 out.copy_from_slice(&m[from..][..out.len()]);
                 Ok(())
             }
+            Self::Chd(chd) => chd.read(offset, out),
         }
     }
 
@@ -54,6 +60,7 @@ impl Source {
         match self {
             Self::File(f) => Ok(f.metadata()?.len()),
             Self::Memory(m) => Ok(m.len() as u64),
+            Self::Chd(chd) => Ok(chd.len()),
         }
     }
 }
@@ -95,6 +102,8 @@ struct Extent {
     count: u32,
     source: usize,
     offset: u64,
+    /// Bytes from the start of a sector to that of the next.
+    stride: u32,
     kind: Kind,
 }
 
@@ -166,16 +175,19 @@ fn words(line: &str) -> Vec<String> {
 }
 
 impl Disc {
-    /// Opens a disc image: a cue sheet, or a file of sectors that is one track of data. Damaged
-    /// subchannels come from an `.sbi` file next to it.
+    /// Opens a disc image: a cue sheet, a CHD, or a file of sectors that is one track of data.
+    /// Damaged subchannels come from an `.sbi` file next to it.
     pub fn open(path: &Path) -> Result<Self, DiscError> {
         let read = |path: &Path| std::fs::read(path).map_err(|source| DiscError::Read { path: path.into(), source });
-        let is_cue = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue"));
-        let mut disc = if is_cue {
+        let is = |name: &str| path.extension().is_some_and(|e| e.eq_ignore_ascii_case(name));
+        let source = |source| DiscError::Read { path: path.into(), source };
+        let mut disc = if is("cue") {
             let sheet = String::from_utf8_lossy(&read(path)?).into_owned();
             Self::from_cue(&sheet, path)?
+        } else if is("chd") {
+            let chd = Chd::open(File::open(path).map_err(source)?);
+            Self::from_chd(chd.map_err(|why| DiscError::Chd { path: path.into(), why })?)
         } else {
-            let source = |source| DiscError::Read { path: path.into(), source };
             let file = Source::File(File::open(path).map_err(source)?);
             Self::one_track(file).map_err(source)?.ok_or_else(|| DiscError::Size(path.into()))?
         };
@@ -210,10 +222,27 @@ impl Disc {
         Ok(Some(Self {
             tracks: vec![Track { number: 1, kind, pause: 0, start: LEAD_IN }],
             end: LEAD_IN + count,
-            extents: vec![Extent { first: LEAD_IN, count, source: 0, offset: 0, kind }],
+            extents: vec![Extent { first: LEAD_IN, count, source: 0, offset: 0, stride: kind.bytes(), kind }],
             sources: vec![source],
             damaged: Vec::new(),
         }))
+    }
+
+    fn from_chd(chd: Chd) -> Self {
+        let mut disc =
+            Self { tracks: Vec::new(), end: LEAD_IN, extents: Vec::new(), sources: Vec::new(), damaged: Vec::new() };
+        for t in &chd.tracks {
+            let (pause, kind) = (disc.end, t.kind);
+            let start = pause + t.pregap;
+            let first = if t.has_pregap { pause } else { start };
+            disc.tracks.push(Track { number: t.number, kind, pause, start });
+            let stride = chd::UNIT as u32;
+            disc.extents.push(Extent { first, count: t.sectors, source: 0, offset: t.offset, stride, kind });
+            disc.end = first + t.sectors + t.postgap;
+        }
+        disc.tracks[0].pause = 0;
+        disc.sources.push(Source::Chd(chd));
+        disc
     }
 
     fn from_cue(sheet: &str, path: &Path) -> Result<Self, DiscError> {
@@ -288,7 +317,8 @@ impl Disc {
                         disc.close_extent(offset, mark);
                         mark = (offset, at);
                         let source = disc.sources.len() - 1;
-                        disc.extents.push(Extent { first: first + at, count: 0, source, offset, kind });
+                        let stride = kind.bytes();
+                        disc.extents.push(Extent { first: first + at, count: 0, source, offset, stride, kind });
                     }
                 }
                 _ => {}
@@ -362,7 +392,7 @@ impl Disc {
         let kind = extent.map_or(track.kind, |e| e.kind);
         let mut read = |at: usize, len: usize| {
             if let Some(e) = extent {
-                let offset = e.offset + u64::from(sector - e.first) * u64::from(e.kind.bytes());
+                let offset = e.offset + u64::from(sector - e.first) * u64::from(e.stride);
                 // A sector that cannot be read is one of zeros, as in a pause.
                 if self.sources[e.source].read(offset, &mut out[at..at + len]).is_err() {
                     out[at..at + len].fill(0);
@@ -372,6 +402,9 @@ impl Disc {
         match kind {
             Kind::Audio => {
                 read(0, RAW_SECTOR);
+                if extent.is_some_and(|e| matches!(self.sources[e.source], Source::Chd(_))) {
+                    out.chunks_exact_mut(2).for_each(|sample| sample.swap(0, 1));
+                }
                 return Some(false);
             }
             Kind::Data { bytes: 2048, mode } => read(if mode == 1 { 16 } else { 24 }, 2048),

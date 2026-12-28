@@ -9,17 +9,17 @@
 //! - [`gpu`]: commands, rasterizer with its times, and the picture, a line at a time;
 //! - [`spu`]: 24 voices, noise, reverb, the capture buffers, CD audio;
 //! - [`cdrom`]: the drive with its commands, data, XA and CD audio, on the images that [`disc`]
-//!   reads; [`mdec`];
+//!   reads, CHD files among them; [`mdec`];
 //! - [`bios`]: a replacement for the BIOS, for a console without a dump of one;
 //! - [`exe`]: programs that start without a disc;
 //! - [`system`]: all of it together; [`savestate`].
 //!
 //! Known gaps: a load holds the processor up until its data has come, while the hardware runs what
 //! does not need it meanwhile, which makes some loops a few cycles faster there; the link cable's
-//! port has nothing on it; the multitap, the light gun and the mouse are not there; compressed disc
-//! images are not read.
+//! port has nothing on it; the multitap, the light gun and the mouse are not there.
 
 mod arrays;
+mod chd;
 
 pub mod arena;
 pub mod asm;

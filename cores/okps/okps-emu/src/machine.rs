@@ -79,7 +79,7 @@ pub fn parse_pad(names: &str) -> Result<PadInput, String> {
 impl Machine for Emulator {
     const NAME: &'static str = "okps";
     const SYSTEM: &'static str = "PlayStation";
-    const EXTENSIONS: &'static [&'static str] = &["cue", "m3u", "iso", "img", "exe", "psexe", "ps-exe", "psx"];
+    const EXTENSIONS: &'static [&'static str] = &["cue", "chd", "m3u", "iso", "img", "exe", "psexe", "ps-exe", "psx"];
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const MOVIE_MAGIC: &'static [u8; 8] = movie::MAGIC;
     const MOVIE_VERSION: u32 = movie::VERSION;

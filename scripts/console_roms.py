@@ -14,7 +14,7 @@ CORES = {
     # A .bin may also be the firmware of a chip in a SNES cartridge, see is_rom.
     "okmd": ((".md", ".gen", ".smd", ".bin"), b"OKMDMOVI"),
     # An .exe may also be a program of another system, see is_rom.
-    "okps": ((".cue", ".m3u", ".iso", ".img", ".exe", ".psexe", ".ps-exe", ".psx"), b"OKPSMOVI"),
+    "okps": ((".cue", ".chd", ".m3u", ".iso", ".img", ".exe", ".psexe", ".ps-exe", ".psx"), b"OKPSMOVI"),
 }
 ROM_SUFFIXES = tuple(s for suffixes, _ in CORES.values() for s in suffixes)
 MOVIE_MAGICS = tuple(magic for _, magic in CORES.values())

@@ -13,6 +13,11 @@ thiserror.workspace = true
 sha1_smol.workspace = true
 serde.workspace = true
 postcard.workspace = true
+tracing.workspace = true
+flate2.workspace = true
+lzma-rust2.workspace = true
+ruzstd.workspace = true
+claxon.workspace = true
 
 [dev-dependencies]
 ok-test.workspace = true

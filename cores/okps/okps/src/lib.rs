@@ -35,8 +35,8 @@ impl Console for Okps {
     type ViewOptions = cli::ViewOptions;
     type Ui = ui::PsUi;
 
-    const ROM_HELP: &'static str = "PlayStation disc image (.cue with its .bin files, or one file of sectors: .iso, \
-                                    .img), playlist of a game's discs (.m3u, a file name a line), program (.exe, \
+    const ROM_HELP: &'static str = "PlayStation disc image (.cue with its .bin files, .chd, or one file of sectors: \
+                                    .iso, .img), playlist of a game's discs (.m3u, a file name a line), program (.exe, \
                                     .psexe) or dump of the console's BIOS, which runs without a disc";
     const CHEAT_HELP: &'static str = "Enable a cheat: lines of a GameShark or Action Replay code joined by `+` \
                                       (`800A1234 0063`, `D00A1234 0100+800A5678 03E7`) or raw (`800A1234:63` a byte, \
