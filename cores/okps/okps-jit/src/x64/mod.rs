@@ -544,7 +544,13 @@ impl X64Jit {
             }
             interpret = false;
             if let Dispatch::New = found {
+                let from = console.cpu.pc;
                 self.up_to_jump(console, &mut after)?;
+                if console.cpu.pc == from
+                    && let Some(seen) = &mut self.seen
+                {
+                    seen.looped(from);
+                }
                 continue;
             }
             console.execute();
