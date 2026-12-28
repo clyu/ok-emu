@@ -244,7 +244,8 @@ impl Board {
         if !forced && !self.device_ready(n, from_ram) {
             let look = match n {
                 GPU => self.gpu.busy_until().saturating_sub(GPU_LEAD),
-                MDEC_OUT => self.mdec.next_output().unwrap_or(0),
+                // It takes words for the next block, and may ask for more, only when one is ready.
+                MDEC_IN | MDEC_OUT => self.mdec.next_output().unwrap_or(0),
                 _ => 0,
             };
             self.dma.channels[n].next = look.max(self.clock + if look > self.clock { 1 } else { RETRY });
@@ -552,5 +553,36 @@ mod tests {
             }
         }
         assert!(changed > 100, "{changed} lines of code were changed");
+    }
+
+    /// The words that the MDEC asks for come in the cycle in which it does.
+    #[test]
+    fn the_mdec_gets_words_when_it_asks() {
+        const WORDS: u32 = 16 * 32;
+        let mut board = PlayStation::new(Setup::default()).unwrap().bus;
+        // Of brightness alone, with a word for each block: a coefficient and the end.
+        (0..WORDS).for_each(|i| board.set_ram_word(0x1_0000 + 4 * i, 0xFE00_0400 | (i % 256)));
+        board.mdec.write_control(3 << 29);
+        board.mdec.write(1 << 29 | 1 << 27 | WORDS, 0);
+        for (n, address, words, way) in
+            [(MDEC_IN, 0x1_0000, WORDS, control::FROM_RAM), (MDEC_OUT, 0x2_0000, 16 * WORDS, 0)]
+        {
+            board.dma.priorities |= 8 << (4 * n);
+            let c = &mut board.dma.channels[n];
+            (c.address, c.blocks, c.control) = (address, (words / 32) << 16 | 32, control::START | 1 << 9 | way);
+        }
+        let mut moves = 0;
+        while board.dma.channels[MDEC_IN].blocks >> 16 != 0 {
+            board.clock += 1;
+            let (now, left) = (board.clock, board.dma.channels[MDEC_IN].blocks);
+            let asks = board.mdec.wants_input(now);
+            if board.dma.next() <= now {
+                board.run_dma();
+            }
+            let moved = board.dma.channels[MDEC_IN].blocks != left;
+            assert_eq!(moved, asks, "in cycle {now}, after {moves} blocks");
+            moves += u32::from(moved);
+        }
+        assert_eq!(moves, WORDS / 32);
     }
 }
