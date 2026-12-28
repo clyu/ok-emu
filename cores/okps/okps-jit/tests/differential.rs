@@ -730,6 +730,41 @@ fn code_that_events_stop_anywhere_is_compiled_once() {
     assert!(ran.interpreted < 80 * 270 * 48, "{ran:?}");
 }
 
+/// Accesses to the scratchpad whose address the block itself loads, shifts or adds up go to their thunks
+/// from the start: a fault takes longer than compiling a block.
+#[test]
+fn accesses_by_loaded_pointers_do_not_fault() {
+    if !Jit::supported() {
+        return;
+    }
+    const SCRATCHPAD: u32 = 0x1F80_0000;
+    let console = || {
+        let mut console = waiting_program(|a| {
+            // By a pointer in RAM, which leads to one in the scratchpad; the instruction after the load of
+            // that still has what the register had before;
+            a.lui(A0, 0x8004).lw(A1, 0, A0).nop().lw(A2, 4, A1).sw(A2, 0x40, A0).sw(S1, 0, A2);
+            // by one that arrives as a block begins;
+            a.j("on").lw(A3, 8, A0).label("on").nop().sw(S1, 4, A3);
+            // by indices, which would lead to RAM with the word's other bytes, or without the sign that
+            // makes the scratchpad's address here.
+            a.lhu(T1, 12, A0).lbu(T2, 12, A0).addu(T1, T1, A3).addu(T2, T2, A3).sw(S1, 0, T1).sw(S1, 8, T2);
+            a.lb(T1, 19, A0).lh(T2, 18, A0).lui(T3, 0x1F80);
+            for t in [T1, T2] {
+                a.srl(t, t, 8).sll(t, t, 5).and(t, t, T3).sw(S1, 0x20, t);
+            }
+        });
+        let words = [SCRATCHPAD + 0x100, 0, SCRATCHPAD + 0x80, 0x6080_0074, 0xF800_0000];
+        words.iter().enumerate().for_each(|(i, &w)| console.bus.set_ram_word(DATA + 4 * i as u32, w));
+        console.bus.arena.scratchpad_mut()[0x104..0x108].copy_from_slice(&(SCRATCHPAD + 0x200).to_le_bytes());
+        console
+    };
+    for config in [LAZY, LINKED, UNLINKED] {
+        let ran = compare(console, config, 3).unwrap_or_else(|e| panic!("{config:?}: {e}"));
+        // The handler, once it is compiled, stores next to its own code, which faults.
+        assert!(ran.dispatches > 0 && ran.fastmem_faults <= 1, "{config:?}: {ran:?}");
+    }
+}
+
 /// Waits for the next frame, counting down from `most` in a register.
 fn wait_for_a_frame(a: &mut Asm, most: u32) {
     a.lw(A0, COUNTER as i32, ZERO).li(A1, most).addiu(A0, A0, 1).b("look").li(V1, u32::MAX);

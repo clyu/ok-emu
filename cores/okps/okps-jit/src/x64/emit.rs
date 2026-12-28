@@ -29,8 +29,9 @@
 //! An access is a plain load or store (a *site*) that takes RAM's time. One that finds no memory
 //! there, or RAM that has code, faults, and goes to its thunk from then on, which looks at the address:
 //! the scratchpad and RAM are reached there and then, everything else by the bus
-//! ([`Env::read`], [`Env::write`]). A fault takes some 4 µs: a site that goes by the registers' values as its block was
-//! compiled ([`Gen::held`]) to something but RAM goes to its thunk from the start.
+//! ([`Env::read`], [`Env::write`]). A fault takes some 4 µs: a site that, by what the registers and the
+//! memories have as its block is compiled ([`Gen::held`]), goes to something but RAM goes to its thunk
+//! from the start.
 //!
 //! The bus may bring the next event nearer, or an interrupt, or change code: then the block ends
 //! after the instruction. What it does not do, an access that is an exception, and what overflows is
@@ -636,9 +637,11 @@ struct Gen<'a> {
     decision: Option<Decision>,
     /// How many of its lower bits each register is known to have 0.
     align: [u8; 32],
-    /// The values of the registers as the block is compiled, as far as they are known: only to guess
-    /// where accesses go.
-    held: [Option<u32>; 32],
+    /// The values that the registers and [`LOADED`] would have if the block ran as it is compiled, as far
+    /// as they are known: only to guess where accesses go.
+    held: [Option<u32>; SLOTS],
+    /// The memories as the block is compiled, for the same.
+    bus: &'a Board,
     /// The GTE was found usable.
     usable: bool,
 }
@@ -659,8 +662,9 @@ pub fn emit_block(
     out.links.clear();
     out.points.clear();
     out.cold.clear();
-    let mut held = console.cpu.r.map(Some);
-    held[usize::from(load)] = None;
+    let mut held = [None; SLOTS];
+    held[..32].copy_from_slice(&console.cpu.r.map(Some));
+    held[usize::from(LOADED)] = Some(console.cpu.load_value);
     held[0] = Some(0);
     let mut g = Gen {
         ops: std::mem::take(&mut out.ops),
@@ -685,6 +689,7 @@ pub fn emit_block(
         decision: None,
         align: [0; 32],
         held,
+        bus: &console.bus,
         usable: false,
     };
     g.block();
@@ -954,9 +959,9 @@ impl Gen<'_> {
         self.regs.host[usize::from(g)] = h;
         self.regs.guest[usize::from(h)] = g;
         self.regs.dirty |= 1 << g;
+        self.held[usize::from(g)] = None;
         if g < 32 {
             self.align[usize::from(g)] = 0;
-            self.held[usize::from(g)] = None;
         }
     }
 
@@ -968,9 +973,9 @@ impl Gen<'_> {
         self.regs.known |= 1 << g;
         self.regs.dirty |= 1 << g;
         self.regs.value[usize::from(g)] = v;
+        self.held[usize::from(g)] = Some(v);
         if g < 32 {
             self.align[usize::from(g)] = v.trailing_zeros().min(2) as u8;
-            self.held[usize::from(g)] = Some(v);
         }
     }
 
@@ -997,6 +1002,7 @@ impl Gen<'_> {
         } else if let Some(host) = self.regs.at(LOADED) {
             self.regs.drop(LOADED);
             self.define(g, host);
+            self.held[usize::from(g)] = self.held[usize::from(LOADED)];
         } else {
             // Its value was known.
             let v = self.regs.value[usize::from(LOADED)];
@@ -1357,13 +1363,33 @@ impl Gen<'_> {
         }
     }
 
-    /// Where an access goes: surely, or as the registers were when the block was compiled.
-    fn guess(&self, addr: Addr, base: u8) -> Memory {
+    /// The address of an access: surely, or as far as [`Gen::held`] tells, before [`Gen::arrive`].
+    fn likely(&self, addr: Addr, base: u8) -> Option<u32> {
         match addr {
-            Addr::At(v) => memory(v),
-            Addr::Reg(_, disp) => {
-                self.held[usize::from(base)].map_or(Memory::Ram(0), |v| memory(v.wrapping_add(disp as u32)))
+            Addr::At(v) => Some(v),
+            Addr::Reg(_, disp) => self.held[usize::from(base)].map(|v| v.wrapping_add(disp as u32)),
+        }
+    }
+
+    /// What a load finds in memory now. A pointer that it loads mostly leads where it does the next times.
+    /// The block's own stores before it are left out, and so are registers, which reading may change.
+    fn found(&self, addr: u32, part: Part, signed: bool) -> Option<u32> {
+        let word = match memory(addr) {
+            Memory::Ram(at) => self.bus.ram_word(at),
+            Memory::Scratchpad(at) => {
+                let at = at as usize & !3;
+                u32::from_le_bytes(self.bus.arena.scratchpad()[at..at + 4].try_into().expect("four bytes"))
             }
+            Memory::Other => return None,
+        };
+        let v = word >> (8 * (addr & 3));
+        match (part, signed) {
+            (Part::Byte, false) => Some(v & 0xFF),
+            (Part::Byte, true) => Some(v as i8 as u32),
+            (Part::Half, false) => Some(v & 0xFFFF),
+            (Part::Half, true) => Some(v as i16 as u32),
+            (Part::Word, _) => Some(v),
+            (Part::Left | Part::Right, _) => None,
         }
     }
 
@@ -1375,21 +1401,21 @@ impl Gen<'_> {
         }
     }
 
-    /// Reads memory at `addr`, whose register is `base`, to the host's register `to`, and lets the
-    /// time pass. `whole`: that is the instruction, but for [`Gen::define`]; `before` is before it.
+    /// Reads memory at `addr`, which is `likely` as [`Gen::likely`] has it, to the host's register `to`, and
+    /// lets the time pass. `whole`: that is the instruction, but for [`Gen::define`]; `before` is before it.
     /// Gives the access, whose thunk needs to know how things are after the instruction.
     #[allow(clippy::too_many_arguments)]
     fn load(
         &mut self,
         addr: Addr,
-        base: u8,
+        likely: Option<u32>,
         part: Part,
         signed: bool,
         to: u8,
         whole: bool,
         before: usize,
     ) -> Option<Access> {
-        let guess = self.guess(addr, base);
+        let guess = likely.map_or(Memory::Ram(0), memory);
         // RAM and the scratchpad have the whole word for LWL and LWR.
         let side = matches!(part, Part::Left | Part::Right);
         let known = matches!(addr, Addr::At(_));
@@ -1440,11 +1466,20 @@ impl Gen<'_> {
         Some(access)
     }
 
-    /// Writes `value` at `addr`, whose register is `base`, and lets the time pass. `side`: for SWL and
+    /// Writes `value` at `addr`, which is `likely` as for [`Gen::load`], and lets the time pass. `side`: for SWL and
     /// SWR, a register of the host to work in. `gte`: after having waited for the GTE.
     #[allow(clippy::too_many_arguments)]
-    fn store(&mut self, addr: Addr, base: u8, part: Part, value: Val, side: Option<u8>, gte: bool, before: usize) {
-        let guess = self.guess(addr, base);
+    fn store(
+        &mut self,
+        addr: Addr,
+        likely: Option<u32>,
+        part: Part,
+        value: Val,
+        side: Option<u8>,
+        gte: bool,
+        before: usize,
+    ) {
+        let guess = likely.map_or(Memory::Ram(0), memory);
         let known = matches!(addr, Addr::At(_));
         if known
             && side.is_none()
@@ -1696,9 +1731,9 @@ impl Gen<'_> {
                 }
                 // What it has now is out of the way before the point to come back to.
                 let temp = matches!(part, Part::Left | Part::Right).then(|| self.temp());
-                let before = self.undone();
+                let (before, likely) = (self.undone(), self.likely(addr, base));
                 self.arrive(0);
-                self.store(addr, base, part, value, temp, false, before);
+                self.store(addr, likely, part, value, temp, false, before);
             }
             Op::Branch { cond, s, t, to, link } => self.branch(insn.pc, cond, s, t, to, link),
             Op::Jump { to, link } => {
@@ -1749,9 +1784,9 @@ impl Gen<'_> {
                 if self.check(addr, base, 4) {
                     return;
                 }
-                let before = self.undone();
+                let (before, likely) = (self.undone(), self.likely(addr, base));
                 self.arrive(0);
-                if let Some(access) = self.load(addr, base, Part::Word, false, EAX, false, before) {
+                if let Some(access) = self.load(addr, likely, Part::Word, false, EAX, false, before) {
                     self.out.cold.push(Cold::Access(access));
                 }
                 self.gte_register(n, Val::Reg(EAX));
@@ -1770,9 +1805,9 @@ impl Gen<'_> {
                     let n = if n == 15 { 14 } else { i32::from(n) };
                     rm(&mut self.ops, 0, &[0x8B], value, ctx(off::GTE_DATA + 4 * n));
                 }
-                let before = self.undone();
+                let (before, likely) = (self.undone(), self.likely(addr, base));
                 self.arrive(0);
-                self.store(addr, base, Part::Word, Val::Reg(value), None, true, before);
+                self.store(addr, likely, Part::Word, Val::Reg(value), None, true, before);
             }
             Op::GteCommand(command) => {
                 self.wait_for_gte();
@@ -1959,16 +1994,14 @@ impl Gen<'_> {
             Operand::Imm(n) => Val::Imm(n),
         };
         if let (Val::Imm(v), Val::Imm(n)) = (v, by) {
-            let n = n & 31;
             self.arrive(d);
-            let v = match op {
-                Shift::Left => v << n,
-                Shift::Right => v >> n,
-                Shift::RightSigned => (v as i32 >> n) as u32,
-            };
-            self.define_known(d, v);
+            self.define_known(d, shifted(op, v, n));
             return;
         }
+        let guess = match by {
+            Val::Imm(n) => self.held[usize::from(t)].map(|v| shifted(op, v, n)),
+            Val::Reg(_) => None,
+        };
         self.arrive(d);
         if d == 0 {
             return;
@@ -2008,6 +2041,7 @@ impl Gen<'_> {
             }
         }
         self.define(d, h);
+        self.held[usize::from(d)] = guess;
         self.align[usize::from(d)] = align;
     }
 
@@ -2083,17 +2117,19 @@ impl Gen<'_> {
             return;
         }
         let temp = side.then(|| self.temp());
-        let before = self.undone();
+        let (before, likely) = (self.undone(), self.likely(addr, base));
+        let found = likely.and_then(|addr| self.found(addr, part, signed));
         self.arrive(t);
         if let Some((old, shift)) = old.zip(temp) {
-            self.load_side(addr, base, part, t, old, shift, before);
+            self.load_side(addr, likely, part, t, old, shift, before);
             return;
         }
         let place = self.landing(t);
         let to = if t == 0 { EAX } else { self.dest(place) };
-        let access = self.load(addr, base, part, signed, to, true, before);
+        let access = self.load(addr, likely, part, signed, to, true, before);
         if t != 0 {
             self.landed(t, place, to);
+            self.held[usize::from(place)] = found;
         }
         if let Some(mut access) = access {
             access.after = self.after();
@@ -2104,12 +2140,12 @@ impl Gen<'_> {
     /// LWL and LWR of register `t`, which had the value `old`, with the host's register `shift` to
     /// work in.
     #[allow(clippy::too_many_arguments)]
-    fn load_side(&mut self, addr: Addr, base: u8, part: Part, t: u8, old: Val, shift: u8, before: usize) {
+    fn load_side(&mut self, addr: Addr, likely: Option<u32>, part: Part, t: u8, old: Val, shift: u8, before: usize) {
         if !matches!(addr, Addr::At(_)) {
             self.address_to_ecx(addr);
             asm!(self.ops ; mov Rd(shift), ecx);
         }
-        if let Some(access) = self.load(addr, base, part, false, EAX, false, before) {
+        if let Some(access) = self.load(addr, likely, part, false, EAX, false, before) {
             self.out.cold.push(Cold::Access(access));
         }
         if let Addr::At(v) = addr {
@@ -2205,6 +2241,14 @@ fn evaluate(op: Alu, a: u32, b: u32) -> u32 {
         Alu::Nor => !(a | b),
         Alu::Slt => u32::from((a as i32) < b as i32),
         Alu::Sltu => u32::from(a < b),
+    }
+}
+
+fn shifted(op: Shift, v: u32, by: u32) -> u32 {
+    match op {
+        Shift::Left => v << (by & 31),
+        Shift::Right => v >> (by & 31),
+        Shift::RightSigned => (v as i32 >> (by & 31)) as u32,
     }
 }
 
