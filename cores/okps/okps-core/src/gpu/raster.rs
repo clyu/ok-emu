@@ -503,10 +503,32 @@ impl Gpu {
         if straight && let Some(texels) = self.texels_from::<KIND>(u as u8, v as u8, count, colours) {
             return texels;
         }
-        gather(count, |lane| {
-            let at = |i: usize| (values[i].wrapping_add(g.dx[i].wrapping_mul(lane as i32)) >> FRACTION) as u8;
-            self.texel::<KIND>(at(3), at(4))
-        })
+        // Where they all are is worked out before any is read: a loop with the reads in it is not made
+        // vector instructions of.
+        let page = (t.page.0 as u32, t.page.1 as u32);
+        let (and, or) =
+            ([t.window_and.0, t.window_and.1].map(u32::from), [t.window_or.0, t.window_or.1].map(u32::from));
+        let (mut columns, mut places) = ([0; LANES], [0; LANES]);
+        for lane in 0..LANES {
+            let at = |i: usize| (values[i].wrapping_add(g.dx[i].wrapping_mul(lane as i32)) >> FRACTION) as u32;
+            let (u, v) = (at(3) & and[0] | or[0], at(4) & and[1] | or[1]);
+            let halfword = match KIND {
+                CLUT4 => u >> 2,
+                CLUT8 => u >> 1,
+                _ => u,
+            };
+            columns[lane] = u as u16;
+            places[lane] = (page.1 + v) % HEIGHT as u32 * WIDTH as u32 + (page.0 + halfword) % WIDTH as u32;
+        }
+        let halfwords = gather(count, |i| self.vram[places[i] as usize % (WIDTH * HEIGHT)]);
+        match KIND {
+            CLUT4 => colours.of(std::array::from_fn(|i| halfwords[i] >> (4 * (columns[i] & 3)) & 0xF)),
+            CLUT8 => {
+                let numbers: Dots = std::array::from_fn(|i| halfwords[i] >> (8 * (columns[i] & 1)) & 0xFF);
+                gather(count, |i| t.clut[usize::from(numbers[i] as u8)])
+            }
+            _ => halfwords,
+        }
     }
 
     /// The `count` texels, [`LANES`] at most, from (`u`, `v`) of the page to the right, with others
@@ -638,6 +660,33 @@ struct Colours([[u8; 16]; 2]);
 impl Colours {
     fn new(clut: &[u16; 256]) -> Self {
         Self([0, 8].map(|by| std::array::from_fn(|i| (clut[i] >> by) as u8)))
+    }
+
+    /// The colours with these numbers, each less than 16.
+    #[inline(always)]
+    fn of(&self, numbers: Dots) -> Dots {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::{
+                _mm_loadu_si128, _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi16,
+                _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_storeu_si256,
+            };
+            let mut out = [0; LANES];
+            // SAFETY: the build enables AVX2 (see the cfg above); the loads read the 16 bytes of each
+            // table and the 32 of `numbers`, the store writes the 32 of `out`, with no alignment.
+            unsafe {
+                let numbers = _mm256_loadu_si256(numbers.as_ptr().cast());
+                let table = |n: usize| _mm256_broadcastsi128_si256(_mm_loadu_si128(self.0[n].as_ptr().cast()));
+                // A number with its highest bit set gives 0.
+                let low = _mm256_or_si256(numbers, _mm256_set1_epi16(0x8000u16 as i16));
+                let high = _mm256_or_si256(_mm256_slli_epi16::<8>(numbers), _mm256_set1_epi16(0x80));
+                let all = _mm256_or_si256(_mm256_shuffle_epi8(table(0), low), _mm256_shuffle_epi8(table(1), high));
+                _mm256_storeu_si256(out.as_mut_ptr().cast(), all);
+            }
+            out
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        numbers.map(|n| u16::from_le_bytes([0, 1].map(|half: usize| self.0[half][usize::from(n & 0xF)])))
     }
 
     /// The colours whose numbers are in `texels`, 4 bits each, the first in the lowest.
