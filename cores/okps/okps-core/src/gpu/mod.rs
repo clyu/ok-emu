@@ -66,15 +66,23 @@ impl Transfer {
 
     /// Where in VRAM the line of the next dot starts, and which of its dots that is.
     fn place(&self) -> (usize, usize) {
-        let (x, y) = (self.x + self.done % self.width, self.y + self.done / self.width);
-        (y as usize % HEIGHT * WIDTH, x as usize % WIDTH)
+        let (line, x, _) = self.run(1);
+        (line, x)
     }
 
     /// [`Transfer::place`], and how many of the next `most` dots lie behind each other: up to the end
     /// of the copy's line, or of VRAM's, at which it goes on at its start.
+    #[inline(always)]
     fn run(&self, most: usize) -> (usize, usize, usize) {
-        let (line, x) = self.place();
-        (line, x, most.min((self.width - self.done % self.width) as usize).min(WIDTH - x))
+        // The processor's words come one by one, and a division takes as long as the rest of one's way.
+        // Most images are as wide as a power of two.
+        let row = match self.width {
+            width if width.is_power_of_two() => self.done >> width.trailing_zeros(),
+            width => self.done / width,
+        };
+        let column = self.done - row * self.width;
+        let (x, y) = ((self.x + column) as usize % WIDTH, (self.y + row) as usize % HEIGHT);
+        (y * WIDTH, x, most.min((self.width - column) as usize).min(WIDTH - x))
     }
 
     fn ended(&self) -> bool {
@@ -425,16 +433,25 @@ impl Gpu {
     pub fn write_gp0(&mut self, v: u32, now: u64) -> bool {
         match &mut self.expect {
             Expect::Image(t) => {
-                for dot in [v as u16, (v >> 16) as u16] {
-                    let to = &mut self.vram[t.next()];
-                    if *to & self.mask_check == 0 {
-                        *to = dot | self.mask_set;
+                let (set, check) = (self.mask_set, self.mask_check);
+                let (line, x, length) = t.run(2);
+                let dots = [v as u16, (v >> 16) as u16];
+                if length == 2 && set | check == 0 {
+                    self.vram[line + x..][..2].copy_from_slice(&dots);
+                    t.done += 2;
+                } else {
+                    for dot in dots {
+                        // The last word may have a dot too many.
+                        if !t.ended() {
+                            let to = &mut self.vram[t.next()];
+                            if *to & check == 0 {
+                                *to = dot | set;
+                            }
+                        }
                     }
-                    // The last word may have a dot too many.
-                    if t.ended() {
-                        self.expect = Expect::Command;
-                        break;
-                    }
+                }
+                if t.ended() {
+                    self.expect = Expect::Command;
                 }
                 return false;
             }
@@ -1006,7 +1023,9 @@ mod tests {
             };
             for dot in [w as u16, (w >> 16) as u16] {
                 if !t.ended() {
-                    let at = t.next();
+                    let (x, y) = ((t.x + t.done % t.width) as usize, (t.y + t.done / t.width) as usize);
+                    let at = y % HEIGHT * WIDTH + x % WIDTH;
+                    t.done += 1;
                     if gpu.vram[at] & gpu.mask_check == 0 {
                         gpu.vram[at] = dot | gpu.mask_set;
                     }
