@@ -308,6 +308,9 @@ impl Gpu {
         let change: [i32; 3] =
             std::array::from_fn(|i| if steps == 0 { 0 } else { ((cb[i] - ca[i]) << FRACTION) / steps as i32 });
         let skipped = self.skipped_field();
+        // Most lines hide what is behind them. A read of it takes longer than all else: the dots of a steep
+        // line are far apart in memory.
+        let covers = !style.blended && self.mask_check == 0;
         for _ in 0..=steps {
             let (px, py) = ((x >> 32) as i32, (y >> 32) as i32);
             if (self.area.0..=self.area.2).contains(&px)
@@ -317,10 +320,14 @@ impl Gpu {
                 let rgb = colour.map(|c| c >> FRACTION);
                 let front = if style.dithered { dithered(rgb, px, py) } else { packed(rgb) };
                 let at = py as usize % HEIGHT * WIDTH + px as usize % WIDTH;
-                let back = self.vram[at];
-                if back & self.mask_check == 0 {
-                    let front = if style.blended { blend(back, front, self.blend_mode) } else { front };
+                if covers {
                     self.vram[at] = front | self.mask_set;
+                } else {
+                    let back = self.vram[at];
+                    if back & self.mask_check == 0 {
+                        let front = if style.blended { blend(back, front, self.blend_mode) } else { front };
+                        self.vram[at] = front | self.mask_set;
+                    }
                 }
             }
             x += step_x;
@@ -872,6 +879,46 @@ mod tests {
             left_out += u32::from(!expected.is_empty() && gpu.skipped_field() != 2);
         }
         assert!(cut > 1000 && left_out > 1000 && too_large > 10, "{cut}, {left_out}, {too_large}");
+    }
+
+    #[test]
+    fn lines_cover_or_mix_with_what_is_behind_them() {
+        let mut rng = Rng(9);
+        let mut gpu = Gpu::new(false);
+        gpu.vram.fill_with(|| rng.next() as u16);
+        let mut kinds = [0; 4];
+        for n in 0..150 {
+            let mut to = |most: i32| (rng.next() % most as u32) as i32;
+            gpu.area = (to(200), to(100), 1023 - to(200), 511 - to(100));
+            let mut end = || Vertex { x: to(1100) - 40, y: to(560) - 20, rgb: to(0x100_0000) as u32, u: 0, v: 0 };
+            let (a, b) = (end(), end());
+            let style =
+                Style { textured: false, modulated: false, shaded: true, blended: to(2) == 0, dithered: to(2) == 0 };
+            gpu.blend_mode = to(4) as u8;
+            // The colours of its dots, in front of dots of which none is like them. With another bit to be looked
+            // at, which these do not have, each of them is read.
+            let drawn = |mask_check: u16| {
+                let mut gpu = gpu.clone();
+                (gpu.mask_set, gpu.mask_check) = (0, mask_check);
+                gpu.vram.fill(0x8000);
+                gpu.draw_line(&a, &b, Style { blended: false, ..style });
+                gpu.vram
+            };
+            let fronts = drawn(0);
+            assert!(fronts == drawn(0x4000), "round {n}: {a:?}, {b:?}");
+            (gpu.mask_set, gpu.mask_check) = (0x8000 * to(2) as u16, 0x8000 * to(2) as u16);
+            let mut expected = gpu.vram.clone();
+            for (dot, &front) in expected.iter_mut().zip(fronts.iter()).filter(|(_, front)| **front != 0x8000) {
+                if *dot & gpu.mask_check == 0 {
+                    let mixed = if style.blended { slowly(*dot, front, gpu.blend_mode) } else { front };
+                    *dot = mixed | gpu.mask_set;
+                    kinds[usize::from(style.blended) + 2 * usize::from(gpu.mask_check != 0)] += 1;
+                }
+            }
+            gpu.draw_line(&a, &b, style);
+            assert!(gpu.vram == expected, "round {n}: {a:?}, {b:?}, {style:?}, mask {:X}", gpu.mask_check);
+        }
+        assert!(kinds.iter().all(|&dots| dots > 500), "{kinds:?}");
     }
 
     #[test]
