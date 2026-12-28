@@ -154,7 +154,7 @@ impl Mdec {
                     self.filled += 1;
                 }
             }
-            _ => return self.run(now),
+            _ => return self.run_on(now),
         }
         if last {
             self.job = Job::None;
@@ -175,7 +175,7 @@ impl Mdec {
                 }
                 self.input.extend(together.iter().flat_map(|&v| [v as u16, (v >> 16) as u16]));
                 self.remaining = self.remaining.wrapping_sub(together.len() as u16);
-                self.run(now);
+                self.run_on(now);
             }
             words = rest;
         }
@@ -266,21 +266,33 @@ impl Mdec {
         [8, 16, 48, 32][self.depth() as usize]
     }
 
-    /// Works on what has come, as far as the time and the room for what comes out allow.
+    /// Has the block that waits come out, if its time has come and there is room, and works on what
+    /// came behind it. There is nothing else to work on: [`Mdec::run_on`] did that when the last words came.
     #[inline]
     fn run(&mut self, now: u64) {
-        if !self.complete || now >= self.ready {
+        if self.complete && now >= self.ready && self.has_room() {
             self.work(now);
         }
     }
 
-    /// [`Mdec::run`], once a block that waits for its time is ready.
+    /// [`Mdec::run`], after words came.
+    #[inline]
+    fn run_on(&mut self, now: u64) {
+        if self.complete { self.run(now) } else { self.work(now) }
+    }
+
+    /// Whether there is room for another block among what comes out.
+    #[inline]
+    fn has_room(&self) -> bool {
+        let left = self.output.len();
+        left <= OUTPUT_LEFT || left + self.block_words() <= INPUT_WORDS
+    }
+
+    /// Works on what has come, as far as the time and the room for what comes out allow.
     fn work(&mut self, now: u64) {
         loop {
             if self.complete {
-                let left = self.output.len();
-                let room = left <= OUTPUT_LEFT || left + self.block_words() <= INPUT_WORDS;
-                if !room || now < self.ready {
+                if now < self.ready || !self.has_room() {
                     return;
                 }
                 self.put_out();
@@ -708,6 +720,7 @@ mod tests {
     #[test]
     fn words_that_come_together_do_as_they_do_alone() {
         let mut rng = Rng(3);
+        let mut came_out = 0;
         for _ in 0..200 {
             let (mut alone, mut together) = (ready(), ready());
             let mut now = 0;
@@ -741,8 +754,16 @@ mod tests {
                     }
                 }
                 assert_eq!(alone, together);
+                // Later, a look at it does all that is left to do.
+                let later = now + u64::from(rng.next() % 1000);
+                let (mut looked_at, mut worked) = (alone.clone(), alone.clone());
+                looked_at.run(later);
+                worked.work(later);
+                assert_eq!(looked_at, worked);
+                came_out += u32::from(worked != alone);
             }
         }
+        assert!(came_out > 1000, "{came_out}");
     }
 
     #[test]
