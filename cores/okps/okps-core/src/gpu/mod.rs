@@ -70,6 +70,13 @@ impl Transfer {
         (y as usize % HEIGHT * WIDTH, x as usize % WIDTH)
     }
 
+    /// [`Transfer::place`], and how many of the next `most` dots lie behind each other: up to the end
+    /// of the copy's line, or of VRAM's, at which it goes on at its start.
+    fn run(&self, most: usize) -> (usize, usize, usize) {
+        let (line, x) = self.place();
+        (line, x, most.min((self.width - self.done % self.width) as usize).min(WIDTH - x))
+    }
+
     fn ended(&self) -> bool {
         self.done >= self.width * self.height
     }
@@ -312,6 +319,43 @@ impl Gpu {
         self.latch
     }
 
+    /// Reads words from GP0 that are fetched together, as those of DMA are.
+    pub fn read_all(&mut self, words: &mut [u32]) {
+        let copied = self.read_image(words);
+        if let Some(&last) = words[..copied].last() {
+            self.latch = last;
+        }
+        words[copied..].fill(self.latch);
+    }
+
+    /// Copies words from VRAM if a copy to the processor is under way, up to its end: how many it gave.
+    fn read_image(&mut self, words: &mut [u32]) -> usize {
+        let Some(t) = &mut self.reading else { return 0 };
+        let count = words.len().min(t.words_left() as usize);
+        let mut buffer = [0; 128];
+        for words in words[..count].chunks_mut(buffer.len() / 2) {
+            // The last word may have a dot too many, which is 0.
+            let left = (t.width * t.height - t.done) as usize;
+            let (mut dots, none) = buffer[..2 * words.len()].split_at_mut(left.min(2 * words.len()));
+            none.fill(0);
+            while !dots.is_empty() {
+                let (line, x, length) = t.run(dots.len());
+                let (part, rest) = dots.split_at_mut(length);
+                part.copy_from_slice(&self.vram[line + x..][..length]);
+                t.done += length as u32;
+                dots = rest;
+            }
+            for (word, dots) in words.iter_mut().zip(buffer.as_chunks().0) {
+                let [low, high] = dots.map(u32::from);
+                *word = low | high << 16;
+            }
+        }
+        if t.ended() {
+            self.reading = None;
+        }
+        count
+    }
+
     pub fn peek_gp0(&self) -> u32 {
         self.latch
     }
@@ -430,9 +474,7 @@ impl Gpu {
             let left = (t.width * t.height - t.done) as usize;
             let mut dots = &buffer[..left.min(2 * words.len())];
             while !dots.is_empty() {
-                // Up to the end of the copy's line, or of VRAM's, at which it goes on at its start.
-                let (line, x) = t.place();
-                let length = dots.len().min((t.width - t.done % t.width) as usize).min(WIDTH - x);
+                let (line, x, length) = t.run(dots.len());
                 let (part, rest) = dots.split_at(length);
                 let to = &mut self.vram[line + x..][..length];
                 if set | check == 0 {
@@ -917,6 +959,31 @@ mod tests {
         send(&mut gpu, &[0xC000_0000, 1023, 1 << 16 | 3]);
         assert_eq!((gpu.read_gp0(), gpu.read_gp0()), (0x8001_0011, 0x33));
         assert!(gpu.reading.is_none());
+    }
+
+    #[test]
+    fn words_that_are_read_together_are_those_read_alone() {
+        let mut rng = Rng(3);
+        let (mut together, mut alone) = (gpu(), gpu());
+        together.vram.iter_mut().for_each(|dot| *dot = rng.next() as u16);
+        alone.vram.clone_from(&together.vram);
+        for _ in 0..600 {
+            // Images of all shapes, many over VRAM's edges, some with half a word at their end, some of
+            // which are not read whole, and others beyond their end.
+            let most = [(4, 60), (64, 8), (0x400, 3)][rng.next() as usize % 3];
+            let (width, height) = (1 + rng.next() % most.0, 1 + rng.next() % most.1);
+            let command = [0xC000_0000, rng.next(), height << 16 | width];
+            [&mut together, &mut alone].into_iter().for_each(|gpu| send(gpu, &command));
+            let mut left = (width * height / 2 + rng.next() % 40) as usize;
+            while left > 0 {
+                let mut words = vec![0; left.min(1 + rng.next() as usize % 200)];
+                together.read_all(&mut words);
+                let expected: Vec<u32> = words.iter().map(|_| alone.read_gp0()).collect();
+                assert_eq!(words, expected, "{command:08X?}");
+                assert_eq!((&together.reading, together.latch), (&alone.reading, alone.latch));
+                left -= words.len();
+            }
+        }
     }
 
     /// [`Gpu::write_all`] a word, and of images a dot, at a time.

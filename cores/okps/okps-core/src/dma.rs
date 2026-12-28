@@ -341,7 +341,7 @@ impl Board {
                         self.irq.raise(Line::Gpu);
                     }
                 }
-                (GPU, false) => words.iter_mut().for_each(|w| *w = self.gpu.read_gp0()),
+                (GPU, false) => self.gpu.read_all(words),
                 (CDROM, false) => self.cdrom.dma_out(words),
                 (SPU, _) => {
                     self.run_spu();
@@ -352,8 +352,13 @@ impl Board {
                 _ => words.fill(u32::MAX),
             }
             if !from_ram {
+                // Addresses past RAM's 8 MiB are none.
+                if !backward && address + 4 * words.len() as u32 <= LIST_END {
+                    self.set_ram_words(address, words);
+                    address += 4 * words.len() as u32;
+                    continue;
+                }
                 for &w in words.iter() {
-                    // Addresses past RAM's 8 MiB are none.
                     if address & LIST_END == 0 {
                         self.set_ram_word(address, w);
                     }
@@ -545,6 +550,45 @@ mod tests {
             together.move_words(if from_ram { MDEC_IN } else { MDEC_OUT }, from_ram, address, count, backward);
             move_one_by_one(alone, from_ram, address, count, backward);
             assert_eq!(together.mdec, alone.mdec);
+            assert_eq!(together.code_writes, alone.code_writes);
+            changed += alone.code_writes.len();
+            boards.iter_mut().for_each(|b| b.code_writes.clear());
+            if n % 100 == 99 {
+                assert!(boards[0].arena.ram() == boards[1].arena.ram());
+            }
+        }
+        assert!(changed > 100, "{changed} lines of code were changed");
+    }
+
+    #[test]
+    fn words_from_vram_go_to_ram_as_one_by_one() {
+        let mut rng = Rng(3);
+        let mut boards = [(); 2].map(|()| PlayStation::new(Setup::default()).unwrap().bus);
+        for dot in 0..boards[0].gpu.vram.len() {
+            let v = rng.next() as u16;
+            boards.iter_mut().for_each(|b| b.gpu.vram[dot] = v);
+        }
+        let mut changed = 0;
+        for n in 0..3000 {
+            let command = [0xC000_0000, rng.next(), ((rng.next() % 40) << 16) | (rng.next() % 40)];
+            let (count, backward) = (1 + rng.next() % 150, rng.next().is_multiple_of(4));
+            // Around code, RAM's end, which its repetition follows, and that of the last one.
+            let middle = [0x1_0000, RAM_SIZE as u32, LIST_END, 2 * LIST_END][rng.next() as usize % 4];
+            let address = (middle - 0x400 + rng.next() % 0x800) & 0xFF_FFFF;
+            let code = 0x1_0000 - 0x400 + rng.next() as usize % 0x800;
+            for b in &mut boards {
+                b.mark_compiled(code & !0xF);
+                command.iter().for_each(|&w| _ = b.gpu.write_gp0(w, 0));
+            }
+            let [together, alone] = &mut boards;
+            together.move_words(GPU, false, address, count, backward);
+            for i in 0..count {
+                let step = if backward { (4 * i).wrapping_neg() } else { 4 * i };
+                let (at, w) = ((address & !3).wrapping_add(step), alone.gpu.read_gp0());
+                if at & LIST_END == 0 {
+                    alone.set_ram_word(at, w);
+                }
+            }
             assert_eq!(together.code_writes, alone.code_writes);
             changed += alone.code_writes.len();
             boards.iter_mut().for_each(|b| b.code_writes.clear());
