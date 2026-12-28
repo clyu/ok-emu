@@ -744,9 +744,12 @@ impl Gen<'_> {
         if let Some((_, at, _)) = entry {
             self.ops.set_u32(at, self.worst[block.insns.len() - 1]);
         }
-        for cold in std::mem::take(&mut self.out.cold) {
-            self.cold(&cold);
+        let cold = std::mem::take(&mut self.out.cold);
+        for cold in &cold {
+            self.cold(cold);
         }
+        debug_assert!(self.out.cold.is_empty(), "it is all there before the first of it");
+        self.out.cold = cold;
         if let Some((budget, _, point)) = entry {
             asm!(self.ops ; =>budget);
             self.out.near = open_jump(&mut self.ops, self.base);
