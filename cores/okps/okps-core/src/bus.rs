@@ -611,6 +611,8 @@ impl Board {
                 return Ok(v);
             }
             0x1F80_1810 => self.gpu.read_gp0(),
+            // Programs wait for the GPU with this: it is what `peek_register` gives.
+            0x1F80_1814 => self.gpu.status(self.clock),
             0x1F80_1820 => self.mdec.read(now),
             0x1F80_1824 => self.mdec.status(now),
             0x1F80_1C00..0x1F80_2000 => {
@@ -1093,6 +1095,23 @@ mod tests {
     use super::*;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
+
+    #[test]
+    fn the_gpu_s_status_is_that_after_the_access() {
+        let mut board = PlayStation::new(Setup::default()).unwrap().bus;
+        // A fill of a few lines, for whose end the program waits.
+        for word in [0x0200_0000, 0, 8 << 16 | 0x40] {
+            board.write(0x1F80_1810, Size::Word, word).unwrap();
+        }
+        let done = board.gpu.busy_until();
+        for clock in done - 10..done + 10 {
+            board.clock = clock;
+            let status = board.read(0x1F80_1814, Size::Word).unwrap();
+            assert_eq!(board.clock, clock + IO_WAIT);
+            assert_eq!(status >> 26 & 1, u32::from(clock + IO_WAIT >= done), "{clock} of {done}");
+            assert_eq!(Some(status), board.peek_register(0x1F80_1814));
+        }
+    }
 
     /// What accesses to memory change, but for the contents of RAM.
     type State<'a> = ((u64, u64), &'a InstructionCache, &'a [u64], &'a [u32], &'a [u8], Vec<bool>);
