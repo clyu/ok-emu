@@ -427,24 +427,36 @@ fn read_map(head: &[u8], packed: &[u8], hunks: usize, hunk_size: usize, codecs: 
     (u64::from(crc16(&plain)) == number(&head[10..12])).then_some(map)
 }
 
-/// CRC-16 with the polynomial $1021, from $FFFF on.
+/// CRC-16 with the polynomial $1021, from $FFFF on, of eight bytes at a time.
 fn crc16(data: &[u8]) -> u16 {
-    const TABLE: [u16; 256] = {
-        let mut table = [0; 256];
+    /// What a byte adds to the sum with as many bytes after it as the table's number.
+    static TABLES: [[u16; 256]; 8] = {
+        let mut tables = [[0; 256]; 8];
         let mut i = 0;
         while i < 256 {
             let mut v = (i as u16) << 8;
-            let mut bit = 0;
-            while bit < 8 {
-                v = if v & 0x8000 != 0 { v << 1 ^ 0x1021 } else { v << 1 };
-                bit += 1;
+            let mut n = 0;
+            while n < 8 {
+                let mut bit = 0;
+                while bit < 8 {
+                    v = if v & 0x8000 != 0 { v << 1 ^ 0x1021 } else { v << 1 };
+                    bit += 1;
+                }
+                tables[n][i] = v;
+                n += 1;
             }
-            table[i] = v;
             i += 1;
         }
-        table
+        tables
     };
-    data.iter().fold(0xFFFF, |crc, &b| crc << 8 ^ TABLE[usize::from((crc >> 8) as u8 ^ b)])
+    let of = |n: usize, byte: u8| TABLES[n][usize::from(byte)];
+    let (blocks, rest) = data.as_chunks();
+    let crc = blocks.iter().fold(0xFFFF, |crc: u16, &[a, b, c, d, e, f, g, h]| {
+        let [high, low] = crc.to_be_bytes();
+        let first = of(7, a ^ high) ^ of(6, b ^ low) ^ of(5, c) ^ of(4, d);
+        first ^ of(3, e) ^ of(2, f) ^ of(1, g) ^ of(0, h)
+    });
+    rest.iter().fold(crc, |crc, &b| crc << 8 ^ of(0, (crc >> 8) as u8 ^ b))
 }
 
 /// Decompresses a hunk.
@@ -555,6 +567,7 @@ fn parity(data: impl Iterator<Item = u8>) -> [u8; 2] {
 mod tests {
     use super::*;
     use crate::disc::{Disc, LEAD_IN, to_msf};
+    use crate::testing::Rng;
     use std::path::{Path, PathBuf};
 
     /// What `chdman createcd -c <name>` made of the disc that [`write_disc`] writes; `cdfl` with
@@ -586,6 +599,21 @@ mod tests {
     impl Drop for Dir {
         fn drop(&mut self) {
             _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn checksums_are_those_of_one_bit_at_a_time() {
+        let one_by_one = |data: &[u8]| {
+            data.iter().fold(0xFFFF, |crc: u16, &b| {
+                (0..8).fold(crc ^ u16::from(b) << 8, |v, _| if v & 0x8000 != 0 { v << 1 ^ 0x1021 } else { v << 1 })
+            })
+        };
+        assert_eq!(crc16(b"123456789"), 0x29B1);
+        let mut rng = Rng(1);
+        let data: Vec<u8> = (0..300).map(|_| rng.next() as u8).collect();
+        for len in 0..data.len() {
+            assert_eq!(crc16(&data[..len]), one_by_one(&data[..len]), "{len} bytes");
         }
     }
 
