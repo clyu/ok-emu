@@ -21,6 +21,9 @@ pub const LEAD_IN: u32 = 150;
 /// How far ahead of the sector that it reads a drive tells which are next, at least ([`Disc::expect`]):
 /// what it reads in 0.4 s at double speed.
 pub const AHEAD: u32 = 64;
+/// The most sectors of a file that are made ready before it is read ([`Disc::prepare_file`]): those of a
+/// program that fills the console's 2 MB of RAM, with its header.
+pub const FILE_SECTORS: u32 = 1025;
 /// What a sector of data starts with.
 pub(crate) const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 
@@ -170,6 +173,9 @@ pub struct Disc {
     /// What [`Disc::prepare`] was told last.
     #[cfg(test)]
     pub(crate) prepared: std::sync::Mutex<Option<u32>>,
+    /// What [`Disc::prepare_file`] was told.
+    #[cfg(test)]
+    pub(crate) files: std::sync::Mutex<Vec<(u32, u32)>>,
 }
 
 /// A byte as two decimal digits.
@@ -489,6 +495,20 @@ impl Disc {
         }
     }
 
+    /// The file at `place` is read a while later, at once: all that takes long is done meanwhile, as far as
+    /// [`FILE_SECTORS`].
+    pub fn prepare_file(&self, (first, size): (u32, u32)) {
+        #[cfg(test)]
+        self.files.lock().unwrap().push((first, size));
+        let sectors = first..first.saturating_add(size.div_ceil(2048).min(FILE_SECTORS));
+        self.expect(sectors.clone());
+        if let Some(e) = self.extent(first)
+            && let Source::Chd(chd) = &self.sources[e.source]
+        {
+            chd.prepare_file(e.at(first)..e.at(sectors.end.min(e.first + e.count)));
+        }
+    }
+
     /// The parts of files that have what is in the image of `sectors`.
     pub(crate) fn parts(&self, sectors: Range<u32>) -> Vec<(&File, Range<u64>)> {
         let mut parts = Vec::new();
@@ -692,6 +712,26 @@ mod tests {
         assert_eq!(read("\\system.cnf;1").as_deref(), Some(&b"BOOT = x"[..]));
         assert_eq!(read("dir\\a.dat").map(|d| (d.len(), d[2999])), Some((3000, 7)));
         assert!(read("A.DAT").is_none() && read("DIR").is_none());
+    }
+
+    #[test]
+    fn a_file_is_made_ready_as_far_as_a_program_can_be_long() {
+        let path = std::env::temp_dir().join(format!("okps-disc-file-{}.chd", std::process::id()));
+        std::fs::write(&path, include_bytes!("../tests/chd/cdlz.chd")).unwrap();
+        // Its first track has 37 sectors, 8 in each hunk.
+        for (first, size, hunks, last) in [
+            (LEAD_IN + 9, 2048 * 7, 1..2, LEAD_IN + 16),
+            (LEAD_IN + 9, 2048 * 7 + 1, 1..3, LEAD_IN + 17),
+            (LEAD_IN + 20, u32::MAX, 2..5, LEAD_IN + 20 + FILE_SECTORS),
+            (LEAD_IN + 5000, 2048, 0..0, LEAD_IN + 5001),
+        ] {
+            let disc = Disc::open(&path).unwrap();
+            disc.prepare_file((first, size));
+            assert_eq!(disc.expected.lock().unwrap()[..], [Range { start: first, end: last }]);
+            let Source::Chd(chd) = &disc.sources[0] else { panic!("no CHD") };
+            assert_eq!(chd.when_loaded(), hunks.collect::<Vec<_>>(), "{size} bytes at {first}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

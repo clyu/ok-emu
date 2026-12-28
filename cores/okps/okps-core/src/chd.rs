@@ -41,7 +41,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use flate2::read::DeflateDecoder;
 
-use crate::disc::{Kind, RAW_SECTOR, SECTORS_PER_SECOND, SYNC};
+use crate::disc::{FILE_SECTORS, Kind, RAW_SECTOR, SECTORS_PER_SECOND, SYNC};
 
 /// Bytes of a sector with those of its subchannel.
 pub const UNIT: usize = RAW_SECTOR + SUBCHANNEL;
@@ -50,8 +50,8 @@ const SUBCHANNEL: usize = 96;
 const HEADER: usize = 124;
 /// The sectors that a disc's times can count: 100 minutes.
 const MOST_SECTORS: u32 = 100 * 60 * SECTORS_PER_SECOND;
-/// Hunks that stay decompressed. A drive reads one after the other, of which the next [`NEXT`] wait here
-/// for it; two consoles that run side by side share the disc.
+/// Hunks that stay decompressed, besides those of a file of [`FILE_SECTORS`]. A drive reads one after the
+/// other, of which the next [`NEXT`] wait here for it; two consoles that run side by side share the disc.
 const KEPT: usize = 8;
 /// Hunks that [`Chd::prepare`] has decompressed: the one that is read next, and the one after it.
 const NEXT: usize = 2;
@@ -104,8 +104,8 @@ struct Hunks {
     map: Vec<Hunk>,
     size: usize,
     loaded: Mutex<Loaded>,
-    /// Told of a change of [`Loaded::wanted`], for which the thread waits, and of [`Loaded::loading`], for
-    /// which readers do.
+    /// Told of a change of [`Loaded::next`] and [`Loaded::file`], for which the thread waits, and of
+    /// [`Loaded::loading`], for which readers do.
     changed: Condvar,
 }
 
@@ -113,8 +113,10 @@ struct Hunks {
 struct Loaded {
     /// The last hunks read or loaded ahead, the latest one first.
     kept: Vec<(usize, Vec<u8>)>,
-    /// What the thread is to load, the first one first,
-    wanted: Vec<usize>,
+    /// What the thread is to load, if it is not kept: what the drive reads next,
+    next: Range<usize>,
+    /// then a file that is read later,
+    file: Range<usize>,
     /// and what it is loading.
     loading: Option<usize>,
     /// Whether there is one.
@@ -236,7 +238,7 @@ impl Chd {
                         tracing::warn!("hunk {n} of the disc's CHD cannot be read, its sectors are zeros: {e}");
                         vec![0; hunks.size]
                     });
-                    loaded.keep(n, data);
+                    hunks.keep(&mut loaded, n, data);
                 }
             }
             let part = out.len().min(hunks.size - at);
@@ -251,16 +253,27 @@ impl Chd {
     /// millisecond to decompress, which made each third frame of a game that plays sound from the disc a
     /// fourth longer than the others.
     pub fn prepare(&self, offset: u64) {
+        let first = offset / self.hunks.size as u64;
+        self.want(first..first + NEXT as u64, |loaded| &mut loaded.next);
+    }
+
+    /// The data `range`, those of [`FILE_SECTORS`] at most, are read later: the thread loads their hunks
+    /// too, after those that the drive reads next.
+    pub fn prepare_file(&self, range: Range<u64>) {
+        let size = self.hunks.size as u64;
+        self.want(range.start / size..range.end.div_ceil(size), |loaded| &mut loaded.file);
+    }
+
+    /// Has the thread load `wanted`, in place of what is left of what `list` has.
+    fn want(&self, wanted: Range<u64>, list: fn(&mut Loaded) -> &mut Range<usize>) {
         let hunks = &self.hunks;
-        let Ok(first) = usize::try_from(offset / hunks.size as u64) else { return };
+        let number = |n| usize::try_from(n).map_or(hunks.map.len(), |n| n.min(hunks.map.len()));
+        let wanted = number(wanted.start)..number(wanted.end);
         let mut loaded = hunks.lock();
-        let next = first..hunks.map.len().min(first + NEXT);
-        let wanted = next.filter(|n| loaded.loading != Some(*n) && loaded.kept.iter().all(|k| k.0 != *n));
-        let wanted: Vec<usize> = wanted.collect();
-        if wanted == loaded.wanted {
+        *list(&mut loaded) = wanted.clone();
+        if wanted.into_iter().all(|n| loaded.loading == Some(n) || loaded.has(n)) {
             return;
         }
-        loaded.wanted = wanted;
         if loaded.thread == Thread::None {
             let shared = hunks.clone();
             let thread = std::thread::Builder::new().name("chd".into()).spawn(move || shared.load_wanted());
@@ -299,10 +312,14 @@ impl Drop for Chd {
 }
 
 impl Loaded {
-    /// Hunk `n` was loaded, and is the latest one.
-    fn keep(&mut self, n: usize, data: Vec<u8>) {
-        self.kept.truncate(KEPT - 1);
-        self.kept.insert(0, (n, data));
+    fn has(&self, n: usize) -> bool {
+        self.kept.iter().any(|k| k.0 == n)
+    }
+
+    /// Takes what the thread is to load now from its lists.
+    fn take_wanted(&mut self) -> Option<usize> {
+        let Self { kept, next, file, .. } = self;
+        next.chain(file).find(|n| kept.iter().all(|k| k.0 != *n))
     }
 }
 
@@ -315,19 +332,21 @@ impl Hunks {
         self.changed.wait(loaded).expect("no reader panicked")
     }
 
+    /// Hunk `n` was loaded, and is the latest one.
+    fn keep(&self, loaded: &mut Loaded, n: usize, data: Vec<u8>) {
+        let file = (FILE_SECTORS as usize * UNIT).div_ceil(self.size);
+        loaded.kept.truncate(file + KEPT - 1);
+        loaded.kept.insert(0, (n, data));
+    }
+
     /// What the thread does until the file is closed.
     fn load_wanted(&self) {
         let mut loaded = self.lock();
         while loaded.thread != Thread::Ended {
-            if loaded.wanted.is_empty() {
+            let Some(n) = loaded.take_wanted() else {
                 loaded = self.wait(loaded);
                 continue;
-            }
-            let n = loaded.wanted.remove(0);
-            // A read may have loaded it.
-            if loaded.kept.iter().any(|k| k.0 == n) {
-                continue;
-            }
+            };
             loaded.loading = Some(n);
             drop(loaded);
             // One that cannot be loaded is left to the read of it, if one comes, and so is a panic, after which
@@ -336,7 +355,7 @@ impl Hunks {
             loaded = self.lock();
             loaded.loading = None;
             if let Ok(Ok(data)) = data {
-                loaded.keep(n, data);
+                self.keep(&mut loaded, n, data);
             }
             self.changed.notify_all();
         }
@@ -836,8 +855,19 @@ mod tests {
         let mut loaded = chd.hunks.lock();
         while !is_so(&loaded) {
             let (now, waited) = chd.hunks.changed.wait_timeout(loaded, std::time::Duration::from_secs(60)).unwrap();
-            assert!(!waited.timed_out(), "{:?} wanted, {:?} being loaded", now.wanted, now.loading);
+            assert!(!waited.timed_out(), "{:?}, {:?} wanted, {:?} being loaded", now.next, now.file, now.loading);
             loaded = now;
+        }
+    }
+
+    impl Chd {
+        /// The hunks that are kept once all that is wanted is loaded, in their order.
+        pub(crate) fn when_loaded(&self) -> Vec<usize> {
+            let wanted = |loaded: &Loaded| loaded.next.clone().chain(loaded.file.clone());
+            wait_until(self, |loaded| loaded.loading.is_none() && wanted(loaded).all(|n| loaded.has(n)));
+            let mut kept: Vec<usize> = self.hunks.lock().kept.iter().map(|k| k.0).collect();
+            kept.sort_unstable();
+            kept
         }
     }
 
@@ -864,6 +894,27 @@ mod tests {
                 assert!(start.elapsed().as_secs() < 60, "{name}: the thread goes on");
                 std::thread::yield_now();
             }
+        }
+    }
+
+    /// What the drive reads next comes before a file, which stays wanted, and all of it is kept.
+    #[test]
+    fn files_are_loaded_beside_what_the_drive_reads() {
+        let mut loaded = Loaded { kept: vec![(2, vec![]), (7, vec![])], next: 7..9, file: 1..4, ..Loaded::default() };
+        let taken: Vec<usize> = std::iter::from_fn(|| loaded.take_wanted()).collect();
+        assert_eq!(taken, [8, 1, 3]);
+
+        let dir = Dir::new("file");
+        for (name, file) in FILES {
+            let chd = Chd::open(File::open(dir.file("disc.chd", file)).unwrap()).unwrap();
+            let (hunks, size) = (chd.hunks.map.len(), chd.hunks.size as u64);
+            assert!(hunks > KEPT || name == "large", "{name}: {hunks} hunks");
+            chd.prepare_file(1..chd.len() - size);
+            // Each of them replaces the one before, but not the file.
+            for n in 0..hunks as u64 {
+                chd.prepare(n * size);
+            }
+            assert_eq!(chd.when_loaded(), (0..hunks).collect::<Vec<_>>(), "{name}");
         }
     }
 

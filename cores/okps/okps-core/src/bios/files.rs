@@ -285,10 +285,11 @@ impl Kernel<'_> {
                 let Some(disc) = self.board.cdrom.disc().cloned() else {
                     return Return(if n == 0xA5 { NONE } else { 0 });
                 };
-                if self.busy(SEEK + u64::from(count.min(0x1000)) * SECTOR) {
+                let sectors = count.min(0x1000);
+                if self.is_reading(&disc, (sector, 2048 * sectors), SEEK) {
                     return Again;
                 }
-                for i in 0..count.min(0x1000) {
+                for i in 0..sectors {
                     if let Some(data) = disc.read_data(sector.wrapping_add(i)) {
                         self.set_bytes(to.wrapping_add(2048 * i), &data);
                     }
@@ -474,10 +475,11 @@ impl Kernel<'_> {
                 return Return(0);
             }
             let Some(disc) = self.board.cdrom.disc().cloned() else { return self.fail(error::GENERAL, NONE) };
-            if self.busy(SEEK / 4 + u64::from(len.div_ceil(2048)) * SECTOR) {
+            let part = (start + position / 2048, len);
+            if self.is_reading(&disc, part, SEEK / 4) {
                 return Again;
             }
-            let bytes = disc.read_file((start + position / 2048, len)).unwrap_or_default();
+            let bytes = disc.read_file(part).unwrap_or_default();
             self.set_bytes(memory, &bytes);
         } else {
             let asynchronous = mode & 1 << 15 != 0;

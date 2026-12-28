@@ -848,7 +848,9 @@ impl Kernel<'_> {
         let path = self.text(name);
         let found = self.disc_file(&path);
         let size = found.as_ref().map_or(0, |(_, place)| if n == 0x41 { crate::exe::HEADER as u32 } else { place.1 });
-        if found.is_some() && self.busy(files::SEEK + u64::from(size.div_ceil(2048)) * files::SECTOR) {
+        if let Some((disc, place)) = &found
+            && self.is_reading(disc, (place.0, size), files::SEEK)
+        {
             return Again;
         }
         let Some(file) = found.and_then(|(disc, place)| disc.read_file((place.0, size.min(place.1)))) else {
@@ -1017,7 +1019,10 @@ impl Kernel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::disc::Disc;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
 
@@ -1036,6 +1041,64 @@ mod tests {
             assert!(console.bus.arena.ram()[..] == expected, "{len:X} bytes at {from:X}");
             assert_eq!((console.bus.clock, console.bus.stored), (0, 0));
         }
+    }
+
+    /// What a function reads once the drive's time is over is made ready when that starts.
+    #[test]
+    fn what_is_read_of_a_disc_is_made_ready_first() {
+        const NAME: u32 = 0x8001_0000;
+        const TO: u32 = 0x8002_0000;
+        const PROGRAM: u32 = 0x8010_0000;
+        let mut exe = vec![0x5A; crate::exe::HEADER + 5 * 2048];
+        exe[..crate::exe::HEADER].fill(0);
+        exe[..8].copy_from_slice(b"PS-X EXE");
+        for (at, v) in [(0x10, PROGRAM), (0x18, PROGRAM), (0x1C, 5 * 2048)] {
+            exe[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let data: Vec<u8> = (0..5000).map(|i| (i / 7) as u8).collect();
+        let disc = Disc::from_bytes(crate::testing::iso(&[("A.EXE", &exe), ("B.DAT", &data)])).unwrap();
+        let (program, file) = (disc.find_file("A.EXE").unwrap(), disc.find_file("B.DAT").unwrap());
+        let disc = Arc::new(disc);
+        let mut console = PlayStation::new(Setup { discs: vec![disc.clone()], ..Setup::default() }).unwrap();
+        // The first instruction has passed.
+        console.bus.clock = 100;
+        // Runs a function to its end: the cycles that it takes, its result, and what it read.
+        let mut run = |n: u32, name: &str, arguments: [u32; 3], ready: &[(u32, u32)]| {
+            let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+            kernel.set_bytes(NAME, format!("{name}\0").as_bytes());
+            let start = kernel.board.clock;
+            loop {
+                kernel.cpu.r[4..7].copy_from_slice(&arguments);
+                let then = kernel.function(n);
+                assert_eq!(*disc.files.lock().unwrap(), ready, "function {n:X}");
+                match then {
+                    Again => kernel.board.clock += 100,
+                    Return(v) => break (kernel.board.clock - start, v, kernel.bytes(TO, 5000)),
+                    Go => break (kernel.board.clock - start, kernel.cpu.pc, Vec::new()),
+                }
+            }
+        };
+        let lasts = |(clocks, v, _): &(u64, u32, Vec<u8>), sectors: u64, seek: u64| {
+            let least = seek + sectors * files::SECTOR;
+            assert!((least..least + 100).contains(clocks), "{clocks} cycles, not {least}");
+            *v
+        };
+        let header = (program.0, 2048);
+        assert_eq!(lasts(&run(0x41, "cdrom:\\A.EXE;1", [NAME, TO, 0], &[header]), 1, files::SEEK), 1);
+        disc.files.lock().unwrap().clear();
+        assert_eq!(lasts(&run(0x42, "cdrom:\\A.EXE;1", [NAME, TO, 0], &[program]), 6, files::SEEK), 1);
+        disc.files.lock().unwrap().clear();
+        assert_eq!(lasts(&run(0x51, "cdrom:\\A.EXE;1", [NAME, 0, 0], &[program]), 6, files::SEEK), PROGRAM);
+        disc.files.lock().unwrap().clear();
+        let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], &[]), 0, files::SEEK);
+        run(0x01, "", [handle, 2048, 0], &[]);
+        let read = run(0x02, "", [handle, TO, 10_000], &[(file.0 + 1, 5000 - 2048)]);
+        assert_eq!(lasts(&read, 2, files::SEEK / 4), 5000 - 2048);
+        assert!(read.2[..5000 - 2048] == data[2048..]);
+        disc.files.lock().unwrap().clear();
+        let read = run(0xA5, "", [2, file.0 - crate::disc::LEAD_IN, TO], &[(file.0, 4096)]);
+        assert_eq!(lasts(&read, 2, files::SEEK), 2);
+        assert!(read.2[..4096] == data[..4096]);
     }
 
     #[test]
