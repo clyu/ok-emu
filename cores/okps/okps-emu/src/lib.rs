@@ -141,6 +141,24 @@ pub struct Emulator {
 /// How much of what programs print is kept.
 const OUTPUT_KEPT: usize = 1 << 16;
 
+/// Appends the text `printed` to `output`, of which the end is kept. Of a text longer than that, only the
+/// end is decoded: programs that print all the time print some times as much in a frame.
+fn append_output(output: &mut String, printed: &[u8]) {
+    // A byte that does not go on with a character begins one, whatever comes before it; and decoding
+    // makes no text shorter.
+    let last = printed.len().saturating_sub(OUTPUT_KEPT);
+    let first = (1..=last).rev().find(|&at| printed[at] & 0xC0 != 0x80);
+    let printed = &printed[first.unwrap_or(0)..];
+    match std::str::from_utf8(printed) {
+        Ok(text) => output.push_str(text),
+        Err(_) => output.push_str(&String::from_utf8_lossy(printed)),
+    }
+    if output.len() > OUTPUT_KEPT {
+        let cut = (output.len() - OUTPUT_KEPT..).find(|&at| output.is_char_boundary(at));
+        output.drain(..cut.unwrap_or(0));
+    }
+}
+
 impl Emulator {
     pub fn new(setup: Setup, engine: EngineKind) -> Result<Self, EmuError> {
         Ok(Self {
@@ -192,17 +210,21 @@ impl Emulator {
         out
     }
 
+    /// Takes what the program printed, whose memory stays for what it prints next.
+    fn take_output(&mut self) {
+        let printed = &mut self.ps.bus.tty;
+        if tracing::enabled!(target: "okps::output", tracing::Level::DEBUG) {
+            let text = String::from_utf8_lossy(printed);
+            text.lines().for_each(|line| tracing::debug!(target: "okps::output", "{line}"));
+        }
+        append_output(&mut self.output, printed);
+        printed.clear();
+    }
+
     /// Whether a frame ended, which then counts.
     fn end_frame(&mut self) -> bool {
-        let printed = std::mem::take(&mut self.ps.bus.tty);
-        if !printed.is_empty() {
-            let text = String::from_utf8_lossy(&printed);
-            text.lines().for_each(|line| tracing::debug!(target: "okps::output", "{line}"));
-            self.output.push_str(&text);
-            if self.output.len() > OUTPUT_KEPT {
-                let cut = (self.output.len() - OUTPUT_KEPT..).find(|&at| self.output.is_char_boundary(at));
-                self.output.drain(..cut.unwrap_or(0));
-            }
+        if !self.ps.bus.tty.is_empty() {
+            self.take_output();
         }
         let frames = self.ps.bus.gpu.frames;
         let ended = frames - self.frame;
@@ -506,6 +528,46 @@ impl Emulator {
             match card {
                 Some(card) => card.data.copy_from_slice(data),
                 None => *unplugged = data.to_vec(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_output_kept_is_the_end_of_all_of_it() {
+        // Characters of all lengths, and then bytes that are none.
+        let pieces = [
+            "a\n".as_bytes(),
+            "é".as_bytes(),
+            "あ".as_bytes(),
+            "😀".as_bytes(),
+            b"\xE3\x81",
+            b"\xF0\x9F\x98",
+            b"\xFF",
+            b"\x80",
+        ];
+        let mut seed = 1u32;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
+            (seed >> 8) as usize % below
+        };
+        for n in 0..60 {
+            let pieces = [&pieces[..], &pieces[..4], &pieces[3..4], &pieces[7..]][n % 4];
+            let (mut output, mut all) = (String::new(), String::new());
+            for _ in 0..4 {
+                let len = random(3 * OUTPUT_KEPT);
+                let mut printed = Vec::new();
+                while printed.len() < len {
+                    printed.extend_from_slice(pieces[random(pieces.len())]);
+                }
+                append_output(&mut output, &printed);
+                all.push_str(&String::from_utf8_lossy(&printed));
+                let end = (all.len().saturating_sub(OUTPUT_KEPT)..).find(|&at| all.is_char_boundary(at)).unwrap();
+                assert!(output == all[end..], "{len} bytes of the pieces {}", n % 4);
             }
         }
     }

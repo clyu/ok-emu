@@ -223,6 +223,9 @@ fn what_a_program_prints_is_kept() {
     });
     run(&mut emu, 2);
     assert!(emu.output().ends_with("Hi\n"), "{:?}", emu.output());
+    let printed = emu.output().to_owned();
+    run(&mut emu, 2);
+    assert_eq!(emu.output(), printed, "it is taken once");
 }
 
 /// The counts of the work only grow, which bench takes each frame's from.
