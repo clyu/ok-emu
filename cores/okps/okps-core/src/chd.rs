@@ -34,6 +34,7 @@
 
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::Mutex;
 
@@ -89,7 +90,7 @@ pub struct ChdTrack {
 /// A CHD file of a CD.
 #[derive(Debug)]
 pub struct Chd {
-    file: File,
+    pub file: File,
     pub tracks: Vec<ChdTrack>,
     map: Vec<Hunk>,
     hunk_size: usize,
@@ -203,6 +204,25 @@ impl Chd {
             (out, offset) = (rest, offset + part);
         }
         Ok(())
+    }
+
+    /// The parts of the file that have the data `range`.
+    pub fn parts(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let size = self.hunk_size as u64;
+        let hunks = range.start / size..range.end.div_ceil(size);
+        let mut parts: Vec<Range<u64>> = Vec::new();
+        for hunk in hunks.filter_map(|n| self.map.get(usize::try_from(n).ok()?)) {
+            let (at, size) = match *hunk {
+                Hunk::Zeros => continue,
+                Hunk::Plain { offset, .. } => (offset, size),
+                Hunk::Packed { offset, size, .. } => (offset, size.into()),
+            };
+            match parts.last_mut() {
+                Some(last) if last.end == at => last.end += size,
+                _ => parts.push(at..at + size),
+            }
+        }
+        parts
     }
 
     fn load(&self, hunk: Hunk) -> io::Result<Vec<u8>> {
@@ -662,6 +682,35 @@ mod tests {
             let disc = open(&path).unwrap();
             assert!(contents(&disc) == expected, "{name}");
             assert_eq!(disc.sha1(), original.sha1(), "{name}");
+        }
+    }
+
+    /// Sectors are read alike from a file that has only the parts that [`Disc::parts`] gives for them.
+    #[test]
+    fn the_parts_of_a_file_have_all_that_their_sectors_need() {
+        let dir = Dir::new("parts");
+        for (name, file) in FILES {
+            let whole = contents(&open(&dir.file("whole.chd", file)).unwrap()).1;
+            let mut least = file.len() as u64;
+            for from in (0..whole.len()).step_by(7) {
+                let sectors = from..(from + 9).min(whole.len());
+                let path = dir.file("part.chd", file);
+                let disc = open(&path).unwrap();
+                let mut kept = vec![0xFF; file.len()];
+                let mut size = 0;
+                for (_, part) in disc.parts(sectors.start as u32..sectors.end as u32) {
+                    size += part.end - part.start;
+                    let part = part.start as usize..part.end as usize;
+                    kept[part.clone()].copy_from_slice(&file[part]);
+                }
+                least = least.min(size);
+                std::fs::write(&path, kept).unwrap();
+                for n in sectors {
+                    let mut raw = [0; RAW_SECTOR];
+                    assert!((disc.read(n as u32, &mut raw), raw) == whole[n], "{name}, sector {n}");
+                }
+            }
+            assert!(least < file.len() as u64 / 2, "{name}: {least} of {} bytes", file.len());
         }
     }
 

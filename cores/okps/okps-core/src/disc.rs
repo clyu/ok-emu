@@ -4,6 +4,7 @@
 
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,9 @@ pub const RAW_SECTOR: usize = 2352;
 pub const SECTORS_PER_SECOND: u32 = 75;
 /// Sectors before the first of the image: two seconds.
 pub const LEAD_IN: u32 = 150;
+/// How far ahead of the sector that it reads a drive tells which are next, at least ([`Disc::expect`]):
+/// what it reads in 0.4 s at double speed.
+pub const AHEAD: u32 = 64;
 /// What a sector of data starts with.
 pub(crate) const SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
 
@@ -62,6 +66,31 @@ impl Source {
             Self::Memory(m) => Ok(m.len() as u64),
             Self::Chd(chd) => Ok(chd.len()),
         }
+    }
+}
+
+/// The most bytes that Linux reads ahead for a call: it leaves out the rest without a word. A device may
+/// allow for more, but these are its default.
+const READ_AHEAD: u64 = 128 << 10;
+
+/// `bytes` in parts of [`READ_AHEAD`] at most.
+fn calls(bytes: Range<u64>) -> impl Iterator<Item = Range<u64>> {
+    let end = bytes.end;
+    bytes.step_by(READ_AHEAD as usize).map(move |at| at..end.min(at + READ_AHEAD))
+}
+
+/// Has the host read these bytes of a file into its memory, without waiting for them.
+fn read_ahead(file: &File, bytes: Range<u64>) {
+    for part in calls(bytes) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let (at, len) = (part.start as i64, (part.end - part.start) as i64);
+            // SAFETY: the call takes numbers only, of a file that is open. If it fails, a read waits longer.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), at, len, libc::POSIX_FADV_WILLNEED) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (file, part);
     }
 }
 
@@ -119,7 +148,7 @@ pub struct Position {
 }
 
 /// A disc.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Disc {
     pub tracks: Vec<Track>,
     /// The first sector after the last track.
@@ -128,6 +157,9 @@ pub struct Disc {
     sources: Vec<Source>,
     /// Sectors whose subchannel is damaged on purpose, in their order.
     pub damaged: Vec<u32>,
+    /// What [`Disc::expect`] was told.
+    #[cfg(test)]
+    pub(crate) expected: std::sync::Mutex<Vec<Range<u32>>>,
 }
 
 /// A byte as two decimal digits.
@@ -224,13 +256,12 @@ impl Disc {
             end: LEAD_IN + count,
             extents: vec![Extent { first: LEAD_IN, count, source: 0, offset: 0, stride: kind.bytes(), kind }],
             sources: vec![source],
-            damaged: Vec::new(),
+            ..Self::default()
         }))
     }
 
     fn from_chd(chd: Chd) -> Self {
-        let mut disc =
-            Self { tracks: Vec::new(), end: LEAD_IN, extents: Vec::new(), sources: Vec::new(), damaged: Vec::new() };
+        let mut disc = Self { end: LEAD_IN, ..Self::default() };
         for t in &chd.tracks {
             let (pause, kind) = (disc.end, t.kind);
             let start = pause + t.pregap;
@@ -246,8 +277,7 @@ impl Disc {
     }
 
     fn from_cue(sheet: &str, path: &Path) -> Result<Self, DiscError> {
-        let mut disc =
-            Self { tracks: Vec::new(), end: LEAD_IN, extents: Vec::new(), sources: Vec::new(), damaged: Vec::new() };
+        let mut disc = Self { end: LEAD_IN, ..Self::default() };
         // The bytes of the file that hold sectors, and its first sector on the disc.
         let mut file = (0, 0);
         let mut first = LEAD_IN;
@@ -422,6 +452,35 @@ impl Disc {
         Some(true)
     }
 
+    /// These sectors are read soon: the host reads their part of the image meanwhile. A read waits for a
+    /// disk otherwise, and one that sleeps, as an SSD does a few tenths of a second after it was last used,
+    /// took 8 ms to wake up, half of a frame's time.
+    pub fn expect(&self, sectors: Range<u32>) {
+        #[cfg(test)]
+        self.expected.lock().unwrap().push(sectors.clone());
+        for (file, bytes) in self.parts(sectors) {
+            read_ahead(file, bytes);
+        }
+    }
+
+    /// The parts of files that have what is in the image of `sectors`.
+    pub(crate) fn parts(&self, sectors: Range<u32>) -> Vec<(&File, Range<u64>)> {
+        let mut parts = Vec::new();
+        for e in &self.extents {
+            let (from, to) = (sectors.start.max(e.first), sectors.end.min(e.first + e.count));
+            if from >= to {
+                continue;
+            }
+            let at = |sector: u32| e.offset + u64::from(sector - e.first) * u64::from(e.stride);
+            match &self.sources[e.source] {
+                Source::File(file) => parts.push((file, at(from)..at(to))),
+                Source::Memory(_) => {}
+                Source::Chd(chd) => parts.extend(chd.parts(at(from)..at(to)).into_iter().map(|p| (&chd.file, p))),
+            }
+        }
+        parts
+    }
+
     /// Reads the 2048 bytes of data of `sector`.
     pub fn read_data(&self, sector: u32) -> Option<[u8; 2048]> {
         let mut raw = [0; RAW_SECTOR];
@@ -582,6 +641,9 @@ mod tests {
         let places: Vec<_> = disc.tracks.iter().map(|t| (t.number, t.pause, t.start)).collect();
         assert_eq!(places, [(1, 0, 150), (2, 160, 162), (3, 170, 173)]);
         assert_eq!(disc.end, 178);
+        let sizes = |sectors| disc.parts(sectors).iter().map(|p| p.1.end - p.1.start).sum::<u64>();
+        assert_eq!([155..172, 170..173, 172..400].map(sizes), [15, 0, 5].map(|n| n * RAW_SECTOR as u64));
+        assert_eq!(disc.parts(161..163).iter().map(|p| p.1.start).min(), Some(11 * RAW_SECTOR as u64));
         let mut raw = [0; RAW_SECTOR];
         assert_eq!(disc.read(161, &mut raw), Some(false));
         assert_eq!(raw[100], 11);
@@ -605,5 +667,13 @@ mod tests {
         assert_eq!(read("\\system.cnf;1").as_deref(), Some(&b"BOOT = x"[..]));
         assert_eq!(read("dir\\a.dat").map(|d| (d.len(), d[2999])), Some((3000, 7)));
         assert!(read("A.DAT").is_none() && read("DIR").is_none());
+    }
+
+    #[test]
+    fn long_parts_are_read_ahead_in_several_calls() {
+        let of = |bytes| calls(bytes).map(|part| (part.start, part.end)).collect::<Vec<_>>();
+        assert_eq!(of(5..5), []);
+        assert_eq!(of(5..5 + READ_AHEAD), [(5, 5 + READ_AHEAD)]);
+        assert_eq!(of(5..300_000), [(5, 131_077), (131_077, 262_149), (262_149, 300_000)]);
     }
 }

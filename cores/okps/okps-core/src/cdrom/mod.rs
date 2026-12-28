@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::disc::{Disc, Kind, RAW_SECTOR, SECTORS_PER_SECOND, from_bcd, to_bcd, to_msf};
+use crate::disc::{AHEAD, Disc, Kind, RAW_SECTOR, SECTORS_PER_SECOND, from_bcd, to_bcd, to_msf};
 use crate::gpu::timing::CPU_CLOCK;
 use crate::sched::{Event, Irq, Line, NEVER, Scheduler};
 use crate::spu::Spu;
@@ -535,6 +535,9 @@ impl Cdrom {
         let time = if self.motor { SEEK + 40_000 * distance } else { CPU_CLOCK };
         self.motor = true;
         self.sector = to;
+        if let Some(disc) = &self.disc {
+            disc.expect(to..to + 2 * AHEAD);
+        }
         self.any_read = false;
         self.activity = Activity::Seeking(after);
         self.next = now + time;
@@ -583,6 +586,9 @@ impl Cdrom {
         let Some(disc) = self.disc.clone() else { return self.halt() };
         let mut raw = [0; RAW_SECTOR];
         let kind = disc.read(self.sector, &mut raw);
+        if self.sector.is_multiple_of(AHEAD) {
+            disc.expect(self.sector + AHEAD..self.sector + 2 * AHEAD);
+        }
         let position = disc.position(self.sector);
         if self.activity == Activity::Playing {
             let ended = kind.is_none();
@@ -928,7 +934,10 @@ mod tests {
 
     impl Host {
         fn new() -> Self {
-            let mut image = crate::testing::iso(&[("A", &[1; 5000])]);
+            Self::with(crate::testing::iso(&[("A", &[1; 5000])]))
+        }
+
+        fn with(mut image: Vec<u8>) -> Self {
             image[4 * 2048..][..72]
                 .copy_from_slice(b"          Licensed  by          Sony Computer Entertainment Euro pe     ");
             let disc = Disc::from_bytes(image).unwrap();
@@ -1000,6 +1009,26 @@ mod tests {
         assert_eq!(h.command(0x09, &[]), (3, vec![0x22]));
         assert_eq!(h.wait(), (2, vec![2]));
         assert_eq!(h.sched.deadline(), NEVER);
+    }
+
+    /// Wherever it starts to read, the next sectors are told of in time, and with few calls.
+    #[test]
+    fn the_host_is_told_which_sectors_are_next() {
+        for start in [0x16, 0x40, 0x52, 0x53, 0x54, 0x74] {
+            let mut h = Host::with(crate::testing::iso(&[("A", &[1; 700 * 2048])]));
+            assert_eq!(h.command(0x02, &[0, 2, start]), (3, vec![2]));
+            assert_eq!(h.command(0x06, &[]), (3, vec![2]));
+            let first = 2 * SECTORS_PER_SECOND + from_bcd(start).unwrap();
+            let expected = |h: &Host| h.cd.disc().unwrap().expected.lock().unwrap().clone();
+            for sector in first..first + 500 {
+                assert!(expected(&h).iter().any(|e| e.contains(&sector)), "{sector} from {first} on is read first");
+                assert_eq!(h.wait().0, 1);
+                let expected = expected(&h);
+                let told = |n| expected.iter().filter(|e| e.contains(&n)).count();
+                assert!((sector + 1..=sector + AHEAD).all(|n| told(n) > 0), "after {sector} from {first} on");
+            }
+            assert!(expected(&h).len() <= 2 + 500 / AHEAD as usize);
+        }
     }
 
     #[test]

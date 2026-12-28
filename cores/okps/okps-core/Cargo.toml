@@ -19,6 +19,9 @@ lzma-rust2.workspace = true
 ruzstd.workspace = true
 claxon.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 ok-test.workspace = true
 png.workspace = true
