@@ -88,7 +88,8 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let ui = ok_ui_sdl::SdlBackend::new(paths::config_dir());
+    let config_dir = paths::config_dir();
+    let ui = ok_ui_sdl::SdlBackend::new(config_dir.clone());
     let matches = cli(CORES, &ui).get_matches();
     let (command, rest) = matches.subcommand().expect("clap requires a command");
     let args: Vec<OsString> = rest.get_many::<OsString>("").map(|args| args.cloned().collect()).unwrap_or_default();
@@ -96,7 +97,7 @@ fn main() -> anyhow::Result<()> {
         choose(CORES, matches.get_one::<String>("core").map(String::as_str), &args).map_err(anyhow::Error::msg)?;
     let line = [OsString::from("ok-emu"), OsString::from(command)].into_iter().chain(args);
     let core_matches = core.cli().name("ok-emu").bin_name("ok-emu").get_matches_from(line);
-    let host = Host { ui: &ui, data_dir: paths::data_dir().join(core.name()) };
+    let host = Host { ui: &ui, data_dir: paths::data_dir().join(core.name()), config_dir };
     core.run(&core_matches, &host)
 }
 

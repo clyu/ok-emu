@@ -203,7 +203,7 @@ fn serve_headless<C: Console>(
 fn run<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
     let args = RunArgs::from_arg_matches(matches)?;
     let options = C::Options::from_arg_matches(matches)?;
-    let config = C::config(&options);
+    let config = C::config(&options, host);
     let rom = args.rom.or_else(|| C::rom_of(&options));
     let movie = match (args.record, args.play) {
         (Some(path), _) => Some(MovieStart::Record(path)),
@@ -269,9 +269,9 @@ fn run<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> 
     headless::run(&mut session, &options)
 }
 
-fn bench<C: Console>(matches: &ArgMatches) -> anyhow::Result<()> {
+fn bench<C: Console>(matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
     let args = BenchArgs::from_arg_matches(matches)?;
-    let config = C::config(&C::Options::from_arg_matches(matches)?);
+    let config = C::config(&C::Options::from_arg_matches(matches)?, host);
     bench::run::<C::Machine>(&BenchOptions {
         rom: args.rom,
         config,
@@ -329,8 +329,8 @@ impl<C: Console> Core for CoreOf<C> {
     fn run(&self, matches: &ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
         match matches.subcommand() {
             Some(("run", m)) => run::<C>(m, host),
-            Some(("bench", m)) => bench::<C>(m),
-            Some(_) => C::command(matches),
+            Some(("bench", m)) => bench::<C>(m, host),
+            Some(_) => C::command(matches, host),
             None => anyhow::bail!("no command given"),
         }
     }

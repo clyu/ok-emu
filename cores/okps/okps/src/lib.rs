@@ -13,6 +13,7 @@ pub mod ui;
 
 use std::path::PathBuf;
 
+use ok_api::Host;
 use ok_gfx::View;
 use ok_mcp::{Handle, Transport};
 use ok_run::{Console, CoreOf, Session, Shutdown};
@@ -47,7 +48,7 @@ impl Console for Okps {
                                       rx, ry) at a place from 0 to 255; `open@N` opens the drive's lid and `disc2@N` \
                                       closes it over disc 2";
 
-    fn config(options: &cli::Options) -> Config {
+    fn config(options: &cli::Options, _host: &Host<'_>) -> Config {
         options.config()
     }
 
@@ -66,7 +67,7 @@ impl Console for Okps {
         cli::commands()
     }
 
-    fn command(matches: &clap::ArgMatches) -> anyhow::Result<()> {
+    fn command(matches: &clap::ArgMatches, _host: &Host<'_>) -> anyhow::Result<()> {
         cli::command(matches)
     }
 

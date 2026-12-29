@@ -40,11 +40,16 @@ pub struct Host<'a> {
     pub ui: &'a dyn ok_ui::Backend,
     /// The core's own directory for the user's data (saved states, cheats, input movies).
     pub data_dir: PathBuf,
+    /// ok-emu's configuration directory, for files that the user puts there.
+    pub config_dir: PathBuf,
 }
 
 impl Debug for Host<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Host").field("data_dir", &self.data_dir).finish_non_exhaustive()
+        f.debug_struct("Host")
+            .field("data_dir", &self.data_dir)
+            .field("config_dir", &self.config_dir)
+            .finish_non_exhaustive()
     }
 }
 

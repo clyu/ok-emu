@@ -17,6 +17,7 @@ pub mod video;
 use std::path::Path;
 
 use anyhow::Context;
+use ok_api::Host;
 use ok_gfx::View;
 use ok_mcp::{Handle, Transport};
 use ok_run::{Console, CoreOf, Shutdown};
@@ -43,7 +44,7 @@ impl Console for Okfc {
                                       frame starts (`barcode:4006381333931@N`: its 13 or 8 digits, or 12 or 7 \
                                       without the check digit; the game must be asking for a card)";
 
-    fn config(options: &cli::Options) -> EngineKind {
+    fn config(options: &cli::Options, _host: &Host<'_>) -> EngineKind {
         options.engine.into()
     }
 
@@ -55,7 +56,7 @@ impl Console for Okfc {
         cli::commands()
     }
 
-    fn command(matches: &clap::ArgMatches) -> anyhow::Result<()> {
+    fn command(matches: &clap::ArgMatches, _host: &Host<'_>) -> anyhow::Result<()> {
         cli::command(matches)
     }
 

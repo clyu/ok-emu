@@ -15,6 +15,7 @@ pub mod video;
 use std::path::Path;
 
 use anyhow::Context;
+use ok_api::Host;
 use ok_gfx::View;
 use ok_mcp::{Handle, Transport};
 use ok_run::{Console, CoreOf, Session, Shutdown};
@@ -41,7 +42,7 @@ impl Console for Oksfc {
                                       Repeatable";
     const PRESS_HELP: &'static str = "";
 
-    fn config(options: &cli::Options) -> Config {
+    fn config(options: &cli::Options, _host: &Host<'_>) -> Config {
         Config { engine: options.engine.into(), region: options.region.map(Into::into) }
     }
 
@@ -53,7 +54,7 @@ impl Console for Oksfc {
         cli::commands()
     }
 
-    fn command(matches: &clap::ArgMatches) -> anyhow::Result<()> {
+    fn command(matches: &clap::ArgMatches, _host: &Host<'_>) -> anyhow::Result<()> {
         cli::command(matches)
     }
 

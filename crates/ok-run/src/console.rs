@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use ok_api::Machine;
+use ok_api::{Host, Machine};
 use ok_gfx::View;
 use ok_mcp::{Handle, Transport};
 use ok_ui::{KeyEvent, MouseEvent, PadEvent, Window};
@@ -65,7 +65,7 @@ pub trait Console: Sized + Send + Sync + 'static {
     /// the buttons and the core's events.
     const PRESS_HELP: &'static str;
 
-    fn config(options: &Self::Options) -> <Self::Machine as Machine>::Config;
+    fn config(options: &Self::Options, host: &Host<'_>) -> <Self::Machine as Machine>::Config;
 
     /// What `run` loads if the command line names no ROM: a file of `options` that also runs
     /// without a game, such as the console's BIOS.
@@ -80,7 +80,7 @@ pub trait Console: Sized + Send + Sync + 'static {
     fn commands() -> Vec<clap::Command>;
 
     /// Run the one that `matches` names, the parsed command line.
-    fn command(matches: &clap::ArgMatches) -> anyhow::Result<()>;
+    fn command(matches: &clap::ArgMatches, host: &Host<'_>) -> anyhow::Result<()>;
 
     /// Serve the core's MCP tools, which work on the session through `handle`, until the
     /// client disconnects or `shutdown` completes (see [`ok_mcp::serve`]).
