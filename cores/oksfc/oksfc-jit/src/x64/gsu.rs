@@ -424,7 +424,7 @@ impl X64GsuJit {
     /// Have the code cache's first pages ready, for a cartridge with the chip: a frame that
     /// compiles hundreds of blocks would otherwise spend a sixth of its time waiting for them.
     pub fn prepare(&self) {
-        self.code.populate(READY);
+        self.code.populate(0..READY);
     }
 
     pub fn stats(&self) -> GsuStats {

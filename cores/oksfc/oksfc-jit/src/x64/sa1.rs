@@ -126,7 +126,7 @@ impl X64Sa1Jit {
     /// compiles hundreds of blocks would otherwise spend up to a tenth of its time waiting for
     /// them.
     pub fn prepare(&self) {
-        self.code.populate(READY);
+        self.code.populate(0..READY);
     }
 
     pub fn stats(&self) -> Sa1Stats {

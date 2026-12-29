@@ -379,7 +379,7 @@ impl X64Jit {
 
     /// [`crate::Jit::prepare`].
     pub fn prepare(&self, snes: &Snes) {
-        self.code.populate(READY);
+        self.code.populate(0..READY);
         if snes.bus.sa1.is_some()
             && let Some(sa1) = &self.sa1
         {

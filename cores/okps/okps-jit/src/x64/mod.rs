@@ -39,6 +39,9 @@ const PARTS: usize = 16;
 const AHEAD: usize = 2;
 /// How much of it [`X64Jit::prepare`] has ready.
 const READY: usize = 2 << 20;
+/// A frame begins with so much of it ready for new code at least, and has as much again made ready where there
+/// is less. A scene that begins has some 150 KB compiled in a frame.
+const NEAR: usize = 128 << 10;
 /// Room for the largest block, of which a part has some.
 const LARGEST: usize = 128 << 10;
 
@@ -258,6 +261,8 @@ pub struct X64Jit {
     part_shift: u32,
     /// The part being filled.
     part: usize,
+    /// The bytes from the start whose pages are ready for code.
+    ready: usize,
     blocks: Blocks,
     /// The numbers of the blocks that have bytes of each page of RAM.
     pages: Box<[Vec<u32>]>,
@@ -317,6 +322,7 @@ impl X64Jit {
             parts: Default::default(),
             part_shift,
             part: 0,
+            ready: 0,
             blocks: Blocks::default(),
             pages: vec![Vec::new(); PAGES].into_boxed_slice(),
             seen: (!config.eager).then(Seen::default),
@@ -329,8 +335,15 @@ impl X64Jit {
     }
 
     /// [`crate::Jit::prepare`].
-    pub fn prepare(&self) {
-        self.code.populate(READY);
+    pub fn prepare(&mut self) {
+        self.have_ready(READY);
+    }
+
+    fn have_ready(&mut self, len: usize) {
+        if self.ready < len {
+            self.code.populate(self.ready..len);
+            self.ready = len;
+        }
     }
 
     pub fn stats(&self) -> JitStats {
@@ -730,6 +743,9 @@ impl X64Jit {
         mut after: impl FnMut(&PlayStation, Option<(Key, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
         let frame = console.bus.gpu.frames;
+        if self.ready < self.code.cursor() + NEAR {
+            self.have_ready(self.code.cursor() + 2 * NEAR);
+        }
         if let Some(seen) = &mut self.seen {
             seen.frame();
         }
@@ -1054,6 +1070,26 @@ mod tests {
         }
         console.cpu.jump(0x8001_0000);
         console
+    }
+
+    #[test]
+    fn a_frame_begins_with_pages_ready_for_new_code() {
+        let mut a = Asm::new(0x8001_0000);
+        a.label("round").b("round").nop();
+        let mut console = console(&a.finish().0);
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        // It starts with none, and goes on where code is compiled, the last part included.
+        for part in 0..PARTS {
+            assert_eq!(jit.part, part);
+            jit.run_frame(&mut console);
+            assert!(jit.ready >= jit.code.cursor() + NEAR && jit.ready <= jit.code.cursor() + 2 * NEAR);
+            jit.next_part();
+        }
+        // All that comes from here on has been used before.
+        assert_eq!(jit.part, 0);
+        let ready = jit.ready;
+        jit.run_frame(&mut console);
+        assert_eq!(jit.ready, ready);
     }
 
     #[test]

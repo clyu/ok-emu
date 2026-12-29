@@ -282,7 +282,7 @@ impl X64Jit {
 
     /// [`crate::Jit::prepare`].
     pub fn prepare(&self) {
-        self.code.populate(READY);
+        self.code.populate(0..READY);
         if let Some(z80) = &self.z80 {
             z80.prepare();
         }

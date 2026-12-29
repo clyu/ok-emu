@@ -3,6 +3,7 @@
 //! having a writable+executable mapping.
 
 use std::io;
+use std::ops::Range;
 
 use ok_vmem::{Mapping, Prot, SharedMemory, page_size};
 
@@ -26,12 +27,13 @@ impl CodeMemory {
         Ok(Self { _mem: mem, rw, rx, len, cursor: 0 })
     }
 
-    /// Have the pages of the first `len` bytes ready: the first code written to each, and the
-    /// first of it to run, would otherwise wait for the kernel to map the page. Where the kernel
-    /// cannot, they do.
-    pub fn populate(&self, len: usize) {
-        let len = (len.div_ceil(page_size()) * page_size()).min(self.len);
-        let _ = self.rw.populate(0, len, true).and_then(|()| self.rx.populate(0, len, false));
+    /// Have the pages of `range` ready, as far as there is memory: the first code written to each,
+    /// and the first of it to run, would otherwise wait for the kernel to map the page, which takes
+    /// it several times as long for one page as for each of many. Where the kernel cannot, they do.
+    pub fn populate(&self, range: Range<usize>) {
+        let page = |at: usize| at.min(self.len).next_multiple_of(page_size());
+        let (from, len) = (page(range.start), page(range.end).saturating_sub(page(range.start)));
+        let _ = self.rw.populate(from, len, true).and_then(|()| self.rx.populate(from, len, false));
     }
 
     /// Executable address of offset 0.

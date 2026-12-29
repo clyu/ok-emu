@@ -178,7 +178,7 @@ impl Jit {
     }
 
     /// Has 2 MB of memory for code ready, which the first frames would otherwise wait for.
-    pub fn prepare(&self) {
+    pub fn prepare(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.prepare();
     }
