@@ -25,31 +25,47 @@ pub struct Site {
     pub thunk: u32,
 }
 
-/// Fault sites of one code cache, sorted by offset.
+/// Fault sites of one code cache, by the part of the cache that they lie in, and sorted by offset
+/// in each. A cache that is only ever emptied as a whole is one part.
 #[derive(Debug)]
 pub struct FaultTable {
     rx_base: usize,
     rw_base: usize,
-    sites: Vec<Site>,
+    parts: Box<[Vec<Site>]>,
+    /// Log2 of a part's size.
+    shift: u32,
     faults: AtomicU64,
 }
 
 impl FaultTable {
     pub fn new(rx_base: usize, rw_base: usize) -> Self {
-        Self { rx_base, rw_base, sites: Vec::new(), faults: AtomicU64::new(0) }
+        Self::with_parts(rx_base, rw_base, 1, u32::BITS - 1)
     }
 
-    /// Record a site. Sites must be added in increasing offset order (the cache is a bump
-    /// allocator, so this holds naturally).
+    /// For a cache of `parts` parts of `1 << shift` bytes each, which are emptied one at a time.
+    pub fn with_parts(rx_base: usize, rw_base: usize, parts: usize, shift: u32) -> Self {
+        Self { rx_base, rw_base, parts: vec![Vec::new(); parts].into(), shift, faults: AtomicU64::new(0) }
+    }
+
+    /// Record a site. The sites of a part must be added in increasing offset order (code is
+    /// appended to it, so this holds naturally).
     pub fn push(&mut self, site: Site) {
-        debug_assert!(self.sites.last().is_none_or(|s| s.site < site.site));
-        self.sites.push(site);
+        let part = &mut self.parts[(site.site >> self.shift) as usize];
+        debug_assert!(part.last().is_none_or(|s| s.site < site.site));
+        part.push(site);
     }
 
     /// Drop sites at or after `offset` (after a cache truncation) or all of them.
     pub fn truncate(&mut self, offset: u32) {
-        let keep = self.sites.partition_point(|s| s.site < offset);
-        self.sites.truncate(keep);
+        let first = (offset >> self.shift) as usize;
+        let keep = self.parts[first].partition_point(|s| s.site < offset);
+        self.parts[first].truncate(keep);
+        self.parts[first + 1..].iter_mut().for_each(Vec::clear);
+    }
+
+    /// Drop the sites of a part, which gets other code.
+    pub fn clear(&mut self, part: usize) {
+        self.parts[part].clear();
     }
 
     pub fn faults(&self) -> u64 {
@@ -59,8 +75,8 @@ impl FaultTable {
     /// Patch the site at `rip` and return the thunk address, if `rip` is a known site.
     fn handle(&self, rip: usize) -> Option<usize> {
         let off = u32::try_from(rip.checked_sub(self.rx_base)?).ok()?;
-        let i = self.sites.binary_search_by_key(&off, |s| s.site).ok()?;
-        let s = self.sites[i];
+        let part = self.parts.get((off >> self.shift) as usize)?;
+        let s = part[part.binary_search_by_key(&off, |s| s.site).ok()?];
         let rel = (i64::from(s.thunk) - (i64::from(s.site) + 5)) as i32;
         let mut jmp = [0xE9u8, 0, 0, 0, 0];
         jmp[1..].copy_from_slice(&rel.to_le_bytes());
@@ -185,5 +201,51 @@ unsafe fn chain(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut c_void)
             let f: unsafe extern "C" fn(libc::c_int) = std::mem::transmute((*old).sa_sigaction);
             f(sig);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sites that a fault there finds, by their thunks.
+    fn found(table: &FaultTable, sites: &[u32]) -> Vec<Option<usize>> {
+        sites.iter().map(|&site| table.handle(table.rx_base + site as usize)).collect()
+    }
+
+    #[test]
+    fn sites_are_found_in_the_part_that_has_them() {
+        let mut code = vec![0u8; 0x400];
+        let (rx, rw) = (0x10_0000, code.as_mut_ptr() as usize);
+        let mut table = FaultTable::with_parts(rx, rw, 4, 8);
+        // The last part gets its code before the second.
+        for site in [0x10, 0xF0, 0x200, 0x300, 0x3F0, 0x100, 0x180] {
+            table.push(Site { site, thunk: site + 8 });
+        }
+        let sites = [0x10, 0xF0, 0x100, 0x180, 0x200, 0x300, 0x3F0];
+        let thunk = |site: u32| Some(rx + site as usize + 8);
+        assert_eq!(found(&table, &sites), sites.map(thunk));
+        assert_eq!(code[0x300..0x305], [0xE9, 3, 0, 0, 0], "it jumps to its thunk from then on");
+        assert_eq!(found(&table, &[0x11, 0x2FF, 0x400]), [None; 3]);
+        assert_eq!(table.handle(rx - 1), None);
+        // A part gets other code, with sites before those that it had.
+        table.clear(1);
+        table.push(Site { site: 0x108, thunk: 0x110 });
+        assert_eq!(
+            found(&table, &[0xF0, 0x100, 0x108, 0x180, 0x200]),
+            [thunk(0xF0), None, thunk(0x108), None, thunk(0x200)]
+        );
+        table.truncate(0xF0);
+        assert_eq!(found(&table, &sites), [thunk(0x10), None, None, None, None, None, None]);
+        assert_eq!(table.faults(), 7 + 3 + 1);
+    }
+
+    #[test]
+    fn a_cache_that_is_emptied_as_a_whole_is_one_part() {
+        let mut code = vec![0u8; 0x100];
+        let mut table = FaultTable::new(0x10_0000, code.as_mut_ptr() as usize);
+        [0x10, 0x20, 0x30].iter().for_each(|&site| table.push(Site { site, thunk: site + 8 }));
+        table.truncate(0x20);
+        assert_eq!(found(&table, &[0x10, 0x20, 0x30]), [Some(0x10_0018), None, None]);
     }
 }
