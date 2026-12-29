@@ -70,6 +70,29 @@ const FRACTION: u32 = 12;
 
 static DITHER: [[i8; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
 
+/// The same for [`LANES`] dots from one of the first four columns on.
+static DITHERS: [[i16; LANES + 3]; 4] = {
+    let mut dithers = [[0; LANES + 3]; 4];
+    let mut i = 0;
+    while i < 4 * (LANES + 3) {
+        let (line, column) = (i / (LANES + 3), i % (LANES + 3));
+        dithers[line][column] = DITHER[line][column % 4] as i16;
+        i += 1;
+    }
+    dithers
+};
+
+/// Masks of which the first half is set: from `LANES - n` on are those of the first `n` of [`LANES`] dots.
+static FIRST: [u16; 2 * LANES] = {
+    let mut first = [0; 2 * LANES];
+    let mut i = 0;
+    while i < LANES {
+        first[i] = 0xFFFF;
+        i += 1;
+    }
+    first
+};
+
 /// A colour of 8 bits a channel as VRAM holds it.
 #[inline(always)]
 pub fn to_15(rgb: u32) -> u16 {
@@ -479,29 +502,40 @@ impl Gpu {
     ) {
         let (check, set) = (self.mask_check, self.mask_set);
         let colours = if KIND == CLUT4 { Colours::new(&self.texture.clut) } else { Colours::default() };
+        // The colours, or twice of each for its product with a texel's.
+        let twice = u32::from(MODULATED);
         let mut rgb = [[0; LANES]; 3];
         for (lanes, c) in rgb.iter_mut().zip(values_8(&g.at)) {
-            *lanes = [(c & 0xFF) as i16; LANES];
+            *lanes = [((c & 0xFF) << twice) as u16; LANES];
         }
-        let mut dither = [0; LANES];
+        let near = self.may_draw_beyond() || KIND != PLAIN && self.draws_on_texture();
         for &Span { y, from, to } in spans {
             let line = y as usize % HEIGHT * WIDTH;
             let (at, count) = (line + from as usize, (to - from) as usize);
             if KIND == PLAIN && !SHADED && !BLENDED && check == 0 {
-                self.vram[at..][..count].fill(packed(values_8(&g.at)) | set);
+                let colour = [packed(values_8(&g.at)) | set; LANES];
+                let whole = self.vram[at..][..count].as_chunks_mut().0;
+                whole.fill(colour);
+                let (at, left) = (at + LANES * whole.len(), count % LANES);
+                if let Some(dots) = self.vram[at..].first_chunk_mut::<LANES>() {
+                    // Chance has it how many are left: the branches of a loop would mostly go wrong.
+                    let written: &Dots = FIRST[LANES - left..].first_chunk().expect("as many again");
+                    *dots = std::array::from_fn(|i| colour[i] & written[i] | dots[i] & !written[i]);
+                } else {
+                    self.vram[at..][..left].fill(colour[0]);
+                }
                 continue;
             }
-            // The last dots written together may be beyond the last column: those stay as they are.
-            let fits = at + count.next_multiple_of(LANES) <= WIDTH * HEIGHT;
-            if !fits || KIND != PLAIN && self.texture_has(line, from as usize, count) {
-                self.dots_one_by_one::<KIND, MODULATED, SHADED, BLENDED, DITHERED>(from..to, y, g);
-                continue;
-            }
-            if DITHERED {
-                for (lane, d) in dither.iter_mut().enumerate() {
-                    *d = DITHER[(y & 3) as usize][(from as usize + lane) & 3].into();
+            if near {
+                // The last dots written together may be beyond the last column: those stay as they are.
+                let fits = at + count.next_multiple_of(LANES) <= WIDTH * HEIGHT;
+                if !fits || KIND != PLAIN && self.texture_has(line, from as usize, count) {
+                    self.dots_one_by_one::<KIND, MODULATED, SHADED, BLENDED, DITHERED>(from..to, y, g);
+                    continue;
                 }
             }
+            let dither: &[i16; LANES] =
+                DITHERS[(y & 3) as usize][(from & 3) as usize..].first_chunk().expect("three more");
             let mut values = g.values(from, y);
             for done in (0..count).step_by(LANES) {
                 let left = count - done;
@@ -510,20 +544,26 @@ impl Gpu {
                     for i in 0..3 {
                         for lane in 0..LANES {
                             let c = values[i].wrapping_add(g.dx[i].wrapping_mul(lane as i32)) >> FRACTION;
-                            rgb[i][lane] = (c & 0xFF) as i16;
+                            rgb[i][lane] = ((c & 0xFF) << twice) as u16;
                         }
                     }
                 }
                 let dots: &mut Dots = self.vram[at + done..].first_chunk_mut().expect("they fit");
-                let (behind, last) = (*dots, left.min(LANES) as u16);
+                let written: &Dots = FIRST[LANES - left.min(LANES)..].first_chunk().expect("as many again");
+                let behind = *dots;
                 let mut drawn = [0; LANES];
                 for i in 0..LANES {
                     let (texel, back) = (texels[i], behind[i]);
                     let channel = |n: usize| {
-                        let c = rgb[n][i];
-                        let c =
-                            if MODULATED { ((texel >> (5 * n) & 0x1F).wrapping_mul(c as u16) >> 4) as i16 } else { c };
-                        ((c + dither[i]).clamp(0, 0xFF) as u16 >> 3) << (5 * n)
+                        let c = if MODULATED {
+                            // The texel's 5 bits at the top.
+                            let t = texel << (11 - 5 * n) & 0xF800;
+                            ((u32::from(t) * u32::from(rgb[n][i])) >> 16) as i16
+                        } else {
+                            rgb[n][i] as i16
+                        };
+                        let c = if DITHERED { c + dither[i] } else { c };
+                        (c.clamp(0, 0xFF) as u16 >> 3) << (5 * n)
                     };
                     let mut out = if KIND == PLAIN || MODULATED {
                         channel(0) | channel(1) | channel(2) | texel & 0x8000
@@ -533,8 +573,10 @@ impl Gpu {
                     if BLENDED && (KIND == PLAIN || texel & 0x8000 != 0) {
                         out = blend(back, out, MODE) | texel & 0x8000;
                     }
-                    let free = (KIND == PLAIN || texel != 0) & (back & check == 0) & ((i as u16) < last);
-                    drawn[i] = if free { out | set } else { back };
+                    let clear = if KIND != PLAIN && texel == 0 { 0 } else { 0xFFFF };
+                    let free = if back & check == 0 { 0xFFFF } else { 0 };
+                    let mask = written[i] & clear & free;
+                    drawn[i] = (out | set) & mask | back & !mask;
                 }
                 *dots = drawn;
                 for (value, d) in values.iter_mut().zip(g.dx) {
@@ -542,6 +584,23 @@ impl Gpu {
                 }
             }
         }
+    }
+
+    /// Whether dots that are written together with the last ones of a line of the drawing area may be
+    /// beyond VRAM's end.
+    #[inline(always)]
+    fn may_draw_beyond(&self) -> bool {
+        self.area.3 as usize == HEIGHT - 1 && self.area.2 as usize > WIDTH - LANES
+    }
+
+    /// Whether the texture's page has some of the drawing area's dots.
+    #[inline(always)]
+    fn draws_on_texture(&self) -> bool {
+        let (left, top, right, bottom) = self.area;
+        let (y, lines) = (self.texture.page.1, (bottom - top + 1).max(0) as usize);
+        let to = |a: usize, b: usize| b.wrapping_sub(a) % HEIGHT;
+        (to(y, top as usize) < 256 || to(top as usize, y) < lines)
+            && self.texture_has(y * WIDTH, left as usize, (right - left + 1).max(0) as usize)
     }
 
     /// Whether the texture's page has some of the `count` dots from column `from` on of the line that
@@ -1089,6 +1148,35 @@ mod tests {
     }
 
     #[test]
+    fn a_texture_in_the_drawing_area_is_on_one_of_its_lines() {
+        let mut rng = Rng(17);
+        let mut gpu = Gpu::new(false);
+        let mut found = [0; 2];
+        for n in 0..20_000 {
+            let mut to = |most: u32| (rng.next() % most) as i32;
+            let page = (64 * to(16), 256 * to(2));
+            (gpu.texture.page, gpu.texture.depth) = ((page.0 as usize, page.1 as usize), to(4) as u8);
+            // Most of the area's edges are next to one of the page's, which goes around at VRAM's.
+            let mut near = |from: i32, size: i32, most: i32| match to(4) {
+                0 => to(most as u32),
+                1 => (from + to(3) - 1).rem_euclid(most),
+                _ => (from + size + to(3) - 1).rem_euclid(most),
+            };
+            let width = 64 << gpu.texture.depth.min(2);
+            let (columns, lines) =
+                ([(); 2].map(|()| near(page.0, width, 1024)), [(); 2].map(|()| near(page.1, 256, 512)));
+            let ends = |[a, b]: [i32; 2]| (a.min(b), a.max(b));
+            let ((left, right), (top, bottom)) = (ends(columns), ends(lines));
+            gpu.area = (left, top, right, bottom);
+            let has = |y: i32| gpu.texture_has(y as usize * WIDTH, left as usize, (right - left + 1) as usize);
+            let expected = (top..=bottom).any(has);
+            assert_eq!(gpu.draws_on_texture(), expected, "round {n}: {:?}, {page:?}", gpu.area);
+            found[usize::from(expected)] += 1;
+        }
+        assert!(found.iter().all(|&n| n > 1000), "{found:?}");
+    }
+
+    #[test]
     fn dots_are_drawn_as_one_by_one() {
         let mut rng = Rng(3);
         let mut gpu = Gpu::new(false);
@@ -1158,6 +1246,10 @@ mod tests {
             let spans: Vec<Span> = (y..(y + 1 + to(4) as i32).min(512))
                 .map(|y| Span { y, from: x, to: (x + 1 + to(longest) as i32).min(1024) })
                 .collect();
+
+            // The drawing area is as large as VRAM, or no larger than the spans need.
+            let right = spans.iter().map(|s| s.to - 1).max().expect("some");
+            gpu.area = if n % 2 == 0 { (0, 0, 1023, 511) } else { (x, y, right, y + spans.len() as i32 - 1) };
 
             let mut expected = gpu.clone();
             one_by_one(&mut expected, &spans, &g, style);
