@@ -70,6 +70,8 @@ macro_rules! asm {
 const EAX: u8 = 0;
 const ECX: u8 = 1;
 const EDX: u8 = 2;
+const RBX: u8 = 3;
+const RBP: u8 = 5;
 const CPU: u8 = 14;
 const BASE: u8 = 15;
 /// The host's registers for the guest's. The first two stay as they are across calls.
@@ -609,12 +611,26 @@ fn jcc(ops: &mut Assembler, cc: u8, to: DynamicLabel) {
     }
 }
 
-/// `rbx` += `n`.
-fn spend(ops: &mut Assembler, n: i32) {
-    if n != 0 {
-        // Without a change of the flags.
-        asm!(ops ; lea rbx, [rbx + n]);
+/// `to` = `from` + `n`, all of 64 bits, without a change of the flags, by a displacement of a byte if that
+/// reaches: `asm!` takes four bytes for any that is not a literal. Both are of the first eight registers,
+/// and `from` is not `rsp`.
+fn lea(ops: &mut Assembler, to: u8, from: u8, n: i32) {
+    debug_assert!(to < 8 && from < 8 && from != 4);
+    if to == from && n == 0 {
+        return;
     }
+    let operands = to << 3 | from;
+    if let Ok(n) = i8::try_from(n) {
+        ops.extend(&[0x48, 0x8D, 0x40 | operands, n as u8]);
+    } else {
+        ops.extend(&[0x48, 0x8D, 0x80 | operands]);
+        ops.extend(n.to_le_bytes());
+    }
+}
+
+/// `rbx` += `n`, without a change of the flags.
+fn spend(ops: &mut Assembler, n: i32) {
+    lea(ops, RBX, RBX, n);
 }
 
 /// The most cycles that a command of the GTE is still under way as a block starts, that a product
@@ -807,8 +823,7 @@ impl Gen<'_> {
     /// Has the next event happen if it is due.
     fn stop(&mut self, pc: u32) {
         let (label, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
-        let pend = self.pend;
-        asm!(self.ops ; lea rax, [rbx + pend]);
+        lea(&mut self.ops, EAX, RBX, self.pend);
         align_fused(
             &mut self.ops,
             self.base,
@@ -846,8 +861,8 @@ impl Gen<'_> {
     /// Waits until RAM has taken all stores. Changes `ecx`.
     fn drain(&mut self) {
         if self.stored != 0 {
-            let pend = self.pend;
-            asm!(self.ops ; lea rcx, [rbp - pend] ; cmp rcx, rbx ; cmovg rbx, rcx);
+            lea(&mut self.ops, ECX, RBP, -self.pend);
+            asm!(self.ops ; cmp rcx, rbx ; cmovg rbx, rcx);
             self.spent(self.stored);
         }
     }
@@ -866,27 +881,26 @@ impl Gen<'_> {
         let (alone, next, lead) = (RAM_WRITE as u32, RAM_WRITE_NEXT as u32, RAM_WRITE_LEAD as u32);
         let at = pend + alone as i32;
         if stored + next <= alone {
-            asm!(ops ; lea rbp, [rbx + at]);
+            lea(ops, RBP, RBX, at);
             return (alone, 0);
         }
-        asm!(ops ; lea rcx, [rbx + at] ; add rbp, next as i32 ; cmp rbp, rcx ; cmovl rbp, rcx);
+        lea(ops, ECX, RBX, at);
+        lea(ops, RBP, RBP, next as i32);
+        asm!(ops ; cmp rbp, rcx ; cmovl rbp, rcx);
         if stored + next <= lead {
             return (alone.max(stored + next), 0);
         }
-        asm!(ops ; lea rcx, [rbp - lead as i32 - pend] ; cmp rcx, rbx ; cmovg rbx, rcx);
+        lea(ops, ECX, RBP, -(lead as i32) - pend);
+        asm!(ops ; cmp rcx, rbx ; cmovg rbx, rcx);
         (lead, stored + next - lead)
     }
 
     /// Waits for the GTE, which is `gte` cycles from being done at most. Changes `ecx`.
     fn gte_time(ops: &mut Assembler, gte: u32, pend: i32) {
         if gte != 0 {
-            asm!(ops
-                ; mov rcx, [BYTE r14 + off::GTE_READY]
-                ; sub rcx, pend
-                ; cmp rcx, rbx
-                ; lea rcx, [rcx + 1]
-                ; cmovg rbx, rcx
-            );
+            asm!(ops ; mov rcx, [BYTE r14 + off::GTE_READY]);
+            lea(ops, ECX, ECX, -pend);
+            asm!(ops ; cmp rcx, rbx ; lea rcx, [rcx + 1] ; cmovg rbx, rcx);
         }
     }
 
@@ -900,8 +914,9 @@ impl Gen<'_> {
 
     fn wait_for_product(&mut self) {
         if self.product != 0 {
-            let pend = self.pend;
-            asm!(self.ops ; mov rcx, [BYTE r14 + off::PRODUCT_READY] ; sub rcx, pend ; cmp rcx, rbx ; cmovg rbx, rcx);
+            asm!(self.ops ; mov rcx, [BYTE r14 + off::PRODUCT_READY]);
+            lea(&mut self.ops, ECX, ECX, -self.pend);
+            asm!(self.ops ; cmp rcx, rbx ; cmovg rbx, rcx);
             self.spent(self.product);
         }
         self.product = 0;
@@ -1855,11 +1870,8 @@ impl Gen<'_> {
                 let cycles = gte::cycles(command);
                 let ready = self.pend + cycles as i32;
                 self.gte = cycles as u32;
-                asm!(self.ops
-                    ; lea rax, [rbx + ready]
-                    ; mov [BYTE r14 + off::GTE_READY], rax
-                    ; mov ecx, command as i32
-                );
+                lea(&mut self.ops, EAX, RBX, ready);
+                asm!(self.ops ; mov [BYTE r14 + off::GTE_READY], rax ; mov ecx, command as i32);
                 call_to(&mut self.ops, self.base, self.env.command);
             }
         }
@@ -2097,7 +2109,7 @@ impl Gen<'_> {
         let ready = self.pend + 1;
         if let Val::Imm(a) = a {
             let cycles = multiply_cycles(a, signed) as i32;
-            asm!(ops ; lea rax, [rbx + ready + cycles]);
+            lea(ops, EAX, RBX, ready + cycles);
         } else {
             mov(ops, EAX, a);
             if signed {
@@ -2113,9 +2125,9 @@ impl Gen<'_> {
                 ; lea ecx, [4 * rcx]
                 ; lea edx, [rdx + 2 * rdx]
                 ; add ecx, edx
-                ; lea rax, [rbx + ready + 13]
-                ; sub rax, rcx
             );
+            lea(ops, EAX, RBX, ready + 13);
+            asm!(ops ; sub rax, rcx);
         }
         asm!(ops ; mov [BYTE r14 + off::PRODUCT_READY], rax);
         self.product = 14;
@@ -2142,9 +2154,9 @@ impl Gen<'_> {
             ; done:
             ; mov [BYTE r14 + off::LO], eax
             ; mov [BYTE r14 + off::HI], edx
-            ; lea rax, [rbx + ready]
-            ; mov [BYTE r14 + off::PRODUCT_READY], rax
         );
+        lea(ops, EAX, RBX, ready);
+        asm!(ops ; mov [BYTE r14 + off::PRODUCT_READY], rax);
         self.product = PRODUCT_MOST;
     }
 
@@ -2496,4 +2508,38 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         ; ret
     );
     Globals { code: ops.finalize(), enter, env }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`lea`] encodes what the assembler does, in as few bytes as it can.
+    #[test]
+    fn a_sum_takes_a_displacement_of_a_byte_where_that_reaches() {
+        for (to, from) in [(EAX, RBX), (ECX, RBP), (RBP, RBX), (RBX, RBX), (ECX, ECX)] {
+            for n in [i32::MIN, -129, -128, -1, 0, 1, 127, 128, i32::MAX] {
+                let (mut ops, mut expected) = (Assembler::new(), Assembler::new());
+                lea(&mut ops, to, from, n);
+                match i8::try_from(n) {
+                    Ok(0) if to == from => {}
+                    Ok(n) => asm!(expected ; lea Rq(to), [BYTE Rq(from) + n]),
+                    Err(_) => asm!(expected ; lea Rq(to), [Rq(from) + n]),
+                }
+                let (code, expected) = (ops.finalize(), expected.finalize());
+                let text = |code: &[u8]| ok_jit_x64::disassemble(0, code);
+                assert_eq!(text(&code), text(&expected), "{to} = {from} + {n}");
+                assert_eq!(
+                    code.len(),
+                    if to == from && n == 0 {
+                        0
+                    } else if i8::try_from(n).is_ok() {
+                        4
+                    } else {
+                        7
+                    }
+                );
+            }
+        }
+    }
 }
