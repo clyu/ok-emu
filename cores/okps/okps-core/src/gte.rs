@@ -292,7 +292,23 @@ impl Gte {
     // ------------------------------------------------------------------ calculations
 
     /// `matrix * vector + translation * 1000h`, each sum checked as it grows.
+    #[inline(always)]
     fn transform(&mut self, matrix: &[[i64; 3]; 3], vector: [i64; 3], translation: [i64; 3]) -> [i64; 3] {
+        // The products have 31 bits: with less than 31 in the translation too, as nearly all programs have
+        // it, no sum gets near 44.
+        if translation.iter().any(|t| !(-1 << 30..1 << 30).contains(t)) {
+            return self.transform_far(matrix, vector, translation);
+        }
+        [0, 1, 2].map(|i| {
+            let [a, b, c] = matrix[i];
+            (translation[i] << 12) + a * vector[0] + b * vector[1] + c * vector[2]
+        })
+    }
+
+    /// [`Gte::transform`] for any translation.
+    #[cold]
+    #[inline(never)]
+    fn transform_far(&mut self, matrix: &[[i64; 3]; 3], vector: [i64; 3], translation: [i64; 3]) -> [i64; 3] {
         let mut out = [0; 3];
         for i in 0..3 {
             let row = &matrix[i];
@@ -499,6 +515,7 @@ enum Shade {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
 
     #[test]
     fn registers_read_back_as_the_hardware_has_them() {
@@ -530,5 +547,42 @@ mod tests {
         g.control[c::FLAG] = 0;
         g.data[d::SZ3] = 200;
         assert_eq!((g.divide(), g.control[c::FLAG]), (0x1_0000, 0));
+    }
+
+    #[test]
+    fn transforms_near_and_far_are_alike() {
+        let mut rng = Rng(1);
+        let (mut near, mut flagged) = (0, 0);
+        for n in 0..200_000 {
+            let mut factor = || match rng.next() % 4 {
+                0 => -0x8000,
+                1 => 0x7FFF,
+                _ => i64::from(rng.next() as i16),
+            };
+            let matrix = [(); 3].map(|()| [(); 3].map(|()| factor()));
+            let vector = [(); 3].map(|()| factor());
+            // Where the checks begin, where sums get to 44 bits, or anywhere.
+            let translation = [(); 3].map(|()| {
+                let by = i64::from(rng.next() % 0x10_0000);
+                let v = match (n + rng.next() % 2) % 5 {
+                    0 => (1 << 30) + by - 0x8_0000,
+                    1 => i64::from(i32::MAX) - by,
+                    2 => i64::from(rng.next() as i32),
+                    _ => by - 0x8_0000,
+                };
+                if rng.next().is_multiple_of(2) { v } else { -v }
+            });
+            let (mut gte, mut checked) = (Gte::default(), Gte::default());
+            let sums = gte.transform(&matrix, vector, translation);
+            assert_eq!(
+                sums,
+                checked.transform_far(&matrix, vector, translation),
+                "{matrix:?} {vector:?} {translation:?}"
+            );
+            assert_eq!(gte, checked, "{matrix:?} {vector:?} {translation:?}");
+            near += u32::from(translation.iter().all(|t| t.abs() < 1 << 30));
+            flagged += u32::from(checked.control[c::FLAG] != 0);
+        }
+        assert!(near > 10_000 && flagged > 10_000, "{near}, {flagged}");
     }
 }
