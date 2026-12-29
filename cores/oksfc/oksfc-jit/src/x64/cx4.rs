@@ -608,9 +608,9 @@ fn emit_page(words: &[u16; PAGE_WORDS], wait: u8, base: usize, env: &Env) -> (Ve
         }
         let rest = em.last[f.stretch] - f.state.at;
         let leave = em.later_exit(i, State::default(), false, REST);
-        asm!(em.ops ; lea rax, [r13 + rest as i32]);
+        em.clock(Rq::RAX, rest as i32);
         em.fused(|ops| asm!(ops ; cmp rax, QWORD [BYTE r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
-        asm!(em.ops ; sub r13, f.state.at as i32);
+        em.clock(Rq::R13, -(f.state.at as i32));
         em.jmp(em.body[i]);
     }
     em.emit_later();
@@ -648,8 +648,16 @@ impl Em<'_> {
         if last == 0 {
             self.fused(|ops| asm!(ops ; cmp r13, QWORD [BYTE r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
         } else {
-            asm!(self.ops ; lea rax, [r13 + last]);
+            self.clock(Rq::RAX, last);
             self.fused(|ops| asm!(ops ; cmp rax, QWORD [BYTE r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
+        }
+    }
+
+    /// `to` = the clock in r13 and `cycles` more, by a displacement of a byte if that reaches.
+    fn clock(&mut self, to: Rq, cycles: i32) {
+        match i8::try_from(cycles) {
+            Ok(cycles) => asm!(self.ops ; lea Rq(to), [BYTE r13 + cycles]),
+            Err(_) => asm!(self.ops ; lea Rq(to), [r13 + cycles]),
         }
     }
 
@@ -681,11 +689,11 @@ impl Em<'_> {
     /// pending if `skip`, for `reason`.
     fn exit(&mut self, pc: usize, state: State, skip: bool, reason: u32) {
         if state.at != 0 {
-            asm!(self.ops ; add r13, state.at as i32);
+            self.clock(Rq::R13, state.at as i32);
         }
         if let Some(p) = state.pend {
+            self.clock(Rq::RAX, p.due as i32 - state.at as i32);
             asm!(self.ops
-                ; lea rax, [r13 + (i64::from(p.due) - i64::from(state.at)) as i32]
                 ; mov QWORD [BYTE r14 + ctx::BUS_AT], rax
                 ; mov DWORD [BYTE r14 + ctx::BUS_KIND], if p.read { 1 } else { 2 }
             );
@@ -709,7 +717,7 @@ impl Em<'_> {
         let t = self.info[to];
         if t.target && from.pend.is_none() {
             if from.at != 0 {
-                asm!(self.ops ; add r13, from.at as i32);
+                self.clock(Rq::R13, from.at as i32);
             }
             if !follows {
                 self.jmp(self.check[to]);
@@ -778,7 +786,7 @@ impl Em<'_> {
 
     /// Go to the target `to` of a jump or call taken at cycle `at` of the stretch.
     fn taken(&mut self, at: u32, to: u32) {
-        asm!(self.ops ; add r13, at as i32 + 3);
+        self.clock(Rq::R13, at as i32 + 3);
         self.jmp(self.check[to as usize]);
     }
 
@@ -901,7 +909,9 @@ impl Em<'_> {
                 asm!(self.ops
                     ; mov BYTE [BYTE r15 + regs::SP], al
                     ; movzx ecx, cl
-                    ; add r13, at as i32 + 3
+                );
+                self.clock(Rq::R13, at as i32 + 3);
+                asm!(self.ops
                     ; lea rdx, [=>entries]
                     ; lea rdx, [rdx + rcx * 8]
                     ; jmp rdx
