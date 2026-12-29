@@ -235,8 +235,17 @@ impl Kernel<'_> {
                 Return(u32::from(self.device(&path).is_some()))
             }
             // ---------------------------------------------- memory cards
+            0x55 | 0x70 => {
+                for card in self.board.controllers.cards.iter_mut().flatten().filter(|card| card.is_formatted()) {
+                    // This is what makes a card no longer new, as the frame has no use.
+                    let frame = card.frame(0).try_into().expect("a frame");
+                    card.write_frame(0x3F, &frame);
+                }
+                Return(0)
+            }
             0xAB | 0x14D => self.card_command(a0, CARD_SOFTWARE, |card| if card.is_new() { NEW } else { DONE }),
-            0xAC => self.card_command(a0, CARD_SOFTWARE, |card| if card.is_formatted() { DONE } else { NEW }),
+            0xAC => self
+                .card_command(a0, CARD_SOFTWARE, |card| if card.is_formatted() && !card.is_new() { DONE } else { NEW }),
             0xAF => self.card_command(a0, CARD_HARDWARE, |card| {
                 let frame = card.frame(0x3F).try_into().expect("a frame");
                 card.write_frame(0x3F, &frame);
