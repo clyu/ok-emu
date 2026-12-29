@@ -33,7 +33,7 @@
 use std::mem::offset_of;
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
-use ok_jit_x64::{Assembler, align_fused, align_jump};
+use ok_jit_x64::{Assembler, align_fused, align_fused_short, align_jump};
 use okmd_core::clock::Z80_DIVIDER;
 use okmd_core::sub::{LONGEST_LOOP, RAM_SIZE, Ram};
 use okmd_core::z80::{A, B, Cpu, D, F, H};
@@ -1154,7 +1154,6 @@ impl Gen<'_> {
 
     /// DJNZ to itself: those that jump, up to the end of the time, at once.
     fn count_down(&mut self) {
-        let one = self.ops.new_dynamic_label();
         let stop = self.ops.new_dynamic_label();
         self.cold.push(Cold::Stop { label: stop, pc: self.pc, after: After::Nothing });
         asm!(self.ops
@@ -1172,7 +1171,7 @@ impl Gen<'_> {
             ; cmp edi, esi
             ; cmovb esi, edi
         );
-        self.branch(|ops| asm!(ops ; test esi, esi), 0x4, one);
+        align_fused_short(&mut self.ops, self.base, |ops| asm!(ops ; test esi, esi), |ops| asm!(ops ; jz BYTE >one));
         asm!(self.ops
             ; mov edi, esi
             ; shl edi, 8
@@ -1182,7 +1181,7 @@ impl Gen<'_> {
             ; imul esi, esi, spent(COUNT_CYCLES, 1)
         );
         self.branch(|ops| asm!(ops ; add r13d, esi), 0xD, stop);
-        asm!(self.ops ; =>one);
+        asm!(self.ops ; one:);
     }
 
     fn take(&mut self, taken: Taken) {
@@ -1682,8 +1681,7 @@ impl Gen<'_> {
             asm!(self.ops ; inc bx ; inc dx);
         }
         asm!(self.ops ; and r12d, BYTE mask(SF | ZF | CF));
-        let last = self.ops.new_dynamic_label();
-        self.branch(|ops| asm!(ops ; sub cx, BYTE 1), 0x4, last);
+        align_fused_short(&mut self.ops, self.base, |ops| asm!(ops ; sub cx, BYTE 1), |ops| asm!(ops ; jz BYTE >last));
         if repeat {
             // The unnamed flags show the program counter's high byte.
             asm!(self.ops
@@ -1699,7 +1697,7 @@ impl Gen<'_> {
             asm!(self.ops ; or r12d, BYTE mask(PF));
         }
         asm!(self.ops
-            ; =>last
+            ; last:
             ; movzx esi, ah
             ; movzx edi, al
             ; add esi, edi

@@ -43,7 +43,7 @@
 #![allow(clippy::useless_conversion, reason = "dynasm converts the numbers of registers")]
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
-use ok_jit_x64::{Assembler, align_fused, align_jump};
+use ok_jit_x64::{Assembler, align_fused, align_fused_short, align_jump};
 use okmd_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, RAM_START};
 use okmd_core::bus::is_device;
 use okmd_core::m68k::decode::{Alu, BitOp, Cond, Count, Ea, Op, Shift, Size, Unary};
@@ -1207,15 +1207,14 @@ impl Gen<'_> {
         asm!(self.ops ; push rax ; push rcx);
         self.address_to_ecx(t.addr);
         self.call_to(self.env.checks[usize::from(t.store.is_some())][t.sz as usize]);
-        let gone = self.ops.new_dynamic_label();
-        asm!(self.ops ; jc =>gone);
+        asm!(self.ops ; jc BYTE >gone);
         let at = Rm::Mem { base: BASE, index: Some((ECX, 0)), disp: 0 };
         self.reach(0, t.sz, at, t.load, t.store);
         asm!(self.ops ; pop rcx ; pop rax);
         if t.flags {
             asm!(self.ops ; popfq);
         }
-        asm!(self.ops ; jmp =>t.back ; =>gone ; pop rcx ; pop rax);
+        asm!(self.ops ; jmp =>t.back ; gone: ; pop rcx ; pop rax);
         if t.flags {
             asm!(self.ops ; popfq);
         }
@@ -1939,10 +1938,11 @@ impl Gen<'_> {
             }
         }
         self.alu(Alu::Sub, Size::W, loc(dn), Val::Imm(1));
-        let over = self.ops.new_dynamic_label();
-        self.jcc(0x2, over);
-        self.cold.push(Cold::Exit { label: over, target: next, spent: self.spent + insn.cycles, save: Pending::None });
+        align_jump(&mut self.ops, self.base, 2);
+        asm!(self.ops ; jb BYTE >over);
         self.exit(insn.target(), self.spent + insn.taken);
+        asm!(self.ops ; over:);
+        self.exit(next, self.spent + insn.cycles);
     }
 
     /// Pushes a long.
@@ -2104,8 +2104,7 @@ impl Gen<'_> {
         self.get(ECX, loc(count));
         asm!(self.ops ; and ecx, 63);
         align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp ecx, 31), |ops| asm!(ops ; ja =>leave));
-        let (zero, done) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
-        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test ecx, ecx), |ops| asm!(ops ; jz =>zero));
+        align_fused_short(&mut self.ops, self.base, |ops| asm!(ops ; test ecx, ecx), |ops| asm!(ops ; jz BYTE >zero));
         asm!(self.ops ; lea eax, [rcx + rcx] ; sub r13d, eax);
         let v = op == Shift::As && left;
         match (op, left) {
@@ -2146,12 +2145,12 @@ impl Gen<'_> {
         if self.insn.flags_seen {
             self.test(sz, Rm::Reg(EDX));
             self.flags_with_carry(v);
-            asm!(self.ops ; jmp =>done ; =>zero);
+            asm!(self.ops ; jmp BYTE >done ; zero:);
             self.test(sz, to);
             self.save_these(Pending::NoV);
-            asm!(self.ops ; =>done);
+            asm!(self.ops ; done:);
         } else {
-            asm!(self.ops ; =>zero ; =>done);
+            asm!(self.ops ; zero:);
         }
     }
 
@@ -2449,9 +2448,8 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
         for sz in [Size::B, Size::W, Size::L] {
             ops.align(16, 0xCC);
             env.checks[write][sz as usize] = base + ops.offset().0;
-            let fail = ops.new_dynamic_label();
             if sz != Size::B {
-                asm!(ops ; test cl, 1 ; jnz =>fail);
+                asm!(ops ; test cl, 1 ; jnz BYTE >fail);
             }
             asm!(ops
                 ; and ecx, 0xFF_FFFF
@@ -2459,21 +2457,21 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
                 ; shr eax, PAGE_SHIFT as i8
                 ; add rax, QWORD [r14 + off::ATTRS]
                 ; test BYTE [rax], attr as i8
-                ; jz =>fail
+                ; jz BYTE >fail
             );
             if sz == Size::L {
                 asm!(ops
                     ; lea eax, [rcx + 2]
                     ; cmp eax, 0xFF_FFFF
-                    ; ja =>fail
+                    ; ja BYTE >fail
                     ; shr eax, PAGE_SHIFT as i8
                     ; add rax, QWORD [r14 + off::ATTRS]
                     ; test BYTE [rax], attr as i8
-                    ; jz =>fail
+                    ; jz BYTE >fail
                 );
             }
             // The test cleared the carry.
-            asm!(ops ; ret ; =>fail ; stc ; ret);
+            asm!(ops ; ret ; fail: ; stc ; ret);
         }
     }
     // Calls a function with the context, `ecx` and `edx`. Keeps `kept`, whose push has the stack
@@ -2504,17 +2502,17 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
     asm!(ops ; bt rax, DECLINED as i8 ; ret);
     ops.align(16, 0xCC);
     env.events = base + ops.offset().0;
-    let (near, leave) = (ops.new_dynamic_label(), ops.new_dynamic_label());
+    let near = ops.new_dynamic_label();
     asm!(ops ; test r13d, r13d ; jg =>near);
     call(&mut ops, events, ECX);
     // To leave, past the address to come back to.
     asm!(ops
         ; test eax, eax
-        ; jnz =>leave
+        ; jnz BYTE >leave
         ; ret
         ; =>near
         ; mov eax, Budget as i32
-        ; =>leave
+        ; leave:
         ; add rsp, 8
         ; mov DWORD [r14 + off::REASON], eax
         ; jmp =>out
