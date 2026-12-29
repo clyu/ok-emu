@@ -60,7 +60,13 @@ impl PlayStation {
     pub fn new(setup: Setup) -> io::Result<Self> {
         let sha1 = match (&setup.program, setup.discs.first()) {
             (Some(program), _) => sha1_smol::Sha1::from(&program.code).digest().bytes(),
-            (None, Some(disc)) => disc.sha1(),
+            (None, Some(disc)) => {
+                // Meanwhile: the hash takes longer.
+                if setup.bios.is_none() {
+                    bios::expect_program(disc);
+                }
+                disc.sha1()
+            }
             (None, None) => setup.bios.as_ref().map_or([0; 20], |rom| sha1_smol::Sha1::from(&rom[..]).digest().bytes()),
         };
         Self::build(setup, sha1)
@@ -270,6 +276,7 @@ impl PlayStation {
 
 #[cfg(test)]
 mod tests {
+    use ok_disc::When;
     use ok_disc::testing::iso;
 
     use super::*;
@@ -354,6 +361,26 @@ mod tests {
             console.bus.clock
         };
         assert_eq!(clock_after_start(0x800), clock_after_start(0x10_0000));
+    }
+
+    /// The one that the replacement for the BIOS reads in its first instruction; a dump has the drive read it.
+    #[test]
+    fn the_program_on_the_disc_is_loaded_ahead() {
+        let expected = |file: &str, change: fn(&mut Setup)| {
+            let files = [("SYSTEM.CNF", &b"BOOT = cdrom:\\MAIN.EXE;1"[..]), (file, &[0x5A; 5000])];
+            let disc = Arc::new(Disc::from_bytes(iso(&files), DATA_MODE).unwrap());
+            let mut setup = Setup { discs: vec![disc.clone()], ..Setup::default() };
+            change(&mut setup);
+            PlayStation::new(setup).unwrap();
+            (disc.find_file(file).unwrap().0, disc.expected(When::Later))
+        };
+        let (first, sectors) = expected("MAIN.EXE", |_| {});
+        assert_eq!(sectors, first..first + 3);
+        assert_eq!(expected("OTHER.EXE", |_| {}).1, 0..0);
+        assert_eq!(expected("MAIN.EXE", |setup| setup.bios = Some(bios::rom(&setup.font))).1, 0..0);
+        let program =
+            |setup: &mut Setup| setup.program = Some(Arc::new(Exe { header: Header::default(), code: vec![] }));
+        assert_eq!(expected("MAIN.EXE", program).1, 0..0);
     }
 
     #[test]

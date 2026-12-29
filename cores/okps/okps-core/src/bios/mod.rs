@@ -123,6 +123,20 @@ fn rom_without_characters() -> Box<[u8; ROM_SIZE]> {
     rom
 }
 
+/// The replacement reads the program of `disc` at once, in the frame in which the console is switched on, and
+/// one from a CHD took the host longer than a frame then: it is loaded from now on. It stays until a function
+/// reads a file, for when the console is reset.
+pub fn expect_program(disc: &Disc) {
+    if let Some(place) = disc.find_file(&Configuration::of(Some(disc)).file) {
+        expect(disc, place);
+    }
+}
+
+/// A part of a file, given by its first sector and its size, is read after a while.
+fn expect(disc: &Disc, (first, size): (u32, u32)) {
+    disc.expect(When::Later, first..first.saturating_add(size.div_ceil(2048).min(files::AHEAD)));
+}
+
 /// Where the kernel's version is in ROM.
 const VERSION: u32 = 0xBFC0_0200;
 
@@ -270,12 +284,11 @@ impl Kernel<'_> {
     /// Whether the drive is still busy with a part of a file, given by its first sector and its size: it
     /// takes `seek` cycles to get there, and the time of its sectors. The part is read at once when that is
     /// over, and a program from a CHD took the host longer than a frame then: it is loaded meanwhile.
-    fn is_reading(&mut self, disc: &Disc, (first, size): (u32, u32), seek: u64) -> bool {
-        let sectors = size.div_ceil(2048);
+    fn is_reading(&mut self, disc: &Disc, part: (u32, u32), seek: u64) -> bool {
         if self.busy_until() == 0 {
-            disc.expect(When::Later, first..first.saturating_add(sectors.min(files::AHEAD)));
+            expect(disc, part);
         }
-        self.busy(seek + u64::from(sectors) * files::SECTOR)
+        self.busy(seek + u64::from(part.1.div_ceil(2048)) * files::SECTOR)
     }
 
     fn busy_until(&mut self) -> u64 {
