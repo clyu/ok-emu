@@ -33,11 +33,13 @@ pub struct JitConfig {
     /// Compile code the first time it runs, so that the most of it runs compiled, not once it has
     /// run a few times, and look for a loop that waits at every event, not where it is likely to be one.
     pub eager: bool,
+    /// Bytes of memory for compiled code, a power of two and 4 MB at least.
+    pub cache: usize,
 }
 
 impl Default for JitConfig {
     fn default() -> Self {
-        Self { linking: true, eager: false }
+        Self { linking: true, eager: false, cache: 32 << 20 }
     }
 }
 
@@ -59,6 +61,10 @@ pub struct JitStats {
     pub links: u64,
     /// Blocks dropped as their code changed.
     pub self_modified: u64,
+    /// Blocks compiled once more, as what they were compiled to is in the way of other code,
+    pub moved: u64,
+    /// and those dropped for that, as they hardly ran any more.
+    pub evicted: u64,
     pub flushes: u64,
 }
 
@@ -76,6 +82,8 @@ impl std::ops::Sub for JitStats {
             fastmem_faults: self.fastmem_faults - o.fastmem_faults,
             links: self.links - o.links,
             self_modified: self.self_modified - o.self_modified,
+            moved: self.moved - o.moved,
+            evicted: self.evicted - o.evicted,
             flushes: self.flushes - o.flushes,
         }
     }

@@ -73,6 +73,8 @@ impl ok_api::Work for Work {
             ("links", j.links),
             ("fastmem_faults", j.fastmem_faults),
             ("self_modified", j.self_modified),
+            ("moved", j.moved),
+            ("evicted", j.evicted),
             ("flushes", j.flushes),
         ]
     }
@@ -102,8 +104,16 @@ impl ok_api::Work for Work {
             let _ = writeln!(
                 out,
                 "in all    : {} blocks compiled, {} of them once more to stop for events ({} bytes), {} dropped as the \
-                 program changed their code, {} fastmem faults, {} flushes of compiled code",
-                j.blocks_compiled, j.stopping_blocks, j.code_bytes, j.self_modified, j.fastmem_faults, j.flushes
+                 program changed their code, {} fastmem faults; to make room for others, {} blocks compiled once \
+                 more and {} dropped; {} flushes of compiled code",
+                j.blocks_compiled,
+                j.stopping_blocks,
+                j.code_bytes,
+                j.self_modified,
+                j.fastmem_faults,
+                j.moved,
+                j.evicted,
+                j.flushes
             );
         }
         out

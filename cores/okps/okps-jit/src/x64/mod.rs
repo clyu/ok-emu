@@ -1,5 +1,12 @@
 //! The x86-64 backend: the code cache, and the dispatcher that runs compiled blocks between the
 //! interpreter's instructions.
+//!
+//! The cache has [`PARTS`], which fill up one after the other. After the last the first is next again, so that
+//! what a program no longer runs makes room for what it does, without a frame in which all of its code
+//! is new. Some time before a part is emptied ([`AHEAD`]), its code becomes *old*: nothing in the cache leads
+//! there any more, so that each run of it goes by the dispatcher, which counts them as it does those of new
+//! code, and has the block compiled once more, in the part being filled, after as many. What has not run
+//! so often when its part is emptied is dropped.
 
 mod emit;
 mod seen;
@@ -25,11 +32,14 @@ use wait::Waits;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut PlayStation, *const u8, *const Pointers, *mut u8) -> u32;
 
-/// The code cache's size.
-const CACHE_SIZE: usize = 32 << 20;
+/// The parts of the code cache.
+const PARTS: usize = 16;
+/// How many of them, those to be filled next, have old code. The more, the longer a block that seldom runs has
+/// to be compiled once more, and the less of the cache there is for the others.
+const AHEAD: usize = 2;
 /// How much of it [`X64Jit::prepare`] has ready.
 const READY: usize = 2 << 20;
-/// Room for the largest block.
+/// Room for the largest block, of which a part has some.
 const LARGEST: usize = 128 << 10;
 
 /// Where a block starts, in the lower half, and the register that a loaded value is on its way to as
@@ -217,6 +227,15 @@ impl Blocks {
     }
 }
 
+/// What there is in a part of the code cache.
+#[derive(Debug, Default)]
+struct Part {
+    /// The numbers of the blocks that its code was compiled for, some of which have none here any more,
+    blocks: Vec<u32>,
+    /// and of those that its exits lead to.
+    targets: Vec<u32>,
+}
+
 /// The first instruction, by its number, that is no jump and does not only compute in the processor's
 /// registers: those from here on may change the system coprocessor's registers or reach a device.
 const FIRST_OTHER: u32 = 0x10 << 26;
@@ -234,6 +253,11 @@ pub struct X64Jit {
     enter: EnterFn,
     env: Env,
     globals_end: usize,
+    parts: [Part; PARTS],
+    /// Log2 of a part's size.
+    part_shift: u32,
+    /// The part being filled.
+    part: usize,
     blocks: Blocks,
     /// The numbers of the blocks that have bytes of each page of RAM.
     pages: Box<[Vec<u32>]>,
@@ -260,7 +284,9 @@ enum Dispatch {
 
 impl X64Jit {
     pub fn new(config: JitConfig) -> Result<Self, JitError> {
-        let mut code = CodeMemory::new("okps-jit-code", CACHE_SIZE)?;
+        let part_shift = (config.cache / PARTS).ilog2();
+        assert!(config.cache == PARTS << part_shift && LARGEST < 1 << part_shift, "{} bytes", config.cache);
+        let mut code = CodeMemory::new("okps-jit-code", config.cache)?;
         let functions = Functions {
             read: read as *const () as usize,
             write: write as *const () as usize,
@@ -276,7 +302,7 @@ impl X64Jit {
         // SAFETY: `enter` points at the entry routine just written, which follows the System V
         // calling convention that `EnterFn` declares.
         let enter: EnterFn = unsafe { std::mem::transmute::<usize, EnterFn>(rx + base + globals.enter) };
-        let faults = Box::new(FaultTable::new(rx, code.rw_base()));
+        let faults = Box::new(FaultTable::with_parts(rx, code.rw_base(), PARTS, part_shift));
         let registration = fault::register(rx, rx + code.size(), &*faults).ok_or(JitError::Memory(
             std::io::Error::other("too many JIT instances registered with the fault handler"),
         ))?;
@@ -287,6 +313,9 @@ impl X64Jit {
             faults,
             enter,
             env: globals.env,
+            parts: Default::default(),
+            part_shift,
+            part: 0,
             blocks: Blocks::default(),
             pages: vec![Vec::new(); PAGES].into_boxed_slice(),
             seen: (!config.eager).then(Seen::default),
@@ -315,6 +344,8 @@ impl X64Jit {
             seen.clear();
         }
         self.targets.0.fill(EMPTY);
+        self.parts = Default::default();
+        self.part = 0;
         self.code.truncate(self.globals_end);
         self.faults.truncate(self.globals_end as u32);
         self.stats.flushes += 1;
@@ -329,7 +360,7 @@ impl X64Jit {
             Dispatch::Interpret => self.env.interpret,
             Dispatch::New => return found,
         };
-        if self.linking {
+        if self.linking && !self.is_old(entry) {
             self.targets.put(key, entry);
         }
         found
@@ -338,38 +369,56 @@ impl X64Jit {
     /// [`X64Jit::find`] without [`Targets`].
     fn block_at(&mut self, console: &mut PlayStation, key: Key) -> Dispatch {
         let known = self.blocks.get(key);
-        match known.map(|e| &e.kind) {
-            Some(Kind::Compiled(b)) => return Dispatch::Run(b.entry),
+        let old = match known.map(|e| &e.kind) {
+            Some(Kind::Compiled(b)) if !self.is_old(b.entry) => return Dispatch::Run(b.entry),
+            Some(Kind::Compiled(b)) => Some(b.entry),
             Some(Kind::Interpret) => return Dispatch::Interpret,
-            _ => {}
-        }
+            None | Some(Kind::Unknown) => None,
+        };
         // Without linking, nothing says which blocks lead to others.
         let led_to = !self.linking || known.is_some_and(|e| !e.exits.is_empty());
         let mut within = false;
         if let Some(seen) = &mut self.seen {
             within = !led_to && seen.is_within(key.pc());
             if seen.is_new(key.pc(), within) {
-                return Dispatch::New;
+                return old.map_or(Dispatch::New, Dispatch::Run);
             }
         }
-        if self.code.remaining() < LARGEST {
-            self.flush();
-        }
+        // Old code of the block may be gone from here on.
+        self.make_room();
         let n = self.blocks.number(key);
         let block = self.decode(&console.bus, key);
-        let kind = if block.insns.is_empty() { None } else { self.compile(console, &block, key, false) };
-        let bytes = (key.pc() & (RAM_SIZE as u32 - 1), 4 * block.insns.len().max(1) as u32);
-        for line in bytes.0 / 16..(bytes.0 + bytes.1).div_ceil(16) {
-            console.bus.mark_compiled(line as usize * 16);
+        let kind = if block.insns.is_empty() { None } else { self.compile(console, &block, n, false) };
+        let stopping = self.blocks.entries[n].compiled().map(|old| (old.stopping, old.waits));
+        if stopping.is_none() {
+            let bytes = (key.pc() & (RAM_SIZE as u32 - 1), 4 * block.insns.len().max(1) as u32);
+            for line in bytes.0 / 16..(bytes.0 + bytes.1).div_ceil(16) {
+                console.bus.mark_compiled(line as usize * 16);
+            }
+            self.blocks.entries[n].bytes = bytes;
+            let (first, last) = (bytes.0 >> PAGE_SHIFT, (bytes.0 + bytes.1 - 1) >> PAGE_SHIFT);
+            for page in &mut self.pages[first as usize..=last as usize] {
+                // A block that was dropped may still be there.
+                if !page.contains(&(n as u32)) {
+                    page.push(n as u32);
+                }
+            }
         }
-        for page in bytes.0 >> PAGE_SHIFT..=(bytes.0 + bytes.1 - 1) >> PAGE_SHIFT {
-            self.pages[page as usize].push(n as u32);
-        }
-        self.blocks.entries[n].bytes = bytes;
-        let Some(b) = kind else {
+        let Some(mut b) = kind else {
             self.blocks.entries[n].kind = Kind::Interpret;
             return Dispatch::Interpret;
         };
+        if let Some((stopping, waits)) = stopping {
+            // The code of the block that stops for events is a piece of its own, which stays where it is.
+            (b.stopping, b.waits) = (stopping, waits);
+            if let Some(entry) = stopping
+                && self.linking
+                && !self.is_old(entry)
+            {
+                self.jump(b.near, entry);
+            }
+            self.stats.moved += 1;
+        }
         self.stats.blocks_compiled += 1;
         if let Some(seen) = &mut self.seen {
             seen.compiled(key.pc(), block.insns.len(), within);
@@ -396,10 +445,133 @@ impl X64Jit {
         })
     }
 
-    /// Compiles a block and puts it into the code cache.
-    fn compile(&mut self, console: &PlayStation, block: &Block, key: Key, stops: bool) -> Option<Compiled> {
-        emit_block(&mut self.emitted, block, key.load(), stops, self.code.next_rx(), &self.env, console);
+    /// The part of the cache that has the code at the host address `entry`.
+    fn part_of(&self, entry: usize) -> usize {
+        (entry - self.code.rx_base()) >> self.part_shift
+    }
+
+    /// Whether the code there is about to go, as its part is one of those to be filled next.
+    fn is_old(&self, entry: usize) -> bool {
+        let ahead = (self.part_of(entry) + PARTS - self.part) % PARTS;
+        (1..=AHEAD).contains(&ahead)
+    }
+
+    /// Sees that a block fits into the part being filled, or else empties the next one for it.
+    fn make_room(&mut self) {
+        if ((self.part + 1) << self.part_shift) - self.code.cursor() < LARGEST {
+            self.next_part();
+        }
+    }
+
+    /// Empties the next part of the cache, which is filled from now on, and makes old what the last of the
+    /// [`AHEAD`] after it has.
+    #[cold]
+    fn next_part(&mut self) {
+        let part = (self.part + 1) % PARTS;
+        let Part { blocks, mut targets } = std::mem::take(&mut self.parts[part]);
+        for n in blocks {
+            self.evict(n as usize, part);
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for n in targets {
+            let shift = self.part_shift;
+            self.blocks.entries[n as usize].exits.retain(|rel32| rel32 >> shift != part);
+        }
+        self.faults.clear(part);
+        self.part = part;
+        self.code.truncate(if part == 0 { self.globals_end } else { part << self.part_shift });
+        let old = (part + AHEAD) % PARTS;
+        let blocks = std::mem::take(&mut self.parts[old].blocks);
+        for &n in &blocks {
+            self.retire(n as usize, old);
+        }
+        self.parts[old].blocks = blocks;
+        #[cfg(debug_assertions)]
+        self.check();
+    }
+
+    /// Panics if anything leads to code that is gone, or directly to old code. The part being filled is empty.
+    #[cfg(debug_assertions)]
+    fn check(&self) {
+        let fresh = |entry: usize| self.part_of(entry) != self.part && !self.is_old(entry);
+        let jump = |rel32: usize| {
+            assert_ne!(rel32 >> self.part_shift, self.part, "a jump at {rel32:X} that is gone");
+            let at = self.code.rx_base() + rel32;
+            // SAFETY: `at` is in the code cache's readable view, 4 bytes before the end of a jump there.
+            let to = unsafe { (at as *const i32).read_unaligned() };
+            (to != 0).then(|| (at + 4).wrapping_add_signed(to as isize))
+        };
+        for e in &self.blocks.entries {
+            let entry = e.compiled().map(|b| b.entry);
+            for to in e.exits.iter().filter_map(|&rel32| jump(rel32)) {
+                assert!(Some(to) == entry && fresh(to), "{:X?} is led to at {to:X}", e.key);
+            }
+            let Some(b) = e.compiled() else { continue };
+            assert!(std::iter::once(b.entry).chain(b.stopping).all(|entry| self.part_of(entry) != self.part), "{e:X?}");
+            let near = jump(b.near);
+            assert!(near.is_none_or(|to| b.stopping == Some(to) && fresh(to)), "{e:X?} leads to {near:X?}");
+        }
+        for t in self.targets.0.iter().filter(|t| t.key != EMPTY.key && t.entry as usize != self.env.interpret) {
+            assert!(fresh(t.entry as usize), "a jump to {:X} finds {:X}", t.key, t.entry);
+        }
+        for page in &self.pages {
+            let once: std::collections::HashSet<_> = page.iter().collect();
+            assert_eq!(once.len(), page.len(), "blocks that a page has more than once");
+        }
+    }
+
+    /// The code that block `n` has in `part`, if any, is old from now on.
+    fn retire(&mut self, n: usize, part: usize) {
+        let Some(b) = self.blocks.entries[n].compiled() else { return };
+        let (entry, near, stopping) = (b.entry, b.near, b.stopping);
+        if self.part_of(entry) == part {
+            self.unlink(n);
+            if let Some(seen) = &mut self.seen {
+                seen.recount(self.blocks.entries[n].key.pc());
+            }
+        }
+        if stopping.is_some_and(|entry| self.part_of(entry) == part) {
+            self.stop_going(n, near);
+        }
+    }
+
+    /// The part is emptied: what block `n` still has there is gone.
+    fn evict(&mut self, n: usize, part: usize) {
+        let Some(b) = self.blocks.entries[n].compiled() else { return };
+        let (entry, near, stopping) = (b.entry, b.near, b.stopping);
+        if self.part_of(entry) == part {
+            self.forget(n);
+            let entry = &self.blocks.entries[n];
+            if let Some(seen) = &mut self.seen {
+                seen.evicted(entry.key.pc(), entry.bytes.1 as usize / 4);
+            }
+            self.stats.evicted += 1;
+        } else if stopping.is_some_and(|entry| self.part_of(entry) == part) {
+            self.stop_going(n, near);
+            if let Kind::Compiled(b) = &mut self.blocks.entries[n].kind {
+                b.stopping = None;
+            }
+        }
+    }
+
+    /// Where an event is too near for block `n`, it goes to the dispatcher again, which counts anew how often.
+    fn stop_going(&mut self, n: usize, near: usize) {
+        self.code.patch(near, &0i32.to_le_bytes());
+        if let Kind::Compiled(b) = &mut self.blocks.entries[n].kind {
+            b.waits = 0;
+        }
+    }
+
+    /// Compiles block number `n` and puts it into the code cache, which has room for it ([`X64Jit::make_room`]).
+    fn compile(&mut self, console: &PlayStation, block: &Block, n: usize, stops: bool) -> Option<Compiled> {
+        let load = self.blocks.entries[n].key.load();
+        emit_block(&mut self.emitted, block, load, stops, self.code.next_rx(), &self.env, console);
+        if self.emitted.code.len() > LARGEST {
+            return None;
+        }
         let offset = self.code.append(&self.emitted.code)?;
+        self.parts[self.part].blocks.push(n as u32);
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
         }
@@ -408,9 +580,12 @@ impl X64Jit {
                 let link = self.emitted.links[i];
                 let rel32 = offset + link.rel32;
                 let n = self.blocks.number(link.target);
+                self.parts[self.part].targets.push(n as u32);
                 let target = &mut self.blocks.entries[n];
                 target.exits.push(rel32);
-                if let Some(entry) = target.compiled().map(|b| b.entry) {
+                if let Some(entry) = target.compiled().map(|b| b.entry)
+                    && !self.is_old(entry)
+                {
                     self.link(rel32, entry);
                 }
             }
@@ -439,22 +614,25 @@ impl X64Jit {
     }
 
     /// An event came too near for the block at `key`: code of it that stops for the event, compiled now
-    /// if that was so often. The block goes there itself from then on.
+    /// if that was so often. The block goes there itself from then on. Until then, there may be old code
+    /// of that kind.
     fn stopping(&mut self, console: &PlayStation, key: Key) -> Option<usize> {
         let eager = self.seen.is_none();
-        let full = self.code.remaining() < LARGEST;
         let n = *self.blocks.numbers.get(&key)? as usize;
+        let there = self.blocks.entries[n].compiled()?.stopping;
+        if there.is_some_and(|entry| !self.is_old(entry)) {
+            return there;
+        }
         let Kind::Compiled(b) = &mut self.blocks.entries[n].kind else { return None };
-        if b.stopping.is_some() {
-            return b.stopping;
-        }
         b.waits += 1;
-        if b.waits < WAITS && !eager || full {
-            return None;
+        if b.waits < WAITS && !eager {
+            return there;
         }
-        let near = b.near;
+        self.make_room();
+        // The block itself may be gone now.
+        let near = self.blocks.entries[n].compiled()?.near;
         let block = self.decode(&console.bus, key);
-        let entry = self.compile(console, &block, key, true)?.entry;
+        let entry = self.compile(console, &block, n, true)?.entry;
         self.stats.stopping_blocks += 1;
         if self.linking {
             self.jump(near, entry);
@@ -465,25 +643,31 @@ impl X64Jit {
         Some(entry)
     }
 
-    /// Drops block `n`: the exits linked to it go to the dispatcher again, and wait for the block
-    /// compiled next there.
-    fn invalidate(&mut self, n: u32) {
-        let entry = &mut self.blocks.entries[n as usize];
+    /// Nothing leads to the code of block `n` any more: the exits linked to it go to the dispatcher again, and
+    /// wait for the block compiled next there.
+    fn unlink(&mut self, n: usize) {
+        let entry = &self.blocks.entries[n];
         self.targets.take(entry.key);
-        match std::mem::replace(&mut entry.kind, Kind::Unknown) {
-            Kind::Unknown => return,
-            Kind::Interpret => {}
-            Kind::Compiled(_) => {
-                if let Some(seen) = &mut self.seen {
-                    seen.dropped(entry.key.pc(), entry.bytes.1 as usize / 4);
-                }
-                for &rel32 in &entry.exits {
-                    // The jump's own next instruction: the exit to the dispatcher.
-                    self.code.patch(rel32, &0i32.to_le_bytes());
-                }
-            }
+        for &rel32 in &entry.exits {
+            // The jump's own next instruction: the exit to the dispatcher.
+            self.code.patch(rel32, &0i32.to_le_bytes());
         }
-        self.stats.self_modified += 1;
+    }
+
+    /// Drops block `n`, and gives what there was.
+    fn forget(&mut self, n: usize) -> Kind {
+        self.unlink(n);
+        std::mem::replace(&mut self.blocks.entries[n].kind, Kind::Unknown)
+    }
+
+    /// Drops block `n`, whose code changed.
+    fn invalidate(&mut self, n: usize) {
+        let kind = self.forget(n);
+        let entry = &self.blocks.entries[n];
+        if let (Kind::Compiled(_), Some(seen)) = (&kind, &mut self.seen) {
+            seen.dropped(entry.key.pc(), entry.bytes.1 as usize / 4);
+        }
+        self.stats.self_modified += u64::from(!matches!(kind, Kind::Unknown));
     }
 
     /// Drops the blocks whose code was written to.
@@ -500,7 +684,7 @@ impl X64Jit {
             let (gone, kept): (Vec<u32>, Vec<u32>) = page.iter().partition(|n| gone(**n));
             self.pages[(offset >> PAGE_SHIFT) as usize] = kept;
             for n in gone {
-                self.invalidate(n);
+                self.invalidate(n as usize);
             }
         }
     }
@@ -909,5 +1093,54 @@ mod tests {
         assert_eq!(block(&jit, &console, first), (Dispatched::Compiled, 20, End::Next(head)));
         // One compiled now would go on.
         assert_eq!(block(&jit, &console, first + 4), (Dispatched::Nothing, 30, End::Jump));
+    }
+
+    #[test]
+    fn code_that_still_runs_stays_compiled_as_the_cache_goes_round() {
+        let mut a = Asm::new(0x8001_0000);
+        // One function runs ten times and never again, another for ever, and an event comes in each of its
+        // instructions at times.
+        a.li(S0, 10).la(S1, "function").label("first").jal("once").addiu(S0, S0, -1).bgtz(S0, "first").nop();
+        a.label("round").jalr(RA, S1).nop().jal("function").nop().b("round").nop();
+        a.pad_to(0x8001_0100).label("once").addiu(T0, T0, 1).jr(RA).nop();
+        a.pad_to(0x8001_0200).label("function");
+        (0..30).for_each(|n| _ = a.lw(T1, 4 * n, S1).sw(T1, 0x1000, S1));
+        a.jr(RA).nop();
+        let mut console = console(&a.finish().0);
+        // Timer 2 comes to its target, which brings an event but no interrupt.
+        for (at, v) in [(0x1F80_1128, 0x1234), (0x1F80_1124, 0x58)] {
+            console.bus.write(at, Size::Word, v).unwrap();
+        }
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        (0..8).for_each(|_| jit.run_frame(&mut console));
+        let entry = |jit: &X64Jit, pc| jit.blocks.get(Key::new(pc, 0)).and_then(|e| e.compiled()).map(|b| b.entry);
+        let [once, function] = [0x8001_0100, 0x8001_0200];
+        assert!(entry(&jit, once).is_some());
+        let before = jit.stats();
+        for _ in 0..2 * PARTS {
+            jit.next_part();
+            // Code that is old runs until there is other.
+            assert!(entry(&jit, function).is_some());
+            jit.run_frame(&mut console);
+            assert!(entry(&jit, function).is_some_and(|entry| !jit.is_old(entry)));
+        }
+        let ran = jit.stats() - before;
+        // The function and the two blocks of the loop that calls it, twice.
+        assert!(ran.moved >= 2 * 3 && ran.evicted > 0 && ran.flushes == 0, "{ran:?}");
+        assert_eq!(entry(&jit, once), None);
+        // Old code is what runs the next times, and not at once compiled once more.
+        while !entry(&jit, function).is_some_and(|entry| jit.is_old(entry)) {
+            jit.next_part();
+        }
+        let old = entry(&jit, function).unwrap();
+        let found = jit.block_at(&mut console, Key::new(function, 0));
+        assert!(matches!(found, Dispatch::Run(entry) if entry == old), "{found:?}, not {old:X}");
+        // After a flush the first part is filled first, and nothing is left of what the others had.
+        assert_ne!(jit.part, 0);
+        jit.flush();
+        jit.run_frame(&mut console);
+        assert_eq!(entry(&jit, function).map(|entry| (jit.part, jit.part_of(entry))), Some((0, 0)));
+        (0..PARTS).for_each(|_| jit.next_part());
+        assert_eq!(entry(&jit, function), None);
     }
 }

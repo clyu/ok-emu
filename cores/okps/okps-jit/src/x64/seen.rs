@@ -130,6 +130,23 @@ impl Seen {
         self.blocks[word(pc)..][..len].fill(0);
     }
 
+    /// The block of `len` instructions from `pc` on was dropped, though its code is as it was: other blocks may
+    /// have that too, one that it lies within or one that starts there.
+    pub fn evicted(&mut self, pc: u32, len: usize) {
+        let n = word(pc);
+        // One within another left no mark.
+        if self.blocks[n] & START != 0 {
+            self.blocks[n] &= !START;
+            self.blocks[n + 1..n + len].iter_mut().for_each(|b| *b &= !WITHIN);
+        }
+    }
+
+    /// The code from `pc` on, which is compiled, is to run anew as often as new code before it is compiled
+    /// once more.
+    pub fn recount(&mut self, pc: u32) {
+        self.counts[word(pc)] = 0;
+    }
+
     /// A frame begins.
     pub fn frame(&mut self) {
         self.compiled = 0;
@@ -231,7 +248,17 @@ mod tests {
         // A block within it is none that others leave code to.
         seen.compiled(0x1010, 8, true);
         assert_eq!([0x1010, 0x1028].map(|pc| flags(&seen, pc)), [(false, true), (false, false)]);
-        // Nothing is left of one that was dropped.
+        // That is dropped to make room without a trace, and the one around it but for what others left there.
+        seen.evicted(0x1010, 8);
+        assert_eq!([0x1000, 0x1010, 0x1024].map(|pc| flags(&seen, pc)), [(true, false), (false, true), (false, true)]);
+        seen.compiled(0x1018, 8, false);
+        seen.evicted(0x1000, 10);
+        assert_eq!(
+            [0x1000, 0x1014, 0x1018, 0x1034].map(|pc| flags(&seen, pc)),
+            [(false, false), (false, false), (true, false), (false, true)]
+        );
+        seen.compiled(0x1000, 10, false);
+        // Nothing is left of one that was dropped as its code changed.
         seen.dropped(0x1000, 10);
         assert_eq!([0x1000, 0x1024].map(|pc| flags(&seen, pc)), [(false, false); 2]);
     }

@@ -12,9 +12,9 @@ use okps_jit::{Jit, JitConfig, lockstep};
 
 /// As games run it; with the most code run compiled; and with blocks that do not jump to each other
 /// either, which comparing the consoles after each needs ([`lockstep`]).
-const LAZY: JitConfig = JitConfig { linking: true, eager: false };
-const LINKED: JitConfig = JitConfig { linking: true, eager: true };
-const UNLINKED: JitConfig = JitConfig { linking: false, eager: true };
+const LAZY: JitConfig = JitConfig { linking: true, eager: false, cache: 32 << 20 };
+const LINKED: JitConfig = JitConfig { linking: true, eager: true, ..LAZY };
+const UNLINKED: JitConfig = JitConfig { linking: false, eager: true, ..LAZY };
 
 /// Where the handler of exceptions has its variables: how far it is in the table of addresses to go on
 /// at after a timer's interrupt, and that table.
@@ -257,9 +257,22 @@ fn console(seed: u64) -> PlayStation {
 
 /// Runs the program of `console` for `frames` frames on both engines.
 fn compare(console: impl Fn() -> PlayStation, config: JitConfig, frames: u32) -> Result<okps_jit::JitStats, String> {
+    compare_changing(console, config, frames, |_, _| ())
+}
+
+/// [`compare`], with `change` made to the consoles before each frame.
+fn compare_changing(
+    console: impl Fn() -> PlayStation,
+    config: JitConfig,
+    frames: u32,
+    change: impl Fn(u32, &mut PlayStation),
+) -> Result<okps_jit::JitStats, String> {
     let (mut interpreted, mut compiled) = (console(), console());
     let mut jit = Jit::new(config).unwrap();
     for frame in 0..frames {
+        for console in [&mut interpreted, &mut compiled] {
+            change(frame, console);
+        }
         interpreted.run_frame();
         jit.run_frame(&mut compiled);
         if interpreted.save_state() != compiled.save_state() || interpreted.bus.tty != compiled.bus.tty {
@@ -386,6 +399,93 @@ fn random_programs_run_alike() {
         dispatches > 1000 * seeds.len() as u64,
         "{dispatches} runs of compiled code, {interpreted} instructions interpreted"
     );
+}
+
+/// How many routines [`calling`] has, of so many instructions each, how many of them it calls, and for how many
+/// frames these stay the same.
+const ROUTINES: u32 = 900;
+const LENGTH: u32 = 48;
+const CALLED: u32 = 64;
+const STAY: u32 = 6;
+
+/// A program that calls the routines whose addresses are in a table over and over, between a timer's interrupts:
+/// more code than a small cache has room for.
+fn calling(seed: u64) -> PlayStation {
+    let mut rng = Rng(seed + 1);
+    let mut console = PlayStation::new(Setup::default()).unwrap();
+    let mut a = Asm::new(0x8000_0080);
+    a.lui(K0, 0x1F80).sw(ZERO, 0x1070, K0).lw(K0, COUNTER as i32, ZERO).nop().addiu(K0, K0, 1);
+    a.sw(K0, COUNTER as i32, ZERO).mfc0(K0, 14).nop().jr(K0).rfe().pad_to(0x8000_0100);
+    a.label("round").lw(T9, TABLE as i32, S0).addiu(S0, S0, 4).jalr(RA, T9).andi(S0, S0, 4 * CALLED as i32 - 4);
+    a.b("round").nop();
+    let mut put = |at: u32, code: Vec<u32>| {
+        code.iter().enumerate().for_each(|(i, &w)| console.bus.set_ram_word(at + 4 * i as u32, w));
+    };
+    put(0x80, a.finish().0);
+    let mut a = Asm::new(0x8000_0000 + CODE);
+    for n in 0..ROUTINES {
+        let end = 0x8000_0000 + CODE + 4 * LENGTH * (n + 1) - 8;
+        a.addiu(V0, V0, n as i32);
+        while a.here() < end {
+            let [x, y, z] = [(); 3].map(|()| rng.pick(&[T0, T1, T2, T3, T4, T5, T6, T7, V0, V1]));
+            let (base, at) = (rng.pick(&[S1, S1, S2, S3]), 4 * rng.below(64) as i32);
+            match rng.below(12) {
+                0..3 => _ = a.addu(x, y, z),
+                3 => _ = a.sll(x, y, rng.below(32)),
+                4..8 => _ = a.lw(x, at, base),
+                8..11 => _ = a.sw(x, at, base),
+                // Over the next instruction.
+                _ if a.here() + 12 < end => {
+                    let over = format!("{:X}", a.here());
+                    a.bne(x, ZERO, &over).nop().addiu(y, y, 1).label(&over);
+                }
+                _ => _ = a.nop(),
+            }
+        }
+        a.jr(RA).nop();
+    }
+    put(CODE, a.finish().0);
+    use okps_core::cpu::exec::{Bus, Size};
+    for (at, v) in [(0x1F80_1128, 0x1000 + rng.below(0x1000)), (0x1F80_1124, 0x58), (0x1F80_1074, 0x40)] {
+        console.bus.write(at, Size::Word, v).unwrap();
+    }
+    let cpu = &mut console.cpu;
+    for (r, v) in [(S1, 0x8000_0000 + DATA), (S2, 0x1F80_0000), (S3, 0xA000_0000 + DATA)] {
+        cpu.r[r as usize] = v;
+    }
+    cpu.cop0.sr = 1 << 10 | sr::IEC;
+    cpu.jump(0x8000_0100);
+    console
+}
+
+/// Has [`calling`] call other routines than before every [`STAY`] frames, but for a quarter of them, and
+/// changes an instruction of one.
+fn call_others(frame: u32, console: &mut PlayStation) {
+    use okps_core::cpu::exec::{Bus, Size};
+    let mut rng = Rng(u64::from(frame / STAY + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    for i in 0..CALLED {
+        let n = if i % 4 == 0 { i } else { rng.below(ROUTINES) };
+        console.bus.set_ram_word(TABLE + 4 * i, 0x8000_0000 + CODE + 4 * LENGTH * n);
+    }
+    if frame != 0 {
+        let add = 9 << 26 | V0 << 21 | V0 << 16 | frame;
+        console.bus.write(CODE + 4 * LENGTH * rng.below(ROUTINES), Size::Word, add).unwrap();
+    }
+}
+
+#[test]
+fn code_that_makes_room_for_other_code_runs_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let runs = [(LAZY, 0, 100), (LAZY, 1, 100), (LINKED, 2, 20), (UNLINKED, 3, 20)];
+    ok_test::each(&runs, |&(config, seed, frames)| {
+        let config = JitConfig { cache: 4 << 20, ..config };
+        let ran = compare_changing(|| calling(seed), config, frames, call_others)
+            .unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
+        assert!(ran.code_bytes > 5 * config.cache as u64 && ran.flushes == 0, "{config:?}: {ran:?}");
+        assert!(ran.moved > 100 && ran.evicted > 1000, "{config:?}: {ran:?}");
+    });
 }
 
 /// A program without loops, whose code runs once, between a timer's interrupts: it writes the status
