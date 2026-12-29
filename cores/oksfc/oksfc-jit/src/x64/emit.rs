@@ -1559,10 +1559,7 @@ impl Em<'_> {
         let jz = |ops: &mut Asm| asm!(ops ; jz =>taken);
         let jnz = |ops: &mut Asm| asm!(ops ; jnz =>taken);
         match cond {
-            Cond::Always => {
-                self.align_jump(5);
-                asm!(self.ops ; jmp =>taken);
-            }
+            Cond::Always => {}
             Cond::Eq => self.fused(|ops| asm!(ops ; test di, di), jz),
             Cond::Ne => self.fused(|ops| asm!(ops ; test di, di), jnz),
             Cond::Mi => self.fused(|ops| asm!(ops ; test edi, 0x18000), jnz),

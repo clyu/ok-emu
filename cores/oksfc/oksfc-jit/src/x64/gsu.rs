@@ -1080,7 +1080,6 @@ fn emit_block(
                 break;
             }
             Flow::Branch { target, always } => {
-                let taken = em.ops.new_dynamic_label();
                 let t = Taken {
                     jump: *insn,
                     target: Val::Imm(target),
@@ -1089,11 +1088,12 @@ fn emit_block(
                     due: em.due,
                     chained: em.chained,
                 };
-                em.later.taken.push((taken, t));
                 if always {
-                    em.jmp(taken);
+                    em.taken_path(t);
                     break;
                 }
+                let taken = em.ops.new_dynamic_label();
+                em.later.taken.push((taken, t));
                 em.branch_if(insn.op, taken);
             }
             Flow::Loop => {
@@ -1126,11 +1126,9 @@ fn emit_block(
                         (Val::R15(0), g)
                     }
                 };
-                let label = em.ops.new_dynamic_label();
                 let t =
                     Taken { jump: *insn, target, guess: g, delay: block.delay[i], due: em.due, chained: em.chained };
-                em.later.taken.push((label, t));
-                em.jmp(label);
+                em.taken_path(t);
                 break;
             }
         }
