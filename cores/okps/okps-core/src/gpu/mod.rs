@@ -170,6 +170,9 @@ pub struct Gpu {
     front: Box<[u16]>,
     #[serde(skip, default = "blank_picture")]
     back: Box<[u16]>,
+    /// Whether both have the same even lines, and the same odd ones, if the picture is interlaced.
+    #[serde(skip)]
+    alike: [bool; 2],
     size: Size,
     drawing: Size,
     /// Pictures finished.
@@ -267,6 +270,7 @@ impl Gpu {
             shows_odd_lines: false,
             front: blank_picture(),
             back: blank_picture(),
+            alike: [false; 2],
             size: SIZE,
             drawing: SIZE,
             frames: 0,
@@ -823,6 +827,7 @@ impl Gpu {
             let size = Size { width, height, deep: self.mode & 0x10 != 0 };
             if size != self.drawing {
                 self.drawing = size;
+                self.alike = [false; 2];
                 let lines = self.back.chunks_exact_mut(STRIDE).take(height as usize);
                 lines.for_each(|line| line[..size.halfwords()].fill(0));
             }
@@ -834,6 +839,7 @@ impl Gpu {
         // In an interlaced picture, a field has every second line, and the others stay.
         let (row, step) =
             if self.drawing.height > ROWS[1] { (2 * row + u32::from(self.shows_odd_lines), 2) } else { (row, 1) };
+        self.alike[usize::from(self.shows_odd_lines)] = false;
         let Size { width, deep, .. } = self.drawing;
         let halfwords = if deep { 2 } else { 1 };
         let out = &mut self.back[row as usize * STRIDE..][..self.drawing.halfwords()];
@@ -868,16 +874,19 @@ impl Gpu {
     pub fn end_picture(&mut self) {
         self.frames += 1;
         self.size = self.drawing;
+        std::mem::swap(&mut self.front, &mut self.back);
         if self.size.height > ROWS[1] {
-            // The next field goes over the lines of this one. The room for the largest picture is four times
-            // what most programs show, and more than the host's caches near the processor hold.
+            // The next field goes between the lines of this one, which the other picture has not yet. The room for
+            // the largest picture is four times what most programs show, and more than the host's caches near the
+            // processor hold.
             let length = self.size.halfwords();
-            let lines = self.front.chunks_exact_mut(STRIDE).zip(self.back.chunks_exact(STRIDE));
-            for (front, back) in lines.take(self.size.height as usize) {
-                front[..length].copy_from_slice(&back[..length]);
+            for odd in [0, 1].into_iter().filter(|&odd| !self.alike[odd]) {
+                let lines = self.back.chunks_exact_mut(STRIDE).zip(self.front.chunks_exact(STRIDE));
+                for (back, front) in lines.take(self.size.height as usize).skip(odd).step_by(2) {
+                    back[..length].copy_from_slice(&front[..length]);
+                }
             }
-        } else {
-            std::mem::swap(&mut self.front, &mut self.back);
+            self.alike = [true; 2];
         }
     }
 
@@ -891,6 +900,7 @@ impl Gpu {
     pub fn keep_pictures(&mut self, other: &mut Self) {
         std::mem::swap(&mut self.front, &mut other.front);
         std::mem::swap(&mut self.back, &mut other.back);
+        self.alike = [false; 2];
         self.counters = other.counters;
     }
 
@@ -1231,13 +1241,27 @@ mod tests {
         // it has its size, are black there.
         let mut lines: Vec<Option<Vec<u16>>> = Vec::new();
         let (mut doubled, mut black) = (0, 0);
-        for _ in 0..200 {
+        let mut state = gpu.clone();
+        for _ in 0..1000 {
+            // A state holds no pictures: the next one goes over those that were shown before it was loaded.
+            match rng.next() % 8 {
+                0 => state = gpu.clone(),
+                1 => {
+                    let shown = std::mem::replace(&mut gpu, state.clone());
+                    gpu.keep_pictures(&mut { shown });
+                    let rows = gpu.back.chunks(STRIDE).take(gpu.drawing.height as usize);
+                    lines = rows.map(|row| Some(row[..gpu.drawing.halfwords()].to_vec())).collect();
+                }
+                _ => {}
+            }
             // Another mode now and then; an interlaced one stays long enough for both fields. Where the mode
             // changes within a picture, lines are left out, or its end is.
             if rng.next().is_multiple_of(4) {
                 gpu.write_gp1(0x0800_0000 | rng.next() & 0x7F);
             }
             let changes = (rng.next().is_multiple_of(8)).then(|| rng.next() % 256);
+            // The same field may come again.
+            gpu.video.odd ^= rng.next().is_multiple_of(4);
             gpu.write_gp1(0x0500_0000 | rng.next() & 0x7_FFFF);
             loop {
                 gpu.video.start_line();
@@ -1279,7 +1303,7 @@ mod tests {
                 lines.fill(None);
             }
         }
-        assert!((20..180).contains(&doubled) && black > 10, "{doubled}, {black}");
+        assert!((100..900).contains(&doubled) && black > 10, "{doubled}, {black}");
     }
 
     #[test]
