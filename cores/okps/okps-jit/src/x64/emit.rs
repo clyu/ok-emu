@@ -1657,10 +1657,8 @@ impl Gen<'_> {
         };
         let info = size | need << INFO_NEED;
         match a.what {
-            What::Load { whole: false, .. } => {
-                align_jump(&mut self.ops, self.base, 5);
-                asm!(self.ops ; jmp =>declined);
-            }
+            // What comes next leaves it to the interpreter.
+            What::Load { whole: false, .. } => {}
             What::Load { to, signed, .. } => {
                 self.address_to_ecx(a.addr);
                 spend(&mut self.ops, at);
