@@ -25,7 +25,7 @@
 //!
 //! | host | role                                                               |
 //! |------|--------------------------------------------------------------------|
-//! | r15  | `&mut Regs`, the chip's state                                      |
+//! | r15  | `&mut Regs`, the chip's state, [`MIDDLE`] bytes into it             |
 //! | r14  | `&mut Cx4Ctx`                                                      |
 //! | r13  | the chip's clock at the start of the stretch that runs             |
 //! | ebx  | A                                                                  |
@@ -75,6 +75,7 @@ const REST: u32 = 1;
 #[derive(Debug, Default)]
 #[repr(C)]
 struct Cx4Ctx {
+    /// The chip's state, [`MIDDLE`] bytes into it.
     regs: u64,
     ram: u64,
     rom: u64,
@@ -92,43 +93,56 @@ struct Cx4Ctx {
     bus_kind: u32,
 }
 
-/// Offsets in the context.
-mod ctx {
-    use super::*;
-    pub const REGS: i32 = offset_of!(Cx4Ctx, regs) as i32;
-    pub const RAM: i32 = offset_of!(Cx4Ctx, ram) as i32;
-    pub const ROM: i32 = offset_of!(Cx4Ctx, rom) as i32;
-    pub const ROM_LEN: i32 = offset_of!(Cx4Ctx, rom_len) as i32;
-    pub const LIMIT: i32 = offset_of!(Cx4Ctx, limit) as i32;
-    pub const PAGE: i32 = offset_of!(Cx4Ctx, page) as i32;
-    pub const PAGE_SHIFTED: i32 = offset_of!(Cx4Ctx, page_shifted) as i32;
-    pub const BUS_AT: i32 = offset_of!(Cx4Ctx, bus_at) as i32;
-    pub const BUS_VALUE: i32 = offset_of!(Cx4Ctx, bus_value) as i32;
-    pub const BUS_KIND: i32 = offset_of!(Cx4Ctx, bus_kind) as i32;
+/// How far into the chip's state r15 points: the fields that generated code uses are then all
+/// within a displacement of a byte, not of four.
+const MIDDLE: usize = size_of::<Regs>() / 2;
+
+/// The displacement of the field at `offset` from a register that points to `from`.
+const fn near(offset: usize, from: usize) -> i8 {
+    let at = offset as isize - from as isize;
+    assert!(at == at as i8 as isize, "a field that generated code uses, out of a byte's reach");
+    at as i8
 }
 
-/// Offsets in the chip's state.
+/// Displacements in the context.
+mod ctx {
+    use super::*;
+    pub const REGS: i8 = near(offset_of!(Cx4Ctx, regs), 0);
+    pub const RAM: i8 = near(offset_of!(Cx4Ctx, ram), 0);
+    pub const ROM: i8 = near(offset_of!(Cx4Ctx, rom), 0);
+    pub const ROM_LEN: i8 = near(offset_of!(Cx4Ctx, rom_len), 0);
+    pub const LIMIT: i8 = near(offset_of!(Cx4Ctx, limit), 0);
+    pub const PAGE: i8 = near(offset_of!(Cx4Ctx, page), 0);
+    pub const PAGE_SHIFTED: i8 = near(offset_of!(Cx4Ctx, page_shifted), 0);
+    pub const BUS_AT: i8 = near(offset_of!(Cx4Ctx, bus_at), 0);
+    pub const BUS_VALUE: i8 = near(offset_of!(Cx4Ctx, bus_value), 0);
+    pub const BUS_KIND: i8 = near(offset_of!(Cx4Ctx, bus_kind), 0);
+}
+
+/// Displacements in the chip's state, from its [`MIDDLE`].
 mod regs {
     use super::*;
-    pub const CYCLES: i32 = offset_of!(Regs, cycles) as i32;
-    pub const PC: i32 = offset_of!(Regs, pc) as i32;
-    pub const A: i32 = offset_of!(Regs, a) as i32;
-    pub const Z: i32 = offset_of!(Regs, flags.z) as i32;
-    pub const C: i32 = offset_of!(Regs, flags.c) as i32;
-    pub const N: i32 = offset_of!(Regs, flags.n) as i32;
-    pub const V: i32 = offset_of!(Regs, flags.v) as i32;
-    pub const MACH: i32 = offset_of!(Regs, mach) as i32;
-    pub const MACL: i32 = offset_of!(Regs, macl) as i32;
-    pub const MBR: i32 = offset_of!(Regs, mbr) as i32;
-    pub const MAR: i32 = offset_of!(Regs, mar) as i32;
-    pub const ROMB: i32 = offset_of!(Regs, romb) as i32;
-    pub const RAMB: i32 = offset_of!(Regs, ramb) as i32;
-    pub const DPR: i32 = offset_of!(Regs, dpr) as i32;
-    pub const P: i32 = offset_of!(Regs, p) as i32;
-    pub const GPR: i32 = offset_of!(Regs, gpr) as i32;
-    pub const STACK: i32 = offset_of!(Regs, stack) as i32;
-    pub const SP: i32 = offset_of!(Regs, sp) as i32;
-    pub const SKIP: i32 = offset_of!(Regs, skip) as i32;
+    pub const CYCLES: i8 = near(offset_of!(Regs, cycles), MIDDLE);
+    pub const PC: i8 = near(offset_of!(Regs, pc), MIDDLE);
+    pub const A: i8 = near(offset_of!(Regs, a), MIDDLE);
+    pub const Z: i8 = near(offset_of!(Regs, flags.z), MIDDLE);
+    pub const C: i8 = near(offset_of!(Regs, flags.c), MIDDLE);
+    pub const N: i8 = near(offset_of!(Regs, flags.n), MIDDLE);
+    pub const V: i8 = near(offset_of!(Regs, flags.v), MIDDLE);
+    pub const MACH: i8 = near(offset_of!(Regs, mach), MIDDLE);
+    pub const MACL: i8 = near(offset_of!(Regs, macl), MIDDLE);
+    pub const MBR: i8 = near(offset_of!(Regs, mbr), MIDDLE);
+    pub const MAR: i8 = near(offset_of!(Regs, mar), MIDDLE);
+    pub const ROMB: i8 = near(offset_of!(Regs, romb), MIDDLE);
+    pub const RAMB: i8 = near(offset_of!(Regs, ramb), MIDDLE);
+    pub const DPR: i8 = near(offset_of!(Regs, dpr), MIDDLE);
+    pub const P: i8 = near(offset_of!(Regs, p), MIDDLE);
+    /// R0, and all up to R15.
+    pub const GPR: i8 = near(offset_of!(Regs, gpr), MIDDLE);
+    const _: i8 = near(offset_of!(Regs, gpr) + 4 * 15, MIDDLE);
+    pub const STACK: i8 = near(offset_of!(Regs, stack), MIDDLE);
+    pub const SP: i8 = near(offset_of!(Regs, sp), MIDDLE);
+    pub const SKIP: i8 = near(offset_of!(Regs, skip), MIDDLE);
 }
 
 /// Bits of r12d: Z is clear if any of the low 24 is set, N if any of these is.
@@ -290,7 +304,7 @@ impl Cx4Engine for X64Cx4Jit {
         let entry = entries + ENTRY * usize::from(r.pc);
         let ctx = &mut *self.ctx;
         ctx.ram = r.ram.as_mut_ptr() as u64;
-        ctx.regs = std::ptr::from_mut(r) as u64;
+        ctx.regs = std::ptr::from_mut(r) as u64 + MIDDLE as u64;
         (ctx.rom, ctx.rom_len) = (rom.as_ptr() as u64, rom.len() as u64);
         ctx.limit = limit;
         (ctx.page, ctx.page_shifted) = (page, page << 8);
@@ -595,7 +609,7 @@ fn emit_page(words: &[u16; PAGE_WORDS], wait: u8, base: usize, env: &Env) -> (Ve
         let rest = em.last[f.stretch] - f.state.at;
         let leave = em.later_exit(i, State::default(), false, REST);
         asm!(em.ops ; lea rax, [r13 + rest as i32]);
-        em.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
+        em.fused(|ops| asm!(ops ; cmp rax, QWORD [BYTE r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
         asm!(em.ops ; sub r13, f.state.at as i32);
         em.jmp(em.body[i]);
     }
@@ -632,10 +646,10 @@ impl Em<'_> {
         let leave = self.later_exit(i, State::default(), false, REST);
         let last = self.last[i] as i32;
         if last == 0 {
-            self.fused(|ops| asm!(ops ; cmp r13, QWORD [r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
+            self.fused(|ops| asm!(ops ; cmp r13, QWORD [BYTE r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
         } else {
             asm!(self.ops ; lea rax, [r13 + last]);
-            self.fused(|ops| asm!(ops ; cmp rax, QWORD [r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
+            self.fused(|ops| asm!(ops ; cmp rax, QWORD [BYTE r14 + ctx::LIMIT]), |ops| asm!(ops ; jae =>leave));
         }
     }
 
@@ -672,12 +686,12 @@ impl Em<'_> {
         if let Some(p) = state.pend {
             asm!(self.ops
                 ; lea rax, [r13 + (i64::from(p.due) - i64::from(state.at)) as i32]
-                ; mov QWORD [r14 + ctx::BUS_AT], rax
-                ; mov DWORD [r14 + ctx::BUS_KIND], if p.read { 1 } else { 2 }
+                ; mov QWORD [BYTE r14 + ctx::BUS_AT], rax
+                ; mov DWORD [BYTE r14 + ctx::BUS_KIND], if p.read { 1 } else { 2 }
             );
         }
         if skip {
-            asm!(self.ops ; mov BYTE [r15 + regs::SKIP], 1);
+            asm!(self.ops ; mov BYTE [BYTE r15 + regs::SKIP], 1);
         }
         asm!(self.ops
             ; mov ecx, pc as i32
@@ -712,8 +726,8 @@ impl Em<'_> {
     /// Bring the byte of the access that has ended to MBR.
     fn deliver(&mut self) {
         asm!(self.ops
-            ; mov eax, DWORD [r14 + ctx::BUS_VALUE]
-            ; mov BYTE [r15 + regs::MBR], al
+            ; mov eax, DWORD [BYTE r14 + ctx::BUS_VALUE]
+            ; mov BYTE [BYTE r15 + regs::MBR], al
         );
     }
 
@@ -738,7 +752,7 @@ impl Em<'_> {
             Flag::Z => asm!(ops ; test r12d, MASK as i32),
             Flag::N => asm!(ops ; test r12d, N_BITS),
             Flag::C => asm!(ops ; test bpl, bpl),
-            Flag::V => asm!(ops ; cmp BYTE [r15 + regs::V], 0),
+            Flag::V => asm!(ops ; cmp BYTE [BYTE r15 + regs::V], 0),
         }
     }
 
@@ -778,9 +792,9 @@ impl Em<'_> {
         debug_assert_eq!(imm, 0, "a register operand ORs nothing");
         let (at, bytes) = field(s);
         match bytes {
-            4 => asm!(self.ops ; mov Rd(r), DWORD [r15 + at]),
-            2 => asm!(self.ops ; movzx Rd(r), WORD [r15 + at]),
-            _ => asm!(self.ops ; movzx Rd(r), BYTE [r15 + at]),
+            4 => asm!(self.ops ; mov Rd(r), DWORD [BYTE r15 + at]),
+            2 => asm!(self.ops ; movzx Rd(r), WORD [BYTE r15 + at]),
+            _ => asm!(self.ops ; movzx Rd(r), BYTE [BYTE r15 + at]),
         }
     }
 
@@ -789,9 +803,9 @@ impl Em<'_> {
     fn store(&mut self, s: u8, r: Rq) {
         let (at, bytes) = field(s);
         match bytes {
-            4 => asm!(self.ops ; mov DWORD [r15 + at], Rd(r)),
-            2 => asm!(self.ops ; mov WORD [r15 + at], Rw(r)),
-            _ => asm!(self.ops ; mov BYTE [r15 + at], Rb(r)),
+            4 => asm!(self.ops ; mov DWORD [BYTE r15 + at], Rd(r)),
+            2 => asm!(self.ops ; mov WORD [BYTE r15 + at], Rw(r)),
+            _ => asm!(self.ops ; mov BYTE [BYTE r15 + at], Rb(r)),
         }
     }
 
@@ -808,7 +822,7 @@ impl Em<'_> {
             asm!(self.ops ; movzx eax, bx);
         } else {
             asm!(self.ops
-                ; movzx eax, WORD [r15 + regs::DPR]
+                ; movzx eax, WORD [BYTE r15 + regs::DPR]
                 ; add eax, imm as i32
             );
         }
@@ -858,14 +872,14 @@ impl Em<'_> {
                 }
                 // The return address: the program page that runs and the next instruction.
                 asm!(self.ops
-                    ; movzx eax, BYTE [r15 + regs::SP]
+                    ; movzx eax, BYTE [BYTE r15 + regs::SP]
                     ; and eax, (STACK - 1) as i32
-                    ; mov ecx, DWORD [r14 + ctx::PAGE_SHIFTED]
+                    ; mov ecx, DWORD [BYTE r14 + ctx::PAGE_SHIFTED]
                     ; or ecx, (i + 1) as i32
-                    ; mov DWORD [r15 + rax * 4 + regs::STACK], ecx
+                    ; mov DWORD [BYTE r15 + rax * 4 + regs::STACK], ecx
                     ; inc eax
                     ; and eax, (STACK - 1) as i32
-                    ; mov BYTE [r15 + regs::SP], al
+                    ; mov BYTE [BYTE r15 + regs::SP], al
                 );
                 self.taken(at, insn.imm);
                 asm!(self.ops ; not_taken:);
@@ -874,18 +888,18 @@ impl Em<'_> {
                 // To another program page, by the interpreter.
                 let away = self.later_exit(i, now, false, NEXT);
                 asm!(self.ops
-                    ; movzx eax, BYTE [r15 + regs::SP]
+                    ; movzx eax, BYTE [BYTE r15 + regs::SP]
                     ; dec eax
                     ; and eax, (STACK - 1) as i32
-                    ; mov ecx, DWORD [r15 + rax * 4 + regs::STACK]
+                    ; mov ecx, DWORD [BYTE r15 + rax * 4 + regs::STACK]
                     ; mov edx, ecx
                     ; shr edx, 8
                     ; and edx, i32::from(P_MASK)
                 );
-                self.fused(|ops| asm!(ops ; cmp edx, DWORD [r14 + ctx::PAGE]), |ops| asm!(ops ; jne =>away));
+                self.fused(|ops| asm!(ops ; cmp edx, DWORD [BYTE r14 + ctx::PAGE]), |ops| asm!(ops ; jne =>away));
                 let entries = self.entries;
                 asm!(self.ops
-                    ; mov BYTE [r15 + regs::SP], al
+                    ; mov BYTE [BYTE r15 + regs::SP], al
                     ; movzx ecx, cl
                     ; add r13, at as i32 + 3
                     ; lea rdx, [=>entries]
@@ -911,10 +925,10 @@ impl Em<'_> {
                 }
             }
             Kind::IncMar => asm!(self.ops
-                ; mov eax, DWORD [r15 + regs::MAR]
+                ; mov eax, DWORD [BYTE r15 + regs::MAR]
                 ; inc eax
                 ; and eax, MASK as i32
-                ; mov DWORD [r15 + regs::MAR], eax
+                ; mov DWORD [BYTE r15 + regs::MAR], eax
             ),
             // A compare whose flags no instruction reads does nothing.
             Kind::Cmp | Kind::CmpFrom if live == 0 => {}
@@ -940,7 +954,7 @@ impl Em<'_> {
                     }
                 }
                 if live & V != 0 {
-                    asm!(self.ops ; seto BYTE [r15 + regs::V]);
+                    asm!(self.ops ; seto BYTE [BYTE r15 + regs::V]);
                 }
                 asm!(self.ops ; shr eax, 8);
                 if !matches!(insn.kind, Kind::Cmp | Kind::CmpFrom) {
@@ -963,17 +977,17 @@ impl Em<'_> {
             Kind::MovA => self.load(Rq::RBX, insn.slot, insn.imm),
             Kind::MovMbr => {
                 self.load(Rq::RAX, insn.slot, insn.imm);
-                asm!(self.ops ; mov BYTE [r15 + regs::MBR], al);
+                asm!(self.ops ; mov BYTE [BYTE r15 + regs::MBR], al);
             }
             Kind::MovMar => {
                 self.load(Rq::RAX, insn.slot, insn.imm);
-                asm!(self.ops ; mov DWORD [r15 + regs::MAR], eax);
+                asm!(self.ops ; mov DWORD [BYTE r15 + regs::MAR], eax);
             }
             Kind::MovP => {
                 self.load(Rq::RAX, insn.slot, insn.imm);
                 asm!(self.ops
                     ; and eax, i32::from(P_MASK)
-                    ; mov WORD [r15 + regs::P], ax
+                    ; mov WORD [BYTE r15 + regs::P], ax
                 );
             }
             Kind::ReadRom => {
@@ -981,27 +995,27 @@ impl Em<'_> {
                 // it mirrors.
                 let rom_byte = self.env.rom_byte as i64;
                 asm!(self.ops
-                    ; mov eax, DWORD [r15 + regs::MAR]
+                    ; mov eax, DWORD [BYTE r15 + regs::MAR]
                     ; mov ecx, eax
                     ; shr ecx, 1
                     ; and ecx, 0x3F_8000
                     ; and eax, 0x7FFF
                     ; or eax, ecx
-                    ; cmp rax, QWORD [r14 + ctx::ROM_LEN]
+                    ; cmp rax, QWORD [BYTE r14 + ctx::ROM_LEN]
                     ; jae BYTE >mirrored
-                    ; mov rcx, QWORD [r14 + ctx::ROM]
+                    ; mov rcx, QWORD [BYTE r14 + ctx::ROM]
                     ; movzx eax, BYTE [rcx + rax]
                     ; jmp BYTE >read
                     ; mirrored:
                     ; mov rdi, r14
-                    ; mov esi, DWORD [r15 + regs::MAR]
+                    ; mov esi, DWORD [BYTE r15 + regs::MAR]
                     ; mov rax, QWORD rom_byte
                     ; call rax
                     ; read:
-                    ; mov DWORD [r14 + ctx::BUS_VALUE], eax
+                    ; mov DWORD [BYTE r14 + ctx::BUS_VALUE], eax
                 );
             }
-            Kind::ReadRam => asm!(self.ops ; mov DWORD [r14 + ctx::BUS_VALUE], 0),
+            Kind::ReadRam => asm!(self.ops ; mov DWORD [BYTE r14 + ctx::BUS_VALUE], 0),
             Kind::WriteRam => {}
             Kind::LdRambA | Kind::LdRambDpr => {
                 self.ram_address(insn.kind == Kind::LdRambA, insn.imm);
@@ -1010,14 +1024,14 @@ impl Em<'_> {
                     ; xor ecx, ecx
                     ; cmp eax, RAM_SIZE as i32
                     ; jae BYTE >out
-                    ; mov rdx, QWORD [r14 + ctx::RAM]
+                    ; mov rdx, QWORD [BYTE r14 + ctx::RAM]
                     ; movzx ecx, BYTE [rdx + rax]
                     ; out:
                     ; shl ecx, shift
-                    ; mov eax, DWORD [r15 + regs::RAMB]
+                    ; mov eax, DWORD [BYTE r15 + regs::RAMB]
                     ; and eax, !(0xFF << insn.shift)
                     ; or eax, ecx
-                    ; mov DWORD [r15 + regs::RAMB], eax
+                    ; mov DWORD [BYTE r15 + regs::RAMB], eax
                 );
             }
             Kind::StRamA | Kind::StRamDpr => {
@@ -1025,9 +1039,9 @@ impl Em<'_> {
                 asm!(self.ops
                     ; cmp eax, RAM_SIZE as i32
                     ; jae BYTE >out
-                    ; mov ecx, DWORD [r15 + regs::RAMB]
+                    ; mov ecx, DWORD [BYTE r15 + regs::RAMB]
                     ; shr ecx, shift
-                    ; mov rdx, QWORD [r14 + ctx::RAM]
+                    ; mov rdx, QWORD [BYTE r14 + ctx::RAM]
                     ; mov BYTE [rdx + rax], cl
                     ; out:
                 );
@@ -1039,24 +1053,24 @@ impl Em<'_> {
                     ; and eax, 0x3FF
                     ; mov rcx, QWORD data_rom
                     ; mov eax, DWORD [rcx + rax * 4]
-                    ; mov DWORD [r15 + regs::ROMB], eax
+                    ; mov DWORD [BYTE r15 + regs::ROMB], eax
                 );
             }
             Kind::LdRom => {
                 let v = DATA_ROM[(insn.imm & 0x3FF) as usize];
-                asm!(self.ops ; mov DWORD [r15 + regs::ROMB], v as i32);
+                asm!(self.ops ; mov DWORD [BYTE r15 + regs::ROMB], v as i32);
             }
             Kind::SetPLo | Kind::SetPHi => {
                 self.load(Rq::RCX, insn.slot, insn.imm);
                 if insn.kind == Kind::SetPLo {
                     asm!(self.ops
-                        ; movzx eax, WORD [r15 + regs::P]
+                        ; movzx eax, WORD [BYTE r15 + regs::P]
                         ; and eax, 0x7F00
                         ; and ecx, 0xFF
                     );
                 } else {
                     asm!(self.ops
-                        ; movzx eax, WORD [r15 + regs::P]
+                        ; movzx eax, WORD [BYTE r15 + regs::P]
                         ; and eax, 0xFF
                         ; and ecx, 0x7F
                         ; shl ecx, 8
@@ -1064,7 +1078,7 @@ impl Em<'_> {
                 }
                 asm!(self.ops
                     ; or eax, ecx
-                    ; mov WORD [r15 + regs::P], ax
+                    ; mov WORD [BYTE r15 + regs::P], ax
                 );
             }
             Kind::Mul => {
@@ -1090,10 +1104,10 @@ impl Em<'_> {
                 asm!(self.ops
                     ; mov ecx, eax
                     ; and ecx, MASK as i32
-                    ; mov DWORD [r15 + regs::MACL], ecx
+                    ; mov DWORD [BYTE r15 + regs::MACL], ecx
                     ; sar rax, 24
                     ; and eax, MASK as i32
-                    ; mov DWORD [r15 + regs::MACH], eax
+                    ; mov DWORD [BYTE r15 + regs::MACH], eax
                 );
             }
             Kind::Xnor | Kind::Xor | Kind::And | Kind::Or => {
@@ -1168,7 +1182,7 @@ impl Em<'_> {
                 if insn.kind == Kind::Store {
                     asm!(self.ops ; mov eax, ebx);
                 } else {
-                    asm!(self.ops ; movzx eax, BYTE [r15 + regs::MBR]);
+                    asm!(self.ops ; movzx eax, BYTE [BYTE r15 + regs::MBR]);
                 }
                 asm!(self.ops ; and eax, insn.imm as i32);
                 self.store(insn.slot, Rq::RAX);
@@ -1176,16 +1190,16 @@ impl Em<'_> {
             Kind::Swap => {
                 let at = field(insn.slot).0;
                 asm!(self.ops
-                    ; mov eax, DWORD [r15 + at]
-                    ; mov DWORD [r15 + at], ebx
+                    ; mov eax, DWORD [BYTE r15 + at]
+                    ; mov DWORD [BYTE r15 + at], ebx
                     ; mov ebx, eax
                 );
             }
             Kind::Clear => asm!(self.ops
                 ; xor ebx, ebx
-                ; mov WORD [r15 + regs::DPR], 0
-                ; mov WORD [r15 + regs::P], 0
-                ; mov DWORD [r15 + regs::RAMB], 0
+                ; mov WORD [BYTE r15 + regs::DPR], 0
+                ; mov WORD [BYTE r15 + regs::P], 0
+                ; mov DWORD [BYTE r15 + regs::RAMB], 0
             ),
         }
         if f.falls {
@@ -1194,10 +1208,10 @@ impl Em<'_> {
     }
 }
 
-/// The offset in [`Regs`] of the register in slot `s` and its bytes.
-fn field(s: u8) -> (i32, u8) {
+/// The displacement from r15 of the register in slot `s` and its bytes.
+fn field(s: u8) -> (i8, u8) {
     match s {
-        0..=15 => (regs::GPR + 4 * i32::from(s), 4),
+        0..=15 => (regs::GPR + 4 * s as i8, 4),
         slot::MACH => (regs::MACH, 4),
         slot::MACL => (regs::MACL, 4),
         slot::MBR => (regs::MBR, 1),
@@ -1224,28 +1238,28 @@ fn emit_globals() -> (Vec<u8>, usize, usize) {
         ; push r15
         ; sub rsp, 8
         ; mov r14, rdi
-        ; mov r15, QWORD [r14 + ctx::REGS]
-        ; mov r13, QWORD [r15 + regs::CYCLES]
-        ; mov ebx, DWORD [r15 + regs::A]
-        ; movzx r12d, BYTE [r15 + regs::Z]
+        ; mov r15, QWORD [BYTE r14 + ctx::REGS]
+        ; mov r13, QWORD [BYTE r15 + regs::CYCLES]
+        ; mov ebx, DWORD [BYTE r15 + regs::A]
+        ; movzx r12d, BYTE [BYTE r15 + regs::Z]
         ; xor r12d, 1
-        ; movzx eax, BYTE [r15 + regs::N]
+        ; movzx eax, BYTE [BYTE r15 + regs::N]
         ; shl eax, 24
         ; or r12d, eax
-        ; movzx ebp, BYTE [r15 + regs::C]
+        ; movzx ebp, BYTE [BYTE r15 + regs::C]
         ; jmp rsi
     );
     ops.align(16, 0xCC);
     let exit = ops.offset().0;
     asm!(ops
-        ; mov QWORD [r15 + regs::CYCLES], r13
-        ; mov BYTE [r15 + regs::PC], cl
-        ; mov DWORD [r15 + regs::A], ebx
+        ; mov QWORD [BYTE r15 + regs::CYCLES], r13
+        ; mov BYTE [BYTE r15 + regs::PC], cl
+        ; mov DWORD [BYTE r15 + regs::A], ebx
         ; test r12d, MASK as i32
-        ; setz BYTE [r15 + regs::Z]
+        ; setz BYTE [BYTE r15 + regs::Z]
         ; test r12d, N_BITS
-        ; setnz BYTE [r15 + regs::N]
-        ; mov BYTE [r15 + regs::C], bpl
+        ; setnz BYTE [BYTE r15 + regs::N]
+        ; mov BYTE [BYTE r15 + regs::C], bpl
         ; add rsp, 8
         ; pop r15
         ; pop r14
