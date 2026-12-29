@@ -101,6 +101,18 @@ impl Memory {
         self.touch(at);
         self.ram[at % RAM_SIZE] = v as u16;
     }
+
+    /// Writes `data` from the halfword `at` on, and from the start of RAM after its end; where the next goes.
+    fn write_all(&mut self, mut at: usize, mut data: &[u16]) -> usize {
+        while !data.is_empty() {
+            let (part, rest) = data.split_at(data.len().min(RAM_SIZE - at));
+            let end = at + part.len();
+            self.ram[at..end].copy_from_slice(part);
+            self.hit |= (at as u32 >> 2..=(end - 1) as u32 >> 2).contains(&self.irq_address);
+            (at, data) = (end % RAM_SIZE, rest);
+        }
+        at
+    }
 }
 
 /// The RAM that the capture buffers and the reverb write while some samples are made. A voice that
@@ -533,10 +545,14 @@ impl Spu {
     /// of 8 halfwords, which one goes to which place.
     fn transfer_in(&mut self, data: &[u16]) {
         let kind = self.regs[reg::TRANSFER_KIND] >> 1 & 7;
+        if kind == 2 {
+            // Each to its own, as nearly all programs have it.
+            self.transfer = self.memory.write_all(self.transfer, data);
+            return;
+        }
         for (i, &v) in data.iter().enumerate() {
             let group = i & !7;
             let v = match kind {
-                2 => v,
                 3 => data[i & !1],
                 4 => data[i & !3],
                 5 => data.get(group + 7).copied().unwrap_or(v),
@@ -783,6 +799,44 @@ mod tests {
             spu.samples.truncate(1);
         }
         assert!(swept > 300 && one_sided > 300, "{swept}, {one_sided}");
+    }
+
+    #[test]
+    fn a_transfer_writes_one_halfword_after_the_other() {
+        let mut rng = Rng(5);
+        let (mut spu, mut wrapped, mut raised) = (Spu::default(), 0, 0);
+        for round in 0..3000 {
+            let kind = [2, 2, 2, rng.next() as usize % 8][rng.next() as usize % 4];
+            // Often from shortly before the end on, and with an interrupt nearby.
+            let start = [0xFFF0 + rng.next() % 0x10, rng.next() % 0x1_0000][rng.next() as usize % 2];
+            let irq = (start + rng.next() % 32).wrapping_sub(8) % 0x1_0000;
+            for (at, v) in [(0x1AA, 0), (0x1AA, 0xC060), (0x1A4, irq), (0x1A6, start), (0x1AC, 2 * kind as u32)] {
+                assert!(!spu.write(at, v as u16, 0));
+            }
+            let words: Vec<u32> = (0..1 + rng.next() % 40).map(|_| rng.next()).collect();
+            let data: Vec<u16> = words.iter().flat_map(|&w| [w as u16, (w >> 16) as u16]).collect();
+            let mut expected = spu.memory.ram.to_vec();
+            let (mut at, mut hit) = (4 * start as usize, false);
+            for (i, &v) in data.iter().enumerate() {
+                expected[at] = match kind {
+                    2 => v,
+                    3 => data[i / 2 * 2],
+                    4 => data[i / 4 * 4],
+                    5 => *data.get(i / 8 * 8 + 7).unwrap_or(&v),
+                    _ => *data.last().unwrap(),
+                };
+                hit |= at / 4 == irq as usize;
+                at += 1;
+                if at == RAM_SIZE {
+                    at = 0;
+                    wrapped += 1;
+                }
+            }
+            assert_eq!((spu.dma_in(&words), spu.transfer), (hit, at), "round {round}, kind {kind}");
+            assert!(spu.memory.ram[..] == expected, "round {round}, kind {kind}");
+            raised += u32::from(hit);
+        }
+        assert!(wrapped > 300 && raised > 300, "{wrapped}, {raised}");
     }
 
     #[test]
