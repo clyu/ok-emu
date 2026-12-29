@@ -60,6 +60,7 @@ macro_rules! asm {
 const EAX: u8 = 0;
 const ECX: u8 = 1;
 const EDX: u8 = 2;
+const LEFT: u8 = 13;
 const CTX: u8 = 14;
 const BASE: u8 = 15;
 
@@ -462,7 +463,7 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
     let mut ops = std::mem::take(&mut out.ops);
     let [budget, leave, again] = [(); 3].map(|()| ops.new_dynamic_label());
     asm!(ops ; =>again);
-    align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13d, at.lead as i32), |ops| asm!(ops ; jle =>budget));
+    align_fused(&mut ops, base, |ops| alu_imm(ops, Alu::Cmp, LEFT, at.lead as i32), |ops| asm!(ops ; jle =>budget));
     if at.even != 0 {
         asm!(ops ; xor eax, eax);
         for r in (0..8).filter(|r| at.even >> r & 1 != 0) {
@@ -474,7 +475,7 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
         align_fused(&mut ops, base, |ops| asm!(ops ; test al, 1), |ops| asm!(ops ; jnz =>leave));
     }
     // The exits take the cycles from the block's entry on.
-    asm!(ops ; add r13d, at.spent as i32);
+    alu_imm(&mut ops, Alu::Add, LEFT, at.spent as i32);
     match at.pending {
         Pending::None => {}
         // The addition overflows if V is 1.
@@ -483,14 +484,31 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
         Pending::NoV => unreachable!("there is no entry where V is taken to be 0"),
     }
     jump_to(&mut ops, base, block + at.start as usize);
-    asm!(ops ; =>budget ; add r13d, at.spent as i32);
+    asm!(ops ; =>budget);
+    alu_imm(&mut ops, Alu::Add, LEFT, at.spent as i32);
     out.near = open_jump(&mut ops, base);
-    asm!(ops ; sub r13d, at.spent as i32 ; mov ecx, at.pc as i32);
+    alu_imm(&mut ops, Alu::Sub, LEFT, at.spent as i32);
+    asm!(ops ; mov ecx, at.pc as i32);
     call_to(&mut ops, base, env.events);
     asm!(ops ; jmp =>again ; =>leave ; mov ecx, at.pc as i32);
     jump_to(&mut ops, base, env.exits[ExitReason::Interpret as usize]);
     ops.finish(&mut out.code);
     out.ops = ops;
+}
+
+/// `reg op= n` (or a comparison) of 32 bits, by an immediate of a byte if that holds it: `asm!` takes
+/// four bytes for any that is not a literal.
+fn alu_imm(ops: &mut Assembler, op: Alu, reg: u8, n: i32) {
+    if reg >= 8 {
+        ops.push(0x41);
+    }
+    let operand = 0xC0 | digit(op) << 3 | reg & 7;
+    if let Ok(n) = i8::try_from(n) {
+        ops.extend([0x83, operand, n as u8]);
+    } else {
+        ops.extend([0x81, operand]);
+        ops.extend(n.to_le_bytes());
+    }
 }
 
 /// A jump that goes on behind it until its rel32 is another, whose offset this gives.
@@ -861,7 +879,7 @@ impl Gen<'_> {
     /// Takes `n` cycles from those left, without a change of the flags.
     fn spend(&mut self, n: u32) {
         if n != 0 {
-            self.lea(13, 13, None, -(n as i32));
+            self.lea(LEFT, LEFT, None, -(n as i32));
         }
     }
 
@@ -882,7 +900,7 @@ impl Gen<'_> {
         }
         self.call_to(self.env.events);
         if spent != 0 {
-            asm!(self.ops ; add r13d, spent as i32);
+            alu_imm(&mut self.ops, Alu::Add, LEFT, spent as i32);
         }
         asm!(self.ops ; jmp =>again);
     }
@@ -1244,7 +1262,12 @@ impl Gen<'_> {
             Some((r, _)) => self.lea(EAX, r, Some((r, 0)), addr.disp.wrapping_sub(first as i32)),
         }
         asm!(self.ops ; movzx eax, ax);
-        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp eax, length as i32), |ops| asm!(ops ; jb =>leave));
+        align_fused(
+            &mut self.ops,
+            self.base,
+            |ops| alu_imm(ops, Alu::Cmp, EAX, length as i32),
+            |ops| asm!(ops ; jb =>leave),
+        );
     }
 
     /// Moves the address registers as the instruction does.
@@ -2312,7 +2335,7 @@ impl Gen<'_> {
         let (label, again, spent) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label(), self.spent);
         let least = (spent + lead) as i32;
         asm!(self.ops ; =>again);
-        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp r13d, least), |ops| asm!(ops ; jle =>label));
+        align_fused(&mut self.ops, self.base, |ops| alu_imm(ops, Alu::Cmp, LEFT, least), |ops| asm!(ops ; jle =>label));
         self.cold.push(Cold::Stop { label, again, pc, spent });
     }
 
@@ -2320,7 +2343,7 @@ impl Gen<'_> {
     /// in RAM is what it was.
     fn enter(&mut self, budget: DynamicLabel, modified: DynamicLabel) {
         let lead = self.block.lead as i32;
-        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp r13d, lead), |ops| asm!(ops ; jle =>budget));
+        align_fused(&mut self.ops, self.base, |ops| alu_imm(ops, Alu::Cmp, LEFT, lead), |ops| asm!(ops ; jle =>budget));
         if !self.block.in_ram {
             return;
         }

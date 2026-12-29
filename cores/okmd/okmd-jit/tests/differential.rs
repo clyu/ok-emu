@@ -1446,6 +1446,28 @@ fn code_in_ram_that_the_z80_changes_runs_as_fetched() {
 }
 
 #[test]
+fn code_in_ram_that_changes_what_comes_after_it_runs_as_fetched() {
+    if !Jit::supported() {
+        return;
+    }
+    // At $FF2000, a loop: move.w d1,(a0); 5 of addq.w #1,d7, one of which that makes addq.w #2,d7 and
+    // back; eor.w d2,d1; bra.s to the start
+    let words = [0x3081, 0x5247, 0x5247, 0x5247, 0x5247, 0x5247, 0xB541, 0x60F0];
+    for changed in 1..=5 {
+        let console = || {
+            // lea to that one,a0; move.w #$5447,d1; move.w #$5247^$5447,d2; jmp to the loop
+            let at = 0x2000 + 2 * changed;
+            let start = [0x41F9, 0x00FF, at, 0x323C, 0x5447, 0x343C, 0x5247 ^ 0x5447, 0x4EF9, 0x00FF, 0x2000];
+            let mut console = program(&start);
+            put(console.bus.arena.region_mut(Memory::Ram), 0x2000, &words);
+            console
+        };
+        let (sum, stats) = runs_alike_unskipped(console, 1);
+        assert!(sum > 1000 && stats.self_modified > 0, "{changed}: {sum}, {stats:?}");
+    }
+}
+
+#[test]
 fn a_watch_on_a_device_sees_each_access_of_compiled_code() {
     if !Jit::supported() {
         return;
