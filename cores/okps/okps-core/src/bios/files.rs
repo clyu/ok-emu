@@ -455,7 +455,7 @@ impl Kernel<'_> {
         Return(position)
     }
 
-    /// Reads or writes a part of a file.
+    /// Reads or writes a part of a file: how much, or 0 if that goes on in the background.
     fn transfer(&mut self, handle: u32, memory: u32, len: u32, write: bool) -> Then {
         let Some(file) = self.file(handle) else { return self.fail(error::HANDLE, NONE) };
         let device = (self.word(file + fcb::DEVICE) - var::DEVICES) / DEVICE_SIZE;
@@ -474,6 +474,7 @@ impl Kernel<'_> {
             return self.fail(error::POSITION, NONE);
         }
         let len = len.min(size - position);
+        let mut done = len;
         if device == 1 {
             if write {
                 return Return(0);
@@ -514,10 +515,11 @@ impl Kernel<'_> {
             if asynchronous {
                 self.post(handle, DONE);
                 self.post(CARD_SOFTWARE, DONE);
+                done = 0;
             }
         }
         self.set_word(file + fcb::POSITION, position + len);
-        Return(len)
+        Return(done)
     }
 
     /// firstfile2(path, entry).
