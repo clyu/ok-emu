@@ -6,8 +6,9 @@
 //!
 //! It shows nothing: it starts the program in the file or on the disc at once. Programs that
 //! draw with the characters of the ROM get those of a [`Font`], or else question marks. Files on discs
-//! come as fast as a drive gives them, without the drive's registers and interrupts being used; memory
-//! cards take the time of a frame.
+//! come as fast as a drive gives them, without the drive's registers and interrupts being used. Memory
+//! cards are read and written at once, but a program learns of it when the original would be done
+//! ([`files`]): some count on what goes on in the background meanwhile.
 
 mod calls;
 mod files;
@@ -63,6 +64,10 @@ mod var {
     pub const TOKEN: u32 = 0x7590;
     pub const CD_SECTOR: u32 = 0x7594;
     pub const FIND_DELETED: u32 = 0x7598;
+    /// What the card of each slot does in the background, four words as in `CardWork`, and the slot that
+    /// had its turn last.
+    pub const CARD_WORK: u32 = 0x75A0;
+    pub const CARD_TURN: u32 = 0x75C0;
     pub const TOKENS: u32 = 0x7600;
     /// The search for files: the device's port, the number of the next file, the pattern.
     pub const SEARCH_PORT: u32 = 0x7700;
@@ -622,8 +627,11 @@ impl Kernel<'_> {
             }
             inner::PADS_CHECK => {
                 let due = self.is_due(1 << Line::VBlank as u32);
-                if due && self.word(var::PADS_ENABLED) != 0 {
-                    self.read_pads();
+                if due {
+                    if self.word(var::PADS_ENABLED) != 0 {
+                        self.read_pads();
+                    }
+                    self.give_card_its_turn();
                 }
                 Return(u32::from(due))
             }

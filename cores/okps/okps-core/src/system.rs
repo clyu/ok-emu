@@ -575,7 +575,8 @@ mod tests {
             string(a, "data", "SC and what follows");
         });
         console.bus.controllers.pads[0].hold(crate::pad::PadInput { buttons: 0x4000, ..Default::default() });
-        output(&mut console, 10);
+        // The kernel waits for the card for 9 of its frames, which take two of the picture each.
+        output(&mut console, 25);
         assert_eq!(console.cpu.r[S0 as usize..][..4], [2, 0x80, 0x8003_0000, 0x80]);
         let ram = console.bus.arena.ram();
         assert_eq!(ram[0x2_0000..][..4], [0, 0x41, 0xFF, 0xBF]);
