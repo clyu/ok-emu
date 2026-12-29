@@ -23,20 +23,22 @@ const RUNS: u32 = 4;
 
 /// The blocks compiled in a frame after which others wait for a later one, unless they run
 /// [`MANY_RUNS`] times. What a new scene of a game runs once a frame has all run [`RUNS`] times in the
-/// same frame, where compiling it, 180 blocks in one game, took half a millisecond.
-const BLOCKS: u32 = 16;
+/// same frame, where compiling it, 180 blocks in one game, took half a millisecond. The first frame of
+/// another has code for 50, which would take it longer to compile than to run decoded.
+const BLOCKS: u32 = 8;
 
-/// Runs in the interpreter that take longer than compiling the code does. What a scene runs a few times a
-/// frame, and has waited since it began, comes to them all in the same frame, 16 frames later in one game,
-/// where compiling these 90 blocks took half a millisecond: so each [`BLOCKS`] compiled in a frame take so
-/// many runs more, up to [`MOST_RUNS`].
-const MANY_RUNS: u32 = 64;
-const MOST_RUNS: u32 = 255;
+/// Runs of decoded code after which it is worth compiling in any frame. Twice as many took 4% off the
+/// first frame of a scene, but 0.7% more instructions of the host over the whole of a recording.
+///
+/// What a scene runs a few times a frame, and has waited since it began, comes to them all in the same
+/// frame, where compiling 90 blocks took half a millisecond in one game: so each [`BLOCKS`] compiled in a
+/// frame take so many runs more, up to as many as are counted.
+const MANY_RUNS: u32 = 128;
 
 /// The runs that one counts for that led back to where it began, once the code has run [`RUNS`] times:
 /// a loop that goes on so long mostly does for long. One program copies each letter that it writes with
-/// a loop of five instructions, of which it has 160: waiting for [`MANY_RUNS`] of each took a quarter
-/// of its first frame.
+/// a loop of five instructions, of which it has 160: waiting for 64 runs of each took a quarter of its
+/// first frame.
 const LOOP_RUNS: u32 = 16;
 
 /// The runs of code within a block, in [`PERIOD`] frames, before it is compiled: some less than one a
@@ -47,7 +49,7 @@ const WITHIN_RUNS: u32 = 48;
 const PERIOD: u32 = 64;
 
 /// What [`Seen::words`] has of a word: how often the interpreter has run code from there on, up to
-/// [`MOST_RUNS`];
+/// this;
 const COUNT: u32 = (1 << 14) - 1;
 /// whether a block starts there,
 const START: u32 = 1 << 14;
@@ -156,7 +158,7 @@ impl Seen {
     pub fn compiled(&mut self, pc: u32, len: usize, within: bool) {
         self.compiled += 1;
         if self.compiled >= BLOCKS {
-            self.runs = (MANY_RUNS * (self.compiled / BLOCKS)).min(MOST_RUNS);
+            self.runs = (MANY_RUNS * (self.compiled / BLOCKS)).min(COUNT);
         }
         self.set_run(pc, 0);
         if !within {
@@ -221,6 +223,9 @@ mod tests {
         seen.frame();
         assert!(!seen.is_new(0x3000, false));
         assert_eq!(runs(&mut seen, 0x4000), RUNS as usize);
+        // However many are compiled, others wait no longer than their runs are counted.
+        (0..BLOCKS * COUNT).for_each(|_| seen.compiled(0, 1, false));
+        assert!((0..COUNT).all(|_| seen.is_new(0x5000, false)) && !seen.is_new(0x5000, false));
     }
 
     /// A scene that began runs 400 blocks, four times a frame each.
@@ -245,7 +250,7 @@ mod tests {
             assert!(frames.len() < 100, "{frames:?}");
         }
         assert!(frames.iter().all(|&n| n <= 3 * BLOCKS as usize), "{frames:?}");
-        assert!(frames.len() <= 25, "nor does it take longer than so many a frame: {frames:?}");
+        assert!(frames.len() <= 400 / BLOCKS as usize + 5, "nor does it take longer than so many a frame: {frames:?}");
     }
 
     #[test]
@@ -263,8 +268,8 @@ mod tests {
             runs
         };
         assert_eq!(runs(0x1000, false), RUNS);
-        // The last of the first four counts for 16, and three more fill up the 64.
-        assert_eq!(runs(0x2000, true), 7);
+        // The last of the first four counts for 16, and seven more fill up the 128.
+        assert_eq!(runs(0x2000, true), 11);
     }
 
     #[test]

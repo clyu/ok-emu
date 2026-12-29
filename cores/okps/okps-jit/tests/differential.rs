@@ -305,12 +305,16 @@ fn explain(console: impl Fn() -> PlayStation) -> String {
     lockstep::NOT_FOUND.to_owned()
 }
 
-/// A program that calls a function 40 times, has it add something else and calls it again, 20 times over.
+/// How often [`changing`] calls its function before that changes: more often than new code runs before it is
+/// compiled, though it is one of many that the frame compiles.
+const CALLS: u32 = 1000;
+
+/// A program that calls a function [`CALLS`] times, has it add something else and calls it again, 20 times over.
 /// `linked`: by JAL, from which compiled code goes on in the function itself; else by JALR, for which it
 /// looks the function up.
 fn changing(linked: bool) -> PlayStation {
     let mut a = Asm::new(0x8001_0000);
-    a.li(S0, 0).li(S1, 20).la(T0, "function").label("round").li(S2, 40).label("call");
+    a.li(S0, 0).li(S1, 20).la(T0, "function").label("round").li(S2, CALLS).label("call");
     if linked { a.jal("function") } else { a.jalr(RA, T0) }.nop();
     a.addiu(S2, S2, -1).bne(S2, ZERO, "call").nop();
     // The function adds the number of the round from now on.
@@ -339,7 +343,7 @@ fn code_that_changed_runs_as_it_is_now() {
             let mut jit = Jit::new(config).unwrap();
             interpreted.run_frame();
             jit.run_frame(&mut compiled);
-            let sum = 40 * (1 + (2..=20).sum::<u32>());
+            let sum = CALLS * (1 + (2..=20).sum::<u32>());
             assert_eq!([&interpreted, &compiled].map(|c| c.cpu.r[S0 as usize]), [sum; 2], "{config:?}, JAL: {linked}");
             assert!(interpreted.save_state() == compiled.save_state(), "{config:?}, JAL: {linked}");
             assert!(jit.stats().self_modified >= 19 || !config.compiles, "{:?}", jit.stats());
@@ -489,7 +493,7 @@ fn code_that_makes_room_for_other_code_runs_alike() {
     if !Jit::supported() {
         return;
     }
-    let runs = [(LAZY, 0, 100), (LAZY, 1, 100), (LINKED, 2, 20), (UNLINKED, 3, 20)];
+    let runs = [(LAZY, 0, 300), (LAZY, 1, 300), (LINKED, 2, 20), (UNLINKED, 3, 20)];
     ok_test::each(&runs, |&(config, seed, frames)| {
         let config = JitConfig { cache: 4 << 20, ..config };
         let ran = compare_changing(|| calling(seed), config, frames, call_others)
@@ -834,12 +838,14 @@ fn code_that_events_stop_anywhere_is_compiled_once() {
     }
     const LONG: u64 = 960;
     let console = || waiting_program(|a| (0..LONG).for_each(|n| _ = a.addiu(T1, T1, n as i32)));
-    let ran = compare(console, LAZY, 80).unwrap_or_else(|e| panic!("{e}"));
+    let [first, ran] = [40, 80].map(|frames| compare(console, LAZY, frames).unwrap_or_else(|e| panic!("{e}")));
     // The program's blocks of 48 instructions, and as many for the rest: its loop and the handler.
     assert!(ran.blocks_compiled <= 2 * LONG / 48, "{ran:?}");
-    // It goes on after the events by itself, some 270 of them a frame: hardly anything is left to the
-    // dispatcher and the interpreter.
-    assert!(ran.dispatches < 80 * 20 && ran.interpreted < 80 * 1000, "{ran:?}");
+    // Once compiled, it goes on after the events by itself, some 270 of them a frame: hardly anything is left
+    // to the dispatcher and the interpreter.
+    let [dispatches, interpreted] = [ran.dispatches - first.dispatches, ran.interpreted - first.interpreted];
+    assert!(dispatches < 40 * 20 && interpreted < 40 * 1000, "{first:?}, {ran:?}");
+    println!("{dispatches} dispatches, {interpreted} interpreted");
 }
 
 /// [`console`] with events that come every few instructions, mostly without an interrupt: a timer comes to its
