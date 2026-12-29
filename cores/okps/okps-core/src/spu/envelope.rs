@@ -42,29 +42,9 @@ impl Level {
         if rate.bits & rate.mask != rate.mask { increment.max(1) } else { increment }
     }
 
-    /// How many of the next `samples`, above 0, come before the level changes, or are the one after
-    /// which it does.
+    /// The level after its next step.
     #[inline]
-    pub fn within(&self, rate: Rate, samples: u32) -> u32 {
-        let increment = self.increment(rate);
-        let unchanged = self.counter + increment * (samples - 1) < 0x8000;
-        if unchanged { samples } else { (0x8000 - self.counter).div_ceil(increment) }
-    }
-
-    /// Goes on by a sample.
-    #[inline]
-    pub fn step(&mut self, rate: Rate) {
-        self.go_on(rate, 1);
-    }
-
-    /// Goes on by `samples`, above 0, before the last of which the level does not change.
-    #[inline]
-    pub fn go_on(&mut self, rate: Rate, samples: u32) {
-        self.counter += self.increment(rate) * samples;
-        if self.counter & 0x8000 == 0 {
-            return;
-        }
-        self.counter = 0;
+    fn next(&self, rate: Rate) -> i32 {
         let (shift, step) = (u32::from(rate.bits >> 2 & 0x1F), i32::from(rate.bits & 3));
         let mut change = 7 - step;
         if rate.down != rate.negative {
@@ -77,11 +57,45 @@ impl Level {
             change = (change * self.level) >> 15;
         }
         let level = self.level + change;
-        self.level = match (rate.down, rate.negative) {
+        match (rate.down, rate.negative) {
             (false, _) => level.clamp(-0x8000, 0x7FFF),
             (_, true) => level.clamp(-0x8000, 0),
             _ => level.max(0),
-        };
+        }
+    }
+
+    /// How many of the next `samples`, above 0, come before the level changes, or are the one after
+    /// which it does.
+    #[inline]
+    pub fn within(&self, rate: Rate, samples: u32) -> u32 {
+        let increment = self.increment(rate);
+        if self.counter + increment * (samples - 1) < 0x8000 || self.next(rate) == self.level {
+            return samples;
+        }
+        (0x8000 - self.counter).div_ceil(increment)
+    }
+
+    /// Goes on by a sample.
+    #[inline]
+    pub fn step(&mut self, rate: Rate) {
+        self.go_on(rate, 1);
+    }
+
+    /// Goes on by `samples`, above 0, that [`Level::within`] gives.
+    #[inline]
+    pub fn go_on(&mut self, rate: Rate, samples: u32) {
+        let increment = self.increment(rate);
+        let counter = self.counter + increment * samples;
+        if counter < 0x8000 {
+            self.counter = counter;
+            return;
+        }
+        // More of them follow a step only if the level is where it stays, such as at the top, and
+        // each step leaves it there. After a step the counter starts from 0, and all increments
+        // divide $8000.
+        let past = samples - (0x8000 - self.counter).div_ceil(increment);
+        self.counter = (past * increment) & 0x7FFF;
+        self.level = self.next(rate);
     }
 }
 
@@ -121,6 +135,7 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Rng;
 
     #[test]
     fn rates_take_their_time() {
@@ -143,6 +158,38 @@ mod tests {
             l.step(down);
         }
         assert_eq!(l.level, 0);
+    }
+
+    #[test]
+    fn samples_gone_on_by_together_are_steps() {
+        let mut rng = Rng(1);
+        let (mut stays, mut changes) = (0, 0);
+        for n in 0..100_000 {
+            let flag = |bit: u32| n >> bit & 1 != 0;
+            let mask = if flag(0) { 0x7F } else { 0x7C };
+            // Every other rate is one of the fast ones, whose steps come with each sample or a few.
+            let bits = (rng.next() & if flag(1) { 0x3F } else { 0x7F }) as u16 & mask;
+            let rate = Rate { bits, mask, exponential: flag(2), down: flag(3), negative: flag(4) };
+            let level = [0x7FFF, 0, -0x8000, i32::from(rng.next() as i16)][rng.next() as usize % 4];
+            let mut together = Level { level, counter: rng.next() % 0x8000 };
+            let mut alone = together.clone();
+            let mut left = 1 + rng.next() % 64;
+            while left > 0 {
+                let samples = together.within(rate, left);
+                assert!((1..=left).contains(&samples), "{samples} of {left}, {rate:?}");
+                together.go_on(rate, samples);
+                for i in 1..=samples {
+                    let before = alone.clone();
+                    alone.step(rate);
+                    assert!(i == samples || alone.level == before.level, "step {i} of {samples}, {rate:?}");
+                    stays += u32::from(i < samples && alone.counter == 0 && before.counter > 0);
+                    changes += u32::from(alone.level != before.level);
+                }
+                assert_eq!(together, alone, "{samples} samples, {rate:?}");
+                left -= samples;
+            }
+        }
+        assert!(stays > 10_000 && changes > 10_000, "{stays}, {changes}");
     }
 
     #[test]
