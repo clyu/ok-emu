@@ -68,7 +68,7 @@ const PLACES: usize = 4096;
 const FAILURES: u8 = 6;
 
 /// An address where an event came, or in a loop that was run here: what is known of the loop there.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Place {
     pc: u32,
     /// The cycles of the host that skipping saved, less those that it took: 0 if they are not more, or if
@@ -87,6 +87,10 @@ pub struct Waits {
     eager: bool,
     /// By the address.
     places: Box<[Place]>,
+    /// The slots of those with something else than 0 in [`Place::saved`] or [`Place::pass`], by their bits. An
+    /// event hardly ever comes where one of them is, and the places are so many that most reads of one would
+    /// have to wait for the host's memory.
+    noted: [u64; PLACES / 64],
     /// The stack pointer and the return address when the last event came.
     last: (u32, u32),
     /// Where compiled code left an event to the dispatcher, for it to run the loop there ([`Waits::stops`]).
@@ -576,6 +580,7 @@ impl Waits {
         Self {
             eager,
             places: vec![Place::default(); PLACES].into_boxed_slice(),
+            noted: [0; PLACES / 64],
             last: (0, 0),
             stopped: None,
             turn: false,
@@ -585,12 +590,32 @@ impl Waits {
         }
     }
 
-    fn place(&mut self, pc: u32) -> &mut Place {
-        let place = &mut self.places[(pc.wrapping_mul(0x9E37_79B9) >> 20) as usize % PLACES];
-        if place.pc != pc {
-            *place = Place { pc, ..Place::default() };
+    fn slot(pc: u32) -> usize {
+        (pc.wrapping_mul(0x9E37_79B9) >> 20) as usize % PLACES
+    }
+
+    /// What is known of the loop at `pc`.
+    fn place(&self, pc: u32) -> Place {
+        let place = self.places[Self::slot(pc)];
+        if place.pc == pc { place } else { Place { pc, ..Place::default() } }
+    }
+
+    /// Whether [`Waits::place`] may have something else than 0 in what [`Waits::noted`] tells of.
+    fn is_noted(&self, pc: u32) -> bool {
+        let slot = Self::slot(pc);
+        self.noted[slot / 64] >> (slot % 64) & 1 != 0
+    }
+
+    /// Keeps what is known of a loop from now on, in the place of another's.
+    fn note(&mut self, place: Place) {
+        let slot = Self::slot(place.pc);
+        self.places[slot] = place;
+        let bit = 1 << (slot % 64);
+        if place.saved > 0 || place.pass > 0 {
+            self.noted[slot / 64] |= bit;
+        } else {
+            self.noted[slot / 64] &= !bit;
         }
-        place
     }
 
     /// An event came before the next instruction, where nothing keeps compiled code from running: whether
@@ -601,15 +626,26 @@ impl Waits {
         let now = (r[29], r[31]);
         let stays = std::mem::replace(&mut self.last, now) == now;
         self.looks = LOOKS.min(self.looks + 1);
-        let looks = self.looks > 0;
-        let eager = self.eager;
-        let place = self.place(console.cpu.pc);
-        if place.saved > 0 || eager {
+        self.may_wait_at(console.cpu.pc, stays && self.looks > 0)
+    }
+
+    /// The same for the place `pc`, with `looks` if one is to be looked at of which nothing is known.
+    fn may_wait_at(&mut self, pc: u32, looks: bool) -> bool {
+        if self.eager {
             return true;
         }
-        let passes = place.pass > 0;
-        place.pass = place.pass.saturating_sub(1);
-        stays && looks && !passes
+        if !self.is_noted(pc) {
+            return looks;
+        }
+        let place = self.place(pc);
+        if place.saved > 0 {
+            return true;
+        }
+        if place.pass > 0 {
+            self.note(Place { pass: place.pass - 1, ..place });
+            return false;
+        }
+        looks
     }
 
     /// [`Waits::may_wait`] for compiled code, before the event: whether that is the dispatcher's, which then
@@ -643,7 +679,7 @@ impl Waits {
         let ran = self.run_on(console, frame, stats, &mut saved, after);
         let interpreted = (stats.interpreted - before) as i64;
         saved -= STEP * interpreted;
-        let mut place = *self.place(pc);
+        let mut place = self.place(pc);
         place.saved = (i64::from(place.saved) + saved).clamp(0, ADVANCE) as i32;
         if saved > 0 {
             (place.failures, place.pass) = (0, 0);
@@ -654,11 +690,11 @@ impl Waits {
             }
             self.looks = (-DEBT).max(self.looks - PRICE * interpreted);
         }
-        *self.place(pc) = place;
+        self.note(place);
         // The next event may come at any other of its instructions.
         for n in 0..self.path.len() {
             let pc = self.path[n];
-            *self.place(pc) = Place { pc, ..place };
+            self.note(Place { pc, ..place });
         }
         ran
     }
@@ -782,6 +818,45 @@ mod tests {
             self.0 ^= self.0 >> 27;
             (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32
         }
+    }
+
+    #[test]
+    fn a_place_is_what_was_noted_of_it_until_another_takes_its_slot() {
+        let mut rng = Rng(1);
+        let mut waits = Waits::new(false);
+        // Some of them share a slot.
+        let pcs: Vec<u32> =
+            std::iter::from_fn(|| Some(rng.next() & !3)).filter(|&pc| Waits::slot(pc) < 80).take(120).collect();
+        let mut known = std::collections::HashMap::new();
+        let (mut waited, mut passed, mut lost) = (0, 0, 0);
+        for _ in 0..200_000 {
+            let pc = pcs[rng.next() as usize % pcs.len()];
+            if rng.next().is_multiple_of(16) {
+                let mut some = |most: u32| if rng.next().is_multiple_of(2) { rng.next() % most } else { 0 };
+                let place = Place { pc, saved: some(3) as i32, failures: some(7) as u8, pass: some(20) as u16 };
+                waits.note(place);
+                let before = known.len();
+                known.retain(|&other, _| Waits::slot(other) != Waits::slot(pc) || other == pc);
+                lost += before - known.len();
+                known.insert(pc, place);
+            }
+            let looks = rng.next().is_multiple_of(2);
+            let expected = match known.get_mut(&pc) {
+                Some(place) if place.saved > 0 => {
+                    waited += 1;
+                    true
+                }
+                Some(place) if place.pass > 0 => {
+                    passed += 1;
+                    place.pass -= 1;
+                    false
+                }
+                _ => looks,
+            };
+            assert_eq!(waits.may_wait_at(pc, looks), expected, "{pc:X}");
+            assert_eq!(waits.place(pc), known.get(&pc).copied().unwrap_or(Place { pc, ..Place::default() }));
+        }
+        assert!(waited > 10_000 && passed > 10_000 && lost > 1000, "{waited}, {passed}, {lost}");
     }
 
     /// For how many steps `is` stays as it is, up to `most`.
