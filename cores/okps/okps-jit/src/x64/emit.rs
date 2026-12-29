@@ -111,6 +111,7 @@ mod off {
     pub const STORED: i32 = board(offset_of!(Board, stored));
     pub const DEADLINE: i32 = board(offset_of!(Board, sched) + Scheduler::DEADLINE_OFFSET);
     pub const TAGS: i32 = board(offset_of!(Board, cache) + offset_of!(InstructionCache, tags));
+    pub const WORDS: i32 = board(offset_of!(Board, cache) + offset_of!(InstructionCache, words));
 }
 
 /// What compiled code has on the stack, by offsets from `rsp`.
@@ -2314,6 +2315,49 @@ pub struct Functions {
     pub gte_write: usize,
 }
 
+/// Emits [`Env::fill`], and gives its address. It has the whole line filled itself, which is what most code
+/// needs, some 10000 times in a frame, and leaves all else to the function that `other` calls. Compiled code
+/// lies in the first of RAM's repetitions, and its lines are marked as code already
+/// ([`Board::mark_compiled`]).
+fn emit_fill(ops: &mut Assembler, base: usize, other: usize) -> usize {
+    ops.align(16, 0xCC);
+    let at = base + ops.offset().0;
+    asm!(ops
+        ; test cl, 0xC
+        ; jnz >other
+        ; lea rdx, [rbx + rax]
+        ; cmp rdx, [r14 + off::DEADLINE]
+        ; jae >other
+        // The offset of the line's tag. Where the cache has the line's first word but not all as RAM does, 1
+        // and the page are what the tag and `ecx` have alike.
+        ; mov edx, ecx
+        ; shr edx, 2
+        ; and edx, 0x3FC
+        ; inc ecx
+        ; xor ecx, [r14 + rdx + off::TAGS]
+        ; test ecx, 0xFFFF_F001_u32 as i32
+        ; jz >there
+        ; xor ecx, [r14 + rdx + off::TAGS]
+        ; movups xmm0, [r15 + rcx - 1]
+        ; movups [r14 + 4 * rdx + off::WORDS], xmm0
+        ; and ecx, 0xFFFF_F000_u32 as i32
+        ; or ecx, 0xF
+        ; mov [r14 + rdx + off::TAGS], ecx
+        // RAM takes all stores first.
+        ; cmp rbx, rbp
+        ; cmovl rbx, rbp
+        ; add rbx, RAM_FILL as i32
+        ; xor eax, eax
+        ; ret
+        ; there:
+        ; xor ecx, [r14 + rdx + off::TAGS]
+        ; dec ecx
+        ; other:
+    );
+    jump_to(ops, base, other);
+    at
+}
+
 /// Emits at host address `base` the entry routine, which jumps to a block, and those of [`Env`].
 pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
     let mut ops = Assembler::new();
@@ -2400,10 +2444,11 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         *at = call(&mut ops, function, false);
         asm!(ops ; mov rdx, rax ; shr rdx, 32 ; ret);
     }
-    for (function, at) in [(functions.fill, &mut env.fill), (functions.event, &mut env.event)] {
-        *at = call(&mut ops, function, false);
-        asm!(ops ; ret);
-    }
+    env.event = call(&mut ops, functions.event, false);
+    asm!(ops ; ret);
+    let fill = call(&mut ops, functions.fill, false);
+    asm!(ops ; ret);
+    env.fill = emit_fill(&mut ops, base, fill);
     for (function, at) in [
         (functions.command, &mut env.command),
         (functions.gte_read, &mut env.gte_read),

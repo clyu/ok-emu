@@ -5,7 +5,9 @@
 
 use std::ops::RangeInclusive;
 
+use okps_core::arena::RAM_SIZE;
 use okps_core::asm::{Asm, reg::*};
+use okps_core::bus::STALE;
 use okps_core::cpu::{dcic, sr};
 use okps_core::system::{PlayStation, Setup};
 use okps_jit::{Jit, JitConfig, lockstep};
@@ -277,6 +279,14 @@ fn compare_changing(
         jit.run_frame(&mut compiled);
         if interpreted.save_state() != compiled.save_state() || interpreted.bus.tty != compiled.bus.tty {
             return Err(format!("the consoles differ by frame {frame}: {}", explain(console)));
+        }
+        // Writes to what the cache has of RAM are noted, also where compiled code had it filled.
+        let bus = &compiled.bus;
+        for (line, tag) in bus.cache.tags.into_iter().enumerate() {
+            let at = (tag & 0xFFFF_F000) as usize + 16 * line;
+            if tag & 0xF != 0 && tag & STALE == 0 && at < RAM_SIZE && !bus.arena.is_code(at) {
+                return Err(format!("a write to {at:X} would not be noted after frame {frame}"));
+            }
         }
     }
     Ok(jit.stats())
