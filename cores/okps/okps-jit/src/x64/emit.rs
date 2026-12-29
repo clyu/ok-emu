@@ -80,12 +80,17 @@ const VOLATILE: [u8; 6] = [6, 7, 8, 9, 10, 11];
 /// How far `r14` is into the console from its registers, so that 8 bits reach all of them.
 const BIAS: i32 = 128;
 
-/// Offsets from `r14`.
+/// Offsets from `r14`: those of 8 bits are for a displacement of a byte, which `asm!` takes only as `BYTE r14 +`.
 mod off {
     use super::*;
 
     const fn cpu(field: usize) -> i32 {
         field as i32 - BIAS
+    }
+    const fn near(field: usize) -> i8 {
+        let offset = cpu(field);
+        assert!(offset == offset as i8 as i32, "a field that compiled code uses, out of a byte's reach");
+        offset as i8
     }
     const fn board(field: usize) -> i32 {
         (offset_of!(PlayStation, bus) + field) as i32 - CONSOLE
@@ -94,16 +99,16 @@ mod off {
     /// Of `r14` in the console.
     pub const CONSOLE: i32 = offset_of!(PlayStation, cpu) as i32 + BIAS;
     pub const R: i32 = cpu(offset_of!(Cpu, r));
-    pub const HI: i32 = cpu(offset_of!(Cpu, hi));
-    pub const LO: i32 = cpu(offset_of!(Cpu, lo));
-    pub const PC: i32 = cpu(offset_of!(Cpu, pc));
-    pub const NEXT_PC: i32 = cpu(offset_of!(Cpu, next_pc));
-    pub const DELAY: i32 = cpu(offset_of!(Cpu, delay));
-    pub const LOAD: i32 = cpu(offset_of!(Cpu, load));
-    pub const LOAD_VALUE: i32 = cpu(offset_of!(Cpu, load_value));
-    pub const SR: i32 = cpu(offset_of!(Cpu, cop0) + offset_of!(Cop0, sr));
-    pub const PRODUCT_READY: i32 = cpu(offset_of!(Cpu, product_ready));
-    pub const GTE_READY: i32 = cpu(offset_of!(Cpu, gte_ready));
+    pub const HI: i8 = near(offset_of!(Cpu, hi));
+    pub const LO: i8 = near(offset_of!(Cpu, lo));
+    pub const PC: i8 = near(offset_of!(Cpu, pc));
+    pub const NEXT_PC: i8 = near(offset_of!(Cpu, next_pc));
+    pub const DELAY: i8 = near(offset_of!(Cpu, delay));
+    pub const LOAD: i8 = near(offset_of!(Cpu, load));
+    pub const LOAD_VALUE: i8 = near(offset_of!(Cpu, load_value));
+    pub const SR: i8 = near(offset_of!(Cpu, cop0) + offset_of!(Cop0, sr));
+    pub const PRODUCT_READY: i8 = near(offset_of!(Cpu, product_ready));
+    pub const GTE_READY: i8 = near(offset_of!(Cpu, gte_ready));
     pub const GTE: i32 = cpu(offset_of!(Cpu, gte));
     pub const GTE_DATA: i32 = GTE + offset_of!(Gte, data) as i32;
     pub const GTE_CONTROL: i32 = GTE + offset_of!(Gte, control) as i32;
@@ -114,23 +119,23 @@ mod off {
     pub const WORDS: i32 = board(offset_of!(Board, cache) + offset_of!(InstructionCache, words));
 }
 
-/// What compiled code has on the stack, by offsets from `rsp`.
+/// What compiled code has on the stack, by offsets from `rsp`, each a displacement of a byte.
 mod frame {
     /// Room for the clock.
-    pub const CLOCK: i32 = 0;
+    pub const CLOCK: i8 = 0;
     /// The home of [`super::DECIDED`].
-    pub const DECIDED: i32 = 8;
+    pub const DECIDED: i8 = 8;
     /// Why the code leaves.
-    pub const REASON: i32 = 16;
+    pub const REASON: i8 = 16;
     /// The pointers of [`super::Pointers`], in their order.
-    pub const POINTERS: i32 = 24;
-    pub const RAM: i32 = POINTERS;
-    pub const SCRATCHPAD: i32 = POINTERS + 8;
-    pub const CODE: i32 = POINTERS + 16;
-    pub const TARGETS: i32 = POINTERS + 24;
-    pub const WAITS: i32 = POINTERS + 32;
+    pub const POINTERS: i8 = 24;
+    pub const RAM: i8 = POINTERS;
+    pub const SCRATCHPAD: i8 = POINTERS + 8;
+    pub const CODE: i8 = POINTERS + 16;
+    pub const TARGETS: i8 = POINTERS + 24;
+    pub const WAITS: i8 = POINTERS + 32;
     /// A multiple of 16, with which the calls of functions find the stack as they need it.
-    pub const SIZE: i32 = POINTERS + 40;
+    pub const SIZE: i8 = POINTERS + 40;
     const _: () = assert!(SIZE % 16 == 0);
 }
 
@@ -262,8 +267,8 @@ impl Regs {
 /// Where a register is in memory.
 fn home(g: u8) -> Rm {
     match g {
-        LOADED => ctx(off::LOAD_VALUE),
-        DECIDED => Rm::Mem { base: 4, index: None, disp: frame::DECIDED },
+        LOADED => ctx(off::LOAD_VALUE.into()),
+        DECIDED => Rm::Mem { base: 4, index: None, disp: frame::DECIDED.into() },
         _ => ctx(off::R + 4 * i32::from(g)),
     }
 }
@@ -876,7 +881,7 @@ impl Gen<'_> {
     fn gte_time(ops: &mut Assembler, gte: u32, pend: i32) {
         if gte != 0 {
             asm!(ops
-                ; mov rcx, [r14 + off::GTE_READY]
+                ; mov rcx, [BYTE r14 + off::GTE_READY]
                 ; sub rcx, pend
                 ; cmp rcx, rbx
                 ; lea rcx, [rcx + 1]
@@ -896,7 +901,7 @@ impl Gen<'_> {
     fn wait_for_product(&mut self) {
         if self.product != 0 {
             let pend = self.pend;
-            asm!(self.ops ; mov rcx, [r14 + off::PRODUCT_READY] ; sub rcx, pend ; cmp rcx, rbx ; cmovg rbx, rcx);
+            asm!(self.ops ; mov rcx, [BYTE r14 + off::PRODUCT_READY] ; sub rcx, pend ; cmp rcx, rbx ; cmovg rbx, rcx);
             self.spent(self.product);
         }
         self.product = 0;
@@ -1014,7 +1019,7 @@ impl Gen<'_> {
         }
         let g = std::mem::take(&mut self.loading);
         if std::mem::take(&mut self.noted) {
-            asm!(self.ops ; mov DWORD [r14 + off::LOAD], 0);
+            asm!(self.ops ; mov DWORD [BYTE r14 + off::LOAD], 0);
         }
         if g == changed {
             self.regs.drop(LOADED);
@@ -1080,7 +1085,7 @@ impl Gen<'_> {
             store(&mut self.ops, 0, Part::Word, home(g), v);
         }
         if p.loading != 0 {
-            asm!(self.ops ; mov DWORD [r14 + off::LOAD], p.loading.into());
+            asm!(self.ops ; mov DWORD [BYTE r14 + off::LOAD], p.loading.into());
         }
     }
 
@@ -1189,18 +1194,18 @@ impl Gen<'_> {
     /// The rest of [`Gen::leave`]: the console and `rbx` have all but the address.
     fn go(&mut self, p: &Point, reason: Option<ExitReason>) {
         match p.place {
-            Place::At(pc) => asm!(self.ops ; mov DWORD [r14 + off::PC], pc as i32),
+            Place::At(pc) => asm!(self.ops ; mov DWORD [BYTE r14 + off::PC], pc as i32),
             Place::Slot(pc, decision) => {
                 self.decide(&p.regs, decision, true);
                 asm!(self.ops
-                    ; mov DWORD [r14 + off::PC], pc as i32
-                    ; mov [r14 + off::NEXT_PC], edx
-                    ; mov [r14 + off::DELAY], eax
+                    ; mov DWORD [BYTE r14 + off::PC], pc as i32
+                    ; mov [BYTE r14 + off::NEXT_PC], edx
+                    ; mov [BYTE r14 + off::DELAY], eax
                 );
             }
             Place::After(decision) => {
                 self.decide(&p.regs, decision, false);
-                asm!(self.ops ; mov [r14 + off::PC], edx);
+                asm!(self.ops ; mov [BYTE r14 + off::PC], edx);
             }
         }
         let to = reason.map_or(self.env.out, |r| self.env.exits[r as usize]);
@@ -1219,7 +1224,7 @@ impl Gen<'_> {
     fn link(&mut self, to: u32, loading: u8) {
         let rel32 = open_jump(&mut self.ops, self.base);
         self.out.links.push(Link { rel32, target: Key::new(to, loading) });
-        asm!(self.ops ; mov DWORD [r14 + off::PC], to as i32);
+        asm!(self.ops ; mov DWORD [BYTE r14 + off::PC], to as i32);
         jump_to(&mut self.ops, self.base, self.env.exits[ExitReason::Next as usize]);
     }
 
@@ -1239,7 +1244,7 @@ impl Gen<'_> {
                     ; shr ecx, 12
                     ; xor ecx, eax
                     ; and ecx, TARGET_MASK as i32
-                    ; mov rdx, [rsp + frame::TARGETS]
+                    ; mov rdx, [BYTE rsp + frame::TARGETS]
                     ; lea rcx, [rdx + 4 * rcx]
                 );
                 if p.loading != 0 {
@@ -1256,7 +1261,7 @@ impl Gen<'_> {
                     |ops| asm!(ops ; jne =>unknown),
                 );
                 align_jump(&mut self.ops, self.base, 3);
-                asm!(self.ops ; jmp QWORD [rcx + 8] ; =>unknown ; mov [r14 + off::PC], eax);
+                asm!(self.ops ; jmp QWORD [rcx + 8] ; =>unknown ; mov [BYTE r14 + off::PC], eax);
                 jump_to(&mut self.ops, self.base, self.env.exits[ExitReason::Jumped as usize]);
             }
             Decision::If { cond, s, t, to, other } => match self.compare(&p.regs, cond, s, t) {
@@ -1312,16 +1317,16 @@ impl Gen<'_> {
                 asm!(self.ops ; =>label);
                 self.write_back(&p);
                 spend(&mut self.ops, p.pend);
-                asm!(self.ops ; mov ecx, pc as i32 ; mov eax, slot ; mov rdx, [rsp + frame::WAITS]);
+                asm!(self.ops ; mov ecx, pc as i32 ; mov eax, slot ; mov rdx, [BYTE rsp + frame::WAITS]);
                 call_to(&mut self.ops, self.base, self.env.event);
                 let leaves = self.ops.new_dynamic_label();
                 align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>leaves));
                 spend(&mut self.ops, -p.pend);
                 if p.loading != 0 {
-                    asm!(self.ops ; mov DWORD [r14 + off::LOAD], 0);
+                    asm!(self.ops ; mov DWORD [BYTE r14 + off::LOAD], 0);
                 }
                 align_jump(&mut self.ops, self.base, 5);
-                asm!(self.ops ; jmp =>back ; =>leaves ; mov [rsp + frame::REASON], eax);
+                asm!(self.ops ; jmp =>back ; =>leaves ; mov [BYTE rsp + frame::REASON], eax);
                 self.go(&p, None);
             }
             &Cold::Fill { label, back, point, n, phys, cycles } => {
@@ -1333,7 +1338,7 @@ impl Gen<'_> {
                 call_to(&mut self.ops, self.base, self.env.fill);
                 spend(&mut self.ops, -pend);
                 align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jz =>back));
-                asm!(self.ops ; mov [rsp + frame::REASON], eax);
+                asm!(self.ops ; mov [BYTE rsp + frame::REASON], eax);
                 self.leave(point, None);
             }
             Cold::Access(a) => self.thunk(a),
@@ -1463,7 +1468,7 @@ impl Gen<'_> {
         }
         if known && let Memory::Scratchpad(at) = guess {
             let at = if side { at & !3 } else { at };
-            asm!(self.ops ; mov rcx, [rsp + frame::SCRATCHPAD]);
+            asm!(self.ops ; mov rcx, [BYTE rsp + frame::SCRATCHPAD]);
             load(&mut self.ops, 0, part, signed, to, Rm::Mem { base: ECX, index: None, disp: at as i32 });
             return None;
         }
@@ -1523,7 +1528,7 @@ impl Gen<'_> {
             if gte {
                 self.wait_for_gte();
             }
-            asm!(self.ops ; mov rcx, [rsp + frame::SCRATCHPAD]);
+            asm!(self.ops ; mov rcx, [BYTE rsp + frame::SCRATCHPAD]);
             store(&mut self.ops, 0, part, Rm::Mem { base: ECX, index: None, disp: at as i32 }, value);
             return;
         }
@@ -1617,7 +1622,7 @@ impl Gen<'_> {
                 |ops| asm!(ops ; cmp eax, 0x1F80_0000),
                 |ops| asm!(ops ; jne >elsewhere),
             );
-            asm!(self.ops ; and ecx, within ; add rcx, [rsp + frame::SCRATCHPAD]);
+            asm!(self.ops ; and ecx, within ; add rcx, [BYTE rsp + frame::SCRATCHPAD]);
             let at_rcx = Rm::Mem { base: ECX, index: None, disp: 0 };
             match a.what {
                 What::Load { to, signed, .. } => load(&mut self.ops, 0, a.part, signed, to, at_rcx),
@@ -1667,7 +1672,7 @@ impl Gen<'_> {
                     asm!(self.ops ; jmp =>a.timed ; elsewhere:);
                 }
                 if gte != 0 {
-                    asm!(self.ops ; mov [rsp + frame::CLOCK], rbx);
+                    asm!(self.ops ; mov [BYTE rsp + frame::CLOCK], rbx);
                     Self::gte_time(&mut self.ops, gte, at);
                 }
                 self.address_to_ecx(a.addr);
@@ -1682,7 +1687,7 @@ impl Gen<'_> {
                 asm!(self.ops ; jz =>a.back);
                 if gte != 0 {
                     asm!(self.ops ; test edx, DECLINED as i32 ; jz >done);
-                    asm!(self.ops ; mov rbx, [rsp + frame::CLOCK]);
+                    asm!(self.ops ; mov rbx, [BYTE rsp + frame::CLOCK]);
                     spend(&mut self.ops, at - end);
                     asm!(self.ops ; jmp =>declined ; done:);
                 } else {
@@ -1733,7 +1738,7 @@ impl Gen<'_> {
             align_fused(
                 &mut self.ops,
                 self.base,
-                |ops| asm!(ops ; test DWORD [r14 + off::SR], bit),
+                |ops| asm!(ops ; test DWORD [BYTE r14 + off::SR], bit),
                 |ops| asm!(ops ; jz =>label),
             );
             self.usable = true;
@@ -1748,13 +1753,13 @@ impl Gen<'_> {
                 self.arrive(d);
                 if d != 0 {
                     let h = self.dest(d);
-                    rm(&mut self.ops, 0, &[0x8B], h, ctx(if hi { off::HI } else { off::LO }));
+                    rm(&mut self.ops, 0, &[0x8B], h, ctx(if hi { off::HI } else { off::LO }.into()));
                     self.define(d, h);
                 }
             }
             Op::ToProduct { hi, s } => {
                 let v = self.operand(s);
-                store(&mut self.ops, 0, Part::Word, ctx(if hi { off::HI } else { off::LO }), v);
+                store(&mut self.ops, 0, Part::Word, ctx(if hi { off::HI } else { off::LO }.into()), v);
                 self.arrive(0);
             }
             Op::Load { part, signed, t, base, disp } => self.load_insn(part, signed, t, base, disp),
@@ -1852,7 +1857,7 @@ impl Gen<'_> {
                 self.gte = cycles as u32;
                 asm!(self.ops
                     ; lea rax, [rbx + ready]
-                    ; mov [r14 + off::GTE_READY], rax
+                    ; mov [BYTE r14 + off::GTE_READY], rax
                     ; mov ecx, command as i32
                 );
                 call_to(&mut self.ops, self.base, self.env.command);
@@ -2087,7 +2092,7 @@ impl Gen<'_> {
         mov(ops, EDX, b);
         mov(ops, EAX, a);
         rm(ops, 0, &[0xF7], if signed { 5 } else { 4 }, Rm::Reg(EDX));
-        asm!(ops ; mov [r14 + off::LO], eax ; mov [r14 + off::HI], edx);
+        asm!(ops ; mov [BYTE r14 + off::LO], eax ; mov [BYTE r14 + off::HI], edx);
         // As `multiply_cycles` has it.
         let ready = self.pend + 1;
         if let Val::Imm(a) = a {
@@ -2112,7 +2117,7 @@ impl Gen<'_> {
                 ; sub rax, rcx
             );
         }
-        asm!(ops ; mov [r14 + off::PRODUCT_READY], rax);
+        asm!(ops ; mov [BYTE r14 + off::PRODUCT_READY], rax);
         self.product = 14;
     }
 
@@ -2135,10 +2140,10 @@ impl Gen<'_> {
         let ready = self.pend + 1 + DIVIDE_CYCLES as i32;
         asm!(ops
             ; done:
-            ; mov [r14 + off::LO], eax
-            ; mov [r14 + off::HI], edx
+            ; mov [BYTE r14 + off::LO], eax
+            ; mov [BYTE r14 + off::HI], edx
             ; lea rax, [rbx + ready]
-            ; mov [r14 + off::PRODUCT_READY], rax
+            ; mov [BYTE r14 + off::PRODUCT_READY], rax
         );
         self.product = PRODUCT_MOST;
     }
@@ -2369,14 +2374,14 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         ; push r13
         ; push r14
         ; push r15
-        ; sub rsp, frame::SIZE
+        ; sub rsp, BYTE frame::SIZE
         ; lea r14, [rdi + off::CONSOLE]
         ; mov r15, rcx
         ; mov rbx, [r14 + off::CLOCK]
         ; mov rbp, [r14 + off::STORED]
     );
-    for i in 0..(size_of::<Pointers>() / 8) as i32 {
-        asm!(ops ; mov rax, [rdx + 8 * i] ; mov [rsp + frame::POINTERS + 8 * i], rax);
+    for i in 0..(size_of::<Pointers>() / 8) as i8 {
+        asm!(ops ; mov rax, [BYTE rdx + 8 * i] ; mov [BYTE rsp + frame::POINTERS + 8 * i], rax);
     }
     align_jump(&mut ops, base, 2);
     asm!(ops ; jmp rsi);
@@ -2385,13 +2390,13 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
     for reason in ExitReason::ALL {
         ops.align(16, 0xCC);
         env.exits[reason as usize] = base + ops.offset().0;
-        asm!(ops ; mov DWORD [rsp + frame::REASON], reason as i32 ; jmp =>out);
+        asm!(ops ; mov DWORD [BYTE rsp + frame::REASON], reason as i32 ; jmp =>out);
     }
     ops.align(16, 0xCC);
     env.interpret = base + ops.offset().0;
     asm!(ops
-        ; mov [r14 + off::PC], eax
-        ; mov DWORD [rsp + frame::REASON], ExitReason::Interpret as i32
+        ; mov [BYTE r14 + off::PC], eax
+        ; mov DWORD [BYTE rsp + frame::REASON], ExitReason::Interpret as i32
         ; jmp =>out
     );
     ops.align(16, 0xCC);
@@ -2400,8 +2405,8 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         ; =>out
         ; mov [r14 + off::CLOCK], rbx
         ; mov [r14 + off::STORED], rbp
-        ; mov eax, [rsp + frame::REASON]
-        ; add rsp, frame::SIZE
+        ; mov eax, [BYTE rsp + frame::REASON]
+        ; add rsp, BYTE frame::SIZE
         ; pop r15
         ; pop r14
         ; pop r13
@@ -2460,7 +2465,7 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
     ops.align(16, 0xCC);
     env.plain = base + ops.offset().0;
     // The return address and `rdx` are on the stack too.
-    const DOWN: i32 = 16;
+    const DOWN: i8 = 16;
     // The segments that have RAM.
     const SEGMENTS: i32 = 1 << 0 | 1 << 4 | 1 << 5;
     asm!(ops
@@ -2475,13 +2480,13 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         ; jae >other
         ; mov edx, ecx
         ; shr edx, PAGE_SHIFT as i8
-        ; mov rax, [rsp + DOWN + frame::CODE]
+        ; mov rax, [BYTE rsp + DOWN + frame::CODE]
         ; mov rax, [rax + 8 * rdx]
         ; mov edx, ecx
         ; shr edx, GRANULE_SHIFT as i8
         ; bt rax, rdx
         ; jc >other
-        ; add rcx, [rsp + DOWN + frame::RAM]
+        ; add rcx, [BYTE rsp + DOWN + frame::RAM]
         ; pop rdx
         ; clc
         ; ret
