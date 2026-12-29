@@ -159,8 +159,9 @@ fn plain(rng: &mut Rng) -> u32 {
                 }
             }
         }
-        // LUI and ORI that make an address, and what loads from there.
-        94 => 0xF << 26 | t << 16 | rng.pick(&[0x8004, 0x0004, 0x1F80, 0xA004]),
+        // LUI and ORI that make an address, and what loads from there: the last two are in a repetition of RAM, and
+        // after the last of them, where nothing is.
+        94 => 0xF << 26 | t << 16 | rng.pick(&[0x8004, 0x0004, 0x1F80, 0xA004, 0x8064, 0x0080]),
         // The system coprocessor's registers, and interrupts held back or let through.
         95 => 0x10 << 26 | t << 16 | rng.pick(&[8, 12, 13, 14]) << 11,
         96 => 0x10 << 26 | 4 << 21 | rng.pick(&[24, 25]) << 16 | 12 << 11,
@@ -982,6 +983,45 @@ fn accesses_by_loaded_pointers_do_not_fault() {
         let ran = compare(console, config, 3).unwrap_or_else(|e| panic!("{config:?}: {e}"));
         // The handler, once it is compiled, stores next to its own code, which faults.
         assert!(ran.dispatches > 0 && ran.fastmem_faults <= 1, "{config:?}: {ran:?}");
+    }
+}
+
+/// The stack is in a repetition of RAM, by which the program also changes its functions: one in a page whose code
+/// ran before anything went there, one in a page that has none until later. Nothing of it faults but the stores
+/// to code, each of whose sites does so once.
+#[test]
+fn programs_work_in_repetitions_of_ram() {
+    if !Jit::supported() {
+        return;
+    }
+    let console = |repetition: u32| {
+        waiting_program(move |a| {
+            // T5 is in a repetition that only stores go to. Enough rounds for each function to be compiled as it is
+            // each time.
+            a.li(T5, 0x005F_F000).li(SP, repetition + 0x1F_FF00).li(S0, 0).li(S1, 12).label("round");
+            for function in ["near", "far"] {
+                a.li(S2, CALLS / 4).label(&format!("call {function}")).jal(function).nop();
+                a.addiu(S2, S2, -1).bne(S2, ZERO, &format!("call {function}")).nop();
+                // It adds the number of the round from now on.
+                a.la(T0, function).sll(T0, T0, 11).srl(T0, T0, 11).li(T2, repetition).or(T0, T0, T2);
+                a.li(T1, 0x2610_0000).or(T1, T1, S1).sw(T1, 0, T0).jal("elsewhere").nop();
+            }
+            a.addiu(S1, S1, -1).bne(S1, ZERO, "round").nop().label("end").b("end").nop();
+            for (function, at) in [("near", 0x8001_0900), ("far", 0x8001_5900), ("elsewhere", 0x8001_6900)] {
+                a.pad_to(at).label(function).addiu(S0, S0, 1).addiu(SP, SP, -16).sw(RA, 4, SP).sw(S0, 8, SP);
+                // Bytes, halves and the sides of words too.
+                a.lhu(T3, 8, SP).sb(T3, 12, SP).swl(S0, 12, SP).lwr(T4, 5, SP).nop().addu(S0, S0, T4).sw(S0, 0, T5);
+                a.lw(RA, 4, SP).nop().jr(RA).addiu(SP, SP, 16);
+            }
+        })
+    };
+    for config in [LAZY, DECODED, LINKED, UNLINKED] {
+        for repetition in [0x0020_0000, 0x8040_0000, 0x8060_0000, 0xA060_0000] {
+            let ran = compare(|| console(repetition), config, 6);
+            let ran = ran.unwrap_or_else(|e| panic!("{repetition:X}, {config:?}: {e}"));
+            assert!(ran.fastmem_faults <= 2 * 2, "{repetition:X}, {config:?}: {ran:?}");
+            assert!(ran.self_modified >= 20 || !config.compiles, "{repetition:X}, {config:?}: {ran:?}");
+        }
     }
 }
 

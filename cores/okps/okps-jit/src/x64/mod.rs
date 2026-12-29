@@ -579,13 +579,14 @@ impl X64Jit {
     }
 
     /// Compiles block number `n` and puts it into the code cache, which has room for it ([`X64Jit::make_room`]).
-    fn compile(&mut self, console: &PlayStation, block: &Block, n: usize, stops: bool) -> Option<Compiled> {
+    fn compile(&mut self, console: &mut PlayStation, block: &Block, n: usize, stops: bool) -> Option<Compiled> {
         let load = self.blocks.entries[n].key.load();
         emit_block(&mut self.emitted, block, load, stops, self.code.next_rx(), &self.env, console);
         if self.emitted.code.len() > LARGEST {
             return None;
         }
         let offset = self.code.append(&self.emitted.code)?;
+        self.emitted.repetitions.iter().for_each(|&addr| console.bus.arena.open(addr));
         self.parts[self.part].blocks.push(n as u32);
         for &(site, thunk) in &self.emitted.sites {
             self.faults.push(Site { site: (offset + site) as u32, thunk: (offset + thunk) as u32 });
@@ -631,7 +632,7 @@ impl X64Jit {
     /// An event came too near for the block at `key`: code of it that stops for the event, compiled now
     /// if that was so often. The block goes there itself from then on. Until then, there may be old code
     /// of that kind.
-    fn stopping(&mut self, console: &PlayStation, key: Key) -> Option<usize> {
+    fn stopping(&mut self, console: &mut PlayStation, key: Key) -> Option<usize> {
         let eager = self.seen.is_none();
         let n = *self.blocks.numbers.get(&key)? as usize;
         let there = self.blocks.entries[n].compiled()?.stopping;

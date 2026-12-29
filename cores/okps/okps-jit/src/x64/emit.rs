@@ -32,7 +32,8 @@
 //! the scratchpad and RAM are reached there and then, everything else by the bus
 //! ([`Env::read`], [`Env::write`]). A fault takes some 4 µs: a site that, by what the registers and the
 //! memories have as its block is compiled ([`Gen::held`]), goes to something but RAM goes to its thunk
-//! from the start.
+//! from the start, and the repetitions of RAM that sites go to by that are mapped before the block runs
+//! ([`Emitted::repetitions`]).
 //!
 //! The bus may bring the next event nearer, or an interrupt, or change code: then the block ends
 //! after the instruction. What it does not do, an access that is an exception, and what overflows is
@@ -48,7 +49,7 @@ use std::mem::offset_of;
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 use ok_jit_x64::{Assembler, align_fused, align_fused_short, align_jump};
-use okps_core::arena::{GRANULE_SHIFT, PAGE_SHIFT, RAM_SIZE};
+use okps_core::arena::{GRANULE_SHIFT, PAGE_SHIFT, RAM_SIZE, RAM_SPAN};
 use okps_core::bus::{
     Board, InstructionCache, RAM_FILL, RAM_READ_WAIT, RAM_WRITE, RAM_WRITE_LEAD, RAM_WRITE_NEXT, STALE,
 };
@@ -204,6 +205,8 @@ pub struct Emitted {
     /// The offsets of the sites and of their thunks.
     pub sites: Vec<(usize, usize)>,
     pub links: Vec<Link>,
+    /// Addresses that sites go to in repetitions of RAM, for [`okps_core::arena::Arena::open`].
+    pub repetitions: Vec<u32>,
     /// Where an event is too near for the block: the offset of the rel32 of a jump that may be made
     /// to go to the code that stops for it.
     pub near: usize,
@@ -304,7 +307,7 @@ enum Addr {
 /// What an address belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Memory {
-    /// RAM, at this offset.
+    /// RAM or a repetition of it, at this offset.
     Ram(u32),
     Scratchpad(u32),
     Other,
@@ -312,8 +315,8 @@ enum Memory {
 
 fn memory(addr: u32) -> Memory {
     let phys = addr & 0x1FFF_FFFF;
-    if matches!(addr >> 29, 0 | 4 | 5) && phys < RAM_SIZE as u32 {
-        Memory::Ram(phys)
+    if matches!(addr >> 29, 0 | 4 | 5) && phys < RAM_SPAN as u32 {
+        Memory::Ram(phys & (RAM_SIZE as u32 - 1))
     } else if addr & 0x7FFF_FC00 == 0x1F80_0000 {
         Memory::Scratchpad(addr & 0x3FF)
     } else {
@@ -697,6 +700,7 @@ pub fn emit_block(
 ) {
     out.sites.clear();
     out.links.clear();
+    out.repetitions.clear();
     out.points.clear();
     out.cold.clear();
     let mut held = [None; SLOTS];
@@ -1450,6 +1454,16 @@ impl Gen<'_> {
         }
     }
 
+    /// A site goes to `addr`, which is `likely` as [`Gen::likely`] has it and in RAM as far as that tells.
+    fn note_repetition(&mut self, addr: Addr, likely: Option<u32>) {
+        // An address that is known is made one of RAM itself.
+        if let (Addr::Reg(..), Some(likely)) = (addr, likely)
+            && likely & 0x1FFF_FFFF >= RAM_SIZE as u32
+        {
+            self.out.repetitions.push(likely);
+        }
+    }
+
     /// The operand of a site for `addr`, which is in RAM if it is known.
     fn fastmem(addr: Addr) -> Rm {
         match addr {
@@ -1504,6 +1518,7 @@ impl Gen<'_> {
             pend: [self.pend; 2],
         };
         if matches!(guess, Memory::Ram(_)) {
+            self.note_repetition(addr, likely);
             let mut at = Self::fastmem(addr);
             if side {
                 self.address_to_ecx(addr);
@@ -1568,8 +1583,10 @@ impl Gen<'_> {
             align_jump(&mut self.ops, self.base, 5);
             asm!(self.ops ; jmp =>label);
         } else if let Some(temp) = side {
+            self.note_repetition(addr, likely);
             access.sites = self.store_side(addr, part == Part::Right, value, temp);
         } else {
+            self.note_repetition(addr, likely);
             access.sites[0] = Some(self.ops.offset().0);
             store(&mut self.ops, SITE, part, Self::fastmem(addr), value);
         }
@@ -2530,6 +2547,19 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ram_repeats_up_to_8_mib_in_each_segment_that_has_it() {
+        for segment in [0, 0x8000_0000, 0xA000_0000] {
+            for (at, offset) in [(0, 0), (0x1F_FFFC, 0x1F_FFFC), (0x20_0000, 0), (0x7F_FF05, 0x1F_FF05)] {
+                assert_eq!(memory(segment + at), Memory::Ram(offset), "{segment:X}, {at:X}");
+            }
+            assert_eq!(memory(segment + 0x80_0000), Memory::Other, "{segment:X}");
+        }
+        assert_eq!([0x6000_0000, 0xC000_0000, 0xFFFF_FFFC].map(memory), [Memory::Other; 3]);
+        assert_eq!([0x1F80_03FF, 0x9F80_0000].map(memory), [0x3FF, 0].map(Memory::Scratchpad));
+        assert_eq!([0x1F80_0400, 0xBF80_0000].map(memory), [Memory::Other; 2]);
+    }
 
     /// [`lea`] encodes what the assembler does, in as few bytes as it can.
     #[test]
