@@ -175,8 +175,8 @@ pub struct Gpu {
     /// Pictures finished.
     pub frames: u64,
     /// Room for those of a primitive.
-    #[serde(skip)]
-    spans: Vec<Span>,
+    #[serde(skip, default = "raster::no_spans")]
+    spans: Box<[Span]>,
     #[serde(skip)]
     pub counters: GpuCounters,
 }
@@ -270,7 +270,7 @@ impl Gpu {
             size: SIZE,
             drawing: SIZE,
             frames: 0,
-            spans: Vec::new(),
+            spans: raster::no_spans(),
             counters: GpuCounters::default(),
         };
         gpu.write_gp1(0);

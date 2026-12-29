@@ -50,11 +50,16 @@ const LANES: usize = 16;
 type Dots = [u16; LANES];
 
 /// The dots of line `y` from `from` to `to` (not included).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Span {
     y: i32,
     from: i32,
     to: i32,
+}
+
+/// Room for as many as a primitive has.
+pub(super) fn no_spans() -> Box<[Span]> {
+    vec![Span::default(); HEIGHT].into()
 }
 
 /// [`Gpu::paint`] for a style.
@@ -94,46 +99,70 @@ pub fn blend(back: u16, front: u16, mode: u8) -> u16 {
     out as u16 & 0x7FFF
 }
 
-/// Where an edge of a triangle is, line by line: at the least `x` not left of it. That takes a division
-/// for the edge, and one more if it starts above the drawing area, but none for each line.
+/// Where a vertex is. They are in the order from top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Point {
+    y: i32,
+    x: i32,
+}
+
+/// Bits of fraction of how far an edge goes to the right from a line to the next.
+///
+/// That is rounded down, so after at most 511 lines a place is less than 511 / (1 << 20) of a dot left
+/// of where the edge is. An edge that is not on a dot is at least 1 / 511 right of the last one, as its
+/// height is what divides: the least dot that is not left of it stays the same.
+const EDGE_FRACTION: u32 = 20;
+
+/// Where an edge of a triangle is, line by line: at the least `x` not left of it.
 #[derive(Debug, Clone, Copy)]
 struct Edge {
+    /// Where it starts, and how far right of that it is.
     x: i32,
-    /// How far `x` is right of the edge, in parts of a dot of which there are `height`,
     past: i32,
-    height: i32,
-    /// and how far the edge goes to the right from a line to the next: whole dots, and such parts.
     step: i32,
-    part: i32,
 }
 
 impl Edge {
-    /// The edge from `p` to `q`, which is further down, at line `y`. They are less than 1024 dots and 512
-    /// lines apart.
-    #[inline(always)]
-    fn new(p: &Vertex, q: &Vertex, y: i32) -> Self {
-        let (width, height) = (q.x - p.x, q.y - p.y);
-        let (step, part) = (width.div_euclid(height), width.rem_euclid(height));
-        let (mut x, mut past) = (p.x, 0);
-        if y != p.y {
-            let left = (p.y - y) * width;
-            (x, past) = (x - left.div_euclid(height), left.rem_euclid(height));
-        }
-        Self { x, past, height, step, part }
-    }
-
     /// The place on this line; the edge is at the next one then.
     #[inline(always)]
     fn next(&mut self) -> i32 {
-        let x = self.x;
-        self.x += self.step;
-        self.past -= self.part;
-        if self.past < 0 {
-            self.x += 1;
-            self.past += self.height;
-        }
+        let x = self.x + (self.past.wrapping_add((1 << EDGE_FRACTION) - 1) >> EDGE_FRACTION);
+        self.past = self.past.wrapping_add(self.step);
         x
     }
+}
+
+/// The edges from the first of each two points to the second, which is further down, from line `y` on.
+/// They are less than 1024 dots and 512 lines apart. An edge is right only on its own lines, from the
+/// first point's to the one before the second's.
+#[inline(always)]
+fn edges(ends: [(Point, Point); 3], y: i32) -> [Edge; 3] {
+    let (mut widths, mut heights) = ([0i32; 4], [1i32; 4]);
+    for (i, (p, q)) in ends.iter().enumerate() {
+        (widths[i], heights[i]) = ((q.x - p.x) << EDGE_FRACTION, q.y - p.y);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let steps = {
+        use std::arch::x86_64::{
+            _mm_loadu_si128, _mm_storeu_si128, _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd, _mm256_floor_pd,
+        };
+        let mut steps = [0i32; 4];
+        // SAFETY: the build enables AVX2 (see the cfg above); the loads read the 16 bytes of the arrays, and
+        // the store writes those of `steps`, with no alignment.
+        unsafe {
+            let widths = _mm256_cvtepi32_pd(_mm_loadu_si128(widths.as_ptr().cast()));
+            let heights = _mm256_cvtepi32_pd(_mm_loadu_si128(heights.as_ptr().cast()));
+            let quotients = _mm256_floor_pd(_mm256_div_pd(widths, heights));
+            _mm_storeu_si128(steps.as_mut_ptr().cast(), _mm256_cvttpd_epi32(quotients));
+        }
+        steps
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    let steps: [i32; 4] = std::array::from_fn(|i| widths[i].div_euclid(heights[i].max(1)));
+    std::array::from_fn(|i| {
+        let (p, step) = (ends[i].0, steps[i]);
+        Edge { x: p.x, past: step.wrapping_mul(y - p.y), step }
+    })
 }
 
 /// Values that change evenly over a primitive: red, green, blue, and the texture's coordinates.
@@ -158,12 +187,16 @@ impl Gradients {
         let [a, b, c] = v.each_ref().map(channels);
         let ((x1, y1), (x2, y2)) = ((v[1].x - v[0].x, v[1].y - v[0].y), (v[2].x - v[0].x, v[2].y - v[0].y));
         let mut out = Self::flat(&v[0]);
+        let mut sums = [0; 12];
         for i in 0..5 {
             let (d1, d2) = (b[i] - a[i], c[i] - a[i]);
-            out.dx[i] = ((d1 * y2 - d2 * y1) << FRACTION) / area;
-            out.dy[i] = ((d2 * x1 - d1 * x2) << FRACTION) / area;
+            sums[i] = (d1 * y2 - d2 * y1) << FRACTION;
+            sums[i + 5] = (d2 * x1 - d1 * x2) << FRACTION;
             out.at[i] += 1 << (FRACTION - 1);
         }
+        let slopes = divided(&sums, area);
+        out.dx.copy_from_slice(&slopes[..5]);
+        out.dy.copy_from_slice(&slopes[5..10]);
         out
     }
 
@@ -175,6 +208,32 @@ impl Gradients {
             self.at[i].wrapping_add(self.dx[i].wrapping_mul(x)).wrapping_add(self.dy[i].wrapping_mul(y))
         })
     }
+}
+
+/// The whole parts of the quotients of `values` and `by`, which is not 0.
+#[inline(always)]
+fn divided(values: &[i32; 12], by: i32) -> [i32; 12] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{
+            _mm_loadu_si128, _mm_storeu_si128, _mm256_cvtepi32_pd, _mm256_cvttpd_epi32, _mm256_div_pd, _mm256_set1_pd,
+        };
+        // Four at a time, with 52 bits of fraction: a quotient that is no whole number is at least
+        // 1 / `by` away from one, and rounding moves it by less than 1 / (`by` << 22).
+        let mut out = [0; 12];
+        for (out, values) in out.as_chunks_mut::<4>().0.iter_mut().zip(values.as_chunks::<4>().0) {
+            // SAFETY: the build enables AVX2 (see the cfg above); the load reads the 16 bytes of four
+            // values, and the store writes those of four results, with no alignment.
+            unsafe {
+                let values = _mm256_cvtepi32_pd(_mm_loadu_si128(values.as_ptr().cast()));
+                let quotients = _mm256_div_pd(values, _mm256_set1_pd(by.into()));
+                _mm_storeu_si128(out.as_mut_ptr().cast(), _mm256_cvttpd_epi32(quotients));
+            }
+        }
+        out
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    values.map(|v| v / by)
 }
 
 /// The colour of a dot with these values.
@@ -216,41 +275,36 @@ impl Gpu {
         if area == 0 {
             return (0, 0);
         }
-        let mut s = *v;
-        s.sort_by_key(|p| p.y);
-        let [a, b, c] = s;
+        // Their order is as good as random: it is not to be a matter of branches.
+        let [p, q, r] = v.each_ref().map(|v| Point { y: v.y, x: v.x });
+        let ((p, q), r) = ((p.min(q), p.max(q)), r);
+        let (a, r) = (p.min(r), p.max(r));
+        let (b, c) = (q.min(r), q.max(r));
         // The side on which the middle vertex lies of the edge from top to bottom.
-        let long_left = i64::from(b.x - a.x) * i64::from(c.y - a.y) > i64::from(c.x - a.x) * i64::from(b.y - a.y);
+        let long_left = (b.x - a.x) * (c.y - a.y) > (c.x - a.x) * (b.y - a.y);
         let skipped = self.skipped_field();
-        let mut spans = std::mem::take(&mut self.spans);
-        spans.clear();
         let lines = self.lines_within(a.y, c.y);
-        if !lines.is_empty() {
-            let mut long = Edge::new(&a, &c, lines.start);
-            for (p, q) in [(&a, &b), (&b, &c)] {
-                let lines = lines.start.max(p.y)..lines.end.min(q.y);
-                if lines.is_empty() {
-                    continue;
-                }
-                let mut short = Edge::new(p, q, lines.start);
-                for y in lines {
-                    let (long, short) = (long.next(), short.next());
-                    let (from, to) = if long_left { (long, short) } else { (short, long) };
-                    let (from, to) = (from.max(self.area.0), to.min(self.area.2 + 1));
-                    if from < to && y & 1 != skipped {
-                        spans.push(Span { y, from, to });
-                    }
-                }
-            }
+        let [mut long, mut upper, mut lower] = edges([(a, c), (a, b), (b, c)], lines.start);
+        let (mut dots, mut count) = (0, 0);
+        for y in lines {
+            let (long, upper, lower) = (long.next(), upper.next(), lower.next());
+            let short = if y < b.y { upper } else { lower };
+            let (from, to) = if long_left { (long, short) } else { (short, long) };
+            let (from, to) = (from.max(self.area.0), to.min(self.area.2 + 1));
+            // Whether a line has dots is as good as random too.
+            let drawn = (from < to) & (y & 1 != skipped);
+            self.spans[count] = Span { y, from, to };
+            count += usize::from(drawn);
+            dots += if drawn { to - from } else { 0 };
         }
-        if spans.is_empty() {
+        if count == 0 {
             // It is outside the drawing area, or so small or thin that it lies between the dots: so are up to
             // half of the triangles in some frames of games.
-            self.spans = spans;
             return (0, 0);
         }
         let gradients = if style.textured || style.shaded { Gradients::over(v, area) } else { Gradients::flat(&v[0]) };
-        self.draw_spans(spans, &gradients, style)
+        self.draw_spans(count, &gradients, style);
+        (dots as u32, count as u32)
     }
 
     /// Draws a rectangle of `width` by `height` dots at `v`; how many dots and lines are in the
@@ -282,10 +336,13 @@ impl Gpu {
         let mut gradients = Gradients::flat(v);
         gradients.dx[3] = if self.flip.0 { -1 } else { 1 } << FRACTION;
         gradients.dy[4] = if self.flip.1 { -1 } else { 1 } << FRACTION;
-        let mut spans = std::mem::take(&mut self.spans);
-        spans.clear();
-        spans.extend(lines.map(|y| Span { y, from, to }));
-        self.draw_spans(spans, &gradients, style)
+        let mut count = 0;
+        for y in lines {
+            self.spans[count] = Span { y, from, to };
+            count += 1;
+        }
+        self.draw_spans(count, &gradients, style);
+        ((to - from) as u32 * count as u32, count as u32)
     }
 
     /// Draws the line from `a` to `b`, both ends included; how many dots it has.
@@ -345,16 +402,14 @@ impl Gpu {
         steps as u32 + 1
     }
 
-    /// Draws the dots of `spans`, whose room is kept for the next primitive; how many they are, and
-    /// how many lines.
-    fn draw_spans(&mut self, spans: Vec<Span>, g: &Gradients, style: Style) -> (u32, u32) {
+    /// Draws the dots of the first `count` spans.
+    fn draw_spans(&mut self, count: usize, g: &Gradients, style: Style) {
         // A colour of $80 leaves texels as they are, but for dithering.
         let unchanged = !style.shaded && !style.dithered && values_8(&g.at) == [0x80; 3];
         let style = Style { modulated: style.modulated && !unchanged, ..style };
-        self.painter(style)(self, &spans, g);
-        let counts = (spans.iter().map(|s| (s.to - s.from) as u32).sum(), spans.len() as u32);
+        let spans = std::mem::take(&mut self.spans);
+        self.painter(style)(self, &spans[..count], g);
         self.spans = spans;
-        counts
     }
 
     /// What draws the dots of primitives of this style.
@@ -926,14 +981,39 @@ mod tests {
                 divided(&gpu, &v)
             };
             let style = Style { textured: false, modulated: false, shaded: false, blended: false, dithered: false };
-            gpu.spans.clear();
             let dots = expected.iter().map(|s| (s.to - s.from) as u32).sum();
             assert_eq!(gpu.draw_triangle(&v, style), (dots, expected.len() as u32), "round {n}: {v:?}");
-            assert_eq!(gpu.spans, expected, "round {n}: {v:?}");
+            assert_eq!(gpu.spans[..expected.len()], expected, "round {n}: {v:?}");
             cut += u32::from(expected.first().is_some_and(|s| v.iter().all(|p| p.y != s.y)));
             left_out += u32::from(!expected.is_empty() && gpu.skipped_field() != 2);
         }
         assert!(cut > 1000 && left_out > 1000 && too_large > 10, "{cut}, {left_out}, {too_large}");
+    }
+
+    #[test]
+    fn edges_are_where_a_division_for_each_line_has_them() {
+        let mut rng = Rng(13);
+        for height in 1..512 {
+            for n in 0..30 {
+                let mut to = |most: i32| (rng.next() % most as u32) as i32;
+                // The steepest and the flattest, those nearest to a whole number of dots a line, and others.
+                let width = match n {
+                    0..4 => [-1023, 1023, 0, 1][n],
+                    4..12 => (to(2047 / height + 1) - 1023 / height) * height + to(3) - 1,
+                    _ => to(2047) - 1023,
+                };
+                let width = width.clamp(-1023, 1023);
+                let p = Point { y: to(1000) - 500, x: to(4000) - 2000 };
+                let q = Point { y: p.y + height, x: p.x + width };
+                let first = if n % 2 == 0 { 0 } else { to(height) };
+                let level = (q, Point { y: q.y, x: q.x + 5 });
+                let mut found = edges([level, (p, q), level], p.y + first)[1];
+                for line in first..height {
+                    let place = p.x + (line * width + height - 1).div_euclid(height);
+                    assert_eq!(found.next(), place, "{width} dots in {height} lines, line {line}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1081,8 +1161,8 @@ mod tests {
 
             let mut expected = gpu.clone();
             one_by_one(&mut expected, &spans, &g, style);
-            let dots: u32 = spans.iter().map(|s| (s.to - s.from) as u32).sum();
-            assert_eq!(gpu.draw_spans(spans.clone(), &g, style), (dots, spans.len() as u32));
+            gpu.spans[..spans.len()].copy_from_slice(&spans);
+            gpu.draw_spans(spans.len(), &g, style);
             assert!(gpu.vram == expected.vram, "round {n}: {style:?}, {spans:?}, {g:?}, {:?}", gpu.texture);
             before += u32::from(
                 style.textured
