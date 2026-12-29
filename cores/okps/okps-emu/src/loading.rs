@@ -50,22 +50,21 @@ fn font(path: &Path) -> Option<Font> {
     Font::parse(&read_sized(path, Font::FILE_SIZE)?)
 }
 
-/// What `read` gives of the first file that it is something of, next to the file `path` or in `bios` there.
-fn find<T>(path: &Path, read: impl Fn(&Path) -> Option<T>) -> Option<(PathBuf, T)> {
+/// What `read` gives of the first file that it is something of: next to the file `path`, in `bios`
+/// there, then in each of `dirs`.
+fn find<T>(path: &Path, dirs: &[PathBuf], read: impl Fn(&Path) -> Option<T>) -> Option<(PathBuf, T)> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut files: Vec<PathBuf> = [dir.to_owned(), dir.join("bios")]
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flat_map(|entries| entries.flatten().map(|e| e.path()))
-        .collect();
-    // The same one every time.
-    files.sort();
-    files.into_iter().find_map(|file| read(&file).map(|found| (file, found)))
+    [dir.to_owned(), dir.join("bios")].iter().chain(dirs).find_map(|dir| {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+        // The same one every time.
+        files.sort();
+        files.into_iter().find_map(|file| read(&file).map(|found| (file, found)))
+    })
 }
 
 /// The BIOS of a console of `region`, by [`find`].
-fn find_bios(path: &Path, region: Region) -> Option<(PathBuf, Box<[u8; ROM_SIZE]>)> {
-    find(path, |file| bios(file).filter(|rom| Region::of_bios(&rom[..]) == region))
+fn find_bios(path: &Path, dirs: &[PathBuf], region: Region) -> Option<(PathBuf, Box<[u8; ROM_SIZE]>)> {
+    find(path, dirs, |file| bios(file).filter(|rom| Region::of_bios(&rom[..]) == region))
 }
 
 /// The parts of a console with what is in the file `path`: a program, a disc, a playlist of discs,
@@ -109,7 +108,7 @@ pub fn setup(path: &Path, config: &Config) -> Result<Setup, EmuError> {
             }
             Some(rom)
         }
-        Bios::Search => find_bios(path, setup.region).map(|(file, rom)| {
+        Bios::Search => find_bios(path, &config.bios_dirs, setup.region).map(|(file, rom)| {
             tracing::info!("the BIOS is {}", file.display());
             rom
         }),
@@ -119,7 +118,7 @@ pub fn setup(path: &Path, config: &Config) -> Result<Setup, EmuError> {
             let font = font(file).ok_or_else(|| invalid(file, &"it is no font that scripts/okps-font.py made"))?;
             Some((file.clone(), font))
         }
-        None if setup.bios.is_none() => find(path, font),
+        None if setup.bios.is_none() => find(path, &config.bios_dirs, font),
         None => None,
     };
     if setup.bios.is_none() {
@@ -160,12 +159,33 @@ mod tests {
         }
         std::fs::write(dir.join("other.bin"), vec![0; ROM_SIZE]).unwrap();
         std::fs::write(dir.join("bios/font.bin"), vec![0; Font::FILE_SIZE]).unwrap();
-        let found = |region| find_bios(&dir.join("game.cue"), region).map(|(path, _)| path);
+        let found = |region| find_bios(&dir.join("game.cue"), &[], region).map(|(path, _)| path);
         assert_eq!(found(Region::America), Some(dir.join("bios/a.bin")));
         assert_eq!(found(Region::Europe), Some(dir.join("bios/b.bin")));
         assert_eq!(found(Region::Japan), None);
-        assert_eq!(find(&dir.join("game.cue"), font), None);
+        assert_eq!(find(&dir.join("game.cue"), &[], font), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn directories_are_searched_in_order() {
+        let root = std::env::temp_dir().join(format!("okps-search-{}", std::process::id()));
+        let dirs = ["game", "game/bios", "bios", "a"].map(|dir| root.join(dir));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            for name in ["c.x", "b.x", "a.y"] {
+                std::fs::write(dir.join(name), "").unwrap();
+            }
+        }
+        let find = || find(&root.join("game/game.cue"), &dirs[2..], |file| (file.extension()? == "x").then_some(()));
+        for dir in &dirs {
+            for name in ["b.x", "c.x"] {
+                assert_eq!(find(), Some((dir.join(name), ())));
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        assert_eq!(find(), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

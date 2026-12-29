@@ -48,8 +48,8 @@ impl Console for Okps {
                                       rx, ry) at a place from 0 to 255; `open@N` opens the drive's lid and `disc2@N` \
                                       closes it over disc 2";
 
-    fn config(options: &cli::Options, _host: &Host<'_>) -> Config {
-        options.config()
+    fn config(options: &cli::Options, host: &Host<'_>) -> Config {
+        options.config(host)
     }
 
     fn rom_of(options: &cli::Options) -> Option<PathBuf> {
@@ -67,8 +67,8 @@ impl Console for Okps {
         cli::commands()
     }
 
-    fn command(matches: &clap::ArgMatches, _host: &Host<'_>) -> anyhow::Result<()> {
-        cli::command(matches)
+    fn command(matches: &clap::ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
+        cli::command(matches, host)
     }
 
     fn serve_mcp(handle: Handle<Session<Emulator>>, transport: Transport, shutdown: Shutdown) -> anyhow::Result<()> {

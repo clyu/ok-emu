@@ -76,8 +76,8 @@ impl From<Outcome<Stop>> for RunOutcome {
 /// Which BIOS a console has, unless what it runs is one itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Bios {
-    /// A dump of one of the console's region next to the game or in the directory `bios` there,
-    /// or else the replacement.
+    /// A dump of one of the console's region next to the game, in the directory `bios` there or in
+    /// one of [`Config::bios_dirs`], or else the replacement.
     #[default]
     Search,
     /// okps's own replacement.
@@ -93,9 +93,11 @@ pub struct Config {
     /// The console's region; by default the game's.
     pub region: Option<Region>,
     pub bios: Bios,
-    /// The file with the characters of okps's own BIOS; by default one next to the game or in the
-    /// directory `bios` there, or else each is a question mark.
+    /// The file with the characters of okps's own BIOS; by default one in the places where
+    /// [`Bios::Search`] looks, or else each is a question mark.
     pub font: Option<PathBuf>,
+    /// The directories in which to look for a dump and a font after those of the game.
+    pub bios_dirs: Vec<PathBuf>,
     /// Leave out what a dumped BIOS shows before it starts the disc.
     pub fast_boot: bool,
     /// The controllers in ports 1 and 2.
@@ -111,6 +113,7 @@ impl Default for Config {
             region: None,
             bios: Bios::default(),
             font: None,
+            bios_dirs: Vec::new(),
             fast_boot: false,
             pads: [PadKind::default(); 2],
             cards: 1,

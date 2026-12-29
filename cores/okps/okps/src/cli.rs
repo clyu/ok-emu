@@ -5,6 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{FromArgMatches, Subcommand};
+use ok_api::Host;
 use ok_disc::{Disc, Kind, msf_text};
 use okps_core::bios::Configuration;
 use okps_core::cdrom::{Region, license};
@@ -86,14 +87,15 @@ pub struct ConsoleOptions {
     #[arg(long, value_enum)]
     pub region: Option<RegionArg>,
     /// A dump of the console's BIOS (512 KiB), or `none` for the replacement that is built in
-    /// [default: a dump of the region's console next to the game or in the directory `bios` there,
-    /// else the replacement]. `run` starts the dump without a disc if no ROM is given: the BIOS then
-    /// shows its menu for memory cards and audio CDs.
+    /// [default: the first dump of the region's console that lies next to the game or in a directory
+    /// `bios` there, in the current directory or in ~/.config/ok-emu ($XDG_CONFIG_HOME/ok-emu), else
+    /// the replacement]. `run` starts the dump without a disc if no ROM is given: the BIOS then shows
+    /// its menu for memory cards and audio CDs.
     #[arg(long, value_name = "FILE", value_parser = parse_bios)]
     pub bios: Option<Bios>,
     /// The characters that the replacement has for games, a file that `scripts/okps-font.py` made of a
-    /// bitmap font [default: one next to the game or in the directory `bios` there, else each is a
-    /// question mark].
+    /// bitmap font [default: the first one in the places where `--bios` looks for a dump, else each
+    /// is a question mark].
     #[arg(long, value_name = "FILE")]
     pub font: Option<PathBuf>,
     /// Leave out what a dumped BIOS shows before it starts the disc.
@@ -113,11 +115,12 @@ pub struct ConsoleOptions {
 
 impl ConsoleOptions {
     /// The console, with the default engine.
-    pub fn config(&self) -> Config {
+    pub fn config(&self, host: &Host<'_>) -> Config {
         Config {
             region: self.region.map(Into::into),
             bios: self.bios.clone().unwrap_or_default(),
             font: self.font.clone(),
+            bios_dirs: vec!["bios".into(), host.config_dir.join("bios")],
             fast_boot: self.fast_boot,
             pads: [self.pad1.into(), self.pad2.into()],
             cards: self.cards.into(),
@@ -137,8 +140,8 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn config(&self) -> Config {
-        Config { engine: self.engine.into(), ..self.console.config() }
+    pub fn config(&self, host: &Host<'_>) -> Config {
+        Config { engine: self.engine.into(), ..self.console.config(host) }
     }
 }
 
@@ -212,13 +215,13 @@ pub fn commands() -> Vec<clap::Command> {
 }
 
 /// Run the one that `matches` names.
-pub fn command(matches: &clap::ArgMatches) -> anyhow::Result<()> {
+pub fn command(matches: &clap::ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
     match Command::from_arg_matches(matches)? {
         Command::Info { rom } => info(&rom),
-        Command::Trace { rom, count, from, console } => trace(&rom, &console.config(), count, from),
+        Command::Trace { rom, count, from, console } => trace(&rom, &console.config(host), count, from),
         Command::Disasm { rom, file, start, count } => disasm::run(&rom, file.as_deref(), start, count),
         Command::Lockstep { rom, frames, play, save_movie, console } => {
-            let config = console.config();
+            let config = console.config(host);
             lockstep::run(&lockstep::LockstepOptions { rom, config, play, frames, save_movie })
         }
     }

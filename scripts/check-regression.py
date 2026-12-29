@@ -54,9 +54,9 @@ Why it runs this way:
     of the series.
   * The emulation is deterministic, so the hashes of a binary's runs stay true: hashes.json
     keeps those of the two binaries, by the contents of the binary, of the ROM with the
-    firmware next to it, and of the movie. Only the base's are read from it. The new build
-    always runs, with the JIT and with the interpreter, so that each result of the base still
-    has two runs of today to agree with.
+    firmware that its core finds, and of the movie. Only the base's are read from it. The new
+    build always runs, with the JIT and with the interpreter, so that each result of the base
+    still has two runs of today to agree with.
 
 Headless runs and `ok-emu bench` neither read nor write save files.
 
@@ -375,9 +375,10 @@ class KnownHashes:
         with ThreadPoolExecutor(os.cpu_count()) as pool:
             files = [*roms, *movies]
             self.files = dict(zip(map(str, files), pool.map(file_digest, files)))
-        # Firmware that a game's chip runs lies next to the ROM, as do a disc's tracks.
+        # Firmware that a game's chip runs lies next to the ROM, as do a disc's tracks. A BIOS may
+        # also lie in the directory that `run` starts the binaries in, or the user's.
         beside = {p for d in {r.parent for r in roms} for p in d.glob("*.bin") if not is_rom(p)}
-        firmware = sorted(beside.union(*(companions(r) for r in roms)))
+        firmware = sorted(beside.union(*(companions(r, ROOT) for r in roms)))
         self.firmware = [f"{p.name} {file_digest(p)}" for p in firmware]
         try:
             known = {} if fresh else json.loads(HASHES.read_text())

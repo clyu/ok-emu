@@ -6,8 +6,9 @@ Usage:
 
 PlayStation games draw text with the characters in the BIOS's ROM. okps's own BIOS, which it runs
 without a dump of the console's, takes them from OUTPUT: `ok-emu run GAME --font OUTPUT`, or without
-the option if OUTPUT lies next to the game or in a directory `bios` there, under any name (.okft is
-one that git ignores here). Without a font each character is a question mark.
+the option if OUTPUT lies next to the game or in a directory `bios` there, in the current directory
+or in ~/.config/ok-emu, under any name (.okft is one that git ignores here). Without a font each
+character is a question mark.
 
 FONT is a BDF file (or .bdf.gz) of 16 dots or less whose characters go by JIS X 0208, JIS X 0213
 (plane 1) or Unicode. The console's are 15 lines high and leave the 16th column free, so a font that

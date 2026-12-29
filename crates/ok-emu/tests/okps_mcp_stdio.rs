@@ -69,15 +69,18 @@ struct Client {
 }
 
 impl Client {
-    fn spawn(rom: &Path, data: &Path) -> Self {
-        Self::spawn_with(&[rom.as_os_str()], data)
+    fn spawn(rom: &Path, dir: &Path) -> Self {
+        Self::spawn_with(&[rom.as_os_str()], dir)
     }
 
-    fn spawn_with(args: &[&OsStr], data: &Path) -> Self {
+    /// In the directory `dir`, with the user's directories `data` and `config` there.
+    fn spawn_with(args: &[&OsStr], dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ok-emu"))
             .args(["--core", "okps", "run", "--headless", "--mcp", "stdio"])
             .args(args)
-            .env("XDG_DATA_HOME", data)
+            .current_dir(dir)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -103,6 +106,17 @@ impl Client {
         let reply: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad reply {line:?}: {e}"));
         assert_eq!(reply["id"], id, "reply to the wrong request: {reply}");
         reply
+    }
+
+    /// Start the session; what the server says of itself.
+    fn initialize(&mut self) -> Value {
+        let client = json!({ "name": "okps-test", "version": "1" });
+        let init = self.request(
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": client }),
+        );
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        init
     }
 
     /// Call a tool; whether it failed, and its content blocks.
@@ -145,14 +159,10 @@ impl Client {
 fn stdio_session() {
     let dir = TempDir::new("mcp-stdio");
     let rom = write_program(&dir.0);
-    let mut c = Client::spawn(&rom, &dir.0.join("data"));
-    let init = c.request(
-        "initialize",
-        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "okps-test", "version": "1" } }),
-    );
+    let mut c = Client::spawn(&rom, &dir.0);
+    let init = c.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "ok-emu", "{init}");
     assert!(init["result"]["instructions"].as_str().unwrap().starts_with("OK-PS"));
-    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
 
     let list = c.request("tools/list", json!({}));
     let names: Vec<&str> =
@@ -284,21 +294,42 @@ fn stdio_session() {
     c.finish();
 }
 
+/// A BIOS of an American console that waits.
+fn write_bios(path: &Path) {
+    let mut rom = vec![0; 1 << 19];
+    rom[..4].copy_from_slice(&0x1000_FFFF_u32.to_le_bytes());
+    rom[0x108..][..4].copy_from_slice(b"Sony");
+    let version = b"System ROM Version 4.1 12/16/97 A";
+    rom[0x7FF32..][..version.len()].copy_from_slice(version);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, rom).unwrap();
+}
+
+/// A dump of the BIOS is found in the directories that do not depend on the game.
+#[test]
+fn a_bios_is_found_in_the_users_directories() {
+    for place in ["bios", "config/ok-emu/bios"] {
+        let dir = TempDir::new("mcp-bios-search");
+        let games = dir.0.join("games");
+        std::fs::create_dir(&games).unwrap();
+        let rom = write_program(&games);
+        write_bios(&dir.0.join(place).join("dump.bin"));
+        let mut c = Client::spawn(&rom, &dir.0);
+        c.initialize();
+        let status = c.json("get_status", json!({}));
+        assert_eq!(status["bios"], "dump", "{place}: {status}");
+        c.finish();
+    }
+}
+
 /// `--bios` without a game runs the BIOS.
 #[test]
 fn a_bios_takes_the_place_of_a_game() {
     let dir = TempDir::new("mcp-bios");
-    let mut rom = vec![0; 1 << 19];
-    rom[..4].copy_from_slice(&0x1000_FFFF_u32.to_le_bytes());
-    rom[0x108..][..4].copy_from_slice(b"Sony");
     let path = dir.0.join("bios.bin");
-    std::fs::write(&path, rom).unwrap();
-    let mut c = Client::spawn_with(&[OsStr::new("--bios"), path.as_os_str()], &dir.0.join("data"));
-    c.request(
-        "initialize",
-        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "okps-test", "version": "1" } }),
-    );
-    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    write_bios(&path);
+    let mut c = Client::spawn_with(&[OsStr::new("--bios"), path.as_os_str()], &dir.0);
+    c.initialize();
     c.json("step_frame", json!({ "count": 2 }));
     let status = c.json("get_status", json!({}));
     assert_eq!(status["rom"], path.to_str().unwrap(), "{status}");
