@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use ok_disc::Disc;
 
+use crate::bios;
 use crate::bus::{Board, Parts, ROM_SIZE};
 use crate::cdrom::{Cdrom, Region};
 use crate::cpu::{Cpu, REGISTER_NAMES, disassemble, sr};
@@ -75,7 +76,10 @@ impl PlayStation {
             ),
             program: setup.program.clone(),
         })?;
-        let bios_sha1 = sha1_smol::Sha1::from(&bus.rom()[..]).digest().bytes();
+        let bios_sha1 = match &setup.bios {
+            Some(rom) => sha1_smol::Sha1::from(&rom[..]).digest().bytes(),
+            None => bios::sha1(),
+        };
         let disc = (!setup.discs.is_empty()).then_some(0);
         let mut console = Self { cpu: Cpu::default(), bus, setup, disc, last_disc: 0, sha1, bios_sha1 };
         console.bus.shell_awaited = !console.bus.has_replacement();
@@ -402,6 +406,20 @@ mod tests {
         assert!(ram[0x2_0000..0x2_0200].iter().all(|&b| b == 0xEE), "only a program's header is copied");
         assert_eq!(ram[0x2_0200..][..8], [0, 0, 8, 0x80, 0, 0, 0, 0]);
         assert_eq!(ram[0x2_023B..][..2], [0, 0xEE]);
+    }
+
+    #[test]
+    fn a_program_draws_with_question_marks() {
+        let mut console = console(|a| {
+            for (i, (n, code)) in [(0x51, 0x889F), (0x51, 0x41), (0x53, 0x8260)].into_iter().enumerate() {
+                call(a, 0xB0, n, &[code]);
+                a.mov(S0 + i as u32, V0);
+            }
+            a.lw(S3, 0, S0).lw(S4, 8, S0).label("end").b("end").nop();
+        });
+        output(&mut console, 1);
+        // Two lines of dots each, the first byte the lowest.
+        assert_eq!(console.cpu.r[S0 as usize..][..5], [0xBFC6_9D68, u32::MAX, 157, 0xE003_0000, 0x1800_180C]);
     }
 
     #[test]

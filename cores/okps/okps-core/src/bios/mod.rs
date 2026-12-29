@@ -4,13 +4,14 @@
 //! them, code that handles exceptions as the original does ([`kernel`]), and functions that are an
 //! instruction of its own each, which this module runs. Everything that it remembers is in RAM.
 //!
-//! It shows nothing: it starts the program in the file or on the disc at once. Characters for
-//! programs that draw with those of the ROM are missing. Files on discs come as fast as a drive
-//! gives them, without the drive's registers and interrupts being used; memory cards take the time
-//! of a frame.
+//! It shows nothing: it starts the program in the file or on the disc at once. For programs that draw
+//! with the characters of the ROM, each is a question mark ([`font`]). Files on discs come as fast as
+//! a drive gives them, without the drive's registers and interrupts being used; memory cards take the
+//! time of a frame.
 
 mod calls;
 mod files;
+mod font;
 pub mod kernel;
 
 use std::sync::Arc;
@@ -100,6 +101,18 @@ const CALL: u64 = 40;
 
 /// The replacement's ROM: it starts and does the rest at once.
 pub fn rom() -> Box<[u8; ROM_SIZE]> {
+    let mut rom = rom_without_characters();
+    font::put(&mut rom);
+    rom
+}
+
+/// What names the replacement in save states. Characters are data at addresses that do not change, so
+/// a state goes on with others than it was made with, or after none were there.
+pub fn sha1() -> [u8; 20] {
+    sha1_smol::Sha1::from(&rom_without_characters()[..]).digest().bytes()
+}
+
+fn rom_without_characters() -> Box<[u8; ROM_SIZE]> {
     let mut rom: Box<[u8; ROM_SIZE]> = vec![0; ROM_SIZE].into_boxed_slice().try_into().expect("its size");
     let mut put = |at: usize, bytes: &[u8]| rom[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, &(TRAP_OP | inner::RESET).to_le_bytes());

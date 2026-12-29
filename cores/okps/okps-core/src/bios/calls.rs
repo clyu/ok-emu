@@ -2,7 +2,9 @@
 //! otherwise than its documentation, so do these.
 
 use super::kernel::{self, B, at};
-use super::{Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, tcb, up_to, var};
+use super::{
+    Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, font, tcb, up_to, var,
+};
 use crate::cpu::exec::{Bus, Size};
 use crate::exe::{Exe, Header};
 
@@ -445,8 +447,9 @@ impl Kernel<'_> {
                 self.flush_cache();
                 Go
             }
-            // The characters are not there.
-            0x151 | 0x153 => Return(NONE),
+            // ---------------------------------------------- characters
+            0x151 => Return(font::address(a0 as u16).unwrap_or(NONE)),
+            0x153 => Return(font::number_of_kind(a0 as u16).unwrap_or(a0 & 0xFFFF)),
             _ => self.file_function(n, [a0, a1, a2]),
         }
     }
