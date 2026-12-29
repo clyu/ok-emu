@@ -4,10 +4,10 @@
 //! them, code that handles exceptions as the original does ([`kernel`]), and functions that are an
 //! instruction of its own each, which this module runs. Everything that it remembers is in RAM.
 //!
-//! It shows nothing: it starts the program in the file or on the disc at once. For programs that draw
-//! with the characters of the ROM, each is a question mark ([`font`]). Files on discs come as fast as
-//! a drive gives them, without the drive's registers and interrupts being used; memory cards take the
-//! time of a frame.
+//! It shows nothing: it starts the program in the file or on the disc at once. Programs that
+//! draw with the characters of the ROM get those of a [`Font`], or else question marks. Files on discs
+//! come as fast as a drive gives them, without the drive's registers and interrupts being used; memory
+//! cards take the time of a frame.
 
 mod calls;
 mod files;
@@ -19,6 +19,7 @@ use std::sync::Arc;
 use kernel::{TRAP as TRAP_OP, at, inner};
 use ok_disc::{Disc, When};
 
+pub use font::Font;
 pub use kernel::TRAP;
 
 use crate::bus::{Board, ROM_SIZE};
@@ -99,10 +100,10 @@ const STACK: u32 = 0x801F_FF00;
 /// Cycles that a function takes beside what it does.
 const CALL: u64 = 40;
 
-/// The replacement's ROM: it starts and does the rest at once.
-pub fn rom() -> Box<[u8; ROM_SIZE]> {
+/// The replacement's ROM with the characters of `font`: it starts and does the rest at once.
+pub fn rom(font: &Font) -> Box<[u8; ROM_SIZE]> {
     let mut rom = rom_without_characters();
-    font::put(&mut rom);
+    font.put(&mut rom);
     rom
 }
 

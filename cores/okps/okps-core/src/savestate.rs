@@ -201,6 +201,7 @@ mod tests {
 
     use super::*;
     use crate::asm::{Asm, reg::*};
+    use crate::bios::Font;
     use crate::exe::{Exe, Header};
     use crate::memcard::MemoryCard;
     use crate::pad::{PadInput, PadKind};
@@ -208,6 +209,10 @@ mod tests {
 
     /// A program that keeps a timer, the GPU and RAM busy.
     fn console(value: u32) -> PlayStation {
+        PlayStation::new(setup(value)).unwrap()
+    }
+
+    fn setup(value: u32) -> Setup {
         let mut a = Asm::new(0x8001_0000);
         a.lui(S0, 0x1F80).li(S1, 0x8010_0000).li(S2, value);
         a.label("loop").lw(T0, 0x1100, S0).nop().addu(S2, S2, T0).sw(S2, 0, S1).addiu(S1, S1, 4);
@@ -216,13 +221,12 @@ mod tests {
         a.b("loop").nop();
         let code: Vec<u8> = a.finish().0.into_iter().flat_map(u32::to_le_bytes).collect();
         let header = Header { pc: 0x8001_0000, address: 0x8001_0000, size: code.len() as u32, ..Header::default() };
-        let setup = Setup {
+        Setup {
             program: Some(Arc::new(Exe { header, code })),
             pads: [PadKind::Digital, PadKind::None],
             cards: [Some(MemoryCard::formatted()), None],
             ..Setup::default()
-        };
-        PlayStation::new(setup).unwrap()
+        }
     }
 
     #[test]
@@ -245,6 +249,19 @@ mod tests {
         assert!(whole.save_state() == loaded.save_state());
         assert!(whole.bus.gpu.picture().0 == loaded.bus.gpu.picture().0);
         assert_eq!(whole.bus.spu.samples, loaded.bus.spu.samples);
+    }
+
+    #[test]
+    fn a_state_goes_on_with_other_characters() {
+        let mut file = vec![0xA5; Font::FILE_SIZE];
+        file[..12].copy_from_slice(b"OKPSFONT\x01\0\0\0");
+        let font = Font::parse(&file).unwrap();
+        let mut other = PlayStation::new(Setup { font, ..setup(1) }).unwrap();
+        assert_eq!(other.bus.rom()[0x6_6000], 0xA5);
+        other.load_state(&console(1).save_state()).unwrap();
+        assert_eq!(other.bus.rom()[0x6_6000], 0xA5);
+        other.power_cycle().unwrap();
+        assert_eq!(other.bus.rom()[0x6_6000], 0xA5);
     }
 
     #[test]

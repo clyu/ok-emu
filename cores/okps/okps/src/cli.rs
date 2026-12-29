@@ -91,6 +91,11 @@ pub struct ConsoleOptions {
     /// shows its menu for memory cards and audio CDs.
     #[arg(long, value_name = "FILE", value_parser = parse_bios)]
     pub bios: Option<Bios>,
+    /// The characters that the replacement has for games, a file that `scripts/okps-font.py` made of a
+    /// bitmap font [default: one next to the game or in the directory `bios` there, else each is a
+    /// question mark].
+    #[arg(long, value_name = "FILE")]
+    pub font: Option<PathBuf>,
     /// Leave out what a dumped BIOS shows before it starts the disc.
     #[arg(long)]
     pub fast_boot: bool,
@@ -112,6 +117,7 @@ impl ConsoleOptions {
         Config {
             region: self.region.map(Into::into),
             bios: self.bios.clone().unwrap_or_default(),
+            font: self.font.clone(),
             fast_boot: self.fast_boot,
             pads: [self.pad1.into(), self.pad2.into()],
             cards: self.cards.into(),
@@ -328,7 +334,7 @@ mod tests {
         CORE.cli().debug_assert();
         let parses = |args: &[&str]| CORE.cli().try_get_matches_from([&["ok-emu"], args].concat()).is_ok();
         assert!(parses(&["run", "game.cue", "--engine", "interp", "--region", "europe", "--fast-boot"]));
-        assert!(parses(&["run", "game.cue", "--bios", "none", "--cards", "2"]));
+        assert!(parses(&["run", "game.cue", "--bios", "none", "--font", "x.okft", "--cards", "2"]));
         assert!(!parses(&["run", "game.cue", "--cards", "3"]));
         assert!(parses(&["run", "--bios", "scph.bin"]));
         assert!(parses(&["run", "game.exe", "--headless", "--frames", "9", "--press", "cross+start@3"]));

@@ -93,6 +93,9 @@ pub struct Config {
     /// The console's region; by default the game's.
     pub region: Option<Region>,
     pub bios: Bios,
+    /// The file with the characters of okps's own BIOS; by default one next to the game or in the
+    /// directory `bios` there, or else each is a question mark.
+    pub font: Option<PathBuf>,
     /// Leave out what a dumped BIOS shows before it starts the disc.
     pub fast_boot: bool,
     /// The controllers in ports 1 and 2.
@@ -107,6 +110,7 @@ impl Default for Config {
             engine: EngineKind::default(),
             region: None,
             bios: Bios::default(),
+            font: None,
             fast_boot: false,
             pads: [PadKind::default(); 2],
             cards: 1,

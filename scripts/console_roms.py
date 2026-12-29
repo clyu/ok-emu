@@ -44,7 +44,8 @@ def roms_in(directory: Path, suffixes: Collection[str] = ROM_SUFFIXES) -> list[P
 def companions(rom: Path) -> list[Path]:
     """The files besides `rom` that its core reads: the firmware of the SNES's DSP chips next to
     it, and for a PlayStation game the files that its cue sheet or playlist names, their .sbi files
-    and the dumps of the console's BIOS, which lie next to the game or in `bios` there."""
+    and the dumps of the console's BIOS and fonts of okps's own, which lie next to the game or in
+    `bios` there."""
     found = [p for p in rom.parent.glob("dsp*.bin") if p != rom]
     if rom.suffix.lower() not in CORES["okps"][0]:
         return found
@@ -63,5 +64,6 @@ def companions(rom: Path) -> list[Path]:
         seen.update(new)
         sheets += new
     beside = [*rom.parent.iterdir(), *(rom.parent / "bios").glob("*")]
-    bios = [p for p in beside if p.is_file() and p.stat().st_size == 1 << 19]
+    # The sizes of a dump and of what okps-font.py makes.
+    bios = [p for p in beside if p.is_file() and p.stat().st_size in (1 << 19, 104682)]
     return found + sheets[1:] + [p for p in bios if p not in seen]

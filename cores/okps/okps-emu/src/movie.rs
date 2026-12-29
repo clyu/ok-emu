@@ -2,8 +2,8 @@
 //! on the controllers of ports 1 and 2, seven bytes each (the buttons, `okps_core::pad::button`, in
 //! three little-endian bytes, and the sticks), the [`FrameCommand`] byte, and a byte for the drive's
 //! lid: 0 for nothing, 1 opens it, 2 closes it over the next disc, and from 3 on, disc n - 3 goes
-//! in. The BIOS, the kinds of controllers and the console's region are not in it: a movie made with
-//! other than the default ones plays back with the same options.
+//! in. The BIOS, its font, the kinds of controllers and the console's region are not in it: a movie
+//! made with other than the default ones plays back with the same options.
 
 use ok_api::FrameCommand;
 use okps_core::pad::PadInput;

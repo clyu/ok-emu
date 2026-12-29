@@ -61,11 +61,33 @@ const QUESTION_MARK: [u16; SIZE / 2] = [
     0b0000_0000_0000_0000,
 ];
 
-/// Makes each character in `rom` a question mark.
-pub(super) fn put(rom: &mut [u8; ROM_SIZE]) {
-    let characters = &mut rom[FIRST as usize & (ROM_SIZE - 1)..][..COUNT * SIZE];
-    for (line, dots) in characters.chunks_exact_mut(2).zip(QUESTION_MARK.into_iter().cycle()) {
-        line.copy_from_slice(&dots.to_be_bytes());
+/// The characters, in their order. By default each is a question mark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Font(Box<[u8; COUNT * SIZE]>);
+
+impl Default for Font {
+    fn default() -> Self {
+        let question_mark = QUESTION_MARK.into_iter().flat_map(u16::to_be_bytes);
+        let characters: Box<[u8]> = question_mark.cycle().take(COUNT * SIZE).collect();
+        Self(characters.try_into().expect("their size"))
+    }
+}
+
+impl Font {
+    const MAGIC: &[u8; 8] = b"OKPSFONT";
+    const VERSION: u32 = 1;
+    /// The bytes of the file that `scripts/okps-font.py` makes of a bitmap font: a magic, the
+    /// format's version as a little-endian `u32`, and the characters.
+    pub const FILE_SIZE: usize = 12 + COUNT * SIZE;
+
+    /// The characters in such a file, if `file` is one.
+    pub fn parse(file: &[u8]) -> Option<Self> {
+        let characters = file.strip_prefix(Self::MAGIC)?.strip_prefix(&Self::VERSION.to_le_bytes())?;
+        Some(Self(Box::<[u8]>::from(characters).try_into().ok()?))
+    }
+
+    pub(super) fn put(&self, rom: &mut [u8; ROM_SIZE]) {
+        rom[FIRST as usize & (ROM_SIZE - 1)..][..COUNT * SIZE].copy_from_slice(&self.0[..]);
     }
 }
 
@@ -104,6 +126,20 @@ pub(super) fn number_of_kind(code: u16) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_has_every_character() {
+        let mut file = b"OKPSFONT\x01\0\0\0".to_vec();
+        file.extend((0..COUNT * SIZE).map(|n| (n / SIZE) as u8));
+        assert_eq!(file.len(), Font::FILE_SIZE);
+        let rom = crate::bios::rom(&Font::parse(&file).unwrap());
+        assert_eq!(rom[0x6_5FFF..0x6_6001], [0, 0]);
+        assert_eq!(rom[0x6_601D..0x6_601F], [0, 1]);
+        assert_eq!(rom[0x7_F8DD..0x7_F8DF], [(COUNT - 1) as u8, 0]);
+        assert_eq!(Font::parse(&file[..file.len() - 1]), None);
+        file[8] = 2;
+        assert_eq!(Font::parse(&file), None);
+    }
 
     #[test]
     fn characters_are_where_the_original_has_them() {

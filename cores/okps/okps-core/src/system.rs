@@ -23,6 +23,8 @@ const SHELL: u32 = 0x8003_0000;
 pub struct Setup {
     /// A dump of its BIOS; without one, [`crate::bios`] takes its place.
     pub bios: Option<Box<[u8; ROM_SIZE]>>,
+    /// The characters of that one.
+    pub font: bios::Font,
     pub region: Region,
     /// The discs of a game, of which the first is in the drive.
     pub discs: Vec<Arc<Disc>>,
@@ -68,6 +70,7 @@ impl PlayStation {
         let disc = setup.discs.first().cloned();
         let bus = Board::new(Parts {
             rom: setup.bios.clone(),
+            font: setup.font.clone(),
             region: setup.region,
             cdrom: Cdrom::new(setup.region, disc),
             controllers: Controllers::new(

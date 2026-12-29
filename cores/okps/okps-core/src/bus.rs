@@ -207,6 +207,8 @@ pub struct Board {
 pub struct Parts {
     /// A dump of a BIOS; without one, [`crate::bios`] takes its place.
     pub rom: Option<Box<[u8; ROM_SIZE]>>,
+    /// The characters of that one.
+    pub font: bios::Font,
     pub region: cdrom::Region,
     pub cdrom: Cdrom,
     pub controllers: Controllers,
@@ -225,7 +227,7 @@ impl Board {
             cache: InstructionCache { tags: [0; CACHE_LINES], words: [[0; 4]; CACHE_LINES] },
             cache_control: 0x1_E988,
             isolated: false,
-            rom: parts.rom.unwrap_or_else(bios::rom),
+            rom: parts.rom.unwrap_or_else(|| bios::rom(&parts.font)),
             replacement,
             program: parts.program,
             shell_awaited: false,
