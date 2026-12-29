@@ -70,6 +70,12 @@ impl Default for Voice {
     }
 }
 
+/// How far samples are shifted down for the shift that a block has.
+#[inline(always)]
+fn shift_of(shift: u8) -> u8 {
+    if shift > 12 { 9 } else { shift }
+}
+
 /// Decodes samples, each in the upper bits of 16, with the two samples before them.
 #[inline(always)]
 pub fn decode_block(
@@ -80,7 +86,7 @@ pub fn decode_block(
     mut out: impl FnMut(i16),
 ) {
     const FILTERS: [(i32, i32); 5] = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)];
-    let shift = if shift > 12 { 9 } else { shift };
+    let shift = shift_of(shift);
     let (first, second) = FILTERS[usize::from(filter)];
     for v in samples {
         let v = clamp((v >> shift) + ((before[0] * first + before[1] * second + 32) >> 6));
@@ -152,16 +158,23 @@ impl Voice {
             r[7] = (block / 4) as u16;
         }
         self.decoded.copy_within(BLOCK.., 0);
-        let mut before = [self.decoded[KEPT - 1], self.decoded[KEPT - 2]].map(i32::from);
-        let filter = (header >> 4 & 7).min(4) as u8;
-        let mut at = KEPT;
-        let samples = data[1..].iter().flat_map(|&h| [h << 12, h << 8 & 0xF000, h << 4 & 0xF000, h & 0xF000]);
-        let samples = samples.map(|v| i32::from(v as i16));
-        decode_block((header & 0xF) as u8, filter, samples, &mut before, |v| {
-            self.decoded[at] = v;
-            at += 1;
-        });
         self.fresh = false;
+        let mut before = [self.decoded[KEPT - 1], self.decoded[KEPT - 2]].map(i32::from);
+        let (shift, filter) = ((header & 0xF) as u8, (header >> 4 & 7).min(4) as u8);
+        let decoded = &mut self.decoded[KEPT..];
+        let samples = |&h: &u16| [h << 12, h << 8 & 0xF000, h << 4 & 0xF000, h & 0xF000].map(|v| v as i16);
+        if filter == 0 {
+            // None depends on those before it. Voices that play nothing mostly go around in such a block.
+            let shift = shift_of(shift);
+            for (out, h) in decoded.as_chunks_mut().0.iter_mut().zip(&data[1..]) {
+                *out = samples(h).map(|v| v >> shift);
+            }
+            return;
+        }
+        let mut out = decoded.iter_mut();
+        decode_block(shift, filter, data[1..].iter().flat_map(samples).map(i32::from), &mut before, |v| {
+            *out.next().expect("as many as there are") = v;
+        });
     }
 
     /// Makes `samples` samples, with the envelope but not the volumes, a part at a time in which the
@@ -340,5 +353,44 @@ impl Voice {
             Phase::Release if self.envelope.level == 0 => Some(Phase::Off),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Rng;
+
+    #[test]
+    fn blocks_are_decoded_as_sample_by_sample() {
+        let mut rng = Rng(1);
+        let mut memory = Memory { ram: Box::new([0; RAM_SIZE]), irq_address: u32::MAX, hit: false };
+        let mut voice = Voice { block: 0x1238, ..Voice::default() };
+        let (mut clamped, mut unfiltered) = (0, 0);
+        for n in 0..5000 {
+            memory.ram[voice.block..][..8].fill_with(|| rng.next() as u16);
+            // The numbers from 5 on, of which there are no filters, stand for the last one.
+            let (shift, filter) = (n % 16, (rng.next() % 5) as i32);
+            memory.ram[voice.block] = (shift | (filter + i32::from(filter == 4 && n % 3 == 0) * 3) << 4) as u16;
+            let data = &memory.ram[voice.block + 1..][..7];
+            let [mut older, mut last] = [1, 0].map(|i| i32::from(voice.decoded[KEPT + BLOCK - 1 - i]));
+            let expected: Vec<i32> = (0..BLOCK)
+                .map(|i| {
+                    let v =
+                        i32::from((data[i / 4] >> (4 * (i % 4)) << 12) as i16) >> if shift > 12 { 9 } else { shift };
+                    let (first, second) = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)][filter as usize];
+                    let v = v + ((last * first + older * second + 32) >> 6);
+                    clamped += u32::from(clamp(v) != v);
+                    (last, older) = (clamp(v), last);
+                    last
+                })
+                .collect();
+            let kept = voice.decoded[BLOCK..].to_vec();
+            voice.read_block(&mut [0; 8], &mut memory);
+            assert_eq!(voice.decoded[..KEPT], kept);
+            assert!(voice.decoded[KEPT..].iter().map(|&v| i32::from(v)).eq(expected), "shift {shift}, filter {filter}");
+            unfiltered += u32::from(filter == 0);
+        }
+        assert!(clamped > 1000 && unfiltered > 500, "{clamped}, {unfiltered}");
     }
 }
