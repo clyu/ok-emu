@@ -323,8 +323,11 @@ impl Board {
                 let (irq, sched, spu) = (&mut self.irq, &mut self.sched, &mut self.spu);
                 self.cdrom.event(&mut cdrom::Around { now, irq, sched, spu });
             }
+            // At its own time, as an acknowledgement is over sooner than some DMA transfers, which
+            // the processor stands still for.
+            let at = self.sched.time(Event::Sio);
             if self.sched.take(Event::Sio, now) {
-                self.controllers.event(now, &mut self.irq, &mut self.sched);
+                self.controllers.event(at, &mut self.irq, &mut self.sched);
             }
             if self.sched.take(Event::Spu, now) {
                 self.run_spu();

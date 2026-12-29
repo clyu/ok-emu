@@ -211,7 +211,8 @@ impl Controllers {
         sched.set(Event::Sio, self.sent.min(ack));
     }
 
-    /// A byte is sent, or a device acknowledges one.
+    /// A byte is sent, or a device acknowledges one, at `now`, which may lie behind the processor's
+    /// time.
     pub fn event(&mut self, now: u64, irq: &mut Irq, sched: &mut Scheduler) {
         if now >= self.sent {
             self.sent = NEVER;
@@ -290,6 +291,7 @@ impl Link {
 mod tests {
     use super::*;
     use crate::pad::PadKind;
+    use crate::system::{PlayStation, Setup};
 
     #[test]
     fn a_pad_is_read_byte_by_byte() {
@@ -326,5 +328,26 @@ mod tests {
         };
         assert_eq!(read(&mut sio, 0), [0xFF, 0x41, 0x5A, 0xFF, 0xFF]);
         assert_eq!(read(&mut sio, 0x2000), [0xFF]);
+    }
+
+    #[test]
+    fn an_acknowledgement_while_the_processor_stands_still_requests_its_interrupt() {
+        let mut board = PlayStation::new(Setup::default()).unwrap().bus;
+        board.controllers.pads = [PadKind::Digital, PadKind::None].map(Pad::new);
+        let (irq, sched) = (&mut board.irq, &mut board.sched);
+        board.controllers.write_baud(0x88);
+        board.controllers.write_mode(0xD);
+        board.controllers.write_control(0x1003, board.clock, irq, sched);
+        board.controllers.write_data(1, board.clock, irq, sched);
+        let sent = board.sched.time(Event::Sio);
+        // Two DMA transfers: the byte is sent during one, and acknowledged during the other.
+        board.clock = sent + 200;
+        board.events();
+        let ack = board.sched.time(Event::Sio);
+        assert_eq!((ack - sent, board.irq.status & 1 << 7), (420, 0));
+        board.clock = ack + ACK_LENGTH + 400;
+        board.events();
+        assert_eq!(board.irq.status & 1 << 7, 1 << 7);
+        assert_eq!(board.controllers.status(board.clock) >> 7 & 5, 4, "it is over, and the interrupt is there");
     }
 }
