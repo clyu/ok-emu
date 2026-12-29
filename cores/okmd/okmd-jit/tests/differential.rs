@@ -617,6 +617,31 @@ fn the_status_register_changes_as_with_the_interpreter() {
 }
 
 #[test]
+fn a_jump_into_a_block_brings_its_own_addresses() {
+    if !Jit::supported() {
+        return;
+    }
+    // With a0, and with a3, which has no register of the host: the block reads at the even address in
+    // it, and a jump goes to the second read with an odd one, an address error, whose routine starts
+    // again.
+    // start: lea ($1000|$8000).w,a0; move.w (a0),d0; mulu.w d7,d2; again: move.w (a0),d1; addq.w #1,d7;
+    // addq.l #1,a0; bra.s to again
+    for r in [0, 3] {
+        let words = [0x41F8 | r << 9, 0x9000, 0x3010 | r, 0xC4C7, 0x3210 | r, 0x5247, 0x5288 | r, 0x60F8];
+        let console = || {
+            let mut console = program(&words);
+            let rom = console.bus.arena.region_mut(Memory::Rom);
+            // lea ($F000).w,a7; addq.w #1,d7; jmp to the start
+            put(rom, 0xC, &[0, RESTART as u16]);
+            put(rom, RESTART, &[0x4FF8, 0xF000, 0x5247, 0x4EF8, CODE as u16]);
+            console
+        };
+        let (d7, stats) = runs_alike_unskipped(console, 2);
+        assert!(d7 > 1000 && stats.inner_entries > 0, "a{r}: {d7}, {stats:?}");
+    }
+}
+
+#[test]
 fn a_jump_into_a_block_brings_its_own_flags() {
     if !Jit::supported() {
         return;

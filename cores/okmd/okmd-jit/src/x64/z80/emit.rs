@@ -198,26 +198,33 @@ impl Left {
 
 mod off {
     use super::*;
-    pub const CLOCK: i32 = offset_of!(Ctx, clock) as i32;
-    pub const SCRATCH: i32 = offset_of!(Ctx, scratch) as i32;
-    pub const CPU: i32 = offset_of!(Ctx, cpu) as i32;
-    pub const RAM: i32 = offset_of!(Ctx, ram) as i32;
-    pub const SZ: i32 = offset_of!(Ctx, tables.sz) as i32;
+
+    /// Of a field that a displacement of a byte reaches.
+    const fn near(offset: usize) -> i8 {
+        assert!(offset <= i8::MAX as usize, "a field that compiled code uses, out of a byte's reach");
+        offset as i8
+    }
+
+    pub const CLOCK: i8 = near(offset_of!(Ctx, clock));
+    pub const SCRATCH: i8 = near(offset_of!(Ctx, scratch));
+    pub const CPU: i8 = near(offset_of!(Ctx, cpu));
+    pub const RAM: i8 = near(offset_of!(Ctx, ram));
+    pub const SZ: i8 = near(offset_of!(Ctx, tables.sz));
     pub const SZP: i32 = offset_of!(Ctx, tables.szp) as i32;
     pub const COUNTED: i32 = offset_of!(Ctx, tables.counted) as i32;
     pub const RETRIES: i32 = offset_of!(Ctx, retries) as i32;
     pub const ENTRIES: i32 = offset_of!(Ctx, entries) as i32;
     /// Of the processor: those of the pairs' upper bytes, which are first.
-    pub const R: i32 = offset_of!(Cpu, r) as i32;
-    pub const ALT: i32 = offset_of!(Cpu, alt) as i32;
-    pub const IX: i32 = offset_of!(Cpu, ix) as i32;
-    pub const IY: i32 = offset_of!(Cpu, iy) as i32;
-    pub const SP: i32 = offset_of!(Cpu, sp) as i32;
-    pub const PC: i32 = offset_of!(Cpu, pc) as i32;
-    pub const WZ: i32 = offset_of!(Cpu, wz) as i32;
-    pub const IFF1: i32 = offset_of!(Cpu, iff1) as i32;
-    pub const IFF2: i32 = offset_of!(Cpu, iff2) as i32;
-    pub const IM: i32 = offset_of!(Cpu, im) as i32;
+    pub const R: i8 = near(offset_of!(Cpu, r));
+    pub const ALT: i8 = near(offset_of!(Cpu, alt));
+    pub const IX: i8 = near(offset_of!(Cpu, ix));
+    pub const IY: i8 = near(offset_of!(Cpu, iy));
+    pub const SP: i8 = near(offset_of!(Cpu, sp));
+    pub const PC: i8 = near(offset_of!(Cpu, pc));
+    pub const WZ: i8 = near(offset_of!(Cpu, wz));
+    pub const IFF1: i8 = near(offset_of!(Cpu, iff1));
+    pub const IFF2: i8 = near(offset_of!(Cpu, iff2));
+    pub const IM: i8 = near(offset_of!(Cpu, im));
     /// From a byte of [`Ram`] to its mark.
     pub const CODE: i32 = offset_of!(Ram, code) as i32;
 }
@@ -833,7 +840,7 @@ impl Gen<'_> {
             Cold::Push { label, back, value, cycles } => {
                 asm!(self.ops
                     ; =>label
-                    ; mov DWORD [r14 + off::SCRATCH], Rd(value)
+                    ; mov DWORD [BYTE r14 + off::SCRATCH], Rd(value)
                     ; lea esi, [r15 - 1]
                     ; movzx esi, si
                     ; mov edi, Rd(value)
@@ -844,7 +851,7 @@ impl Gen<'_> {
                     ; lea r15d, [r15 - 2]
                     ; movzx r15d, r15w
                     ; mov esi, r15d
-                    ; mov edi, DWORD [r14 + off::SCRATCH]
+                    ; mov edi, DWORD [BYTE r14 + off::SCRATCH]
                 );
                 self.call(self.env.write, cycles + 3);
                 self.jump_label(back);
@@ -1119,15 +1126,15 @@ impl Gen<'_> {
         match y {
             0 => {}
             1 => {
-                let (a, f) = (off::ALT + A as i32, off::ALT + F as i32);
+                let (a, f) = (off::ALT + A as i8, off::ALT + F as i8);
                 asm!(self.ops
-                    ; mov rdi, QWORD [r14 + off::CPU]
+                    ; mov rdi, QWORD [BYTE r14 + off::CPU]
                     ; mov esi, r12d
-                    ; movzx r12d, BYTE [rdi + f]
-                    ; mov BYTE [rdi + f], sil
+                    ; movzx r12d, BYTE [BYTE rdi + f]
+                    ; mov BYTE [BYTE rdi + f], sil
                     ; mov esi, eax
-                    ; movzx eax, BYTE [rdi + a]
-                    ; mov BYTE [rdi + a], sil
+                    ; movzx eax, BYTE [BYTE rdi + a]
+                    ; mov BYTE [BYTE rdi + a], sil
                 );
             }
             2 => {
@@ -1262,13 +1269,13 @@ impl Gen<'_> {
                 return Flow::Ended;
             }
             0xD9 => {
-                asm!(self.ops ; mov rdi, QWORD [r14 + off::CPU]);
+                asm!(self.ops ; mov rdi, QWORD [BYTE r14 + off::CPU]);
                 for (i, r) in [(B, 1), (D, 2), (H, EBX)] {
-                    let at = off::ALT + i as i32;
+                    let at = off::ALT + i as i8;
                     asm!(self.ops
-                        ; movzx esi, WORD [rdi + at]
+                        ; movzx esi, WORD [BYTE rdi + at]
                         ; rol Rw(r), 8
-                        ; mov WORD [rdi + at], Rw(r)
+                        ; mov WORD [BYTE rdi + at], Rw(r)
                         ; rol si, 8
                         ; mov Rd(r), esi
                     );
@@ -1302,9 +1309,9 @@ impl Gen<'_> {
             0xF3 | 0xFB => {
                 let on = i8::from(op == 0xFB);
                 asm!(self.ops
-                    ; mov rdi, QWORD [r14 + off::CPU]
-                    ; mov BYTE [rdi + off::IFF1], on
-                    ; mov BYTE [rdi + off::IFF2], on
+                    ; mov rdi, QWORD [BYTE r14 + off::CPU]
+                    ; mov BYTE [BYTE rdi + off::IFF1], on
+                    ; mov BYTE [BYTE rdi + off::IFF2], on
                 );
                 if on != 0 {
                     self.after = After::Ei;
@@ -1521,7 +1528,7 @@ impl Gen<'_> {
             ; and esi, BYTE mask(HF | CF)
             ; lea r12d, [rsi + r12 * 4 + if subtract { i32::from(NF) } else { 0 }]
             ; movzx esi, al
-            ; or r12b, BYTE [r14 + rsi + off::SZ]
+            ; or r12b, BYTE [BYTE r14 + rsi + off::SZ]
         );
     }
 
@@ -1647,16 +1654,16 @@ impl Gen<'_> {
             }
             (1, 5) => {
                 asm!(self.ops
-                    ; mov rdi, QWORD [r14 + off::CPU]
-                    ; movzx esi, BYTE [rdi + off::IFF2]
-                    ; mov BYTE [rdi + off::IFF1], sil
+                    ; mov rdi, QWORD [BYTE r14 + off::CPU]
+                    ; movzx esi, BYTE [BYTE rdi + off::IFF2]
+                    ; mov BYTE [BYTE rdi + off::IFF1], sil
                 );
                 self.take(Taken::Return);
                 return Flow::Ended;
             }
             (1, _) => {
                 let mode = [0, 0, 1, 2][usize::from(y & 3)];
-                asm!(self.ops ; mov rdi, QWORD [r14 + off::CPU] ; mov BYTE [rdi + off::IM], mode);
+                asm!(self.ops ; mov rdi, QWORD [BYTE r14 + off::CPU] ; mov BYTE [BYTE rdi + off::IM], mode);
             }
             _ => self.copy(y & 1 != 0, y >= 6),
         }
@@ -1737,8 +1744,8 @@ pub struct Globals {
 pub fn emit_globals(base: usize, read: usize, read16: usize, write: usize) -> Globals {
     let mut ops = Assembler::new();
     // The processor has the pairs of bytes the other way round.
-    let bytes = [(off::R + A as i32, 0), (off::R + F as i32, 12)];
-    let pairs = [(off::R + B as i32, 1), (off::R + D as i32, 2), (off::R + H as i32, EBX)];
+    let bytes = [(off::R + A as i8, 0), (off::R + F as i8, 12)];
+    let pairs = [(off::R + B as i8, 1), (off::R + D as i8, 2), (off::R + H as i8, EBX)];
     let words = [(off::IX, 8), (off::IY, 9), (off::SP, SP), (off::WZ, WZ)];
     let enter = ops.offset().0;
     asm!(ops
@@ -1751,18 +1758,18 @@ pub fn emit_globals(base: usize, read: usize, read16: usize, write: usize) -> Gl
         ; sub rsp, 8
         ; mov r14, rdi
         ; mov rdi, rdx
-        ; mov QWORD [r14 + off::CPU], rdi
-        ; mov rbp, QWORD [r14 + off::RAM]
-        ; mov r13d, DWORD [r14 + off::CLOCK]
+        ; mov QWORD [BYTE r14 + off::CPU], rdi
+        ; mov rbp, QWORD [BYTE r14 + off::RAM]
+        ; mov r13d, DWORD [BYTE r14 + off::CLOCK]
     );
     for (at, host) in bytes {
-        asm!(ops ; movzx Rd(host), BYTE [rdi + at]);
+        asm!(ops ; movzx Rd(host), BYTE [BYTE rdi + at]);
     }
     for (at, host) in pairs {
-        asm!(ops ; movzx Rd(host), WORD [rdi + at] ; rol Rw(host), 8);
+        asm!(ops ; movzx Rd(host), WORD [BYTE rdi + at] ; rol Rw(host), 8);
     }
     for (at, host) in words {
-        asm!(ops ; movzx Rd(host), WORD [rdi + at]);
+        asm!(ops ; movzx Rd(host), WORD [BYTE rdi + at]);
     }
     align_jump(&mut ops, base, 2);
     asm!(ops ; jmp rsi);
@@ -1780,18 +1787,18 @@ pub fn emit_globals(base: usize, read: usize, read16: usize, write: usize) -> Gl
     ops.align(16, 0xCC);
     asm!(ops
         ; =>out
-        ; mov DWORD [r14 + off::CLOCK], r13d
-        ; mov rdi, QWORD [r14 + off::CPU]
-        ; mov WORD [rdi + off::PC], si
+        ; mov DWORD [BYTE r14 + off::CLOCK], r13d
+        ; mov rdi, QWORD [BYTE r14 + off::CPU]
+        ; mov WORD [BYTE rdi + off::PC], si
     );
     for (at, host) in bytes {
-        asm!(ops ; mov BYTE [rdi + at], Rb(host));
+        asm!(ops ; mov BYTE [BYTE rdi + at], Rb(host));
     }
     for (at, host) in pairs {
-        asm!(ops ; rol Rw(host), 8 ; mov WORD [rdi + at], Rw(host));
+        asm!(ops ; rol Rw(host), 8 ; mov WORD [BYTE rdi + at], Rw(host));
     }
     for (at, host) in words {
-        asm!(ops ; mov WORD [rdi + at], Rw(host));
+        asm!(ops ; mov WORD [BYTE rdi + at], Rw(host));
     }
     asm!(ops
         ; mov eax, r11d
@@ -1817,7 +1824,7 @@ pub fn emit_globals(base: usize, read: usize, read16: usize, write: usize) -> Gl
             ; push r9
             ; push r10
             ; sub rsp, 8
-            ; mov DWORD [r14 + off::CLOCK], r13d
+            ; mov DWORD [BYTE r14 + off::CLOCK], r13d
             ; mov edx, edi
             ; mov ecx, r11d
             ; mov rdi, r14
@@ -1826,7 +1833,7 @@ pub fn emit_globals(base: usize, read: usize, read16: usize, write: usize) -> Gl
         align_jump(&mut ops, base, 2);
         asm!(ops
             ; call rax
-            ; mov r13d, DWORD [r14 + off::CLOCK]
+            ; mov r13d, DWORD [BYTE r14 + off::CLOCK]
             ; mov r11d, eax
             ; add rsp, 8
             ; pop r10

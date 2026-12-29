@@ -210,7 +210,7 @@ const fn ctx(disp: i32) -> Rm {
 fn loc(r: u8) -> Rm {
     match HOST[usize::from(r)] {
         Some(host) => Rm::Reg(host),
-        None => ctx(off::D + 4 * i32::from(r)),
+        None => ctx(i32::from(off::D) + 4 * i32::from(r)),
     }
 }
 
@@ -468,7 +468,7 @@ pub fn emit_entry(out: &mut Emitted, at: &Inner, block: usize, base: usize, env:
         for r in (0..8).filter(|r| at.even >> r & 1 != 0) {
             match loc(an(r)) {
                 Rm::Reg(host) => asm!(ops ; or eax, Rd(host)),
-                Rm::Mem { disp, .. } => asm!(ops ; or eax, [r14 + disp]),
+                Rm::Mem { disp, .. } => asm!(ops ; or eax, [BYTE r14 + disp as i8]),
             }
         }
         align_fused(&mut ops, base, |ops| asm!(ops ; test al, 1), |ops| asm!(ops ; jnz =>leave));
@@ -639,7 +639,7 @@ impl Gen<'_> {
         self.rm(0, &[0x8D], reg, Rm::Mem { base, index, disp });
     }
 
-    /// `reg` = `from` rotated to the right.
+    /// `reg` = `from`, a register of the host or one in the context, rotated to the right.
     fn rorx(&mut self, reg: u8, from: Rm, n: u8) {
         // VEX.LZ.F2.0F3A.W0 F0 /r ib
         let (x, b, base, index, disp) = match from {
@@ -652,8 +652,8 @@ impl Gen<'_> {
         match from {
             Rm::Reg(_) => self.ops.push(0xC0 | field | base & 7),
             Rm::Mem { .. } => {
-                self.ops.push(0x80 | field | base & 7);
-                self.ops.extend(disp.to_le_bytes());
+                let disp = i8::try_from(disp).expect("a register in the context");
+                self.ops.extend([0x40 | field | base & 7, disp as u8]);
             }
         }
         self.ops.push(n);
@@ -679,7 +679,7 @@ impl Gen<'_> {
 
     /// Sets the carry to the bit 0 of the flag X.
     fn carry_from_x(&mut self) {
-        asm!(self.ops ; bt DWORD [r14 + off::X], 0);
+        asm!(self.ops ; bt DWORD [BYTE r14 + off::X], 0);
     }
 
     fn jump_to(&mut self, target: usize) {
@@ -749,7 +749,7 @@ impl Gen<'_> {
     /// Keeps X, which is the carry.
     fn keep_x(&mut self) {
         if self.insn.x_seen {
-            asm!(self.ops ; setc BYTE [r14 + off::X]);
+            asm!(self.ops ; setc BYTE [BYTE r14 + off::X]);
         }
     }
 
@@ -921,7 +921,7 @@ impl Gen<'_> {
                     self.spend(spent);
                     match pc {
                         Some(pc) => asm!(self.ops ; mov ecx, pc as i32),
-                        None => asm!(self.ops ; mov ecx, DWORD [r14 + off::PC]),
+                        None => asm!(self.ops ; mov ecx, DWORD [BYTE r14 + off::PC]),
                     }
                     self.jump_to(self.env.exits[ExitReason::Event as usize]);
                 }
@@ -1129,9 +1129,9 @@ impl Gen<'_> {
             | (sz.bytes() << HOW_BYTES)
             | if d.write { HOW_WRITE } else { 0 }
             | if self.block.in_ram { HOW_IN_RAM } else { 0 };
-        asm!(self.ops ; =>call ; mov DWORD [r14 + off::HOW], how as i32);
+        asm!(self.ops ; =>call ; mov DWORD [BYTE r14 + off::HOW], how as i32);
         if !d.write {
-            asm!(self.ops ; mov DWORD [r14 + off::FETCHED], d.fetched as i32);
+            asm!(self.ops ; mov DWORD [BYTE r14 + off::FETCHED], d.fetched as i32);
         }
         self.call_to(self.env.device);
         self.jcc(0x2, leave);
@@ -1593,14 +1593,14 @@ impl Gen<'_> {
                 self.load(Size::W, EDX, status);
                 self.save();
                 self.same_mode(false);
-                asm!(self.ops ; mov DWORD [r14 + off::SCRATCH], edx);
+                asm!(self.ops ; mov DWORD [BYTE r14 + off::SCRATCH], edx);
                 let pc = self.based(7, 2, Size::L);
                 self.load(Size::L, EDX, pc);
                 self.find_target();
                 asm!(self.ops
-                    ; mov rcx, QWORD [rax + off::TARGET_ENTRY]
-                    ; mov DWORD [r14 + off::PC], edx
-                    ; mov edx, DWORD [r14 + off::SCRATCH]
+                    ; mov rcx, QWORD [BYTE rax + off::TARGET_ENTRY]
+                    ; mov DWORD [BYTE r14 + off::PC], edx
+                    ; mov edx, DWORD [BYTE r14 + off::SCRATCH]
                 );
                 self.moved[7] = 6;
                 self.commit();
@@ -1626,8 +1626,8 @@ impl Gen<'_> {
             ; movzx eax, r12b
             ; lea edx, [rdx + 2 * rax]
             ; bt r12d, C_UP
-            ; adc edx, [r14 + off::SYSTEM]
-            ; mov eax, [r14 + off::X]
+            ; adc edx, [BYTE r14 + off::SYSTEM]
+            ; mov eax, [BYTE r14 + off::X]
             ; shl eax, 4
             ; or edx, eax
         );
@@ -1650,7 +1650,7 @@ impl Gen<'_> {
     /// Takes N, Z, V, C and X from the status register's lower byte in `edx`. Changes `eax`.
     fn set_ccr(&mut self) {
         if self.insn.x_seen {
-            asm!(self.ops ; bt edx, 4 ; setc BYTE [r14 + off::X]);
+            asm!(self.ops ; bt edx, 4 ; setc BYTE [BYTE r14 + off::X]);
         }
         if self.insn.flags_seen {
             asm!(self.ops
@@ -1675,7 +1675,7 @@ impl Gen<'_> {
         align_fused(
             &mut self.ops,
             self.base,
-            |ops| asm!(ops ; test DWORD [r14 + off::SYSTEM], SUPERVISOR as i32),
+            |ops| asm!(ops ; test DWORD [BYTE r14 + off::SYSTEM], SUPERVISOR as i32),
             |ops| asm!(ops ; jz =>leave),
         );
         if !same {
@@ -1699,7 +1699,7 @@ impl Gen<'_> {
         asm!(self.ops
             ; mov eax, edx
             ; and eax, (SUPERVISOR | MASK) as i32
-            ; mov DWORD [r14 + off::SYSTEM], eax
+            ; mov DWORD [BYTE r14 + off::SYSTEM], eax
         );
         if lower {
             let label = self.ops.new_dynamic_label();
@@ -1707,7 +1707,7 @@ impl Gen<'_> {
             align_fused(
                 &mut self.ops,
                 self.base,
-                |ops| asm!(ops ; cmp eax, DWORD [r14 + off::IRQ]),
+                |ops| asm!(ops ; cmp eax, DWORD [BYTE r14 + off::IRQ]),
                 |ops| asm!(ops ; jb =>label),
             );
             self.cold.push(Cold::Interrupt { label, pc, spent: self.spent + self.insn.cycles });
@@ -1992,12 +1992,12 @@ impl Gen<'_> {
             ; xor eax, ecx
             ; and eax, (1 << TARGET_BITS) - 1
             ; shl eax, TARGET_SHIFT as i8
-            ; add rax, QWORD [r14 + off::TARGETS]
+            ; add rax, QWORD [BYTE r14 + off::TARGETS]
         );
         align_fused(
             &mut self.ops,
             self.base,
-            |ops| asm!(ops ; cmp DWORD [rax + off::TARGET_PC], edx),
+            |ops| asm!(ops ; cmp DWORD [BYTE rax + off::TARGET_PC], edx),
             |ops| asm!(ops ; jne =>leave),
         );
     }
@@ -2011,7 +2011,7 @@ impl Gen<'_> {
         }
         self.find_target();
         if link {
-            asm!(self.ops ; mov rdx, QWORD [rax + off::TARGET_ENTRY]);
+            asm!(self.ops ; mov rdx, QWORD [BYTE rax + off::TARGET_ENTRY]);
             // An address on the stack takes `ecx` and `eax` at most.
             self.push(Val::Imm(self.insn.next_pc()));
         }
@@ -2022,7 +2022,7 @@ impl Gen<'_> {
             asm!(self.ops ; jmp rdx);
         } else {
             align_jump(&mut self.ops, self.base, 3);
-            asm!(self.ops ; jmp QWORD [rax + off::TARGET_ENTRY]);
+            asm!(self.ops ; jmp QWORD [BYTE rax + off::TARGET_ENTRY]);
         }
     }
 
@@ -2064,7 +2064,7 @@ impl Gen<'_> {
             Shift::Rox => {
                 self.carry_from_x();
                 self.shift_imm(sz, digit, to, n);
-                asm!(self.ops ; setc cl ; mov BYTE [r14 + off::X], cl);
+                asm!(self.ops ; setc cl ; mov BYTE [BYTE r14 + off::X], cl);
                 if self.insn.flags_seen {
                     self.test(sz, to);
                     self.flags_with_carry(false);
@@ -2082,7 +2082,7 @@ impl Gen<'_> {
                 self.shift_imm(sz, digit, to, n);
                 asm!(self.ops ; setc cl);
                 if self.insn.x_seen {
-                    asm!(self.ops ; mov BYTE [r14 + off::X], cl);
+                    asm!(self.ops ; mov BYTE [BYTE r14 + off::X], cl);
                 }
                 self.flags_with_carry(true);
             }
@@ -2140,7 +2140,7 @@ impl Gen<'_> {
         }
         self.mov(sz, to, EDX);
         if self.insn.x_seen && op != Shift::Ro {
-            asm!(self.ops ; mov BYTE [r14 + off::X], cl);
+            asm!(self.ops ; mov BYTE [BYTE r14 + off::X], cl);
         }
         if self.insn.flags_seen {
             self.test(sz, Rm::Reg(EDX));
@@ -2239,7 +2239,7 @@ impl Gen<'_> {
             let attr = if store { ATTR_WRITE } else { ATTR_READ } as i8;
             asm!(self.ops ; and ecx, 0xFF_FFFF);
             align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test cl, 1), |ops| asm!(ops ; jnz =>leave));
-            asm!(self.ops ; mov eax, ecx ; shr eax, PAGE_SHIFT as i8 ; add rax, QWORD [r14 + off::ATTRS]);
+            asm!(self.ops ; mov eax, ecx ; shr eax, PAGE_SHIFT as i8 ; add rax, QWORD [BYTE r14 + off::ATTRS]);
             align_fused(
                 &mut self.ops,
                 self.base,
@@ -2248,7 +2248,7 @@ impl Gen<'_> {
             );
             asm!(self.ops ; lea eax, [rcx + total - 1]);
             align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp eax, 0xFF_FFFF), |ops| asm!(ops ; ja =>leave));
-            asm!(self.ops ; shr eax, PAGE_SHIFT as i8 ; add rax, QWORD [r14 + off::ATTRS]);
+            asm!(self.ops ; shr eax, PAGE_SHIFT as i8 ; add rax, QWORD [BYTE r14 + off::ATTRS]);
             align_fused(
                 &mut self.ops,
                 self.base,
@@ -2398,7 +2398,7 @@ pub struct Globals {
 /// the code is to leave, or [`ExitReason::Next`].
 pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
     let mut ops = Assembler::new();
-    let mapped = || (0..16u8).filter_map(|r| HOST[usize::from(r)].map(|host| (off::D + 4 * i32::from(r), host)));
+    let mapped = || (0..16u8).filter_map(|r| HOST[usize::from(r)].map(|host| (off::D + 4 * r as i8, host)));
     let enter = ops.offset().0;
     asm!(ops
         ; push rbx
@@ -2410,12 +2410,12 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
         ; sub rsp, 8
         ; mov r14, rdi
         ; mov rax, rsi
-        ; mov r15, QWORD [r14 + off::FASTMEM]
-        ; mov r13d, DWORD [r14 + off::LEFT]
-        ; mov r12d, DWORD [r14 + off::FLAGS]
+        ; mov r15, QWORD [BYTE r14 + off::FASTMEM]
+        ; mov r13d, DWORD [BYTE r14 + off::LEFT]
+        ; mov r12d, DWORD [BYTE r14 + off::FLAGS]
     );
     for (at, host) in mapped() {
-        asm!(ops ; mov Rd(host), DWORD [r14 + at]);
+        asm!(ops ; mov Rd(host), DWORD [BYTE r14 + at]);
     }
     align_jump(&mut ops, base, 2);
     asm!(ops ; jmp rax);
@@ -2425,16 +2425,16 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
     for reason in [Next, Interpret, Budget, Modified, Event] {
         ops.align(16, 0xCC);
         env.exits[reason as usize] = base + ops.offset().0;
-        asm!(ops ; mov DWORD [r14 + off::REASON], reason as i32 ; jmp =>out);
+        asm!(ops ; mov DWORD [BYTE r14 + off::REASON], reason as i32 ; jmp =>out);
     }
     ops.align(16, 0xCC);
-    asm!(ops ; =>out ; mov DWORD [r14 + off::PC], ecx);
+    asm!(ops ; =>out ; mov DWORD [BYTE r14 + off::PC], ecx);
     for (at, host) in mapped() {
-        asm!(ops ; mov DWORD [r14 + at], Rd(host));
+        asm!(ops ; mov DWORD [BYTE r14 + at], Rd(host));
     }
     asm!(ops
-        ; mov DWORD [r14 + off::LEFT], r13d
-        ; mov DWORD [r14 + off::FLAGS], r12d
+        ; mov DWORD [BYTE r14 + off::LEFT], r13d
+        ; mov DWORD [BYTE r14 + off::FLAGS], r12d
         ; add rsp, 8
         ; pop r15
         ; pop r14
@@ -2455,7 +2455,7 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
                 ; and ecx, 0xFF_FFFF
                 ; mov eax, ecx
                 ; shr eax, PAGE_SHIFT as i8
-                ; add rax, QWORD [r14 + off::ATTRS]
+                ; add rax, QWORD [BYTE r14 + off::ATTRS]
                 ; test BYTE [rax], attr as i8
                 ; jz BYTE >fail
             );
@@ -2465,7 +2465,7 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
                     ; cmp eax, 0xFF_FFFF
                     ; ja BYTE >fail
                     ; shr eax, PAGE_SHIFT as i8
-                    ; add rax, QWORD [r14 + off::ATTRS]
+                    ; add rax, QWORD [BYTE r14 + off::ATTRS]
                     ; test BYTE [rax], attr as i8
                     ; jz BYTE >fail
                 );
@@ -2479,20 +2479,20 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
     let call = |ops: &mut Assembler, function: usize, kept: u8| {
         let guest = || mapped().filter(|(_, host)| matches!(host, 6..=11));
         for (at, host) in guest() {
-            asm!(ops ; mov DWORD [r14 + at], Rd(host));
+            asm!(ops ; mov DWORD [BYTE r14 + at], Rd(host));
         }
         asm!(ops
             ; push Rq(kept)
-            ; mov DWORD [r14 + off::LEFT], r13d
+            ; mov DWORD [BYTE r14 + off::LEFT], r13d
             ; mov rdi, r14
             ; mov esi, ecx
             ; mov rax, QWORD function as i64
             ; call rax
             ; pop Rq(kept)
-            ; mov r13d, DWORD [r14 + off::LEFT]
+            ; mov r13d, DWORD [BYTE r14 + off::LEFT]
         );
         for (at, host) in guest() {
-            asm!(ops ; mov Rd(host), DWORD [r14 + at]);
+            asm!(ops ; mov Rd(host), DWORD [BYTE r14 + at]);
         }
     };
     ops.align(16, 0xCC);
@@ -2514,7 +2514,7 @@ pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
         ; mov eax, Budget as i32
         ; leave:
         ; add rsp, 8
-        ; mov DWORD [r14 + off::REASON], eax
+        ; mov DWORD [BYTE r14 + off::REASON], eax
         ; jmp =>out
     );
     Globals { code: ops.finalize(), enter, env }

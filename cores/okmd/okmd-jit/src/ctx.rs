@@ -55,14 +55,14 @@ pub struct JitCtx {
     pub attrs: u64,
     /// The blocks that jumps through a register or from the stack go to ([`Targets`]).
     pub targets: u64,
+    /// How a device is reached, as [`HOW_WRITE`] and the others say,
+    pub how: u32,
+    /// and for a read the address of the word that the processor has fetched last before.
+    pub fetched: u32,
     /// The bus, for an access of a device and for events.
     pub bus: u64,
     /// The clock at which no cycles are left: how the code tells what time it is.
     pub end: u64,
-    /// How the device is reached, as [`HOW_WRITE`] and the others say,
-    pub how: u32,
-    /// and for a read the address of the word that the processor has fetched last before.
-    pub fetched: u32,
     /// The accesses of devices that compiled code had the bus do.
     pub devices: u64,
     /// The frame that runs, as the VDP counts them.
@@ -148,24 +148,30 @@ impl Targets {
     }
 }
 
-/// Offsets of fields for the code generator.
+/// Offsets of fields for the code generator, each a displacement of a byte.
 pub mod off {
     use super::*;
-    pub const D: i32 = offset_of!(JitCtx, d) as i32;
-    pub const A: i32 = offset_of!(JitCtx, a) as i32;
-    pub const X: i32 = offset_of!(JitCtx, x) as i32;
-    pub const FLAGS: i32 = offset_of!(JitCtx, flags) as i32;
-    pub const LEFT: i32 = offset_of!(JitCtx, left) as i32;
-    pub const PC: i32 = offset_of!(JitCtx, pc) as i32;
-    pub const REASON: i32 = offset_of!(JitCtx, reason) as i32;
-    pub const SCRATCH: i32 = offset_of!(JitCtx, scratch) as i32;
-    pub const SYSTEM: i32 = offset_of!(JitCtx, system) as i32;
-    pub const IRQ: i32 = offset_of!(JitCtx, irq) as i32;
-    pub const FASTMEM: i32 = offset_of!(JitCtx, fastmem) as i32;
-    pub const ATTRS: i32 = offset_of!(JitCtx, attrs) as i32;
-    pub const TARGETS: i32 = offset_of!(JitCtx, targets) as i32;
-    pub const HOW: i32 = offset_of!(JitCtx, how) as i32;
-    pub const FETCHED: i32 = offset_of!(JitCtx, fetched) as i32;
-    pub const TARGET_PC: i32 = offset_of!(Target, pc) as i32;
-    pub const TARGET_ENTRY: i32 = offset_of!(Target, entry) as i32;
+
+    const fn near(offset: usize) -> i8 {
+        assert!(offset <= i8::MAX as usize, "a field that compiled code uses, out of a byte's reach");
+        offset as i8
+    }
+
+    pub const D: i8 = near(offset_of!(JitCtx, d));
+    pub const A: i8 = near(offset_of!(JitCtx, a));
+    pub const X: i8 = near(offset_of!(JitCtx, x));
+    pub const FLAGS: i8 = near(offset_of!(JitCtx, flags));
+    pub const LEFT: i8 = near(offset_of!(JitCtx, left));
+    pub const PC: i8 = near(offset_of!(JitCtx, pc));
+    pub const REASON: i8 = near(offset_of!(JitCtx, reason));
+    pub const SCRATCH: i8 = near(offset_of!(JitCtx, scratch));
+    pub const SYSTEM: i8 = near(offset_of!(JitCtx, system));
+    pub const IRQ: i8 = near(offset_of!(JitCtx, irq));
+    pub const FASTMEM: i8 = near(offset_of!(JitCtx, fastmem));
+    pub const ATTRS: i8 = near(offset_of!(JitCtx, attrs));
+    pub const TARGETS: i8 = near(offset_of!(JitCtx, targets));
+    pub const HOW: i8 = near(offset_of!(JitCtx, how));
+    pub const FETCHED: i8 = near(offset_of!(JitCtx, fetched));
+    pub const TARGET_PC: i8 = near(offset_of!(Target, pc));
+    pub const TARGET_ENTRY: i8 = near(offset_of!(Target, entry));
 }
