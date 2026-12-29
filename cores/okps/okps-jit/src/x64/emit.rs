@@ -20,7 +20,8 @@
 //!
 //! A block looks once, as it is entered, whether its last instruction starts before the next event,
 //! and does not begin otherwise. One that so often did not is compiled a second time, with a look
-//! before each instruction ([`emit_block`]'s `stops`), and goes on in that code then.
+//! before each instruction ([`emit_block`]'s `stops`), and goes on in that code then. There, events happen
+//! between two instructions ([`Env::event`]), and the block goes on after most of them.
 //!
 //! At each line of the instruction cache that a block comes to, it looks whether the cache has it,
 //! and has the line filled if not. A line that the cache has but not as RAM does now is the
@@ -121,12 +122,15 @@ mod frame {
     /// Why the code leaves.
     pub const REASON: i32 = 16;
     /// The pointers of [`super::Pointers`], in their order.
-    pub const POINTERS: i32 = 32;
+    pub const POINTERS: i32 = 24;
     pub const RAM: i32 = POINTERS;
     pub const SCRATCHPAD: i32 = POINTERS + 8;
     pub const CODE: i32 = POINTERS + 16;
     pub const TARGETS: i32 = POINTERS + 24;
-    pub const SIZE: i32 = POINTERS + 32;
+    pub const WAITS: i32 = POINTERS + 32;
+    /// A multiple of 16, with which the calls of functions find the stack as they need it.
+    pub const SIZE: i32 = POINTERS + 40;
+    const _: () = assert!(SIZE % 16 == 0);
 }
 
 /// What a run of compiled code is given.
@@ -138,8 +142,10 @@ pub struct Pointers {
     pub scratchpad: *mut u8,
     /// [`okps_core::arena::Arena::code_ptr`],
     pub code: *const u64,
-    /// and the blocks that jumps through a register go to ([`super::Targets`]).
+    /// the blocks that jumps through a register go to ([`super::Targets`]),
     pub targets: *const super::Target,
+    /// and what is known of the loops in which the program waits.
+    pub waits: *mut super::Waits,
 }
 
 /// The addresses that compiled blocks jump to or call ([`emit_globals`]).
@@ -165,6 +171,9 @@ pub struct Env {
     /// Fills the line of the cache from the physical address in `ecx` on, if the time in `eax` allows
     /// it: 0 in `eax`, or why the code is to leave.
     pub fill: usize,
+    /// Has the events happen that are due before the instruction whose address is in `ecx`, in a delay slot
+    /// if `eax` is not 0; `rdx` is [`Pointers::waits`]. Gives 0 in `eax`, or why the code is to leave.
+    pub event: usize,
     /// Has the GTE run the command in `ecx`,
     pub command: usize,
     /// give the register whose number that is in `eax`,
@@ -363,6 +372,12 @@ enum Cold {
         label: DynamicLabel,
         point: usize,
         to: u32,
+    },
+    /// Has the events happen that are due before an instruction.
+    Event {
+        label: DynamicLabel,
+        back: DynamicLabel,
+        point: usize,
     },
     /// Has the cache's line from the instruction on filled, the `n`th of the block.
     Fill {
@@ -783,9 +798,9 @@ impl Gen<'_> {
         if self.stops || n > last { 0 } else { self.worst[last] - self.worst[n] }
     }
 
-    /// Leaves if the next event is due.
+    /// Has the next event happen if it is due.
     fn stop(&mut self, pc: u32) {
-        let label = self.leaving(ExitReason::Event, self.before(pc));
+        let (label, back) = (self.ops.new_dynamic_label(), self.ops.new_dynamic_label());
         let pend = self.pend;
         asm!(self.ops ; lea rax, [rbx + pend]);
         align_fused(
@@ -794,6 +809,9 @@ impl Gen<'_> {
             |ops| asm!(ops ; cmp rax, [r14 + off::DEADLINE]),
             |ops| asm!(ops ; jae =>label),
         );
+        asm!(self.ops ; =>back);
+        let point = self.point(self.before(pc));
+        self.out.cold.push(Cold::Event { label, back, point });
     }
 
     /// Has the instruction cache have the line from the instruction at `pc` on.
@@ -1033,14 +1051,6 @@ impl Gen<'_> {
         self.point_at(place, self.start)
     }
 
-    /// A label where the code leaves at `place` as things are.
-    fn leaving(&mut self, reason: ExitReason, place: Place) -> DynamicLabel {
-        let point = self.point(place);
-        let label = self.ops.new_dynamic_label();
-        self.out.cold.push(Cold::Leave { label, point, reason });
-        label
-    }
-
     /// A label where the instruction is left to the interpreter.
     fn interpret(&mut self) -> DynamicLabel {
         let point = self.undone();
@@ -1171,6 +1181,12 @@ impl Gen<'_> {
     fn leave(&mut self, point: usize, reason: Option<ExitReason>) {
         let p = self.out.points[point].clone();
         self.write_back(&p);
+        spend(&mut self.ops, p.pend);
+        self.go(&p, reason);
+    }
+
+    /// The rest of [`Gen::leave`]: the console and `rbx` have all but the address.
+    fn go(&mut self, p: &Point, reason: Option<ExitReason>) {
         match p.place {
             Place::At(pc) => asm!(self.ops ; mov DWORD [r14 + off::PC], pc as i32),
             Place::Slot(pc, decision) => {
@@ -1186,7 +1202,6 @@ impl Gen<'_> {
                 asm!(self.ops ; mov [r14 + off::PC], edx);
             }
         }
-        spend(&mut self.ops, p.pend);
         let to = reason.map_or(self.env.out, |r| self.env.exits[r as usize]);
         jump_to(&mut self.ops, self.base, to);
     }
@@ -1288,6 +1303,25 @@ impl Gen<'_> {
             Cold::Exit { label, point, to } => {
                 asm!(self.ops ; =>*label);
                 self.exit(*point, *to);
+            }
+            &Cold::Event { label, back, point } => {
+                let p = self.out.points[point].clone();
+                let (Place::At(pc) | Place::Slot(pc, _)) = p.place else { unreachable!("it is before an instruction") };
+                let slot = i32::from(matches!(p.place, Place::Slot(..)));
+                asm!(self.ops ; =>label);
+                self.write_back(&p);
+                spend(&mut self.ops, p.pend);
+                asm!(self.ops ; mov ecx, pc as i32 ; mov eax, slot ; mov rdx, [rsp + frame::WAITS]);
+                call_to(&mut self.ops, self.base, self.env.event);
+                let leaves = self.ops.new_dynamic_label();
+                align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>leaves));
+                spend(&mut self.ops, -p.pend);
+                if p.loading != 0 {
+                    asm!(self.ops ; mov DWORD [r14 + off::LOAD], 0);
+                }
+                align_jump(&mut self.ops, self.base, 5);
+                asm!(self.ops ; jmp =>back ; =>leaves ; mov [rsp + frame::REASON], eax);
+                self.go(&p, None);
             }
             &Cold::Fill { label, back, point, n, phys, cycles } => {
                 let need = if self.stops { 0 } else { cycles + self.rest(n) };
@@ -2272,6 +2306,8 @@ pub struct Functions {
     pub write_side: usize,
     /// `fn(*mut PlayStation, phys: u32, _, need: u32) -> u32` for [`Env::fill`].
     pub fill: usize,
+    /// `fn(*mut PlayStation, pc: u32, *mut Waits, slot: u32) -> u32` for [`Env::event`].
+    pub event: usize,
     /// `fn(*mut Gte, n: u32, value: u32) -> u32` for those of the GTE.
     pub command: usize,
     pub gte_read: usize,
@@ -2364,8 +2400,10 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         *at = call(&mut ops, function, false);
         asm!(ops ; mov rdx, rax ; shr rdx, 32 ; ret);
     }
-    env.fill = call(&mut ops, functions.fill, false);
-    asm!(ops ; ret);
+    for (function, at) in [(functions.fill, &mut env.fill), (functions.event, &mut env.event)] {
+        *at = call(&mut ops, function, false);
+        asm!(ops ; ret);
+    }
     for (function, at) in [
         (functions.command, &mut env.command),
         (functions.gte_read, &mut env.gte_read),

@@ -292,6 +292,7 @@ impl X64Jit {
             write: write as *const () as usize,
             write_side: write_side as *const () as usize,
             fill: fill as *const () as usize,
+            event: event as *const () as usize,
             command: command as *const () as usize,
             gte_read: gte_read as *const () as usize,
             gte_write: gte_write as *const () as usize,
@@ -748,7 +749,7 @@ impl X64Jit {
                 && console.bus.gpu.frames == frame
                 && let Some(key) = Self::key(console)
             {
-                if due && self.waits.may_wait(console) {
+                if due && self.waits.looks_at(console) {
                     self.waits.run(console, frame, &mut self.stats, &mut after)?;
                     continue;
                 }
@@ -864,17 +865,24 @@ impl X64Jit {
             scratchpad: arena.scratchpad_ptr(),
             code: arena.code_ptr(),
             targets: self.targets.0.as_ptr(),
+            waits: &raw mut self.waits,
         };
         // SAFETY: `entry` is that of a block in the code cache, whose code was made for consoles of this
-        // layout. It has the console to itself, whose memories the pointers are, and calls only the
-        // functions below with it.
+        // layout. It has the console to itself, whose memories the pointers are, and `self.waits`, and calls
+        // only the functions below with them.
         let reason = unsafe { (self.enter)(console, entry as *const u8, &pointers, base) };
         self.stats.dispatches += 1;
         let cpu = &mut console.cpu;
         if cpu.delay == NO_DELAY {
             cpu.next_pc = cpu.pc.wrapping_add(4);
         }
-        ExitReason::ALL[reason as usize]
+        let reason = ExitReason::ALL[reason as usize];
+        if reason == ExitReason::Came {
+            // Its events are over, and an interrupt is what is left to come.
+            console.step();
+            self.stats.interpreted += 1;
+        }
+        reason
     }
 }
 
@@ -984,6 +992,28 @@ unsafe extern "sysv64" fn fill(console: *mut PlayStation, phys: u32, _: u32, nee
         Ok(_) => 0,
         Err(Unanswered) => ExitReason::Undone as u32,
     }
+}
+
+/// An event is due before the instruction at `pc`, which is in a delay slot if `slot` is not 0: has it happen
+/// and all others that are due, and gives 0 if compiled code goes on, or else why it is to leave.
+///
+/// # Safety
+///
+/// `console` is the console that compiled code runs for, and `waits` that of its JIT.
+unsafe extern "sysv64" fn event(console: *mut PlayStation, pc: u32, waits: *mut Waits, slot: u32) -> u32 {
+    // SAFETY: as in `read`.
+    let (console, waits) = unsafe { (&mut *console, &mut *waits) };
+    if slot == 0 {
+        console.cpu.pc = pc;
+        if waits.stops(console) {
+            return ExitReason::Event as u32;
+        }
+    }
+    let frame = console.bus.gpu.frames;
+    console.bus.events();
+    let bus = &console.bus;
+    let leave = bus.gpu.frames != frame || console.cpu.interrupted(bus.irq()) || !bus.code_writes.is_empty();
+    if leave { ExitReason::Came as u32 } else { 0 }
 }
 
 /// # Safety

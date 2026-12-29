@@ -140,6 +140,7 @@ fn block_listing(console: &PlayStation, pc: u32, reason: ExitReason) -> Vec<Stri
         ExitReason::Interpret | ExitReason::Undone => format!("(left the instruction at {at} to the interpreter)"),
         ExitReason::Budget => format!("(stopped at {at}, as the next event is too near)"),
         ExitReason::Event => format!("(stopped at {at} for an event, an interrupt or changed code)"),
+        ExitReason::Came => format!("(stopped for an event, then the interpreter came to {at})"),
         ExitReason::Skipped => "(skipped iterations of the loop there, in which the program waits)".to_owned(),
     });
     lines

@@ -108,16 +108,19 @@ pub enum ExitReason {
     /// done, unless the cache was filled for it: it is the interpreter's this time, as it raises an
     /// exception, or the instruction cache has something else there than RAM.
     Undone = 5,
+    /// Events came before the next instruction, after which code changed, an interrupt comes or the picture
+    /// ended: the interpreter has done that instruction.
+    Came = 6,
     /// Not of compiled code: the dispatcher skipped iterations of a loop in which the program waits, from
     /// one start of it to another.
-    Skipped = 6,
+    Skipped = 7,
 }
 
 impl ExitReason {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
     /// All of them, by their numbers.
     pub const ALL: [Self; Self::COUNT] =
-        [Self::Next, Self::Interpret, Self::Budget, Self::Event, Self::Jumped, Self::Undone, Self::Skipped];
+        [Self::Next, Self::Interpret, Self::Budget, Self::Event, Self::Jumped, Self::Undone, Self::Came, Self::Skipped];
 }
 
 /// What the dispatcher has for a block.

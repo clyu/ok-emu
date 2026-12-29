@@ -89,6 +89,10 @@ pub struct Waits {
     places: Box<[Place]>,
     /// The stack pointer and the return address when the last event came.
     last: (u32, u32),
+    /// Where compiled code left an event to the dispatcher, for it to run the loop there ([`Waits::stops`]).
+    stopped: Option<u32>,
+    /// Whether the events that compiled code came to were odd in number.
+    turn: bool,
     /// The events that came, less those that paid for what was run in vain: with more than none left, a
     /// loop is looked for where none is known.
     looks: i64,
@@ -573,6 +577,8 @@ impl Waits {
             eager,
             places: vec![Place::default(); PLACES].into_boxed_slice(),
             last: (0, 0),
+            stopped: None,
+            turn: false,
             looks: LOOKS,
             iteration: Iteration::default(),
             path: Vec::new(),
@@ -590,7 +596,7 @@ impl Waits {
     /// An event came before the next instruction, where nothing keeps compiled code from running: whether
     /// to look if the program waits there. Skipping was worth it there, or the program is where it was at the
     /// last event, as far as the stack tells, and not too much was run in vain, here and elsewhere.
-    pub fn may_wait(&mut self, console: &PlayStation) -> bool {
+    fn may_wait(&mut self, console: &PlayStation) -> bool {
         let r = &console.cpu.r;
         let now = (r[29], r[31]);
         let stays = std::mem::replace(&mut self.last, now) == now;
@@ -604,6 +610,22 @@ impl Waits {
         let passes = place.pass > 0;
         place.pass = place.pass.saturating_sub(1);
         stays && looks && !passes
+    }
+
+    /// [`Waits::may_wait`] for compiled code, before the event: whether that is the dispatcher's, which then
+    /// looks at the program there. An eager one leaves every other event to compiled code where running a
+    /// loop here was not worth it, so that both ways are taken.
+    pub fn stops(&mut self, console: &PlayStation) -> bool {
+        self.turn = !self.turn;
+        let passes = self.eager && self.turn && self.place(console.cpu.pc).failures > 0;
+        let stops = self.may_wait(console) && !passes;
+        self.stopped = stops.then_some(console.cpu.pc);
+        stops
+    }
+
+    /// [`Waits::may_wait`] for the dispatcher, after the event.
+    pub fn looks_at(&mut self, console: &PlayStation) -> bool {
+        self.stopped.take() == Some(console.cpu.pc) || self.may_wait(console)
     }
 
     /// Runs the program from the next instruction on, before which no event is due, as long as it waits,

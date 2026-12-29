@@ -826,8 +826,109 @@ fn code_that_events_stop_anywhere_is_compiled_once() {
     let ran = compare(console, LAZY, 80).unwrap_or_else(|e| panic!("{e}"));
     // The program's blocks of 48 instructions, and as many for the rest: its loop and the handler.
     assert!(ran.blocks_compiled <= 2 * LONG / 48, "{ran:?}");
-    // The interpreter goes on up to the next of them, 24 instructions on, some 270 times a frame.
-    assert!(ran.interpreted < 80 * 270 * 48, "{ran:?}");
+    // It goes on after the events by itself, some 270 of them a frame: hardly anything is left to the
+    // dispatcher and the interpreter.
+    assert!(ran.dispatches < 80 * 20 && ran.interpreted < 80 * 1000, "{ran:?}");
+}
+
+/// [`console`] with events that come every few instructions, mostly without an interrupt: a timer comes to its
+/// target, and the GPU gets a list whose end is its start, for which the processor stands still. [`go_on`] has
+/// more.
+fn interleaved(seed: u64) -> PlayStation {
+    let mut console = console(seed);
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let bus = &mut console.bus;
+    // Rectangles of sizes that take the GPU different times, with entries that have none between them.
+    for n in 0..LIST_ENTRIES {
+        let words = if rng.one_in(3) { 3 } else { 0 };
+        let entry = [
+            words << 24 | (LIST + 16 * ((n + 1) % LIST_ENTRIES)),
+            0x6000_0000 | rng.below(1 << 24),
+            0x10_0010,
+            rng.below(24) << 16 | rng.below(24),
+        ];
+        entry.iter().enumerate().for_each(|(i, &w)| bus.set_ram_word(LIST + 16 * n + 4 * i as u32, w));
+    }
+    often(&mut console, 90 + rng.below(200));
+    console
+}
+
+/// Has an event come every so many cycles: timer 0 comes to its target, which is no interrupt.
+fn often(console: &mut PlayStation, cycles: u32) {
+    use okps_core::cpu::exec::{Bus, Size};
+    for (at, v) in [(0x1F80_1108, cycles), (0x1F80_1104, 0x58)] {
+        console.bus.write(at, Size::Word, v).unwrap();
+    }
+}
+
+const LIST: u32 = 0x10_0000;
+const LIST_ENTRIES: u32 = 64;
+
+/// Has [`interleaved`]'s program go on somewhere, as it may be in a loop or without interrupts, and starts its
+/// list again, and a transfer from the SPU to a part of the program, a word now and then.
+fn go_on(frame: u32, console: &mut PlayStation) {
+    use okps_core::cpu::exec::{Bus, Size};
+    let mut rng = Rng(u64::from(frame) + 1);
+    let cpu = &mut console.cpu;
+    for (r, v) in BASES {
+        cpu.r[r as usize] = v;
+    }
+    cpu.cop0.sr = cpu.r[24];
+    cpu.jump(0x8000_0000 + CODE + 4 * rng.below(INSNS));
+    for (at, v) in [(0x1F80_1074, 0x41), (0x1F80_1814, 0x0400_0002), (0x1F80_10A0, LIST), (0x1F80_10A8, 0x0100_0401)] {
+        console.bus.write(at, Size::Word, v).unwrap();
+    }
+    copy_from_silence(console, CODE + 4 * (64 + rng.below(INSNS - 64)), 64);
+}
+
+/// Starts a transfer of `words` words from the SPU, which are 0, to `to` and before it, a few now and then.
+/// It comes to a block of code from its end, which has not run yet if the block is running.
+fn copy_from_silence(console: &mut PlayStation, to: u32, words: u32) {
+    use okps_core::cpu::exec::{Bus, Size};
+    console.bus.write(0x1F80_1DAA, Size::Half, 0xC030).unwrap();
+    for (at, v) in
+        [(0x1F80_10F0, 0x0FFF_FFFF), (0x1F80_10C0, to), (0x1F80_10C4, words << 16 | 1), (0x1F80_10C8, 0x0100_0202)]
+    {
+        console.bus.write(at, Size::Word, v).unwrap();
+    }
+}
+
+#[test]
+fn events_come_between_instructions_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let seeds: Vec<u64> = (0..48).collect();
+    ok_test::each(&seeds, |&seed| {
+        let config = [LAZY, LAZY, LINKED, UNLINKED][seed as usize % 4];
+        let ran = compare_changing(|| interleaved(seed), config, 12, go_on);
+        let ran = ran.unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
+        assert!(ran.stopping_blocks >= 5, "seed {seed}, {config:?}: {ran:?}");
+    });
+}
+
+/// DMA changes the code ahead of the instruction before which it moves some words, in the same block at times.
+/// The cache does not have that code yet: there is more than it has room for.
+#[test]
+fn code_that_events_change_runs_as_it_is_then() {
+    if !Jit::supported() {
+        return;
+    }
+    const LONG: u32 = 1900;
+    let console = || waiting_program(|a| (0..LONG).for_each(|n| _ = a.addiu(T1, T1, n as i32)));
+    let original = console();
+    let code: Vec<u32> = (0..LONG).map(|n| original.bus.ram_word(CODE + 4 * n)).collect();
+    // In every other frame, of which it takes a tenth. In those before, the code is compiled to stop for events.
+    let change = |frame, console: &mut PlayStation| {
+        if frame % 2 == 0 {
+            code.iter().zip(0..).for_each(|(&w, n)| console.bus.set_ram_word(CODE + 4 * n, w));
+            often(console, 100);
+        } else {
+            copy_from_silence(console, CODE + 4 * LONG, LONG - 0x80);
+        }
+    };
+    let ran = compare_changing(console, LAZY, 60, change).unwrap_or_else(|e| panic!("{e}"));
+    assert!(ran.self_modified > 30 * 30 && ran.stopping_blocks > 30 * 30, "{ran:?}");
 }
 
 /// Accesses to the scratchpad whose address the block itself loads, shifts or adds up go to their thunks
