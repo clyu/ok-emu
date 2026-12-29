@@ -14,7 +14,7 @@ use okps_core::arena::RAM_SIZE;
 
 /// The times that the interpreter runs code before it is compiled, which takes longer than a few
 /// runs. Much of the code that a game runs to start a scene runs once.
-const RUNS: u8 = 4;
+const RUNS: u16 = 4;
 
 /// The blocks compiled in a frame after which others wait for a later one, unless they run
 /// [`MANY_RUNS`] times. What a new scene of a game runs once a frame has all run [`RUNS`] times in the
@@ -25,26 +25,29 @@ const BLOCKS: u32 = 16;
 /// frame, and has waited since it began, comes to them all in the same frame, 16 frames later in one game,
 /// where compiling these 90 blocks took half a millisecond: so each [`BLOCKS`] compiled in a frame take so
 /// many runs more, up to [`MOST_RUNS`].
-const MANY_RUNS: u8 = 64;
-const MOST_RUNS: u8 = u8::MAX;
+const MANY_RUNS: u16 = 64;
+const MOST_RUNS: u16 = COUNT;
 
 /// The runs that one counts for that led back to where it began, once the code has run [`RUNS`] times:
 /// a loop that goes on so long mostly does for long. One program copies each letter that it writes with
 /// a loop of five instructions, of which it has 160: waiting for [`MANY_RUNS`] of each took a quarter
 /// of its first frame.
-const LOOP_RUNS: u8 = 16;
+const LOOP_RUNS: u16 = 16;
 
 /// The runs of code within a block, in [`PERIOD`] frames, before it is compiled: some less than one a
 /// frame. The fewer they are, the more such blocks there are, and the sooner the code cache is full: 24
 /// left no room in the game above, and took 2% fewer instructions of the host than these.
-const WITHIN_RUNS: u8 = 48;
+const WITHIN_RUNS: u16 = 48;
 /// After so many frames they are counted anew.
 const PERIOD: u32 = 64;
 
-/// What [`Seen::blocks`] has of a word: a block starts there,
-const START: u8 = 1;
+/// What [`Seen::words`] has of a word: how often the interpreter has run code from there on, up to
+/// [`MOST_RUNS`];
+const COUNT: u16 = 0xFF;
+/// whether a block starts there,
+const START: u16 = 1 << 8;
 /// or has it further on.
-const WITHIN: u8 = 2;
+const WITHIN: u16 = 1 << 9;
 
 /// The words of RAM.
 const WORDS: usize = RAM_SIZE / 4;
@@ -56,11 +59,9 @@ fn word(pc: u32) -> usize {
 
 #[derive(Debug)]
 pub struct Seen {
-    /// How often the interpreter has run code from each word of RAM on, up to [`MOST_RUNS`]. They lie as
-    /// the code does: spread, those of a small program took a page of the host each.
-    counts: Box<[u8; WORDS]>,
-    /// Where compiled blocks lie: [`START`] and [`WITHIN`] of each word.
-    blocks: Box<[u8; WORDS]>,
+    /// [`COUNT`], [`START`] and [`WITHIN`] of each word of RAM. They lie as the code does: spread, those of
+    /// a small program took a page of the host each.
+    words: Box<[u16; WORDS]>,
     /// The words within blocks that have been counted in this period,
     within: Vec<u32>,
     /// and its frames so far.
@@ -71,46 +72,47 @@ pub struct Seen {
 
 impl Default for Seen {
     fn default() -> Self {
-        let words = || vec![0; WORDS].into_boxed_slice().try_into().expect("it has that length");
-        Self { counts: words(), blocks: words(), within: Vec::new(), frames: 0, compiled: 0 }
+        let words = vec![0; WORDS].into_boxed_slice().try_into().expect("it has that length");
+        Self { words, within: Vec::new(), frames: 0, compiled: 0 }
     }
 }
 
 impl Seen {
     /// Whether a compiled block has the instruction at `pc`, but does not start there.
     pub fn is_within(&self, pc: u32) -> bool {
-        self.blocks[word(pc)] & WITHIN != 0
+        self.words[word(pc)] & WITHIN != 0
     }
 
     /// Whether the interpreter is to run the code from `pc` on now, which is in RAM, and that counts.
     /// `within`: it goes on there within a block, to which nothing else leads.
     pub fn is_new(&mut self, pc: u32, within: bool) -> bool {
         let n = word(pc);
-        let count = &mut self.counts[n];
+        let count = self.words[n] & COUNT;
         let runs = match within {
             true => WITHIN_RUNS,
             false if self.compiled < BLOCKS => RUNS,
-            false => u8::try_from(u32::from(MANY_RUNS) * (self.compiled / BLOCKS)).unwrap_or(MOST_RUNS),
+            false => (u32::from(MANY_RUNS) * (self.compiled / BLOCKS)).min(MOST_RUNS.into()) as u16,
         };
-        let new = *count < runs;
-        if within && *count == 0 {
+        let new = count < runs;
+        if within && count == 0 {
             self.within.push(n as u32);
         }
-        *count += u8::from(new);
+        self.words[n] += u16::from(new);
         new
     }
 
     /// Whether a block starts at `pc`, which the interpreter leaves the code from there on to.
     #[inline]
     pub fn starts(&self, pc: u32) -> bool {
-        self.blocks[word(pc)] & START != 0
+        self.words[word(pc)] & START != 0
     }
 
     /// The run of the code from `pc` on that [`Seen::is_new`] counted led back there.
     pub fn looped(&mut self, pc: u32) {
-        let count = &mut self.counts[word(pc)];
-        if *count >= RUNS {
-            *count = count.saturating_add(LOOP_RUNS - 1);
+        let word = &mut self.words[word(pc)];
+        let count = *word & COUNT;
+        if count >= RUNS {
+            *word += (LOOP_RUNS - 1).min(MOST_RUNS - count);
         }
     }
 
@@ -120,14 +122,14 @@ impl Seen {
         self.compiled += 1;
         if !within {
             let n = word(pc);
-            self.blocks[n] |= START;
-            self.blocks[n + 1..n + len].iter_mut().for_each(|b| *b |= WITHIN);
+            self.words[n] |= START;
+            self.words[n + 1..n + len].iter_mut().for_each(|w| *w |= WITHIN);
         }
     }
 
     /// The block of `len` instructions from `pc` on was dropped, as the program changed its code.
     pub fn dropped(&mut self, pc: u32, len: usize) {
-        self.blocks[word(pc)..][..len].fill(0);
+        self.words[word(pc)..][..len].iter_mut().for_each(|w| *w &= !(START | WITHIN));
     }
 
     /// The block of `len` instructions from `pc` on was dropped, though its code is as it was: other blocks may
@@ -135,16 +137,16 @@ impl Seen {
     pub fn evicted(&mut self, pc: u32, len: usize) {
         let n = word(pc);
         // One within another left no mark.
-        if self.blocks[n] & START != 0 {
-            self.blocks[n] &= !START;
-            self.blocks[n + 1..n + len].iter_mut().for_each(|b| *b &= !WITHIN);
+        if self.words[n] & START != 0 {
+            self.words[n] &= !START;
+            self.words[n + 1..n + len].iter_mut().for_each(|w| *w &= !WITHIN);
         }
     }
 
     /// The code from `pc` on, which is compiled, is to run anew as often as new code before it is compiled
     /// once more.
     pub fn recount(&mut self, pc: u32) {
-        self.counts[word(pc)] = 0;
+        self.words[word(pc)] &= !COUNT;
     }
 
     /// A frame begins.
@@ -154,14 +156,13 @@ impl Seen {
         if self.frames == PERIOD {
             self.frames = 0;
             for n in self.within.drain(..) {
-                self.counts[n as usize] = 0;
+                self.words[n as usize] &= !COUNT;
             }
         }
     }
 
     pub fn clear(&mut self) {
-        self.counts.fill(0);
-        self.blocks.fill(0);
+        self.words.fill(0);
         self.within.clear();
     }
 }
