@@ -852,8 +852,10 @@ impl Gpu {
         let skip = (-place).max(0) as usize;
         let first = if step == 2 { (line - top) << 1 | u32::from(self.shows_odd_lines) } else { line - top };
         let source = &self.vram[(self.origin.1 + first) as usize % HEIGHT * WIDTH..][..WIDTH];
-        out.fill(0);
-        show_dots(source, self.origin.0 as usize, skip, deep, &mut out[from * halfwords..to * halfwords]);
+        let (from, to) = (from * halfwords, to * halfwords);
+        out[..from].fill(0);
+        out[to..].fill(0);
+        show_dots(source, self.origin.0 as usize, skip, deep, &mut out[from..to]);
     }
 
     /// The line after the last that a picture shows.
@@ -919,22 +921,26 @@ impl Gpu {
 /// Puts dots of a line of VRAM into `out`, one of two halfwords each if they are `deep`: those after the
 /// first `skip` from the halfword `x` on. After the line's end comes its start.
 fn show_dots(line: &[u16], x: usize, skip: usize, deep: bool, out: &mut [u16]) {
+    if !deep {
+        let (mut left, mut x) = (out, (x + skip) % WIDTH);
+        while !left.is_empty() {
+            let (part, rest) = left.split_at_mut(left.len().min(WIDTH - x));
+            part.iter_mut().zip(&line[x..]).for_each(|(out, dot)| *out = dot & 0x7FFF);
+            (left, x) = (rest, 0);
+        }
+        return;
+    }
     let mut shown = [0; 3 * WIDTH / 2];
-    let length = if deep { (3 * (skip + out.len() / 2)).div_ceil(2) } else { skip + out.len() };
-    let (mut left, mut x) = (&mut shown[..length], x);
+    let (mut left, mut x) = (&mut shown[..(3 * (skip + out.len() / 2)).div_ceil(2)], x);
     while !left.is_empty() {
         let (part, rest) = left.split_at_mut(left.len().min(WIDTH - x));
         part.copy_from_slice(&line[x..][..part.len()]);
         (left, x) = (rest, 0);
     }
-    if deep {
-        let bytes = shown.map(u16::to_le_bytes);
-        let dots = bytes.as_flattened()[3 * skip..].as_chunks().0;
-        for (out, &[r, g, b]) in out.as_chunks_mut().0.iter_mut().zip(dots) {
-            *out = [u16::from_le_bytes([r, g]), b.into()];
-        }
-    } else {
-        out.iter_mut().zip(&shown[skip..]).for_each(|(out, dot)| *out = dot & 0x7FFF);
+    let bytes = shown.map(u16::to_le_bytes);
+    let dots = bytes.as_flattened()[3 * skip..].as_chunks().0;
+    for (out, &[r, g, b]) in out.as_chunks_mut().0.iter_mut().zip(dots) {
+        *out = [u16::from_le_bytes([r, g]), b.into()];
     }
 }
 
@@ -1137,6 +1143,42 @@ mod tests {
                 assert!(out == expected, "from {x}, {skip} left out, {dots} dots, deep: {is_deep}");
             }
         }
+    }
+
+    #[test]
+    fn beside_a_narrow_picture_is_black() {
+        let mut rng = Rng(3);
+        let mut gpu = gpu();
+        gpu.vram.fill(0x0101);
+        gpu.write_gp1(0x0300_0000);
+        let mut beside = [0, 0];
+        for _ in 0..500 {
+            gpu.write_gp1(0x0800_0000 | rng.next() & 0x53);
+            let (left, right) = (rng.next() % 0xD00, rng.next() % 0xD00);
+            gpu.write_gp1(0x0600_0000 | right << 12 | left);
+            while gpu.video.line != 0 {
+                gpu.video.start_line();
+            }
+            gpu.show_line();
+            while gpu.video.line != 100 {
+                gpu.video.start_line();
+            }
+            gpu.back.fill(0xAAAA);
+            gpu.show_line();
+            let length = gpu.drawing.halfwords();
+            let dots = (gpu.display_area().2 as usize * length / gpu.drawing.width as usize).min(length);
+            let line = gpu.back.chunks(STRIDE).find(|line| line[0] != 0xAAAA).expect("a line is shown");
+            let line = &line[..length];
+            let from = line.iter().position(|&dot| dot != 0).unwrap_or(length - dots);
+            let shows = |at: usize| (from..from + dots).contains(&at);
+            assert!(
+                line.iter().enumerate().all(|(at, &dot)| (dot != 0) == shows(at) && dot & !0x0101 == 0),
+                "{line:X?}"
+            );
+            beside[0] += usize::from(from > 0);
+            beside[1] += usize::from(from + dots < length);
+        }
+        assert!(beside.iter().all(|&n| n > 100), "{beside:?}");
     }
 
     #[test]
