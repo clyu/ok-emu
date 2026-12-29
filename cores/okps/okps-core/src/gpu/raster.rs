@@ -216,7 +216,6 @@ impl Gpu {
         if area == 0 {
             return (0, 0);
         }
-        let gradients = if style.textured || style.shaded { Gradients::over(v, area) } else { Gradients::flat(&v[0]) };
         let mut s = *v;
         s.sort_by_key(|p| p.y);
         let [a, b, c] = s;
@@ -244,6 +243,13 @@ impl Gpu {
                 }
             }
         }
+        if spans.is_empty() {
+            // It is outside the drawing area, or so small or thin that it lies between the dots: so are up to
+            // half of the triangles in some frames of games.
+            self.spans = spans;
+            return (0, 0);
+        }
+        let gradients = if style.textured || style.shaded { Gradients::over(v, area) } else { Gradients::flat(&v[0]) };
         self.draw_spans(spans, &gradients, style)
     }
 
