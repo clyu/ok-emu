@@ -823,7 +823,8 @@ impl Gpu {
             let size = Size { width, height, deep: self.mode & 0x10 != 0 };
             if size != self.drawing {
                 self.drawing = size;
-                self.back.fill(0);
+                let lines = self.back.chunks_exact_mut(STRIDE).take(height as usize);
+                lines.for_each(|line| line[..size.halfwords()].fill(0));
             }
         }
         let row = line.wrapping_sub(FIRST_ROW[pal]);
@@ -1184,30 +1185,59 @@ mod tests {
         let mut gpu = gpu();
         gpu.vram.iter_mut().for_each(|dot| *dot = rng.next() as u16);
         gpu.write_gp1(0x0300_0000);
-        let mut doubled = 0;
-        for _ in 0..100 {
-            // Another mode now and then; an interlaced one stays long enough for both fields.
+        // The lines of the picture as they were shown last. Those that were not, in an interlaced picture since
+        // it has its size, are black there.
+        let mut lines: Vec<Option<Vec<u16>>> = Vec::new();
+        let (mut doubled, mut black) = (0, 0);
+        for _ in 0..200 {
+            // Another mode now and then; an interlaced one stays long enough for both fields. Where the mode
+            // changes within a picture, lines are left out, or its end is.
             if rng.next().is_multiple_of(4) {
                 gpu.write_gp1(0x0800_0000 | rng.next() & 0x7F);
             }
+            let changes = (rng.next().is_multiple_of(8)).then(|| rng.next() % 256);
             gpu.write_gp1(0x0500_0000 | rng.next() & 0x7_FFFF);
-            gpu.video.start_line();
-            gpu.show_line();
-            while gpu.video.line != gpu.last_line() {
+            loop {
                 gpu.video.start_line();
+                let (line, was) = (gpu.video.line, gpu.drawing);
                 gpu.show_line();
+                let Size { height, .. } = gpu.drawing;
+                let interlaced = height > ROWS[1];
+                if gpu.drawing != was || lines.is_empty() {
+                    lines = vec![None; height as usize];
+                }
+                let row = line.wrapping_sub(FIRST_ROW[usize::from(gpu.video.pal)]);
+                let row = if interlaced { row.wrapping_mul(2) | u32::from(gpu.shows_odd_lines) } else { row };
+                if row < height {
+                    lines[row as usize] = Some(gpu.back[row as usize * STRIDE..][..gpu.drawing.halfwords()].to_vec());
+                }
+                if Some(line) == changes {
+                    gpu.write_gp1(0x0800_0000 | rng.next() & 0x7F);
+                }
+                if line == gpu.last_line() {
+                    break;
+                }
             }
-            let (shown, size) = (gpu.back.clone(), gpu.drawing);
             gpu.end_picture();
-            assert_eq!(gpu.picture().1, size);
-            let lines = gpu.picture().0.chunks(STRIDE).zip(shown.chunks(STRIDE)).take(size.height as usize);
-            assert!(lines.into_iter().all(|(line, shown)| line[..size.halfwords()] == shown[..size.halfwords()]));
-            if size.height > ROWS[1] {
-                assert!(gpu.back == shown, "the next field goes over it");
+            let (picture, size) = gpu.picture();
+            assert_eq!(size, gpu.drawing);
+            let interlaced = size.height > ROWS[1];
+            for (row, line) in lines.iter().enumerate() {
+                let shown = &picture[row * STRIDE..][..size.halfwords()];
+                match line {
+                    Some(line) => assert!(shown == line, "line {row} of {size:?}"),
+                    None if interlaced => assert!(shown.iter().all(|&dot| dot == 0), "line {row} of {size:?}"),
+                    None => {}
+                }
+            }
+            if interlaced {
                 doubled += 1;
+                black += u32::from(lines.contains(&None));
+            } else {
+                lines.fill(None);
             }
         }
-        assert!((10..90).contains(&doubled), "{doubled}");
+        assert!((20..180).contains(&doubled) && black > 10, "{doubled}, {black}");
     }
 
     #[test]
