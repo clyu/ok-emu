@@ -38,7 +38,7 @@
 
 use dynasmrt::x64::Rq;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
-use ok_jit_x64::{Assembler as Asm, align_fused, align_jump};
+use ok_jit_x64::{Assembler as Asm, align_fused, align_fused_short, align_jump};
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE};
 use oksfc_core::bus::{FAST, REFRESH_CYCLES, speed};
 use oksfc_core::io::{DIV_BUSY, MUL_BUSY};
@@ -362,6 +362,11 @@ impl Em<'_> {
         align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
+    /// The same with a jump that takes a rel8 ([`align_fused_short`]).
+    fn fused_short(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
+        align_fused_short(&mut self.ops, self.base, cmp, jcc);
+    }
+
     /// Pad so that the next `len` bytes, which end with a jump, stay inside a 32-byte chunk
     /// ([`align_jump`]).
     fn align_jump(&mut self, len: usize) {
@@ -386,10 +391,9 @@ impl Em<'_> {
     /// run to here and are free, as compiled code is entered with them free; otherwise the
     /// dispatcher goes on.
     fn exit_to(&mut self, pc: u32) {
-        let unlinked = self.ops.new_dynamic_label();
         if self.alu_running() {
             self.call_alu(self.alu_at() | ALU_SYNC);
-            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>unlinked));
+            self.fused_short(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz BYTE >unlinked));
         } else {
             self.alu_sync();
         }
@@ -397,7 +401,7 @@ impl Em<'_> {
         self.ops.extend([0xE9, 0, 0, 0, 0]);
         let rel32 = self.ops.offset().0 - 4;
         self.links.push(Link { rel32, target: BlockKey { pc, m8: self.m8, x8: self.x8, memsel: self.memsel } });
-        asm!(self.ops ; =>unlinked);
+        asm!(self.ops ; unlinked:);
         self.leave(pc);
     }
 
@@ -536,7 +540,7 @@ impl Em<'_> {
     fn direct_penalty(&mut self) {
         self.directs += 1;
         let idle = self.idle_cycles();
-        self.fused(|ops| asm!(ops ; test DWORD [BYTE r14 + off::D], 0xFF), |ops| asm!(ops ; jz >no));
+        self.fused_short(|ops| asm!(ops ; test DWORD [BYTE r14 + off::D], 0xFF), |ops| asm!(ops ; jz BYTE >no));
         self.add_clock(idle);
         asm!(self.ops ; no:);
         self.most += idle;
@@ -894,7 +898,7 @@ impl Em<'_> {
         } else {
             let idle = self.idle_cycles();
             asm!(self.ops ; xor edx, ecx);
-            self.fused(|ops| asm!(ops ; test edx, 0xFF_FF00u32 as i32), |ops| asm!(ops ; jz >same));
+            self.fused_short(|ops| asm!(ops ; test edx, 0xFF_FF00u32 as i32), |ops| asm!(ops ; jz BYTE >same));
             self.add_clock(idle);
             asm!(self.ops ; same:);
             self.most += idle;
@@ -1371,9 +1375,9 @@ impl Em<'_> {
             ; shl edx, 6
             ; or ecx, edx
         );
-        self.fused(|ops| asm!(ops ; test di, di), |ops| asm!(ops ; jnz >nonzero));
+        self.fused_short(|ops| asm!(ops ; test di, di), |ops| asm!(ops ; jnz BYTE >nonzero));
         asm!(self.ops ; or ecx, 0x02 ; nonzero:);
-        self.fused(|ops| asm!(ops ; test edi, 0x18000), |ops| asm!(ops ; jz >positive));
+        self.fused_short(|ops| asm!(ops ; test edi, 0x18000), |ops| asm!(ops ; jz BYTE >positive));
         asm!(self.ops ; or ecx, 0x80 ; positive:);
     }
 
@@ -1502,7 +1506,7 @@ impl Em<'_> {
         // In r11d, the flags that it clears.
         asm!(self.ops ; mov ecx, eax ; mov r11d, ecx ; not r11d ; and r11d, DWORD [BYTE r14 + off::P]);
         self.set_p();
-        self.fused(|ops| asm!(ops ; test ecx, 0x10), |ops| asm!(ops ; jz >wide));
+        self.fused_short(|ops| asm!(ops ; test ecx, 0x10), |ops| asm!(ops ; jz BYTE >wide));
         asm!(self.ops ; and ebx, 0xFF ; and ebp, 0xFF ; wide:);
         self.fused(|ops| asm!(ops ; test r11d, 0x04), |ops| asm!(ops ; jnz =>dispatcher));
         if self.alu_running() {
@@ -1555,25 +1559,24 @@ impl Em<'_> {
         // The SA-1's branch back may still be left to the interpreter where it is taken.
         let last = if self.sa1() && target <= insn.pc { self.mdr.take() } else { None };
         self.end_insn();
-        let taken = self.ops.new_dynamic_label();
-        let jz = |ops: &mut Asm| asm!(ops ; jz =>taken);
-        let jnz = |ops: &mut Asm| asm!(ops ; jnz =>taken);
+        let jz = |ops: &mut Asm| asm!(ops ; jz BYTE >taken);
+        let jnz = |ops: &mut Asm| asm!(ops ; jnz BYTE >taken);
         match cond {
             Cond::Always => {}
-            Cond::Eq => self.fused(|ops| asm!(ops ; test di, di), jz),
-            Cond::Ne => self.fused(|ops| asm!(ops ; test di, di), jnz),
-            Cond::Mi => self.fused(|ops| asm!(ops ; test edi, 0x18000), jnz),
-            Cond::Pl => self.fused(|ops| asm!(ops ; test edi, 0x18000), jz),
-            Cond::Cs => self.fused(|ops| asm!(ops ; test r8d, r8d), jnz),
-            Cond::Cc => self.fused(|ops| asm!(ops ; test r8d, r8d), jz),
-            Cond::Vs => self.fused(|ops| asm!(ops ; test r9d, r9d), jnz),
-            Cond::Vc => self.fused(|ops| asm!(ops ; test r9d, r9d), jz),
+            Cond::Eq => self.fused_short(|ops| asm!(ops ; test di, di), jz),
+            Cond::Ne => self.fused_short(|ops| asm!(ops ; test di, di), jnz),
+            Cond::Mi => self.fused_short(|ops| asm!(ops ; test edi, 0x18000), jnz),
+            Cond::Pl => self.fused_short(|ops| asm!(ops ; test edi, 0x18000), jz),
+            Cond::Cs => self.fused_short(|ops| asm!(ops ; test r8d, r8d), jnz),
+            Cond::Cc => self.fused_short(|ops| asm!(ops ; test r8d, r8d), jz),
+            Cond::Vs => self.fused_short(|ops| asm!(ops ; test r9d, r9d), jnz),
+            Cond::Vc => self.fused_short(|ops| asm!(ops ; test r9d, r9d), jz),
         }
         if cond != Cond::Always {
             self.bus_holds(last);
             self.exit_to(insn.next_pc());
         }
-        asm!(self.ops ; =>taken);
+        asm!(self.ops ; taken:);
         if self.jump_back(insn, target) {
             self.count_back(target);
         }
@@ -1717,7 +1720,7 @@ impl Em<'_> {
         }
         let exit = self.insn_exit();
         let je = |ops: &mut Asm| asm!(ops ; je =>exit);
-        self.fused(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja >forward));
+        self.fused_short(|ops| asm!(ops ; cmp r11d, insn.pc as i32), |ops| asm!(ops ; ja BYTE >forward));
         self.fused(|ops| asm!(ops ; cmp r11d, DWORD [BYTE r14 + off::HEAD]), je);
         // The head's slot ([`poll_slot`]).
         const _: () = assert!(sa1::POLL_SLOTS == 0x100);
@@ -1745,16 +1748,14 @@ impl Em<'_> {
     fn exit_to_r11(&mut self) {
         self.end_insn();
         let running = self.alu_running();
-        let busy = self.ops.new_dynamic_label();
         if running {
             self.call_alu(self.alu_at() | ALU_SYNC);
-            self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>busy));
+            self.fused_short(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz BYTE >busy));
         } else {
             self.alu_sync();
         }
         // A routine for all these exits, rather than a copy in each, made games take 0.25% longer.
         let key = BlockKey { pc: 0, m8: self.m8, x8: self.x8, memsel: self.memsel };
-        let not_found = self.ops.new_dynamic_label();
         asm!(self.ops
             ; or r11d, key.packed() as i32
             ; imul edx, r11d, TARGET_HASH as i32
@@ -1762,15 +1763,15 @@ impl Em<'_> {
             ; shl edx, TARGET_SHIFT as i8
             ; add rdx, QWORD [BYTE r14 + off::TARGETS]
         );
-        let jne = |ops: &mut Asm| asm!(ops ; jne =>not_found);
-        self.fused(|ops| asm!(ops ; cmp DWORD [BYTE rdx + off::TARGET_KEY], r11d), jne);
+        let jne = |ops: &mut Asm| asm!(ops ; jne BYTE >not_found);
+        self.fused_short(|ops| asm!(ops ; cmp DWORD [BYTE rdx + off::TARGET_KEY], r11d), jne);
         self.align_jump(3);
-        asm!(self.ops ; jmp QWORD [BYTE rdx + off::TARGET_ENTRY] ; =>not_found);
+        asm!(self.ops ; jmp QWORD [BYTE rdx + off::TARGET_ENTRY] ; not_found:);
         self.align_jump(5);
         self.jump_to(self.env.not_found);
         if running {
             asm!(self.ops
-                ; =>busy
+                ; busy:
                 ; mov DWORD [BYTE r14 + off::EXIT_PC], r11d
                 ; mov eax, ExitReason::Next as i32
             );
@@ -1808,7 +1809,7 @@ impl Em<'_> {
         }
         let mask = if self.x8 { 0xFF } else { 0xFFFF };
         asm!(self.ops ; and ebx, mask ; and ebp, mask);
-        self.fused(|ops| asm!(ops ; sub r12d, 1), |ops| asm!(ops ; jc >done));
+        self.fused_short(|ops| asm!(ops ; sub r12d, 1), |ops| asm!(ops ; jc BYTE >done));
         self.exit_to(insn.pc);
         asm!(self.ops ; done: ; mov r12d, 0xFFFF);
         self.exit_to(insn.next_pc());
@@ -1835,13 +1836,17 @@ impl Em<'_> {
                         ; mov r10, QWORD attrs as i64
                     );
                     let attr = access.attr() as i8;
-                    let other = if io.is_some() { self.ops.new_dynamic_label() } else { exit };
-                    self.fused(|ops| asm!(ops ; test BYTE [r10 + rdx], attr), |ops| asm!(ops ; jz =>other));
+                    let test = |ops: &mut Asm| asm!(ops ; test BYTE [r10 + rdx], attr);
+                    if io.is_some() {
+                        self.fused_short(test, |ops| asm!(ops ; jz BYTE >other));
+                    } else {
+                        self.fused(test, |ops| asm!(ops ; jz =>exit));
+                    }
                     self.ops.extend(access.bytes());
                     self.align_jump(5);
                     asm!(self.ops ; jmp =>back);
                     if let Some(how) = io {
-                        asm!(self.ops ; =>other);
+                        asm!(self.ops ; other:);
                         self.call_routine(routine, how);
                         self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
                         self.align_jump(5);
@@ -1855,7 +1860,10 @@ impl Em<'_> {
                     asm!(self.ops ; =>label);
                     self.call_alu(alu);
                     self.fused(|ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; js =>exit));
-                    self.fused(|ops| asm!(ops ; test eax, ALU_REGISTERS as i32), |ops| asm!(ops ; jz >memory));
+                    self.fused_short(
+                        |ops| asm!(ops ; test eax, ALU_REGISTERS as i32),
+                        |ops| asm!(ops ; jz BYTE >memory),
+                    );
                     asm!(self.ops
                         ; sub r13, BYTE faster
                         ; memory:
@@ -2110,9 +2118,9 @@ pub fn emit_globals(base: usize) -> Globals {
         ; shl edx, 6
         ; or ecx, edx
     );
-    align_fused(&mut ops, base, |ops| asm!(ops ; test di, di), |ops| asm!(ops ; jnz >nonzero));
+    align_fused_short(&mut ops, base, |ops| asm!(ops ; test di, di), |ops| asm!(ops ; jnz BYTE >nonzero));
     asm!(ops ; or ecx, 0x02 ; nonzero:);
-    align_fused(&mut ops, base, |ops| asm!(ops ; test edi, 0x18000), |ops| asm!(ops ; jz >positive));
+    align_fused_short(&mut ops, base, |ops| asm!(ops ; test edi, 0x18000), |ops| asm!(ops ; jz BYTE >positive));
     asm!(ops
         ; or ecx, 0x80
         ; positive:
@@ -2209,10 +2217,10 @@ pub fn emit_call(base: usize, helper: usize, clock: bool) -> Vec<u8> {
 /// helper.
 pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
     let mut ops = Asm::new();
-    let jae = |ops: &mut Asm| asm!(ops ; jae >helper);
-    align_fused(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [BYTE r14 + off::DEADLINE]), jae);
+    let jae = |ops: &mut Asm| asm!(ops ; jae BYTE >helper);
+    align_fused_short(&mut ops, base, |ops| asm!(ops ; cmp r13, QWORD [BYTE r14 + off::DEADLINE]), jae);
     asm!(ops ; lea rdx, [rax + REFRESH_CYCLES as i32]);
-    align_fused(&mut ops, base, |ops| asm!(ops ; cmp rdx, QWORD [BYTE r14 + off::CLEAR]), jae);
+    align_fused_short(&mut ops, base, |ops| asm!(ops ; cmp rdx, QWORD [BYTE r14 + off::CLEAR]), jae);
     align_jump(&mut ops, base, 1);
     asm!(ops
         ; ret
@@ -2238,7 +2246,7 @@ pub fn emit_pass(base: usize, exit: usize, helper: usize) -> Vec<u8> {
         ; pop rsi
         ; mov r13, QWORD [BYTE r14 + off::CLOCK]
     );
-    align_fused(&mut ops, base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jz >stop));
+    align_fused_short(&mut ops, base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jz BYTE >stop));
     align_jump(&mut ops, base, 1);
     asm!(ops
         ; ret

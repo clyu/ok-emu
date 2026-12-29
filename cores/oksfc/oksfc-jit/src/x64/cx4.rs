@@ -43,7 +43,7 @@ use std::mem::offset_of;
 
 use dynasmrt::x64::Rq;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
-use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_jump};
+use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_fused_short, align_jump};
 use oksfc_core::cx4::{
     BusAccess, Cx4, Cx4Engine, DATA_ROM, Insn, Kind, MASK, P_MASK, PAGE_WORDS, RAM_SIZE, Regs, STACK, rom_byte, slot,
 };
@@ -645,6 +645,11 @@ impl Em<'_> {
         align_fused(&mut self.ops, self.base, cmp, jcc);
     }
 
+    /// The same with a jump that takes a rel8 ([`align_fused_short`]).
+    fn fused_short(&mut self, cmp: impl Fn(&mut Asm), jcc: impl FnOnce(&mut Asm)) {
+        align_fused_short(&mut self.ops, self.base, cmp, jcc);
+    }
+
     /// Jump to `label`, inside a 32-byte chunk.
     fn jmp(&mut self, label: DynamicLabel) {
         align_jump(&mut self.ops, self.base, 5);
@@ -727,22 +732,33 @@ impl Em<'_> {
         }
     }
 
+    /// Test `flag`, which leaves ZF clear if it is set, but Z set.
+    fn test(ops: &mut Asm, flag: Flag) {
+        match flag {
+            Flag::Z => asm!(ops ; test r12d, MASK as i32),
+            Flag::N => asm!(ops ; test r12d, N_BITS),
+            Flag::C => asm!(ops ; test bpl, bpl),
+            Flag::V => asm!(ops ; cmp BYTE [r15 + regs::V], 0),
+        }
+    }
+
     /// Jump to `label` if `flag` is `value`.
     fn branch(&mut self, flag: Flag, value: bool, label: DynamicLabel) {
-        // Each test leaves ZF clear if the flag is set, but Z's.
-        let on_zero = (flag == Flag::Z) == value;
-        let jcc = |ops: &mut Asm| {
-            if on_zero {
-                asm!(ops ; jz =>label);
-            } else {
-                asm!(ops ; jnz =>label);
-            }
-        };
-        match flag {
-            Flag::Z => self.fused(|ops| asm!(ops ; test r12d, MASK as i32), jcc),
-            Flag::N => self.fused(|ops| asm!(ops ; test r12d, N_BITS), jcc),
-            Flag::C => self.fused(|ops| asm!(ops ; test bpl, bpl), jcc),
-            Flag::V => self.fused(|ops| asm!(ops ; cmp BYTE [r15 + regs::V], 0), jcc),
+        let test = |ops: &mut Asm| Self::test(ops, flag);
+        if (flag == Flag::Z) == value {
+            self.fused(test, |ops| asm!(ops ; jz =>label));
+        } else {
+            self.fused(test, |ops| asm!(ops ; jnz =>label));
+        }
+    }
+
+    /// Jump to `not_taken`, close by, unless `flag` is set.
+    fn unless(&mut self, flag: Flag) {
+        let test = |ops: &mut Asm| Self::test(ops, flag);
+        if flag == Flag::Z {
+            self.fused_short(test, |ops| asm!(ops ; jnz BYTE >not_taken));
+        } else {
+            self.fused_short(test, |ops| asm!(ops ; jz BYTE >not_taken));
         }
     }
 
@@ -825,10 +841,9 @@ impl Em<'_> {
                     Kind::JumpN => Flag::N,
                     _ => Flag::V,
                 };
-                let not_taken = self.ops.new_dynamic_label();
-                self.branch(flag, false, not_taken);
+                self.unless(flag);
                 self.taken(at, insn.imm);
-                asm!(self.ops ; =>not_taken);
+                asm!(self.ops ; not_taken:);
             }
             Kind::Call => {
                 let flag = match insn.slot {
@@ -838,9 +853,8 @@ impl Em<'_> {
                     5 => Some(Flag::N),
                     _ => Some(Flag::V),
                 };
-                let not_taken = self.ops.new_dynamic_label();
                 if let Some(flag) = flag {
-                    self.branch(flag, false, not_taken);
+                    self.unless(flag);
                 }
                 // The return address: the program page that runs and the next instruction.
                 asm!(self.ops
@@ -854,7 +868,7 @@ impl Em<'_> {
                     ; mov BYTE [r15 + regs::SP], al
                 );
                 self.taken(at, insn.imm);
-                asm!(self.ops ; =>not_taken);
+                asm!(self.ops ; not_taken:);
             }
             Kind::Return => {
                 // To another program page, by the interpreter.
@@ -974,10 +988,10 @@ impl Em<'_> {
                     ; and eax, 0x7FFF
                     ; or eax, ecx
                     ; cmp rax, QWORD [r14 + ctx::ROM_LEN]
-                    ; jae >mirrored
+                    ; jae BYTE >mirrored
                     ; mov rcx, QWORD [r14 + ctx::ROM]
                     ; movzx eax, BYTE [rcx + rax]
-                    ; jmp >read
+                    ; jmp BYTE >read
                     ; mirrored:
                     ; mov rdi, r14
                     ; mov esi, DWORD [r15 + regs::MAR]
@@ -995,7 +1009,7 @@ impl Em<'_> {
                 asm!(self.ops
                     ; xor ecx, ecx
                     ; cmp eax, RAM_SIZE as i32
-                    ; jae >out
+                    ; jae BYTE >out
                     ; mov rdx, QWORD [r14 + ctx::RAM]
                     ; movzx ecx, BYTE [rdx + rax]
                     ; out:
@@ -1010,7 +1024,7 @@ impl Em<'_> {
                 self.ram_address(insn.kind == Kind::StRamA, insn.imm);
                 asm!(self.ops
                     ; cmp eax, RAM_SIZE as i32
-                    ; jae >out
+                    ; jae BYTE >out
                     ; mov ecx, DWORD [r15 + regs::RAMB]
                     ; shr ecx, shift
                     ; mov rdx, QWORD [r14 + ctx::RAM]
