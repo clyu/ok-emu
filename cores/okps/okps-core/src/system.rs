@@ -97,6 +97,15 @@ impl PlayStation {
         Ok(console)
     }
 
+    /// Has the pages of its memories ready: the first frames would otherwise wait for the host to map each as
+    /// they first use it, which takes it several times as long for one page as for each of many. Where the host
+    /// cannot, they do.
+    pub fn populate(&mut self) {
+        let bus = &mut self.bus;
+        let _ = bus.arena.populate().and_then(|()| bus.gpu.populate());
+        let _ = ok_vmem::populate(&mut bus.spu.ram_mut()[..]);
+    }
+
     /// Presses the reset button: RAM keeps what it has.
     pub fn reset(&mut self) -> io::Result<()> {
         self.restart(true)

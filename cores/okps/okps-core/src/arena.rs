@@ -94,6 +94,12 @@ impl Arena {
         }
     }
 
+    /// Has the host map RAM's pages now, and those of the view that programs mostly use, for writing.
+    pub(crate) fn populate(&self) -> io::Result<()> {
+        self.ram.populate(0, RAM_SIZE, true)?;
+        self.space.populate(GUARD + RAM_VIEWS[1], RAM_SIZE, true)
+    }
+
     /// The host address of guest address 0.
     pub fn base(&self) -> *mut u8 {
         // SAFETY: the reservation starts with the guard.

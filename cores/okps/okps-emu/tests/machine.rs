@@ -3,11 +3,13 @@
 
 mod common;
 
+use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{COUNTER, count, word};
 use ok_api::{Machine, Work as _};
+use okps_core::arena::RAM_SIZE;
 use okps_core::asm::{Asm, reg::*};
 use okps_core::bus::ROM_SIZE;
 use okps_core::cdrom::Region;
@@ -248,4 +250,38 @@ fn power_cycles_and_state_loads_set_no_count_back() {
             assert!((400_000..570_000).contains(&cycles), "{cycles}");
         }
     }
+}
+
+/// The pages that the kernel has mapped for this thread when it first used them.
+#[cfg(target_os = "linux")]
+fn faults() -> u64 {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    // The thread's name, in parentheses, may have spaces.
+    let (_, fields) = stat.rsplit_once(") ").unwrap();
+    fields.split(' ').nth(7).unwrap().parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_is_ready_before_the_first_frame() {
+    if let Err(e) = ok_vmem::populate(&mut [0u8]) {
+        eprintln!("skipping: the kernel does not populate pages ({e})");
+        return;
+    }
+    let mut emu = common::emulator(count);
+    let bus = &mut emu.ps.bus;
+    // SAFETY: RAM is mapped there, as programs have it, and nothing else uses it meanwhile.
+    let view = unsafe { std::slice::from_raw_parts_mut(bus.arena.base().add(0x8000_0000), RAM_SIZE) };
+    let write = |halfwords: &mut [u16]| halfwords.iter_mut().step_by(1 << 10).for_each(|v| *v = black_box(1));
+    let before = faults();
+    view.iter_mut().step_by(1 << 11).for_each(|v| *v = black_box(1));
+    let in_view = faults();
+    bus.arena.ram_mut().iter_mut().step_by(1 << 11).for_each(|v| *v = black_box(1));
+    let in_ram = faults();
+    write(&mut bus.gpu.vram[..]);
+    let in_vram = faults();
+    write(&mut bus.spu.ram_mut()[..]);
+    let in_sound = faults();
+    let faults = [in_view - before, in_ram - in_view, in_vram - in_ram, in_sound - in_vram];
+    assert!(faults.iter().all(|&n| n < 20), "{faults:?}");
 }

@@ -1377,6 +1377,7 @@ dependencies = [
  "ok-debug",
  "ok-disc",
  "ok-run",
+ "ok-vmem",
  "okps-core",
  "okps-jit",
  "schemars",

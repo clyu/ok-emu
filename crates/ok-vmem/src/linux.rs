@@ -42,6 +42,27 @@ fn check_range(offset: usize, len: usize, total: usize) -> io::Result<()> {
     Ok(())
 }
 
+/// [`Mapping::populate`] for the `len` bytes from `ptr` on, which are whole pages.
+fn populate_pages(ptr: *mut u8, len: usize, write: bool) -> io::Result<()> {
+    let advice = if write { libc::MADV_POPULATE_WRITE } else { libc::MADV_POPULATE_READ };
+    // SAFETY: the bytes of the pages stay as they are, and the kernel checks that they are mapped.
+    let r = unsafe { libc::madvise(ptr.cast(), len, advice) };
+    if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// [`Mapping::populate`] for the pages of `memory`, to write: the allocator gives large ones as the kernel does,
+/// which has a page ready once it is written to.
+pub fn populate<T>(memory: &mut [T]) -> io::Result<()> {
+    let len = size_of_val(memory);
+    if len == 0 {
+        // It is nowhere.
+        return Ok(());
+    }
+    let start = memory.as_mut_ptr().cast::<u8>();
+    let before = start.addr() % page_size();
+    populate_pages(start.wrapping_sub(before), (before + len).next_multiple_of(page_size()), true)
+}
+
 /// Anonymous shared memory object backed by a memfd.
 #[derive(Debug)]
 pub struct SharedMemory {
@@ -140,10 +161,8 @@ impl Mapping {
     /// access to each would otherwise fault in. Fails before Linux 5.14, which has no call for it.
     pub fn populate(&self, offset: usize, len: usize, write: bool) -> io::Result<()> {
         check_range(offset, len, self.len)?;
-        let advice = if write { libc::MADV_POPULATE_WRITE } else { libc::MADV_POPULATE_READ };
-        // SAFETY: the range lies inside this mapping, and its bytes stay as they are.
-        let r = unsafe { libc::madvise(self.ptr.as_ptr().add(offset).cast(), len, advice) };
-        if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        // SAFETY: the range lies inside this mapping.
+        populate_pages(unsafe { self.ptr.as_ptr().add(offset) }, len, write)
     }
 }
 
@@ -253,6 +272,13 @@ impl Reservation {
         // SAFETY: the range lies inside this reservation.
         let r = unsafe { libc::mprotect(self.ptr.as_ptr().add(offset).cast(), len, prot_bits(prot)) };
         if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// [`Mapping::populate`] for a view that is mapped there.
+    pub fn populate(&self, offset: usize, len: usize, write: bool) -> io::Result<()> {
+        check_range(offset, len, self.len)?;
+        // SAFETY: the range lies inside this reservation.
+        populate_pages(unsafe { self.ptr.as_ptr().add(offset) }, len, write)
     }
 }
 

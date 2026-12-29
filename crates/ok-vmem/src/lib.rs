@@ -38,12 +38,12 @@ pub enum Prot {
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Mapping, Reservation, SharedMemory, page_size};
+pub use linux::{Mapping, Reservation, SharedMemory, page_size, populate};
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
 #[cfg(not(target_os = "linux"))]
-pub use unsupported::{Mapping, Reservation, SharedMemory, page_size};
+pub use unsupported::{Mapping, Reservation, SharedMemory, page_size, populate};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -95,6 +95,52 @@ mod tests {
         assert_eq!(unsafe { [rx.as_ptr().read(), rx.as_ptr().add(ps).read()] }, [0xA5, 0]);
         assert!(rw.populate(0, 5 * ps, true).is_err());
         assert!(rw.populate(1, ps, true).is_err());
+    }
+
+    /// The faults of this thread that pages were mapped for.
+    fn faults() -> i64 {
+        // SAFETY: zeros are a value of the structure, which the call fills.
+        let usage = unsafe {
+            let mut usage: libc::rusage = std::mem::zeroed();
+            assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, &mut usage), 0);
+            usage
+        };
+        usage.ru_minflt
+    }
+
+    #[test]
+    fn populated_memory_does_not_fault() {
+        const PAGES: usize = 1000;
+        let ps = page_size();
+        let mem = SharedMemory::new("ok-vmem-test", PAGES * ps).unwrap();
+        let space = Reservation::new((PAGES + 2) * ps).unwrap();
+        space.map_shared(ps, &mem, 0, PAGES * ps, Prot::ReadWrite).unwrap();
+        // SAFETY: the view stays mapped, and nothing else uses it.
+        let view = unsafe { std::slice::from_raw_parts_mut(space.as_ptr().add(ps), PAGES * ps) };
+        let mut vec = vec![0u8; PAGES * ps];
+        let write = |memory: &mut [u8]| {
+            let before = faults();
+            memory.iter_mut().step_by(ps).for_each(|byte| *byte = std::hint::black_box(1));
+            faults() - before
+        };
+        if let Err(e) = space.populate(ps, PAGES * ps, true) {
+            eprintln!("skipping: the kernel does not populate pages ({e})");
+            return;
+        }
+        // Neither starts nor ends with a page.
+        populate(&mut vec[1..PAGES * ps - 1]).unwrap();
+        populate::<u64>(&mut []).unwrap();
+        let faults = [write(view), write(&mut vec)];
+        assert!(faults.iter().all(|&n| n < 100), "{faults:?}");
+        // The last byte of a page and the first of the next, which not even a page of 2 MiB has both.
+        let mut vec = vec![0u8; PAGES * ps];
+        let start = vec.as_ptr().addr();
+        let page = (start + ps).next_multiple_of(2 << 20) - start;
+        populate(&mut vec[page - 1..=page]).unwrap();
+        assert_eq!(write(&mut vec[page - ps..page + ps]), 0);
+        assert!(space.populate(ps, (PAGES + 2) * ps, true).is_err());
+        assert!(space.populate(ps, ps + 1, true).is_err());
+        assert!(space.populate(0, ps, true).is_err(), "nothing is mapped there");
     }
 
     #[test]

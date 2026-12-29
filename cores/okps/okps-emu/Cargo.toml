@@ -20,5 +20,8 @@ tracing.workspace = true
 thiserror.workspace = true
 schemars.workspace = true
 
+[dev-dependencies]
+ok-vmem.workspace = true
+
 [lints]
 workspace = true

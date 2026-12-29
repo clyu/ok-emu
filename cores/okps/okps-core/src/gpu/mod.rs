@@ -6,6 +6,8 @@
 pub mod raster;
 pub mod timing;
 
+use std::io;
+
 use serde::{Deserialize, Serialize};
 
 use self::raster::{Span, Style, Vertex, to_15};
@@ -894,6 +896,13 @@ impl Gpu {
     /// parts of others.
     pub fn picture(&self) -> (&[u16], Size) {
         (&self.front, self.size)
+    }
+
+    /// Has the host map the pages of VRAM and of the pictures now.
+    pub(crate) fn populate(&mut self) -> io::Result<()> {
+        ok_vmem::populate(&mut self.vram[..])?;
+        ok_vmem::populate(&mut self.front)?;
+        ok_vmem::populate(&mut self.back)
     }
 
     /// Puts the pictures of `other` here, which a state does not hold.

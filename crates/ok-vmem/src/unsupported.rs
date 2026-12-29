@@ -17,6 +17,10 @@ pub fn page_size() -> usize {
     4096
 }
 
+pub fn populate<T>(_memory: &mut [T]) -> io::Result<()> {
+    Err(unsupported())
+}
+
 #[derive(Debug)]
 pub struct SharedMemory {
     never: Infallible,
@@ -92,6 +96,9 @@ impl Reservation {
         match self.never {}
     }
     pub fn protect(&self, _offset: usize, _len: usize, _prot: Prot) -> io::Result<()> {
+        match self.never {}
+    }
+    pub fn populate(&self, _offset: usize, _len: usize, _write: bool) -> io::Result<()> {
         match self.never {}
     }
 }

@@ -168,9 +168,11 @@ fn append_output(output: &mut String, printed: &[u8]) {
 
 impl Emulator {
     pub fn new(setup: Setup, engine: EngineKind) -> Result<Self, EmuError> {
+        let mut ps = PlayStation::new(setup)?;
+        ps.populate();
         Ok(Self {
             engine: Engine::new(engine),
-            ps: PlayStation::new(setup)?,
+            ps,
             debugger: Debugger::default(),
             search: None,
             watches: Vec::new(),
