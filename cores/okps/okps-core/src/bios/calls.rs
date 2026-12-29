@@ -6,7 +6,7 @@ use super::{
     Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, font, tcb, up_to, var,
 };
 use crate::cpu::exec::{Bus, Size};
-use crate::exe::{Exe, Header};
+use crate::exe::{HEADER, Header};
 
 const GP0: u32 = 0x1F80_1810;
 const GP1: u32 = 0x1F80_1814;
@@ -850,43 +850,42 @@ impl Kernel<'_> {
         }
         let path = self.text(name);
         let found = self.disc_file(&path);
-        let size = found.as_ref().map_or(0, |(_, place)| if n == 0x41 { crate::exe::HEADER as u32 } else { place.1 });
+        let size = found.as_ref().map_or(0, |(_, place)| if n == 0x41 { HEADER as u32 } else { place.1 });
         if let Some((disc, place)) = &found
             && self.is_reading(disc, (place.0, size), files::SEEK)
         {
             return Again;
         }
-        let Some(file) = found.and_then(|(disc, place)| disc.read_file((place.0, size.min(place.1)))) else {
-            if n == 0x51 {
-                self.print(&format!("BIOS: cannot start {path}\n"));
-                self.cpu.jump(kernel::image().label("over"));
-                return Go;
-            }
-            return Return(0);
-        };
-        if n != 0x51 && Header::parse(&file).is_ok() {
+        let head = found.as_ref().and_then(|(disc, place)| disc.read_file((place.0, place.1.min(HEADER as u32))));
+        if let Some(head) = head
+            && n != 0x51
+            && Header::parse(&head).is_ok()
+        {
             for i in (0..0x3C).step_by(4) {
-                let w = u32::from_le_bytes(file[0x10 + i..][..4].try_into().expect("four bytes"));
+                let w = u32::from_le_bytes(head[0x10 + i..][..4].try_into().expect("four bytes"));
                 self.set_word(a1.wrapping_add(i as u32), w);
             }
             if n == 0x41 {
                 return Return(1);
             }
         }
-        match Exe::parse(&file) {
-            Ok(exe) => {
-                self.load(&exe);
-                if n == 0x42 {
-                    return Return(1);
-                }
-                let stack = if a1 != 0 { a1.wrapping_add(a2) } else { exe.header.stack };
-                self.start(&exe.header, stack, [1, 0]);
+        match found.and_then(|(disc, place)| self.load(&disc, place)) {
+            Some(Ok(_)) if n == 0x42 => Return(1),
+            Some(Ok(header)) => {
+                let stack = if a1 != 0 { a1.wrapping_add(a2) } else { header.stack };
+                self.start(&header, stack, [1, 0]);
                 Go
             }
-            Err(why) => {
+            Some(Err(why)) => {
                 self.print(&format!("BIOS: cannot start {path}: {why}\n"));
                 Return(0)
             }
+            None if n == 0x51 => {
+                self.print(&format!("BIOS: cannot start {path}\n"));
+                self.cpu.jump(kernel::image().label("over"));
+                Go
+            }
+            None => Return(0),
         }
     }
 
@@ -1029,7 +1028,9 @@ mod tests {
     use ok_disc::{Disc, LEAD_IN, When};
 
     use super::*;
+    use crate::arena::RAM_SIZE;
     use crate::cdrom::DATA_MODE;
+    use crate::exe::Exe;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
 
@@ -1048,6 +1049,52 @@ mod tests {
             assert!(console.bus.arena.ram()[..] == expected, "{len:X} bytes at {from:X}");
             assert_eq!((console.bus.clock, console.bus.stored), (0, 0));
         }
+    }
+
+    /// Its file is not read whole for that, as [`Exe::parse`] has it.
+    #[test]
+    fn a_program_is_loaded_from_the_disc_as_from_its_file() {
+        let mut errors = 0;
+        // Where it goes, the size that its header has, and the bytes that follow that.
+        for (address, size, there) in [
+            (0x8001_0000, 5 * 2048, 5 * 2048),
+            (0x0001_0123, 5000, 5000),
+            (0x801F_F800, 5 * 2048, 5 * 2048),
+            (0xA001_0000, 5 * 2048, 4 * 2048 + 1),
+            (0x8001_0000, 5 * 2048, 4 * 2048),
+            (0x8001_0000, 100, 4 * 2048),
+            (0x8001_0000, 0, 0),
+            (0x8001_0000, 1, 0),
+        ] {
+            let mut file: Vec<u8> = (0..HEADER + there).map(|i| (i / 7) as u8).collect();
+            file[..8].copy_from_slice(b"PS-X EXE");
+            for (at, v) in [(0x18, address), (0x1C, size)] {
+                file[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+            }
+            let image = iso(&[("A.EXE", &file)]);
+            let cut = image[..image.len() - 2048].to_vec();
+            for (image, is_whole) in [(image, true), (cut, false)] {
+                let disc = Disc::from_bytes(image, DATA_MODE).unwrap();
+                let mut console = PlayStation::new(Setup::default()).unwrap();
+                console.bus.arena.ram_mut().fill(0xEE);
+                console.bus.cache.tags.fill(1);
+                let mut expected = console.bus.arena.ram().to_vec();
+                let program = is_whole.then(|| {
+                    let exe = Exe::parse(&file)?;
+                    for (i, &byte) in exe.code.iter().enumerate() {
+                        expected[(address as usize + i) % RAM_SIZE] = byte;
+                    }
+                    Ok(exe.header)
+                });
+                let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+                assert_eq!(kernel.load(&disc, disc.find_file("A.EXE").unwrap()), program);
+                assert!(console.bus.arena.ram()[..] == expected, "{size} of {there} bytes to {address:X}");
+                let is_loaded = matches!(program, Some(Ok(_)));
+                assert!(console.bus.cache.tags.iter().all(|&tag| (tag == 0) == is_loaded));
+                errors += u32::from(matches!(program, Some(Err(_))));
+            }
+        }
+        assert_eq!(errors, 2);
     }
 
     /// What a function reads once the drive's time is over is expected when that starts.
@@ -1098,6 +1145,10 @@ mod tests {
         assert_eq!(lasts(&run(0x41, "cdrom:\\A.EXE;1", [NAME, TO, 0], program.0..program.0 + 1), 1, files::SEEK), 1);
         assert_eq!(lasts(&run(0x42, "cdrom:\\A.EXE;1", [NAME, TO, 0], of(program)), 6, files::SEEK), 1);
         assert_eq!(lasts(&run(0x51, "cdrom:\\A.EXE;1", [NAME, 0, 0], of(program)), 6, files::SEEK), PROGRAM);
+        // What is not there takes no time, and ends the program if it is to start.
+        assert_eq!(lasts(&run(0x42, "cdrom:\\C.EXE;1", [NAME, TO, 0], 0..0), 0, 0), 0);
+        let over = kernel::image().label("over");
+        assert_eq!(lasts(&run(0x51, "cdrom:\\C.EXE;1", [NAME, 0, 0], 0..0), 0, 0), over);
         let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], 0..0), 0, files::SEEK);
         run(0x01, "", [handle, 2048, 0], 0..0);
         let read = run(0x02, "", [handle, TO, 10_000], file.0 + 1..file.0 + 3);

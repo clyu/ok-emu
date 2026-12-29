@@ -37,6 +37,16 @@ impl Header {
         Ok(Self::from_words(|n| u32::from_le_bytes(file[0x10 + 4 * n..][..4].try_into().expect("four bytes"))))
     }
 
+    /// The bytes that are loaded of the program if its file has `there` of them after the header.
+    pub fn loaded(&self, there: usize) -> Result<usize, ExeError> {
+        let size = self.size as usize;
+        // Some files lack the zeros that fill the last sector.
+        if there.next_multiple_of(HEADER) < size {
+            return Err(ExeError::Short { there, size });
+        }
+        Ok(size.min(there))
+    }
+
     /// The header by its words from the entry point on, as programs have it in memory.
     pub fn from_words(mut word: impl FnMut(usize) -> u32) -> Self {
         Self {
@@ -60,13 +70,8 @@ pub struct Exe {
 impl Exe {
     pub fn parse(file: &[u8]) -> Result<Self, ExeError> {
         let header = Header::parse(file)?;
-        let size = header.size as usize;
-        let there = file.len() - HEADER;
-        // Some files lack the zeros that fill the last sector.
-        if there.next_multiple_of(HEADER) < size {
-            return Err(ExeError::Short { there, size });
-        }
-        Ok(Self { header, code: file[HEADER..][..size.min(there)].to_vec() })
+        let loaded = header.loaded(file.len() - HEADER)?;
+        Ok(Self { header, code: file[HEADER..][..loaded].to_vec() })
     }
 }
 

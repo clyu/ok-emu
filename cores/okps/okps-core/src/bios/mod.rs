@@ -14,8 +14,6 @@ mod files;
 mod font;
 pub mod kernel;
 
-use std::sync::Arc;
-
 use kernel::{TRAP as TRAP_OP, at, inner};
 use ok_disc::{Disc, When};
 
@@ -26,7 +24,7 @@ use crate::bus::{Board, ROM_SIZE};
 use crate::cdrom::Region;
 use crate::cpu::exec::{Bus, Size};
 use crate::cpu::{Cpu, Exception};
-use crate::exe::{Exe, Header};
+use crate::exe::{ExeError, HEADER, Header};
 use crate::sched::Line;
 
 /// The replacement's variables, from [`at::VARIABLES`] on.
@@ -352,10 +350,6 @@ impl Kernel<'_> {
     fn reset(&mut self) -> Then {
         self.set_bytes(0, &vec![0; 0x1_0000]);
         let disc = self.board.cdrom.disc().cloned();
-        let file = |path: &str| {
-            let disc = disc.as_ref()?;
-            disc.read_file(disc.find_file(path)?)
-        };
         let configuration = Configuration::of(disc.as_deref());
 
         let image = kernel::image();
@@ -378,18 +372,18 @@ impl Kernel<'_> {
         self.make_control_blocks(configuration.events, configuration.threads);
         self.init_screen();
 
-        let program = match self.board.program.clone() {
-            Some(exe) => Ok(exe),
-            None => match file(&configuration.file) {
-                Some(bytes) => Exe::parse(&bytes).map(Arc::new).map_err(|e| e.to_string()),
-                None => Err("it is not there".to_owned()),
-            },
+        let program = if let Some(exe) = self.board.program.clone() {
+            self.set_bytes(exe.header.address, &exe.code);
+            self.flush_cache();
+            Ok(exe.header)
+        } else {
+            let loaded = disc.and_then(|disc| self.load(&disc, disc.find_file(&configuration.file)?));
+            loaded.map_or_else(|| Err("it is not there".to_owned()), |header| header.map_err(|e| e.to_string()))
         };
         match program {
-            Ok(exe) => {
-                self.load(&exe);
-                let stack = if exe.header.stack != 0 { exe.header.stack } else { configuration.stack };
-                self.start(&exe.header, stack, [1, 0]);
+            Ok(header) => {
+                let stack = if header.stack != 0 { header.stack } else { configuration.stack };
+                self.start(&header, stack, [1, 0]);
             }
             Err(why) => {
                 self.print(&format!("BIOS: cannot start {}: {why}\n", configuration.file));
@@ -414,10 +408,22 @@ impl Kernel<'_> {
         }
     }
 
-    /// Puts a program in memory.
-    fn load(&mut self, exe: &Exe) {
-        self.set_bytes(exe.header.address, &exe.code);
+    /// Puts the program of a disc's file in memory, sector by sector: it may be as large as RAM, and the host
+    /// takes longer to have room for a copy of it than to copy it. `None` if the disc ends before the file.
+    fn load(&mut self, disc: &Disc, (first, size): (u32, u32)) -> Option<Result<Header, ExeError>> {
+        disc.read_data(first.checked_add(size.div_ceil(2048).saturating_sub(1))?)?;
+        let head = disc.read_file((first, size.min(HEADER as u32)))?;
+        let program = Header::parse(&head).and_then(|header| Ok((header, header.loaded(size as usize - HEADER)?)));
+        let (header, loaded) = match program {
+            Ok(program) => program,
+            Err(why) => return Some(Err(why)),
+        };
+        for (sector, at) in (first + 1..).zip((0..loaded).step_by(2048)) {
+            let data = disc.read_data(sector)?;
+            self.set_bytes(header.address.wrapping_add(at as u32), &data[..data.len().min(loaded - at)]);
+        }
         self.flush_cache();
+        Some(Ok(header))
     }
 
     /// Goes on in a program that is in memory.
