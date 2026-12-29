@@ -236,17 +236,17 @@ fn emit_materialize_p(ops: &mut Asm, base: usize, brk: bool) {
         ; shl edx, 6
         ; or ecx, edx
     );
-    align_jump(ops, base, 9);
+    align_jump(ops, base, 5);
     asm!(ops
         ; test dil, dil
-        ; jnz >nonzero
+        ; jnz BYTE >nonzero
         ; or ecx, 0x02
         ; nonzero:
     );
-    align_jump(ops, base, 12);
+    align_jump(ops, base, 8);
     asm!(ops
         ; test edi, 0x180
-        ; jz >positive
+        ; jz BYTE >positive
         ; or ecx, 0x80
         ; positive:
     );
@@ -918,15 +918,15 @@ impl Emitter<'_> {
             self.ops.extend([0x49, 0xBB]);
             self.ops.extend((self.env.tags as u64).to_le_bytes());
             // The compare and both jumps in one chunk.
-            self.align_jump(19);
+            self.align_jump(15);
             let cmp = self.ops.offset().0;
-            self.links.push(LinkSite { tag_imm: cmp + 4, jmp: cmp + 14, target });
+            self.links.push(LinkSite { tag_imm: cmp + 4, jmp: cmp + 10, target });
             #[rustfmt::skip]
             self.ops.extend(&[
                 // cmp dword [r11 + page*4], imm32 (expected tag, patched when linking)
                 0x41, 0x81, 0x7B, page * 4, 0xFF, 0xFF, 0xFF, 0xFF,
                 // jne +5 (skip the link jump)
-                0x0F, 0x85, 0x05, 0x00, 0x00, 0x00,
+                0x75, 0x05,
                 // jmp rel32 → target block (initially +0: fall into the unlinked exit)
                 0xE9, 0x00, 0x00, 0x00, 0x00,
             ]);
@@ -984,10 +984,10 @@ impl Emitter<'_> {
             // has the sign of eax: -2 for no iteration, and -1 for one.
             let again = self.ops.new_dynamic_label();
             asm!(self.ops ; sub eax, 2 ; cdq ; mov ecx, 255 ; idiv ecx);
-            self.align_jump(8);
+            self.align_jump(4);
             asm!(self.ops
                 ; inc edx
-                ; jl >none
+                ; jl BYTE >none
                 ; movzx eax, BYTE [r15 + term]
                 ; bt r8d, 0
                 ; =>again
@@ -1030,19 +1030,19 @@ impl Emitter<'_> {
                 ; mov rdx, QWORD [r11 + rax]
                 ; mov r10d, DWORD [r11 + rax + 8]
             );
-            self.align_jump(9);
+            self.align_jump(5);
             asm!(self.ops
                 ; test rdx, rdx
-                ; jz >miss
+                ; jz BYTE >miss
                 ; mov eax, ecx
                 ; shr eax, GUEST_PAGE_SHIFT as i8
                 ; mov r11, QWORD tags
             );
             // The compare and both jumps in one chunk.
-            self.align_jump(12);
+            self.align_jump(8);
             asm!(self.ops
                 ; cmp r10d, DWORD [r11 + rax * 4]
-                ; jne >miss
+                ; jne BYTE >miss
                 ; jmp rdx
                 ; miss:
             );
@@ -1072,7 +1072,6 @@ impl Emitter<'_> {
                 self.exit_indirect(n, cycles);
             }
             BlockEnd::Branch { taken, not_taken, taken_cycles } => {
-                let taken_label = self.ops.new_dynamic_label();
                 let last = ir.insns.last().expect("branch block has instructions");
                 let branch = last.mnemonic();
                 let offset_byte = last.d.op8();
@@ -1082,21 +1081,21 @@ impl Emitter<'_> {
                 } else {
                     BusVal::Mem((not_taken & 0xFF00) | (taken & 0x00FF))
                 };
-                self.align_jump(if matches!(branch, Mnemonic::BMI | Mnemonic::BPL) { 12 } else { 9 });
+                self.align_jump(if matches!(branch, Mnemonic::BMI | Mnemonic::BPL) { 8 } else { 5 });
                 match branch {
-                    Mnemonic::BEQ => asm!(self.ops ; test dil, dil ; jz =>taken_label),
-                    Mnemonic::BNE => asm!(self.ops ; test dil, dil ; jnz =>taken_label),
-                    Mnemonic::BMI => asm!(self.ops ; test edi, 0x180 ; jnz =>taken_label),
-                    Mnemonic::BPL => asm!(self.ops ; test edi, 0x180 ; jz =>taken_label),
-                    Mnemonic::BCS => asm!(self.ops ; test r8d, r8d ; jnz =>taken_label),
-                    Mnemonic::BCC => asm!(self.ops ; test r8d, r8d ; jz =>taken_label),
-                    Mnemonic::BVS => asm!(self.ops ; test r9d, r9d ; jnz =>taken_label),
-                    Mnemonic::BVC => asm!(self.ops ; test r9d, r9d ; jz =>taken_label),
+                    Mnemonic::BEQ => asm!(self.ops ; test dil, dil ; jz BYTE >taken),
+                    Mnemonic::BNE => asm!(self.ops ; test dil, dil ; jnz BYTE >taken),
+                    Mnemonic::BMI => asm!(self.ops ; test edi, 0x180 ; jnz BYTE >taken),
+                    Mnemonic::BPL => asm!(self.ops ; test edi, 0x180 ; jz BYTE >taken),
+                    Mnemonic::BCS => asm!(self.ops ; test r8d, r8d ; jnz BYTE >taken),
+                    Mnemonic::BCC => asm!(self.ops ; test r8d, r8d ; jz BYTE >taken),
+                    Mnemonic::BVS => asm!(self.ops ; test r9d, r9d ; jnz BYTE >taken),
+                    Mnemonic::BVC => asm!(self.ops ; test r9d, r9d ; jz BYTE >taken),
                     m => unreachable!("{m:?} is not a branch"),
                 }
                 self.store_bus(BusVal::Static(offset_byte));
                 self.exit_static(not_taken, n, cycles);
-                asm!(self.ops ; =>taken_label);
+                asm!(self.ops ; taken:);
                 self.store_bus(taken_bus);
                 let cycles = cycles + u32::from(taken_cycles);
                 if ir.waits {
@@ -1140,10 +1139,10 @@ impl Emitter<'_> {
                         ; shr edx, GUEST_PAGE_SHIFT as i8
                         ; mov r11, QWORD attrs
                     );
-                    self.align_jump(11);
+                    self.align_jump(7);
                     asm!(self.ops
                         ; test BYTE [r11 + rdx], attr
-                        ; jz >slow
+                        ; jz BYTE >slow
                         ; pop r11
                         ; pop rdx
                     );
