@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::envelope::{Level, Rate, Volume};
 use super::tables::GAUSS;
-use super::{Memory, RAM_SIZE, Written, clamp, times};
+use super::{AT_ONCE, Memory, RAM_SIZE, Written, clamp, times};
 
 /// The part of its envelope that a voice is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -21,6 +21,8 @@ enum Phase {
 const BLOCK: usize = 28;
 /// Samples of the block before that the interpolation needs.
 const KEPT: usize = 3;
+/// Samples whose levels are written together.
+const SHORT: usize = 8;
 
 /// [`GAUSS`] by the place's fraction, for the four samples in their order.
 static WEIGHTS: [[i16; 4]; 0x100] = {
@@ -177,9 +179,8 @@ impl Voice {
         });
     }
 
-    /// Makes `samples` samples, with the envelope but not the volumes, a part at a time in which the
-    /// block and the envelope's level stay the same; whether the sample's end was reached. `modulator`
-    /// is the voice before, if it changes the pitch.
+    /// Makes `samples` samples, with the envelope but not the volumes, those of a block at a time;
+    /// whether the sample's end was reached. `modulator` is the voice before, if it changes the pitch.
     ///
     /// It stops where it is to read RAM that `written` has, with the number of the sample.
     #[expect(clippy::too_many_arguments)]
@@ -213,30 +214,16 @@ impl Voice {
             if N > 1 && self.place + step * (count - 1) >= END {
                 count = (END - self.place).div_ceil(step);
             }
-            // Voices that are off go on reading, which can request interrupts, but nothing is heard.
+            let out = &mut out[done..][..count as usize];
             if self.is_off() {
-                out[done..][..count as usize].fill(0);
+                // Voices that are off go on reading, which can request interrupts, but nothing is heard.
+                out.fill(0);
             } else {
-                let rate = self.rate(r);
-                if N > 1
-                    && count > 1
-                    && let Some(rate) = rate
-                {
-                    count = if self.next_phase(r).is_some() { 1 } else { self.envelope.within(rate, count) };
-                }
-                let out = &mut out[done..][..count as usize];
                 match noise {
                     Some(noise) => out.copy_from_slice(&noise[done..][..count as usize]),
                     None => self.interpolate(step, out),
                 }
-                out.iter_mut().for_each(|v| *v = times(*v, self.envelope.level));
-                if let Some(rate) = rate {
-                    self.envelope.go_on(rate, count);
-                    if let Some(next) = self.next_phase(r) {
-                        self.phase = next;
-                        self.envelope.restart();
-                    }
-                }
+                self.fade(r, out);
             }
             self.place += step * count;
             done += count as usize;
@@ -255,6 +242,47 @@ impl Voice {
             }
         }
         Ok(ended)
+    }
+
+    /// Multiplies samples by the envelope, which goes on with each of them.
+    #[inline(always)]
+    fn fade(&mut self, r: &[u16; 8], samples: &mut [i32]) {
+        let mut level = self.envelope.level;
+        let mut done = self.go_on(r, samples.len());
+        if done == samples.len() {
+            samples.iter_mut().for_each(|v| *v = times(*v, level));
+            return;
+        }
+        // The level often changes every few samples: first where, then all products together.
+        let mut levels = [level; AT_ONCE + SHORT];
+        while done < samples.len() {
+            level = self.envelope.level;
+            let count = self.go_on(r, samples.len() - done);
+            // Chance has it how many of a few there are: all of them are written.
+            levels[done..][..SHORT].fill(level);
+            if count > SHORT {
+                levels[done + SHORT..done + count].fill(level);
+            }
+            done += count;
+        }
+        for (v, level) in samples.iter_mut().zip(levels) {
+            *v = times(*v, level);
+        }
+    }
+
+    /// Has the envelope go on by samples up to the one after which its level changes, or by `most`,
+    /// above 0: how many.
+    #[inline(always)]
+    fn go_on(&mut self, r: &[u16; 8], most: usize) -> usize {
+        let Some(rate) = self.rate(r) else { return most };
+        // A register that was written may have ended the part: that is noticed after a sample.
+        let most = if self.next_phase(r).is_some() { 1 } else { most };
+        let count = self.envelope.go_on(rate, most as u32);
+        if let Some(next) = self.next_phase(r) {
+            self.phase = next;
+            self.envelope.restart();
+        }
+        count as usize
     }
 
     /// Samples of the block from the place on, `step` apart, between those that it has.
@@ -360,6 +388,53 @@ impl Voice {
 mod tests {
     use super::*;
     use crate::testing::Rng;
+
+    #[test]
+    fn samples_fade_together_as_they_do_alone() {
+        let mut rng = Rng(1);
+        let (mut parts, mut unheard) = (0, 0);
+        for _ in 0..500 {
+            let mut together = Voice::default();
+            let mut r = [0; 8];
+            together.start(&r);
+            for _ in 0..60 {
+                // Mostly rates at which the level changes every few samples, in one part after the other.
+                match rng.next() % 16 {
+                    0..4 => {
+                        r[4] = rng.next() as u16 & if rng.next().is_multiple_of(4) { 0xFFFF } else { 0xBFFF };
+                        r[5] = rng.next() as u16 & if rng.next().is_multiple_of(4) { 0xFFFF } else { 0xEFEF };
+                    }
+                    4 => together.set_level(rng.next() as i16),
+                    5 => together.release(),
+                    6 => together.start(&r),
+                    _ => {}
+                }
+                let mut alone = together.clone();
+                let mut samples = [0; AT_ONCE];
+                samples.fill_with(|| i32::from(rng.next() as i16));
+                let samples = &mut samples[..1 + rng.next() as usize % AT_ONCE];
+                let expected: Vec<i32> = samples
+                    .iter()
+                    .map(|&v| {
+                        let v = (v * alone.envelope.level) >> 15;
+                        if let Some(rate) = alone.rate(&r) {
+                            alone.envelope.step(rate);
+                            if let Some(next) = alone.next_phase(&r) {
+                                alone.phase = next;
+                                alone.envelope.restart();
+                                parts += 1;
+                            }
+                        }
+                        v
+                    })
+                    .collect();
+                together.fade(&r, samples);
+                assert_eq!((&*samples, &together), (&expected[..], &alone), "{r:X?}");
+                unheard += u32::from(together.is_off());
+            }
+        }
+        assert!(parts > 3000 && (300..15_000).contains(&unheard), "{parts}, {unheard}");
+    }
 
     #[test]
     fn blocks_are_decoded_as_sample_by_sample() {

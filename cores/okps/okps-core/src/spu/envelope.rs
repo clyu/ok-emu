@@ -64,38 +64,33 @@ impl Level {
         }
     }
 
-    /// How many of the next `samples`, above 0, come before the level changes, or are the one after
-    /// which it does.
-    #[inline]
-    pub fn within(&self, rate: Rate, samples: u32) -> u32 {
-        let increment = self.increment(rate);
-        if self.counter + increment * (samples - 1) < 0x8000 || self.next(rate) == self.level {
-            return samples;
-        }
-        (0x8000 - self.counter).div_ceil(increment)
-    }
-
     /// Goes on by a sample.
     #[inline]
     pub fn step(&mut self, rate: Rate) {
         self.go_on(rate, 1);
     }
 
-    /// Goes on by `samples`, above 0, that [`Level::within`] gives.
-    #[inline]
-    pub fn go_on(&mut self, rate: Rate, samples: u32) {
+    /// Goes on by samples up to the one after which the level changes, or by `most`, above 0: how many.
+    #[inline(always)]
+    pub fn go_on(&mut self, rate: Rate, most: u32) -> u32 {
         let increment = self.increment(rate);
-        let counter = self.counter + increment * samples;
+        let counter = self.counter + increment * most;
         if counter < 0x8000 {
             self.counter = counter;
-            return;
+            return most;
         }
-        // More of them follow a step only if the level is where it stays, such as at the top, and
-        // each step leaves it there. After a step the counter starts from 0, and all increments
-        // divide $8000.
-        let past = samples - (0x8000 - self.counter).div_ceil(increment);
-        self.counter = (past * increment) & 0x7FFF;
-        self.level = self.next(rate);
+        // Up to the one after which the counter has got there. All increments are powers of 2, and a
+        // division would take longer than all else here.
+        let samples = (0x8000 - self.counter + increment - 1) >> increment.trailing_zeros();
+        let level = self.next(rate);
+        if level == self.level {
+            // It is where it stays, such as at the top, and each step leaves it there. After a step the
+            // counter starts from 0, and all increments divide $8000.
+            self.counter = ((most - samples) * increment) & 0x7FFF;
+            return most;
+        }
+        (self.level, self.counter) = (level, 0);
+        samples
     }
 }
 
@@ -162,6 +157,12 @@ mod tests {
 
     #[test]
     fn samples_gone_on_by_together_are_steps() {
+        let sample = |l: &mut Level, rate: Rate| {
+            l.counter += l.increment(rate);
+            if l.counter >= 0x8000 {
+                (l.level, l.counter) = (l.next(rate), 0);
+            }
+        };
         let mut rng = Rng(1);
         let (mut stays, mut changes) = (0, 0);
         for n in 0..100_000 {
@@ -175,12 +176,11 @@ mod tests {
             let mut alone = together.clone();
             let mut left = 1 + rng.next() % 64;
             while left > 0 {
-                let samples = together.within(rate, left);
+                let samples = together.go_on(rate, left);
                 assert!((1..=left).contains(&samples), "{samples} of {left}, {rate:?}");
-                together.go_on(rate, samples);
                 for i in 1..=samples {
                     let before = alone.clone();
-                    alone.step(rate);
+                    sample(&mut alone, rate);
                     assert!(i == samples || alone.level == before.level, "step {i} of {samples}, {rate:?}");
                     stays += u32::from(i < samples && alone.counter == 0 && before.counter > 0);
                     changes += u32::from(alone.level != before.level);
