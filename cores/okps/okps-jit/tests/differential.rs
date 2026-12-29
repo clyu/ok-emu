@@ -12,9 +12,10 @@ use okps_core::cpu::{dcic, sr};
 use okps_core::system::{PlayStation, Setup};
 use okps_jit::{Jit, JitConfig, lockstep};
 
-/// As games run it; with the most code run compiled; and with blocks that do not jump to each other
-/// either, which comparing the consoles after each needs ([`lockstep`]).
-const LAZY: JitConfig = JitConfig { linking: true, eager: false, cache: 32 << 20 };
+/// As games run it; with none compiled, all of it run as new code is; with the most code run compiled; and with
+/// blocks that do not jump to each other either, which comparing the consoles after each needs ([`lockstep`]).
+const LAZY: JitConfig = JitConfig { linking: true, eager: false, compiles: true, cache: 32 << 20 };
+const DECODED: JitConfig = JitConfig { compiles: false, ..LAZY };
 const LINKED: JitConfig = JitConfig { linking: true, eager: true, ..LAZY };
 const UNLINKED: JitConfig = JitConfig { linking: false, eager: true, ..LAZY };
 
@@ -332,7 +333,7 @@ fn code_that_changed_runs_as_it_is_now() {
     if !Jit::supported() {
         return;
     }
-    for config in [LAZY, LINKED, UNLINKED] {
+    for config in [LAZY, DECODED, LINKED, UNLINKED] {
         for linked in [true, false] {
             let (mut interpreted, mut compiled) = (changing(linked), changing(linked));
             let mut jit = Jit::new(config).unwrap();
@@ -341,7 +342,7 @@ fn code_that_changed_runs_as_it_is_now() {
             let sum = 40 * (1 + (2..=20).sum::<u32>());
             assert_eq!([&interpreted, &compiled].map(|c| c.cpu.r[S0 as usize]), [sum; 2], "{config:?}, JAL: {linked}");
             assert!(interpreted.save_state() == compiled.save_state(), "{config:?}, JAL: {linked}");
-            assert!(jit.stats().self_modified >= 19, "{:?}", jit.stats());
+            assert!(jit.stats().self_modified >= 19 || !config.compiles, "{:?}", jit.stats());
         }
     }
 }
@@ -376,7 +377,7 @@ fn a_function_may_begin_with_the_interpreter_s_instruction() {
     if !Jit::supported() {
         return;
     }
-    for config in [LAZY, LINKED, UNLINKED] {
+    for config in [LAZY, DECODED, LINKED, UNLINKED] {
         let (mut interpreted, mut compiled) = (beginning_with_the_interpreter(), beginning_with_the_interpreter());
         let mut jit = Jit::new(config).unwrap();
         interpreted.run_frame();
@@ -392,10 +393,10 @@ fn random_programs_run_alike() {
         return;
     }
     // SEEDS=100 goes on after those, and SEEDS=17..18 runs one.
-    let given = std::env::var("SEEDS").unwrap_or_else(|_| "0..48".into());
-    let (first, last) = given.split_once("..").map_or((48, given.as_str()), |(a, b)| (a.parse().unwrap(), b));
+    let given = std::env::var("SEEDS").unwrap_or_else(|_| "0..60".into());
+    let (first, last) = given.split_once("..").map_or((60, given.as_str()), |(a, b)| (a.parse().unwrap(), b));
     let seeds: Vec<u64> = (first..last.parse().unwrap()).collect();
-    let configs = [LAZY, LINKED, LINKED, UNLINKED];
+    let configs = [LAZY, DECODED, LINKED, LINKED, UNLINKED];
     let stats = std::sync::Mutex::new((0, 0));
     ok_test::each(&seeds, |&seed| {
         let config = configs[seed as usize % configs.len()];
@@ -622,9 +623,9 @@ fn programs_that_draw_run_alike() {
     }
     let seeds: Vec<u64> = (0..12).collect();
     ok_test::each(&seeds, |&seed| {
-        let config = [LAZY, LINKED, UNLINKED][seed as usize % 3];
+        let config = [LAZY, DECODED, LINKED, UNLINKED][seed as usize % 4];
         let ran = compare(|| drawing(seed), config, 3).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
-        assert!(ran.dispatches > 1000, "seed {seed}, {config:?}: {ran:?}");
+        assert!(ran.dispatches > 1000 || !config.compiles, "seed {seed}, {config:?}: {ran:?}");
     });
 }
 
@@ -781,7 +782,7 @@ fn loops_that_wait_are_skipped_alike() {
     let seeds: Vec<u64> = (first..last.parse().unwrap()).collect();
     let stats = std::sync::Mutex::new((0, 0));
     ok_test::each(&seeds, |&seed| {
-        let config = [LAZY, LINKED, LINKED, UNLINKED][seed as usize % 4];
+        let config = [LAZY, DECODED, LINKED, UNLINKED][seed as usize % 4];
         let ran = compare(|| waits(seed), config, 4).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
         let mut stats = stats.lock().unwrap();
         *stats = (stats.0 + ran.skipped, stats.1 + ran.interpreted);
@@ -910,10 +911,10 @@ fn events_come_between_instructions_alike() {
     }
     let seeds: Vec<u64> = (0..48).collect();
     ok_test::each(&seeds, |&seed| {
-        let config = [LAZY, LAZY, LINKED, UNLINKED][seed as usize % 4];
+        let config = [LAZY, DECODED, LINKED, UNLINKED][seed as usize % 4];
         let ran = compare_changing(|| interleaved(seed), config, 12, go_on);
         let ran = ran.unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
-        assert!(ran.stopping_blocks >= 5, "seed {seed}, {config:?}: {ran:?}");
+        assert!(ran.stopping_blocks >= 5 || !config.compiles, "seed {seed}, {config:?}: {ran:?}");
     });
 }
 
@@ -937,8 +938,10 @@ fn code_that_events_change_runs_as_it_is_then() {
             copy_from_silence(console, CODE + 4 * LONG, LONG - 0x80);
         }
     };
-    let ran = compare_changing(console, LAZY, 60, change).unwrap_or_else(|e| panic!("{e}"));
+    let [ran, decoded] = [LAZY, DECODED]
+        .map(|config| compare_changing(console, config, 60, change).unwrap_or_else(|e| panic!("{config:?}: {e}")));
     assert!(ran.self_modified > 30 * 30 && ran.stopping_blocks > 30 * 30, "{ran:?}");
+    assert_eq!(decoded.blocks_compiled, 0);
 }
 
 /// Accesses to the scratchpad whose address the block itself loads, shifts or adds up go to their thunks
@@ -1123,7 +1126,7 @@ fn programs_that_wait_are_skipped_alike() {
         }),
     ];
     ok_test::each(&programs, |(what, skipped, build)| {
-        for config in [LAZY, LINKED, UNLINKED] {
+        for config in [LAZY, DECODED, LINKED, UNLINKED] {
             let console = || waiting_program(*build);
             let stats = compare(console, config, 6).unwrap_or_else(|e| panic!("{what}, {config:?}: {e}"));
             let mut reference = console();

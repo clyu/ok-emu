@@ -1,7 +1,7 @@
 //! R3000A → x86-64 JIT compiler for OK-PS: runs the processor's code in RAM in compiled blocks, which
 //! stop for the console's events, and leaves the rest to the core's interpreter, so that both engines
 //! produce the same results, to the cycle. [`frontend`] says what is compiled, once it has run a few
-//! times ([`JitConfig::eager`]). Loops in which the program only waits for something to change are
+//! times ([`JitConfig::eager`]), up to which an interpreter of its own runs it, decoded. Loops in which the program only waits for something to change are
 //! skipped, up to the next event, where that is worth it.
 //!
 //! On other targets, [`Jit::new`] returns [`JitError::Unsupported`] and callers use the interpreter.
@@ -33,13 +33,16 @@ pub struct JitConfig {
     /// Compile code the first time it runs, so that the most of it runs compiled, not once it has
     /// run a few times, and look for a loop that waits at every event, not where it is likely to be one.
     pub eager: bool,
+    /// Without it, code that is not [`JitConfig::eager`]'s is never compiled, however often it runs: all of it is
+    /// left to what interprets new code.
+    pub compiles: bool,
     /// Bytes of memory for compiled code, a power of two and 4 MB at least.
     pub cache: usize,
 }
 
 impl Default for JitConfig {
     fn default() -> Self {
-        Self { linking: true, eager: false, cache: 32 << 20 }
+        Self { linking: true, eager: false, compiles: true, cache: 32 << 20 }
     }
 }
 
@@ -52,7 +55,7 @@ pub struct JitStats {
     pub code_bytes: u64,
     /// Entries into compiled code.
     pub dispatches: u64,
-    /// Instructions that the interpreter ran.
+    /// Instructions that were interpreted.
     pub interpreted: u64,
     /// Instructions of loops in which the program waits, which nothing ran.
     pub skipped: u64,

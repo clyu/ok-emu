@@ -447,17 +447,6 @@ impl Board {
         ((tag ^ phys) & 0xFFFF_F000 == 0 && tag >> word & 1 != 0).then(|| self.cache.words[line][word])
     }
 
-    /// [`Bus::fetch`] where compiled code may run: in RAM, with the cache as usual
-    /// ([`Board::cache_is_usual`]).
-    #[inline(always)]
-    pub fn fetch_cached(&mut self, addr: u32) -> u32 {
-        let phys = addr & 0x1FFF_FFFF;
-        match self.cached(phys) {
-            Some(op) => op,
-            None => self.fill_line(phys).expect("RAM answers"),
-        }
-    }
-
     /// Reads the line of the cache that has the instruction at the physical address `phys`, from
     /// there to its end, and gives that instruction.
     #[cold]

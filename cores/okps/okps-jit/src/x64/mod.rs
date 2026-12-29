@@ -9,6 +9,7 @@
 //! so often when its part is emptied is dropped.
 
 mod emit;
+mod runs;
 mod seen;
 mod wait;
 
@@ -24,9 +25,10 @@ use okps_core::cpu::{NO_DELAY, exec::Unanswered};
 use okps_core::gte::Gte;
 use okps_core::system::PlayStation;
 
-use crate::frontend::{Block, MAX_INSNS, decode_block, is_compiled_at};
+use crate::frontend::{Block, decode_block, is_compiled_at};
 use crate::{Dispatched, ExitReason, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Functions, Pointers, emit_block, emit_globals};
+use runs::Runs;
 use seen::Seen;
 use wait::Waits;
 
@@ -239,10 +241,6 @@ struct Part {
     targets: Vec<u32>,
 }
 
-/// The first instruction, by its number, that is no jump and does not only compute in the processor's
-/// registers: those from here on may change the system coprocessor's registers or reach a device.
-const FIRST_OTHER: u32 = 0x10 << 26;
-
 /// The times that an event is too near for a block until it is compiled to stop for one.
 const WAITS: u32 = 8;
 
@@ -269,6 +267,8 @@ pub struct X64Jit {
     /// The code that is new, which the interpreter runs; `None` to compile it at once
     /// ([`JitConfig::eager`]).
     seen: Option<Seen>,
+    /// It, decoded.
+    runs: Runs,
     waits: Waits,
     targets: Targets,
     emitted: Emitted,
@@ -281,9 +281,9 @@ pub struct X64Jit {
 enum Dispatch {
     /// Compiled code, at this entry.
     Run(usize),
-    /// The interpreter runs the instruction there,
+    /// The core's interpreter runs the instruction there,
     Interpret,
-    /// or, as the code is new, all up to a jump or a block.
+    /// or, as the code is new, [`Runs`] all that it can.
     New,
 }
 
@@ -325,7 +325,8 @@ impl X64Jit {
             ready: 0,
             blocks: Blocks::default(),
             pages: vec![Vec::new(); PAGES].into_boxed_slice(),
-            seen: (!config.eager).then(Seen::default),
+            seen: (!config.eager).then(|| Seen::new(config.compiles)),
+            runs: Runs::default(),
             waits: Waits::new(config.eager),
             targets: Targets::default(),
             emitted: Emitted::default(),
@@ -689,6 +690,9 @@ impl X64Jit {
     fn drop_modified(&mut self, bus: &mut Board) {
         for line in std::mem::take(&mut bus.code_writes) {
             let offset = line * 16;
+            if let Some(seen) = &mut self.seen {
+                seen.drop_runs(offset);
+            }
             // A block has bytes of two pages at most.
             let page = &self.pages[(offset >> PAGE_SHIFT) as usize];
             let gone = |n: u32| {
@@ -796,14 +800,10 @@ impl X64Jit {
                 }
             }
             interpret = false;
-            if let Dispatch::New = found {
-                let from = console.cpu.pc;
-                self.up_to_jump(console, &mut after)?;
-                if console.cpu.pc == from
-                    && let Some(seen) = &mut self.seen
-                {
-                    seen.looped(from);
-                }
+            if let Dispatch::New = found
+                && self.run_new(console)
+            {
+                after(console, None)?;
                 continue;
             }
             console.execute();
@@ -828,47 +828,22 @@ impl X64Jit {
         Ok(())
     }
 
-    /// Runs the interpreter from the next instruction, where compiled code may run ([`X64Jit::key`]) and
-    /// before which nothing comes, up to a jump, a block or the next event. It looks at what only some
-    /// instructions change after those alone. The code of a new scene runs here, a hundred thousand
-    /// instructions in a frame: a function of its own keeps more of what it needs in registers.
-    #[inline(never)]
-    fn up_to_jump<E>(
-        &mut self,
-        console: &mut PlayStation,
-        after: &mut impl FnMut(&PlayStation, Option<(Key, ExitReason)>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let seen = self.seen.as_ref().expect("code is new only where it is counted");
-        let hooks = PlayStation::may_be_hooked(console.cpu.pc, MAX_INSNS as u32);
-        let mut ran = 0;
-        let end = loop {
-            let (next, delay) = (console.cpu.next_pc, console.cpu.delay);
-            let quiet = if hooks && PlayStation::is_hooked(console.cpu.pc) {
-                console.execute();
-                false
-            } else {
-                console.execute_cached() < FIRST_OTHER
-            };
-            ran += 1;
-            if let Err(e) = after(console, None) {
-                break Err(e);
+    /// Has [`Runs`] go on from the next instruction, whose code is new. If false, that one is the core's
+    /// interpreter's, and nothing comes before it.
+    fn run_new(&mut self, console: &mut PlayStation) -> bool {
+        let pc = console.cpu.pc;
+        let seen = self.seen.as_mut().expect("code is new only where it is counted");
+        let mut start = seen.run(pc);
+        if !self.runs.has(start, pc) {
+            let Some((run, len)) = self.runs.add(&console.bus, pc, |pc| seen.starts(pc)) else { return false };
+            start = run;
+            seen.set_run(pc, start);
+            let first = pc & (RAM_SIZE as u32 - 1);
+            for line in first / 16..(first + 4 * len as u32).div_ceil(16) {
+                console.bus.mark_compiled(line as usize * 16);
             }
-            let on = console.cpu.pc == next && delay == NO_DELAY && (quiet || Self::goes_on(console));
-            let due = console.bus.clock >= console.bus.sched.deadline();
-            if !on || due || seen.starts(next) || ran == MAX_INSNS as u64 {
-                break Ok(());
-            }
-        };
-        self.stats.interpreted += ran;
-        end
-    }
-
-    /// Whether the next instruction, if no event is due, is run as the last one was, which may have been any:
-    /// no interrupt comes before it, and compiled code may run there.
-    #[inline(always)]
-    fn goes_on(console: &PlayStation) -> bool {
-        let (cpu, bus) = (&console.cpu, &console.bus);
-        cpu.hold == 0 && !cpu.interrupted(bus.irq()) && bus.cache_is_usual() && !cpu.has_breakpoints()
+        }
+        self.runs.run(start, seen, console, &mut self.stats.interpreted)
     }
 
     /// Enters compiled code.
@@ -1112,6 +1087,20 @@ mod tests {
             // Blocks that are not linked all come back to the dispatcher, which looks for the next.
             let (often, seldom) = if linking { (interpret, jumped) } else { (jumped, interpret) };
             assert!(often > 10_000 && seldom < 10, "linking: {linking}, {runs:?}");
+        }
+    }
+
+    #[test]
+    fn code_whose_run_is_gone_is_decoded_once_more() {
+        let mut a = Asm::new(0x8001_0000);
+        a.label("round").addiu(T0, T0, 1).b("round").nop();
+        let mut console = console(&a.finish().0);
+        let mut jit = X64Jit::new(JitConfig { compiles: false, ..JitConfig::default() }).unwrap();
+        for _ in 0..2 {
+            jit.run_frame(&mut console);
+            assert!(jit.runs.has(jit.seen.as_ref().unwrap().run(0x8001_0000), 0x8001_0000));
+            // As if others had taken the place of all.
+            jit.runs = Runs::default();
         }
     }
 

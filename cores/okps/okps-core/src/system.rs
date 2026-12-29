@@ -165,11 +165,6 @@ impl PlayStation {
         pc & 0x1FFF_FFEF == 0xA0 || pc == SHELL
     }
 
-    /// Whether [`PlayStation::is_hooked`] may be true of any of the `count` instructions from `pc` on.
-    pub fn may_be_hooked(pc: u32, count: u32) -> bool {
-        pc & 0x1FFF_FFFF <= 0xB0 || SHELL.wrapping_sub(pc) < 4 * count
-    }
-
     /// Runs one instruction.
     #[inline(always)]
     pub fn step(&mut self) {
@@ -184,16 +179,6 @@ impl PlayStation {
             self.hook();
         }
         self.cpu.step(&mut self.bus);
-    }
-
-    /// [`PlayStation::execute`] where compiled code may run, for an instruction that is not hooked, and
-    /// which this gives. All of the interpreter is in the caller: for a loop that runs one instruction
-    /// after the other, a call for each takes a tenth of its time.
-    #[inline(always)]
-    pub fn execute_cached(&mut self) -> u32 {
-        let op = self.bus.fetch_cached(self.cpu.pc);
-        self.cpu.execute(&mut self.bus, op);
-        op
     }
 
     /// Whether anything else happens at the next instruction, which is hooked.
@@ -284,19 +269,6 @@ mod tests {
     use crate::asm::{Asm, reg::*};
     use crate::cdrom::DATA_MODE;
     use crate::exe::Header;
-
-    #[test]
-    fn hooks_are_expected_where_they_are() {
-        for near in [0xA0, 0x8000_00A0, 0xA000_00A0, SHELL] {
-            for pc in (near - 0xA0..near + 0x200).step_by(4) {
-                for count in [1, 2, 48] {
-                    let any = (0..count).any(|n| PlayStation::is_hooked(pc.wrapping_add(4 * n)));
-                    assert!(PlayStation::may_be_hooked(pc, count) || !any, "{count} from {pc:08X}");
-                }
-            }
-        }
-        assert!(!PlayStation::may_be_hooked(SHELL - 4 * 48, 48) && !PlayStation::may_be_hooked(SHELL + 4, 48));
-    }
 
     fn console(build: impl FnOnce(&mut Asm)) -> PlayStation {
         let mut a = Asm::new(0x8001_0000);
