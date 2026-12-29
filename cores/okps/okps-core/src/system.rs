@@ -61,11 +61,13 @@ impl PlayStation {
         let sha1 = match (&setup.program, setup.discs.first()) {
             (Some(program), _) => sha1_smol::Sha1::from(&program.code).digest().bytes(),
             (None, Some(disc)) => {
-                // Before the hash, for which all cores load what is expected.
-                if setup.bios.is_none() {
-                    bios::expect_program(disc);
-                }
-                disc.sha1()
+                // Before the hash, for which all cores load what is expected, and once more after it: what was read
+                // to find the program is read again in the first frame, and the hash leaves other blocks in memory.
+                let expect = || setup.bios.is_none().then(|| bios::expect_program(disc));
+                expect();
+                let sha1 = disc.sha1();
+                expect();
+                sha1
             }
             (None, None) => setup.bios.as_ref().map_or([0; 20], |rom| sha1_smol::Sha1::from(&rom[..]).digest().bytes()),
         };
@@ -381,6 +383,29 @@ mod tests {
         let program =
             |setup: &mut Setup| setup.program = Some(Arc::new(Exe { header: Header::default(), code: vec![] }));
         assert_eq!(expected("MAIN.EXE", program).1, 0..0);
+    }
+
+    /// The file of the image holds other data by the time that the console is switched on.
+    #[test]
+    fn nothing_of_a_program_waits_for_the_image() {
+        let mut program = vec![0x5A; crate::exe::HEADER + 5000];
+        program[..8].copy_from_slice(b"PS-X EXE");
+        for (at, v) in [(0x10, 0x8001_0000), (0x18, 0x8001_0000), (0x1C, 5000)] {
+            program[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+        // The hash reads the program, which lies apart from what leads to it, and more than stays in memory.
+        let (before, after) = (vec![1; 0x4_0000], vec![2; 0x40_0000]);
+        let start = &b"BOOT = cdrom:\\MAIN.EXE;1"[..];
+        let image = iso(&[("SYSTEM.CNF", start), ("BEFORE", &before), ("MAIN.EXE", &program), ("AFTER", &after)]);
+        let path = std::env::temp_dir().join(format!("okps-image-{}.iso", std::process::id()));
+        std::fs::write(&path, &image).unwrap();
+        let disc = Arc::new(Disc::open(&path, DATA_MODE).unwrap());
+        let mut console = PlayStation::new(Setup { discs: vec![disc], ..Setup::default() }).unwrap();
+        std::fs::write(&path, vec![0; image.len()]).unwrap();
+        console.step();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(console.cpu.pc, 0x8001_0000);
+        assert!(console.bus.arena.ram()[0x1_0000..][..5000].iter().all(|&b| b == 0x5A));
     }
 
     #[test]
