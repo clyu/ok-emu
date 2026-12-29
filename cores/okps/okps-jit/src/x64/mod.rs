@@ -1090,6 +1090,60 @@ mod tests {
         }
     }
 
+    /// An access that something other than RAM answers, or nothing, after others changed up to 20 registers: the
+    /// code that stores these, where the block ends after the access, is more than a jump of a byte goes over.
+    #[test]
+    fn an_access_ends_a_block_however_much_there_is_to_store() {
+        const CHANGED: [u32; 20] = [AT, V0, V1, A0, A1, A2, A3, T0, T1, T2, T3, T4, T5, T6, T7, S3, S4, S5, S6, S7];
+        let mut jumps = [0; 2];
+        for (changed, store) in (0..=CHANGED.len()).flat_map(|n| [(n, false), (n, true)]) {
+            let mut a = Asm::new(0x8001_0000);
+            a.li(S1, 0xBFC0_0000).lui(S2, 0x1F90).label("round");
+            CHANGED[..changed].iter().for_each(|&r| _ = a.lui(r, 0x100 + r));
+            // The kernel's ROM is slow, so that an event is often near after it; the other has nothing.
+            for base in [S1, S2] {
+                if store {
+                    a.sw(T8, 0, base)
+                } else {
+                    a.lw(T9, 0, base)
+                };
+            }
+            a.addiu(T8, T8, 1).b("round").nop();
+            let code = a.finish().0;
+            // The handler goes on after the instruction.
+            let mut a = Asm::new(0x8000_0080);
+            a.mfc0(K0, 14).addiu(K1, K1, 1).addiu(K0, K0, 4).jr(K0).rfe();
+            let handler = a.finish().0;
+            let build = || {
+                let mut console = console(&code);
+                handler.iter().enumerate().for_each(|(i, &w)| console.bus.set_ram_word(0x80 + 4 * i as u32, w));
+                console.cpu.cop0.sr = 0;
+                console
+            };
+            let (mut compiled, mut interpreted) = (build(), build());
+            let mut jit = X64Jit::new(JitConfig { eager: true, ..JitConfig::default() }).unwrap();
+            let mut runs = [0; ExitReason::COUNT];
+            let Ok(()) = jit.drive(&mut compiled, |_, run| {
+                if let Some((_, reason)) = run {
+                    runs[reason as usize] += 1;
+                }
+                Ok::<(), std::convert::Infallible>(())
+            });
+            interpreted.run_frame();
+            assert!(interpreted.save_state() == compiled.save_state(), "{changed} registers, store: {store}");
+            let [ended, undone] = [ExitReason::Event, ExitReason::Undone].map(|reason| runs[reason as usize]);
+            assert!(ended > 0 && undone > 100 && interpreted.cpu.r[K1 as usize] > 100, "{runs:?}");
+            for code in jit.blocks.entries.iter().filter_map(|e| Some(jit.lookup(e.key).1?.1)) {
+                // `test edx, 1`, then the jump over the code that ends the block.
+                for (at, _) in code.windows(6).enumerate().filter(|(_, w)| *w == [0xF7, 0xC2, 1, 0, 0, 0]) {
+                    jumps[0] += usize::from(code[at + 6] == 0x75);
+                    jumps[1] += usize::from(code[at + 6..at + 8] == [0x0F, 0x85]);
+                }
+            }
+        }
+        assert!(jumps.iter().all(|&n| n > 0), "{jumps:?}");
+    }
+
     #[test]
     fn code_whose_run_is_gone_is_decoded_once_more() {
         let mut a = Asm::new(0x8001_0000);

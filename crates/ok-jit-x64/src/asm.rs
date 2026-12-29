@@ -8,8 +8,16 @@ use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi};
 /// Where [`Assembler::labels`] has a label that is not placed yet.
 const NOWHERE: u32 = u32::MAX;
 
-/// An assembler for the forms of labels that compiled code uses: dynamic labels, and local
-/// labels that a jump comes before (`jz >done`, then `done:`), each reached by a rel32.
+/// How a jump has the way to where it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rel {
+    Byte,
+    Four,
+}
+
+/// An assembler for the forms of labels that compiled code uses: dynamic labels, reached by a
+/// rel32, and local labels that a jump comes before (`jz >done`, then `done:`), reached by a rel32
+/// or, over code that is known to take 127 bytes at most, by a rel8 (`jz BYTE >done`).
 ///
 /// Blocks have a few dozen of either and a jump for each, and dynasmrt's assemblers, which know
 /// every form, look the names of local labels up in a hash table and keep the relocations to
@@ -23,8 +31,9 @@ pub struct Assembler {
     /// The jumps to dynamic labels not placed as they were assembled: the offset of the rel32 and
     /// the label's number.
     jumps: Vec<(u32, u32)>,
-    /// The jumps to local labels to come: the offset of the rel32 and the label's name.
-    waiting: Vec<(u32, &'static str)>,
+    /// The jumps to local labels to come: the offset of the rel32 or rel8, which of them it is, and
+    /// the label's name.
+    waiting: Vec<(u32, Rel, &'static str)>,
     /// The dynamic labels by their numbers, which `made` alone can make, once for all blocks.
     numbered: Vec<DynamicLabel>,
     made: LabelRegistry,
@@ -114,15 +123,35 @@ impl Assembler {
         self.code.truncate(end + n);
     }
 
-    /// The offset of the rel32 just assembled.
+    /// Assemble the conditional jump with the condition `cc`, as opcodes number them, to the local
+    /// label `name` by a rel8: what `jz BYTE >name` is for a condition known beforehand.
     #[inline]
-    fn rel32(&self, offset: isize, field: u8, reference: u8, kind: X64Relocation) -> u32 {
+    pub fn jcc_short(&mut self, cc: u8, name: &'static str) {
+        self.code.extend_from_slice(&[0x70 | cc, 0]);
+        self.waiting.push((self.code.len() as u32 - 1, Rel::Byte, name));
+    }
+
+    /// Drop the code from `at` on, which has no label and no jump to one.
+    pub fn truncate(&mut self, at: usize) {
+        debug_assert!(
+            self.labels.iter().all(|&to| to == NOWHERE || to as usize <= at)
+                && self.jumps.last().is_none_or(|&(jump, _)| (jump as usize) < at)
+                && self.waiting.last().is_none_or(|&(jump, ..)| (jump as usize) < at),
+            "labels and jumps stay"
+        );
+        self.code.truncate(at);
+    }
+
+    /// The offset of the relative address just assembled, and its size.
+    #[inline]
+    fn rel(&self, offset: isize, field: u8, reference: u8, kind: X64Relocation) -> (u32, Rel) {
+        let rel = if kind.size() == 1 { Rel::Byte } else { Rel::Four };
         assert!(
-            offset == 0 && field == 4 && reference == 0 && kind.size() == 4,
-            "a label is reached by a rel32 that ends its instruction"
+            offset == 0 && usize::from(field) == kind.size() && reference == 0 && matches!(field, 1 | 4),
+            "a label is reached by a rel8 or a rel32 that ends its instruction"
         );
         assert!(matches!(kind.kind(), RelocationKind::Relative), "a label is reached by a relative address");
-        self.code.len() as u32 - 4
+        (self.code.len() as u32 - u32::from(field), rel)
     }
 }
 
@@ -132,6 +161,13 @@ fn set_rel32(code: &mut [u8], at: u32, to: u32) {
     let at = at as usize;
     let rel = to.wrapping_sub(at as u32 + 4);
     code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+}
+
+/// Have the rel8 at `at` in `code` go to offset `to`, after it.
+#[inline]
+fn set_rel8(code: &mut [u8], at: u32, to: u32) {
+    let rel = i8::try_from(to - at - 1).expect("a jump of a byte goes over 127 bytes at most");
+    code[at as usize] = rel as u8;
 }
 
 /// The most NOPs that [`Assembler::pad`] puts.
@@ -209,10 +245,13 @@ impl DynasmLabelApi for Assembler {
     fn local_label(&mut self, name: &'static str) {
         let to = self.code.len() as u32;
         let code = &mut self.code;
-        self.waiting.retain(|&(at, label)| {
+        self.waiting.retain(|&(at, rel, label)| {
             let here = label == name;
             if here {
-                set_rel32(code, at, to);
+                match rel {
+                    Rel::Byte => set_rel8(code, at, to),
+                    Rel::Four => set_rel32(code, at, to),
+                }
             }
             !here
         });
@@ -227,7 +266,8 @@ impl DynasmLabelApi for Assembler {
 
     #[inline]
     fn forward_relocation(&mut self, name: &'static str, offset: isize, field: u8, reference: u8, kind: X64Relocation) {
-        self.waiting.push((self.rel32(offset, field, reference, kind), name));
+        let (at, rel) = self.rel(offset, field, reference, kind);
+        self.waiting.push((at, rel, name));
     }
 
     #[inline]
@@ -239,7 +279,8 @@ impl DynasmLabelApi for Assembler {
         reference: u8,
         kind: X64Relocation,
     ) {
-        let at = self.rel32(offset, field, reference, kind);
+        let (at, rel) = self.rel(offset, field, reference, kind);
+        assert!(rel == Rel::Four, "a dynamic label is reached by a rel32");
         self.jumps.push((at, label.get_id() as u32));
     }
 
@@ -279,10 +320,13 @@ mod tests {
                 ; mov rax, QWORD 0x0123_4567_89AB_CDEF
                 ; jz >first
                 ; js >second
+                ; jno BYTE >third
                 ; =>label
                 ; first:
                 ; add ecx, BYTE 5
+                ; jmp BYTE >third
                 ; jmp =>label
+                ; third:
                 ; jo >first
                 ; second:
                 ; mov DWORD [rdi + 0x1234], i as i32
@@ -302,6 +346,55 @@ mod tests {
             ops.finish(&mut code);
             assert_eq!(code, theirs.finalize().unwrap(), "{n} labels");
         }
+    }
+
+    /// Jumps of a byte reach over 127 bytes, by any condition, and over none.
+    #[test]
+    fn a_jump_of_a_byte_goes_where_one_of_four_does() {
+        for cc in 0..16 {
+            for n in [0, 1, 127] {
+                let mut ops = Assembler::new();
+                ops.jcc_short(cc, "done");
+                ops.pad(2, n.min(MAX_PAD));
+                ops.align(n + 2, 0x90);
+                dynasm!(ops ; .arch x64 ; done: ; ret);
+                let code = ops.finalize();
+                let jump = iced_x86::Decoder::new(64, &code, iced_x86::DecoderOptions::NONE).decode();
+                assert_eq!((jump.len(), jump.near_branch_target()), (2, n as u64 + 2));
+                let long = [0x0F, 0x80 | cc, 0, 0, 0, 0];
+                let long = iced_x86::Decoder::new(64, &long, iced_x86::DecoderOptions::NONE).decode();
+                assert_eq!(jump.mnemonic(), long.mnemonic());
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "over 127 bytes at most")]
+    fn a_jump_of_a_byte_over_too_much_panics() {
+        let mut ops = Assembler::new();
+        dynasm!(ops ; .arch x64 ; jz BYTE >done);
+        ops.align(130, 0x90);
+        dynasm!(ops ; .arch x64 ; done:);
+    }
+
+    #[test]
+    #[should_panic(expected = "a dynamic label is reached by a rel32")]
+    fn a_jump_of_a_byte_to_a_dynamic_label_panics() {
+        let mut ops = Assembler::new();
+        let label = ops.new_dynamic_label();
+        dynasm!(ops ; .arch x64 ; jz BYTE =>label);
+    }
+
+    #[test]
+    fn code_is_dropped_from_an_offset_on() {
+        let mut ops = Assembler::new();
+        let label = ops.new_dynamic_label();
+        dynasm!(ops ; .arch x64 ; jz >done ; jmp =>label ; =>label);
+        let at = ops.offset().0;
+        dynasm!(ops ; .arch x64 ; mov eax, 5);
+        ops.truncate(at);
+        dynasm!(ops ; .arch x64 ; done: ; ret);
+        assert_eq!(ops.finalize(), [0x0F, 0x84, 5, 0, 0, 0, 0xE9, 0, 0, 0, 0, 0xC3]);
     }
 
     #[test]

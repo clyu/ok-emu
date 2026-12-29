@@ -5,8 +5,8 @@
 //! - [`fault`]: fastmem accesses that fault on a protected guest page, backpatched to a thunk
 //!   by a `SIGSEGV` handler that every code cache in the process shares.
 //! - [`Assembler`]: what compiled code is assembled with.
-//! - [`align_jump`] and [`align_fused`]: jumps kept inside 32-byte chunks, which
-//!   [`split_jumps`] checks.
+//! - [`align_jump`], [`align_fused`] and [`align_fused_short`]: jumps kept inside 32-byte chunks,
+//!   which [`split_jumps`] checks.
 //! - [`disassemble`]: listings of generated code.
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -67,13 +67,34 @@ mod x64 {
         cmp: impl FnOnce(&mut Assembler),
         jcc: impl FnOnce(&mut Assembler),
     ) {
+        fused::<6>(ops, base, cmp, jcc);
+    }
+
+    /// The same with a jump that takes a rel8.
+    #[inline]
+    pub fn align_fused_short(
+        ops: &mut Assembler,
+        base: usize,
+        cmp: impl FnOnce(&mut Assembler),
+        jcc: impl FnOnce(&mut Assembler),
+    ) {
+        fused::<2>(ops, base, cmp, jcc);
+    }
+
+    #[inline]
+    fn fused<const JCC: usize>(
+        ops: &mut Assembler,
+        base: usize,
+        cmp: impl FnOnce(&mut Assembler),
+        jcc: impl FnOnce(&mut Assembler),
+    ) {
         let start = ops.offset().0;
         cmp(ops);
-        let len = ops.offset().0 - start + 6;
+        let len = ops.offset().0 - start + JCC;
         ops.pad(start, padding(base + start, len));
         let at = ops.offset().0;
         jcc(ops);
-        debug_assert_eq!(ops.offset().0 - at, 6, "conditional jumps take a rel32");
+        debug_assert_eq!(ops.offset().0 - at, JCC, "the bytes of the conditional jump");
     }
 
     /// The jumps of `code`, assembled for host address `base`, that cross or end at a 32-byte
@@ -129,9 +150,9 @@ mod x64 {
         use super::*;
         use dynasmrt::{DynasmLabelApi, dynasm};
 
-        /// A compare and the jump that fuses with it, 11 bytes, at every alignment:
+        /// A compare and the jump that fuses with it, 11 bytes or 7, at every alignment:
         /// [`split_jumps`] finds them where they cross or end at a 32-byte boundary, and
-        /// [`align_fused`] keeps them from it.
+        /// [`align_fused`] and [`align_fused_short`] keep them from it.
         #[test]
         fn fused_jumps_stay_inside_32_byte_chunks() {
             fn cmp(ops: &mut Assembler) {
@@ -139,21 +160,27 @@ mod x64 {
             }
             let base = 0x1000;
             for at in 0..32 {
-                for aligned in [false, true] {
+                for (aligned, short) in [(false, false), (false, true), (true, false), (true, true)] {
                     let mut ops = Assembler::new();
                     ops.pad(0, at);
-                    let jcc = |ops: &mut Assembler| dynasm!(ops ; .arch x64 ; jne >out);
-                    if aligned {
-                        align_fused(&mut ops, base, cmp, jcc);
-                    } else {
-                        cmp(&mut ops);
-                        jcc(&mut ops);
+                    let long_jcc = |ops: &mut Assembler| dynasm!(ops ; .arch x64 ; jne >out);
+                    let short_jcc = |ops: &mut Assembler| dynasm!(ops ; .arch x64 ; jne BYTE >out);
+                    match (aligned, short) {
+                        (true, true) => align_fused_short(&mut ops, base, cmp, short_jcc),
+                        (true, false) => align_fused(&mut ops, base, cmp, long_jcc),
+                        (false, _) => {
+                            cmp(&mut ops);
+                            if short { short_jcc(&mut ops) } else { long_jcc(&mut ops) }
+                        }
                     }
                     dynasm!(ops ; .arch x64 ; out: ; nop);
                     let code = ops.finalize();
                     let split = split_jumps(base as u64, &code, |_| false);
-                    let expected = usize::from(!aligned && at + 11 >= 32);
-                    assert_eq!(split.len(), expected, "at +{at}, aligned: {aligned}: {split:?}");
+                    let len = if short { 7 } else { 11 };
+                    let expected = usize::from(!aligned && at + len >= 32);
+                    assert_eq!(split.len(), expected, "at +{at}, aligned: {aligned}, short: {short}: {split:?}");
+                    let padded = aligned && at + len >= 32;
+                    assert_eq!(code.len(), if padded { 32 } else { at } + len + 1, "at +{at}, short: {short}");
                 }
             }
         }

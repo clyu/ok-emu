@@ -47,7 +47,7 @@
 use std::mem::offset_of;
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
-use ok_jit_x64::{Assembler, align_fused, align_jump};
+use ok_jit_x64::{Assembler, align_fused, align_fused_short, align_jump};
 use okps_core::arena::{GRANULE_SHIFT, PAGE_SHIFT, RAM_SIZE};
 use okps_core::bus::{
     Board, InstructionCache, RAM_FILL, RAM_READ_WAIT, RAM_WRITE, RAM_WRITE_LEAD, RAM_WRITE_NEXT, STALE,
@@ -1268,27 +1268,25 @@ impl Gen<'_> {
                 } else {
                     asm!(self.ops ; mov edx, eax);
                 }
-                let unknown = self.ops.new_dynamic_label();
-                align_fused(
+                align_fused_short(
                     &mut self.ops,
                     self.base,
                     |ops| asm!(ops ; cmp [rcx], rdx),
-                    |ops| asm!(ops ; jne =>unknown),
+                    |ops| asm!(ops ; jne BYTE >unknown),
                 );
                 align_jump(&mut self.ops, self.base, 3);
-                asm!(self.ops ; jmp QWORD [rcx + 8] ; =>unknown ; mov [BYTE r14 + off::PC], eax);
+                asm!(self.ops ; jmp QWORD [rcx + 8] ; unknown: ; mov [BYTE r14 + off::PC], eax);
                 jump_to(&mut self.ops, self.base, self.env.exits[ExitReason::Jumped as usize]);
             }
             Decision::If { cond, s, t, to, other } => match self.compare(&p.regs, cond, s, t) {
                 Found::Always => self.link(to, p.loading),
                 Found::Never => self.link(other, p.loading),
                 Found::If(cc) => {
-                    let label = self.ops.new_dynamic_label();
-                    align_jump(&mut self.ops, self.base, 6);
+                    align_jump(&mut self.ops, self.base, 2);
                     // The branch is one backward, which is mostly taken.
-                    jcc(&mut self.ops, cc ^ 1, label);
+                    self.ops.jcc_short(cc ^ 1, "not");
                     self.link(to, p.loading);
-                    asm!(self.ops ; =>label);
+                    asm!(self.ops ; not:);
                     self.link(other, p.loading);
                 }
             },
@@ -1334,14 +1332,18 @@ impl Gen<'_> {
                 spend(&mut self.ops, p.pend);
                 asm!(self.ops ; mov ecx, pc as i32 ; mov eax, slot ; mov rdx, [BYTE rsp + frame::WAITS]);
                 call_to(&mut self.ops, self.base, self.env.event);
-                let leaves = self.ops.new_dynamic_label();
-                align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jnz =>leaves));
+                align_fused_short(
+                    &mut self.ops,
+                    self.base,
+                    |ops| asm!(ops ; test eax, eax),
+                    |ops| asm!(ops ; jnz BYTE >leaves),
+                );
                 spend(&mut self.ops, -p.pend);
                 if p.loading != 0 {
                     asm!(self.ops ; mov DWORD [BYTE r14 + off::LOAD], 0);
                 }
                 align_jump(&mut self.ops, self.base, 5);
-                asm!(self.ops ; jmp =>back ; =>leaves ; mov [BYTE rsp + frame::REASON], eax);
+                asm!(self.ops ; jmp =>back ; leaves: ; mov [BYTE rsp + frame::REASON], eax);
                 self.go(&p, None);
             }
             &Cold::Fill { label, back, point, n, phys, cycles } => {
@@ -1615,13 +1617,28 @@ impl Gen<'_> {
         self.point(self.decision.map_or(Place::At(next), Place::After))
     }
 
+    /// Jumps, if `cc`, over the code that `over` compiles, which has no labels. `over` does nothing else, as it
+    /// runs a second time if a jump of a byte does not reach over that.
+    fn skip(&mut self, cc: u8, over: impl Fn(&mut Self)) {
+        let at = self.ops.offset().0;
+        self.ops.extend(&[0x70 | cc, 0]);
+        over(self);
+        if let Ok(rel) = i8::try_from(self.ops.offset().0 - at - 2) {
+            self.ops.set_u8(at + 1, rel as u8);
+            return;
+        }
+        self.ops.truncate(at);
+        self.ops.extend(&[0x0F, 0x80 | cc, 0, 0, 0, 0]);
+        over(self);
+        self.ops.set_u32(at + 2, (self.ops.offset().0 - at - 6) as u32);
+    }
+
     /// The code that does an access where its site cannot.
     fn thunk(&mut self, a: &Access) {
         let start = self.ops.offset().0;
         self.out.sites.extend(a.sites.iter().flatten().map(|&site| (site, start)));
         let [at, end] = a.pend;
         let need = self.rest(a.n + 1);
-        let after = self.out.points[a.after].clone();
         let side = matches!(a.part, Part::Left | Part::Right);
         let known = matches!(a.addr, Addr::At(_));
         asm!(self.ops ; =>a.label);
@@ -1631,11 +1648,11 @@ impl Gen<'_> {
             let within = if side { 0x3FC } else { 0x3FF };
             self.address_to_ecx(a.addr);
             asm!(self.ops ; mov eax, ecx ; and eax, 0x7FFF_FC00);
-            align_fused(
+            align_fused_short(
                 &mut self.ops,
                 self.base,
                 |ops| asm!(ops ; cmp eax, 0x1F80_0000),
-                |ops| asm!(ops ; jne >elsewhere),
+                |ops| asm!(ops ; jne BYTE >elsewhere),
             );
             asm!(self.ops ; and ecx, within ; add rcx, [BYTE rsp + frame::SCRATCHPAD]);
             let at_rcx = Rm::Mem { base: ECX, index: None, disp: 0 };
@@ -1665,21 +1682,24 @@ impl Gen<'_> {
                 asm!(self.ops ; mov eax, (info | (u32::from(signed) * INFO_SIGNED)) as i32);
                 call_to(&mut self.ops, self.base, self.env.read);
                 spend(&mut self.ops, -end);
-                align_jump(&mut self.ops, self.base, 6);
-                asm!(self.ops ; jnz >flagged);
+                align_jump(&mut self.ops, self.base, 2);
+                asm!(self.ops ; jnz BYTE >flagged);
                 mov(&mut self.ops, to, Val::Reg(EAX));
                 align_jump(&mut self.ops, self.base, 5);
                 asm!(self.ops ; jmp =>a.back ; flagged:);
-                asm!(self.ops ; test edx, DECLINED as i32 ; jnz =>declined);
-                mov(&mut self.ops, to, Val::Reg(EAX));
+                asm!(self.ops ; test edx, DECLINED as i32);
+                self.skip(cc::NE, |g| {
+                    mov(&mut g.ops, to, Val::Reg(EAX));
+                    g.leave(a.after, Some(ExitReason::Event));
+                });
             }
             What::Store { value, gte } => {
                 // RAM in a page that has code elsewhere.
                 if !side {
                     self.address_to_ecx(a.addr);
                     call_to(&mut self.ops, self.base, self.env.plain);
-                    align_jump(&mut self.ops, self.base, 6);
-                    asm!(self.ops ; jc >elsewhere);
+                    align_jump(&mut self.ops, self.base, 2);
+                    asm!(self.ops ; jc BYTE >elsewhere);
                     store(&mut self.ops, 0, a.part, Rm::Mem { base: ECX, index: None, disp: 0 }, value);
                     align_jump(&mut self.ops, self.base, 5);
                     asm!(self.ops ; jmp =>a.timed ; elsewhere:);
@@ -1699,22 +1719,21 @@ impl Gen<'_> {
                 align_jump(&mut self.ops, self.base, 6);
                 asm!(self.ops ; jz =>a.back);
                 if gte != 0 {
-                    asm!(self.ops ; test edx, DECLINED as i32 ; jz >done);
+                    asm!(self.ops ; test edx, DECLINED as i32 ; jz BYTE >done);
                     asm!(self.ops ; mov rbx, [BYTE rsp + frame::CLOCK]);
                     spend(&mut self.ops, at - end);
                     asm!(self.ops ; jmp =>declined ; done:);
+                    self.leave(a.after, Some(ExitReason::Event));
                 } else {
-                    asm!(self.ops ; test edx, DECLINED as i32 ; jnz =>declined);
+                    asm!(self.ops ; test edx, DECLINED as i32);
+                    self.skip(cc::NE, |g| g.leave(a.after, Some(ExitReason::Event)));
                 }
             }
         }
+        asm!(self.ops ; =>declined);
         if !matches!(a.what, What::Load { whole: false, .. }) {
-            debug_assert_eq!(after.pend, end);
-            self.leave(a.after, Some(ExitReason::Event));
-            asm!(self.ops ; =>declined);
+            debug_assert_eq!(self.out.points[a.after].pend, end);
             spend(&mut self.ops, end - at);
-        } else {
-            asm!(self.ops ; =>declined);
         }
         self.leave(a.before, Some(ExitReason::Undone));
     }
@@ -2137,14 +2156,14 @@ impl Gen<'_> {
         let (base, ops) = (self.base, &mut self.ops);
         mov(ops, ECX, b);
         mov(ops, EAX, a);
-        align_fused(ops, base, |ops| asm!(ops ; test ecx, ecx), |ops| asm!(ops ; jz >by_zero));
+        align_fused_short(ops, base, |ops| asm!(ops ; test ecx, ecx), |ops| asm!(ops ; jz BYTE >by_zero));
         if signed {
-            align_fused(ops, base, |ops| asm!(ops ; cmp ecx, -1), |ops| asm!(ops ; je >by_minus_one));
-            asm!(ops ; cdq ; idiv ecx ; jmp >done);
-            asm!(ops ; by_minus_one: ; neg eax ; xor edx, edx ; jmp >done);
+            align_fused_short(ops, base, |ops| asm!(ops ; cmp ecx, -1), |ops| asm!(ops ; je BYTE >by_minus_one));
+            asm!(ops ; cdq ; idiv ecx ; jmp BYTE >done);
+            asm!(ops ; by_minus_one: ; neg eax ; xor edx, edx ; jmp BYTE >done);
             asm!(ops ; by_zero: ; mov edx, eax ; sar eax, 31 ; and eax, 2 ; dec eax);
         } else {
-            asm!(ops ; xor edx, edx ; div ecx ; jmp >done);
+            asm!(ops ; xor edx, edx ; div ecx ; jmp BYTE >done);
             asm!(ops ; by_zero: ; mov edx, eax ; mov eax, -1);
         }
         let ready = self.pend + 1 + DIVIDE_CYCLES as i32;
@@ -2339,10 +2358,10 @@ fn emit_fill(ops: &mut Assembler, base: usize, other: usize) -> usize {
     let at = base + ops.offset().0;
     asm!(ops
         ; test cl, 0xC
-        ; jnz >other
+        ; jnz BYTE >other
         ; lea rdx, [rbx + rax]
         ; cmp rdx, [r14 + off::DEADLINE]
-        ; jae >other
+        ; jae BYTE >other
         // The offset of the line's tag. Where the cache has the line's first word but not all as RAM does, 1
         // and the page are what the tag and `ecx` have alike.
         ; mov edx, ecx
@@ -2351,7 +2370,7 @@ fn emit_fill(ops: &mut Assembler, base: usize, other: usize) -> usize {
         ; inc ecx
         ; xor ecx, [r14 + rdx + off::TAGS]
         ; test ecx, 0xFFFF_F001_u32 as i32
-        ; jz >there
+        ; jz BYTE >there
         ; xor ecx, [r14 + rdx + off::TAGS]
         ; movups xmm0, [r15 + rcx - 1]
         ; movups [r14 + 4 * rdx + off::WORDS], xmm0
@@ -2484,10 +2503,10 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         ; shr edx, 29
         ; mov eax, SEGMENTS
         ; bt eax, edx
-        ; jnc >other
+        ; jnc BYTE >other
         ; and ecx, 0x1FFF_FFFF
         ; cmp ecx, RAM_SIZE as i32
-        ; jae >other
+        ; jae BYTE >other
         ; mov edx, ecx
         ; shr edx, PAGE_SHIFT as i8
         ; mov rax, [BYTE rsp + DOWN + frame::CODE]
@@ -2495,7 +2514,7 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
         ; mov edx, ecx
         ; shr edx, GRANULE_SHIFT as i8
         ; bt rax, rdx
-        ; jc >other
+        ; jc BYTE >other
         ; add rcx, [BYTE rsp + DOWN + frame::RAM]
         ; pop rdx
         ; clc
