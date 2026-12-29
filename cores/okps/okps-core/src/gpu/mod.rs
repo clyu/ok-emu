@@ -483,7 +483,20 @@ impl Gpu {
     pub fn write_all(&mut self, mut words: &[u32], now: u64) -> bool {
         let mut raised = false;
         while let Some((&first, rest)) = words.split_first() {
-            let taken = self.write_image(words);
+            let taken = match self.expect {
+                Expect::Image(_) => self.write_image(words),
+                Expect::Command if self.received == 0 => {
+                    // Most commands come whole, and need not wait in the buffer for one word after another.
+                    let command = first >> 24;
+                    let whole = words.get(..self::words(command).into());
+                    if let Some(whole) = whole {
+                        self.buffer[..whole.len()].copy_from_slice(whole);
+                        raised |= self.run(command, now);
+                    }
+                    whole.map_or(0, <[u32]>::len)
+                }
+                _ => 0,
+            };
             if taken > 0 {
                 words = &words[taken..];
             } else {
@@ -1055,7 +1068,7 @@ mod tests {
     fn words_that_come_together_do_as_they_do_alone() {
         let mut rng = Rng(1);
         let (mut together, mut by_words, mut alone) = (gpu(), gpu(), gpu());
-        let mut requests = 0;
+        let (mut requests, mut cut) = (0, 0);
         for n in 0..300 {
             // Images of all shapes, many over VRAM's edges, some with a word that is half used, with
             // other commands between them.
@@ -1068,6 +1081,17 @@ mod tests {
                 if rng.next().is_multiple_of(4) {
                     words.push(0x1F00_0000);
                 }
+                for _ in 0..rng.next() % 4 {
+                    let command = 0x20 + rng.next() % 0x60;
+                    let mut small = || rng.next() & 0x3F_003F;
+                    words.push(command << 24 | small());
+                    words.extend((1..self::words(command)).map(|_| small()));
+                    if (0x48..0x50).contains(&command) || (0x58..0x60).contains(&command) {
+                        // More points, each with a colour before it if they have one, and the end.
+                        words.extend((0..small() % 4 * (1 + (command >> 4 & 1))).map(|_| small()));
+                        words.push(0x5555_5555);
+                    }
+                }
             }
             let mut left = &words[..];
             while !left.is_empty() {
@@ -1076,8 +1100,10 @@ mod tests {
                 assert_eq!(raised, write_one_by_one(&mut alone, part));
                 assert_eq!(raised, part.iter().fold(false, |raised, &w| raised | by_words.write_gp0(w, 0)));
                 requests += u32::from(raised);
+                cut += u32::from(alone.received > 0);
                 for gpu in [&mut together, &mut by_words] {
                     assert_eq!((&gpu.expect, gpu.received), (&alone.expect, alone.received));
+                    assert_eq!((gpu.buffer, gpu.busy_until), (alone.buffer, alone.busy_until));
                     gpu.write_gp1(0x0200_0000);
                 }
                 alone.write_gp1(0x0200_0000);
@@ -1085,7 +1111,7 @@ mod tests {
             }
             assert!(together.vram == alone.vram && by_words.vram == alone.vram, "round {n}");
         }
-        assert!(requests > 50, "{requests}");
+        assert!(requests > 50 && cut > 50, "{requests}, {cut}");
     }
 
     #[test]
