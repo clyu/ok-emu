@@ -5,6 +5,9 @@
 //! takes 8 ms to wake up if it is an SSD that slept, or for what has to be decompressed: half of a frame's
 //! time, and more. Whatever is not there in time is loaded by who reads it, so what is expected changes how
 //! long a read takes, but never what it gives.
+//!
+//! Before the console runs, nothing else needs the host's cores: [`Reader::hurry`] has more threads load what
+//! is expected then.
 
 use std::fmt::Debug;
 use std::fs::File;
@@ -150,16 +153,31 @@ impl Reader {
         let mut state = shared.lock();
         let are_loaded = blocks.iter().all(|&b| state.loading.contains(&b) || state.has(b));
         state.expected[when as usize] = Expected { blocks, done: 0 };
+        state.make_room(0);
         if are_loaded {
             return;
         }
         if state.thread == Thread::None {
             let shared = shared.clone();
-            let thread = std::thread::Builder::new().name("disc".into()).spawn(move || shared.load_expected());
+            let thread = std::thread::Builder::new().name("disc".into()).spawn(move || shared.load_expected(false));
             // Without it, reads load what they need.
             state.thread = if thread.is_ok() { Thread::Runs } else { Thread::Ended };
         }
         shared.changed.notify_all();
+    }
+
+    /// Loads what is expected with `threads` threads, among them the one that is there anyway and the caller,
+    /// who is about to read what comes [`When::Next`]. The others end once nothing is left to load.
+    pub fn hurry(&self, threads: usize) {
+        let left: usize = self.0.lock().expected.iter().map(|e| e.blocks.len() - e.done).sum();
+        for _ in 0..threads.saturating_sub(2).min(left) {
+            let shared = self.0.clone();
+            let thread = std::thread::Builder::new().name("disc helper".into());
+            if thread.spawn(move || shared.load_expected(true)).is_err() {
+                // It takes longer without them.
+                break;
+            }
+        }
     }
 
     /// Waits until the thread has nothing to load.
@@ -189,21 +207,27 @@ impl State {
         self.kept.iter().any(|k| k.0 == block)
     }
 
-    /// `block` was loaded, and is the latest one. Of those that are not expected, the oldest ones go.
+    /// `block` was loaded, and is the latest one.
     fn keep(&mut self, block: Block, data: Vec<u8>) {
+        self.make_room(1);
+        self.kept.insert(0, (block, data));
+    }
+
+    /// Of the blocks that are not expected, the oldest ones go, until this many more can be kept.
+    fn make_room(&mut self, more: usize) {
         let most = KEPT + self.expected.iter().map(|e| e.blocks.len()).sum::<usize>();
-        while self.kept.len() >= most {
+        while self.kept.len() + more > most {
             let is_expected = |b: &Block| self.expected.iter().any(|e| e.blocks.contains(b));
             let oldest = self.kept.iter().rposition(|k| !is_expected(&k.0)).expect("more than are expected");
             self.kept.remove(oldest);
         }
-        self.kept.insert(0, (block, data));
     }
 
-    /// The block that the thread is to load now, if any.
-    fn next(&mut self) -> Option<Block> {
-        let Self { kept, expected, loading, .. } = self;
-        expected.iter_mut().find_map(|e| {
+    /// The block that a thread is to load now, if any: of what is expected `first`, or else of the rest.
+    fn next(&mut self, first: When) -> Option<Block> {
+        let Self { kept, expected: [next, later], loading, .. } = self;
+        let order = if first == When::Next { [next, later] } else { [later, next] };
+        order.into_iter().find_map(|e| {
             let left = &e.blocks[e.done..];
             let i = left.iter().position(|b| !loading.contains(b) && kept.iter().all(|k| k.0 != *b));
             e.done += i.map_or(left.len(), |i| i + 1);
@@ -238,11 +262,16 @@ impl Shared {
         (state, data)
     }
 
-    /// What the thread does until the disc is no more.
-    fn load_expected(&self) {
+    /// What the thread does until the disc is no more, and one that `helps` until nothing is left to load.
+    fn load_expected(&self, helps: bool) {
+        // The thread, and who reads, see to what is read next. The rest would not be there in time if all did.
+        let first = if helps { When::Later } else { When::Next };
         let mut state = self.lock();
         while state.thread != Thread::Ended {
-            let Some(block) = state.next() else {
+            let Some(block) = state.next(first) else {
+                if helps {
+                    break;
+                }
                 state = self.wait(state);
                 continue;
             };
@@ -459,8 +488,39 @@ mod tests {
         for when in [When::Next, When::Later] {
             reader.expect(when, std::iter::empty());
         }
+        assert_eq!(reader.kept().len(), KEPT);
         reader.block(501);
         assert_eq!(reader.kept().len(), KEPT);
+    }
+
+    #[test]
+    fn those_that_help_start_with_what_is_read_later_and_end() {
+        let (fake, reader) = reader();
+        let sorted_loads = || {
+            let mut loads = fake.loads();
+            loads.sort_unstable();
+            loads
+        };
+        // Each thread has the state too.
+        let threads = || Arc::strong_count(&reader.0) - 1;
+        fake.close(true);
+        reader.expect_blocks(When::Later, 1..=5);
+        wait_until(|| fake.loads() == [1]);
+        reader.expect_blocks(When::Next, 20..=22);
+        (0..=2).for_each(|n| reader.hurry(n));
+        assert_eq!(threads(), 1, "the thread and the caller are two");
+        reader.hurry(5);
+        assert_eq!(threads(), 4);
+        wait_until(|| sorted_loads() == [1, 2, 3, 4]);
+        // One for each block that is left at most.
+        reader.hurry(100);
+        assert_eq!(threads(), 8);
+        wait_until(|| sorted_loads() == [1, 2, 3, 4, 5, 20, 21, 22]);
+        fake.close(false);
+        reader.settle();
+        assert_eq!(fake.loads().len(), 8, "nothing is loaded twice");
+        wait_until(|| threads() == 1);
+        assert_eq!(reader.kept(), [1, 2, 3, 4, 5, 20, 21, 22]);
     }
 
     #[test]

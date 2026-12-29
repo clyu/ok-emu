@@ -61,7 +61,7 @@ impl PlayStation {
         let sha1 = match (&setup.program, setup.discs.first()) {
             (Some(program), _) => sha1_smol::Sha1::from(&program.code).digest().bytes(),
             (None, Some(disc)) => {
-                // Meanwhile: the hash takes longer.
+                // Before the hash, for which all cores load what is expected.
                 if setup.bios.is_none() {
                     bios::expect_program(disc);
                 }

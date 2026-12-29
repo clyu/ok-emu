@@ -10,6 +10,7 @@
 
 use std::fs::File;
 use std::io;
+use std::num::NonZero;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -477,6 +478,9 @@ impl Disc {
 
     /// What tells the disc from others: a SHA-1 of its tracks and of its first 2048 sectors, which
     /// have the names of its files and its program.
+    ///
+    /// For before the console runs: all cores load these sectors, and what is expected [`When::Later`]. No
+    /// others are expected [`When::Next`] after it.
     pub fn sha1(&self) -> [u8; 20] {
         let mut hash = sha1_smol::Sha1::new();
         for t in &self.tracks {
@@ -484,11 +488,15 @@ impl Disc {
             hash.update(&t.start.to_le_bytes());
         }
         hash.update(&self.end.to_le_bytes());
+        let sectors = LEAD_IN..self.end.min(LEAD_IN + 2048);
+        self.expect(When::Next, sectors.clone());
+        self.reader.hurry(std::thread::available_parallelism().map_or(1, NonZero::get));
         let mut raw = [0; RAW_SECTOR];
-        for sector in (LEAD_IN..self.end).take(2048) {
+        for sector in sectors {
             self.read(sector, &mut raw);
             hash.update(&raw);
         }
+        self.expect(When::Next, 0..0);
         hash.digest().bytes()
     }
 
@@ -631,6 +639,24 @@ mod tests {
         assert_eq!(at(160), (Some(2), 0, 2, 160));
         assert_eq!(at(151), (Some(1), 1, 0, 150), "a damaged one keeps the last");
         assert_eq!(at(178).0, None);
+    }
+
+    /// Save states name a disc by it.
+    #[test]
+    fn the_hash_is_that_of_one_sector_after_the_other() {
+        for sectors in [1, 3, 2047, 2048, 2049, 2200] {
+            let image = (0..sectors * 2048).map(|i| (i / 1000) as u8 ^ i as u8).collect();
+            let disc = Disc::from_bytes(image, 1).unwrap();
+            let mut data = [&[1, 0], &LEAD_IN.to_le_bytes()[..], &disc.end.to_le_bytes()].concat();
+            for sector in (LEAD_IN..disc.end).take(2048) {
+                let mut raw = [0; RAW_SECTOR];
+                assert_eq!(disc.read(sector, &mut raw), Some(true));
+                data.extend(raw);
+            }
+            disc.expect(When::Later, 150..153);
+            assert_eq!(disc.sha1(), sha1_smol::Sha1::from(data).digest().bytes(), "{sectors} sectors");
+            assert_eq!([When::Next, When::Later].map(|when| disc.expected(when)), [0..0, 150..153]);
+        }
     }
 
     #[test]
