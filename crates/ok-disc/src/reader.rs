@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// Blocks that stay loaded besides those that are expected, the ones used last: a drive reads one after the
@@ -80,8 +80,8 @@ struct State {
     kept: Vec<(Block, Vec<u8>)>,
     /// What is read [`When::Next`], and [`When::Later`].
     expected: [Expected; 2],
-    /// What the thread is loading.
-    loading: Option<Block>,
+    /// What the thread and those that read are loading, each block by one of them.
+    loading: Vec<Block>,
     /// Whether there is one.
     thread: Thread,
 }
@@ -116,13 +116,15 @@ impl Reader {
         let mut state = shared.lock();
         while !out.is_empty() {
             let (block, at) = ((source, offset / size as u64), (offset % size as u64) as usize);
-            while state.loading == Some(block) {
+            while state.loading.contains(&block) {
                 state = shared.wait(state);
             }
             match state.kept.iter().position(|k| k.0 == block) {
                 Some(i) => state.kept[..=i].rotate_right(1),
                 None => {
-                    let data = shared.load(block).unwrap_or_else(|e| {
+                    let (after, data) = shared.load(state, block);
+                    state = after;
+                    let data = data.unwrap_or_else(|panic| resume_unwind(panic)).unwrap_or_else(|e| {
                         tracing::warn!("block {} of the disc image cannot be read, its data are zeros: {e}", block.1);
                         vec![0; size]
                     });
@@ -146,7 +148,7 @@ impl Reader {
         });
         let blocks: Vec<Block> = blocks.collect();
         let mut state = shared.lock();
-        let are_loaded = blocks.iter().all(|&b| state.loading == Some(b) || state.has(b));
+        let are_loaded = blocks.iter().all(|&b| state.loading.contains(&b) || state.has(b));
         state.expected[when as usize] = Expected { blocks, done: 0 };
         if are_loaded {
             return;
@@ -164,7 +166,7 @@ impl Reader {
     #[cfg(test)]
     pub fn settle(&self) {
         let mut state = self.0.lock();
-        while state.loading.is_some()
+        while !state.loading.is_empty()
             || state.expected.iter().any(|e| e.blocks[e.done..].iter().any(|b| !state.has(*b)))
         {
             let waited = self.0.changed.wait_timeout(state, std::time::Duration::from_secs(60)).unwrap();
@@ -200,10 +202,10 @@ impl State {
 
     /// The block that the thread is to load now, if any.
     fn next(&mut self) -> Option<Block> {
-        let Self { kept, expected, .. } = self;
+        let Self { kept, expected, loading, .. } = self;
         expected.iter_mut().find_map(|e| {
             let left = &e.blocks[e.done..];
-            let i = left.iter().position(|b| kept.iter().all(|k| k.0 != *b));
+            let i = left.iter().position(|b| !loading.contains(b) && kept.iter().all(|k| k.0 != *b));
             e.done += i.map_or(left.len(), |i| i + 1);
             i.map(|i| left[i])
         })
@@ -219,8 +221,21 @@ impl Shared {
         self.changed.wait(state).expect("no reader panicked")
     }
 
-    fn load(&self, (source, n): Block) -> io::Result<Vec<u8>> {
-        self.sources[source].load(n)
+    /// Loads `block`, which nobody else is loading. The state is free meanwhile, for the others to load and
+    /// to read. A panic is returned, as those that wait for the block would wait forever after it.
+    fn load<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        block: Block,
+    ) -> (MutexGuard<'a, State>, std::thread::Result<io::Result<Vec<u8>>>) {
+        state.loading.push(block);
+        drop(state);
+        let data = catch_unwind(AssertUnwindSafe(|| self.sources[block.0].load(block.1)));
+        state = self.lock();
+        state.loading.retain(|b| *b != block);
+        // They have the state once the caller has kept the data.
+        self.changed.notify_all();
+        (state, data)
     }
 
     /// What the thread does until the disc is no more.
@@ -231,17 +246,12 @@ impl Shared {
                 state = self.wait(state);
                 continue;
             };
-            state.loading = Some(block);
-            drop(state);
-            // One that cannot be loaded is left to the read of it, if one comes, and so is a panic, after which
-            // readers would wait for it.
-            let data = catch_unwind(AssertUnwindSafe(|| self.load(block)));
-            state = self.lock();
-            state.loading = None;
+            let (after, data) = self.load(state, block);
+            state = after;
+            // One that cannot be loaded is left to the read of it, if one comes, and so is a panic.
             if let Ok(Ok(data)) = data {
                 state.keep(block, data);
             }
-            self.changed.notify_all();
         }
     }
 }
@@ -372,6 +382,48 @@ mod tests {
             assert_eq!(read.join().unwrap(), [0x55, 0x55, 4, 0, 0x55, 0x55, 5, 0, 0x55]);
         });
         assert_eq!(fake.loads(), [3, 4, 5]);
+    }
+
+    /// Reads one after the other, each of which loads its block, would keep it from its own otherwise.
+    #[test]
+    fn the_thread_loads_while_a_read_does() {
+        let (fake, reader) = reader();
+        fake.close(true);
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| reader.block(9));
+            wait_until(|| fake.loads() == [9]);
+            scope.spawn(|| reader.expect_blocks(When::Next, 8..=10));
+            let start = Instant::now();
+            while fake.loads().len() < 2 && start.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            let loads = fake.loads();
+            // Before a failure too, which waits for the read.
+            fake.close(false);
+            assert_eq!(loads, [9, 8]);
+            assert_eq!(read.join().unwrap(), data(9));
+        });
+        reader.settle();
+        assert_eq!(fake.loads(), [9, 8, 10], "what a read is loading is not loaded twice");
+        assert_eq!(reader.kept(), [8, 9, 10]);
+    }
+
+    /// Those that wait for the block of a read that panics panic too.
+    #[test]
+    fn nobody_waits_for_a_read_that_panicked() {
+        let (fake, reader) = reader();
+        fake.close(true);
+        std::thread::scope(|scope| {
+            let reads = [(); 2].map(|()| {
+                let read = scope.spawn(|| catch_unwind(AssertUnwindSafe(|| reader.block(PANICS))).is_err());
+                wait_until(|| fake.loads() == [PANICS]);
+                read
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            fake.close(false);
+            assert_eq!(reads.map(|read| read.join().unwrap()), [true; 2]);
+        });
+        assert_eq!(fake.loads(), [PANICS]);
     }
 
     #[test]
