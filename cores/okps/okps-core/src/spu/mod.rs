@@ -409,19 +409,27 @@ impl Spu {
         for side in [side, side ^ 1].into_iter().take(count) {
             places[side] = self.reverb.places(&registers, side);
         }
-        self.samples.reserve(2 * count);
-        for i in 0..count {
+        let volumes = [0, 1].map(|side| i32::from(self.regs[reg::REVERB_VOLUME + side] as i16));
+        let (writes, heard) = (control & control::REVERB != 0, volumes != [0; 2]);
+        let capture = |i: usize, memory: &mut Memory| {
             for (n, v) in [cd[0][i], cd[1][i], captured[0][i], captured[1][i]].into_iter().enumerate() {
-                self.memory.write(n * CAPTURED + self.capture, v);
+                memory.write(n * CAPTURED + self.capture, v);
             }
             self.capture = (self.capture + 1) % CAPTURED;
-            let writes = control & control::REVERB != 0;
-            let wet = [wet[0][i], wet[1][i]].map(clamp);
-            let echo = self.reverb.sample(&registers, &places, wet, writes, &mut self.memory);
-            for side in 0..2 {
-                let echo = times(echo[side], i32::from(self.regs[reg::REVERB_VOLUME + side] as i16));
-                let level = self.main[side].step(self.regs[reg::MAIN_VOLUME + side]);
-                self.samples.push(clamp(times(clamp(dry[side][i] + echo), level)) as i16);
+        };
+        let echoes = self.reverb.samples(&registers, &places, wet, count, writes, heard, &mut self.memory, capture);
+        let from = self.samples.len();
+        self.samples.resize(from + 2 * count, 0);
+        for side in 0..2 {
+            let (register, volume) = (self.regs[reg::MAIN_VOLUME + side], volumes[side]);
+            let out = self.samples[from..].as_chunks_mut::<2>().0.iter_mut();
+            let samples = out.zip(dry[side].iter().zip(&echoes[side]));
+            let mix = |dry: i32, echo: i32, level: i32| clamp(times(clamp(dry + times(echo, volume)), level)) as i16;
+            if Volume::sweeps(register) {
+                samples.for_each(|(out, (&dry, &echo))| out[side] = mix(dry, echo, self.main[side].step(register)));
+            } else {
+                let level = self.main[side].step(register);
+                samples.for_each(|(out, (&dry, &echo))| out[side] = mix(dry, echo, level));
             }
         }
     }
@@ -710,6 +718,71 @@ mod tests {
                 assert!(!spu.write(at, v, 0));
             }
         }
+    }
+
+    #[test]
+    fn what_comes_after_the_voices_is_as_sample_by_sample() {
+        let mut rng = Rng(1);
+        let mut spu = Spu::default();
+        spu.memory.ram.fill_with(|| rng.next() as u16);
+        assert!(!spu.write(0x1A2, 0xF000, 0));
+        let (mut swept, mut one_sided) = (0, 0);
+        for round in 0..1500 {
+            let mut to = |most: u32| rng.next() % most;
+            let any = |to: &mut dyn FnMut(u32) -> u32| to(0x1_0000) as u16;
+            spu.regs[reg::CONTROL] = control::ENABLE | any(&mut to) & (control::CD | control::CD_REVERB);
+            spu.regs[reg::CONTROL] |= if to(8) == 0 { 0 } else { control::UNMUTE };
+            spu.regs[reg::CONTROL] |= if to(3) == 0 { 0 } else { control::REVERB };
+            for at in (reg::MAIN_VOLUME..reg::MAIN_VOLUME + 4).chain(reg::CD_VOLUME..reg::CD_VOLUME + 2) {
+                spu.regs[at] = if to(3) == 0 { 0 } else { any(&mut to) };
+            }
+            for i in 0..32 {
+                let place = !(2..0xA).contains(&i);
+                spu.regs[reg::REVERB_REGISTERS + i] = any(&mut to) & if place { 0x7FF } else { 0xFFFF };
+            }
+            let volumes = [0, 1].map(|side| spu.regs[reg::REVERB_VOLUME + side]);
+            one_sided += u32::from((volumes[0] == 0) != (volumes[1] == 0));
+            swept += u32::from(Volume::sweeps(spu.regs[reg::MAIN_VOLUME]));
+            spu.cd = (0..to(100)).map(|_| [any(&mut to) as i16, any(&mut to) as i16]).collect();
+            let count = 1 + to(AT_ONCE as u32) as usize;
+            let mut sums = |most: i32| {
+                [(); 2].map(|()| std::array::from_fn::<i32, AT_ONCE, _>(|_| to(2 * most as u32) as i32 - most))
+            };
+            let (dry, wet, captured) = (sums(0x1_8000), sums(0x1_8000), sums(0x8000));
+
+            let mut alone = spu.clone();
+            let (control, registers) = (alone.control(), *alone.reverb_registers());
+            let is = |bit: u16| control & bit != 0;
+            for i in 0..count {
+                let cd = alone.cd.pop_front().unwrap_or_default().map(i32::from);
+                let mut out = [dry, wet].map(|v| if is(control::UNMUTE) { [v[0][i], v[1][i]] } else { [0; 2] });
+                for (side, &v) in cd.iter().enumerate() {
+                    let v = times(v, (alone.regs[reg::CD_VOLUME + side] as i16).into());
+                    out[0][side] += if is(control::CD) { v } else { 0 };
+                    out[1][side] += if is(control::CD) && is(control::CD_REVERB) { v } else { 0 };
+                }
+                for (n, v) in [cd[0], cd[1], captured[0][i], captured[1][i]].into_iter().enumerate() {
+                    alone.memory.write(n * CAPTURED + alone.capture, v);
+                }
+                alone.capture = (alone.capture + 1) % CAPTURED;
+                let places = [0, 1].map(|side| alone.reverb.places(&registers, side));
+                let wet = out[1].map(|v| [v]);
+                let writes = is(control::REVERB);
+                let memory = &mut alone.memory;
+                let echo = alone.reverb.samples(&registers, &places, wet, 1, writes, true, memory, |_, _| {});
+                for side in 0..2 {
+                    let echo = times(echo[side][0], (alone.regs[reg::REVERB_VOLUME + side] as i16).into());
+                    let level = alone.main[side].step(alone.regs[reg::MAIN_VOLUME + side]);
+                    alone.samples.push(clamp(times(clamp(out[0][side] + echo), level)) as i16);
+                }
+            }
+            spu.finish(count, dry, wet, captured);
+            assert!(spu.samples == alone.samples, "round {round}: {count} samples");
+            assert!(spu.memory == alone.memory && spu.capture == alone.capture && spu.cd == alone.cd, "round {round}");
+            assert_eq!((&spu.reverb, &spu.main), (&alone.reverb, &alone.main), "round {round}");
+            spu.samples.truncate(1);
+        }
+        assert!(swept > 300 && one_sided > 300, "{swept}, {one_sided}");
     }
 
     #[test]

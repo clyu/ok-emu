@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::tables::HALF_RATE;
-use super::{Memory, RAM_SIZE, clamp, times};
+use super::{AT_ONCE, Memory, RAM_SIZE, clamp, times, weighed};
 
 /// Its registers, by their halfwords from $1F801DC0. Those of two sides have the left one's.
 mod reg {
@@ -26,11 +26,30 @@ const HISTORY: usize = 64;
 
 /// The reverb unit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Saved", into = "Saved")]
 pub struct Reverb {
     /// The first halfword of its part of RAM, and the one where it works.
     start: usize,
     at: usize,
-    /// The samples that went in and came out last, of each side, in rings.
+    /// The last samples that went in and that came out, of each side, the newest at the end. Every
+    /// second one that came out is 0: a side has one when it is worked out.
+    input: [[i16; HISTORY]; 2],
+    output: [[i16; HISTORY]; 2],
+    count: usize,
+}
+
+impl Default for Reverb {
+    fn default() -> Self {
+        Self { start: 0, at: 0, input: [[0; HISTORY]; 2], output: [[0; HISTORY]; 2], count: 0 }
+    }
+}
+
+/// The reverb unit as states hold it: the samples of both sides are in rings, in which each has the
+/// place that its number says.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    start: usize,
+    at: usize,
     #[serde(with = "crate::arrays::items")]
     input: [[i16; 2]; HISTORY],
     #[serde(with = "crate::arrays::items")]
@@ -38,20 +57,60 @@ pub struct Reverb {
     count: usize,
 }
 
-impl Default for Reverb {
-    fn default() -> Self {
-        Self { start: 0, at: 0, input: [[0; 2]; HISTORY], output: [[0; 2]; HISTORY], count: 0 }
+impl From<Saved> for Reverb {
+    fn from(Saved { start, at, input, output, count }: Saved) -> Self {
+        let line = |ring: [[i16; 2]; HISTORY]| {
+            [0, 1].map(|side: usize| std::array::from_fn(|i| ring[count.wrapping_add(i) % HISTORY][side]))
+        };
+        Self { start, at, input: line(input), output: line(output), count }
     }
 }
 
-/// What the filter between the sample rates makes of the last samples of `side` in `ring`, the
-/// last of which is number `last`.
-#[inline]
-fn filter(ring: &[[i16; 2]; HISTORY], last: usize, side: usize) -> i32 {
-    // All odd weights but the middle one are 0.
-    let weighed = |i: usize| i32::from(HALF_RATE[i]) * i32::from(ring[last.wrapping_sub(i) % HISTORY][side]);
-    let sum: i32 = (0..HALF_RATE.len()).step_by(2).map(weighed).sum();
-    (sum + weighed(HALF_RATE.len() / 2)) >> 15
+impl From<Reverb> for Saved {
+    fn from(Reverb { start, at, input, output, count }: Reverb) -> Self {
+        let ring = |line: [[i16; HISTORY]; 2]| {
+            std::array::from_fn(|i| [0, 1].map(|side: usize| line[side][i.wrapping_sub(count) % HISTORY]))
+        };
+        Self { start, at, input: ring(input), output: ring(output), count }
+    }
+}
+
+/// The samples of a side that the filter needs: some more than its weights, for whole vectors.
+const FILTERED: usize = 48;
+
+/// The filter between the sample rates, whose weights are the same from both ends, for the last of them.
+static WEIGHTS: [i16; FILTERED] = {
+    let mut weights = [0; FILTERED];
+    let mut i = 0;
+    while i < HALF_RATE.len() {
+        weights[FILTERED - 1 - i] = HALF_RATE[i];
+        i += 1;
+    }
+    weights
+};
+
+/// The samples of a side: the last ones before those that are made, and these.
+type Line = [i16; HISTORY + AT_ONCE];
+
+/// What the filter makes of the samples up to number `i` of those that are made.
+#[inline(always)]
+fn filter(line: &Line, i: usize) -> i32 {
+    let samples = line[HISTORY + 1 - FILTERED + i..].first_chunk().expect("the last of the line");
+    weighed::<FILTERED>(samples, &WEIGHTS) >> 15
+}
+
+/// `history`, with room for the samples that come after it.
+#[inline(always)]
+fn after(history: &[i16; HISTORY]) -> Line {
+    let mut line = [0; HISTORY + AT_ONCE];
+    line[..HISTORY].copy_from_slice(history);
+    line
+}
+
+/// The last samples of a line of which `count` were made.
+#[inline(always)]
+fn last(line: &Line, count: usize) -> [i16; HISTORY] {
+    *line[count..].first_chunk().expect("no more than there is room for")
 }
 
 /// Halfwords of the reverb's part of RAM, by their distance from the one where it works.
@@ -131,30 +190,60 @@ impl Reverb {
         Echoes { start: self.start, from, count: count / 2 + 1 }
     }
 
-    /// Takes a sample, and gives what comes out. `places` are those of both sides, of which it needs
-    /// that of [`Reverb::side`].
-    pub fn sample(
+    /// Takes `count` samples, `N` at most, and gives what comes out, if it is `heard`; or 0. It calls
+    /// `before` before each of them, which may write RAM. `places` are those of the sides that are
+    /// worked out.
+    #[expect(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn samples<const N: usize>(
         &mut self,
         r: &[u16; 32],
         places: &[Places; 2],
-        input: [i32; 2],
+        samples: [[i32; N]; 2],
+        count: usize,
         writes: bool,
+        heard: bool,
         memory: &mut Memory,
-    ) -> [i32; 2] {
-        let (now, side) = (self.count % HISTORY, self.side());
-        self.count += 1;
-        self.input[now] = input.map(|v| v as i16);
-        self.output[now] = [0; 2];
-        let v = filter(&self.input, now, side);
-        self.output[now][side] = self.echo(r, &places[side], side, v, writes, memory) as i16;
-        if side == 1 {
-            self.at += 1;
-            if self.at >= RAM_SIZE {
-                self.at = self.start;
+        mut before: impl FnMut(usize, &mut Memory),
+    ) -> [[i32; N]; 2] {
+        const { assert!(N <= AT_ONCE) }
+        let count = count.min(N);
+        let mut input = [after(&self.input[0]), after(&self.input[1])];
+        for (line, samples) in input.iter_mut().zip(&samples) {
+            for (to, &v) in line[HISTORY..].iter_mut().zip(&samples[..count]) {
+                *to = clamp(v) as i16;
             }
         }
-        // Every second sample is 0: the filter gives half the level.
-        [0, 1].map(|side| clamp(2 * filter(&self.output, now, side)))
+        let mut output = [after(&self.output[0]), after(&self.output[1])];
+        let first = self.side();
+        for i in 0..count {
+            before(i, memory);
+            let side = (first + i) % 2;
+            let v = filter(&input[side], i);
+            output[side][HISTORY + i] = self.echo(r, &places[side], side, v, writes, memory) as i16;
+            if side == 1 {
+                self.at += 1;
+                if self.at >= RAM_SIZE {
+                    self.at = self.start;
+                }
+            }
+        }
+        self.count += count;
+        for side in 0..2 {
+            self.input[side] = last(&input[side], count);
+            self.output[side] = last(&output[side], count);
+        }
+        let mut out = [[0; N]; 2];
+        if heard {
+            // Every second sample is 0: the filter gives half the level. For the side that is not worked
+            // out, only the middle one of the samples with a weight is another, which gets half of it.
+            for i in 0..count {
+                let side = (first + i) % 2;
+                out[side][i] = clamp(2 * filter(&output[side], i));
+                out[side ^ 1][i] = i32::from(output[side ^ 1][HISTORY + i - HALF_RATE.len() / 2] & !1);
+            }
+        }
+        out
     }
 
     /// The side that is worked out with the next sample.
@@ -240,16 +329,63 @@ mod tests {
         }
     }
 
+    /// What the filter makes of the last samples of a side, with all of its weights.
+    fn whole(samples: &[[i16; 2]], side: usize) -> i32 {
+        let last = samples.iter().rev().zip(HALF_RATE).map(|(v, w)| i32::from(v[side]) * i32::from(w));
+        last.sum::<i32>() >> 15
+    }
+
     #[test]
-    fn the_filter_has_all_weights_that_are_not_0() {
+    fn samples_together_are_those_of_whole_filters() {
         let mut rng = Rng(1);
-        for last in 0..1000 {
-            let ring = std::array::from_fn(|_| [rng.next() as i16, rng.next() as i16]);
-            for side in 0..2 {
-                let sample = |i: usize| i32::from(ring[(last + HISTORY - i) % HISTORY][side]);
-                let sum: i32 = HALF_RATE.iter().enumerate().map(|(i, &w)| i32::from(w) * sample(i)).sum();
-                assert_eq!(filter(&ring, last % HISTORY, side), sum >> 15);
+        let mut memory = Memory { ram: Box::new([0; RAM_SIZE]), irq_address: u32::MAX, hit: false };
+        memory.ram.fill_with(|| rng.next() as u16);
+        let mut reverb = Reverb::default();
+        reverb.start_at(0xFFC0);
+        let (mut alone, mut ram) = (reverb.clone(), memory.clone());
+        let (mut went_in, mut came_out) = (Vec::new(), Vec::new());
+        for round in 0..2000 {
+            let r: [u16; 32] =
+                std::array::from_fn(|i| if (2..0xA).contains(&i) { rng.next() } else { rng.next() % 0x40 } as u16);
+            let places = [0, 1].map(|side| reverb.places(&r, side));
+            let count = if round % 4 == 0 { 1 } else { 1 + rng.next() as usize % AT_ONCE };
+            let (writes, heard) = (!rng.next().is_multiple_of(4), !rng.next().is_multiple_of(4));
+            let loud = if rng.next().is_multiple_of(2) { 0 } else { 3 };
+            let samples = [(); 2].map(|()| std::array::from_fn(|_| rng.next() as i32 >> (12 + loud)));
+            let mut expected = [[0; AT_ONCE]; 2];
+            for i in 0..count {
+                // What is written before a sample is there for it.
+                ram.ram[RAM_SIZE - 0x100 + i] ^= 0x5555;
+                went_in.push([0, 1].map(|side: usize| clamp(samples[side][i]) as i16));
+                let side = came_out.len() % 2;
+                let mut out = [0; 2];
+                out[side] = alone.echo(&r, &places[side], side, whole(&went_in, side), writes, &mut ram) as i16;
+                came_out.push(out);
+                if side == 1 {
+                    alone.at = if alone.at + 1 < RAM_SIZE { alone.at + 1 } else { alone.start };
+                }
+                for side in if heard { 0..2 } else { 0..0 } {
+                    expected[side][i] = clamp(2 * whole(&came_out, side));
+                }
             }
+            let before = |i: usize, memory: &mut Memory| memory.ram[RAM_SIZE - 0x100 + i] ^= 0x5555;
+            if count == 1 {
+                let samples = samples.map(|v: [i32; AT_ONCE]| [v[0]]);
+                let out = reverb.samples::<1>(&r, &places, samples, 1, writes, heard, &mut memory, before);
+                assert_eq!(out, expected.map(|v| [v[0]]), "round {round}");
+            } else {
+                let out = reverb.samples(&r, &places, samples, count, writes, heard, &mut memory, before);
+                assert_eq!(out, expected, "round {round}: {count}");
+            }
+            assert!(memory == ram && reverb.at == alone.at && reverb.count == came_out.len(), "round {round}");
+            // A state has the last samples of each side, by their numbers.
+            let saved = Saved::from(reverb.clone());
+            for (ring, all) in [(&saved.input, &went_in), (&saved.output, &came_out)] {
+                for (n, v) in all.iter().enumerate().rev().take(HISTORY) {
+                    assert_eq!(ring[n % HISTORY], *v, "round {round}: number {n} of {}", all.len());
+                }
+            }
+            assert_eq!(Reverb::from(saved), reverb);
         }
     }
 }
