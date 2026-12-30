@@ -580,8 +580,9 @@ mod tests {
             string(a, "data", "SC and what follows");
         });
         console.bus.controllers.pads[0].hold(crate::pad::PadInput { buttons: 0x4000, ..Default::default() });
-        // The kernel waits for the card for 9 of its frames, which take two of the picture each.
-        output(&mut console, 25);
+        // The kernel waits for the card for 46 of its frames, which take two of the picture each: the first that opens a
+        // file reads the whole directory, as the card is new.
+        output(&mut console, 95);
         // The last one ended while the kernel asked the controllers.
         while !(0x8001_0000..0x8002_0000).contains(&console.cpu.pc) {
             console.step();

@@ -207,23 +207,26 @@ fn functions_take_the_time_of_the_original() {
     let opened = |mode: u32| [&with_file[..], &[b(OPEN, &[TEST, mode])]].concat();
     /// What came of it with the original, how often, and when it last did.
     type Came = (Did, usize, f64);
+    // The event of the second slot's card, which _bu_init asks last, is still there when a program looks for events right
+    // after it.
+    const OF_BEFORE: Came = (Event(HARDWARE_MISSING), 1, 0.0);
     // What is done before, and what is measured.
     let cases: [(&[Step], Vec<Step>, &[Came]); 17] = [
         (&[], vec![a(START_FILES, &[])], &[(Return(0), 1, 75.0)]),
         (
             &ready,
             vec![a(CARD_INFO, &[0]), Step::Events(6)],
-            &[(Return(1), 1, 0.0), (Event(DONE), 1, 0.9), (Event(HARDWARE_DONE), 1, 0.9)],
+            &[(Return(1), 1, 0.0), OF_BEFORE, (Event(DONE), 1, 0.9), (Event(HARDWARE_DONE), 1, 0.9)],
         ),
         (
             &ready,
             vec![a(CARD_INFO, &[0x10]), Step::Events(6)],
-            &[(Return(1), 1, 0.0), (Event(MISSING), 1, 2.9), (Event(HARDWARE_MISSING), 1, 2.9)],
+            &[(Return(1), 1, 0.0), (Event(MISSING), 1, 2.9), (Event(HARDWARE_MISSING), 2, 2.9)],
         ),
         (
             &ready,
             vec![a(CARD_LOAD, &[0]), Step::Events(90)],
-            &[(Return(1), 1, 0.0), (Event(DONE), 1, 71.4), (Event(HARDWARE_DONE), 36, 71.4)],
+            &[(Return(1), 1, 0.0), OF_BEFORE, (Event(DONE), 1, 71.4), (Event(HARDWARE_DONE), 36, 71.4)],
         ),
         // It is refused while the card works, and what waits for that lasts as long.
         (&ready, vec![a(CARD_LOAD, &[0]), a(CARD_INFO, &[0])], &[(Return(1), 1, 0.0), (Return(0), 1, 0.0)]),
@@ -231,12 +234,12 @@ fn functions_take_the_time_of_the_original() {
         (
             &ready,
             vec![b(READ_FRAME, &[0, 1, BUFFER]), Step::Events(6)],
-            &[(Return(1), 1, 0.0), (Event(HARDWARE_DONE), 1, 1.4)],
+            &[(Return(1), 1, 0.0), OF_BEFORE, (Event(HARDWARE_DONE), 1, 1.4)],
         ),
         (
             &ready,
             vec![b(READ_FRAME, &[0x10, 1, BUFFER]), Step::Events(6)],
-            &[(Return(1), 1, 0.0), (Event(HARDWARE_MISSING), 1, 2.9)],
+            &[(Return(1), 1, 0.0), (Event(HARDWARE_MISSING), 2, 2.9)],
         ),
         (&ready, vec![b(OPEN, &[TEST, 0x1_0200])], &[(Return(2), 1, 6.9)]),
         (&ready, vec![b(OPEN, &[TEST, 0x3_0200])], &[(Return(2), 1, 10.9)]),
@@ -249,7 +252,8 @@ fn functions_take_the_time_of_the_original() {
         (
             &opened(0x8002),
             vec![b(WRITE, &[FILE, START, 0x200]), Step::Events(20)],
-            &[(Return(0), 1, 0.0), (Event(DONE), 1, 10.0), (Event(HARDWARE_DONE), 5, 10.0)],
+            // That of the last frame of open is there, too.
+            &[(Return(0), 1, 0.0), (Event(DONE), 1, 10.0), (Event(HARDWARE_DONE), 6, 10.0)],
         ),
     ];
     for (before, steps, expected) in cases {

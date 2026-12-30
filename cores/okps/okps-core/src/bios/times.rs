@@ -216,7 +216,7 @@ impl Kernel<'_> {
     }
 
     /// Has `cycles` pass, with the events in them at their times, up to an interrupt if it may come: how many are left.
-    fn pass(&mut self, mut cycles: u64, interruptible: bool) -> u64 {
+    pub(super) fn pass(&mut self, mut cycles: u64, interruptible: bool) -> u64 {
         let Kernel { cpu, board, .. } = self;
         let is_interrupted = |cpu: &Cpu, irq: bool| interruptible && cpu.interrupted(irq);
         loop {

@@ -384,13 +384,7 @@ impl Kernel<'_> {
                 }
             }
             0x120 => {
-                let (first, size) = (self.word(at::EVCB), self.word(at::EVCB + 4));
-                for event in (first..first + size).step_by(EVENT_SIZE as usize) {
-                    let found = [0, 4, 8, 12].map(|o| self.word(event + o));
-                    if found == [a0, READY, a1, ENABLED] {
-                        self.set_word(event + 4, ENABLED);
-                    }
-                }
+                self.take_back(a0, a1);
                 Go
             }
             0x204 => Return(self.free_event().unwrap_or(NONE)),
@@ -1134,6 +1128,17 @@ impl Kernel<'_> {
     }
 
     // ------------------------------------------------------------------ events and threads
+
+    /// Has an event wait again that was delivered, but that the program did not see yet.
+    pub(super) fn take_back(&mut self, class: u32, spec: u32) {
+        let (first, size) = (self.word(at::EVCB), self.word(at::EVCB + 4));
+        for event in (first..first + size).step_by(EVENT_SIZE as usize) {
+            let found = [0, 4, 8, 12].map(|o| self.word(event + o));
+            if found == [class, READY, spec, ENABLED] {
+                self.set_word(event + 4, ENABLED);
+            }
+        }
+    }
 
     fn free_event(&mut self) -> Option<u32> {
         let (first, size) = (self.word(at::EVCB), self.word(at::EVCB + 4));

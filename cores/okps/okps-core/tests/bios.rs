@@ -669,3 +669,287 @@ fn interrupts_take_as_long_as_the_original_s() {
         assert!(took[1].abs_diff(cycles) < 80, "{pad:?} took {took:?} for {cycles}");
     }
 }
+
+/// Classes of the events that tell of a card, from the interface's handler and from the functions for files.
+const CARD: u32 = 0xF000_0011;
+const CARD_FILES: u32 = 0xF400_0001;
+
+/// The waiting program with its cards made ready, events for what becomes of them, and interrupts let through.
+fn started_with_cards(cards: [Option<Box<[u8; 0x2_0000]>>; 2]) -> PlayStation {
+    let mut console = started_alone();
+    console.bus.controllers.cards = cards.map(|data| data.map(MemoryCard::new));
+    // InitCARD, StartCARD and _bu_init, for which the cards are only new the first time.
+    for (table, n) in [(B, 0x4A), (B, 0x4B), (A, 0x70)] {
+        call(&mut console, table, n, &[0]);
+    }
+    for class in [CARD, CARD_FILES] {
+        for spec in [4, 0x100, 0x2000, 0x8000] {
+            let event = call(&mut console, B, 0x08, &[class, spec, 0x2000]).0;
+            call(&mut console, B, 0x0C, &[event]);
+        }
+    }
+    console.cpu.cop0.sr |= 0x401;
+    (console.bus.irq.mask, console.bus.irq.status) = (0x81, 0);
+    console
+}
+
+/// The events that came since this was asked last, by class and spec.
+fn events(console: &mut PlayStation) -> Vec<(u32, u32)> {
+    let (first, size) = (console.bus.ram_word(0x120), console.bus.ram_word(0x124));
+    let mut events = vec![];
+    for event in (first..first + size).step_by(0x1C) {
+        if console.bus.ram_word(event + 4) == 0x4000 {
+            console.bus.set_ram_word(event + 4, 0x2000);
+            events.push((console.bus.ram_word(event), console.bus.ram_word(event + 8)));
+        }
+    }
+    events
+}
+
+/// Has all events have come, as if the program had not looked at them yet.
+fn set_all_events(console: &mut PlayStation) {
+    let (first, size) = (console.bus.ram_word(0x120), console.bus.ram_word(0x124));
+    for event in (first..first + size).step_by(0x1C) {
+        if console.bus.ram_word(event + 4) == 0x2000 {
+            console.bus.set_ram_word(event + 4, 0x4000);
+        }
+    }
+}
+
+/// A field in which a card was at work: how many bytes it acknowledged, and when the program went on after the last,
+/// from the vertical blanking on.
+type Field = (u32, u64);
+
+/// Has the program wait until neither card has done anything for three fields, or run what it does until it comes back
+/// there: the fields in which one did, when the program came back in the last, and the events that came.
+fn watch_cards(console: &mut PlayStation, until_return: bool) -> (Vec<Field>, u64, Vec<(u32, u32)>) {
+    let mut fields: Vec<Field> = vec![];
+    let mut came = vec![];
+    let (mut blanking, mut idle) = (console.bus.clock, 0);
+    loop {
+        console.step();
+        let clock = console.bus.clock;
+        if console.cpu.pc & 0x1FFF_FFFF == 0x84 {
+            // The next vertical blanking takes back those of the interface.
+            came.extend(events(console));
+            let is_blanking = console.bus.irq.status & 1 != 0;
+            if is_blanking {
+                (blanking, idle) = (clock, idle + 1);
+            } else if idle != 0 {
+                (_, idle) = (fields.push((0, 0)), 0);
+            }
+            let sr = console.cpu.cop0.sr;
+            step_until(console, |console| console.cpu.cop0.sr & 1 != 0 && console.cpu.cop0.sr != sr);
+            if !is_blanking && let Some(field) = fields.last_mut() {
+                *field = (field.0 + 1, console.bus.clock - blanking);
+            }
+        }
+        if if until_return { console.cpu.pc == START } else { idle == 3 } {
+            came.extend(events(console));
+            return (fields, console.bus.clock - blanking, came);
+        }
+    }
+}
+
+fn check_fields(what: &str, fields: &[Field], expected: &[Field]) {
+    let is_near = |(field, expected): (&Field, &Field)| field.0 == expected.0 && field.1.abs_diff(expected.1) < 400;
+    assert!(
+        fields.len() == expected.len() && fields.iter().zip(expected).all(is_near),
+        "{what}: {fields:?} for {expected:?}"
+    );
+}
+
+/// A game sees a card's frame come byte by byte, loses the time of the interrupts for it, and has its event half a
+/// field after the vertical blanking that starts it.
+#[test]
+fn cards_work_in_the_background_as_with_the_original() {
+    const DATA: u32 = 0x8003_0000;
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    let path = text(&mut console, "bu00:FILE");
+    assert_eq!(call(&mut console, B, 0x32, &[path, 0x1_0200]).0, 2);
+    assert_eq!(call(&mut console, B, 0x32, &[path, 0x8003]).0, 3);
+    (0..0x100).for_each(|i| console.bus.set_ram_byte(DATA + i, i as u8 ^ 0x35));
+    events(&mut console);
+    // The first frame, those of the blocks, and those of others in place of which there are more.
+    let ends = [(1, 348_423), (14, 298_997), (1, 325_821), (19, 293_410), (1, 294_124)];
+    let load: Vec<Field> = ends.into_iter().flat_map(|(n, end)| vec![(139, end); n]).collect();
+    let mut check = |what: &str, table: u32, n: u32, arguments: &[u32], answer: u32, expected: &[Field]| {
+        assert_eq!(call(&mut console, table, n, arguments).0, answer, "{what}");
+        let (fields, _, came) = watch_cards(&mut console, false);
+        check_fields(what, &fields, expected);
+        assert_eq!(console.bus.irq.mask, 0x81);
+        // _card_status.
+        assert_eq!(call(&mut console, B, 0x5C, &[0]).0, 1, "{what}");
+        came
+    };
+    // One of each frame, and one of the whole.
+    let both = |frames: usize| [vec![(CARD, 4); frames], vec![(CARD_FILES, 4)]].concat();
+    assert_eq!(check("_card_info", A, 0xAB, &[0], 1, &[(3, 14_297)]), both(1));
+    assert_eq!(check("_card_write", B, 0x4E, &[0, 0x50, DATA], 1, &[(137, 234_928)]), [(CARD, 4)]);
+    assert_eq!(check("_card_read", B, 0x4F, &[0, 0x50, DATA + 0x80], 1, &[(139, 271_614)]), [(CARD, 4)]);
+    assert_eq!(check("_card_clear", A, 0xAF, &[0], 1, &[(137, 236_551)]), both(1));
+    assert_eq!(check("_card_load", A, 0xAC, &[0], 1, &load), both(36));
+    let written = [(137, 242_840), (137, 236_987), (3, 15_328)];
+    assert_eq!(check("write", B, 0x35, &[3, DATA, 0x100], 0, &written), both(3));
+    assert_eq!(check("lseek", B, 0x33, &[3, 0, 0], 0, &[]), []);
+    let read = [(139, 279_386), (139, 274_248)];
+    assert_eq!(check("read", B, 0x34, &[3, DATA + 0x100, 0x100], 0, &read), both(2));
+    // Both frames went there and back.
+    let bytes = |at: u32| (at..at + 0x80).map(|at| console.bus.peek(at).unwrap()).collect::<Vec<_>>();
+    assert!(bytes(DATA) == bytes(DATA + 0x80) && bytes(DATA) == bytes(DATA + 0x100));
+    assert!(bytes(DATA + 0x80) == bytes(DATA + 0x180) && bytes(DATA)[..3] == [0x35, 0x34, 0x37]);
+}
+
+/// Where a program looks that does not wait for the event: at the memory that it has read, the file's position, which
+/// the last frame leaves alone, and the card's status.
+#[test]
+fn files_of_cards_go_on_while_the_program_runs() {
+    const DATA: u32 = 0x8003_0000;
+    let mut card = MemoryCard::formatted();
+    // A file with the first block, whose data says where it is.
+    card[0x80..0x8A].copy_from_slice(&[0x51, 0, 0, 0, 0, 0x20, 0, 0, 0xFF, 0xFF]);
+    card[0x8A..0x8E].copy_from_slice(b"FILE");
+    card[0xFF] = card[0x80..0xFF].iter().fold(0, |sum, b| sum ^ b);
+    card[0x2000..0x4000].iter_mut().enumerate().for_each(|(i, b)| *b = 1 + (i / 0x80) as u8);
+    let mut console = started_with_cards([Some(card), None]);
+    let path = text(&mut console, "bu00:FILE");
+    let file = call(&mut console, B, 0x32, &[path, 0x8001]).0;
+    assert_eq!(call(&mut console, B, 0x34, &[file, DATA, 0x180]).0, 0);
+    // The card is at work, which lets it do nothing else: another read, and _card_info.
+    assert_eq!(call(&mut console, B, 0x34, &[file, DATA, 0x80]).0, u32::MAX);
+    assert_eq!(call(&mut console, A, 0xAB, &[0]).0, 0);
+    let status = |console: &mut PlayStation| call(console, B, 0x5C, &[0]).0;
+    let position = |console: &mut PlayStation| call(console, B, 0x33, &[file, 0, 1]).0;
+    let there = |console: &PlayStation| (DATA..DATA + 0x200).take_while(|&at| console.bus.peek(at) != Some(0)).count();
+    for frame in 0..3 {
+        step_until(&mut console, |console| there(console) == 0x80 * frame + 0x40 && console.cpu.pc == START);
+        assert_eq!(status(&mut console), 2);
+        assert_eq!(position(&mut console), 0x80 * frame as u32);
+    }
+    watch_cards(&mut console, false);
+    assert_eq!((status(&mut console), position(&mut console), there(&console)), (1, 0x100, 0x180));
+    assert_eq!(console.bus.peek(DATA + 0x100), Some(3));
+    // Behind the end of the file, it reads a frame that the card has for others that do not work.
+    call(&mut console, B, 0x33, &[file, 0x1F80, 0]);
+    call(&mut console, B, 0x34, &[file, DATA, 0x100]);
+    watch_cards(&mut console, false);
+    let ends = [0, 0x80].map(|at| console.bus.peek_word(DATA + at));
+    assert_eq!((position(&mut console), ends), (0x2000, [0x4040_4040, 0]));
+}
+
+/// A card that does not answer, one that was not written since it was plugged in, one that was never formatted, and a
+/// frame that cards do not have.
+#[test]
+fn cards_fail_as_with_the_original() {
+    const DATA: u32 = 0x8003_0000;
+    let mut plugged = MemoryCard::new(MemoryCard::formatted());
+    assert!(plugged.is_new());
+    let mut check =
+        |port: u32, table: u32, n: u32, rest: [u32; 2], fields: &[Field], answers: [u32; 2], status: u32| {
+            let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+            if status == 1 {
+                console.bus.controllers.cards[0] = Some(std::mem::replace(
+                    &mut plugged,
+                    MemoryCard::new(vec![0; 0x2_0000].into_boxed_slice().try_into().unwrap()),
+                ));
+            }
+            assert_eq!(call(&mut console, table, n, &[port, rest[0], rest[1]]).0, 1);
+            let (came_in, _, came) = watch_cards(&mut console, false);
+            check_fields("failing", &came_in, fields);
+            let expected = [(CARD, answers[0]), (CARD_FILES, answers[1])];
+            let expected: Vec<_> = expected.into_iter().filter(|event| event.1 != 0).collect();
+            assert_eq!(came, expected);
+            assert_eq!(call(&mut console, B, 0x5C, &[port >> 4]).0, status);
+        };
+    check(0x10, A, 0xAB, [0, 0], &[], [0x100, 0x100], 0x11);
+    check(0x10, B, 0x4F, [1, DATA], &[], [0x100, 0], 0x11);
+    check(0, B, 0x4F, [0x400, DATA], &[(9, 56_904)], [0x8000, 0], 0x21);
+    check(0, A, 0xAB, [0, 0], &[(2, 11_714)], [0x2000, 0x2000], 1);
+    // The next is new, too, and has nothing on it.
+    check(0, A, 0xAC, [0, 0], &[(2, 11_883)], [0x2000, 0x2000], 1);
+}
+
+/// Functions that wait have the card do as many frames as the original's.
+#[test]
+fn functions_wait_for_cards_as_the_original_s() {
+    const DATA: u32 = 0x8003_0000;
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    let [file, other] = ["bu00:FILE", "bu00:OTHER"].map(|name| {
+        let at = if name == "bu00:FILE" { 0x8002_9000 } else { 0x8002_9100 };
+        name.bytes().chain([0]).zip(at..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        at
+    });
+    let mut check = |what: &str, table: u32, n: u32, arguments: &[u32], answer: u32, frames: usize| {
+        (console.cpu.r[9], console.cpu.r[31]) = (n, START);
+        console.cpu.r[4..4 + arguments.len()].copy_from_slice(arguments);
+        console.cpu.jump(table);
+        let (fields, _, _) = watch_cards(&mut console, true);
+        assert_eq!((console.cpu.r[2], fields.len()), (answer, frames), "{what}");
+    };
+    check("open for a new file", B, 0x32, &[file, 0x1_0200], 2, 4);
+    check("write", B, 0x35, &[2, DATA, 0x100], 0x100, 3);
+    check("lseek", B, 0x33, &[2, 0, 0], 0, 0);
+    check("read", B, 0x34, &[2, DATA, 0x100], 0x100, 2);
+    check("open", B, 0x32, &[file, 1], 3, 1);
+    check("open for none", B, 0x32, &[other, 1], u32::MAX, 1);
+    check("firstfile", B, 0x42, &[file, DATA], DATA, 1);
+    check("erase", B, 0x45, &[file], 1, 4);
+    check("undelete", B, 0x46, &[file], 1, 4);
+    check("rename", B, 0x44, &[file, other], 1, 4);
+    check("format", B, 0x41, &[file], 1, 36);
+    check("_bu_init", A, 0x70, &[], 0, 37);
+}
+
+/// States of before cards were asked through the interface have work under way of which only the time passes.
+#[test]
+fn cards_end_what_older_states_have_them_do() {
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    // The frames that are left, the hardware's spec, the software's and the file.
+    [2, 4, 0x2000, 0].into_iter().zip((0x75A0..).step_by(4)).for_each(|(v, at)| console.bus.set_ram_word(at, v));
+    // They have nothing where the rest is now.
+    (0x78F0..0x7900).step_by(4).for_each(|at| console.bus.set_ram_word(at, 0));
+    assert_eq!(call(&mut console, A, 0xAB, &[0]).0, 0);
+    assert_eq!(watch_cards(&mut console, false).0, []);
+    console.bus.set_ram_word(0x75A0, 1);
+    step_until(&mut console, |console| console.bus.ram_word(0x75A0) == 0 && console.cpu.pc == START);
+    assert_eq!(events(&mut console), [(CARD, 4), (CARD_FILES, 0x2000)]);
+    assert_eq!(call(&mut console, A, 0xAB, &[0]).0, 1);
+}
+
+/// What a program does not look at in the field in which it comes, it does not see any more: the vertical blanking takes
+/// back the interface's events, whether or not a card is at work, but only while cards are started.
+#[test]
+fn events_of_the_interface_last_for_a_field() {
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    let left_after = |console: &mut PlayStation, cycles: u64| {
+        set_all_events(console);
+        let to = console.bus.clock + cycles;
+        step_until(console, |console| console.bus.clock > to && console.cpu.pc == START);
+        events(console)
+    };
+    let of = |class: u32| [4, 0x100, 0x2000, 0x8000].map(|spec| (class, spec));
+    assert_eq!(left_after(&mut console, 600_000), of(CARD_FILES));
+    // StopCARD.
+    call(&mut console, B, 0x4C, &[]);
+    assert_eq!(left_after(&mut console, 600_000), [of(CARD), of(CARD_FILES)].concat());
+}
+
+/// An acknowledgement may come right before the handler looks for it, while it handles something else, and its line is
+/// low for some cycles, in which the interface's interrupt cannot be ended. Two games had frames fail that way.
+#[test]
+fn cards_go_on_while_programs_call_the_system() {
+    const DATA: u32 = 0x8003_0000;
+    const LOOP: u32 = START + 0x100;
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    // System calls that do nothing, each a different time after the last, so that a byte comes at all places of them.
+    let code = [0x2529_0065, 0x3128_03FF, 0x1D00_FFFF, 0x2508_FFFF, 0x2404_0000, 0x0000_000C, 0x1000_FFF9, 0];
+    code.into_iter().zip((LOOP..).step_by(4)).for_each(|(v, at)| console.bus.set_ram_word(at, v));
+    for frame in 0..8 {
+        assert_eq!(call(&mut console, B, 0x4F, &[0, frame, DATA]).0, 1);
+        console.cpu.jump(LOOP);
+        step_until(&mut console, |console| console.bus.ram_word(0x75A0) == 0);
+        assert_eq!(events(&mut console), []);
+        step_until(&mut console, |console| (LOOP..LOOP + 0x20).contains(&console.cpu.pc));
+        assert_eq!(events(&mut console), [(CARD, 4)], "frame {frame}");
+    }
+}

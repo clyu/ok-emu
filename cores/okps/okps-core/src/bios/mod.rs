@@ -6,13 +6,14 @@
 //!
 //! It shows nothing: it starts the program in the file or on the disc at once. Programs that
 //! draw with the characters of the ROM get those of a [`Font`], or else question marks. Files on discs
-//! and memory cards are read and written at once, without the devices' registers and interrupts being used,
-//! but a program learns of it when the original would be done ([`files`]): some count on what goes on in the
-//! background meanwhile. The head of the drive is where the original leaves it.
+//! are read at once, without the drive's registers and interrupts being used, but a program learns of it when
+//! the original would be done ([`files`]): some count on what goes on in the background meanwhile. The head of the
+//! drive is where the original leaves it. Memory cards are read and written as by the original ([`cards`]).
 //!
 //! Functions do their work at once, and then have the time pass that the original's take ([`times`]).
 
 mod calls;
+mod cards;
 mod files;
 mod font;
 pub mod kernel;
@@ -67,7 +68,7 @@ mod var {
     pub const TOKEN: u32 = 0x7590;
     pub const CD_SECTOR: u32 = 0x7594;
     pub const FIND_DELETED: u32 = 0x7598;
-    /// What the card of each slot does in the background, four words as in `CardWork`, and the slot that
+    /// What the card of each slot does in the background, the first four words of its `cards::Work`, and the slot that
     /// had its turn last.
     pub const CARD_WORK: u32 = 0x75A0;
     pub const CARD_TURN: u32 = 0x75C0;
@@ -81,6 +82,18 @@ mod var {
     /// The first sector of the directory that the original would have in its memory, or 0: it reads one that
     /// it does not have, and has one at a time.
     pub const DIRECTORY_READ: u32 = 0x75E0;
+    /// Of the frame that goes to or from a card: how many bytes were sent, 0 if there is none, the sum of its data, and
+    /// whether the interface's interrupt was masked before.
+    pub const CARD_STEP: u32 = 0x75E4;
+    pub const CARD_SUM: u32 = 0x75E8;
+    pub const CARD_MASKED: u32 = 0x75EC;
+    /// How the last work of a card went, by the spec of its event.
+    pub const CARD_RESULT: u32 = 0x75F0;
+    /// Of the function that waits for works of a card: how many it has started, 0 for none, and for which card.
+    pub const CARD_WAIT: u32 = 0x75F4;
+    pub const CARD_WAIT_PORT: u32 = 0x75F8;
+    /// That the interrupt that the handler of controllers and cards took was not the vertical blanking.
+    pub const NO_BLANKING: u32 = 0x75FC;
     pub const TOKENS: u32 = 0x7600;
     /// The search for files: the device's port, the number of the next file, the pattern.
     pub const SEARCH_PORT: u32 = 0x7700;
@@ -90,6 +103,11 @@ mod var {
     pub const HIDDEN_PADS: u32 = 0x7820;
     /// The elements of the exception chains.
     pub const ELEMENTS: u32 = 0x7880;
+    /// The other four words for the card of each slot.
+    pub const CARD_FRAMES: u32 = 0x78F0;
+    /// Whether the card of the function that waits was new at its start, and the slot that _bu_init is at.
+    pub const CARD_WAS_NEW: u32 = 0x7910;
+    pub const CARD_SLOT: u32 = 0x7914;
     pub const NAMES: u32 = 0x7920;
     pub const DEVICES: u32 = 0x7980;
     pub const FILES: u32 = 0x8000;
@@ -309,7 +327,7 @@ impl Kernel<'_> {
     /// Whether what [`Kernel::busy`] was asked about before is still under way, for a function that
     /// has to work out how long it takes.
     fn is_busy(&mut self) -> bool {
-        self.board.clock < self.busy_until()
+        self.board.clock < self.busy_until() || self.waits_for_works()
     }
 
     /// Whether the drive is still busy with `parts` of the disc after each other, each given by its first sector and its
@@ -650,6 +668,10 @@ impl Kernel<'_> {
                 Go
             }
             inner::SAVE => {
+                if self.has_data_byte() {
+                    self.exchange_data();
+                    return self.leave_early();
+                }
                 let thread = self.thread();
                 for i in (4..31).filter(|i| *i != 26) {
                     self.set_word(thread + tcb::REGISTERS + 4 * i, self.cpu.r[i as usize]);
@@ -695,6 +717,7 @@ impl Kernel<'_> {
             }
             inner::PADS_CHECK => {
                 let due = self.is_due(1 << Line::VBlank as u32);
+                self.set_word(var::NO_BLANKING, u32::from(!due));
                 if due {
                     if self.word(var::PADS_ENABLED) != 0 {
                         self.read_pads();
@@ -704,7 +727,8 @@ impl Kernel<'_> {
                     }
                     self.give_card_its_turn();
                 }
-                Return(u32::from(due))
+                let has_events = due || self.exchange_byte();
+                Return(u32::from(has_events))
             }
             inner::NEXT_EVENT => {
                 let count = self.word(var::EVENTS);
@@ -720,7 +744,7 @@ impl Kernel<'_> {
                 self.deliver(class, spec)
             }
             inner::PADS_DONE => {
-                if self.word(var::PADS_ACK) != 0 {
+                if self.word(var::PADS_ACK) != 0 && self.word(var::NO_BLANKING) == 0 {
                     self.board.irq.status &= !1;
                 }
                 Go
@@ -851,6 +875,20 @@ impl Kernel<'_> {
         let sr = self.word(thread + tcb::SR);
         self.cpu.cop0.sr = sr & !0xF | sr >> 2 & 0xF;
         let epc = self.word(thread + tcb::EPC);
+        self.cpu.r[26] = epc;
+        self.cpu.jump(epc);
+        Go
+    }
+
+    /// Returns from an exception whose handler has only saved the registers that the vector's code uses.
+    fn leave_early(&mut self) -> Then {
+        let thread = self.thread();
+        for i in [1, 2, 3, 31] {
+            self.cpu.r[i as usize] = self.word(thread + tcb::REGISTERS + 4 * i);
+        }
+        let epc = self.word(thread + tcb::EPC);
+        let sr = self.cpu.cop0.sr;
+        self.cpu.cop0.sr = sr & !0xF | sr >> 2 & 0xF;
         self.cpu.r[26] = epc;
         self.cpu.jump(epc);
         Go

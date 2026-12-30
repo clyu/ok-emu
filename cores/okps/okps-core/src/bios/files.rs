@@ -1,18 +1,18 @@
 //! The kernel's functions for files, on discs and memory cards.
 //!
-//! The original has the handler of the vertical blanking read and write cards, a frame of 128 bytes each
-//! time, in turns for the two slots: a frame takes two fields. Functions that work in the background
-//! have an event delivered with each of their frames, and are refused while the card still works; those
-//! that wait take the time of theirs. How many frames each takes was measured with the original.
+//! Cards are read and written a frame at a time ([`super::cards`]). Functions that work in the background have an event
+//! delivered with each of their frames, and are refused while the card still works; those that wait have the card do
+//! what the original's do, and then what the program sees of it at once.
 //!
-//! It reads discs a part at a time, and has the drive go there and pause for each. It has the directories' places
-//! in memory, and one directory; a function that looks for a file in another reads that first.
+//! The original reads discs a part at a time, and has the drive go there and pause for each. It has the directories'
+//! places in memory, and one directory; a function that looks for a file in another reads that first.
 
 use std::sync::Arc;
 
 use ok_disc::{Disc, DiscFile, LEAD_IN};
 
-use super::kernel::{B, at};
+use super::cards::{DONE, FRAME_WITHOUT_USE, NEW, TIMEOUT, Work, command, status};
+use super::kernel::at;
 use super::{Again, DEVICE_SIZE, FILE_SIZE, Go, Kernel, Return, Then, var};
 use crate::exe::HEADER;
 use crate::gpu::timing::CPU_CLOCK;
@@ -36,11 +36,12 @@ const VOLUME: [(u32, u32); 2] = [(LEAD_IN + 16, 2048), (LEAD_IN + 18, 2048)];
 pub const AHEAD: u32 = crate::arena::RAM_SIZE as u32 / 2048 + 1;
 
 const NONE: u32 = u32::MAX;
+
 /// Blocks of a memory card that files can have, and the frames of one.
 const BLOCKS: usize = 15;
 const BLOCK_FRAMES: u32 = 64;
 /// The frames that tell what is on a card: the header, the directory and the list of bad frames.
-const DIRECTORY_FRAMES: u32 = 36;
+pub const DIRECTORY_FRAMES: u32 = 36;
 
 /// Bits of the mode that a file is opened with.
 mod mode {
@@ -80,42 +81,10 @@ mod fcb {
 /// What the devices are, as the kernel prints it.
 const DEVICES: &str = "\ttty:\tCONSOLE\n\tcdrom:\tCD-ROM\n\tbu:\tMEMORY CARD\n";
 
-/// Classes and specs of events.
-const CARD_HARDWARE: u32 = 0xF000_0011;
-const CARD_SOFTWARE: u32 = 0xF400_0001;
+/// In place of the spec that tells how work of a card went, that it was at other work.
+const BUSY: u32 = 0;
+/// The class of the drive's events.
 const CD: u32 = 0xF000_0003;
-const DONE: u32 = 0x0004;
-const TIMEOUT: u32 = 0x0100;
-const NEW: u32 = 0x2000;
-
-/// What a card does, for [`var::CARD_STATUS`].
-mod status {
-    pub const READY: u32 = 0x01;
-    pub const READS: u32 = 0x02;
-    pub const WRITES: u32 = 0x04;
-    pub const ANSWERS: u32 = 0x08;
-    pub const MISSING: u32 = 0x11;
-}
-
-/// What a card does in the background, as it is in RAM: 0 frames for nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CardWork {
-    /// The frames that are still to come. An event of the hardware tells of each,
-    frames: u32,
-    /// with this spec for the last one.
-    hardware: u32,
-    /// The spec of the software's event that then comes too, or 0,
-    software: u32,
-    /// and the number of a file with an event of its own, or 0.
-    file: u32,
-}
-
-impl CardWork {
-    /// A frame that ends with both events.
-    fn frame(spec: u32) -> Self {
-        Self { frames: 1, hardware: spec, software: spec, file: 0 }
-    }
-}
 
 /// The devices, in the order of their control blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +149,7 @@ impl MemoryCard {
         &self.data[n * FRAME..][..FRAME]
     }
 
-    fn is_formatted(&self) -> bool {
+    pub(super) fn is_formatted(&self) -> bool {
         self.data.starts_with(b"MC")
     }
 
@@ -221,6 +190,13 @@ impl MemoryCard {
             blocks.push(next.into());
         }
         blocks
+    }
+
+    /// The number of a frame of the file that starts with block `first`, unless it has none there.
+    pub(super) fn frame_of_file(&self, first: u32, frame: u32) -> Option<u32> {
+        let blocks = self.chain(first as usize);
+        let block = *blocks.get((frame / BLOCK_FRAMES) as usize)? as u32;
+        Some((block + 1) * BLOCK_FRAMES + frame % BLOCK_FRAMES)
     }
 
     fn free_blocks(&self) -> impl Iterator<Item = usize> + '_ {
@@ -360,42 +336,21 @@ impl Kernel<'_> {
             }
             // ---------------------------------------------- memory cards
             0x55 | 0x70 => self.start_files(),
-            0xAB | 0x14D => self
-                .card_command(n, a0, status::ANSWERS, |card| CardWork::frame(if card.is_new() { NEW } else { DONE })),
-            0xAC => self.card_command(n, a0, status::READS, |card| match (card.is_new(), card.is_formatted()) {
-                (true, _) => CardWork::frame(NEW),
-                (_, false) => CardWork { software: NEW, ..CardWork::frame(DONE) },
-                _ => CardWork { frames: DIRECTORY_FRAMES, ..CardWork::frame(DONE) },
-            }),
-            0xAF => self.card_command(n, a0, status::WRITES, |card| {
-                let frame = card.frame(0x3F).try_into().expect("a frame");
-                card.write_frame(0x3F, &frame);
-                CardWork::frame(DONE)
-            }),
+            0xAB => self.card_command(a0, Work::new(command::ASK, 0, 1).told()),
+            0x14D => self.card_command(a0, Work::new(command::ASK, 0, 1)),
+            0xAC => self.card_command(a0, Work::new(command::READ | command::DIRECTORY, 0, DIRECTORY_FRAMES).told()),
+            0xAF => {
+                let work = Work::new(command::WRITE | command::NEW_TOO, FRAME_WITHOUT_USE, 1);
+                self.card_command(a0, work.told())
+            }
             0x14E | 0x14F => {
                 if a1 > 0x400 || self.card_works(a0) || self.word(var::NO_CARDS) != 0 {
                     return Return(0);
                 }
-                let ignore_new = self.word(var::NEW_CARD) != 0;
+                let new_too = if self.word(var::NEW_CARD) != 0 { command::NEW_TOO } else { 0 };
                 self.set_word(var::NEW_CARD, 0);
-                let (doing, data) =
-                    if n == 0x14E { (status::WRITES, self.bytes(a2, FRAME as u32)) } else { (status::READS, vec![]) };
-                let mut read = None;
-                let then = self.card_command(n, a0, doing, |card| {
-                    if card.is_new() && !ignore_new {
-                        return CardWork::frame(NEW);
-                    }
-                    let at = a1 as usize & 0x3FF;
-                    match <&[u8; FRAME]>::try_from(&data[..]) {
-                        Ok(frame) => card.write_frame(at, frame),
-                        Err(_) => read = Some(card.frame(at).to_vec()),
-                    }
-                    CardWork::frame(DONE)
-                });
-                if let Some(bytes) = read {
-                    self.set_bytes(a2, &bytes);
-                }
-                then
+                let kind = if n == 0x14E { command::WRITE } else { command::READ };
+                self.card_command(a0, Work::new(kind | new_too, a1, 1).at(a2))
             }
             0x150 => {
                 self.set_word(var::NEW_CARD, 1);
@@ -508,72 +463,16 @@ impl Kernel<'_> {
         self.leave_error(error::DEVICE, v)
     }
 
-    fn card(&mut self, port: u32) -> Option<&mut MemoryCard> {
-        self.board.controllers.cards.get_mut((port >> 4) as usize)?.as_mut().filter(|_| port & 0xF == 0)
-    }
-
-    fn card_work_at(port: u32) -> u32 {
-        var::CARD_WORK + 16 * (port >> 4 & 1)
-    }
-
-    /// Whether the card still works in the background, which lets it do nothing else.
-    fn card_works(&mut self, port: u32) -> bool {
-        self.word(Self::card_work_at(port)) != 0
-    }
-
-    /// Function `n` does something with a card at once and has it take the time and tell the events that `f`
-    /// returns, unless it still works: whether it does it. The functions of table B tell no software's event.
-    fn card_command(&mut self, n: u32, port: u32, doing: u32, f: impl FnOnce(&mut MemoryCard) -> CardWork) -> Then {
+    /// Has the card in `port` do something in the background, unless it still works: whether it does it.
+    fn card_command(&mut self, port: u32, work: Work) -> Then {
         if self.card_works(port) || self.word(var::NO_CARDS) != 0 {
             return Return(0);
         }
-        let mut work = self.card(port).map_or(CardWork::frame(TIMEOUT), f);
-        if n >= B {
-            work.software = 0;
-        }
-        self.start_card(port, doing, work);
+        self.start_work(port, work);
         Return(1)
     }
 
-    fn start_card(&mut self, port: u32, doing: u32, work: CardWork) {
-        self.set_word(var::CARD_STATUS + 4 * (port >> 4 & 1), doing);
-        for (i, v) in (0..).zip([work.frames, work.hardware, work.software, work.file]) {
-            self.set_word(Self::card_work_at(port) + 4 * i, v);
-        }
-    }
-
-    /// Goes on with what the card of a slot does in the background, at each vertical blanking that of the
-    /// other slot.
-    pub(super) fn give_card_its_turn(&mut self) {
-        let slot = self.word(var::CARD_TURN) & 1 ^ 1;
-        self.set_word(var::CARD_TURN, slot);
-        let at = Self::card_work_at(slot << 4);
-        let [frames, hardware, software, file] = [0, 4, 8, 12].map(|field| self.word(at + field));
-        if frames == 0 {
-            return;
-        }
-        self.set_word(at, frames - 1);
-        self.set_word(var::CARD_PORT, slot << 4);
-        if frames > 1 {
-            return self.post(CARD_HARDWARE, DONE);
-        }
-        let status = if hardware == TIMEOUT { status::MISSING } else { status::READY };
-        self.set_word(var::CARD_STATUS + 4 * slot, status);
-        self.post(CARD_HARDWARE, hardware);
-        if file != 0 {
-            self.post(file, DONE);
-        }
-        if software != 0 {
-            self.post(CARD_SOFTWARE, software);
-        }
-    }
-
-    /// Whether a function that waits for `frames` frames of a card is not done yet, as [`Kernel::busy`].
-    fn waits_for_card(&mut self, frames: u32) -> bool {
-        self.waits_for_fields(2 * frames)
-    }
-
-    fn waits_for_fields(&mut self, fields: u32) -> bool {
+    pub(super) fn waits_for_fields(&mut self, fields: u32) -> bool {
         let field = CPU_CLOCK as f64 / self.board.gpu.video.frame_rate();
         self.busy((f64::from(fields) * field) as u64)
     }
@@ -593,34 +492,29 @@ impl Kernel<'_> {
             self.takes(6260, 18_000);
             return Return(0);
         }
-        let mut fields = 0;
-        for slot in 0..2 {
-            fields += match self.board.controllers.cards[slot] {
-                // It also writes a frame.
-                Some(ref card) if card.is_formatted() => 2 * (DIRECTORY_FRAMES + 1),
-                Some(_) => 2,
-                None => 1,
-            };
-        }
-        if self.waits_for_fields(fields) {
+        if self.is_busy() {
             return Again;
         }
-        for slot in 0..2 {
-            let status = match &mut self.board.controllers.cards[slot as usize] {
-                Some(card) => {
-                    if card.is_formatted() {
-                        // This is what makes a card no longer new, as the frame has no use.
-                        let frame = card.frame(0).try_into().expect("a frame");
-                        card.write_frame(0x3F, &frame);
-                    }
-                    status::READY
+        // It does one after the other.
+        for slot in self.word(var::CARD_SLOT)..2 {
+            let mut works = vec![Work::new(command::READ | command::NEW_TOO, 0, 1)];
+            if self.card(slot << 4).is_some_and(|card| card.is_formatted()) {
+                works.extend(Self::works_to_load());
+            }
+            self.set_word(var::CARD_SLOT, slot);
+            let Some(result) = self.wait_for_works(slot << 4, &works, true) else { return Again };
+            if result == DONE
+                && works.len() > 1
+                && let Some(card) = self.card(slot << 4)
+            {
+                // It was written, unless the function had to go without.
+                let frame: [u8; FRAME] = card.frame(0).try_into().expect("a frame");
+                if card.is_new() || card.frame(FRAME_WITHOUT_USE as usize) != frame {
+                    card.write_frame(FRAME_WITHOUT_USE as usize, &frame);
                 }
-                None => status::MISSING,
-            };
-            if !self.card_works(slot << 4) {
-                self.set_word(var::CARD_STATUS + 4 * slot, status);
             }
         }
+        self.set_word(var::CARD_SLOT, 0);
         Return(0)
     }
 
@@ -735,15 +629,15 @@ impl Kernel<'_> {
                 let there = card.and_then(|card| card.find(&name, false));
                 // A file for the background is not looked for on the card, but one is made there.
                 let creates = mode & mode::CREATE != 0 && has_room && there.is_none();
-                let new = if creates { (mode >> 16).min(BLOCKS as u32) + 2 } else { 0 };
-                let frames = u32::from(mode & mode::BACKGROUND == 0) + new;
-                if frames != 0 {
-                    if self.card_works(port) {
-                        return self.leave_error(error::GENERAL, NONE);
-                    }
-                    if self.waits_for_card(frames) {
-                        return Again;
-                    }
+                let mut works = if mode & mode::BACKGROUND == 0 { self.works_to_look(port) } else { Vec::new() };
+                if creates && let Some(card) = self.card(port) {
+                    let blocks: Vec<usize> = card.free_blocks().take(wanted.max(1)).collect();
+                    works.extend(Self::works_to_change(&blocks));
+                }
+                match self.have_done(port, &works) {
+                    None => return Again,
+                    Some(DONE) => {}
+                    Some(_) => return self.leave_error(error::GENERAL, NONE),
                 }
                 let Some(card) = self.card(port).filter(|c| c.is_formatted()) else {
                     return self.leave_error(error::GENERAL, NONE);
@@ -783,6 +677,18 @@ impl Kernel<'_> {
             self.set_word(file + field, v);
         }
         Return(number)
+    }
+
+    /// Has the card in `port` do `works` while the function waits, as [`Kernel::wait_for_works`], unless the card still
+    /// works in the background: then it is [`BUSY`].
+    fn have_done(&mut self, port: u32, works: &[Work]) -> Option<u32> {
+        if works.is_empty() {
+            return Some(DONE);
+        }
+        if self.word(var::CARD_WAIT) == 0 && self.card_works(port) {
+            return Some(BUSY);
+        }
+        self.wait_for_works(port, works, true)
     }
 
     fn seek(&mut self, handle: u32, offset: u32, from: u32) -> Then {
@@ -842,48 +748,48 @@ impl Kernel<'_> {
             if whole == 0 {
                 return Return(0);
             }
-            if self.card_works(port) {
-                self.set_word(file + fcb::ERROR, error::GENERAL);
-                return self.leave_error(error::GENERAL, NONE);
-            }
-            // Writing takes one more.
-            let frames = whole / unit + u32::from(write);
-            if !in_background && self.waits_for_card(frames) {
-                return Again;
-            }
-            let there = whole.min(size - position);
-            let data = if write { self.bytes(memory, there) } else { Vec::new() };
-            let mut read = Vec::new();
-            let card = match self.card(port) {
-                None if in_background => return self.leave_error(error::GENERAL, NONE),
-                None => return self.leave_error(0, -2i32 as u32),
-                Some(card) if card.is_new() && !in_background => return self.leave_error(0, -3i32 as u32),
-                Some(card) => card,
+            let frames = whole / unit;
+            let work = match write {
+                // It asks the card at last.
+                true => Work::new(command::OF_FILE | command::WRITE, start, frames + 1),
+                false => Work::new(command::OF_FILE | command::READ, start, frames),
             };
-            let blocks = card.chain(start as usize);
-            for i in 0..there / unit {
-                let frame = position / unit + i;
-                let Some(block) = blocks.get((frame / BLOCK_FRAMES) as usize) else { break };
-                let at = (*block + 1) * BLOCK_FRAMES as usize + (frame % BLOCK_FRAMES) as usize;
-                if write {
-                    let bytes = &data[(i * unit) as usize..][..FRAME];
-                    card.write_frame(at, bytes.try_into().expect("a frame"));
-                } else {
-                    read.extend_from_slice(card.frame(at));
+            let work = Work { place: position / unit, ..work.at(memory) };
+            if in_background {
+                if self.card_works(port) {
+                    self.set_word(file + fcb::ERROR, error::GENERAL);
+                    return self.leave_error(error::GENERAL, NONE);
+                }
+                self.start_work(port, Work { file: handle, ..work }.told());
+                return Return(0);
+            }
+            match self.have_done(port, &[work]) {
+                None => return Again,
+                Some(DONE) => {}
+                Some(BUSY) => {
+                    self.set_word(file + fcb::ERROR, error::GENERAL);
+                    return self.leave_error(error::GENERAL, NONE);
+                }
+                Some(spec) => {
+                    let answer = match spec {
+                        TIMEOUT => -2,
+                        NEW => -3,
+                        _ => -1,
+                    };
+                    return self.leave_error(0, answer as u32);
                 }
             }
-            self.set_bytes(memory, &read);
-            if in_background {
-                let frames = there / unit + u32::from(write);
-                let work = CardWork { frames, file: handle, ..CardWork::frame(DONE) };
-                self.start_card(port, if write { status::WRITES } else { status::READS }, work);
-                (done, moves) = (0, there);
-            } else {
-                moves = whole;
-            }
+            moves = whole;
         }
         self.set_word(file + fcb::POSITION, position.wrapping_add(moves));
         Return(done)
+    }
+
+    /// Has the file go on behind a frame that was read or written in the background.
+    pub(super) fn move_position(&mut self, handle: u32) {
+        let at = var::FILES + (handle & 0xF) * FILE_SIZE + fcb::POSITION;
+        let position = self.word(at);
+        self.set_word(at, position.wrapping_add(FRAME as u32));
     }
 
     /// firstfile2(path, entry).
@@ -902,11 +808,12 @@ impl Kernel<'_> {
             if self.has_no_cards() {
                 return self.leave_error(error::GENERAL, 0);
             }
-            if self.card_works(port) {
-                return Return(0);
-            }
-            if self.waits_for_card(1) {
-                return Again;
+            let works = self.works_to_look(port);
+            match self.have_done(port, &works) {
+                None => return Again,
+                Some(DONE) => {}
+                // The error of before stays.
+                Some(_) => return Return(0),
             }
         } else if let Some(disc) = self.board.cdrom.disc().cloned() {
             let directory = self.disc_directory(&pattern).map(|(_, directory, _)| directory.place);
@@ -966,8 +873,16 @@ impl Kernel<'_> {
             (device, Some(new_device)) if device == new_device => return Return(1),
             _ => return self.leave_error(error::DEVICES, 0),
         };
-        if self.has_no_cards() || self.card_works(port) {
+        if self.has_no_cards() || self.word(var::CARD_WAIT) == 0 && self.card_works(port) {
             return self.leave_error(error::GENERAL, 0);
+        }
+        if n == 0x141 {
+            // Errors do not end it.
+            let works: Vec<Work> =
+                (0..DIRECTORY_FRAMES).map(|i| Work::new(command::WRITE | command::NEW_TOO, i, 1)).collect();
+            if self.wait_for_works(port, &works, false).is_none() {
+                return Again;
+            }
         }
         let name = without_device(&path);
         let new = without_device(&new_path);
@@ -988,20 +903,22 @@ impl Kernel<'_> {
                 (None, there) => there.ok_or(error::NOT_FOUND),
             }
         };
-        let fields = match (n, found) {
-            // It asks a card that is not there three times for each.
-            (0x141, Err(error::GENERAL)) => 3 * DIRECTORY_FRAMES,
-            (0x141, _) => 2 * DIRECTORY_FRAMES,
-            (_, Ok(_)) => 2 * 4,
-            _ => 2,
-        };
-        if self.waits_for_fields(fields) {
-            return Again;
+        if n != 0x141 {
+            let mut works = self.works_to_look(port);
+            if let (Ok(block), Some(card)) = (found, self.card(port)) {
+                // A new name only changes the first block's entry.
+                let blocks = if n == 0x144 { vec![block] } else { card.chain(block) };
+                works.extend(Self::works_to_change(&blocks));
+            }
+            match self.have_done(port, &works) {
+                None => return Again,
+                Some(DONE) => {}
+                Some(_) => return self.leave_error(error::GENERAL, 0),
+            }
         }
-        let Some(card) = self.card(port) else {
-            return if n == 0x141 { Return(1) } else { self.leave_error(error::GENERAL, 0) };
-        };
         if n == 0x141 {
+            // Without a card the error of before stays.
+            let Some(card) = self.card(port) else { return Return(1) };
             let empty = MemoryCard::formatted();
             for i in 0..64 {
                 card.write_frame(i, empty[i * FRAME..][..FRAME].try_into().expect("a frame"));
@@ -1012,6 +929,7 @@ impl Kernel<'_> {
             Ok(block) => block,
             Err(error) => return self.leave_error(error, 0),
         };
+        let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, 0) };
         match n {
             0x145 => card.set_erased(block, true),
             0x146 => card.set_erased(block, false),
