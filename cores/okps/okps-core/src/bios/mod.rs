@@ -68,6 +68,8 @@ mod var {
     /// had its turn last.
     pub const CARD_WORK: u32 = 0x75A0;
     pub const CARD_TURN: u32 = 0x75C0;
+    /// That InitCARD is still to come, before which no card is asked anything.
+    pub const NO_CARDS: u32 = 0x75C4;
     /// Where the blocks of the heaps end, and the block allocated last.
     pub const HEAP_TOP: u32 = 0x75D0;
     pub const HEAP_LAST: u32 = 0x75D4;
@@ -382,6 +384,7 @@ impl Kernel<'_> {
         self.set_bytes(at::COMMAND_LINE, &argument);
         self.set_word(var::RANDOM, 0);
         self.set_word(var::ERROR, files::NO_FILE);
+        self.set_word(var::NO_CARDS, 1);
         self.set_word(var::CONFIGURATION + 8, configuration.stack);
         self.install_devices();
         self.make_control_blocks(configuration.events, configuration.threads);

@@ -7,6 +7,7 @@ use ok_disc::Disc;
 use ok_disc::testing::iso;
 use okps_core::cdrom::DATA_MODE;
 use okps_core::exe::HEADER;
+use okps_core::memcard::MemoryCard;
 use okps_core::system::{PlayStation, Setup};
 
 const START: u32 = 0x8001_0000;
@@ -23,10 +24,11 @@ fn waiting_program() -> Vec<u8> {
     file
 }
 
-/// A console that has just started the program of a disc with these files.
+/// A console that has just started the program of a disc with these files. Its first slot has an empty card.
 fn started(files: &[(&str, &[u8])]) -> PlayStation {
     let disc = Arc::new(Disc::from_bytes(iso(files), DATA_MODE).unwrap());
-    let mut console = PlayStation::new(Setup { discs: vec![disc], ..Setup::default() }).unwrap();
+    let cards = [Some(MemoryCard::formatted()), None];
+    let mut console = PlayStation::new(Setup { discs: vec![disc], cards, ..Setup::default() }).unwrap();
     console.step();
     assert_eq!(console.cpu.pc, START);
     console
@@ -330,4 +332,52 @@ fn files_on_discs_are_read_and_listed_as_the_original_does() {
         let path = text(&mut console, "cdrom:\\SYSTEM.CNF;1");
         assert_eq!(call(&mut console, A, n, &[path, TO]).0, 0, "it has less than a sector");
     }
+}
+
+#[test]
+fn files_on_cards_answer_as_with_the_original() {
+    const TO: u32 = 0x8003_0000;
+    let mut console = started_with_files();
+    // Without InitCARD, no card is asked: _card_info and _card_read.
+    assert_eq!([0x4D, 0x4F].map(|n| call(&mut console, B, n, &[0, 0, TO]).0), [0, 0]);
+    // InitCARD, StartCARD and _bu_init.
+    for (table, n) in [(B, 0x4A), (B, 0x4B), (A, 0x70)] {
+        call(&mut console, table, n, &[1]);
+    }
+    let mut open = |path: &str, mode: u32| {
+        let path = text(&mut console, path);
+        let handle = call(&mut console, B, 0x32, &[path, mode]).0;
+        if handle == u32::MAX { Err(call(&mut console, B, 0x54, &[]).0) } else { Ok(handle) }
+    };
+    // A file of no blocks is made, but is empty, and one of more blocks than there are is not.
+    let empty = open("bu00:EMPTY", 0x200).unwrap();
+    assert_eq!(open("bu00:LARGE", 0xF_0200), Err(0x1C));
+    let file = open("bu00:ONE", 0x1_0200).unwrap();
+    assert_eq!(open("bu00:ONE", 0x1_0200), Err(0x11));
+    assert_eq!(call(&mut console, B, 0x34, &[empty, TO, 0x80]).0, u32::MAX);
+    // Renaming looks for the new name first, and bringing back for the name.
+    let mut rename = |old: &str, new: &str| {
+        let at = 0x8002_9000;
+        new.bytes().chain([0]).zip(at..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        let old = text(&mut console, old);
+        let v = call(&mut console, B, 0x44, &[old, at]).0;
+        (v, call(&mut console, B, 0x54, &[]).0)
+    };
+    assert_eq!(rename("bu00:NONE", "bu00:ONE"), (0, 0x11));
+    assert_eq!(rename("bu00:NONE", "bu00:OTHER"), (0, 0x02));
+    assert_eq!(rename("bu00:ONE", "bu10:ONE"), (0, 0x10));
+    assert_eq!(rename("bu00:ONE", "cdrom:ONE"), (0, 0x12));
+    assert_eq!(rename("bu00:EMPTY", "bu00:TWO"), (1, 0x12));
+    let undelete = text(&mut console, "bu00:ONE");
+    assert_eq!(call(&mut console, B, 0x46, &[undelete]).0, 0);
+    assert_eq!(call(&mut console, B, 0x54, &[]).0, 0x11);
+    // What is no whole frame is left out, and 0 returned; what is behind the end counts.
+    let mut on_file = |n: u32, a1: u32, a2: u32| call(&mut console, B, n, &[file, a1, a2]).0;
+    assert_eq!([on_file(0x35, TO, 0x81), on_file(0x33, 0, 1), on_file(0x35, TO, 0x7F)], [0, 0x80, 0]);
+    assert_eq!([on_file(0x33, 0, 2), on_file(0x33, 0x1F80, 0)], [0x80, 0x1F80]);
+    assert_eq!([on_file(0x34, TO, 0x100), on_file(0x33, 0, 1)], [0x100, 0x2080]);
+    assert_eq!(on_file(0x34, TO, 0x80), u32::MAX);
+    // Formatting a card that is not there says that it did.
+    let absent = text(&mut console, "bu10:");
+    assert_eq!(call(&mut console, B, 0x41, &[absent]).0, 1);
 }

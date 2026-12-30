@@ -198,9 +198,14 @@ impl MemoryCard {
         blocks
     }
 
+    fn free_blocks(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..BLOCKS).filter(|&b| self.frame(b + 1)[0] & 0xF0 == 0xA0)
+    }
+
+    /// Makes a file. One of no blocks has one that is not of its size.
     fn create(&mut self, name: &str, blocks: usize) -> Option<usize> {
-        let free: Vec<usize> = (0..BLOCKS).filter(|&b| self.frame(b + 1)[0] & 0xF0 == 0xA0).take(blocks).collect();
-        if free.len() < blocks || blocks == 0 {
+        let free: Vec<usize> = self.free_blocks().take(blocks.max(1)).collect();
+        if free.len() < blocks.max(1) {
             return None;
         }
         for (i, &block) in free.iter().enumerate() {
@@ -208,7 +213,7 @@ impl MemoryCard {
                 frame.fill(0);
                 frame[0] = if i == 0 {
                     0x51
-                } else if i + 1 == blocks {
+                } else if i + 1 == free.len() {
                     0x53
                 } else {
                     0x52
@@ -338,7 +343,7 @@ impl Kernel<'_> {
                 CardWork::frame(DONE)
             }),
             0x14E | 0x14F => {
-                if a1 > 0x400 || self.card_works(a0) {
+                if a1 > 0x400 || self.card_works(a0) || self.word(var::NO_CARDS) != 0 {
                     return Return(0);
                 }
                 let ignore_new = self.word(var::NEW_CARD) != 0;
@@ -364,7 +369,7 @@ impl Kernel<'_> {
             }
             0x150 => {
                 self.set_word(var::NEW_CARD, 1);
-                Return(1)
+                Go
             }
             0x158 => Return(self.word(var::CARD_PORT)),
             0x15D if self.card_works(a0 << 4) => Again,
@@ -476,7 +481,7 @@ impl Kernel<'_> {
     /// Function `n` does something with a card at once and has it take the time and tell the events that `f`
     /// returns, unless it still works: whether it does it. The functions of table B tell no software's event.
     fn card_command(&mut self, n: u32, port: u32, doing: u32, f: impl FnOnce(&mut MemoryCard) -> CardWork) -> Then {
-        if self.card_works(port) {
+        if self.card_works(port) || self.word(var::NO_CARDS) != 0 {
             return Return(0);
         }
         let mut work = self.card(port).map_or(CardWork::frame(TIMEOUT), f);
@@ -633,10 +638,11 @@ impl Kernel<'_> {
             Device::Card(port) => {
                 let name = without_device(&path).to_owned();
                 let card = self.card(port).filter(|c| c.is_formatted());
-                let is_ready = card.is_some();
+                let wanted = (mode >> 16) as usize;
+                let has_room = card.as_ref().is_some_and(|card| card.free_blocks().count() >= wanted.max(1));
                 let there = card.and_then(|card| card.find(&name, false));
                 // A file for the background is not looked for on the card, but one is made there.
-                let creates = mode & mode::CREATE != 0 && is_ready && there.is_none();
+                let creates = mode & mode::CREATE != 0 && has_room && there.is_none();
                 let new = if creates { (mode >> 16).min(BLOCKS as u32) + 2 } else { 0 };
                 let frames = u32::from(mode & mode::BACKGROUND == 0) + new;
                 if frames != 0 {
@@ -654,7 +660,7 @@ impl Kernel<'_> {
                     if there.is_some() {
                         return self.leave_error(error::EXISTS, NONE);
                     }
-                    let Some(block) = card.create(&name, (mode >> 16) as usize) else {
+                    let Some(block) = card.create(&name, wanted) else {
                         return self.leave_error(error::BLOCKS, NONE);
                     };
                     block
@@ -717,18 +723,19 @@ impl Kernel<'_> {
             return Return(0);
         }
         let unit = if device == 1 { 0x800 } else { 0x80 };
-        if position % unit != 0 || position >= size || !len.is_multiple_of(unit) {
+        // Cards leave out what is no whole frame, and return 0 then.
+        if position % unit != 0 || position >= size || device == 1 && !len.is_multiple_of(unit) {
             self.set_word(file + fcb::ERROR, error::POSITION);
             return self.leave_error(error::POSITION, NONE);
         }
-        let len = len.min(size - position);
-        let mut done = len;
+        let mut done = len.min(size - position);
+        let mut moves = done;
         if device == 1 {
             if write {
                 return Return(0);
             }
             let Some(disc) = self.board.cdrom.disc().cloned() else { return self.leave_error(error::GENERAL, NONE) };
-            let part = (start + position / 2048, len);
+            let part = (start + position / 2048, done);
             if self.is_reading(&disc, part, SEEK / 4) {
                 return Again;
             }
@@ -736,6 +743,12 @@ impl Kernel<'_> {
             self.set_bytes(memory, &bytes);
         } else {
             let in_background = mode & mode::BACKGROUND != 0;
+            // It goes on behind the end of the file.
+            let whole = len - len % unit;
+            done = if whole == len { len } else { 0 };
+            if whole == 0 {
+                return Return(0);
+            }
             if self.card_works(port) {
                 self.set_word(file + fcb::ERROR, error::GENERAL);
                 return if in_background {
@@ -745,15 +758,16 @@ impl Kernel<'_> {
                 };
             }
             // Writing takes one more.
-            let frames = len / unit + u32::from(write);
+            let frames = whole / unit + u32::from(write);
             if !in_background && self.waits_for_card(frames) {
                 return Again;
             }
-            let data = if write { self.bytes(memory, len) } else { Vec::new() };
+            let there = whole.min(size - position);
+            let data = if write { self.bytes(memory, there) } else { Vec::new() };
             let mut read = Vec::new();
             let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, NONE) };
             let blocks = card.chain(start as usize);
-            for i in 0..len / unit {
+            for i in 0..there / unit {
                 let frame = position / unit + i;
                 let Some(block) = blocks.get((frame / BLOCK_FRAMES) as usize) else { break };
                 let at = (*block + 1) * BLOCK_FRAMES as usize + (frame % BLOCK_FRAMES) as usize;
@@ -766,12 +780,15 @@ impl Kernel<'_> {
             }
             self.set_bytes(memory, &read);
             if in_background {
-                let work = CardWork { frames: frames.max(1), file: handle, ..CardWork::frame(DONE) };
+                let frames = there / unit + u32::from(write);
+                let work = CardWork { frames, file: handle, ..CardWork::frame(DONE) };
                 self.start_card(port, if write { status::WRITES } else { status::READS }, work);
-                done = 0;
+                (done, moves) = (0, there);
+            } else {
+                moves = whole;
             }
         }
-        self.set_word(file + fcb::POSITION, position + len);
+        self.set_word(file + fcb::POSITION, position.wrapping_add(moves));
         Return(done)
     }
 
@@ -838,29 +855,48 @@ impl Kernel<'_> {
             return Again;
         }
         let (path, new_path) = (self.text(name), if n == 0x144 { self.text(new_name) } else { String::new() });
-        let port = match self.device(&path) {
-            Some(Device::Card(port)) => port,
+        let Some(device) = self.device(&path) else { return self.no_device(&path, 0) };
+        let new_device = if n == 0x144 { self.device(&new_path) } else { Some(device) };
+        let (port, new_port) = match (device, new_device) {
+            (Device::Card(port), Some(Device::Card(new_port))) => (port, new_port),
             // The others change nothing and say that they did.
-            Some(device) if n != 0x144 || self.device(&new_path) == Some(device) => return Return(1),
-            Some(_) => return self.leave_error(error::DEVICES, 0),
-            None => return self.no_device(&path, 0),
+            (device, Some(new_device)) if device == new_device => return Return(1),
+            _ => return self.leave_error(error::DEVICES, 0),
         };
         if self.card_works(port) {
             return self.leave_error(error::GENERAL, 0);
         }
         let name = without_device(&path);
         let new = without_device(&new_path);
-        let changes = self.card(port).is_some_and(|card| {
-            card.find(name, n == 0x146).is_some() && (n != 0x144 || card.find(new, false).is_none())
-        });
-        if self.waits_for_card(match n {
-            0x141 => DIRECTORY_FRAMES,
-            _ if changes => 4,
-            _ => 1,
-        }) {
+        // What it finds on the cards.
+        let found = if self.card(port).is_none() || self.card(new_port).is_none() {
+            Err(error::GENERAL)
+        } else {
+            // The new name must not be there yet, nor that of a file to bring back.
+            let taken = match n {
+                0x144 => self.card(new_port).and_then(|card| card.find(new, false)),
+                0x146 => self.card(port).and_then(|card| card.find(name, false)),
+                _ => None,
+            };
+            let there = self.card(port).and_then(|card| card.find(name, n == 0x146));
+            match (taken, there) {
+                (Some(_), _) => Err(error::EXISTS),
+                (None, there) => there.ok_or(error::NOT_FOUND),
+            }
+        };
+        let fields = match (n, found) {
+            // It asks a card that is not there three times for each.
+            (0x141, Err(error::GENERAL)) => 3 * DIRECTORY_FRAMES,
+            (0x141, _) => 2 * DIRECTORY_FRAMES,
+            (_, Ok(_)) => 2 * 4,
+            _ => 2,
+        };
+        if self.waits_for_fields(fields) {
             return Again;
         }
-        let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, 0) };
+        let Some(card) = self.card(port) else {
+            return self.leave_error(error::GENERAL, u32::from(n == 0x141));
+        };
         if n == 0x141 {
             let empty = MemoryCard::formatted();
             for i in 0..64 {
@@ -868,14 +904,14 @@ impl Kernel<'_> {
             }
             return Return(1);
         }
-        let Some(block) = card.find(name, n == 0x146) else { return self.leave_error(error::NOT_FOUND, 0) };
+        let block = match found {
+            Ok(block) => block,
+            Err(error) => return self.leave_error(error, 0),
+        };
         match n {
             0x145 => card.set_erased(block, true),
             0x146 => card.set_erased(block, false),
             _ => {
-                if card.find(new, false).is_some() {
-                    return self.leave_error(error::EXISTS, 0);
-                }
                 card.change_entry(block, |frame| {
                     frame[0xA..0x1F].fill(0);
                     for (to, c) in frame[0xA..0x1E].iter_mut().zip(new.bytes()) {
