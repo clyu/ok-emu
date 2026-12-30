@@ -1146,6 +1146,36 @@ mod tests {
         assert!(jumps.iter().all(|&n| n > 0), "{jumps:?}");
     }
 
+    /// Behind a block comes what runs now and then, and behind that what is only there in case.
+    #[test]
+    fn code_that_hardly_ever_runs_lies_behind_the_rest() {
+        let mut a = Asm::new(0x8001_0000);
+        for base in [S0, S1, S0, S1] {
+            a.lw(T0, 0, base).nop().bne(T0, ZERO, "out").nop();
+        }
+        a.label("out").jr(RA).nop();
+        let mut console = console(&a.finish().0);
+        // RAM, and the GPU's status.
+        (console.cpu.r[S0 as usize], console.cpu.r[S1 as usize]) = (0x8002_0000, 0x1F80_1814);
+        let mut jit = X64Jit::new(JitConfig { eager: true, ..JitConfig::default() }).unwrap();
+        let key = Key::new(0x8001_0000, 0);
+        jit.find(&mut console, key);
+        let (entry, code) = jit.lookup(key).1.expect("it is compiled");
+        let Emitted { sites, links, .. } = &jit.emitted;
+        let calls = |function: usize| {
+            let is_call = |at: &usize| {
+                let rel = i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap());
+                code[*at] == 0xE8 && (entry as usize + at + 5).wrapping_add_signed(rel as isize) == function
+            };
+            (0..code.len() - 4).filter(is_call).collect::<Vec<_>>()
+        };
+        let last = sites.iter().map(|&(_, thunk)| thunk).min().expect("RAM is reached by sites");
+        let (fills, reads) = (calls(jit.env.fill), calls(jit.env.read));
+        assert_eq!((sites.len(), links.len(), fills.len(), reads.len()), (2, 4, 5, 4));
+        assert!(fills.iter().chain(links.iter().map(|link| &link.rel32)).all(|&at| at < last), "{fills:X?}, {last:X}");
+        assert_eq!(reads.iter().filter(|&&at| at < last).count(), 2, "{reads:X?}, {last:X}");
+    }
+
     #[test]
     fn code_whose_run_is_gone_is_decoded_once_more() {
         let mut a = Asm::new(0x8001_0000);

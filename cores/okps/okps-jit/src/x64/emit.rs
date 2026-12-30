@@ -403,6 +403,24 @@ enum Cold {
     Access(Access),
 }
 
+impl Cold {
+    /// How many kinds there are by how often they run.
+    const RANKS: u8 = 3;
+
+    /// Which of these it is, the most frequent first. What runs now and then takes the processor longest to
+    /// fetch, so that it lies next to the block, and what is only there in case behind all of that: two thirds
+    /// of the code would otherwise lie in between.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Fill { .. } | Self::Exit { .. } => 0,
+            // Without a site, each such access goes there.
+            Self::Access(a) if a.sites[0].is_none() => 0,
+            Self::Event { .. } => 1,
+            Self::Leave { .. } | Self::Access(_) => 2,
+        }
+    }
+}
+
 /// An access, whose thunk does it if a site cannot.
 #[derive(Debug)]
 struct Access {
@@ -794,8 +812,8 @@ impl Gen<'_> {
             self.ops.set_u32(at, self.worst[block.insns.len() - 1]);
         }
         let cold = std::mem::take(&mut self.out.cold);
-        for cold in &cold {
-            self.cold(cold);
+        for rank in 0..Cold::RANKS {
+            cold.iter().filter(|cold| cold.rank() == rank).for_each(|cold| self.cold(cold));
         }
         debug_assert!(self.out.cold.is_empty(), "it is all there before the first of it");
         self.out.cold = cold;
