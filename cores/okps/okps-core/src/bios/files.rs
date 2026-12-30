@@ -280,6 +280,9 @@ impl Kernel<'_> {
             0x135 => self.transfer(a0, a1, a2, true),
             0x136 => match self.file(a0) {
                 Some(file) => {
+                    if self.word(file + fcb::DEVICE) == var::DEVICES + 2 * DEVICE_SIZE {
+                        self.start_card_function();
+                    }
                     self.set_word(file + fcb::MODE, 0);
                     Return(a0)
                 }
@@ -495,6 +498,7 @@ impl Kernel<'_> {
         if self.is_busy() {
             return Again;
         }
+        self.start_card_function();
         // It does one after the other.
         for slot in self.word(var::CARD_SLOT)..2 {
             let mut works = vec![Work::new(command::READ | command::NEW_TOO, 0, 1)];
@@ -622,6 +626,7 @@ impl Kernel<'_> {
             }
             Device::Card(_) if self.has_no_cards() => return self.leave_error(error::GENERAL, NONE),
             Device::Card(port) => {
+                self.start_card_function();
                 let name = without_device(&path).to_owned();
                 let card = self.card(port).filter(|c| c.is_formatted());
                 let wanted = (mode >> 16) as usize;
@@ -722,6 +727,9 @@ impl Kernel<'_> {
             return Return(0);
         }
         let unit = if device == 1 { 0x800 } else { 0x80 };
+        if device == 2 {
+            self.start_card_function();
+        }
         // Cards leave out what is no whole frame, and return 0 then.
         if position % unit != 0 || position >= size || device == 1 && !len.is_multiple_of(unit) {
             self.set_word(file + fcb::ERROR, error::POSITION);
@@ -808,6 +816,7 @@ impl Kernel<'_> {
             if self.has_no_cards() {
                 return self.leave_error(error::GENERAL, 0);
             }
+            self.start_card_function();
             let works = self.works_to_look(port);
             match self.have_done(port, &works) {
                 None => return Again,
@@ -843,6 +852,7 @@ impl Kernel<'_> {
                 Some((i, name, 0, size, sector - LEAD_IN))
             })
         } else {
+            self.start_card_function();
             self.card(port).and_then(|card| {
                 let block = card.files(erased).find(|&b| b >= next && fits(&pattern, &card.name_of(b)))?;
                 let state = u32::from(card.frame(block + 1)[0] & 0xF0);
@@ -876,6 +886,7 @@ impl Kernel<'_> {
         if self.has_no_cards() || self.word(var::CARD_WAIT) == 0 && self.card_works(port) {
             return self.leave_error(error::GENERAL, 0);
         }
+        self.start_card_function();
         if n == 0x141 {
             // Errors do not end it.
             let works: Vec<Work> =

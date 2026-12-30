@@ -916,6 +916,35 @@ fn cards_end_what_older_states_have_them_do() {
     assert_eq!(call(&mut console, A, 0xAB, &[0]).0, 1);
 }
 
+/// A program that asks for a file does not see what came of the card before: each function for files of cards forgets
+/// the events of those, and one that waits for the card also those of the interface.
+#[test]
+fn functions_for_files_of_cards_forget_events() {
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    let path = text(&mut console, "bu00:FILE");
+    assert_eq!(call(&mut console, B, 0x32, &[path, 0x1_8200]).0, 2);
+    let of = |class: u32| [4, 0x100, 0x2000, 0x8000].map(|spec| (class, spec));
+    let (all, interface) = ([of(CARD), of(CARD_FILES)].concat(), of(CARD).to_vec());
+    let functions = [
+        (A, 0xAB, vec![0], all.clone()),
+        (B, 0x33, vec![2, 0, 0], all),
+        (B, 0x34, vec![2, START, 0], interface.clone()),
+        (B, 0x43, vec![0x8003_0000], interface.clone()),
+        (B, 0x36, vec![2], interface.clone()),
+        (B, 0x32, vec![path, 0x8001], interface),
+        // What comes of the card while these wait stays, and the last ends with the slot that has none.
+        (B, 0x32, vec![path, 1], vec![(CARD, 4)]),
+        (A, 0x70, vec![0], vec![(CARD, 0x100)]),
+    ];
+    for (table, n, arguments, left) in functions {
+        watch_cards(&mut console, false);
+        step_until(&mut console, |console| console.cpu.pc == START);
+        set_all_events(&mut console);
+        call(&mut console, table, n, &arguments);
+        assert_eq!(events(&mut console), left, "${table:X}({n:02X})");
+    }
+}
+
 /// What a program does not look at in the field in which it comes, it does not see any more: the vertical blanking takes
 /// back the interface's events, whether or not a card is at work, but only while cards are started.
 #[test]

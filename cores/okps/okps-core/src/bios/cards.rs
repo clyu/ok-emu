@@ -468,6 +468,13 @@ impl Kernel<'_> {
         }
     }
 
+    /// A function for files of cards starts, unless it runs again: those of before are forgotten.
+    pub(super) fn start_card_function(&mut self) {
+        if self.word(var::CARD_WAIT) == 0 {
+            self.forget_events(SOFTWARE);
+        }
+    }
+
     // ------------------------------------------------------------------ functions that wait
 
     /// Has the card in `port` do `works` one after another, for a function that waits for them and runs again every few
