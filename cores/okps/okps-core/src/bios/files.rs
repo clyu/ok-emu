@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use ok_disc::{Disc, LEAD_IN};
+use ok_disc::{Disc, DiscFile, LEAD_IN};
 
 use super::kernel::{B, at};
 use super::{Again, DEVICE_SIZE, FILE_SIZE, Go, Kernel, Return, Then, var};
@@ -40,11 +40,15 @@ mod error {
     pub const HANDLE: u32 = 0x09;
     pub const GENERAL: u32 = 0x10;
     pub const EXISTS: u32 = 0x11;
+    pub const DEVICES: u32 = 0x12;
     pub const DEVICE: u32 = 0x13;
     pub const POSITION: u32 = 0x16;
     pub const HANDLES: u32 = 0x18;
     pub const BLOCKS: u32 = 0x1C;
 }
+
+/// The error before any.
+pub const NO_FILE: u32 = error::HANDLE;
 
 /// Fields of a file's control block.
 mod fcb {
@@ -58,6 +62,9 @@ mod fcb {
     pub const START: u32 = 0x24;
     pub const NUMBER: u32 = 0x28;
 }
+
+/// What the devices are, as the kernel prints it.
+const DEVICES: &str = "\ttty:\tCONSOLE\n\tcdrom:\tCD-ROM\n\tbu:\tMEMORY CARD\n";
 
 /// Classes and specs of events.
 const CARD_HARDWARE: u32 = 0xF000_0011;
@@ -122,6 +129,24 @@ fn fits(pattern: &str, name: &str) -> bool {
         }
     }
     name.next().is_none()
+}
+
+/// A directory of a disc.
+struct DiscDirectory {
+    /// The first sector and the size of the one that it is in,
+    parent: (u32, u32),
+    files: Vec<DiscFile>,
+}
+
+impl DiscDirectory {
+    /// The names and places of what is in it, as the search for files tells them: its parent is the first.
+    fn entries(self) -> impl Iterator<Item = (String, (u32, u32))> {
+        let files = self.files.into_iter().map(|f| {
+            let name = if f.is_directory { f.name } else { format!("{};1", f.name) };
+            (name, (f.sector, f.size))
+        });
+        [("\u{1}".to_owned(), self.parent)].into_iter().chain(files)
+    }
 }
 
 /// Files on memory cards.
@@ -252,16 +277,31 @@ impl Kernel<'_> {
                     self.set_word(file + fcb::MODE, 0);
                     Return(a0)
                 }
-                None => self.fail(error::HANDLE, NONE),
+                None => self.leave_error(error::HANDLE, NONE),
             },
-            0x137 => self.fail(error::POSITION, NONE),
-            0x139 => Return(0),
-            0x13A | 0x13B => self.fail(error::GENERAL, NONE),
+            0x137 => match self.file(a0) {
+                Some(_) => Return(1),
+                None => self.leave_error(error::HANDLE, NONE),
+            },
+            0x139 | 0x13B => Return(0),
+            0x13A => self.leave_error(error::GENERAL, NONE),
             0x140 => {
                 let path = self.text(a0);
-                let path = without_device(&path).trim_end_matches('\\').to_owned();
-                self.set_bytes(var::DIRECTORY, &path.bytes().take(0x7F).chain([0]).collect::<Vec<_>>());
-                Return(1)
+                match self.device(&path) {
+                    Some(Device::Disc) => {
+                        let directory = path.split_once(':').map_or("", |(_, rest)| rest);
+                        // One that is not from the root on finds no file, which its second separator tells.
+                        let directory = match directory.strip_prefix('\\') {
+                            None if !directory.is_empty() => format!("\\{directory}"),
+                            rest => rest.unwrap_or_default().to_owned(),
+                        };
+                        self.set_bytes(var::DIRECTORY, &directory.bytes().take(0x7F).chain([0]).collect::<Vec<_>>());
+                        self.leave_error(0, 0)
+                    }
+                    Some(Device::Card(_)) => Return(0),
+                    Some(Device::Tty) => Return(1),
+                    None => self.no_device(&path, 0),
+                }
             }
             0x142 => self.first_file(a0, a1),
             0x143 => self.next_file(a0),
@@ -271,9 +311,17 @@ impl Kernel<'_> {
                 Some(file) => Return(self.word(file + fcb::ERROR)),
                 None => Return(NONE),
             },
+            0x149 => {
+                self.print(DEVICES);
+                Go
+            }
             0x159 => {
                 let path = self.text(a0);
-                Return(u32::from(self.device(&path).is_some()))
+                match self.device(&path) {
+                    Some(Device::Tty | Device::Disc) => self.leave_error(0, 1),
+                    Some(Device::Card(_)) => self.leave_error(0, 0),
+                    None => self.no_device(&path, 0),
+                }
             }
             // ---------------------------------------------- memory cards
             0x55 | 0x70 => self.start_files(),
@@ -379,7 +427,8 @@ impl Kernel<'_> {
         }
     }
 
-    fn fail(&mut self, error: u32, v: u32) -> Then {
+    /// Returns `v` and leaves `error`, 0 for none, to be asked for.
+    fn leave_error(&mut self, error: u32, v: u32) -> Then {
         self.set_word(var::ERROR, error);
         Return(v)
     }
@@ -389,11 +438,12 @@ impl Kernel<'_> {
     }
 
     /// The device that a path names; those of discs have the port number for nothing.
-    fn device(&mut self, path: &str) -> Option<Device> {
-        let (name, _) = path.split_once(':')?;
-        let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_hexdigit()).len();
+    fn device(&self, path: &str) -> Option<Device> {
         // The name itself may end like a number, as that of cards does not.
-        let (name, port) = name.split_at(name.len() - digits);
+        let (name, port) = match path.split_once(':') {
+            Some((name, _)) => name.split_at(name.trim_end_matches(|c: char| c.is_ascii_hexdigit()).len()),
+            None => (path, ""),
+        };
         let port = u32::from_str_radix(port, 16).unwrap_or(0);
         match name {
             "cdrom" => Some(Device::Disc),
@@ -401,6 +451,13 @@ impl Kernel<'_> {
             "tty" => Some(Device::Tty),
             _ => None,
         }
+    }
+
+    /// Fails with `v`, as there is no such device as that of `path`.
+    pub(super) fn no_device(&mut self, path: &str, v: u32) -> Then {
+        let name = path.split_once(':').map_or(path, |(name, _)| name);
+        self.print(&format!("{name} is not known device\nKnown devices are:\n{DEVICES}"));
+        self.leave_error(error::DEVICE, v)
     }
 
     fn card(&mut self, port: u32) -> Option<&mut MemoryCard> {
@@ -506,20 +563,51 @@ impl Kernel<'_> {
         Return(0)
     }
 
-    /// The path on the disc, with the current directory before it.
-    fn disc_path(&mut self, path: &str) -> String {
-        let directory = self.text(var::DIRECTORY);
-        let is_whole = path.split_once(':').map_or(path, |(_, rest)| rest).starts_with(['\\', '/']);
-        let path = without_device(path);
-        if is_whole || directory.is_empty() { path.to_owned() } else { format!("{directory}\\{path}") }
+    /// The directory on the disc that a path is in, with its parent's place, its own and what it has, and the rest
+    /// of the path. Only `\` separates directories, and they go from the root on.
+    fn disc_directory(&mut self, path: &str) -> Option<(Arc<Disc>, DiscDirectory, String)> {
+        let path = path.split_once(':').map_or("", |(_, rest)| rest);
+        let current = self.text(var::DIRECTORY);
+        let whole = match path.strip_prefix('\\') {
+            Some(rest) => rest.to_owned(),
+            None if current.is_empty() => path.to_owned(),
+            None => format!("{current}\\{path}"),
+        };
+        let (directories, name) = whole.rsplit_once('\\').unwrap_or(("", &whole));
+        let disc = self.board.cdrom.disc()?.clone();
+        let root = disc.find_file("")?;
+        let mut directory = DiscDirectory { parent: root, files: disc.directory(root) };
+        if !directories.is_empty() {
+            let mut place = root;
+            for part in directories.split('\\') {
+                let found = directory.files.iter().find(|f| f.is_directory && f.name.eq_ignore_ascii_case(part))?;
+                directory.parent = std::mem::replace(&mut place, (found.sector, found.size));
+                directory.files = disc.directory(place);
+            }
+        }
+        Some((disc, directory, name.to_owned()))
     }
 
     /// The file on the disc at `path`: its first sector and size.
     pub(super) fn disc_file(&mut self, path: &str) -> Option<(Arc<Disc>, (u32, u32))> {
-        let path = self.disc_path(path);
-        let disc = self.board.cdrom.disc()?.clone();
-        let place = disc.find_file(&path)?;
-        Some((disc, place))
+        let (disc, directory, name) = self.disc_directory(path)?;
+        // All files are of the first version, which a path may leave out.
+        let name = name.strip_suffix(";1").unwrap_or(&name);
+        let file = directory.files.iter().find(|f| !f.is_directory && f.name.eq_ignore_ascii_case(name))?;
+        Some((disc, (file.sector, file.size)))
+    }
+
+    /// The file at `path` for a function that loads a program; if there is none, that is said as open does.
+    pub(super) fn program_file(&mut self, path: &str) -> Option<(Arc<Disc>, (u32, u32))> {
+        if self.device(path).is_none() {
+            self.no_device(path, 0);
+            return None;
+        }
+        let file = self.disc_file(path);
+        if file.is_none() {
+            self.set_word(var::ERROR, error::NOT_FOUND);
+        }
+        file
     }
 
     fn open(&mut self, name: u32, mode: u32) -> Then {
@@ -527,9 +615,9 @@ impl Kernel<'_> {
             return Again;
         }
         let path = self.text(name);
-        let Some(device) = self.device(&path) else { return self.fail(error::DEVICE, NONE) };
+        let Some(device) = self.device(&path) else { return self.no_device(&path, NONE) };
         let Some(number) = (0..16).find(|n| self.word(var::FILES + n * FILE_SIZE) == 0) else {
-            return self.fail(error::HANDLES, NONE);
+            return self.leave_error(error::HANDLES, NONE);
         };
         let (port, size, start) = match device {
             Device::Tty => (0, 0, 0),
@@ -539,7 +627,7 @@ impl Kernel<'_> {
                 }
                 match self.disc_file(&path) {
                     Some((_, (sector, size))) => (0, size, sector),
-                    None => return self.fail(error::NOT_FOUND, NONE),
+                    None => return self.leave_error(error::NOT_FOUND, NONE),
                 }
             }
             Device::Card(port) => {
@@ -553,25 +641,25 @@ impl Kernel<'_> {
                 let frames = u32::from(mode & mode::BACKGROUND == 0) + new;
                 if frames != 0 {
                     if self.card_works(port) {
-                        return self.fail(error::GENERAL, NONE);
+                        return self.leave_error(error::GENERAL, NONE);
                     }
                     if self.waits_for_card(frames) {
                         return Again;
                     }
                 }
                 let Some(card) = self.card(port).filter(|c| c.is_formatted()) else {
-                    return self.fail(error::GENERAL, NONE);
+                    return self.leave_error(error::GENERAL, NONE);
                 };
                 let block = if mode & mode::CREATE != 0 {
                     if there.is_some() {
-                        return self.fail(error::EXISTS, NONE);
+                        return self.leave_error(error::EXISTS, NONE);
                     }
                     let Some(block) = card.create(&name, (mode >> 16) as usize) else {
-                        return self.fail(error::BLOCKS, NONE);
+                        return self.leave_error(error::BLOCKS, NONE);
                     };
                     block
                 } else {
-                    let Some(block) = there else { return self.fail(error::NOT_FOUND, NONE) };
+                    let Some(block) = there else { return self.leave_error(error::NOT_FOUND, NONE) };
                     block
                 };
                 (port, card.size_of(block), block as u32)
@@ -584,7 +672,8 @@ impl Kernel<'_> {
             Device::Card(_) => 2,
         };
         for (field, v) in [
-            (fcb::MODE, if mode == 0 { 1 } else { mode }),
+            // A file without a mode is as one that was closed.
+            (fcb::MODE, mode),
             (fcb::PORT, port),
             (fcb::POSITION, 0),
             (fcb::FLAGS, if kind == 0 { 1 } else { 0x14 }),
@@ -599,12 +688,16 @@ impl Kernel<'_> {
     }
 
     fn seek(&mut self, handle: u32, offset: u32, from: u32) -> Then {
-        let Some(file) = self.file(handle) else { return self.fail(error::HANDLE, NONE) };
+        let Some(file) = self.file(handle) else { return self.leave_error(error::HANDLE, NONE) };
         let position = match from {
             0 => offset,
             1 => self.word(file + fcb::POSITION).wrapping_add(offset),
-            2 => self.word(file + fcb::SIZE).wrapping_add(offset),
-            _ => return self.fail(error::POSITION, NONE),
+            // It stays where it is, and not from the end on.
+            2 => return Return(self.word(file + fcb::POSITION)),
+            _ => {
+                self.print("invalid lseek arg");
+                return self.leave_error(error::POSITION, NONE);
+            }
         };
         self.set_word(file + fcb::POSITION, position);
         Return(position)
@@ -612,7 +705,7 @@ impl Kernel<'_> {
 
     /// Reads or writes a part of a file: how much, or 0 if that goes on in the background.
     fn transfer(&mut self, handle: u32, memory: u32, len: u32, write: bool) -> Then {
-        let Some(file) = self.file(handle) else { return self.fail(error::HANDLE, NONE) };
+        let Some(file) = self.file(handle) else { return self.leave_error(error::HANDLE, NONE) };
         let device = (self.word(file + fcb::DEVICE) - var::DEVICES) / DEVICE_SIZE;
         let [position, size, start, port, mode] =
             [fcb::POSITION, fcb::SIZE, fcb::START, fcb::PORT, fcb::MODE].map(|field| self.word(file + field));
@@ -621,12 +714,12 @@ impl Kernel<'_> {
                 let text = self.bytes(memory, len.min(0x1_0000));
                 self.board.print(&text);
             }
-            return Return(if write { len } else { 0 });
+            return Return(0);
         }
         let unit = if device == 1 { 0x800 } else { 0x80 };
-        if position % unit != 0 || position >= size || device == 2 && !len.is_multiple_of(unit) {
+        if position % unit != 0 || position >= size || !len.is_multiple_of(unit) {
             self.set_word(file + fcb::ERROR, error::POSITION);
-            return self.fail(error::POSITION, NONE);
+            return self.leave_error(error::POSITION, NONE);
         }
         let len = len.min(size - position);
         let mut done = len;
@@ -634,7 +727,7 @@ impl Kernel<'_> {
             if write {
                 return Return(0);
             }
-            let Some(disc) = self.board.cdrom.disc().cloned() else { return self.fail(error::GENERAL, NONE) };
+            let Some(disc) = self.board.cdrom.disc().cloned() else { return self.leave_error(error::GENERAL, NONE) };
             let part = (start + position / 2048, len);
             if self.is_reading(&disc, part, SEEK / 4) {
                 return Again;
@@ -645,7 +738,11 @@ impl Kernel<'_> {
             let in_background = mode & mode::BACKGROUND != 0;
             if self.card_works(port) {
                 self.set_word(file + fcb::ERROR, error::GENERAL);
-                return if in_background { self.fail(error::GENERAL, NONE) } else { self.fail(error::HANDLE, 0) };
+                return if in_background {
+                    self.leave_error(error::GENERAL, NONE)
+                } else {
+                    self.leave_error(error::HANDLE, 0)
+                };
             }
             // Writing takes one more.
             let frames = len / unit + u32::from(write);
@@ -654,7 +751,7 @@ impl Kernel<'_> {
             }
             let data = if write { self.bytes(memory, len) } else { Vec::new() };
             let mut read = Vec::new();
-            let Some(card) = self.card(port) else { return self.fail(error::GENERAL, NONE) };
+            let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, NONE) };
             let blocks = card.chain(start as usize);
             for i in 0..len / unit {
                 let frame = position / unit + i;
@@ -686,12 +783,13 @@ impl Kernel<'_> {
         let path = self.text(name);
         let (port, pattern) = match self.device(&path) {
             Some(Device::Card(port)) => (port, without_device(&path).to_owned()),
-            Some(Device::Disc) => (NONE, self.disc_path(&path)),
-            _ => return self.fail(error::DEVICE, 0),
+            Some(Device::Disc) => (NONE, path),
+            Some(Device::Tty) => return Return(0),
+            None => return self.no_device(&path, 0),
         };
         if port != NONE {
             if self.card_works(port) {
-                return self.fail(error::HANDLE, 0);
+                return self.leave_error(error::HANDLE, 0);
             }
             if self.waits_for_card(1) {
                 return Again;
@@ -708,12 +806,14 @@ impl Kernel<'_> {
         let (port, next) = (self.word(var::SEARCH_PORT), self.word(var::SEARCH_NEXT) as usize);
         let erased = self.word(var::FIND_DELETED) != 0;
         let found = if port == NONE {
-            let (directory, pattern) = pattern.rsplit_once(['\\', '/']).unwrap_or(("", &pattern));
-            let pattern = pattern.split(';').next().unwrap_or("").to_owned();
-            self.board.cdrom.disc().cloned().and_then(|disc| {
-                let files = disc.directory(disc.find_file(directory)?);
-                let (i, file) = files.into_iter().enumerate().skip(next).find(|(_, f)| fits(&pattern, &f.name))?;
-                Some((i, format!("{};1", file.name), 0, file.size, file.sector - LEAD_IN))
+            self.disc_directory(&pattern).and_then(|(_, directory, pattern)| {
+                let pattern = pattern.split(';').next().unwrap_or("").to_owned();
+                let (i, (name, (sector, size))) = directory
+                    .entries()
+                    .enumerate()
+                    .skip(next)
+                    .find(|(_, (name, _))| fits(&pattern, name.strip_suffix(";1").unwrap_or(name)))?;
+                Some((i, name, 0, size, sector - LEAD_IN))
             })
         } else {
             self.card(port).and_then(|card| {
@@ -724,8 +824,7 @@ impl Kernel<'_> {
         };
         let Some((i, name, attribute, size, sector)) = found else { return Return(0) };
         self.set_word(var::SEARCH_NEXT, i as u32 + 1);
-        let mut text = name.into_bytes();
-        text.resize(0x14, 0);
+        let text: Vec<u8> = name.bytes().chain([0]).collect();
         self.set_bytes(entry, &text);
         for (field, v) in [(0x14, attribute), (0x18, size), (0x20, sector)] {
             self.set_word(entry + field, v);
@@ -739,9 +838,15 @@ impl Kernel<'_> {
             return Again;
         }
         let (path, new_path) = (self.text(name), if n == 0x144 { self.text(new_name) } else { String::new() });
-        let Some(Device::Card(port)) = self.device(&path) else { return self.fail(error::DEVICE, 0) };
+        let port = match self.device(&path) {
+            Some(Device::Card(port)) => port,
+            // The others change nothing and say that they did.
+            Some(device) if n != 0x144 || self.device(&new_path) == Some(device) => return Return(1),
+            Some(_) => return self.leave_error(error::DEVICES, 0),
+            None => return self.no_device(&path, 0),
+        };
         if self.card_works(port) {
-            return self.fail(error::GENERAL, 0);
+            return self.leave_error(error::GENERAL, 0);
         }
         let name = without_device(&path);
         let new = without_device(&new_path);
@@ -755,7 +860,7 @@ impl Kernel<'_> {
         }) {
             return Again;
         }
-        let Some(card) = self.card(port) else { return self.fail(error::GENERAL, 0) };
+        let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, 0) };
         if n == 0x141 {
             let empty = MemoryCard::formatted();
             for i in 0..64 {
@@ -763,13 +868,13 @@ impl Kernel<'_> {
             }
             return Return(1);
         }
-        let Some(block) = card.find(name, n == 0x146) else { return self.fail(error::NOT_FOUND, 0) };
+        let Some(block) = card.find(name, n == 0x146) else { return self.leave_error(error::NOT_FOUND, 0) };
         match n {
             0x145 => card.set_erased(block, true),
             0x146 => card.set_erased(block, false),
             _ => {
                 if card.find(new, false).is_some() {
-                    return self.fail(error::EXISTS, 0);
+                    return self.leave_error(error::EXISTS, 0);
                 }
                 card.change_entry(block, |frame| {
                     frame[0xA..0x1F].fill(0);

@@ -31,7 +31,15 @@ pub struct Header {
 impl Header {
     /// Reads the first sector of a file.
     pub fn parse(file: &[u8]) -> Result<Self, ExeError> {
-        if file.len() < HEADER || !file.starts_with(MAGIC) {
+        if !file.starts_with(MAGIC) {
+            return Err(ExeError::Magic);
+        }
+        Self::of_sector(file)
+    }
+
+    /// [`Header::parse`] without a look at whether it is a program, which the kernel does not take.
+    pub fn of_sector(file: &[u8]) -> Result<Self, ExeError> {
+        if file.len() < HEADER {
             return Err(ExeError::Magic);
         }
         Ok(Self::from_words(|n| u32::from_le_bytes(file[0x10 + 4 * n..][..4].try_into().expect("four bytes"))))

@@ -229,3 +229,105 @@ fn heaps_put_blocks_where_the_original_does() {
     let tables = [0x100, 0x108, 0x110, 0x120].map(|at| console.bus.ram_word(at));
     assert_eq!(tables, [0xA000_E004, 0xA000_E1EC, 0xA000_E1F4, 0xA000_E028]);
 }
+
+/// Puts a string in memory: its address.
+fn text(console: &mut PlayStation, s: &str) -> u32 {
+    const TEXT: u32 = 0x8002_8000;
+    s.bytes().chain([0]).zip(TEXT..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+    TEXT
+}
+
+fn string(console: &PlayStation, at: u32) -> String {
+    (at..).map(|at| console.bus.peek(at).unwrap()).take_while(|&c| c != 0).map(char::from).collect()
+}
+
+/// A disc with files in the root and a directory, and its console.
+fn started_with_files() -> PlayStation {
+    let data: Vec<u8> = (0..5000u32).map(|i| (i / 7) as u8).collect();
+    let cnf = ("SYSTEM.CNF", &b"BOOT = cdrom:\\MAIN.EXE;1\r\n"[..]);
+    let mut other = waiting_program();
+    other[..8].copy_from_slice(b"NOT A PS");
+    let files =
+        [cnf, ("MAIN.EXE", &waiting_program()), ("B.DAT", &data), ("DIR/C.DAT", &data[..3000]), ("DIR/D.EXE", &other)];
+    let mut console = started(&files);
+    // ExitCriticalSection, as the drive's functions wait for its interrupts.
+    console.cpu.cop0.sr |= 0x401;
+    console
+}
+
+#[test]
+fn files_on_discs_are_found_by_the_paths_that_the_original_takes() {
+    let mut console = started_with_files();
+    let mut ask = |n: u32, path: &str, argument: u32| {
+        console.bus.tty.clear();
+        let path = text(&mut console, path);
+        let v = call(&mut console, B, n, &[path, argument]).0;
+        (v, call(&mut console, B, 0x54, &[]).0, String::from_utf8(console.bus.tty.clone()).unwrap())
+    };
+    assert_eq!(ask(0x54, "", 0).0, 9, "no file is open");
+    let mut opens = |path: &str| {
+        let (handle, error, _) = ask(0x32, path, 1);
+        if handle == u32::MAX { Err(error) } else { Ok(ask(0x36, "", 0).0) }
+    };
+    for path in ["cdrom:\\B.DAT;1", "cdrom:B.DAT;1", "cdrom0:\\b.dat", "cdrom:\\\\B.DAT;1", "cdrom:DIR\\C.DAT;1"] {
+        assert!(opens(path).is_ok(), "{path}");
+    }
+    for path in ["cdrom:/B.DAT;1", "cdrom:\\B.DAT;2", "cdrom:\\DIR", "cdrom:DIR/C.DAT;1", "cdrom:C.DAT;1", "cdrom"] {
+        assert_eq!(opens(path), Err(2), "{path}");
+    }
+    let mut from = |directory: &str, path: &str| {
+        assert_eq!(ask(0x40, directory, 0).0, 0);
+        ask(0x32, path, 1).0 != u32::MAX
+    };
+    assert!(from("cdrom:\\DIR", "cdrom:C.DAT;1"));
+    // From the root on, and without a separator behind it.
+    assert_eq!(["cdrom:DIR", "cdrom:\\DIR\\", "cdrom:"].map(|directory| from(directory, "cdrom:C.DAT;1")), [false; 3]);
+
+    let known = "Known devices are:\n\ttty:\tCONSOLE\n\tcdrom:\tCD-ROM\n\tbu:\tMEMORY CARD\n";
+    let message = |name: &str| format!("{name} is not known device\n{known}");
+    assert_eq!(ask(0x32, "sim:\\B.DAT", 1), (u32::MAX, 0x13, message("sim")));
+    assert_eq!(ask(0x40, "DIR", 1), (0, 0x13, message("DIR")));
+    // Devices that change no files say that they did.
+    assert_eq!(ask(0x45, "cdrom:\\B.DAT;1", 0), (1, 0x13, String::new()));
+    assert_eq!(["tty:", "cdrom:", "bu00:"].map(|device| ask(0x59, device, 0).0), [1, 1, 0]);
+}
+
+#[test]
+fn files_on_discs_are_read_and_listed_as_the_original_does() {
+    const TO: u32 = 0x8003_0000;
+    let mut console = started_with_files();
+    let path = text(&mut console, "cdrom:\\B.DAT;1");
+    let file = call(&mut console, B, 0x32, &[path, 1]).0;
+    let mut ask = |n: u32, arguments: [u32; 2]| call(&mut console, B, n, &[file, arguments[0], arguments[1]]).0;
+    // Whole sectors, and what there is of them; a position from the end on is the one that it has.
+    assert_eq!(ask(0x34, [TO, 0x100]), u32::MAX);
+    assert_eq!([ask(0x33, [0x800, 0]), ask(0x33, [0, 2]), ask(0x33, [0x800, 1])], [0x800, 0x800, 0x1000]);
+    assert_eq!([ask(0x34, [TO, 0x1000]), ask(0x33, [0, 1])], [0x388, 0x1388]);
+    assert_eq!(ask(0x34, [TO, 0x800]), u32::MAX);
+
+    let mut list = |path: &str| {
+        let path = text(&mut console, path);
+        let mut found = Vec::new();
+        let mut n = 0x42;
+        let mut arguments = [path, TO];
+        while call(&mut console, B, n, &arguments).0 == TO {
+            found.push((string(&console, TO), console.bus.ram_word(TO + 0x18)));
+            (n, arguments) = (0x43, [TO, 0]);
+        }
+        found
+    };
+    let entry = |name: &str, size: u32| (name.to_owned(), size);
+    let all = [("\u{1}", 0x800), ("SYSTEM.CNF;1", 26), ("MAIN.EXE;1", 0x1000), ("B.DAT;1", 5000), ("DIR", 0x800)];
+    assert_eq!(list("cdrom:\\*"), all.map(|(name, size)| entry(name, size)));
+    assert_eq!(list("cdrom:\\DIR\\?.DAT;1"), [entry("C.DAT;1", 3000)]);
+    assert!(list("cdrom:\\NODIR\\*").is_empty());
+
+    // LoadTest and Load do not look whether it is a program.
+    for n in [0x41, 0x42] {
+        let path = text(&mut console, "cdrom:\\DIR\\D.EXE;1");
+        assert_eq!(call(&mut console, A, n, &[path, TO]).0, 1);
+        assert_eq!(console.bus.ram_word(TO), START);
+        let path = text(&mut console, "cdrom:\\SYSTEM.CNF;1");
+        assert_eq!(call(&mut console, A, n, &[path, TO]).0, 0, "it has less than a sector");
+    }
+}

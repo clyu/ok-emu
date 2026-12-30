@@ -381,6 +381,7 @@ impl Kernel<'_> {
         let argument = configuration.argument.chars().map(|c| c as u8).take(0x7F).collect::<Vec<_>>();
         self.set_bytes(at::COMMAND_LINE, &argument);
         self.set_word(var::RANDOM, 0);
+        self.set_word(var::ERROR, files::NO_FILE);
         self.set_word(var::CONFIGURATION + 8, configuration.stack);
         self.install_devices();
         self.make_control_blocks(configuration.events, configuration.threads);
@@ -393,7 +394,7 @@ impl Kernel<'_> {
             stack = if exe.header.stack != 0 { exe.header.stack } else { STACK };
             Ok(exe.header)
         } else {
-            let loaded = disc.and_then(|disc| self.load(&disc, disc.find_file(&configuration.file)?));
+            let loaded = disc.and_then(|disc| self.load(&disc, disc.find_file(&configuration.file)?, Header::parse));
             loaded.map_or_else(|| Err("it is not there".to_owned()), |header| header.map_err(|e| e.to_string()))
         };
         match program {
@@ -446,10 +447,15 @@ impl Kernel<'_> {
 
     /// Puts the program of a disc's file in memory, sector by sector: it may be as large as RAM, and the host
     /// takes longer to have room for a copy of it than to copy it. `None` if the disc ends before the file.
-    fn load(&mut self, disc: &Disc, (first, size): (u32, u32)) -> Option<Result<Header, ExeError>> {
+    fn load(
+        &mut self,
+        disc: &Disc,
+        (first, size): (u32, u32),
+        parse: fn(&[u8]) -> Result<Header, ExeError>,
+    ) -> Option<Result<Header, ExeError>> {
         disc.read_data(first.checked_add(size.div_ceil(2048).saturating_sub(1))?)?;
         let head = disc.read_file((first, size.min(HEADER as u32)))?;
-        let program = Header::parse(&head).and_then(|header| Ok((header, header.loaded(size as usize - HEADER)?)));
+        let program = parse(&head).and_then(|header| Ok((header, header.loaded(size as usize - HEADER)?)));
         let (header, loaded) = match program {
             Ok(program) => program,
             Err(why) => return Some(Err(why)),

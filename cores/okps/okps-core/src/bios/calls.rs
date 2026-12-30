@@ -161,14 +161,10 @@ impl Kernel<'_> {
                 0
             })),
             0x3F => Return(self.print_by(|k, out| k.format(a0, out))),
-            0x13C => Return(NONE),
+            0x13C => Return(0),
             0x13E => {
                 self.set_byte(a0, 0);
                 Return(a0)
-            }
-            0x149 => {
-                self.print("cdrom:\tCD-ROM\nbu:\tMEMORY CARD\ntty:\tCONSOLE\n");
-                Go
             }
             // ---------------------------------------------- programs
             0x40 => {
@@ -974,43 +970,43 @@ impl Kernel<'_> {
             return Again;
         }
         let path = self.text(name);
-        let found = self.disc_file(&path);
+        let found = self.program_file(&path);
         let size = found.as_ref().map_or(0, |(_, place)| if n == 0x41 { HEADER as u32 } else { place.1 });
         if let Some((disc, place)) = &found
             && self.is_reading(disc, (place.0, size), files::SEEK)
         {
             return Again;
         }
-        let head = found.as_ref().and_then(|(disc, place)| disc.read_file((place.0, place.1.min(HEADER as u32))));
-        if let Some(head) = head
+        if let Some((disc, place)) = &found
             && n != 0x51
-            && Header::parse(&head).is_ok()
+            && place.1 >= HEADER as u32
+            && let Some(head) = disc.read_file((place.0, HEADER as u32))
         {
-            for i in (0..0x3C).step_by(4) {
-                let w = u32::from_le_bytes(head[0x10 + i..][..4].try_into().expect("four bytes"));
-                self.set_word(a1.wrapping_add(i as u32), w);
+            // It may be of anything else than a program.
+            for (i, w) in head[..].chunks_exact(4).skip(4).take(0x3C / 4).enumerate() {
+                let w = u32::from_le_bytes(w.try_into().expect("four bytes"));
+                self.set_word(a1.wrapping_add(4 * i as u32), w);
             }
-            if n == 0x41 {
-                return Return(1);
+            if n == 0x42 {
+                self.load(disc, *place, Header::of_sector);
             }
+            return Return(1);
         }
-        match found.and_then(|(disc, place)| self.load(&disc, place)) {
-            Some(Ok(_)) if n == 0x42 => Return(1),
+        if n != 0x51 {
+            return Return(0);
+        }
+        match found.and_then(|(disc, place)| self.load(&disc, place, Header::of_sector)) {
             Some(Ok(header)) => {
                 let stack = if a1 != 0 { a1.wrapping_add(a2) } else { header.stack };
                 self.start(&header, stack, [1, 0]);
                 Go
             }
-            Some(Err(why)) => {
-                self.print(&format!("BIOS: cannot start {path}: {why}\n"));
-                Return(0)
-            }
-            None if n == 0x51 => {
-                self.print(&format!("BIOS: cannot start {path}\n"));
+            problem => {
+                let why = problem.and_then(Result::err).map_or(String::new(), |why| format!(": {why}"));
+                self.print(&format!("BIOS: cannot start {path}{why}\n"));
                 self.cpu.jump(kernel::image().label("over"));
                 Go
             }
-            None => Return(0),
         }
     }
 
@@ -1212,7 +1208,7 @@ mod tests {
                     Ok(exe.header)
                 });
                 let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
-                assert_eq!(kernel.load(&disc, disc.find_file("A.EXE").unwrap()), program);
+                assert_eq!(kernel.load(&disc, disc.find_file("A.EXE").unwrap(), Header::parse), program);
                 assert!(console.bus.arena.ram()[..] == expected, "{size} of {there} bytes to {address:X}");
                 let is_loaded = matches!(program, Some(Ok(_)));
                 assert!(console.bus.cache.tags.iter().all(|&tag| (tag == 0) == is_loaded));
@@ -1276,7 +1272,7 @@ mod tests {
         assert_eq!(lasts(&run(0x51, "cdrom:\\C.EXE;1", [NAME, 0, 0], 0..0), 0, 0), over);
         let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], 0..0), 0, files::SEEK);
         run(0x01, "", [handle, 2048, 0], 0..0);
-        let read = run(0x02, "", [handle, TO, 10_000], file.0 + 1..file.0 + 3);
+        let read = run(0x02, "", [handle, TO, 0x2000], file.0 + 1..file.0 + 3);
         assert_eq!(lasts(&read, 2, files::SEEK / 4), 5000 - 2048);
         assert!(read.2[..5000 - 2048] == data[2048..]);
         let read = run(0xA5, "", [2, file.0 - LEAD_IN, TO], file.0..file.0 + 2);
