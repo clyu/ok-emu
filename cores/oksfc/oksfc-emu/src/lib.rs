@@ -25,6 +25,8 @@ pub mod session;
 pub mod views;
 pub mod work;
 
+use std::path::PathBuf;
+
 use oksfc_core::Snes;
 use oksfc_core::arena::Region as Memory;
 use oksfc_core::cart::{CartTarget, Cartridge, Region};
@@ -107,11 +109,14 @@ enum Limit {
 }
 
 /// How to build a console, besides its cartridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Config {
     pub engine: EngineKind,
     /// The console's region; by default the one the cartridge's header names.
     pub region: Option<Region>,
+    /// The directories in which [`Cartridge::load`] looks for a DSP-n's firmware after those of
+    /// the game.
+    pub firmware_dirs: Vec<PathBuf>,
 }
 
 /// A console with its engine.

@@ -27,7 +27,7 @@ fn console(version: u8) -> Option<Snes> {
         eprintln!("skipping: {} not found (run scripts/fetch-test-roms.sh)", path.display());
         return None;
     }
-    let cart = Cartridge::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let cart = Cartridge::load(&path, &[]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut snes = Snes::new(&cart, None).unwrap();
     snes.bus.gsu.as_mut().expect("the test ROM's board has a GSU").version = version;
     Some(snes)

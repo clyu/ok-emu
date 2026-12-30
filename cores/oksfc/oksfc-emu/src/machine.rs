@@ -118,20 +118,20 @@ impl Machine for Emulator {
     type Error = EmuError;
 
     fn load(path: &Path, config: &Config) -> Result<Self, EmuError> {
-        let cart =
-            Cartridge::load(path).map_err(|e| EmuError::Invalid(format!("cannot load {}: {e}", path.display())))?;
+        let cart = Cartridge::load(path, &config.firmware_dirs)
+            .map_err(|e| EmuError::Invalid(format!("cannot load {}: {e}", path.display())))?;
         if let Some(dsp) = &cart.dsp
             && let Some((chip, _)) = &dsp.firmware
             && *chip != dsp.chip
         {
             tracing::warn!(
-                "the game came with a {}, whose firmware {}.bin is not next to the ROM: running the {}'s",
+                "the game came with a {}, whose firmware {}.bin was not found: running the {}'s",
                 dsp.chip,
                 dsp.chip.file_stem(),
                 chip
             );
         }
-        Emulator::new(cart, *config)
+        Emulator::new(cart, config.clone())
     }
 
     fn rom_id(&self) -> String {

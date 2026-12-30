@@ -42,8 +42,12 @@ impl Console for Oksfc {
                                       Repeatable";
     const PRESS_HELP: &'static str = "";
 
-    fn config(options: &cli::Options, _host: &Host<'_>) -> Config {
-        Config { engine: options.engine.into(), region: options.region.map(Into::into) }
+    fn config(options: &cli::Options, host: &Host<'_>) -> Config {
+        Config {
+            engine: options.engine.into(),
+            region: options.region.map(Into::into),
+            firmware_dirs: host.bios_dirs(),
+        }
     }
 
     fn view(options: &cli::ViewOptions) -> View {
@@ -54,8 +58,8 @@ impl Console for Oksfc {
         cli::commands()
     }
 
-    fn command(matches: &clap::ArgMatches, _host: &Host<'_>) -> anyhow::Result<()> {
-        cli::command(matches)
+    fn command(matches: &clap::ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
+        cli::command(matches, host)
     }
 
     fn serve_mcp(handle: Handle<Session<Emulator>>, transport: Transport, shutdown: Shutdown) -> anyhow::Result<()> {
@@ -63,6 +67,6 @@ impl Console for Oksfc {
     }
 }
 
-fn load_cart(rom: &Path) -> anyhow::Result<Cartridge> {
-    Cartridge::load(rom).with_context(|| format!("failed to load {}", rom.display()))
+fn load_cart(rom: &Path, host: &Host<'_>) -> anyhow::Result<Cartridge> {
+    Cartridge::load(rom, &host.bios_dirs()).with_context(|| format!("failed to load {}", rom.display()))
 }

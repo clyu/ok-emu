@@ -375,8 +375,8 @@ class KnownHashes:
         with ThreadPoolExecutor(os.cpu_count()) as pool:
             files = [*roms, *movies]
             self.files = dict(zip(map(str, files), pool.map(file_digest, files)))
-        # Firmware that a game's chip runs lies next to the ROM, as do a disc's tracks. A BIOS may
-        # also lie in the directory that `run` starts the binaries in, or the user's.
+        # A disc's tracks lie next to the ROM. Firmware that a game's chip runs and a BIOS may also
+        # lie in the directory that `run` starts the binaries in, or the user's.
         beside = {p for d in {r.parent for r in roms} for p in d.glob("*.bin") if not is_rom(p)}
         firmware = sorted(beside.union(*(companions(r, ROOT) for r in roms)))
         self.firmware = [f"{p.name} {file_digest(p)}" for p in firmware]

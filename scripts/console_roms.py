@@ -44,11 +44,14 @@ def roms_in(directory: Path, suffixes: Collection[str] = ROM_SUFFIXES) -> list[P
 
 def companions(rom: Path, cwd: Path = Path()) -> list[Path]:
     """The files besides `rom` that its core reads when ok-emu runs in the directory `cwd`: the
-    firmware of the SNES's DSP chips next to it, and for a PlayStation game the files that its cue
-    sheet or playlist names, their .sbi files and the dumps of the console's BIOS and fonts of
-    okps's own, which lie next to the game or in a directory `bios`: there, in `cwd` or in ok-emu's
-    configuration directory."""
-    found = [p for p in rom.parent.glob("dsp*.bin") if p != rom]
+    firmware of the SNES's DSP chips, and for a PlayStation game the files that its cue sheet or
+    playlist names, their .sbi files and the dumps of the console's BIOS and fonts of okps's own.
+    Firmware, BIOS and fonts lie next to the game or in a directory `bios`: there, in `cwd` or in
+    ok-emu's configuration directory."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    places = (rom.parent, *(d / "bios" for d in (rom.parent, cwd, config / "ok-emu")))
+    files = [p for p in dict.fromkeys(p for d in places for p in d.glob("*")) if p.is_file()]
+    found = [p for p in files if p.match("dsp*.bin") and p != rom]
     if rom.suffix.lower() not in CORES["okps"][0]:
         return found
     sheets, seen = [rom], {rom}
@@ -65,9 +68,6 @@ def companions(rom: Path, cwd: Path = Path()) -> list[Path]:
         new = [p for p in named if p.is_file() and p not in seen]
         seen.update(new)
         sheets += new
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    places = (rom.parent, *(d / "bios" for d in (rom.parent, cwd, config / "ok-emu")))
-    files = dict.fromkeys(p for d in places for p in d.glob("*"))
     # The sizes of a dump and of what okps-font.py makes.
-    bios = [p for p in files if p.is_file() and p.stat().st_size in (1 << 19, 104682)]
+    bios = [p for p in files if p.stat().st_size in (1 << 19, 104682)]
     return found + sheets[1:] + [p for p in bios if p not in seen]

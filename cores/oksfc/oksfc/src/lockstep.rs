@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::bail;
-use ok_api::FrameCommand;
+use ok_api::{FrameCommand, Host};
 use ok_debug::Differences;
 use ok_run::movie::MovieHeader;
 use oksfc_core::Snes;
@@ -110,14 +110,14 @@ fn begin_frame(snes: &mut Snes, cart: &Cartridge, input: FrameInput, jit: Option
 }
 
 /// Run the consoles and report the first frame in which they differ.
-pub fn run(opts: &LockstepOptions) -> anyhow::Result<()> {
+pub fn run(opts: &LockstepOptions, host: &Host<'_>) -> anyhow::Result<()> {
     if !Jit::supported() {
         bail!("the JIT is not supported on this platform, so there is nothing to compare");
     }
     if opts.frames == Some(0) {
         bail!("--frames must be at least 1");
     }
-    let cart = crate::load_cart(&opts.rom)?;
+    let cart = crate::load_cart(&opts.rom, host)?;
     let (start, input) = match &opts.play {
         Some(path) => movie_start(&cart, path)?,
         None => {

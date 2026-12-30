@@ -14,8 +14,9 @@ pub enum SnesError {
     #[error("cannot map the console's memory: {0}")]
     Memory(#[from] std::io::Error),
     #[error(
-        "the cartridge has a {0}, whose firmware is not next to the ROM: {this}.bin (8 KiB, its program then \
-         its data){that}",
+        "the cartridge has a {0}, whose firmware was not found: {this}.bin (8 KiB, its program then its \
+         data){that}, next to the ROM or in a directory `bios` there, in the current directory or in \
+         ~/.config/ok-emu ($XDG_CONFIG_HOME/ok-emu)",
         this = .0.file_stem(),
         that = .0.other().map(|c| format!(" or {}.bin, the other revision's", c.file_stem())).unwrap_or_default()
     )]

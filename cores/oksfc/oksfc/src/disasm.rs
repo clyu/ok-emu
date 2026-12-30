@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use ok_api::Host;
 use oksfc_core::cart::{CartTarget, Cartridge};
 use oksfc_core::cpu::disasm::Decoded;
 use oksfc_core::cpu::vectors;
@@ -76,8 +77,8 @@ pub fn lines(cart: &Cartridge, start: Start, count: usize, mut m8: bool, mut x8:
     Ok(out)
 }
 
-pub fn run(rom: &Path, start: Start, count: usize, m8: bool, x8: bool) -> anyhow::Result<()> {
-    let cart = load_cart(rom)?;
+pub fn run(rom: &Path, host: &Host<'_>, start: Start, count: usize, m8: bool, x8: bool) -> anyhow::Result<()> {
+    let cart = load_cart(rom, host)?;
     for line in lines(&cart, start, count, m8, x8).map_err(anyhow::Error::msg)? {
         println!("{line}");
     }

@@ -1,6 +1,6 @@
 //! Cartridge images: the internal header, which says how the board maps the ROM and the
 //! SRAM onto the S-CPU's bus, found by scoring the places it can be; and the firmware of a
-//! DSP-n board's µPD77C25, which [`Cartridge::load`] looks for next to the ROM.
+//! DSP-n board's µPD77C25, which [`Cartridge::load`] looks for.
 //!
 //! References: the SNESdev wiki (<https://snes.nesdev.org/wiki/ROM_header>,
 //! <https://snes.nesdev.org/wiki/Memory_map>) and fullsnes ("SNES Cartridges", "SNES Cart
@@ -368,17 +368,18 @@ impl Cartridge {
         Ok(Self { rom: rom.to_vec(), header, sha1: sha.digest().bytes(), dsp })
     }
 
-    /// Load the image in the file at `path`, and for a board with a DSP-n its firmware from
-    /// the same directory: the file of the firmware that the game came with
-    /// ([`DspChip::file_stem`]), or else of the other revision ([`DspChip::other`]), or none
-    /// if neither is there.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, LoadError> {
+    /// Load the image in the file at `path`, and for a board with a DSP-n its firmware from the
+    /// first directory that has it: that of the image, `bios` there, then each of
+    /// `firmware_dirs`. It is the firmware that the game came with ([`DspChip::file_stem`]), or
+    /// if no directory has that, the other revision ([`DspChip::other`]), or else none.
+    pub fn load(path: impl AsRef<Path>, firmware_dirs: &[PathBuf]) -> Result<Self, LoadError> {
         let path = path.as_ref();
         let mut cart = Self::from_bytes(&std::fs::read(path)?)?;
         if let Some(dsp) = &mut cart.dsp {
             let dir = path.parent().unwrap_or(Path::new("."));
+            let dirs = [&[dir.to_owned(), dir.join("bios")], firmware_dirs].concat();
             for chip in std::iter::once(dsp.chip).chain(dsp.chip.other()) {
-                if let Some(firmware) = read_firmware(dir, chip)? {
+                if let Some(firmware) = find_firmware(&dirs, chip)? {
                     dsp.firmware = Some((chip, firmware));
                     break;
                 }
@@ -766,13 +767,18 @@ fn dsp_chip(title: &str) -> DspChip {
     }
 }
 
+/// The firmware of `chip` in the first of `dirs` that has it, by [`read_firmware`].
+fn find_firmware(dirs: &[PathBuf], chip: DspChip) -> Result<Option<Firmware>, LoadError> {
+    dirs.iter().find_map(|dir| read_firmware(dir, chip).transpose()).transpose()
+}
+
 /// The firmware of `chip` in `dir`: `<stem>.bin` with both ROMs, or else `<stem>.program.bin`
-/// and `<stem>.data.bin` ([`DspChip::file_stem`]); `None` if neither is there.
+/// and `<stem>.data.bin` ([`DspChip::file_stem`]); `None` if neither is there, or no directory.
 fn read_firmware(dir: &Path, chip: DspChip) -> Result<Option<Firmware>, LoadError> {
     let stem = chip.file_stem();
     let read = |name: &str| match std::fs::read(dir.join(name)) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
         Err(e) => Err(e),
     };
     let bad = |name: &str| {
@@ -1116,31 +1122,66 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let rom = dir.join("game.sfc");
         std::fs::write(&rom, image(MapMode::LoRom, 0x8_0000, 0x03, 0)).unwrap();
-        assert_eq!(Cartridge::load(&rom).unwrap().dsp.unwrap().firmware, None);
+        assert_eq!(Cartridge::load(&rom, &[]).unwrap().dsp.unwrap().firmware, None);
         // Only the other revision's, split in two.
         let fw = Firmware::new(&[0x97_C000, 1, 2], &[3, 4]);
         let program: Vec<u8> = fw.program.iter().flat_map(|w| w.to_le_bytes()[..3].to_vec()).collect();
         let data: Vec<u8> = fw.data.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(dir.join("dsp1.program.bin"), &program).unwrap();
         std::fs::write(dir.join("dsp1.data.bin"), &data).unwrap();
-        assert_eq!(Cartridge::load(&rom).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp1, fw.clone())));
+        assert_eq!(Cartridge::load(&rom, &[]).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp1, fw.clone())));
         // A game with a DSP-4 runs no other firmware.
         let tg3000 = dir.join("tg3000.sfc");
         std::fs::write(&tg3000, titled(image(MapMode::LoRom, 0x10_0000, 0x03, 0), MapMode::LoRom, b"TOP GEAR 3000"))
             .unwrap();
-        assert_eq!(Cartridge::load(&tg3000).unwrap().dsp.unwrap().firmware, None);
+        assert_eq!(Cartridge::load(&tg3000, &[]).unwrap().dsp.unwrap().firmware, None);
         std::fs::write(dir.join("dsp4.bin"), [&program[..], &data[..]].concat()).unwrap();
-        assert_eq!(Cartridge::load(&tg3000).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp4, fw.clone())));
+        assert_eq!(Cartridge::load(&tg3000, &[]).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp4, fw.clone())));
         // The game's own, in one file.
         std::fs::write(dir.join("dsp1b.bin"), [program, data].concat()).unwrap();
-        assert_eq!(Cartridge::load(&rom).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp1b, fw)));
+        assert_eq!(Cartridge::load(&rom, &[]).unwrap().dsp.unwrap().firmware, Some((DspChip::Dsp1b, fw)));
         std::fs::write(dir.join("dsp1b.bin"), [0; 100]).unwrap();
-        let err = Cartridge::load(&rom).unwrap_err();
+        let err = Cartridge::load(&rom, &[]).unwrap_err();
         assert!(
             matches!(&err, LoadError::Firmware { path, source: FirmwareError::Size(100) } if path.ends_with("dsp1b.bin")),
             "{err}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_searches_the_directories_of_firmware_in_order() {
+        let root = std::env::temp_dir().join(format!("oksfc-dsp-search-{}", std::process::id()));
+        let dirs = ["game", "game/bios", "bios", "a"].map(|dir| root.join(dir));
+        // Each directory's firmware tells it by its data.
+        let fw = |n: usize| Firmware::new(&[0x97_C000], &[n as u16]);
+        let write = |n: usize, name: &str| {
+            let fw = fw(n);
+            let program = fw.program.iter().flat_map(|w| w.to_le_bytes()[..3].to_vec());
+            let data = fw.data.iter().flat_map(|w| w.to_le_bytes());
+            std::fs::write(dirs[n].join(name), program.chain(data).collect::<Vec<u8>>()).unwrap();
+        };
+        for (n, dir) in dirs.iter().enumerate() {
+            std::fs::create_dir_all(dir).unwrap();
+            write(n, "dsp1.bin");
+            write(n, "dsp1b.bin");
+        }
+        let rom = dirs[0].join("game.sfc");
+        std::fs::write(&rom, image(MapMode::LoRom, 0x8_0000, 0x03, 0)).unwrap();
+        let load = || Cartridge::load(&rom, &dirs[2..]).unwrap().dsp.unwrap().firmware;
+        // The game's own in any of them, before the other revision's in the first.
+        for (chip, name) in [(DspChip::Dsp1b, "dsp1b.bin"), (DspChip::Dsp1, "dsp1.bin")] {
+            for (n, dir) in dirs.iter().enumerate() {
+                assert_eq!(load(), Some((chip, fw(n))), "{name} {n}");
+                std::fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        assert_eq!(load(), None);
+        // A file with the name of a directory has none.
+        std::fs::remove_dir(&dirs[1]).unwrap();
+        std::fs::write(&dirs[1], "").unwrap();
+        assert_eq!(load(), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

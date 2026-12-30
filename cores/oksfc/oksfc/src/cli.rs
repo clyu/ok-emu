@@ -5,6 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{FromArgMatches, Subcommand};
+use ok_api::Host;
 use oksfc_core::Snes;
 use oksfc_core::cart::{MapMode, Region};
 
@@ -134,13 +135,13 @@ pub fn commands() -> Vec<clap::Command> {
 }
 
 /// Run the one that `matches` names.
-pub fn command(matches: &clap::ArgMatches) -> anyhow::Result<()> {
+pub fn command(matches: &clap::ArgMatches, host: &Host<'_>) -> anyhow::Result<()> {
     match Command::from_arg_matches(matches)? {
-        Command::Info { rom } => info(&rom),
-        Command::Trace { rom, count } => trace(&rom, count),
-        Command::Disasm { rom, start, count, m16, x16 } => disasm::run(&rom, start, count, !m16, !x16),
+        Command::Info { rom } => info(&rom, host),
+        Command::Trace { rom, count } => trace(&rom, host, count),
+        Command::Disasm { rom, start, count, m16, x16 } => disasm::run(&rom, host, start, count, !m16, !x16),
         Command::Lockstep { rom, frames, play, save_movie } => {
-            lockstep::run(&lockstep::LockstepOptions { rom, play, frames, save_movie })
+            lockstep::run(&lockstep::LockstepOptions { rom, play, frames, save_movie }, host)
         }
     }
 }
@@ -150,8 +151,8 @@ fn kib(bytes: usize) -> String {
     format!("{} KiB", bytes / 1024)
 }
 
-fn info(rom: &Path) -> anyhow::Result<()> {
-    let cart = load_cart(rom)?;
+fn info(rom: &Path, host: &Host<'_>) -> anyhow::Result<()> {
+    let cart = load_cart(rom, host)?;
     let h = &cart.header;
     let sum = cart.rom.iter().fold(0u16, |s, &b| s.wrapping_add(u16::from(b)));
     println!("File      : {}", rom.display());
@@ -184,8 +185,8 @@ fn info(rom: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn trace(rom: &Path, count: u64) -> anyhow::Result<()> {
-    let cart = load_cart(rom)?;
+fn trace(rom: &Path, host: &Host<'_>, count: u64) -> anyhow::Result<()> {
+    let cart = load_cart(rom, host)?;
     let mut snes = Snes::new(&cart, None)?;
     let mut out = BufWriter::new(std::io::stdout().lock());
     for _ in 0..count {

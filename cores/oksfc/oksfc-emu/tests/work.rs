@@ -18,7 +18,7 @@ fn emulator(engine: EngineKind) -> Emulator {
     rom[h + 0x17] = 0x07;
     rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
     rom[h + 0x3C..h + 0x3E].copy_from_slice(&[0x00, 0x80]);
-    Emulator::new(Cartridge::from_bytes(&rom).unwrap(), Config { engine, region: None }).unwrap()
+    Emulator::new(Cartridge::from_bytes(&rom).unwrap(), Config { engine, ..Config::default() }).unwrap()
 }
 
 /// The work of one frame run after `change`, which runs neither processor.

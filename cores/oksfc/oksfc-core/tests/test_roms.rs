@@ -21,7 +21,7 @@ fn console(path: &str) -> Option<Snes> {
         eprintln!("skipping: {} not found (run scripts/fetch-test-roms.sh)", path.display());
         return None;
     }
-    let cart = Cartridge::load(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let cart = Cartridge::load(&path, &[]).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     Some(Snes::new(&cart, None).unwrap())
 }
 

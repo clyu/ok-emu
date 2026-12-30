@@ -63,11 +63,14 @@ struct Client {
 }
 
 impl Client {
-    fn spawn(rom: &Path, data: &Path) -> Self {
+    /// In the directory `dir`, with the user's directories `data` and `config` there.
+    fn spawn(rom: &Path, dir: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ok-emu"))
             .args(["run", "--headless", "--mcp", "stdio"])
             .arg(rom)
-            .env("XDG_DATA_HOME", data)
+            .current_dir(dir)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -93,6 +96,15 @@ impl Client {
         let reply: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad reply {line:?}: {e}"));
         assert_eq!(reply["id"], id, "reply to the wrong request: {reply}");
         reply
+    }
+
+    fn initialize(&mut self) -> Value {
+        let init = self.request(
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "oksfc-test", "version": "1" } }),
+        );
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        init
     }
 
     /// Call a tool; whether it failed, and its content blocks.
@@ -135,14 +147,10 @@ impl Client {
 fn stdio_session() {
     let dir = TempDir::new("mcp-stdio");
     let rom = write_rom(&dir.0);
-    let mut c = Client::spawn(&rom, &dir.0.join("data"));
-    let init = c.request(
-        "initialize",
-        json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "oksfc-test", "version": "1" } }),
-    );
+    let mut c = Client::spawn(&rom, &dir.0);
+    let init = c.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "ok-emu", "{init}");
     assert!(init["result"]["instructions"].as_str().unwrap().starts_with("OK-SFC"));
-    c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
 
     let list = c.request("tools/list", json!({}));
     let names: Vec<&str> =
@@ -289,4 +297,27 @@ fn stdio_session() {
     let regs = [&cpu["x"], &cpu["s"], &cpu["p"]].map(|v| v.as_str().unwrap_or_default().to_owned());
     assert_eq!(regs, ["$0034", "$01F0", "$30"], "{cpu}");
     c.finish();
+}
+
+/// The firmware of a cartridge's DSP-1B is found in the directories that do not depend on the
+/// game: without it the console does not power on.
+#[test]
+fn firmware_is_found_in_the_users_directories() {
+    for place in ["bios", "config/ok-emu/bios"] {
+        let dir = TempDir::new("mcp-firmware-search");
+        let games = dir.0.join("games");
+        std::fs::create_dir(&games).unwrap();
+        let rom = write_rom(&games);
+        let mut image = std::fs::read(&rom).unwrap();
+        image[0x7FD6] = 0x03;
+        std::fs::write(&rom, image).unwrap();
+        let place = dir.0.join(place);
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join("dsp1b.bin"), [0; 0x2000]).unwrap();
+        let mut c = Client::spawn(&rom, &dir.0);
+        c.initialize();
+        let status = c.json("get_status", json!({}));
+        assert_eq!(status["rom"], rom.to_str().unwrap(), "{}: {status}", place.display());
+        c.finish();
+    }
 }
