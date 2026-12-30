@@ -13,8 +13,7 @@ at. This is about finding the cause.
   `target/release/ok-emu`, so copy each one you measure, the unchanged one first, to a name of its
   own in `target/profile-game/`.
 - `cargo build --release -q && cp target/release/ok-emu target/profile-game/<name>` prints only
-  warnings and errors. Piped to `tail`, a build that fails counts as done, and `cp` gives the old
-  build the new name.
+  warnings and errors.
 - cargo builds a crate again only when a source is newer than its last build: `touch` a file that
   `rsync -a`, `cp -a` or `mv` put back, which keep its old time.
 - What `ok-emu bench` reports, for each frame with `--frame-log <file>`, is documented in each
