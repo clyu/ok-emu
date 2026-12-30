@@ -231,6 +231,33 @@ fn dots_of_cells(to: &mut [[u8; 8]], vram: &[u8; VRAM_SIZE], entries: &[u16; CEL
     }
 }
 
+/// What a map has for two cells side by side.
+fn two_cells([a, b, c, d]: [u8; 4]) -> [u16; 2] {
+    [u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])]
+}
+
+/// What the row of a map has for the cells from the byte `from` on, and again from its start where it ends.
+///
+/// It goes by copies of 16 cells, which take a load and a store. Those of just the bytes up to the end of
+/// the row, and of just the cells wanted, each took a call of `memcpy`.
+fn map_row(entries: &mut [u16; CELLS], row: &[u8], from: usize) {
+    let cells = |bytes: &[u8; 32]| std::array::from_fn(|i| u16::from_be_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+    let (start, end) = (row.first_chunk::<32>(), row.last_chunk::<32>());
+    let (start, end) = (start.expect("32 cells or more"), end.expect("32 cells or more"));
+    for (i, entries) in entries.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        // Its length is a power of two.
+        let at = (from + 32 * i) & (row.len() - 1);
+        *entries = if let Some(bytes) = row[at..].first_chunk() {
+            cells(bytes)
+        } else {
+            let mut around = [0; 64];
+            around[..32].copy_from_slice(end);
+            around[32..].copy_from_slice(start);
+            cells(around[at + 32 - row.len()..].first_chunk().expect("32 bytes from the last 32 on"))
+        };
+    }
+}
+
 /// [`tile_row`] of all cells, of which `lines` has the line of the tile that each shows. The compiler
 /// has 16 of them worked out at once.
 fn tile_rows(entries: &[u16; CELLS], lines: &[u16; CELLS], doubled: u32) -> [Row; CELLS] {
@@ -1216,14 +1243,14 @@ impl Vdp {
             }
             return;
         }
-        let window = self.window();
+        let (window, cells) = (self.window(), self.cells());
         for plane in 0..2 {
             let window = if plane == 0 && !window.is_empty() { window.clone() } else { 0..0 };
             let within = |from: u32, to: u32| from.max(columns.start)..to.min(columns.end);
-            self.fetch_plane(plane, within(0, window.start));
+            self.fetch_plane(plane, within(0, window.start), &cells);
             self.fetch_window(within(window.start, window.end));
             let after = within(window.end, columns.end);
-            self.fetch_plane(plane, after.clone());
+            self.fetch_plane(plane, after.clone(), &cells);
             let fine = usize::from(self.renderer.scroll[plane] & 15);
             if !after.is_empty() && after.start > 0 && after.start == window.end {
                 // Right of a window on the left the plane lacks the column before, and shows
@@ -1235,46 +1262,40 @@ impl Vdp {
     }
 
     /// Fetches the plane in some columns of which none shows the window.
-    fn fetch_plane(&mut self, plane: usize, columns: Range<u32>) {
+    fn fetch_plane(&mut self, plane: usize, columns: Range<u32>, cells: &Cells) {
         if columns.is_empty() {
             return;
         }
-        let (cells, base) = (self.cells(), self.map_base(plane));
+        let base = self.map_base(plane);
         let scroll = u32::from(self.renderer.scroll[plane]);
-        let mut map = [[0; 4]; CELLS / 2];
+        let mut entries = [0; CELLS];
         let mut lines = [0; CELLS];
         if self.regs[11] & 4 == 0 {
             let (row, line) = cells.row(base, self.vertical_scroll(plane, 0));
             lines.fill(line as u16);
-            // From the first cell on, and again from the start of the row where that ends.
             let row = &self.vram[row as usize..][..2 * cells.size.0 as usize + 2];
-            let from = &row[cells.column(scroll, columns.start) as usize..];
-            let map = &mut map.as_flattened_mut()[..4 * columns.len()];
-            let (first, rest) = map.split_at_mut(from.len().min(map.len()));
-            first.copy_from_slice(&from[..first.len()]);
-            for again in rest.chunks_mut(row.len()) {
-                again.copy_from_slice(&row[..again.len()]);
-            }
+            map_row(&mut entries, row, cells.column(scroll, columns.start) as usize);
         } else {
-            for ((map, lines), column) in map.iter_mut().zip(lines.as_chunks_mut().0).zip(columns.clone()) {
+            let each = entries.as_chunks_mut().0.iter_mut().zip(lines.as_chunks_mut().0);
+            for ((entries, lines), column) in each.zip(columns.clone()) {
                 let (row, line) = cells.row(base, self.vertical_scroll(plane, column));
                 *lines = [line as u16; 2];
-                *map = self.long(row + cells.column(scroll, column));
+                *entries = two_cells(self.long(row + cells.column(scroll, column)));
             }
         }
         let to = 16 * columns.start as usize + (scroll & 15) as usize;
         let hidden = self.renderer.hidden >> plane & 1 != 0;
-        self.fetch_cells(plane, to, 2 * columns.len(), &map, &lines, hidden);
+        self.fetch_cells(plane, to, 2 * columns.len(), &entries, &lines, hidden);
     }
 
     /// Fetches the tiles of `count` cells into a plane's line, from dot `to` on, by what the map has for
-    /// each two of them, and the lines of the tiles.
+    /// them, and the lines of the tiles.
     fn fetch_cells(
         &mut self,
         plane: usize,
         to: usize,
         count: usize,
-        map: &[[u8; 4]; CELLS / 2],
+        entries: &[u16; CELLS],
         lines: &[u16; CELLS],
         hidden: bool,
     ) {
@@ -1283,12 +1304,8 @@ impl Vdp {
             self.renderer.planes[plane][to].fill(0);
             return;
         }
-        let mut entries = [0; CELLS];
-        for (entry, bytes) in entries.iter_mut().zip(map.as_flattened().as_chunks().0) {
-            *entry = u16::from_be_bytes(*bytes);
-        }
-        let rows = tile_rows(&entries, lines, self.doubled());
-        dots_of_cells(self.renderer.planes[plane][to].as_chunks_mut().0, &self.vram, &entries, &rows);
+        let rows = tile_rows(entries, lines, self.doubled());
+        dots_of_cells(self.renderer.planes[plane][to].as_chunks_mut().0, &self.vram, entries, &rows);
     }
 
     /// The current line among those that the maps and tiles have for the picture: twice as many as
@@ -1315,13 +1332,13 @@ impl Vdp {
             return;
         }
         let line = self.picture_line();
-        let mut map = [[0; 4]; CELLS / 2];
-        for (map, column) in map.iter_mut().zip(columns.clone()) {
-            *map = self.long(self.window_cells(column, line));
+        let mut entries = [0; CELLS];
+        for (entries, column) in entries.as_chunks_mut().0.iter_mut().zip(columns.clone()) {
+            *entries = two_cells(self.long(self.window_cells(column, line)));
         }
         let lines = [(line & (7 + 8 * self.doubled())) as u16; CELLS];
         let hidden = self.renderer.hidden & 8 != 0;
-        self.fetch_cells(0, 16 * columns.start as usize, 2 * columns.len(), &map, &lines, hidden);
+        self.fetch_cells(0, 16 * columns.start as usize, 2 * columns.len(), &entries, &lines, hidden);
     }
 
     pub(super) fn set_colour(&mut self, index: usize, colour: u16, time: u64) {
