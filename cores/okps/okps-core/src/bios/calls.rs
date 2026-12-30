@@ -5,6 +5,8 @@ use super::kernel::{self, B, at};
 use super::{
     Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, font, tcb, up_to, var,
 };
+use std::ops::Range;
+
 use crate::cpu::exec::{Bus, Size};
 use crate::exe::{HEADER, Header};
 
@@ -40,6 +42,27 @@ fn append_number<const BASE: u32>(text: &mut Vec<u8>, mut v: u32, ten: u8) {
         }
     }
     text.extend_from_slice(&digits[first..]);
+}
+
+/// A heap. Each of its blocks has a word before it, its size, with bit 0 if it is free, and [`HEAP_TOP`] follows the
+/// last. It has none at first and grows when none has room, which it looks for from the one allocated last on.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Heap {
+    Program,
+    Kernel,
+}
+
+const HEAP_TOP: u32 = 0xFFFF_FFFE;
+const UNCACHED: u32 = 0xA000_0000;
+
+/// Whether that is a block's address: a heap without room has 0 or [`NONE`].
+fn is_block(block: u32) -> bool {
+    !matches!(block, 0 | NONE)
+}
+
+/// Where the block after `block` is, whose word is `head`. A program may have written over that.
+fn after(block: u32, head: u32) -> Option<u32> {
+    block.checked_add(4)?.checked_add(head & !3)
 }
 
 impl Kernel<'_> {
@@ -94,40 +117,35 @@ impl Kernel<'_> {
                 Go
             }
             // ---------------------------------------------- the heap
-            0x33 => Return(self.malloc(a0)),
-            0x34 => {
+            0x33 => Return(self.allocate(Heap::Program, a0)),
+            0x34 | 0x101 => {
                 self.free(a0);
                 Go
             }
             0x37 => {
                 let size = a0.wrapping_mul(a1);
-                let block = self.malloc(size);
-                if block != 0 {
+                let block = self.allocate(Heap::Program, size);
+                if is_block(block) {
                     (0..size).step_by(4).for_each(|i| self.set_word(block + i, 0));
                 }
                 Return(block)
             }
             0x38 => {
                 if a0 == 0 {
-                    return Return(self.malloc(a1));
+                    return Return(self.allocate(Heap::Program, a1));
                 }
-                let block = if a1 == 0 { 0 } else { self.malloc(a1) };
-                if a1 != 0 && block == 0 {
-                    return Return(0);
+                if a1 == 0 {
+                    self.free(a0);
+                    return Return(a0);
                 }
-                let old = self.word(a0.wrapping_sub(4)) & !3;
-                let bytes = self.bytes(a0, a1.min(old));
-                self.set_bytes(block, &bytes);
-                self.free(a0);
-                Return(block)
+                Return(self.resize(a0, a1))
             }
             0x39 => {
-                let (first, end) = (a0.next_multiple_of(4), a0.wrapping_add(a1) & !3);
+                let first = a0.next_multiple_of(4);
                 self.set_word(var::HEAP, first);
-                self.set_word(var::HEAP_END, end.wrapping_sub(4).max(first));
-                if end > first + 8 {
-                    self.set_word(first, (end - 4 - first - 4) | 1);
-                }
+                self.set_word(var::HEAP_END, a0.wrapping_add(a1));
+                self.set_word(var::HEAP_TOP, first);
+                self.set_word(var::HEAP_LAST, first);
                 Go
             }
             // ---------------------------------------------- the console
@@ -272,7 +290,7 @@ impl Kernel<'_> {
                 5 => self.word(at::RAM_MEGABYTES) << 10,
                 _ => 0,
             }),
-            0x100 => Return(self.kernel_memory(a0)),
+            0x100 => Return(self.allocate(Heap::Kernel, a0)),
             // ---------------------------------------------- counters, by their classes of events or numbers
             0x102 => {
                 let Some(at) = counter else { return Return(0) };
@@ -648,39 +666,132 @@ impl Kernel<'_> {
 
     // ------------------------------------------------------------------ the heap
 
-    /// Each block of the heap has a word before it: its size, with bit 0 if it is free.
-    fn malloc(&mut self, size: u32) -> u32 {
-        let (first, end) = (self.word(var::HEAP), self.word(var::HEAP_END));
-        let size = size.max(1).checked_next_multiple_of(4).unwrap_or(NONE & !3);
-        let mut block = first;
-        while block != 0 && block.wrapping_add(4) < end {
+    /// Has a block of `heap` for `size` bytes, or 0 or [`NONE`]. Where it puts one matters to programs that write
+    /// behind theirs, and so do the words between them.
+    pub(super) fn allocate(&mut self, heap: Heap, size: u32) -> u32 {
+        let size = size.wrapping_add(3) & !3;
+        let (top_at, last_at) = match heap {
+            Heap::Program => (var::HEAP_TOP, var::HEAP_LAST),
+            Heap::Kernel => (var::KERNEL_HEAP_TOP, var::KERNEL_HEAP_LAST),
+        };
+        let (first, top, end) = self.bounds(heap);
+        let last = self.word(last_at).max(first);
+        let mut found = self.fit(last..top, top, size).or_else(|| self.fit(first..last, top, size));
+        if found.is_none() {
+            let highest = self.blocks(first..top).last();
+            let is_free = highest.is_some_and(|(_, head)| head & 1 != 0);
+            let larger = u64::from(top) + u64::from(size) + 4;
+            if larger > u64::from(end) {
+                self.set_word(last_at, highest.filter(|_| is_free).map_or(first, |(block, _)| block));
+                return if highest.is_none() || is_free { 0 } else { NONE };
+            }
+            self.set_word(top_at, larger as u32);
+            self.set_word(larger as u32, HEAP_TOP);
+            // A free block before it grows.
+            found = Some(match highest {
+                Some((block, head)) if is_free => (block, head.wrapping_add(4 + size)),
+                _ => (top, size | 1),
+            });
+        }
+        let Some((block, head)) = found else { return 0 };
+        let there = head & !3;
+        if there > size {
+            self.set_word(block.wrapping_add(4 + size), (there - size - 4) | 1);
+        }
+        self.set_word(block, size);
+        self.set_word(last_at, block);
+        block + 4
+    }
+
+    /// Where a heap starts, where its blocks end, and how far they may go.
+    fn bounds(&mut self, heap: Heap) -> (u32, u32, u32) {
+        // States of before heaps grew have no second: all of a program's was blocks, and nothing of the kernel's.
+        match heap {
+            Heap::Program => {
+                let [first, top, end] = [var::HEAP, var::HEAP_TOP, var::HEAP_END].map(|variable| self.word(variable));
+                (first, if top == 0 { end } else { top }, end)
+            }
+            Heap::Kernel => {
+                let first = self.word(var::KERNEL_HEAP) | UNCACHED;
+                (first, self.word(var::KERNEL_HEAP_TOP).max(first), 0x1_0000 | UNCACHED)
+            }
+        }
+    }
+
+    /// Makes a block of the program's heap smaller or larger, where it is if there is room behind it: its address.
+    /// The original has the free blocks after it larger than they are then, and the program's next ones in them.
+    fn resize(&mut self, block: u32, size: u32) -> u32 {
+        let rounded = size.wrapping_add(3) & !3;
+        let (_, top, end) = self.bounds(Heap::Program);
+        let old = self.word(block.wrapping_sub(4)) & !3;
+        let mut there = old;
+        while there < rounded {
+            let next = u64::from(block) + u64::from(there);
+            if next == u64::from(top) {
+                let larger = u64::from(block) + u64::from(rounded);
+                if larger > u64::from(end) {
+                    break;
+                }
+                self.set_word(var::HEAP_TOP, larger as u32);
+                self.set_word(larger as u32, HEAP_TOP);
+                there = rounded;
+                break;
+            }
+            let after = if next < u64::from(top) { self.word(next as u32) } else { 0 };
+            if after & 1 == 0 {
+                break;
+            }
+            there = there.saturating_add(4).saturating_add(after & !3);
+        }
+        if there >= rounded {
+            if there > rounded {
+                self.set_word(block.wrapping_add(rounded), (there - rounded - 4) | 1);
+            }
+            self.set_word(block.wrapping_sub(4), rounded);
+            return block;
+        }
+        let new = self.allocate(Heap::Program, size);
+        if is_block(new) {
+            let bytes = self.bytes(block, old);
+            self.set_bytes(new, &bytes);
+            self.free(block);
+        }
+        new
+    }
+
+    /// The first of a heap's `blocks` that is free and has `size` bytes, together with free ones after it.
+    fn fit(&mut self, blocks: Range<u32>, top: u32, size: u32) -> Option<(u32, u32)> {
+        let mut block = blocks.start;
+        while block < blocks.end {
             let mut head = self.word(block);
             if head & 1 != 0 {
-                // Free blocks after each other are one.
-                loop {
-                    let next = block.wrapping_add(4 + (head & !3));
-                    let after = if next < end { self.word(next) } else { 0 };
-                    if after & 1 == 0 {
+                while head & !3 < size {
+                    let next = after(block, head)?;
+                    let more = if next < top { self.word(next) } else { 0 };
+                    if more & 1 == 0 {
                         break;
                     }
-                    head += 4 + (after & !3);
+                    head = head.wrapping_add(4 + (more & !3));
+                    self.set_word(block, head);
                 }
-                let there = head & !3;
-                if there >= size {
-                    let left = there - size;
-                    if left >= 8 {
-                        self.set_word(block, size);
-                        self.set_word(block + 4 + size, (left - 4) | 1);
-                    } else {
-                        self.set_word(block, there);
-                    }
-                    return block + 4;
+                if head & !3 >= size {
+                    return Some((block, head));
                 }
-                self.set_word(block, head);
             }
-            block = block.wrapping_add(4 + (head & !3));
+            block = after(block, head)?;
         }
-        0
+        None
+    }
+
+    /// The blocks of a heap in a part of it, with the words before them.
+    fn blocks(&mut self, part: Range<u32>) -> impl Iterator<Item = (u32, u32)> {
+        let mut next = Some(part.start);
+        std::iter::from_fn(move || {
+            let block = next.filter(|&block| block < part.end)?;
+            let head = self.word(block);
+            next = after(block, head);
+            Some((block, head))
+        })
     }
 
     fn free(&mut self, block: u32) {
@@ -1191,6 +1302,36 @@ mod tests {
             let first = bytes.iter().position(|&b| b == end).unwrap_or(bytes.len());
             assert_eq!(up_to(&bytes, end), first, "{end:02X} in {bytes:02X?}");
         }
+    }
+
+    /// A state of before heaps grew has blocks to the end of the program's, and none in the kernel's.
+    #[test]
+    fn heaps_of_older_states_go_on() {
+        const HEAP: u32 = 0x8004_0000;
+        let mut console = PlayStation::new(Setup::default()).unwrap();
+        // The first instruction has passed.
+        console.bus.clock = 100;
+        let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+        for (at, v) in [
+            (var::HEAP, HEAP),
+            (var::HEAP_END, HEAP + 0xFC),
+            (var::HEAP_TOP, 0),
+            (var::HEAP_LAST, 0),
+            (HEAP, 0x10),
+            (HEAP + 0x14, 0xE4 | 1),
+            (var::KERNEL_HEAP, 0xE4E4),
+            (var::KERNEL_HEAP_TOP, 0),
+            (var::KERNEL_HEAP_LAST, 0),
+        ] {
+            kernel.set_word(at, v);
+        }
+        assert_eq!(
+            [0x80, 0x60, 0x10].map(|size| kernel.allocate(Heap::Program, size)),
+            [HEAP + 0x18, HEAP + 0x9C, NONE]
+        );
+        kernel.free(HEAP + 4);
+        assert_eq!(kernel.allocate(Heap::Program, 0x10), HEAP + 4);
+        assert_eq!([0, 0].map(|_| kernel.allocate(Heap::Kernel, 8)), [0xA000_E4E8, 0xA000_E4F4]);
     }
 
     #[test]

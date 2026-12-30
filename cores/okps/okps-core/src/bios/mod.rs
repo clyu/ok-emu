@@ -31,7 +31,7 @@ use crate::sched::Line;
 /// The replacement's variables, from [`at::VARIABLES`] on.
 mod var {
     pub const RANDOM: u32 = 0x7460;
-    /// The heap, from its first block to its end.
+    /// The heaps of the program and the kernel: where they start and end.
     pub const HEAP: u32 = 0x7464;
     pub const HEAP_END: u32 = 0x7468;
     pub const KERNEL_HEAP: u32 = 0x746C;
@@ -68,6 +68,11 @@ mod var {
     /// had its turn last.
     pub const CARD_WORK: u32 = 0x75A0;
     pub const CARD_TURN: u32 = 0x75C0;
+    /// Where the blocks of the heaps end, and the block allocated last.
+    pub const HEAP_TOP: u32 = 0x75D0;
+    pub const HEAP_LAST: u32 = 0x75D4;
+    pub const KERNEL_HEAP_TOP: u32 = 0x75D8;
+    pub const KERNEL_HEAP_LAST: u32 = 0x75DC;
     pub const TOKENS: u32 = 0x7600;
     /// The search for files: the device's port, the number of the next file, the pattern.
     pub const SEARCH_PORT: u32 = 0x7700;
@@ -503,9 +508,11 @@ impl Kernel<'_> {
         self.set_word(var::CONFIGURATION, threads);
         self.set_word(var::CONFIGURATION + 4, events);
         self.set_word(var::KERNEL_HEAP, at::CONTROL_BLOCKS);
-        let size = [(at::EXCB, 4 * 8), (at::PCB, 4), (at::TCB, threads * THREAD_SIZE), (at::EVCB, events * EVENT_SIZE)];
+        self.set_word(var::KERNEL_HEAP_TOP, 0);
+        self.set_word(var::KERNEL_HEAP_LAST, 0);
+        let size = [(at::EXCB, 4 * 8), (at::EVCB, events * EVENT_SIZE), (at::PCB, 4), (at::TCB, threads * THREAD_SIZE)];
         for (table, size) in size {
-            let block = self.kernel_memory(size);
+            let block = self.allocate(calls::Heap::Kernel, size);
             for i in (0..size).step_by(4) {
                 self.set_word(block + i, 0);
             }
@@ -580,16 +587,6 @@ impl Kernel<'_> {
             link = next;
         }
         0
-    }
-
-    fn kernel_memory(&mut self, size: u32) -> u32 {
-        let block = self.word(var::KERNEL_HEAP);
-        let next = block + size.next_multiple_of(4);
-        if next > 0x1_0000 {
-            return 0;
-        }
-        self.set_word(var::KERNEL_HEAP, next);
-        block
     }
 }
 

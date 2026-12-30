@@ -175,3 +175,57 @@ fn printf_returns_what_its_conversions_made() {
         assert_eq!(print(text, v), (printed.to_owned(), returned), "{text:?}");
     }
 }
+
+/// Programs that write behind a block, or read what is there, find what the original has there.
+#[test]
+fn heaps_put_blocks_where_the_original_does() {
+    const HEAP: u32 = 0x8004_0000;
+    let mut console = started_alone();
+    // Calls each function, and tells what it returned and what the heap is then.
+    let mut heap = |calls: &[(u32, u32, u32, u32)]| {
+        call(&mut console, A, 0x39, &[HEAP, 0x400]);
+        for &(n, a0, a1, returned) in calls {
+            let v = call(&mut console, A, n, &[a0, a1]).0;
+            if n != 0x34 {
+                assert_eq!(v, returned, "A({n:X}) of {a0:X} and {a1:X}");
+            }
+        }
+        let mut blocks = Vec::new();
+        let mut at = HEAP;
+        loop {
+            blocks.push(console.bus.ram_word(at));
+            match blocks.last() {
+                Some(0xFFFF_FFFE) => return blocks,
+                Some(head) => at += 4 + (head & !3),
+                None => {}
+            }
+        }
+    };
+    let [block, second, third] = [HEAP + 4, HEAP + 0x18, HEAP + 0x2C];
+    let three = [(0x33, 0x10, 0, block), (0x33, 0xD, 0, second), (0x33, 0x10, 0, third)];
+    let and_then = |more: &[_]| [&three, more].concat();
+    // One is looked for from that allocated last on.
+    let calls = [
+        (0x34, block, 0, 0),
+        (0x33, 4, 0, block),
+        (0x33, 0x11, 0, HEAP + 0x40),
+        (0x33, 0x3C0, 0, u32::MAX),
+        (0x33, 4, 0, HEAP + 0xC),
+    ];
+    assert_eq!(heap(&and_then(&calls)), [4, 4, 1, 0x10, 0x10, 0x14, 0xFFFF_FFFE]);
+    // Free blocks are one only when that is needed.
+    let calls = [(0x34, block, 0, 0), (0x34, second, 0, 0), (0x33, 0x3C0, 0, HEAP + 0x40), (0x33, 0x20, 0, block)];
+    assert_eq!(heap(&and_then(&calls)), [0x20, 1, 0x10, 0x3C0, 0xFFFF_FFFE]);
+    let calls = [(0x34, third, 0, 0), (0x33, 0x400, 0, 0), (0x33, 4, 0, third)];
+    assert_eq!(heap(&and_then(&calls)), [0x10, 0x10, 4, 9, 0xFFFF_FFFE]);
+    // All of the heap, and more.
+    assert_eq!(heap(&[(0x33, 0x3FD, 0, 0), (0x33, 0x3FC, 0, block), (0x33, 0, 0, u32::MAX)]), [0x3FC, 0xFFFF_FFFE]);
+    // realloc.
+    let calls = [(0x38, second, 6, second), (0x38, block, 0x14, HEAP + 0x40), (0x38, HEAP + 0x40, 0x20, HEAP + 0x40)];
+    assert_eq!(heap(&and_then(&calls)), [0x11, 8, 5, 0x10, 0x20, 0xFFFF_FFFE]);
+    // The kernel's has the control blocks, and then what is asked for.
+    assert_eq!(call(&mut console, B, 0x00, &[5]).0, 0xA000_E4F8);
+    assert_eq!(call(&mut console, B, 0x00, &[0x2000]).0, u32::MAX);
+    let tables = [0x100, 0x108, 0x110, 0x120].map(|at| console.bus.ram_word(at));
+    assert_eq!(tables, [0xA000_E004, 0xA000_E1EC, 0xA000_E1F4, 0xA000_E028]);
+}
