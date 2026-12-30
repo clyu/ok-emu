@@ -951,7 +951,7 @@ fn code_that_events_change_runs_as_it_is_then() {
     assert_eq!(decoded.blocks_compiled, 0);
 }
 
-/// Accesses to the scratchpad whose address the block itself loads, shifts or adds up go to their thunks
+/// Accesses to the scratchpad whose address the block itself loads, shifts or adds up are compiled as such
 /// from the start: a fault takes longer than compiling a block.
 #[test]
 fn accesses_by_loaded_pointers_do_not_fault() {
@@ -983,6 +983,67 @@ fn accesses_by_loaded_pointers_do_not_fault() {
         let ran = compare(console, config, 3).unwrap_or_else(|e| panic!("{config:?}: {e}"));
         // The handler, once it is compiled, stores next to its own code, which faults.
         assert!(ran.dispatches > 0 && ran.fastmem_faults <= 1, "{config:?}: {ran:?}");
+    }
+}
+
+/// The same code goes to the scratchpad, for which it is compiled, and then to RAM, also where that has code
+/// next to it, and to a device, with stores and commands of the GTE under way and events between.
+#[test]
+fn accesses_compiled_for_the_scratchpad_go_elsewhere_too() {
+    use okps_core::cpu::exec::{Bus, Size};
+    if !Jit::supported() {
+        return;
+    }
+    const TO: [u32; 7] = [
+        0x1F80_0100,
+        0x8000_0000 + DATA,
+        0x9F80_03F0,
+        0x1F80_1120,
+        DATA + 0x40,
+        0x8000_0000 + CODE + 0xF00,
+        0xA004_0080,
+    ];
+    const PARTS: [&str; 5] = ["stores", "loads", "mixed", "gte", "sides"];
+    let console = |cycles: u32| {
+        let mut console = waiting_program(|a| {
+            a.li(S2, 0x8000_0000 + DATA + 0x100).li(S3, TO.len() as u32).label("next").lw(A0, 0, S2);
+            for part in PARTS {
+                a.jal(part).nop();
+            }
+            a.addiu(S3, S3, -1).bne(S3, ZERO, "next").addiu(S2, S2, 4).b("over").nop();
+            // One after the other, for which RAM has the processor wait, and by themselves.
+            a.label("stores").sw(S1, 0, A0).sh(S1, 4, A0).sb(S1, 6, A0).sb(S1, 9, A0).sw(S1, 0, A0).sw(S1, 4, A0);
+            (0..8).for_each(|_| _ = a.addiu(S1, S1, 0x1357));
+            a.sw(S1, 0, A0).addiu(S1, S1, 1).jr(RA).sh(S1, 10, A0);
+            // What comes next sees the register as it was, or not.
+            a.label("loads").lw(T0, 0, A0).lb(T1, 1, A0).lbu(T2, 5, A0).lh(T3, 6, A0).lhu(T4, 4, A0).addu(S1, S1, T4);
+            a.addu(S1, S1, T4).lw(A1, 8, A0).nop().addu(S1, S1, A1).jr(RA).lb(T5, 0, A0);
+            // Between those of RAM, which wait for the stores before them.
+            a.label("mixed").sw(S1, -4, SP).nop();
+            a.addiu(SP, SP, -16).sw(T0, 0, SP).sw(S1, 4, A0).lw(T0, 0, SP).sw(T1, 4, SP).sw(T2, 0, A0).sw(T3, 8, SP);
+            a.lw(T1, 0, A0).lw(T2, 4, SP).sw(T2, 8, A0).nop().sw(T3, 12, SP).lw(T3, 8, SP).jr(RA).addiu(SP, SP, 16);
+            // RTPT, which takes 23 cycles, before a store of a result.
+            a.label("gte").lwc2(0, 0, A0).lwc2(1, 4, A0).nop().cop2(0x28_0030).swc2(14, 8, A0).cop2(0x28_0030);
+            a.sw(S1, 0, SP).swc2(24, 4, A0).swc2(25, 0, A0).cop2(0x28_0030).lw(T0, 0, SP).jr(RA).swc2(14, 4, A0);
+            a.label("sides").swl(S1, 1, A0).swr(S1, 6, A0).lwl(T0, 6, A0).lwr(T0, 3, A0).nop().jr(RA).sw(T0, 8, A0);
+            a.label("over");
+        });
+        console.cpu.cop0.sr |= sr::CU0 << 2;
+        TO.iter().zip(0..).for_each(|(&to, i)| console.bus.set_ram_word(DATA + 0x100 + 4 * i, to));
+        // The timer's events are interrupts, whose handler adds up where they come.
+        let mut a = Asm::new(0x8000_0080);
+        a.mfc0(K0, 13).lui(K1, 0x1F80).sw(ZERO, 0x1070, K1).sw(K0, COUNTER as i32, ZERO).mfc0(K0, 14).nop();
+        a.addu(FP, FP, K0).jr(K0).rfe();
+        a.finish().0.iter().zip(0..).for_each(|(&w, i)| console.bus.set_ram_word(0x80 + 4 * i, w));
+        often(&mut console, cycles);
+        console.bus.write(0x1F80_1074, Size::Word, 0x11).unwrap();
+        console
+    };
+    for (config, cycles) in [LINKED, UNLINKED].into_iter().flat_map(|config| [97, 251, 1021].map(|n| (config, n))) {
+        compare(|| console(cycles), config, 4).unwrap_or_else(|e| panic!("{cycles}, {config:?}: {e}"));
+        let mut alone = console(cycles);
+        alone.run_frame();
+        assert_eq!(alone.bus.ram_word(COUNTER) & 0x7C, 0, "nothing of it is another exception");
     }
 }
 

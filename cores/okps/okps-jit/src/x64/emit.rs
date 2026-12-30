@@ -33,7 +33,8 @@
 //! ([`Env::read`], [`Env::write`]). A fault takes some 4 µs: a site that, by what the registers and the
 //! memories have as its block is compiled ([`Gen::held`]), goes to something but RAM goes to its thunk
 //! from the start, and the repetitions of RAM that sites go to by that are mapped before the block runs
-//! ([`Emitted::repetitions`]).
+//! ([`Emitted::repetitions`]). One that goes to the scratchpad by that is no site: the block looks at the
+//! address and does it itself ([`Gen::scratchpad`]), and only goes to the thunk for another.
 //!
 //! The bus may bring the next event nearer, or an interrupt, or change code: then the block ends
 //! after the instruction. What it does not do, an access that is an exception, and what overflows is
@@ -418,7 +419,7 @@ impl Cold {
         match self {
             Self::Fill { .. } | Self::Exit { .. } => 0,
             // Without a site, each such access goes there.
-            Self::Access(a) if a.sites[0].is_none() => 0,
+            Self::Access(a) if a.sites[0].is_none() && !a.scratchpad => 0,
             Self::Event { .. } => 1,
             Self::Leave { .. } | Self::Access(_) => 2,
         }
@@ -435,6 +436,9 @@ struct Access {
     back: DynamicLabel,
     /// The offsets of the sites.
     sites: [Option<usize>; 2],
+    /// The block does it itself where it goes to the scratchpad ([`Gen::scratchpad`]). The thunk then lets the
+    /// time of one of RAM pass, not the block.
+    scratchpad: bool,
     /// Before the instruction, the `n`th of the block, and after it.
     before: usize,
     after: usize,
@@ -451,8 +455,9 @@ enum What {
     /// To the register of the host `to`. `whole`: that is all of the instruction, which otherwise
     /// goes on at `back` with it.
     Load { to: u8, signed: bool, whole: bool },
-    /// `gte`: after having waited for the GTE, which is this far behind at most.
-    Store { value: Val, gte: u32 },
+    /// `gte`: after having waited for the GTE, which is this far behind at most. `stored`: [`Gen::stored`]
+    /// before it.
+    Store { value: Val, gte: u32, stored: u32 },
 }
 
 /// Prefixes and kinds of operands ([`rm`]).
@@ -905,21 +910,36 @@ impl Gen<'_> {
     /// RAM was given a store, and is `stored` cycles behind with those before at most. Gives how far
     /// it is behind now, and how long the processor may have waited. Changes `ecx`.
     fn store_time(ops: &mut Assembler, stored: u32, pend: i32) -> (u32, u32) {
-        let (alone, next, lead) = (RAM_WRITE as u32, RAM_WRITE_NEXT as u32, RAM_WRITE_LEAD as u32);
-        let at = pend + alone as i32;
-        if stored + next <= alone {
+        let (behind, waited) = Self::store_behind(stored);
+        let at = pend + RAM_WRITE as i32;
+        if stored + RAM_WRITE_NEXT as u32 <= RAM_WRITE as u32 {
             lea(ops, RBP, RBX, at);
-            return (alone, 0);
+            return (behind, waited);
         }
         lea(ops, ECX, RBX, at);
-        lea(ops, RBP, RBP, next as i32);
+        lea(ops, RBP, RBP, RAM_WRITE_NEXT as i32);
         asm!(ops ; cmp rbp, rcx ; cmovl rbp, rcx);
-        if stored + next <= lead {
-            return (alone.max(stored + next), 0);
+        if waited != 0 {
+            lea(ops, ECX, RBP, -(RAM_WRITE_LEAD as i32) - pend);
+            asm!(ops ; cmp rcx, rbx ; cmovg rbx, rcx);
         }
-        lea(ops, ECX, RBP, -(lead as i32) - pend);
-        asm!(ops ; cmp rcx, rbx ; cmovg rbx, rcx);
-        (lead, stored + next - lead)
+        (behind, waited)
+    }
+
+    /// What [`Gen::store_time`] gives.
+    fn store_behind(stored: u32) -> (u32, u32) {
+        let (behind, lead) = ((stored + RAM_WRITE_NEXT as u32).max(RAM_WRITE as u32), RAM_WRITE_LEAD as u32);
+        (behind.min(lead), behind.saturating_sub(lead))
+    }
+
+    /// Does an access at `addr` where it lies in the scratchpad's 1 KiB from `base` on, by `access`, which is
+    /// given its operand and changes no register but `ecx` and what it loads. Goes to `label` for any other.
+    fn scratchpad(&mut self, addr: Addr, base: u32, label: DynamicLabel, access: impl FnOnce(&mut Assembler, Rm)) {
+        let Addr::Reg(h, disp) = addr else { unreachable!("a known address needs no comparison") };
+        rm(&mut self.ops, 0, &[0x8D], ECX, Rm::Mem { base: h, index: None, disp: disp.wrapping_sub(base as i32) });
+        align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp ecx, 0x3FF), |ops| asm!(ops ; ja =>label));
+        asm!(self.ops ; add rcx, [BYTE rsp + frame::SCRATCHPAD]);
+        access(&mut self.ops, Rm::Mem { base: ECX, index: None, disp: 0 });
     }
 
     /// Waits for the GTE, which is `gte` cycles from being done at most. Changes `ecx`.
@@ -1529,6 +1549,7 @@ impl Gen<'_> {
             timed,
             back,
             sites: [None; 2],
+            scratchpad: false,
             before,
             after: before,
             n: self.n,
@@ -1537,6 +1558,12 @@ impl Gen<'_> {
             what: What::Load { to, signed, whole },
             pend: [self.pend; 2],
         };
+        if let (Memory::Scratchpad(at), Some(likely), false) = (guess, likely, side) {
+            access.scratchpad = true;
+            self.scratchpad(addr, likely - at, label, |ops, at| load(ops, 0, part, signed, to, at));
+            asm!(self.ops ; =>back);
+            return Some(access);
+        }
         if matches!(guess, Memory::Ram(_)) {
             self.note_repetition(addr, likely);
             let mut at = Self::fastmem(addr);
@@ -1591,14 +1618,29 @@ impl Gen<'_> {
             timed,
             back,
             sites: [None; 2],
+            scratchpad: false,
             before,
             after,
             n: self.n,
             addr,
             part,
-            what: What::Store { value, gte: if gte { self.gte } else { 0 } },
+            what: What::Store { value, gte: if gte { self.gte } else { 0 }, stored: self.stored },
             pend: [self.pend; 2],
         };
+        if let (Memory::Scratchpad(at), Some(likely), None) = (guess, likely, side) {
+            access.scratchpad = true;
+            self.scratchpad(addr, likely - at, label, |ops, at| store(ops, 0, part, at, value));
+            if gte {
+                self.wait_for_gte();
+            }
+            // It may have been one of RAM after all, which is never less behind then than before.
+            let (stored, waited) = Self::store_behind(self.stored);
+            self.stored = stored;
+            self.spent(waited);
+            asm!(self.ops ; =>back);
+            self.out.cold.push(Cold::Access(access));
+            return;
+        }
         if !matches!(guess, Memory::Ram(_)) {
             align_jump(&mut self.ops, self.base, 5);
             asm!(self.ops ; jmp =>label);
@@ -1681,7 +1723,7 @@ impl Gen<'_> {
         asm!(self.ops ; =>a.label);
         let declined = self.ops.new_dynamic_label();
         // The scratchpad.
-        if !known && !matches!((a.what, side), (What::Store { .. }, true)) {
+        if !known && !a.scratchpad && !matches!((a.what, side), (What::Store { .. }, true)) {
             let within = if side { 0x3FC } else { 0x3FF };
             self.address_to_ecx(a.addr);
             asm!(self.ops ; mov eax, ecx ; and eax, 0x7FFF_FC00);
@@ -1695,7 +1737,7 @@ impl Gen<'_> {
             let at_rcx = Rm::Mem { base: ECX, index: None, disp: 0 };
             match a.what {
                 What::Load { to, signed, .. } => load(&mut self.ops, 0, a.part, signed, to, at_rcx),
-                What::Store { value, gte } => {
+                What::Store { value, gte, .. } => {
                     store(&mut self.ops, 0, a.part, at_rcx, value);
                     Self::gte_time(&mut self.ops, gte, at);
                 }
@@ -1730,7 +1772,7 @@ impl Gen<'_> {
                     g.leave(a.after, Some(ExitReason::Event));
                 });
             }
-            What::Store { value, gte } => {
+            What::Store { value, gte, stored } => {
                 // RAM in a page that has code elsewhere.
                 if !side {
                     self.address_to_ecx(a.addr);
@@ -1738,8 +1780,15 @@ impl Gen<'_> {
                     align_jump(&mut self.ops, self.base, 2);
                     asm!(self.ops ; jc BYTE >elsewhere);
                     store(&mut self.ops, 0, a.part, Rm::Mem { base: ECX, index: None, disp: 0 }, value);
+                    let then = if a.scratchpad {
+                        Self::gte_time(&mut self.ops, gte, at);
+                        Self::store_time(&mut self.ops, stored, at);
+                        a.back
+                    } else {
+                        a.timed
+                    };
                     align_jump(&mut self.ops, self.base, 5);
-                    asm!(self.ops ; jmp =>a.timed ; elsewhere:);
+                    asm!(self.ops ; jmp =>then ; elsewhere:);
                 }
                 if gte != 0 {
                     asm!(self.ops ; mov [BYTE rsp + frame::CLOCK], rbx);

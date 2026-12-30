@@ -1237,6 +1237,47 @@ mod tests {
         }
     }
 
+    /// What lies next to the scratchpad is not taken for it by the code of blocks compiled for accesses to that.
+    #[test]
+    fn the_scratchpad_ends_where_the_interpreter_has_it_end() {
+        const START: u32 = 0x8001_0000;
+        const END: u32 = START + 0x100;
+        const VECTOR: u32 = 0x8000_0080;
+        for store in [false, true] {
+            let mut a = Asm::new(START);
+            if store {
+                a.sw(T1, 4, A0)
+            } else {
+                a.lw(T0, 4, A0)
+            };
+            a.jr(RA).nop();
+            let code = a.finish().0;
+            let build = |to: u32| {
+                let mut console = console(&code);
+                console.cpu.cop0.sr = 0;
+                for (r, v) in [(A0, to.wrapping_sub(4)), (T1, 0x1234_5678), (RA, END)] {
+                    console.cpu.r[r as usize] = v;
+                }
+                console.bus.arena.scratchpad_mut().iter_mut().zip(1..).for_each(|(b, n)| *b = n as u8);
+                console
+            };
+            let mut jit = X64Jit::new(JitConfig { eager: true, ..JitConfig::default() }).unwrap();
+            let within = [0x1F80_0100, 0x1F80_0000, 0x1F80_03FC];
+            for to in within.into_iter().chain([0x1F7F_FFFC, 0x1F80_0400, 0x1F80_0FFC, 0x9F80_0400, 0xBF80_0000]) {
+                let (mut interpreted, mut compiled) = (build(to), build(to));
+                let Dispatch::Run(entry) = jit.find(&mut compiled, Key::new(START, 0)) else { panic!("{to:X}") };
+                jit.run(&mut compiled, entry);
+                assert!(compiled.cpu.pc == END || !within.contains(&to), "{to:X}, store: {store}");
+                for console in [&mut interpreted, &mut compiled] {
+                    while ![END, VECTOR].contains(&console.cpu.pc) {
+                        console.step();
+                    }
+                }
+                assert!(interpreted.save_state() == compiled.save_state(), "{to:X}, store: {store}");
+            }
+        }
+    }
+
     #[test]
     fn code_whose_run_is_gone_is_decoded_once_more() {
         let mut a = Asm::new(0x8001_0000);
