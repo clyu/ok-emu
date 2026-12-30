@@ -443,6 +443,31 @@ fn files_on_cards_answer_as_with_the_original() {
     assert_eq!(call(&mut console, B, 0x41, &[absent]).0, 1);
 }
 
+/// The slots have their turns at every other vertical blanking, the second one first after InitCARD, whatever was
+/// before.
+#[test]
+fn slots_have_their_turns_from_init_card_on() {
+    for blankings in 0..3 {
+        let mut console = started_alone();
+        let next_blanking = |console: &mut PlayStation| {
+            console.cpu.cop0.sr |= 0x401;
+            console.bus.irq.mask |= 1;
+            let fields = console.bus.gpu.frames;
+            step_until(console, |console| console.bus.gpu.frames != fields);
+            let from = console.bus.clock;
+            step_until(console, |console| console.bus.clock > from + 40_000 && console.cpu.pc == START);
+            // _card_status.
+            call(console, B, 0x5C, &[0]).0
+        };
+        call(&mut console, B, 0x4A, &[0]);
+        call(&mut console, B, 0x4B, &[]);
+        (0..blankings).for_each(|_| _ = next_blanking(&mut console));
+        call(&mut console, B, 0x4A, &[0]);
+        assert_eq!(call(&mut console, A, 0xAB, &[0]).0, 1);
+        assert_eq!([(); 2].map(|()| next_blanking(&mut console)), [8, 1], "after {blankings}");
+    }
+}
+
 #[test]
 fn the_kernel_is_configured_as_the_original() {
     let mut console = started_alone();

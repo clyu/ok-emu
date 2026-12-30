@@ -485,6 +485,7 @@ impl Kernel<'_> {
             0x14A => {
                 self.set_word(var::PADS_ENABLED, a0);
                 self.set_word(var::NO_CARDS, 0);
+                self.set_word(var::CARD_TURN, 0);
                 // A place for what games add to the handling of a card's acknowledgements.
                 let early = kernel::image().label("early_card");
                 for (i, w) in
