@@ -65,6 +65,25 @@ struct Order {
     heights: [u16; 80],
 }
 
+/// The colours by a dot's lower 6 bits, that of the background for each transparent one, and the same as
+/// a shuffle of bytes looks them up: the lower 8 bits of each, and of those with the same lower 4 bits
+/// the ninth, that of each of the four in a bit of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Palette {
+    colours: [u16; 0x40],
+    low: [u8; 0x40],
+    ninth: [u8; 0x10],
+}
+
+impl Palette {
+    fn set(&mut self, dot: usize, colour: u16) {
+        self.colours[dot] = colour;
+        self.low[dot] = colour as u8;
+        let (ninth, bit) = (&mut self.ninth[dot & 0xF], 1 << (dot >> 4));
+        *ninth = if colour & 0x100 != 0 { *ninth | bit } else { *ninth & !bit };
+    }
+}
+
 /// What drawing keeps from one line or part of a line to the next. None of it is in a saved
 /// state, as all of it is made anew in a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +130,7 @@ pub struct Renderer {
     pub(super) unread: Range<u32>,
     /// The last such part that it was found to read, for which each word is looked at then, or none.
     read: u32,
-    /// The colours by a dot's lower 6 bits, that of the background for each transparent one.
-    palette: Box<[u16; 0x40]>,
+    palette: Box<Palette>,
     palette_stale: bool,
     /// The colour just written to CRAM, which the next dot shows whatever its own is.
     flash: Option<u16>,
@@ -150,7 +168,7 @@ impl Default for Renderer {
             masks: false,
             unread: 0..0,
             read: !0,
-            palette: Box::new([0; 0x40]),
+            palette: Box::new(Palette { colours: [0; 0x40], low: [0; 0x40], ninth: [0; 0x10] }),
             palette_stale: true,
             flash: None,
             hidden: 0,
@@ -283,8 +301,31 @@ fn fit<const N: usize, const D: usize>(out: &mut [u16], line: &[u16; STRIDE], do
     }
 }
 
+/// [`mix_plain`] and [`colours`] of what it gives, in one go where there are 32 dots: with the dots
+/// written and loaded again between the two, a line took 1.7 times as long. The sprites' dots are 0 where
+/// they let through, as [`Vdp::draw_sprites`] leaves them.
+fn show_plain(out: &mut [u16], a: &[u8], b: &[u8], sprites: &[u8], palette: &Palette) {
+    debug_assert!(sprites.iter().all(|&dot| dot == 0 || dot & 0xF != 0), "a dot that lets through is not 0");
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    let (out, a, b, sprites) = {
+        let ((out, last), [(a, last_a), (b, last_b), (s, last_s)]) =
+            (out.as_chunks_mut(), [a, b, sprites].map(|dots| dots.as_chunks()));
+        // SAFETY: the build enables AVX2 (see the cfg above), so the CPUs it runs on have it.
+        unsafe { avx2::show_plain(out, a, b, s, palette) };
+        (last, last_a, last_b, last_s)
+    };
+    if out.is_empty() {
+        return;
+    }
+    let mut dots = [0; STRIDE];
+    let dots = &mut dots[..out.len()];
+    dots.copy_from_slice(a);
+    mix_plain(dots, b, sprites);
+    colours(out, dots, palette);
+}
+
 /// The colours of dots that [`mix_shaded`] gave.
-fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
+fn colours(out: &mut [u16], dots: &[u8], palette: &Palette) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     let (out, dots) = {
         let ((out, last), (dots, last_dots)) = (out.as_chunks_mut(), dots.as_chunks());
@@ -293,7 +334,7 @@ fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
         (last, last_dots)
     };
     for (out, &dot) in out.iter_mut().zip(dots) {
-        *out = palette[usize::from(dot & 0x3F)] | SHADES[usize::from(dot >> 6)];
+        *out = palette.colours[usize::from(dot & 0x3F)] | SHADES[usize::from(dot >> 6)];
     }
 }
 
@@ -301,13 +342,13 @@ fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
 mod avx2 {
     use std::arch::x86_64::{
         __m128i, __m256i, _mm_loadu_si128, _mm_setr_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
-        _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256,
-        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256,
-        _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_testc_si256,
-        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
+        _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_or_si256,
+        _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8, _mm256_setr_epi32,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256,
+        _mm256_testc_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
     };
 
-    use super::{CELLS, PRIORITY, Row, SHADES, VRAM_SIZE};
+    use super::{CELLS, PRIORITY, Palette, Row, SHADES, VRAM_SIZE};
 
     /// [`super::dots_of_cells`] of eight cells at a time, or gives false if there are fewer.
     #[target_feature(enable = "avx2")]
@@ -419,10 +460,6 @@ mod avx2 {
             }
             masks
         };
-        let load = |bytes: &[u8; 32]| {
-            // SAFETY: the pointer is valid for reading 32 bytes, and the load needs no alignment.
-            unsafe { _mm256_loadu_si256(bytes.as_ptr().cast::<__m256i>()) }
-        };
         let [a, b, c, d] = rows.map(|row| four_bytes(vram, row));
         let pixels = _mm256_broadcastsi128_si256(_mm_setr_epi32(a, b, c, d));
         let pixels = _mm256_shuffle_epi8(pixels, load(&BYTES[usize::from(mirrored)]));
@@ -448,40 +485,113 @@ mod avx2 {
         unsafe { vram.as_ptr().add(at.into()).cast::<i32>().read_unaligned() }
     }
 
-    /// [`super::colours`] of 32 dots at a time. A byte shuffle looks up 32 dots at once in a table of 16
-    /// bytes: each half of the colours takes one for each palette, of which two bits of a dot choose.
-    #[target_feature(enable = "avx2")]
-    pub(super) fn colours(out: &mut [[u16; 32]], dots: &[[u8; 32]], palette: &[u16; 0x40]) {
-        let table = |bytes: &[u8; 16]| {
-            // SAFETY: the pointer is valid for reading 16 bytes, and the load needs no alignment.
-            _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) })
-        };
-        let tables = |shift: u32| {
-            let bytes: [u8; 0x40] = palette.map(|colour| (colour >> shift) as u8);
-            let palettes = bytes.as_chunks::<16>().0;
-            [0, 1, 2, 3].map(|i| table(&palettes[i]))
-        };
-        let (low, high) = (tables(0), tables(8));
-        let shades = table(&std::array::from_fn(|i| (SHADES[i & 3] >> 8) as u8));
-        for (out, dots) in out.iter_mut().zip(dots) {
-            // SAFETY: the pointer is valid for reading 32 bytes, and the load needs no alignment.
-            let dots = unsafe { _mm256_loadu_si256(dots.as_ptr().cast::<__m256i>()) };
-            let colour = _mm256_and_si256(dots, _mm256_set1_epi8(0x3F));
+    /// [`Palette`] in vectors, whose halves are the same: a shuffle of bytes looks up in either half.
+    #[derive(Clone, Copy)]
+    struct Tables {
+        low: [__m256i; 4],
+        ninth: __m256i,
+    }
+
+    impl Tables {
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn new(palette: &Palette) -> Self {
+            let low = palette.low.as_chunks().0;
+            Self { low: [0, 1, 2, 3].map(|i| twice(&low[i])), ninth: twice(&palette.ninth) }
+        }
+
+        /// The lower bytes of the colours of 32 dots, and 1 for each that has the ninth bit. Of the dots'
+        /// upper bits 6 may be anything, and 7 is 0.
+        ///
+        /// A shuffle takes only the lower 4 bits of a dot, so there is one for each palette, of which bits
+        /// 4 and 5 choose. For the ninth bits, one gives all four palettes' and another the palette's.
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        fn look_up(&self, dots: __m256i) -> (__m256i, __m256i) {
+            let [a, b, c, d] = self.low.map(|palette| _mm256_shuffle_epi8(palette, dots));
             // The bits to choose by, in the highest of each byte.
             let (odd, upper) = (_mm256_slli_epi16::<3>(dots), _mm256_slli_epi16::<2>(dots));
-            let look_up = |palettes: [__m256i; 4]| {
-                let [a, b, c, d] = palettes.map(|palette| _mm256_shuffle_epi8(palette, colour));
-                _mm256_blendv_epi8(_mm256_blendv_epi8(a, b, odd), _mm256_blendv_epi8(c, d, odd), upper)
-            };
+            let low = _mm256_blendv_epi8(_mm256_blendv_epi8(a, b, odd), _mm256_blendv_epi8(c, d, odd), upper);
+            let bits = twice(&[1, 2, 4, 8, 1, 2, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+            let palette = _mm256_and_si256(_mm256_srli_epi16::<4>(dots), _mm256_set1_epi8(7));
+            let bit = _mm256_shuffle_epi8(bits, palette);
+            let ninth = _mm256_and_si256(_mm256_shuffle_epi8(self.ninth, dots), bit);
+            let none = _mm256_cmpeq_epi8(ninth, _mm256_setzero_si256());
+            (low, _mm256_andnot_si256(none, _mm256_set1_epi8(1)))
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn twice(bytes: &[u8; 16]) -> __m256i {
+        // SAFETY: the pointer is valid for reading 16 bytes, and the load needs no alignment.
+        _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) })
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn load(bytes: &[u8; 32]) -> __m256i {
+        // SAFETY: the pointer is valid for reading 32 bytes, and the load needs no alignment.
+        unsafe { _mm256_loadu_si256(bytes.as_ptr().cast::<__m256i>()) }
+    }
+
+    /// Puts dots into the order that has [`store`] write what comes of them in theirs.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn to_unpack(dots: __m256i) -> __m256i {
+        _mm256_permute4x64_epi64::<0b11_01_10_00>(dots)
+    }
+
+    /// Writes 32 colours, from their lower and upper bytes.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn store(out: &mut [u16; 32], low: __m256i, high: __m256i) {
+        let to = out.as_mut_ptr().cast::<__m256i>();
+        // SAFETY: `to` is valid for writing 64 bytes, and the stores need no alignment.
+        unsafe {
+            _mm256_storeu_si256(to, _mm256_unpacklo_epi8(low, high));
+            _mm256_storeu_si256(to.add(1), _mm256_unpackhi_epi8(low, high));
+        }
+    }
+
+    /// [`super::colours`] of 32 dots at a time.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn colours(out: &mut [[u16; 32]], dots: &[[u8; 32]], palette: &Palette) {
+        let tables = Tables::new(palette);
+        let shades = twice(&std::array::from_fn(|i| (SHADES[i & 3] >> 8) as u8));
+        for (out, dots) in out.iter_mut().zip(dots) {
+            let dots = to_unpack(load(dots));
+            let (low, ninth) = tables.look_up(_mm256_and_si256(dots, _mm256_set1_epi8(0x3F)));
             let shade = _mm256_and_si256(_mm256_srli_epi16::<6>(dots), _mm256_set1_epi8(3));
-            let (low, high) = (look_up(low), _mm256_or_si256(look_up(high), _mm256_shuffle_epi8(shades, shade)));
-            let (first, last) = (_mm256_unpacklo_epi8(low, high), _mm256_unpackhi_epi8(low, high));
-            let to = out.as_mut_ptr().cast::<__m256i>();
-            // SAFETY: `to` is valid for writing 64 bytes, and the stores need no alignment.
-            unsafe {
-                _mm256_storeu_si256(to, _mm256_permute2x128_si256::<0x20>(first, last));
-                _mm256_storeu_si256(to.add(1), _mm256_permute2x128_si256::<0x31>(first, last));
-            }
+            store(out, low, _mm256_or_si256(ninth, _mm256_shuffle_epi8(shades, shade)));
+        }
+    }
+
+    /// [`super::show_plain`] of 32 dots at a time.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn show_plain(
+        out: &mut [[u16; 32]],
+        a: &[[u8; 32]],
+        b: &[[u8; 32]],
+        sprites: &[[u8; 32]],
+        palette: &Palette,
+    ) {
+        let tables = Tables::new(palette);
+        // 0 for the dots that let through, whatever their priority.
+        let solid = |dots: __m256i| {
+            let colour = _mm256_and_si256(dots, _mm256_set1_epi8(0xF));
+            _mm256_andnot_si256(_mm256_cmpeq_epi8(colour, _mm256_setzero_si256()), dots)
+        };
+        // Of such dots those in front are seen where they are above the priority of those behind: one with
+        // it is above it, one without is above 0 only, and 0 is above none.
+        let over = |front: __m256i, behind: __m256i| {
+            let priority = _mm256_and_si256(behind, _mm256_set1_epi8(PRIORITY as i8));
+            _mm256_blendv_epi8(behind, front, _mm256_cmpgt_epi8(front, priority))
+        };
+        for (((out, a), b), sprites) in out.iter_mut().zip(a).zip(b).zip(sprites) {
+            let dots = over(load(sprites), over(solid(load(a)), solid(load(b))));
+            let (low, ninth) = tables.look_up(to_unpack(dots));
+            store(out, low, ninth);
         }
     }
 }
@@ -1221,18 +1331,18 @@ impl Vdp {
         let background = index == usize::from(self.regs[7] & 0x3F);
         let palette = &mut self.renderer.palette;
         if index & 15 != 0 {
-            palette[index] = colour;
+            palette.set(index, colour);
         }
         if background {
-            palette.iter_mut().step_by(16).for_each(|transparent| *transparent = colour);
+            (0..0x40).step_by(16).for_each(|transparent| palette.set(transparent, colour));
         }
     }
 
     fn update_palette(&mut self) {
         self.renderer.palette_stale = false;
         let background = self.cram[usize::from(self.regs[7] & 0x3F)];
-        for (i, colour) in self.renderer.palette.iter_mut().enumerate() {
-            *colour = if i & 15 == 0 { background } else { self.cram[i] };
+        for (i, &colour) in self.cram.iter().enumerate() {
+            self.renderer.palette.set(i, if i & 15 == 0 { background } else { colour });
         }
     }
 
@@ -1257,33 +1367,37 @@ impl Vdp {
         if display {
             let [a, b] = [0, 1].map(|plane| &r.planes[plane][MARGIN + from..MARGIN + to]);
             let sprites = if r.hidden & 4 == 0 { &r.sprites[8 + from..8 + to] } else { &[0; STRIDE][..to - from] };
-            let mut dots = [0; STRIDE];
-            let dots = &mut dots[..to - from];
-            dots.copy_from_slice(a);
-            if shaded {
-                mix_shaded(dots, b, sprites);
+            if !shaded && test == 0 {
+                show_plain(&mut line[from..to], a, b, sprites, &r.palette);
             } else {
-                mix_plain(dots, b, sprites);
-            }
-            if test == 0 {
-                colours(&mut line[from..to], dots, &r.palette);
-            } else {
-                for (i, dot) in line[from..to].iter_mut().enumerate() {
-                    let everywhere = [0, sprites[i], a[i], b[i]][test >> 1] & 0x3F;
-                    let mixed = if test & 1 != 0 { 0 } else { dots[i] };
-                    // The colours that are seen at once are combined; the background is not one.
-                    let normal = if mixed & 0xF == 0 { 0x3F } else { mixed & 0x3F };
-                    *dot = match test >> 1 {
-                        0 => r.palette[0],
-                        _ => SHADES[usize::from(mixed >> 6)] | self.cram[usize::from(normal & everywhere)],
-                    };
+                let mut dots = [0; STRIDE];
+                let dots = &mut dots[..to - from];
+                dots.copy_from_slice(a);
+                if shaded {
+                    mix_shaded(dots, b, sprites);
+                } else {
+                    mix_plain(dots, b, sprites);
+                }
+                if test == 0 {
+                    colours(&mut line[from..to], dots, &r.palette);
+                } else {
+                    for (i, dot) in line[from..to].iter_mut().enumerate() {
+                        let everywhere = [0, sprites[i], a[i], b[i]][test >> 1] & 0x3F;
+                        let mixed = if test & 1 != 0 { 0 } else { dots[i] };
+                        // The colours that are seen at once are combined; the background is not one.
+                        let normal = if mixed & 0xF == 0 { 0x3F } else { mixed & 0x3F };
+                        *dot = match test >> 1 {
+                            0 => r.palette.colours[0],
+                            _ => SHADES[usize::from(mixed >> 6)] | self.cram[usize::from(normal & everywhere)],
+                        };
+                    }
                 }
             }
             if left_blank && from < 8 {
-                line[from..to.min(8)].fill(r.palette[0]);
+                line[from..to.min(8)].fill(r.palette.colours[0]);
             }
         } else {
-            line[from..to].fill(r.palette[0]);
+            line[from..to].fill(r.palette.colours[0]);
         }
         if let Some(colour) = r.flash.take() {
             line[from] = colour;
@@ -1334,7 +1448,7 @@ impl Vdp {
             let step = if interlaced { 2 } else { 1 };
             let above = if std::mem::take(&mut r.above) { 0 } else { r.top };
             for row in (0..above).chain(below..ROWS) {
-                r.drawing[(step * row + field) * STRIDE..][..STRIDE].fill(r.palette[0]);
+                r.drawing[(step * row + field) * STRIDE..][..STRIDE].fill(r.palette.colours[0]);
             }
             r.size = (r.width, (step * ROWS) as u32);
             if interlaced {
@@ -1526,15 +1640,77 @@ mod tests {
         }
     }
 
+    /// A palette of such colours, whose two forms the lookups take.
+    fn palette_of(colours: [u16; 0x40]) -> Palette {
+        let mut palette = Palette { colours: [0; 0x40], low: [0; 0x40], ninth: [0xF; 0x10] };
+        for (i, colour) in colours.into_iter().enumerate() {
+            palette.set(i, colour);
+        }
+        palette
+    }
+
+    #[test]
+    fn layers_shown_at_once_are_those_of_the_tables() {
+        let palette = palette_of(std::array::from_fn(|i| (i * 0x137 % 0x200) as u16));
+        // Each dot of the sprites that shows, or 0, with all of the planes' that it can meet.
+        let sprites: Vec<u8> = (0..0x80).filter(|dot| dot & 0xF != 0 || *dot == 0).collect();
+        let mut out = [0; STRIDE];
+        for (i, &planes) in PLANES.iter().enumerate() {
+            let (a, b) = (i as u8 & 0x7F, (i >> 7) as u8);
+            let shown =
+                sprites.iter().map(|&s| palette.colours[usize::from(MIXED[usize::from(planes) << 7 | usize::from(s)])]);
+            // So many are in 32 and some left over.
+            let n = sprites.len();
+            show_plain(&mut out[..n], &[a; 0x80][..n], &[b; 0x80][..n], &sprites, &palette);
+            assert!(shown.eq(out[..n].iter().copied()), "{a:02X} {b:02X}");
+        }
+        assert!(!sprites.len().is_multiple_of(32));
+        // Dots that differ from one to the next, in lines of all lengths.
+        let dots: [[u8; STRIDE]; 3] = [0x4D, 0x65, 0x3B].map(|step| std::array::from_fn(|i| (i * step) as u8 & 0x7F));
+        for (from, to) in [(0, STRIDE), (0, 256), (3, 100), (40, 47), (9, 9)] {
+            let [a, b, s] = dots;
+            let s = s.map(|dot| if dot & 0xF == 0 { 0 } else { dot });
+            let mut out = [0x7FF; STRIDE];
+            show_plain(&mut out[from..to], &a[from..to], &b[from..to], &s[from..to], &palette);
+            for (i, &colour) in out.iter().enumerate() {
+                let planes = PLANES[usize::from(b[i]) << 7 | usize::from(a[i])];
+                let shown = palette.colours[usize::from(MIXED[usize::from(planes) << 7 | usize::from(s[i])])];
+                assert_eq!(colour, if (from..to).contains(&i) { shown } else { 0x7FF }, "{from} to {to}: {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_colour_that_changes_does_in_all_forms_of_the_palette() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        let mut vdp = Vdp::new(false);
+        vdp.set_register(1, 0x44);
+        for round in 0..5000 {
+            if random(20) == 0 {
+                vdp.set_register(7, random(0x40) as u8);
+                vdp.update_palette();
+            }
+            vdp.set_colour(random(0x40) as usize, random(0x200) as u16, 0);
+            let background = vdp.cram[usize::from(vdp.regs[7])];
+            let colours = std::array::from_fn(|i| if i & 15 == 0 { background } else { vdp.cram[i] });
+            assert_eq!(*vdp.renderer.palette, palette_of(colours), "round {round}");
+        }
+    }
+
     #[test]
     fn colours_looked_up_at_once_are_those_of_the_palette() {
-        let palette = std::array::from_fn(|i| (i * 0x137 % 0x200) as u16);
+        let palette = palette_of(std::array::from_fn(|i| (i * 0x137 % 0x200) as u16));
         let dots: [u8; STRIDE] = std::array::from_fn(|i| (i * 0x4D) as u8);
         for (from, to) in [(0, STRIDE), (0, 256), (3, 100), (40, 47), (9, 9)] {
             let mut out = [0; STRIDE];
             colours(&mut out[from..to], &dots[from..to], &palette);
             for (i, &colour) in out.iter().enumerate() {
-                let shown = palette[usize::from(dots[i] & 0x3F)] | [0, SHADOW, HIGHLIGHT, 0][usize::from(dots[i] >> 6)];
+                let shown =
+                    palette.colours[usize::from(dots[i] & 0x3F)] | [0, SHADOW, HIGHLIGHT, 0][usize::from(dots[i] >> 6)];
                 assert_eq!(colour, if (from..to).contains(&i) { shown } else { 0 }, "{from} to {to}: {i}");
             }
         }
