@@ -10,8 +10,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
+use ok_jit_x64::{CodeMemory, map_ready};
 use okmd_core::arena::{Arena, PAGES, RAM_START};
 use okmd_core::bus::{Bus, StatusLoop};
 use okmd_core::m68k::{Bus as _, Regs, State, TRACE, alu};
@@ -69,25 +69,10 @@ impl Hasher for PcHasher {
     }
 }
 
-/// Addresses that the maps have room for from the start: more than a game's first minutes have code
+/// Addresses that [`X64Jit::prepare`] has room for in the maps: more than a game's first minutes have code
 /// at. A map that is full moves all that it holds to one twice as large, for which two frames of a
 /// game waited 40 and 230 µs.
 const ROOM: usize = 7 << 11;
-
-/// An empty map with [`ROOM`].
-fn roomy<V>() -> PcMap<V> {
-    PcMap::with_capacity_and_hasher(ROOM, BuildHasherDefault::default())
-}
-
-/// Has the memory of an empty map there, by filling it with what `value` gives and emptying it again. The
-/// kernel gives a page once it is written to, and entries go all over a map's: in a frame that begins a
-/// scene, up to 30 were the first in theirs, which took 6% of it.
-fn have_ready<V>(map: &mut PcMap<V>, value: impl Fn() -> V) {
-    if map.is_empty() {
-        map.extend((0..ROOM as u32).map(|pc| (pc, value())));
-        map.clear();
-    }
-}
 
 /// A compiled block, or an entry inside one.
 #[derive(Debug)]
@@ -290,11 +275,11 @@ impl X64Jit {
             faults,
             enter,
             env: globals.env,
-            blocks: roomy(),
+            blocks: PcMap::default(),
             seen: (!config.eager).then(Seen::default),
             recent: Box::new([NOTHING; RECENT]),
-            unlinked: roomy(),
-            within: roomy(),
+            unlinked: PcMap::default(),
+            within: PcMap::default(),
             targets: Targets::default(),
             recompiles: PcMap::default(),
             varying: Varying::default(),
@@ -311,9 +296,10 @@ impl X64Jit {
     /// [`crate::Jit::prepare`].
     pub fn prepare(&mut self) {
         self.code.populate(0..READY);
-        have_ready(&mut self.blocks, || Entry { kind: Kind::Interpret, pages: Vec::new() });
-        have_ready(&mut self.unlinked, Vec::new);
-        have_ready(&mut self.within, || 0);
+        // In a frame that begins a scene, up to 30 entries were the first in their page, which took 6% of it.
+        map_ready(&mut self.blocks, ROOM, |pc| (pc, Entry { kind: Kind::Interpret, pages: Vec::new() }));
+        map_ready(&mut self.unlinked, ROOM, |pc| (pc, Vec::new()));
+        map_ready(&mut self.within, ROOM, |pc| (pc, 0));
         if let Some(z80) = &self.z80 {
             z80.prepare();
         }
