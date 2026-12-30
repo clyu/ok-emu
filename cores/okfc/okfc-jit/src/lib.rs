@@ -3,7 +3,8 @@
 //! The JIT is an alternative execution engine for [`okfc_core::Nes`]: it runs the CPU with
 //! compiled basic blocks, which have the core's bus do most I/O, and falls back to the core's
 //! cycle-exact interpreter for interrupts and anything near a scheduled event, so both engines
-//! produce identical results. See [`frontend`] for what gets compiled and why the timing stays exact.
+//! produce identical results. See [`frontend`] for what gets compiled, the second time that the JIT
+//! comes to it ([`JitConfig::eager`]), and why the timing stays exact.
 //!
 //! On targets without a backend, [`Jit::new`] returns [`JitError::Unsupported`] and callers
 //! use the interpreter.
@@ -33,13 +34,15 @@ pub struct JitConfig {
     /// Chain blocks directly (static links and the indirect-jump table). Disabling it makes
     /// every block return to the dispatcher, which allows exact per-block verification.
     pub chaining: bool,
+    /// Compile code the first time it runs, so that the most of it runs compiled, not the second.
+    pub eager: bool,
     /// Code cache size in bytes.
     pub cache_size: usize,
 }
 
 impl Default for JitConfig {
     fn default() -> Self {
-        Self { chaining: true, cache_size: 32 << 20 }
+        Self { chaining: true, eager: false, cache_size: 32 << 20 }
     }
 }
 
@@ -155,10 +158,11 @@ impl Jit {
         }
     }
 
-    /// Execute one dispatcher slice: a chain of compiled blocks, one interpreted instruction,
-    /// or an iteration of a $2002 polling loop and the identical iterations after it. After a
-    /// read of $2002 that changed nothing, slices go on until something else reaches the bus:
-    /// compiled code may repeat the read until then (see [`frontend::MemClass::Status`]).
+    /// Execute one dispatcher slice: a chain of compiled blocks, one interpreted instruction, those
+    /// of new code up to a jump, or an iteration of a $2002 polling loop and the identical
+    /// iterations after it. After a read of $2002 that changed nothing, slices go on until something
+    /// else reaches the bus: compiled code may repeat the read until then (see
+    /// [`frontend::MemClass::Status`]).
     pub fn step(&mut self, nes: &mut Nes) {
         self.begin();
         self.slice(nes);

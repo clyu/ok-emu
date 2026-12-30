@@ -15,9 +15,15 @@ use proptest::prelude::*;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
+/// The JIT with the most code run compiled: as games run it, but that it compiles code the first
+/// time it runs; and with blocks that do not jump to each other either, which comparing the
+/// consoles after each needs ([`lockstep`](okfc_jit::lockstep)).
+const CHAINED: JitConfig = JitConfig { chaining: true, eager: true, cache_size: 32 << 20 };
+const UNCHAINED: JitConfig = JitConfig { chaining: false, ..CHAINED };
+
 /// Run both engines for `frames` frames; `input(frame)` gives controller-1 buttons.
 fn lockstep(cart: &Cartridge, frames: u64, input: impl Fn(u64) -> u8, what: &str) -> okfc_jit::JitStats {
-    lockstep_with(JitConfig::default(), cart, frames, input, what)
+    lockstep_with(CHAINED, cart, frames, input, what)
 }
 
 fn lockstep_with(
@@ -30,8 +36,9 @@ fn lockstep_with(
     lockstep_doing(config, cart, frames, input, |_, _| (), what)
 }
 
-/// [`lockstep_with`], with `before(frame, console)` done to both consoles before each frame,
-/// such as swiping a barcode.
+/// [`lockstep_with`], with `before(frame, console)` done to the consoles before each frame,
+/// such as swiping a barcode. A third runs the JIT as games do, which interprets new code once: the
+/// counters are those of the one with `config`.
 fn lockstep_doing(
     config: JitConfig,
     cart: &Cartridge,
@@ -41,24 +48,28 @@ fn lockstep_doing(
     what: &str,
 ) -> okfc_jit::JitStats {
     let mut reference = Nes::new(cart).unwrap();
-    let mut nes = Nes::new(cart).unwrap();
-    let mut jit = Jit::new(config).unwrap();
-    let dots = nes.bus.ppu.dot_clock();
+    let mut jitted =
+        [config, JitConfig { eager: false, ..config }].map(|c| (c, Nes::new(cart).unwrap(), Jit::new(c).unwrap()));
+    let dots = reference.bus.ppu.dot_clock();
     for frame in 0..frames {
         reference.set_buttons(0, input(frame));
-        nes.set_buttons(0, input(frame));
         before(frame, &mut reference);
-        before(frame, &mut nes);
         reference.run_frame();
-        jit.run_frame(&mut nes);
-        if reference.save_state() != nes.save_state() || reference.frame_buffer() != nes.frame_buffer() {
-            let detail = find_divergence(cart, frame + 1, &input, &before);
-            panic!("{what}: diverged in frame {frame}\n{detail}");
+        let state = reference.save_state();
+        for (config, nes, jit) in &mut jitted {
+            nes.set_buttons(0, input(frame));
+            before(frame, nes);
+            jit.run_frame(nes);
+            if state != nes.save_state() || reference.frame_buffer() != nes.frame_buffer() {
+                let detail = find_divergence(*config, cart, frame + 1, &input, &before);
+                panic!("{what}: diverged in frame {frame}, with {config:?}\n{detail}");
+            }
         }
     }
+    let [(_, nes, jit), (_, played, _)] = &jitted;
     // `ok-emu bench` reports the dots of each path as shares of the whole.
     if okfc_core::counters::ENABLED {
-        for console in [&reference, &nes] {
+        for console in [&reference, nes, played] {
             let p = console.counters().ppu;
             let counted = p.line_dots + p.span_dots + p.idle_dots + p.ticked_dots;
             assert_eq!(counted, console.bus.ppu.dot_clock() - dots, "{what}: PPU dots counted by path: {p:?}");
@@ -70,6 +81,7 @@ fn lockstep_doing(
 /// Re-run without chaining and compare after every dispatcher slice to locate the first
 /// diverging instruction.
 fn find_divergence(
+    config: JitConfig,
     cart: &Cartridge,
     frames: u64,
     input: &impl Fn(u64) -> u8,
@@ -77,7 +89,7 @@ fn find_divergence(
 ) -> String {
     let mut reference = Nes::new(cart).unwrap();
     let mut nes = Nes::new(cart).unwrap();
-    let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+    let mut jit = Jit::new(JitConfig { chaining: false, ..config }).unwrap();
     for frame in 0..frames {
         reference.set_buttons(0, input(frame));
         nes.set_buttons(0, input(frame));
@@ -129,7 +141,7 @@ fn tiny_code_cache_flushes_and_stays_exact() {
         240..=244 => buttons::START,
         _ => 0,
     };
-    let config = JitConfig { cache_size: 64 * 1024, ..JitConfig::default() };
+    let config = JitConfig { cache_size: 64 * 1024, ..CHAINED };
     let s = lockstep_with(config, &cart, 400, input, "nestest with a 64 KiB cache");
     assert!(s.flushes > 0, "the cache should have overflowed: {s:?}");
 }
@@ -1746,7 +1758,7 @@ fn datach_barcode_reads_in_compiled_code() {
     let end = prg.len();
     prg[end - 6..].copy_from_slice(&[0x00, 0xC0, 0x00, 0xC0, 0x39, 0xC0]);
     let cart = datach_cart(&prg);
-    let s = lockstep_doing(JitConfig::default(), &cart, CARD_FRAMES, |_| 0, swipe_cards, "Datach barcode polls");
+    let s = lockstep_doing(CHAINED, &cart, CARD_FRAMES, |_| 0, swipe_cards, "Datach barcode polls");
     assert!(s.dispatches > 1000, "{s:?}");
     // The log saw the bars of both cards: the second cut the first short.
     let mut nes = Nes::new(&cart).unwrap();
@@ -1862,7 +1874,7 @@ fn namco163_counter_polls_are_skipped_exactly() {
     assert!(s.skipped_insns > s.interpreted, "{what}: {s:?}");
     // Compared after every step, board included: the skipped reads clock the counter.
     let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
-    let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+    let mut jit = Jit::new(UNCHAINED).unwrap();
     for frame in 0..6 {
         if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
             panic!("{what}, step by step: frame {frame}: {e}");
@@ -2577,7 +2589,7 @@ fn nes_event_irq_interrupts_compiled_code() {
     }
     let base = reference.save_state();
     let mut nes = Nes::new(&cart).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(CHAINED).unwrap();
     for k in 0..48 {
         reference.load_state(&base).unwrap();
         nes_event_near_irq(&mut reference, 2000 + k);
@@ -4630,7 +4642,7 @@ fn blocks_compiled_ahead() {
     let cart = cart_from_prg(&prg);
     let s = lockstep(&cart, 10, |_| 0, "a round of blocks");
     assert_eq!((s.flushes, s.self_modified), (0, 0), "{s:?}");
-    let config = JitConfig { cache_size: 64 * 1024, ..JitConfig::default() };
+    let config = JitConfig { cache_size: 64 * 1024, ..CHAINED };
     let mut rom_only = prg.clone();
     rom_only[0x80 * BLOCKS..][..3].copy_from_slice(&[0x4C, 0x00, 0x80]); // JMP $8000
     for (cart, what) in [(&cart, "through RAM"), (&cart_from_prg(&rom_only), "in ROM")] {
@@ -4644,10 +4656,80 @@ fn blocks_compiled_ahead() {
     for (i, b) in (0x0200..).zip([0xE6, 0x0E, 0x4C, 0x00, 0x80]) {
         assert!(nes.bus.arena.poke(i, b));
     }
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(CHAINED).unwrap();
     jit.step(&mut nes);
     let s = jit.stats();
     assert_eq!((s.dispatches, s.blocks_compiled, s.self_modified), (1, BLOCKS as u64 + 2, 0), "{s:?}");
+}
+
+/// The interpreter runs code that is new up to a jump, and code that ran before is compiled, with
+/// what always follows it in ROM. Where compiled code goes on in code that is new, that runs in the
+/// interpreter too, and is linked the next time.
+#[test]
+fn new_code_is_interpreted_once() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x8000];
+    prg[..6].copy_from_slice(&[0xA2, 0x05, 0xE8, 0x4C, 0x10, 0x80]); // LDX #5 INX JMP $8010
+    prg[0x10..0x15].copy_from_slice(&[0xE6, 0x11, 0x4C, 0x00, 0x02]); // INC $11 JMP $0200
+    prg[0x20..0x26].copy_from_slice(&[0xE6, 0x12, 0xCA, 0x4C, 0x00, 0x80]); // INC $12 DEX JMP $8000
+    prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+    let cart = cart_from_prg(&prg);
+    let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
+    for console in [&mut reference, &mut nes] {
+        // LDA $10 BNE $0207 JMP $8000; 0207 JMP $8020
+        for (i, b) in (0x0200..).zip([0xA5, 0x10, 0xD0, 0x03, 0x4C, 0x00, 0x80, 0x4C, 0x20, 0x80]) {
+            assert!(console.bus.arena.poke(i, b));
+        }
+    }
+    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    // After each slice: where it ended, the instructions that the interpreter ran so far, and where
+    // there are blocks. All is before the first event.
+    let mut slice = |nes: &mut Nes| {
+        jit.step(nes);
+        let compiled = |pc: &u16| jit.block_info(nes, *pc).is_some_and(|b| b.host.is_some());
+        let blocks: Vec<u16> = (0x0200..0x020A).chain(0x8000..0x8026).filter(compiled).collect();
+        (nes.cpu.pc, jit.stats().interpreted, blocks)
+    };
+    assert_eq!(slice(&mut nes), (0x8010, 3, vec![]));
+    assert_eq!(slice(&mut nes), (0x0200, 5, vec![]));
+    // The branch is not taken, and the JMP after it runs in the same go.
+    assert_eq!(slice(&mut nes), (0x8000, 8, vec![]));
+    let round = [0x0200, 0x8000, 0x8010];
+    assert_eq!(slice(&mut nes), (0x0200, 8, round.to_vec()));
+    // Now the branch is taken.
+    while reference.cycles() < nes.cycles() {
+        reference.step();
+    }
+    for console in [&mut reference, &mut nes] {
+        console.bus.arena.poke(0x10, 1);
+    }
+    assert_eq!(slice(&mut nes), (0x0207, 8, round.to_vec()));
+    assert_eq!(slice(&mut nes), (0x8020, 9, round.to_vec()));
+    assert_eq!(slice(&mut nes), (0x8000, 12, round.to_vec()));
+    // A JMP in RAM may lead elsewhere the next time, and nothing is compiled ahead of it.
+    let round = [0x0200, 0x0207, 0x8000, 0x8010];
+    assert_eq!(slice(&mut nes), (0x0207, 12, round.to_vec()));
+    assert_eq!(slice(&mut nes), (0x8020, 12, round.to_vec()));
+    assert_eq!(slice(&mut nes).2, [&round[..], &[0x8020]].concat());
+    while reference.cycles() < nes.cycles() {
+        reference.step();
+    }
+    assert_eq!((nes.cycles(), nes.cpu), (reference.cycles(), reference.cpu));
+}
+
+/// A frame ends where it does with the interpreter in code that is new and jumps nowhere: 32 KB of
+/// NOPs, which take more than two.
+#[test]
+fn frames_end_in_new_code() {
+    if !Jit::supported() {
+        return;
+    }
+    let mut prg = vec![0xEA; 0x8000];
+    prg[0x7FF0..0x7FF3].copy_from_slice(&[0x4C, 0x00, 0x80]); // JMP $8000
+    prg[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+    lockstep(&cart_from_prg(&prg), 6, |_| 0, "NOPs");
 }
 
 /// The interpreter runs the instructions of a block that an event may come in, one by one up to the
@@ -4678,7 +4760,7 @@ fn blocks_that_an_event_may_come_in() {
         lockstep(&cart, 10, |_| 0, what);
 
         let mut nes = Nes::new(&cart).unwrap();
-        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let mut jit = Jit::new(CHAINED).unwrap();
         // Where blocks may be so far.
         let mut starts = std::collections::BTreeSet::from_iter(own.iter().copied());
         let mut event = nes.bus.next_event_cycle();
@@ -4707,7 +4789,7 @@ fn jsr_whose_push_replaces_its_target() {
     let cart = ram_routine_cart(0x0180, 0x82, &[0x20, 0x83, 0x90, 0xE8]);
     lockstep(&cart, 3, |_| 0, "JSR pushing over its target");
     let mut nes = Nes::new(&cart).unwrap();
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(CHAINED).unwrap();
     for _ in 0..3 {
         jit.run_frame(&mut nes);
     }
@@ -4719,7 +4801,7 @@ fn jsr_whose_push_replaces_its_target() {
 /// follows.
 fn lockstep_by_steps(cart: &Cartridge, frames: u64, what: &str) -> okfc_jit::JitStats {
     let (mut reference, mut nes) = (Nes::new(cart).unwrap(), Nes::new(cart).unwrap());
-    let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+    let mut jit = Jit::new(UNCHAINED).unwrap();
     for frame in 0..frames {
         if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
             panic!("{what}, step by step: frame {frame}: {e}");
@@ -5019,7 +5101,7 @@ fn polling_loops_are_skipped_exactly() {
         // Most of the time goes to polling.
         assert!(s.skipped_insns > 10 * (s.interpreted + s.compiled_insns), "{what}: {s:?}");
         let mut nes = Nes::new(&cart).unwrap();
-        let mut jit = Jit::new(JitConfig::default()).unwrap();
+        let mut jit = Jit::new(CHAINED).unwrap();
         for _ in 0..20 {
             jit.run_frame(&mut nes);
         }
@@ -5102,7 +5184,7 @@ fn polling_loops_of_several_reads_are_skipped_exactly() {
         let s = lockstep(&cart, frames, |_| 0, &what);
         assert!(s.skipped_insns > skipped, "{what}: {s:?}");
         let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
-        let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+        let mut jit = Jit::new(UNCHAINED).unwrap();
         for frame in 0..frames {
             if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
                 panic!("{what}, step by step: frame {frame}: {e}");
@@ -5161,7 +5243,7 @@ fn polling_loops_that_count_run_compiled() {
         // Compared after every step, as `ok-emu lockstep` does to find where the engines part:
         // steps go on through the reads that compiled code repeats.
         let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
-        let mut jit = Jit::new(JitConfig { chaining: false, ..JitConfig::default() }).unwrap();
+        let mut jit = Jit::new(UNCHAINED).unwrap();
         for frame in 0..20 {
             if let Err(e) = lockstep::run_frame_compared(&mut reference, &mut nes, &mut jit) {
                 panic!("{what}, step by step: frame {frame}: {e}");
@@ -5201,7 +5283,7 @@ fn sums_of_loops_that_wait_are_exact() {
     prg[0x7FFC..][..2].copy_from_slice(&[0x00, 0x80]);
     let cart = cart_from_prg(&prg);
     let (mut reference, mut nes) = (Nes::new(&cart).unwrap(), Nes::new(&cart).unwrap());
-    let mut jit = Jit::new(JitConfig::default()).unwrap();
+    let mut jit = Jit::new(CHAINED).unwrap();
     for _ in 0..2 {
         reference.run_frame();
         nes.run_frame();
@@ -6119,7 +6201,7 @@ proptest! {
         };
         let input = |f| (f as u8).wrapping_mul(37);
         let swipe = |f, nes: &mut Nes| if mapper == 157 { swipe_cards(f, nes) };
-        lockstep_doing(JitConfig::default(), &cart, 4, input, swipe, "random Bandai program");
+        lockstep_doing(CHAINED, &cart, 4, input, swipe, "random Bandai program");
     }
 
     /// Random programs on a 64 KiB Namco 163 board: stray writes switch PRG and CHR banks and

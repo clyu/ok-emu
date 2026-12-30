@@ -23,7 +23,7 @@ type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 const READY: usize = 2 << 20;
 
 /// How many places [`X64Jit::places`] has room for from the start, and half of the links that
-/// [`X64Jit::links`] has: none of 79 games had more than 3162 places 3000 frames after power-on.
+/// [`X64Jit::links`] has: none of 79 games had more than 2878 places 3000 frames after power-on.
 /// Half a megabyte.
 const ROOM: usize = 1 << 12;
 
@@ -35,7 +35,7 @@ const NONE: u32 = u32::MAX;
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 struct FastEntry {
-    /// Block entry point, or 0 if the code is known to be uncompilable.
+    /// Block entry point, or 0 if the code is not compiled.
     host: u64,
     /// Mapping tag of the PC's page when the entry was made (`u32::MAX` matches no page).
     tag: u32,
@@ -48,7 +48,8 @@ impl FastEntry {
     const EMPTY: Self = Self { host: 0, tag: u32::MAX, index: NONE };
 }
 
-/// Code that the dispatcher came to: a block, or code in PRG-ROM that is not to be compiled.
+/// Code that the dispatcher came to: a block, code in PRG-ROM that is not to be compiled, or code
+/// that ran once.
 ///
 /// The places of a PC, one for each bank whose code ran there, are a list, which starts at the
 /// PC's [`FastEntry`] with the last one looked up. The dispatcher goes through it when it comes
@@ -68,6 +69,9 @@ enum Code {
     /// The interpreter runs it: [`X64Jit::poll`] if it is a polling loop, whose reads the console
     /// can forecast.
     Interpret(Option<PollLoop>),
+    /// The interpreter ran it, and it is compiled as the dispatcher comes to it again
+    /// ([`X64Jit::interpret_new`]). Code in writable memory that is not compiled stays this.
+    Seen,
 }
 
 #[derive(Debug)]
@@ -378,6 +382,29 @@ impl X64Jit {
         self.interpret(nes);
     }
 
+    /// Interpret code that is new to the dispatcher, up to a jump. It is compiled the next time that
+    /// the dispatcher comes to it, or compiled code goes on there.
+    ///
+    /// Compiling an instruction takes many times as long as interpreting it, and much of the code
+    /// that runs for the first time as a game starts a scene does not run again soon: a frame of
+    /// Zoda's Revenge took twice as long while its code was compiled at once, and one of Kaiketsu
+    /// Yanchamaru half as long again. A frame that runs most of its new code more than once takes
+    /// longer for it, 18% in the worst case of 79 games, in Battletoads; waiting for a third run
+    /// made more of them do.
+    fn interpret_new(&mut self, nes: &mut Nes) {
+        let mut pc = nes.cpu.pc;
+        if let Some(key) = Self::key_at(nes, pc) {
+            self.add_place(nes, key, Code::Seen);
+        }
+        loop {
+            self.interpret(nes);
+            let from = std::mem::replace(&mut pc, nes.cpu.pc);
+            if nes.bus.frame_done || !(1..=3).contains(&pc.wrapping_sub(from)) {
+                return;
+            }
+        }
+    }
+
     /// Forget the value of reads of $2002 that compiled code may take from the context (see
     /// [`status_access`]): the console may have changed since the last slice.
     /// Every run of slices starts with this, and nothing else may touch the console until the
@@ -414,11 +441,15 @@ impl X64Jit {
         if nes.bus.arena.attr(pc) & okfc_core::arena::ATTR_READ == 0 {
             return self.interpret(nes);
         }
-        let mut place = if self.refused == nes.bus.next_event_cycle() {
-            self.known_place_at(nes, pc)
-        } else {
-            self.place_at(nes, pc)
-        };
+        let mut place = self.known_place_at(nes, pc);
+        if place.is_none_or(|index| matches!(self.places[index].code, Code::Seen))
+            && self.refused != nes.bus.next_event_cycle()
+        {
+            if place.is_none() && !self.config.eager {
+                return self.interpret_new(nes);
+            }
+            place = self.place_at(nes, pc);
+        }
         if self.ahead.is_some() {
             self.compile_ahead(nes);
             // The place is another if the cache was flushed meanwhile.
@@ -498,8 +529,10 @@ impl X64Jit {
             ExitReason::Budget => self.interpret_refused(nes),
             ExitReason::Interpret => self.interpret(nes),
             ExitReason::Link => {
-                if self.config.chaining {
-                    let id = self.ctx.exit_id;
+                let id = self.ctx.exit_id;
+                if self.config.chaining
+                    && (self.config.eager || self.known_place_at(nes, self.links[id as usize].target).is_some())
+                {
                     self.link(nes, id);
                     self.compile_ahead(nes);
                 }
@@ -589,11 +622,11 @@ impl X64Jit {
     }
 
     /// The place of the code at `pc` under the current memory mapping, whose block is compiled if
-    /// the code is new. `None` if the interpreter runs it and it lies in writable memory: that can
-    /// change, so nothing is remembered.
+    /// the code is new, or ran once. `None` if the interpreter runs it and it lies in writable
+    /// memory: that can change, so nothing is remembered of it but that it ran.
     fn place_at(&mut self, nes: &Nes, pc: u16) -> Option<usize> {
         let known = self.known_place_at(nes, pc);
-        if known.is_some() {
+        if known.is_some_and(|index| !matches!(self.places[index].code, Code::Seen)) {
             return known;
         }
         let key = Self::key_at(nes, pc)?;
@@ -606,10 +639,20 @@ impl X64Jit {
             None if rom => Code::Interpret(polls),
             None => return None,
         };
-        // Read after the compilation, which may have discarded all code.
-        let next = self.fast_table[usize::from(pc)].index;
+        // The first of the list if there is one, unless the compilation discarded all code.
+        let first = self.fast_table[usize::from(pc)].index;
+        if known.is_none() || first == NONE {
+            return Some(self.add_place(nes, key, code));
+        }
+        self.places[first as usize].code = code;
+        Some(self.enter_place(nes, pc, first as usize))
+    }
+
+    /// Add a place for the code at the PC of `key`, which is that under the current memory mapping.
+    fn add_place(&mut self, nes: &Nes, key: BlockKey, code: Code) -> usize {
+        let next = self.fast_table[usize::from(key.pc)].index;
         self.places.push(Place { key, next, code });
-        Some(self.enter_place(nes, pc, self.places.len() - 1))
+        self.enter_place(nes, key.pc, self.places.len() - 1)
     }
 
     /// [`X64Jit::place_at`] for code that is not new; `None` if it is.
@@ -636,7 +679,7 @@ impl X64Jit {
     fn enter_place(&mut self, nes: &Nes, pc: u16, index: usize) -> usize {
         let host = match &self.places[index].code {
             Code::Block(block) => (self.code.rx_base() + block.entry) as u64,
-            Code::Interpret(_) => 0,
+            Code::Interpret(_) | Code::Seen => 0,
         };
         let tag = nes.bus.arena.tag(usize::from(pc >> GUEST_PAGE_SHIFT));
         self.fast_table[usize::from(pc)] = FastEntry { host, tag, index: index as u32 };
@@ -773,7 +816,7 @@ mod tests {
 
     /// The dispatcher finds what it knows about the code at a PC as a hash table with the code's
     /// key would, whatever banks were there in between, after the code of some was dropped, and
-    /// after all was.
+    /// after all was. What was new before is compiled in the place that it has.
     #[test]
     fn places_are_found_as_in_a_hash_table() {
         const BANKS: usize = 9;
@@ -794,7 +837,7 @@ mod tests {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (random >> 16) as usize % n
         };
-        let (mut found, mut dropped) = (0, 0);
+        let (mut found, mut dropped, mut seen) = (0, 0, 0);
         for step in 0..20_000 {
             let (bank, pc) = (next(BANKS), PCS[next(PCS.len())]);
             nes.bus.arena.map(16, 8, Region::PrgRom, bank * 0x4000, Access::Read).unwrap();
@@ -807,6 +850,15 @@ mod tests {
                     jit.invalidate_at(&nes, pc);
                     dropped += u32::from(known.remove(&(pc, bank)).is_some());
                 }
+                20..60 => {
+                    let place = jit.known_place_at(&nes, pc);
+                    assert_eq!(place, known.get(&(pc, bank)).copied(), "step {step}: ${pc:04X} of bank {bank}");
+                    if place.is_none() {
+                        let key = X64Jit::key_at(&nes, pc).unwrap();
+                        known.insert((pc, bank), jit.add_place(&nes, key, Code::Seen));
+                        seen += 1;
+                    }
+                }
                 _ => {
                     let index = jit.place_at(&nes, pc).unwrap();
                     let new = jit.places.len() - 1;
@@ -814,7 +866,7 @@ mod tests {
                     assert_eq!(index, *known.entry((pc, bank)).or_insert(new), "step {step}: ${pc:04X} of bank {bank}");
                     let host = match &jit.places[index].code {
                         Code::Block(block) => (jit.code.rx_base() + block.entry) as u64,
-                        Code::Interpret(_) => 0,
+                        Code::Interpret(_) | Code::Seen => 0,
                     };
                     let fast = jit.fast_table[usize::from(pc)];
                     assert_eq!((fast.host, fast.tag), (host, nes.bus.arena.tag(16)), "step {step}: entry of ${pc:04X}");
@@ -827,6 +879,6 @@ mod tests {
             expected.sort_unstable();
             assert_eq!(listed, expected, "step {step}: list of ${pc:04X}");
         }
-        assert!(found > 10_000 && dropped > 500, "{found} found, {dropped} dropped");
+        assert!(found > 10_000 && dropped > 500 && seen > 100, "{found} found, {dropped} dropped, {seen} seen");
     }
 }
