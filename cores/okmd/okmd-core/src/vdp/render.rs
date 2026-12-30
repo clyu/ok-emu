@@ -2,7 +2,8 @@
 //!
 //! Tiles are fetched two cells at a time, some 21 dots ahead of the beam, and colours looked up
 //! as the beam gets to a dot. So a line keeps how many columns of tiles it has and how many dots
-//! are drawn, and a write in its middle first brings both to where the beam is.
+//! are drawn, and a write in its middle first brings both to where the beam is. One to VRAM only
+//! does that to the columns, and only if the word that it changes is in some of these.
 //!
 //! Reference: "Precise details of sprite rendering", "S/H" and "The mighty debug register" in
 //! Kabuto's notes on the hardware (<https://plutiedev.com/mirror/kabuto-hardware-notes>)
@@ -40,6 +41,9 @@ const MARGIN: usize = 16;
 /// Cells that a line shows of a plane at most, with those left of the picture, and a few more to work on
 /// 16 at a time.
 const CELLS: usize = (2 * (MARGIN + STRIDE) / 16_usize).next_multiple_of(16);
+
+/// All of [`Renderer::unread`].
+const ALL_PARTS: Range<u32> = 0..(super::VRAM_SIZE >> 5) as u32;
 
 /// A sprite as fetched for a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,10 +105,12 @@ pub struct Renderer {
     cells: [u8; 2],
     /// The last sprite that was fetched was not at position 0.
     masks: bool,
-    /// Which of the parts of VRAM of 32 bytes, as games write one after the other, was the last that
-    /// [`Vdp::line_reads`] told not to be read. It is not until [`Vdp::draw_to`], as whatever has the
-    /// line read something else changes the picture, too, and has it drawn up to there first.
-    pub(super) unread: Option<u32>,
+    /// Parts of VRAM of 32 bytes, as games write one after the other, that the chip does not read any
+    /// more in the current line, but as the sprites' table ([`Vdp::parts_read`]). What has the line read
+    /// something else empties it: a change of the registers, or of VRAM outside of these parts.
+    pub(super) unread: Range<u32>,
+    /// The last such part that it was found to read, for which each word is looked at then, or none.
+    read: u32,
     /// The colours by a dot's lower 6 bits, that of the background for each transparent one.
     palette: Box<[u16; 0x40]>,
     palette_stale: bool,
@@ -142,7 +148,8 @@ impl Default for Renderer {
             fetched_count: 0,
             cells: [0; 2],
             masks: false,
-            unread: None,
+            unread: 0..0,
+            read: !0,
             palette: Box::new([0; 0x40]),
             palette_stale: true,
             flash: None,
@@ -163,7 +170,7 @@ impl Renderer {
     /// The registers changed, or the renderer goes on with another chip.
     pub(super) fn registers_changed(&mut self) {
         self.palette_stale = true;
-        self.unread = None;
+        self.unread = 0..0;
     }
 
     /// The copy of the sprites' table changed, or register 12, or the renderer goes on with another
@@ -459,7 +466,8 @@ impl Vdp {
         r.checking = 0;
         r.visible_count = 0;
         r.cells = [r.cells[1], 0];
-        r.unread = None;
+        r.unread = 0..0;
+        r.read = !0;
         if self.line == 0 {
             self.renderer.width = self.timing().width;
             self.renderer.top = self.first_row();
@@ -473,9 +481,7 @@ impl Vdp {
     /// meanwhile the chip checks which sprites are on the next line, two in a slot. Those are
     /// fetched during the picture. Their tiles come from its right edge on.
     pub(super) fn sprites_to(&mut self, time: u64) {
-        let timing = self.timing();
-        let dot = timing.dot_at(time.saturating_sub(self.line_start).min(LINE - 1));
-        self.sprites_to_slot((dot / 2) as u16);
+        self.sprites_to_slot((self.dot_at(time) / 2) as u16);
     }
 
     /// The slot of a line from which on its sprites are drawn, and those of the next one are checked.
@@ -674,8 +680,8 @@ impl Vdp {
     }
 
     /// Whether the chip may yet read VRAM at `addresses`, whole words, in the current line, other than
-    /// as the sprites' table. If not, what changes there needs nothing drawn before it
-    /// ([`Vdp::draw_to`]). It looks at whole tiles, and at plane A where the window covers it, too.
+    /// as the sprites' table. If not, what changes there needs nothing fetched before it
+    /// ([`Vdp::fetch_to`]). It looks at whole tiles, and at plane A where the window covers it, too.
     pub(super) fn line_reads(&self, addresses: Range<u32>) -> bool {
         if self.vertical_blank() {
             return false;
@@ -740,16 +746,128 @@ impl Vdp {
         }
     }
 
+    /// [`Vdp::line_reads`] for all of the parts of 32 bytes that `addresses` lie in, which it need not
+    /// look at again if not ([`Renderer::unread`]).
+    pub(super) fn parts_read(&mut self, addresses: Range<u32>) -> bool {
+        let parts = addresses.start >> 5..addresses.end.div_ceil(32);
+        let unread = &self.renderer.unread;
+        if unread.start <= parts.start && parts.end <= unread.end {
+            return false;
+        }
+        if self.vertical_blank() {
+            self.renderer.unread = ALL_PARTS;
+            return false;
+        }
+        // Mostly the next word that changes is the next one in VRAM, and a line of a picture has slots for
+        // 18 bytes. A look at one more part takes no longer, and spares the line a second one.
+        let more = parts.start..(parts.end + 1).min(ALL_PARTS.end);
+        for parts in [more, parts] {
+            if !self.line_reads(parts.start << 5..parts.end << 5) {
+                self.renderer.unread = parts;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the word at `address` of VRAM, which is not in the sprites' table, can change without
+    /// anything fetched before it ([`Vdp::fetch_to`]): its bytes one after the other at the master clocks
+    /// `times`, before anything else does.
+    pub(super) fn changes_unseen(&mut self, address: u32, times: [u64; 2]) -> bool {
+        if self.renderer.unread.contains(&(address >> 5)) {
+            return true;
+        }
+        let dot = self.dot_at(times[0]);
+        if self.timing().columns_at(dot) == self.timing().width / 16 + 1 {
+            // Nothing is left to read after this, and it does not come any earlier than it has to.
+            self.fetch_to(times[0]);
+            self.renderer.unread = ALL_PARTS;
+            return true;
+        }
+        if self.renderer.read != address >> 5 {
+            if !self.parts_read(address..address + 2) {
+                return true;
+            }
+            self.renderer.read = address >> 5;
+        }
+        self.renderer.unread = 0..0;
+        !self.has_read(address..address + 2, times[1])
+    }
+
+    /// Whether the chip has read VRAM at `addresses`, a word, for the current line by the master clock
+    /// `time`, other than as the sprites' table, and the renderer has yet to: it does then before the
+    /// word changes ([`Vdp::fetch_to`]). What the chip only reads later has the word as it is then.
+    ///
+    /// A game that writes to the row of a map that the beam is in is mostly behind it or ahead of it, and
+    /// of a tile that the line shows it has one row of eight.
+    pub(super) fn has_read(&self, addresses: Range<u32>, time: u64) -> bool {
+        if self.vertical_blank() {
+            return false;
+        }
+        let r = &self.renderer;
+        let dot = self.dot_at(time);
+        if r.sprite_slot < self.sprite_checks() && dot / 2 >= self.sprite_checks().into() {
+            // The line's sprites are drawn there: seldom.
+            return true;
+        }
+        let columns = r.columns..self.timing().columns_at(dot);
+        if columns.is_empty() || !self.shows() {
+            return false;
+        }
+        let meets = |from: u32| from < addresses.end && addresses.start < from + 4;
+        let table = self.scroll_entry();
+        if r.columns == 0 && meets(table) {
+            return true;
+        }
+        if !self.display() {
+            return false;
+        }
+        let (scroll, vertical) = if r.columns == 0 {
+            ([self.word(table), self.word(table + 2)], [self.vsram[0], self.vsram[1]])
+        } else {
+            (r.scroll, r.vertical)
+        };
+        let (cells, window, each) = (self.cells(), self.window(), self.regs[11] & 4 != 0);
+        // Two cells of a map, and the row that the line shows of the tile of each.
+        let reads = |at: u32, row: u32| {
+            let [first, second] = [0, 2].map(|cell| tile_row(self.word(at + cell), row, cells.doubled));
+            [at, first, second].into_iter().any(|at| meets(at & 0xFFFC))
+        };
+        columns.into_iter().any(|column| {
+            (0..2).any(|plane| {
+                if plane == 0 && window.contains(&column) {
+                    return reads(self.window_cells(column, cells.line), cells.line & (7 + 8 * cells.doubled));
+                }
+                let vertical = if each { self.vertical_scroll(plane, column) } else { u32::from(vertical[plane]) };
+                let (map, row) = cells.row(self.map_base(plane), vertical);
+                reads(map + cells.column(u32::from(scroll[plane] & 0x3FF), column), row)
+            })
+        })
+    }
+
+    /// The dot of the line at which the beam is at a master clock.
+    fn dot_at(&self, time: u64) -> u32 {
+        self.timing().dot_at(time.saturating_sub(self.line_start).min(LINE - 1))
+    }
+
+    /// Fetches of the line what the chip has by a master clock, before that changes in VRAM. The dots
+    /// that are made of it can wait.
+    pub(super) fn fetch_to(&mut self, time: u64) {
+        self.sprites_to(time);
+        if self.shows() {
+            self.draw(self.timing().columns_at(self.dot_at(time)), 0);
+        }
+    }
+
     /// Draws the line up to where the beam is at a master clock, before something changes that
     /// shows.
     pub(super) fn draw_to(&mut self, time: u64) {
-        self.renderer.unread = None;
+        self.renderer.unread = 0..0;
         self.sprites_to(time);
         if !self.shows() {
             return;
         }
-        let timing = self.timing();
-        let dot = timing.dot_at(time.saturating_sub(self.line_start).min(LINE - 1));
+        let (timing, dot) = (self.timing(), self.dot_at(time));
         self.draw(timing.columns_at(dot), dot.saturating_sub(timing.left).min(timing.width));
     }
 
@@ -788,8 +906,7 @@ impl Vdp {
     /// dot that is drawn shows the new one, as CRAM has no other output meanwhile.
     fn draw_colour(&mut self, colour: u16, time: u64) {
         self.draw_to(time);
-        let timing = self.timing();
-        let dot = timing.dot_at(time.saturating_sub(self.line_start).min(LINE - 1));
+        let (timing, dot) = (self.timing(), self.dot_at(time));
         let drawing = self.shows() && dot >= timing.left;
         self.renderer.flash = (drawing && self.renderer.drawn < timing.width).then_some(colour);
     }

@@ -728,7 +728,7 @@ impl Vdp {
             || bytes.end > 0x1_0000
             || source_word + count > 0x1_0000
             || self.sprites_read(bytes.clone())
-            || self.line_reads(bytes.clone())
+            || self.parts_read(bytes.clone())
         {
             return first;
         }
@@ -865,14 +865,12 @@ impl Vdp {
         let at = (address & 0xFFFF) as usize;
         self.cache_sprite(address, v, time);
         if self.vram[at] != v {
-            let part = at as u32 >> 5;
-            if self.renderer.unread != Some(part) && self.line_reads(part << 5..(part + 1) << 5) {
-                self.draw_to(time);
-            } else {
-                self.renderer.unread = Some(part);
-                if self.sprites_read(at as u32..at as u32 + 1) {
-                    self.sprites_to(time);
-                }
+            let word = at as u32 & !1;
+            if !self.changes_unseen(word, [time; 2]) {
+                self.fetch_to(time);
+            }
+            if self.sprites_read(word..word + 2) {
+                self.sprites_to(time);
             }
             self.vram[at] = v;
         }
@@ -882,15 +880,13 @@ impl Vdp {
     /// time given for it.
     fn write_vram_word(&mut self, address: u32, data: u16, times: [u64; 2]) {
         let [high, low] = data.to_be_bytes();
-        let part = (address & 0xFFFF) >> 5;
-        let bytes = part << 5..(part + 1) << 5;
-        if !self.sprites_read(bytes.clone()) {
+        let word = address & 0xFFFE;
+        if !self.sprites_read(word..word + 2) {
             let (at, other) = ((address & 0xFFFF) as usize, (address & 0xFFFF ^ 1) as usize);
             if (self.vram[at], self.vram[other]) == (high, low) {
                 return;
             }
-            if self.renderer.unread == Some(part) || !self.line_reads(bytes) {
-                self.renderer.unread = Some(part);
+            if self.changes_unseen(word, times) {
                 (self.vram[at], self.vram[other]) = (high, low);
                 return;
             }
@@ -2146,7 +2142,7 @@ mod tests {
     #[test]
     fn what_a_line_does_not_read_changes_without_drawing_it() {
         let mut random = numbers();
-        let mut undrawn = 0;
+        let (mut undrawn, mut ahead) = (0, 0);
         for round in 0..400 {
             let mut vdp = varied(&mut random);
             run_to(&mut vdp, random(262) as u16);
@@ -2193,7 +2189,10 @@ mod tests {
                     random(0x1_0000),
                 ];
                 let at = again.take().unwrap_or(places[random(6) as usize] & 0xFFFF);
-                undrawn += u32::from(!vdp.vertical_blank() && !vdp.line_reads(at & 0xFFFE..(at & 0xFFFE) + 2));
+                let word = at & 0xFFFE..(at & 0xFFFE) + 2;
+                let reads = vdp.line_reads(word.clone());
+                undrawn += u32::from(!vdp.vertical_blank() && !reads);
+                ahead += u32::from(reads && !vdp.has_read(word, time));
                 let mut writes = vec![(at, v)];
                 if random(4) == 0 {
                     // The cell gets to show what was just written, which changes again in the next step.
@@ -2210,12 +2209,29 @@ mod tests {
             assert!(status[0] == status[1] && vdp.vram == drawn.vram, "round {round}");
 
             // A state is loaded in the middle of another line, which may read what this one does not.
-            vdp.renderer.unread = Some(random(0x800));
+            vdp.renderer.unread = 0..random(0x800);
             let mut loaded = varied(&mut random);
             loaded.resume(vdp.renderer.clone());
-            assert_eq!(loaded.renderer.unread, None);
+            assert_eq!(loaded.renderer.unread, 0..0);
         }
-        assert!(undrawn > 100_000, "{undrawn} without drawing");
+        assert!(undrawn > 100_000 && ahead > 10_000, "{undrawn} without drawing, {ahead} before the line reads them");
+    }
+
+    #[test]
+    fn a_scroll_that_changes_as_a_line_starts_has_it_read_another_row() {
+        let mut vdp = chip(&[]);
+        vdp.vram[32..64].fill(0x11);
+        vdp.poke(Memory::Cram, 3, 0x0E);
+        run_to(&mut vdp, 100);
+        // The line shows row 12 of plane A until the scroll changes: the first cell of row 20 is tile 1 for
+        // it, and no more once it is read.
+        let (start, cell) = (vdp.line_start, 0xC000 + 20 * 128);
+        vdp.write_vram(cell + 1, 1, start + 10);
+        assert!(!vdp.line_reads(cell..cell + 2));
+        vdp.poke(Memory::Vsram, 1, 20 * 8 - 96);
+        vdp.write_vram(cell + 1, 0, start + 3000);
+        run_to(&mut vdp, 242);
+        assert_eq!([99, 100, 101].map(|line| edges(&vdp, line).0), [0, 7, 0]);
     }
 
     #[test]
