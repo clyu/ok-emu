@@ -556,7 +556,6 @@ impl Kernel<'_> {
         for n in 0..4 {
             self.set_word(var::COUNTER_ACKS + 4 * n, 1);
         }
-        self.set_word(var::PADS_ACK, 1);
         self.reset_hook();
     }
 

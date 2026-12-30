@@ -261,11 +261,11 @@ impl Kernel<'_> {
             }
             // ---------------------------------------------- what the kernel is made of
             0x9C => {
-                let sr = self.cpu.cop0.sr;
+                self.print(&format!("KERNEL SETUP!\n\nConfiguration : EvCB\t0x{a0:02x}\t\tTCB\t0x{a1:02x}\n"));
                 self.make_control_blocks(a0.clamp(1, 64), a1.clamp(1, 32));
                 self.set_word(var::CONFIGURATION + 8, a2);
-                self.cpu.cop0.sr = sr;
-                Go
+                self.board.irq.mask = 0;
+                Return(1)
             }
             0x9D => {
                 for (to, n) in [(a0, 1), (a1, 0), (a2, 2)] {
@@ -275,12 +275,17 @@ impl Kernel<'_> {
                 Go
             }
             0x9F => {
+                if !matches!(a0, 2 | 8) {
+                    self.print("Effective memory must be 2/8 MBytes\n");
+                    return Return(0);
+                }
+                self.print(&format!("Change effective memory : {a0} MBytes\n"));
                 self.set_word(at::RAM_MEGABYTES, a0);
                 self.register(0x1F80_1060, if a0 == 8 { 0xB88 } else { 0x888 });
-                Go
+                Return(1)
             }
             0xB4 => Return(match a0 {
-                0 => 0x1996_0101,
+                0 => 0x1995_1204,
                 1 => 3,
                 2 => VERSION,
                 5 => self.word(at::RAM_MEGABYTES) << 10,
@@ -446,8 +451,9 @@ impl Kernel<'_> {
                 Return(v)
             }
             0x15B => {
+                let was = self.word(var::PADS_ACK);
                 self.set_word(var::PADS_ACK, a0);
-                Go
+                Return(was)
             }
             0x14A => {
                 self.set_word(var::PADS_ENABLED, a0);
@@ -1092,6 +1098,7 @@ impl Kernel<'_> {
         self.dequeue(2, element);
         self.enqueue(2, element);
         self.set_word(var::PADS_STARTED, 1);
+        self.set_word(var::PADS_ACK, 1);
         self.board.irq.status &= !1;
         self.board.irq.mask |= 1;
         Return(1)

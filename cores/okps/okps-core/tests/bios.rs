@@ -381,3 +381,22 @@ fn files_on_cards_answer_as_with_the_original() {
     let absent = text(&mut console, "bu10:");
     assert_eq!(call(&mut console, B, 0x41, &[absent]).0, 1);
 }
+
+#[test]
+fn the_kernel_is_configured_as_the_original() {
+    let mut console = started_alone();
+    // ChangeClearPad tells what was set before, and StartPAD sets it.
+    assert_eq!([0, 1, 0].map(|v| call(&mut console, B, 0x5B, &[v]).0), [0, 0, 1]);
+    call(&mut console, B, 0x13, &[]);
+    assert_eq!(call(&mut console, B, 0x5B, &[0]).0, 1);
+    // SetConf, which leaves no interrupt on.
+    assert_ne!(console.bus.irq.mask, 0);
+    assert_eq!(call(&mut console, A, 0x9C, &[0x20, 6, 0x801F_FF00]).0, 1);
+    assert_eq!((console.bus.irq.mask, console.bus.ram_word(0x124), console.bus.ram_word(0x114)), (0, 0x380, 0x480));
+    // SetMem.
+    assert_eq!([8, 4].map(|megabytes| call(&mut console, A, 0x9F, &[megabytes]).0), [1, 0]);
+    assert_eq!((console.bus.ram_word(0x60), console.bus.peek_word(0x1F80_1060)), (8, 0xB88));
+    let printed = "KERNEL SETUP!\n\nConfiguration : EvCB\t0x20\t\tTCB\t0x06\nChange effective memory : 8 MBytes\n\
+                   Effective memory must be 2/8 MBytes\n";
+    assert_eq!(String::from_utf8_lossy(&console.bus.tty), printed);
+}
