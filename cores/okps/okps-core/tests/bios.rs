@@ -475,6 +475,12 @@ fn the_kernel_is_configured_as_the_original() {
     assert_eq!([0, 1, 0].map(|v| call(&mut console, B, 0x5B, &[v]).0), [0, 0, 1]);
     call(&mut console, B, 0x13, &[]);
     assert_eq!(call(&mut console, B, 0x5B, &[0]).0, 1);
+    // StartPAD, StopPAD, StartCARD and StopCARD let interrupts through, and InitCARD does not.
+    for (n, sr) in [(0x13, 0x401), (0x14, 0x401), (0x4A, 0), (0x4B, 0x401), (0x4C, 0x401)] {
+        console.cpu.cop0.sr &= !0x401;
+        call(&mut console, B, n, &[0]);
+        assert_eq!(console.cpu.cop0.sr & 0x401, sr, "{n:X}");
+    }
     // SetConf, which leaves no interrupt on.
     assert_ne!(console.bus.irq.mask, 0);
     assert_eq!(call(&mut console, A, 0x9C, &[0x20, 6, 0x801F_FF00]).0, 1);

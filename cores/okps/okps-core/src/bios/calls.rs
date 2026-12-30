@@ -456,6 +456,7 @@ impl Kernel<'_> {
             0x114 | 0x14C => {
                 self.dequeue(2, Self::pads_element());
                 self.set_word(var::PADS_STARTED, 0);
+                self.end_critical_section();
                 Return(1)
             }
             0x115 => {
@@ -1188,7 +1189,13 @@ impl Kernel<'_> {
         self.set_word(var::PADS_ACK, 1);
         self.board.irq.status &= !1;
         self.board.irq.mask |= 1;
+        self.end_critical_section();
         Return(1)
+    }
+
+    /// Lets interrupts through, as the original does at the end of some functions, even if they were not before.
+    fn end_critical_section(&mut self) {
+        self.cpu.cop0.sr |= 0x401;
     }
 
     /// Fills the programs' buffers with what the controllers say.
