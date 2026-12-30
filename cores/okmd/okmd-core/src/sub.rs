@@ -12,6 +12,7 @@
 //! 68000 is off the bus until the Z80's access ends; <http://gendev.spritesmind.net/forum/viewtopic.php?t=1842>
 //! for the VDP, which does not end a write before its FIFO has room.
 
+pub mod ahead;
 mod wait;
 
 use std::ops::Range;
@@ -35,6 +36,9 @@ pub const LONGEST_LOOP: u16 = 32;
 const WINDOW_DELAY: u64 = 50;
 const WINDOW_STALL: u64 = 11;
 
+/// Where the addresses begin that are not the Z80's alone: the VDP's and the window's.
+const SHARED: u16 = 0x7F00;
+
 /// Cycles of the 68000 after which the Z80 is brought up to it: longer than a line, at whose end it
 /// is in any case, or while it reads much through the window, and for some time after, less.
 const STEP: u64 = 512;
@@ -46,8 +50,8 @@ const BUSY_TIME: u64 = 0x8000;
 pub trait Engine: std::any::Any + std::fmt::Debug + Send {
     /// Runs instructions of `cpu`, which is not halted and which no interrupt is requested from, on
     /// `bus`: each that starts before the master clock `end`, which is ahead, up to the first that it
-    /// leaves to the interpreter. It reaches the bus through [`Bus::read_from_sub`],
-    /// [`Bus::write_from_sub`] and [`Ram`] alone.
+    /// leaves to the interpreter, or after one that has it leave ([`Sub::leave`]). It reaches the bus
+    /// through [`Bus::read_from_sub`], [`Bus::write_from_sub`] and [`Ram`] alone.
     fn run(&mut self, cpu: &mut z80::Cpu, bus: &mut Bus, end: u64) -> Stop;
 
     /// The loop at `head`, for which [`Engine::run`] stopped with [`Stop::Loop`], was gone past iterations
@@ -58,7 +62,7 @@ pub trait Engine: std::any::Any + std::fmt::Debug + Send {
 /// Why an [`Engine`] stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// The next instruction starts at the end or after it.
+    /// The next instruction starts at the end or after it, or the last one had it leave.
     End,
     /// The next instruction is the interpreter's.
     Interpret,
@@ -125,6 +129,9 @@ pub struct Sub {
     /// to it since the last time.
     #[serde(skip)]
     pub(crate) ahead: Option<u64>,
+    /// It is to stop after the instruction that runs ([`Bus::join`]).
+    #[serde(skip)]
+    pub leave: bool,
     /// Accesses through the window that the 68000 has not waited for yet.
     window: u64,
     /// Those since [`Sub::adapt`] was called, and those before that since the last time.
@@ -147,6 +154,7 @@ impl Default for Sub {
             reset: true,
             time: 0,
             ahead: None,
+            leave: false,
             window: 0,
             recent: [0; 2],
             busy: 0,
@@ -210,6 +218,14 @@ impl Sub {
         self.step = if clock < self.busy { BUSY_STEP } else { STEP };
     }
 
+    /// The cycles that the 68000 loses for the accesses through the window that it has not waited for yet.
+    #[inline]
+    fn lose_for_window(&mut self) -> u64 {
+        let accesses = std::mem::take(&mut self.window);
+        self.recent[0] += accesses;
+        accesses * WINDOW_STALL
+    }
+
     pub(crate) fn reset(&mut self) {
         self.cpu.reset();
         self.reset = true;
@@ -221,6 +237,17 @@ impl Bus {
     /// Runs the Z80 up to the master clock `until`, by whole instructions.
     pub fn catch_up_sub(&mut self, until: u64) {
         self.sub.ahead = None;
+        self.go_on_sub(until);
+    }
+
+    /// The same after some of its instructions have run in the event that brings it up.
+    pub(crate) fn go_on_sub(&mut self, until: u64) {
+        self.run_sub(until);
+        self.clock += self.sub.lose_for_window();
+    }
+
+    /// Runs the Z80 up to `until`, or to an instruction that has it leave ([`Sub::leave`]).
+    fn run_sub(&mut self, until: u64) {
         if self.sub.time >= until {
             return;
         }
@@ -234,7 +261,7 @@ impl Bus {
         let interrupt = self.vdp.z80_interrupt();
         let interrupt = interrupt..interrupt + LINE;
         self.go_on_waiting(&mut cpu, until, &interrupt);
-        while self.sub.time < until {
+        while self.sub.time < until && !self.sub.leave {
             let requested = interrupt.contains(&self.sub.time);
             if cpu.halted && !(requested && cpu.iff1) {
                 // Nothing but time and the refresh counter goes on.
@@ -246,6 +273,7 @@ impl Bus {
                 continue;
             }
             if requested && cpu.takes_interrupts() {
+                self.pass_events(self.sub.time);
                 cpu.interrupt(self, 0xFF);
                 continue;
             }
@@ -257,16 +285,13 @@ impl Bus {
             }
             loop {
                 self.step_sub(&mut cpu, until, &interrupt);
-                if requested || cpu.halted || self.sub.time >= end {
+                if requested || cpu.halted || self.sub.time >= end || self.sub.leave {
                     break;
                 }
             }
         }
         self.sub_engine = engine;
         self.sub.cpu = cpu;
-        let accesses = std::mem::take(&mut self.sub.window);
-        self.sub.recent[0] += accesses;
-        self.clock += accesses * WINDOW_STALL;
     }
 
     /// Runs an instruction in the interpreter, and goes past the iterations of the loop that it jumps
@@ -274,8 +299,9 @@ impl Bus {
     #[inline(always)]
     fn step_sub(&mut self, cpu: &mut z80::Cpu, until: u64, interrupt: &Range<u64>) {
         let from = cpu.pc;
+        self.pass_events(self.sub.time);
         cpu.step(self);
-        if from.wrapping_sub(cpu.pc) < LONGEST_LOOP {
+        if from.wrapping_sub(cpu.pc) < LONGEST_LOOP && !self.sub.leave {
             self.wait_in_loop(cpu, until, interrupt);
         }
     }
@@ -290,7 +316,7 @@ impl Bus {
         until: u64,
         interrupt: &Range<u64>,
     ) {
-        while self.sub.time < end && !cpu.halted {
+        while self.sub.time < end && !cpu.halted && !self.sub.leave {
             // Compiled code does not tell what it writes.
             self.sub.wait.forget_steps();
             match engine.run(cpu, self, end) {
@@ -305,17 +331,31 @@ impl Bus {
         }
     }
 
-    /// What the Z80 reads at `addr`, for an [`Engine`]: as an access at the master clock `time`. Gives the
-    /// clock after it too, which is later if the Z80 had to wait.
-    pub fn read_from_sub(&mut self, addr: u16, time: u64) -> (u8, u64) {
-        self.sub.time = time;
-        (self.read_at(addr), self.sub.time)
+    /// What the Z80 reads at `addr`, for an [`Engine`]: as an access `clocks` after the master clock `start`,
+    /// which is that of its instruction, later by what that has waited for other accesses. Gives the clock
+    /// after it too, which is later if the Z80 had to wait.
+    pub fn read_from_sub(&mut self, addr: u16, start: u64, clocks: u32) -> (u8, u64) {
+        self.sub.time = start + u64::from(clocks);
+        if addr >= SHARED {
+            self.pass_events_before_access(start);
+        }
+        let v = self.read_at(addr);
+        if addr >= SHARED {
+            self.accessed();
+        }
+        (v, self.sub.time)
     }
 
     /// The same for a write.
-    pub fn write_from_sub(&mut self, addr: u16, value: u8, time: u64) -> u64 {
-        self.sub.time = time;
+    pub fn write_from_sub(&mut self, addr: u16, value: u8, start: u64, clocks: u32) -> u64 {
+        self.sub.time = start + u64::from(clocks);
+        if addr >= SHARED {
+            self.pass_events_before_access(start);
+        }
         self.write_at(addr, value);
+        if addr >= SHARED {
+            self.accessed();
+        }
         self.sub.time
     }
 
@@ -503,7 +543,7 @@ mod tests {
         let (from, steal, mut time) = (bus.clock, bus.steal, bus.now());
         let mut waited = 0;
         for _ in 0..20 {
-            let until = bus.write_from_sub(0x8000, 0x40, time);
+            let until = bus.write_from_sub(0x8000, 0x40, time, 0);
             waited += (until - time - WINDOW_DELAY).div_ceil(CPU_DIVIDER);
             time = until;
         }

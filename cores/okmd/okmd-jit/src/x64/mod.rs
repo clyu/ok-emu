@@ -808,7 +808,7 @@ impl X64Jit {
         stats: &mut JitStats,
         after: &mut impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let (event, frame) = (console.bus.deadline, console.bus.vdp.frames);
+        let event = console.bus.deadline;
         let head = console.cpu.regs.pc;
         // The registers before each instruction of the iteration, and its cycles.
         let mut steps: [(Regs, u32); MAX_POLL_INSNS] = Default::default();
@@ -838,28 +838,12 @@ impl X64Jit {
         for (value, read) in polled.iter_mut().zip(&l.reads) {
             *value = read.value(&bus.arena, &regs.a);
         }
-        let iteration: u32 = steps.iter().map(|s| s.1).sum();
-        let mut at = 0;
-        loop {
-            // Whole iterations, then instructions up to the one after which the event is due.
-            let left = bus.deadline.saturating_sub(bus.clock) as u32;
-            let times = left.saturating_sub(1) / iteration;
-            bus.clock += u64::from(times * iteration);
-            stats.skipped += u64::from(times) * count as u64;
-            while bus.clock < bus.deadline {
-                bus.clock += u64::from(steps[at].1);
-                at = if at + 1 == count { 0 } else { at + 1 };
-                stats.skipped += 1;
-            }
-            bus.events();
-            if bus.irq > regs.mask()
-                || bus.vdp.frames != frame
-                || l.reads.iter().zip(&polled).any(|(read, &value)| read.value(&bus.arena, &regs.a) != value)
-            {
-                break;
-            }
-        }
-        regs.clone_from(&steps[at].0);
+        let cycles: [u32; MAX_POLL_INSNS] = std::array::from_fn(|i| steps.get(i).map_or(0, |s| s.1));
+        let skip = bus.skip_polling_loop(&cycles[..count], regs.mask(), |arena| {
+            l.reads.iter().zip(&polled).all(|(read, &value)| read.value(arena, &regs.a) == value)
+        });
+        stats.skipped += skip.done;
+        regs.clone_from(&steps[skip.at].0);
         bus.open = regs.irc;
         console.step();
         stats.interpreted += 1;

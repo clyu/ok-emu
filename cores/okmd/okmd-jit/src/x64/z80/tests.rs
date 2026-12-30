@@ -3,11 +3,13 @@
 //! its clock is moved on, by as much as the test wants the Z80 to run.
 
 use ok_jit_x64::split_jumps;
-use okmd_core::arena::Region as Memory;
+use okmd_core::arena::{Arena, Region as Memory};
 use okmd_core::cart::{Cartridge, Region};
 use okmd_core::io::Pad;
 use okmd_core::m68k::Bus as _;
+use okmd_core::sub::ahead::PollingSkip;
 use okmd_core::system::MegaDrive;
+use okmd_core::watch::BusWatch;
 use okmd_core::z80::{B, D, H, disassemble};
 
 use super::*;
@@ -478,6 +480,234 @@ fn random_programs(seed: u64, rng: &mut Rng) {
     let stats = pair.stats();
     assert!(stats.blocks_compiled > 2000, "{stats:?}");
     assert!(stats.accesses > 5000 && stats.changes > 500 && stats.flushes > 200, "{stats:?}");
+}
+
+/// What [`Bus::skip_polling_loop`] does, event by event. Counts the events.
+fn poll_by_events(
+    bus: &mut Bus,
+    cycles: &[u32],
+    mask: u8,
+    alike: impl Fn(&Arena) -> bool,
+    events: &mut u64,
+) -> PollingSkip {
+    let frame = bus.vdp.frames;
+    let (mut done, mut at) = (0, 0);
+    loop {
+        while bus.clock < bus.deadline {
+            bus.clock += u64::from(cycles[at]);
+            at = (at + 1) % cycles.len();
+            done += 1;
+        }
+        bus.events();
+        *events += 1;
+        if bus.irq > mask || bus.vdp.frames != frame || !alike(&bus.arena) {
+            return PollingSkip { done, at };
+        }
+    }
+}
+
+/// Has the 68000 of `pair` go on for `late` cycles, and then wait in a loop, event by event in `a` and at once
+/// in `b`: until an eighth of its RAM, from `read` on, changes. Gives how they differ.
+fn poll(pair: &mut Pair, late: u64, cycles: &[u32], mask: u8, read: usize, events: &mut u64) -> Result<(), String> {
+    pair.both(|md| {
+        // It takes the interrupts before it comes to the loop.
+        while md.bus.irq > mask {
+            md.bus.acknowledge(md.bus.irq);
+        }
+        md.bus.clock += late;
+    });
+    let memory = pair.a.bus.arena.region(Memory::Ram)[read..][..0x2000].to_vec();
+    let alike = |arena: &Arena| arena.region(Memory::Ram)[read..][..0x2000] == memory;
+    let skips = [
+        poll_by_events(&mut pair.a.bus, cycles, mask, alike, events),
+        pair.b.bus.skip_polling_loop(cycles, mask, alike),
+    ];
+    let seen = [&pair.a.bus, &pair.b.bus].map(|bus| (bus.clock, bus.deadline, bus.irq));
+    let hits = [&mut pair.a.bus, &mut pair.b.bus].map(Bus::take_watch_hits);
+    if skips[0] != skips[1] || seen[0] != seen[1] {
+        return Err(format!("{skips:?}, clock, deadline and interrupt {seen:?}"));
+    }
+    if hits[0] != hits[1] {
+        return Err(format!("the watch saw {hits:?}"));
+    }
+    pair.run(0)
+}
+
+/// What the Z80 may do ahead of a 68000 that waits in a loop, each of which something else depends on.
+#[test]
+fn programs_run_alike_ahead_of_a_loop() {
+    const ROM: u16 = 0x000;
+    const RAM: u16 = 0x1FE;
+    const VDP: u16 = 0x180;
+    const NOTHING: u16 = 0x140;
+    // Those that begin so read through the window first, for events to come often: ld a,($8000)
+    let after_reads = |code: &[u8]| [&[0x3A, 0x00, 0x80].repeat(20), code].concat();
+    #[rustfmt::skip]
+    let programs: [(&str, u16, u16, Vec<u8>); 11] = [
+        // ld a,($8000); jr to it
+        ("reads", ROM, 0x1F00, vec![0x3A, 0x00, 0x80, 0x18, 0xFB]),
+        // ld de,$8000; ld hl,$4000; ldi; ld a,($8000); jr to the first
+        ("an access that waits after one that does not", NOTHING, 0x1F00,
+         vec![0x11, 0x00, 0x80, 0x21, 0x00, 0x40, 0xED, 0xA0, 0x3A, 0x00, 0x80, 0x18, 0xF3]),
+        // ld hl,$8000; inc (hl); ld bc,($8000); jr to the inc
+        ("two accesses in an instruction", NOTHING, 0x1F00,
+         vec![0x21, 0x00, 0x80, 0x34, 0xED, 0x4B, 0x00, 0x80, 0x18, 0xF9]),
+        // ld a,($8000); inc a; ld ($8000),a; jr to the first
+        ("writes to the 68000's RAM", RAM, 0x1F00, vec![0x3A, 0x00, 0x80, 0x3C, 0x32, 0x00, 0x80, 0x18, 0xF7]),
+        // ld a,$40; 40 times ld ($7F00),a; 4 times ld a,($8000); jp to the first
+        ("more for the VDP than it takes", ROM, 0x1F00, [
+            &[0x3E, 0x40][..], &[0x32, 0x00, 0x7F].repeat(40), &[0x3A, 0x00, 0x80].repeat(4), &[0xC3, 0x00, 0x00],
+        ].concat()),
+        // ld a,($7F04); ld ($1000),a; ld a,($7F08); ld ($1001),a; ld a,($8000); jr to the first
+        ("the VDP's status and counters", ROM, 0x1F00, vec![
+            0x3A, 0x04, 0x7F, 0x32, 0x00, 0x10, 0x3A, 0x08, 0x7F, 0x32, 0x01, 0x10, 0x3A, 0x00, 0x80, 0x18, 0xEF,
+        ]),
+        // ld hl,$1000; ld a,($8005); add a,(hl); ld (hl),a; jr to the ld a
+        ("the VDP's status in the window", VDP, 0x1F00,
+         vec![0x21, 0x00, 0x10, 0x3A, 0x05, 0x80, 0x86, 0x77, 0x18, 0xF9]),
+        // ei; nop; di; 9 times ld a,($8000); jr to the ei; at $38 jp to it: mostly the interrupt has come some
+        // time before it is taken, and what it pushes changes the RAM.
+        ("interrupts with the stack in the window", RAM, 0x9000, {
+            let mut code = [&[0xFB, 0x00, 0xF3][..], &[0x3A, 0x00, 0x80].repeat(9), &[0x18, 0xE0]].concat();
+            code.resize(0x38, 0);
+            code.extend([0xC3, 0x00, 0x00]);
+            code
+        }),
+        // djnz to itself; call to it: the Z80 stops for the write before it goes on in the loop.
+        ("calls with the stack in the window", RAM, 0x9000, after_reads(&[0x10, 0xFE, 0xCD, 0x3C, 0x00])),
+        // nop three times; rst $38 to the first, whose stack goes through all of the window.
+        ("a jump back that writes", NOTHING, 0xFF00, {
+            let mut code = after_reads(&[0xFF]);
+            code[0x38..0x3C].copy_from_slice(&[0x00, 0x00, 0x00, 0xFF]);
+            code
+        }),
+        // ld hl,$1000; ld a,(hl); cp $80; jr c over; ld a,($8000); over: dec (hl); xor a; jr to the ld a:
+        // the loop leaves the registers as they were, and reads what is outside in half of the iterations.
+        ("a loop that seems to wait", NOTHING, 0x1F00, after_reads(&[
+            0x21, 0x00, 0x10, 0x7E, 0xFE, 0x80, 0x38, 0x03, 0x3A, 0x00, 0x80, 0x35, 0xAF, 0x18, 0xF4,
+        ])),
+    ];
+    for (what, bank, sp, code) in &programs {
+        for compiled in [true, false] {
+            let mut pair = Pair::running(code);
+            if !compiled {
+                pair.b.bus.sub_engine = None;
+            }
+            pair.both(|md| {
+                (md.bus.sub.bank, md.bus.sub.cpu.sp, md.bus.sub.cpu.im) = (*bank, *sp, 1);
+                // The display and the interrupts on, one in each line, and words for VRAM.
+                for word in [0x8174, 0x8014, 0x8A00, 0x8C81, 0x8F02, 0x4000, 0x0000] {
+                    md.bus.write16(0xC0_0004, word);
+                }
+            });
+            let mut events = 0;
+            for i in 0..1500 {
+                // From a loop to the next one some cycles go by, 1 more each time. It mostly waits for the end of
+                // a line, after which it shows if an event had an access that is another's.
+                let mask = if i % 5 == 0 { 5 } else { 3 };
+                if let Err(e) = poll(&mut pair, i % 47, &[12, 10], mask, 0, &mut events) {
+                    panic!("{what}, compiled: {compiled}, wait {i}: {e}");
+                }
+            }
+            pair.assert_same_state();
+            if compiled && *what == "reads" {
+                let stats = pair.stats();
+                assert!(stats.entries < events / 3, "{events} events, {stats:?}");
+            }
+        }
+    }
+}
+
+/// Programs of all that there is, which read much through the window, ahead of a 68000 that waits in a
+/// loop: with compiled code and without.
+#[test]
+fn random_programs_run_alike_ahead_of_a_loop() {
+    std::thread::scope(|s| {
+        for seed in 1..=8u64 {
+            s.spawn(move || random_programs_ahead(seed, &mut Rng(seed * 0x1234_5678_9ABD)));
+        }
+    });
+}
+
+fn random_programs_ahead(seed: u64, rng: &mut Rng) {
+    let mut pair = Pair::new();
+    let compiled = !seed.is_multiple_of(4);
+    if !compiled {
+        pair.b.bus.sub_engine = None;
+    }
+    let mut events = 0;
+    for number in 0..25 {
+        // ld a,($8000) until events come often, and some more now and then.
+        let mut code = [0x3A, 0x00, 0x80].repeat(20);
+        while code.len() < 0x600 {
+            let len = 8 + rng.below(60) as usize;
+            code.extend(program(rng, code.len() as u16, len));
+            code.extend([0x3A, rng.byte(), 0x80 | rng.byte()].repeat(rng.below(4) as usize));
+            // ld a,(n); ld ($1Enn),a: the VDP's status or counters, in the window or not.
+            code.extend([0x3A, 4 + rng.below(6) as u8, rng.pick(&[0x7F, 0x80]), 0x32, rng.byte(), 0x1E]);
+        }
+        code.truncate(0x600);
+        // The window shows the VDP less often: what the Z80 has it do stops it for long.
+        let bank = if rng.below(3) == 0 { rng.bank() } else { rng.pick(&[0x1FE, 0x1FF, 0x000]) };
+        let watched = rng.below(6) == 0;
+        let mut cpu = rng.cpu(0);
+        cpu.sp = 0x1F00 + rng.below(0x80) as u16;
+        let registers = [
+            rng.pick(&[0x8174, 0x8174, 0x8134, 0x8154]),
+            rng.pick(&[0x8004, 0x8014]),
+            0x8A00 | rng.below(40) as u16,
+            0x8F02,
+        ];
+        pair.both(|md| {
+            md.bus.sub.ram_mut()[..code.len()].copy_from_slice(&code);
+            md.bus.sub.cpu = cpu.clone();
+            md.bus.sub.bank = bank;
+            // A watch tells the line at which each access is.
+            md.bus
+                .set_watch(watched.then(|| {
+                    let mut watch = BusWatch::default();
+                    watch.add(0xFF_0000, 0xFF_FFFF, true, true);
+                    watch
+                }))
+                .unwrap();
+            for register in registers {
+                md.bus.write16(0xC0_0004, register);
+            }
+        });
+        for step in 0..60 {
+            if rng.below(12) == 0 {
+                if compiled {
+                    disturb(&mut pair, rng);
+                }
+                let v = rng.next() as u16;
+                pair.both(|md| md.bus.write16(0xC0_0000, v));
+            }
+            let sub = &pair.a.bus.sub.cpu;
+            if sub.halted || sub.pc >= 0x600 {
+                let (pc, sp) = (rng.below(0x600) as u16, 0x1F00 + rng.below(0x80) as u16);
+                pair.both(|md| {
+                    let cpu = &mut md.bus.sub.cpu;
+                    (cpu.halted, cpu.pc, cpu.sp) = (false, pc, sp);
+                });
+            }
+            let cycles: Vec<u32> = (0..1 + rng.below(8)).map(|_| 4 + 2 * rng.below(14)).collect();
+            let (mask, late) = (rng.pick(&[3, 3, 5, 7]), u64::from(rng.below(30)));
+            let from = pair.a.bus.sub.cpu.clone();
+            let done = poll(&mut pair, late, &cycles, mask, 0x2000 * rng.below(8) as usize, &mut events);
+            if let Err(e) = done {
+                let listing = listing(pair.a.bus.sub.ram(), from.pc, 30);
+                panic!(
+                    "seed {seed}, program {number}, step {step}, {cycles:?}, bank {bank:X}\n{from:X?}\n{listing}\n{e}"
+                );
+            }
+        }
+        pair.assert_same_state();
+    }
+    if compiled {
+        // Without going past any the Z80 would stop for each, and for other reasons.
+        let stats = pair.stats();
+        assert!(stats.entries < events, "{events} events, {stats:?}");
+    }
 }
 
 /// Compares and jumps of compiled code lie within 32 bytes of the host's code, where it caches what it

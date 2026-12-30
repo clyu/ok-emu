@@ -270,7 +270,7 @@ impl Engine for X64Z80Jit {
                 self.look_again(bus.sub.ram_of_engine());
             }
             let time = bus.sub.time();
-            if time >= end {
+            if time >= end || bus.sub.leave {
                 break Stop::End;
             }
             let Some(&entry) = self.ctx.entries.get(usize::from(cpu.pc)) else { break Stop::Interpret };
@@ -351,7 +351,10 @@ impl Ctx {
 unsafe extern "sysv64" fn read(ctx: *mut Ctx, addr: u32, _: u32, clocks: u32) -> u32 {
     // SAFETY: the caller's.
     let (ctx, bus) = unsafe { (&mut *ctx, (*ctx).bus()) };
-    let (v, time) = bus.read_from_sub(addr as u16, ctx.time(clocks));
+    let (v, time) = bus.read_from_sub(addr as u16, ctx.time(0), clocks);
+    if bus.sub.leave {
+        ctx.end = time;
+    }
     ctx.set_time(clocks, time);
     ctx.accesses += 1;
     v.into()
@@ -368,7 +371,8 @@ unsafe extern "sysv64" fn read16(ctx: *mut Ctx, addr: u32, _: u32, clocks: u32) 
     byte(0) | byte(1) << 8
 }
 
-/// The same for a write of `value`. One that changes compiled code ends the run after the instruction.
+/// The same for a write of `value`. One that changes compiled code ends the run after the instruction, as
+/// what has the Z80 leave does.
 ///
 /// # Safety
 ///
@@ -376,8 +380,8 @@ unsafe extern "sysv64" fn read16(ctx: *mut Ctx, addr: u32, _: u32, clocks: u32) 
 unsafe extern "sysv64" fn write(ctx: *mut Ctx, addr: u32, value: u32, clocks: u32) -> u32 {
     // SAFETY: the caller's.
     let (ctx, bus) = unsafe { (&mut *ctx, (*ctx).bus()) };
-    let time = bus.write_from_sub(addr as u16, value as u8, ctx.time(clocks));
-    if bus.sub.code_changed {
+    let time = bus.write_from_sub(addr as u16, value as u8, ctx.time(0), clocks);
+    if bus.sub.code_changed || bus.sub.leave {
         ctx.end = time;
     }
     ctx.set_time(clocks, time);

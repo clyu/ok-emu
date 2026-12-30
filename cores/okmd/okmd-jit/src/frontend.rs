@@ -537,7 +537,7 @@ pub fn decode_block(arena: &Arena, pc: u32) -> Block {
 }
 
 /// Instructions in a polling loop, at most.
-pub const MAX_POLL_INSNS: usize = 8;
+pub const MAX_POLL_INSNS: usize = okmd_core::sub::ahead::MOST_POLLING;
 
 /// A loop that waits for something in memory or of a device to change, or for an interrupt
 /// ([`poll_loop`]).

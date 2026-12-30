@@ -23,6 +23,7 @@ use crate::io::{Io, Pad};
 use crate::m68k;
 use crate::patch::RomPatch;
 use crate::sound::Sound;
+use crate::sub::ahead::Ahead;
 use crate::sub::{Engine, Sub};
 use crate::vdp::{DmaSource, Repeat, Vdp};
 use crate::watch::{BusWatch, WatchHit};
@@ -205,6 +206,8 @@ pub struct Bus {
     repeat: Option<Repeat>,
     pub sound: Sound,
     pub sub: Sub,
+    /// The 68000 while the Z80 runs ahead of it.
+    pub(crate) ahead: Option<Ahead>,
     /// What runs the Z80's code, or else the interpreter.
     pub sub_engine: Option<Box<dyn Engine>>,
     pub io: Io,
@@ -237,6 +240,7 @@ impl Bus {
             repeat: None,
             sound: Sound::default(),
             sub: Sub::default(),
+            ahead: None,
             sub_engine: None,
             io: Io::new(pads),
             region,
@@ -363,20 +367,40 @@ impl Bus {
     pub fn events(&mut self) {
         loop {
             self.take_stolen();
-            let now = self.now();
-            if self.repeat.is_some() && now >= self.vdp.next_event() {
-                self.end_repeat();
-            }
-            let (vdp, source) = vdp!(self);
-            vdp.run_events(now, source);
-            self.catch_up_sub(now);
-            self.sub.adapt(self.clock);
-            self.request();
+            self.event();
             // The Z80 may have kept the bus beyond it.
             if self.clock < self.deadline {
                 break;
             }
         }
+    }
+
+    /// An event, for which the stolen cycles are taken.
+    #[inline]
+    pub(crate) fn event(&mut self) {
+        let now = self.now();
+        self.begin_event(now);
+        self.end_event(now);
+    }
+
+    /// Brings the VDP to an event at the master clock `now`.
+    #[inline]
+    pub(crate) fn begin_event(&mut self, now: u64) {
+        if self.repeat.is_some() && now >= self.vdp.next_event() {
+            self.end_repeat();
+        }
+        let (vdp, source) = vdp!(self);
+        vdp.run_events(now, source);
+        self.sub.ahead = None;
+    }
+
+    /// Brings the Z80 to an event that has begun at the master clock `now`, since when it may have kept the
+    /// bus, and sees when the next one is.
+    #[inline]
+    pub(crate) fn end_event(&mut self, now: u64) {
+        self.go_on_sub(now);
+        self.sub.adapt(self.clock);
+        self.request();
     }
 
     /// Brings the VDP up to now, for a debugger to see its memories. It leaves the console as it
@@ -396,7 +420,7 @@ impl Bus {
 
     /// Takes the cycles that are stolen by now.
     #[inline]
-    fn take_stolen(&mut self) {
+    pub(crate) fn take_stolen(&mut self) {
         if self.clock >= self.steal {
             let times = (self.clock - self.steal) / STEAL.0 + 1;
             self.clock += times * STEAL.1;
@@ -833,6 +857,7 @@ impl Bus {
                 v
             }
             0xC0..=0xDF if addr & 0x7_00E0 == 0 && addr & 0x1C != 0 => {
+                self.join();
                 self.end_repeat();
                 let (vdp, source) = vdp!(self);
                 vdp.make_status_read(source);
@@ -849,11 +874,15 @@ impl Bus {
         let word = u16::from(v) * 0x101;
         match addr >> 16 {
             0..=0x3F | 0xE0..=0xFF => {
+                self.join();
                 self.note(addr, u16::from(v), 1, true);
                 self.store(addr, v);
                 self.written_by_sub += 1;
             }
+            // The PSG, which nothing else sees.
+            0xC0..=0xDF if addr & 0x7_00F9 == 0x11 => self.sound.write_psg(time, v),
             0xC0..=0xDF if addr & 0x7_00E0 == 0 => {
+                self.join();
                 self.end_repeat();
                 let (vdp, source) = vdp!(self);
                 vdp.make_status_read(source);
@@ -868,7 +897,6 @@ impl Bus {
                         vdp.write_control(time, word, source);
                         self.deadline = 0;
                     }
-                    0x10..=0x16 if addr & 1 != 0 => self.sound.write_psg(time, v),
                     _ => {}
                 }
             }
@@ -879,6 +907,7 @@ impl Bus {
 
     /// Reads the VDP's status or counters for the Z80.
     pub(crate) fn read_vdp_for_sub(&mut self, addr: u16, time: u64) -> u8 {
+        self.join();
         self.end_repeat();
         let (vdp, source) = vdp!(self);
         vdp.make_status_read(source);

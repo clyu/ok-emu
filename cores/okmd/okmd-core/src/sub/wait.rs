@@ -173,6 +173,7 @@ impl super::Bus {
             if extended || cpu.iff1 != enabled || self.sub.time >= until {
                 break;
             }
+            self.pass_events(self.sub.time);
             cpu.step(self);
             if self.sub.wait.head.is_none() {
                 break;
