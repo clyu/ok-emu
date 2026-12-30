@@ -352,6 +352,40 @@ fn the_drive_starts_and_sectors_of_files_are_found() {
     assert_eq!(["\\DIR\\NONE;1", "\\B.DAT", "cdrom:\\B.DAT;1"].map(sector), [0; 3]);
 }
 
+/// The original reads a directory only if it has another, and the place of all of them whenever a program changes the
+/// current one or searches; each part that it reads takes the drive more than ten sectors' time.
+#[test]
+fn discs_take_as_long_as_with_the_original() {
+    const TO: u32 = 0x8005_0000;
+    let mut console = started_with_files();
+    let mut check = |table: u32, n: u32, path: &str, arguments: &[u32], cycles: u64| {
+        let path = (!path.is_empty()).then(|| text(&mut console, path));
+        let arguments: Vec<u32> = path.into_iter().chain(arguments.iter().copied()).collect();
+        let (v, took) = call(&mut console, table, n, &arguments);
+        assert!(took.abs_diff(cycles) < 3000 + cycles / 30, "{n:X} of {arguments:X?} took {took} for {cycles}");
+        v
+    };
+    let file = check(B, 0x32, "cdrom:\\B.DAT;1", &[1], 71_000);
+    check(B, 0x34, "", &[file, TO, 0x800], 2_487_000);
+    check(B, 0x34, "", &[file, TO, 0x1000], 2_713_000);
+    check(B, 0x32, "cdrom:\\DIR\\C.DAT;1", &[1], 2_533_000);
+    check(B, 0x32, "cdrom:\\DIR\\NONE;1", &[1], 71_000);
+    check(B, 0x32, "cdrom:\\B.DAT;1", &[1], 2_533_000);
+    check(B, 0x42, "cdrom:\\*", &[TO], 7_576_000);
+    check(B, 0x43, "", &[TO], 66_000);
+    check(B, 0x32, "cdrom:\\B.DAT;1", &[1], 71_000);
+    check(B, 0x40, "cdrom:\\DIR", &[], 5_135_000);
+    check(B, 0x32, "cdrom:C.DAT;1", &[1], 2_531_000);
+    check(A, 0x41, "cdrom:\\MAIN.EXE;1", &[TO], 5_150_000);
+    check(A, 0x42, "cdrom:\\MAIN.EXE;1", &[TO], 5_070_000);
+    check(A, 0x71, "", &[], 24_100_000);
+    let main = console.discs().0[0].find_file("MAIN.EXE").unwrap().0;
+    let file = console.discs().0[0].find_file("B.DAT").unwrap().0;
+    assert_eq!(started_with_files().bus.cdrom.view().sector, main + 1, "the program was read last");
+    call(&mut console, A, 0xA5, &[2, file - 150, TO]);
+    assert_eq!(console.bus.cdrom.view().sector, file + 1);
+}
+
 #[test]
 fn files_on_cards_answer_as_with_the_original() {
     const TO: u32 = 0x8003_0000;

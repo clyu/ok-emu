@@ -2,9 +2,7 @@
 //! otherwise than its documentation, so do these.
 
 use super::kernel::{self, B, at};
-use super::{
-    Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, files, font, tcb, up_to, var,
-};
+use super::{Again, EVENT_SIZE, FILE_SIZE, Go, Kernel, Return, THREAD_SIZE, Then, VERSION, font, tcb, up_to, var};
 use std::ops::Range;
 
 use crate::cpu::exec::{Bus, Size};
@@ -1068,13 +1066,10 @@ impl Kernel<'_> {
             return Again;
         }
         let path = self.text(name);
-        let found = self.program_file(&path);
-        let size = found.as_ref().map_or(0, |(_, place)| if n == 0x41 { HEADER as u32 } else { place.1 });
-        if let Some((disc, place)) = &found
-            && self.is_reading(disc, (place.0, size), files::SEEK)
-        {
-            return Again;
-        }
+        let found = match self.program_file(&path, n == 0x41) {
+            Ok(found) => found,
+            Err(busy) => return busy,
+        };
         if let Some((disc, place)) = &found
             && n != 0x51
             && place.1 >= HEADER as u32
@@ -1250,9 +1245,10 @@ mod tests {
     use ok_disc::testing::iso;
     use ok_disc::{Disc, LEAD_IN, When};
 
+    use super::super::files;
     use super::*;
     use crate::arena::RAM_SIZE;
-    use crate::cdrom::DATA_MODE;
+    use crate::cdrom::{Cdrom, DATA_MODE};
     use crate::exe::Exe;
     use crate::system::{PlayStation, Setup};
     use crate::testing::Rng;
@@ -1359,26 +1355,38 @@ mod tests {
                 }
             }
         };
-        let lasts = |(clocks, v, _): &(u64, u32, Vec<u8>), sectors: u64, seek: u64| {
-            let least = seek + sectors * files::SECTOR;
+        // What it takes for parts of the disc after each other, by their first sectors and how many they are.
+        let mut head = LEAD_IN;
+        let mut lasts = |(clocks, v, _): &(u64, u32, Vec<u8>), own: u64, parts: &[(u32, u32)]| {
+            let mut least = own;
+            for &(first, sectors) in parts {
+                least += files::READ + Cdrom::seek_time(head, first) + u64::from(sectors) * files::SECTOR;
+                head = first + sectors - 1;
+            }
             assert!((least..least + 100).contains(clocks), "{clocks} cycles, not {least}");
             *v
         };
         let of = |(first, size): (u32, u32)| first..first + size.div_ceil(2048);
-        assert_eq!(lasts(&run(0x41, "cdrom:\\A.EXE;1", [NAME, TO, 0], program.0..program.0 + 1), 1, files::SEEK), 1);
-        assert_eq!(lasts(&run(0x42, "cdrom:\\A.EXE;1", [NAME, TO, 0], of(program)), 6, files::SEEK), 1);
-        assert_eq!(lasts(&run(0x51, "cdrom:\\A.EXE;1", [NAME, 0, 0], of(program)), 6, files::SEEK), PROGRAM);
-        // What is not there takes no time, and ends the program if it is to start.
-        assert_eq!(lasts(&run(0x42, "cdrom:\\C.EXE;1", [NAME, TO, 0], 0..0), 0, 0), 0);
+        const SEARCH: u64 = files::SEARCH;
+        const NOTHING_READ: u64 = SEARCH + files::STATUS;
+        // The directory first, which the kernel has from then on.
+        let parts = [(disc.find_file("").unwrap().0, 1), (program.0, 1)];
+        let header = run(0x41, "cdrom:\\A.EXE;1", [NAME, TO, 0], program.0..program.0 + 1);
+        assert_eq!(lasts(&header, SEARCH, &parts), 1);
+        let parts = [(program.0, 1), (program.0 + 1, 5)];
+        assert_eq!(lasts(&run(0x42, "cdrom:\\A.EXE;1", [NAME, TO, 0], of(program)), SEARCH, &parts), 1);
+        assert_eq!(lasts(&run(0x51, "cdrom:\\A.EXE;1", [NAME, 0, 0], of(program)), SEARCH, &parts), PROGRAM);
+        // What is not there ends the program if it is to start.
+        assert_eq!(lasts(&run(0x42, "cdrom:\\C.EXE;1", [NAME, TO, 0], 0..0), NOTHING_READ, &[]), 0);
         let over = kernel::image().label("over");
-        assert_eq!(lasts(&run(0x51, "cdrom:\\C.EXE;1", [NAME, 0, 0], 0..0), 0, 0), over);
-        let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], 0..0), 0, files::SEEK);
+        assert_eq!(lasts(&run(0x51, "cdrom:\\C.EXE;1", [NAME, 0, 0], 0..0), NOTHING_READ, &[]), over);
+        let handle = lasts(&run(0x00, "cdrom:\\B.DAT;1", [NAME, 1, 0], 0..0), NOTHING_READ, &[]);
         run(0x01, "", [handle, 2048, 0], 0..0);
         let read = run(0x02, "", [handle, TO, 0x2000], file.0 + 1..file.0 + 3);
-        assert_eq!(lasts(&read, 2, files::SEEK / 4), 5000 - 2048);
+        assert_eq!(lasts(&read, 0, &[(file.0 + 1, 2)]), 5000 - 2048);
         assert!(read.2[..5000 - 2048] == data[2048..]);
         let read = run(0xA5, "", [2, file.0 - LEAD_IN, TO], file.0..file.0 + 2);
-        assert_eq!(lasts(&read, 2, files::SEEK), 2);
+        assert_eq!(lasts(&read, 0, &[(file.0, 2)]), 2);
         assert!(read.2[..4096] == data[..4096]);
         // More than RAM has room for is not.
         let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 };

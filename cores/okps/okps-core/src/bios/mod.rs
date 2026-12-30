@@ -6,9 +6,9 @@
 //!
 //! It shows nothing: it starts the program in the file or on the disc at once. Programs that
 //! draw with the characters of the ROM get those of a [`Font`], or else question marks. Files on discs
-//! come as fast as a drive gives them, without the drive's registers and interrupts being used. Memory
-//! cards are read and written at once, but a program learns of it when the original would be done
-//! ([`files`]): some count on what goes on in the background meanwhile.
+//! and memory cards are read and written at once, without the devices' registers and interrupts being used,
+//! but a program learns of it when the original would be done ([`files`]): some count on what goes on in the
+//! background meanwhile. The head of the drive is where the original leaves it.
 //!
 //! Functions do their work at once, and then have the time pass that the original's take ([`times`]).
 
@@ -25,7 +25,7 @@ pub use font::Font;
 pub use kernel::TRAP;
 
 use crate::bus::{Board, ROM_SIZE};
-use crate::cdrom::Region;
+use crate::cdrom::{Cdrom, Region};
 use crate::cpu::exec::{Bus, Size};
 use crate::cpu::{Cpu, Exception};
 use crate::exe::{ExeError, HEADER, Header};
@@ -78,6 +78,9 @@ mod var {
     pub const HEAP_LAST: u32 = 0x75D4;
     pub const KERNEL_HEAP_TOP: u32 = 0x75D8;
     pub const KERNEL_HEAP_LAST: u32 = 0x75DC;
+    /// The first sector of the directory that the original would have in its memory, or 0: it reads one that
+    /// it does not have, and has one at a time.
+    pub const DIRECTORY_READ: u32 = 0x75E0;
     pub const TOKENS: u32 = 0x7600;
     /// The search for files: the device's port, the number of the next file, the pattern.
     pub const SEARCH_PORT: u32 = 0x7700;
@@ -309,14 +312,25 @@ impl Kernel<'_> {
         self.board.clock < self.busy_until()
     }
 
-    /// Whether the drive is still busy with a part of a file, given by its first sector and its size: it
-    /// takes `seek` cycles to get there, and the time of its sectors. The part is read at once when that is
-    /// over, and a program from a CHD took the host longer than a frame then: it is loaded meanwhile.
-    fn is_reading(&mut self, disc: &Disc, part: (u32, u32), seek: u64) -> bool {
+    /// Whether the drive is still busy with `parts` of the disc after each other, each given by its first sector and its
+    /// size, and the function with `own` cycles. They are read at once when that is over, and a program from a CHD took
+    /// the host longer than a frame then: `file`, the part that the function wants, is loaded meanwhile.
+    fn is_reading(&mut self, disc: &Disc, file: (u32, u32), parts: &[(u32, u32)], own: u64) -> bool {
         if self.busy_until() == 0 {
-            expect(disc, part);
+            expect(disc, file);
         }
-        self.busy(seek + u64::from(part.1.div_ceil(2048)) * files::SECTOR)
+        let mut head = self.board.cdrom.head();
+        let mut cycles = own;
+        for &(first, size) in parts {
+            let sectors = size.div_ceil(2048);
+            cycles += files::READ + Cdrom::seek_time(head, first) + u64::from(sectors) * files::SECTOR;
+            head = first + sectors.max(1) - 1;
+        }
+        let is_busy = self.busy(cycles);
+        if !is_busy {
+            self.board.cdrom.move_head(head);
+        }
+        is_busy
     }
 
     fn busy_until(&mut self) -> u64 {
@@ -413,7 +427,13 @@ impl Kernel<'_> {
             stack = if exe.header.stack != 0 { exe.header.stack } else { STACK };
             Ok(exe.header)
         } else {
-            let loaded = disc.and_then(|disc| self.load(&disc, disc.find_file(&configuration.file)?, Header::parse));
+            let loaded = disc.and_then(|disc| {
+                let file = disc.find_file(&configuration.file)?;
+                let directory = self.disc_file(&format!("cdrom:{}", configuration.file)).map_or(0, |s| s.directory.0);
+                self.set_word(var::DIRECTORY_READ, directory);
+                self.board.cdrom.move_head(file.0 + file.1.div_ceil(2048).max(1) - 1);
+                self.load(&disc, file, Header::parse)
+            });
             loaded.map_or_else(|| Err("it is not there".to_owned()), |header| header.map_err(|e| e.to_string()))
         };
         match program {

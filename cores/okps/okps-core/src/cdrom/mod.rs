@@ -547,12 +547,27 @@ impl Cdrom {
         (CPU_CLOCK / u64::from(SECTORS_PER_SECOND)) >> u32::from(self.mode & mode::DOUBLE_SPEED != 0)
     }
 
+    /// The cycles that the head takes from a sector to another. It moves faster over longer distances.
+    pub(crate) fn seek_time(from: u32, to: u32) -> u64 {
+        SEEK + 40_000 * f64::from(to.abs_diff(from)).sqrt() as u64
+    }
+
+    /// The sector that the head is at.
+    pub(crate) fn head(&self) -> u32 {
+        self.sector
+    }
+
+    /// The head is at `sector` now, as something read up to there without commands.
+    pub(crate) fn move_head(&mut self, sector: u32) {
+        if matches!(self.activity, Activity::Idle) {
+            self.sector = sector;
+        }
+    }
+
     /// Goes to the place that was set, if one was, and does `after` there.
     fn seek(&mut self, after: After, now: u64) {
         let to = self.target.take().unwrap_or(self.sector);
-        // The head moves faster over longer distances.
-        let distance = f64::from(to.abs_diff(self.sector)).sqrt() as u64;
-        let time = if self.motor { SEEK + 40_000 * distance } else { CPU_CLOCK };
+        let time = if self.motor { Self::seek_time(self.sector, to) } else { CPU_CLOCK };
         self.motor = true;
         self.sector = to;
         if let Some(disc) = &self.disc {

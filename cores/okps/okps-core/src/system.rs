@@ -464,7 +464,7 @@ mod tests {
         let files = [("SYSTEM.CNF", &b"BOOT = cdrom:\\MAIN.EXE;1"[..]), ("MAIN.EXE", &program)];
         console.bus.cdrom.set_disc(Some(Arc::new(Disc::from_bytes(iso(&files), DATA_MODE).unwrap())));
         console.bus.arena.ram_mut()[0x2_0000..0x2_0300].fill(0xEE);
-        output(&mut console, 15);
+        output(&mut console, 30);
         assert_eq!(console.cpu.r[S0 as usize..][..3], [0, 0, 1]);
         let ram = console.bus.arena.ram();
         assert!(ram[0x2_0000..0x2_0200].iter().all(|&b| b == 0xEE), "only a program's header is copied");

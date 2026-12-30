@@ -4,6 +4,9 @@
 //! time, in turns for the two slots: a frame takes two fields. Functions that work in the background
 //! have an event delivered with each of their frames, and are refused while the card still works; those
 //! that wait take the time of theirs. How many frames each takes was measured with the original.
+//!
+//! It reads discs a part at a time, and has the drive go there and pause for each. It has the directories' places
+//! in memory, and one directory; a function that looks for a file in another reads that first.
 
 use std::sync::Arc;
 
@@ -11,12 +14,23 @@ use ok_disc::{Disc, DiscFile, LEAD_IN};
 
 use super::kernel::{B, at};
 use super::{Again, DEVICE_SIZE, FILE_SIZE, Go, Kernel, Return, Then, var};
+use crate::exe::HEADER;
 use crate::gpu::timing::CPU_CLOCK;
 use crate::memcard::{FRAME, MemoryCard};
 
-/// Cycles that a drive at double speed takes for a sector, and that finding a file costs.
-pub const SECTOR: u64 = 33_868_800 / 150;
-pub const SEEK: u64 = 33_868_800 / 30;
+/// Cycles that a drive at double speed takes for a sector,
+pub const SECTOR: u64 = CPU_CLOCK / 150;
+/// that reading a part of the disc takes beside its sectors and the way there: the original goes there first, then
+/// has the drive read from there on, which seeks again, and waits for it to pause;
+pub const READ: u64 = 1_771_500;
+/// that a function takes to look for a file, with a question for the drive's status if it has nothing to read;
+pub const SEARCH: u64 = 34_500;
+pub const STATUS: u64 = 36_500;
+/// and that starting the drive takes, most of which is a wait that nothing ends sooner.
+const START: u64 = 19_050_000;
+/// The volume's descriptor and the table of the directories' places, which is somewhere behind it. Both are read when
+/// the current directory changes and for each search.
+const VOLUME: [(u32, u32); 2] = [(LEAD_IN + 16, 2048), (LEAD_IN + 18, 2048)];
 /// The most sectors that a function reads at once and that are loaded ahead: those of a program that fills
 /// RAM, with its header.
 pub const AHEAD: u32 = crate::arena::RAM_SIZE as u32 / 2048 + 1;
@@ -133,9 +147,20 @@ fn fits(pattern: &str, name: &str) -> bool {
 
 /// A directory of a disc.
 struct DiscDirectory {
-    /// The first sector and the size of the one that it is in,
+    /// The first sectors and the sizes of itself and of the one that it is in,
+    place: (u32, u32),
     parent: (u32, u32),
     files: Vec<DiscFile>,
+}
+
+/// A file on a disc, by its first sector and its size.
+pub(super) type Place = (Arc<Disc>, (u32, u32));
+
+/// Where a search for a file on a disc came to: its directory, and the file if it is there.
+pub(super) struct Search {
+    disc: Arc<Disc>,
+    pub directory: (u32, u32),
+    file: Option<(u32, u32)>,
 }
 
 impl DiscDirectory {
@@ -294,6 +319,11 @@ impl Kernel<'_> {
                 let path = self.text(a0);
                 match self.device(&path) {
                     Some(Device::Disc) => {
+                        if let Some(disc) = self.board.cdrom.disc().cloned()
+                            && self.is_reading_volume(&disc, None, SEARCH)
+                        {
+                            return Again;
+                        }
                         let directory = path.split_once(':').map_or("", |(_, rest)| rest);
                         // One that is not from the root on finds no file, which its second separator tells.
                         let directory = match directory.strip_prefix('\\') {
@@ -380,15 +410,21 @@ impl Kernel<'_> {
             }
             0x21D => Return(self.word(var::FIND_DELETED)),
             // ---------------------------------------------- the disc without files
-            0x54 | 0x71 => Return(self.board.cdrom.disc().is_some().into()),
+            0x54 | 0x71 => {
+                let Some(disc) = self.board.cdrom.disc().cloned() else { return Return(0) };
+                if self.is_reading_volume(&disc, None, START) { Again } else { Return(1) }
+            }
             0xA4 => {
                 // The path has no device, but the whole name.
                 let path = self.text(a0);
-                let found = match path.ends_with(";1") && !path.contains(':') {
+                let search = match path.ends_with(";1") && !path.contains(':') {
                     true => self.disc_file(&format!("cdrom:{path}")),
                     false => None,
                 };
-                Return(found.map_or(0, |(_, place)| place.0 - LEAD_IN))
+                if self.is_searching(search.as_ref(), &[]) {
+                    return Again;
+                }
+                Return(search.and_then(|search| search.file).map_or(0, |place| place.0 - LEAD_IN))
             }
             0xA5 | 0x7E => {
                 // CdReadSector(count, sector, buffer), CdAsyncReadSector(count, buffer, mode).
@@ -398,7 +434,8 @@ impl Kernel<'_> {
                     return Return(if n == 0xA5 { NONE } else { 0 });
                 };
                 let sectors = count.min(0x1000);
-                if self.is_reading(&disc, (sector, 2048 * sectors), SEEK) {
+                let part = (sector, 2048 * sectors);
+                if self.is_reading(&disc, part, &[part], 0) {
                     return Again;
                 }
                 for i in 0..sectors {
@@ -587,38 +624,72 @@ impl Kernel<'_> {
         let (directories, name) = whole.rsplit_once('\\').unwrap_or(("", &whole));
         let disc = self.board.cdrom.disc()?.clone();
         let root = disc.find_file("")?;
-        let mut directory = DiscDirectory { parent: root, files: disc.directory(root) };
+        let mut directory = DiscDirectory { place: root, parent: root, files: disc.directory(root) };
         if !directories.is_empty() {
-            let mut place = root;
             for part in directories.split('\\') {
                 let found = directory.files.iter().find(|f| f.is_directory && f.name.eq_ignore_ascii_case(part))?;
-                directory.parent = std::mem::replace(&mut place, (found.sector, found.size));
-                directory.files = disc.directory(place);
+                let place = (found.sector, found.size);
+                directory = DiscDirectory { place, parent: directory.place, files: disc.directory(place) };
             }
         }
         Some((disc, directory, name.to_owned()))
     }
 
-    /// The file on the disc at `path`: its first sector and size.
-    pub(super) fn disc_file(&mut self, path: &str) -> Option<(Arc<Disc>, (u32, u32))> {
+    /// The search for the file on the disc at `path`, if there are the disc and the directory.
+    pub(super) fn disc_file(&mut self, path: &str) -> Option<Search> {
         let (disc, directory, name) = self.disc_directory(path)?;
         // All files are of the first version, which a path may leave out.
         let name = name.strip_suffix(";1").unwrap_or(&name);
-        let file = directory.files.iter().find(|f| !f.is_directory && f.name.eq_ignore_ascii_case(name))?;
-        Some((disc, (file.sector, file.size)))
+        let file = directory.files.iter().find(|f| !f.is_directory && f.name.eq_ignore_ascii_case(name));
+        Some(Search { disc, directory: directory.place, file: file.map(|f| (f.sector, f.size)) })
     }
 
-    /// The file at `path` for a function that loads a program; if there is none, that is said as open does.
-    pub(super) fn program_file(&mut self, path: &str) -> Option<(Arc<Disc>, (u32, u32))> {
+    /// Whether the search for a file is still under way, and the reading of `parts` of it that follows.
+    fn is_searching(&mut self, search: Option<&Search>, parts: &[(u32, u32)]) -> bool {
+        let Some(search) = search else { return self.busy(SEARCH + STATUS) };
+        let directory = (search.directory.0, 2048);
+        let has = self.word(var::DIRECTORY_READ) == directory.0;
+        // The parts come one after another.
+        let file = parts.first().map_or((0, 0), |part| (part.0, parts.iter().map(|part| part.1).sum()));
+        let parts: Vec<_> = (!has).then_some(directory).into_iter().chain(parts.iter().copied()).collect();
+        let own = SEARCH + if parts.is_empty() { STATUS } else { 0 };
+        let is_busy = self.is_reading(&search.disc, file, &parts, own);
+        if !is_busy {
+            self.set_word(var::DIRECTORY_READ, directory.0);
+        }
+        is_busy
+    }
+
+    /// Whether the places of the directories are still being read, which leaves none in memory, and then `directory`.
+    fn is_reading_volume(&mut self, disc: &Disc, directory: Option<(u32, u32)>, own: u64) -> bool {
+        let parts: Vec<_> = VOLUME.into_iter().chain(directory.map(|(first, _)| (first, 2048))).collect();
+        let is_busy = self.is_reading(disc, (0, 0), &parts, own);
+        if !is_busy {
+            self.set_word(var::DIRECTORY_READ, directory.map_or(0, |place| place.0));
+        }
+        is_busy
+    }
+
+    /// The file at `path` for a function that loads a program, or its header alone: its first sector and size. If
+    /// there is none, that is said as open does. The error is that the drive is still busy with it.
+    pub(super) fn program_file(&mut self, path: &str, header: bool) -> Result<Option<Place>, Then> {
         if self.device(path).is_none() {
             self.no_device(path, 0);
-            return None;
+            return Ok(None);
         }
-        let file = self.disc_file(path);
+        let search = self.disc_file(path);
+        let file = search.as_ref().and_then(|search| search.file);
+        let parts = file.map_or([(0, 0); 2], |(first, size)| {
+            [(first, HEADER as u32), (first + 1, if header { 0 } else { size.saturating_sub(HEADER as u32) })]
+        });
+        let count = parts.iter().filter(|part| part.1 != 0).count();
+        if self.is_searching(search.as_ref(), &parts[..count]) {
+            return Err(Again);
+        }
         if file.is_none() {
             self.set_word(var::ERROR, error::NOT_FOUND);
         }
-        file
+        Ok(search.and_then(|search| Some((search.disc, search.file?))))
     }
 
     fn open(&mut self, name: u32, mode: u32) -> Then {
@@ -633,11 +704,12 @@ impl Kernel<'_> {
         let (port, size, start) = match device {
             Device::Tty => (0, 0, 0),
             Device::Disc => {
-                if self.busy(SEEK) {
+                let search = self.disc_file(&path);
+                if self.is_searching(search.as_ref(), &[]) {
                     return Again;
                 }
-                match self.disc_file(&path) {
-                    Some((_, (sector, size))) => (0, size, sector),
+                match search.and_then(|search| search.file) {
+                    Some((sector, size)) => (0, size, sector),
                     None => return self.leave_error(error::NOT_FOUND, NONE),
                 }
             }
@@ -743,7 +815,7 @@ impl Kernel<'_> {
             }
             let Some(disc) = self.board.cdrom.disc().cloned() else { return self.leave_error(error::GENERAL, NONE) };
             let part = (start + position / 2048, done);
-            if self.is_reading(&disc, part, SEEK / 4) {
+            if self.is_reading(&disc, part, &[part], 0) {
                 return Again;
             }
             let bytes = disc.read_file(part).unwrap_or_default();
@@ -818,6 +890,11 @@ impl Kernel<'_> {
             if self.waits_for_card(1) {
                 return Again;
             }
+        } else if let Some(disc) = self.board.cdrom.disc().cloned() {
+            let directory = self.disc_directory(&pattern).map(|(_, directory, _)| directory.place);
+            if self.is_reading_volume(&disc, directory, 0) {
+                return Again;
+            }
         }
         self.set_word(var::SEARCH_PORT, port);
         self.set_word(var::SEARCH_NEXT, 0);
@@ -830,6 +907,7 @@ impl Kernel<'_> {
         let (port, next) = (self.word(var::SEARCH_PORT), self.word(var::SEARCH_NEXT) as usize);
         let erased = self.word(var::FIND_DELETED) != 0;
         let found = if port == NONE {
+            self.takes(0, 66_000);
             self.disc_directory(&pattern).and_then(|(_, directory, pattern)| {
                 let pattern = pattern.split(';').next().unwrap_or("").to_owned();
                 let (i, (name, (sector, size))) = directory
