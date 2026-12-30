@@ -14,7 +14,7 @@ use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
 use okmd_core::arena::{Arena, PAGES, RAM_START};
 use okmd_core::bus::{Bus, StatusLoop};
-use okmd_core::m68k::{Bus as _, Regs, TRACE, alu};
+use okmd_core::m68k::{Bus as _, Regs, State, TRACE, alu};
 use okmd_core::system::MegaDrive;
 
 use crate::ctx::{DECLINED, ExitReason, HOW_BEFORE, HOW_BYTES, HOW_IN_RAM, HOW_WRITE, JitCtx, MASK, Targets};
@@ -211,10 +211,21 @@ enum Dispatch {
     Loop,
     /// The interpreter runs the instruction there.
     Interpret,
-    /// New code, which the interpreter runs up to a jump.
+    /// New code, which the interpreter runs up to a jump to code that is not.
     New,
     /// Code not worth entering, which it runs as long as it stays near ([`NEAR`]).
     Rest,
+}
+
+/// How far [`X64Jit::interpret`] goes.
+#[derive(Debug, Clone, Copy)]
+enum Stretch {
+    /// An instruction.
+    One,
+    /// Up to a jump to code that is not new, or at which the dispatcher may have something.
+    New,
+    /// Until it is more than `span` bytes after `first`, or at a loop of the dispatcher's.
+    Near { first: u32, span: u32 },
 }
 
 #[derive(Debug)]
@@ -400,6 +411,10 @@ impl X64Jit {
     /// What to do at `pc`, with `a` in the address registers: its block is compiled now if there is
     /// none, unless its code is new ([`Seen`]).
     fn find(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Dispatch {
+        // Most new code: the maps are looks at memory that is far away.
+        if self.seen.as_mut().is_some_and(|s| s.is_new_and_unknown(pc)) {
+            return Dispatch::New;
+        }
         match self.blocks.get(&pc) {
             Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
             Some(Entry { kind: Kind::Poll(_) | Kind::Fill(_), .. }) => return Dispatch::Loop,
@@ -423,6 +438,9 @@ impl X64Jit {
             _ => None,
         };
         self.blocks.insert(pc, entry);
+        if let Some(seen) = &mut self.seen {
+            seen.know(pc);
+        }
         if let Some(around) = around {
             self.go_on_stopping(pc, around);
         }
@@ -543,11 +561,12 @@ impl X64Jit {
         }
         emit_block(&mut self.emitted, &block, Stops::Before, self.code.next_rx(), &self.env, arena, a);
         self.stats.blocks_compiled += 1;
-        if let Some(seen) = &mut self.seen {
-            seen.compiled();
-        }
         for i in &self.emitted.inner {
             self.within.insert(i.pc, pc);
+        }
+        if let Some(seen) = &mut self.seen {
+            seen.compiled();
+            self.emitted.inner.iter().for_each(|i| seen.know(i.pc));
         }
         self.install(pages, None, words)
     }
@@ -777,25 +796,13 @@ impl X64Jit {
                         continue;
                     }
                     Dispatch::New => {
-                        loop {
-                            let pc = console.cpu.regs.pc;
-                            console.cpu.step(&mut console.bus);
-                            self.stats.interpreted += 1;
-                            after(console, None)?;
-                            let on = console.cpu.regs.pc.wrapping_sub(pc);
-                            let stops = !(2..=10).contains(&on) || console.bus.clock >= console.bus.deadline;
-                            if stops || !console.prepare() {
-                                break;
-                            }
-                        }
+                        self.interpret(console, Stretch::New, &mut after)?;
                         continue;
                     }
                 }
             }
             interpret = false;
-            console.cpu.step(&mut console.bus);
-            self.stats.interpreted += 1;
-            after(console, None)?;
+            self.interpret(console, Stretch::One, &mut after)?;
         }
         console.bus.end_frame();
         Ok(())
@@ -958,23 +965,51 @@ impl X64Jit {
         near: u32,
         after: &mut impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let (event, first) = (console.bus.deadline, console.cpu.regs.pc.wrapping_sub(near));
-        while console.bus.clock < event
-            && console.bus.deadline == event
-            && console.cpu.regs.pc.wrapping_sub(first) <= near.saturating_mul(2)
-            && console.prepare()
-        {
+        let first = console.cpu.regs.pc.wrapping_sub(near);
+        self.interpret(console, Stretch::Near { first, span: near.saturating_mul(2) }, after)
+    }
+
+    /// Runs the next instruction, before which nothing else comes ([`MegaDrive::prepare`]), in the
+    /// interpreter, and those after it as far as `stretch` goes: up to one before which something does at
+    /// most.
+    ///
+    /// A scene that begins has thousands of instructions that run once or twice. With a call of the
+    /// interpreter for each, and the dispatcher's looks after each jump, they took a third longer.
+    #[inline(never)]
+    fn interpret<E>(
+        &mut self,
+        console: &mut MegaDrive,
+        stretch: Stretch,
+        after: &mut impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let event = console.bus.deadline;
+        debug_assert!(console.bus.clock < event && console.bus.irq <= console.cpu.regs.mask());
+        loop {
             let from = console.cpu.regs.pc;
-            console.cpu.step(&mut console.bus);
+            console.cpu.step_inlined(&mut console.bus);
             self.stats.interpreted += 1;
             after(console, None)?;
-            // A loop goes back to its start: looking at each instruction took 1% of a game's time.
-            let to = console.cpu.regs.pc;
-            if to <= from && matches!(self.recent[recent_slot(to)], Recent { pc, entry: LOOP, .. } if pc == to) {
-                break;
+            let (regs, bus) = (&console.cpu.regs, &console.bus);
+            if bus.clock >= event || bus.deadline != event || bus.irq > regs.mask() || regs.state != State::Running {
+                return Ok(());
+            }
+            let to = regs.pc;
+            let goes_on = match stretch {
+                Stretch::One => false,
+                Stretch::New => {
+                    (2..=10).contains(&to.wrapping_sub(from))
+                        || self.seen.as_mut().is_some_and(|s| s.is_new_and_unknown(to))
+                }
+                // A loop goes back to its start: looking at each instruction took 1% of a game's time.
+                Stretch::Near { first, span } => {
+                    let recent = &self.recent[recent_slot(to)];
+                    to.wrapping_sub(first) <= span && !(to <= from && recent.pc == to && recent.entry == LOOP)
+                }
+            };
+            if !goes_on {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// Runs compiled code from `entry` on, which takes `spent` cycles to be spent already, and gives why

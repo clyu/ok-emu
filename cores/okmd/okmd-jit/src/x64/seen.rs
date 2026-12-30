@@ -13,14 +13,17 @@ const BLOCKS: u32 = 16;
 /// Runs in the interpreter that take longer than compiling the code does.
 const MANY_RUNS: u8 = 64;
 
+/// The bit in a count that says that the dispatcher may have something at an address with it.
+const KNOWN: u8 = 0x80;
+
 /// Log2 of the counts in [`Seen`], and of those in a cache line of the host.
 const BITS: u32 = 18;
 const LINE_BITS: u32 = 6;
 
 #[derive(Debug)]
 pub struct Seen {
-    /// How often the interpreter has run code from each address on, up to [`MANY_RUNS`]: some share a
-    /// count, whose code is then compiled sooner.
+    /// How often the interpreter has run code from each address on, up to [`MANY_RUNS`], and [`KNOWN`]:
+    /// some share a count, whose code is then compiled sooner.
     counts: Box<[u8]>,
     /// The blocks compiled in this frame.
     blocks: u32,
@@ -33,12 +36,28 @@ impl Default for Seen {
 }
 
 impl Seen {
-    /// Whether the interpreter is to run the code from `pc` on now, which counts.
-    pub fn is_new(&mut self, pc: u32) -> bool {
+    /// Where the count of `pc` is.
+    fn at(pc: u32) -> usize {
         let key = pc >> 1;
         let line = (key >> LINE_BITS).wrapping_mul(0x9E37_79B1) >> (32 - (BITS - LINE_BITS));
-        let count = &mut self.counts[(line << LINE_BITS | key & ((1 << LINE_BITS) - 1)) as usize];
-        let new = *count < if self.blocks < BLOCKS { RUNS } else { MANY_RUNS };
+        (line << LINE_BITS | key & ((1 << LINE_BITS) - 1)) as usize
+    }
+
+    /// The dispatcher has something at `pc`, or a block that has an instruction there.
+    pub fn know(&mut self, pc: u32) {
+        self.counts[Self::at(pc)] |= KNOWN;
+    }
+
+    /// [`Seen::is_new`] for an address at which the dispatcher has not looked for anything: gives false
+    /// if it may have something there.
+    pub fn is_new_and_unknown(&mut self, pc: u32) -> bool {
+        self.counts[Self::at(pc)] & KNOWN == 0 && self.is_new(pc)
+    }
+
+    /// Whether the interpreter is to run the code from `pc` on now, which counts.
+    pub fn is_new(&mut self, pc: u32) -> bool {
+        let count = &mut self.counts[Self::at(pc)];
+        let new = *count & !KNOWN < if self.blocks < BLOCKS { RUNS } else { MANY_RUNS };
         *count += u8::from(new);
         new
     }
@@ -73,5 +92,18 @@ mod tests {
         seen.frame();
         assert!(!seen.is_new(0x3000));
         assert_eq!(runs(&mut seen, 0x4000), RUNS.into());
+    }
+
+    #[test]
+    fn code_that_the_dispatcher_knows_counts_as_before() {
+        let mut seen = Seen::default();
+        assert!(seen.is_new_and_unknown(0x1000));
+        seen.know(0x1000);
+        assert!(!seen.is_new_and_unknown(0x1000));
+        assert_eq!((0..1000).take_while(|_| seen.is_new(0x1000)).count(), usize::from(RUNS) - 1);
+        assert!(!seen.is_new_and_unknown(0x1000));
+        assert!(seen.is_new_and_unknown(0x1002));
+        seen.clear();
+        assert!(seen.is_new_and_unknown(0x1000));
     }
 }

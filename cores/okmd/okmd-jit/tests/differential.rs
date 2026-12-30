@@ -578,6 +578,37 @@ fn interrupts_come_between_the_same_instructions_of_compiled_code() {
     }
 }
 
+#[test]
+fn new_code_that_stops_waits_for_the_interrupt() {
+    if !Jit::supported() {
+        return;
+    }
+    // An interrupt after every line of the picture; move.w #$2000,sr
+    let mut words = Vec::new();
+    for register in [0x8014, 0x8164, 0x8A00] {
+        words.extend([0x33FC, register, 0x00C0, 0x0004]);
+    }
+    words.extend([0x46FC, 0x2000]);
+    // 300 times, each elsewhere and at another time before the interrupt: nops; stop #$2000; then when
+    // that was goes into a sum: move.w ($C00008).l,d0; add.w d0,d7
+    for n in 0..300 {
+        words.extend(vec![0x4E71; n * 5 % 97]);
+        words.extend([0x4E72, 0x2000, 0x3039, 0x00C0, 0x0008, 0xDE40]);
+    }
+    words.push(0x60FE);
+    let console = || {
+        let mut console = program(&words);
+        let rom = console.bus.arena.region_mut(Memory::Rom);
+        for level in [4, 6] {
+            put(rom, 4 * (24 + level), &[0, INTERRUPT as u16]);
+        }
+        put(rom, INTERRUPT, &[0x4E73]);
+        console
+    };
+    let (d7, stats) = runs_alike_unskipped(console, 3);
+    assert!(d7 != 0 && stats.interpreted > 300 * 40, "{d7}, {stats:?}");
+}
+
 /// A console whose program changes the status register in 48 ways that `rng` chooses, again and
 /// again, with interrupts waiting, and writes down what it finds and what each exception does.
 fn with_changes_of_the_status(rng: &mut Rng) -> MegaDrive {

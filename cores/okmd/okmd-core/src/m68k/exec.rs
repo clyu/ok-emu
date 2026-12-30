@@ -49,6 +49,12 @@ impl Cpu {
     /// Interrupts and exceptions have functions of their own: inlined, they had each instruction save
     /// all registers of the host.
     pub fn step(&mut self, bus: &mut impl Bus) {
+        self.step_inlined(bus);
+    }
+
+    /// [`Cpu::step`] as a part of its caller, for a loop that runs many instructions: it is large.
+    #[inline(always)]
+    pub fn step_inlined(&mut self, bus: &mut impl Bus) {
         if self.regs.state != State::Running {
             bus.idle(4);
             return;
