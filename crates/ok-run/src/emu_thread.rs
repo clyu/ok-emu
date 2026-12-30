@@ -77,8 +77,10 @@ pub struct Shared<M: Machine> {
     pub frame: Mutex<FrameSlot>,
     pub paused: AtomicBool,
     pub running: AtomicBool,
-    /// Frames emulated in real time (for the FPS counter).
+    /// Frames emulated in real time.
     pub frames: AtomicU64,
+    /// Frames a second, as last measured; None until then.
+    pub fps: Mutex<Option<f64>>,
     /// Status message for the window title (e.g. "state saved").
     pub message: Mutex<Option<(String, Instant)>>,
     /// ROM name and engine for the window title.
@@ -116,6 +118,7 @@ impl<M: Machine> Shared<M> {
             paused: AtomicBool::new(false),
             running: AtomicBool::new(true),
             frames: AtomicU64::new(0),
+            fps: Mutex::new(None),
             message: Mutex::new(None),
             title: Mutex::new(String::new()),
             movie: Mutex::new(None),
@@ -148,6 +151,41 @@ const MAX_RATE_ADJUST: f64 = 0.005;
 /// movie file, also while no frames run. Games save the moment they write it, so this bounds
 /// what a crash or a killed process can lose.
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the emulation speed is measured for, at least.
+const SPEED_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Measures the emulation speed from the start of a frame to that of another, which the pacing
+/// places exactly: over a time that starts or ends inside a frame, the count is off by up to
+/// one, which is 2 fps in half a second.
+#[derive(Debug, Default)]
+struct Speed {
+    /// When the first frame of the measurement started, and the frames run since.
+    since: Option<(Instant, u32)>,
+}
+
+impl Speed {
+    /// A frame starts `now`. Returns the frames a second when that ends a measurement; the
+    /// next one starts with the same frame.
+    fn frame(&mut self, now: Instant) -> Option<f64> {
+        let Some((start, frames)) = &mut self.since else {
+            self.since = Some((now, 0));
+            return None;
+        };
+        *frames += 1;
+        let time = now - *start;
+        if time < SPEED_INTERVAL {
+            return None;
+        }
+        let fps = f64::from(*frames) / time.as_secs_f64();
+        self.since = Some((now, 0));
+        Some(fps)
+    }
+
+    /// No frames run until the next call of `frame`: measure anew from there.
+    fn stop(&mut self) {
+        self.since = None;
+    }
+}
 
 pub struct EmuThread<M: Machine> {
     pub session: Session<M>,
@@ -183,6 +221,7 @@ impl<M: Machine> EmuThread<M> {
         // A frame or a command has run since the last save, which may have changed what it
         // writes.
         let mut unsaved = false;
+        let mut speed = Speed::default();
         while self.shared.running.load(Ordering::Relaxed) {
             if unsaved && saved_at.elapsed() >= SAVE_INTERVAL {
                 saved_at = Instant::now();
@@ -197,6 +236,9 @@ impl<M: Machine> EmuThread<M> {
             // due if something is unsaved.
             let idle = self.session.paused || pacing.held || self.session.machine.is_none();
             self.set_playing(!idle);
+            if idle {
+                speed.stop();
+            }
             let cmd = if !idle {
                 self.commands.try_recv().ok()
             } else if unsaved {
@@ -223,6 +265,9 @@ impl<M: Machine> EmuThread<M> {
             }
 
             // One frame.
+            if let Some(fps) = speed.frame(Instant::now()) {
+                *self.shared.fps.lock().unwrap() = Some(fps);
+            }
             self.session.local = *self.shared.input.lock().unwrap();
             let result = self.session.run_frame();
             unsaved = true;
@@ -487,4 +532,36 @@ pub fn spawn<M: Machine>(
 pub fn mcp_handle<M: Machine>(tx: &std::sync::mpsc::Sender<Command<M>>) -> ok_mcp::Handle<Session<M>> {
     let tx = tx.clone();
     ok_mcp::Handle::new(move |job| tx.send(Command::Job(job)).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The speeds measured over `frames` frames that start `period` apart from `start` on.
+    fn measure(speed: &mut Speed, start: Instant, period: Duration, frames: u32) -> Vec<f64> {
+        (0..frames).filter_map(|n| speed.frame(start + period * n)).collect()
+    }
+
+    /// Whether the interval is a little shorter or longer than a number of frames makes no
+    /// difference.
+    #[test]
+    fn a_steady_speed_measures_the_same_every_time() {
+        for rate in [60.0988, 59.9228, 59.817, 50.007] {
+            let period = Duration::from_secs_f64(1.0 / rate);
+            let measured = measure(&mut Speed::default(), Instant::now(), period, 1000);
+            assert!(measured.len() >= 30, "{rate}: {}", measured.len());
+            assert!(measured.iter().all(|fps| (fps - rate).abs() < 1e-4), "{rate}: {measured:?}");
+        }
+    }
+
+    #[test]
+    fn a_pause_is_in_no_measurement() {
+        let (period, start) = (Duration::from_millis(20), Instant::now());
+        let mut speed = Speed::default();
+        assert!(measure(&mut speed, start, period, 20).is_empty());
+        speed.stop();
+        let measured = measure(&mut speed, start + Duration::from_secs(60), period, 26);
+        assert_eq!(measured, [50.0]);
+    }
 }

@@ -136,8 +136,6 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 quit: false,
                 title: String::new(),
                 title_at: Instant::now(),
-                frames_at_title: 0,
-                fps: None,
                 shown: TitleState::default(),
                 crosshair: false,
             }))
@@ -164,12 +162,9 @@ struct WindowApp<C: Console> {
     redraw: Cell<bool>,
     /// The user asked to close the window.
     quit: bool,
-    /// The window's title, and when the speed in it was measured.
+    /// The window's title, and when the speed and the movie's frame in it were read.
     title: String,
     title_at: Instant,
-    frames_at_title: u64,
-    /// None until measured.
-    fps: Option<f64>,
     shown: TitleState,
     /// The mouse pointer is a crosshair.
     crosshair: bool,
@@ -264,23 +259,18 @@ impl<C: Console> WindowApp<C> {
             message: shared.message.lock().unwrap().clone().filter(|(_, at)| now < *at + MESSAGE_TIME),
         };
         let message_ends = state.message.as_ref().map(|(_, at)| *at + MESSAGE_TIME);
-        // The speed and the movie's frame change with every frame, which wakes the window:
-        // every half second is enough. What else changes shows at once, as the window may not
-        // wake again until there is something else to show.
+        // The movie's frame changes with every frame, which wakes the window: every half
+        // second is enough. What else changes shows at once, as the window may not wake again
+        // until there is something else to show.
         let due = now >= self.title_at + TITLE_INTERVAL;
         if !due && state == self.shown {
             return message_ends;
         }
-        let frames = self.shared.frames.load(Ordering::Relaxed);
-        if state.paused || self.shown.paused {
-            // The count starts again when the game goes on.
-            (self.title_at, self.frames_at_title) = (now, frames);
-        } else if due {
-            self.fps = Some((frames - self.frames_at_title) as f64 / (now - self.title_at).as_secs_f64());
-            (self.title_at, self.frames_at_title) = (now, frames);
+        if due {
+            self.title_at = now;
         }
         let mut title = format!("ok-emu - {}", state.rom);
-        if let Some(fps) = self.fps
+        if let Some(fps) = *shared.fps.lock().unwrap()
             && !state.paused
         {
             title.push_str(&format!(" - {fps:.1} fps"));
