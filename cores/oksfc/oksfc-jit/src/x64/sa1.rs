@@ -17,7 +17,7 @@ use oksfc_core::sa1::{
 };
 
 use super::emit::{CALL_DECLINE, CALL_WIDE, CALL_WRITE, Emitted, Env, Processor, emit_block, emit_call, emit_globals};
-use super::{EnterFn, KeyMap, READY, Seen};
+use super::{EnterFn, KeyMap, READY, Seen, have_ready};
 use crate::ctx::{ExitReason, JitCtx, Sa1Page, Targets};
 use crate::frontend::{BlockKey, CodeByte, decode_sa1_block};
 use crate::{JitError, Sa1Stats};
@@ -33,6 +33,10 @@ const MAX_RECOMPILES: u32 = 16;
 
 /// Bytes of the longest instruction.
 const MAX_INSN: u32 = 4;
+
+/// How many entries [`X64Sa1Jit::blocks`] has room for from the start: twice as many as the most
+/// that a game had, 13131. With [`X64Sa1Jit::unlinked`], which had 656, 2 MB.
+const ROOM: usize = 7 << 12;
 
 /// What the engine does at a block's key.
 #[derive(Debug)]
@@ -122,11 +126,16 @@ impl X64Sa1Jit {
         (engine as Box<dyn Any>).downcast().ok()
     }
 
-    /// Have the code cache's first pages ready, for a cartridge with the chip: a frame that
-    /// compiles hundreds of blocks would otherwise spend up to a tenth of its time waiting for
-    /// them.
-    pub fn prepare(&self) {
+    /// Have the code cache's first pages ready, for a cartridge with the chip, and room for what is
+    /// known of blocks: a frame that compiles hundreds of blocks would otherwise spend up to a
+    /// tenth of its time waiting for them.
+    pub fn prepare(&mut self) {
         self.code.populate(0..READY);
+        have_ready(&mut self.blocks, ROOM, || Entry::Interpret(None));
+        have_ready(&mut self.unlinked, ROOM / 16, Vec::new);
+        if let Some(seen) = &mut self.seen {
+            seen.clear();
+        }
     }
 
     pub fn stats(&self) -> Sa1Stats {

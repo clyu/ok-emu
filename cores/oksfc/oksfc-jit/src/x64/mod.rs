@@ -11,8 +11,8 @@ mod seen;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
+use ok_jit_x64::{CodeMemory, map_ready};
 use oksfc_core::Snes;
 use oksfc_core::arena::{ATTR_READ, ATTR_WRITE, Arena, PAGE_SHIFT, PAGE_SIZE, PAGES};
 use oksfc_core::bus::{Ahead, HblankPoll, SLOW, SysBus, speed};
@@ -42,6 +42,10 @@ const CACHE_SIZE: usize = 32 << 20;
 /// How much of the S-CPU's code cache, and of the SA-1's, [`X64Jit::prepare`] has ready: more than
 /// most games have compiled after a minute.
 const READY: usize = 2 << 20;
+/// How many entries [`X64Jit::blocks`] has room for from the start, and the other maps by what they
+/// hold beside it: none of 46 runs of games had more than 6559 blocks, 17626 instructions inside
+/// them and 1748 blocks to come that exits lead to. 2.5 MB.
+const ROOM: usize = 7 << 11;
 
 /// The times the code of a block in RAM may change before it is left to the interpreter: code
 /// that the program changes as it runs (an operand rewritten on each pass of a loop) would
@@ -84,6 +88,12 @@ impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
         self.0.rotate_left(26)
     }
+}
+
+/// Has room for `room` entries in `map`, in memory that is there, with entries of `value` while it
+/// is touched.
+fn have_ready<V>(map: &mut KeyMap<V>, room: usize, value: impl Fn() -> V) {
+    map_ready(map, room, |pc| (BlockKey { pc, m8: false, x8: false, memsel: false }, value()));
 }
 
 /// A compiled block: its entry, the pages of its code with their tags when it was compiled (a
@@ -378,15 +388,22 @@ impl X64Jit {
     }
 
     /// [`crate::Jit::prepare`].
-    pub fn prepare(&self, snes: &Snes) {
+    pub fn prepare(&mut self, snes: &Snes) {
         self.code.populate(0..READY);
+        have_ready(&mut self.blocks, ROOM, || Entry::Interpret(Vec::new()));
+        let block = BlockKey { pc: 0, m8: false, x8: false, memsel: false };
+        have_ready(&mut self.within, 2 * ROOM, || Within { block, entry: 0, start: 0 });
+        have_ready(&mut self.unlinked, ROOM / 4, Vec::new);
+        if let Some(seen) = &mut self.seen {
+            seen.clear();
+        }
         if snes.bus.sa1.is_some()
-            && let Some(sa1) = &self.sa1
+            && let Some(sa1) = &mut self.sa1
         {
             sa1.prepare();
         }
         if snes.bus.gsu.is_some()
-            && let Some(gsu) = &self.gsu
+            && let Some(gsu) = &mut self.gsu
         {
             gsu.prepare();
         }

@@ -276,10 +276,11 @@ impl Jit {
         }
     }
 
-    /// Have ready what the first frames of `snes` would otherwise wait for: 2 MB of memory for the
-    /// S-CPU's code, 2 MB for the SA-1's if there is one, and 4 MB for the GSU's with a Super FX,
-    /// which takes one to three milliseconds.
-    pub fn prepare(&self, snes: &Snes) {
+    /// Have ready what the first frames of `snes`, and those with new code, would otherwise wait
+    /// for: 2 MB of memory for the S-CPU's code, 2 MB for the SA-1's if there is one, and 4 MB for
+    /// the GSU's with a Super FX, and for each some 2 MB for what is known of its blocks. This
+    /// takes three to seven milliseconds.
+    pub fn prepare(&mut self, snes: &Snes) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.prepare(snes);
         #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]

@@ -27,7 +27,7 @@ impl Engine {
         match kind {
             EngineKind::Interp => Engine::Interp,
             EngineKind::Jit => match Jit::new(JitConfig::default()) {
-                Ok(jit) => {
+                Ok(mut jit) => {
                     jit.prepare(snes);
                     Engine::Jit(Box::new(jit))
                 }

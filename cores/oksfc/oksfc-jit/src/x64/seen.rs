@@ -39,6 +39,8 @@ impl Seen {
         new
     }
 
+    /// Forget all. The first time, it has the counts' memory there too, which the kernel gives
+    /// as it is written to.
     pub fn clear(&mut self) {
         self.0.fill(0);
     }

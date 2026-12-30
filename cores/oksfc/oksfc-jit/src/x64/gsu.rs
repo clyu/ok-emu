@@ -52,7 +52,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::offset_of;
 
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
-use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_fused_short, align_jump};
+use ok_jit_x64::{Assembler as Asm, CodeMemory, align_fused, align_fused_short, align_jump, map_ready, vec_ready};
 use oksfc_core::gsu::{CACHE_SIZE, Gsu, GsuEngine, NO_LINE, Ran, layout, por, sfr};
 
 use crate::gsu::{Block, BlockEnd, Flow, GsuKey, Insn, Mode, Prefix, decode_block, in_window};
@@ -72,6 +72,10 @@ const ROOM: usize = 256 << 10;
 /// How much of the code cache [`X64GsuJit::prepare`] has ready: about what Doom and Star Fox
 /// have compiled once their 3D engines run.
 const READY: usize = 4 << 20;
+/// How many places [`X64GsuJit::places`] has room for from the start, and the lists of what they
+/// lead to by what they hold beside it: Doom has 16646 places, 7972 exits, 1456 blocks and 2872
+/// paths, and no game had more. 2 MB.
+const PLACES: usize = 7 << 12;
 
 /// What generated code reads besides the chip (`r14` points here).
 #[derive(Debug, Default)]
@@ -421,10 +425,15 @@ impl X64GsuJit {
         })
     }
 
-    /// Have the code cache's first pages ready, for a cartridge with the chip: a frame that
-    /// compiles hundreds of blocks would otherwise spend a sixth of its time waiting for them.
-    pub fn prepare(&self) {
+    /// Have the code cache's first pages ready, for a cartridge with the chip, and room for what is
+    /// known of blocks: a frame that compiles hundreds of blocks would otherwise spend a sixth of
+    /// its time waiting for them.
+    pub fn prepare(&mut self) {
         self.code.populate(0..READY);
+        map_ready(&mut self.places, PLACES, |n| (n.into(), Place::default()));
+        vec_ready(&mut self.exits, PLACES / 2);
+        vec_ready(&mut self.sources, PLACES / 8);
+        vec_ready(&mut self.paths, PLACES / 8);
     }
 
     pub fn stats(&self) -> GsuStats {
