@@ -22,8 +22,9 @@
 //! and does not begin otherwise. One that so often did not is compiled a second time, with a look
 //! before each instruction ([`Stops::Between`]), and goes on in that code then.
 //!
-//! Where an event is due, code in ROM has the bus run it ([`Env::events`]) and goes on. Code in RAM
-//! leaves: the Z80 runs up to there with it, and may change words that the 68000 has fetched already.
+//! Where an event is due, the code has the bus run it ([`Env::events`]) and goes on. Code in RAM leaves
+//! if the Z80, which runs up to there with it, wrote to the 68000's memory: that may have changed the
+//! rest of the block, and words of it that the 68000 has fetched already.
 //!
 //! Code in RAM compares its words as it is entered, but not the displacements that the program changes
 //! ([`Insn::varying`]). It reads those as it gets to them, which still have what the 68000 has fetched
@@ -378,10 +379,9 @@ struct Gen<'a> {
     read: u8,
 }
 
-/// Compiles `block` for the host address `base`. One that stops between its instructions is in ROM.
-/// The address registers are taken to hold `a` ([`Gen::held`]).
+/// Compiles `block` for the host address `base`. The address registers are taken to hold `a`
+/// ([`Gen::held`]).
 pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, env: &Env, arena: &Arena, a: &[u32; 8]) {
-    debug_assert!(stops == Stops::Before || !block.in_ram);
     out.sites.clear();
     out.links.clear();
     out.inner.clear();
@@ -409,13 +409,14 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
     };
     asm!(g.ops ; =>again);
     if stops == Stops::Before {
-        g.enter(budget, modified);
+        g.enter(budget);
     }
+    g.compare(modified);
     let mut lead = block.lead;
     for (i, insn) in block.insns.iter().enumerate() {
         g.insn = *insn;
         if stops == Stops::Between {
-            g.start();
+            g.start(i == 0);
         }
         // Not in RAM, where the block's start compares all of its code, nor where V is taken to
         // be 0: it is after the instruction before, but need not be after a jump from elsewhere.
@@ -904,9 +905,6 @@ impl Gen<'_> {
     fn stop_at(&mut self, pc: u32, spent: u32, again: DynamicLabel) {
         self.spend(spent);
         asm!(self.ops ; mov ecx, pc as i32);
-        if self.block.in_ram {
-            return self.jump_to(self.env.exits[ExitReason::Budget as usize]);
-        }
         self.call_to(self.env.events);
         if spent != 0 {
             alu_imm(&mut self.ops, Alu::Add, LEFT, spent as i32);
@@ -2352,13 +2350,17 @@ impl Gen<'_> {
     // ---- the block's start
 
     /// The start of an instruction in a block that stops before each: all that it, and what comes
-    /// after a stop, may look at is where the entries expect it, and the event is still ahead.
-    fn start(&mut self) {
+    /// after a stop, may look at is where the entries expect it, and the event is still ahead. Code in
+    /// RAM is entered at the `first` alone, where it is compared.
+    fn start(&mut self, first: bool) {
         self.save();
         self.even = 0;
         (self.insn.flags_seen, self.insn.x_seen) = (true, true);
         let (pc, spent) = (self.insn.pc, self.spent);
-        self.out.starts.push(Start { pc, start: self.ops.offset().0 as u32, spent });
+        if first || !self.block.in_ram {
+            let start = if first { 0 } else { self.ops.offset().0 as u32 };
+            self.out.starts.push(Start { pc, start, spent });
+        }
         self.stop(pc, 0);
     }
 
@@ -2372,11 +2374,14 @@ impl Gen<'_> {
         self.cold.push(Cold::Stop { label, again, pc, spent });
     }
 
-    /// Whether the block may run up to its last instruction before the next event, and its code
-    /// in RAM is what it was.
-    fn enter(&mut self, budget: DynamicLabel, modified: DynamicLabel) {
+    /// Whether the block may run up to its last instruction before the next event.
+    fn enter(&mut self, budget: DynamicLabel) {
         let lead = self.block.lead as i32;
         align_fused(&mut self.ops, self.base, |ops| alu_imm(ops, Alu::Cmp, LEFT, lead), |ops| asm!(ops ; jle =>budget));
+    }
+
+    /// Whether the block's code is what it was, if it is in RAM.
+    fn compare(&mut self, modified: DynamicLabel) {
         if !self.block.in_ram {
             return;
         }
@@ -2473,8 +2478,8 @@ pub struct Globals {
 /// Emits at host address `base` the entry routine, which loads the guest's registers and jumps to
 /// a block, and those of [`Env`]. `device` is the function that [`Env::device`] calls, an `extern
 /// "sysv64" fn(*mut JitCtx, addr: u32, value: u32) -> u64` that gives a [`DECLINED`] or what was read,
-/// and `events` that of [`Env::events`], an `extern "sysv64" fn(*mut JitCtx) -> u32` that gives why
-/// the code is to leave, or [`ExitReason::Next`].
+/// and `events` that of [`Env::events`], an `extern "sysv64" fn(*mut JitCtx, pc: u32) -> u32` that
+/// gives why the code is to leave, or [`ExitReason::Next`].
 pub fn emit_globals(base: usize, device: usize, events: usize) -> Globals {
     let mut ops = Assembler::new();
     let mapped = || (0..16u8).filter_map(|r| HOST[usize::from(r)].map(|host| (off::D + 4 * r as i8, host)));

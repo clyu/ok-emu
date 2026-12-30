@@ -582,11 +582,8 @@ impl X64Jit {
     /// The next event is too near for the code at `pc`. Gives code of the block around it that goes on
     /// from there and stops for the event, with the cycles that it takes to be spent already: the
     /// block is compiled so now if that was so often, and it and its entries go there themselves from
-    /// then on. None for a block in RAM.
+    /// then on.
     fn stopping(&mut self, arena: &Arena, pc: u32, a: &[u32; 8]) -> Option<(usize, u32)> {
-        if pc & 0xFF_FFFF >= RAM_START {
-            return None;
-        }
         let around = self.block_around(pc).unwrap_or(pc);
         let b = compiled(&mut self.blocks, around)?;
         if b.stopping.is_none() {
@@ -594,7 +591,12 @@ impl X64Jit {
             if b.waits < WAITS && self.seen.is_some() || self.code.remaining() < LARGEST {
                 return None;
             }
-            let block = decode_block(arena, around);
+            let mut block = decode_block(arena, around);
+            self.varying.mark(&mut block);
+            if block.insns.is_empty() {
+                // It is in RAM, and changed since.
+                return None;
+            }
             // At its start the address registers mostly held what they hold here, or something near.
             emit_block(&mut self.emitted, &block, Stops::Between, self.code.next_rx(), &self.env, arena, a);
             let code = self.code.rx_base() + self.place()?;
@@ -1005,7 +1007,7 @@ impl X64Jit {
         bus.clock = ctx.end.wrapping_add_signed(-i64::from(ctx.left));
         regs.pc = ctx.pc;
         // The words that the processor has fetched.
-        if let (Some(ir), Some(irc)) = (code_word(&bus.arena, ctx.pc), code_word(&bus.arena, ctx.pc.wrapping_add(2))) {
+        if let Some([ir, irc]) = ctx.prefetched.take().or_else(|| words_at(&bus.arena, ctx.pc)) {
             (regs.ir, regs.irc) = (ir, irc);
             bus.open = irc;
         } else {
@@ -1086,17 +1088,26 @@ unsafe extern "sysv64" fn device_access(ctx: *mut JitCtx, addr: u32, value: u32)
     read.into()
 }
 
-/// Called by compiled code in ROM between two instructions where the next event is due: runs the
+/// The words that the processor has fetched before the instruction at `pc`, if they are in memory.
+fn words_at(arena: &Arena, pc: u32) -> Option<[u16; 2]> {
+    Some([code_word(arena, pc)?, code_word(arena, pc.wrapping_add(2))?])
+}
+
+/// Called by compiled code before the instruction at `pc` where the next event is due: runs the
 /// events, and gives [`ExitReason::Next`] for the code to go on with the clock and the next event as
-/// they are then, or else the reason to leave for.
+/// they are then, or else the reason to leave for. For code in RAM that is also that the Z80 wrote to
+/// the 68000's memory: the interpreter then runs the words fetched before, and the block is compared
+/// when it is entered again.
 ///
 /// One comes at the end of each line at least. The dispatcher ran them at first, which was what nine
 /// tenths of the entries into compiled code came from, and some 5% of the time of ordinary frames.
+/// Code in RAM left for them for longer. In a game that draws with such code while the Z80 plays
+/// samples, the interpreter ran the instructions before each event: 6000 of them in a frame.
 ///
 /// # Safety
 ///
 /// As for [`device_access`].
-unsafe extern "sysv64" fn run_events(ctx: *mut JitCtx) -> u32 {
+unsafe extern "sysv64" fn run_events(ctx: *mut JitCtx, pc: u32) -> u32 {
     // SAFETY: the caller's.
     let ctx = unsafe { &mut *ctx };
     // SAFETY: `X64Jit::run` put the bus there, and leaves it to compiled code while it runs.
@@ -1106,15 +1117,18 @@ unsafe extern "sysv64" fn run_events(ctx: *mut JitCtx) -> u32 {
     if bus.vdp.frames != ctx.frame {
         return ExitReason::Budget as u32;
     }
+    let fetched = if pc & 0xFF_FFFF >= RAM_START { words_at(&bus.arena, pc) } else { None };
+    let written = bus.written_by_sub;
     bus.events();
     ctx.events += 1;
+    ctx.prefetched = fetched.filter(|_| bus.written_by_sub != written);
     let left = (bus.deadline - bus.clock).min(i32::MAX as u64);
     ctx.left = left as i32;
     ctx.end = bus.clock + left;
     ctx.irq = u32::from(bus.irq) << 8;
     let interrupted = ctx.irq > ctx.system & MASK;
-    let reason = if interrupted || bus.vdp.frames != ctx.frame { ExitReason::Event } else { ExitReason::Next };
-    reason as u32
+    let leaves = interrupted || ctx.prefetched.is_some() || bus.vdp.frames != ctx.frame;
+    (if leaves { ExitReason::Event } else { ExitReason::Next }) as u32
 }
 
 /// N, Z, V and C as LAHF and SETO AL leave them.

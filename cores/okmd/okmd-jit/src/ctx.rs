@@ -14,13 +14,14 @@ pub enum ExitReason {
     /// targets. Nothing of it was done.
     Interpret = 1,
     /// The next event might be before the last instruction of the block that `pc` is in. Or it is due,
-    /// where the code does not have the bus run it: in RAM, and once the frame's picture is done.
+    /// where the code does not have the bus run it: once the frame's picture is done.
     Budget = 2,
     /// The code of the block at `pc` in RAM is no longer what it was compiled from.
     Modified = 3,
     /// What comes before the instruction at `pc` is not compiled code's: an interrupt, which an event
     /// brought or which the status register no longer holds back, or the end of the frame's picture,
-    /// which an event was.
+    /// which an event was. Or the instruction itself is not, as it is in RAM, where the Z80 wrote
+    /// something during an event ([`JitCtx::prefetched`]).
     Event = 4,
     /// Not of compiled code: the dispatcher skipped iterations of the polling loop at the address
     /// that was entered ([`crate::frontend::poll_loop`]), or ran the loop there that fills VRAM
@@ -69,6 +70,9 @@ pub struct JitCtx {
     pub frame: u64,
     /// The times that compiled code had the bus run the events that were due.
     pub events: u64,
+    /// The two words that the processor has fetched at `pc`, where the memory there may hold others by
+    /// now.
+    pub prefetched: Option<[u16; 2]>,
 }
 
 /// [`JitCtx::how`]: the cycles from the block's entry to the access,

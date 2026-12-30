@@ -212,6 +212,9 @@ pub struct Bus {
     watch_pages: Vec<usize>,
     /// Counts the times that pages were mapped otherwise: the JIT looks at its code again then.
     pub map_generation: u64,
+    /// Counts the bytes that the Z80 wrote to the 68000's memory. Nothing else changes that in
+    /// [`Bus::events`], after which compiled code in RAM goes on if none was written.
+    pub written_by_sub: u64,
 }
 
 impl Bus {
@@ -238,6 +241,7 @@ impl Bus {
             watch: None,
             watch_pages: Vec::new(),
             map_generation: 0,
+            written_by_sub: 0,
         };
         bus.map_rom()?;
         Ok(bus)
@@ -806,6 +810,7 @@ impl Bus {
             0..=0x3F | 0xE0..=0xFF => {
                 self.note(addr, u16::from(v), 1, true);
                 self.store(addr, v);
+                self.written_by_sub += 1;
             }
             0xC0..=0xDF if addr & 0x7_00E0 == 0 => {
                 let (vdp, source) = vdp!(self);

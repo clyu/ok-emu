@@ -513,10 +513,36 @@ fn blocks_run_compiled_up_to_events_that_come_all_the_time() {
         0x41F8, 0x9000, 0x7007, 0xC047, 0xE069, 0xC4C7, 0x3080, 0xD650, 0xE353, 0xD983, 0x5247, 0xB847, 0x6502, 0x4844,
         0x60E6,
     ];
-    let (_, stats) = runs_alike_unskipped(|| with_events_all_the_time(program(&words)), 6);
-    assert!(stats.stopping_blocks > 0 && stats.events > 6 * 1000, "{stats:?}");
-    assert!(stats.dispatches < 100, "the code goes on after them: {stats:?}");
-    assert!(stats.interpreted < 1000, "some 10,000 a frame ran compiled: {stats:?}");
+    let in_ram = || {
+        // jmp $FF2000
+        let mut console = program(&[0x4EF9, 0x00FF, 0x2000]);
+        put(console.bus.arena.region_mut(Memory::Ram), 0x2000, &words);
+        console
+    };
+    for console in [&(|| program(&words)) as &dyn Fn() -> MegaDrive, &in_ram] {
+        let (_, stats) = runs_alike_unskipped(|| with_events_all_the_time(console()), 6);
+        assert!(stats.stopping_blocks > 0 && stats.events > 6 * 1000, "{stats:?}");
+        assert!(stats.dispatches < 100, "the code goes on after them: {stats:?}");
+        assert!(stats.interpreted < 1000, "some 10,000 a frame ran compiled: {stats:?}");
+    }
+}
+
+#[test]
+fn code_in_ram_that_changes_is_compared_where_an_event_is_near_too() {
+    if !Jit::supported() {
+        return;
+    }
+    // Over and over, at $FF2000: mulu.w d7,d2 twice; addq.w #1,d7; rts. Then the same with abcd d0,d1
+    // first, which is the interpreter's, with addq.w #2 for the one, and with ABCD again.
+    let mut start = Vec::new();
+    for [first, quick] in [[0xC4C7, 0x5247], [0xC300, 0x5247], [0xC4C7, 0x5447], [0xC300, 0x5447]] {
+        // move.l #,($FF2000).l; move.l #,($FF2004).l; jsr $FF2000
+        start.extend([0x23FC, first, 0xC4C7, 0x00FF, 0x2000, 0x23FC, quick, 0x4E75, 0x00FF, 0x2004]);
+        start.extend([0x4EB9, 0x00FF, 0x2000]);
+    }
+    start.extend([0x4EF8, CODE as u16]);
+    let (sum, stats) = runs_alike_unskipped(|| with_events_all_the_time(program(&start)), 1);
+    assert!(sum > 100 && stats.self_modified > 0, "{sum}, {stats:?}");
 }
 
 #[test]
@@ -1403,6 +1429,42 @@ fn a_write_to_the_cartridge_s_registers_maps_other_memory_for_the_next_instructi
     assert!(a.cpu.regs.d[6] > 2000 && a.cpu.regs.d[5] > 2000, "{:X?}", a.cpu.regs);
 }
 
+/// `console` with its Z80 writing one of `values` to $FF9000 and then the other, over and over.
+fn with_the_z80_writing(mut console: MegaDrive, delay: u8, values: [u8; 2]) -> MegaDrive {
+    let mut sub = vec![0x21, 0x00, 0x60, 0x3E, 0x01];
+    // The window shows $FF8000 after 9 writes of 1 to $6000. Then, over and over: ld b,`delay`;
+    // ld a,; ld ($9000),a; djnz to itself; ld b,5; ld a,; ld ($9000),a; djnz to itself.
+    sub.extend([0x77; 9]);
+    sub.extend([0x06, delay, 0x3E, values[0], 0x32, 0x00, 0x90, 0x10, 0xFE]);
+    sub.extend([0x06, 5, 0x3E, values[1], 0x32, 0x00, 0x90, 0x10, 0xFE, 0x18, 0xEC]);
+    console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(&sub);
+    console.bus.sub.reset = false;
+    console
+}
+
+#[test]
+fn a_displacement_in_ram_that_the_z80_changes_is_that_fetched() {
+    if !Jit::supported() {
+        return;
+    }
+    // At $FF8FF6, a loop: 4 instructions of 4 cycles; add.w (,a1),d7, whose displacement at $FF9000 is
+    // $0 or $100; addq.w #1,d3; bra.s to the start.
+    let words = [0x5243, 0x5242, 0x5242, 0x4E71, 0xDE69, 0, 0x5243, 0x60F0];
+    for delay in 1..16 {
+        let console = || {
+            // lea ($FF3000).l,a1; jmp to the loop
+            let mut console = program(&[0x43F9, 0x00FF, 0x3000, 0x4EF9, 0x00FF, 0x8FF6]);
+            let ram = console.bus.arena.region_mut(Memory::Ram);
+            put(ram, 0x8FF6, &words);
+            put(ram, 0x3000, &[1]);
+            put(ram, 0x3100, &[2]);
+            with_the_z80_writing(console, delay, [0, 1])
+        };
+        let (sum, stats) = runs_alike_unskipped(console, 1);
+        assert!(sum > 1000 && stats.self_modified < 3, "{delay}: {sum}, {stats:?}");
+    }
+}
+
 #[test]
 fn code_in_ram_that_the_z80_changes_runs_as_fetched() {
     if !Jit::supported() {
@@ -1415,24 +1477,11 @@ fn code_in_ram_that_the_z80_changes_runs_as_fetched() {
         let back = 0x6000 | start.wrapping_sub(0x900C) & 0xFF;
         [first, 0x5242, 0x5242, 0x4E71, first, 0x7001, 0xDE80, 0xDC81, 0x7000, 0x7200, back]
     };
-    let sub = |delay: u8| {
-        let mut sub = vec![0x21, 0x00, 0x60, 0x3E, 0x01];
-        // The window shows $FF8000 after 9 writes of 1 to $6000. Then, over and over: ld b,`delay`;
-        // ld a,$70; ld ($9000),a; djnz to itself; ld b,5; ld a,$72; ld ($9000),a; djnz to itself.
-        sub.extend([0x77; 9]);
-        sub.extend([0x06, delay, 0x3E, 0x70, 0x32, 0x00, 0x90, 0x10, 0xFE]);
-        sub.extend([0x06, 5, 0x3E, 0x72, 0x32, 0x00, 0x90, 0x10, 0xFE, 0x18, 0xEC]);
-        sub
-    };
     let console = |start, first, delay| {
         // lea ($A11100).l,a4; jmp to `start`
         let mut console = program(&[0x49F9, 0x00A1, 0x1100, 0x4EF9, 0x00FF, start]);
-        let ram = console.bus.arena.region_mut(Memory::Ram);
-        put(ram, 0x8FF6, &words(start, first));
-        let sub = sub(delay);
-        console.bus.sub.ram_mut()[..sub.len()].copy_from_slice(&sub);
-        console.bus.sub.reset = false;
-        console
+        put(console.bus.arena.region_mut(Memory::Ram), 0x8FF6, &words(start, first));
+        with_the_z80_writing(console, delay, [0x70, 0x72])
     };
     // move.w (a4),d3 brings the Z80 up to it, and addq.w #1,d3 leaves that to the next event, which
     // may come before the first instruction of a block: the one that changes.
