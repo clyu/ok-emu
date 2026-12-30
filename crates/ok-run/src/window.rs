@@ -135,8 +135,6 @@ pub fn run<C: Console>(opts: GuiOptions<<C::Machine as Machine>::Config>, host: 
                 redraw: Cell::new(true),
                 quit: false,
                 title: String::new(),
-                title_at: Instant::now(),
-                shown: TitleState::default(),
                 crosshair: false,
             }))
         }),
@@ -162,27 +160,12 @@ struct WindowApp<C: Console> {
     redraw: Cell<bool>,
     /// The user asked to close the window.
     quit: bool,
-    /// The window's title, and when the speed and the movie's frame in it were read.
+    /// The window's title.
     title: String,
-    title_at: Instant,
-    shown: TitleState,
     /// The mouse pointer is a crosshair.
     crosshair: bool,
 }
 
-/// What the title shows besides the speed and the frame of a movie.
-#[derive(Debug, Default, PartialEq)]
-struct TitleState {
-    /// ROM and engine.
-    rom: String,
-    paused: bool,
-    movie: Option<MovieMode>,
-    /// A message and when it came, until it goes.
-    message: Option<(String, Instant)>,
-}
-
-/// How often the title shows the speed and the frame of a movie anew while the game runs.
-const TITLE_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a message stays in the title.
 const MESSAGE_TIME: Duration = Duration::from_secs(3);
 
@@ -248,46 +231,43 @@ impl<C: Console> WindowApp<C> {
 
     /// Show the ROM, the engine, the emulation speed or that the game is paused, the movie and
     /// a message in the title. Returns when the message goes.
+    ///
+    /// Window managers may draw the title bar anew for each title, and its buttons flicker or
+    /// miss a click then: a title has nothing that changes all the time while the game runs,
+    /// such as the frame of a movie, and is set only when it differs.
     fn show_title(&mut self, window: &dyn Window) -> Option<Instant> {
         let shared = &self.shared;
         let now = Instant::now();
-        let movie = *shared.movie.lock().unwrap();
-        let state = TitleState {
-            rom: shared.title.lock().unwrap().clone(),
-            paused: shared.paused.load(Ordering::Relaxed),
-            movie: movie.map(|m| m.mode),
-            message: shared.message.lock().unwrap().clone().filter(|(_, at)| now < *at + MESSAGE_TIME),
-        };
-        let message_ends = state.message.as_ref().map(|(_, at)| *at + MESSAGE_TIME);
-        // The movie's frame changes with every frame, which wakes the window: every half
-        // second is enough. What else changes shows at once, as the window may not wake again
-        // until there is something else to show.
-        let due = now >= self.title_at + TITLE_INTERVAL;
-        if !due && state == self.shown {
-            return message_ends;
-        }
-        if due {
-            self.title_at = now;
-        }
-        let mut title = format!("ok-emu - {}", state.rom);
+        let paused = shared.paused.load(Ordering::Relaxed);
+        let mut title = format!("ok-emu - {}", shared.title.lock().unwrap());
         if let Some(fps) = *shared.fps.lock().unwrap()
-            && !state.paused
+            && !paused
         {
             title.push_str(&format!(" - {fps:.1} fps"));
         }
-        match movie {
-            Some(m) if m.mode == MovieMode::Recording => title.push_str(&format!(" - REC {}", m.frames)),
-            Some(m) => title.push_str(&format!(" - REPLAY {}/{}", m.frame, m.frames)),
-            None => {}
+        if let Some(m) = *shared.movie.lock().unwrap() {
+            title.push_str(match m.mode {
+                MovieMode::Recording => " - REC",
+                MovieMode::Playing => " - REPLAY",
+            });
+            if paused {
+                title.push_str(&match m.mode {
+                    MovieMode::Recording => format!(" {}", m.frames),
+                    MovieMode::Playing => format!(" {}/{}", m.frame, m.frames),
+                });
+            }
         }
-        if state.paused {
+        if paused {
             title.push_str(" - paused");
         }
-        if let Some((msg, _)) = &state.message {
+        let mut message_ends = None;
+        if let Some((msg, at)) = &*shared.message.lock().unwrap()
+            && now < *at + MESSAGE_TIME
+        {
             title.push_str(" - ");
             title.push_str(msg);
+            message_ends = Some(*at + MESSAGE_TIME);
         }
-        self.shown = state;
         if title != self.title {
             window.set_title(&title);
             self.title = title;
