@@ -1065,9 +1065,19 @@ fn filling(rng: &mut Rng) -> MegaDrive {
     before.extend([0x44FC, rng.next() as u16 & 0x1F]);
     // Reading ROM all the time; and: ld hl,$6000; xor a; 7 times ld (hl),a; inc a; ld (hl),a twice, for
     // the window to show $C00000; then ld ($8000),a; djnz to itself; jr to the ld.
-    let writes = [&[0x21, 0x00, 0x60, 0xAF][..], &[0x77; 7], &[0x3C, 0x77, 0x77]].concat();
-    let writes = [&writes[..], &[0x32, 0x00, 0x80, 0x10, 0xFE, 0x18, 0xF9]].concat();
-    let sub = rng.pick(&[&[][..], &[], &[0x3A, 0x00, 0x80, 0x18, 0xFB], &writes]);
+    let window = [&[0x21, 0x00, 0x60, 0xAF][..], &[0x77; 7], &[0x3C, 0x77, 0x77]].concat();
+    let writes = [&window[..], &[0x32, 0x00, 0x80, 0x10, 0xFE, 0x18, 0xF9]].concat();
+    // Those that reach the VDP between the events that an often used window brings, before the chip has
+    // got what the loop wrote. The upper half of the status, which c sums up, tells of its FIFO, there:
+    // ld a,($8004); add a,c; rlca; ld c,a; jr to the ld.
+    let sum = [0x81, 0x07, 0x4F, 0x18];
+    let reads = [&window[..], &[0x3A, 0x04, 0x80], &sum, &[0xF8]].concat();
+    // Or at $7F04, or a write at $7F00, after some reads of ROM.
+    let rom = [0x3A, 0x00, 0x80];
+    let reads_near = [&rom.repeat(3)[..], &[0x3A, 0x04, 0x7F], &sum, &[0xEF]].concat();
+    let writes_near = [&rom.repeat(8)[..], &[0x32, 0x00, 0x7F, 0x18, 0xE3]].concat();
+    let subs = [&[][..], &[], &[0x3A, 0x00, 0x80, 0x18, 0xFB], &writes, &reads, &reads_near, &writes_near];
+    let sub = rng.pick(&subs);
     let mut console = waiting_for_vdp(&before, &lines, sub);
     put(console.bus.arena.region_mut(Memory::Rom), 0x70, &[0, RESTART as u16]);
     console

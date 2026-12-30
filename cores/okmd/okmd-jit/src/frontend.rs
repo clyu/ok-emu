@@ -861,7 +861,7 @@ impl FillLoop {
 /// port, once or several times, and count down with DBRA, if there is one. `a` are the address
 /// registers, one of which may have the port's address.
 ///
-/// The dispatcher has the bus run such loops up to each event ([`Console::run_data_loop`]).
+/// The dispatcher has the bus run such loops ([`Console::run_data_loop`]).
 pub fn fill_loop(arena: &Arena, pc: u32, a: &[u32; 8]) -> Option<FillLoop> {
     if pc & 0xFF_FFFF >= RAM_START {
         return None;

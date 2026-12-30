@@ -24,7 +24,7 @@ use crate::m68k;
 use crate::patch::RomPatch;
 use crate::sound::Sound;
 use crate::sub::{Engine, Sub};
-use crate::vdp::{DmaSource, Vdp};
+use crate::vdp::{DmaSource, Repeat, Vdp};
 use crate::watch::{BusWatch, WatchHit};
 
 /// Of every 128 cycles something on the bus takes 2, except from an access to what is neither ROM nor
@@ -201,6 +201,8 @@ pub struct Bus {
     pub board: Board,
     banked: bool,
     pub vdp: Vdp,
+    /// The words of [`Bus::run_data_loop`] that the VDP is still to be given, during events.
+    repeat: Option<Repeat>,
     pub sound: Sound,
     pub sub: Sub,
     /// What runs the Z80's code, or else the interpreter.
@@ -232,6 +234,7 @@ impl Bus {
             board: Board::new(cart),
             banked: cart.banked,
             vdp: Vdp::new(region.pal()),
+            repeat: None,
             sound: Sound::default(),
             sub: Sub::default(),
             sub_engine: None,
@@ -361,6 +364,9 @@ impl Bus {
         loop {
             self.take_stolen();
             let now = self.now();
+            if self.repeat.is_some() && now >= self.vdp.next_event() {
+                self.end_repeat();
+            }
             let (vdp, source) = vdp!(self);
             vdp.run_events(now, source);
             self.catch_up_sub(now);
@@ -495,20 +501,33 @@ impl Bus {
         self.watch.is_some()
     }
 
-    /// Runs the loop `l`, whose next instruction can run, up to the next event or to its end. No watch may
-    /// be set. A write that has the VDP end the line, and the frame, comes after that event is due.
+    /// Runs the loop `l`, whose next instruction can run, to its end, to an interrupt above `mask` or to
+    /// the end of the frame. Gives whether events brought either, after which that is to be seen to. No
+    /// watch may be set. A write that has the VDP end the line, and the frame, comes after an event is due.
     ///
     /// Games clear VRAM so: of 70 frames in which the processor of five games wrote 2000 words and more
     /// to the VDP, 69 spent most of them on such loops. With each word on its own, a frame of Toy Story
-    /// that writes 18000 took six times as long as others.
-    pub fn run_data_loop(&mut self, l: &mut DataLoop) {
+    /// that writes 18000 took six times as long as others. While the Z80 plays samples an event comes
+    /// after every four words or so: with the VDP given those before each, a frame took a fifth longer.
+    pub fn run_data_loop(&mut self, l: &mut DataLoop, mask: u8) -> bool {
+        let frame = self.vdp.frames;
         let words = l.bytes / 2;
         let halves = if words == 2 { [(l.value >> 16) as u16, l.value as u16] } else { [l.value as u16; 2] };
-        // As many as there is time for if nothing steals any.
-        let writes = self.deadline.saturating_sub(self.clock).div_ceil(u64::from(l.before + 4 * words + l.after));
-        let most = writes.min(u64::from(l.left) * u64::from(l.writes)) as u32 * words;
-        let mut repeat = self.vdp.start_repeat(halves, most);
-        while self.clock < self.deadline && l.left != 0 {
+        let (mut repeat, mut stopped) = (self.start_repeat(l, halves), false);
+        while l.left != 0 {
+            if self.clock >= self.deadline {
+                if self.vdp.frames != frame {
+                    break;
+                }
+                self.repeat = repeat;
+                self.events();
+                repeat = self.repeat.take();
+                if self.irq > mask || self.vdp.frames != frame {
+                    stopped = true;
+                    break;
+                }
+                repeat = repeat.or_else(|| self.start_repeat(l, halves));
+            }
             l.done += 1;
             if l.at == l.writes {
                 (l.at, l.left) = (0, l.left - 1);
@@ -533,6 +552,26 @@ impl Bus {
             l.at += 1;
         }
         if let Some(repeat) = repeat {
+            self.vdp.end_repeat(&repeat);
+        }
+        stopped
+    }
+
+    /// Begins with the words of the loop `l`, `halves` in turn, for as many as there is time for before the
+    /// VDP's next event if nothing steals any, or before any event if the line reads where some of those go.
+    fn start_repeat(&mut self, l: &DataLoop, halves: [u16; 2]) -> Option<Repeat> {
+        let words = l.bytes / 2;
+        let left = u64::from(l.left) * u64::from(l.writes);
+        let each = u64::from(l.before + 4 * words + l.after);
+        [self.vdp.next_event().div_ceil(CPU_DIVIDER), self.deadline].into_iter().find_map(|until| {
+            let writes = until.saturating_sub(self.clock).div_ceil(each);
+            self.vdp.start_repeat(halves, writes.min(left) as u32 * words)
+        })
+    }
+
+    /// Gives the VDP the words that are left of [`Bus::run_data_loop`], before anything else reaches it.
+    fn end_repeat(&mut self) {
+        if let Some(repeat) = self.repeat.take() {
             self.vdp.end_repeat(&repeat);
         }
     }
@@ -794,9 +833,11 @@ impl Bus {
                 v
             }
             0xC0..=0xDF if addr & 0x7_00E0 == 0 && addr & 0x1C != 0 => {
-                self.vdp.make_status_read(&source);
-                self.vdp.settle(&source);
-                self.vdp.status()
+                self.end_repeat();
+                let (vdp, source) = vdp!(self);
+                vdp.make_status_read(source);
+                vdp.settle(source);
+                vdp.status()
             }
             _ => 0xFFFF,
         }
@@ -813,6 +854,7 @@ impl Bus {
                 self.written_by_sub += 1;
             }
             0xC0..=0xDF if addr & 0x7_00E0 == 0 => {
+                self.end_repeat();
                 let (vdp, source) = vdp!(self);
                 vdp.make_status_read(source);
                 match addr & 0x1E {
@@ -837,6 +879,7 @@ impl Bus {
 
     /// Reads the VDP's status or counters for the Z80.
     pub(crate) fn read_vdp_for_sub(&mut self, addr: u16, time: u64) -> u8 {
+        self.end_repeat();
         let (vdp, source) = vdp!(self);
         vdp.make_status_read(source);
         let word = match addr & 0x1E {

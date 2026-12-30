@@ -113,7 +113,7 @@ enum StatusRead {
 /// Words that the processor writes to the data port over and over, which go side by side to a part of
 /// VRAM that nothing reads for the rest of the line: what [`Vdp::write_data`] does for each, without
 /// a look at the rest of the chip. From [`Vdp::start_repeat`] to [`Vdp::end_repeat`] nothing else may
-/// reach the chip.
+/// reach the chip but events that are not its own ([`Vdp::run_events`]).
 #[derive(Debug)]
 pub struct Repeat {
     timing: &'static Timing,
@@ -1013,12 +1013,12 @@ impl Vdp {
 
     /// Begins with words that the processor writes to the data port, `words` in turn and `most` of them
     /// at most. `None` if [`Vdp::write_data`] is to have each.
-    pub fn start_repeat(&self, words: [u16; 2], most: u32) -> Option<Repeat> {
-        let before = u32::from(self.waiting);
-        let entry = |i: u32| &self.fifo[(u32::from(self.first) + i) as usize & 3];
+    pub fn start_repeat(&mut self, words: [u16; 2], most: u32) -> Option<Repeat> {
+        let (before, fifo, first, address) = (u32::from(self.waiting), self.fifo, self.first, self.address);
+        let entry = |i: u32| &fifo[(u32::from(first) + i) as usize & 3];
         let bytes = self.repeat_bytes(before, before + most);
         let in_line = |i: u32| {
-            let address = self.address.wrapping_sub(2 * (before - i)) & 0x1_FFFF;
+            let address = address.wrapping_sub(2 * (before - i)) & 0x1_FFFF;
             entry(i).code & 0xF == 1 && entry(i).address == address
         };
         if most == 0
@@ -1032,7 +1032,7 @@ impl Vdp {
             || bytes.end > 0x1_0000
             || !(0..before).all(in_line)
             || self.sprites_read(bytes.clone())
-            || self.line_reads(bytes)
+            || self.parts_read(bytes)
         {
             return None;
         }
@@ -1925,14 +1925,17 @@ mod tests {
                 declined += u32::from(repeat.is_none());
                 if let Some(mut repeat) = repeat {
                     let mut count = 0;
-                    // At times the loop ends before its next write.
-                    let none = random(8) == 0;
+                    // At times the loop ends before its next write, or an event of another part comes before that.
+                    let (none, events) = (random(8) == 0, random(2) == 0);
                     while !none && let Some(on) = repeat.write(now) {
                         let word = words[count as usize & 1];
                         assert_eq!(on, by_words.write_data(now, word, &Words), "round {round}, step {step}");
                         waited += u32::from(on != now);
                         now = on + u64::from(random(gap));
                         count += 1;
+                        if events && now < vdp.next_event() {
+                            [&mut vdp, &mut by_words].iter_mut().for_each(|vdp| vdp.run_events(now, &Words));
+                        }
                     }
                     assert!(count <= most);
                     ended += u32::from(!none && count < most);

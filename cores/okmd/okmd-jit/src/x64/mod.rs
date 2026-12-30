@@ -920,17 +920,8 @@ impl X64Jit {
     ) -> Result<bool, E> {
         let (regs, bus) = (&mut console.cpu.regs, &mut console.bus);
         let Some(mut run) = l.start(regs, bus) else { return Ok(false) };
-        let (head, frame) = (regs.pc, bus.vdp.frames);
-        let stopped = loop {
-            bus.run_data_loop(&mut run);
-            if run.left == 0 || bus.vdp.frames != frame {
-                break false;
-            }
-            bus.events();
-            if bus.irq > regs.mask() || bus.vdp.frames != frame {
-                break true;
-            }
-        };
+        let head = regs.pc;
+        let stopped = bus.run_data_loop(&mut run, regs.mask());
         l.stop(&run, regs);
         // The words that the processor has fetched: the loop and those after it are in ROM.
         let [ir, irc] = [0, 2].map(|i| code_word(&bus.arena, regs.pc.wrapping_add(i)));
