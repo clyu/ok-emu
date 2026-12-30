@@ -86,7 +86,8 @@ fn a_debugged_console_runs_as_another() {
         while stopped.frames_run() < frame {
             if let RunOutcome::Break(b) = stopped.run_frame() {
                 stops += 1;
-                if b.pc == labels["wait"] && stops % 3 == 0 {
+                // Steps go on behind the end of a frame, which comes in the lines that are far from these.
+                if b.pc == labels["wait"] && stops % 3 == 0 && stopped.ps.bus.gpu.video.line < 3 {
                     stopped.step(2);
                 }
                 assert!(stops < 100_000);

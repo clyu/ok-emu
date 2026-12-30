@@ -286,6 +286,13 @@ impl Cdrom {
         self.disc = disc;
     }
 
+    /// Leaves the drive as a BIOS does that has read a program with it: its interrupts are on, and it reads at
+    /// double speed.
+    pub(crate) fn leave_initialized(&mut self) {
+        self.irq_enable = 0x1F;
+        self.mode = mode::DOUBLE_SPEED;
+    }
+
     /// Opens the lid and takes the disc out.
     pub fn open(&mut self, irq: &mut Irq, sched: &mut Scheduler, now: u64) {
         self.shell_open = true;

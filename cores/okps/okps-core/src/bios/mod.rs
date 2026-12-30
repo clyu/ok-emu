@@ -375,7 +375,7 @@ impl Kernel<'_> {
         self.set_word(var::CONFIGURATION + 8, configuration.stack);
         self.install_devices();
         self.make_control_blocks(configuration.events, configuration.threads);
-        self.init_screen();
+        self.init_registers();
 
         let program = if let Some(exe) = self.board.program.clone() {
             self.set_bytes(exe.header.address, &exe.code);
@@ -388,6 +388,7 @@ impl Kernel<'_> {
         match program {
             Ok(header) => {
                 let stack = if header.stack != 0 { header.stack } else { configuration.stack };
+                self.cpu.cop0.sr = 0x4000_0000;
                 self.start(&header, stack, [1, 0]);
             }
             Err(why) => {
@@ -398,19 +399,39 @@ impl Kernel<'_> {
         Go
     }
 
-    /// The picture as the original leaves it, but empty.
-    fn init_screen(&mut self) {
+    /// Leaves the devices as the original does for the first program, which some never set up themselves:
+    /// libraries of games wait seconds for the drive's first answer if its interrupts are off. The picture is
+    /// as large as that of its logo, but empty.
+    fn init_registers(&mut self) {
         let pal = self.board.cdrom.region == Region::Europe;
-        let (first, last) = if pal { (0x2B, 0x11B) } else { (0x10, 0x100) };
+        let (first, last) = if pal { (0x2B, 0x11A) } else { (0x10, 0xFF) };
         for command in [
             0x0000_0000,
+            2 << 10 | 0x0500_0000,
             0x0600_0000 | 0x260 | (0x260 + 320 * 8) << 12,
             0x0700_0000 | first | last << 10,
-            0x0800_0001 | u32::from(pal) << 3,
+            0x0800_0027 | u32::from(pal) << 3,
             0x0300_0000,
         ] {
-            _ = self.board.at_once(|b| b.write(0x1F80_1814, Size::Word, command));
+            self.register(0x1F80_1814, command);
         }
+        // Where it draws: all over that picture, with dithering.
+        for command in [0xE100_060B, 0xE300_0800, 0xE400_0000 | 479 << 10 | 639, 0xE500_1000] {
+            self.register(0x1F80_1810, command);
+        }
+        for (addr, v) in [
+            // The times of accesses to the drive.
+            (0x1F80_1018, 0x0002_0943),
+            (0x1F80_1020, 0x0000_132C),
+            // The channels of the decoder and the drive may run; those of the GPU and the drive interrupt.
+            (0x1F80_10F0, 0x0000_9099),
+            (0x1F80_10F4, 0x008C_0000),
+        ] {
+            self.register(addr, v);
+        }
+        self.board.cdrom.leave_initialized();
+        // Vertical blankings have come, and nobody took them.
+        self.board.irq.status |= 1;
     }
 
     /// Puts the program of a disc's file in memory, sector by sector: it may be as large as RAM, and the host
@@ -440,7 +461,6 @@ impl Kernel<'_> {
         self.cpu.r[29] = stack;
         self.cpu.r[30] = stack;
         self.cpu.r[31] = kernel::image().label("over");
-        self.cpu.cop0.sr = 0x4000_0401;
         self.cpu.jump(header.pc);
     }
 

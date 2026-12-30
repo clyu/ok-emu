@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn events_follow_interrupts() {
         let mut console = console(|a| {
-            a.li(S0, 0);
+            a.li(A0, 2).syscall().li(S0, 0);
             call(a, 0xB0, 0x08, &[0xF200_0003, 2, 0x1000]);
             // The function that the event calls counts, and a second one is only marked.
             a.nop().la(A3, "handler").li(A0, 0xF200_0003).li(A1, 2).li(A2, 0x1000);
@@ -506,13 +506,15 @@ mod tests {
             a.label("handler").lui(T0, 0x8000).lw(T1, 0x7000, T0).nop().addiu(T1, T1, 1).jr(RA).sw(T1, 0x7000, T0);
         });
         output(&mut console, 5);
-        assert!((4..=5).contains(&console.cpu.r[S0 as usize]), "{}", console.cpu.r[S0 as usize]);
+        // The first interrupt has waited since before the program.
+        assert!((5..=6).contains(&console.cpu.r[S0 as usize]), "{}", console.cpu.r[S0 as usize]);
         assert_eq!(console.bus.ram_word(0x7000), console.cpu.r[S0 as usize]);
     }
 
     #[test]
     fn critical_sections_and_threads() {
         let mut console = console(|a| {
+            a.li(A0, 2).syscall();
             a.li(A0, 1).syscall().mov(S0, V0).li(A0, 1).syscall().mov(S1, V0).li(A0, 2).syscall();
             a.li(A0, 1).syscall().mov(S2, V0);
             a.la(A0, "other").li(A1, 0x8010_0000).li(A2, 0);
@@ -554,6 +556,7 @@ mod tests {
     #[test]
     fn controllers_and_cards_are_there() {
         let mut console = console(|a| {
+            a.li(A0, 2).syscall();
             call(a, 0xB0, 0x12, &[0x8002_0000, 0x22, 0x8002_0022, 0x22]);
             call(a, 0xB0, 0x13, &[]);
             // A file of one block, its first frame written and read back by its name.
