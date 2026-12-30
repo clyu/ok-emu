@@ -716,6 +716,7 @@ impl Kernel<'_> {
         let [position, size, start, port, mode] =
             [fcb::POSITION, fcb::SIZE, fcb::START, fcb::PORT, fcb::MODE].map(|field| self.word(file + field));
         if device == 0 {
+            self.takes(2, 387);
             if write {
                 let text = self.bytes(memory, len.min(0x1_0000));
                 self.board.print(&text);

@@ -124,11 +124,11 @@ fn vram_is_as_on_a_console() {
 }
 
 /// amidog's tests show each result in green if it is right. The last does not come to its end here,
-/// which takes it minutes.
+/// which takes it minutes, and the second spends most of its time in FlushCache.
 #[test]
 fn processor_tests_show_no_error() {
     let Some(dir) = directory("amidog") else { return };
-    let programs = [("psxtest_cpu", 200, 1500), ("psxtest_cpx", 1100, 120), ("psxtest_gte", 800, 500)];
+    let programs = [("psxtest_cpu", 200, 1500), ("psxtest_cpx", 10_000, 120), ("psxtest_gte", 800, 500)];
     let failed: Vec<String> = ok_test::each(&programs, |&(name, frames, least)| {
         let mut console = console(&dir.join(name).with_extension("exe"));
         for frame in 0..frames {

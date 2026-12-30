@@ -400,3 +400,91 @@ fn the_kernel_is_configured_as_the_original() {
                    Effective memory must be 2/8 MBytes\n";
     assert_eq!(String::from_utf8_lossy(&console.bus.tty), printed);
 }
+
+/// How long functions take that games call often or with much to do, in the settings of memory that a program finds.
+/// Those in ROM always take the same on the original, and the others depend on what the cache has.
+#[test]
+fn functions_take_as_long_as_the_original_s() {
+    const TO: u32 = 0x8003_0000;
+    let mut console = started_alone();
+    let mut texts = 0x8002_8000..;
+    let [word, number, format, empty] = ["abcdefgh", "12345678", "%d", ""].map(|s| {
+        let at = texts.nth(15).unwrap();
+        s.bytes().chain([0]).zip(at..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        at
+    });
+    let mut check = |table: u32, n: u32, arguments: &[u32], cycles: u64| {
+        // The first call has the cache take the way to the function.
+        call(&mut console, table, n, arguments);
+        let took = call(&mut console, table, n, arguments).1;
+        assert!(took.abs_diff(cycles) <= 12, "${table:X}({n:02X}) of {arguments:X?} took {took} for {cycles}");
+    };
+    check(A, 0x10, &[number], 9026);
+    check(A, 0x13, &[TO], 576);
+    check(A, 0x15, &[TO, empty], 558);
+    check(A, 0x17, &[word, word], 2257);
+    check(A, 0x19, &[TO, word], 1766);
+    check(A, 0x1B, &[word], 1322);
+    check(A, 0x21, &[word, word], 9159);
+    check(A, 0x28, &[TO, 0x40], 8742);
+    check(A, 0x2A, &[TO, word, 8], 1816);
+    check(A, 0x2A, &[TO, word, 0], 232);
+    check(A, 0x2B, &[TO, 5, 0x10], 2406);
+    check(A, 0x2C, &[TO, word, 8], 2002);
+    check(A, 0x2F, &[], 391);
+    check(A, 0x39, &[0x8010_0000, 0x4_0000], 481);
+    check(A, 0x3F, &[word], 12_128);
+    check(A, 0x3F, &[format, 1234], 11_273);
+    check(B, 0x3F, &[word], 4486);
+    check(B, 0x0B, &[0xF100_0000], 45);
+    for blocks in 0..4 {
+        let cycles = if blocks == 0 { 3682 } else { 4608 + 609 * blocks };
+        let took = call(&mut console, A, 0x33, &[64]).1;
+        assert!(took.abs_diff(cycles) <= 12, "malloc after {blocks} blocks took {took}");
+    }
+}
+
+/// Steps until `done`, which has to be within a second.
+fn step_until(console: &mut PlayStation, done: impl Fn(&PlayStation) -> bool) {
+    let from = console.bus.clock;
+    while !done(console) {
+        console.step();
+        assert!(console.bus.clock - from < 33_868_800, "at {:08X}", console.cpu.pc);
+    }
+}
+
+/// An interrupt comes in the middle of a function that takes long, not after it, and the function's time goes on
+/// after the interrupt's; but the original has some functions run without any.
+#[test]
+fn interrupts_come_while_functions_run() {
+    // The first instruction of the handler comes with the interrupt.
+    let is_interrupted = |console: &PlayStation| console.cpu.pc & 0x1FFF_FFFF == 0x84;
+    let mut console = started_alone();
+    console.cpu.cop0.sr |= 0x401;
+    (console.bus.irq.mask, console.bus.irq.status) = (1, 0);
+    let next_blanking = |console: &mut PlayStation| {
+        step_until(console, |console| console.cpu.pc == START);
+        step_until(console, is_interrupted);
+        console.bus.clock
+    };
+    let [_, second, third] = [(); 3].map(|()| next_blanking(&mut console));
+    // A field has a line more than the next.
+    const LINES: u64 = 3000;
+    let mut at = third + (third - second);
+    for (n, arguments, may_come) in [(0x2B, &[0x8003_0000, 1, 0x1000][..], true), (0x44, &[], false)] {
+        let alone = call(&mut started_alone(), A, n, arguments).1;
+        step_until(&mut console, |console| console.bus.clock >= at - 2 * LINES && console.cpu.pc == START);
+        console.cpu.r[4..4 + arguments.len()].copy_from_slice(arguments);
+        (console.cpu.r[9], console.cpu.r[31]) = (n, START);
+        console.cpu.jump(A);
+        let from = console.bus.clock;
+        step_until(&mut console, is_interrupted);
+        let came = console.bus.clock - from;
+        let expected = if may_come { LINES..3 * LINES } else { alone - 100..alone + 100 };
+        assert!(expected.contains(&came), "it came after {came} of {alone} cycles");
+        step_until(&mut console, |console| console.cpu.pc == START);
+        let took = console.bus.clock - from;
+        assert!((alone + 300..alone + 2000).contains(&took), "{took} cycles for {alone} and the interrupt");
+        at += third - second;
+    }
+}

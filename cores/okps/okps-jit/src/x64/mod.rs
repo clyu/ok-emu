@@ -815,13 +815,14 @@ impl X64Jit {
         Ok(())
     }
 
-    /// Runs the interpreter up to the next event.
+    /// Runs the interpreter up to the next event, which may come within an instruction of the replacement BIOS.
     fn up_to_event<E>(
         &mut self,
         console: &mut PlayStation,
         after: &mut impl FnMut(&PlayStation, Option<(Key, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        while console.bus.clock < console.bus.sched.deadline() {
+        let next = console.bus.sched.deadline();
+        while console.bus.clock < next.min(console.bus.sched.deadline()) {
             console.step();
             self.stats.interpreted += 1;
             after(console, None)?;

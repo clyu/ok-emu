@@ -37,6 +37,9 @@ pub mod inner {
     pub const SET_PAD_ENABLE: u32 = 0x30F;
     pub const CLEAR_PAD_ENABLE: u32 = 0x310;
     pub const ROM_EXCEPTION: u32 = 0x311;
+    pub const REST: u32 = 0x312;
+    pub const COPIED: u32 = 0x313;
+    pub const FILLED: u32 = 0x314;
 }
 
 /// Addresses in the first 64 KiB of RAM.
@@ -242,16 +245,16 @@ fn functions(a: &mut Asm) {
 
     a.label("bcopy").mov(V0, A0).mov(T0, A0).mov(A0, A1).b("copy").mov(A1, T0);
     a.label("memcpy").mov(V0, A0);
-    a.label("copy").beq(V0, ZERO, "copied").nop().blez(A2, "copied").nop();
+    a.label("copy").beq(V0, ZERO, "copied").mov(T1, ZERO).blez(A2, "copied").nop().mov(T1, A2);
     a.label("copy_next").lbu(T0, 0, A1).addiu(A1, A1, 1).sb(T0, 0, A0);
     a.addiu(A2, A2, -1).bgtz(A2, "copy_next").addiu(A0, A0, 1);
-    a.label("copied").jr(RA).nop();
+    a.label("copied").trap(inner::COPIED).jr(RA).nop();
 
     a.label("bzero").mov(A2, A1).mov(A1, ZERO);
-    a.label("memset").mov(V0, ZERO).beq(A0, ZERO, "set").nop().blez(A2, "set").mov(V0, A0);
+    a.label("memset").mov(V0, ZERO).beq(A0, ZERO, "set").mov(T1, ZERO).blez(A2, "set").nop();
+    a.mov(V0, A0).mov(T1, A2);
     a.label("set_next").sb(A1, 0, A0).addiu(A2, A2, -1).bgtz(A2, "set_next").addiu(A0, A0, 1);
-    a.jr(RA).nop();
-    a.label("set").jr(RA).mov(V0, ZERO);
+    a.label("set").trap(inner::FILLED).jr(RA).nop();
 
     // qsort(base, count, width, compare): each element goes down to its place.
     a.label("qsort");

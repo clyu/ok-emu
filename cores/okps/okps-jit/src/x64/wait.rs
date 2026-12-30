@@ -718,6 +718,10 @@ impl Waits {
         console.execute();
         stats.interpreted += 1;
         after(console, None)?;
+        if console.bus.gpu.frames != frame {
+            // One of the replacement BIOS had a time that events came in.
+            return Ok(());
+        }
         let mut tries = 0;
         while tries < TRIES {
             let mut started = false;

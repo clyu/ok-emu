@@ -9,11 +9,14 @@
 //! come as fast as a drive gives them, without the drive's registers and interrupts being used. Memory
 //! cards are read and written at once, but a program learns of it when the original would be done
 //! ([`files`]): some count on what goes on in the background meanwhile.
+//!
+//! Functions do their work at once, and then have the time pass that the original's take ([`times`]).
 
 mod calls;
 mod files;
 mod font;
 pub mod kernel;
+mod times;
 
 use kernel::{TRAP as TRAP_OP, at, inner};
 use ok_disc::{Disc, When};
@@ -109,18 +112,21 @@ mod tcb {
 const STACK: u32 = 0x801F_FF00;
 /// Where the stack of the original's kernel is when it starts a program.
 const KERNEL_STACK: u32 = 0x801F_FDD8;
-/// Cycles that a function takes beside what it does.
+/// Cycles that a function takes of which nothing else is known.
 const CALL: u64 = 40;
 
 /// The replacement's ROM with the characters of `font`: it starts and does the rest at once.
 pub fn rom(font: &Font) -> Box<[u8; ROM_SIZE]> {
     let mut rom = rom_without_characters();
     font.put(&mut rom);
+    let (at, code) = times::REST_CODE;
+    rom[at..at + 4].copy_from_slice(&code.to_le_bytes());
     rom
 }
 
 /// What names the replacement in save states. Characters are data at addresses that do not change, so
-/// a state goes on with others than it was made with, or after none were there.
+/// a state goes on with others than it was made with, or after none were there; and so it does without
+/// the code that functions wait in, which none was in then.
 pub fn sha1() -> [u8; 20] {
     sha1_smol::Sha1::from(&rom_without_characters()[..]).digest().bytes()
 }
@@ -160,15 +166,20 @@ pub fn trap(cpu: &mut Cpu, board: &mut Board, op: u32) -> bool {
     if op & 0xFFFF_0000 != TRAP_OP || !ours || !board.has_replacement() {
         return false;
     }
-    board.clock += CALL;
-    let mut kernel = Kernel { cpu, board };
-    match kernel.call(op & 0xFFFF) {
-        Then::Return(v) => kernel.cpu.set_register(2, v),
-        Then::Go => {}
-        Then::Again => {
-            kernel.board.clock += 4 * CALL;
-            kernel.cpu.jump(after.wrapping_sub(4));
+    let n = op & 0xFFFF;
+    let start = board.clock;
+    let mut kernel = Kernel { cpu, board, time: 0 };
+    if n == inner::REST {
+        kernel.rest();
+        return true;
+    }
+    match kernel.call(n) {
+        Then::Return(v) => {
+            kernel.cpu.set_register(2, v);
+            kernel.finish(n, start, after);
         }
+        Then::Go => kernel.finish(n, start, after),
+        Then::Again => kernel.look_again(after.wrapping_sub(4)),
     }
     true
 }
@@ -203,6 +214,8 @@ pub(crate) fn up_to(bytes: &[u8], end: u8) -> usize {
 struct Kernel<'a> {
     cpu: &'a mut Cpu,
     board: &'a mut Board,
+    /// The cycles that the function takes in all, as far as is known.
+    time: u64,
 }
 
 // ---------------------------------------------------------------------- memory
@@ -269,7 +282,10 @@ impl Kernel<'_> {
         }
     }
 
+    /// Prints what the original does with its printf.
     fn print(&mut self, text: &str) {
+        self.takes_text(text.len());
+        self.takes_output(text.as_bytes());
         self.board.print(text.as_bytes());
     }
 
@@ -694,6 +710,10 @@ impl Kernel<'_> {
                 self.cpu.r[28] = header.gp;
                 (self.cpu.r[4], self.cpu.r[5]) = (first, second);
                 Return(header.pc)
+            }
+            inner::COPIED | inner::FILLED => {
+                self.takes_bytes(n);
+                Go
             }
             inner::SET_PAD_OUTPUT => {
                 for i in 0..4 {

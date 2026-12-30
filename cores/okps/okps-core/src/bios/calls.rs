@@ -77,29 +77,52 @@ impl Kernel<'_> {
         let [a0, a1, a2, a3] = [self.cpu.r[4], self.cpu.r[5], self.cpu.r[6], self.cpu.r[7]];
         // The registers of the counter that a function is given, which is none for vertical blankings.
         let counter = (a0 & 0xFFFF < 3).then_some(0x1F80_1100 + 16 * (a0 & 0xFFFF));
+        self.takes_least(n);
         match n {
             // ---------------------------------------------- numbers and characters
-            0x0A => Return(match a0 as u8 {
-                c @ b'0'..=b'9' => u32::from(c - b'0'),
-                c if c.is_ascii_alphabetic() => u32::from(c.to_ascii_uppercase() - b'A') + 10,
-                _ => 9_999_999,
-            }),
+            0x0A => {
+                let c = a0 as u8;
+                let (rom, cycles, v) = match c {
+                    b'0'..=b'9' => (16, 33, u32::from(c - b'0')),
+                    b'A'..=b'Z' => (36, 39, u32::from(c - b'A') + 10),
+                    b'a'..=b'z' => (33, 39, u32::from(c - b'a') + 10),
+                    _ => (18, 33, 9_999_999),
+                };
+                self.takes(rom, cycles);
+                Return(v)
+            }
             0x0C | 0x0D => {
                 let (v, end) = self.parse_number(a0, a2, n == 0x0D, Octal::Letter);
+                match n {
+                    0x0C => self.takes_each(end.wrapping_sub(a0), (26, 22), (82, 133)),
+                    _ => self.takes_each(end.wrapping_sub(a0), (28, 34), (95, 182)),
+                }
                 if a0 != 0 && a1 != 0 {
                     self.set_word(a1, end);
                 }
                 Return(v)
             }
-            0x0E | 0x0F => Return((a0 as i32).wrapping_abs() as u32),
-            0x10 | 0x11 => Return(self.parse_number(a0, 10, true, Octal::Zero).0),
+            0x0E | 0x0F => {
+                self.takes(if a0 as i32 >= 0 { 6 } else { 4 }, 15);
+                Return((a0 as i32).wrapping_abs() as u32)
+            }
+            0x10 | 0x11 => {
+                let (v, end) = self.parse_number(a0, 10, true, Octal::Zero);
+                self.takes_each(end.wrapping_sub(a0), (26, 22), if n == 0x10 { (73, 139) } else { (81, 151) });
+                Return(v)
+            }
             0x12 => {
                 let (v, end) = self.parse_number(a0, 10, true, Octal::Letter);
+                self.takes_each(end.wrapping_sub(a0), (28, 34), (108, 218));
                 self.set_word(a1, v);
                 Return(end)
             }
-            0x25 => Return((a0 as u8).to_ascii_uppercase() as i8 as u32),
-            0x26 => Return((a0 as u8).to_ascii_lowercase() as i8 as u32),
+            0x25 | 0x26 => {
+                let c = a0 as u8;
+                let v = if n == 0x25 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
+                self.takes(if v == c { 12 } else { 15 }, 21);
+                Return(v as i8 as u32)
+            }
             0x13 => {
                 self.save_context(a0);
                 Return(0)
@@ -126,6 +149,7 @@ impl Kernel<'_> {
                 let size = a0.wrapping_mul(a1);
                 let block = self.allocate(Heap::Program, size);
                 if is_block(block) {
+                    self.takes_each(size, (4, 8), (9, 15));
                     (0..size).step_by(4).for_each(|i| self.set_word(block + i, 0));
                 }
                 Return(block)
@@ -151,6 +175,7 @@ impl Kernel<'_> {
             // ---------------------------------------------- the console
             0x13D => {
                 // What programs print by way of the tables was taken there.
+                self.takes_output(&[a0 as u8]);
                 Return(0)
             }
             0x13F => Return(self.print_by(|k, out| {
@@ -202,6 +227,7 @@ impl Kernel<'_> {
                     let w = self.word(source.wrapping_add(4 * i));
                     self.gpu(GP0, w);
                 }
+                self.takes_each(words, (6, 5), (0, 0));
                 Return(source.wrapping_add(4 * words))
             }
             0x47 => {
@@ -231,10 +257,12 @@ impl Kernel<'_> {
                 if !self.gpu_is_ready() {
                     return Again;
                 }
-                for i in 0..a1.min(0x1_0000) {
+                let words = a1.min(0x1_0000);
+                for i in 0..words {
                     let w = self.word(a0.wrapping_add(4 * i));
                     self.gpu(GP0, w);
                 }
+                self.takes_each(words, (6, 5), (0, 0));
                 Return(0)
             }
             0x4B => {
@@ -327,6 +355,7 @@ impl Kernel<'_> {
             // ---------------------------------------------- events
             0x108 => {
                 let Some(slot) = self.free_event() else { return Return(NONE) };
+                self.takes_each(slot, (0, 12), (0, 0));
                 let event = self.word(at::EVCB) + slot * EVENT_SIZE;
                 for (i, v) in [a0, DISABLED, a1, a2, a3].into_iter().enumerate() {
                     self.set_word(event + 4 * i as u32, v);
@@ -492,19 +521,24 @@ impl Kernel<'_> {
                 let mut text = self.string(a1);
                 match n {
                     0x15 | 0x16 => {
-                        let end = a0.wrapping_add(self.string(a0).len() as u32);
+                        let there = self.string(a0).len() as u32;
+                        let end = a0.wrapping_add(there);
+                        self.takes_each(there, (4, 4), (17, 31));
                         if n == 0x16 {
                             text.truncate((a2 as i32).max(0) as usize);
                         }
+                        self.takes_each(text.len() as u32, (if n == 0x15 { 5 } else { 8 }, 12), (0, 0));
                         text.push(0);
                         self.set_bytes(end, &text);
                     }
                     0x19 => {
+                        self.takes_each(text.len() as u32, (5, 12), (13, 27));
                         text.push(0);
                         self.set_bytes(a0, &text);
                     }
                     _ => {
                         text.resize((a2 as i32).clamp(0, 0x20_0000) as usize, 0);
+                        self.takes_each(text.len() as u32, (8, 12), (10, 15));
                         self.set_bytes(a0, &text);
                     }
                 }
@@ -519,10 +553,21 @@ impl Kernel<'_> {
                     a.truncate((a2 as i32).max(0) as usize);
                     b.truncate((a2 as i32).max(0) as usize);
                 }
-                let at = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i));
+                let len = a.len().max(b.len());
+                let at = (0..len).find(|&i| a.get(i) != b.get(i));
+                let looked = at.unwrap_or(len) as u32;
+                self.takes_each(
+                    looked,
+                    (if n == 0x17 { 7 } else { 10 }, 8),
+                    if n == 0x17 { (14, 23) } else { (14, 15) },
+                );
                 at.map_or(0, |i| signed(a.get(i)).wrapping_sub(signed(b.get(i))) as u32)
             }
-            0x1B => self.string(a0).len() as u32,
+            0x1B => {
+                let len = self.string(a0).len() as u32;
+                self.takes_each(len, (4, 4), (9, 19));
+                len
+            }
             0x1C..=0x1F => {
                 if a0 == 0 {
                     return Return(0);
@@ -531,10 +576,16 @@ impl Kernel<'_> {
                 text.push(0);
                 let is_it = |c: &u8| *c == a1 as u8;
                 let at = if n & 1 == 0 { text.iter().position(is_it) } else { text.iter().rposition(is_it) };
+                match n & 1 {
+                    0 => self.takes_each(at.unwrap_or(text.len() - 1) as u32, (7, 4), (13, 19)),
+                    _ => self.takes_each(text.len() as u32 - 1, (11, 8), (18, 23)),
+                }
                 at.map_or(0, |i| a0 + i as u32)
             }
             0x20 => {
                 let (text, list) = (self.string(a0), self.string(a1));
+                self.takes(10, 23);
+                self.takes_search(&text, &list, [(10, 8), (8, 8)], |found| found.is_some());
                 match text.iter().position(|c| list.contains(c)) {
                     Some(i) => a0 + i as u32,
                     None if text.is_empty() => 0,
@@ -543,6 +594,9 @@ impl Kernel<'_> {
             }
             0x21 | 0x22 => {
                 let (text, list) = (self.string(a0), self.string(a1));
+                self.takes(8, 23);
+                let each = if n == 0x22 { [(10, 8), (12, 12)] } else { [(14, 12), (8, 8)] };
+                self.takes_search(&text, &list, each, |found| found.is_some() == (n == 0x22));
                 text.iter().position(|c| list.contains(c) == (n == 0x22)).unwrap_or(text.len()) as u32
             }
             0x23 => self.next_token(a0, a1),
@@ -550,8 +604,10 @@ impl Kernel<'_> {
                 let (text, part) = (self.string(a0), self.string(a1));
                 // After a part that matched only at first, it goes on behind that.
                 let (mut i, mut matched) = (0, 0);
+                self.takes(8, 19);
                 while matched < part.len() && i < text.len() {
                     matched = if text[i] == part[matched] { matched + 1 } else { 0 };
+                    self.takes(if matched > 0 { 14 } else { 10 }, if matched > 0 { 12 } else { 8 });
                     i += 1;
                 }
                 // Nothing is in no text, and a single character is where the text starts.
@@ -568,6 +624,7 @@ impl Kernel<'_> {
                 }
                 let len = if a2 as i32 <= 0 { 0 } else { a2.min(0x20_0000) };
                 let at = (0..len).find(|&i| self.byte(a0.wrapping_add(i)) != self.byte(a1.wrapping_add(i)));
+                self.takes_each(at.unwrap_or(len), (8, 8), (13, 15));
                 // It returns the difference of the bytes after those that differ.
                 at.map_or(0, |i| {
                     let (a, b) = (self.byte(a0.wrapping_add(i + 1)), self.byte(a1.wrapping_add(i + 1)));
@@ -580,6 +637,7 @@ impl Kernel<'_> {
                 }
                 let backward = a0 >= a1.wrapping_add(a2);
                 let len = a2.min(0x20_0000);
+                self.takes_each(len, (6, 12), (if backward { 13 } else { 9 }, 15));
                 if backward {
                     // One byte too many.
                     for i in (0..=len).rev() {
@@ -598,7 +656,9 @@ impl Kernel<'_> {
                 if a0 == 0 || a2 as i32 <= 0 {
                     return Return(0);
                 }
-                let at = (0..a2.min(0x20_0000)).find(|&i| self.byte(a0.wrapping_add(i)) == a1 as u8);
+                let len = a2.min(0x20_0000);
+                let at = (0..len).find(|&i| self.byte(a0.wrapping_add(i)) == a1 as u8);
+                self.takes_each(at.unwrap_or(len), (6, 4), (9, 15));
                 at.map_or(0, |i| a0.wrapping_add(i))
             }
         })
@@ -672,22 +732,35 @@ impl Kernel<'_> {
     /// Has a block of `heap` for `size` bytes, or 0 or [`NONE`]. Where it puts one matters to programs that write
     /// behind theirs, and so do the words between them.
     pub(super) fn allocate(&mut self, heap: Heap, size: u32) -> u32 {
-        let size = size.wrapping_add(3) & !3;
+        let before = self.time;
+        let block = self.place(heap, size.wrapping_add(3) & !3);
+        if heap == Heap::Kernel {
+            // The time is that of the program's, whose code is in ROM.
+            self.time = before;
+        }
+        block
+    }
+
+    /// [`Kernel::allocate`] for whole words.
+    fn place(&mut self, heap: Heap, size: u32) -> u32 {
         let (top_at, last_at) = match heap {
             Heap::Program => (var::HEAP_TOP, var::HEAP_LAST),
             Heap::Kernel => (var::KERNEL_HEAP_TOP, var::KERNEL_HEAP_LAST),
         };
         let (first, top, end) = self.bounds(heap);
         let last = self.word(last_at).max(first);
+        self.takes(43, 91);
         let mut found = self.fit(last..top, top, size).or_else(|| self.fit(first..last, top, size));
         if found.is_none() {
             let highest = self.blocks(first..top).last();
             let is_free = highest.is_some_and(|(_, head)| head & 1 != 0);
             let larger = u64::from(top) + u64::from(size) + 4;
             if larger > u64::from(end) {
+                self.takes(69, 40);
                 self.set_word(last_at, highest.filter(|_| is_free).map_or(first, |(block, _)| block));
                 return if highest.is_none() || is_free { 0 } else { NONE };
             }
+            self.takes(if highest.is_some() { 100 } else { 70 }, 85);
             self.set_word(top_at, larger as u32);
             self.set_word(larger as u32, HEAP_TOP);
             // A free block before it grows.
@@ -727,6 +800,7 @@ impl Kernel<'_> {
         let rounded = size.wrapping_add(3) & !3;
         let (_, top, end) = self.bounds(Heap::Program);
         let old = self.word(block.wrapping_sub(4)) & !3;
+        self.takes(59, 103);
         let mut there = old;
         while there < rounded {
             let next = u64::from(block) + u64::from(there);
@@ -756,6 +830,7 @@ impl Kernel<'_> {
         let new = self.allocate(Heap::Program, size);
         if is_block(new) {
             let bytes = self.bytes(block, old);
+            self.takes_each(old, (6, 12), (7, 15));
             self.set_bytes(new, &bytes);
             self.free(block);
         }
@@ -766,6 +841,7 @@ impl Kernel<'_> {
     fn fit(&mut self, blocks: Range<u32>, top: u32, size: u32) -> Option<(u32, u32)> {
         let mut block = blocks.start;
         while block < blocks.end {
+            self.takes(19, 20);
             let mut head = self.word(block);
             if head & 1 != 0 {
                 while head & !3 < size {
@@ -810,6 +886,7 @@ impl Kernel<'_> {
         let mut out = std::mem::take(&mut self.board.tty);
         let from = out.len();
         let v = write(self, &mut out);
+        self.takes_output(&out[from..]);
         self.board.tty = out;
         self.board.printed(from);
         v
@@ -821,6 +898,7 @@ impl Kernel<'_> {
         let mut text = std::mem::take(&mut self.board.format);
         text.clear();
         self.append_string(addr, &mut text);
+        self.takes_text(0);
         let count = self.format_text(&text, out);
         self.board.format = text;
         count
@@ -834,10 +912,12 @@ impl Kernel<'_> {
         loop {
             let plain = up_to(&text[i..], b'%');
             out.extend_from_slice(&text[i..i + plain]);
+            self.takes_each(plain as u32, (22, 10), (0, 0));
             i += plain + 1;
             if i > text.len() {
                 return count;
             }
+            let conversion = i;
             let mut argument = |k: &mut Self| {
                 next += 1;
                 k.arg(next - 1)
@@ -882,6 +962,7 @@ impl Kernel<'_> {
                 (left, width) = (true, width.wrapping_neg());
             }
             let Some(&kind) = text.get(i) else { return count };
+            self.takes_each((i - conversion) as u32, (20, 2), (0, 0));
             i += 1;
             let mut sign = "";
             // What the sign and the spaces go around.
@@ -931,12 +1012,20 @@ impl Kernel<'_> {
                     continue;
                 }
                 c => {
+                    self.takes(57, 34);
                     out.push(c);
                     count += 1;
                     continue;
                 }
             }
             let is_number = !matches!(kind, b'c' | b's');
+            let made = (out.len() - body) as u32;
+            match kind {
+                b'c' => self.takes(110, 130),
+                b's' => self.takes_each(made, (20, 14), (114, 116)),
+                b'x' | b'X' | b'p' => self.takes_each(made, (27, 24), (114, 132)),
+                _ => self.takes_each(made, (27, 24), (107, 132)),
+            }
             if precision == Some(0) && out[body..] == *b"0" && is_number {
                 out.pop();
             }
@@ -964,7 +1053,9 @@ impl Kernel<'_> {
                 signs.copy_from_slice(sign.as_bytes());
                 zeros.fill(b'0');
             }
-            count += (out.len() - body) as u32;
+            let all = (out.len() - body) as u32;
+            self.takes_each(all - made.min(all), (20, 10), (0, 0));
+            count += all;
         }
     }
 
@@ -1174,7 +1265,7 @@ mod tests {
                 expected[(AT as usize & 0x1F_FFFF) + ((from + i) & !3)..][..4].fill(0);
             }
             let header = Header { clear: (AT + from as u32, len as u32), ..Header::default() };
-            Kernel { cpu: &mut console.cpu, board: &mut console.bus }.clear(&header);
+            Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 }.clear(&header);
             assert!(console.bus.arena.ram()[..] == expected, "{len:X} bytes at {from:X}");
             assert_eq!((console.bus.clock, console.bus.stored), (0, 0));
         }
@@ -1215,7 +1306,7 @@ mod tests {
                     }
                     Ok(exe.header)
                 });
-                let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+                let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 };
                 assert_eq!(kernel.load(&disc, disc.find_file("A.EXE").unwrap(), Header::parse), program);
                 assert!(console.bus.arena.ram()[..] == expected, "{size} of {there} bytes to {address:X}");
                 let is_loaded = matches!(program, Some(Ok(_)));
@@ -1247,7 +1338,7 @@ mod tests {
         console.bus.clock = 100;
         // Runs a function to its end: the cycles that it takes, its result, and what it read.
         let mut run = |n: u32, name: &str, arguments: [u32; 3], expected: Range<u32>| {
-            let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+            let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 };
             kernel.set_bytes(NAME, format!("{name}\0").as_bytes());
             let start = kernel.board.clock;
             let mut expected = expected;
@@ -1287,7 +1378,7 @@ mod tests {
         assert_eq!(lasts(&read, 2, files::SEEK), 2);
         assert!(read.2[..4096] == data[..4096]);
         // More than RAM has room for is not.
-        let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+        let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 };
         kernel.cpu.r[4..7].copy_from_slice(&[0x1000, 0, TO]);
         assert!(matches!(kernel.function(0xA5), Again));
         assert_eq!(disc.expected(When::Later), LEAD_IN..LEAD_IN + 1 + 1024);
@@ -1315,7 +1406,7 @@ mod tests {
         let mut console = PlayStation::new(Setup::default()).unwrap();
         // The first instruction has passed.
         console.bus.clock = 100;
-        let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+        let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 };
         for (at, v) in [
             (var::HEAP, HEAP),
             (var::HEAP_END, HEAP + 0xFC),
@@ -1430,7 +1521,7 @@ mod tests {
                 count += body.len() as u32;
                 expected += &body;
             }
-            let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
+            let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus, time: 0 };
             kernel.set_bytes(FORMAT, format!("{format}\0").as_bytes());
             kernel.set_bytes(TEXT, b"a string\0");
             kernel.cpu.r[4] = FORMAT;
