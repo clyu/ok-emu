@@ -300,10 +300,11 @@ fn colours(out: &mut [u16], dots: &[u8], palette: &[u16; 0x40]) {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod avx2 {
     use std::arch::x86_64::{
-        __m128i, __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
-        _mm256_setr_epi8, _mm256_setr_epi32, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi16,
-        _mm256_storeu_si256, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
+        __m128i, __m256i, _mm_loadu_si128, _mm_setr_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
+        _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256,
+        _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_testc_si256,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
     };
 
     use super::{CELLS, PRIORITY, Row, SHADES, VRAM_SIZE};
@@ -342,13 +343,7 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     fn eight_cells(to: &mut [[u8; 8]; 8], vram: &[u8; VRAM_SIZE], entries: &[u16; 8], rows: &[Row; 8]) {
-        let row = |cell: usize| {
-            let at = usize::from(rows[cell].0);
-            debug_assert!(at.is_multiple_of(4), "row {at:X}");
-            // SAFETY: a `Row` is a multiple of 4, so all four bytes are in VRAM, which has 0x1_0000. The
-            // load needs no alignment.
-            unsafe { vram.as_ptr().add(at).cast::<i32>().read_unaligned() }
-        };
+        let row = |cell: usize| four_bytes(vram, rows[cell]);
         // In the order in which unpacking below takes the cells, whose first half is that of either half
         // of a vector.
         let pixels = _mm256_setr_epi32(row(0), row(1), row(4), row(5), row(2), row(3), row(6), row(7));
@@ -385,6 +380,72 @@ mod avx2 {
             _mm256_storeu_si256(to, _mm256_unpacklo_epi8(left, right));
             _mm256_storeu_si256(to.add(1), _mm256_unpackhi_epi8(left, right));
         }
+    }
+
+    /// Draws a sprite of `wide` cells, whose rows of pixels are at the first of `rows`, behind those that
+    /// `to` has, and gives whether dots of it and of theirs meet.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn draw_sprite(
+        to: &mut [u8; 32],
+        vram: &[u8; VRAM_SIZE],
+        rows: [Row; 4],
+        wide: usize,
+        mirrored: bool,
+        attributes: u8,
+    ) -> bool {
+        // Both dots of each byte take it, and one of them has its colour in the upper bits: the left one,
+        // or the right one in a mirrored cell, which starts with its last byte.
+        #[rustfmt::skip]
+        static BYTES: [[u8; 32]; 2] = [
+            [
+                0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+                8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15,
+            ],
+            [
+                3, 3, 2, 2, 1, 1, 0, 0, 7, 7, 6, 6, 5, 5, 4, 4,
+                11, 11, 10, 10, 9, 9, 8, 8, 15, 15, 14, 14, 13, 13, 12, 12,
+            ],
+        ];
+        /// The dots of a sprite by its width.
+        static WIDE: [[u8; 32]; 4] = {
+            let mut masks = [[0; 32]; 4];
+            let mut i = 0;
+            while i < 4 * 32 {
+                if i % 32 < 8 * (i / 32 + 1) {
+                    masks[i / 32][i % 32] = 0xF;
+                }
+                i += 1;
+            }
+            masks
+        };
+        let load = |bytes: &[u8; 32]| {
+            // SAFETY: the pointer is valid for reading 32 bytes, and the load needs no alignment.
+            unsafe { _mm256_loadu_si256(bytes.as_ptr().cast::<__m256i>()) }
+        };
+        let [a, b, c, d] = rows.map(|row| four_bytes(vram, row));
+        let pixels = _mm256_broadcastsi128_si256(_mm_setr_epi32(a, b, c, d));
+        let pixels = _mm256_shuffle_epi8(pixels, load(&BYTES[usize::from(mirrored)]));
+        let upper = _mm256_set1_epi16(if mirrored { 0xFF00_u16 as i16 } else { 0xFF });
+        let colours = _mm256_blendv_epi8(pixels, _mm256_srli_epi16::<4>(pixels), upper);
+        let colours = _mm256_and_si256(colours, load(&WIDE[wide - 1]));
+        let zero = _mm256_setzero_si256();
+        let before = load(to);
+        let free = _mm256_cmpeq_epi8(before, zero);
+        let dots = _mm256_or_si256(colours, _mm256_set1_epi8(attributes as i8));
+        let shown = _mm256_andnot_si256(_mm256_cmpeq_epi8(colours, zero), _mm256_and_si256(dots, free));
+        // SAFETY: the pointer is valid for writing 32 bytes, and the store needs no alignment.
+        unsafe { _mm256_storeu_si256(to.as_mut_ptr().cast::<__m256i>(), _mm256_or_si256(before, shown)) };
+        _mm256_testc_si256(free, colours) == 0
+    }
+
+    /// A row of a tile.
+    #[inline]
+    fn four_bytes(vram: &[u8; VRAM_SIZE], Row(at): Row) -> i32 {
+        debug_assert!(at.is_multiple_of(4), "row {at:X}");
+        // SAFETY: a `Row` is a multiple of 4, so all four bytes are in VRAM, which has 0x1_0000. The load
+        // needs no alignment.
+        unsafe { vram.as_ptr().add(at.into()).cast::<i32>().read_unaligned() }
     }
 
     /// [`super::colours`] of 32 dots at a time. A byte shuffle looks up 32 dots at once in a table of 16
@@ -678,6 +739,25 @@ impl Vdp {
             // The row is already turned over, which `tile` must not do again.
             let (cell, row) = (row >> (3 + doubled), row & (7 + 8 * doubled));
             let entry = entry & !0x1000;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if !masked && cells >= wide as u8 && x >= 120 && x - 120 + 8 * (wide as usize - 1) < STRIDE + 16 {
+                // All of it is kept and there was time to fetch it, as mostly.
+                cells -= wide as u8;
+                let step = (high << (5 + doubled)) as u16;
+                let first = ((u32::from(entry & 0x7FF) + cell) << (5 + doubled) | row << 2) as u16;
+                let mirrored = entry & 0x800 != 0;
+                let (first, step) = if mirrored {
+                    (first.wrapping_add(step.wrapping_mul(wide as u16 - 1)), step.wrapping_neg())
+                } else {
+                    (first, step)
+                };
+                let rows = [0, 1, 2, 3].map(|column| Row(first.wrapping_add(step.wrapping_mul(column))));
+                let to = (&mut self.renderer.sprites[x - 120..][..32]).try_into().expect("32 dots");
+                // SAFETY: the build enables AVX2 (see the cfg above), so the CPUs it runs on have it.
+                self.collision |=
+                    unsafe { avx2::draw_sprite(to, &self.vram, rows, wide as usize, mirrored, attributes(entry)) };
+                continue;
+            }
             for column in 0..wide {
                 if cells == 0 {
                     self.overflow = true;
@@ -1458,6 +1538,107 @@ mod tests {
                 assert_eq!(colour, if (from..to).contains(&i) { shown } else { 0 }, "{from} to {to}: {i}");
             }
         }
+    }
+
+    /// [`Vdp::draw_sprites`] dot by dot.
+    fn draw_dot_by_dot(vdp: &mut Vdp) {
+        let doubled = vdp.doubled();
+        let line = (u32::from(vdp.v_counter(vdp.line)) + 128) << doubled | u32::from(vdp.odd) & doubled;
+        let count = usize::from(std::mem::take(&mut vdp.renderer.fetched_count));
+        let mut cells = vdp.renderer.cells[0];
+        let mut masked = false;
+        vdp.renderer.sprites.fill(0);
+        if cells == 0 {
+            return;
+        }
+        for Sprite { y, size, entry, x } in vdp.renderer.fetched.into_iter().take(count) {
+            masked |= x == 0 && vdp.renderer.masks;
+            vdp.renderer.masks = x != 0;
+            let (wide, lines) = (8 * (u32::from(size >> 2 & 3) + 1), (8 * (u32::from(size & 3) + 1)) << doubled);
+            let down = line.wrapping_sub(u32::from(y)) % (32 << doubled);
+            let down = if entry & 0x1000 != 0 { (lines - 1).wrapping_sub(down) % (32 << doubled) } else { down };
+            for across in 0..wide {
+                if across % 8 == 0 {
+                    if cells == 0 {
+                        vdp.overflow = true;
+                        return;
+                    }
+                    cells -= 1;
+                }
+                // The tiles go down first, and then to the right.
+                let right = if entry & 0x800 != 0 { wide - 1 - across } else { across };
+                let tile = u32::from(entry & 0x7FF) + (right / 8 * lines + down) / (8 << doubled);
+                let at = (tile << (5 + doubled)) + 4 * (down % (8 << doubled)) + right % 8 / 2;
+                let dot = vdp.vram[at as usize & 0xFFFF] >> (4 * (right & 1 ^ 1)) & 0xF;
+                // Kept are whole cells, those that start in the eight dots on the left of the picture or in
+                // the ones from there on.
+                let cell = i32::from(x) - 120 + (across & !7) as i32;
+                if masked || !(0..STRIDE as i32 + 16).contains(&cell) || dot == 0 {
+                    continue;
+                }
+                let place = &mut vdp.renderer.sprites[cell as usize + across as usize % 8];
+                if *place == 0 {
+                    *place = dot | attributes(entry);
+                } else {
+                    vdp.collision = true;
+                }
+            }
+        }
+        if cells != 0 {
+            vdp.renderer.masks = false;
+        }
+    }
+
+    #[test]
+    fn sprites_drawn_at_once_are_as_dot_by_dot() {
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(0x915F_77F5).wrapping_add(1);
+            ((u64::from(state) * u64::from(below)) >> 32) as u32
+        };
+        let mut vdp = Vdp::new(false);
+        // Half of the dots let through, and whole tiles.
+        vdp.vram.fill_with(|| random(0x100) as u8 & [0, 0xF, 0xF0, 0xFF][random(4) as usize]);
+        vdp.vram.as_chunks_mut::<32>().0.iter_mut().step_by(3).for_each(|tile| tile.fill(0));
+        let (mut seen, mut collisions, mut overflows) = (0, 0, 0);
+        for round in 0..20_000 {
+            vdp.set_register(1, 0x44);
+            vdp.set_register(12, [0x81, 0x00, 0x87, 0x06][random(4) as usize]);
+            (vdp.line, vdp.odd) = (random(224) as u16, random(2) != 0);
+            (vdp.collision, vdp.overflow) = (false, false);
+            let few = random(2) == 0;
+            let r = &mut vdp.renderer;
+            r.fetched_count = random(if few { 3 } else { 21 }) as u8;
+            r.cells[0] = [40, random(41)][random(2) as usize] as u8;
+            r.masks = random(2) == 0;
+            let mut last = 0;
+            for sprite in &mut r.fetched {
+                // At an edge of what is kept, near the last one or anywhere, and seldom one that hides those
+                // after it.
+                let near = (last + random(80)).saturating_sub(40).min(511);
+                last = [96 + random(40), 420 + random(48), random(512), near][random(4) as usize];
+                let x = if random(40) == 0 { 0 } else { last };
+                *sprite = Sprite {
+                    y: random(0x400) as u16,
+                    size: random(16) as u8,
+                    entry: random(0x1_0000) as u16,
+                    x: x as u16,
+                };
+            }
+            let mut dot_by_dot = vdp.clone();
+            draw_dot_by_dot(&mut dot_by_dot);
+            vdp.draw_sprites();
+            let all = |vdp: &Vdp| {
+                let r = &vdp.renderer;
+                (r.sprites.clone(), r.fetched_count, r.cells, r.masks, vdp.collision, vdp.overflow)
+            };
+            assert!(all(&vdp) == all(&dot_by_dot), "round {round}: {:?}", vdp.renderer.fetched);
+            seen += u32::from(vdp.renderer.sprites.iter().any(|&dot| dot != 0));
+            collisions += u32::from(few && vdp.collision);
+            overflows += u32::from(vdp.overflow);
+        }
+        assert!(seen > 10_000 && overflows > 1000, "{seen} lines with sprites, {overflows} with too many");
+        assert!(collisions > 100, "{collisions} lines of few sprites where two meet");
     }
 
     #[test]
