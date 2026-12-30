@@ -844,11 +844,7 @@ impl Kernel<'_> {
             }
             if self.card_works(port) {
                 self.set_word(file + fcb::ERROR, error::GENERAL);
-                return if in_background {
-                    self.leave_error(error::GENERAL, NONE)
-                } else {
-                    self.leave_error(error::HANDLE, 0)
-                };
+                return self.leave_error(error::GENERAL, NONE);
             }
             // Writing takes one more.
             let frames = whole / unit + u32::from(write);
@@ -858,7 +854,12 @@ impl Kernel<'_> {
             let there = whole.min(size - position);
             let data = if write { self.bytes(memory, there) } else { Vec::new() };
             let mut read = Vec::new();
-            let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, NONE) };
+            let card = match self.card(port) {
+                None if in_background => return self.leave_error(error::GENERAL, NONE),
+                None => return self.leave_error(0, -2i32 as u32),
+                Some(card) if card.is_new() && !in_background => return self.leave_error(0, -3i32 as u32),
+                Some(card) => card,
+            };
             let blocks = card.chain(start as usize);
             for i in 0..there / unit {
                 let frame = position / unit + i;
@@ -902,7 +903,7 @@ impl Kernel<'_> {
                 return self.leave_error(error::GENERAL, 0);
             }
             if self.card_works(port) {
-                return self.leave_error(error::HANDLE, 0);
+                return Return(0);
             }
             if self.waits_for_card(1) {
                 return Again;
@@ -971,7 +972,8 @@ impl Kernel<'_> {
         let name = without_device(&path);
         let new = without_device(&new_path);
         // What it finds on the cards.
-        let found = if self.card(port).is_none() || self.card(new_port).is_none() {
+        let is_usable = |card: Option<&mut MemoryCard>| card.is_some_and(|card| card.is_formatted());
+        let found = if !is_usable(self.card(port)) || !is_usable(self.card(new_port)) {
             Err(error::GENERAL)
         } else {
             // The new name must not be there yet, nor that of a file to bring back.
@@ -997,7 +999,7 @@ impl Kernel<'_> {
             return Again;
         }
         let Some(card) = self.card(port) else {
-            return self.leave_error(error::GENERAL, u32::from(n == 0x141));
+            return if n == 0x141 { Return(1) } else { self.leave_error(error::GENERAL, 0) };
         };
         if n == 0x141 {
             let empty = MemoryCard::formatted();

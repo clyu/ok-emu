@@ -438,9 +438,64 @@ fn files_on_cards_answer_as_with_the_original() {
     assert_eq!([on_file(0x33, 0, 2), on_file(0x33, 0x1F80, 0)], [0x80, 0x1F80]);
     assert_eq!([on_file(0x34, TO, 0x100), on_file(0x33, 0, 1)], [0x100, 0x2080]);
     assert_eq!(on_file(0x34, TO, 0x80), u32::MAX);
-    // Formatting a card that is not there says that it did.
+    // Formatting a card that is not there says that it did, and neither that nor a search there leaves an error.
     let absent = text(&mut console, "bu10:");
-    assert_eq!(call(&mut console, B, 0x41, &[absent]).0, 1);
+    assert_eq!([0x41, 0x42].map(|n| call(&mut console, B, n, &[absent, TO]).0), [1, 0]);
+    assert_eq!(call(&mut console, B, 0x54, &[]).0, 0x16);
+}
+
+/// What functions for files answer and the error that they leave when the card is at work, is gone, is another one, or
+/// has nothing on it: some leave that of before.
+#[test]
+fn files_on_cards_fail_as_with_the_original() {
+    const TO: u32 = 0x8003_0000;
+    const NONE: u32 = u32::MAX;
+    let mut console = started_alone();
+    let [file, all, nowhere] = [("bu00:FILE", 0x8002_9000), ("bu00:*", 0x8002_9100), ("none:", 0x8002_9200)].map(|p| {
+        p.0.bytes().chain([0]).zip(p.1..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        p.1
+    });
+    for (table, n) in [(B, 0x4A), (B, 0x4B), (A, 0x70)] {
+        call(&mut console, table, n, &[0]);
+    }
+    assert_eq!(call(&mut console, B, 0x32, &[file, 0x1_0200]).0, 2);
+    let check = |console: &mut PlayStation, what: &str, calls: &[(u32, [u32; 3], (u32, u32))]| {
+        for &(n, arguments, expected) in calls {
+            // That there is no such device is the error of before.
+            call(console, B, 0x32, &[nowhere, 1]);
+            let v = call(console, B, n, &arguments).0;
+            assert_eq!((v, call(console, B, 0x54, &[]).0), expected, "{n:X} of a card that is {what}");
+        }
+    };
+    let (read, write) = ([2, TO, 0x80], [2, TO, 0x80]);
+    assert_eq!(call(&mut console, A, 0xAC, &[0]).0, 1);
+    let at_work = [
+        (0x42, [all, TO, 0], (0, 0x13)),
+        (0x34, read, (NONE, 0x10)),
+        (0x45, [file, 0, 0], (0, 0x10)),
+        (0x41, [all, 0, 0], (0, 0x10)),
+        (0x32, [file, 1, 0], (NONE, 0x10)),
+    ];
+    check(&mut console, "at work", &at_work);
+    // The work's frames that are left.
+    for left in [18, 0] {
+        step_until(&mut console, |console| console.bus.ram_word(0x75A0) <= left && console.cpu.pc == START);
+    }
+    console.bus.controllers.cards[0] = None;
+    let gone = [
+        (0x34, read, (-2i32 as u32, 0)),
+        (0x35, write, (-2i32 as u32, 0)),
+        (0x42, [all, TO, 0], (0, 0x13)),
+        (0x45, [file, 0, 0], (0, 0x10)),
+        (0x41, [all, 0, 0], (1, 0x13)),
+    ];
+    check(&mut console, "gone", &gone);
+    console.bus.controllers.cards[0] = Some(MemoryCard::new(MemoryCard::formatted()));
+    let another =
+        [(0x34, read, (-3i32 as u32, 0)), (0x35, write, (-3i32 as u32, 0)), (0x32, [file, 1, 0], (NONE, 0x02))];
+    check(&mut console, "another", &another);
+    console.bus.controllers.cards[0] = Some(MemoryCard::new(vec![0; 0x2_0000].into_boxed_slice().try_into().unwrap()));
+    check(&mut console, "empty", &[(0x34, read, (-3i32 as u32, 0)), (0x45, [file, 0, 0], (0, 0x10))]);
 }
 
 /// The slots have their turns at every other vertical blanking, the second one first after InitCARD, whatever was
