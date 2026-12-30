@@ -712,6 +712,9 @@ impl X64Jit {
                 }
             }
         }
+        if let Some(seen) = &mut self.seen {
+            seen.compiled();
+        }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
         let entry = self.code.rx_base() + offset;
@@ -754,8 +757,9 @@ impl X64Jit {
             snes.bus.gsu_engine = Some(gsu);
         }
         if snes.bus.sa1.is_some()
-            && let Some(sa1) = self.sa1.take()
+            && let Some(mut sa1) = self.sa1.take()
         {
+            sa1.frame();
             snes.bus.sa1_engine = Some(sa1);
         }
         if snes.bus.cx4.is_some()
@@ -782,6 +786,9 @@ impl X64Jit {
         mut after: impl FnMut(&Snes, Option<(BlockKey, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
         snes.bus.frame_done = false;
+        if let Some(seen) = &mut self.seen {
+            seen.frame();
+        }
         let mut interpret = false;
         while !snes.bus.frame_done {
             if snes.bus.rom_put_off() {

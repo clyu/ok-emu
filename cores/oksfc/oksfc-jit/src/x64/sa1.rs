@@ -138,6 +138,13 @@ impl X64Sa1Jit {
         }
     }
 
+    /// A frame begins.
+    pub fn frame(&mut self) {
+        if let Some(seen) = &mut self.seen {
+            seen.frame();
+        }
+    }
+
     pub fn stats(&self) -> Sa1Stats {
         self.stats
     }
@@ -268,6 +275,9 @@ impl X64Sa1Jit {
                     }
                 }
             }
+        }
+        if let Some(seen) = &mut self.seen {
+            seen.compiled();
         }
         self.stats.blocks_compiled += 1;
         self.stats.code_bytes += self.emitted.code.len() as u64;
@@ -999,6 +1009,9 @@ mod tests {
             let mut engine = X64Sa1Jit::new(true, seed % 2 == 0).unwrap();
             let mut target = 0;
             for step in 0..2000 {
+                if step % 100 == 0 {
+                    engine.frame();
+                }
                 // Gone astray (in emulation mode, stopped, or out of the code): from the
                 // start again, both alike.
                 let pc = a.cpu.pc24();

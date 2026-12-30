@@ -451,7 +451,7 @@ fn random_programs_run_alike_on_both_engines() {
         eprintln!("skipping: no JIT on this platform");
         return;
     }
-    let programs: Vec<(u64, bool)> = (1..=100).flat_map(|seed| [(seed, false), (seed, true)]).collect();
+    let programs: Vec<(u64, bool)> = (1..=130).flat_map(|seed| [(seed, false), (seed, true)]).collect();
     let stats = ok_test::each(&programs, |&(seed, ram)| {
         let cart = program(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), ram);
         let mut interp = Snes::new(&cart, None).unwrap();
@@ -2286,6 +2286,85 @@ fn sa1_handshake_program() -> Cartridge {
     rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
     rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
     Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// The routines that each processor calls in a frame of [`sa1_calls_program`], one after the other,
+/// and how often.
+const ROUTINES: u16 = 20;
+const PASSES: u8 = 5;
+
+/// A program that has the S-CPU and the SA-1 call [`ROUTINES`] routines in ROM [`PASSES`] times in
+/// each frame: more than twice as many blocks, as each return leads to another.
+fn sa1_calls_program() -> Cartridge {
+    let cpu: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x1F, 0x9A, // LDX #$1FFF; TXS
+        // The SA-1's reset vector: $C000; release it.
+        0xA9, 0x00, 0x8D, 0x03, 0x22, 0xA9, 0xC0, 0x8D, 0x04, 0x22, // CRV
+        0x9C, 0x00, 0x22, // STZ $2200
+        // frame ($8018):
+        0xA9, 0x01, 0x8D, 0x00, 0x30, // LDA #$01; STA $3000
+        0x20, 0x00, 0x91, // JSR $9100
+        0xAD, 0x12, 0x42, 0x10, 0xFB, // LDA $4212; BPL
+        0xAD, 0x12, 0x42, 0x30, 0xFB, // LDA $4212; BMI
+        0x4C, 0x18, 0x80, // JMP frame
+    ];
+    let sa1: &[u8] = &[
+        0x78, 0x18, 0xFB, // SEI; CLC; XCE
+        0xC2, 0x10, 0xE2, 0x20, // REP #$10; SEP #$20
+        0xA2, 0xFF, 0x07, 0x9A, // LDX #$07FF; TXS
+        // wait ($C00B), with the direct page at I-RAM's start:
+        0xA5, 0x00, 0xF0, 0xFC, // LDA $00; BEQ wait
+        0x64, 0x00, // STZ $00
+        0x20, 0x00, 0x91, // JSR $9100
+        0x80, 0xF5, // BRA wait
+    ];
+    let mut calls = vec![0xA0, PASSES, 0x00]; // LDY #PASSES
+    for n in 0..ROUTINES {
+        let [lo, hi] = (0x9000 + 3 * n).to_le_bytes();
+        calls.extend([0x20, lo, hi]); // JSR
+    }
+    calls.extend([0x88, 0xD0, (-3 * i32::from(ROUTINES) - 3) as u8, 0x60]); // DEY; BNE; RTS
+    let routines = [0xE6, 0x20, 0x60].repeat(ROUTINES.into()); // INC $20; RTS
+    let mut rom = vec![0u8; 0x20_0000];
+    for (at, bytes) in [(0, cpu), (0x1000, &routines), (0x1100, &calls), (0x4000, sa1)] {
+        rom[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    let h = 0x7FC0;
+    rom[h..h + 21].copy_from_slice(b"OKSFC JIT SA-1 CALLS ");
+    rom[h + 0x15] = 0x23;
+    rom[h + 0x16] = 0x34;
+    rom[h + 0x17] = 0x0B;
+    rom[h + 0x18] = 0x03;
+    rom[h + 0x1C..h + 0x20].copy_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
+    rom[h + 0x3C..h + 0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    Cartridge::from_bytes(&rom).unwrap()
+}
+
+/// Of the code that a scene starts with, some is compiled in each frame, on both processors.
+#[test]
+fn new_code_is_compiled_over_some_frames() {
+    if !Jit::supported() {
+        eprintln!("skipping: no JIT on this platform");
+        return;
+    }
+    let cart = sa1_calls_program();
+    let (mut interp, mut jitted) = (Snes::new(&cart, None).unwrap(), Snes::new(&cart, None).unwrap());
+    let mut jit = Jit::new(JitConfig { eager: false, ..LINKED }).unwrap();
+    let mut before = [0; 2];
+    let blocks = [(); 5].map(|()| {
+        interp.run_frame();
+        jit.run_frame(&mut jitted);
+        assert!(interp.save_state() == jitted.save_state(), "the consoles differ");
+        let s = jit.stats();
+        let compiled = [s.blocks_compiled, s.sa1.blocks_compiled];
+        let before = std::mem::replace(&mut before, compiled);
+        [0, 1].map(|n| compiled[n] - before[n])
+    });
+    let all = 2 * u64::from(ROUTINES);
+    assert!(blocks.iter().flatten().all(|&n| n < all / 2), "in each frame: {blocks:?}");
+    assert!(before.iter().all(|&n| n >= all), "in all: {blocks:?}");
 }
 
 /// The S-CPU's reads of a byte of I-RAM have the SA-1 catch up where the JIT goes past them
