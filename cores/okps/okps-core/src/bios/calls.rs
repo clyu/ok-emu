@@ -133,15 +133,15 @@ impl Kernel<'_> {
             // ---------------------------------------------- the console
             0x13D => {
                 // What programs print by way of the tables was taken there.
-                Return(1)
+                Return(0)
             }
-            0x13F => {
-                self.print_by(|k, out| match a0 {
+            0x13F => Return(self.print_by(|k, out| {
+                match a0 {
                     0 => out.extend_from_slice(b"<NULL>"),
                     _ => k.append_string(a0, out),
-                });
-                Go
-            }
+                }
+                0
+            })),
             0x3F => Return(self.print_by(|k, out| k.format(a0, out))),
             0x13C => Return(NONE),
             0x13E => {
@@ -691,29 +691,30 @@ impl Kernel<'_> {
     // ------------------------------------------------------------------ printing
 
     /// Prints what `write` appends to the text that it is given, which has what the program printed
-    /// before; how many bytes that is.
-    fn print_by(&mut self, write: impl FnOnce(&mut Self, &mut Vec<u8>)) -> u32 {
+    /// before; what `write` returns.
+    fn print_by(&mut self, write: impl FnOnce(&mut Self, &mut Vec<u8>) -> u32) -> u32 {
         let mut out = std::mem::take(&mut self.board.tty);
         let from = out.len();
-        write(self, &mut out);
-        let count = out.len() - from;
+        let v = write(self, &mut out);
         self.board.tty = out;
         self.board.printed(from);
-        count as u32
+        v
     }
 
     /// Appends what printf prints for the text at `addr` and the arguments after it to `out`.
-    fn format(&mut self, addr: u32, out: &mut Vec<u8>) {
+    /// How many characters its conversions made, which printf returns: those between them do not count.
+    fn format(&mut self, addr: u32, out: &mut Vec<u8>) -> u32 {
         let mut text = std::mem::take(&mut self.board.format);
         text.clear();
         self.append_string(addr, &mut text);
-        self.format_text(&text, out);
+        let count = self.format_text(&text, out);
         self.board.format = text;
+        count
     }
 
     /// [`Kernel::format`] for `text`.
-    fn format_text(&mut self, text: &[u8], out: &mut Vec<u8>) {
-        let from = out.len();
+    fn format_text(&mut self, text: &[u8], out: &mut Vec<u8>) -> u32 {
+        let mut count = 0;
         let mut next = 1;
         let mut i = 0;
         loop {
@@ -721,57 +722,52 @@ impl Kernel<'_> {
             out.extend_from_slice(&text[i..i + plain]);
             i += plain + 1;
             if i > text.len() {
-                break;
+                return count;
             }
             let mut argument = |k: &mut Self| {
                 next += 1;
                 k.arg(next - 1)
             };
             let (mut left, mut zeros, mut plus, mut space, mut alternate) = (false, false, false, false, false);
-            loop {
-                match text.get(i) {
-                    Some(b'-') => left = true,
-                    Some(b'0') => zeros = true,
-                    Some(b'+') => plus = true,
-                    Some(b' ') => space = true,
-                    Some(b'#') => alternate = true,
+            let (mut short, mut long, mut width, mut precision) = (false, false, 0, None);
+            let mut number = |k: &mut Self, i: &mut usize| {
+                if text.get(*i) == Some(&b'*') {
+                    *i += 1;
+                    return argument(k) as i32;
+                }
+                let digits = text[*i..].iter().take_while(|c| c.is_ascii_digit());
+                *i += digits.clone().count();
+                digits.fold(0i32, |v, c| v.wrapping_mul(10).wrapping_add(i32::from(c - b'0')))
+            };
+            // They come in any order.
+            while let Some(c) = text.get(i) {
+                match c {
+                    b'1'..=b'9' | b'*' => {
+                        width = number(self, &mut i);
+                        continue;
+                    }
+                    b'.' => {
+                        i += 1;
+                        // A negative one, which is an argument, is none.
+                        precision = usize::try_from(number(self, &mut i)).ok();
+                        continue;
+                    }
+                    b'-' => left = true,
+                    b'0' => zeros = true,
+                    b'+' => plus = true,
+                    b' ' => space = true,
+                    b'#' => alternate = true,
+                    b'h' => short = true,
+                    b'l' | b'L' => long = true,
                     _ => break,
                 }
                 i += 1;
             }
-            let mut number = |k: &mut Self, i: &mut usize| {
-                if text.get(*i) == Some(&b'*') {
-                    *i += 1;
-                    return Some(argument(k) as i32);
-                }
-                let digits = text[*i..].iter().take_while(|c| c.is_ascii_digit()).count();
-                let v = text[*i..*i + digits]
-                    .iter()
-                    .fold(0i32, |v, c| v.wrapping_mul(10).wrapping_add(i32::from(c - b'0')));
-                *i += digits;
-                (digits > 0).then_some(v)
-            };
-            let mut width = number(self, &mut i).unwrap_or(0);
-            let precision = if text.get(i) == Some(&b'.') {
-                i += 1;
-                Some(number(self, &mut i).unwrap_or(0).max(0) as usize)
-            } else {
-                None
-            };
-            // The sign that puts the text on the left may come after the width too.
-            if text.get(i) == Some(&b'-') {
-                left = true;
-                i += 1;
-            }
+            let short = short && !long;
             if width < 0 {
                 (left, width) = (true, width.wrapping_neg());
             }
-            let mut short = false;
-            while let Some(c @ (b'h' | b'l' | b'L')) = text.get(i) {
-                short = *c == b'h';
-                i += 1;
-            }
-            let Some(&kind) = text.get(i) else { break };
+            let Some(&kind) = text.get(i) else { return count };
             i += 1;
             let mut sign = "";
             // What the sign and the spaces go around.
@@ -780,7 +776,7 @@ impl Kernel<'_> {
                 b'c' => out.push(argument(self) as u8),
                 b's' => {
                     match argument(self) {
-                        0 => out.extend_from_slice(b"<NULL>"),
+                        0 => out.extend_from_slice(b"(null)"),
                         at => self.append_string(at, out),
                     }
                     out.truncate(body.saturating_add(precision.unwrap_or(usize::MAX)));
@@ -802,7 +798,7 @@ impl Kernel<'_> {
                     match kind {
                         b'u' | b'U' => append_number::<10>(out, v, b'a'),
                         b'o' | b'O' => {
-                            out.extend(alternate.then_some(b'0'));
+                            out.extend((alternate && v != 0).then_some(b'0'));
                             append_number::<8>(out, v, b'a');
                         }
                         b'X' => {
@@ -810,29 +806,34 @@ impl Kernel<'_> {
                             append_number::<16>(out, v, b'A');
                         }
                         _ => {
-                            sign = if alternate && v != 0 { "0x" } else { "" };
+                            sign = if alternate && v != 0 && kind == b'x' { "0x" } else { "" };
                             append_number::<16>(out, v, b'a');
                         }
                     }
                 }
                 b'n' => {
                     let to = argument(self);
-                    self.set_word(to, (out.len() - from) as u32);
+                    self.set_word(to, count);
                     continue;
                 }
                 c => {
                     out.push(c);
+                    count += 1;
                     continue;
                 }
             }
             let is_number = !matches!(kind, b'c' | b's');
+            if precision == Some(0) && out[body..] == *b"0" && is_number {
+                out.pop();
+            }
             let width = (width as usize).min(0x1000);
             let mut least = if is_number { precision.unwrap_or(0).min(0x1000) } else { 0 };
             if is_number && zeros && !left && precision.is_none() {
-                least = width.saturating_sub(sign.len());
+                least = width;
             }
+            let zeros_before_text = zeros && !is_number;
             let len = out.len() - body;
-            let zeros = least.saturating_sub(len);
+            let zeros = least.saturating_sub(sign.len() + len);
             let spaces = width.saturating_sub(sign.len() + zeros + len);
             if left {
                 out.resize(out.len() + spaces, b' ');
@@ -845,10 +846,11 @@ impl Kernel<'_> {
                 out.copy_within(body..end, body + before);
                 let (spaces, rest) = out[body..][..before].split_at_mut(front);
                 let (signs, zeros) = rest.split_at_mut(sign.len());
-                spaces.fill(b' ');
+                spaces.fill(if zeros_before_text { b'0' } else { b' ' });
                 signs.copy_from_slice(sign.as_bytes());
                 zeros.fill(b'0');
             }
+            count += (out.len() - body) as u32;
         }
     }
 
@@ -1205,7 +1207,7 @@ mod tests {
             let (mut format, mut expected) = (String::new(), String::new());
             // What was printed before stays as it is.
             let before = &"printed"[..i % 8];
-            let (mut arguments, mut counted) = (Vec::new(), None);
+            let (mut arguments, mut count, mut counted) = (Vec::new(), 0, None);
             for _ in 0..rng.next() % 6 {
                 let plain = &"plain\r text\r\n"[..rng.next() as usize % 14];
                 format += plain;
@@ -1234,10 +1236,11 @@ mod tests {
                 format.push(kind);
                 if kind == '%' {
                     expected.push('%');
+                    count += 1;
                     continue;
                 }
                 if kind == 'n' {
-                    counted = Some(expected.len() as u32);
+                    counted = Some(count);
                     arguments.push(COUNT);
                     continue;
                 }
@@ -1249,12 +1252,12 @@ mod tests {
                     'd' | 'i' if !plus.is_empty() => ("+", v32.to_string()),
                     'd' | 'i' => (space, v32.to_string()),
                     'u' => ("", v32.to_string()),
-                    'o' if !alternate.is_empty() => ("", format!("0{v32:o}")),
-                    'o' => ("", format!("{v32:o}")),
+                    'o' => (prefixed("0"), format!("{v32:o}")),
                     'X' => (prefixed("0X"), format!("{v32:X}")),
-                    'x' | 'p' => (prefixed("0x"), format!("{v32:x}")),
+                    'x' => (prefixed("0x"), format!("{v32:x}")),
+                    'p' => ("", format!("{v32:x}")),
                     'c' => ("", char::from(b'a' + v as u8 % 26).to_string()),
-                    _ if v % 8 == 0 => ("", "<NULL>".to_owned()),
+                    _ if v % 8 == 0 => ("", "(null)".to_owned()),
                     _ => ("", "a string"[v as usize % 8..].to_owned()),
                 };
                 arguments.push(match kind {
@@ -1264,15 +1267,23 @@ mod tests {
                     _ => v,
                 });
                 let (width, is_number) = (width.unwrap_or(0), !matches!(kind, 'c' | 's'));
+                let zeros = !zeros.is_empty() && left.is_empty();
+                // The least characters of a number, its sign or prefix among them.
+                let number = |least: usize| format!("{sign}{digits:0>0$}", least.saturating_sub(sign.len()));
                 let body = match precision {
-                    Some(p) if is_number => format!("{sign}{digits:0>p$}"),
+                    Some(0) if is_number && digits == "0" => sign.to_owned(),
+                    Some(p) if is_number => number(p),
                     Some(p) if kind == 's' => digits.chars().take(p).collect(),
-                    None if is_number && !zeros.is_empty() && left.is_empty() => {
-                        format!("{sign}{digits:0>0$}", width.saturating_sub(sign.len()))
-                    }
+                    None if is_number && zeros => number(width),
                     _ => format!("{sign}{digits}"),
                 };
-                expected += &if left.is_empty() { format!("{body:>width$}") } else { format!("{body:<width$}") };
+                let body = match () {
+                    () if !left.is_empty() => format!("{body:<width$}"),
+                    () if zeros && !is_number => format!("{body:0>width$}"),
+                    () => format!("{body:>width$}"),
+                };
+                count += body.len() as u32;
+                expected += &body;
             }
             let mut kernel = Kernel { cpu: &mut console.cpu, board: &mut console.bus };
             kernel.set_bytes(FORMAT, format!("{format}\0").as_bytes());
@@ -1286,10 +1297,10 @@ mod tests {
                 }
             }
             kernel.board.tty = before.into();
-            let count = kernel.print_by(|k, out| k.format(FORMAT, out));
+            let returned = kernel.print_by(|k, out| k.format(FORMAT, out));
             let printed = std::mem::take(&mut kernel.board.tty);
-            // Carriage returns count, but are not kept.
-            assert_eq!(count as usize, expected.len(), "{format:?}");
+            assert_eq!(returned, count, "{format:?}");
+            // Carriage returns are not kept.
             let expected = expected.replace('\r', "");
             assert_eq!(String::from_utf8(printed).unwrap(), format!("{before}{expected}"), "{format:?}");
             if let Some(n) = counted {

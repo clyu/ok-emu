@@ -153,3 +153,25 @@ fn numbers_and_strings_have_the_originals_quirks() {
     assert_eq!(tokens("ab  cd,ef", " ,"), ["ab", "", "cd", "ef"]);
     assert_eq!(tokens("ab  cd  ef", " "), ["ab", "d", "f"]);
 }
+
+#[test]
+fn printf_returns_what_its_conversions_made() {
+    const TEXT: u32 = 0x8002_0000;
+    let mut console = started_alone();
+    let mut print = |text: &str, v: u32| {
+        text.bytes().chain([0]).zip(TEXT..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        console.bus.tty.clear();
+        let returned = call(&mut console, A, 0x3F, &[TEXT, v]).0;
+        (String::from_utf8(console.bus.tty.clone()).unwrap(), returned)
+    };
+    for (text, v, printed, returned) in [
+        ("value %d\n", 1234, "value 1234\n", 4),
+        ("%05.12d|", -32767i32 as u32, "-00000032767|", 12),
+        ("%.0x|%%", 0, "|%", 1),
+        ("%#o %u", 0, "0 0", 2),
+        ("%08s", 0, "00(null)", 8),
+        ("%5.2-7d|", 74565, "74565  |", 7),
+    ] {
+        assert_eq!(print(text, v), (printed.to_owned(), returned), "{text:?}");
+    }
+}
