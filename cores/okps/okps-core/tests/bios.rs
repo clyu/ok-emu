@@ -335,6 +335,23 @@ fn files_on_discs_are_read_and_listed_as_the_original_does() {
     }
 }
 
+/// Programs set the drive up by way of the kernel, and give up if that fails; those that then read sectors themselves
+/// ask where their files are.
+#[test]
+fn the_drive_starts_and_sectors_of_files_are_found() {
+    let mut console = started_with_files();
+    assert_eq!(call(&mut console, A, 0x71, &[]).0, 1);
+    assert_eq!(call(&mut console, A, 0x54, &[]).0, 1);
+    let place = |file: &str| console.discs().0[0].find_file(file).unwrap().0 - 150;
+    let expected = [place("B.DAT"), place("DIR\\C.DAT")];
+    let mut sector = |path: &str| {
+        let path = text(&mut console, path);
+        call(&mut console, A, 0xA4, &[path]).0
+    };
+    assert_eq!(["\\B.DAT;1", "\\DIR\\C.DAT;1"].map(&mut sector), expected);
+    assert_eq!(["\\DIR\\NONE;1", "\\B.DAT", "cdrom:\\B.DAT;1"].map(sector), [0; 3]);
+}
+
 #[test]
 fn files_on_cards_answer_as_with_the_original() {
     const TO: u32 = 0x8003_0000;

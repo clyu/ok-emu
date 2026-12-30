@@ -380,9 +380,15 @@ impl Kernel<'_> {
             }
             0x21D => Return(self.word(var::FIND_DELETED)),
             // ---------------------------------------------- the disc without files
+            0x54 | 0x71 => Return(self.board.cdrom.disc().is_some().into()),
             0xA4 => {
+                // The path has no device, but the whole name.
                 let path = self.text(a0);
-                Return(self.disc_file(&path).map_or(NONE, |(_, place)| place.0 - LEAD_IN))
+                let found = match path.ends_with(";1") && !path.contains(':') {
+                    true => self.disc_file(&format!("cdrom:{path}")),
+                    false => None,
+                };
+                Return(found.map_or(0, |(_, place)| place.0 - LEAD_IN))
             }
             0xA5 | 0x7E => {
                 // CdReadSector(count, sector, buffer), CdAsyncReadSector(count, buffer, mode).
