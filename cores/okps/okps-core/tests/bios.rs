@@ -869,7 +869,7 @@ fn cards_fail_as_with_the_original() {
     check(0, A, 0xAC, [0, 0], &[(2, 11_883)], [0x2000, 0x2000], 1);
 }
 
-/// Functions that wait have the card do as many frames as the original's.
+/// Functions that wait have the card do as many frames as the original's, and go on where those have.
 #[test]
 fn functions_wait_for_cards_as_the_original_s() {
     const DATA: u32 = 0x8003_0000;
@@ -879,25 +879,26 @@ fn functions_wait_for_cards_as_the_original_s() {
         name.bytes().chain([0]).zip(at..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
         at
     });
-    let mut check = |what: &str, table: u32, n: u32, arguments: &[u32], answer: u32, frames: usize| {
+    let mut check = |what: &str, table: u32, n: u32, arguments: &[u32], answer: u32, frames: usize, end: u64| {
         (console.cpu.r[9], console.cpu.r[31]) = (n, START);
         console.cpu.r[4..4 + arguments.len()].copy_from_slice(arguments);
         console.cpu.jump(table);
-        let (fields, _, _) = watch_cards(&mut console, true);
+        let (fields, ended, _) = watch_cards(&mut console, true);
         assert_eq!((console.cpu.r[2], fields.len()), (answer, frames), "{what}");
+        assert!(ended.abs_diff(end) < 2000, "{what} ended at {ended} for {end}");
     };
-    check("open for a new file", B, 0x32, &[file, 0x1_0200], 2, 4);
-    check("write", B, 0x35, &[2, DATA, 0x100], 0x100, 3);
-    check("lseek", B, 0x33, &[2, 0, 0], 0, 0);
-    check("read", B, 0x34, &[2, DATA, 0x100], 0x100, 2);
-    check("open", B, 0x32, &[file, 1], 3, 1);
-    check("open for none", B, 0x32, &[other, 1], u32::MAX, 1);
-    check("firstfile", B, 0x42, &[file, DATA], DATA, 1);
-    check("erase", B, 0x45, &[file], 1, 4);
-    check("undelete", B, 0x46, &[file], 1, 4);
-    check("rename", B, 0x44, &[file, other], 1, 4);
-    check("format", B, 0x41, &[file], 1, 36);
-    check("_bu_init", A, 0x70, &[], 0, 37);
+    check("open for a new file", B, 0x32, &[file, 0x1_0200], 2, 4, 19_408);
+    check("write", B, 0x35, &[2, DATA, 0x100], 0x100, 3, 19_709);
+    check("lseek", B, 0x33, &[2, 0, 0], 0, 0, 0);
+    check("read", B, 0x34, &[2, DATA, 0x100], 0x100, 2, 286_689);
+    check("open", B, 0x32, &[file, 1], 3, 1, 291_456);
+    check("open for none", B, 0x32, &[other, 1], u32::MAX, 1, 296_854);
+    check("firstfile", B, 0x42, &[file, DATA], DATA, 1, 300_305);
+    check("erase", B, 0x45, &[file], 1, 4, 18_893);
+    check("undelete", B, 0x46, &[file], 1, 4, 19_491);
+    check("rename", B, 0x44, &[file, other], 1, 4, 19_733);
+    check("format", B, 0x41, &[file], 1, 36, 248_988);
+    check("_bu_init", A, 0x70, &[], 0, 37, 81_744);
 }
 
 /// States of before cards were asked through the interface have work under way of which only the time passes.
@@ -943,6 +944,49 @@ fn functions_for_files_of_cards_forget_events() {
         call(&mut console, table, n, &arguments);
         assert_eq!(events(&mut console), left, "${table:X}({n:02X})");
     }
+}
+
+/// How long functions take that only start what a card does, by the files that there are.
+#[test]
+fn functions_for_cards_take_as_long_as_the_original_s() {
+    const TO: u32 = 0x8003_0000;
+    let mut console = started_with_cards([Some(MemoryCard::formatted()), None]);
+    let mut paths = (0x8002_9000..).step_by(0x100);
+    let [first, second, none, all] = ["BISLPS-01397LUNAR000", "BISLPS-01397LUNAR001", "AAAA", "*"].map(|name| {
+        let at = paths.next().unwrap();
+        "bu00:".bytes().chain(name.bytes()).chain([0]).zip(at..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        at
+    });
+    let mut check = |table: u32, n: u32, arguments: &[u32], answer: u32, cycles: u64| {
+        // The card is done, and no vertical blanking comes in between.
+        watch_cards(&mut console, false);
+        step_until(&mut console, |console| console.cpu.pc == START);
+        let (v, took) = call(&mut console, table, n, arguments);
+        assert_eq!(v, answer, "${table:X}({n:02X}) of {arguments:X?}");
+        let is_near = cycles == 0 || took.abs_diff(cycles) <= 100;
+        assert!(is_near, "${table:X}({n:02X}) of {arguments:X?} took {took} for {cycles}");
+    };
+    check(A, 0xAB, &[0], 1, 955);
+    check(A, 0xAC, &[0], 1, 1394);
+    check(A, 0xAF, &[0], 1, 1459);
+    check(B, 0x4E, &[0, 0x3F, TO], 1, 189);
+    check(B, 0x4F, &[0, 0x3F, TO], 1, 159);
+    check(B, 0x32, &[none, 0x8001], u32::MAX, 16_831);
+    for (path, file) in [(first, 2), (second, 3)] {
+        check(B, 0x32, &[path, 0x1_0200], file, 0);
+        check(B, 0x36, &[file], file, 3680);
+        check(B, 0x32, &[path, 0x8002], file, 0);
+    }
+    check(B, 0x36, &[3], 3, 3680);
+    check(B, 0x32, &[second, 0x8003], 3, 30_122);
+    check(B, 0x36, &[2], 2, 3680);
+    check(B, 0x32, &[first, 0x8003], 2, 20_054);
+    check(B, 0x32, &[none, 0x8001], u32::MAX, 23_897);
+    check(B, 0x34, &[2, TO, 0x80], 0, 15_273);
+    check(B, 0x35, &[2, TO, 0x80], 0, 15_409);
+    check(B, 0x42, &[all, TO], TO, 0);
+    check(B, 0x43, &[TO], TO, 19_155);
+    check(B, 0x43, &[TO], 0, 12_096);
 }
 
 /// What a program does not look at in the field in which it comes, it does not see any more: the vertical blanking takes

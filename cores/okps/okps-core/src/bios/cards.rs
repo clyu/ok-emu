@@ -140,6 +140,10 @@ const GOES_ON_NOT: (u32, i32) = (56, 269);
 const DIRECTORYS: [(u32, u32, i32); 5] =
     [(0, 2328, 4600), (14, 845, 1125), (15, 1673, 2325), (34, 676, 821), (35, 653, 589)];
 
+/// What a function that waited for a card takes until it goes on, if that went well and if not.
+const HEARS: (u32, i32) = (100, 3400);
+const HEARS_FAILURE: (u32, i32) = (100, 1700);
+
 /// Where in a work's command the place of the card in an adapter for several is.
 const PLACE: u32 = 8;
 
@@ -497,6 +501,8 @@ impl Kernel<'_> {
             let failed = result != DONE && !(started == 1 && result == NEW && works[0].kind() == ASK);
             if failed && up_to_error || started as usize >= works.len() {
                 self.set_word(var::CARD_WAIT, 0);
+                let (rom, cycles) = if result == DONE { HEARS } else { HEARS_FAILURE };
+                self.takes(rom, cycles);
                 return Some(result);
             }
         }

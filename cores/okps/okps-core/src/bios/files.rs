@@ -37,6 +37,34 @@ pub const AHEAD: u32 = crate::arena::RAM_SIZE as u32 / 2048 + 1;
 
 const NONE: u32 = u32::MAX;
 
+/// Instructions from ROM and other cycles of functions for files of cards: what one takes that opens a file, beside
+/// the search for it, and what more if it is there;
+const OPENS: (u32, i32) = (225, 2461);
+const OPENS_FOUND: (u32, i32) = (5, 53);
+const CLOSES: (u32, i32) = (76, 1094);
+/// what one takes that starts to read and to write, that finds the card at work, and behind the end of the file;
+const STARTS_READING: (u32, i32) = (387, 3276);
+const STARTS_WRITING: (u32, i32) = (391, 3288);
+const FINDS_BUSY: (u32, i32) = (35, 633);
+const FINDS_END: (u32, i32) = (104, 1745);
+/// what one takes that goes on with a search, beside that, what more if there is a file, and for each character of
+/// its name;
+const GOES_ON: (u32, i32) = (138, 1416);
+const GOES_ON_FOUND: (u32, i32) = (31, 76);
+const NAMES: (u32, i32) = (13, 20);
+/// what a search takes that starts, beside the first file, what _bu_init and format do at last, and a function that waited
+/// for a file's frames to be read;
+const LOOKS_FIRST: (u32, i32) = (250, 2800);
+const LEARNS: (u32, i32) = (2250, 2300);
+const FORMATS: (u32, i32) = (127, 2800);
+const HAS_READ: (u32, i32) = (174, 3100);
+/// and what the search takes for a block without the start of a file, for one with it, for each character of its name,
+/// and for each that is as in the name that is looked for, up to the first that is not.
+const BLOCK: (u32, i32) = (15, 28);
+const ENTRY: (u32, i32) = (46, 40);
+const CHARACTER: (u32, i32) = (4, 4);
+const SAME: (u32, i32) = (10, 8);
+
 /// Blocks of a memory card that files can have, and the frames of one.
 const BLOCKS: usize = 15;
 const BLOCK_FRAMES: u32 = 64;
@@ -282,6 +310,7 @@ impl Kernel<'_> {
                 Some(file) => {
                     if self.word(file + fcb::DEVICE) == var::DEVICES + 2 * DEVICE_SIZE {
                         self.start_card_function();
+                        self.takes_all(CLOSES);
                     }
                     self.set_word(file + fcb::MODE, 0);
                     Return(a0)
@@ -519,6 +548,7 @@ impl Kernel<'_> {
             }
         }
         self.set_word(var::CARD_SLOT, 0);
+        self.takes_all(LEARNS);
         Return(0)
     }
 
@@ -644,6 +674,11 @@ impl Kernel<'_> {
                     Some(DONE) => {}
                     Some(_) => return self.leave_error(error::GENERAL, NONE),
                 }
+                // A file that is made was looked for before it was.
+                if !creates {
+                    self.takes_entries(port, &name, 0, there);
+                    self.takes_all(OPENS);
+                }
                 let Some(card) = self.card(port).filter(|c| c.is_formatted()) else {
                     return self.leave_error(error::GENERAL, NONE);
                 };
@@ -659,7 +694,12 @@ impl Kernel<'_> {
                     let Some(block) = there else { return self.leave_error(error::NOT_FOUND, NONE) };
                     block
                 };
-                (port, card.size_of(block), block as u32)
+                let size = card.size_of(block);
+                if !creates {
+                    self.takes_all(OPENS_FOUND);
+                    self.takes(0, 12 * number as i32);
+                }
+                (port, size, block as u32)
             }
         };
         let file = var::FILES + number * FILE_SIZE;
@@ -732,6 +772,9 @@ impl Kernel<'_> {
         }
         // Cards leave out what is no whole frame, and return 0 then.
         if position % unit != 0 || position >= size || device == 1 && !len.is_multiple_of(unit) {
+            if device == 2 {
+                self.takes_all(FINDS_END);
+            }
             self.set_word(file + fcb::ERROR, error::POSITION);
             return self.leave_error(error::POSITION, NONE);
         }
@@ -765,9 +808,11 @@ impl Kernel<'_> {
             let work = Work { place: position / unit, ..work.at(memory) };
             if in_background {
                 if self.card_works(port) {
+                    self.takes_all(FINDS_BUSY);
                     self.set_word(file + fcb::ERROR, error::GENERAL);
                     return self.leave_error(error::GENERAL, NONE);
                 }
+                self.takes_all(if write { STARTS_WRITING } else { STARTS_READING });
                 self.start_work(port, Work { file: handle, ..work }.told());
                 return Return(0);
             }
@@ -787,10 +832,38 @@ impl Kernel<'_> {
                     return self.leave_error(0, answer as u32);
                 }
             }
+            if !write {
+                self.takes_all(HAS_READ);
+            }
             moves = whole;
         }
         self.set_word(file + fcb::POSITION, position.wrapping_add(moves));
         Return(done)
+    }
+
+    fn takes_all(&mut self, (rom, cycles): (u32, i32)) {
+        self.takes(rom, cycles);
+    }
+
+    /// The function looks for `name` among the entries of the card in `port` from that of block `from` on, up to that
+    /// of block `found` if it is there.
+    fn takes_entries(&mut self, port: u32, name: &str, from: usize, found: Option<usize>) {
+        let Some(card) = self.card(port) else { return };
+        let mut time = (0, 0);
+        let mut add = |(rom, cycles): (u32, i32), count: usize| {
+            time = (time.0 + rom * count as u32, time.1 + cycles * count as i32);
+        };
+        for block in from..found.map_or(BLOCKS, |block| block + 1) {
+            if card.files(false).any(|b| b == block) {
+                let there = card.name_of(block);
+                add(ENTRY, 1);
+                add(CHARACTER, there.len());
+                add(SAME, there.bytes().zip(name.bytes()).take_while(|(a, b)| a == b).count());
+            } else {
+                add(BLOCK, 1);
+            }
+        }
+        self.takes_all(time);
     }
 
     /// Has the file go on behind a frame that was read or written in the background.
@@ -820,7 +893,7 @@ impl Kernel<'_> {
             let works = self.works_to_look(port);
             match self.have_done(port, &works) {
                 None => return Again,
-                Some(DONE) => {}
+                Some(DONE) => self.takes_all(LOOKS_FIRST),
                 // The error of before stays.
                 Some(_) => return Return(0),
             }
@@ -853,11 +926,18 @@ impl Kernel<'_> {
             })
         } else {
             self.start_card_function();
-            self.card(port).and_then(|card| {
+            let found = self.card(port).and_then(|card| {
                 let block = card.files(erased).find(|&b| b >= next && fits(&pattern, &card.name_of(b)))?;
                 let state = u32::from(card.frame(block + 1)[0] & 0xF0);
                 Some((block, card.name_of(block), state, card.size_of(block), (block as u32 + 1) * BLOCK_FRAMES))
-            })
+            });
+            self.takes_entries(port, &pattern, next, found.as_ref().map(|found| found.0));
+            self.takes_all(GOES_ON);
+            if let Some((_, name, ..)) = &found {
+                self.takes_all(GOES_ON_FOUND);
+                self.takes_each(name.len() as u32, NAMES, (0, 0));
+            }
+            found
         };
         let Some((i, name, attribute, size, sector)) = found else { return Return(0) };
         self.set_word(var::SEARCH_NEXT, i as u32 + 1);
@@ -934,11 +1014,16 @@ impl Kernel<'_> {
             for i in 0..64 {
                 card.write_frame(i, empty[i * FRAME..][..FRAME].try_into().expect("a frame"));
             }
+            self.takes_all(FORMATS);
             return Return(1);
         }
         let block = match found {
             Ok(block) => block,
-            Err(error) => return self.leave_error(error, 0),
+            Err(error) => {
+                self.takes_entries(port, name, 0, None);
+                self.takes_all(OPENS);
+                return self.leave_error(error, 0);
+            }
         };
         let Some(card) = self.card(port) else { return self.leave_error(error::GENERAL, 0) };
         match n {
