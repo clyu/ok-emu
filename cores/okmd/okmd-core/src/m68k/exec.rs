@@ -53,29 +53,27 @@ impl Cpu {
             bus.idle(4);
             return;
         }
-        let traced = self.regs.system & TRACE != 0;
-        let opcode = self.regs.ir;
+        let (opcode, system) = (self.regs.ir, self.regs.system);
+        if let Err(fault) = self.execute(bus, decode::decode(opcode)) {
+            self.address_error(bus, fault, opcode);
+        } else if system & TRACE != 0 {
+            self.trace(bus, opcode, system);
+        }
+    }
+
+    /// Takes the trace exception after the instruction `opcode`, before which the upper byte of the
+    /// status register was `system`.
+    #[cold]
+    #[inline(never)]
+    fn trace(&mut self, bus: &mut impl Bus, opcode: u16, system: u8) {
         let op = decode::decode(opcode);
-        // An instruction that is not executed is not traced.
-        let refused = if op.unknown() {
-            Some(match op {
-                Op::LineA => LINE_A,
-                Op::LineF => LINE_F,
-                _ => ILLEGAL,
-            })
-        } else {
-            (!self.regs.supervisor() && op.privileged()).then_some(PRIVILEGE)
-        };
-        let done = if let Some(vector) = refused { self.refuse(bus, vector) } else { self.execute(bus, op) };
-        let done = done.and_then(|()| {
-            if traced && refused.is_none() {
-                self.regs.state = State::Running;
-                bus.idle(4);
-                self.exception(bus, TRACED, self.regs.pc)?;
-            }
-            Ok(())
-        });
-        if let Err(fault) = done {
+        if op.unknown() || op.privileged() && system & SUPERVISOR == 0 {
+            // An instruction that is not executed is not traced.
+            return;
+        }
+        self.regs.state = State::Running;
+        bus.idle(4);
+        if let Err(fault) = self.exception(bus, TRACED, self.regs.pc) {
             self.address_error(bus, fault, opcode);
         }
     }
@@ -309,8 +307,23 @@ impl Cpu {
         write_back(bus, addr, sz, v)
     }
 
+    /// Does what `op` does, or takes the exception that comes instead. Only the instructions that may be
+    /// refused look whether they are: with a look at each before, and a call of this, the interpreter ran
+    /// a tenth more of the host's instructions.
+    #[inline(always)]
     fn execute(&mut self, bus: &mut impl Bus, op: Op) -> Access<()> {
         match op {
+            // Those of [`Op::privileged`].
+            Op::ImmSr { sz: Size::W, .. }
+            | Op::MoveToSr { .. }
+            | Op::MoveUsp { .. }
+            | Op::Rte
+            | Op::Reset
+            | Op::Stop
+                if !self.regs.supervisor() =>
+            {
+                self.refuse(bus, PRIVILEGE)?;
+            }
             Op::Move { sz, src, dst } => self.move_to(bus, sz, src, dst)?,
             Op::Movea { sz, src, an } => {
                 let v = self.operand(bus, src, sz)?;
@@ -711,7 +724,9 @@ impl Cpu {
                 bus.idle(124);
                 self.prefetch(bus)?;
             }
-            Op::Illegal | Op::LineA | Op::LineF => unreachable!("they are refused"),
+            Op::Illegal => self.refuse(bus, ILLEGAL)?,
+            Op::LineA => self.refuse(bus, LINE_A)?,
+            Op::LineF => self.refuse(bus, LINE_F)?,
         }
         Ok(())
     }
@@ -994,4 +1009,115 @@ fn write_back(bus: &mut impl Bus, addr: u32, sz: Size, v: u32) -> Access<()> {
         return write16(bus, addr, (v >> 16) as u16);
     }
     write(bus, addr, sz, v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bus with something else at each address, which hashes what the processor does.
+    #[derive(Default, PartialEq, Debug)]
+    struct Hashing(u64);
+
+    impl Hashing {
+        fn note(&mut self, kind: u64, a: u32, b: u32) -> u32 {
+            for v in [kind, a.into(), b.into()] {
+                self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+            }
+            // Even, for most addresses that come from it to be.
+            (a.wrapping_mul(0x9E37_79B1) >> 15) & !1
+        }
+    }
+
+    impl Bus for Hashing {
+        fn idle(&mut self, cycles: u32) {
+            self.note(0, cycles, 0);
+        }
+
+        fn read16(&mut self, addr: u32) -> u16 {
+            self.note(1, addr, 0) as u16
+        }
+
+        fn read8(&mut self, addr: u32) -> u8 {
+            self.note(2, addr, 0) as u8
+        }
+
+        fn write16(&mut self, addr: u32, value: u16) {
+            self.note(3, addr, value.into());
+        }
+
+        fn write8(&mut self, addr: u32, value: u8) {
+            self.note(4, addr, value.into());
+        }
+
+        fn fetch(&mut self, addr: u32) -> u16 {
+            self.note(5, addr, 0) as u16
+        }
+
+        fn read_modify_write(&mut self, addr: u32) -> u8 {
+            self.note(6, addr, 0) as u8
+        }
+
+        fn reset_devices(&mut self) {
+            self.note(7, 0, 0);
+        }
+
+        fn acknowledge(&mut self, level: u8) -> u8 {
+            self.note(8, level.into(), 0) as u8
+        }
+    }
+
+    /// [`Cpu::step`] as it was with a look at each instruction before it, whether it is refused.
+    fn step_after_a_look(cpu: &mut Cpu, bus: &mut Hashing) {
+        let traced = cpu.regs.system & TRACE != 0;
+        let opcode = cpu.regs.ir;
+        let op = decode::decode(opcode);
+        let refused = if op.unknown() {
+            Some(match op {
+                Op::LineA => LINE_A,
+                Op::LineF => LINE_F,
+                _ => ILLEGAL,
+            })
+        } else {
+            (!cpu.regs.supervisor() && op.privileged()).then_some(PRIVILEGE)
+        };
+        let done = if let Some(vector) = refused { cpu.refuse(bus, vector) } else { cpu.execute(bus, op) };
+        let done = done.and_then(|()| {
+            if traced && refused.is_none() {
+                cpu.regs.state = State::Running;
+                bus.idle(4);
+                cpu.exception(bus, TRACED, cpu.regs.pc)?;
+            }
+            Ok(())
+        });
+        if let Err(fault) = done {
+            cpu.address_error(bus, fault, opcode);
+        }
+    }
+
+    #[test]
+    fn instructions_are_refused_and_traced_as_with_a_look_at_each_before() {
+        for system in [0, SUPERVISOR, TRACE, TRACE | SUPERVISOR] {
+            for opcode in 0..=0xFFFF_u16 {
+                let seed = u32::from(opcode).wrapping_mul(0x85EB_CA6B);
+                // Some are odd, but not the stack pointer: with that, all ends with the processor halted.
+                let register = |i: usize| seed.rotate_left(5 * i as u32) & !u32::from(i % 8 != 3);
+                let mut cpu = Cpu::default();
+                cpu.regs.d = std::array::from_fn(register);
+                cpu.regs.a = std::array::from_fn(|i| register(8 + i));
+                (cpu.regs.pc, cpu.regs.ir, cpu.regs.irc) = (0x1000, opcode, (seed >> 7) as u16);
+                (cpu.regs.ccr, cpu.regs.system) = ((seed >> 25) as u8 & 0x1F, system);
+                let (mut old, mut new) = ((cpu.clone(), Hashing::default()), (cpu, Hashing::default()));
+                // The second is the first of an exception's routine, or what follows the instruction.
+                for _ in 0..2 {
+                    step_after_a_look(&mut old.0, &mut old.1);
+                    new.0.step(&mut new.1);
+                    assert_eq!(new, old, "{opcode:04X} with the system byte {system:02X}");
+                    if old.0.regs.state != State::Running {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
