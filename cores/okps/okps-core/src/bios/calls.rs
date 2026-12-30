@@ -52,6 +52,8 @@ impl Kernel<'_> {
             _ => n,
         };
         let [a0, a1, a2, a3] = [self.cpu.r[4], self.cpu.r[5], self.cpu.r[6], self.cpu.r[7]];
+        // The registers of the counter that a function is given, which is none for vertical blankings.
+        let counter = (a0 & 0xFFFF < 3).then_some(0x1F80_1100 + 16 * (a0 & 0xFFFF));
         match n {
             // ---------------------------------------------- numbers and characters
             0x0A => Return(match a0 as u8 {
@@ -271,12 +273,9 @@ impl Kernel<'_> {
                 _ => 0,
             }),
             0x100 => Return(self.kernel_memory(a0)),
-            // ---------------------------------------------- counters
+            // ---------------------------------------------- counters, by their classes of events or numbers
             0x102 => {
-                if a0 > 2 {
-                    return Return(0);
-                }
-                let at = 0x1F80_1100 + 16 * a0;
+                let Some(at) = counter else { return Return(0) };
                 self.register(at + 4, 0);
                 self.register(at + 8, a1);
                 let mode =
@@ -284,19 +283,20 @@ impl Kernel<'_> {
                 self.register(at + 4, mode);
                 Return(1)
             }
-            0x103 if a0 <= 2 => Return(self.board.peek_word(0x1F80_1100 + 16 * a0) & 0xFFFF),
+            0x103 => Return(counter.map_or(0, |at| self.board.peek_word(at) & 0xFFFF)),
             0x104 | 0x105 => {
                 let line = Self::counter_line(a0 & 3);
                 if n == 0x104 {
                     self.board.irq.mask |= line;
-                    Return(u32::from(a0 <= 2))
+                    Return(u32::from(counter.is_some()))
                 } else {
                     self.board.irq.mask &= !line;
                     Return(1)
                 }
             }
-            0x106 if a0 <= 2 => {
-                self.register(0x1F80_1100 + 16 * a0, 0);
+            0x106 => {
+                let Some(at) = counter else { return Return(0) };
+                self.register(at, 0);
                 Return(1)
             }
             0x20A => {
