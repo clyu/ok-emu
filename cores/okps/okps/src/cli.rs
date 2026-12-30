@@ -120,7 +120,7 @@ impl ConsoleOptions {
             region: self.region.map(Into::into),
             bios: self.bios.clone().unwrap_or_default(),
             font: self.font.clone(),
-            bios_dirs: vec!["bios".into(), host.config_dir.join("bios")],
+            bios_dirs: host.bios_dirs(),
             fast_boot: self.fast_boot,
             pads: [self.pad1.into(), self.pad2.into()],
             cards: self.cards.into(),

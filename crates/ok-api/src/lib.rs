@@ -44,6 +44,14 @@ pub struct Host<'a> {
     pub config_dir: PathBuf,
 }
 
+impl Host<'_> {
+    /// The directories in which a core looks for dumps of its console's own ROMs, such as a BIOS,
+    /// after those of the game: `bios` in the current directory and in [`Host::config_dir`].
+    pub fn bios_dirs(&self) -> Vec<PathBuf> {
+        vec!["bios".into(), self.config_dir.join("bios")]
+    }
+}
+
 impl Debug for Host<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Host")
