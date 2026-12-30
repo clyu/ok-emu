@@ -34,6 +34,9 @@ pub const BUSY_CLOCKS: u32 = 32 * 6;
 /// The attenuation at which the envelope is silent.
 const SILENT: u16 = 0x3FF;
 
+/// The attenuation of [`Held`] that leaves nothing of an operator.
+const NOTHING: u32 = (SILENT as u32) << 2;
+
 /// Half a sine as attenuation, in 1/256 of a halving. The chip has a quarter, and reads it backwards
 /// for the second.
 static SINE: LazyLock<[u16; 0x200]> = LazyLock::new(|| {
@@ -278,7 +281,7 @@ impl Operator {
         self.leave_attack();
     }
 
-    /// What attenuates the operator now, in 1/256 of a halving: 0x3FF << 2 leaves nothing.
+    /// What attenuates the operator now, in 1/256 of a halving: [`NOTHING`] leaves nothing.
     fn attenuates(&self, tremolo: u16) -> u32 {
         let mut attenuation = self.attenuation;
         if self.ssg & 8 != 0 && self.shows_inverted() {
@@ -318,7 +321,7 @@ struct Channel {
 impl Channel {
     /// Adds the channel's next samples to `sums`.
     fn play(&mut self, held: &Held, sums: &mut [[i32; 2]]) {
-        if held.attenuations == [u32::from(SILENT) << 2; 4] {
+        if held.attenuations == [NOTHING; 4] {
             let samples = sums.len() as u32;
             for (op, step) in self.ops.iter_mut().zip(held.steps) {
                 op.phase = op.phase.wrapping_add(step.wrapping_mul(samples)) & 0xF_FFFF;
@@ -326,6 +329,9 @@ impl Channel {
             self.ops[0].out = [0, if samples == 1 { self.ops[0].out[0] } else { 0 }];
             self.ops[1].out[0] = 0;
             return;
+        }
+        if held.sides == [0; 2] {
+            return self.play_unheard(held, sums.len() as u32);
         }
         match self.algorithm {
             0 => self.play_as::<0>(held, sums),
@@ -337,6 +343,30 @@ impl Channel {
             6 => self.play_as::<6>(held, sums),
             _ => self.play_as::<7>(held, sums),
         }
+    }
+
+    /// Goes on by one sample or more of which nothing is heard, as while the DAC takes the place of a
+    /// channel that a game goes on to play: what later ones depend on are the phases, the last two
+    /// outputs of operator 1 and the last of operator 2.
+    fn play_unheard(&mut self, held: &Held, samples: u32) {
+        let tables = Tables { sine: &SINE, power: &POWER };
+        let [a1, a2, ..] = held.attenuations;
+        let phase = |op: usize, sample: u32| self.ops[op].phase.wrapping_add(held.steps[op].wrapping_mul(sample));
+        let [mut v1, mut older] = self.ops[0].out.map(i32::from);
+        // Operator 1 hears itself with feedback, from sample to sample, if it gives anything.
+        let hears_itself = self.feedback != 0 && a1 != NOTHING;
+        for sample in if hears_itself { 0 } else { samples.saturating_sub(2) }..samples {
+            let own = if hears_itself { (v1 + older) >> (10 - self.feedback) } else { 0 };
+            (v1, older) = (tables.wave(phase(0, sample), own, a1), v1);
+        }
+        let mod2 = if matches!(self.algorithm, 0 | 3..=6) { v1 >> 1 } else { 0 };
+        let v2 = tables.wave(phase(1, samples - 1), mod2, a2);
+        let phases = [0, 1, 2, 3].map(|op| phase(op, samples) & 0xF_FFFF);
+        for (op, phase) in self.ops.iter_mut().zip(phases) {
+            op.phase = phase;
+        }
+        self.ops[0].out = [v1 as i16, older as i16];
+        self.ops[1].out[0] = v2 as i16;
     }
 
     fn play_as<const ALGORITHM: u8>(&mut self, held: &Held, sums: &mut [[i32; 2]]) {
