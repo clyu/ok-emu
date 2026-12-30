@@ -4,7 +4,7 @@
 //! - [`CodeMemory`]: the code cache's memory, writable and executable through two mappings.
 //! - [`fault`]: fastmem accesses that fault on a protected guest page, backpatched to a thunk
 //!   by a `SIGSEGV` handler that every code cache in the process shares.
-//! - [`map_ready`]: tables whose memory is there before a game needs it.
+//! - [`map_ready`] and [`vec_ready`]: tables whose memory is there before a game needs it.
 //! - [`Assembler`]: what compiled code is assembled with.
 //! - [`align_jump`], [`align_fused`] and [`align_fused_short`]: jumps kept inside 32-byte chunks,
 //!   which [`split_jumps`] checks.
@@ -24,7 +24,7 @@ pub use asm::Assembler;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use code::CodeMemory;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-pub use ready::map_ready;
+pub use ready::{map_ready, vec_ready};
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 pub use x64::*;

@@ -22,6 +22,13 @@ pub fn map_ready<K: Eq + Hash, V, S: BuildHasher>(
     }
 }
 
+/// Has room for `room` elements in `vec`, and the memory of those that it does not hold yet there.
+pub fn vec_ready<T>(vec: &mut Vec<T>, room: usize) {
+    vec.reserve(room.saturating_sub(vec.len()));
+    // Without it, the kernel gives each page at the first write, as it would have.
+    let _ = ok_vmem::populate(vec.spare_capacity_mut());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,5 +58,21 @@ mod tests {
         // One in use stays as it is.
         map_ready(&mut map, 2 * ROOM, |n| (n, [0; 7]));
         assert_eq!((map.len(), map[&0]), (ROOM, [1; 7]));
+    }
+
+    #[test]
+    fn a_vector_does_not_wait_for_its_memory() {
+        const ROOM: usize = 1 << 14;
+        // 1 MB.
+        let mut vec = vec![[1u64; 8]; 3];
+        vec_ready(&mut vec, ROOM);
+        assert_eq!(vec, [[1; 8]; 3]);
+        let before = (faults(), vec.capacity());
+        vec.resize(ROOM, [2; 8]);
+        assert!(faults() - before.0 < 20, "{} pages", faults() - before.0);
+        assert_eq!(vec.capacity(), before.1);
+        // One with enough room keeps it.
+        vec_ready(&mut vec, 8);
+        assert_eq!((vec.len(), vec.capacity()), (ROOM, before.1));
     }
 }

@@ -26,7 +26,7 @@ impl Engine {
         Ok(match kind {
             EngineKind::Interp => Engine::Interp,
             EngineKind::Jit if Jit::supported() => {
-                let jit = Jit::new(JitConfig::default())?;
+                let mut jit = Jit::new(JitConfig::default())?;
                 jit.prepare();
                 Engine::Jit(Box::new(jit))
             }

@@ -130,8 +130,9 @@ impl Jit {
 
     /// Have 2 MiB of memory for code ready, which the first frames would otherwise wait for: a
     /// page fault each time that compiled code reaches a new page, and another when it first runs
-    /// there.
-    pub fn prepare(&self) {
+    /// there. So too the tables of blocks, which also moved as they grew: 51 pages in a frame of
+    /// Major League that compiles 524 blocks, and a sixth of its time.
+    pub fn prepare(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.prepare();
     }

@@ -13,14 +13,19 @@ use emit::{
     Emitted, Env, FILL_COUNT, FILL_CROSSES, FILL_UP, IO_INDEXED, IO_PAGE, IO_WRITE, LinkSite, emit_block, emit_call,
     emit_globals,
 };
-use ok_jit_x64::CodeMemory;
 use ok_jit_x64::fault::{self, FaultTable, Registration, Site};
+use ok_jit_x64::{CodeMemory, vec_ready};
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8) -> u32;
 
 /// How much of the code cache [`X64Jit::prepare`] has ready: more than all but one of 79
 /// games had compiled 3000 frames after power-on, and all but two after 10800.
 const READY: usize = 2 << 20;
+
+/// How many places [`X64Jit::places`] has room for from the start, and half of the links that
+/// [`X64Jit::links`] has: none of 79 games had more than 3162 places 3000 frames after power-on.
+/// Half a megabyte.
+const ROOM: usize = 1 << 12;
 
 /// No index in [`X64Jit::places`].
 const NONE: u32 = u32::MAX;
@@ -293,8 +298,10 @@ impl X64Jit {
     }
 
     /// [`crate::Jit::prepare`].
-    pub fn prepare(&self) {
+    pub fn prepare(&mut self) {
         self.code.populate(0..READY);
+        vec_ready(&mut self.places, ROOM);
+        vec_ready(&mut self.links, 2 * ROOM);
     }
 
     pub fn stats(&self) -> JitStats {
