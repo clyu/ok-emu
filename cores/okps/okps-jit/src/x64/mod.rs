@@ -150,12 +150,22 @@ impl Targets {
 struct Compiled {
     entry: usize,
     len: usize,
-    /// Where it goes if an event is too near for it: the cache offset of the jump's rel32.
-    near: usize,
+    /// Where it goes if an event is too near for it.
+    near: Near,
     /// How often that came to the dispatcher,
     waits: u32,
     /// and where it goes instead since: to code that stops for the event.
     stopping: Option<usize>,
+}
+
+/// The jump of a block that is taken if an event is too near for it.
+#[derive(Debug, Clone, Copy)]
+struct Near {
+    /// The cache offset of its rel32.
+    rel32: usize,
+    /// Where the block leaves to the dispatcher: the jump goes there while there is no code that stops for the
+    /// event.
+    leave: usize,
 }
 
 /// What the dispatcher does at an address.
@@ -430,7 +440,7 @@ impl X64Jit {
                 && self.linking
                 && !self.is_old(entry)
             {
-                self.jump(b.near, entry);
+                self.jump(b.near.rel32, entry);
             }
             self.stats.moved += 1;
         }
@@ -524,8 +534,8 @@ impl X64Jit {
             }
             let Some(b) = e.compiled() else { continue };
             assert!(std::iter::once(b.entry).chain(b.stopping).all(|entry| self.part_of(entry) != self.part), "{e:X?}");
-            let near = jump(b.near);
-            assert!(near.is_none_or(|to| b.stopping == Some(to) && fresh(to)), "{e:X?} leads to {near:X?}");
+            let near = jump(b.near.rel32);
+            assert!(near == Some(b.near.leave) || near == b.stopping && near.is_some_and(fresh), "{e:X?}, {near:X?}");
         }
         for t in self.targets.0.iter().filter(|t| t.key != EMPTY.key && t.entry as usize != self.env.interpret) {
             assert!(fresh(t.entry as usize), "a jump to {:X} finds {:X}", t.key, t.entry);
@@ -571,8 +581,8 @@ impl X64Jit {
     }
 
     /// Where an event is too near for block `n`, it goes to the dispatcher again, which counts anew how often.
-    fn stop_going(&mut self, n: usize, near: usize) {
-        self.code.patch(near, &0i32.to_le_bytes());
+    fn stop_going(&mut self, n: usize, near: Near) {
+        self.jump(near.rel32, near.leave);
         if let Kind::Compiled(b) = &mut self.blocks.entries[n].kind {
             b.waits = 0;
         }
@@ -607,10 +617,12 @@ impl X64Jit {
             }
         }
         self.stats.code_bytes += self.emitted.code.len() as u64;
+        let entry = self.code.rx_base() + offset;
+        let (rel32, leave) = self.emitted.near;
         Some(Compiled {
-            entry: self.code.rx_base() + offset,
+            entry,
             len: self.emitted.code.len(),
-            near: offset + self.emitted.near,
+            near: Near { rel32: offset + rel32, leave: entry + leave },
             waits: 0,
             stopping: None,
         })
@@ -651,7 +663,7 @@ impl X64Jit {
         let entry = self.compile(console, &block, n, true)?.entry;
         self.stats.stopping_blocks += 1;
         if self.linking {
-            self.jump(near, entry);
+            self.jump(near.rel32, entry);
         }
         if let Kind::Compiled(b) = &mut self.blocks.entries[n].kind {
             b.stopping = Some(entry);
@@ -1266,6 +1278,17 @@ mod tests {
             assert!(entry(&jit, function).is_some_and(|entry| !jit.is_old(entry)));
         }
         let ran = jit.stats() - before;
+        // Where an event is too near, blocks go to the code that stops for it by themselves.
+        let goes = jit.blocks.entries.iter().filter_map(Entry::compiled).filter(|b| {
+            let at = b.near.rel32;
+            let code = jit.code.rx_base() + at - 2;
+            // SAFETY: the jump lies inside the mapped, readable view of the code cache.
+            let jump = unsafe { *(code as *const [u8; 6]) };
+            assert_eq!(jump[..2], [0x0F, 0x83]);
+            let rel = i32::from_le_bytes(jump[2..].try_into().unwrap());
+            b.stopping == Some((code + 6).wrapping_add_signed(rel as isize))
+        });
+        assert!(goes.count() > 0);
         // The function and the two blocks of the loop that calls it, twice.
         assert!(ran.moved >= 2 * 3 && ran.evicted > 0 && ran.flushes == 0, "{ran:?}");
         assert_eq!(entry(&jit, once), None);

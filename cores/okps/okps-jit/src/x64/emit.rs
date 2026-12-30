@@ -207,9 +207,10 @@ pub struct Emitted {
     pub links: Vec<Link>,
     /// Addresses that sites go to in repetitions of RAM, for [`okps_core::arena::Arena::open`].
     pub repetitions: Vec<u32>,
-    /// Where an event is too near for the block: the offset of the rel32 of a jump that may be made
-    /// to go to the code that stops for it.
-    pub near: usize,
+    /// Where an event is too near for the block: the offsets of the rel32 of the jump that is taken then,
+    /// which may be made to go to the code that stops for it, and of the code that leaves, where it goes
+    /// until then. One that stops has none.
+    pub near: (usize, usize),
     ops: Assembler,
     points: Vec<Point>,
     cold: Vec<Cold>,
@@ -770,6 +771,7 @@ impl Gen<'_> {
                 |ops| asm!(ops ; cmp rax, [r14 + off::DEADLINE]),
                 |ops| asm!(ops ; jae =>budget),
             );
+            self.out.near.0 = self.ops.offset().0 - 4;
             (budget, worst, self.point(Place::At(block.pc)))
         });
         for (n, insn) in block.insns.iter().enumerate() {
@@ -819,7 +821,7 @@ impl Gen<'_> {
         self.out.cold = cold;
         if let Some((budget, _, point)) = entry {
             asm!(self.ops ; =>budget);
-            self.out.near = open_jump(&mut self.ops, self.base);
+            self.out.near.1 = self.ops.offset().0;
             self.leave(point, Some(ExitReason::Budget));
         }
     }
