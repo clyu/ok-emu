@@ -17,6 +17,8 @@
 /*.img
 /*.bin
 /*.exe
+# Your own dumps of BIOSes and of chips' firmware, where ok-emu run here looks for them.
+/bios/
 # Personal Claude Code settings and notes.
 /.claude/settings.local.json
 /CLAUDE.local.md

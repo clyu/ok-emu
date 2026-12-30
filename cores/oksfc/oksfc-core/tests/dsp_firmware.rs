@@ -1,30 +1,29 @@
 //! The dumps of the DSP-n's firmware on the µPD77C25, driven as the S-CPU drives it: each
 //! answers commands as fullsnes ("SNES Cart DSP-n/ST010/ST011 - BIOS Functions") says. The
-//! dumps are not in the repository: the tests read `dsp1.bin`, `dsp1b.bin`, `dsp2.bin`,
-//! `dsp3.bin` and `dsp4.bin` from the directory that `OKSFC_DSP_FIRMWARE` names, and skip
-//! those that are not there.
+//! dumps are not in the repository: the tests look for them where ok-emu, run at its root,
+//! does besides next to a game, in `bios` there and in `~/.config/ok-emu/bios`, and skip those
+//! that are not there.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use oksfc_core::upd77c25::{Firmware, Port, Upd77c25};
+use oksfc_core::cart::{DspChip, find_firmware};
+use oksfc_core::upd77c25::{Port, Upd77c25};
 
 /// Cycles that the firmware gets for each transfer, more than the commands here take.
 const TURN: u64 = 20_000;
 
-/// The chip with the firmware in `<stem>.bin`, if the dump is there.
-fn chip(stem: &str) -> Option<Host> {
-    let Some(dir) = std::env::var_os("OKSFC_DSP_FIRMWARE") else {
-        eprintln!("skipping: OKSFC_DSP_FIRMWARE names no directory with {stem}.bin");
-        return None;
-    };
-    let path = PathBuf::from(dir).join(format!("{stem}.bin"));
-    match std::fs::read(&path) {
-        Ok(image) => Some(Host(Upd77c25::new(Firmware::from_image(&image).unwrap()))),
-        Err(e) => {
-            eprintln!("skipping: {}: {e}", path.display());
-            None
-        }
+/// The µPD77C25 with the firmware of `chip`, if its dump is there.
+fn host(chip: DspChip) -> Option<Host> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".config")));
+    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bios")];
+    dirs.extend(config.map(|dir| dir.join("ok-emu/bios")));
+    let firmware = find_firmware(&dirs, chip).unwrap_or_else(|e| panic!("{e}"));
+    if firmware.is_none() {
+        eprintln!("skipping: no {}.bin in the repository's bios/ or ~/.config/ok-emu/bios", chip.file_stem());
     }
+    firmware.map(|firmware| Host(Upd77c25::new(firmware)))
 }
 
 /// The S-CPU's side: it waits for RQM in SR, then moves a byte through DR if SR's DRC says
@@ -61,18 +60,18 @@ impl Host {
 /// done, $80 or, on the DSP-4, $FFFF.
 #[test]
 fn each_firmware_tells_its_version() {
-    for (stem, command, version, done) in [
-        ("dsp1", &[0x2F, 0][..], 0x0100, 0x80),
-        ("dsp1b", &[0x2F, 0], 0x0101, 0x80),
-        ("dsp3", &[0x2F, 0], 0x0300, 0x80),
-        ("dsp4", &[0x14], 0x0400, 0xFFFF),
+    for (chip, command, version, done) in [
+        (DspChip::Dsp1, &[0x2F, 0][..], 0x0100, 0x80),
+        (DspChip::Dsp1b, &[0x2F, 0], 0x0101, 0x80),
+        (DspChip::Dsp3, &[0x2F, 0], 0x0300, 0x80),
+        (DspChip::Dsp4, &[0x14], 0x0400, 0xFFFF),
     ] {
-        let Some(mut host) = chip(stem) else { continue };
+        let Some(mut host) = host(chip) else { continue };
         for &word in command {
             host.write(word);
         }
-        assert_eq!(host.read(), version, "{stem}");
-        assert_eq!(host.read(), done, "{stem}");
+        assert_eq!(host.read(), version, "{chip}");
+        assert_eq!(host.read(), done, "{chip}");
     }
 }
 
@@ -81,7 +80,7 @@ fn each_firmware_tells_its_version() {
 /// planes 0 and 1, then those of planes 2 and 3.
 #[test]
 fn the_dsp2_turns_a_bitmap_into_a_tile() {
-    let Some(mut host) = chip("dsp2") else { return };
+    let Some(mut host) = host(DspChip::Dsp2) else { return };
     let bitmap: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(0x37).wrapping_add(0x11)).collect();
     host.write(0x01);
     for &byte in &bitmap {

@@ -767,8 +767,9 @@ fn dsp_chip(title: &str) -> DspChip {
     }
 }
 
-/// The firmware of `chip` in the first of `dirs` that has it, by [`read_firmware`].
-fn find_firmware(dirs: &[PathBuf], chip: DspChip) -> Result<Option<Firmware>, LoadError> {
+/// The firmware of `chip` in the first of `dirs` that has it, in the files that
+/// [`DspChip::file_stem`] names.
+pub fn find_firmware(dirs: &[PathBuf], chip: DspChip) -> Result<Option<Firmware>, LoadError> {
     dirs.iter().find_map(|dir| read_firmware(dir, chip).transpose()).transpose()
 }
 
