@@ -34,8 +34,12 @@ pub const BUSY_CLOCKS: u32 = 32 * 6;
 /// The attenuation at which the envelope is silent.
 const SILENT: u16 = 0x3FF;
 
-/// The attenuation of [`Held`] that leaves nothing of an operator.
-const NOTHING: u32 = (SILENT as u32) << 2;
+/// The attenuation of [`Held`] from which on nothing is left of an operator, whatever the sine adds: 13
+/// halvings of 13 bits.
+const NOTHING: u32 = 13 << 8;
+
+/// The operators that are heard themselves, as bits, by the algorithm.
+const HEARD: [u8; 8] = [0b1000, 0b1000, 0b1000, 0b1000, 0b1010, 0b1110, 0b1110, 0b1111];
 
 /// Set in [`SINE`] for the half that is below 0, and in what [`POWER`] is then looked up with.
 const BELOW: usize = 0x2000;
@@ -283,7 +287,7 @@ impl Operator {
         self.leave_attack();
     }
 
-    /// What attenuates the operator now, in 1/256 of a halving: [`NOTHING`] leaves nothing.
+    /// What attenuates the operator now, in 1/256 of a halving: [`NOTHING`] and more leave nothing.
     fn attenuates(&self, tremolo: u16) -> u32 {
         let mut attenuation = self.attenuation;
         if self.ssg & 8 != 0 && self.shows_inverted() {
@@ -323,7 +327,8 @@ struct Channel {
 impl Channel {
     /// Adds the channel's next samples to `sums`.
     fn play(&mut self, held: &Held, sums: &mut [[i32; 2]]) {
-        if held.attenuations == [NOTHING; 4] {
+        let left = |ops: u8| (0..4).any(|op| ops >> op & 1 != 0 && held.attenuations[op] < NOTHING);
+        if !left(0b1111) {
             let samples = sums.len() as u32;
             for (op, step) in self.ops.iter_mut().zip(held.steps) {
                 op.phase = op.phase.wrapping_add(step.wrapping_mul(samples)) & 0xF_FFFF;
@@ -332,7 +337,8 @@ impl Channel {
             self.ops[1].out[0] = 0;
             return;
         }
-        if held.sides == [0; 2] {
+        // A note that has faded away mostly has some of the operators that it was made with go on.
+        if held.sides == [0; 2] || !left(HEARD[usize::from(self.algorithm)]) {
             return self.play_unheard(held, sums.len() as u32);
         }
         match self.algorithm {
@@ -347,8 +353,8 @@ impl Channel {
         }
     }
 
-    /// Goes on by one sample or more of which nothing is heard, as while the DAC takes the place of a
-    /// channel that a game goes on to play: what later ones depend on are the phases, the last two
+    /// Goes on by one sample or more of which nothing is heard, as after a note, or while the DAC takes the
+    /// place of a channel that a game goes on to play: what later ones depend on are the phases, the last two
     /// outputs of operator 1 and the last of operator 2.
     fn play_unheard(&mut self, held: &Held, samples: u32) {
         let tables = Tables { sine: &SINE, power: &POWER };
@@ -356,7 +362,7 @@ impl Channel {
         let phase = |op: usize, sample: u32| self.ops[op].phase.wrapping_add(held.steps[op].wrapping_mul(sample));
         let [mut v1, mut older] = self.ops[0].out.map(i32::from);
         // Operator 1 hears itself with feedback, from sample to sample, if it gives anything.
-        let hears_itself = self.feedback != 0 && a1 != NOTHING;
+        let hears_itself = self.feedback != 0 && a1 < NOTHING;
         for sample in if hears_itself { 0 } else { samples.saturating_sub(2) }..samples {
             let own = if hears_itself { (v1 + older) >> (10 - self.feedback) } else { 0 };
             (v1, older) = (tables.wave(phase(0, sample), own, a1), v1);
