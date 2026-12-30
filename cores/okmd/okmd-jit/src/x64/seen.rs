@@ -5,6 +5,12 @@
 /// runs. Much of the code that a game runs to start a scene runs once.
 const RUNS: u8 = 4;
 
+/// The same for code inside a compiled block, for which an entry takes less to compile. Events stop blocks
+/// anywhere, and as a scene begins mostly somewhere else each time: a frame of a game had 79 entries
+/// compiled for that, has 14 with this, and takes a tenth less. With 4, the slowest frames of seven games
+/// took no less, and those of a demo 2% longer.
+const ENTRY_RUNS: u8 = 2;
+
 /// The blocks compiled in a frame after which others wait for a later one, unless they run
 /// [`MANY_RUNS`] times. What a new scene of a game runs once a frame has all run [`RUNS`] times in the
 /// same frame, where compiling it, 180 blocks in one game, took half a millisecond.
@@ -56,8 +62,18 @@ impl Seen {
 
     /// Whether the interpreter is to run the code from `pc` on now, which counts.
     pub fn is_new(&mut self, pc: u32) -> bool {
+        self.count(pc, if self.blocks < BLOCKS { RUNS } else { MANY_RUNS })
+    }
+
+    /// The same for code inside a compiled block.
+    pub fn is_new_inside(&mut self, pc: u32) -> bool {
+        self.count(pc, ENTRY_RUNS)
+    }
+
+    /// Counts a run of the code from `pc` on if it has had fewer than `runs`, and gives whether it has.
+    fn count(&mut self, pc: u32, runs: u8) -> bool {
         let count = &mut self.counts[Self::at(pc)];
-        let new = *count & !KNOWN < if self.blocks < BLOCKS { RUNS } else { MANY_RUNS };
+        let new = *count & !KNOWN < runs;
         *count += u8::from(new);
         new
     }
@@ -105,5 +121,14 @@ mod tests {
         assert!(seen.is_new_and_unknown(0x1002));
         seen.clear();
         assert!(seen.is_new_and_unknown(0x1000));
+    }
+
+    #[test]
+    fn code_inside_a_block_waits_for_fewer_runs() {
+        let mut seen = Seen::default();
+        seen.know(0x1000);
+        assert_eq!((0..1000).take_while(|_| seen.is_new_inside(0x1000)).count(), ENTRY_RUNS.into());
+        (0..BLOCKS).for_each(|_| seen.compiled());
+        assert!(!seen.is_new_inside(0x1000));
     }
 }

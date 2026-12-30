@@ -419,7 +419,11 @@ impl X64Jit {
             Some(Entry { kind: Kind::Compiled(b), .. }) => return Dispatch::Run(b.entry),
             Some(Entry { kind: Kind::Poll(_) | Kind::Fill(_), .. }) => return Dispatch::Loop,
             Some(Entry { kind: Kind::Interpret, .. }) => return Dispatch::Interpret,
-            None if self.inside(pc).is_some() => {}
+            None if self.inside(pc).is_some() => {
+                if self.seen.as_mut().is_some_and(|s| s.is_new_inside(pc)) {
+                    return Dispatch::New;
+                }
+            }
             None if self.seen.as_mut().is_some_and(|s| s.is_new(pc)) => return Dispatch::New,
             None => {}
         }
