@@ -578,8 +578,21 @@ impl Kernel<'_> {
         self.busy((f64::from(fields) * field) as u64)
     }
 
+    /// Whether InitCARD is still to come. What a program asks of a card's files until then fails, after some time.
+    fn has_no_cards(&mut self) -> bool {
+        let has_none = self.word(var::NO_CARDS) != 0;
+        if has_none {
+            self.takes(0, 66_000);
+        }
+        has_none
+    }
+
     /// _bu_init(): reads what is on the cards.
     fn start_files(&mut self) -> Then {
+        if self.has_no_cards() {
+            self.takes(6260, 18_000);
+            return Return(0);
+        }
         let mut fields = 0;
         for slot in 0..2 {
             fields += match self.board.controllers.cards[slot] {
@@ -713,6 +726,7 @@ impl Kernel<'_> {
                     None => return self.leave_error(error::NOT_FOUND, NONE),
                 }
             }
+            Device::Card(_) if self.has_no_cards() => return self.leave_error(error::GENERAL, NONE),
             Device::Card(port) => {
                 let name = without_device(&path).to_owned();
                 let card = self.card(port).filter(|c| c.is_formatted());
@@ -884,6 +898,9 @@ impl Kernel<'_> {
             None => return self.no_device(&path, 0),
         };
         if port != NONE {
+            if self.has_no_cards() {
+                return self.leave_error(error::GENERAL, 0);
+            }
             if self.card_works(port) {
                 return self.leave_error(error::HANDLE, 0);
             }
@@ -948,7 +965,7 @@ impl Kernel<'_> {
             (device, Some(new_device)) if device == new_device => return Return(1),
             _ => return self.leave_error(error::DEVICES, 0),
         };
-        if self.card_works(port) {
+        if self.has_no_cards() || self.card_works(port) {
             return self.leave_error(error::GENERAL, 0);
         }
         let name = without_device(&path);

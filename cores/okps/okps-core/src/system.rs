@@ -559,6 +559,8 @@ mod tests {
             a.li(A0, 2).syscall();
             call(a, 0xB0, 0x12, &[0x8002_0000, 0x22, 0x8002_0022, 0x22]);
             call(a, 0xB0, 0x13, &[]);
+            call(a, 0xB0, 0x4A, &[1]);
+            call(a, 0xB0, 0x4B, &[]);
             // A file of one block, its first frame written and read back by its name.
             a.la(A0, "file").li(A1, 0x1_0202);
             call(a, 0xB0, 0x32, &[]);

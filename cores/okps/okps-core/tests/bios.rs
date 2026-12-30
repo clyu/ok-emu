@@ -392,6 +392,15 @@ fn files_on_cards_answer_as_with_the_original() {
     let mut console = started_with_files();
     // Without InitCARD, no card is asked: _card_info and _card_read.
     assert_eq!([0x4D, 0x4F].map(|n| call(&mut console, B, n, &[0, 0, TO]).0), [0, 0]);
+    let device = text(&mut console, "bu00:");
+    let error = |console: &mut PlayStation| call(console, B, 0x54, &[]).0;
+    for (table, n, answer) in [(B, 0x32, u32::MAX), (B, 0x42, 0), (B, 0x41, 0), (A, 0x70, 0)] {
+        let (v, cycles) = call(&mut console, table, n, &[device, TO]);
+        assert_eq!((v, error(&mut console)), (answer, 0x10), "{n:X}");
+        assert!(cycles < 400_000, "{n:X} took {cycles}");
+    }
+    let card = console.bus.controllers.cards[0].as_ref().unwrap();
+    assert!(card.data == MemoryCard::formatted(), "nothing formats it");
     // InitCARD, StartCARD and _bu_init.
     for (table, n) in [(B, 0x4A), (B, 0x4B), (A, 0x70)] {
         call(&mut console, table, n, &[1]);
