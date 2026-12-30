@@ -36,6 +36,7 @@ fn started_alone() -> PlayStation {
     started(&[("SYSTEM.CNF", b"BOOT = cdrom:\\MAIN.EXE;1\r\n"), ("MAIN.EXE", &waiting_program())])
 }
 
+const A: u32 = 0xA0;
 const B: u32 = 0xB0;
 
 /// Calls function `n` of a table from the waiting program: what it returns, and the cycles that it takes.
@@ -118,4 +119,37 @@ fn counters_go_by_their_events_classes_and_numbers() {
     call(0x04, &[0xF200_0003]);
     let registers = [0x1F80_1118, 0x1F80_1114, 0x1F80_1074].map(|at| console.bus.peek_word(at));
     assert_eq!((registers[0], registers[1] & 0x3FF, registers[2]), (0x1234, 0x158, 0x21));
+}
+
+#[test]
+fn numbers_and_strings_have_the_originals_quirks() {
+    const TEXT: u32 = 0x8002_0000;
+    const OTHER: u32 = 0x8002_0100;
+    let mut console = started_alone();
+    let mut ask = |n: u32, text: &str, other: &str, arguments: &[u32]| {
+        for (at, s) in [(TEXT, text), (OTHER, other)] {
+            s.bytes().chain([0]).zip(at..).for_each(|(c, at)| console.bus.set_ram_byte(at, c));
+        }
+        let v = call(&mut console, A, n, arguments).0;
+        let string = (v..).map(|at| console.bus.peek(at).unwrap_or(0)).take_while(|&c| c != 0).map(char::from);
+        (v, string.collect::<String>())
+    };
+    let random = [0; 4].map(|_| ask(0x2F, "", "", &[]).0);
+    assert_eq!(random, [0, 0x53DC, 0x2704, 0x5665], "nothing has seeded them");
+
+    // atoi and strtol.
+    assert_eq!(["-17", "--17"].map(|s| ask(0x10, s, "", &[TEXT]).0), [-17i32 as u32, 17]);
+    assert_eq!(ask(0x0D, "---0x1F.", "", &[TEXT, 0, 10]).0, -31i32 as u32);
+    // Characters are signed: toupper and tolower.
+    assert_eq!([0x25, 0x26].map(|n| ask(n, "", "", &[0x81]).0), [0xFFFF_FF81; 2]);
+    // strstr.
+    assert_eq!(ask(0x24, "abcabd", "abd", &[TEXT, OTHER]).1, "abd");
+    assert_eq!(["", "c", "d"].map(|part| ask(0x24, "abc", part, &[TEXT, OTHER]).0), [0, TEXT, 0]);
+    // strtok.
+    let mut tokens = |text: &str, list: &str| {
+        let next = |i| ask(0x23, text, list, &[if i == 0 { TEXT } else { 0 }, OTHER]);
+        (0..).map(next).take_while(|t| t.0 != 0).map(|t| t.1).collect::<Vec<_>>()
+    };
+    assert_eq!(tokens("ab  cd,ef", " ,"), ["ab", "", "cd", "ef"]);
+    assert_eq!(tokens("ab  cd  ef", " "), ["ab", "d", "f"]);
 }

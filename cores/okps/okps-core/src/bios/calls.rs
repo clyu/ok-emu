@@ -75,8 +75,8 @@ impl Kernel<'_> {
                 self.set_word(a1, v);
                 Return(end)
             }
-            0x25 => Return((a0 as u8).to_ascii_uppercase().into()),
-            0x26 => Return((a0 as u8).to_ascii_lowercase().into()),
+            0x25 => Return((a0 as u8).to_ascii_uppercase() as i8 as u32),
+            0x26 => Return((a0 as u8).to_ascii_lowercase() as i8 as u32),
             0x13 => {
                 self.save_context(a0);
                 Return(0)
@@ -533,7 +533,13 @@ impl Kernel<'_> {
                     matched = if text[i] == part[matched] { matched + 1 } else { 0 };
                     i += 1;
                 }
-                if matched == part.len() { a0 + (i - matched) as u32 } else { 0 }
+                // Nothing is in no text, and a single character is where the text starts.
+                match matched {
+                    0 => 0,
+                    _ if matched < part.len() => 0,
+                    1 => a0,
+                    _ => a0 + (i - matched) as u32,
+                }
             }
             0x29 | 0x2D => {
                 if a0 == 0 || a1 == 0 {
@@ -577,7 +583,8 @@ impl Kernel<'_> {
         })
     }
 
-    /// strtok, which works on a copy of the string.
+    /// strtok, which works on a copy of the string. Of separators after each other, a list of several takes
+    /// the first alone, so that an empty token follows; a list of one takes them all, and the character after them.
     fn next_token(&mut self, text: u32, list: u32) -> u32 {
         if text != 0 {
             let mut copy = self.string(text);
@@ -598,13 +605,16 @@ impl Kernel<'_> {
         }
         let next = match rest.iter().position(|c| list.contains(c)) {
             Some(end) => {
-                self.set_byte(start + end as u32, 0);
-                let separator = rest[end];
-                end + rest[end..].iter().take_while(|&&c| c == separator).count()
+                let separators = match list[..] {
+                    [one] => rest[end..].iter().take_while(|&&c| c == one).count() + 1,
+                    _ => 1,
+                };
+                self.set_bytes(start + end as u32, &vec![0; separators]);
+                end + separators
             }
             None => rest.len(),
         };
-        self.set_word(var::TOKEN, start + next as u32);
+        self.set_word(var::TOKEN, start + next.min(rest.len()) as u32);
         start
     }
 
@@ -615,8 +625,10 @@ impl Kernel<'_> {
         }
         let text = self.string(addr);
         let mut i = text.iter().take_while(|&&c| matches!(c, 9..=13 | b' ')).count();
-        let negative = signed && text.get(i) == Some(&b'-');
-        i += usize::from(negative);
+        // Each sign turns the number around.
+        let signs = if signed { text[i..].iter().take_while(|&&c| c == b'-').count() } else { 0 };
+        let negative = signs % 2 != 0;
+        i += signs;
         let mut base = if (2..=36).contains(&base) { base } else { 10 };
         let at = |i: usize| text.get(i).map_or(0, u8::to_ascii_lowercase);
         match (at(i), at(i + 1)) {

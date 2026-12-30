@@ -375,7 +375,7 @@ impl Kernel<'_> {
         self.install_exception_vector();
         let argument = configuration.argument.chars().map(|c| c as u8).take(0x7F).collect::<Vec<_>>();
         self.set_bytes(at::COMMAND_LINE, &argument);
-        self.set_word(var::RANDOM, 1);
+        self.set_word(var::RANDOM, 0);
         self.set_word(var::CONFIGURATION + 8, configuration.stack);
         self.install_devices();
         self.make_control_blocks(configuration.events, configuration.threads);
