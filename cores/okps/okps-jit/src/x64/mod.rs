@@ -1046,6 +1046,8 @@ unsafe extern "sysv64" fn gte_write(gte: *mut Gte, n: u32, value: u32) {
 #[cfg(test)]
 mod tests {
     use okps_core::asm::{Asm, reg::*};
+    use okps_core::bus::STALE;
+    use okps_core::sched::{EVENTS, Event, NEVER};
     use okps_core::system::Setup;
 
     use super::*;
@@ -1182,10 +1184,57 @@ mod tests {
             (0..code.len() - 4).filter(is_call).collect::<Vec<_>>()
         };
         let last = sites.iter().map(|&(_, thunk)| thunk).min().expect("RAM is reached by sites");
-        let (fills, reads) = (calls(jit.env.fill), calls(jit.env.read));
+        let (fills, reads) = (calls(jit.env.fill[0]), calls(jit.env.read));
         assert_eq!((sites.len(), links.len(), fills.len(), reads.len()), (2, 4, 5, 4));
         assert!(fills.iter().chain(links.iter().map(|link| &link.rel32)).all(|&at| at < last), "{fills:X?}, {last:X}");
         assert_eq!(reads.iter().filter(|&&at| at < last).count(), 2, "{reads:X?}, {last:X}");
+    }
+
+    /// Compiled code fills a line of the cache as the interpreter does, from whatever word on and whatever the
+    /// cache has there, with stores under way and events near.
+    #[test]
+    fn lines_are_filled_as_the_interpreter_fills_them() {
+        let mut a = Asm::new(0x8001_0000);
+        (1..=6).for_each(|n| _ = a.addiu(T0, T0, n));
+        a.jr(RA).nop();
+        let code = a.finish().0;
+        // What a line has that is not as RAM is.
+        let mut a = Asm::new(0);
+        a.addiu(T1, T1, 1);
+        let other = a.finish().0[0];
+        let (mut interpreted, mut compiled) = (console(&code), console(&code));
+        let mut jit = X64Jit::new(JitConfig { eager: true, ..JitConfig::default() }).unwrap();
+        for case in 0..4 * 2 * 32 * 3 * 2 {
+            let (word, same, low) = (case % 4, case / 4 % 2, case / 8 % 32);
+            let (behind, far) = ([0, 9, 15][case / 256 % 3], [6, 400][case / 768]);
+            let (start, stale) = (0x8001_0000 + 4 * word as u32, low as u32 & STALE != 0);
+            for console in [&mut interpreted, &mut compiled] {
+                let bus = &mut console.bus;
+                bus.clock += 100;
+                bus.stored = bus.clock + behind;
+                EVENTS.into_iter().for_each(|event| bus.sched.set(event, NEVER));
+                bus.sched.set(Event::Timer2, bus.clock + far);
+                bus.cache.tags[..2].copy_from_slice(&[if same != 0 { 0x1_0000 } else { 0x2_0000 } | low as u32, 0]);
+                bus.cache.words[0] =
+                    std::array::from_fn(|i| if same != 0 && !stale && low >> i & 1 != 0 { code[i] } else { other });
+                console.cpu.r[RA as usize] = 0x8001_0100;
+                console.cpu.jump(start);
+            }
+            let Dispatch::Run(entry) = jit.find(&mut compiled, Key::new(start, 0)) else { panic!("it is compiled") };
+            jit.run(&mut compiled, entry);
+            // It goes on to its end but for an event, or a line that has the first word, though maybe not as RAM does.
+            let whole = !stale && low >> word & 0xF >> word == 0xF >> word;
+            let ends = far == 400 && (same == 0 || low >> word & 1 == 0 || whole);
+            let case = format!("word {word}, tag {low:X}, {same}, {behind}, {far}");
+            assert_eq!(compiled.cpu.pc == 0x8001_0100, ends, "{case}");
+            for console in [&mut interpreted, &mut compiled] {
+                while console.cpu.pc != 0x8001_0100 {
+                    console.step();
+                }
+            }
+            let state = |c: &PlayStation| (c.bus.clock, c.bus.stored, c.bus.cache.clone(), c.cpu.r);
+            assert_eq!(state(&interpreted), state(&compiled), "{case}");
+        }
     }
 
     #[test]

@@ -177,9 +177,10 @@ pub struct Env {
     /// Makes the address in `ecx` the host's of RAM, or sets the carry if that is not plain RAM to
     /// write to. Changes `eax`.
     pub plain: usize,
-    /// Fills the line of the cache from the physical address in `ecx` on, if the time in `eax` allows
-    /// it: 0 in `eax`, or why the code is to leave.
-    pub fill: usize,
+    /// Fill the line of the cache from the physical address in `ecx` on, that of the word of the line that
+    /// this is the number of, if the time in `eax` allows it ([`fill_time`]). The zero flag is clear if the
+    /// code is to leave, for the reason that the frame has then.
+    pub fill: [usize; 4],
     /// Has the events happen that are due before the instruction whose address is in `ecx`, in a delay slot
     /// if `eax` is not 0; `rdx` is [`Pointers::waits`]. Gives 0 in `eax`, or why the code is to leave.
     pub event: usize,
@@ -373,11 +374,11 @@ struct Point {
 /// Code that follows the block's.
 #[derive(Debug)]
 enum Cold {
-    /// Leaves at a point.
+    /// Leaves at a point, for `reason` or for that in the frame.
     Leave {
         label: DynamicLabel,
         point: usize,
-        reason: ExitReason,
+        reason: Option<ExitReason>,
     },
     /// Goes to the block at `to`.
     Exit {
@@ -395,10 +396,12 @@ enum Cold {
     Fill {
         label: DynamicLabel,
         back: DynamicLabel,
-        point: usize,
+        /// Leaves, for the reason in the frame.
+        left: DynamicLabel,
         n: usize,
         phys: u32,
-        /// The cycles that this may take.
+        /// [`Gen::pend`] there, and the cycles that this may take.
+        pend: i32,
         cycles: u32,
     },
     Access(Access),
@@ -876,10 +879,10 @@ impl Gen<'_> {
             align_fused(&mut self.ops, self.base, |ops| asm!(ops ; cmp eax, expected), jne);
         }
         asm!(self.ops ; =>back);
-        let place = self.before(pc);
-        let point = self.point(place);
+        let (point, left) = (self.point(self.before(pc)), self.ops.new_dynamic_label());
         let cycles = self.stored + RAM_FILL as u32;
-        self.out.cold.push(Cold::Fill { label, back, point, n: self.n, phys, cycles });
+        self.out.cold.push(Cold::Fill { label, back, left, n: self.n, phys, pend: self.pend, cycles });
+        self.out.cold.push(Cold::Leave { label: left, point, reason: None });
     }
 
     /// Waits until RAM has taken all stores. Changes `ecx`.
@@ -1100,7 +1103,7 @@ impl Gen<'_> {
     fn interpret(&mut self) -> DynamicLabel {
         let point = self.undone();
         let label = self.ops.new_dynamic_label();
-        self.out.cold.push(Cold::Leave { label, point, reason: ExitReason::Undone });
+        self.out.cold.push(Cold::Leave { label, point, reason: Some(ExitReason::Undone) });
         label
     }
 
@@ -1341,7 +1344,7 @@ impl Gen<'_> {
         match cold {
             Cold::Leave { label, point, reason } => {
                 asm!(self.ops ; =>*label);
-                self.leave(*point, Some(*reason));
+                self.leave(*point, *reason);
             }
             Cold::Exit { label, point, to } => {
                 asm!(self.ops ; =>*label);
@@ -1370,17 +1373,14 @@ impl Gen<'_> {
                 asm!(self.ops ; jmp =>back ; leaves: ; mov [BYTE rsp + frame::REASON], eax);
                 self.go(&p, None);
             }
-            &Cold::Fill { label, back, point, n, phys, cycles } => {
+            &Cold::Fill { label, back, left, n, phys, pend, cycles } => {
                 let need = if self.stops { 0 } else { cycles + self.rest(n) };
-                let pend = self.out.points[point].pend;
-                asm!(self.ops ; =>label);
-                spend(&mut self.ops, pend);
-                asm!(self.ops ; mov ecx, phys as i32 ; mov eax, need as i32);
-                call_to(&mut self.ops, self.base, self.env.fill);
-                spend(&mut self.ops, -pend);
-                align_fused(&mut self.ops, self.base, |ops| asm!(ops ; test eax, eax), |ops| asm!(ops ; jz =>back));
-                asm!(self.ops ; mov [BYTE rsp + frame::REASON], eax);
-                self.leave(point, None);
+                asm!(self.ops ; =>label ; mov ecx, phys as i32 ; mov eax, fill_time(need, pend) as i32);
+                call_to(&mut self.ops, self.base, self.env.fill[phys as usize >> 2 & 3]);
+                align_jump(&mut self.ops, self.base, 6);
+                asm!(self.ops ; jz =>back);
+                align_jump(&mut self.ops, self.base, 5);
+                asm!(self.ops ; jmp =>left);
             }
             Cold::Access(a) => self.thunk(a),
         }
@@ -2386,46 +2386,96 @@ pub struct Functions {
     pub gte_write: usize,
 }
 
-/// Emits [`Env::fill`], and gives its address. It has the whole line filled itself, which is what most code
-/// needs, some 10000 times in a frame, and leaves all else to the function that `other` calls. Compiled code
-/// lies in the first of RAM's repetitions, and its lines are marked as code already
-/// ([`Board::mark_compiled`]).
-fn emit_fill(ops: &mut Assembler, base: usize, other: usize) -> usize {
-    ops.align(16, 0xCC);
+/// What [`Env::fill`] is given of time: in the lower half how far the next event has to be from what `rbx`
+/// says, in the upper half [`Gen::pend`]. `need`: how far from now, or 0 if the instruction runs in any case.
+fn fill_time(need: u32, pend: i32) -> u32 {
+    let pend = pend as u32;
+    assert!(need + pend < 1 << 16, "a block takes few cycles");
+    (need + pend) | (pend << 16)
+}
+
+/// Emits one of [`Env::fill`], and gives its address. It has the line filled from its word number `word` on,
+/// as [`Board::fill_line`] does, and leaves to the function that `other` calls what is rare: an event that is
+/// near, and a line that has the word, but not all as RAM does, or not the next. Programs need some 10000 lines
+/// in a frame, one in seven not from its start on. Compiled code lies in the first of RAM's repetitions, and
+/// its lines are marked as code already ([`Board::mark_compiled`]).
+fn emit_fill(ops: &mut Assembler, base: usize, other: usize, word: u8) -> usize {
+    ops.align(32, 0xCC);
     let at = base + ops.offset().0;
     asm!(ops
-        ; test cl, 0xC
-        ; jnz BYTE >other
-        ; lea rdx, [rbx + rax]
+        ; movzx edx, ax
+        ; add rdx, rbx
         ; cmp rdx, [r14 + off::DEADLINE]
         ; jae BYTE >other
-        // The offset of the line's tag. Where the cache has the line's first word but not all as RAM does, 1
-        // and the page are what the tag and `ecx` have alike.
+        ; push rax
+        // The offset of the line's tag.
         ; mov edx, ecx
         ; shr edx, 2
         ; and edx, 0x3FC
-        ; inc ecx
-        ; xor ecx, [r14 + rdx + off::TAGS]
-        ; test ecx, 0xFFFF_F001_u32 as i32
-        ; jz BYTE >there
-        ; xor ecx, [r14 + rdx + off::TAGS]
-        ; movups xmm0, [r15 + rcx - 1]
-        ; movups [r14 + 4 * rdx + off::WORDS], xmm0
+        // Without the page, what the tag has of the line if it is of the same page.
+        ; mov eax, ecx
+        ; and eax, 0xFFFF_F000_u32 as i32
+        ; xor eax, [r14 + rdx + off::TAGS]
+        ; cmp eax, 0x1000
+        ; jae BYTE >replaced
+    );
+    if word == 0 {
+        asm!(ops ; test al, 1 ; jnz BYTE >there ; replaced: ; xor eax, eax);
+        asm!(ops ; movups xmm0, [r15 + rcx] ; movups [r14 + 4 * rdx + off::WORDS], xmm0);
+    } else {
+        // Words before that one stay, but those that are not as RAM has them are rare.
+        asm!(ops
+            ; test al, (STALE as u8 | 1 << word) as i8
+            ; jnz BYTE >there
+            ; jmp BYTE >kept
+            ; replaced:
+            ; xor eax, eax
+            ; kept:
+        );
+        let mut from = word;
+        if from & 1 != 0 {
+            let to = off::WORDS + 4 * i32::from(from);
+            asm!(ops ; movd xmm0, [r15 + rcx] ; movd [r14 + 4 * rdx + to], xmm0);
+            from += 1;
+        }
+        if from == 2 {
+            let ahead = 4 * (from - word) as i8;
+            asm!(ops ; movq xmm0, [BYTE r15 + rcx + ahead] ; movq [r14 + 4 * rdx + off::WORDS + 8], xmm0);
+        }
+    }
+    asm!(ops
         ; and ecx, 0xFFFF_F000_u32 as i32
-        ; or ecx, 0xF
+        ; or ecx, eax
+        ; or ecx, BYTE 0xF << word & 0xF
         ; mov [r14 + rdx + off::TAGS], ecx
         // RAM takes all stores first.
-        ; cmp rbx, rbp
-        ; cmovl rbx, rbp
-        ; add rbx, RAM_FILL as i32
+        ; pop rax
+        ; shr eax, 16
+        ; mov rdx, rbp
+        ; sub rdx, rax
+        ; cmp rbx, rdx
+        ; cmovl rbx, rdx
+        ; add rbx, BYTE (RAM_FILL - u64::from(word)) as i8
         ; xor eax, eax
         ; ret
         ; there:
-        ; xor ecx, [r14 + rdx + off::TAGS]
-        ; dec ecx
+        ; pop rax
         ; other:
+        ; mov edx, eax
+        ; shr edx, 16
+        ; add rbx, rdx
+        ; push rdx
+        ; movzx eax, ax
+        ; sub eax, edx
     );
-    jump_to(ops, base, other);
+    call_to(ops, base, other);
+    asm!(ops
+        ; pop rdx
+        ; sub rbx, rdx
+        ; mov [BYTE rsp + 8 + frame::REASON], eax
+        ; test eax, eax
+        ; ret
+    );
     at
 }
 
@@ -2519,7 +2569,7 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
     asm!(ops ; ret);
     let fill = call(&mut ops, functions.fill, false);
     asm!(ops ; ret);
-    env.fill = emit_fill(&mut ops, base, fill);
+    env.fill = [0, 1, 2, 3].map(|word| emit_fill(&mut ops, base, fill, word));
     for (function, at) in [
         (functions.command, &mut env.command),
         (functions.gte_read, &mut env.gte_read),
