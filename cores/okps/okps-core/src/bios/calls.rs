@@ -1197,11 +1197,13 @@ impl Kernel<'_> {
 
     /// Fills the programs' buffers with what the controllers say.
     pub(super) fn read_pads(&mut self) {
+        let mut answers = 0;
         for port in 0..2 {
             let buffer = self.word(var::PAD_BUFFERS + 8 * port);
             let output = self.word(var::PAD_OUTPUT + 8 * port);
             let motors = if output != 0 { self.bytes(output, 2) } else { vec![0; 2] };
             let state = self.board.controllers.poll(port as usize, [motors[0], motors[1]]);
+            answers += state.as_ref().map_or(0, |state| state.len());
             if buffer == 0 {
                 continue;
             }
@@ -1213,6 +1215,7 @@ impl Kernel<'_> {
                 None => self.set_byte(buffer, 0xFF),
             }
         }
+        self.takes_controllers(answers);
         let to = self.word(var::PAD_BUTTONS);
         if to != 0 {
             let v = self.pad_buttons();

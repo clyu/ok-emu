@@ -8,6 +8,7 @@ use ok_disc::testing::iso;
 use okps_core::cdrom::DATA_MODE;
 use okps_core::exe::HEADER;
 use okps_core::memcard::MemoryCard;
+use okps_core::pad::{Pad, PadKind};
 use okps_core::system::{PlayStation, Setup};
 
 const START: u32 = 0x8001_0000;
@@ -486,5 +487,39 @@ fn interrupts_come_while_functions_run() {
         let took = console.bus.clock - from;
         assert!((alone + 300..alone + 2000).contains(&took), "{took} cycles for {alone} and the interrupt");
         at += third - second;
+    }
+}
+
+/// How long the kernel takes for a vertical blanking, which is most of what it does while a game runs: programs have
+/// that much less of each frame.
+#[test]
+fn interrupts_take_as_long_as_the_original_s() {
+    const BUFFERS: [u32; 4] = [0x8003_0000, 0x22, 0x8003_0040, 0x22];
+    let nobody: fn(&mut PlayStation) = |_| {};
+    let pads: fn(&mut PlayStation) = |console| {
+        call(console, B, 0x12, &BUFFERS);
+        call(console, B, 0x13, &[]);
+    };
+    let cards: fn(&mut PlayStation) = |console| {
+        call(console, B, 0x4A, &[0]);
+        call(console, B, 0x4B, &[]);
+    };
+    let kinds = [PadKind::None, PadKind::Digital];
+    for (start, pad, cycles) in
+        [(nobody, kinds[0], 877), (pads, kinds[0], 13_074), (pads, kinds[1], 16_563), (cards, kinds[0], 3101)]
+    {
+        let mut console = started_alone();
+        console.bus.controllers.pads = [Pad::new(pad), Pad::new(PadKind::None)];
+        start(&mut console);
+        console.cpu.cop0.sr |= 0x401;
+        (console.bus.irq.mask, console.bus.irq.status) = (1, 0);
+        // The first has the cache take the handler.
+        let took = [(); 2].map(|()| {
+            step_until(&mut console, |console| console.cpu.pc & 0x1FFF_FFFF == 0x84);
+            let from = console.bus.clock;
+            step_until(&mut console, |console| console.cpu.pc >= START && console.cpu.pc < 0x8002_0000);
+            console.bus.clock - from
+        });
+        assert!(took[1].abs_diff(cycles) < 80, "{pad:?} took {took:?} for {cycles}");
     }
 }

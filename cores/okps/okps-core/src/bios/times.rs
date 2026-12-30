@@ -55,12 +55,13 @@ fn least(n: u32) -> (u32, i32) {
         0x109 | 0x10C | 0x10D | 0x15B | 0x20A => (0, 40),
         0x10E => (0, 260),
         0x10F | 0x201 => (0, 55),
-        0x110 => (0, 1000),
+        0x110 => (0, 800),
         0x112 => (908, 17871),
         0x113 | 0x14B => (0, 2300),
         0x114 | 0x14C => (0, 1200),
         0x115 => (1885, 40_968),
         0x116 => (0, 165),
+        0x117 => (0, 20),
         0x118 | 0x119 | 0x150 | 0x156 | 0x157 => (0, 21),
         0x120 => (0, 264),
         0x13D => (0, 6),
@@ -153,10 +154,16 @@ impl Kernel<'_> {
     pub(super) fn takes_bytes(&mut self, n: u32) {
         let bytes = self.cpu.r[9];
         match (n, bytes) {
-            (inner::COPIED, _) => self.takes_each(bytes, (6, 12 - 14), (7, 15)),
-            (_, 0) => self.takes(6, 15),
-            _ => self.takes_each(bytes, (4, 8 - 4), (9, 15)),
+            (inner::COPIED, _) => self.takes_each(bytes, (6, 12 - 14), (7, 15 - 17)),
+            (_, 0) => self.takes(6, 15 - 21),
+            _ => self.takes_each(bytes, (4, 8 - 4), (9, 15 - 21)),
         }
+    }
+
+    /// The handler of vertical blankings asks both ports for controllers, which say so many bytes in all: each takes the
+    /// port's time, and one that is not there the time that the handler waits for it.
+    pub(super) fn takes_controllers(&mut self, answers: usize) {
+        self.takes(0, 11_440 + 1163 * answers as i32);
     }
 
     /// The function goes by the text of a printf that has so many characters without conversions.
@@ -173,9 +180,10 @@ impl Kernel<'_> {
     /// Has the time of function `n` pass, which started at `start` and is followed by the instruction at `after`
     /// unless it went elsewhere. What accesses to devices took is part of it.
     pub(super) fn finish(&mut self, n: u32, start: u64, after: u32) {
+        let dispatch = if n < inner::RESET { DISPATCH } else { 0 };
         let time = match self.time {
             0 => CALL,
-            time => time.saturating_sub(DISPATCH + (self.board.clock - start)),
+            time => time.saturating_sub(dispatch + (self.board.clock - start)),
         };
         let returns = n < inner::RESET || matches!(n, inner::COPIED | inner::FILLED);
         let rest = self.pass(time, returns && !is_undisturbed(n) && self.cpu.pc == after);

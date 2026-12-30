@@ -639,6 +639,7 @@ impl Kernel<'_> {
                     self.board.set_ram_word(thread + at, v);
                 }
                 self.cpu.r[29] = at::EXCEPTION_STACK;
+                self.takes(0, 155);
                 Go
             }
             inner::HOOK => {
@@ -661,6 +662,7 @@ impl Kernel<'_> {
             }
             inner::DEFAULT_CHECK => {
                 let n = self.cpu.r[4];
+                self.takes(0, 8);
                 let class = [1, 2, 3, 4, 5, 6, 6, 8, 0xB, 9, 0xA][(n % 11) as usize];
                 self.check_line(1 << n, 0xF000_0000 | class, 0x1000)
             }
@@ -676,6 +678,9 @@ impl Kernel<'_> {
                 if due {
                     if self.word(var::PADS_ENABLED) != 0 {
                         self.read_pads();
+                    }
+                    if self.word(var::NO_CARDS) == 0 {
+                        self.takes(0, 1450);
                     }
                     self.give_card_its_turn();
                 }
@@ -773,6 +778,7 @@ impl Kernel<'_> {
             return self.deliver(0xF000_0010, 0x1000);
         }
         self.set_word(thread + tcb::EPC, epc.wrapping_add(4));
+        self.takes(0, 380);
         let register = |n: u32| thread + tcb::REGISTERS + 4 * n;
         // The enabled bits of the state that the exception's end brings back.
         const ENABLED: u32 = 0x404;
@@ -815,6 +821,7 @@ impl Kernel<'_> {
     }
 
     fn return_from_exception(&mut self) -> Then {
+        self.takes(0, 200);
         let thread = self.thread();
         for i in (1..32).filter(|i| *i != 26) {
             self.cpu.r[i as usize] = self.word(thread + tcb::REGISTERS + 4 * i);
