@@ -37,30 +37,34 @@ const SILENT: u16 = 0x3FF;
 /// The attenuation of [`Held`] that leaves nothing of an operator.
 const NOTHING: u32 = (SILENT as u32) << 2;
 
-/// Half a sine as attenuation, in 1/256 of a halving. The chip has a quarter, and reads it backwards
-/// for the second.
-static SINE: LazyLock<[u16; 0x200]> = LazyLock::new(|| {
+/// Set in [`SINE`] for the half that is below 0, and in what [`POWER`] is then looked up with.
+const BELOW: usize = 0x2000;
+
+/// A sine as attenuation, in 1/256 of a halving, and [`BELOW`]. The chip has a quarter, and reads it
+/// backwards for the second.
+static SINE: LazyLock<[u16; 0x400]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
-        let quarter = if i & 0x100 != 0 { !i & 0xFF } else { i };
+        let quarter = if i & 0x100 != 0 { !i & 0xFF } else { i & 0xFF };
         let angle = (2 * quarter + 1) as f64 * std::f64::consts::PI / 1024.0;
-        (-angle.sin().log2() * 256.0).round() as u16
+        (-angle.sin().log2() * 256.0).round() as u16 | if i & 0x200 != 0 { BELOW as u16 } else { 0 }
     })
 });
 
-/// What is left of an amplitude by its attenuation, in 1/256 of a halving. The chip has a table of
-/// one halving, and shifts by the rest.
-static POWER: LazyLock<[i16; 0x2000]> = LazyLock::new(|| {
+/// What is left of an amplitude by its attenuation, in 1/256 of a halving, and [`BELOW`]. The chip has a
+/// table of one halving, shifts by the rest, and gives it the sign.
+static POWER: LazyLock<[i16; 2 * BELOW]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let part = (2048.0 * (-((i & 0xFF) as f64 + 1.0) / 256.0).exp2()).round() as u32;
-        (part << 2 >> (i >> 8)) as i16
+        let size = (part << 2 >> ((i % BELOW) >> 8)) as i16;
+        if i & BELOW != 0 { -size } else { size }
     })
 });
 
 /// The tables, for a batch of samples to look up whether they are ready only once.
 #[derive(Clone, Copy)]
 struct Tables {
-    sine: &'static [u16; 0x200],
-    power: &'static [i16; 0x2000],
+    sine: &'static [u16; 0x400],
+    power: &'static [i16; 2 * BELOW],
 }
 
 impl Tables {
@@ -68,10 +72,8 @@ impl Tables {
     #[inline(always)]
     fn wave(self, phase: u32, modulation: i32, attenuation: u32) -> i32 {
         let at = (phase >> 10).wrapping_add_signed(modulation);
-        let total = u32::from(self.sine[(at & 0x1FF) as usize]) + attenuation;
-        let size = i32::from(self.power[(total & 0x1FFF) as usize]);
-        let below = -((at >> 9 & 1) as i32);
-        (size ^ below) - below
+        let total = u32::from(self.sine[(at & 0x3FF) as usize]) + attenuation;
+        self.power[total as usize % (2 * BELOW)].into()
     }
 }
 
