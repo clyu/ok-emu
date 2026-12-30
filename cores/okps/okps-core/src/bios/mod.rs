@@ -100,6 +100,8 @@ mod tcb {
 
 /// The stack of a program that names none.
 const STACK: u32 = 0x801F_FF00;
+/// Where the stack of the original's kernel is when it starts a program.
+const KERNEL_STACK: u32 = 0x801F_FDD8;
 /// Cycles that a function takes beside what it does.
 const CALL: u64 = 40;
 
@@ -306,12 +308,12 @@ impl Kernel<'_> {
 pub struct Configuration {
     /// The program's path on the disc,
     pub file: String,
-    /// and what it is given.
+    /// and what it is given, up to the end of the line.
     pub argument: String,
     /// The control blocks of threads and of events that the kernel makes.
     pub threads: u32,
     pub events: u32,
-    /// The program's stack, if its file names none.
+    /// The program's stack, whatever its file says.
     pub stack: u32,
 }
 
@@ -329,16 +331,17 @@ impl Configuration {
     }
 
     fn parse(text: &str) -> Self {
-        let mut c = Self::default();
-        for line in text.lines() {
+        // A program that is given no stack goes on with the kernel's.
+        let mut c = Self { stack: KERNEL_STACK, ..Self::default() };
+        for line in text.split('\n') {
             let Some((key, value)) = line.split_once('=') else { continue };
-            let value = value.trim();
+            let value = value.trim_start();
             let number = u32::from_str_radix(value.split_whitespace().next().unwrap_or(""), 16);
             match (key.trim().to_ascii_uppercase().as_str(), number) {
                 ("BOOT", _) => {
-                    let (file, argument) = value.split_once([' ', '\t']).unwrap_or((value, ""));
+                    let (file, argument) = value.split_once([' ', '\t', '\r']).unwrap_or((value, ""));
                     c.file = files::without_device(file).to_owned();
-                    c.argument = argument.trim().to_owned();
+                    c.argument = argument.trim_start_matches([' ', '\t']).to_owned();
                 }
                 ("TCB", Ok(n)) => c.threads = n.clamp(1, 32),
                 ("EVENT", Ok(n)) => c.events = n.clamp(1, 64),
@@ -370,16 +373,19 @@ impl Kernel<'_> {
         self.set_word(at::RAM_MEGABYTES + 8, 0xFF);
         self.install_vectors();
         self.install_exception_vector();
-        self.set_bytes(at::COMMAND_LINE, format!("cdrom:\\{}", configuration.file).as_bytes());
+        let argument = configuration.argument.chars().map(|c| c as u8).take(0x7F).collect::<Vec<_>>();
+        self.set_bytes(at::COMMAND_LINE, &argument);
         self.set_word(var::RANDOM, 1);
         self.set_word(var::CONFIGURATION + 8, configuration.stack);
         self.install_devices();
         self.make_control_blocks(configuration.events, configuration.threads);
         self.init_registers();
 
+        let mut stack = configuration.stack;
         let program = if let Some(exe) = self.board.program.clone() {
             self.set_bytes(exe.header.address, &exe.code);
             self.flush_cache();
+            stack = if exe.header.stack != 0 { exe.header.stack } else { STACK };
             Ok(exe.header)
         } else {
             let loaded = disc.and_then(|disc| self.load(&disc, disc.find_file(&configuration.file)?));
@@ -387,7 +393,6 @@ impl Kernel<'_> {
         };
         match program {
             Ok(header) => {
-                let stack = if header.stack != 0 { header.stack } else { configuration.stack };
                 self.cpu.cop0.sr = 0x4000_0000;
                 self.start(&header, stack, [1, 0]);
             }
