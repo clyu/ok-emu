@@ -192,9 +192,9 @@ impl Jit {
         }
     }
 
-    /// Has 2 MB of memory for code ready, and some for the Z80's, which the first frames would otherwise
-    /// wait for.
-    pub fn prepare(&self) {
+    /// Has 2 MB of memory for code ready, some for the Z80's, and 3 MB for what is known of blocks, which
+    /// the first frames, and those with new code, would otherwise wait for.
+    pub fn prepare(&mut self) {
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         self.inner.prepare();
     }

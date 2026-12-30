@@ -79,6 +79,16 @@ fn roomy<V>() -> PcMap<V> {
     PcMap::with_capacity_and_hasher(ROOM, BuildHasherDefault::default())
 }
 
+/// Has the memory of an empty map there, by filling it with what `value` gives and emptying it again. The
+/// kernel gives a page once it is written to, and entries go all over a map's: in a frame that begins a
+/// scene, up to 30 were the first in theirs, which took 6% of it.
+fn have_ready<V>(map: &mut PcMap<V>, value: impl Fn() -> V) {
+    if map.is_empty() {
+        map.extend((0..ROOM as u32).map(|pc| (pc, value())));
+        map.clear();
+    }
+}
+
 /// A compiled block, or an entry inside one.
 #[derive(Debug)]
 struct Compiled {
@@ -288,8 +298,11 @@ impl X64Jit {
     }
 
     /// [`crate::Jit::prepare`].
-    pub fn prepare(&self) {
+    pub fn prepare(&mut self) {
         self.code.populate(0..READY);
+        have_ready(&mut self.blocks, || Entry { kind: Kind::Interpret, pages: Vec::new() });
+        have_ready(&mut self.unlinked, Vec::new);
+        have_ready(&mut self.within, || 0);
         if let Some(z80) = &self.z80 {
             z80.prepare();
         }
