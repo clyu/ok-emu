@@ -3,6 +3,7 @@
 
 mod emit;
 mod seen;
+mod varying;
 mod z80;
 
 use std::any::Any;
@@ -21,6 +22,7 @@ use crate::frontend::{FillLoop, MAX_POLL_INSNS, PollLoop, code_word, decode_bloc
 use crate::{Dispatched, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Inner, Start, Stops, emit_block, emit_entry, emit_globals};
 use seen::Seen;
+use varying::{Varying, Word};
 use z80::X64Z80Jit;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut JitCtx, *const u8);
@@ -86,6 +88,8 @@ struct Compiled {
     incoming: Vec<usize>,
     /// The instructions of the block that can have an entry each.
     inner: Box<[Inner]>,
+    /// Of a block in RAM: what it was compiled from.
+    words: Box<[Word]>,
     /// Of an entry: the address of the block that it is inside.
     inside: Option<u32>,
     /// Where it goes if an event is too near for it: the cache offset of the jump's rel32.
@@ -229,6 +233,8 @@ pub struct X64Jit {
     targets: Targets,
     /// The times the code of each block in RAM changed.
     recompiles: PcMap<u32>,
+    /// The displacements in RAM that change.
+    varying: Varying,
     ctx: Box<JitCtx>,
     emitted: Emitted,
     stats: JitStats,
@@ -270,6 +276,7 @@ impl X64Jit {
             within: roomy(),
             targets: Targets::default(),
             recompiles: PcMap::default(),
+            varying: Varying::default(),
             ctx: Box::default(),
             emitted: Emitted::default(),
             stats: JitStats::default(),
@@ -312,6 +319,7 @@ impl X64Jit {
         self.within.clear();
         self.targets.clear();
         self.recompiles.clear();
+        self.varying.clear();
         self.code.truncate(self.globals_end);
         self.faults.truncate(self.globals_end as u32);
         self.code_tags.fill(NO_CODE);
@@ -473,8 +481,11 @@ impl X64Jit {
 
     /// The code of the block at `pc`, in RAM, changed: it is compiled anew, or left to the
     /// interpreter once it has changed too often.
-    fn modified(&mut self, pc: u32) {
+    fn modified(&mut self, arena: &Arena, pc: u32) {
         self.stats.self_modified += 1;
+        if let Some(b) = compiled(&mut self.blocks, pc) {
+            self.varying.changed(arena, pc, &b.words);
+        }
         self.invalidate(pc);
         let times = self.recompiles.entry(pc).or_default();
         *times += 1;
@@ -507,9 +518,11 @@ impl X64Jit {
             let (pages, to) = (pages.clone(), b.entry);
             emit_entry(&mut self.emitted, &at, to, self.code.next_rx(), &self.env);
             self.stats.inner_entries += 1;
-            return self.install(pages, Some(block));
+            return self.install(pages, Some(block), Box::default());
         }
-        let block = decode_block(arena, pc);
+        let mut block = decode_block(arena, pc);
+        self.varying.mark(&mut block);
+        let words = if block.in_ram { varying::words(&block).collect() } else { Box::default() };
         // An instruction that is the interpreter's is so for the words that it has at most.
         let pages = pages(if block.insns.is_empty() { 10 } else { block.end_pc().wrapping_sub(pc) + 4 });
         if block.insns.is_empty() {
@@ -523,11 +536,12 @@ impl X64Jit {
         for i in &self.emitted.inner {
             self.within.insert(i.pc, pc);
         }
-        self.install(pages, None)
+        self.install(pages, None, words)
     }
 
-    /// Puts what was emitted into the code cache, for code decoded from `pages`.
-    fn install(&mut self, pages: Vec<(usize, u32)>, inside: Option<u32>) -> Entry {
+    /// Puts what was emitted into the code cache, for code decoded from `pages`, which in RAM has
+    /// `words`.
+    fn install(&mut self, pages: Vec<(usize, u32)>, inside: Option<u32>, words: Box<[Word]>) -> Entry {
         let Some(offset) = self.place() else {
             return Entry { kind: Kind::Interpret, pages };
         };
@@ -536,6 +550,7 @@ impl X64Jit {
             len: self.emitted.code.len(),
             incoming: Vec::new(),
             inner: self.emitted.inner.as_slice().into(),
+            words,
             inside,
             near: offset + self.emitted.near,
             waits: 0,
@@ -720,7 +735,7 @@ impl X64Jit {
                             }
                             ExitReason::Event => {}
                             // The code of the block entered, or of one that it went on in.
-                            ExitReason::Modified => self.modified(console.cpu.regs.pc),
+                            ExitReason::Modified => self.modified(&console.bus.arena, console.cpu.regs.pc),
                         }
                         continue;
                     }

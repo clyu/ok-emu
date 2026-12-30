@@ -41,6 +41,9 @@ pub struct Insn {
     pub x_seen: bool,
     /// Its last access, if that may reach a device from compiled code.
     pub device: Option<DeviceAccess>,
+    /// The words, a bit for each, that the code reads as it runs: displacements in RAM
+    /// ([`displacements`]) that the program changes.
+    pub varying: u8,
 }
 
 /// The last access of an instruction that has done nothing before it but read memory, and writes no
@@ -84,7 +87,7 @@ pub struct Block {
     pub pc: u32,
     pub insns: Vec<Insn>,
     pub end: BlockEnd,
-    /// It is in RAM: its code compares its bytes on entry.
+    /// It is in RAM: its code compares its words on entry, but those that vary ([`Insn::varying`]).
     pub in_ram: bool,
     /// Cycles, at most, up to the start of the last instruction.
     pub lead: u32,
@@ -396,6 +399,17 @@ fn operand_word(op: Op) -> usize {
     }
 }
 
+/// The words of an instruction, a bit for each, that are displacements of its operands in memory from
+/// an address register. Neither its cycles nor how it is compiled go by them.
+pub fn displacements(insn: &Insn) -> u8 {
+    let (mut word, mut found) = (operand_word(insn.op), 0);
+    for (ea, ..) in accesses(insn.op).into_iter().flatten() {
+        found |= u8::from(matches!(ea, Ea::Disp(_))) << word;
+        word += ea.words(size(insn.op)) as usize;
+    }
+    found
+}
+
 /// Whether what the instruction reaches at addresses that it has in itself is there for compiled
 /// code: memory for its operands, or a device for the one that may be a device's, and code where it
 /// goes.
@@ -496,7 +510,7 @@ fn read_insn(arena: &Arena, pc: u32) -> Option<Insn> {
         let before = end - 4 * size(op).bytes().div_ceil(2);
         DeviceAccess { write, before, fetched: pc.wrapping_add(any.fetched) }
     });
-    Some(Insn { pc, op, words, count, cycles: not, taken, more, flags_seen: true, x_seen: true, device })
+    Some(Insn { pc, op, words, count, cycles: not, taken, more, flags_seen: true, x_seen: true, device, varying: 0 })
 }
 
 /// The block at `pc`.

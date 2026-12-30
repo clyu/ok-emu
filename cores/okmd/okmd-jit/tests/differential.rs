@@ -11,7 +11,7 @@ use okmd_core::m68k::Bus as _;
 use okmd_core::m68k::decode::{Alu, Ea, Op, Size, decode};
 use okmd_core::patch::RomPatch;
 use okmd_core::system::MegaDrive;
-use okmd_jit::frontend::compiles;
+use okmd_jit::frontend::{BlockEnd, compiles, decode_block, displacements};
 use okmd_jit::{Jit, JitConfig, lockstep};
 
 /// The JIT with the most code run compiled: as games run it, but that it compiles code the first
@@ -1460,6 +1460,151 @@ fn code_in_ram_that_changes_what_comes_after_it_runs_as_fetched() {
             let start = [0x41F9, 0x00FF, at, 0x323C, 0x5447, 0x343C, 0x5247 ^ 0x5447, 0x4EF9, 0x00FF, 0x2000];
             let mut console = program(&start);
             put(console.bus.arena.region_mut(Memory::Ram), 0x2000, &words);
+            console
+        };
+        let (sum, stats) = runs_alike_unskipped(console, 1);
+        assert!(sum > 1000 && stats.self_modified > 0, "{changed}: {sum}, {stats:?}");
+    }
+}
+
+/// A console that runs instructions with displacements at $FF2000, of `rng`'s, again and again. It
+/// changes all of these each time before, and an ADDQ in their middle every 16 times. $FF1000 counts.
+fn with_displacements_that_change(rng: &mut Rng) -> MegaDrive {
+    let mut code: Vec<u16> = Vec::new();
+    let mut quick = 0;
+    for i in 0..10 {
+        if i == 5 {
+            quick = code.len() as u16;
+            // Then MOVE.B from (An)+ or -(An) to a displacement from the same register.
+            let r = rng.below(7) as u16;
+            code.extend([0x5247, 0x1140 | r << 9 | rng.pick(&[0x18, 0x20]) | r, 0]);
+        }
+        let (op, words) = loop {
+            let mut words = Vec::new();
+            rng.instruction(&mut words);
+            let op = decode(words[0]);
+            let jumps = matches!(op, Op::Jmp { .. } | Op::Jsr { .. } | Op::MoveToSr { .. });
+            if compiles(op) && !jumps && format!("{op:?}").contains("Disp(") {
+                words.truncate(op.words(words[0]) as usize);
+                break (op, words);
+            }
+        };
+        assert_eq!(op.words(words[0]) as usize, words.len());
+        code.extend(words);
+    }
+    code.push(0x4E75);
+    let in_ram = |word: u16| [0x00FF, 0x2000 + 2 * word];
+    let mut console = program(&[]);
+    put(console.bus.arena.region_mut(Memory::Ram), 0x2000, &code);
+    let mut words = Vec::new();
+    let mut pc = 0xFF_2000;
+    loop {
+        let block = decode_block(&console.bus.arena, pc);
+        for insn in &block.insns {
+            for i in (0..insn.count).filter(|i| displacements(insn) >> i & 1 != 0) {
+                // addi.w #,().l
+                let [high, low] = in_ram(((insn.pc - 0xFF_2000) / 2 + i) as u16);
+                words.extend([0x0679, (rng.next() as i16 >> rng.below(12)) as u16 & !1, high, low]);
+            }
+        }
+        pc = match block.end {
+            BlockEnd::Control => break,
+            BlockEnd::Next(pc) => pc,
+            // It reaches nothing at an address in it.
+            BlockEnd::Interpret(pc) => {
+                let opcode = code[(pc - 0xFF_2000) as usize / 2];
+                pc + 2 * decode(opcode).words(opcode)
+            }
+        };
+    }
+    let [high, low] = in_ram(quick);
+    // move.w ($FF1002).l,d0; lsl.w #5,d0; andi.w #$E00,d0; ori.w #$5047,d0; move.w d0,().l;
+    // movem.l (TABLE).w,d0-a6; jsr $FF2000; addq.l #1,($FF1000).l; jmp to the start
+    words.extend([0x3039, 0x00FF, 0x1002, 0xEB48, 0x0240, 0x0E00, 0x0040, 0x5047, 0x33C0, high, low]);
+    words.extend([0x4CF8, 0x7FFF, TABLE as u16, 0x4EB9, 0x00FF, 0x2000, 0x52B9, 0x00FF, 0x1000]);
+    words.extend([0x4EF8, CODE as u16]);
+    let rom = console.bus.arena.region_mut(Memory::Rom);
+    put(rom, CODE, &words);
+    for r in 0..15 {
+        let v = match r {
+            0..8 => rng.value(),
+            _ if rng.below(8) == 0 => rng.address(),
+            _ => 0xFFFF_9000 + rng.below(0x2000) as u32 * 2,
+        };
+        put(rom, TABLE + 4 * r, &[(v >> 16) as u16, v as u16]);
+    }
+    for vector in 2..64 {
+        put(rom, 4 * vector, &[0, RESTART as u16]);
+    }
+    // lea ($F000).w,a7; addq.l #1,($FF1000).l; jmp to the start
+    put(rom, RESTART, &[0x4FF8, 0xF000, 0x52B9, 0x00FF, 0x1000, 0x4EF8, CODE as u16]);
+    console
+}
+
+#[test]
+fn displacements_in_ram_that_change_are_read_as_the_code_runs() {
+    if !Jit::supported() {
+        return;
+    }
+    let (mut runs, mut changes) = (0, 0);
+    for seed in 1..=160_u64 {
+        let console = || with_displacements_that_change(&mut Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1));
+        let mut ran = console();
+        ran.run_frame();
+        runs += u64::from(ran.bus.peek16(0xFF_1002));
+        changes += runs_alike_unskipped(console, 1).1.self_modified;
+    }
+    // Mostly the ADDQ is what changed.
+    assert!(runs > 160 * 40 && changes < runs / 5, "{changes} changes found in {runs} runs");
+}
+
+#[test]
+fn what_was_a_displacement_that_changes_is_compared_as_another_word() {
+    if !Jit::supported() {
+        return;
+    }
+    // Over and over, at $FF2000: add.w (`offset`,a1),d7; addq.w #1,d7; rts. Then the two the other way
+    // round, so that the ADD is where the displacement was.
+    let mut start = vec![0x43F9, 0x00FF, 0x3000];
+    for words in [
+        [0xDE69, 0, 0x5247, 0x4E75],
+        [0xDE69, 2, 0x5247, 0x4E75],
+        [0x5247, 0xDE69, 0, 0x4E75],
+        [0x5247, 0x9E69, 2, 0x4E75],
+    ] {
+        // move.l #,($FF2000).l; move.l #,($FF2004).l; jsr $FF2000
+        start.extend([0x23FC, words[0], words[1], 0x00FF, 0x2000, 0x23FC, words[2], words[3], 0x00FF, 0x2004]);
+        start.extend([0x4EB9, 0x00FF, 0x2000]);
+    }
+    start.extend([0x4EF8, CODE as u16]);
+    let console = || {
+        let mut console = program(&start);
+        put(console.bus.arena.region_mut(Memory::Ram), 0x3000, &[1, 0x100]);
+        console
+    };
+    let (sum, stats) = runs_alike_unskipped(console, 1);
+    assert!(sum > 1000 && stats.self_modified > 4, "{sum}, {stats:?}");
+}
+
+#[test]
+fn code_in_ram_that_changes_displacements_after_it_runs_as_fetched() {
+    if !Jit::supported() {
+        return;
+    }
+    // At $FF2000, a loop: move.w d1,(a0); 5 of add.w (0,a1),d7, one of which that makes add.w (2,a1),d7
+    // and back; eor.w d2,d1; bra.s to the start
+    let mut words = vec![0x3081];
+    words.extend([0xDE69, 0].repeat(5));
+    words.extend([0xB541, 0x60E6]);
+    for changed in 0..5 {
+        let console = || {
+            // lea to that displacement,a0; lea ($FF3000).l,a1; moveq #0,d1; moveq #2,d2; jmp to the loop
+            let at = 0x2004 + 4 * changed;
+            let start = [0x41F9, 0x00FF, at, 0x43F9, 0x00FF, 0x3000, 0x7200, 0x7402, 0x4EF9, 0x00FF, 0x2000];
+            let mut console = program(&start);
+            let ram = console.bus.arena.region_mut(Memory::Ram);
+            put(ram, 0x2000, &words);
+            put(ram, 0x3000, &[1, 0x100]);
             console
         };
         let (sum, stats) = runs_alike_unskipped(console, 1);

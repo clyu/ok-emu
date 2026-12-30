@@ -25,6 +25,10 @@
 //! Where an event is due, code in ROM has the bus run it ([`Env::events`]) and goes on. Code in RAM
 //! leaves: the Z80 runs up to there with it, and may change words that the 68000 has fetched already.
 //!
+//! Code in RAM compares its words as it is entered, but not the displacements that the program changes
+//! ([`Insn::varying`]). It reads those as it gets to them, which still have what the 68000 has fetched
+//! then: where a store changes what comes after it, the code leaves ([`Gen::guard`]).
+//!
 //! An access is a plain load or store at `r15` plus the register's 32 bits (a *site*). One that
 //! finds no memory there faults, and so does one of a word or long at an odd address, as the
 //! address goes through a rotation to the right that makes it more than 4 GiB then. The fault
@@ -370,6 +374,8 @@ struct Gen<'a> {
     leaves: Vec<(Pending, DynamicLabel)>,
     /// It has the bus do an access ([`Gen::device`]).
     called: bool,
+    /// The words of the instruction that the code reads, of [`Insn::varying`].
+    read: u8,
 }
 
 /// Compiles `block` for the host address `base`. One that stops between its instructions is in ROM.
@@ -399,6 +405,7 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
         moved: [0; 8],
         leaves,
         called: false,
+        read: 0,
     };
     asm!(g.ops ; =>again);
     if stops == Stops::Before {
@@ -420,7 +427,9 @@ pub fn emit_block(out: &mut Emitted, block: &Block, stops: Stops, base: usize, e
         g.moved = [0; 8];
         g.leaves.clear();
         g.called = false;
+        g.read = 0;
         g.instruction();
+        debug_assert_eq!(g.read, insn.varying, "{insn:?} has words that are neither compared nor read");
         g.spent += insn.cycles;
         if g.called && stops == Stops::Before && i + 1 < block.insns.len() {
             g.save();
@@ -976,6 +985,7 @@ impl Gen<'_> {
     fn address(&mut self, ea: Ea, sz: Size, word: &mut usize) -> Addr {
         let at = self.insn.pc.wrapping_add(2 * *word as u32);
         let ext = self.insn.words[*word..].first().copied().unwrap_or(0);
+        let varies = self.insn.varying & 1 << *word;
         if let Some(addr) = constant(ea, at, &self.insn.words[*word..]) {
             *word += ea.words(sz) as usize;
             return Addr { index: None, disp: (addr & 0xFF_FFFF) as i32, proves: None, taken: None };
@@ -991,6 +1001,10 @@ impl Gen<'_> {
             Ea::Dec(r) => {
                 self.moved[usize::from(r)] -= Self::stride(r, sz);
                 self.based(r, 0, sz)
+            }
+            Ea::Disp(r) if varies != 0 => {
+                self.read |= varies;
+                self.based_by_word(r, at, ext, sz)
             }
             Ea::Disp(r) => self.based(r, i32::from(ext as i16), sz),
             _ => {
@@ -1039,6 +1053,25 @@ impl Gen<'_> {
         };
         self.lea(ECX, base, None, disp);
         self.halved(sz, proves, taken)
+    }
+
+    /// The same for the displacement that is in the word at `at` as the code runs, and is `now` as it is
+    /// compiled.
+    fn based_by_word(&mut self, r: u8, at: u32, now: u16, sz: Size) -> Addr {
+        let moved = self.moved[usize::from(r)];
+        let taken = self.held[usize::from(r)].map(|v| v.wrapping_add_signed(i32::from(now as i16) + moved));
+        let word = Rm::Mem { base: BASE, index: None, disp: (at & 0xFF_FFFF) as i32 };
+        self.reach(0, Size::W, word, Some(ECX), None);
+        self.extend(ECX, Rm::Reg(ECX), Size::W, true);
+        let base = match loc(an(r)) {
+            Rm::Reg(host) => host,
+            from => {
+                self.get(EAX, from);
+                EAX
+            }
+        };
+        self.lea(ECX, base, Some((ECX, 0)), moved);
+        self.halved(sz, None, taken)
     }
 
     /// `reg` (not `eax`) = the address of an operand with an index, whose word is `ext` at `at`.
@@ -2347,34 +2380,57 @@ impl Gen<'_> {
         if !self.block.in_ram {
             return;
         }
-        let bytes: Vec<u8> = self
+        // The words as they are in memory, and a mask of what to compare of each.
+        let words: Vec<(u16, u16)> = self
             .block
             .insns
             .iter()
-            .flat_map(|i| i.words[..i.count as usize].iter().flat_map(|w| w.to_be_bytes()))
+            .flat_map(|insn| {
+                (0..insn.count as usize).map(|i| {
+                    let mask = if insn.varying >> i & 1 != 0 { 0 } else { 0xFFFF };
+                    (insn.words[i].to_be(), mask)
+                })
+            })
             .collect();
         let mut at = (self.block.pc & 0xFF_FFFF) as i32;
-        let mut rest = &bytes[..];
+        let mut rest = &words[..];
         while !rest.is_empty() {
-            if let Some((eight, more)) = rest.split_first_chunk::<8>() {
-                asm!(self.ops ; mov rax, QWORD i64::from_le_bytes(*eight));
-                align_fused(
-                    &mut self.ops,
-                    self.base,
-                    |ops| asm!(ops ; cmp QWORD [r15 + at], rax),
-                    |ops| asm!(ops ; jne =>modified),
-                );
+            if let Some((four, more)) = rest.split_first_chunk::<4>() {
+                let all = |part: fn(&(u16, u16)) -> u16| four.iter().rev().fold(0, |v, w| v << 16 | i64::from(part(w)));
+                let (value, mask) = (all(|w| w.0 & w.1), all(|w| w.1));
+                match mask {
+                    0 => {}
+                    -1 => {
+                        asm!(self.ops ; mov rax, QWORD value);
+                        align_fused(
+                            &mut self.ops,
+                            self.base,
+                            |ops| asm!(ops ; cmp QWORD [r15 + at], rax),
+                            |ops| asm!(ops ; jne =>modified),
+                        );
+                    }
+                    _ => {
+                        asm!(self.ops ; mov rax, QWORD mask ; and rax, QWORD [r15 + at] ; mov rcx, QWORD value);
+                        align_fused(
+                            &mut self.ops,
+                            self.base,
+                            |ops| asm!(ops ; cmp rax, rcx),
+                            |ops| asm!(ops ; jne =>modified),
+                        );
+                    }
+                }
                 (at, rest) = (at + 8, more);
             } else {
-                let (two, more) = rest.split_first_chunk::<2>().expect("words");
-                asm!(self.ops ; movzx eax, WORD [r15 + at]);
-                let word = i32::from(u16::from_le_bytes(*two));
-                align_fused(
-                    &mut self.ops,
-                    self.base,
-                    |ops| asm!(ops ; cmp eax, word),
-                    |ops| asm!(ops ; jne =>modified),
-                );
+                let (&(word, mask), more) = rest.split_first().expect("a word");
+                if mask != 0 {
+                    asm!(self.ops ; movzx eax, WORD [r15 + at]);
+                    align_fused(
+                        &mut self.ops,
+                        self.base,
+                        |ops| asm!(ops ; cmp eax, i32::from(word)),
+                        |ops| asm!(ops ; jne =>modified),
+                    );
+                }
                 (at, rest) = (at + 2, more);
             }
         }
