@@ -70,13 +70,21 @@ const FRACTION: u32 = 12;
 
 static DITHER: [[i8; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
 
-/// The same for [`LANES`] dots from one of the first four columns on.
-static DITHERS: [[i16; LANES + 3]; 4] = {
+/// Limits a channel with [`CHANNEL_FRACTION`]: the sum with it stops at the end of 16 bits, which is where 256
+/// would be, and the difference then at 0.
+const LIMIT: u16 = 0xF000;
+
+/// Bits of fraction of a dot's channels until they are put together: a texel's 5 bits times a colour's 8 have
+/// as many, and 16 bits have room for the product.
+const CHANNEL_FRACTION: u32 = 4;
+
+/// [`DITHER`] added to [`LIMIT`], for [`LANES`] dots from one of the first four columns on.
+static DITHERS: [[u16; LANES + 3]; 4] = {
     let mut dithers = [[0; LANES + 3]; 4];
     let mut i = 0;
     while i < 4 * (LANES + 3) {
         let (line, column) = (i / (LANES + 3), i % (LANES + 3));
-        dithers[line][column] = DITHER[line][column % 4] as i16;
+        dithers[line][column] = LIMIT.wrapping_add_signed((DITHER[line][column % 4] as i16) << CHANNEL_FRACTION);
         i += 1;
     }
     dithers
@@ -502,12 +510,7 @@ impl Gpu {
     ) {
         let (check, set) = (self.mask_check, self.mask_set);
         let colours = if KIND == CLUT4 { Colours::new(&self.texture.clut) } else { Colours::default() };
-        // The colours, or twice of each for its product with a texel's.
-        let twice = u32::from(MODULATED);
-        let mut rgb = [[0; LANES]; 3];
-        for (lanes, c) in rgb.iter_mut().zip(values_8(&g.at)) {
-            *lanes = [((c & 0xFF) << twice) as u16; LANES];
-        }
+        let mut rgb = values_8(&g.at).map(|c| [(c & 0xFF) as u16; LANES]);
         let near = self.may_draw_beyond() || KIND != PLAIN && self.draws_on_texture();
         for &Span { y, from, to } in spans {
             let line = y as usize % HEIGHT * WIDTH;
@@ -534,8 +537,7 @@ impl Gpu {
                     continue;
                 }
             }
-            let dither: &[i16; LANES] =
-                DITHERS[(y & 3) as usize][(from & 3) as usize..].first_chunk().expect("three more");
+            let dither: &Dots = DITHERS[(y & 3) as usize][(from & 3) as usize..].first_chunk().expect("three more");
             let mut values = g.values(from, y);
             for done in (0..count).step_by(LANES) {
                 let left = count - done;
@@ -544,7 +546,7 @@ impl Gpu {
                     for i in 0..3 {
                         for lane in 0..LANES {
                             let c = values[i].wrapping_add(g.dx[i].wrapping_mul(lane as i32)) >> FRACTION;
-                            rgb[i][lane] = ((c & 0xFF) << twice) as u16;
+                            rgb[i][lane] = (c & 0xFF) as u16;
                         }
                     }
                 }
@@ -556,14 +558,17 @@ impl Gpu {
                     let (texel, back) = (texels[i], behind[i]);
                     let channel = |n: usize| {
                         let c = if MODULATED {
-                            // The texel's 5 bits at the top.
-                            let t = texel << (11 - 5 * n) & 0xF800;
-                            ((u32::from(t) * u32::from(rgb[n][i])) >> 16) as i16
+                            (texel >> (5 * n) & 0x1F) * rgb[n][i]
                         } else {
-                            rgb[n][i] as i16
+                            rgb[n][i] << CHANNEL_FRACTION
                         };
-                        let c = if DITHERED { c + dither[i] } else { c };
-                        (c.clamp(0, 0xFF) as u16 >> 3) << (5 * n)
+                        let c = c.saturating_add(if DITHERED { dither[i] } else { LIMIT }).saturating_sub(LIMIT);
+                        // Its upper 5 bits of 12 go to their place in one step.
+                        match n {
+                            0 => c >> 7,
+                            1 => c >> 2 & 0x3E0,
+                            _ => c << 3 & 0x7C00,
+                        }
                     };
                     let mut out = if KIND == PLAIN || MODULATED {
                         channel(0) | channel(1) | channel(2) | texel & 0x8000
