@@ -104,14 +104,35 @@ impl SharedMemory {
 
     /// Map `len` bytes starting at `offset` anywhere in the address space.
     pub fn map(&self, offset: usize, len: usize, prot: Prot) -> io::Result<Mapping> {
+        self.map_at(None, offset, len, prot)
+    }
+
+    /// [`SharedMemory::map`] to addresses whose upper 32 bits are those of `near`, an address in the program, or
+    /// anywhere if there is no room.
+    pub fn map_near(&self, near: usize, offset: usize, len: usize, prot: Prot) -> io::Result<Mapping> {
+        const GB: usize = 1 << 30;
         check_range(offset, len, self.len)?;
-        // SAFETY: arguments were validated; the kernel picks the address.
+        // The quarter of these 4 GB that is far from the program and from its heap, which grows after it.
+        let within = near % (4 * GB);
+        let quarter = near - within + if within < 2 * GB { 3 * GB } else { 0 };
+        let step = len.next_multiple_of(2 << 20);
+        (0..GB / step)
+            .find_map(|n| self.map_at(Some(quarter + n * step), offset, len, prot).ok())
+            .map_or_else(|| self.map(offset, len, prot), Ok)
+    }
+
+    /// Maps to `address`, a multiple of the page size, unless something is there. Before Linux 4.17, the kernel
+    /// may choose another one then, as it does without an address.
+    fn map_at(&self, address: Option<usize>, offset: usize, len: usize, prot: Prot) -> io::Result<Mapping> {
+        check_range(offset, len, self.len)?;
+        let fixed = if address.is_some() { libc::MAP_FIXED_NOREPLACE } else { 0 };
+        // SAFETY: arguments were validated, and nothing that is mapped is replaced.
         let p = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                std::ptr::without_provenance_mut(address.unwrap_or(0)),
                 len,
                 prot_bits(prot),
-                libc::MAP_SHARED,
+                libc::MAP_SHARED | fixed,
                 self.fd.as_raw_fd(),
                 offset as libc::off_t,
             )

@@ -39,6 +39,9 @@ impl SharedMemory {
     pub fn map(&self, _offset: usize, _len: usize, _prot: Prot) -> io::Result<Mapping> {
         match self.never {}
     }
+    pub fn map_near(&self, _near: usize, _offset: usize, _len: usize, _prot: Prot) -> io::Result<Mapping> {
+        match self.never {}
+    }
 }
 
 #[derive(Debug)]

@@ -69,6 +69,46 @@ mod tests {
         res.map_inaccessible(0, ps).unwrap();
     }
 
+    #[test]
+    fn mappings_near_the_program_are_in_its_4_gb() {
+        let ps = page_size();
+        let near = mappings_near_the_program_are_in_its_4_gb as fn() as usize;
+        let mem = SharedMemory::new("ok-vmem-test", 2 * ps).unwrap();
+        let anywhere = mem.map(ps, ps, Prot::Read).unwrap();
+        let maps: Vec<_> = (0..20).map(|_| mem.map_near(near, ps, ps, Prot::ReadWrite).unwrap()).collect();
+        for (n, map) in maps.iter().enumerate() {
+            let at = map.as_ptr().addr();
+            assert_eq!((at >> 32, map.len()), (near >> 32, ps), "{at:#x} is not near {near:#x}");
+            // SAFETY: the bytes are inside the mappings.
+            unsafe {
+                map.as_ptr().add(n).write(n as u8 + 1);
+                assert_eq!(anywhere.as_ptr().add(n).read(), n as u8 + 1);
+            }
+        }
+        // Wherever the program lies in them.
+        for within in [0, (2 << 30) - 1, 2 << 30, u32::MAX as usize] {
+            // No program is here: the kernel gives addresses from the end of the 47 bits down.
+            let near = (0x1234 << 32) + within;
+            let at = mem.map_near(near, 0, ps, Prot::Read).unwrap().as_ptr().addr();
+            assert_eq!(at >> 32, 0x1234, "{at:#x} is not near {near:#x}");
+            assert!(at.abs_diff(near) >= 1 << 30, "{at:#x} is where the heap after {near:#x} grows");
+        }
+    }
+
+    #[test]
+    fn mappings_without_room_near_are_elsewhere() {
+        let near = 0x2345 << 32;
+        let mem = SharedMemory::new("ok-vmem-test", 2 << 30).unwrap();
+        let maps = [(); 3].map(|()| mem.map_near(near, 0, 600 << 20, Prot::Read).unwrap().as_ptr().addr() >> 32);
+        assert_eq!(maps, [0x2345; 3], "the first is unmapped before the next");
+        let maps = [(); 3].map(|()| mem.map_near(near, 0, 600 << 20, Prot::Read).unwrap());
+        assert_eq!(maps.each_ref().map(|m| m.as_ptr().addr() >> 32 == 0x2345), [true, false, false]);
+        let large = mem.map_near(near, 0, 2 << 30, Prot::Read).unwrap();
+        assert_ne!(large.as_ptr().addr() >> 32, 0x2345);
+        assert!(mem.map_near(near, 0, 0, Prot::Read).is_err());
+        assert!(mem.map_near(near, 0, 3 << 30, Prot::Read).is_err());
+    }
+
     /// Whether each page of `map` is in memory.
     fn resident(map: &Mapping) -> Vec<bool> {
         let mut pages = vec![0u8; map.len() / page_size()];
