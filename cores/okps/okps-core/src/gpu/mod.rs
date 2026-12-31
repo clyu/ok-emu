@@ -698,13 +698,8 @@ impl Gpu {
         }
         let textured = textured && self.settings[0] & TEXTURES_OFF == 0;
         let style = Style { textured, modulated, shaded, blended: command & 2 != 0, dithered: self.dither };
-        let ([upper @ .., _], [_, lower @ ..]) = (&v, &v);
-        let (mut dots, mut lines) = self.draw_triangle(upper, style);
-        if quad {
-            let second = self.draw_triangle(lower, style);
-            dots += second.0;
-            lines += second.1;
-        }
+        let [triangle @ .., _] = &v;
+        let (dots, lines) = if quad { self.draw_quadrilateral(&v, style) } else { self.draw_triangle(triangle, style) };
         let mut dot = if textured { cost::POLYGON_TEXEL[usize::from(self.texture.depth)] } else { cost::DOT };
         if style.blended && !textured {
             dot += cost::BLENDED;

@@ -9,6 +9,7 @@
 //! instructions of: the texels, their colours, then those of them that are written. Each is drawn by
 //! itself only where a texture is read from the dots that are drawn.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use super::{Gpu, HEIGHT, Texture, WIDTH};
@@ -59,9 +60,32 @@ pub(super) struct Span {
     y: i32,
 }
 
-/// Room for as many as a primitive has.
+/// Room for as many as a primitive has: those of a triangle, or of a quadrilateral's two and then of both together.
 pub(super) fn no_spans() -> Box<[Span]> {
-    vec![Span::default(); HEIGHT].into()
+    vec![Span::default(); 3 * HEIGHT].into()
+}
+
+/// Puts those of a parallelogram's two triangles together into `out`; how many there are. On a line that both are on,
+/// one starts where the other ends, as they share a side.
+fn joined(first: &[Span], second: &[Span], out: &mut [Span]) -> usize {
+    let (mut a, mut b, mut count) = (0, 0, 0);
+    while let (Some(&p), Some(&q)) = (first.get(a), second.get(b)) {
+        out[count] = match p.y.cmp(&q.y) {
+            Ordering::Less => p,
+            Ordering::Greater => q,
+            Ordering::Equal => {
+                debug_assert!(p.to == q.from || q.to == p.from, "{p:?}, {q:?}");
+                Span { from: p.from.min(q.from), to: p.to.max(q.to), y: p.y }
+            }
+        };
+        (a, b) = (a + usize::from(p.y <= q.y), b + usize::from(q.y <= p.y));
+        count += 1;
+    }
+    for rest in [&first[a..], &second[b..]] {
+        out[count..][..rest.len()].copy_from_slice(rest);
+        count += rest.len();
+    }
+    count
 }
 
 /// [`Gpu::paint`] for a style.
@@ -364,6 +388,11 @@ impl Gradients {
         })
     }
 
+    /// Whether they give all dots the values that `other` does.
+    fn goes_on_in(&self, other: &Self) -> bool {
+        self.dx == other.dx && self.dy == other.dy && self.values(other.origin.0, other.origin.1) == other.at
+    }
+
     /// The texel at a dot: its column and line.
     #[inline(always)]
     fn texel(&self, x: i32, y: i32) -> [u8; 2] {
@@ -579,15 +608,17 @@ impl Gpu {
         }
     }
 
-    /// Draws a triangle; how many dots and lines it covers in the drawing area.
-    pub(super) fn draw_triangle(&mut self, v: &[Vertex; 3], style: Style) -> (u32, u32) {
+    /// The dots of a triangle in the drawing area, of which `spans` gets the lines: how many dots and lines, and the
+    /// values of the dots.
+    #[inline(always)]
+    fn cover(&self, spans: &mut [Span], v: &[Vertex; 3], style: Style) -> Option<(u32, usize, Gradients)> {
         let spread = |a: i32, b: i32, c: i32| a.max(b).max(c) - a.min(b).min(c);
         if spread(v[0].x, v[1].x, v[2].x) >= 1024 || spread(v[0].y, v[1].y, v[2].y) >= 512 {
-            return (0, 0);
+            return None;
         }
         let area = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
         if area == 0 {
-            return (0, 0);
+            return None;
         }
         // Their order is as good as random: it is not to be a matter of branches.
         let [p, q, r] = v.each_ref().map(|v| Point { y: v.y, x: v.x });
@@ -597,17 +628,74 @@ impl Gpu {
         let (lines, by) = self.lines_drawn(a.y, c.y);
         let edges = edges([(a, c), (a, b), (b, c)], lines.start, by);
         let sides = (self.area.0, self.area.2 + 1);
-        let (dots, count) = spans_between(&mut self.spans, edges, lines, by, b.y, sides);
+        let (dots, count) = spans_between(spans, edges, lines, by, b.y, sides);
         if count == 0 {
             // It is outside the drawing area, or so small or thin that it lies between the dots: so are up to
             // half of the triangles in some frames of games.
-            return (0, 0);
+            return None;
         }
         let gradients = if style.textured || style.shaded { Gradients::over(v, area) } else { Gradients::flat(&v[0]) };
-        let spans = std::mem::take(&mut self.spans);
-        self.draw_spans(&spans[..count], &gradients, style);
+        Some((dots as u32, count, gradients))
+    }
+
+    /// Draws a triangle; how many dots and lines it covers in the drawing area.
+    pub(super) fn draw_triangle(&mut self, v: &[Vertex; 3], style: Style) -> (u32, u32) {
+        let mut spans = std::mem::take(&mut self.spans);
+        let covered = self.cover(&mut spans, v, style);
+        if let Some((_, count, gradients)) = &covered {
+            self.draw_spans(&spans[..*count], gradients, style);
+        }
         self.spans = spans;
-        (dots as u32, count as u32)
+        covered.map_or((0, 0), |(dots, count, _)| (dots, count as u32))
+    }
+
+    /// Draws a quadrilateral: a triangle of its first three vertices, and then one of its last three; how many dots
+    /// and lines these cover in the drawing area, together.
+    ///
+    /// Programs draw flat pictures so too, most of all flipped ones, which rectangles cannot be. If the two are parts
+    /// of one plane, each of its lines is drawn in one go in place of two.
+    pub(super) fn draw_quadrilateral(&mut self, v: &[Vertex; 4], style: Style) -> (u32, u32) {
+        let ([upper @ .., _], [_, lower @ ..]) = (v, v);
+        let goes_on = |of: fn(&Vertex) -> i32| of(&v[0]) + of(&v[3]) == of(&v[1]) + of(&v[2]);
+        if !(goes_on(|v| v.x) && goes_on(|v| v.y) && goes_on(|v| v.u.into()) && goes_on(|v| v.v.into())) {
+            let (first, second) = (self.draw_triangle(upper, style), self.draw_triangle(lower, style));
+            return (first.0 + second.0, first.1 + second.1);
+        }
+        self.draw_parallelogram(v, style)
+    }
+
+    /// The same where the vertices are the corners of a parallelogram, and so are their texels.
+    #[inline(never)]
+    fn draw_parallelogram(&mut self, v: &[Vertex; 4], style: Style) -> (u32, u32) {
+        let ([upper @ .., _], [_, lower @ ..]) = (v, v);
+        let mut spans = std::mem::take(&mut self.spans);
+        let (first, others) = spans.split_at_mut(HEIGHT);
+        let (second, both) = others.split_at_mut(HEIGHT);
+        let covered = [self.cover(first, upper, style), self.cover(second, lower, style)];
+        let together = match &covered {
+            // The second may have dots of the first for its texels.
+            [Some((_, a, g)), Some((_, b, other))]
+                if g.goes_on_in(other) && !(style.textured && self.draws_on_texture()) =>
+            {
+                let count = joined(&first[..*a], &second[..*b], both);
+                Some((&both[..count], g))
+            }
+            _ => None,
+        };
+        if let Some((lines, g)) = together {
+            let upright = lines.iter().all(|line| (line.from, line.to) == (lines[0].from, lines[0].to));
+            if !upright || !self.draw_tile(lines, g, style) {
+                self.draw_spans(lines, g, style);
+            }
+        } else {
+            for (covered, spans) in covered.iter().zip([first, second]) {
+                if let Some((_, count, g)) = covered {
+                    self.draw_spans(&spans[..*count], g, style);
+                }
+            }
+        }
+        self.spans = spans;
+        covered.iter().flatten().fold((0, 0), |sum, (dots, count, _)| (sum.0 + dots, sum.1 + *count as u32))
     }
 
     /// Draws a rectangle of `width` by `height` dots at `v`; how many dots and lines are in the
@@ -1862,6 +1950,75 @@ mod tests {
             found.as_flattened().iter().all(|&n| n > 1000) && far > 1000 && beyond > 1000,
             "{found:?}, {far}, {beyond}"
         );
+    }
+
+    #[test]
+    fn quadrilaterals_are_drawn_as_two_triangles() {
+        let mut rng = Rng(4);
+        // VRAM is the same in both after each round.
+        let (mut gpu, mut expected) = (Gpu::new(false), Gpu::new(false));
+        gpu.area = (8, 4, 400, 300);
+        let (mut drawn, mut whole) = (0, 0);
+        for n in 0..20_000 {
+            if n % 1000 == 0 {
+                scatter(&mut gpu.vram[..], &mut rng);
+                expected.vram.copy_from_slice(&gpu.vram[..]);
+            }
+            let mut to = |most: u32| rng.next() % most;
+            // The texture's page may be where they are drawn.
+            gpu.texture.page = (64 * to(16) as usize, 256 * to(2) as usize);
+            gpu.texture.depth = to(3) as u8;
+            gpu.texture.clut.fill_with(|| if to(4) == 0 { 0 } else { to(0x1_0000) as u16 });
+            gpu.blend_mode = to(4) as u8;
+            gpu.mask_check = 0x8000 * (to(4) / 3) as u16;
+            let style = Style {
+                textured: to(4) != 0,
+                modulated: to(2) == 0,
+                shaded: to(4) == 0,
+                blended: to(2) == 0,
+                dithered: to(2) == 0,
+            };
+            // Upright rectangles as large as their textures, which may be flipped, or any sides, and some that one
+            // corner is not in line with.
+            let (x, y) = (to(400) as i32 - 10, to(300) as i32 - 10);
+            let (width, height) = (1 + to([20, 90][n % 2]) as i32, 1 + to(40) as i32);
+            let mut sides = [[width, 0], [0, height]];
+            let mut texels = [[width, 0], [0, height]];
+            if to(3) == 0 {
+                texels = [[-width, 0], [0, height]];
+            }
+            if to(4) == 0 {
+                sides = sides.map(|side| side.map(|v| v + to(9) as i32 - 4));
+                texels = texels.map(|side| side.map(|v| v + to(5) as i32 - 2));
+            } else if to(8) == 0 {
+                // A slanting part of an upright picture.
+                sides[1][0] = to(20) as i32 - 10;
+                texels = sides;
+            }
+            let (u, v) = (100 + to(50) as i32, 50 + to(100) as i32);
+            let odd = to(5) == 0;
+            let grey = to(0x100);
+            let v: [Vertex; 4] = std::array::from_fn(|i| {
+                let at = |of: [[i32; 2]; 2], n: usize| (i as i32 & 1) * of[0][n] + (i as i32 >> 1) * of[1][n];
+                let off = i32::from(odd && i == 3) * (to(7) as i32 - 3);
+                let rgb = if style.shaded { grey + 0x10101 * i as u32 * to(2) } else { grey };
+                let (u, v) = ((u + at(texels, 0) + off) as u8, (v + at(texels, 1)) as u8);
+                Vertex { x: x + at(sides, 0) + off, y: y + at(sides, 1), u, v, rgb }
+            });
+            (expected.area, expected.texture) = (gpu.area, gpu.texture.clone());
+            (expected.blend_mode, expected.mask_check) = (gpu.blend_mode, gpu.mask_check);
+            let [a, b, c, d] = v;
+            let first = expected.draw_triangle(&[a, b, c], style);
+            let second = expected.draw_triangle(&[b, c, d], style);
+            let lines = (first.0 + second.0, first.1 + second.1);
+            assert_eq!(gpu.draw_quadrilateral(&v, style), lines, "round {n}: {v:?}");
+            assert!(gpu.vram == expected.vram, "round {n}: {style:?}, {v:?}, {:?}", gpu.texture);
+            drawn += u32::from(first.1 > 1 && second.1 > 1);
+            // Room that only those get whose triangles were put together.
+            whole += u32::from(gpu.spans[2 * HEIGHT..].iter().any(|span| *span != Span::default()));
+            gpu.spans.fill(Span::default());
+        }
+        assert!(drawn > 12_000 && whole > 2500 && whole < drawn, "{drawn}, {whole}");
     }
 
     /// Fills VRAM: many texels are 0, in parts all of them, and many dots have the mask's bit.
