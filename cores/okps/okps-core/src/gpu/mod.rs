@@ -562,8 +562,14 @@ impl Gpu {
         self.busy_until = self.busy_until.max(now) + u64::from(cycles);
     }
 
+    /// Runs the command whose words are in the buffer.
+    ///
+    /// They have just come in, in parts smaller than the loads that would copy them all, and such a load waits
+    /// until the parts have left the host's store buffer. So the words are read one by one, here and in the
+    /// functions that draw, and the vertices, which are made right before the triangles are drawn, stay where
+    /// they are too.
     fn run(&mut self, command: u32, now: u64) -> bool {
-        let b = self.buffer;
+        let b = &self.buffer;
         match command {
             0x01 => self.texture.clut_key = u32::MAX,
             0x02 => self.fill(now),
@@ -670,7 +676,7 @@ impl Gpu {
         let (shaded, quad, textured) = (command & 0x10 != 0, command & 8 != 0, command & 4 != 0);
         let modulated = command & 1 == 0;
         let step = 1 + usize::from(shaded) + usize::from(textured);
-        let b = self.buffer;
+        let b = &self.buffer;
         let mut v = [Vertex::default(); 4];
         // Without shading, only the first vertex has a colour before it.
         let first = usize::from(!shaded);
@@ -680,14 +686,16 @@ impl Gpu {
             *v = self.vertex(b[at], rgb, if textured { b[at + 1] } else { 0 });
         }
         if textured {
-            self.set_page(b[first + step + usize::from(shaded) + 1] >> 16);
-            self.load_clut(b[first + usize::from(shaded) + 1] >> 16);
+            let [clut, page] = [0, step].map(|vertex| b[first + vertex + usize::from(shaded) + 1] >> 16);
+            self.set_page(page);
+            self.load_clut(clut);
         }
         let textured = textured && self.settings[0] & TEXTURES_OFF == 0;
         let style = Style { textured, modulated, shaded, blended: command & 2 != 0, dithered: self.dither };
-        let (mut dots, mut lines) = self.draw_triangle(&[v[0], v[1], v[2]], style);
+        let ([upper @ .., _], [_, lower @ ..]) = (&v, &v);
+        let (mut dots, mut lines) = self.draw_triangle(upper, style);
         if quad {
-            let second = self.draw_triangle(&[v[1], v[2], v[3]], style);
+            let second = self.draw_triangle(lower, style);
             dots += second.0;
             lines += second.1;
         }
@@ -703,8 +711,8 @@ impl Gpu {
 
     fn rectangle(&mut self, command: u32, now: u64) {
         let textured = command & 4 != 0;
-        let b = self.buffer;
-        let v = self.vertex(b[1], b[0], if textured { b[2] } else { 0 });
+        let b = &self.buffer;
+        let (v, clut) = (self.vertex(b[1], b[0], if textured { b[2] } else { 0 }), b[2] >> 16);
         let (width, height) = match command >> 3 & 3 {
             0 => {
                 let size = b[2 + usize::from(textured)];
@@ -715,7 +723,7 @@ impl Gpu {
             _ => (16, 16),
         };
         if textured {
-            self.load_clut(b[2] >> 16);
+            self.load_clut(clut);
         }
         let textured = textured && self.settings[0] & TEXTURES_OFF == 0;
         let style =
@@ -1019,6 +1027,54 @@ mod tests {
         send(&mut gpu, &[0x0200_0000, 0, 16 << 16 | 16]);
         send(&mut gpu, &[0x2A80_8080, 0, 8, 8 << 16, 8 << 16 | 8]);
         assert!(gpu.vram[..8].iter().all(|&v| v == gpu.vram[0]) && gpu.vram[8] == 0);
+    }
+
+    /// A vertex has its colour before it, if the polygon is shaded, and its texel's place after it, with the colour
+    /// table above that at the first vertex and the page at the second.
+    #[test]
+    fn polygons_are_the_triangles_that_their_words_tell_of() {
+        let mut rng = Rng(23);
+        let mut gpu = gpu();
+        gpu.vram.fill_with(|| rng.next() as u16);
+        for n in 0..320 {
+            let command = 0x20 + n % 0x20;
+            let (shaded, quad, textured) = (command & 0x10 != 0, command & 8 != 0, command & 4 != 0);
+            let mut to = |most: u32| rng.next() % most;
+            let rgb = to(0x100_0000);
+            let v = [(); 4].map(|()| Vertex {
+                x: to(200) as i32,
+                y: to(200) as i32,
+                u: if textured { to(256) as u8 } else { 0 },
+                v: if textured { to(256) as u8 } else { 0 },
+                rgb: if shaded { to(0x100_0000) } else { rgb },
+            });
+            let (table, page) = (to(0x8000), to(0x200));
+            let above = [table, page, to(0x1_0000), to(0x1_0000)];
+            let mut words = Vec::new();
+            for (i, v) in v.iter().enumerate().take(if quad { 4 } else { 3 }) {
+                if shaded || i == 0 {
+                    words.push(v.rgb);
+                }
+                words.push((v.y << 16 | v.x) as u32);
+                if textured {
+                    words.push(above[i] << 16 | u32::from(v.v) << 8 | u32::from(v.u));
+                }
+            }
+            words[0] |= command << 24;
+
+            let mut expected = gpu.clone();
+            if textured {
+                expected.set_page(page);
+                expected.load_clut(table);
+            }
+            let (modulated, blended) = (command & 1 == 0, command & 2 != 0);
+            let style = Style { textured, modulated, shaded, blended, dithered: false };
+            for corners in v.windows(3).take(if quad { 2 } else { 1 }) {
+                expected.draw_triangle(corners.try_into().unwrap(), style);
+            }
+            send(&mut gpu, &words);
+            assert!(gpu.vram == expected.vram, "{words:08X?}");
+        }
     }
 
     #[test]
