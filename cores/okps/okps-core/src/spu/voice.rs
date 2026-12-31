@@ -228,7 +228,7 @@ impl Voice {
             return self.play_unheard(r, memory, written, samples as u32);
         }
         // First the samples and the envelope's levels of all, then their products.
-        let mut levels = [0; AT_ONCE + SHORT];
+        let (mut plain, mut levels) = ([0; N], [0; AT_ONCE + SHORT]);
         let mut ended = false;
         let mut done = 0;
         while done < samples {
@@ -248,14 +248,13 @@ impl Voice {
                 count = (END - self.place).div_ceil(step);
             }
             let next = done + count as usize;
-            let out = &mut out[done..next];
             if self.is_off() {
                 // Voices that are off go on reading, which can request interrupts, but nothing is heard.
-                out.fill(0);
+                plain[done..next].fill(0);
             } else {
                 match noise {
-                    Some(noise) => out.copy_from_slice(&noise[done..next]),
-                    None => self.interpolate(step, out),
+                    Some(noise) => plain[done..next].copy_from_slice(&noise[done..next]),
+                    None => self.interpolate(step, &mut plain[done..next]),
                 }
                 if N == 1 {
                     levels[0] = self.envelope.level;
@@ -271,8 +270,8 @@ impl Voice {
                 ended |= self.end_block(r);
             }
         }
-        for (v, level) in out.iter_mut().zip(levels) {
-            *v = times(*v, level);
+        for (out, (v, level)) in out.iter_mut().zip(plain.into_iter().zip(levels)) {
+            *out = times(v, level);
         }
         Ok(ended)
     }
@@ -361,14 +360,63 @@ impl Voice {
     /// Samples of the block from the place on, `step` apart, between those that it has.
     #[inline(always)]
     fn interpolate(&self, step: u32, out: &mut [i32]) {
-        let mut place = self.place;
-        for v in out {
-            let (at, weights) = ((place >> 12) as usize, &WEIGHTS[(place >> 4 & 0xFF) as usize]);
-            let samples: &[i16; 4] = self.decoded[at..].first_chunk().expect("the block's last");
-            let weighed: [i32; 4] = std::array::from_fn(|i| times(weights[i].into(), samples[i].into()));
-            *v = weighed.iter().sum();
-            place += step;
+        let place = |i: usize| self.place + step * i as u32;
+        if out.len() < 8 {
+            out.iter_mut().enumerate().for_each(|(i, v)| *v = self.sample(place(i)));
+            return;
         }
+        let last = out.len() - 8;
+        for i in (0..last).step_by(8) {
+            *out[i..].first_chunk_mut().expect("the last 8 come after them") = self.eight_samples(place(i), step);
+        }
+        *out.last_chunk_mut().expect("8 or more") = self.eight_samples(place(last), step);
+    }
+
+    /// The sample at `place`.
+    #[inline(always)]
+    fn sample(&self, place: u32) -> i32 {
+        let (at, weights) = ((place >> 12) as usize, &WEIGHTS[(place >> 4 & 0xFF) as usize]);
+        let samples: &[i16; 4] = self.decoded[at..].first_chunk().expect("the block's last");
+        (0..4).map(|i| times(weights[i].into(), samples[i].into())).sum()
+    }
+
+    /// The samples from `place` on, `step` apart.
+    #[inline(always)]
+    fn eight_samples(&self, place: u32, step: u32) -> [i32; 8] {
+        let places: [u32; 8] = std::array::from_fn(|i| place + step * i as u32);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::{
+                __m128i, __m256i, _mm_castpd_si128, _mm_castsi128_pd, _mm_loadh_pd, _mm_loadl_epi64, _mm256_and_si256,
+                _mm256_hadd_epi32, _mm256_madd_epi16, _mm256_mullo_epi16, _mm256_set_m128i, _mm256_set1_epi16,
+                _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi32,
+            };
+            assert!(step <= 0x4000 && place + 7 * step < END, "{place:X}, {step:X}");
+            // SAFETY: the build enables AVX2 (see the cfg above). Each load reads 4 numbers with no alignment:
+            // weights, or decoded samples from one of a block on, all places being in it, after whose last there
+            // are KEPT more.
+            unsafe {
+                let two = |a: *const i16, b: *const i16| -> __m128i {
+                    let a = _mm_castsi128_pd(_mm_loadl_epi64(a.cast()));
+                    _mm_castpd_si128(_mm_loadh_pd(a, b.cast()))
+                };
+                let samples = |i: usize| self.decoded.as_ptr().add((places[i] >> 12) as usize);
+                let weights = |i: usize| WEIGHTS[(places[i] >> 4 & 0xFF) as usize].as_ptr();
+                // Of each sample two sums of two products each, times $8000, of which the lower 15 bits are lost.
+                let sums = |i: usize| -> __m256i {
+                    let v = _mm256_set_m128i(two(samples(i + 4), samples(i + 5)), two(samples(i), samples(i + 1)));
+                    let w = _mm256_set_m128i(two(weights(i + 4), weights(i + 5)), two(weights(i), weights(i + 1)));
+                    let lost = _mm256_and_si256(_mm256_mullo_epi16(v, w), _mm256_set1_epi16(0x7FFF));
+                    _mm256_sub_epi32(_mm256_madd_epi16(v, w), _mm256_madd_epi16(lost, _mm256_set1_epi16(1)))
+                };
+                let sums = _mm256_srai_epi32::<15>(_mm256_hadd_epi32(sums(0), sums(2)));
+                let mut out = [0; 8];
+                _mm256_storeu_si256(out.as_mut_ptr().cast(), sums);
+                out
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        places.map(|place| self.sample(place))
     }
 
     /// Has the volumes go on for `samples` samples without any.
@@ -492,6 +540,37 @@ mod tests {
             }
         }
         assert!(parts > 3000 && (300..15_000).contains(&unheard), "{parts}, {unheard}");
+    }
+
+    #[test]
+    fn samples_lie_between_four_of_the_block() {
+        let mut rng = Rng(5);
+        let mut last = 0;
+        for n in 0..20_000 {
+            let mut to = |most: u32| rng.next() % most;
+            let mut voice = Voice { place: to(END), ..Voice::default() };
+            // Loud ones have the largest sums.
+            voice
+                .decoded
+                .fill_with(|| if n % 2 == 0 { to(0x1_0000) as i16 } else { [i16::MIN, i16::MAX][to(2) as usize] });
+            let step = [0, 0x4000, to(0x400), to(0x4001)][to(4) as usize];
+            let most = (END - 1 - voice.place).checked_div(step).unwrap_or(u32::MAX).min(AT_ONCE as u32 - 1);
+            let count = 1 + if to(2) == 0 { most } else { to(most + 1) };
+            let expected: Vec<i32> = (0..count)
+                .map(|i| {
+                    let place = voice.place + step * i;
+                    let (at, fraction) = ((place >> 12) as usize, (place >> 4 & 0xFF) as usize);
+                    let weights =
+                        [GAUSS[0xFF - fraction], GAUSS[0x1FF - fraction], GAUSS[0x100 + fraction], GAUSS[fraction]];
+                    weights.iter().zip(&voice.decoded[at..]).map(|(&w, &v)| (i32::from(w) * i32::from(v)) >> 15).sum()
+                })
+                .collect();
+            let mut out = vec![0; count as usize];
+            voice.interpolate(step, &mut out);
+            assert_eq!(out, expected, "{:X} by {step:X}", voice.place);
+            last += u32::from(voice.place + step * (count - 1) >= END - 0x1000);
+        }
+        assert!(last > 1000, "{last}");
     }
 
     #[test]
