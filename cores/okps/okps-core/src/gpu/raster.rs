@@ -49,12 +49,14 @@ const LANES: usize = 16;
 /// A halfword for each of them.
 type Dots = [u16; LANES];
 
-/// The dots of line `y` from `from` to `to` (not included).
+/// The dots of line `y` from `from` to `to` (not included). In this order, eight of them are made at once of
+/// vectors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
 pub(super) struct Span {
+    from: i16,
+    to: i16,
     y: i32,
-    from: i32,
-    to: i32,
 }
 
 /// Room for as many as a primitive has.
@@ -153,6 +155,7 @@ struct Edge {
     step: i32,
 }
 
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
 impl Edge {
     /// The place on this line; the edge is at the next one drawn then.
     #[inline(always)]
@@ -194,6 +197,114 @@ fn edges(ends: [(Point, Point); 3], y: i32, by: i32) -> [Edge; 3] {
         let (p, step) = (ends[i].0, steps[i]);
         Edge { x: p.x, past: step.wrapping_mul(y - p.y), step: step.wrapping_mul(by) }
     })
+}
+
+/// For each set of eight lanes, as the bits of its number, those of the set, the first one first.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+static LANES_OF: [[u8; 8]; 256] = {
+    let mut lanes = [[0; 8]; 256];
+    let mut set = 0;
+    while set < 256 {
+        let (mut lane, mut count) = (0, 0);
+        while lane < 8 {
+            if set >> lane & 1 != 0 {
+                lanes[set][count] = lane as u8;
+                count += 1;
+            }
+            lane += 1;
+        }
+        set += 1;
+    }
+    lanes
+};
+
+/// Puts the dots of a triangle on `lines`, of which every `by`th is drawn, into `spans`, without the lines that
+/// have none; how many dots and lines that makes. There is a span for each line drawn at least, and for as many
+/// more as make their number a multiple of eight.
+///
+/// `edges`: the one from the triangle's top to its bottom, and those that meet on line `middle`, all from the
+/// first line on. `sides`: the least column that is drawn, and the one after the last.
+///
+/// Which edge is on the left, and whether a line has dots, are as good as random, and not to be a matter of
+/// branches.
+#[inline(always)]
+fn spans_between(
+    spans: &mut [Span],
+    edges: [Edge; 3],
+    lines: Range<i32>,
+    by: i32,
+    middle: i32,
+    sides: (i32, i32),
+) -> (i32, usize) {
+    let mut count = 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{
+            _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadl_epi64, _mm_shuffle_epi32, _mm256_add_epi32, _mm256_and_si256,
+            _mm256_blend_epi16, _mm256_blendv_epi8, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmpgt_epi32,
+            _mm256_cvtepu8_epi32, _mm256_extracti128_si256, _mm256_max_epi32, _mm256_min_epi32, _mm256_movemask_ps,
+            _mm256_mullo_epi32, _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
+            _mm256_setr_epi32, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srai_epi32, _mm256_storeu_si256,
+            _mm256_sub_epi32, _mm256_unpackhi_epi32, _mm256_unpacklo_epi32,
+        };
+        // SAFETY: the build enables AVX2 (see the cfg above); the load reads the 8 bytes of a row of `LANES_OF`, and
+        // the stores write the 64 bytes of `out`, with no alignment.
+        unsafe {
+            let all = |v: i32| _mm256_set1_epi32(v);
+            let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+            let x = edges.map(|e| all(e.x));
+            let mut past = edges.map(|e| {
+                let first = all(e.past.wrapping_add((1 << EDGE_FRACTION) - 1));
+                _mm256_add_epi32(first, _mm256_mullo_epi32(all(e.step), lanes))
+            });
+            let further = edges.map(|e| all(e.step.wrapping_mul(8)));
+            let mut y = _mm256_add_epi32(all(lines.start), _mm256_mullo_epi32(all(by), lanes));
+            let mut dots = _mm256_setzero_si256();
+            for _ in lines.clone().step_by(8 * by as usize) {
+                let at = |n: usize| _mm256_add_epi32(x[n], _mm256_srai_epi32::<{ EDGE_FRACTION as i32 }>(past[n]));
+                let (long, short) = (at(0), _mm256_blendv_epi8(at(2), at(1), _mm256_cmpgt_epi32(all(middle), y)));
+                let from = _mm256_max_epi32(_mm256_min_epi32(long, short), all(sides.0));
+                let to = _mm256_min_epi32(_mm256_max_epi32(long, short), all(sides.1));
+                let drawn = _mm256_and_si256(_mm256_cmpgt_epi32(to, from), _mm256_cmpgt_epi32(all(lines.end), y));
+                dots = _mm256_add_epi32(dots, _mm256_and_si256(_mm256_sub_epi32(to, from), drawn));
+
+                // The lines with dots move to the front, and the next ones go over what is after them.
+                let set = _mm256_movemask_ps(_mm256_castsi256_ps(drawn)) as usize;
+                let order = _mm256_cvtepu8_epi32(_mm_loadl_epi64(LANES_OF[set].as_ptr().cast()));
+                let columns = _mm256_blend_epi16::<0xAA>(from, _mm256_slli_epi32::<16>(to));
+                let columns = _mm256_permutevar8x32_epi32(columns, order);
+                let numbers = _mm256_permutevar8x32_epi32(y, order);
+                let (a, b) = (_mm256_unpacklo_epi32(columns, numbers), _mm256_unpackhi_epi32(columns, numbers));
+                let out: &mut [Span; 8] = spans[count..].first_chunk_mut().expect("there is room for eight");
+                let out = out.as_mut_ptr().cast();
+                _mm256_storeu_si256(out, _mm256_permute2x128_si256::<0x20>(a, b));
+                _mm256_storeu_si256(out.add(1), _mm256_permute2x128_si256::<0x31>(a, b));
+                count += set.count_ones() as usize;
+
+                for (past, further) in past.iter_mut().zip(further) {
+                    *past = _mm256_add_epi32(*past, further);
+                }
+                y = _mm256_add_epi32(y, all(8 * by));
+            }
+            let four = _mm_add_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256::<1>(dots));
+            let two = _mm_add_epi32(four, _mm_shuffle_epi32::<0b1110>(four));
+            (_mm_cvtsi128_si32(_mm_add_epi32(two, _mm_shuffle_epi32::<1>(two))), count)
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        let ([mut long, mut upper, mut lower], mut dots) = (edges, 0);
+        for y in lines.step_by(by as usize) {
+            let (long, upper, lower) = (long.next(), upper.next(), lower.next());
+            let short = if y < middle { upper } else { lower };
+            let (from, to) = (long.min(short).max(sides.0), long.max(short).min(sides.1));
+            let drawn = from < to;
+            spans[count] = Span { from: from as i16, to: to as i16, y };
+            count += usize::from(drawn);
+            dots += if drawn { to - from } else { 0 };
+        }
+        (dots, count)
+    }
 }
 
 /// Values that change evenly over a primitive: red, green, blue, and the texture's coordinates.
@@ -460,22 +571,10 @@ impl Gpu {
         let ((p, q), r) = ((p.min(q), p.max(q)), r);
         let (a, r) = (p.min(r), p.max(r));
         let (b, c) = (q.min(r), q.max(r));
-        // The side on which the middle vertex lies of the edge from top to bottom.
-        let long_left = (b.x - a.x) * (c.y - a.y) > (c.x - a.x) * (b.y - a.y);
         let (lines, by) = self.lines_drawn(a.y, c.y);
-        let [mut long, mut upper, mut lower] = edges([(a, c), (a, b), (b, c)], lines.start, by);
-        let (mut dots, mut count) = (0, 0);
-        for y in lines.step_by(by as usize) {
-            let (long, upper, lower) = (long.next(), upper.next(), lower.next());
-            let short = if y < b.y { upper } else { lower };
-            let (from, to) = if long_left { (long, short) } else { (short, long) };
-            let (from, to) = (from.max(self.area.0), to.min(self.area.2 + 1));
-            // Whether a line has dots is as good as random too.
-            let drawn = from < to;
-            self.spans[count] = Span { y, from, to };
-            count += usize::from(drawn);
-            dots += if drawn { to - from } else { 0 };
-        }
+        let edges = edges([(a, c), (a, b), (b, c)], lines.start, by);
+        let sides = (self.area.0, self.area.2 + 1);
+        let (dots, count) = spans_between(&mut self.spans, edges, lines, by, b.y, sides);
         if count == 0 {
             // It is outside the drawing area, or so small or thin that it lies between the dots: so are up to
             // half of the triangles in some frames of games.
@@ -517,7 +616,7 @@ impl Gpu {
         gradients.dy[4] = if self.flip.1 { -1 } else { 1 } << FRACTION;
         let mut count = 0;
         for y in lines {
-            self.spans[count] = Span { y, from, to };
+            self.spans[count] = Span { from: from as i16, to: to as i16, y };
             count += 1;
         }
         self.draw_spans(count, &gradients, style);
@@ -663,7 +762,8 @@ impl Gpu {
         let straight = self.texels_are_straight(g);
         let strip = if KIND == CLUT4 && !straight { Strip::new(&self.texture, g) } else { Strip::NONE };
         let near = self.may_draw_beyond() || KIND != PLAIN && self.draws_on_texture();
-        for &Span { y, from, to } in spans {
+        for &Span { from, to, y } in spans {
+            let (from, to) = (i32::from(from), i32::from(to));
             let line = y as usize % HEIGHT * WIDTH;
             let (at, count) = (line + from as usize, (to - from) as usize);
             if KIND == PLAIN && !SHADED && !BLENDED && check == 0 {
@@ -1087,7 +1187,7 @@ mod tests {
     /// The dots of `spans`, each by itself.
     fn one_by_one(gpu: &mut Gpu, spans: &[Span], g: &Gradients, style: Style) {
         for s in spans {
-            for x in s.from..s.to {
+            for x in i32::from(s.from)..s.to.into() {
                 let at = s.y as usize * WIDTH + x as usize;
                 let back = gpu.vram[at];
                 let value =
@@ -1180,8 +1280,8 @@ mod tests {
             let inside =
                 |x: i32, y: i32| (gpu.area.0..=gpu.area.2).contains(&x) && (gpu.area.1..=gpu.area.3).contains(&y);
             let dots: Vec<Span> = (v.y..v.y + height)
-                .flat_map(|y| (v.x..v.x + width).map(move |x| Span { y, from: x, to: x + 1 }))
-                .filter(|s| inside(s.from, s.y) && s.y & 1 != skipped)
+                .flat_map(|y| (v.x..v.x + width).map(move |x| Span { from: x as i16, to: x as i16 + 1, y }))
+                .filter(|s| inside(s.from.into(), s.y) && s.y & 1 != skipped)
                 .collect();
             let mut lines: Vec<i32> = dots.iter().map(|s| s.y).collect();
             lines.dedup();
@@ -1208,7 +1308,7 @@ mod tests {
             });
             let places: Vec<i32> = places.collect();
             let (from, to) = (*places.iter().min()?, *places.iter().max()?);
-            Some(Span { y, from: from.max(gpu.area.0), to: to.min(gpu.area.2 + 1) })
+            Some(Span { from: from.max(gpu.area.0) as i16, to: to.min(gpu.area.2 + 1) as i16, y })
         });
         spans.filter(|s| s.from < s.to).collect()
     }
@@ -1249,6 +1349,7 @@ mod tests {
     #[test]
     fn edges_are_where_a_division_for_each_line_has_them() {
         let mut rng = Rng(13);
+        let mut spans = no_spans();
         for height in 1..512 {
             for n in 0..30 {
                 let mut to = |most: i32| (rng.next() % most as u32) as i32;
@@ -1263,11 +1364,16 @@ mod tests {
                 let q = Point { y: p.y + height, x: p.x + width };
                 let (first, by) = (if n % 2 == 0 { 0 } else { to(height) }, 1 + to(2));
                 let level = (q, Point { y: q.y, x: q.x + 5 });
-                let mut found = edges([level, (p, q), level], p.y + first, by)[1];
-                for line in (first..height).step_by(by as usize) {
+                let [_, edge, _] = edges([level, (p, q), level], p.y + first, by);
+                // The other edges are left of all that this one may be at.
+                let left = Edge { x: -4000, past: 0, step: 0 };
+                let lines = p.y + first..q.y;
+                let (_, count) = spans_between(&mut spans, [left, edge, left], lines, by, q.y, (-4000, 4000));
+                let expected = (first..height).step_by(by as usize).map(|line| {
                     let place = p.x + (line * width + height - 1).div_euclid(height);
-                    assert_eq!(found.next(), place, "{width} dots in {height} lines, line {line} of every {by}");
-                }
+                    Span { from: -4000, to: place as i16, y: p.y + line }
+                });
+                assert!(spans[..count].iter().copied().eq(expected), "{width} dots in {height} lines, every {by}");
             }
         }
     }
@@ -1515,11 +1621,11 @@ mod tests {
             g.at = [rgb[0], rgb[1], rgb[2], uv[0], uv[1]].map(|v| (v as i32) << FRACTION);
             let longest = [8, 40, 300][to(3) as usize];
             let spans: Vec<Span> = (y..(y + 1 + to(4) as i32).min(512))
-                .map(|y| Span { y, from: x, to: (x + 1 + to(longest) as i32).min(1024) })
+                .map(|y| Span { from: x as i16, to: (x + 1 + to(longest) as i32).min(1024) as i16, y })
                 .collect();
 
             // The drawing area is as large as VRAM, or no larger than the spans need.
-            let right = spans.iter().map(|s| s.to - 1).max().expect("some");
+            let right = spans.iter().map(|s| i32::from(s.to) - 1).max().expect("some");
             gpu.area = if n % 2 == 0 { (0, 0, 1023, 511) } else { (x, y, right, y + spans.len() as i32 - 1) };
 
             let mut expected = gpu.clone();
