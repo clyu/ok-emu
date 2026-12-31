@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-use super::{Gpu, HEIGHT, WIDTH};
+use super::{Gpu, HEIGHT, Texture, WIDTH};
 
 /// A vertex, moved by the drawing offset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -277,6 +277,151 @@ fn channels(v: &Vertex) -> [i32; 5] {
     [v.rgb & 0xFF, v.rgb >> 8 & 0xFF, v.rgb >> 16 & 0xFF, u32::from(v.u), u32::from(v.v)].map(|c| c as i32)
 }
 
+/// The texels of dots next to each other in a texture of 4 bits a texel, where they are so near each other that
+/// they are in a strip of [`STRIP_LINES`] lines and [`STRIP_COLUMNS`] columns: a line of it fits in a register,
+/// from which all dots get theirs at once, in place of a read of memory for each. Most textures are drawn about
+/// as large as they are, or larger, and along their lines.
+#[derive(Debug, Clone, Copy)]
+struct Strip {
+    /// How many of [`LANES`] dots, the first not counted, are so near for sure: less than 0 if a texture window
+    /// moves the texels.
+    reach: i32,
+    /// How far the texel of each dot is from the first one's, right and down.
+    moved: [[i32; 2]; LANES],
+    /// The texture's first halfword in VRAM.
+    page: usize,
+    /// How far the second to the last line that texels may be on are from the first one, in halfwords.
+    lines: [usize; STRIP_LINES - 1],
+}
+
+const STRIP_LINES: usize = 4;
+/// They start with a halfword, that is at one of every four columns.
+const STRIP_COLUMNS: usize = 32;
+/// The halfwords of a line of it.
+const STRIP_WIDTH: usize = STRIP_COLUMNS / 4;
+
+impl Strip {
+    /// That of no dots.
+    const NONE: Self = Self { reach: -1, moved: [[0; 2]; LANES], page: 0, lines: [0; STRIP_LINES - 1] };
+
+    fn new(t: &Texture, g: &Gradients) -> Self {
+        if (t.window_and, t.window_or) != ((0xFF, 0xFF), (0, 0)) {
+            return Self::NONE;
+        }
+        let last = LANES as u32 - 1;
+        let step = [g.dx[3], g.dx[4]];
+        // With a way of whole texels at most, they are no further apart than that, wherever the first one is.
+        let [right, down] = [STRIP_COLUMNS - 4, STRIP_LINES - 1].map(|texels| (texels as u32) << FRACTION);
+        let reach = |way: u32, step: i32| match step.unsigned_abs() {
+            step if step <= way / last => last,
+            step => way / step,
+        };
+        let below = (step[1].unsigned_abs().min(down) * last).div_ceil(1 << FRACTION) as usize;
+        Self {
+            reach: reach(right, step[0]).min(reach(down, step[1])) as i32,
+            moved: std::array::from_fn(|i| step.map(|d| d.wrapping_mul(i as i32))),
+            page: t.page.1 * WIDTH + t.page.0,
+            lines: std::array::from_fn(|n| below.min(n + 1) * WIDTH),
+        }
+    }
+
+    /// The numbers of the colours of the first `count` dots, [`LANES`] at most, and others after them, or `None`
+    /// if they are not near enough, or on both sides of the texture's edge. `at`: where the first one's texel is.
+    #[inline(always)]
+    fn numbers(&self, vram: &[u16; WIDTH * HEIGHT], at: [i32; 2], count: usize) -> Option<[u8; LANES]> {
+        /// The bits of a place in a texture, which has 256 columns and lines.
+        const PLACE: i32 = (256 << FRACTION) - 1;
+        let last = count.min(LANES) - 1;
+        if last as i32 > self.reach {
+            return None;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::{
+                _mm_add_epi32, _mm_and_si128, _mm_blendv_epi8, _mm_cvtsi128_si64, _mm_loadl_epi64, _mm_loadu_si128,
+                _mm_min_epi32, _mm_set1_epi8, _mm_set1_epi32, _mm_setr_epi32, _mm_slli_epi16, _mm_srli_epi16,
+                _mm_srli_epi64, _mm_storeu_si128, _mm_sub_epi32, _mm256_add_epi16, _mm256_add_epi32,
+                _mm256_blendv_epi8, _mm256_broadcastd_epi32, _mm256_broadcastsi128_si256, _mm256_broadcastw_epi16,
+                _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_inserti128_si256,
+                _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_packs_epi16, _mm256_packs_epi32,
+                _mm256_permutevar8x32_epi32, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16,
+                _mm256_setr_epi32, _mm256_shuffle_epi8, _mm256_srai_epi32, _mm256_srli_epi16,
+            };
+            let mut out = [0; LANES];
+            // SAFETY: the build enables AVX2 (see the cfg above). The loads read the 8 bytes of `at` and of one of
+            // `moved`, and 16 bytes of `strip` from its start on and from each of `lines`, of which none is more than
+            // the last, 16 bytes before its end; the store writes the 16 bytes of `out`; none needs an alignment.
+            unsafe {
+                let first = _mm_and_si128(_mm_loadl_epi64(at.as_ptr().cast()), _mm_set1_epi32(PLACE));
+                let end = _mm_add_epi32(first, _mm_loadl_epi64(self.moved[last].as_ptr().cast()));
+                if _mm_cvtsi128_si64(end) & !(i64::from(PLACE) << 32 | i64::from(PLACE)) != 0 {
+                    return None;
+                }
+                // The strip starts at the least column and line, those of the first dot or of the last.
+                let least = _mm_min_epi32(first, end);
+                let corner = _mm_cvtsi128_si64(least) as usize;
+                let (column, line) = (corner as u32 >> FRACTION, corner >> (32 + FRACTION));
+                let start = self.page + line * WIDTH + column as usize / 4;
+                let strip = vram.get(start..start + self.lines[STRIP_LINES - 2] + STRIP_WIDTH)?;
+                let whole = _mm_setr_epi32(!((4 << FRACTION) - 1), !((1 << FRACTION) - 1), 0, 0);
+                let first = _mm_sub_epi32(first, _mm_and_si128(least, whole));
+
+                // Each dot's column and line in the strip. The lines are in 16 bits, and in the order that the
+                // columns get into as they are packed.
+                let step = self.moved[1];
+                let columns = |lanes| {
+                    let moved = _mm256_mullo_epi32(_mm256_set1_epi32(step[0]), lanes);
+                    _mm256_srai_epi32::<{ FRACTION as i32 }>(_mm256_add_epi32(_mm256_broadcastd_epi32(first), moved))
+                };
+                let columns = _mm256_packs_epi32(
+                    columns(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)),
+                    columns(_mm256_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15)),
+                );
+                let lanes = _mm256_setr_epi16(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15);
+                let moved = _mm256_mullo_epi16(_mm256_set1_epi16(step[1] as i16), lanes);
+                let lines = _mm256_add_epi16(_mm256_broadcastw_epi16(_mm_srli_epi64::<32>(first)), moved);
+                let lines = _mm256_srli_epi16::<{ FRACTION as i32 }>(lines);
+                let both = _mm256_packs_epi16(columns, lines);
+                let both = _mm256_permutevar8x32_epi32(both, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+                let (columns, lines) = (_mm256_castsi256_si128(both), _mm256_extracti128_si256::<1>(both));
+
+                // The byte that has it, of each of the lines, then of its own.
+                let line = |n: usize| _mm_loadu_si128(strip.as_ptr().add(n).cast());
+                let two = |a, b| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+                let nibble = _mm_set1_epi8(0xF);
+                let bytes = _mm256_broadcastsi128_si256(_mm_and_si128(_mm_srli_epi16::<1>(columns), nibble));
+                let of_even = _mm256_shuffle_epi8(two(line(0), line(self.lines[1])), bytes);
+                let of_odd = _mm256_shuffle_epi8(two(line(self.lines[0]), line(self.lines[2])), bytes);
+                let is_odd = _mm256_broadcastsi128_si256(_mm_slli_epi16::<7>(lines));
+                let of_two = _mm256_blendv_epi8(of_even, of_odd, is_odd);
+                let (upper, lower) = (_mm256_castsi256_si128(of_two), _mm256_extracti128_si256::<1>(of_two));
+                let pairs = _mm_blendv_epi8(upper, lower, _mm_slli_epi16::<6>(lines));
+                let numbers = _mm_blendv_epi8(pairs, _mm_srli_epi16::<4>(pairs), _mm_slli_epi16::<7>(columns));
+                _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_and_si128(numbers, nibble));
+            }
+            Some(out)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let first = at.map(|v| v & PLACE);
+            let end = [0, 1].map(|i| first[i] + self.moved[last][i]);
+            if end.iter().any(|v| v & !PLACE != 0) {
+                return None;
+            }
+            let [left, top] = [0, 1].map(|i| first[i].min(end[i]) as usize >> FRACTION);
+            let start = self.page + top * WIDTH + left / 4;
+            let strip = vram.get(start..start + self.lines[STRIP_LINES - 2] + STRIP_WIDTH)?;
+            Some(self.moved.map(|moved| {
+                let [column, line] = [0, 1].map(|i| first[i].wrapping_add(moved[i]) as usize >> FRACTION);
+                // The dots after the last one may have none in the strip.
+                let (column, line) = (column.wrapping_sub(left & !3), line.wrapping_sub(top) % STRIP_LINES);
+                let line = if line == 0 { 0 } else { self.lines[line - 1] };
+                (strip[line + column / 4 % STRIP_WIDTH] >> (4 * (column % 4)) & 0xF) as u8
+            }))
+        }
+    }
+}
+
 impl Gpu {
     /// Whether lines of this parity are left out, as the field shown has them: 0 or 1, or 2 if
     /// none is. The next field takes the place of the one shown as soon as the picture ends: the
@@ -511,6 +656,9 @@ impl Gpu {
         let (check, set) = (self.mask_check, self.mask_set);
         let colours = if KIND == CLUT4 { Colours::new(&self.texture.clut) } else { Colours::default() };
         let mut rgb = values_8(&g.at).map(|c| [(c & 0xFF) as u16; LANES]);
+        // Most of what programs draw flat has texels that need no strip.
+        let straight = self.texels_are_straight(g);
+        let strip = if KIND == CLUT4 && !straight { Strip::new(&self.texture, g) } else { Strip::NONE };
         let near = self.may_draw_beyond() || KIND != PLAIN && self.draws_on_texture();
         for &Span { y, from, to } in spans {
             let line = y as usize % HEIGHT * WIDTH;
@@ -541,7 +689,10 @@ impl Gpu {
             let mut values = g.values(from, y);
             for done in (0..count).step_by(LANES) {
                 let left = count - done;
-                let texels = if KIND == PLAIN { [0; LANES] } else { self.texels::<KIND>(&values, g, left, &colours) };
+                let texels = match KIND {
+                    PLAIN => [0; LANES],
+                    _ => self.texels::<KIND>(&values, g, left, &colours, &strip),
+                };
                 if SHADED {
                     for i in 0..3 {
                         for lane in 0..LANES {
@@ -618,15 +769,35 @@ impl Gpu {
         (line / WIDTH).wrapping_sub(y) % HEIGHT < 256 && (to(x, from) < width || to(from, x) < count)
     }
 
+    /// Whether each dot of a line has the texel to the right of that of the dot before it.
+    #[inline(always)]
+    fn texels_are_straight(&self, g: &Gradients) -> bool {
+        let t = &self.texture;
+        (g.dx[3], g.dx[4]) == (1 << FRACTION, 0) && (t.window_and.0, t.window_or.0) == (0xFF, 0)
+    }
+
     /// The texels of `count` dots, [`LANES`] at most, from the one with the values `values` on, with
     /// others after them.
     #[inline(always)]
-    fn texels<const KIND: u8>(&self, values: &[i32; 5], g: &Gradients, count: usize, colours: &Colours) -> Dots {
+    fn texels<const KIND: u8>(
+        &self,
+        values: &[i32; 5],
+        g: &Gradients,
+        count: usize,
+        colours: &Colours,
+        strip: &Strip,
+    ) -> Dots {
         let (u, v) = (values[3] >> FRACTION, values[4] >> FRACTION);
         let t = &self.texture;
-        let straight = (g.dx[3], g.dx[4]) == (1 << FRACTION, 0) && (t.window_and.0, t.window_or.0) == (0xFF, 0);
-        if straight && let Some(texels) = self.texels_from::<KIND>(u as u8, v as u8, count, colours) {
+        if self.texels_are_straight(g)
+            && let Some(texels) = self.texels_from::<KIND>(u as u8, v as u8, count, colours)
+        {
             return texels;
+        }
+        if KIND == CLUT4
+            && let Some(numbers) = strip.numbers(&self.vram, [values[3], values[4]], count)
+        {
+            return colours.of_bytes(numbers);
         }
         // Where they all are is worked out before any is read: a loop with the reads in it is not made
         // vector instructions of.
@@ -814,22 +985,20 @@ impl Colours {
         numbers.map(|n| u16::from_le_bytes([0, 1].map(|half: usize| self.0[half][usize::from(n & 0xF)])))
     }
 
-    /// The colours whose numbers are in `texels`, 4 bits each, the first in the lowest.
+    /// The colours with these numbers, each less than 16.
     #[inline(always)]
-    fn look_up(&self, texels: u64) -> Dots {
+    fn of_bytes(&self, numbers: [u8; LANES]) -> Dots {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::{
-                _mm_and_si128, _mm_cvtsi64_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
-                _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_set_m128i, _mm256_storeu_si256,
+                _mm_loadu_si128, _mm_shuffle_epi8, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_set_m128i,
+                _mm256_storeu_si256,
             };
             let mut out = [0; LANES];
-            // SAFETY: the build enables AVX2 (see the cfg above); the loads read the 16 bytes of each
-            // table, the store writes the 32 of `out`, with no alignment.
+            // SAFETY: the build enables AVX2 (see the cfg above); the loads read the 16 bytes of `numbers` and of
+            // each table, the store writes the 32 of `out`, with no alignment.
             unsafe {
-                let (pairs, mask) = (_mm_cvtsi64_si128(texels as i64), _mm_set1_epi8(0xF));
-                let (even, odd) = (_mm_and_si128(pairs, mask), _mm_and_si128(_mm_srli_epi16::<4>(pairs), mask));
-                let numbers = _mm_unpacklo_epi8(even, odd);
+                let numbers = _mm_loadu_si128(numbers.as_ptr().cast());
                 let low = _mm_shuffle_epi8(_mm_loadu_si128(self.0[0].as_ptr().cast()), numbers);
                 let high = _mm_shuffle_epi8(_mm_loadu_si128(self.0[1].as_ptr().cast()), numbers);
                 let all = _mm256_set_m128i(_mm_unpackhi_epi8(low, high), _mm_unpacklo_epi8(low, high));
@@ -838,10 +1007,30 @@ impl Colours {
             out
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        std::array::from_fn(|i| {
-            let n = (texels >> (4 * i)) as usize & 0xF;
-            u16::from_le_bytes([self.0[0][n], self.0[1][n]])
-        })
+        numbers.map(|n| u16::from_le_bytes([0, 1].map(|half: usize| self.0[half][usize::from(n & 0xF)])))
+    }
+
+    /// The colours whose numbers are in `texels`, 4 bits each, the first in the lowest.
+    #[inline(always)]
+    fn look_up(&self, texels: u64) -> Dots {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let numbers = {
+            use std::arch::x86_64::{
+                _mm_and_si128, _mm_cvtsi64_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128, _mm_unpacklo_epi8,
+            };
+            let mut numbers = [0; LANES];
+            // SAFETY: the build enables AVX2 (see the cfg above); the store writes the 16 bytes of `numbers`, with
+            // no alignment.
+            unsafe {
+                let (pairs, mask) = (_mm_cvtsi64_si128(texels as i64), _mm_set1_epi8(0xF));
+                let (even, odd) = (_mm_and_si128(pairs, mask), _mm_and_si128(_mm_srli_epi16::<4>(pairs), mask));
+                _mm_storeu_si128(numbers.as_mut_ptr().cast(), _mm_unpacklo_epi8(even, odd));
+            }
+            numbers
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        let numbers = std::array::from_fn(|i| (texels >> (4 * i)) as u8 & 0xF);
+        self.of_bytes(numbers)
     }
 }
 
@@ -1179,6 +1368,80 @@ mod tests {
             found[usize::from(expected)] += 1;
         }
         assert!(found.iter().all(|&n| n > 1000), "{found:?}");
+    }
+
+    #[test]
+    fn strips_have_the_texels_that_dots_read_one_by_one() {
+        let mut rng = Rng(19);
+        let mut gpu = Gpu::new(false);
+        gpu.vram.fill_with(|| rng.next() as u16);
+        // By how many lines the texels are on, and whether to the left or right, and up or down.
+        let mut found = [[0; 4]; STRIP_LINES];
+        let (mut far, mut beyond) = (0, 0);
+        for n in 0..200_000 {
+            let mut to = |most: i32| (rng.next() % most as u32) as i32;
+            let t = &mut gpu.texture;
+            t.page = (64 * to(16) as usize, 256 * to(2) as usize);
+            (t.window_and, t.window_or) = ((0xFF, 0xFF), (0, 0));
+            let count = 1 + to(2 * LANES as i32) as usize;
+            let steps = count.min(LANES) as i32 - 1;
+            // The largest steps with which the dots are near enough, those next to them, and others.
+            let mut step = |texels: i32| {
+                let most = (texels << FRACTION) / steps.max(1);
+                let step = match to(4) {
+                    0 => most + to(3) - 1,
+                    1 => to(1 << FRACTION),
+                    2 => to(2 * most),
+                    _ => to(most + 1),
+                };
+                if to(2) == 0 { step } else { -step }
+            };
+            let mut g = Gradients::flat(&Vertex::default());
+            (g.dx[3], g.dx[4]) = (step(STRIP_COLUMNS as i32 - 4), step(STRIP_LINES as i32 - 1));
+            // From anywhere on, or from near an edge of the texture, and the bits above a place are any.
+            let at = [(); 2].map(|()| match to(4) {
+                0 => to(4 << FRACTION) + ((to(2) * 252) << FRACTION),
+                _ => to(256 << FRACTION),
+            });
+            let texel = |i: usize| {
+                let place = [0, 1].map(|n| (at[n] + i as i32 * g.dx[3 + n]) >> FRACTION);
+                let [u, v] = place.map(|p| p as usize & 0xFF);
+                let halfword = gpu.vram[(gpu.texture.page.1 + v) * WIDTH + gpu.texture.page.0 + u / 4];
+                (place, (halfword >> (u % 4 * 4)) as u8 & 0xF)
+            };
+            let expected: Vec<_> = (0..count.min(LANES)).map(texel).collect();
+            let (first, last) = (expected[0].0, expected[expected.len() - 1].0);
+            let strip = Strip::new(&gpu.texture, &g);
+            let above = [0, 1].map(|n| at[n] | (to(1 << 12) - (1 << 11)) << 20);
+            let numbers = strip.numbers(&gpu.vram, above, count);
+
+            let near = [28, 3].into_iter().enumerate().all(|(n, most)| g.dx[3 + n].abs() * steps <= most << FRACTION);
+            let inside = last.iter().all(|p| (0..256).contains(p));
+            let context = format!("round {n}: {count} dots from {at:X?} by {:X?}, {:?}", &g.dx[3..], gpu.texture.page);
+            if let Some(numbers) = numbers {
+                assert!(near && inside, "{context}");
+                for (i, (_, number)) in expected.iter().enumerate() {
+                    assert_eq!(numbers[i], *number, "dot {i}, {context}");
+                }
+                let directions = usize::from(g.dx[3] < 0) + 2 * usize::from(g.dx[4] < 0);
+                found[first[1].abs_diff(last[1]) as usize][directions] += 1;
+            } else {
+                // Lines after the last one that has a texel may be beyond VRAM's end.
+                let at_end = gpu.texture.page.1 == 256 && first[1].max(last[1]) >= 256 - STRIP_LINES as i32;
+                assert!(!near || !inside || at_end, "{context}");
+                far += u32::from(!near);
+                beyond += u32::from(near && !inside);
+            }
+            // With a window, the texels are not where the steps lead.
+            let windows =
+                [((0xF7, 0xFF), (0, 0)), ((0xFF, 0xF7), (0, 0)), ((0xF7, 0xFF), (8, 0)), ((0xFF, 0xF7), (0, 8))];
+            (gpu.texture.window_and, gpu.texture.window_or) = windows[n % 4];
+            assert_eq!(Strip::new(&gpu.texture, &g).numbers(&gpu.vram, at, count), None);
+        }
+        assert!(
+            found.as_flattened().iter().all(|&n| n > 1000) && far > 1000 && beyond > 1000,
+            "{found:?}, {far}, {beyond}"
+        );
     }
 
     #[test]
