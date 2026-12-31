@@ -93,6 +93,12 @@ impl Controllers {
             | u32::from(self.irq) << 9
     }
 
+    /// When [`Controllers::status`] may give something else than at `now`, unless an event or a store comes
+    /// before: one does where an acknowledgement begins.
+    pub fn steady_until(&self, now: u64) -> u64 {
+        if self.acknowledged(now) { self.ack.1 } else { NEVER }
+    }
+
     /// Reads a byte of what came in; `more` bytes after it are seen too.
     pub fn read_data(&mut self) -> u32 {
         let v = self.peek_data();

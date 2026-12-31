@@ -11,6 +11,7 @@
 mod emit;
 mod runs;
 mod seen;
+mod spin;
 mod wait;
 
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ use crate::{Dispatched, ExitReason, JitConfig, JitError, JitStats};
 use emit::{Emitted, Env, Functions, Pointers, emit_block, emit_globals};
 use runs::Runs;
 use seen::Seen;
+use spin::Spin;
 use wait::Waits;
 
 type EnterFn = unsafe extern "sysv64" fn(*mut PlayStation, *const u8, *const Pointers, *mut u8) -> u32;
@@ -304,6 +306,7 @@ impl X64Jit {
         let mut code = CodeMemory::new("okps-jit-code", config.cache)?;
         let functions = Functions {
             read: read as *const () as usize,
+            read_again: read_again as *const () as usize,
             write: write as *const () as usize,
             write_side: write_side as *const () as usize,
             fill: fill as *const () as usize,
@@ -358,7 +361,8 @@ impl X64Jit {
     }
 
     pub fn stats(&self) -> JitStats {
-        JitStats { fastmem_faults: self.faults.faults(), ..self.stats }
+        let skipped = self.stats.skipped + self.waits.spins.skipped;
+        JitStats { fastmem_faults: self.faults.faults(), skipped, ..self.stats }
     }
 
     /// Drops all compiled code.
@@ -459,15 +463,19 @@ impl X64Jit {
     }
 
     /// The block at `key`: as it was compiled, if it is, or else as it would be. It ends where another
-    /// starts: past there, code that is entered at several places would be compiled for each of them.
+    /// starts: past there, code that is entered at several places would be compiled for each of them. Only a
+    /// loop that waits for a device is whole all the same ([`Spin`]): events stop it anywhere.
     pub fn decode(&self, bus: &Board, key: Key) -> Block {
-        let compiled = self.blocks.get(key).filter(|e| e.compiled().is_some());
-        let end = compiled.map(|e| key.pc().wrapping_add(e.bytes.1));
-        decode_block(bus, key.pc(), |pc| match end {
+        let block = decode_block(bus, key.pc());
+        if let Some(compiled) = self.blocks.get(key).filter(|e| e.compiled().is_some()) {
             // Changes of what lies past `Entry::bytes` would not drop it.
-            Some(end) => pc == end,
-            None => self.seen.as_ref().is_some_and(|s| s.starts(pc)),
-        })
+            let end = key.pc().wrapping_add(compiled.bytes.1);
+            return block.cut(|pc| pc == end);
+        }
+        match &self.seen {
+            Some(seen) if Spin::of(&block).is_none() => block.cut(|pc| seen.starts(pc)),
+            _ => block,
+        }
     }
 
     /// The part of the cache that has the code at the host address `entry`.
@@ -863,6 +871,7 @@ impl X64Jit {
     /// Enters compiled code.
     #[inline]
     fn run(&mut self, console: &mut PlayStation, entry: usize) -> ExitReason {
+        self.waits.spins.enter();
         let arena = &mut console.bus.arena;
         let base = arena.base();
         let pointers = Pointers {
@@ -937,16 +946,37 @@ fn access(console: &mut PlayStation, info: u32, access: impl FnOnce(&mut Board) 
 unsafe extern "sysv64" fn read(console: *mut PlayStation, addr: u32, _: u32, info: u32) -> u64 {
     // SAFETY: compiled code has it to itself, and waits here.
     let console = unsafe { &mut *console };
+    access(console, info, |bus| load(bus, addr, info))
+}
+
+/// What a load of `info` reads.
+#[inline(always)]
+fn load(bus: &mut Board, addr: u32, info: u32) -> Result<u32, Unanswered> {
+    if size(info) == Size::Word && bus.is_gpu(addr) {
+        return Ok(bus.read_gpu(addr));
+    }
+    let v = bus.read(addr, size(info))?;
+    Ok(match (size(info), info & INFO_SIGNED != 0) {
+        (Size::Byte, true) => v as i8 as u32,
+        (Size::Half, true) => v as i16 as u32,
+        _ => v,
+    })
+}
+
+/// [`read`] in a loop that does nothing else ([`spin::Spin`]), which `waits` have been told: iterations that do what
+/// this one does are skipped.
+///
+/// # Safety
+///
+/// `console` is the console that compiled code runs for, and `waits` that of its JIT.
+unsafe extern "sysv64" fn read_again(console: *mut PlayStation, addr: u32, waits: *mut Waits, info: u32) -> u64 {
+    // SAFETY: as in `read`.
+    let (console, waits) = unsafe { (&mut *console, &mut *waits) };
     access(console, info, |bus| {
-        if size(info) == Size::Word && bus.is_gpu(addr) {
-            return Ok(bus.read_gpu(addr));
-        }
-        let v = bus.read(addr, size(info))?;
-        Ok(match (size(info), info & INFO_SIGNED != 0) {
-            (Size::Byte, true) => v as i8 as u32,
-            (Size::Half, true) => v as i16 as u32,
-            _ => v,
-        })
+        let before = bus.clock;
+        let v = load(bus, addr, info)?;
+        bus.clock += waits.spins.skip(bus, addr, v, before, u64::from(info >> INFO_NEED));
+        Ok(v)
     })
 }
 
@@ -1336,6 +1366,25 @@ mod tests {
         assert_eq!(block(&jit, &console, first), (Dispatched::Compiled, 20, End::Next(head)));
         // One compiled now would go on.
         assert_eq!(block(&jit, &console, first + 4), (Dispatched::Nothing, 30, End::Jump));
+    }
+
+    #[test]
+    fn a_loop_that_waits_for_a_device_is_whole_where_code_starts_within_it() {
+        let mut a = Asm::new(0x8001_0000);
+        // Its second part runs by itself first.
+        a.lui(S1, 0x1F80).li(S0, 100).li(T0, 2);
+        a.label("first").li(V0, 2).jal("within").addiu(S0, S0, -1).bgtz(S0, "first").nop();
+        a.jal("again").li(T0, 0);
+        let head = a.here();
+        a.label("again").lhu(V0, 0x1044, S1).nop();
+        let within = a.here();
+        a.label("within").and(V0, V0, T0).beq(V0, ZERO, "again").nop().jr(RA).nop();
+        let mut console = console(&a.finish().0);
+        let mut jit = X64Jit::new(JitConfig::default()).unwrap();
+        jit.run_frame(&mut console);
+        assert!(jit.seen.as_ref().unwrap().starts(within));
+        let insns = [head, within].map(|pc| jit.decode(&console.bus, Key::new(pc, 0)).insns.len());
+        assert_eq!((insns, jit.lookup(Key::new(head, 0)).0), ([5, 3], Dispatched::Compiled));
     }
 
     #[test]

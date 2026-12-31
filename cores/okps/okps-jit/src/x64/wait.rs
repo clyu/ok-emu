@@ -26,6 +26,8 @@
 //! The interpreter then brings the processor from the start of the iteration to where the event came. This
 //! is no way to read a timer ([`Board::keeps_time`]): the loop is looked at again after each event.
 //!
+//! Compiled code itself skips iterations of the shortest loops ([`super::spin`]).
+//!
 //! What the interpreter runs here takes the host far longer than compiled code, so this keeps account of
 //! what each loop took and what it saved ([`Place`]).
 
@@ -36,6 +38,7 @@ use okps_core::sched::Event;
 use okps_core::system::PlayStation;
 
 use super::Key;
+use super::spin::Spins;
 use crate::frontend::{Alu, Cond, Op, Operand, Part, Shift};
 use crate::{ExitReason, JitStats};
 
@@ -103,6 +106,8 @@ pub struct Waits {
     iteration: Iteration,
     /// The addresses of the loop that was found last.
     path: Vec<u32>,
+    /// The loops that compiled code itself skips iterations of.
+    pub spins: Spins,
 }
 
 /// A word of memory that an iteration uses.
@@ -218,7 +223,7 @@ fn less(a: (u32, u32), b: (u32, u32), signed: bool) -> u64 {
 }
 
 /// The same for `a` == `b`.
-fn equal(a: (u32, u32), b: (u32, u32)) -> u64 {
+pub fn equal(a: (u32, u32), b: (u32, u32)) -> u64 {
     let (apart, slope) = (a.0.wrapping_sub(b.0), a.1.wrapping_sub(b.1));
     match (apart, slope) {
         (_, 0) => u64::MAX,
@@ -587,6 +592,7 @@ impl Waits {
             looks: LOOKS,
             iteration: Iteration::default(),
             path: Vec::new(),
+            spins: Spins::default(),
         }
     }
 
@@ -620,13 +626,14 @@ impl Waits {
 
     /// An event came before the next instruction, where nothing keeps compiled code from running: whether
     /// to look if the program waits there. Skipping was worth it there, or the program is where it was at the
-    /// last event, as far as the stack tells, and not too much was run in vain, here and elsewhere.
+    /// last event, as far as the stack tells, and not too much was run in vain, here and elsewhere. Compiled code
+    /// skips more in the loops that [`Spins`] knows, which this takes more time for.
     fn may_wait(&mut self, console: &PlayStation) -> bool {
         let r = &console.cpu.r;
         let now = (r[29], r[31]);
         let stays = std::mem::replace(&mut self.last, now) == now;
         self.looks = LOOKS.min(self.looks + 1);
-        self.may_wait_at(console.cpu.pc, stays && self.looks > 0)
+        !self.spins.has(console.cpu.pc) && self.may_wait_at(console.cpu.pc, stays && self.looks > 0)
     }
 
     /// The same for the place `pc`, with `looks` if one is to be looked at of which nothing is known.

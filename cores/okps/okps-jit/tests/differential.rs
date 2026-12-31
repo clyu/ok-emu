@@ -672,9 +672,86 @@ fn waiting(rng: &mut Rng) -> u32 {
     }
 }
 
+/// A loop that does nothing but read a device, as programs wait for a byte of a controller or for the GPU, or one
+/// that is nearly so.
+fn reading(rng: &mut Rng, code: &mut Vec<u32>) {
+    // The loop changes some registers in each iteration before it takes them, and has others from before it. One
+    // instruction in ten or so has any.
+    let (changed, kept) = COMPUTED.split_at(4);
+    let count = rng.pick(kept);
+    let mut done = vec![0];
+    let source = |rng: &mut Rng, done: &[u32]| match rng.below(20) {
+        0 => rng.pick(&COMPUTED),
+        1..9 => rng.pick(kept),
+        _ => rng.pick(done),
+    };
+    let compute = |rng: &mut Rng, done: &mut Vec<u32>| {
+        let [s, t] = [0; 2].map(|_| source(rng, done));
+        let d = if rng.one_in(20) { rng.pick(&COMPUTED) } else { rng.pick(changed) };
+        done.push(d);
+        match rng.below(5) {
+            0 | 1 => 0xC << 26 | s << 21 | d << 16 | 1 << rng.below(12),
+            2 => rng.pick(&[0x21, 0x23, 0x24, 0x25, 0x2B]) | s << 21 | t << 16 | d << 11,
+            3 => rng.pick(&[2, 3]) | t << 16 | d << 11 | rng.below(12) << 6,
+            _ => 0,
+        }
+    };
+    if rng.one_in(2) {
+        // A byte to a controller, which takes a thousand cycles.
+        for (at, v) in [(0x104Eu32, 0x20 + rng.below(0x80)), (0x104A, 0x1003), (0x1040, 1)] {
+            code.extend([0xD << 26 | 1 << 16 | v, 0x29 << 26 | 22 << 21 | 1 << 16 | at.wrapping_sub(0x1100) & 0xFFFF]);
+        }
+    }
+    code.extend([9 << 26 | count << 16 | rng.below(600), 0]);
+    if rng.one_in(4) {
+        // A value comes to a register as the loop begins.
+        code.extend([4 << 26 | 1, 0x23 << 26 | 16 << 21 | rng.pick(kept) << 16 | (4 * rng.below(6))]);
+    }
+    let start = code.len();
+    // Before the read, after it, and after a branch out of the loop, or past some of it.
+    let [first, then, last] = [rng.below(3), 1 + rng.below(4), rng.below(4)];
+    let counts = if rng.one_in(2) { rng.below(first + then + last + 2) } else { u32::MAX };
+    let mut n = 0;
+    let mut add = |rng: &mut Rng, code: &mut Vec<u32>, done: &mut Vec<u32>| {
+        let step = if rng.one_in(10) { rng.below(5).wrapping_sub(2) & 0xFFFF } else { 0xFFFF };
+        code.push(if n == counts { 9 << 26 | count << 21 | count << 16 | step } else { compute(rng, done) });
+        n += 1;
+    };
+    (0..first).for_each(|_| add(rng, code, &mut done));
+    let at = rng.pick(&[0x1044u32, 0x1044, 0x1044, 0x1814, 0x1814, 0x1110, 0x1070, 0x10A8, 0x1120, 0x1824]);
+    let read = rng.pick(changed);
+    let op = rng.pick(&[0x23, 0x25, 0x25, 0x21, 0x24]);
+    code.push(op << 26 | 22 << 21 | read << 16 | at.wrapping_sub(0x1100) & 0xFFFF);
+    if !rng.one_in(10) {
+        code.push(0);
+    }
+    done.push(read);
+    (0..then).for_each(|_| add(rng, code, &mut done));
+    let left = last + 3;
+    let branch = |rng: &mut Rng, done: &[u32], to: u32| {
+        let v = if counts != u32::MAX && rng.one_in(2) { count } else { source(rng, done) };
+        rng.pick(&[4, 5, 5]) << 26 | v << 21 | to & 0xFFFF
+    };
+    let exits = rng.one_in(2);
+    if exits {
+        let to = if rng.one_in(3) { rng.below(left) } else { left + 1 };
+        code.push(branch(rng, &done, to));
+    }
+    (0..last + 1).for_each(|_| add(rng, code, &mut done));
+    let back = (start as u32).wrapping_sub(code.len() as u32 + 1);
+    code.push(branch(rng, &done, back));
+    add(rng, code, &mut done);
+    // What comes after it leads back to it at times, in the time of the rest of an iteration or a shorter one.
+    if exits && rng.one_in(2) {
+        (0..rng.below(last + 2)).for_each(|_| add(rng, code, &mut done));
+        let back = (start as u32).wrapping_sub(code.len() as u32 + 1) & 0xFFFF;
+        code.extend([4 << 26 | back, 9 << 26 | count << 21 | count << 16 | 0xFFFF]);
+    }
+}
+
 /// Programs of loops that wait, each up to the interrupt that goes on with another one, or until a value
-/// ends it; three of four interrupts return.
-fn waits(seed: u64) -> PlayStation {
+/// ends it; three of four interrupts return. `reads`: those of [`reading`].
+fn waits(seed: u64, reads: bool) -> PlayStation {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut console = PlayStation::new(Setup::default()).unwrap();
     let (mut code, mut starts) = (Vec::new(), Vec::new());
@@ -706,6 +783,10 @@ fn waits(seed: u64) -> PlayStation {
                 code.extend([0xF << 26 | 1 << 16 | v >> 16, 0xD << 26 | 1 << 21 | 1 << 16 | v & 0xFFFF]);
                 code.push(0x2B << 26 | 22 << 21 | 1 << 16 | at.wrapping_sub(0x1100) & 0xFFFF);
             }
+        }
+        if reads {
+            reading(&mut rng, &mut code);
+            continue;
         }
         // A function, which some of the loop is, and the way past it.
         let calls = rng.one_in(3);
@@ -788,13 +869,32 @@ fn loops_that_wait_are_skipped_alike() {
     let stats = std::sync::Mutex::new((0, 0));
     ok_test::each(&seeds, |&seed| {
         let config = [LAZY, DECODED, LINKED, UNLINKED][seed as usize % 4];
-        let ran = compare(|| waits(seed), config, 4).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
+        let console = || waits(seed, false);
+        let ran = compare(console, config, 4).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
         let mut stats = stats.lock().unwrap();
         *stats = (stats.0 + ran.skipped, stats.1 + ran.interpreted);
     });
     let (skipped, interpreted) = *stats.lock().unwrap();
     println!("{skipped} instructions skipped, {interpreted} interpreted");
     assert!(skipped > 100_000 * seeds.len() as u64, "{skipped} instructions skipped, {interpreted} interpreted");
+}
+
+#[test]
+fn loops_that_read_a_device_are_skipped_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    let seeds: Vec<u64> = (0..96).collect();
+    let skipped = std::sync::atomic::AtomicU64::new(0);
+    ok_test::each(&seeds, |&seed| {
+        let config = [LAZY, LINKED][seed as usize % 2];
+        let console = || waits(seed, true);
+        let ran = compare(console, config, 4).unwrap_or_else(|e| panic!("seed {seed}, {config:?}: {e}"));
+        skipped.fetch_add(ran.skipped, std::sync::atomic::Ordering::Relaxed);
+    });
+    let skipped = skipped.into_inner();
+    println!("{skipped} instructions skipped");
+    assert!(skipped > 100_000 * seeds.len() as u64, "{skipped} instructions skipped");
 }
 
 /// A program that `build` makes, with a handler of interrupts that counts frames in the word at
@@ -828,6 +928,24 @@ fn waiting_program(build: impl Fn(&mut Asm)) -> PlayStation {
     console.cpu.r[SP as usize] = 0x801F_FF00;
     console.cpu.jump(0x8000_0000 + CODE);
     console
+}
+
+/// Something other than the program changes what ends its loop between two frames, within an iteration.
+#[test]
+fn loops_that_read_a_device_end_as_a_register_changes() {
+    if !Jit::supported() {
+        return;
+    }
+    let console = || {
+        waiting_program(|a| {
+            a.li(T1, 0).label("again").lhu(V0, 0x44, S0).nop().and(V0, V0, T1).nop().nop().beq(V0, ZERO, "again").nop();
+        })
+    };
+    let change = |_, console: &mut PlayStation| console.cpu.r[T1 as usize] = 0xFFFF;
+    for config in [LAZY, LINKED] {
+        let ran = compare_changing(console, config, 40, change).unwrap_or_else(|e| panic!("{config:?}: {e}"));
+        assert!(ran.skipped > 40 * 100_000, "{config:?}: {ran:?}");
+    }
 }
 
 /// Events stop code without jumps at another instruction each time. It is compiled once, and not from each
@@ -1111,12 +1229,27 @@ fn copy_from_the_spu(a: &mut Asm, blocks: u32, to: u32) {
     a.li(T0, 0x0100_0200).sw(T0, 0xC8, S0);
 }
 
+type Build = fn(&mut Asm);
+
+/// Compares the engines in a program that waits for `what`, and gives the part of its instructions that is
+/// skipped, in percent.
+fn part_skipped(what: &str, build: Build, config: JitConfig) -> u64 {
+    let console = || waiting_program(build);
+    let stats = compare(console, config, 6).unwrap_or_else(|e| panic!("{what}, {config:?}: {e}"));
+    let mut reference = console();
+    let mut insns = 0;
+    while reference.bus.gpu.frames < 6 {
+        reference.step();
+        insns += 1;
+    }
+    100 * stats.skipped / insns
+}
+
 #[test]
 fn programs_that_wait_are_skipped_alike() {
     if !Jit::supported() {
         return;
     }
-    type Build = fn(&mut Asm);
     // What each waits for, and the part of its instructions that is skipped, in percent.
     let programs: [(&str, RangeInclusive<u64>, Build); 23] = [
         ("nothing", 99..=100, |a| _ = a.label("end").b("end").nop()),
@@ -1234,18 +1367,49 @@ fn programs_that_wait_are_skipped_alike() {
     ];
     ok_test::each(&programs, |(what, skipped, build)| {
         for config in [LAZY, DECODED, LINKED, UNLINKED] {
-            let console = || waiting_program(*build);
-            let stats = compare(console, config, 6).unwrap_or_else(|e| panic!("{what}, {config:?}: {e}"));
-            let mut reference = console();
-            let mut insns = 0;
-            while reference.bus.gpu.frames < 6 {
-                reference.step();
-                insns += 1;
-            }
-            let part = 100 * stats.skipped / insns;
+            let part = part_skipped(what, *build, config);
             // What this saves may not be worth it to a JIT that is not eager.
             let least = if config.eager || *skipped.start() >= 85 { *skipped.start() } else { 0 };
-            assert!((least..=*skipped.end()).contains(&part), "{what}, {config:?}: {part}% skipped, {stats:?}");
+            assert!((least..=*skipped.end()).contains(&part), "{what}, {config:?}: {part}% skipped");
+        }
+    });
+}
+
+/// Loops that compiled code itself skips iterations of, and some that are nearly like them. In the latter, a
+/// product keeps [`programs_that_wait_are_skipped_alike`]'s way from skipping anything.
+#[test]
+fn programs_that_read_a_device_are_skipped_alike() {
+    if !Jit::supported() {
+        return;
+    }
+    // What each waits for, and the part of its instructions that is skipped, in percent.
+    let programs: [(&str, RangeInclusive<u64>, Build); 4] = [
+        ("a byte of a controller", 85..=100, |a| {
+            a.li(T0, 0x88).sh(T0, 0x4E, S0).li(T0, 0x1003).sh(T0, 0x4A, S0).li(T0, 1).sb(T0, 0x40, S0);
+            a.label("again").lhu(V0, 0x44, S0).nop().andi(V0, V0, 2).beq(V0, ZERO, "again").nop();
+            a.lbu(V0, 0x40, S0).sh(ZERO, 0x4A, S0);
+        }),
+        ("the GPU, up to a count that ends sooner at times", 60..=100, |a| {
+            a.li(T0, 0x0200_0000).sw(T0, 0x810, S0).sw(ZERO, 0x810, S0).li(T0, 0x01FF_03F0).sw(T0, 0x810, S0);
+            a.andi(T1, S1, 0x3FF).addiu(T1, T1, 100).lui(T2, 0x400).label("again").lw(V0, 0x814, S0).nop();
+            a.and(V0, V0, T2).bne(V0, ZERO, "over").addiu(T1, T1, -1).bne(T1, ZERO, "again").nop().label("over");
+        }),
+        // What it does instead of the rest of an iteration takes as long.
+        ("a device, with something else to do", 0..=0, |a| {
+            a.li(T1, 3000).label("again").lhu(V0, 0x44, S0).nop().bne(V0, ZERO, "else").nop();
+            a.nop().nop().nop().b("again").nop();
+            a.label("else").addiu(T1, T1, -1).mflo(T2).nop().bne(T1, ZERO, "again").nop();
+        }),
+        // The first iteration does not have it yet.
+        ("a value that comes as the loop begins", 0..=0, |a| {
+            a.li(T0, 1).sw(T0, 0x20, SP).li(T1, 0).mflo(T2).b("again").lw(T1, 0x20, SP);
+            a.label("again").mov(V1, T1).lhu(V0, 0x44, S0).nop().beq(V1, ZERO, "again").nop();
+        }),
+    ];
+    ok_test::each(&programs, |(what, skipped, build)| {
+        for config in [LAZY, LINKED] {
+            let part = part_skipped(what, *build, config);
+            assert!(skipped.contains(&part), "{what}, {config:?}: {part}% skipped");
         }
     });
 }

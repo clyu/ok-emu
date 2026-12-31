@@ -722,6 +722,7 @@ impl Board {
     /// programs are not known to wait for.
     pub fn steady_until(&self, phys: u32) -> Option<u64> {
         match phys & !3 {
+            0x1F80_1044 => Some(self.controllers.steady_until(self.clock)),
             0x1F80_1070 | 0x1F80_1074 | 0x1F80_1080..0x1F80_1100 => Some(NEVER),
             0x1F80_1110 => self.timers.steady_until(&self.gpu.video),
             0x1F80_1814 => Some(self.gpu.busy_until()).filter(|&t| t > self.clock).or(Some(NEVER)),
@@ -1304,7 +1305,7 @@ mod tests {
         let mut rng = Rng(3);
         let mut board = PlayStation::new(Setup::default()).unwrap().bus;
         // How often each kind of register was read again, and how many of those had changed at the end.
-        let mut reads = [(0, 0); 5];
+        let mut reads = [(0, 0); 6];
         for n in 0..40_000 {
             let r = rng.next();
             match n % 8 {
@@ -1328,6 +1329,12 @@ mod tests {
                     // Room for another one.
                     (0..r % 20).for_each(|_| _ = board.read(0x1F80_1820, Size::Word).unwrap());
                 }
+                4 => {
+                    // A byte to a controller, which acknowledges it for a while.
+                    for (at, v) in [(0x1F80_104E, 0x88), (0x1F80_104A, 0), (0x1F80_104A, 0x1003), (0x1F80_1040, 1)] {
+                        board.write(at, Size::Half, v).unwrap();
+                    }
+                }
                 _ => {}
             }
             let kind = rng.next() as usize % reads.len();
@@ -1336,7 +1343,8 @@ mod tests {
                 1 => 0x1F80_1080 + (r & 0x7C),
                 2 => 0x1F80_1110,
                 3 => 0x1F80_1814,
-                _ => 0x1F80_1824,
+                4 => 0x1F80_1824,
+                _ => 0x1F80_1044,
             };
             let first = board.read(at, Size::Word).unwrap();
             if let Some(until) = board.steady_until(at) {
@@ -1353,7 +1361,9 @@ mod tests {
                 }
             }
             board.events();
-            board.clock += u64::from(rng.next() % 3000);
+            // Some time later, or just after what comes next.
+            let next = if rng.next().is_multiple_of(2) { board.sched.deadline() } else { board.clock };
+            board.clock = next + u64::from(rng.next() % if next == board.clock { 3000 } else { 50 });
             board.events();
         }
         assert!(reads.iter().all(|r| r.0 > 100) && reads[2..].iter().all(|r| r.1 > 100), "{reads:?}");

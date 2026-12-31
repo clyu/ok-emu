@@ -60,6 +60,7 @@ use okps_core::gte::{self, Gte};
 use okps_core::sched::Scheduler;
 use okps_core::system::PlayStation;
 
+use super::spin::{NOWHERE, Spin, Spins};
 use super::{DECLINED, ExitReason, INFO_NEED, INFO_SIGNED, Key, TARGET_MASK};
 use crate::frontend::{Alu, Block, Cond, End, Insn, MAX_INSNS, Op, Operand, Part, Shift};
 
@@ -143,6 +144,23 @@ mod frame {
     const _: () = assert!(SIZE % 16 == 0);
 }
 
+/// Offsets from [`Pointers::waits`].
+mod spins {
+    use super::super::Waits;
+    use super::*;
+
+    const fn of(field: usize) -> i32 {
+        (offset_of!(Waits, spins) + field) as i32
+    }
+
+    pub const PC: i32 = of(offset_of!(Spins, pc));
+    pub const INSNS: i32 = of(offset_of!(Spins, insns));
+    pub const STEP: i32 = of(offset_of!(Spins, step));
+    pub const COUNT: i32 = of(offset_of!(Spins, count));
+    /// That of the loop which read last.
+    pub const LAST: i32 = of(Spins::LAST);
+}
+
 /// What a run of compiled code is given.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -171,6 +189,8 @@ pub struct Env {
     /// Reads the address in `ecx`, as `eax` says ([`INFO_NEED`] and those before it): what was read
     /// in `eax`, and if there is more to do, not 0 and flags for that in `edx`.
     pub read: usize,
+    /// The same in a loop that does nothing else, told to [`Spins`]; `rdx` is [`Pointers::waits`].
+    pub read_again: usize,
     /// Writes `edx` there in the same way,
     pub write: usize,
     /// or the bytes of SWL or, with [`INFO_SIGNED`], SWR.
@@ -711,6 +731,8 @@ struct Gen<'a> {
     bus: &'a Board,
     /// The GTE was found usable.
     usable: bool,
+    /// The block is a loop that waits for a device.
+    spin: Option<Spin>,
 }
 
 /// Compiles `block`, whose code will be at the host address `base`, to be entered with a loaded
@@ -759,6 +781,8 @@ pub fn emit_block(
         held,
         bus: &console.bus,
         usable: false,
+        // The first iteration of one entered with a value on its way is not like the next.
+        spin: if load == 0 { Spin::of(block) } else { None },
     };
     g.block();
     let Gen { mut ops, out, .. } = g;
@@ -1368,6 +1392,10 @@ impl Gen<'_> {
             }
             Cold::Exit { label, point, to } => {
                 asm!(self.ops ; =>*label);
+                if self.spin.is_some() {
+                    // What comes instead of the rest of the loop may take as long.
+                    asm!(self.ops ; mov rax, [BYTE rsp + frame::WAITS] ; mov DWORD [rax + spins::LAST], NOWHERE as i32);
+                }
                 self.exit(*point, *to);
             }
             &Cold::Event { label, back, point } => {
@@ -1756,11 +1784,47 @@ impl Gen<'_> {
             // What comes next leaves it to the interpreter.
             What::Load { whole: false, .. } => {}
             What::Load { to, signed, .. } => {
+                let spin = self.spin;
+                let count = spin.filter(|spin| spin.count != 0).map(|spin| {
+                    let regs = &self.out.points[a.after].regs;
+                    debug_assert!(!regs.is_known(spin.count), "it differs in each iteration");
+                    (home(spin.count), regs.at(spin.count))
+                });
+                if let Some(spin) = spin {
+                    asm!(self.ops
+                        ; mov rdx, [BYTE rsp + frame::WAITS]
+                        ; mov DWORD [rdx + spins::PC], spin.pc as i32
+                        ; mov DWORD [rdx + spins::INSNS], spin.insns as i32
+                        ; mov DWORD [rdx + spins::STEP], spin.step as i32
+                    );
+                }
+                if let Some((home, host)) = count {
+                    let from = host.unwrap_or(ECX);
+                    if host.is_none() {
+                        load(&mut self.ops, 0, Part::Word, false, from, home);
+                    }
+                    let to = Rm::Mem { base: EDX, index: None, disp: spins::COUNT };
+                    store(&mut self.ops, 0, Part::Word, to, Val::Reg(from));
+                }
                 self.address_to_ecx(a.addr);
                 spend(&mut self.ops, at);
                 asm!(self.ops ; mov eax, (info | (u32::from(signed) * INFO_SIGNED)) as i32);
-                call_to(&mut self.ops, self.base, self.env.read);
+                let read = if spin.is_some() { self.env.read_again } else { self.env.read };
+                call_to(&mut self.ops, self.base, read);
                 spend(&mut self.ops, -end);
+                if let Some((home, host)) = count {
+                    let to = host.unwrap_or(ECX);
+                    asm!(self.ops ; mov rcx, [BYTE rsp + frame::WAITS]);
+                    load(
+                        &mut self.ops,
+                        0,
+                        Part::Word,
+                        false,
+                        to,
+                        Rm::Mem { base: ECX, index: None, disp: spins::COUNT },
+                    );
+                    store(&mut self.ops, 0, Part::Word, home, Val::Reg(to));
+                }
                 align_jump(&mut self.ops, self.base, 2);
                 asm!(self.ops ; jnz BYTE >flagged);
                 mov(&mut self.ops, to, Val::Reg(EAX));
@@ -2421,6 +2485,8 @@ pub struct Globals {
 pub struct Functions {
     /// `fn(*mut PlayStation, addr: u32, value: u32, info: u32) -> u64` for [`Env::read`],
     pub read: usize,
+    /// `fn(*mut PlayStation, addr: u32, *mut Waits, info: u32) -> u64` for [`Env::read_again`],
+    pub read_again: usize,
     /// [`Env::write`]
     pub write: usize,
     /// and [`Env::write_side`]: the value, and flags in the upper half.
@@ -2608,6 +2674,7 @@ pub fn emit_globals(base: usize, functions: &Functions) -> Globals {
     };
     for (function, at) in [
         (functions.read, &mut env.read),
+        (functions.read_again, &mut env.read_again),
         (functions.write, &mut env.write),
         (functions.write_side, &mut env.write_side),
     ] {
