@@ -1053,7 +1053,8 @@ impl Gpu {
             if near {
                 // The last dots written together may be beyond the last column: those stay as they are.
                 let fits = at + count.next_multiple_of(LANES) <= WIDTH * HEIGHT;
-                if !fits || KIND != PLAIN && self.texture_has(line, from as usize, count) {
+                let on_texture = || self.texture_has(line, from as usize, count) && self.may_read_line(y, from, g);
+                if !fits || KIND != PLAIN && on_texture() {
                     self.dots_one_by_one::<KIND, MODULATED, SHADED, BLENDED, DITHERED>(from..to, y, g);
                     continue;
                 }
@@ -1110,6 +1111,16 @@ impl Gpu {
         let width = 64 << self.texture.depth.min(2);
         let to = |a: usize, b: usize| b.wrapping_sub(a) % WIDTH;
         (line / WIDTH).wrapping_sub(y) % HEIGHT < 256 && (to(x, from) < width || to(from, x) < count)
+    }
+
+    /// Whether the texels of a span of line `y`, which starts at column `from`, may be on that line too: no other
+    /// dots change while it is drawn.
+    #[inline(always)]
+    fn may_read_line(&self, y: i32, from: i32, g: &Gradients) -> bool {
+        let t = &self.texture;
+        let [_, v] = g.texel(from, y);
+        let v = usize::from(v & t.window_and.1 | t.window_or.1);
+        g.dx[4] != 0 || (t.page.1 + v) % HEIGHT == y as usize % HEIGHT
     }
 
     /// Whether each dot of a line has the texel to the right of that of the dot before it.
@@ -2048,13 +2059,18 @@ mod tests {
     #[test]
     fn dots_are_drawn_as_one_by_one() {
         let mut rng = Rng(3);
-        let mut gpu = Gpu::new(false);
+        // VRAM is the same in both after each round.
+        let (mut gpu, mut expected) = (Gpu::new(false), Gpu::new(false));
         let mut before = 0;
-        for n in 0..8000 {
-            if n % 500 == 0 {
+        for n in 0..30_000 {
+            if n % 1000 == 0 {
                 scatter(&mut gpu.vram[..], &mut rng);
+                expected.vram.copy_from_slice(&gpu.vram[..]);
             }
             set_up(&mut gpu, &mut rng);
+            expected.texture = gpu.texture.clone();
+            (expected.blend_mode, expected.mask_set, expected.mask_check) =
+                (gpu.blend_mode, gpu.mask_set, gpu.mask_check);
             let mut to = |most: u32| rng.next() % most;
             let style = Style {
                 textured: to(4) != 0,
@@ -2071,10 +2087,11 @@ mod tests {
             }
             slopes(0x4000, &mut g.dx[3..]);
             slopes(0x4000, &mut g.dy[3..]);
-            // Mostly as in rectangles, or with only the texture's lines changing on the way.
-            match to(8) {
+            // Mostly as in rectangles, or with only the texture's lines or only its columns changing on the way.
+            match to(9) {
                 0 | 1 => (),
                 2 => g.dx[3] = 1 << FRACTION,
+                8 => g.dx[4] = 0,
                 3 => (g.dx[3], g.dx[4], g.dy[3], g.dy[4]) = (-1 << FRACTION, 0, 0, 1 << FRACTION),
                 _ => (g.dx[3], g.dx[4], g.dy[3], g.dy[4]) = (1 << FRACTION, 0, 0, 1 << FRACTION),
             }
@@ -2087,7 +2104,8 @@ mod tests {
                     let width = 64 << gpu.texture.depth.min(2);
                     let column = to(width) as i32;
                     x = (gpu.texture.page.0 as i32 + column - to(20) as i32).clamp(0, 1023);
-                    y = gpu.texture.page.1 as i32 + uv[1] as i32;
+                    let v = uv[1] as u8 & gpu.texture.window_and.1 | gpu.texture.window_or.1;
+                    y = (gpu.texture.page.1 as i32 + i32::from(v) + to(3) as i32 - 1).clamp(0, 511);
                     uv[0] = column as u32 * texels;
                 }
                 // The end of a line, maybe of VRAM.
@@ -2106,7 +2124,6 @@ mod tests {
             let right = spans.iter().map(|s| i32::from(s.to) - 1).max().expect("some");
             gpu.area = if n % 2 == 0 { (0, 0, 1023, 511) } else { (x, y, right, y + spans.len() as i32 - 1) };
 
-            let mut expected = gpu.clone();
             one_by_one(&mut expected, &spans, &g, style);
             gpu.draw_spans(&spans, &g, style);
             assert!(gpu.vram == expected.vram, "round {n}: {style:?}, {spans:?}, {g:?}, {:?}", gpu.texture);
@@ -2117,7 +2134,7 @@ mod tests {
                         .any(|s| gpu.texture_has(s.y as usize * WIDTH, s.from as usize, (s.to - s.from) as usize)),
             );
         }
-        assert!(before > 1000, "{before}");
+        assert!(before > 4000, "{before}");
     }
 
     #[test]
