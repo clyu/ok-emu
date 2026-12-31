@@ -88,10 +88,16 @@ impl Palette {
 /// state, as all of it is made anew in a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Renderer {
-    /// The picture being drawn and the last finished one: rows of `STRIDE` pixels, twice as
-    /// many as [`ROWS`] for an interlaced one.
-    drawing: Box<[u16]>,
-    finished: Box<[u16]>,
+    /// The last finished picture: rows of `STRIDE` pixels, twice as many as [`ROWS`] for an
+    /// interlaced one. The lines of the next go over it if nobody looks at it before they are all
+    /// there, and else over a copy, the second of these, which then takes its place.
+    pictures: [Box<[u16]>; 2],
+    /// Nobody looks at the picture until the next one is finished.
+    unseen: bool,
+    /// The picture being drawn is the copy.
+    apart: bool,
+    /// The picture being drawn has rows for the lines of two fields.
+    both_fields: bool,
     /// The width of the picture being drawn, and the size of the finished one.
     width: u32,
     size: (u32, u32),
@@ -145,8 +151,10 @@ impl Default for Renderer {
     fn default() -> Self {
         let picture = || vec![0; 2 * ROWS * STRIDE].into_boxed_slice();
         Self {
-            drawing: picture(),
-            finished: picture(),
+            pictures: [picture(), picture()],
+            unseen: false,
+            apart: false,
+            both_fields: false,
             width: 320,
             size: (320, ROWS as u32),
             top: 8,
@@ -182,7 +190,48 @@ impl Renderer {
     /// The last finished picture, its lines [`STRIDE`] pixels apart, and its size.
     pub fn picture(&self) -> (&[u16], u32, u32) {
         let (width, height) = self.size;
-        (&self.finished[..(height as usize - 1) * STRIDE + width as usize], width, height)
+        (&self.pictures[0][..(height as usize - 1) * STRIDE + width as usize], width, height)
+    }
+
+    /// Nobody looks at the picture until the next one is finished.
+    pub fn go_unseen(&mut self) {
+        self.unseen = true;
+    }
+
+    /// Something of a picture is to be drawn, of field `odd` if it is `interlaced`. It starts as the last one,
+    /// whose lines of the other field stay.
+    #[inline(always)]
+    fn prepare_picture(&mut self, interlaced: bool, odd: bool) {
+        if !self.unseen && !self.apart {
+            self.go_apart();
+        }
+        if self.both_fields != interlaced {
+            self.change_rows(odd);
+        }
+    }
+
+    #[cold]
+    fn go_apart(&mut self) {
+        self.apart = true;
+        let [last, copy] = &mut self.pictures;
+        copy.copy_from_slice(last);
+    }
+
+    /// Gives the picture being drawn rows for the lines of both fields in place of one, or the other way round,
+    /// with each line where it was on the screen.
+    #[cold]
+    fn change_rows(&mut self, odd: bool) {
+        self.both_fields = !self.both_fields;
+        let picture = &mut self.pictures[usize::from(self.apart)];
+        let mut copy = |from: usize, to: usize| picture.copy_within(from * STRIDE..(from + 1) * STRIDE, to * STRIDE);
+        if self.both_fields {
+            for row in (0..ROWS).rev() {
+                copy(row, 2 * row + 1);
+                copy(row, 2 * row);
+            }
+        } else {
+            (0..ROWS).for_each(|row| copy(2 * row + usize::from(odd), row));
+        }
     }
 
     /// The registers changed, or the renderer goes on with another chip.
@@ -1370,14 +1419,16 @@ impl Vdp {
         }
         let Some(row) = self.row() else { return };
         self.renderer.above |= usize::from(self.line) >= ROWS;
-        let row = if self.interlaced() { 2 * row + usize::from(self.odd) } else { row };
+        let interlaced = self.interlaced();
+        let row = if interlaced { 2 * row + usize::from(self.odd) } else { row };
+        self.renderer.prepare_picture(interlaced, self.odd);
         let width = self.timing().width;
         let display = self.display();
         let left_blank = self.regs[0] & 0x20 != 0;
         let shaded = self.regs[12] & 8 != 0;
         let test = usize::from(self.test >> 6 & 7);
         let r = &mut self.renderer;
-        let out = &mut r.drawing[row * STRIDE..][..STRIDE];
+        let out = &mut r.pictures[usize::from(r.apart)][row * STRIDE..][..STRIDE];
         // Where the width changed in the picture, whose first line's it keeps, the line is made apart.
         let mut apart = if r.width == width { None } else { Some([0; STRIDE]) };
         let line = apart.as_mut().map_or(&mut *out, |line| &mut line[..]);
@@ -1462,26 +1513,19 @@ impl Vdp {
             let below = self.renderer.top + usize::from(lines);
             let field = if interlaced { usize::from(self.odd) } else { 0 };
             let r = &mut self.renderer;
+            r.prepare_picture(interlaced, self.odd);
             let step = if interlaced { 2 } else { 1 };
             let above = if std::mem::take(&mut r.above) { 0 } else { r.top };
             for row in (0..above).chain(below..ROWS) {
-                r.drawing[(step * row + field) * STRIDE..][..STRIDE].fill(r.palette.colours[0]);
-            }
-            if interlaced {
-                if r.size.1 == ROWS as u32 {
-                    // Each line of the picture before is that of both fields.
-                    for row in 0..ROWS {
-                        let other = &mut r.drawing[(2 * row + 1 - field) * STRIDE..][..STRIDE];
-                        other.copy_from_slice(&r.finished[row * STRIDE..][..STRIDE]);
-                    }
-                }
-                // The other field stays until it is drawn again.
-                r.finished.copy_from_slice(&r.drawing);
-            } else {
-                std::mem::swap(&mut r.drawing, &mut r.finished);
+                let row = &mut r.pictures[usize::from(r.apart)][(step * row + field) * STRIDE..][..STRIDE];
+                row.fill(r.palette.colours[0]);
             }
             r.size = (r.width, (step * ROWS) as u32);
+            if std::mem::take(&mut r.apart) {
+                r.pictures.swap(0, 1);
+            }
         }
+        self.renderer.unseen = false;
         self.odd = interlaced && !self.odd;
     }
 }

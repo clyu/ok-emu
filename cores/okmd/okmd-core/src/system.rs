@@ -80,11 +80,18 @@ impl MegaDrive {
 
     /// Runs up to the end of a frame's picture.
     pub fn run_frame(&mut self) {
-        let frame = self.bus.vdp.frames;
+        let frame = self.start_frame();
         while self.bus.vdp.frames == frame {
             self.step();
         }
         self.bus.end_frame();
+    }
+
+    /// The console runs up to the end of a frame's picture, before which nobody looks at it: how many pictures
+    /// were done until now.
+    pub fn start_frame(&mut self) -> u64 {
+        self.bus.vdp.renderer.go_unseen();
+        self.bus.vdp.frames
     }
 
     /// A line of a trace: the next instruction, the registers, and where the picture is.

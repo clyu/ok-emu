@@ -699,7 +699,7 @@ impl X64Jit {
         console: &mut MegaDrive,
         mut after: impl FnMut(&MegaDrive, Option<(u32, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let frame = console.bus.vdp.frames;
+        let frame = console.start_frame();
         if let Some(seen) = &mut self.seen {
             seen.frame();
         }

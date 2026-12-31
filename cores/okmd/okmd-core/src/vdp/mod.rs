@@ -1680,36 +1680,69 @@ mod tests {
         // The colours of the lines of both fields on a screen. A picture without fields has each line on both.
         let mut screen = [[0; 2]; render::ROWS];
         let (mut interlaced, mut odd) = (false, false);
-        let mut changes = [0; 2];
-        for _ in 0..60 {
-            let was = std::mem::replace(&mut interlaced, random(3) != 0);
-            odd = interlaced && was && !odd;
-            vdp.set_register(12, 0x81 | u8::from(interlaced) << 1);
+        let show = |both: &mut [u16; 2], interlaced: bool, odd: bool, colour| {
+            if interlaced { both[usize::from(odd)] = colour } else { *both = [colour; 2] }
+        };
+        let (mut changes, mut within, mut unseen, mut seen) = ([0; 2], [0; 2], 0, 0);
+        for _ in 0..400 {
+            // Some pictures have no border below: their last lines are not on the screen.
+            let opened = random(2) == 0;
+            let lines = if opened { 232 } else { 224 };
+            // It may change between two pictures, in the middle of one, and in those last lines.
+            let changes_at = [0, 0, 1 + random(223) as u16, 236][random(4) as usize];
+            // From some line on, or never, nobody looks at the picture; before, the last one is there.
+            let hides = [0, 0, random(224) as u16, !0][random(4) as usize];
+            let (frames, last) = (vdp.frames, vdp.renderer.picture().0.to_vec());
             // All that is seen is the background, of another colour on each line, and the borders have the last.
-            for line in 0..224 {
-                let colour = random(0x200) as u16;
+            let mut colour = 0;
+            for line in (0..lines).chain(opened.then_some(236)) {
                 while vdp.line != line {
                     vdp.run(vdp.line_start + LINE, &Nothing);
                 }
-                vdp.set_colour(0, colour, vdp.now);
-                let row = usize::from(line) + 8;
-                let rows = if line == 223 { [0..8, row..render::ROWS] } else { [row..row + 1, 0..0] };
-                for row in rows.into_iter().flatten() {
-                    let both = &mut screen[row];
-                    if interlaced { both[usize::from(odd)] = colour } else { *both = [colour; 2] }
+                if line == 223 && opened {
+                    vdp.set_register(1, 0x4C);
+                }
+                if line == changes_at && random(3) == 0 {
+                    interlaced = !interlaced;
+                    vdp.set_register(12, 0x81 | u8::from(interlaced) << 1);
+                    changes[usize::from(interlaced)] += 1;
+                    within[usize::from(line == 236)] += u32::from(line > 0);
+                    if !interlaced {
+                        screen.iter_mut().for_each(|both| *both = [both[usize::from(odd)]; 2]);
+                    }
+                }
+                if line == hides {
+                    vdp.renderer.go_unseen();
+                    unseen += 1;
+                }
+                if line < lines {
+                    colour = random(0x200) as u16;
+                    vdp.set_colour(0, colour, vdp.now);
+                    show(&mut screen[usize::from(line) + 8], interlaced, odd, colour);
+                }
+                if line < hides && line % 32 == 31 {
+                    assert!(vdp.renderer.picture().0 == last, "line {line}");
+                    seen += 1;
                 }
             }
-            vdp.run(vdp.line_start + LINE, &Nothing);
-            changes[usize::from(interlaced)] += u32::from(interlaced != was);
+            while vdp.frames == frames {
+                vdp.run(vdp.line_start + LINE, &Nothing);
+            }
+            vdp.set_register(1, 0x44);
+            for row in (0..8).chain(8 + usize::from(lines)..render::ROWS) {
+                show(&mut screen[row], interlaced, odd, colour);
+            }
 
             let (pixels, width, height) = vdp.renderer.picture();
             assert_eq!((width, height as usize), (320, if interlaced { 2 } else { 1 } * render::ROWS));
             for (row, line) in pixels.chunks(render::STRIDE).enumerate() {
-                let colour = if interlaced { screen[row / 2][row % 2] } else { screen[row][0] };
+                let colour = if interlaced { screen[row / 2][row % 2] } else { screen[row][usize::from(odd)] };
                 assert!(line.iter().all(|&dot| dot == colour), "row {row} of {height}");
             }
+            odd = interlaced && !odd;
         }
-        assert!(changes.iter().all(|&n| n > 5), "{changes:?}");
+        assert!(changes.into_iter().chain(within).all(|n| n > 10), "{changes:?}, {within:?}");
+        assert!(unseen > 100 && seen > 500, "{unseen}, {seen}");
     }
 
     #[test]
