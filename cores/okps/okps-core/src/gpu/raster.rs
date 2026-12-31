@@ -67,6 +67,19 @@ pub(super) fn no_spans() -> Box<[Span]> {
 /// [`Gpu::paint`] for a style.
 type Paint = fn(&mut Gpu, &[Span], &Gradients);
 
+/// The texels of a small rectangle that is as large as they are ([`Gpu::draw_tile`]).
+#[derive(Debug, Clone, Copy)]
+struct Tile {
+    /// The leftmost of their columns in the page, and how many there are.
+    column: usize,
+    count: usize,
+    /// The first dot of a line has the rightmost one.
+    back: bool,
+}
+
+/// [`Gpu::paint_tile`] for a style.
+type PaintTile = fn(&mut Gpu, &[Span], &Gradients, Tile);
+
 /// Bits of fraction of colours and texture coordinates.
 const FRACTION: u32 = 12;
 
@@ -350,6 +363,16 @@ impl Gradients {
             self.at[i].wrapping_add(self.dx[i].wrapping_mul(x)).wrapping_add(self.dy[i].wrapping_mul(y))
         })
     }
+
+    /// The texel at a dot: its column and line.
+    #[inline(always)]
+    fn texel(&self, x: i32, y: i32) -> [u8; 2] {
+        let (x, y) = (x - self.origin.0, y - self.origin.1);
+        [3, 4].map(|i| {
+            let v = self.at[i].wrapping_add(self.dx[i].wrapping_mul(x)).wrapping_add(self.dy[i].wrapping_mul(y));
+            (v >> FRACTION) as u8
+        })
+    }
 }
 
 /// The whole parts of the quotients of `values` and `by`, which is not 0.
@@ -581,7 +604,9 @@ impl Gpu {
             return (0, 0);
         }
         let gradients = if style.textured || style.shaded { Gradients::over(v, area) } else { Gradients::flat(&v[0]) };
-        self.draw_spans(count, &gradients, style);
+        let spans = std::mem::take(&mut self.spans);
+        self.draw_spans(&spans[..count], &gradients, style);
+        self.spans = spans;
         (dots as u32, count as u32)
     }
 
@@ -614,12 +639,16 @@ impl Gpu {
         let mut gradients = Gradients::flat(v);
         gradients.dx[3] = if self.flip.0 { -1 } else { 1 } << FRACTION;
         gradients.dy[4] = if self.flip.1 { -1 } else { 1 } << FRACTION;
+        let mut spans = std::mem::take(&mut self.spans);
         let mut count = 0;
         for y in lines {
-            self.spans[count] = Span { from: from as i16, to: to as i16, y };
+            spans[count] = Span { from: from as i16, to: to as i16, y };
             count += 1;
         }
-        self.draw_spans(count, &gradients, style);
+        if !self.draw_tile(&spans[..count], &gradients, style) {
+            self.draw_spans(&spans[..count], &gradients, style);
+        }
+        self.spans = spans;
         ((to - from) as u32 * count as u32, count as u32)
     }
 
@@ -697,14 +726,70 @@ impl Gpu {
         steps as u32 + 1
     }
 
-    /// Draws the dots of the first `count` spans.
-    fn draw_spans(&mut self, count: usize, g: &Gradients, style: Style) {
+    /// Draws the dots of `spans`.
+    fn draw_spans(&mut self, spans: &[Span], g: &Gradients, style: Style) {
+        self.painter(Self::simpler(style, g))(self, spans, g);
+    }
+
+    /// The style without what changes nothing.
+    #[inline(always)]
+    fn simpler(style: Style, g: &Gradients) -> Style {
         // A colour of $80 leaves texels as they are, but for dithering.
         let unchanged = !style.shaded && !style.dithered && values_8(&g.at) == [0x80; 3];
-        let style = Style { modulated: style.modulated && !unchanged, ..style };
-        let spans = std::mem::take(&mut self.spans);
-        self.painter(style)(self, &spans[..count], g);
-        self.spans = spans;
+        Style { modulated: style.modulated && !unchanged, ..style }
+    }
+
+    /// Draws a rectangle, whose lines are `spans`, if it is one of the small ones that programs put most of their flat
+    /// pictures together of: up to [`LANES`] columns, with as many texels, which may be flipped. Whether it is.
+    fn draw_tile(&mut self, spans: &[Span], g: &Gradients, style: Style) -> bool {
+        const NEXT: i32 = 1 << FRACTION;
+        let (Some(&Span { from, to, y }), Some(last)) = (spans.first(), spans.last()) else { return true };
+        let (t, count) = (&self.texture, (to - from) as usize);
+        let whole = (t.window_and, t.window_or) == ((0xFF, 0xFF), (0, 0));
+        let in_rows = g.dx[3].abs() == NEXT && (g.dx[4], g.dy[3]) == (0, 0) && g.dy[4].abs() == NEXT;
+        if !style.textured || style.shaded || count > LANES || !whole || !in_rows {
+            return false;
+        }
+        // Beyond the last column and line of the page, on either side, it starts again, and so does VRAM.
+        let [[u, v], [_, end]] = [y, last.y].map(|y| g.texel(from.into(), y).map(usize::from));
+        let back = g.dx[3] < 0;
+        let column = if back { (u + 1).wrapping_sub(count) } else { u };
+        if column > 256 - count || v.abs_diff(end) != (last.y - y) as usize {
+            return false;
+        }
+        // The halfwords that are read of each line, and the lines. None may be one of the rectangle's dots: a line's
+        // texels are all read before its dots are drawn.
+        let texels = 4 >> t.depth.min(2);
+        let left = t.page.0 + column / texels;
+        let right = left + LANES / texels;
+        let (top, bottom) = (t.page.1 + v.min(end), t.page.1 + v.max(end));
+        let apart = right < from as usize || left >= to as usize || bottom < y as usize || top > last.y as usize;
+        if !apart || right >= WIDTH || last.y as usize == HEIGHT - 1 {
+            return false;
+        }
+        self.tile_painter(Self::simpler(style, g))(self, spans, g, Tile { column, count, back });
+        true
+    }
+
+    /// What draws tiles of this style.
+    fn tile_painter(&self, style: Style) -> PaintTile {
+        macro_rules! by_kind {
+            ($m:expr, $b:expr, $d:expr) => {
+                match self.texture.depth {
+                    0 => Self::paint_tile::<CLUT4, $m, $b, $d>,
+                    1 => Self::paint_tile::<CLUT8, $m, $b, $d>,
+                    _ => Self::paint_tile::<DIRECT, $m, $b, $d>,
+                }
+            };
+        }
+        match (style.modulated, style.blended, style.modulated && style.dithered) {
+            (false, false, _) => by_kind!(false, false, false),
+            (false, true, _) => by_kind!(false, true, false),
+            (true, false, false) => by_kind!(true, false, false),
+            (true, false, true) => by_kind!(true, false, true),
+            (true, true, false) => by_kind!(true, true, false),
+            (true, true, true) => by_kind!(true, true, true),
+        }
     }
 
     /// What draws the dots of primitives of this style.
@@ -756,6 +841,86 @@ impl Gpu {
             1 if BLENDED => self.paint_as::<KIND, MODULATED, SHADED, BLENDED, DITHERED, 1>(spans, g),
             2 if BLENDED => self.paint_as::<KIND, MODULATED, SHADED, BLENDED, DITHERED, 2>(spans, g),
             _ => self.paint_as::<KIND, MODULATED, SHADED, BLENDED, DITHERED, 3>(spans, g),
+        }
+    }
+
+    /// Draws a tile, whose lines are `lines`, all dots of a line at once.
+    fn paint_tile<const KIND: u8, const MODULATED: bool, const BLENDED: bool, const DITHERED: bool>(
+        &mut self,
+        lines: &[Span],
+        g: &Gradients,
+        tile: Tile,
+    ) {
+        match self.blend_mode {
+            0 if BLENDED => self.paint_tile_as::<KIND, MODULATED, BLENDED, DITHERED, 0>(lines, g, tile),
+            1 if BLENDED => self.paint_tile_as::<KIND, MODULATED, BLENDED, DITHERED, 1>(lines, g, tile),
+            2 if BLENDED => self.paint_tile_as::<KIND, MODULATED, BLENDED, DITHERED, 2>(lines, g, tile),
+            _ => self.paint_tile_as::<KIND, MODULATED, BLENDED, DITHERED, 3>(lines, g, tile),
+        }
+    }
+
+    #[inline(always)]
+    fn paint_tile_as<
+        const KIND: u8,
+        const MODULATED: bool,
+        const BLENDED: bool,
+        const DITHERED: bool,
+        const MODE: u8,
+    >(
+        &mut self,
+        lines: &[Span],
+        g: &Gradients,
+        Tile { column, count, back }: Tile,
+    ) {
+        let colours = if KIND == CLUT4 { Colours::new(&self.texture.clut) } else { Colours::default() };
+        let rgb = values_8(&g.at).map(|c| [(c & 0xFF) as u16; LANES]);
+        let (check, set, page) = (self.mask_check, self.mask_set, self.texture.page);
+        let written: &Dots = FIRST[LANES - count..].first_chunk().expect("as many again");
+        let texels = match KIND {
+            CLUT4 => 4,
+            CLUT8 => 2,
+            _ => 1,
+        };
+        let texels_at = page.1 * WIDTH + page.0 + column / texels;
+        for &Span { from, y, .. } in lines {
+            let [_, v] = g.texel(from.into(), y);
+            let row = &self.vram[texels_at + usize::from(v) * WIDTH..];
+            let texels = match KIND {
+                CLUT4 => {
+                    let &[a, b, c, d, e] = row.first_chunk().expect("a tile is not at VRAM's end");
+                    let (low, by) = (four([a, b, c, d]), 4 * (column % 4));
+                    let numbers = nibbles(low >> by | u64::from(e) << 1 << (63 - by));
+                    colours.of_bytes(if back { reversed(numbers, count) } else { numbers })
+                }
+                CLUT8 => {
+                    let clut = &self.texture.clut;
+                    let &[a, b, c, d, e, f, g, h, last] = row.first_chunk().expect("a tile is not at VRAM's end");
+                    // The numbers of the colours in general registers, the first in the lowest bits: they are taken
+                    // from there sooner than from a vector or from memory.
+                    let mut numbers = [four([a, b, c, d]), four([e, f, g, h])];
+                    if column % 2 != 0 {
+                        numbers = [numbers[0] >> 8 | numbers[1] << 56, numbers[1] >> 8 | u64::from(last) << 56];
+                    }
+                    // Most pictures of 8 bits a texel have large parts that are clear.
+                    if numbers == [0; 2] && clut[0] == 0 {
+                        continue;
+                    }
+                    if back {
+                        let all = u128::from(numbers[0]) | u128::from(numbers[1]) << 64;
+                        let all = (all << (8 * (LANES - count))).swap_bytes();
+                        numbers = [all as u64, (all >> 64) as u64];
+                    }
+                    gather(count, |i| clut[usize::from((numbers[i / 8] >> (8 * (i % 8))) as u8)])
+                }
+                _ => {
+                    let texels: Dots = *row.first_chunk().expect("a tile is not at VRAM's end");
+                    if back { std::array::from_fn(|i| texels[count.wrapping_sub(i + 1) % LANES]) } else { texels }
+                }
+            };
+            let dither: &Dots = DITHERS[(y & 3) as usize][(from & 3) as usize..].first_chunk().expect("three more");
+            let at = y as usize % HEIGHT * WIDTH + from as usize;
+            let dots: &mut Dots = self.vram[at..].first_chunk_mut().expect("a tile is not at VRAM's end");
+            *dots = mixed::<KIND, MODULATED, BLENDED, DITHERED, MODE>(&texels, dots, &rgb, dither, written, check, set);
         }
     }
 
@@ -823,38 +988,8 @@ impl Gpu {
                 }
                 let dots: &mut Dots = self.vram[at + done..].first_chunk_mut().expect("they fit");
                 let written: &Dots = FIRST[LANES - left.min(LANES)..].first_chunk().expect("as many again");
-                let behind = *dots;
-                let mut drawn = [0; LANES];
-                for i in 0..LANES {
-                    let (texel, back) = (texels[i], behind[i]);
-                    let channel = |n: usize| {
-                        let c = if MODULATED {
-                            (texel >> (5 * n) & 0x1F) * rgb[n][i]
-                        } else {
-                            rgb[n][i] << CHANNEL_FRACTION
-                        };
-                        let c = c.saturating_add(if DITHERED { dither[i] } else { LIMIT }).saturating_sub(LIMIT);
-                        // Its upper 5 bits of 12 go to their place in one step.
-                        match n {
-                            0 => c >> 7,
-                            1 => c >> 2 & 0x3E0,
-                            _ => c << 3 & 0x7C00,
-                        }
-                    };
-                    let mut out = if KIND == PLAIN || MODULATED {
-                        channel(0) | channel(1) | channel(2) | texel & 0x8000
-                    } else {
-                        texel
-                    };
-                    if BLENDED && (KIND == PLAIN || texel & 0x8000 != 0) {
-                        out = blend(back, out, MODE) | texel & 0x8000;
-                    }
-                    let clear = if KIND != PLAIN && texel == 0 { 0 } else { 0xFFFF };
-                    let free = if back & check == 0 { 0xFFFF } else { 0 };
-                    let mask = written[i] & clear & free;
-                    drawn[i] = (out | set) & mask | back & !mask;
-                }
-                *dots = drawn;
+                *dots =
+                    mixed::<KIND, MODULATED, BLENDED, DITHERED, MODE>(&texels, dots, &rgb, dither, written, check, set);
                 for (value, d) in values.iter_mut().zip(g.dx) {
                     *value = value.wrapping_add(d.wrapping_mul(LANES as i32));
                 }
@@ -961,7 +1096,7 @@ impl Gpu {
             CLUT4 => {
                 let &[a, b, c, d, e] = line.get(t.page.0 + u / 4..)?.first_chunk()?;
                 let (first, by) = (four([a, b, c, d]), 4 * (u % 4));
-                colours.look_up(first >> by | u64::from(e) << 1 << (63 - by))
+                colours.of_bytes(nibbles(first >> by | u64::from(e) << 1 << (63 - by)))
             }
             CLUT8 => {
                 let halfwords: &[u16; LANES / 2 + 1] = line.get(t.page.0 + u / 2..)?.first_chunk()?;
@@ -1129,29 +1264,90 @@ impl Colours {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         numbers.map(|n| u16::from_le_bytes([0, 1].map(|half: usize| self.0[half][usize::from(n & 0xF)])))
     }
+}
 
-    /// The colours whose numbers are in `texels`, 4 bits each, the first in the lowest.
-    #[inline(always)]
-    fn look_up(&self, texels: u64) -> Dots {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        let numbers = {
-            use std::arch::x86_64::{
-                _mm_and_si128, _mm_cvtsi64_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128, _mm_unpacklo_epi8,
-            };
-            let mut numbers = [0; LANES];
-            // SAFETY: the build enables AVX2 (see the cfg above); the store writes the 16 bytes of `numbers`, with
-            // no alignment.
-            unsafe {
-                let (pairs, mask) = (_mm_cvtsi64_si128(texels as i64), _mm_set1_epi8(0xF));
-                let (even, odd) = (_mm_and_si128(pairs, mask), _mm_and_si128(_mm_srli_epi16::<4>(pairs), mask));
-                _mm_storeu_si128(numbers.as_mut_ptr().cast(), _mm_unpacklo_epi8(even, odd));
-            }
-            numbers
+/// The numbers in `texels`, 4 bits each, the first in the lowest.
+#[inline(always)]
+fn nibbles(texels: u64) -> [u8; LANES] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{
+            _mm_and_si128, _mm_cvtsi64_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_storeu_si128, _mm_unpacklo_epi8,
         };
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        let numbers = std::array::from_fn(|i| (texels >> (4 * i)) as u8 & 0xF);
-        self.of_bytes(numbers)
+        let mut numbers = [0; LANES];
+        // SAFETY: the build enables AVX2 (see the cfg above); the store writes the 16 bytes of `numbers`, with
+        // no alignment.
+        unsafe {
+            let (pairs, mask) = (_mm_cvtsi64_si128(texels as i64), _mm_set1_epi8(0xF));
+            let (even, odd) = (_mm_and_si128(pairs, mask), _mm_and_si128(_mm_srli_epi16::<4>(pairs), mask));
+            _mm_storeu_si128(numbers.as_mut_ptr().cast(), _mm_unpacklo_epi8(even, odd));
+        }
+        numbers
     }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    std::array::from_fn(|i| (texels >> (4 * i)) as u8 & 0xF)
+}
+
+/// The first `count` of the numbers, 1 at least, from the last to the first, with others after them.
+#[inline(always)]
+fn reversed(numbers: [u8; LANES], count: usize) -> [u8; LANES] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::{
+            _mm_loadu_si128, _mm_set1_epi8, _mm_setr_epi8, _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8,
+        };
+        let mut out = [0; LANES];
+        // SAFETY: the build enables AVX2 (see the cfg above); the load reads the 16 bytes of `numbers`, the store
+        // writes those of `out`, with no alignment.
+        unsafe {
+            let lanes = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            let places = _mm_sub_epi8(_mm_set1_epi8(count as i8 - 1), lanes);
+            // A place with its highest bit set gives 0.
+            let all = _mm_shuffle_epi8(_mm_loadu_si128(numbers.as_ptr().cast()), places);
+            _mm_storeu_si128(out.as_mut_ptr().cast(), all);
+        }
+        out
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    std::array::from_fn(|i| (count - 1).checked_sub(i).map_or(0, |i| numbers[i]))
+}
+
+/// What is in VRAM once dots with these texels and colours are drawn over those `behind`, the ones that are
+/// `written`. `check` and `set` are the bits that keep a dot as it is and that a drawn one gets.
+#[inline(always)]
+fn mixed<const KIND: u8, const MODULATED: bool, const BLENDED: bool, const DITHERED: bool, const MODE: u8>(
+    texels: &Dots,
+    behind: &Dots,
+    rgb: &[Dots; 3],
+    dither: &Dots,
+    written: &Dots,
+    check: u16,
+    set: u16,
+) -> Dots {
+    let mut drawn = [0; LANES];
+    for i in 0..LANES {
+        let (texel, back) = (texels[i], behind[i]);
+        let channel = |n: usize| {
+            let c = if MODULATED { (texel >> (5 * n) & 0x1F) * rgb[n][i] } else { rgb[n][i] << CHANNEL_FRACTION };
+            let c = c.saturating_add(if DITHERED { dither[i] } else { LIMIT }).saturating_sub(LIMIT);
+            // Its upper 5 bits of 12 go to their place in one step.
+            match n {
+                0 => c >> 7,
+                1 => c >> 2 & 0x3E0,
+                _ => c << 3 & 0x7C00,
+            }
+        };
+        let mut out =
+            if KIND == PLAIN || MODULATED { channel(0) | channel(1) | channel(2) | texel & 0x8000 } else { texel };
+        if BLENDED && (KIND == PLAIN || texel & 0x8000 != 0) {
+            out = blend(back, out, MODE) | texel & 0x8000;
+        }
+        let clear = if KIND != PLAIN && texel == 0 { 0 } else { 0xFFFF };
+        let free = if back & check == 0 { 0xFFFF } else { 0 };
+        let mask = written[i] & clear & free;
+        drawn[i] = (out | set) & mask | back & !mask;
+    }
+    drawn
 }
 
 /// Channels of 8 bits as VRAM holds them.
@@ -1668,6 +1864,30 @@ mod tests {
         );
     }
 
+    /// Fills VRAM: many texels are 0, in parts all of them, and many dots have the mask's bit.
+    fn scatter(vram: &mut [u16], rng: &mut Rng) {
+        for dots in vram.as_chunks_mut::<32>().0 {
+            let clear = rng.next().is_multiple_of(4);
+            dots.fill_with(|| if clear { 0 } else { (rng.next() & rng.next()) as u16 });
+        }
+    }
+
+    /// Any texture, a third of them with a window, and settings for how its dots are drawn.
+    fn set_up(gpu: &mut Gpu, rng: &mut Rng) {
+        let mut to = |most: u32| rng.next() % most;
+        let t = &mut gpu.texture;
+        t.page = (64 * to(16) as usize, 256 * to(2) as usize);
+        t.depth = to(4) as u8;
+        (t.window_and, t.window_or) = ((0xFF, 0xFF), (0, 0));
+        if to(3) == 0 {
+            t.window_and = (!(to(32) << 3) as u8, !(to(32) << 3) as u8);
+            t.window_or = (!t.window_and.0 & (to(32) << 3) as u8, !t.window_and.1 & (to(32) << 3) as u8);
+        }
+        t.clut.fill_with(|| if to(4) == 0 { 0 } else { to(0x1_0000) as u16 });
+        gpu.blend_mode = to(4) as u8;
+        (gpu.mask_set, gpu.mask_check) = (0x8000 * to(2) as u16, 0x8000 * to(2) as u16);
+    }
+
     #[test]
     fn dots_are_drawn_as_one_by_one() {
         let mut rng = Rng(3);
@@ -1675,24 +1895,10 @@ mod tests {
         let mut before = 0;
         for n in 0..8000 {
             if n % 500 == 0 {
-                // Many texels are 0, in parts all of them, and many dots have the mask's bit.
-                for dots in gpu.vram.as_chunks_mut::<32>().0 {
-                    let clear = rng.next().is_multiple_of(4);
-                    dots.fill_with(|| if clear { 0 } else { (rng.next() & rng.next()) as u16 });
-                }
+                scatter(&mut gpu.vram[..], &mut rng);
             }
+            set_up(&mut gpu, &mut rng);
             let mut to = |most: u32| rng.next() % most;
-            let t = &mut gpu.texture;
-            t.page = (64 * to(16) as usize, 256 * to(2) as usize);
-            t.depth = to(4) as u8;
-            (t.window_and, t.window_or) = ((0xFF, 0xFF), (0, 0));
-            if to(3) == 0 {
-                t.window_and = (!(to(32) << 3) as u8, !(to(32) << 3) as u8);
-                t.window_or = (!t.window_and.0 & (to(32) << 3) as u8, !t.window_and.1 & (to(32) << 3) as u8);
-            }
-            t.clut.fill_with(|| if to(4) == 0 { 0 } else { to(0x1_0000) as u16 });
-            gpu.blend_mode = to(4) as u8;
-            (gpu.mask_set, gpu.mask_check) = (0x8000 * to(2) as u16, 0x8000 * to(2) as u16);
             let style = Style {
                 textured: to(4) != 0,
                 modulated: to(2) == 0,
@@ -1745,8 +1951,7 @@ mod tests {
 
             let mut expected = gpu.clone();
             one_by_one(&mut expected, &spans, &g, style);
-            gpu.spans[..spans.len()].copy_from_slice(&spans);
-            gpu.draw_spans(spans.len(), &g, style);
+            gpu.draw_spans(&spans, &g, style);
             assert!(gpu.vram == expected.vram, "round {n}: {style:?}, {spans:?}, {g:?}, {:?}", gpu.texture);
             before += u32::from(
                 style.textured
@@ -1756,5 +1961,66 @@ mod tests {
             );
         }
         assert!(before > 1000, "{before}");
+    }
+
+    #[test]
+    fn tiles_are_drawn_as_one_by_one() {
+        let mut rng = Rng(5);
+        // VRAM is the same in both after each round.
+        let (mut gpu, mut expected) = (Gpu::new(false), Gpu::new(false));
+        let mut drawn = 0;
+        for n in 0..100_000 {
+            if n % 1000 == 0 {
+                scatter(&mut gpu.vram[..], &mut rng);
+                expected.vram.copy_from_slice(&gpu.vram[..]);
+            }
+            set_up(&mut gpu, &mut rng);
+            expected.texture = gpu.texture.clone();
+            (expected.blend_mode, expected.mask_set, expected.mask_check) =
+                (gpu.blend_mode, gpu.mask_set, gpu.mask_check);
+            let mut to = |most: u32| rng.next() % most;
+            let style = Style {
+                textured: to(16) != 0,
+                modulated: to(2) == 0,
+                shaded: to(16) == 0,
+                blended: to(2) == 0,
+                dithered: to(2) == 0,
+            };
+            let mut g = Gradients::flat(&Vertex::default());
+            (g.dx[3], g.dy[4]) = ([-1, 1][to(2) as usize] << FRACTION, [-1, 1][to(2) as usize] << FRACTION);
+            // What is no tile: a slanting texture, one that is drawn larger, and one of more colours.
+            match to(16) {
+                0 => g.dx[4] = to(0x2000) as i32 - 0x1000,
+                1 => g.dy[3] = to(0x2000) as i32 - 0x1000,
+                2 => g.dx[3] /= 2,
+                3 => g.dy[4] /= 2,
+                _ if style.shaded => g.dx[0] = to(0x2000) as i32,
+                _ => (),
+            }
+            // Mostly the dots are close to the texels, and those to an edge of the page, or on either side of it.
+            let t = &gpu.texture;
+            let (texels, columns) = (4 >> t.depth.min(2), 64 << t.depth.min(2));
+            let column = [to(6), columns - 1 - to(6), to(columns), to(columns)][to(4) as usize];
+            let v = [to(20), 255 - to(20), to(256)][to(3) as usize];
+            let (x, y) = match to(4) {
+                0 => (to(1024) as i32, to(512) as i32),
+                _ => (
+                    (t.page.0 as i32 + column as i32 + to(44) as i32 - 24).clamp(0, 1023),
+                    (t.page.1 as i32 + (v + [0, 0, 0, 256][to(4) as usize]) as i32 + to(30) as i32 - 15).clamp(0, 511),
+                ),
+            };
+            let rgb = if to(4) == 0 { [0x80; 3] } else { [to(256), to(256), to(256)] };
+            g.origin = (x, y);
+            g.at = [rgb[0], rgb[1], rgb[2], column * texels + to(texels), v].map(|v| (v as i32) << FRACTION);
+            let (to_column, to_line) = ((x + 1 + to(18) as i32).min(1024), (y + 1 + to(24) as i32).min(512));
+            let spans: Vec<Span> = (y..to_line).map(|y| Span { from: x as i16, to: to_column as i16, y }).collect();
+
+            if gpu.draw_tile(&spans, &g, style) {
+                one_by_one(&mut expected, &spans, &g, style);
+                assert!(gpu.vram == expected.vram, "round {n}: {style:?}, {spans:?}, {g:?}, {:?}", gpu.texture);
+                drawn += 1;
+            }
+        }
+        assert!(drawn > 15_000, "{drawn}");
     }
 }
