@@ -6,6 +6,7 @@ use std::path::Path;
 use okmd_core::cart::Cartridge;
 use okmd_core::io::{Pad, buttons};
 use okmd_core::system::MegaDrive;
+use okmd_core::vdp::render::STRIDE;
 
 /// The colour green, as strong as it gets.
 const GREEN: u16 = 7 << 3;
@@ -112,15 +113,16 @@ fn illegal_opcodes() {
 fn sprite_masks() {
     let Some(mut md) = console("spritemask.bin") else { return };
     let hash = |md: &MegaDrive| {
-        let (picture, ..) = md.bus.vdp.renderer.picture();
-        picture.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01B3))
+        let (picture, width, _) = md.bus.vdp.renderer.picture();
+        let shown = picture.chunks(STRIDE).flat_map(|line| &line[..width as usize]);
+        shown.fold(0xCBF2_9CE4_8422_2325u64, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01B3))
     };
     (0..60).for_each(|_| md.run_frame());
     let narrow = hash(&md);
     // It asks for START, but does not drive the line that chooses it: at power-on that is C.
     press(&mut md, buttons::C);
     (0..60).for_each(|_| md.run_frame());
-    assert_eq!((narrow, hash(&md)), (0x3A44_EA6D_095F_7705, 0xBC97_6FE0_D577_140E), "{}", screen(&md, 0));
+    assert_eq!((narrow, hash(&md)), (0x145D_551C_97EF_9105, 0xBC97_6FE0_D577_140E), "{}", screen(&md, 0));
 }
 
 /// The test of the 68000's speed from the SpritesMind forum
