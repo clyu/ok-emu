@@ -19,6 +19,8 @@ enum Phase {
 
 /// Samples in a block of 8 halfwords.
 const BLOCK: usize = 28;
+/// The end of the places in a block, with 12 bits of fraction.
+const END: u32 = (BLOCK as u32) << 12;
 /// Samples of the block before that the interpolation needs.
 const KEPT: usize = 3;
 /// Samples whose levels are written together.
@@ -194,8 +196,11 @@ impl Voice {
         out: &mut [i32; N],
         samples: usize,
     ) -> Result<bool, usize> {
-        const END: u32 = (BLOCK as u32) << 12;
         let samples = if N == 1 { 1 } else { samples.min(N) };
+        if self.is_off() && modulator.is_none() {
+            out[..samples].fill(0);
+            return self.play_unheard(r, memory, written, samples as u32);
+        }
         let mut ended = false;
         let mut done = 0;
         while done < samples {
@@ -229,17 +234,58 @@ impl Voice {
             done += count as usize;
             if self.place >= END {
                 self.place -= END;
-                self.block = (self.block + 8) % RAM_SIZE;
-                self.fresh = true;
-                if self.flags & 1 != 0 {
-                    ended = true;
-                    self.block = (usize::from(r[7]) * 4) & !7;
-                    if self.flags & 2 == 0 {
-                        self.phase = Phase::Off;
-                        self.envelope.level = 0;
-                    }
-                }
+                ended |= self.end_block(r);
             }
+        }
+        Ok(ended)
+    }
+
+    /// The block is over, and the next one is to be read; whether it was the sample's last.
+    #[inline(always)]
+    fn end_block(&mut self, r: &[u16; 8]) -> bool {
+        self.block = (self.block + 8) % RAM_SIZE;
+        self.fresh = true;
+        let ended = self.flags & 1 != 0;
+        if ended {
+            self.block = (usize::from(r[7]) * 4) & !7;
+            if self.flags & 2 == 0 {
+                self.phase = Phase::Off;
+                self.envelope.level = 0;
+            }
+        }
+        ended
+    }
+
+    /// [`Voice::play`] for a voice that is off, as most of them are most of the time. It goes on reading, which can
+    /// request interrupts, but nothing is heard: only the blocks that it comes to matter.
+    #[inline(always)]
+    fn play_unheard(
+        &mut self,
+        r: &mut [u16; 8],
+        memory: &mut Memory,
+        written: &Written,
+        samples: u32,
+    ) -> Result<bool, usize> {
+        if self.fresh {
+            self.read_block(r, memory);
+        }
+        let step = u32::from(r[2]).min(0x4000);
+        // Where the last sample is, from the start of the block.
+        let mut last = self.place + step * (samples - 1);
+        let (mut ended, mut blocks) = (false, 0);
+        while last >= END {
+            last -= END;
+            blocks += 1;
+            ended |= self.end_block(r);
+            if written.has(self.block) {
+                return Err((blocks * END - self.place).div_ceil(step) as usize);
+            }
+            self.read_block(r, memory);
+        }
+        self.place = last + step;
+        if self.place >= END {
+            self.place -= END;
+            ended |= self.end_block(r);
         }
         Ok(ended)
     }
@@ -386,6 +432,7 @@ impl Voice {
 
 #[cfg(test)]
 mod tests {
+    use super::super::CAPTURED;
     use super::*;
     use crate::testing::Rng;
 
@@ -434,6 +481,76 @@ mod tests {
             }
         }
         assert!(parts > 3000 && (300..15_000).contains(&unheard), "{parts}, {unheard}");
+    }
+
+    #[test]
+    fn a_voice_that_is_off_goes_on_as_sample_by_sample() {
+        let mut rng = Rng(3);
+        let mut memory = Memory { ram: Box::new([0; RAM_SIZE]), irq_address: u32::MAX, hit: false };
+        memory.ram.fill_with(|| rng.next() as u16);
+        let mut voice = Voice::default();
+        let mut r = [0; 8];
+        let (mut hits, mut ends, mut stopped) = (0, 0, 0);
+        for n in 0..20_000 {
+            let mut to = |most: u32| rng.next() % most;
+            if to(8) == 0 {
+                r[2] = [0, 1, 0x1000, 0x4000, to(0x1000) as u16, to(0x1_0000) as u16][to(6) as usize];
+                r[7] = to(0x1_0000) as u16;
+                voice.block = (to(RAM_SIZE as u32) & !7) as usize;
+            }
+            // Some samples repeat a block, as those do that make voices silent.
+            if to(4) == 0 {
+                memory.ram[voice.block] = (to(8) << 8) as u16;
+            }
+            // The interrupt's address, and what is written meanwhile, are often in the next block.
+            let near = (voice.block as u32 + 8 * to(3)) % RAM_SIZE as u32;
+            (memory.irq_address, memory.hit) = (if to(2) == 0 { u32::MAX } else { near / 4 + to(2) }, false);
+            let at = if to(2) == 0 { CAPTURED } else { near as usize % CAPTURED };
+            let written =
+                Written { captured: (at, if to(4) == 0 { to(AT_ONCE as u32 + 1) as usize } else { 0 }), echoes: None };
+            if to(16) == 0 {
+                voice.block = (to(4 * CAPTURED as u32) & !7) as usize;
+                voice.fresh = true;
+            }
+
+            let samples = 1 + to(AT_ONCE as u32) as usize;
+            let (mut alone, mut registers) = (voice.clone(), r);
+            let (mut out, mut silence) = ([1; AT_ONCE], [1; AT_ONCE]);
+            // With a voice before it that changes no pitch, one sample is made after the other.
+            let still = Some(&[0; AT_ONCE]);
+            r[2] &= 0x7FFF;
+            registers[2] = r[2];
+            let expected = alone.play(&mut registers, &mut memory, &written, still, None, &mut silence, samples);
+            let hit = std::mem::take(&mut memory.hit);
+            let ended = voice.play(&mut r, &mut memory, &written, None, None, &mut out, samples);
+            assert_eq!(ended, expected, "round {n}: {samples} samples");
+            if ended.is_err() {
+                // All start again then, for fewer.
+                stopped += 1;
+                (voice, r) = (alone, registers);
+                continue;
+            }
+            assert!(voice == alone && r == registers && memory.hit == hit, "round {n}: {samples} samples");
+            assert_eq!(out[..samples], silence[..samples]);
+            hits += u32::from(memory.hit);
+            ends += u32::from(ended == Ok(true));
+        }
+        assert!(hits > 500 && ends > 500 && stopped > 100, "{hits}, {ends}, {stopped}");
+    }
+
+    #[test]
+    fn a_voice_that_is_off_follows_the_one_before_it() {
+        let mut rng = Rng(7);
+        // None of the blocks is a sample's last.
+        let mut memory = Memory { ram: Box::new([0; RAM_SIZE]), irq_address: u32::MAX, hit: false };
+        let before: [i32; AT_ONCE] = std::array::from_fn(|_| i32::from(rng.next() as i16));
+        let (mut voice, mut r) = (Voice::default(), [0; 8]);
+        r[2] = 0x1800;
+        let written = Written { captured: (CAPTURED, 0), echoes: None };
+        let ended = voice.play(&mut r, &mut memory, &written, Some(&before), None, &mut [1; AT_ONCE], AT_ONCE);
+        assert_eq!(ended, Ok(false));
+        let way: i32 = before.iter().map(|v| (0x1800 * (v + 0x8000)) >> 15).sum();
+        assert_eq!(voice.block as u32 / 8 * END + voice.place, way as u32);
     }
 
     #[test]
