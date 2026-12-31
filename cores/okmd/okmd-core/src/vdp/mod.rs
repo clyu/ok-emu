@@ -1674,6 +1674,45 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_what_a_screen_has_after_its_field() {
+        let mut random = numbers();
+        let mut vdp = chip(&[]);
+        // The colours of the lines of both fields on a screen. A picture without fields has each line on both.
+        let mut screen = [[0; 2]; render::ROWS];
+        let (mut interlaced, mut odd) = (false, false);
+        let mut changes = [0; 2];
+        for _ in 0..60 {
+            let was = std::mem::replace(&mut interlaced, random(3) != 0);
+            odd = interlaced && was && !odd;
+            vdp.set_register(12, 0x81 | u8::from(interlaced) << 1);
+            // All that is seen is the background, of another colour on each line, and the borders have the last.
+            for line in 0..224 {
+                let colour = random(0x200) as u16;
+                while vdp.line != line {
+                    vdp.run(vdp.line_start + LINE, &Nothing);
+                }
+                vdp.set_colour(0, colour, vdp.now);
+                let row = usize::from(line) + 8;
+                let rows = if line == 223 { [0..8, row..render::ROWS] } else { [row..row + 1, 0..0] };
+                for row in rows.into_iter().flatten() {
+                    let both = &mut screen[row];
+                    if interlaced { both[usize::from(odd)] = colour } else { *both = [colour; 2] }
+                }
+            }
+            vdp.run(vdp.line_start + LINE, &Nothing);
+            changes[usize::from(interlaced)] += u32::from(interlaced != was);
+
+            let (pixels, width, height) = vdp.renderer.picture();
+            assert_eq!((width, height as usize), (320, if interlaced { 2 } else { 1 } * render::ROWS));
+            for (row, line) in pixels.chunks(render::STRIDE).enumerate() {
+                let colour = if interlaced { screen[row / 2][row % 2] } else { screen[row][0] };
+                assert!(line.iter().all(|&dot| dot == colour), "row {row} of {height}");
+            }
+        }
+        assert!(changes.iter().all(|&n| n > 5), "{changes:?}");
+    }
+
+    #[test]
     fn lines_of_another_width_fill_that_of_the_picture() {
         let mut random = numbers();
         for round in 0..40 {

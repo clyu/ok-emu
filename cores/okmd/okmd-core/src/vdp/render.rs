@@ -1467,13 +1467,20 @@ impl Vdp {
             for row in (0..above).chain(below..ROWS) {
                 r.drawing[(step * row + field) * STRIDE..][..STRIDE].fill(r.palette.colours[0]);
             }
-            r.size = (r.width, (step * ROWS) as u32);
             if interlaced {
+                if r.size.1 == ROWS as u32 {
+                    // Each line of the picture before is that of both fields.
+                    for row in 0..ROWS {
+                        let other = &mut r.drawing[(2 * row + 1 - field) * STRIDE..][..STRIDE];
+                        other.copy_from_slice(&r.finished[row * STRIDE..][..STRIDE]);
+                    }
+                }
                 // The other field stays until it is drawn again.
                 r.finished.copy_from_slice(&r.drawing);
             } else {
                 std::mem::swap(&mut r.drawing, &mut r.finished);
             }
+            r.size = (r.width, (step * ROWS) as u32);
         }
         self.odd = interlaced && !self.odd;
     }
