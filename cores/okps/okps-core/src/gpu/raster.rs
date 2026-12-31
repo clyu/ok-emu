@@ -631,35 +631,51 @@ impl Gpu {
         }
         // It is drawn from left to right, a step a dot along its longer side.
         let (a, b) = if dx < 0 { (b, a) } else { (a, b) };
-        let (dx, dy) = (i64::from(b.x - a.x), i64::from(b.y - a.y));
-        let steps = dx.max(dy.abs());
-        // 32 bits of fraction, rounded away from 0, and starting a little before the middle of
-        // a dot.
-        let slope = |d: i64| match steps {
-            0 => 0,
-            _ if d < 0 => ((d << 32) - (steps - 1)) / steps,
-            _ => ((d << 32) + (steps - 1)) / steps,
-        };
-        let (step_x, step_y) = (slope(dx), slope(dy));
-        let start = |v: i32| (i64::from(v) << 32) + (1 << 31);
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let (flat, steps) = (dx >= dy.abs(), dx.max(dy.abs()));
+        // It starts a little before the middle of a dot.
+        let less = step_of(dx.min(dy.abs()), steps);
+        let (step_x, down) = if flat { (DOT, less) } else { (less, DOT) };
+        let step_y = if dy < 0 { -down } else { down };
+        let start = |v: i32| i64::from(v) * DOT + DOT / 2;
         let mut x = start(a.x) - 1024;
-        let mut y = start(a.y) - if step_y < 0 { 1024 } else { 0 };
+        let mut y = start(a.y) - if dy < 0 { 1024 } else { 0 };
         let (ca, cb) = (channels(a), channels(b));
         let mut colour: [i32; 3] = std::array::from_fn(|i| (ca[i] << FRACTION) + (1 << (FRACTION - 1)));
-        let change: [i32; 3] =
-            std::array::from_fn(|i| if steps == 0 { 0 } else { ((cb[i] - ca[i]) << FRACTION) / steps as i32 });
-        let skipped = self.skipped_field();
+        let mut change = [0; 3];
+        // Most lines have one colour, and a few dots: that is worked out once for all places of the dithering.
+        let mut fronts = [[0; 4]; 4];
+        if style.shaded {
+            change = std::array::from_fn(|i| ((cb[i] - ca[i]) << FRACTION) / steps.max(1));
+        } else {
+            fronts = colours_of(colour.map(|c| c >> FRACTION), style.dithered);
+        }
         // Most lines hide what is behind them. A read of it takes longer than all else: the dots of a steep
         // line are far apart in memory.
         let covers = !style.blended && self.mask_check == 0;
-        for _ in 0..=steps {
+        let area = self.area;
+        let inside = |x: i32, y: i32| (area.0..=area.2).contains(&x) && (area.1..=area.3).contains(&y);
+        let whole = inside(a.x, a.y) && inside(b.x, b.y);
+        let skipped = self.skipped_field();
+        let mut left = steps + 1;
+        let mut by = 1;
+        if !flat && skipped != 2 {
+            // Every second of its dots is on a line that is left out.
+            if a.y & 1 == skipped {
+                (x, y, left) = (x + step_x, y + step_y, left - 1);
+                colour.iter_mut().zip(change).for_each(|(c, d)| *c += d);
+            }
+            by = 2;
+        }
+        while left > 0 {
             let (px, py) = ((x >> 32) as i32, (y >> 32) as i32);
-            if (self.area.0..=self.area.2).contains(&px)
-                && (self.area.1..=self.area.3).contains(&py)
-                && py & 1 != skipped
-            {
-                let rgb = colour.map(|c| c >> FRACTION);
-                let front = if style.dithered { dithered(rgb, px, py) } else { packed(rgb) };
+            if py & 1 != skipped && (whole || inside(px, py)) {
+                let front = if !style.shaded {
+                    fronts[(py & 3) as usize][(px & 3) as usize]
+                } else {
+                    let rgb = colour.map(|c| c >> FRACTION);
+                    if style.dithered { dithered(rgb, px, py) } else { packed(rgb) }
+                };
                 let at = py as usize % HEIGHT * WIDTH + px as usize % WIDTH;
                 if covers {
                     self.vram[at] = front | self.mask_set;
@@ -671,11 +687,12 @@ impl Gpu {
                     }
                 }
             }
-            x += step_x;
-            y += step_y;
-            for (c, d) in colour.iter_mut().zip(change) {
-                *c += d;
+            x += step_x * i64::from(by);
+            y += step_y * i64::from(by);
+            if style.shaded {
+                colour.iter_mut().zip(change).for_each(|(c, d)| *c += d * by);
             }
+            left -= by;
         }
         steps as u32 + 1
     }
@@ -1151,6 +1168,29 @@ fn dithered(rgb: [i32; 3], x: i32, y: i32) -> u16 {
     packed(rgb.map(|c| ((c & 0xFF) + d).clamp(0, 0xFF)))
 }
 
+/// The way from a dot to the next, in a line's steps.
+const DOT: i64 = 1 << 32;
+
+/// How far a line that has `steps` steps goes in each of them to get `dots` dots, `steps` at most, away: rounded
+/// up. 64 bits divided as whole numbers take several times as long.
+///
+/// A quotient that is no whole number is at least 1 / 1023 away from one, and rounding to the 53 bits of a double
+/// moves it by less than 1 / (1 << 20).
+#[inline(always)]
+fn step_of(dots: i32, steps: i32) -> i64 {
+    ((i64::from(dots) * DOT + i64::from(steps - 1)) as f64 / f64::from(steps.max(1))) as i64
+}
+
+/// [`dithered`] for the dots of four lines and columns, if `dither` is set, and else [`packed`] for all of them.
+#[inline(always)]
+fn colours_of(rgb: [i32; 3], dither: bool) -> [[u16; 4]; 4] {
+    if dither {
+        std::array::from_fn(|y| std::array::from_fn(|x| dithered(rgb, x as i32, y as i32)))
+    } else {
+        [[packed(rgb); 4]; 4]
+    }
+}
+
 /// A texel multiplied by a colour, of which $80 leaves it as it is.
 #[inline(always)]
 fn modulate<const DITHERED: bool>(texel: u16, rgb: [i32; 3], x: i32, y: i32) -> u16 {
@@ -1448,6 +1488,81 @@ mod tests {
             assert!(gpu.vram == expected, "round {n}: {a:?}, {b:?}, {style:?}, mask {:X}", gpu.mask_check);
         }
         assert!(kinds.iter().all(|&dots| dots > 500), "{kinds:?}");
+    }
+
+    #[test]
+    fn steps_of_lines_are_those_of_whole_divisions() {
+        for steps in 1..1024 {
+            for dots in 0..=steps {
+                let whole = ((i64::from(dots) << 32) + i64::from(steps) - 1) / i64::from(steps);
+                assert_eq!(step_of(dots, steps), whole, "{dots} dots in {steps} steps");
+            }
+        }
+    }
+
+    #[test]
+    fn lines_have_a_dot_for_each_step_of_their_longer_side() {
+        let mut rng = Rng(31);
+        let mut gpu = Gpu::new(false);
+        // Those that are steep and leave out a field, by whether it has the first dot; cut off; of a dot; too long.
+        let (mut left_out, mut cut, mut single, mut too_long) = ([0; 2], 0, 0, 0);
+        for n in 0..12_000 {
+            let mut to = |most: i32| (rng.next() % most as u32) as i32;
+            // Of half of the pictures with two fields' lines, one's are left out.
+            (gpu.mode, gpu.draw_to_display, gpu.shows_odd_lines) = (0x24 * to(2) as u32, to(2) == 0, to(2) == 0);
+            gpu.area = (to(200), to(200), 1023 - to(200), 511 - to(200));
+            gpu.mask_set = 0x8000 * to(2) as u16;
+            let (width, height) = [(2, 2), (12, 12), (40, 300), (500, 20), (1100, 520)][to(5) as usize];
+            let (x, y) = (to(1200) - 100, to(700) - 100);
+            let rgb = to(0x100_0000) as u32;
+            let shaded = to(3) == 0;
+            let [a, b] = [(); 2].map(|()| {
+                let (x, y) = (x + to(width), y + to(height));
+                Vertex { x, y, rgb: if shaded { to(0x100_0000) as u32 } else { rgb }, ..Vertex::default() }
+            });
+            let style = Style { textured: false, modulated: false, shaded, blended: false, dithered: to(2) == 0 };
+
+            let mut expected = Vec::new();
+            let (from, end) = if a.x <= b.x { (a, b) } else { (b, a) };
+            let (dx, dy) = (i64::from(end.x - from.x), i64::from(end.y - from.y));
+            let steps = dx.max(dy.abs());
+            let is_drawn = dx < 1024 && dy.abs() < 512;
+            let skipped = gpu.skipped_field();
+            let mut outside = 0;
+            for i in 0..if is_drawn { steps + 1 } else { 0 } {
+                let place = |v: i32, d: i64, before: i64| {
+                    let step = ((d.abs() << 32) + steps - 1) / steps.max(1) * d.signum();
+                    (((i64::from(v) << 32) + (1 << 31) - before + i * step) >> 32) as i32
+                };
+                let (x, y) = (place(from.x, dx, 1024), place(from.y, dy, if dy < 0 { 1024 } else { 0 }));
+                if !(gpu.area.0..=gpu.area.2).contains(&x) || !(gpu.area.1..=gpu.area.3).contains(&y) {
+                    outside += 1;
+                } else if y & 1 != skipped {
+                    let (ca, cb) = (channels(&from), channels(&end));
+                    let dither = if style.dithered { i32::from(DITHER[y as usize % 4][x as usize % 4]) } else { 0 };
+                    let front = (0..3).fold(0, |dot, c| {
+                        let change = ((cb[c] - ca[c]) << FRACTION) / steps.max(1) as i32;
+                        let v = ((ca[c] << FRACTION) + (1 << (FRACTION - 1)) + i as i32 * change) >> FRACTION;
+                        dot | ((v + dither).clamp(0, 0xFF) as u16 / 8) << (5 * c)
+                    });
+                    expected.push((y as usize * WIDTH + x as usize, front | gpu.mask_set));
+                }
+            }
+            let mut vram = gpu.vram.clone();
+            expected.iter().for_each(|&(at, dot)| vram[at] = dot);
+            assert_eq!(gpu.draw_line(&a, &b, style), if is_drawn { steps as u32 + 1 } else { 0 });
+            assert!(gpu.vram == vram, "round {n}: {a:?}, {b:?}, {style:?}, {:?}, field {skipped}", gpu.area);
+            if !expected.is_empty() && skipped != 2 && dy.abs() > dx {
+                left_out[usize::from(from.y & 1 == skipped)] += 1;
+            }
+            cut += u32::from(outside > 0 && !expected.is_empty());
+            single += u32::from(steps == 0 && !expected.is_empty());
+            too_long += u32::from(!is_drawn);
+        }
+        assert!(
+            left_out.iter().all(|&n| n > 100) && cut > 500 && single > 100 && too_long > 2,
+            "{left_out:?}, {cut}, {single}, {too_long}"
+        );
     }
 
     #[test]
