@@ -104,6 +104,10 @@ struct Tile {
 /// [`Gpu::paint_tile`] for a style.
 type PaintTile = fn(&mut Gpu, &[Span], &Gradients, Tile);
 
+/// How many lines ahead [`Gpu::fetch`] is asked for: of tiles, which take few cycles a line, and of all else.
+const TILE_AHEAD: usize = 4;
+const SPANS_AHEAD: usize = 2;
+
 /// Bits of fraction of colours and texture coordinates.
 const FRACTION: u32 = 12;
 
@@ -970,9 +974,15 @@ impl Gpu {
             _ => 1,
         };
         let texels_at = page.1 * WIDTH + page.0 + column / texels;
+        let up = g.dy[4] < 0;
         for &Span { from, y, .. } in lines {
             let [_, v] = g.texel(from.into(), y);
-            let row = &self.vram[texels_at + usize::from(v) * WIDTH..];
+            let texels_at = texels_at + usize::from(v) * WIDTH;
+            let at = y as usize % HEIGHT * WIDTH + from as usize;
+            let soon = TILE_AHEAD * WIDTH;
+            self.fetch(at + soon);
+            self.fetch(if up { texels_at.wrapping_sub(soon) } else { texels_at + soon });
+            let row = &self.vram[texels_at..];
             let texels = match KIND {
                 CLUT4 => {
                     let &[a, b, c, d, e] = row.first_chunk().expect("a tile is not at VRAM's end");
@@ -1006,7 +1016,6 @@ impl Gpu {
                 }
             };
             let dither: &Dots = DITHERS[(y & 3) as usize][(from & 3) as usize..].first_chunk().expect("three more");
-            let at = y as usize % HEIGHT * WIDTH + from as usize;
             let dots: &mut Dots = self.vram[at..].first_chunk_mut().expect("a tile is not at VRAM's end");
             *dots = mixed::<KIND, MODULATED, BLENDED, DITHERED, MODE>(&texels, dots, &rgb, dither, written, check, set);
         }
@@ -1032,7 +1041,10 @@ impl Gpu {
         let straight = self.texels_are_straight(g);
         let strip = if KIND == CLUT4 && !straight { Strip::new(&self.texture, g) } else { Strip::NONE };
         let near = self.may_draw_beyond() || KIND != PLAIN && self.draws_on_texture();
-        for &Span { from, to, y } in spans {
+        for (n, &Span { from, to, y }) in spans.iter().enumerate() {
+            if let Some(soon) = spans.get(n + SPANS_AHEAD) {
+                self.fetch(soon.y as usize % HEIGHT * WIDTH + soon.from as usize);
+            }
             let (from, to) = (i32::from(from), i32::from(to));
             let line = y as usize % HEIGHT * WIDTH;
             let (at, count) = (line + from as usize, (to - from) as usize);
@@ -1084,6 +1096,21 @@ impl Gpu {
                 }
             }
         }
+    }
+
+    /// Has the processor bring the dots from `at` on into its cache, if there are any, while others are drawn: lines
+    /// are too far apart in memory for it to foresee that they will be needed.
+    #[inline(always)]
+    fn fetch(&self, at: usize) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the instruction, which every such processor has, changes nothing that the program sees, and
+        // takes any address.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(self.vram.as_ptr().wrapping_add(at).cast());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = at;
     }
 
     /// Whether dots that are written together with the last ones of a line of the drawing area may be
