@@ -809,6 +809,12 @@ impl Gpu {
             let (from, to) = ((sy + row) % HEIGHT * WIDTH, (dy + row) % HEIGHT * WIDTH);
             for start in (0..width).step_by(part.len()) {
                 let part = &mut part[..(width - start).min(128)];
+                let (first, place) = ((sx + start) % WIDTH, (dx + start) % WIDTH);
+                if set | check == 0 && first.max(place) + part.len() <= WIDTH {
+                    // This reads all of it before it writes, too.
+                    self.vram.copy_within(from + first..from + first + part.len(), to + place);
+                    continue;
+                }
                 for (i, dot) in part.iter_mut().enumerate() {
                     *dot = self.vram[from + (sx + start + i) % WIDTH];
                 }
@@ -1094,6 +1100,48 @@ mod tests {
         send(&mut gpu, &[0xC000_0000, 1023, 1 << 16 | 3]);
         assert_eq!((gpu.read_gp0(), gpu.read_gp0()), (0x8001_0011, 0x33));
         assert!(gpu.reading.is_none());
+    }
+
+    #[test]
+    fn copies_within_vram_read_128_dots_before_they_write_them() {
+        let mut rng = Rng(29);
+        let mut gpu = gpu();
+        gpu.vram.fill_with(|| rng.next() as u16);
+        let (mut plain, mut around, mut overlapping) = (0, 0, 0);
+        for n in 0..1500 {
+            let mut to = |most: u32| rng.next() % most;
+            let (sx, sy, dy) = (to(1024), to(512), to(512));
+            // Half of the copies go to the lines that they come from, most of those to near by.
+            let (dx, dy) = match to(4) {
+                0 => (sx + to(301) + 1024 - 150, sy),
+                1 => (to(1024), sy),
+                _ => (to(1024), dy),
+            };
+            let dx = dx % 1024;
+            let (width, height) = (1 + to([20, 400, 1024][n % 3]), 1 + to(12));
+            let mask = if to(2) == 0 { 0 } else { to(4) };
+
+            let mut expected = gpu.vram.clone();
+            for row in 0..height {
+                let (from, to) = [sy, dy].map(|y| (y + row) as usize % HEIGHT * WIDTH).into();
+                for first in (0..width).step_by(128) {
+                    let dots = first..width.min(first + 128);
+                    let read: Vec<u16> = dots.clone().map(|x| expected[from + (sx + x) as usize % WIDTH]).collect();
+                    for (x, dot) in dots.zip(read) {
+                        let to = &mut expected[to + (dx + x) as usize % WIDTH];
+                        if mask & 2 == 0 || *to & 0x8000 == 0 {
+                            *to = dot | (mask as u16 & 1) << 15;
+                        }
+                    }
+                }
+            }
+            send(&mut gpu, &[0xE600_0000 | mask, 0x8000_0000, sy << 16 | sx, dy << 16 | dx, height << 16 | width]);
+            assert!(gpu.vram == expected, "{width} by {height} from {sx}, {sy} to {dx}, {dy}, mask {mask}");
+            plain += u32::from(mask == 0);
+            around += u32::from(mask == 0 && sx.max(dx) + width > 1024);
+            overlapping += u32::from(mask == 0 && sy == dy && sx.abs_diff(dx) < width.min(128));
+        }
+        assert!(plain > 500 && around > 100 && overlapping > 50, "{plain}, {around}, {overlapping}");
     }
 
     #[test]
