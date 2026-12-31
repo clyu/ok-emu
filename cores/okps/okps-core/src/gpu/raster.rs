@@ -144,7 +144,7 @@ struct Point {
 /// height is what divides: the least dot that is not left of it stays the same.
 const EDGE_FRACTION: u32 = 20;
 
-/// Where an edge of a triangle is, line by line: at the least `x` not left of it.
+/// Where an edge of a triangle is on the lines drawn, one after the other: at the least `x` not left of it.
 #[derive(Debug, Clone, Copy)]
 struct Edge {
     /// Where it starts, and how far right of that it is.
@@ -154,7 +154,7 @@ struct Edge {
 }
 
 impl Edge {
-    /// The place on this line; the edge is at the next one then.
+    /// The place on this line; the edge is at the next one drawn then.
     #[inline(always)]
     fn next(&mut self) -> i32 {
         let x = self.x + (self.past.wrapping_add((1 << EDGE_FRACTION) - 1) >> EDGE_FRACTION);
@@ -163,11 +163,11 @@ impl Edge {
     }
 }
 
-/// The edges from the first of each two points to the second, which is further down, from line `y` on.
-/// They are less than 1024 dots and 512 lines apart. An edge is right only on its own lines, from the
-/// first point's to the one before the second's.
+/// The edges from the first of each two points to the second, which is further down, on line `y` and every
+/// `by` lines after it. They are less than 1024 dots and 512 lines apart. An edge is right only on its own
+/// lines, from the first point's to the one before the second's.
 #[inline(always)]
-fn edges(ends: [(Point, Point); 3], y: i32) -> [Edge; 3] {
+fn edges(ends: [(Point, Point); 3], y: i32, by: i32) -> [Edge; 3] {
     let (mut widths, mut heights) = ([0i32; 4], [1i32; 4]);
     for (i, (p, q)) in ends.iter().enumerate() {
         (widths[i], heights[i]) = ((q.x - p.x) << EDGE_FRACTION, q.y - p.y);
@@ -192,7 +192,7 @@ fn edges(ends: [(Point, Point); 3], y: i32) -> [Edge; 3] {
     let steps: [i32; 4] = std::array::from_fn(|i| widths[i].div_euclid(heights[i].max(1)));
     std::array::from_fn(|i| {
         let (p, step) = (ends[i].0, steps[i]);
-        Edge { x: p.x, past: step.wrapping_mul(y - p.y), step }
+        Edge { x: p.x, past: step.wrapping_mul(y - p.y), step: step.wrapping_mul(by) }
     })
 }
 
@@ -435,10 +435,14 @@ impl Gpu {
         i32::from(self.shows_odd_lines != ended)
     }
 
-    /// The lines of a primitive from `top` to `bottom` (not included) that are in the drawing area.
-    fn lines_within(&self, top: i32, bottom: i32) -> Range<i32> {
-        let to = bottom.min(self.area.3 + 1);
-        top.max(self.area.1).min(to)..to
+    /// The lines of a primitive from `top` to `bottom` (not included) that are drawn, which are in the drawing
+    /// area: from the first of them on, and how far each is from the next, 2 if a field is left out.
+    fn lines_drawn(&self, top: i32, bottom: i32) -> (Range<i32>, i32) {
+        let lines = top.max(self.area.1)..bottom.min(self.area.3 + 1);
+        match self.skipped_field() {
+            2 => (lines, 1),
+            skipped => (lines.start + i32::from(lines.start & 1 == skipped)..lines.end, 2),
+        }
     }
 
     /// Draws a triangle; how many dots and lines it covers in the drawing area.
@@ -458,17 +462,16 @@ impl Gpu {
         let (b, c) = (q.min(r), q.max(r));
         // The side on which the middle vertex lies of the edge from top to bottom.
         let long_left = (b.x - a.x) * (c.y - a.y) > (c.x - a.x) * (b.y - a.y);
-        let skipped = self.skipped_field();
-        let lines = self.lines_within(a.y, c.y);
-        let [mut long, mut upper, mut lower] = edges([(a, c), (a, b), (b, c)], lines.start);
+        let (lines, by) = self.lines_drawn(a.y, c.y);
+        let [mut long, mut upper, mut lower] = edges([(a, c), (a, b), (b, c)], lines.start, by);
         let (mut dots, mut count) = (0, 0);
-        for y in lines {
+        for y in lines.step_by(by as usize) {
             let (long, upper, lower) = (long.next(), upper.next(), lower.next());
             let short = if y < b.y { upper } else { lower };
             let (from, to) = if long_left { (long, short) } else { (short, long) };
             let (from, to) = (from.max(self.area.0), to.min(self.area.2 + 1));
             // Whether a line has dots is as good as random too.
-            let drawn = (from < to) & (y & 1 != skipped);
+            let drawn = from < to;
             self.spans[count] = Span { y, from, to };
             count += usize::from(drawn);
             dots += if drawn { to - from } else { 0 };
@@ -490,8 +493,8 @@ impl Gpu {
         if from >= to {
             return (0, 0);
         }
-        let skipped = self.skipped_field();
-        let lines = self.lines_within(v.y, v.y + height).filter(|y| y & 1 != skipped);
+        let (lines, by) = self.lines_drawn(v.y, v.y + height);
+        let lines = lines.step_by(by as usize);
         if !style.textured && !style.blended && self.mask_check == 0 {
             // Programs draw text with a rectangle for each dot, for which all that follows is a long way.
             let (colour, width) = (to_15(v.rgb) | self.mask_set, (to - from) as usize);
@@ -1258,12 +1261,12 @@ mod tests {
                 let width = width.clamp(-1023, 1023);
                 let p = Point { y: to(1000) - 500, x: to(4000) - 2000 };
                 let q = Point { y: p.y + height, x: p.x + width };
-                let first = if n % 2 == 0 { 0 } else { to(height) };
+                let (first, by) = (if n % 2 == 0 { 0 } else { to(height) }, 1 + to(2));
                 let level = (q, Point { y: q.y, x: q.x + 5 });
-                let mut found = edges([level, (p, q), level], p.y + first)[1];
-                for line in first..height {
+                let mut found = edges([level, (p, q), level], p.y + first, by)[1];
+                for line in (first..height).step_by(by as usize) {
                     let place = p.x + (line * width + height - 1).div_euclid(height);
-                    assert_eq!(found.next(), place, "{width} dots in {height} lines, line {line}");
+                    assert_eq!(found.next(), place, "{width} dots in {height} lines, line {line} of every {by}");
                 }
             }
         }
