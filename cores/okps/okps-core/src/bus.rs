@@ -293,7 +293,7 @@ impl Board {
         self.watch = other.watch.take();
         self.tty = std::mem::take(&mut other.tty);
         self.spu.muted = other.spu.muted;
-        self.gpu.keep_pictures(&mut other.gpu);
+        self.gpu.keep_picture(&mut other.gpu);
         self.forget_compiled();
     }
 

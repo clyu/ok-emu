@@ -167,14 +167,19 @@ pub struct Gpu {
     /// The field shown is that of the frame buffer's odd lines.
     shows_odd_lines: bool,
 
-    /// The picture shown last, and the one that is being shown.
+    /// The picture shown last. The lines of the one that is being shown go over it if nobody looks at it before
+    /// it has them all,
     #[serde(skip, default = "blank_picture")]
     front: Box<[u16]>,
+    /// and else into a copy, which then takes its place.
     #[serde(skip, default = "blank_picture")]
     back: Box<[u16]>,
-    /// Whether both have the same even lines, and the same odd ones, if the picture is interlaced.
+    /// Nobody looks at the picture until the next one is done.
     #[serde(skip)]
-    alike: [bool; 2],
+    unseen: bool,
+    /// The picture that is being shown is in the copy.
+    #[serde(skip)]
+    apart: bool,
     size: Size,
     drawing: Size,
     /// Pictures finished.
@@ -272,7 +277,8 @@ impl Gpu {
             shows_odd_lines: false,
             front: blank_picture(),
             back: blank_picture(),
-            alike: [false; 2],
+            unseen: false,
+            apart: false,
             size: SIZE,
             drawing: SIZE,
             frames: 0,
@@ -831,6 +837,11 @@ impl Gpu {
 
     // ------------------------------------------------------------------ the picture
 
+    /// Nobody looks at the picture until the next one is done.
+    pub fn go_unseen(&mut self) {
+        self.unseen = true;
+    }
+
     /// A line of a field starts: it is copied from VRAM into the picture, as it is then.
     pub fn show_line(&mut self) {
         let line = self.video.line;
@@ -843,7 +854,7 @@ impl Gpu {
             let size = Size { width, height, deep: self.mode & 0x10 != 0 };
             if size != self.drawing {
                 self.drawing = size;
-                self.alike = [false; 2];
+                self.apart = true;
                 let lines = self.back.chunks_exact_mut(STRIDE).take(height as usize);
                 lines.for_each(|line| line[..size.halfwords()].fill(0));
             }
@@ -855,10 +866,18 @@ impl Gpu {
         // In an interlaced picture, a field has every second line, and the others stay.
         let (row, step) =
             if self.drawing.height > ROWS[1] { (2 * row + u32::from(self.shows_odd_lines), 2) } else { (row, 1) };
-        self.alike[usize::from(self.shows_odd_lines)] = false;
+        if !self.unseen && !self.apart {
+            self.apart = true;
+            let lines = self.back.chunks_exact_mut(STRIDE).zip(self.front.chunks_exact(STRIDE));
+            let length = self.drawing.halfwords();
+            lines
+                .take(self.drawing.height as usize)
+                .for_each(|(to, line)| to[..length].copy_from_slice(&line[..length]));
+        }
         let Size { width, deep, .. } = self.drawing;
         let halfwords = if deep { 2 } else { 1 };
-        let out = &mut self.back[row as usize * STRIDE..][..self.drawing.halfwords()];
+        let picture = if self.apart { &mut self.back } else { &mut self.front };
+        let out = &mut picture[row as usize * STRIDE..][..self.drawing.halfwords()];
         let (top, bottom) = self.video.shown_lines;
         if self.display_off || !(top..bottom).contains(&line) {
             out.fill(0);
@@ -890,19 +909,9 @@ impl Gpu {
     pub fn end_picture(&mut self) {
         self.frames += 1;
         self.size = self.drawing;
-        std::mem::swap(&mut self.front, &mut self.back);
-        if self.size.height > ROWS[1] {
-            // The next field goes between the lines of this one, which the other picture has not yet. The room for
-            // the largest picture is four times what most programs show, and more than the host's caches near the
-            // processor hold.
-            let length = self.size.halfwords();
-            for odd in [0, 1].into_iter().filter(|&odd| !self.alike[odd]) {
-                let lines = self.back.chunks_exact_mut(STRIDE).zip(self.front.chunks_exact(STRIDE));
-                for (back, front) in lines.take(self.size.height as usize).skip(odd).step_by(2) {
-                    back[..length].copy_from_slice(&front[..length]);
-                }
-            }
-            self.alike = [true; 2];
+        self.unseen = false;
+        if std::mem::take(&mut self.apart) {
+            std::mem::swap(&mut self.front, &mut self.back);
         }
     }
 
@@ -912,18 +921,15 @@ impl Gpu {
         (&self.front, self.size)
     }
 
-    /// Has the host map the pages of VRAM and of the pictures now.
+    /// Has the host map the pages of VRAM and of the picture now.
     pub(crate) fn populate(&mut self) -> io::Result<()> {
         ok_vmem::populate(&mut self.vram[..])?;
-        ok_vmem::populate(&mut self.front)?;
-        ok_vmem::populate(&mut self.back)
+        ok_vmem::populate(&mut self.front)
     }
 
-    /// Puts the pictures of `other` here, which a state does not hold.
-    pub fn keep_pictures(&mut self, other: &mut Self) {
+    /// Puts the picture of `other` here, which a state does not hold.
+    pub fn keep_picture(&mut self, other: &mut Self) {
         std::mem::swap(&mut self.front, &mut other.front);
-        std::mem::swap(&mut self.back, &mut other.back);
-        self.alike = [false; 2];
         self.counters = other.counters;
     }
 
@@ -1350,20 +1356,19 @@ mod tests {
         let mut gpu = gpu();
         gpu.vram.iter_mut().for_each(|dot| *dot = rng.next() as u16);
         gpu.write_gp1(0x0300_0000);
-        // The lines of the picture as they were shown last. Those that were not, in an interlaced picture since
-        // it has its size, are black there.
+        // The lines of the picture as they were shown last. Those that were not since it has its size are black there.
         let mut lines: Vec<Option<Vec<u16>>> = Vec::new();
-        let (mut doubled, mut black) = (0, 0);
+        let (mut doubled, mut black, mut unseen, mut seen) = (0, 0, 0, 0);
         let mut state = gpu.clone();
         for _ in 0..1000 {
-            // A state holds no pictures: the next one goes over those that were shown before it was loaded.
+            // A state holds no picture: the next one goes over that which was shown before it was loaded.
             match rng.next() % 8 {
                 0 => state = gpu.clone(),
                 1 => {
-                    let shown = std::mem::replace(&mut gpu, state.clone());
-                    gpu.keep_pictures(&mut { shown });
-                    let rows = gpu.back.chunks(STRIDE).take(gpu.drawing.height as usize);
+                    let mut shown = std::mem::replace(&mut gpu, state.clone());
+                    let rows = shown.picture().0.chunks(STRIDE).take(gpu.drawing.height as usize);
                     lines = rows.map(|row| Some(row[..gpu.drawing.halfwords()].to_vec())).collect();
+                    gpu.keep_picture(&mut shown);
                 }
                 _ => {}
             }
@@ -1376,19 +1381,32 @@ mod tests {
             // The same field may come again.
             gpu.video.odd ^= rng.next().is_multiple_of(4);
             gpu.write_gp1(0x0500_0000 | rng.next() & 0x7_FFFF);
+            // From some line on, or never, nobody looks at the picture; before, the last one is there.
+            let hides = [0, 0, rng.next() % 300, u32::MAX][rng.next() as usize % 4];
+            let last = (gpu.picture().0.to_vec(), gpu.picture().1);
+            let mut hidden = false;
             loop {
                 gpu.video.start_line();
                 let (line, was) = (gpu.video.line, gpu.drawing);
+                if line >= hides && !hidden {
+                    hidden = true;
+                    gpu.go_unseen();
+                }
                 gpu.show_line();
-                let Size { height, .. } = gpu.drawing;
-                let interlaced = height > ROWS[1];
-                if gpu.drawing != was || lines.is_empty() {
-                    lines = vec![None; height as usize];
+                let size = gpu.drawing;
+                if size != was || lines.is_empty() {
+                    lines = vec![None; size.height as usize];
                 }
                 let row = line.wrapping_sub(FIRST_ROW[usize::from(gpu.video.pal)]);
+                let interlaced = size.height > ROWS[1];
                 let row = if interlaced { row.wrapping_mul(2) | u32::from(gpu.shows_odd_lines) } else { row };
-                if row < height {
-                    lines[row as usize] = Some(gpu.back[row as usize * STRIDE..][..gpu.drawing.halfwords()].to_vec());
+                if row < size.height {
+                    let picture = if gpu.apart { &gpu.back } else { &gpu.front };
+                    lines[row as usize] = Some(picture[row as usize * STRIDE..][..size.halfwords()].to_vec());
+                }
+                if !hidden && line % 64 == 20 {
+                    assert!(gpu.picture() == (&last.0[..], last.1), "line {line} of {size:?}");
+                    seen += 1;
                 }
                 if Some(line) == changes {
                     gpu.write_gp1(0x0800_0000 | rng.next() & 0x7F);
@@ -1397,26 +1415,22 @@ mod tests {
                     break;
                 }
             }
+            unseen += u32::from(hidden && !gpu.apart);
             gpu.end_picture();
             let (picture, size) = gpu.picture();
             assert_eq!(size, gpu.drawing);
-            let interlaced = size.height > ROWS[1];
             for (row, line) in lines.iter().enumerate() {
                 let shown = &picture[row * STRIDE..][..size.halfwords()];
-                match line {
-                    Some(line) => assert!(shown == line, "line {row} of {size:?}"),
-                    None if interlaced => assert!(shown.iter().all(|&dot| dot == 0), "line {row} of {size:?}"),
-                    None => {}
-                }
+                assert!(
+                    line.as_ref().map_or(shown.iter().all(|&dot| dot == 0), |line| shown == line),
+                    "line {row} of {size:?}"
+                );
             }
-            if interlaced {
-                doubled += 1;
-                black += u32::from(lines.contains(&None));
-            } else {
-                lines.fill(None);
-            }
+            doubled += u32::from(size.height > ROWS[1]);
+            black += u32::from(size.height > ROWS[1] && lines.contains(&None));
         }
         assert!((100..900).contains(&doubled) && black > 10, "{doubled}, {black}");
+        assert!(unseen > 200 && seen > 1000, "{unseen}, {seen}");
     }
 
     #[test]

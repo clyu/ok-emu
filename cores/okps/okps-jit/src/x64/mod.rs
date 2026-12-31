@@ -759,7 +759,7 @@ impl X64Jit {
         console: &mut PlayStation,
         mut after: impl FnMut(&PlayStation, Option<(Key, ExitReason)>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let frame = console.bus.gpu.frames;
+        let frame = console.start_frame();
         if self.ready < self.code.cursor() + NEAR {
             self.have_ready(self.code.cursor() + 2 * NEAR);
         }

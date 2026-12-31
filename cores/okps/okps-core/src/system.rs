@@ -254,11 +254,18 @@ impl PlayStation {
 
     /// Runs up to the end of a frame's picture.
     pub fn run_frame(&mut self) {
-        let frame = self.bus.gpu.frames;
+        let frame = self.start_frame();
         while self.bus.gpu.frames == frame {
             self.step();
         }
         self.end_frame();
+    }
+
+    /// The console runs up to the end of a frame's picture, before which nobody looks at it: how many pictures
+    /// were done until now.
+    pub fn start_frame(&mut self) -> u64 {
+        self.bus.gpu.go_unseen();
+        self.bus.gpu.frames
     }
 
     /// The frame's sound is made up to here.

@@ -166,7 +166,7 @@ impl PlayStation {
         bus.cache_control = state.cache_control;
         bus.isolated = state.isolated;
         bus.memctrl = state.memctrl;
-        state.gpu.keep_pictures(&mut bus.gpu);
+        state.gpu.keep_picture(&mut bus.gpu);
         bus.gpu = state.gpu;
         bus.timers = state.timers;
         bus.dma = state.dma;
